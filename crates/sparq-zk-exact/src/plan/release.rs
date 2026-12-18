@@ -197,7 +197,9 @@ fn term_order(row: &[Option<Term>], tie: Tie) -> Vec<OrderKey> {
         Tie::Object(i) => &row[i..=i],
         Tie::Spelling => row,
     };
-    cells.iter().map(|cell| match cell {
+    cells
+        .iter()
+        .map(|cell| match cell {
             None => OrderKey::Unbound,
             Some(Term::BlankNode(_)) => OrderKey::Blank(0),
             // The compact dictionary interns raw IRIs before scanning

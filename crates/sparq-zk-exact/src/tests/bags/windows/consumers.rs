@@ -279,6 +279,10 @@ fn four_slot_count_and_existence_use_only_page_cardinality() {
         let filter = r.explain();
         assert!(filter.first_failure.is_some());
         assert_eq!(filter.setup_bytes, 0);
-        assert!(filter.comparison_bits > plan.comparison_bits);
+        assert_eq!(
+            filter.first_failure.as_deref(),
+            Some("slice input order is not determined")
+        );
+        assert_eq!(filter.comparison_bits, 0);
     }
 }

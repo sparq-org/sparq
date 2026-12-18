@@ -499,7 +499,7 @@ fn exchange_and_layout() {
         (PATH, vec![7, 7]),
     ];
     for (q, masks) in cases {
-        let mut r = req(q, 1);
+        let mut r = breadth_request(q);
         let setup = Setup::generate_for(&r).unwrap();
         let owner = setup.verifier().unwrap();
         r.verification_key = owner.digest();
@@ -511,7 +511,7 @@ fn exchange_and_layout() {
         let store = Once(Default::default());
         let mut layouts = vec![];
         for (i, mask) in masks.into_iter().enumerate() {
-            let credential = payments(i as u8 + 1, mask);
+            let credential = breadth_credential(q, i as u8 + 1, mask);
             let wallet = [Imported::import(&credential).unwrap()];
             let wire = local
                 .present(
@@ -704,13 +704,55 @@ const MORE:&[&str]=&[
     "CONSTRUCT { <urn:x> :copy ?s } WHERE { ?s :amount ?v } ORDER BY DESC(?v) ?s LIMIT 1",
 ];
 
+fn refuse_incomplete_order(r: &Request) {
+    let plan = r.explain();
+    assert_eq!(
+        plan.first_failure.as_deref(),
+        Some("ordered result has no complete tie order"),
+        "{}",
+        r.query
+    );
+    assert_eq!(plan.setup_bytes, 0);
+    assert!(matches!(
+        r.admit(r.verification_key),
+        Err(Error::UnsupportedQuery)
+    ));
+}
+
+// The arithmetic projection hides the sort key. Use a signed quantity
+// scan for the engine comparison, constraint and exchange tests alike.
+fn breadth_request(q: &str) -> Request {
+    let mut r = req(q, 1);
+    if q == MATH {
+        for issuer in &mut r.issuers {
+            issuer.schema = columns::NUMERIC_SCHEMA;
+        }
+    }
+    r
+}
+
+fn breadth_credential(q: &str, i: u8, mask: u8) -> Credential {
+    if q == MATH {
+        windows::issue_page(
+            "amount",
+            i,
+            &[("s0", "1250.00", "decimal"), ("s1", "1310.50", "decimal")],
+        )
+    } else {
+        payments(i, mask)
+    }
+}
+
 #[test]
 fn differential_breadth() {
+    refuse_incomplete_order(&req(MATH, 1));
     let doc = payments(1, 7);
-    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
-    let c = Imported::import(&doc).unwrap();
+    let math = breadth_credential(MATH, 1, 7);
     for q in MORE {
-        let r = req(q, 1);
+        let r = breadth_request(q);
+        let doc = if *q == MATH { &math } else { &doc };
+        let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+        let c = Imported::import(doc).unwrap();
         let p = evaluate(&r, &[&c]);
         compare(&r, &graph, &p);
         if q.contains("ORDER BY") && !q.contains("{ { SELECT") {
@@ -904,12 +946,18 @@ fn closure_never_drops_excess_vertices() {
 fn breadth_constraints() {
     let c = Imported::import(&payments(1, 7)).unwrap();
     let d = Imported::import(&payments(2, 7)).unwrap();
+    let math = [1, 2].map(|i| Imported::import(&breadth_credential(MATH, i, 7)).unwrap());
     for q in MORE {
-        let r = req(q, 1);
-        let p = evaluate(&r, &[&c]);
+        let r = breadth_request(q);
+        let (c, d) = if *q == MATH {
+            (&math[0], &math[1])
+        } else {
+            (&c, &d)
+        };
+        let p = evaluate(&r, &[c]);
         let t = local(r.shape().unwrap());
         assert!(valid(&t, p.clone()), "{q}");
-        let other = evaluate(&r, &[&d]);
+        let other = evaluate(&r, &[d]);
         assert_eq!(
             p.statement.release.words, other.statement.release.words,
             "{q}"

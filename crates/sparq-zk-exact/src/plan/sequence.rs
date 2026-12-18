@@ -26,9 +26,9 @@ impl Scan<'_> {
 
     fn fixed_subject(&self) -> bool {
         self.subject.is_none_or(|s| {
-            self.keys.iter().any(|(key, _)| {
-                matches!(key, Expr::Term(Atom::Var(v)) if self.source(*v) == Some(s))
-            })
+            self.keys.iter().any(
+                |(key, _)| matches!(key, Expr::Term(Atom::Var(v)) if self.source(*v) == Some(s)),
+            )
         })
     }
 }
@@ -60,7 +60,9 @@ impl Node {
     }
 
     pub(super) fn subject_page(&self, e: &Expr) -> Option<usize> {
-        let Expr::Term(Atom::Var(v)) = e else { return None };
+        let Expr::Term(Atom::Var(v)) = e else {
+            return None;
+        };
         let (source, origin) = self.scan_source(*v)?;
         match &source.op {
             Op::Scan(page, [Atom::Var(s), _, _]) if *s == origin => Some(*page),
@@ -73,14 +75,21 @@ impl Node {
     pub(super) fn projects_order_key(&self, v: Var) -> bool {
         match &self.op {
             Op::Order(keys, input) => keys.iter().any(|(e, _)| {
-                let Expr::Term(Atom::Var(k)) = e else { return false };
-                *k == v || input.scan_source(*k).is_some_and(|(_, key)| {
-                    input.scan_source(v).is_some_and(|(_, source)| key == source)
-                })
+                let Expr::Term(Atom::Var(k)) = e else {
+                    return false;
+                };
+                *k == v
+                    || input.scan_source(*k).is_some_and(|(_, key)| {
+                        input
+                            .scan_source(v)
+                            .is_some_and(|(_, source)| key == source)
+                    })
             }),
             Op::Extend(k, _, a) => *k != v && a.projects_order_key(v),
             Op::Project(a) => self.schema.contains(&v) && a.projects_order_key(v),
-            Op::Filter(_, a) | Op::Slice(_, _, _, a) | Op::Distinct(_, a) => a.projects_order_key(v),
+            Op::Filter(_, a) | Op::Slice(_, _, _, a) | Op::Distinct(_, a) => {
+                a.projects_order_key(v)
+            }
             _ => false,
         }
     }
@@ -105,7 +114,11 @@ impl Node {
             return None;
         };
         (scan.graph.is_none() && s.variable() != Some(*v)).then_some(Scan {
-            input, scan, subject:s.variable(), object:*v, keys
+            input,
+            scan,
+            subject: s.variable(),
+            object: *v,
+            keys,
         })
     }
 
@@ -130,8 +143,12 @@ impl Node {
         let scan = self.direct()?;
         let page = scan.scan.quantity_column(scan.object, profile)?;
         let object_only = |v: &Var| scan.source(*v) == Some(scan.object);
-        if self.projection.len() == 1 && object_only(&self.projection[0]) {
-            return Some(ScanOrder {page, subject:false, refine:false});
+        if !self.projection.is_empty() && self.projection.iter().all(object_only) {
+            return Some(ScanOrder {
+                page,
+                subject: false,
+                refine: false,
+            });
         }
         // After collapsing duplicates a physical index alone cannot
         // identify the first input. Rank before DISTINCT instead.
@@ -139,12 +156,20 @@ impl Node {
             return None;
         }
         let fixed = scan.fixed_subject();
-        if fixed && scan.subject.is_some() && self.projection.iter().all(|v| scan.source(*v) == scan.subject) {
+        if fixed
+            && scan.subject.is_some()
+            && self
+                .projection
+                .iter()
+                .all(|v| scan.source(*v) == scan.subject)
+        {
             return None;
         }
         let subject = !fixed && !template.is_some_and(|vars| vars.iter().all(object_only));
         (!subject || table::ordered_subject(page, profile)).then_some(ScanOrder {
-            page, subject, refine:true,
+            page,
+            subject,
+            refine: true,
         })
     }
 }
@@ -155,15 +180,54 @@ struct Operands<'a> {
     params: &'a [Term],
     varying: Scope,
     required: Scope,
+    constants: BTreeMap<Var, usize>,
+    // A zero product or self-subtraction only varies when numeric
+    // success can change. Uniformly nonnumeric inputs always error.
+    uniform_numeric: Scope,
+    profile: u64,
 }
 
 impl Operands<'_> {
-    fn zero(&self, expr: &Expr) -> bool {
-        let Expr::Term(Atom::Param(index)) = expr else { return false };
-        table::encode(&self.params[*index]).is_ok_and(|[_, kind, value]| {
-            [table::INT, table::DEC, table::DEC_ZERO].into_iter().any(|k| kind == k.into())
-                && value == 0u64.into()
+    fn constant(&self, expr: &Expr) -> Option<usize> {
+        match expr {
+            Expr::Term(Atom::Param(i)) => Some(*i),
+            Expr::Term(Atom::Var(v)) => self.constants.get(v).copied(),
+            _ => None,
+        }
+    }
+
+    fn boolean(&self, test: &Test) -> Option<bool> {
+        let Test::Ebv(expr) = test else { return None };
+        let Term::Literal(l) = &self.params[self.constant(expr)?] else {
+            return None;
+        };
+        boolean_value(l)
+    }
+
+    fn numeric(term: &Term) -> bool {
+        table::encode(term).is_ok_and(|[_, kind, _]| {
+            [table::INT, table::DEC, table::DEC_ZERO]
+                .into_iter()
+                .any(|k| kind == k.into())
         })
+    }
+
+    fn numeric_success_varies(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Term(Atom::Var(v)) => {
+                self.varying.contains(v) && !self.uniform_numeric.contains(v)
+            }
+            Expr::Plus(a) => self.numeric_success_varies(a),
+            _ => self.uses(expr),
+        }
+    }
+
+    fn zero(&self, expr: &Expr) -> bool {
+        let Some(index) = self.constant(expr) else {
+            return false;
+        };
+        let t = &self.params[index];
+        Self::numeric(t) && table::encode(t).is_ok_and(|[_, _, value]| value == 0u64.into())
     }
 
     fn uses(&self, expr: &Expr) -> bool {
@@ -171,14 +235,27 @@ impl Operands<'_> {
             Expr::Term(Atom::Var(v)) => self.varying.contains(v),
             Expr::Term(Atom::Param(_)) => false,
             Expr::Truth(test) => self.test(test),
-            Expr::If(test, a, b) => self.test(test) || self.uses(a) || self.uses(b),
+            Expr::If(test, a, b) => match self.boolean(test) {
+                Some(true) => self.uses(a),
+                Some(false) => self.uses(b),
+                None => self.test(test) || self.uses(a) || self.uses(b),
+            },
             Expr::Plus(a) => self.uses(a),
             Expr::Call(_, args) => args.iter().any(|e| self.uses(e)),
-            Expr::Coalesce(args) => args.iter()
-                .take_while(|e| !matches!(e, Expr::Term(Atom::Param(_))))
-                .any(|e| self.uses(e)),
-            Expr::Math('*', a, b, _) if self.zero(a) || self.zero(b) => false,
-            Expr::Math('-', a, b, _) if a == b => false,
+            Expr::Coalesce(args) => {
+                for arg in args {
+                    if self.uses(arg) {
+                        return true;
+                    }
+                    if self.required(arg) {
+                        break;
+                    }
+                }
+                false
+            }
+            Expr::Math('*', a, b, _) if self.zero(a) => self.numeric_success_varies(b),
+            Expr::Math('*', a, b, _) if self.zero(b) => self.numeric_success_varies(a),
+            Expr::Math('-', a, b, _) if a == b => self.numeric_success_varies(a),
             Expr::Math(_, a, b, _) => self.uses(a) || self.uses(b),
         }
     }
@@ -187,11 +264,23 @@ impl Operands<'_> {
         match test {
             Test::Exists(g) => !g.correlation.is_disjoint(&self.varying),
             Test::Bound(v) => self.varying.contains(v) && !self.required.contains(v),
-            Test::Compare(_, a, b) => a != b && (self.uses(a) || self.uses(b)),
+            Test::Compare(_, a, b) if a == b => self.uses(a) && !self.required(a),
+            Test::Compare(_, a, b) => self.uses(a) || self.uses(b),
             Test::In(a, items) => self.uses(a) || items.iter().any(|e| self.uses(e)),
-            Test::And(a, b) | Test::Or(a, b) => self.test(a) || self.test(b),
+            Test::And(a, b) => self.test(a) || (self.boolean(a) != Some(false) && self.test(b)),
+            Test::Or(a, b) => self.test(a) || (self.boolean(a) != Some(true) && self.test(b)),
             Test::Not(x) => self.test(x),
             Test::Ebv(e) => self.uses(e),
+        }
+    }
+
+    fn required(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Term(Atom::Param(_)) => true,
+            Expr::Term(Atom::Var(v)) => self.required.contains(v),
+            Expr::Truth(t) => matches!(**t, Test::Exists(_) | Test::Bound(_)),
+            Expr::Coalesce(args) => args.iter().any(|e| self.required(e)),
+            _ => false,
         }
     }
 
@@ -202,8 +291,13 @@ impl Operands<'_> {
                 if self.uses(expr) {
                     self.varying.insert(*to);
                 }
-                if matches!(expr, Expr::Term(Atom::Param(_)))
-                    || matches!(expr, Expr::Term(Atom::Var(v)) if self.required.contains(v)) {
+                if let Some(i) = self.constant(expr) {
+                    self.constants.insert(*to, i);
+                }
+                if !self.numeric_success_varies(expr) {
+                    self.uniform_numeric.insert(*to);
+                }
+                if self.required(expr) {
                     self.required.insert(*to);
                 }
             }
@@ -211,8 +305,12 @@ impl Operands<'_> {
                 self.collect(child);
                 self.varying.retain(|v| node.schema.contains(v));
                 self.required.retain(|v| node.schema.contains(v));
+                self.constants.retain(|v, _| node.schema.contains(v));
+                self.uniform_numeric.retain(|v| node.schema.contains(v));
             }
-            Op::Filter(_, child) | Op::Distinct(_, child) | Op::Order(_, child)
+            Op::Filter(_, child)
+            | Op::Distinct(_, child)
+            | Op::Order(_, child)
             | Op::Slice(_, _, _, child) => self.collect(child),
             Op::Values(rows) => {
                 for &v in &node.schema {
@@ -222,15 +320,35 @@ impl Operands<'_> {
                             _ => None,
                         })
                     });
-                    if cells.clone().all(|x| x.is_some()) { self.required.insert(v); }
+                    if cells.clone().all(|x| x.is_some()) {
+                        self.required.insert(v);
+                    }
                     if let Some(first) = cells.next() {
-                        if cells.any(|x| x != first) { self.varying.insert(v); }
+                        if cells.clone().all(|x| {
+                            x.is_some_and(Self::numeric) == first.is_some_and(Self::numeric)
+                        }) {
+                            self.uniform_numeric.insert(v);
+                        }
+                        if cells.any(|x| x != first) {
+                            self.varying.insert(v);
+                        } else if let Some(t) = first {
+                            if let Some(i) = self.params.iter().position(|p| p == t) {
+                                self.constants.insert(v, i);
+                            }
+                        }
                     }
                 }
             }
-            Op::Scan(..) => {
+            Op::Scan(_, [s, p, o]) => {
                 self.varying.clone_from(&node.schema);
                 self.required.clone_from(&node.schema);
+                self.uniform_numeric.extend(s.variable());
+                self.uniform_numeric.extend(p.variable());
+                if let Some(v) = o.variable() {
+                    if node.quantity_column(v, self.profile).is_some() {
+                        self.uniform_numeric.insert(v);
+                    }
+                }
             }
             _ => self.varying.clone_from(&node.schema),
         }
@@ -238,12 +356,25 @@ impl Operands<'_> {
 }
 
 impl Node {
-    pub(super) fn row_order(&self, params: &[Term]) -> bool {
+    pub(super) fn row_order(&self, params: &[Term], profile: u64) -> bool {
         let mut a = self;
-        if let Op::Distinct(_, inner) = &a.op { a = inner; }
-        if let Op::Project(inner) = &a.op { a = inner; }
-        let Op::Order(keys,input) = &a.op else { return false };
-        let mut operands = Operands {params, varying: Scope::new(), required: Scope::new()};
+        if let Op::Distinct(_, inner) = &a.op {
+            a = inner;
+        }
+        if let Op::Project(inner) = &a.op {
+            a = inner;
+        }
+        let Op::Order(keys, input) = &a.op else {
+            return false;
+        };
+        let mut operands = Operands {
+            params,
+            varying: Scope::new(),
+            required: Scope::new(),
+            constants: BTreeMap::new(),
+            uniform_numeric: Scope::new(),
+            profile,
+        };
         operands.collect(input);
         keys.iter().any(|(key, _)| operands.uses(key))
     }

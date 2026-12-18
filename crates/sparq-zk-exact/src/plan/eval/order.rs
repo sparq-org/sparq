@@ -117,33 +117,6 @@ fn less_at_width(a: &Wire, b: &Wire, bits: usize) -> Result<Bit> {
     Ok(!(a - b + Fr::from(2).pow([sign as u64])).bounded_bits(bits)?[sign].clone())
 }
 
-// A SELECT tuple reserves a family bit above every possible identity.
-// The additional bit in the difference is the comparison sign.
-pub(in crate::plan) const PROJECTED_BITS: usize = 251;
-
-pub(super) fn projected(rows: &[Row], projection: &[Var]) -> Result<Vec<Vec<Wire>>> {
-    rows.iter()
-        .map(|r| {
-            let mut tuple = Vec::with_capacity(projection.len());
-            for (i, &v) in projection.iter().enumerate() {
-                let cell = r.get(v);
-                let mut label = constant(i as u64 + 1);
-                for (j, &prior) in projection[..i].iter().enumerate().rev() {
-                    label = cell
-                        .id
-                        .is_eq(&r.get(prior).id)?
-                        .select(&constant(j as u64 + 1), &label)?;
-                }
-                let blank = cell.is(BLANK)?;
-                let literal = cell.bound()? & !&blank & !cell.is(IRI)?;
-                let key = blank.select(&label, &cell.id)?;
-                tuple.push(key + Wire::from(literal) * Fr::from(2).pow([249]));
-            }
-            Ok(tuple)
-        })
-        .collect()
-}
-
 // A consumer restricted to count or existence observes only the
 // number of occurrences. The i-th output bit is [start+i < live],
 // truncated at end. Never reuse the resulting cells as solution terms.

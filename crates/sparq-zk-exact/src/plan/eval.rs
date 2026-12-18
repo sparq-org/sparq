@@ -694,25 +694,18 @@ impl Database {
                 ) {
                     order::count_slice(&mut out, *start, *end)?;
                 } else {
-                    let projected;
-                    let (keys, bits) = if child.inline_window() {
-                        // The rank pass keeps the earlier occurrence on a tie.
-                        projected = vec![vec![]; out.len()];
-                        (&projected, 0)
-                    } else if let Some(key) = quantity_page {
-                        projected = self.scan_keys(*key);
-                        (&projected, 250)
-                    } else {
-                        projected = order::projected(&out, &n.projection)?;
-                        (&projected, order::PROJECTED_BITS)
-                    };
+                    // For inline input or identical tuples the rank pass
+                    // already keeps the earlier occurrence. No term id
+                    // supplies an ordering witness.
+                    let keys = quantity_page
+                        .map_or_else(|| vec![vec![]; out.len()], |key| self.scan_keys(key));
                     order::slice(
                         &mut out,
                         *start,
                         *end,
                         child.order().is_some(),
-                        keys,
-                        bits,
+                        &keys,
+                        250,
                         quantity_page.is_some_and(|key| key.refine),
                     )?;
                 }
@@ -748,9 +741,7 @@ impl Database {
                     _ => (child, None),
                 };
                 let mut solutions = self.eval(source, outer, graph)?;
-                let mut keys = vec![];
                 for (i, r) in solutions.iter().enumerate() {
-                    let mut tuple = vec![];
                     for triple in items {
                         let mut row = Row::unit();
                         row.live = r.live.clone();
@@ -766,22 +757,12 @@ impl Database {
                             };
                             row.cells.insert(j, x);
                         }
-                        if matches!(window, Some((_, _, None))) && !source.inline_window() {
-                            tuple.push(Wire::from(row.live.clone()));
-                            for (j, part) in triple.iter().enumerate() {
-                                if matches!(part, Template::Value(Atom::Var(_))) {
-                                    tuple.push(row.live.select(&row.get(j).id, &constant(0))?);
-                                }
-                            }
-                        }
                         out.push(row);
                     }
-                    keys.push(tuple);
                 }
                 if let Some((start, end, key)) = window {
-                    if let Some(key) = key {
-                        keys = self.scan_keys(key);
-                    }
+                    let keys = key
+                        .map_or_else(|| vec![vec![]; solutions.len()], |key| self.scan_keys(key));
                     order::slice(
                         &mut solutions,
                         start,

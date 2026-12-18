@@ -430,8 +430,8 @@ fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
 A direct VALUES column keeps input order for SAMPLE and GROUP_CONCAT. SAMPLE takes the first eligible term.
 For `NUMERIC4` use the canonical compact build as the parity reference. Other index sets may visit tied terms in a different order.
-Break quantity ties by signed object then subject if needed. DISTINCT retains the best complete rank even for hidden keys.
-Observable private cuts require a row operand in ORDER BY. Restrict SAMPLE to public choices, one possible occurrence or a fixed identity.
+Use [complete ranks for ordered answers](references/exact-order.md#ordering-and-aggregates). Direct copies retain scan order through transparent projections. Use visible object order on a full release of that quantity alone. Otherwise break quantity ties by signed object then subject if needed. DISTINCT retains the best complete rank even for hidden keys. Unresolved ties refuse before setup.
+Observable private cuts require a row operand in ORDER BY after folding. Restrict SAMPLE to public choices, one possible occurrence or a fixed identity.
 Omit repeated GROUP BY alias keys. Rebuild setup, pins and requests for affected aggregates, copies, ordered DISTINCT and windows.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.

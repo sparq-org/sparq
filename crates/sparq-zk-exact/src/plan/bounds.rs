@@ -296,7 +296,11 @@ enum Need {
     Ordered,
 }
 
-pub(super) fn check(program: &Program, report: &mut ResourceReport, folded: bool) -> Result<(usize, Option<usize>)> {
+pub(super) fn check(
+    program: &Program,
+    report: &mut ResourceReport,
+    folded: bool,
+) -> Result<(usize, Option<usize>)> {
     let need = if program.names.is_none() && !program.construct() {
         Need::Cardinality
     } else if program.ordered {
@@ -320,15 +324,24 @@ pub(super) fn check(program: &Program, report: &mut ResourceReport, folded: bool
             Op::Slice(_, _, scan, a) => (a.as_ref(), *scan),
             _ => (&program.root, None),
         };
-        analysis.complete_order(source, &vars, program.release_scan.or(key), Some(program), &program.output)?
+        analysis.complete_order(
+            source,
+            &vars,
+            program.release_scan.or(key),
+            Some(program),
+            &program.output,
+        )?
     } else {
         None
     };
-    Ok((program
-        .output
-        .iter()
-        .filter(|v| vars.get(v).is_some_and(|d| d.blank))
-        .count(), tie))
+    Ok((
+        program
+            .output
+            .iter()
+            .filter(|v| vars.get(v).is_some_and(|d| d.blank))
+            .count(),
+        tie,
+    ))
 }
 impl Analysis<'_> {
     // Every ordered release and every observable cut needs a complete
@@ -351,7 +364,9 @@ impl Analysis<'_> {
             }
             if public_sort {
                 self.guard(
-                    projection.iter().all(|v| !vars.get(v).is_some_and(|d| d.blank)),
+                    projection
+                        .iter()
+                        .all(|v| !vars.get(v).is_some_and(|d| d.blank)),
                     "order key may distinguish blank nodes",
                 )?;
                 if p.projection.is_some() || p.text.is_some() {

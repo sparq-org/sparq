@@ -11,7 +11,7 @@ pub(super) fn issue(salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
     issue_page("p", salt, facts)
 }
 
-fn issue_page(page: &str, salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
+pub(super) fn issue_page(page: &str, salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
     let mut doc = licence(1, &[], false).document;
     for (subject, value, ty) in facts {
         doc += &format!(
@@ -401,7 +401,10 @@ fn prove_window(suffix: &str, other: &str, alternate: i64) {
 #[test]
 fn named_path_includes_the_issuer_scan() {
     let mut r = window("", 4);
-    r.query = format!("{PREFIX}SELECT ?v {{ GRAPH ?g {{ <urn:s> :p+ ?v }} }} ORDER BY (1)");
+    let query = format!("{PREFIX}SELECT ?v {{ GRAPH ?g {{ <urn:s> :p+ ?v }} }}");
+    r.query = format!("{query} ORDER BY (1)");
+    refuse_incomplete_order(&r);
+    r.query = query;
     let report = r.explain();
     assert_eq!(report.first_failure, None);
     assert_eq!(

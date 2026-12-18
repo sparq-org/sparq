@@ -1087,12 +1087,27 @@ fn public_promotion_widths_and_setup_budget() {
         Some("comparison left text bytes 128 > 12")
     );
     let sort = wide("SELECT ?v { ?s :category ?v } ORDER BY ABS(?v) LIMIT 2");
-    assert!(sort
-        .explain()
-        .first_failure
-        .unwrap()
-        .starts_with("comparison key bytes "));
-    assert!(matches!(Setup::generate_for(&sort), Err(Error::Capacity)));
+    let report = sort.explain();
+    assert_eq!(
+        report.first_failure.as_deref(),
+        Some("slice input order is not determined")
+    );
+    assert_eq!(report.setup_bytes, 0);
+    assert!(matches!(
+        Setup::generate_for(&sort),
+        Err(Error::UnsupportedQuery)
+    ));
+    // This key exceeds the setup cap on primary comparisons alone.
+    // Unresolved ties no longer incur a second term-id comparison.
+    let large =
+        wide("SELECT ?v { ?s :category ?v } ORDER BY ABS(?v * ?v * ?v * ?v * ?v * ?v) LIMIT 2");
+    let report = large.explain();
+    assert_eq!(
+        report.first_failure.as_deref(),
+        Some("comparison key bytes 135214080 > 134217728")
+    );
+    assert_eq!(report.setup_bytes, 0);
+    assert!(matches!(Setup::generate_for(&large), Err(Error::Capacity)));
 
     let sum = wide("SELECT (?v + 1 AS ?y) (ABS(?v) AS ?m) { ?s :p ?v }");
     let abs = wide("SELECT (ABS(?v) AS ?m) { ?s :p ?v }");
@@ -1102,9 +1117,12 @@ fn public_promotion_widths_and_setup_budget() {
     for r in [&sum, &abs, &ty] {
         assert_eq!(r.explain().first_failure, None);
     }
+    refuse_incomplete_order(&wide("SELECT ?v { ?s :p ?v } ORDER BY ABS(?v)"));
     for (n, col) in [(i64::MIN, 1), (i64::MAX, 0)] {
-        let data = licence(1, &[], false).document
-            + &format!("<urn:a> <urn:payments:p> \"{n}\"^^<{XSD}integer> .\n");
+        let mut data = licence(1, &[], false).document;
+        for predicate in ["p", "amount"] {
+            data += &format!("<urn:a> <urn:payments:{predicate}> \"{n}\"^^<{XSD}integer> .\n");
+        }
         let doc = columns::issue_for(
             columns::WIDE_SCHEMA,
             &data,
@@ -1124,8 +1142,12 @@ fn public_promotion_widths_and_setup_budget() {
             let p = check_result(r, &doc);
             constrained(r, &p);
         }
-        let r = wide("SELECT ?v { ?s :p ?v } ORDER BY ABS(?v)");
-        check_result(&r, &doc);
+        let r = wide("SELECT ?v { ?s :amount ?v } ORDER BY ABS(?v)");
+        let ordered = check_result(&r, &doc);
+        assert_eq!(
+            ordered.statement.release.select.unwrap().rows,
+            [vec![Some(oxrdf::Literal::from(n).into())]]
+        );
     }
 }
 
@@ -1184,7 +1206,7 @@ fn complete_date_order_uses_only_released_values() {
 fn absolute_order_at_signed_limits() {
     let mut data = licence(1, &[], false).document;
     for (i, n) in [i64::MIN, i64::MAX, 1].into_iter().enumerate() {
-        data += &format!("<urn:s{i}> <urn:payments:p> \"{n}\"^^<{XSD}integer> .\n");
+        data += &format!("<urn:s{i}> <urn:payments:amount> \"{n}\"^^<{XSD}integer> .\n");
     }
     let doc = columns::issue_for(
         columns::WIDE_SCHEMA,
@@ -1203,6 +1225,10 @@ fn absolute_order_at_signed_limits() {
         for issuer in &mut r.issuers {
             issuer.schema = columns::WIDE_SCHEMA;
         }
+        // The wide :p page can contain blanks. The ground :amount
+        // column exposes a complete object order on this full answer.
+        refuse_incomplete_order(&r);
+        r.query = r.query.replace(" :p ", " :amount ");
         let p = check_result(&r, &doc);
         constrained(&r, &p);
         reject_reversed_pair(&r, &p);
@@ -1408,15 +1434,19 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
     assert_eq!(r.comparison_bits, 32 * 2 * 15);
     assert_eq!(r.first_failure, None);
     assert!(Plan::with_schema(&format!("{PREFIX}{exists}"), 4, 64, columns::WIDE_SCHEMA).is_ok());
-    // Reading the projected term restores the full comparison budget.
+    // A consumer of terms needs a determined choice. No term-id
+    // comparisons can provide one.
     let r = wide(
         "SELECT ?v WHERE { ?s :amount ?v FILTER EXISTS {
             { SELECT ?x WHERE { ?t :amount ?x } LIMIT 2 } FILTER(BOUND(?x))
         } }",
     );
-    assert_eq!(r.comparison_bits, 32 * 496 * 251);
+    assert_eq!(r.comparison_bits, 0);
     assert_eq!(r.setup_bytes, 0);
-    assert!(r.first_failure.unwrap().starts_with("comparison key bytes"));
+    assert_eq!(
+        r.first_failure.as_deref(),
+        Some("slice input order is not determined")
+    );
     let s = wide("SELECT ?v { ?s :p ?v FILTER(?v < 'abcdefghijklm') }");
     assert_eq!(
         s.first_failure.as_deref(),
@@ -1441,7 +1471,7 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
         r.first_failure.as_deref(),
         Some("slice input order is not determined")
     );
-    assert_eq!(r.comparison_bits, 5 * (6 * 247 + 4 * 251));
+    assert_eq!(r.comparison_bits, 5 * 6 * 247);
 }
 
 #[test]
@@ -1482,8 +1512,8 @@ fn aggregates_charge_each_masked_comparison_before_setup() {
         "?g <https://schema.org/name> ?v",
     );
     // Concatenation no longer sorts every group. It still charges group
-    // membership, the final window and every possible output byte.
-    assert_eq!(r.comparison_bits, 16 * 16 * 2 + 16 * 251);
+    // membership and every possible output byte.
+    assert_eq!(r.comparison_bits, 16 * 16 * 2);
     assert_eq!(
         r.first_failure.as_deref(),
         Some("GROUP_CONCAT result bytes 192 > 12")
@@ -1494,11 +1524,11 @@ fn aggregates_charge_each_masked_comparison_before_setup() {
         r.first_failure.as_deref(),
         Some("SAMPLE may distinguish private members")
     );
-    assert_eq!(r.comparison_bits, 8 * 8 * 2 + 8 * 251);
+    assert_eq!(r.comparison_bits, 8 * 8 * 2);
 }
 
 #[test]
-fn construct_cuts_charge_the_final_template_once() {
+fn construct_cuts_never_order_by_template_ids() {
     let cut = |template: &str, body: &str| {
         Plan::explain(
             &format!("{PREFIX}CONSTRUCT {{ {template} }} WHERE {{ {body} }} LIMIT 2"),
@@ -1509,7 +1539,7 @@ fn construct_cuts_charge_the_final_template_once() {
     };
     let body="?s :amount ?v . VALUES (?a ?b ?c ?d ?e) { (1 1 1 1 1) (2 2 2 2 2) (3 3 3 3 3) (4 4 4 4 4) }";
     let r = cut("<urn:out> :copy ?v", body);
-    assert_eq!(r.comparison_bits, 496 * (2 * 250 + 3 * 2));
+    assert_eq!(r.comparison_bits, 496 * 3 * 2);
     assert_eq!(
         r.first_failure.as_deref(),
         Some("slice input order is not determined")
@@ -1518,13 +1548,16 @@ fn construct_cuts_charge_the_final_template_once() {
         "?s :copy ?v . ?s :tag ?v . ?s :again ?v",
         "?s :amount ?v . VALUES ?a { 1 2 3 4 }",
     );
-    assert_eq!(r.comparison_bits, 496 * 9 * 250);
-    assert!(r.first_failure.unwrap().starts_with("comparison key bytes"));
+    assert_eq!(r.comparison_bits, (96 * 95 / 2) * 3 * 2);
+    assert_eq!(
+        r.first_failure.as_deref(),
+        Some("slice input order is not determined")
+    );
     let r = cut(
         "?s :copy ?v",
         "{ SELECT ?s ?v WHERE { ?s :amount ?v } LIMIT 2 }",
     );
-    assert_eq!(r.comparison_bits, 28 * (2 * 251 + 3 * 250 + 3 * 2));
+    assert_eq!(r.comparison_bits, 28 * 3 * 2);
     assert_eq!(
         r.first_failure.as_deref(),
         Some("slice input order is not determined")

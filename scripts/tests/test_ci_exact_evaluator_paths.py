@@ -229,9 +229,29 @@ esac
         self.assertNotIn("continue-on-error:", step)
         self.assertNotIn("        if:", step)
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        first = "test tests::bags::windows::canonical::max_spelling_controls_having_across_subjects ... ok"
-        second = ("test tests::bags::windows::extrema::"
-                  "construct_cut_distinguishes_subjects_with_the_same_object ... ok")
+        canonical = [
+            "max_spelling_controls_having_across_subjects",
+            "subject_cut_uses_object_then_iri_across_slots",
+            "tied_sequences_do_not_depend_on_the_slot_bound_or_page",
+            "masked_values_keep_their_encounter_order_through_release",
+            "construct_scans_charge_only_the_template_dependencies",
+            "quantity_aliases_follow_the_original_object_until_a_scope_boundary",
+            "distinct_inherits_the_first_complete_rank_even_if_the_key_is_hidden",
+            "raw_prefix_iris_and_long_iri_copies_keep_the_compact_order",
+            "a_primary_subject_key_does_not_replace_the_object_tie_break",
+            "an_iri_subject_guarantee_permits_a_complete_public_sort",
+            "fixed_subject_and_exported_copies_keep_quantity_order",
+            "visible_object_rank_uses_its_projected_position",
+            "no_identity_order_across_unknown_sources",
+            "subject_aliases_cover_pages_in_either_direction",
+            "private_pages_check_the_effective_order_operand",
+            "count_discards_ranks_but_keeps_distinct_membership",
+            "object_copies_use_one_public_tie_or_one_signed_key",
+            "error_and_zero_are_distinct_sort_keys",
+        ]
+        expected = [f"test tests::bags::windows::canonical::{name} ... ok" for name in canonical]
+        expected.append("test tests::bags::windows::extrema::"
+                        "construct_cut_distinguishes_subjects_with_the_same_object ... ok")
         with tempfile.TemporaryDirectory() as tmp:
             cargo = Path(tmp) / "cargo"
             cargo.write_text("""#!/bin/bash
@@ -242,8 +262,9 @@ printf '%s\\n' "$RESULT"
 exit "$STATUS"
 """)
             cargo.chmod(0o755)
-            for names, code, ok in [([first, second], 0, True), ([], 0, False), ([first], 0, False),
-                                    ([second], 0, False), ([first, second], 1, False)]:
+            cases = [(expected, 0, True), ([], 0, False), (expected, 1, False)]
+            cases.extend((expected[:i] + expected[i + 1:], 0, False) for i in range(len(expected)))
+            for names, code, ok in cases:
                 with self.subTest(names=names, code=code):
                     summary = f"test result: ok. {len(names)} passed; 0 failed;"
                     env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}",

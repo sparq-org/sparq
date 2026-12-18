@@ -257,7 +257,12 @@ fn reject_swap(r: &Request, p: Relation) {
     let program = p.statement.shape.program.as_ref().unwrap();
     match program.release(Some(bad.clone())) {
         Err(Error::Encoding) => (),
-        Ok(_) => assert!(!valid(&t, repack(&p, bad))),
+        Ok(_) => {
+            assert!(!valid(&t, repack(&p, bad)));
+            // A coordinated change of the positions can preserve every
+            // membership check. The ordering constraints must reject it.
+            reject_reversed_pair(r, &p);
+        }
         Err(e) => panic!("unexpected error {e:?}"),
     }
 }
@@ -392,4 +397,335 @@ fn an_iri_subject_guarantee_permits_a_complete_public_sort() {
     let p = sequence(&r, &[&doc], expected.to_vec());
     compare(&r, &reference(&[&doc]), &p);
     reject_swap(&r, p);
+}
+
+#[test]
+fn fixed_subject_and_exported_copies_keep_quantity_order() {
+    let doc = issue(1, &[("s", "1", "integer"), ("s", "01", "integer")]);
+    let graph = reference(&[&doc]);
+    let wallet = Imported::import(&doc).unwrap();
+    let integer = |s| {
+        Some(Term::from(oxrdf::Literal::new_typed_literal(
+            s,
+            oxrdf::vocab::xsd::INTEGER,
+        )))
+    };
+    for (query, width) in [
+        (
+            "SELECT DISTINCT ?x (?x AS ?y) { <urn:s> :p ?x } ORDER BY ?y",
+            2,
+        ),
+        (
+            "SELECT DISTINCT ?x (?x AS ?y) { ?s :p ?x FILTER(?s=<urn:s>) } ORDER BY ?y",
+            2,
+        ),
+        ("SELECT ?x { { SELECT ?x { ?s :p ?x } } } ORDER BY ?x", 1),
+        (
+            "SELECT ?y { { SELECT (?x AS ?y) { ?s :p ?x } } } ORDER BY ?y",
+            1,
+        ),
+    ] {
+        let expected = [vec![integer("01"); width], vec![integer("1"); width]];
+        for (suffix, start, end) in [
+            ("", 0, 2),
+            (" LIMIT 2", 0, 2),
+            (" LIMIT 1", 0, 1),
+            (" OFFSET 1", 1, 2),
+        ] {
+            let r = numeric_request(&format!("{query}{suffix}"), 1);
+            let p = evaluate(&r, &[&wallet]);
+            compare(&r, &graph, &p);
+            assert_eq!(
+                p.statement.release.select.as_ref().unwrap().rows,
+                expected[start..end]
+            );
+            if suffix == " LIMIT 1" && width == 2 {
+                let t = local(r.shape().unwrap());
+                assert!(valid(&t, p.clone()));
+                let mut wrong = p;
+                wrong.slots[0].table.quantity_keys[6].swap(0, 1);
+                assert!(!valid(&t, wrong));
+            } else if suffix.is_empty() {
+                reject_swap(&r, p);
+            }
+        }
+    }
+}
+
+#[test]
+fn visible_object_rank_uses_its_projected_position() {
+    for size in [30, 31] {
+        let a = format!("urn:{}", "a".repeat(size - 4));
+        let b = format!("{a}0");
+        let doc = numeric_facts(&format!(
+            "<urn:z> <urn:payments:account> <{b}> .\n<urn:z> <urn:payments:account> <{a}> .\n"
+        ));
+        let graph = reference(&[&doc]);
+        let wallet = Imported::import(&doc).unwrap();
+        for (projection, index) in [
+            ("?s (?v AS ?x)", 1),
+            ("DISTINCT ?s (?v AS ?x)", 1),
+            ("(?v AS ?x) ?s", 0),
+        ] {
+            let r = numeric_request(
+                &format!("SELECT {projection} {{ ?s :account ?v }} ORDER BY ?s"),
+                1,
+            );
+            let mut cut = r.clone();
+            cut.query.push_str(" LIMIT 1");
+            consumers::refuse(&cut, "slice input order is not determined");
+            let p = evaluate(&r, &[&wallet]);
+            compare(&r, &graph, &p);
+            let rows = &p.statement.release.select.as_ref().unwrap().rows;
+            assert_eq!(rows.len(), 2);
+            for (row, iri) in rows.iter().zip([&a, &b]) {
+                assert_eq!(
+                    row[index],
+                    Some(oxrdf::NamedNode::new(iri.as_str()).unwrap().into())
+                );
+            }
+            if size == 31 {
+                reject_swap(&r, p);
+            }
+        }
+    }
+}
+
+#[test]
+fn no_identity_order_across_unknown_sources() {
+    for q in [
+        "SELECT ?x { ?s :p ?x } GROUP BY ?x ORDER BY ?x",
+        "SELECT (?x AS ?y) (COUNT(*) AS ?n) { ?s :p ?x } GROUP BY ?x ORDER BY ?y",
+        "SELECT ?x { ?s :p ?x . ?s :q ?v } ORDER BY ?x",
+        // The original object was hidden. A new constant with its name
+        // cannot recover the encounter order of this unsigned column.
+        "SELECT ?s ?x { { SELECT ?s { ?s :account ?x } } BIND(1 AS ?x) } ORDER BY ?x",
+        "SELECT ?x { ?s :next ?x } ORDER BY (1)",
+    ] {
+        consumers::refuse(
+            &numeric_request(q, 1),
+            "ordered result has no complete tie order",
+        );
+    }
+    // A mixed blank and IRI object page is issuable on :next. The
+    // reference interns IRIs first. A blank-first fallback would differ.
+    let doc =
+        numeric_facts("<urn:a> <urn:payments:next> _:x .\n<urn:b> <urn:payments:next> <urn:v> .\n");
+    let r = numeric_request("SELECT ?x { ?s :next ?x } ORDER BY (1)", 1);
+    let rows = sparq_engine::query(&reference(&[&doc]), &r.query)
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 2);
+    assert!(matches!(
+        rows[usize::from(BUILT == Perm::ALL)][0],
+        Some(Term::NamedNode(_))
+    ));
+    assert!(matches!(
+        rows[usize::from(BUILT != Perm::ALL)][0],
+        Some(Term::BlankNode(_))
+    ));
+}
+
+#[test]
+fn subject_aliases_cover_pages_in_either_direction() {
+    let doc = issue(1, &[("z", "1", "integer"), ("a", "2", "integer")]);
+    let wallet = Imported::import(&doc).unwrap();
+    let graph = reference(&[&doc]);
+    for distinct in ["", "DISTINCT "] {
+        for (projection, body, key) in [
+            ("(?s AS ?u)", "?s :p ?x", "?s"),
+            ("(?s AS ?u)", "?s :p ?x", "?u"),
+            ("?s", "?s :p ?x BIND(?s AS ?u)", "?u"),
+        ] {
+            let r = numeric_request(
+                &format!("SELECT {distinct}{projection} {{ {body} }} ORDER BY {key} LIMIT 1"),
+                1,
+            );
+            let p = evaluate(&r, &[&wallet]);
+            compare(&r, &graph, &p);
+            let mut result = p.statement.release.select.clone().unwrap();
+            assert_eq!(
+                result.rows,
+                [vec![Some(oxrdf::NamedNode::new("urn:a").unwrap().into())]]
+            );
+            if key == "?s" {
+                let t = local(r.shape().unwrap());
+                assert!(valid(&t, p.clone()));
+                result.rows[0][0] = Some(oxrdf::NamedNode::new("urn:z").unwrap().into());
+                assert!(!valid(&t, repack(&p, result)));
+            }
+        }
+    }
+}
+
+#[test]
+fn private_pages_check_the_effective_order_operand() {
+    for key in [
+        "IF(true,1,?x)",
+        "IF(false,?x,1)",
+        "COALESCE(1,?x)",
+        "?x*0",
+        "0*?x",
+        "?x-?x",
+        "?x=?x",
+        "BOUND(?x)",
+        "true || BOUND(?s)",
+    ] {
+        for q in [
+            format!("SELECT ?x {{ ?s :p ?x }} ORDER BY ({key}) LIMIT 1"),
+            format!("SELECT ?x {{ ?s :p ?x BIND(({key}) AS ?k) }} ORDER BY ?k LIMIT 1"),
+        ] {
+            consumers::refuse(
+                &numeric_request(&q, 1),
+                "unordered slice may distinguish private members",
+            );
+        }
+    }
+    for (value, key) in [
+        ("0", "?x*?k"),
+        ("1", "COALESCE(?k,?x)"),
+        ("true", "IF(?k,1,?x)"),
+        ("false", "?k && ?x=1"),
+    ] {
+        let query = format!(
+            "SELECT ?x {{ ?s :p ?x BIND({value} AS ?c) BIND(?c AS ?k) }} ORDER BY ({key}) LIMIT 1"
+        );
+        consumers::refuse(
+            &numeric_request(&query, 1),
+            "unordered slice may distinguish private members",
+        );
+    }
+    let doc = issue(1, &[("z", "1", "integer"), ("a", "2", "integer")]);
+    for q in [
+        "SELECT ?x { ?s :p ?x } ORDER BY (EXISTS { ?s :p 1 }) LIMIT 1",
+        "SELECT ?x { ?s :p ?x BIND(EXISTS { ?s :p 1 } AS ?k) } ORDER BY ?k LIMIT 1",
+    ] {
+        let r = numeric_request(q, 1);
+        let p = sequence(&r, &[&doc], vec![oxrdf::Literal::from(2).into()]);
+        compare(&r, &reference(&[&doc]), &p);
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
+    consumers::refuse(
+        &numeric_request(
+            "SELECT ?x { ?s :p ?x } ORDER BY (EXISTS { ?t :p 1 }) LIMIT 1",
+            1,
+        ),
+        "unordered slice may distinguish private members",
+    );
+}
+
+#[test]
+fn count_discards_ranks_but_keeps_distinct_membership() {
+    for (select, bits) in [
+        ("DISTINCT ?s { ?s :p ?x }", 86),
+        ("?s ?x { ?s :category ?x }", 30),
+    ] {
+        let req = |order: &str| {
+            numeric_request(
+                &format!("SELECT (COUNT(*) AS ?n) {{ {{ SELECT {select} {order}LIMIT 2 }} }}"),
+                4,
+            )
+        };
+        let r = req("ORDER BY ?x ");
+        let plain = req("");
+        let cost = r.explain();
+        assert_eq!(cost.first_failure, None);
+        assert_eq!(cost.comparison_bits, bits);
+        assert_eq!(cost.comparison_bits, plain.explain().comparison_bits);
+        assert_eq!(
+            cost.setup_bytes,
+            plain.explain().setup_bytes + "ORDER BY ?x ".len()
+        );
+        let expression = if bits == 86 {
+            "ORDER BY (ABS(?x)) "
+        } else {
+            "ORDER BY (EXISTS { ?s :category ?a . ?s :category ?b }) "
+        };
+        let nested = req(expression).explain();
+        assert_eq!(nested.first_failure, None);
+        assert_eq!(nested.comparison_bits, bits);
+        assert_eq!(nested.work, cost.work);
+        assert_eq!(
+            nested.setup_bytes,
+            plain.explain().setup_bytes + expression.len()
+        );
+        assert!(req("ORDER BY RAND() ").explain().first_failure.is_some());
+        let doc = numeric_facts(concat!(
+            "<urn:s> <urn:payments:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+            "<urn:s> <urn:payments:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+            "<urn:s> <urn:payments:category> <urn:a> .\n",
+            "<urn:s> <urn:payments:category> <urn:b> .\n",
+        ));
+        let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+        compare(&r, &reference(&[&doc]), &p);
+        let expected = if bits == 86 { 1 } else { 2 };
+        let mut bad = p.statement.release.select.clone().unwrap();
+        assert_eq!(
+            bad.rows,
+            [vec![Some(oxrdf::Literal::from(expected).into())]]
+        );
+        let t = local(r.shape().unwrap());
+        assert!(valid(&t, p.clone()));
+        bad.rows[0][0] = Some(oxrdf::Literal::from(3 - expected).into());
+        assert!(!valid(&t, repack(&p, bad)));
+    }
+}
+
+#[test]
+fn object_copies_use_one_public_tie_or_one_signed_key() {
+    let report = |projection: &str, cut: &str| {
+        let q = format!("SELECT DISTINCT {projection} {{ ?s :p ?x }} ORDER BY ?x{cut}");
+        let plan = numeric_request(&q, 4).explain();
+        assert_eq!(plan.first_failure, None, "{q}");
+        plan.comparison_bits
+    };
+    let pairs = 8 * 7 / 2;
+    for (projection, width) in [("?x", 1), ("?x (?x AS ?y)", 2)] {
+        let full = pairs * (247 + 2 * width);
+        assert_eq!(report(projection, ""), full);
+        assert_eq!(report(projection, " LIMIT 8"), full);
+        assert_eq!(
+            report(projection, " LIMIT 1"),
+            full + 8 * columns::table::QUANTITY_WORDS * 250
+        );
+    }
+}
+
+#[test]
+fn error_and_zero_are_distinct_sort_keys() {
+    let doc = issue(1, &[("s", "1", "integer")]);
+    let graph = reference(&[&doc]);
+    let wallet = Imported::import(&doc).unwrap();
+    for (cell, filter, keys) in [
+        ("UNDEF", "?s :p ?v", &["?v * 0", "?v - ?v", "?v = ?v"][..]),
+        (
+            "'bad'",
+            "?s :p 1 FILTER(BOUND(?k))",
+            &["0 * ?v", "?v - ?v"][..],
+        ),
+    ] {
+        for key in keys {
+            let q = format!(
+                "SELECT ?k {{ VALUES (?v ?k) {{ (1 'one') ({cell} 'none') }} FILTER EXISTS {{ {filter} }} }} ORDER BY ({key})"
+            );
+            for (suffix, count) in [("", 2), (" LIMIT 1", 1)] {
+                let r = numeric_request(&format!("{q}{suffix}"), 1);
+                let p = evaluate(&r, &[&wallet]);
+                compare(&r, &graph, &p);
+                let rows = ["none", "one"]
+                    .map(|s| vec![Some(oxrdf::Literal::new_simple_literal(s).into())]);
+                assert_eq!(
+                    p.statement.release.select.as_ref().unwrap().rows,
+                    rows[..count]
+                );
+                if count == 1 {
+                    let t = local(r.shape().unwrap());
+                    let mut bad = p.statement.release.select.clone().unwrap();
+                    assert!(valid(&t, p.clone()));
+                    bad.rows[0].clone_from(&rows[1]);
+                    assert!(!valid(&t, repack(&p, bad)));
+                }
+            }
+        }
+    }
 }

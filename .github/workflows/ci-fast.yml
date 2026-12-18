@@ -180,7 +180,29 @@ jobs:
             --test-threads=2 --format pretty | tee "$log"
           # Libtest returns success even if a filter no longer matches.
           grep -E '^test result: ok\. [1-9][0-9]* passed;' "$log"
-          grep -Fx 'test tests::bags::windows::canonical::max_spelling_controls_having_across_subjects ... ok' "$log"
+          required=(
+            max_spelling_controls_having_across_subjects
+            subject_cut_uses_object_then_iri_across_slots
+            tied_sequences_do_not_depend_on_the_slot_bound_or_page
+            masked_values_keep_their_encounter_order_through_release
+            construct_scans_charge_only_the_template_dependencies
+            quantity_aliases_follow_the_original_object_until_a_scope_boundary
+            distinct_inherits_the_first_complete_rank_even_if_the_key_is_hidden
+            raw_prefix_iris_and_long_iri_copies_keep_the_compact_order
+            a_primary_subject_key_does_not_replace_the_object_tie_break
+            an_iri_subject_guarantee_permits_a_complete_public_sort
+            fixed_subject_and_exported_copies_keep_quantity_order
+            visible_object_rank_uses_its_projected_position
+            no_identity_order_across_unknown_sources
+            subject_aliases_cover_pages_in_either_direction
+            private_pages_check_the_effective_order_operand
+            count_discards_ranks_but_keeps_distinct_membership
+            object_copies_use_one_public_tie_or_one_signed_key
+            error_and_zero_are_distinct_sort_keys
+          )
+          for name in "${required[@]}"; do
+            grep -Fx "test tests::bags::windows::canonical::${name} ... ok" "$log"
+          done
           grep -Fx 'test tests::bags::windows::extrema::construct_cut_distinguishes_subjects_with_the_same_object ... ok' "$log"
 
   test-backing:

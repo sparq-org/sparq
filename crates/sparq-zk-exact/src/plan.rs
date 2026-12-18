@@ -236,6 +236,7 @@ struct Compiler<'a> {
     mentions: Vec<Var>,
     params: Vec<Term>,
     work: usize,
+    validation_work: usize,
     nodes: usize,
     named_graphs: bool,
     requires_selection: bool,
@@ -250,6 +251,9 @@ struct Context {
 }
 fn boolean_literal(e: &E) -> Option<bool> {
     let E::Literal(l) = e else { return None };
+    boolean_value(l)
+}
+fn boolean_value(l: &oxrdf::Literal) -> Option<bool> {
     if l.datatype() != oxrdf::vocab::xsd::BOOLEAN {
         return None;
     }
@@ -272,6 +276,7 @@ impl<'a> Compiler<'a> {
     fn new(report: &'a mut ResourceReport, profile: u64, slots: u8) -> Self {
         Self {
             work: report.work,
+            validation_work: 0,
             profile,
             report,
             slots: slots as usize,
@@ -589,7 +594,8 @@ impl<'a> Compiler<'a> {
                     Demand::Cardinality,
                 )?;
                 // Only actual outer references correlate an EXISTS.
-                node.correlation.retain(|v| self.mentions[start..].contains(v));
+                node.correlation
+                    .retain(|v| self.mentions[start..].contains(v));
                 self.report
                     .comparisons(n.saturating_sub(1), self.report.comparison_bits - bits)?;
                 self.charge((self.work - before).saturating_mul(n.saturating_sub(1)))?;
@@ -967,6 +973,55 @@ impl<'a> Compiler<'a> {
     fn node(&mut self, g: &G, c: &Context) -> Result<Node> {
         self.lower_node(g, c, None, Demand::Rows)
     }
+    // A discarded expression still has to be valid in this scope. Visit it
+    // once, preserving scope, node and selection checks, but do not emit
+    // its parameters or count its per-row work against the real circuit.
+    fn validate_order(&mut self, keys: &[OrderExpression], ctx: &Context) -> Result<()> {
+        self.ordered_comparison = true;
+        let params = self.params.len();
+        let report = std::mem::take(self.report);
+        let work = std::mem::take(&mut self.work);
+        let checked = self.order_keys(keys, ctx, 1);
+        self.validation_work = self.validation_work.saturating_add(self.work);
+        self.work = work;
+        self.params.truncate(params);
+        let discarded = std::mem::replace(self.report, report);
+        if let Err(err) = checked {
+            self.report.first_failure = discarded.first_failure;
+            return Err(err);
+        }
+        self.report
+            .check("order validation work", self.validation_work, 100_000)
+    }
+
+    fn order_keys(
+        &mut self,
+        expression: &[OrderExpression],
+        ctx: &Context,
+        rows: usize,
+    ) -> Result<Vec<(Expr, bool)>> {
+        let mut keys = vec![];
+        for e in expression {
+            let (expr, desc) = match e {
+                OrderExpression::Asc(x) => (x, false),
+                OrderExpression::Desc(x) => (x, true),
+            };
+            let key = self.expr(expr, ctx, rows)?;
+            if let Expr::Term(Atom::Param(i)) = &key {
+                let t = &self.params[*i];
+                let [_, kind, _] = table::encode(t).map_err(|_| NO)?;
+                if matches!(t, Term::NamedNode(iri) if iri.as_str().len() > 30)
+                    || [table::LONG, table::OTHER, table::LANG_LONG, table::DURATION]
+                        .into_iter()
+                        .any(|k| kind == k.into())
+                {
+                    return Err(NO);
+                }
+            }
+            keys.push((key, desc));
+        }
+        Ok(keys)
+    }
     fn lower_node(
         &mut self,
         g: &G,
@@ -1138,33 +1193,16 @@ impl<'a> Compiler<'a> {
                     outer: &c.outer | &a.schema,
                     ..c.clone()
                 };
-                let mut keys = vec![];
-                for e in expression {
-                    let (expr, desc) = match e {
-                        OrderExpression::Asc(x) => (x, false),
-                        OrderExpression::Desc(x) => (x, true),
-                    };
-                    let key = self.expr(expr, &ctx, a.bound)?;
-                    if let Expr::Term(Atom::Param(i)) = &key {
-                        let t = &self.params[*i];
-                        let [_, kind, _] = table::encode(t).map_err(|_| NO)?;
-                        if matches!(t, Term::NamedNode(iri) if iri.as_str().len() > 30)
-                            || [table::LONG, table::OTHER, table::LANG_LONG, table::DURATION]
-                                .into_iter()
-                                .any(|k| kind == k.into())
-                        {
-                            return Err(NO);
-                        }
-                    }
-                    keys.push((key, desc));
-                }
-                // Lower all operands first so an unobserved sort cannot
-                // bypass grammar, scope or credential-selection checks.
-                self.ordered_comparison = true;
                 if demand != Demand::Rows {
+                    self.validate_order(expression, &ctx)?;
                     return Ok(a);
                 }
-                self.charge(a.bound.saturating_mul(a.bound).saturating_mul(16 * expression.len()))?;
+                self.charge(
+                    a.bound
+                        .saturating_mul(a.bound)
+                        .saturating_mul(16 * expression.len()),
+                )?;
+                let keys = self.order_keys(expression, &ctx, a.bound)?;
                 let (schema, bound) = (a.schema.clone(), a.bound);
                 let words: usize = keys
                     .iter()
@@ -1185,7 +1223,11 @@ impl<'a> Compiler<'a> {
             // The engine elects to preserve duplicate occurrences.
             G::Reduced { inner } => self.lower_node(inner, c, None, demand),
             G::Distinct { inner } => {
-                let input = if count_only { Demand::Membership } else { Demand::Rows };
+                let input = if count_only {
+                    Demand::Membership
+                } else {
+                    Demand::Rows
+                };
                 let a = self.lower_node(inner, c, None, input)?;
                 self.distinct(c, a)
             }
@@ -1218,45 +1260,33 @@ impl<'a> Compiler<'a> {
                     // variables it actually uses. Do not allocate new variable
                     // IDs or parameters ahead of normal template lowering.
                     let mut dependencies = Scope::new();
-                    let template_width = template.map(|items| {
-                        let mut width = items.len();
+                    if let Some(items) = template {
                         for item in items {
                             for term in
                                 [&item.subject, &item.predicate.clone().into(), &item.object]
                             {
                                 if let T::Variable(v) = term {
-                                    width += 1;
                                     if let Some(id) = self.vars.get(v.as_str()) {
                                         dependencies.insert(*id);
                                     }
                                 }
                             }
                         }
-                        width
-                    });
+                    }
                     quantity_page = a.scan_order(self.profile, template.map(|_| &dependencies));
-                    // The same inline_window predicate selects the empty
-                    // comparison tuple for SELECT and CONSTRUCT in eval.
-                    let width = if a.inline_window() {
-                        0
-                    } else {
-                        quantity_page
-                            .map_or(template_width.unwrap_or(schema.len()), ScanOrder::width)
-                    };
+                    // Admission requires tied rows to be interchangeable
+                    // unless their encounter order is authenticated.
+                    let width = quantity_page.map_or(0, ScanOrder::width);
                     let comparisons = if *start == 0 && end == 1 {
                         bound
                     } else {
                         bound * bound.saturating_sub(1) / 2
                     };
-                    let bits = if template_width.is_some() || quantity_page.is_some() {
-                        250
-                    } else {
-                        eval::order::PROJECTED_BITS
-                    };
-                    self.report.comparisons(comparisons, width * bits)?;
+                    self.report.comparisons(comparisons, width * 250)?;
                     self.charge(pairs * (1 + width))?;
                 }
-                let public_or_ordered = public::window_input(inner) || a.row_order(&self.params);
+                let public_or_ordered =
+                    public::window_input(inner) || a.row_order(&self.params, self.profile);
                 self.build(
                     c,
                     Op::Slice((*start).min(bound), end, quantity_page, Box::new(a)),
@@ -1332,7 +1362,11 @@ impl<'a> Compiler<'a> {
                     && aggregates
                         .iter()
                         .all(|(_, agg)| matches!(agg, A::CountSolutions { distinct: false }));
-                let input = if counts { Demand::Cardinality } else { Demand::Rows };
+                let input = if counts {
+                    Demand::Cardinality
+                } else {
+                    Demand::Rows
+                };
                 let a = self.lower_node(inner, c, None, input)?;
                 let keys: Vec<_> = variables.iter().map(|v| self.var(v)).collect();
                 let mut schema: Scope = keys.iter().copied().collect();
@@ -1739,7 +1773,11 @@ impl Program {
                     &pattern,
                     &Context::default(),
                     template.as_deref(),
-                    if names.is_none() && template.is_none() { Demand::Cardinality } else { Demand::Rows },
+                    if names.is_none() && template.is_none() {
+                        Demand::Cardinality
+                    } else {
+                        Demand::Rows
+                    },
                 )?
             }
         };
@@ -1908,26 +1946,24 @@ impl Program {
         };
         let (blank_columns, object_tie) = bounds::check(&program, compiler.report, is_folded)?;
         program.object_tie = object_tie;
-        if !is_folded {
-            if !public {
-                let labels = blank_columns * program.limit;
-                compiler.report.blank_labels = labels;
-                // More than one possible blank per triple can form
-                // arbitrary incident blank graphs during canonicalization.
-                if blank_columns > 1 {
-                    compiler
-                        .report
-                        .check("interacting blank labels", labels, 5)?;
-                }
-                program.label_capacity = if program.text.is_some()
-                    || program.product.is_some()
-                    || program.resolver.is_some()
-                {
-                    0
-                } else {
-                    labels.max(5)
-                };
+        if !is_folded && !public {
+            let labels = blank_columns * program.limit;
+            compiler.report.blank_labels = labels;
+            // More than one possible blank per triple can form
+            // arbitrary incident blank graphs during canonicalization.
+            if blank_columns > 1 {
+                compiler
+                    .report
+                    .check("interacting blank labels", labels, 5)?;
             }
+            program.label_capacity = if program.text.is_some()
+                || program.product.is_some()
+                || program.resolver.is_some()
+            {
+                0
+            } else {
+                labels.max(5)
+            };
         }
         let public_answer = if public {
             Some(

@@ -383,19 +383,9 @@ pub(super) fn take_order(pattern: &mut G, profile: u64, checked_domain: bool) ->
         let [triple] = patterns.as_slice() else {
             return None;
         };
-        let N::NamedNode(predicate) = &triple.predicate else {
-            return None;
-        };
-        if output != operand {
-            return None;
-        }
-        // The native sort has no access to private blank labels. Keep the
-        // order in the algebra for the normal pre-setup domain check.
-        let (subject, object) = scan_blanks(predicate.as_str(), profile);
-        if !computed
-            && ((subject && matches!(&triple.subject,T::Variable(s) if s == operand))
-                || (object && matches!(&triple.object,T::Variable(o) if o == operand)))
-        {
+        // This only selects a possible native comparator. The common
+        // order check validates the actual lowered domain before setup.
+        if output != operand || !matches!(triple.predicate, N::NamedNode(_)) {
             return None;
         }
     }

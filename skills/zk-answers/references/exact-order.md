@@ -42,6 +42,8 @@ the same object, the scan uses the signed subject key too. For CONSTRUCT
 only variables used in the template can distinguish the emitted triples.
 A subject already compared as a primary key needs no second comparison.
 Direct copies through SELECT aliases and BIND retain the source order.
+A subquery may export such a copy through a projection that preserves
+occurrences. A hidden name rebound in an outer scope is a new binding.
 For DISTINCT the first complete rank wins, even if the object key is
 hidden. Recreate setup, pins and requests for changed templates.
 
@@ -50,7 +52,12 @@ resolve an earlier choice. An observable unordered LIMIT or OFFSET over
 a private scan or a mask that may select individual members refuses, even
 if the scan has authenticated keys. A constant key such as `ORDER BY (1)`
 or a key copied from a constant supplies no row operand and cannot
-authorize that cut. The structural check does not require that every pair
+authorize that cut. The check follows the effective operands through BIND.
+Dead IF arms and COALESCE arguments after a guaranteed value supply
+no operand. Multiplication by zero still distinguishes an unbound input
+from a number. It supplies no operand on a guaranteed quantity column.
+A correlated EXISTS may use an outer variable.
+The structural check does not require that every pair
 of rows have different keys. Within a tied rank the answer can still
 reveal encounter order. Public VALUES order remains available.
 A ground existence check may enable or disable a whole public table.
@@ -62,11 +69,13 @@ pattern of repeated answers. For `SELECT ?s { ?s :p ?x } ORDER BY DESC(?s)`
 use `NUMERIC4` with its signed IRI subject guarantee. The wide profile
 allows blank subjects on that predicate.
 
-A plain projection followed by a global non-distinct `COUNT(*)` can use
+A projection followed by a global non-distinct `COUNT(*)` can use
 just the number of occurrences in a page. The same applies to an ASK or
 EXISTS that only tests for a row. These pages compare the live count to
-the offset and limit. A filter or join consuming the page still needs
-actual rows. LIMIT zero discards every row.
+the offset and limit. They can skip unused sort keys and ranks. A DISTINCT
+inside that projection still checks full tuple equality. Discarded keys
+still undergo syntax, scope and selection checks. A filter or join
+consuming the page still needs actual rows. LIMIT zero discards every row.
 Use `Request::explain()` to check admission before wallet access.
 
 The parity reference uses the canonical compact build. Enable
@@ -83,12 +92,27 @@ The default six-index build can visit subjects first. Other dictionary
 assignments can also change the selected member. Use unique order
 keys for portability.
 
-For other full ordered releases, projected columns compare in order.
-Unbound sorts first, then blanks, IRIs and literals. Signed term
-identities break ties within each family. For a blank use the first
-column in the row containing that blank. The holder keeps its label private.
-A final reversible projection ordered by its sole output uses that output
-directly. DISTINCT keeps the best rank for a repeated projection, including
+The planner checks every ordered result and every observable page
+before setup. A primary tie must imply the same output tuple or have
+a complete encounter order. When the released object resolves the tie,
+the verifier compares that column at its projected position. This also
+works for a long IRI whose signed identity is a hash. A page that
+discards objects cannot use those objects as public evidence.
+With `PREFIX : <urn:payments:>` and `NUMERIC4`, the full release
+`SELECT ?s (?v AS ?x) { ?s :account ?v } ORDER BY ?s` uses the
+visible account IRI to order ties within a subject. Adding `LIMIT 1`
+refuses because this page has no signed object rank. For quantities,
+a full release of the object and direct copies uses that object once.
+A cut through tied copies needs only the signed object rank.
+Recreate setup, verifier pins and stored requests for affected ordered
+releases, DISTINCT projections and page counts before using them.
+
+Numeric value equality alone cannot distinguish `01` from `1`. For
+example, `SELECT ?x { ?s :p ?x } GROUP BY ?x ORDER BY ?x` over
+`NUMERIC4` refuses because grouping removes the scan order. A mixed
+blank and IRI object domain can also cause refusal. Hashed identities
+never supply an order. A final reversible projection ordered by its
+sole output uses that output directly. DISTINCT keeps the best rank for a repeated projection, including
 when a key is hidden. REDUCED preserves duplicates. Only outer ORDER BY
 controls release order.
 
