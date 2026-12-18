@@ -155,6 +155,36 @@ test('cursor lookups use the term directly and iteration reuses each variable an
   }
 });
 
+test('cursor values visit terms on demand and preserve identity across pairing', (t) => {
+  const uri = value => ({ type: 'uri', value });
+  for (const [row, expected] of [
+    [asBinding(compactRow({ x: 'urn:x', y: 'urn:y', z: 'urn:z' }, 3)), ['urn:x', 'urn:y', 'urn:z']],
+    [asBinding(compactRow({ b: 'urn:b', 1: DF.literal('one'), c: 'urn:c' }, 3)), ['one', 'urn:b', 'urn:c']],
+    [bindingsFromRow({ ['__proto__']: uri('urn:p'), constructor: uri('urn:c'), z: uri('urn:z') }),
+      ['urn:p', 'urn:c', 'urn:z']],
+  ]) {
+    const values = row.values();
+    const hasOwn = t.mock.method(Object, 'hasOwn');
+    const first = values.next().value;
+    hasOwn.mock.restore();
+    assert.equal(hasOwn.mock.callCount(), 1, 'stop at the first own field');
+
+    const other = row.values();
+    assert.equal(other.next().value, first);
+    const pairs = [...row];
+    const original = pairs.map(([, term]) => term);
+    assert.deepEqual(original.map(term => term.value), expected);
+    assert.equal(first, original[0]);
+    pairs[1][1] = DF.literal('changed');
+    for (const iterator of [values, other]) {
+      assert.equal(iterator.next().value, original[1]);
+      assert.equal(iterator.next().value, original[2]);
+      assert.ok(iterator.next().done);
+    }
+    assert.equal([...row.values()][1], pairs[1][1], 'a later iterator reads the exposed pairs');
+  }
+});
+
 test('SELECT reuses each decoded row index and agrees with iterable Bindings', async (t) => {
   const store = await SparqStore.fromString('', 'turtle');
   t.after(() => store.free());

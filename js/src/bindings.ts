@@ -12,6 +12,14 @@ function keyName(key: RDF.Variable | string): string {
   return typeof key === 'string' ? key : key.value;
 }
 
+function resolvedTerm(terms: Record<string, CursorTerm>, name: string): RDF.Term {
+  const value = terms[name]!;
+  if (typeof value !== 'string') return value;
+  const node = new NamedNode(value);
+  terms[name] = node;
+  return node;
+}
+
 /** The cursor owns these freshly parsed objects. Their own keys already
  * give us unique names in the same order as the general constructor. */
 class QueryRow {
@@ -40,14 +48,17 @@ class QueryRow {
     return this.#entries ? this.#entries[name]![1] : this.term(name);
   }
 
-  // A compact row keeps its lexical identity across reads. Once the caller
-  // requests entries, the pairs themselves retain the named nodes.
+  // A suspended values iterator holds this cache even if entries are later
+  // exposed and edited. Pairing resolves any remaining IRIs into it first.
+  snapshot(): Record<string, CursorTerm> {
+    return this.#resolved ??= { ...this.terms };
+  }
+
   term(name: string, cache = true): RDF.Term {
-    const value = (this.#resolved ?? this.terms)[name]!;
+    if (this.#resolved) return resolvedTerm(this.#resolved, name);
+    const value = this.terms[name]!;
     if (typeof value !== 'string') return value;
-    const node = new NamedNode(value);
-    if (cache) (this.#resolved ??= { ...this.terms })[name] = node;
-    return node;
+    return cache ? resolvedTerm(this.snapshot(), name) : new NamedNode(value);
   }
 
   toMap(cache: boolean): Map<string, RDF.Term> {
@@ -177,9 +188,9 @@ export class Bindings implements RDF.Bindings {
   *values(): IterableIterator<RDF.Term> {
     const row = this.entriesMap;
     if (row instanceof QueryRow && row.unpairedTerms) {
-      const values: RDF.Term[] = [];
-      for (const name in row.unpairedTerms) if (row.has(name)) values.push(row.term(name));
-      yield* values;
+      if (!row.size) return;
+      const terms = row.snapshot();
+      for (const name in terms) if (Object.hasOwn(terms, name)) yield resolvedTerm(terms, name);
     } else {
       for (const [, term] of row.values()) yield term;
     }
