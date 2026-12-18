@@ -4,20 +4,35 @@ import { Bindings, DataFactory as DF, SparqStore, termFromSparqlJson } from '../
 import { asBinding, bindingsFromRow, compactRow } from '../dist/bindings.js';
 import { rdfRowsParser } from '../dist/sparql.js';
 
-test('immutable binding operations leave a subclass copy method alone', () => {
-  class CustomBindings extends Bindings {
-    copy() { return new CustomBindings(this); }
-  }
-  const x = [DF.variable('x'), DF.literal('x')];
+function assertImmutableUpdates(source, x) {
   const y = [DF.variable('y'), DF.literal('y')];
-  const source = new CustomBindings([x]);
   const other = new Bindings([y]);
   const both = new Bindings([x, y]);
   assert.deepEqual(source.delete('x'), new Bindings());
   assert.deepEqual(source.set(...y), both);
   assert.deepEqual(source.merge(other), both);
   assert.deepEqual(source.mergeWith(() => assert.fail(), other), both);
+  assert.deepEqual([...source], [x]);
+}
+
+test('immutable binding operations leave a subclass copy method alone', () => {
+  class CustomBindings extends Bindings {
+    copy() { return new CustomBindings(this); }
+  }
+  const x = [DF.variable('x'), DF.literal('x')];
+  const source = new CustomBindings([x]);
+  assertImmutableUpdates(source, x);
   assert.deepEqual([...source.copy()], [x]);
+});
+
+test('immutable updates work through a transparent proxy on cursor and iterable bindings', async (t) => {
+  const store = await SparqStore.empty();
+  t.after(() => store.free());
+  const [row] = store.query('SELECT ?x WHERE { VALUES ?x { <urn:x> } }');
+  const x = [DF.variable('x'), DF.namedNode('urn:x')];
+  for (const source of [row, new Bindings([x])]) {
+    assertImmutableUpdates(new Proxy(source, {}), x);
+  }
 });
 
 test('sparse numeric names use map-backed bindings for compact and general rows', async (t) => {
@@ -189,6 +204,34 @@ test('cursor lookups use the term directly and iteration reuses each variable an
       assert.notEqual(otherKeys[i], v);
     }
   }
+});
+
+test('repeated equality checks reuse the ordered entries with independent iterators', async (t) => {
+  const store = await SparqStore.empty();
+  t.after(() => store.free());
+  const [row, first, last, same] = store.query(`SELECT ?x ?y ?z WHERE {
+    VALUES (?i ?x ?y ?z) { (1 1 2 3) (2 0 2 3) (3 1 2 0) (4 1 2 3) }
+  } ORDER BY ?i`);
+  const entries = row.entries();
+  const head = entries.next().value;
+  assert.equal(row.equals(first), false);
+  const values = t.mock.method(Object, 'values');
+  const hasOwn = t.mock.method(Object, 'hasOwn');
+  const again = row.equals(first);
+  hasOwn.mock.restore();
+  values.mock.restore();
+  assert.equal(again, false);
+  assert.equal(values.mock.callCount(), 0, 'reuse the ordered entries on the left');
+  assert.equal(hasOwn.mock.callCount(), 0, 'reuse the matching variable lookup on the right');
+  assert.equal(row.equals(last), false);
+  assert.equal(row.equals(same), true);
+  assert.deepEqual([head, ...entries], [...same]);
+
+  // Once a pair is exposed, reads and comparisons must see its current term.
+  const pair = first.entries().next().value;
+  pair[1] = head[1];
+  assert.equal(first.get(head[0]), head[1]);
+  assert.equal(row.equals(first), true);
 });
 
 test('SELECT reuses each decoded row index and agrees with iterable Bindings', async (t) => {

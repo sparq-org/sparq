@@ -16,7 +16,10 @@ function keyName(key: RDF.Variable | string): string {
  * give us unique names in the same order as the general constructor. */
 class QueryRow {
   #entries?: Record<string, Entry>;
+  #ordered?: Entry[];
   #resolved?: Record<string, CursorTerm>;
+  #lastName?: string;
+  #lastTerm?: RDF.Term;
 
   constructor(
     private readonly terms: Record<string, CursorTerm>,
@@ -36,8 +39,14 @@ class QueryRow {
   }
 
   get(name: string): RDF.Term | undefined {
+    // Comparing a candidate with many rows often reads the same first key.
+    if (name === this.#lastName) return this.#lastTerm;
     if (!this.has(name)) return undefined;
-    return this.#entries ? this.#entries[name]![1] : this.term(name);
+    if (this.#entries) return this.#entries[name]![1];
+    const term = this.term(name);
+    this.#lastName = name;
+    this.#lastTerm = term;
+    return term;
   }
 
   // A compact row keeps its lexical identity across reads. Once the caller
@@ -62,18 +71,26 @@ class QueryRow {
     return this.#entries ? undefined : this.terms;
   }
 
-  values(): IterableIterator<Entry> {
+  get orderedEntries(): readonly Entry[] {
     // Create stable variable/term pairs only when the caller needs variable keys.
     // A private cache keeps structural equality independent of iteration history.
-    if (!this.#entries) {
+    if (!this.#ordered) {
       const pairs: Record<string, CursorTerm | Entry> = { ...this.terms };
       for (const name in pairs) {
         if (Object.hasOwn(pairs, name)) pairs[name] = [new Variable(name), this.term(name, false)];
       }
       this.#entries = pairs as Record<string, Entry>;
+      this.#ordered = Object.values(this.#entries);
+      // Exposed pairs can change. From here on, get() reads the pair itself.
       this.#resolved = undefined;
+      this.#lastName = undefined;
+      this.#lastTerm = undefined;
     }
-    return Object.values(this.#entries).values();
+    return this.#ordered;
+  }
+
+  values(): IterableIterator<Entry> {
+    return this.orderedEntries.values();
   }
 
   [Symbol.iterator](): Iterator<Entry> {
@@ -158,21 +175,21 @@ export class Bindings implements RDF.Bindings {
     return this.entriesMap.get(name)?.[1];
   }
 
-  #copy() {
+  static #copy(source: Bindings) {
     // The iterator always takes the general constructor, with an independent writable index.
-    const next = new Bindings(this.entriesMap.values());
+    const next = new Bindings(source.entriesMap.values());
     return { next, map: next.entriesMap as Map<string, Entry> };
   }
 
   set(key: RDF.Variable | string, value: RDF.Term): Bindings {
     const variable = typeof key === 'string' ? new Variable(key) : key;
-    const { next, map } = this.#copy();
+    const { next, map } = Bindings.#copy(this);
     map.set(variable.value, [variable, value]);
     return next;
   }
 
   delete(key: RDF.Variable | string): Bindings {
-    const { next, map } = this.#copy();
+    const { next, map } = Bindings.#copy(this);
     map.delete(keyName(key));
     return next;
   }
@@ -211,7 +228,9 @@ export class Bindings implements RDF.Bindings {
   equals(other: RDF.Bindings | null | undefined): boolean {
     if (!other) return false;
     if (other.size !== this.size) return false;
-    for (const [variable, term] of this.entriesMap.values()) {
+    const row = this.entriesMap;
+    const entries = row instanceof QueryRow ? row.orderedEntries : row.values();
+    for (const [variable, term] of entries) {
       const otherTerm = other.get(variable);
       if (!otherTerm || !otherTerm.equals(term)) return false;
     }
@@ -252,7 +271,7 @@ export class Bindings implements RDF.Bindings {
   }
 
   merge(other: RDF.Bindings): Bindings | undefined {
-    const { next, map } = this.#copy();
+    const { next, map } = Bindings.#copy(this);
     for (const [variable, term] of other) {
       const existing = map.get(variable.value);
       if (existing && !existing[1].equals(term)) return undefined;
@@ -265,7 +284,7 @@ export class Bindings implements RDF.Bindings {
     merger: (self: RDF.Term, other: RDF.Term, key: RDF.Variable) => RDF.Term,
     other: RDF.Bindings,
   ): Bindings {
-    const { next, map } = this.#copy();
+    const { next, map } = Bindings.#copy(this);
     for (const [variable, term] of other) {
       const existing = map.get(variable.value);
       const merged = existing && !existing[1].equals(term) ? merger(existing[1], term, variable) : term;

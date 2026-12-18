@@ -360,7 +360,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   *querySolutionsStream(sparql: string): Generator<Map<string, RDF.Term>, void, undefined> {
     const stream = this.queryBindingsStream;
     if (stream !== defaultBindingsStream) {
-      for (const b of stream.call(this, sparql)) yield b.toMap();
+      for (const b of Reflect.apply(stream, this, [sparql])) yield b.toMap();
       return;
     }
     for (const rows of this.#bindingBatches(sparql)) {
@@ -391,7 +391,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
     // A caller may have wrapped the row stream to filter or transform it.
     const stream = this.queryBindingsStream;
     if (stream !== defaultBindingsStream) {
-      return [...stream.call(this, sparql)].map(wrapped);
+      return [...Reflect.apply(stream, this, [sparql])].map(wrapped);
     }
     const result: T[] = [];
     for (const rows of this.#bindingBatches(sparql)) {

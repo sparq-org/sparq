@@ -111,6 +111,26 @@ test('eager SELECT uses the stream returned by a one-shot getter', async (t) => 
   }
 });
 
+test('SELECT projections respect a callable proxy around the binding stream', async (t) => {
+  const store = await SparqStore.empty();
+  t.after(() => store.free());
+  store.queryBindingsStream = new Proxy(store.queryBindingsStream, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+    *apply(target, receiver, args) {
+      for (const row of Reflect.apply(target, receiver, args)) {
+        if (row.get('x').value !== '2') yield row;
+      }
+    },
+  });
+  const query = 'SELECT ?x WHERE { VALUES ?x { 1 2 1 3 } } ORDER BY ?x';
+  for (const method of ['query', 'querySolutions', 'querySolutionsStream']) {
+    assert.deepEqual([...store[method](query)].map(row => row.get('x').value), ['1', '1', '3'], method);
+  }
+});
+
 test('eager SELECT collects batches and agrees with the row stream', async (t) => {
   const store = await load();
   t.after(() => store.free());
