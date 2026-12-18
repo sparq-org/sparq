@@ -1,5 +1,5 @@
 //! The routing-set driver's fixtures: which of the licence queries each
-//! disclosure method and zkRDF admit, and what the admitted ones answer.
+//! disclosure method, zkRDF and exact-g16 admit, and what they answer.
 //! The circuit rows need nargo and bb and run only in the driver.
 #[path = "../examples/measure_routing/fixtures.rs"]
 #[allow(dead_code)]
@@ -15,6 +15,17 @@ fn method(m: Method) -> &'static dyn ProofMethod {
         Method::EcdsaSd => &SelectiveDisclosure,
         Method::Bbs => &SelectiveDisclosureBbs,
         Method::ZkRdf => &ZkRdf,
+        Method::ExactG16 => {
+            static EXACT: std::sync::OnceLock<ExactG16> = std::sync::OnceLock::new();
+            EXACT.get_or_init(|| {
+                let setup = sparq_zk_exact::Setup::generate().unwrap();
+                let owner = setup.verifier().unwrap();
+                let key = sparq_zk_exact::HolderCache::default()
+                    .prefetch(owner.digest(), &setup.encode())
+                    .unwrap();
+                ExactG16::new(owner, key, fixtures::AUDIENCE, |_| Some(0), |_, _| true).unwrap()
+            })
+        }
         Method::Circuit => unreachable!("needs nargo and bb"),
     }
 }
@@ -37,6 +48,21 @@ fn outcome(authority: &Authority, m: Method, id: &str) -> Result<Answer, Rejecti
     )
     .expect("an honest presentation verifies");
     Ok(checked.result)
+}
+
+#[test]
+#[ignore = "local Groth16 setup, run with --release"]
+fn exact_g16_admits_only_the_age_query() {
+    let authority = Authority::generate();
+    for q in licence::QUERIES {
+        let id = q.query.id;
+        let expected = if id == "age" {
+            Ok(Answer::Ask(true))
+        } else {
+            Err(Rejection::Refused)
+        };
+        assert_eq!(outcome(&authority, Method::ExactG16, id), expected, "{id}");
+    }
 }
 
 #[test]

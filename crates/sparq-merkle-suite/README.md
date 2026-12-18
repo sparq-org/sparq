@@ -104,6 +104,8 @@ openers return opaque cells, the derived root and exact timestamp information;
 status and validity policy remain the envelope lane's responsibility. The private
 Multikey codec is documented in the usage skill and design record.
 
+The [signed table schema](../../skills/merkle-credentials/SKILL.md#signed-tables) defines public lexical limits. Reissue prior companions under `LICENCE3` or use `columns::issue_for` with `LICWIDE3`, `NUMERIC4`, `INDEXED3` or `TEXTMAP1` for larger hidden credentials. For [relative IRIs](../../skills/zk-answers/references/exact-order.md#relative-iris), issue a fresh `IRIPATH2` companion with `columns::REFERENCE_SCHEMA`. This replaces provisional `IRIPATH1`. The [column companion](../sparq-zk-exact/README.md) signs the licence graph digest, complete date column, unique subject date when available and check fields. Use `columns::issue_with_times` for proof instants. For explicit linkability use [native signatures](../../skills/merkle-credentials/SKILL.md#revealed-column-signatures). Only the ML-DSA-44 issuer signature is post-quantum. Groth16 soundness remains classical. The stable digest and signature allow every verifier and the issuer to link presentations.
+
 ## 📚 Learn more
 
 See [suite usage](../../skills/merkle-credentials/SKILL.md),

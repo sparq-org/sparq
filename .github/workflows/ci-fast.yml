@@ -7,6 +7,7 @@ name: ci-fast
 #   * lint        — clippy -D warnings + path-filtered unsafe register/count checks
 #                   (fmt is informational: see below)
 #   * test        — nextest + doctests on the core crates, default features
+#   * test-exact — the native exact proof suite, including key validation
 #   * test-reason — nextest + doctests on sparq-reason, default features
 #   * conformance — the W3C SPARQL conformance ratchet, the same command + floor as ci.yml
 #   * evaluator-docs — strict detached evaluator rustdoc and HTML links on relevant diffs
@@ -146,6 +147,81 @@ jobs:
         run: cargo test $CORE_CRATES --doc
       - name: Frozen SHA Merkle suite compatibility
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
+
+  # Keep the native proof suite independent of core feature resolution.
+  # The test profile retains overflow and debug checks. Optimize the
+  # arithmetic and bound concurrent proof work on the hosted runner.
+  test-exact:
+    name: test (sparq-zk-exact, default features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RAYON_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Free runner disk
+        run: ./scripts/ci-free-disk.sh
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Native exact proofs and key validation
+        run: cargo test --locked -p sparq-zk-exact -- --test-threads=2
+      - name: Check the canonical predicate scan with the compact index
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/exact-compact.log"
+          SPARQ_EXPECT_COMPACT=1 cargo test --locked -p sparq-zk-exact --lib --features sparq-core/compact-index -- \
+            tests::bags::windows::canonical:: tests::bags::windows::extrema::construct_cut \
+            tests::bags::windows::aggregates::sum_and_avg_follow_the_engines_missing_variable_rule \
+            plan::eval::operands:: plan::bounds::a_missing_domain_cannot_establish_tie_order \
+            --test-threads=2 --format pretty | tee "$log"
+          # Libtest returns success even if a filter no longer matches.
+          grep -E '^test result: ok\. [1-9][0-9]* passed;' "$log"
+          required=(
+            max_spelling_controls_having_across_subjects
+            subject_cut_uses_object_then_iri_across_slots
+            tied_sequences_do_not_depend_on_the_slot_bound_or_page
+            masked_values_keep_their_encounter_order_through_release
+            construct_scans_charge_only_the_template_dependencies
+            quantity_aliases_follow_the_original_object_until_a_scope_boundary
+            distinct_inherits_the_first_complete_rank_even_if_the_key_is_hidden
+            raw_prefix_iris_and_long_iri_copies_keep_the_compact_order
+            a_primary_subject_key_does_not_replace_the_object_tie_break
+            an_iri_subject_guarantee_permits_a_complete_public_sort
+            fixed_subject_and_exported_copies_keep_quantity_order
+            visible_object_rank_uses_its_projected_position
+            no_identity_order_across_unknown_sources
+            subject_aliases_cover_pages_in_either_direction
+            private_pages_check_the_effective_order_operand
+            order_ignores_unrelated_lookups
+            fractional_and_iri_branches_can_order_pages
+            projected_page_keys_use_legal_scan_terms
+            private_cuts_respect_conjunctive_filter_constants
+            fixed_subject_and_trimmed_orders_reject_swapped_rows
+            restricted_pages_keep_the_varying_branch
+            unbound_columns_are_identical_on_ties
+            sample_subquery_starts_with_its_own_scope
+            bound_copies_share_public_sort_and_count_demand
+            unknown_examples_retry_both_rows
+            bound_fallbacks_keep_the_direct_matrix
+            distinct_subject_cuts
+            count_discards_ranks_but_keeps_distinct_membership
+            object_copies_use_one_public_tie_or_one_signed_key
+            error_and_zero_are_distinct_sort_keys
+          )
+          for name in "${required[@]}"; do
+            grep -Fx "test tests::bags::windows::canonical::${name} ... ok" "$log"
+          done
+          grep -Fx 'test tests::bags::windows::extrema::construct_cut_distinguishes_subjects_with_the_same_object ... ok' "$log"
+          grep -Fx 'test tests::bags::windows::aggregates::sum_and_avg_follow_the_engines_missing_variable_rule ... ok' "$log"
+          grep -Fx 'test plan::eval::operands::order_checks_only_referenced_parameters ... ok' "$log"
+          grep -Fx 'test plan::eval::operands::repeated_aliases_share_example_work ... ok' "$log"
+          grep -Fx 'test plan::bounds::a_missing_domain_cannot_establish_tie_order ... ok' "$log"
 
   test-backing:
     name: storage backing (${{ matrix.backing }})
@@ -311,7 +387,7 @@ jobs:
     # need failed or was cancelled (a skipped required check would otherwise read as
     # "pending" forever, or worse, as satisfied).
     name: ci-fast
-    needs: [lint, test, test-reason, conformance, evaluator-docs]
+    needs: [lint, test, test-exact, test-reason, conformance, evaluator-docs]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

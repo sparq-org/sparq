@@ -8,7 +8,7 @@
 //! `cargo run --release -p sparq-zk-answers --example measure_routing -- [reps] [methods] [circuit-reps]`
 //!
 //! `reps` defaults to the `REPS` environment variable, else 21. `methods` is
-//! a comma-separated subset of `full,ecdsa-sd,bbs,zkrdf,circuit` (default all,
+//! a comma-separated subset of `full,ecdsa-sd,bbs,zkrdf,exact-g16,circuit` (default all,
 //! or `METHODS`). `circuit-reps` (or `CIRCUIT_REPS`, default 5) applies to the
 //! circuit method. The circuit needs the pinned `nargo` and `bb` on `PATH`;
 //! `SPARQ_CRS` names bb's CRS directory (default `sparq_noir_query_crs` in the
@@ -24,18 +24,26 @@
 //! query's program and key (`prepare_s`) is outside the holder region, and
 //! the row bucket is the smallest one in `CIRCUIT_ROWS` the query fits.
 //!
-//! The answer envelope has no graph result, so [`Circuit`] refuses CONSTRUCT.
+//! The [`Circuit`] comparison adapter refuses CONSTRUCT.
 //! For a CONSTRUCT query the circuit row instead uses the native method API
 //! (`sparq_zk_query::method::Compiler::prove` and `verify` over the same
 //! credential, bounds, key and hidden mode) and is marked `"api": "native"`;
 //! its bytes are the native presentation encoding, without the answer
 //! envelope.
 //!
+//! The exact-g16 rows separate template generation and holder key validation.
+//! Additional age-* rows use the stored draft carrier for requested checks.
+//! join-absence, payment-bag and group-count use independently compiled
+//! draft plans with signed payment pages and a plain engine comparison.
+//! The age and payment workloads also emit linkable Ed25519 and ML-DSA-44 rows.
+//! Its nested draft measurement uses a fresh stored request for each sample.
+//!
 //! A query a method refuses is reported with `admitted: false` and the
 //! refusal; any other failure aborts the run.
 
 #[path = "../measure_answers/bench.rs"]
 mod bench;
+mod checked;
 mod fixtures;
 
 use bench::{RESULT_MARKER, arg_or_env, is_refusal, stats, time};
@@ -121,11 +129,27 @@ fn measure(
     let bytes = first.encode();
     let checked = verify(pm, req, &bytes, &verifier(&Store::default()))
         .unwrap_or_else(|e| panic!("verifier refuses an honest presentation: {e:?}"));
-    let holder = time(
-        reps,
-        || (),
-        |()| prove(pm, req, wallet, &options()).expect("proves").encode(),
-    );
+    let holder = if req.methods[0].iri == sparq_zk_exact::METHOD {
+        time(
+            reps,
+            || {
+                let mut fresh = req.clone();
+                rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut fresh.challenge);
+                fresh
+            },
+            |fresh| {
+                prove(pm, &fresh, wallet, &options())
+                    .expect("proves")
+                    .encode()
+            },
+        )
+    } else {
+        time(
+            reps,
+            || (),
+            |()| prove(pm, req, wallet, &options()).expect("proves").encode(),
+        )
+    };
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
         let store = Store::default();
@@ -401,6 +425,151 @@ fn measure_circuit(
     Err(last)
 }
 
+fn measure_draft(
+    method: &ExactG16,
+    req: &Request,
+    wallet: &Wallet,
+    reps: usize,
+) -> serde_json::Value {
+    measure_selection(
+        method.verifier(),
+        method.approved(),
+        &draft_request(method, req),
+        wallet,
+        &sparq_zk_exact::Inputs::default(),
+        None,
+        reps,
+    )
+}
+fn draft_request(method: &ExactG16, req: &Request) -> sparq_zk_exact::Request {
+    use sparq_zk_exact::{Issuer, Request as Draft};
+    Draft {
+        domain: req.audience.clone(),
+        query: req.query.clone(),
+        digest: [0; 32],
+        challenge: [0; 32],
+        verification_key: method.verifier().digest(),
+        from: req.valid_from,
+        until: req.valid_until,
+        max_bytes: req.max_presentation_bytes,
+        max_results: req.max_result_size,
+        allowed_types: vec![sparq_merkle_suite::columns::LICENCE.into()],
+        min_credentials: 1,
+        max_credentials: 1,
+        checks: Default::default(),
+        trust_list: None,
+        input_commitment: None,
+        issuers: req
+            .keys
+            .iter()
+            .map(|k| {
+                let Key::Columns(key) = k.key else {
+                    panic!("column key")
+                };
+                Issuer {
+                    schema: sparq_merkle_suite::columns::SCHEMA,
+                    iri: k.issuer.clone(),
+                    method: k.verification_method.clone(),
+                    key: key.into(),
+                }
+            })
+            .collect(),
+    }
+}
+fn measure_selection(
+    v: &sparq_zk_exact::VerifierKey,
+    holder: &sparq_zk_exact::Approved,
+    template: &sparq_zk_exact::Request,
+    wallet: &Wallet,
+    inputs: &sparq_zk_exact::Inputs<'_>,
+    oracle: Option<&sparq_core::Graph>,
+    reps: usize,
+) -> serde_json::Value {
+    use sparq_zk_exact::service::StoredRequest;
+    let mut result = serde_json::Value::Null;
+    let mut proof_bytes = 0;
+    let mut proving = Vec::new();
+    let mut verifying = Vec::new();
+    let mut size = 0;
+    let store = Store::default();
+    for _ in 0..reps {
+        let stored =
+            StoredRequest::create(template.clone(), v, template.challenge).expect("stored request");
+        let start = Instant::now();
+        let local = match &template.trust_list {
+            Some(t) => StoredRequest::read_pinned(stored.bytes(), t.content.clone(), holder),
+            None => StoredRequest::read(stored.bytes(), template.issuers.clone(), holder),
+        }
+        .expect("read request");
+        let bytes = local
+            .present_many(
+                holder,
+                fixtures::AUDIENCE,
+                &wallet.columns,
+                inputs,
+                sparq_zk_exact::service::ReleaseSlot {
+                    at: fixtures::now() + 1,
+                    clock: &FixtureClock(std::cell::Cell::new(fixtures::now())),
+                    consent: &|_, _| true,
+                },
+                |_| Some((0..wallet.columns.len()).collect()),
+            )
+            .expect("presentation");
+        proving.push(start.elapsed().as_secs_f64() * 1e3);
+        let start = Instant::now();
+        let answer = stored
+            .verify(v, &bytes, &template.domain, &store)
+            .expect("verified");
+        verifying.push(start.elapsed().as_secs_f64() * 1e3);
+        if let Some(graph) = oracle {
+            if let Some(rows) = &answer.select {
+                let expected = sparq_engine::query(graph, &template.query).unwrap();
+                assert_eq!(
+                    rows.variables,
+                    expected.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
+                );
+                let normalize = |mut rows: Vec<Vec<Option<oxrdf::Term>>>| {
+                    if !template.query.to_ascii_uppercase().contains("ORDER BY") {
+                        rows.sort_by_cached_key(|row| {
+                            row.iter()
+                                .map(|v| v.as_ref().map(ToString::to_string))
+                                .collect::<Vec<_>>()
+                        });
+                    }
+                    rows
+                };
+                assert_eq!(answer.answer, !expected.rows.is_empty());
+                assert_eq!(normalize(rows.rows.clone()), normalize(expected.rows));
+            } else {
+                assert_eq!(
+                    answer.answer,
+                    sparq_engine::ask(graph, &template.query).unwrap()
+                );
+            }
+        } else {
+            assert!(answer.answer);
+        }
+        result = answer
+            .select
+            .as_ref()
+            .map_or_else(|| serde_json::json!({"Ask":answer.answer}), |s| s.json());
+        assert_eq!(answer.session, template.challenge);
+        use base64::Engine;
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let proof = wire["proof"]["proofValue"]
+            .as_str()
+            .unwrap()
+            .strip_prefix('u')
+            .unwrap();
+        proof_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(proof)
+            .unwrap()
+            .len();
+        size = bytes.len();
+    }
+    serde_json::json!({"api":"draft","constraints":holder.constraints(),"result":result,"proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
+}
+
 fn main() {
     let reps: usize = arg_or_env(1, "REPS")
         .and_then(|s| s.parse().ok())
@@ -437,8 +606,47 @@ fn main() {
         } else {
             reps
         };
+        let exact = (method == Method::ExactG16).then(|| {
+            let start = Instant::now();
+            let setup = sparq_zk_exact::Setup::generate().expect("local verifier setup");
+            let owner = setup.verifier().expect("own key");
+            let setup_s = start.elapsed().as_secs_f64();
+            let bytes = setup.encode();
+            let mut cache = sparq_zk_exact::HolderCache::default();
+            let start = Instant::now();
+            cache
+                .prefetch(owner.digest(), &bytes)
+                .expect("holder validation");
+            let cold_s = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let approved = cache
+                .prefetch(owner.digest(), &bytes)
+                .expect("cached validation");
+            let cached_s = start.elapsed().as_secs_f64();
+            (
+                ExactG16::new(
+                    owner,
+                    approved,
+                    fixtures::AUDIENCE,
+                    |_| Some(0),
+                    |_, _| true,
+                )
+                .expect("matching keys"),
+                setup_s,
+                cold_s,
+                cached_s,
+                bytes.len(),
+            )
+        });
+        if let Some((base, ..)) = &exact {
+            checked::rows(&authority, base, reps, only.as_deref(), label.as_deref());
+        }
         let issued = [Variant::Base, Variant::AgeFlag].map(|variant| {
-            let cost = time(reps, || (), |()| authority.issue(method, variant));
+            let cost = if method == Method::ExactG16 {
+                time(reps, || (), |()| authority.issue_columns(variant))
+            } else {
+                time(reps, || (), |()| authority.issue(method, variant))
+            };
             (variant, cost, authority.issue(method, variant))
         });
         for q in licence::QUERIES.iter().filter(|q| {
@@ -467,6 +675,21 @@ fn main() {
                 Method::EcdsaSd => Some(&SelectiveDisclosure),
                 Method::Bbs => Some(&SelectiveDisclosureBbs),
                 Method::ZkRdf => Some(&ZkRdf),
+                Method::ExactG16 => {
+                    let (pm, setup, cold, cached, size) =
+                        exact.as_ref().expect("approved template");
+                    line["setup_s"] = (*setup).into();
+                    line["key_validation_s"] = (*cold).into();
+                    line["key_generation_s"] = (*setup).into();
+                    line["key_check_cold_s"] = (*cold).into();
+                    line["key_check_cached_s"] = (*cached).into();
+                    line["key_bytes"] = (*size).into();
+                    line["shape"] = sparq_zk_exact::PROFILE.into();
+                    line["prepare_s"] = (*setup + *cold).into();
+                    line["api"] = "answers".into();
+                    line["bounds"] = serde_json::json!({"credentials":1,"quads_per_credential":64});
+                    Some(pm)
+                }
                 Method::Circuit => None,
             };
             let outcome = if let Some(pm) = pm {
@@ -474,7 +697,30 @@ fn main() {
                 line["method"] = declaration.iri.into();
                 line["suite"] = declaration.suite.into();
                 let req = request(q.query.text, &authority.keys(method), declaration);
-                measure(pm, &req, wallet, reps)
+                measure(pm, &req, wallet, reps).map(|mut row| {
+                    if let Some((method, ..)) = &exact {
+                        // Evidence only, including assignment and mandatory self-check.
+                        row["proving_ms"] = time(
+                            reps,
+                            || {
+                                let mut fresh = req.clone();
+                                rand_core::RngCore::fill_bytes(
+                                    &mut rand_core::OsRng,
+                                    &mut fresh.challenge,
+                                );
+                                let digest = fresh.digest().expect("request");
+                                (fresh, digest)
+                            },
+                            |(fresh, digest)| {
+                                method
+                                    .make_evidence(&fresh, digest, wallet, [0; 32], &fixtures::now)
+                                    .expect("evidence")
+                            },
+                        );
+                        row["draft"] = measure_draft(method, &req, wallet, reps);
+                    }
+                    row
+                })
             } else {
                 let config = circuit.as_ref().expect("circuit configuration");
                 line["method"] = sparq_zk_query::request::METHOD.into();
@@ -495,7 +741,11 @@ fn main() {
                 }
                 Err(e) => {
                     assert!(
-                        is_refusal(&e),
+                        is_refusal(&e)
+                            || (method == Method::ExactG16
+                                && e == Rejection::Refused
+                                && !sparq_zk_exact::Plan::lower(q.query.text)
+                                    .is_ok_and(|p| p.is_age_profile())),
                         "{} {}: holder fails: {e:?} {}",
                         method.name(),
                         q.query.id,
@@ -510,5 +760,189 @@ fn main() {
             }
             println!("{RESULT_MARKER}{line}");
         }
+    }
+}
+
+#[test]
+#[ignore = "local Groth16 setup, run with --release"]
+fn exact_adapter() {
+    let authority = Authority::generate();
+    let setup = sparq_zk_exact::Setup::generate().unwrap();
+    let owner = setup.verifier().unwrap();
+    let key = sparq_zk_exact::HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let method = ExactG16::new(owner, key, fixtures::AUDIENCE, |_| Some(0), |_, _| true).unwrap();
+    let declaration = method.declaration();
+    assert_eq!(declaration.mode, Mode::Hidden);
+    assert_eq!(declaration.result_kind, ResultKind::Exact);
+    assert_eq!(declaration.disclosure, Disclosure::OnlyResult);
+    let keys = authority.keys(Method::ExactG16);
+    let mut req = request(licence::QUERIES[0].query.text, &keys, declaration);
+    let wallet = authority.issue(Method::ExactG16, Variant::AgeFlag);
+    let store = Store::default();
+    let check =
+        |r: &Request, p: &AnswerPresentation| verify(&method, r, &p.encode(), &verifier(&store));
+    let deny = ExactG16::new(
+        method.verifier().clone(),
+        method.approved().clone(),
+        fixtures::AUDIENCE,
+        |_| None,
+        |_, _| true,
+    )
+    .unwrap();
+    let relay = ExactG16::new(
+        method.verifier().clone(),
+        method.approved().clone(),
+        "https://relay.example/",
+        |_| panic!("origin before consent"),
+        |_, _| true,
+    )
+    .unwrap();
+    for m in [&deny, &relay] {
+        for w in [&wallet, &Wallet::default()] {
+            assert_eq!(prove(m, &req, w, &options()), Err(Rejection::Refused));
+        }
+    }
+    let mut p = prove(&method, &req, &wallet, &options()).unwrap();
+    assert_eq!(p.result, Answer::Ask(true));
+    let no_lookup = ExactG16::new(
+        method.verifier().clone(),
+        method.approved().clone(),
+        fixtures::AUDIENCE,
+        |_| panic!("public checks before consent"),
+        |_, _| true,
+    )
+    .unwrap();
+    let mut short = req.clone();
+    short.max_presentation_bytes = p.encode().len() as u32;
+    let mut wrong_type = req.clone();
+    wrong_type.methods[0]
+        .parameters
+        .insert("allowedTypes", r#"["urn:other"]"#.into());
+    for bad in [short, wrong_type] {
+        assert_eq!(
+            prove(&no_lookup, &bad, &wallet, &options()),
+            Err(Rejection::Refused)
+        );
+        assert!(check(&bad, &p).is_err());
+    }
+    let fresh = prove(&method, &req, &wallet, &options()).unwrap();
+    assert_eq!(fresh.encode().len(), p.encode().len());
+    assert_ne!(fresh.commitment, p.commitment);
+    assert_ne!(fresh.proof, p.proof);
+    p.result = Answer::Ask(false);
+    assert_eq!(check(&req, &p), Err(Rejection::InvalidProof));
+    assert_eq!(check(&req, &fresh), Ok(fresh.clone()));
+    assert_eq!(check(&req, &fresh), Err(Rejection::Replay));
+    req.query = req.query.replace("2009-05-23", "1990-04-11");
+    req.challenge[0] ^= 1;
+    let negative = prove(&method, &req, &wallet, &options()).unwrap();
+    assert_eq!(check(&req, &negative).unwrap().result, Answer::Ask(false));
+    let mut mixed = req.clone();
+    mixed.methods.push(FullDisclosure.declaration());
+    assert_eq!(
+        prove(&method, &mixed, &wallet, &options()),
+        Err(Rejection::Refused)
+    );
+    let mut mixed = req.clone();
+    mixed.keys.extend(authority.keys(Method::Full));
+    assert_eq!(
+        prove(&method, &mixed, &wallet, &options()),
+        Err(Rejection::Refused)
+    );
+    let mut many = authority.issue(Method::ExactG16, Variant::Base);
+    many.columns.extend(wallet.columns.clone());
+    let selected = prove(&method, &req, &many, &options()).unwrap();
+    assert_eq!(selected.result, negative.result);
+    assert_eq!(selected.encode().len(), negative.encode().len());
+    many.columns.clear();
+    assert_eq!(
+        prove(&method, &req, &many, &options()),
+        Err(Rejection::Refused)
+    );
+    req.required_checks.push("validityTime".into());
+    assert_eq!(
+        prove(&method, &req, &wallet, &options()),
+        Err(Rejection::Refused)
+    );
+}
+
+#[test]
+#[ignore = "local Groth16 setup and SELECT carrier, run with --release"]
+fn exact_select_adapter() {
+    use sparq_zk_exact::{HolderCache, Setup};
+    let authority = Authority::generate();
+    let keys = authority.keys(Method::ExactG16);
+    for query in [
+        "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 1 2 } }",
+        "SELECT DISTINCT ?n { VALUES ?n { 1 3 3 } } ORDER BY DESC(?n) LIMIT 1",
+        "CONSTRUCT { _:t <urn:p> ?v } WHERE { VALUES ?v { 1 1 } }",
+        "CONSTRUCT { <urn:s> <urn:p> ?v } WHERE { VALUES ?v {} }",
+    ] {
+        let mut template = sparq_zk_exact::Request {
+            query: query.into(),
+            domain: fixtures::AUDIENCE.into(),
+            digest: [0; 32],
+            challenge: [1; 32],
+            verification_key: [0; 32],
+            from: 1,
+            until: 2,
+            max_bytes: 65536,
+            max_results: 64,
+            min_credentials: 1,
+            max_credentials: 1,
+            issuers: vec![],
+            checks: Default::default(),
+            allowed_types: vec![],
+            trust_list: None,
+            input_commitment: None,
+        };
+        let setup = Setup::generate_for(&template).unwrap();
+        let owner = setup.verifier().unwrap();
+        template.verification_key = owner.digest();
+        let holder = HolderCache::default()
+            .prefetch(template.verification_key, &setup.encode())
+            .unwrap();
+        let pm =
+            ExactG16::new(owner, holder, fixtures::AUDIENCE, |_| Some(0), |_, _| true).unwrap();
+        let req = request(query, &keys, pm.declaration());
+        let wallet = authority.issue(Method::ExactG16, Variant::Base);
+        let mut p = prove(&pm, &req, &wallet, &options()).unwrap();
+        let store = Store::default();
+        let checked = verify(&pm, &req, &p.encode(), &verifier(&store)).unwrap();
+        if let Answer::Construct { nquads } = &mut p.result {
+            if query.contains("VALUES ?v {}") {
+                assert!(nquads.is_empty());
+                *nquads = "<urn:s> <urn:p> <urn:t> .\n".into();
+            } else {
+                assert_eq!(nquads.lines().count(), 2);
+                *nquads = nquads.replace("urn:p", "urn:q");
+            }
+            assert!(verify(&pm, &req, &p.encode(), &verifier(&Store::default())).is_err());
+            continue;
+        }
+        let Answer::Select { variables, rows } = &mut p.result else {
+            panic!("expected bag")
+        };
+        assert_eq!(variables, &["n"]);
+        assert_eq!(
+            rows[0][0].as_deref(),
+            Some("\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>")
+        );
+        rows.push(rows[0].clone());
+        assert_ne!(checked.result, p.result);
+        assert!(verify(&pm, &req, &p.encode(), &verifier(&Store::default())).is_err());
+    }
+}
+
+// Advance the public clock without charging intentional waiting to proving.
+struct FixtureClock(std::cell::Cell<u64>);
+impl sparq_zk_exact::service::ReleaseClock for FixtureClock {
+    fn now(&self) -> u64 {
+        self.0.get()
+    }
+    fn wait_until(&self, second: u64) {
+        self.0.set(second);
     }
 }

@@ -35,6 +35,24 @@ SPARQL results as before: a scale-zero decimal sum can be `"6"^^xsd:decimal`,
 plain SELECT and STR, as do MIN/MAX/SAMPLE when selecting an input term.
 Result writers preserve those terms.
 
+With a query BASE, angle-bracket references, subsequent BASE and PREFIX
+declarations, `IRI()` and `URI()` resolve relative references using
+[the RFC 3986 algorithm](https://www.rfc-editor.org/rfc/rfc3986#section-5.2).
+For example, with `BASE <https://h/a/b>`, `<//other/a/../b>`, `IRI("//other/a/../b")` and
+`URI("//other/b")` produce `<https://other/b>`. Absolute operands retain
+their spelling, including literal dot segments. Resolution preserves percent
+escapes, queries and fragments. A path that would start with `//` after
+merging without an authority is invalid. Under `BASE <urn:/x>`, `<.//y>`
+fails to parse and `IRI(".//y")` or `URI(".//y")` leaves a projected cell
+unbound. Explicit `<//y>` and `<urn://y>` both name `<urn://y>`.
+UPDATE resolves parsed IRI references, but its WHERE expressions do not
+yet receive the operation's BASE. Use absolute strings in those calls.
+For the same behavior in Rust, enable the default-off `sparq-core/iri-resolution`
+feature. It re-exports `spargebra::resolve_iri_reference` from the vendored
+SPARQL parser (`sparq-spargebra` starting with `0.4.7`).
+Call `sparq_core::resolve_iri_reference(&base, reference)` with
+an `oxiri::Iri<String>` base and a `&str` reference. Invalid inputs yield `None`.
+
 In EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs before
 projection and both OPTIONAL operands before matching. Dependent nested tests
 inherit this substitution before MINUS compares solution domains, including
@@ -204,6 +222,18 @@ and `describe_prepared_with_budget_detailed` return `QueryFailure` with typed
 `Evaluation(String)`. Causes are captured before the query budget scope is
 restored; never infer a category from the diagnostic. Ordinary expression errors
 retain SPARQL semantics. Existing String-returning entry points are unchanged.
+
+With the opt-in `zk` feature, `sparq_engine::zk::take_preparation_count()`
+returns and resets the thread-local count of algebra preparation attempts,
+including failed version checks. This hidden diagnostic is for tests.
+
+Starting with `sparq-spargebra` 0.4.8, `GROUP BY (?x AS ?k)` binds `?k`
+for projection and HAVING just like `BIND(?x AS ?k)` followed by `GROUP BY ?k`.
+Each alias must be fresh, including when the existing column is unbound.
+Use `GROUP BY ?x` to group on the original variable directly.
+The parser's default-off `sep-0002-algebra` feature exposes the ADJUST
+enum variant for visitors. Parsing that extension requires `sep-0002`,
+which is also off by default. The engine does not evaluate ADJUST.
 
 For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 (index, store), input, budget)` evaluates a basic graph pattern with one

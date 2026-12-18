@@ -22,12 +22,33 @@ pub(crate) fn check(
     method: &Declaration,
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
-    let query = parse(&req.query)?;
+    let exact =
+        method.iri == sparq_zk_exact::METHOD && method.suite == sparq_merkle_suite::columns::SUITE;
+    let query = if exact {
+        sparq_zk_exact::Plan::bounded(&req.query, 1, req.max_result_size).map_err(|e| match e {
+            sparq_zk_exact::Error::Capacity => Rejection::Capacity,
+            _ => Rejection::UnsupportedQuery,
+        })?;
+        SparqlParser::new()
+            .parse_query(&req.query)
+            .map_err(|_| Rejection::UnsupportedQuery)?
+    } else {
+        parse(&req.query)?
+    };
     let pattern = admitted_pattern(method, &query)?;
     let mut patterns = Vec::new();
-    collect(pattern, method, &mut patterns)?;
+    if !exact {
+        collect(pattern, method, &mut patterns)?;
+    }
     if let Some(answer) = result {
         match (&query, answer) {
+            (Query::Construct { .. }, Answer::Construct { nquads }) if exact => {
+                let g = sparq_zk_exact::Construct::from_nquads(nquads)
+                    .map_err(|_| Rejection::ResultForm)?;
+                if g.len() > req.max_result_size as usize {
+                    return Err(Rejection::ResultSize);
+                }
+            }
             (Query::Ask { .. }, Answer::Ask(value)) => {
                 if method.result_kind == ResultKind::Contained && !value {
                     return Err(Rejection::RequiresCompleteDataset);
@@ -37,10 +58,13 @@ pub(crate) fn check(
                 if rows.len() > req.max_result_size as usize {
                     return Err(Rejection::ResultSize);
                 }
-                let inner = match pattern {
-                    G::Distinct { inner } => inner.as_ref(),
-                    _ => pattern,
-                };
+                let mut inner = pattern;
+                while let G::Distinct { inner: a }
+                | G::Reduced { inner: a }
+                | G::Slice { inner: a, .. } = inner
+                {
+                    inner = a;
+                }
                 let G::Project {
                     variables: expected,
                     ..
@@ -82,6 +106,11 @@ fn admitted_pattern<'a>(method: &Declaration, query: &'a Query) -> Outcome<&'a G
         }
         (true, ResultKind::Contained, Query::Select { .. }) => {
             return Err(Rejection::RequiresCompleteDataset);
+        }
+        (false, ResultKind::Exact, Query::Construct { pattern, .. })
+            if method.iri == sparq_zk_exact::METHOD =>
+        {
+            pattern
         }
         (false, ResultKind::Exact, Query::Ask { pattern, .. } | Query::Select { pattern, .. }) => {
             pattern

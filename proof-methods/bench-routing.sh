@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds and runs the routing-set drivers: the TEE attestation method run
 # natively (tee example measure_routing_native), full disclosure, selective
-# disclosure (ecdsa-sd-2023, bbs-2023), zkRDF and the circuit method
+# disclosure (ecdsa-sd-2023, bbs-2023), zkRDF, exact-g16 and the circuit method
 # (answers example measure_routing), over the licence fixtures in
 # disclosed/src/fixtures/licence.rs.
 #
@@ -65,6 +65,7 @@ run() {
 
 run tee-native "$TARGET/release/examples/measure_routing_native" "$REPS"
 run disclosure-zkrdf "$TARGET/release/examples/measure_routing" "$REPS" full,ecdsa-sd,bbs,zkrdf
+run exact-g16 "$TARGET/release/examples/measure_routing" "$REPS" exact-g16
 if [ "${SKIP_CIRCUIT:-0}" != 1 ]; then
   { nargo --version && bb --version; } >>"$LOG" 2>&1 || fail circuit-tools
   run circuit "$TARGET/release/examples/measure_routing" "$REPS" circuit "$CIRCUIT_REPS"
