@@ -403,6 +403,9 @@ impl FactIndex {
         self.all.contains_key(t)
     }
     fn insert(&mut self, t: [Term; 3]) -> Option<usize> {
+        // Match the original set's insert even when a full table gets a duplicate.
+        // Entry alone skips that growth, changing the scan order seen by log:collectAllIn.
+        self.all.reserve(1);
         let std::collections::hash_map::Entry::Vacant(entry) = self.all.entry(t.clone()) else {
             return None;
         };
@@ -3311,12 +3314,14 @@ fn match_premise(
     )
 }
 
-/// Match `premise` starting from an existing partial binding `seed`.
+/// Match `premise` starting from an existing partial binding `seed`. Only an inline
+/// clause can reuse its plan. A supplied or renamed clause needs fresh probes.
 ///
 /// An evaluation boundary ([`within_depth`]): a `seed` past the term-depth limit is
 /// refused, as a cut, before any atom is evaluated under it.
 fn match_premise_seeded(
     premise: &[[Term; 3]],
+    written: Option<&mut Premise<'_>>,
     facts: &FactIndex,
     seed: &Binding,
     bw: &BwCtx,
@@ -3326,15 +3331,13 @@ fn match_premise_seeded(
     if !seed.is_empty() && !within_depth(seed, bw) {
         return Vec::new();
     }
-    match_premise_admitted(
-        &mut Premise::new(premise),
-        facts,
-        seed,
-        JoinMode::All,
-        bw,
-        depth,
-        path,
-    )
+    let solve = |plan: &mut Premise<'_>| {
+        match_premise_admitted(plan, facts, seed, JoinMode::All, bw, depth, path)
+    };
+    match written {
+        Some(plan) => solve(plan),
+        None => solve(&mut Premise::new(premise)),
+    }
 }
 
 /// [`match_premise_seeded`] for a `seed` already within the term-depth limit.
@@ -3419,10 +3422,10 @@ fn match_premise_admitted(
         // binding per match, like EYE); `log:notIncludes` holds iff no match.
         if let Some(op) = scope_op(&pat[1]) {
             let in_backward = path.in_backward(bw);
-            let written: &[[Term; 3]] = match &pat[2] {
+            let mut written = Premise::new(match &pat[2] {
                 Term::Formula(t) => t,
                 _ => &[],
-            };
+            });
             let is_not = matches!(op, ScopeOp::NotIncludes);
             let mut next = Vec::new();
             for b in bindings {
@@ -3504,7 +3507,7 @@ fn match_premise_admitted(
                         }
                         ts
                     }
-                    None => written,
+                    None => written.atoms,
                 };
                 let matches: Vec<Binding> = match scope_term.as_ref() {
                     // log:supports searches the closure in place: no term is built.
@@ -3521,7 +3524,15 @@ fn match_premise_admitted(
                     // holding a unit of the run's stack allowance (`_frames`).
                     _ => match bw.settle(bounded::nested_step(&bw.truncated)) {
                         Some(_frames) => match path.child(bw, ai as u64) {
-                            Some(at) => match_premise_seeded(inner, facts, &b, bw, depth, at),
+                            Some(at) => match_premise_seeded(
+                                inner,
+                                bound.is_none().then_some(&mut written),
+                                facts,
+                                &b,
+                                bw,
+                                depth,
+                                at,
+                            ),
                             None => Vec::new(),
                         },
                         None => Vec::new(),
@@ -3583,11 +3594,21 @@ fn match_premise_admitted(
         // that binding (fail-closed).
         if let Some(op) = collect_op(&pat[1]) {
             let in_backward = path.in_backward(bw);
+            // Shallow substitution keeps inline formulae intact. Keep the two
+            // clause positions separate, including when one arrives via a variable.
+            let mut written = match &pat[0] {
+                Term::List(ms) => [ms.first(), ms.get(1)],
+                _ => [None; 2],
+            }
+            .map(|slot| match slot {
+                Some(Term::Formula(ts)) => Some(Premise::new(ts)),
+                _ => None,
+            });
             let mut next = Vec::new();
             for b in bindings {
                 // Solutions of a `{ clause }` value under `seed`, against the
                 // applied scope (`None` ⇒ the clause is not a formula).
-                let solve = |clause: &Term, seed: &Binding, ci: u64| -> Option<Vec<Binding>> {
+                let mut solve = |clause: &Term, seed: &Binding, ci: u64| -> Option<Vec<Binding>> {
                     // The clause is matched AS IT STANDS, under `seed`. It is never
                     // pre-substituted: splicing a value in would put a stored formula into
                     // an inline clause position, where the matcher reads a formula as a
@@ -3615,6 +3636,7 @@ fn match_premise_admitted(
                                 match path.child(bw, ai as u64).and_then(|at| at.child(bw, ci)) {
                                     Some(at) => match_premise_seeded(
                                         atoms,
+                                        written[ci as usize].as_mut(),
                                         facts,
                                         seed,
                                         bw,
@@ -4167,6 +4189,7 @@ fn backward_prove(
                 .collect();
             for sol in match_premise_seeded(
                 &prem,
+                None,
                 facts,
                 &subst,
                 bw,
@@ -10936,6 +10959,51 @@ mod tests {
     }
 
     #[test]
+    fn scoped_joins_share_fixed_parts_across_outer_bindings() {
+        let text = "notice ".repeat(128);
+        let data = format!(
+            r#"@prefix : <urn:> .
+               :a :owner :x . :b :owner :y . :c :owner :x . :d :owner :y .
+               :r :contains <<( :x :notice "{text}"@en )>>, <<( :y :notice "{text}"@fr )>> ."#
+        );
+        let clause = format!(r#"{{ ?r :contains <<( ?org :notice "{text}"@en )>> }}"#);
+        let hits = "@prefix : <urn:> . :a :ok :x . :c :ok :x .";
+        let misses = "@prefix : <urn:> . :b :ok :y . :d :ok :y .";
+        let other = clause.replace("?r", "?other").replace("@en", "@fr");
+        for (scope, expected, hashes) in [
+            (format!("?scope log:includes {clause}"), hits, 3),
+            (format!("?scope log:notIncludes {clause}"), misses, 3),
+            (format!("?scope log:supports {clause}"), hits, 3),
+            (
+                format!("(:hit {clause} (:hit)) log:collectAllIn ?scope"),
+                hits,
+                3,
+            ),
+            (format!("({{}} {clause}) log:forAllIn ?scope"), hits, 3),
+            // No owner has both notices. Only a missing first match satisfies this.
+            (format!("({clause} {other}) log:forAllIn ?scope"), misses, 4),
+        ] {
+            let query = format!(
+                "@prefix : <urn:> . @prefix log: <{LOG}> .
+                 {{ ?d :owner ?org . {scope} }} => {{ ?d :ok ?org }} ."
+            );
+            // Four owners and two matches. Hash each stored and fixed text once.
+            check_join_probes(&data, &query, expected, 6, hashes);
+        }
+
+        // A clause supplied through a variable can change with each outer binding.
+        let data = "@prefix : <urn:> . :s :p :yes .
+                    :a :test { :s :p :yes } . :b :test { :s :p :no } .";
+        let query = format!(
+            "@prefix : <urn:> . @prefix log: <{LOG}> .
+             {{ ?d :test ?clause . (:hit ?clause (:hit)) log:collectAllIn ?scope }}
+             => {{ ?d :ok :yes }} ."
+        );
+        let expected = parser::parse("@prefix : <urn:> . :a :ok :yes .").unwrap();
+        assert_eq!(reason_n3_query_terms(data, &query).unwrap(), expected.facts);
+    }
+
+    #[test]
     fn compound_postings_reuse_fixed_parts_across_different_bindings() {
         let text = "agreement ".repeat(128);
         let literal = format!(r#""{text}"@en"#);
@@ -11131,6 +11199,61 @@ mod tests {
             }
         ));
         rows
+    }
+
+    #[test]
+    fn duplicate_facts_preserve_set_scan_order_at_capacity_boundaries() {
+        let mut facts = FactIndex::default();
+        let mut reference = FxHashSet::default();
+        let v = Term::Var("v".into());
+        for i in 0..128 {
+            let row = [
+                Term::Iri(format!("urn:s{i}")),
+                Term::Iri("urn:p".into()),
+                Term::Iri(format!("urn:o{i}")),
+            ];
+            // Insert individually, as the original fact set did, without preallocation.
+            for fact in [row.clone(), row] {
+                assert_eq!(facts.insert(fact.clone()).is_some(), reference.insert(fact));
+                assert_eq!(
+                    candidate_rows(&facts, (&v, &v, &v)),
+                    reference.iter().cloned().collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_facts_preserve_collect_all_list_matches() {
+        let first = "@prefix : <urn:> . :s0 :p :o0 . :s1 :p :o1 .";
+        let asserted = format!("{first} :s2 :p :o2 . :s0 :p :o0 .");
+        let derived = format!(
+            "{first} {{ :s0 :p :o0 }} => {{ :s2 :p :o2 }} .
+                     {{ :s1 :p :o1 }} => {{ :s2 :p :o2 }} ."
+        );
+        // Use the original set's traversal on this target, independent of FactIndex.
+        let mut reference = FxHashSet::default();
+        for fact in parser::parse(&asserted).unwrap().facts {
+            reference.insert(fact);
+        }
+        let objects = Term::List(reference.iter().map(|row| row[2].clone()).collect());
+        let mut list = String::new();
+        serialize::write_term(&objects, &mut list).unwrap();
+        let query = format!(
+            "@prefix : <urn:> . @prefix log: <{LOG}> .
+             {{ (?o {{ ?s ?p ?o }} {list}) log:collectAllIn ?scope }} => {{ :a :result true }} ."
+        );
+        let expected = parser::parse("@prefix : <urn:> . :a :result true .")
+            .unwrap()
+            .facts;
+        for data in [asserted, derived] {
+            assert_eq!(reason_n3_query_terms(&data, &query).unwrap(), expected);
+            let mut dict = Dict::new();
+            let ids = expected[0]
+                .each_ref()
+                .map(|t| intern(&mut dict, t).unwrap());
+            assert_eq!(reason_n3_query(&mut dict, &data, &query).unwrap(), [ids]);
+        }
     }
 
     #[test]
