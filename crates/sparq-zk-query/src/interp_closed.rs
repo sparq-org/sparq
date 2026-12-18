@@ -465,11 +465,7 @@ pub(crate) fn predicate_value<const RELEASED: bool>(
         Predicate::And(a, b) | Predicate::Or(a, b) => {
             let (a, ae) = predicate_value::<RELEASED>(a, index, vars, row, params, tables, plan)?;
             let (b, be) = predicate_value::<RELEASED>(b, index, vars, row, params, tables, plan)?;
-            if matches!(p, Predicate::And(..)) {
-                (a && b, (ae || be) && !(!a && !ae || !b && !be))
-            } else {
-                (a || b, (ae || be) && !(a && !ae || b && !be))
-            }
+            logical((a, ae), (b, be), matches!(p, Predicate::And(..)))
         }
     })
 }

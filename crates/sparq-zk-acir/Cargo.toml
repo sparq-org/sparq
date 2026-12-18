@@ -23,5 +23,7 @@ serde_json = "1"
 sha2 = { version = "0.10", features = ["compress"] }
 
 [dev-dependencies]
+sparq-core = { path = "../sparq-core", default-features = false }
+sparq-engine = { path = "../sparq-engine" }
 sparq-query-protocol = { path = "../sparq-query-protocol" }
 tempfile = "3"

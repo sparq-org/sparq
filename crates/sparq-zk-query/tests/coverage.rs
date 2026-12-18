@@ -516,7 +516,10 @@ fn order_lane_group_operand_controls() {
     let Some(gate) = support::gate("order_lane_group_operand_controls", &["nargo", "bb"]) else {
         return;
     };
-    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("operand-"));
+    execute_corpus_cases(|fixture| {
+        let id = fixture["id"].as_str().unwrap();
+        id.starts_with("operand-") || id == "aggregate-group-having"
+    });
     support::complete(gate);
 }
 

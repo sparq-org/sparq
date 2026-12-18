@@ -70,11 +70,7 @@ fn scalar<let L: u32, let D: u32, let G: u32, let M: u32>(
     let floating = (c.dt == DT_FLOAT) | (c.dt == DT_DOUBLE);
     let (is_numeric, number) = if floating | (decimal & (class != CLASS_NONE)) {
         let parts = crate::term_float::parts(text);
-        if floating {
-            numeric::ieee(parts, c.dt == DT_FLOAT, absolute, c.key_class, c.key)
-        } else {
-            numeric::exact(parts, absolute, minima)
-        }
+        numeric::parse(parts, floating, c.dt == DT_FLOAT, absolute, minima, c.key_class, c.key)
     } else { (false, numeric::empty()) };
     let rank: u8 = if !c.bound | (absolute & !is_numeric) { 0 } else if c.kind == 2 { 1 }
         else if c.kind == 1 { 2 } else if is_numeric { 3 }
@@ -360,4 +356,42 @@ fn order_profile_time_boundaries() {
     let first = "-292277022657-01-28T00:00:00Z".as_bytes();
     let next = crate::term_key::timeline(BoundedVec::<u8, 64>::from_array(first), false, false);
     assert(next.valid & (next.seconds == 55808));
+}
+
+fn joined_numbers(second: u32) {
+    let dt = "http://www.w3.org/2001/XMLSchema#integer".as_bytes();
+    let raw = |digit: u8| {
+        let mut bytes = [0; 65];
+        bytes[0] = digit;
+        test_opening(bytes, 1, dt, crate::suite_constants::DT_INTEGER)
+    };
+    let a = raw(49);
+    let b = raw(50);
+    let one = table_cell(crate::suite_entry::open_bounded_cell(a, 0));
+    let two = table_cell(crate::suite_entry::open_bounded_cell(b, 0));
+    let source = Table { len: 2, rows: [[one], [two]] };
+    let joined = Table { len: 3, rows: [[one], [one], [two], [unbound()]] };
+    let pairs = [[0,0], [1,second], [2,1], [0,0]];
+    let data = crate::ops_group_exact::read_joined(source, 0, [a,b], joined, 0, pairs, 1);
+    assert_eq(data.valid, [true, true, true, false]);
+    assert_eq(data.values[0].magnitude + data.values[1].magnitude + data.values[2].magnitude, 4);
+}
+
+#[test]
+fn order_review_joined_operands_preserve_multiplicity() { joined_numbers(0); }
+#[test(should_fail_with = "numeric join index")]
+fn order_review_joined_operand_index() { joined_numbers(2); }
+#[test(should_fail_with = "numeric join operand")]
+fn order_review_joined_operand_substitution() { joined_numbers(1); }
+
+#[test]
+fn order_review_extreme_exponents_and_invalid_ieee() {
+    let dt = "http://www.w3.org/2001/XMLSchema#double".as_bytes();
+    let (huge, _) = typed("1E+99999".as_bytes(), dt, DT_DOUBLE, false);
+    let (tiny, _) = typed("-1e-9999".as_bytes(), dt, DT_DOUBLE, false);
+    let (one, _) = typed("1.0e+000".as_bytes(), dt, DT_DOUBLE, false);
+    let (bad, _) = typed("-1E++020".as_bytes(), dt, DT_DOUBLE, false);
+    assert((huge.rank == 3) & (tiny.rank == 3) & (one.rank == 3) & (bad.rank == 9));
+    assert(numeric::compare(tiny.number, one.number).0);
+    assert(numeric::compare(one.number, huge.number).0);
 }

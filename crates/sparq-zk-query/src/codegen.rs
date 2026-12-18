@@ -38,7 +38,7 @@ pub fn generate_enveloped(plan: &Plan) -> Result<Package, Error> {
 /// Emission state shared by the main program and closed operators.
 struct Wiring<'a> {
     plan: &'a Plan,
-    widths: &'a [usize],
+    widths: &'a [crate::plan_reads::ReadShape],
     mode: GenerationMode,
     inputs: String,
     /// Complete dataset before selecting the default graph.
@@ -61,7 +61,7 @@ impl Wiring<'_> {
 }
 
 fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
-    plan.check_path_capacity()?;
+    plan.check_final_shape()?;
     let authenticated = mode != GenerationMode::Operator;
     let canonical_envelope = mode == GenerationMode::CanonicalEnvelope;
     let fixture_issuers = crate::credential_graphs::is_profile(plan);
@@ -226,9 +226,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             )
             .unwrap();
         }
-        if authenticated && plan.text_filter(&node.operator).is_none() {
+        if authenticated && reads[i].text.is_none() {
             if let Operator::Filter(input, expr) = &node.operator {
-                let lexical = reads[i];
+                let lexical = reads[i].widths[0];
                 let columns = read_columns(expr, &plan.nodes[*input as usize].output.variables);
                 if !columns.is_empty() {
                     writeln!(inputs, "    reads_{i}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",
@@ -382,7 +382,6 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     } else {
         "core::ops_closed_common"
     };
-    let (datatype, language) = plan.read_metadata();
     for (i, node) in plan.nodes.iter().enumerate() {
         let schema = &node.output.variables;
         let columns = |id: NodeId| -> String {
@@ -398,22 +397,16 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     .to_string()
             }))
         };
-        let text = plan.text_filter(&node.operator);
+        let [read, datatype, language] = reads[i].widths;
         match &node.operator {
-            _ if text.is_some() => {
-                let site = text.unwrap();
-                let n = plan.nodes[site.input as usize].output.capacity;
-                let ty = format!(
-                    "core::suite_entry::BoundedTermOpening<{}, {datatype}, {language}>",
-                    reads[i]
+            _ if reads[i].text.is_some() => {
+                closed::text_filter(
+                    reads[i].text.as_ref().unwrap(),
+                    i,
+                    &mut wiring,
+                    &term_ids,
+                    &mut source,
                 );
-                writeln!(
-                    wiring.inputs,
-                    "    reference_{i}: {ty},\n    texts_{i}: [{ty}; {n}],"
-                )
-                .unwrap();
-                writeln!(source, "    core::ops_concat::string_filter(t{}, {}, {}, {}, {}, reference_{i}, texts_{i}, t{i});",
-                    site.input, site.column, term(site.parameter), site.descending, site.inclusive).unwrap();
             }
             Operator::Closed(op) => closed::generate(op, i, &mut wiring, &term_ids, &mut source)?,
             Operator::Unit => writeln!(source, "    ops_core::unit(t{i});").unwrap(),
@@ -451,7 +444,6 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 let src = &plan.nodes[*input as usize].output;
                 let n = src.capacity;
                 let width = src.abi_width();
-                let read = reads[i];
                 writeln!(wiring.inputs, "    permutation_{i}: [u32; {n}],").unwrap();
                 writeln!(wiring.inputs, "    keys_{i}: [[core::suite_entry::BoundedTermOpening<{read}, {datatype}, {language}>; {}]; {n}],", keys.len()).unwrap();
                 let specs =
@@ -595,7 +587,6 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 } else {
                     format!("t{input}")
                 };
-                let read = reads[i];
                 let keys = array(keys.iter().map(usize::to_string));
                 let sep = array(separator.bytes().map(|byte| byte.to_string()));
                 let inline = src.concat_bindings().is_some();

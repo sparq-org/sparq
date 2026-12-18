@@ -3,8 +3,9 @@
 //! Groups use RDF term identity, including blank-node credential scope, and
 //! cover the whole supplied table. Expression errors are an explicit input
 //! lane; the plan integration must wire it from checked expression outputs.
-//! Exact sums reserve one scaled u128 per member and one u32 for the count.
-//! The full aggregate therefore fits in 160 bits, including either sign.
+//! Generated plans consume checked lexical operands with the engine's
+//! signed decimal mantissa and scale. Key-only callers use the same
+//! magnitude bound on the part representable by a comparison key.
 //! GROUP_CONCAT has a separate, lexical operator.
 
 use crate::interp::{row_key, Cell, EncodeTerm, Row, Table, Word};
@@ -163,7 +164,8 @@ fn numeric(key: Fr, decimal: bool, codec: &impl NumericCodec) -> Result<Cell, Er
 }
 
 fn numeric_key(c: Cell, types: NumericTypes) -> Result<Option<Fr>, Error> {
-    if c.kind != 3 || c.key_class != 1 || ![types.integer_dt, types.decimal_dt].contains(&c.dt) {
+    let integer = c.dt == types.integer_dt || sparq_core::is_integer_datatype(c.opening.parts()[1]);
+    if c.kind != 3 || c.key_class != 1 || !(integer || c.dt == types.decimal_dt) {
         return Ok(None);
     }
     if c.key[..2] != [0; 2] {
@@ -171,11 +173,12 @@ fn numeric_key(c: Cell, types: NumericTypes) -> Result<Option<Fr>, Error> {
     }
     let n = field(c.key) - field(offset());
     let magnitude = field_to_be_bytes_32(&if c.key < offset() { -n } else { n });
-    if magnitude[..16] != [0; 16] {
-        return Ok(None);
-    }
-    if c.dt == types.integer_dt && div_small(magnitude, SCALE).1 != 0 {
+    if integer && div_small(magnitude, SCALE).1 != 0 {
         return Err(Error::Invalid("aggregate integer key is fractional".into()));
+    }
+    let lexical = key_lexical(c.key, !integer)?;
+    if sparq_substrate::numeric::Dec::parse(&lexical).is_none() {
+        return Ok(None);
     }
     Ok(Some(n))
 }
@@ -198,6 +201,8 @@ fn same_group(a: &[Cell], b: &[Cell], columns: &[usize]) -> bool {
     columns.iter().all(|&c| a[c].same_term(b[c]))
 }
 
+pub(crate) type OpenedTotal = fn(&[Cell], bool) -> Result<Cell, Error>;
+
 fn aggregate(
     input: &Table,
     members: &[usize],
@@ -205,6 +210,7 @@ fn aggregate(
     index: usize,
     spec: Aggregate,
     codec: &impl NumericCodec,
+    opened_total: Option<OpenedTotal>,
 ) -> Result<Cell, Error> {
     use AggregateKind as K;
     let value = |i: usize| spec.column.map_or(Cell::default(), |c| input.rows[i][c]);
@@ -244,17 +250,18 @@ fn aggregate(
         );
     }
     if matches!(spec.kind, K::Sum | K::Avg) {
-        let mut sum = Fr::from(0);
-        let mut error = selected.iter().any(|&i| errors[i][index]);
-        for &c in &vals {
-            if let Some(value) = numeric_key(c, codec.types())? {
-                sum += value;
-            } else {
-                error = true;
-            }
-        }
-        if error {
+        if selected.iter().any(|&i| errors[i][index]) {
             return Ok(Cell::default());
+        }
+        if let Some(total) = opened_total {
+            return total(&vals, spec.kind == K::Avg);
+        }
+        let mut sum = Fr::from(0);
+        for &c in &vals {
+            let Some(value) = numeric_key(c, codec.types())? else {
+                return Ok(Cell::default());
+            };
+            sum += value;
         }
         // An empty bag of bound values has SUM = AVG = integer zero.
         let decimal = spec.kind == K::Avg && !vals.is_empty()
@@ -262,7 +269,13 @@ fn aggregate(
         if spec.kind == K::Avg && !vals.is_empty() {
             sum = average(sum, vals.len() as u64);
         }
-        return numeric(field(offset()) + sum, decimal, codec);
+        let key = field(offset()) + sum;
+        if sparq_substrate::numeric::Dec::parse(&key_lexical(field_to_be_bytes_32(&key), decimal)?)
+            .is_none()
+        {
+            return Ok(Cell::default());
+        }
+        return numeric(key, decimal, codec);
     }
     if matches!(spec.kind, K::Min | K::Max) {
         for &v in &vals {
@@ -317,6 +330,16 @@ pub fn group(
     errors: &[Vec<bool>],
     spec: &GroupSpec,
     codec: &impl NumericCodec,
+) -> Result<Table, Error> {
+    group_with(input, errors, spec, codec, None)
+}
+
+pub(crate) fn group_with(
+    input: &Table,
+    errors: &[Vec<bool>],
+    spec: &GroupSpec,
+    codec: &impl NumericCodec,
+    opened_total: Option<OpenedTotal>,
 ) -> Result<Table, Error> {
     use AggregateKind as K;
     let width = spec.input_width;
@@ -373,7 +396,15 @@ pub fn group(
             .map(|&c| input.rows[members[0]][c])
             .collect();
         for (m, &agg) in spec.aggregates.iter().enumerate() {
-            row.push(aggregate(input, &members, errors, m, agg, codec)?);
+            row.push(aggregate(
+                input,
+                &members,
+                errors,
+                m,
+                agg,
+                codec,
+                opened_total,
+            )?);
         }
         if spec
             .having

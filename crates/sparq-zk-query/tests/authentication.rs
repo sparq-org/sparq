@@ -770,6 +770,15 @@ fn issuer_ask_witness(
     rows_per_table: u32,
     expected: bool,
 ) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
+    issuer_witness(query, source, rows_per_table, Some(expected))
+}
+
+fn issuer_witness(
+    query: &str,
+    source: &str,
+    rows_per_table: u32,
+    expected: Option<bool>,
+) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
     use sparq_zk_query::{
         credential::assemble_issuer_dataset,
         interp::{evaluate_dataset, ResultValue},
@@ -778,12 +787,6 @@ fn issuer_ask_witness(
 
     let data = [authenticated::canonical_sign(source, 0)];
     let graph = issuer_graph(&data[0].credential.document);
-    fixture_support::assert_engine_on_graph(
-        query,
-        &graph,
-        &ResultValue::Ask(expected),
-        &SuiteEncoder,
-    );
     let plan = lower(
         query,
         Bounds {
@@ -795,8 +798,15 @@ fn issuer_ask_witness(
     let digest = [7; 32];
     let policy = authenticated::canonical_policy();
     let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest)?;
-    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
-    assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+    let mut trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
+    if let Some(expected) = expected {
+        assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+        fixture_support::assert_engine_on_graph(query, &graph, &trace.result, &SuiteEncoder);
+    } else {
+        let (_, terms) = fixture_support::dataset(&data[0].credential.document);
+        let answer = trace.release(&plan, &terms, &SuiteEncoder)?;
+        fixture_support::assert_engine_sequence_on_graph(query, &graph, &answer);
+    }
 
     let input = prover_toml_enveloped(
         &plan,
@@ -811,6 +821,111 @@ fn issuer_ask_witness(
         },
     )?;
     Ok((plan, input))
+}
+
+const ISSUER_PREFIX: &str = "PREFIX vcq: <https://w3id.org/sparq/vcq#>";
+
+#[test]
+fn synthetic_subjects_are_rejected_before_ordering() {
+    for body in [
+        "GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?issuer }",
+        "GRAPH ?view { ?g ?predicate ?issuer }",
+        "GRAPH vcq:verifiedIssuers { OPTIONAL { ?g ?p ?issuer } }",
+        "GRAPH vcq:verifiedIssuers { ?issuer ^vcq:verifiedIssuer+ ?g }",
+        "GRAPH vcq:verifiedIssuers { ?g !<urn:excluded> ?issuer }",
+        "GRAPH vcq:verifiedIssuers { ?issuer <urn:absent>* ?g }",
+    ] {
+        for (key, bind) in [("?g", ""), ("?k", "BIND(?g AS ?k)")] {
+            let query = format!(
+                "{ISSUER_PREFIX} SELECT ?issuer {{ {body} {bind} }} ORDER BY {key} LIMIT 1"
+            );
+            assert!(
+                matches!(issuer_witness(&query, OUTSIDE, 4, None),
+                    Err(sparq_zk_query::Error::Unsupported(reason)) if reason == "graph name as lexical operand"
+                ),
+                "{query}"
+            );
+        }
+    }
+}
+
+fn issuer_lexical_queries() -> [&'static str; 6] {
+    [
+        "SELECT ?issuer { GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?issuer } } ORDER BY ?issuer LIMIT 1",
+        "SELECT (GROUP_CONCAT(?g) AS ?s) { GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?issuer } }",
+        "SELECT (GROUP_CONCAT(?k) AS ?s) { GRAPH vcq:verifiedIssuers { ?g ?p ?issuer } BIND(?g AS ?k) }",
+        "SELECT (GROUP_CONCAT(?g) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } }",
+        "SELECT (GROUP_CONCAT(?k) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } BIND(?g AS ?k) }",
+        "SELECT (GROUP_CONCAT(?k) AS ?s) { { SELECT (?g AS ?k) { GRAPH ?g { ?s1 <urn:p> ?o } } } }",
+    ]
+}
+
+fn issuer_lexical_inputs() -> impl Iterator<Item = (sparq_zk_query::plan::Plan, String)> {
+    issuer_lexical_queries()
+        .map(|query| {
+            let full = format!("{ISSUER_PREFIX} {query}");
+            let (plan, input) =
+                issuer_witness(&full, OUTSIDE, 4, None).unwrap_or_else(|e| panic!("{full}: {e}"));
+            let parsed = parse(&input);
+            if query.contains("GROUP_CONCAT") {
+                let members = parsed
+                    .iter()
+                    .find(|(k, _)| k.starts_with("members_"))
+                    .unwrap();
+                assert_eq!(members.1[0]["bound"], false, "{query}");
+                assert_eq!(members.1[0]["lexical_len"], 0);
+            } else {
+                let keys = parsed.iter().find(|(k, _)| k.starts_with("keys_")).unwrap();
+                assert_eq!(keys.1[0][0]["lexical_len"], "urn:issuer".len());
+            }
+            (plan, input)
+        })
+        .into_iter()
+}
+
+#[test]
+fn issuer_lexical_inputs_follow_the_engine() {
+    assert_eq!(
+        issuer_lexical_inputs().count(),
+        issuer_lexical_queries().len()
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn signed_issuer_lexical_inputs_and_unused_blank_reads() {
+    let Some(gate) = support::gate(
+        "signed_issuer_lexical_inputs_and_unused_blank_reads",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    for (plan, input) in issuer_lexical_inputs() {
+        let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+        let workspace = fixture_support::Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        driver.execute(&input, "issuer_lexical").unwrap();
+        let mut changed = parse(&input);
+        let reason =
+            if let Some((_, reads)) = changed.iter_mut().find(|(k, _)| k.starts_with("members_")) {
+                reads[0]["lexical_len"] = json!(1);
+                "non-zero padding"
+            } else {
+                let keys = changed
+                    .iter_mut()
+                    .find(|(k, _)| k.starts_with("keys_"))
+                    .unwrap();
+                keys.1[0][0]["lexical"][0] = json!(120);
+                "sequence lexical opening"
+            };
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&changed),
+            "changed_issuer",
+            reason,
+        );
+    }
+    support::complete(gate);
 }
 
 const OUTSIDE: &str = "<urn:a> <urn:p> <urn:yes> .";
@@ -2557,7 +2672,19 @@ fn wide_order_witness_opens_four_full_signed_credentials() {
 
 fn signed_concat_input(query: &str, part: &str) -> (sparq_zk_query::plan::Plan, String) {
     let rdf = format!("<urn:a> <urn:p> \"{part}\" .\n<urn:b> <urn:p> \"{part}\" .\n");
-    let credentials = [authenticated::sign(&rdf, 0)];
+    signed_pair_input(query, &rdf, sparq_zk_query::capacity::OpeningProfile::Solid)
+}
+
+fn signed_numeric_input(query: &str, rdf: &str) -> (sparq_zk_query::plan::Plan, String) {
+    signed_pair_input(query, rdf, sparq_zk_query::capacity::OpeningProfile::Wide)
+}
+
+fn signed_pair_input(
+    query: &str,
+    rdf: &str,
+    profile: sparq_zk_query::capacity::OpeningProfile,
+) -> (sparq_zk_query::plan::Plan, String) {
+    let credentials = [authenticated::sign(rdf, 0)];
     let plan = lower(
         query,
         Bounds {
@@ -2566,12 +2693,13 @@ fn signed_concat_input(query: &str, part: &str) -> (sparq_zk_query::plan::Plan, 
             rows_per_table: 2,
         },
     )
-    .unwrap();
-    let cells = [credentials[0].cells(0).unwrap()];
+    .unwrap()
+    .with_opening_profile(profile);
+    let cells = [credentials[0].cells_with_profile(0, profile).unwrap()];
     let mut trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
-    let (_, terms) = fixture_support::dataset(&rdf);
+    let (_, terms) = fixture_support::dataset(rdf);
     let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
-    fixture_support::assert_engine_sequence(query, &rdf, &answer);
+    fixture_support::assert_engine_sequence(query, rdf, &answer);
     let witness = prover_toml_authenticated(
         &plan,
         &credentials,
@@ -2584,22 +2712,58 @@ fn signed_concat_input(query: &str, part: &str) -> (sparq_zk_query::plan::Plan, 
     (plan, witness)
 }
 
+fn concat_predicates() -> Vec<String> {
+    let threshold = format!("{} {}c", "b".repeat(40), "b".repeat(39));
+    vec![
+        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
+            FILTER (?s < "z") }"#
+            .into(),
+        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
+            HAVING ("z" > GROUP_CONCAT(?p))"#
+            .into(),
+        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
+            FILTER (?s > "a" && ?s < "z") }"#
+            .into(),
+        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
+            HAVING (GROUP_CONCAT(?p) > "a" && GROUP_CONCAT(?p) < "z" && COUNT(?p) = 2)"#
+            .into(),
+        format!(
+            r#"SELECT (GROUP_CONCAT(?p) AS ?s)
+            {{ ?x <urn:p> ?p VALUES ?m {{ "{threshold}" }} }}
+            HAVING (GROUP_CONCAT(?p) < SAMPLE(?m))"#
+        ),
+        // On the second input the first disjunct errors and the second
+        // is false, so the FILTER must reject the row even under NOT.
+        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
+            VALUES ?m { <urn:wrong-type> } FILTER (!(?s < ?m) || ?s < "z") }"#
+            .into(),
+    ]
+}
+
 #[test]
 fn recovered_concat_literals_feed_compound_predicates() {
-    for query in [
-        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
-            FILTER (?s > "a" && ?s < "z") }"#,
-        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
-            HAVING (GROUP_CONCAT(?p) > "a" && GROUP_CONCAT(?p) < "z")"#,
-    ] {
-        let (_, witness) = signed_concat_input(query, "abc");
-        let parsed = parse(&witness);
-        assert!(
-            parsed
+    for query in &concat_predicates() {
+        for part in ["abc".to_owned(), "b".repeat(40), "z".repeat(40)] {
+            let (_, witness) = signed_concat_input(query, &part);
+            let parsed = parse(&witness);
+            let reads: Vec<_> = parsed
                 .iter()
-                .any(|(k, v)| { k.contains("reads_") && v[0][0]["lexical_len"] == 7 }),
-            "{query}"
-        );
+                .filter(|(k, _)| k.starts_with("texts_"))
+                .collect();
+            assert!(
+                reads
+                    .iter()
+                    .any(|(_, v)| v[0]["lexical_len"] == 2 * part.len() + 1),
+                "{query}"
+            );
+            // Repeated uses of ?s share one opening. Only a second variable
+            // adds another private spelling, and COUNT stays on its own lane.
+            assert_eq!(
+                reads.len(),
+                if query.contains("?m") { 2 } else { 1 },
+                "{query}"
+            );
+        }
     }
 }
 
@@ -2610,33 +2774,209 @@ fn signed_concat_feeds_filter_and_having() {
     else {
         return;
     };
-    for query in [
-        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
-            FILTER (?s < "z") }"#,
-        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
-            HAVING ("z" > GROUP_CONCAT(?p))"#,
-    ] {
+    for query in &concat_predicates() {
         let (plan, input) = signed_concat_input(query, &"b".repeat(40));
         let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
         let workspace = fixture_support::Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
-        driver.execute(&input, "kept").unwrap();
-        let mut changed = parse(&input);
-        let read = changed
-            .iter_mut()
-            .find(|(k, _)| k.starts_with("texts_"))
-            .unwrap()
-            .1;
-        assert_eq!(read[0]["lexical_len"], 81);
-        read[0]["lexical"][80] = json!(99);
-        fixture_support::assert_execution_refused(
-            &driver,
-            &render(&changed),
-            "changed_concat",
-            "sequence lexical opening",
-        );
+        driver
+            .execute(&input, "kept")
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let parsed = parse(&input);
+        let mut checked = 0;
+        for (key, value) in &parsed {
+            if key.starts_with("texts_") && value[0]["lexical_len"] == 81 {
+                let mut changed = parsed.clone();
+                changed[key][0]["lexical"][80] = json!(120);
+                fixture_support::assert_execution_refused(
+                    &driver,
+                    &render(&changed),
+                    "changed_concat",
+                    "sequence lexical opening",
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, if query.contains("SAMPLE") { 2 } else { 1 });
         let (_, rejected) = signed_concat_input(query, &"z".repeat(40));
         driver.execute(&rejected, "dropped").unwrap();
+    }
+    support::complete(gate);
+}
+
+fn numeric_pair(x: &str, tx: &str, y: &str, ty: &str) -> String {
+    let typed =
+        |value: &str, dt: &str| format!(r#""{value}"^^<http://www.w3.org/2001/XMLSchema#{dt}>"#);
+    format!(
+        "<urn:a> <urn:p> {} .\n<urn:b> <urn:p> {} .\n",
+        typed(x, tx),
+        typed(y, ty)
+    )
+}
+
+const EXACT_SUM: &str = "SELECT (SUM(DISTINCT ?v) AS ?s) (AVG(?v) AS ?a) WHERE { ?x <urn:p> ?v }";
+
+#[test]
+fn numeric_operand_openings_cover_integer_subtypes() {
+    for dt in [
+        "integer",
+        "nonPositiveInteger",
+        "negativeInteger",
+        "long",
+        "int",
+        "short",
+        "byte",
+        "nonNegativeInteger",
+        "unsignedLong",
+        "unsignedInt",
+        "unsignedShort",
+        "unsignedByte",
+        "positiveInteger",
+    ] {
+        let x = if matches!(dt, "nonPositiveInteger" | "negativeInteger") {
+            "-2"
+        } else {
+            "2"
+        };
+        let (_, witness) = signed_numeric_input(
+            EXACT_SUM,
+            &numeric_pair(x, dt, "0.0000000000000000007", "decimal"),
+        );
+        assert_eq!(
+            parse(&witness)
+                .keys()
+                .filter(|key| key.starts_with("numbers_"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn signed_totals_preserve_scale_and_integer_range() {
+    let Some(gate) = support::gate(
+        "signed_totals_preserve_scale_and_integer_range",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let (plan, input) = signed_numeric_input(
+        EXACT_SUM,
+        &numeric_pair("2", "int", "0.0000000000000000007", "decimal"),
+    );
+    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    driver.execute(&input, "exact").unwrap();
+    let mut parsed = parse(&input);
+    let operands = parsed
+        .iter_mut()
+        .find(|(k, _)| k.starts_with("numbers_"))
+        .unwrap()
+        .1;
+    let tiny = operands
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|v| v["lexical_len"] == 21)
+        .unwrap();
+    tiny["lexical"][20] = json!(56);
+    fixture_support::assert_execution_refused(
+        &driver,
+        &render(&parsed),
+        "changed_number",
+        "sequence lexical opening",
+    );
+    for (name, rdf) in [
+        (
+            "invalid",
+            numeric_pair("128", "byte", "1", "positiveInteger"),
+        ),
+        (
+            "duplicate",
+            numeric_pair(
+                "340282366920938463464",
+                "integer",
+                "340282366920938463464",
+                "integer",
+            ),
+        ),
+        (
+            "negative",
+            numeric_pair("-7", "negativeInteger", "4", "unsignedInt"),
+        ),
+    ] {
+        let (_, input) = signed_numeric_input(EXACT_SUM, &rdf);
+        driver.execute(&input, name).unwrap();
+    }
+    let sum = "SELECT (SUM(?v) AS ?s) { ?x <urn:p> ?v }";
+    let plan = lower(sum, plan.bounds())
+        .unwrap()
+        .with_opening_profile(plan.opening_profile());
+    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    for (name, value, datatype) in [
+        ("min", i128::MIN.to_string(), "integer"),
+        ("max", i128::MAX.to_string(), "integer"),
+        ("full_width", format!(".{}1", "0".repeat(254)), "decimal"),
+    ] {
+        let rdf = numeric_pair(&value, datatype, "0", "integer");
+        let (_, input) = signed_numeric_input(sum, &rdf);
+        driver.execute(&input, name).unwrap();
+    }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn signed_joined_numeric_operands_preserve_occurrences() {
+    let Some(gate) = support::gate(
+        "signed_joined_numeric_operands_preserve_occurrences",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let rdf = numeric_pair("2", "integer", "3", "integer");
+    for (query, columns, slots) in [
+        (
+            "SELECT (SUM(?v) AS ?s) (SUM(?w) AS ?t) {
+                ?x <urn:p> ?v . ?y <urn:p> ?w
+            }",
+            2,
+            2,
+        ),
+        (
+            "SELECT (SUM(?v) AS ?s) { VALUES ?v { UNDEF 2 } ?x <urn:p> ?v }",
+            1,
+            4,
+        ),
+    ] {
+        let (plan, input) =
+            signed_pair_input(query, &rdf, sparq_zk_query::capacity::OpeningProfile::Solid);
+        let parsed = parse(&input);
+        assert!(parsed.keys().any(|key| key.starts_with("closed_pairs_")));
+        let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+        let workspace = fixture_support::Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        driver.execute(&input, "joined").unwrap();
+        let mut checked = 0;
+        for (key, reads) in &parsed {
+            if key.starts_with("numbers_") {
+                assert_eq!(reads.as_array().unwrap().len(), slots);
+                let mut changed = parsed.clone();
+                changed[key][0]["lexical"][0] = json!(55);
+                fixture_support::assert_execution_refused(
+                    &driver,
+                    &render(&changed),
+                    "changed_source",
+                    "sequence lexical opening",
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, columns);
     }
     support::complete(gate);
 }

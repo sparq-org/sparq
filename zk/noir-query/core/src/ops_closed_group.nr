@@ -4,6 +4,7 @@
 
 use crate::table::{TermCell, Table, unbound, same_term, same_row,
     row_less, check_table, check_cell, equal_row};
+use crate::ops_group_exact as exact;
 use crate::ops_closed_order::{term_relation, check_order_cell};
 
 // The shared comparison-key class uses signed, scaled offset form.
@@ -23,19 +24,36 @@ fn same_group<let V: u32, let G: u32>(a: [TermCell; V], b: [TermCell; V], column
     same
 }
 
-// Each member contributes a signed scaled magnitude below 2^128.
-// A table has fewer than 2^32 rows, so every partial sum has magnitude
-// below 2^160. Neither the signed sum nor its offset encoding wraps.
+// Key-only callers carry at most 18 fractional digits. Remove
+// insignificant fractional zeros before testing the signed Dec limit.
+// A scaled member is below 2^187, so a u32 count keeps sums below
+// 2^219 and the comparison-key offset never wraps.
+fn fits_decimal(magnitude: Field, negative: bool) -> (bool, Field) {
+    let (_, fraction) = crate::expr_arith::divmod(magnitude, SCALE);
+    let mut digits = fraction as u64;
+    let mut maximum: Field = 0x7fffffffffffffffffffffffffffffff + negative as Field;
+    let mut trailing = true;
+    for _ in 0..18 {
+        trailing = trailing & (digits % 10 == 0);
+        if trailing { maximum = maximum * 10; }
+        digits = digits / 10;
+    }
+    (!maximum.lt(magnitude), fraction)
+}
+
 fn numeric_key(c: TermCell, types: NumericTypes) -> (Field, bool) {
-    let integer = c.dt == types.integer_dt;
-    let exact = (c.kind == 3) & (c.key_class == 1) & (integer | (c.dt == types.decimal_dt));
-    let key = if exact { c.key } else { OFFSET };
+    let integer = (c.dt == types.integer_dt) | crate::term_key::integer_datatype(c.dt);
+    let eligible = (c.kind == 3) & (c.key_class == 1) & (integer | (c.dt == types.decimal_dt));
+    let key = if eligible { c.key } else { OFFSET };
     key.assert_max_bit_size::<240>();
-    let magnitude = if key.lt(OFFSET) { OFFSET - key } else { key - OFFSET };
-    let fits = magnitude.lt(0x100000000000000000000000000000000);
-    let active = exact & fits;
+    let negative = key.lt(OFFSET);
+    let magnitude = if negative { OFFSET - key } else { key - OFFSET };
+    let bounded = magnitude.lt(0x80000000000000000000000000000000 * SCALE + 1);
+    let safe = if bounded { magnitude } else { 0 };
+    let (fits, fraction) = fits_decimal(safe, negative);
+    let active = eligible & bounded & fits;
     if active & integer {
-        assert((magnitude as u128) % (SCALE as u128) == 0, "aggregate integer key is fractional");
+        assert(fraction == 0, "aggregate integer key is fractional");
     }
     (if active { key - OFFSET } else { 0 }, !active)
 }
@@ -59,17 +77,19 @@ fn numeric<Env>(key: Field, decimal: bool, types: NumericTypes, encode: fn[Env](
     c
 }
 
-struct Prepared<let A: u32> {
+struct Prepared<let A: u32, let L: u32> {
+    exact: exact::Column<A, L>,
     values: [TermCell; A], selected: [bool; A], numbers: [Field; A],
     errors: [bool; A], extremum: [bool; A],
 }
 
-fn aggregate<Env, let A: u32>(
-    members: [bool; A], data: Prepared<A>, spec: Aggregate, types: NumericTypes,
+fn aggregate<Env, let A: u32, let L: u32>(
+    members: [bool; A], data: Prepared<A, L>, spec: Aggregate, types: NumericTypes,
     encode: fn[Env](Field, bool) -> TermCell,
 ) -> TermCell {
     let mut count: u32 = 0;
     let mut sum: Field = 0;
+    let mut total = exact::integer(0);
     let mut decimal_input = false;
     let mut error = false;
     let mut chosen = unbound(); let mut found = false;
@@ -80,8 +100,14 @@ fn aggregate<Env, let A: u32>(
         count = count + (if spec.kind == 0 { selected } else { present }) as u32;
         if members[i] {
             if data.selected[i] & data.values[i].bound & ((spec.kind==2)|(spec.kind==5)) & !data.errors[i] {
-                sum = sum + data.numbers[i];
-                decimal_input=decimal_input | (data.values[i].dt==types.decimal_dt);
+                if data.exact.opened {
+                    let (next, overflow) = crate::ops_decimal::binary(total, data.exact.values[i], crate::expr_arith::ADD);
+                    total = if overflow { exact::integer(0) } else { next };
+                    error = error | overflow;
+                } else {
+                    sum = sum + data.numbers[i];
+                    decimal_input=decimal_input | (data.values[i].dt==types.decimal_dt);
+                }
             }
             error = error | data.errors[i];
         }
@@ -92,11 +118,22 @@ fn aggregate<Env, let A: u32>(
     let mut result = if (((spec.kind == 3) | (spec.kind == 4)) & !error) | (spec.kind == 6) { chosen } else { unbound() };
     if (spec.kind == 0) | (spec.kind == 1) { result = numeric(OFFSET + (count as Field) * SCALE, false, types, encode); }
     if ((spec.kind == 2) | (spec.kind == 5)) & !error {
-        let decimal = decimal_input | ((spec.kind == 5) & (count > 0));
-        if (spec.kind == 5) & (count > 0) {
-            sum = average(sum, count);
+        let mean = (spec.kind == 5) & (count > 0);
+        if data.exact.opened {
+            if mean {
+                let (next, overflow) = crate::ops_decimal::binary(total, exact::integer(count), crate::expr_arith::DIV);
+                total = next;
+                error = overflow;
+            }
+            if !error { result = exact::encode::<L>(total); }
+        } else {
+            if mean { sum = average(sum, count); }
+            let negative = (OFFSET + sum).lt(OFFSET);
+            let (fits, _) = fits_decimal(if negative { -sum } else { sum }, negative);
+            if fits {
+                result = numeric(OFFSET + sum, decimal_input | mean, types, encode);
+            }
         }
-        result = numeric(OFFSET + sum, decimal, types, encode);
     }
     result
 }
@@ -124,9 +161,9 @@ fn having_keeps<let W: u32>(row: [TermCell; W], having: Having) -> bool {
     keep
 }
 
-fn group_row<Env, let A: u32, let V: u32, let G: u32, let M: u32, let W: u32>(
+fn group_row<Env, let L: u32, let A: u32, let V: u32, let G: u32, let M: u32, let W: u32>(
     input: Table<A, V>, keys: [TermCell; G], columns: [u32; G], specs: [Aggregate; M],
-    prepared: [Prepared<A>; M], types: NumericTypes, encode: fn[Env](Field, bool) -> TermCell,
+    prepared: [Prepared<A, L>; M], types: NumericTypes, encode: fn[Env](Field, bool) -> TermCell,
 ) -> ([TermCell; W], bool) {
     let mut row = [unbound(); W];
     let mut members = [false; A]; let mut found = false;
@@ -150,6 +187,14 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
     errors: [[bool; M]; A], types: NumericTypes, having: Having,
     encode: fn[Env](Field, bool) -> TermCell,
 ) {
+    group_opened(input, out, columns, specs, errors, types, having, encode, [exact::empty::<A, 0>(); M]);
+}
+
+pub(crate) fn group_opened<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, let W: u32, let L: u32>(
+    input: Table<A, V>, out: Table<R, W>, columns: [u32; G], specs: [Aggregate; M],
+    errors: [[bool; M]; A], types: NumericTypes, having: Having,
+    encode: fn[Env](Field, bool) -> TermCell, numbers: [exact::Column<A, L>; M],
+) {
     std::static_assert(W == G + M, "group output shape");
     check_table(input);
     for c in columns { assert(c < V, "GROUP BY column"); }
@@ -170,13 +215,14 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
         assert(having.comparison <= 4, "HAVING comparison");
         check_cell(having.rhs);
     }
-    let mut prepared = [Prepared { values: [unbound(); A], selected: [false; A], numbers: [0; A],
+    let mut prepared = [Prepared { exact: exact::empty::<A, L>(), values: [unbound(); A], selected: [false; A], numbers: [0; A],
         errors: [false; A], extremum: [false; A] }; M];
     // Keep the pair loops in the plan's aggregate loop. Otherwise Noir
     // expands them in isolation before it knows the public kind and
     // DISTINCT flag, even for COUNT(*) with no operand.
     for m in 0..M {
         let mut data = prepared[m];
+        data.exact = numbers[m];
         let spec = specs[m];
         for i in 0..A { for v in 0..V {
             if v == spec.column { data.values[i] = input.rows[i][v]; }
@@ -196,9 +242,13 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
             // SUM and AVG. Extrema use the remaining bound values.
             data.errors[i] = data.selected[i] & errors[i][m] & ((spec.kind == 2) | (spec.kind == 5));
             if ((spec.kind == 2) | (spec.kind == 5)) & present {
-                let (value, invalid) = numeric_key(data.values[i], types);
-                data.numbers[i] = value;
-                data.errors[i] = invalid;
+                if data.exact.opened {
+                    data.errors[i] = !data.exact.valid[i];
+                } else {
+                    let (value, invalid) = numeric_key(data.values[i], types);
+                    data.numbers[i] = value;
+                    data.errors[i] = invalid;
+                }
             }
             if ((spec.kind == 3) | (spec.kind == 4)) & present { check_order_cell(data.values[i]); }
             data.extremum[i] = present;

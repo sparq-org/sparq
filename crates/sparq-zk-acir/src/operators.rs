@@ -1104,7 +1104,11 @@ impl Context<'_> {
                 continue;
             }
             self.reads.check(c, t, rows[i].live, self.plan)?;
-            error = c.or(error, c.and_not(take, t[0]));
+            // Unbound variables contribute no value. A failed expression
+            // invalidates SUM and AVG even if no other member was present.
+            if a.evaluated && matches!(a.kind, Kind::Sum | Kind::Avg) {
+                error = c.or(error, c.and_not(take, t[0]));
+            }
             take = c.mul(take, t[0]);
             require_class(
                 c,
@@ -1154,7 +1158,6 @@ impl Context<'_> {
             Kind::Avg => {
                 let empty = c.is(count, 0);
                 let present = c.not(empty);
-                error = c.mul(error, present);
                 // Empty AVG is integer zero. A nonempty exact decimal has
                 // a bounded scaled quotient. The product of this magnitude
                 // and a u32 count cannot wrap in the circuit field.

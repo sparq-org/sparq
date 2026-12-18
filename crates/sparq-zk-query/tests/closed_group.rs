@@ -524,30 +524,30 @@ fn failed_addition_is_an_error_even_with_other_bound_group_members() {
 #[test]
 fn out_of_range_members_leave_only_the_numeric_aggregate_unbound() {
     let n = "883423532389192164791648750371459257913741948437809479";
-    let term = |lexical: &str| {
-        Encoder
-            .encode(
-                &oxrdf::Literal::new_typed_literal(
-                    lexical,
-                    oxrdf::NamedNode::new("http://www.w3.org/2001/XMLSchema#integer").unwrap(),
-                )
-                .into(),
-            )
-            .unwrap()
-    };
-    let high = term(n);
-    let low = term(&format!("-{n}"));
     let codec = IntegerCodec::new(Encoder).unwrap();
     let mut s = spec(AggregateKind::Sum, false);
     s.columns.clear();
     s.aggregates.push(agg(AggregateKind::Avg, false));
     s.aggregates.push(agg(AggregateKind::Count, false));
-    for values in [vec![high, high], vec![high, high, low], vec![low]] {
-        let input = canonical(values.iter().map(|&c| vec![iri("urn:a"), c]).collect());
-        let row = &group(&input, &errors(&input, 3), &s, &codec).unwrap().rows[0];
+    for values in [format!("{n} {n}"), format!("{n} {n} -{n}"), format!("-{n}")] {
+        let pattern = format!("{{ VALUES ?x {{ {values} }} }}");
+        let input = canonical(
+            engine(
+                "",
+                &format!("SELECT (<urn:a> AS ?g) ?x {pattern}"),
+                &["g", "x"],
+            )
+            .rows,
+        );
+        let expected = engine(
+            "",
+            &format!("SELECT (SUM(?x) AS ?s) (AVG(?x) AS ?a) (COUNT(?x) AS ?n) {pattern}"),
+            &["s", "a", "n"],
+        );
         assert_eq!(
-            row,
-            &[Cell::default(), Cell::default(), int(values.len() as i64)]
+            group(&input, &errors(&input, 3), &s, &codec).unwrap(),
+            expected,
+            "{values}"
         );
     }
 }

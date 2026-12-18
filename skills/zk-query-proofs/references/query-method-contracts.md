@@ -724,16 +724,24 @@ mismatched input bucket to `with_row_bounds` returns a capacity error.
 These choices come from the receiver's stored profile, independently of
 private cardinalities.
 
-Refinement emits `ClosedOperator::Join` for wide joins. Its supplied-cell fixture
-uses `witness_closed::operator_prover_toml`, which includes private inverse maps
-and makes no credential-authentication claim. `evaluate_cells_for_request` keeps
+Refinement emits `ClosedOperator::Join` for wide joins. The supplied-cell
+fixture `witness::prover_toml` includes private inverse maps and makes
+no credential-authentication claim. The older name
+`witness_closed::operator_prover_toml` aliases the same function. `evaluate_cells_for_request` keeps
 credential boundaries and request-scoped graph names; use the witness digest.
 `evaluate_for_request` is the complete-credential fixture evaluator. Value-read
 relations check every active candidate, including rejected NOT EXISTS rows and
-non-minimum aggregate operands. Boolean BIND leaves errors unbound. SUM and AVG accumulate signed
-integer and decimal values with 18 fractional digits. The accumulator covers
-the sum of a scaled 128-bit magnitude for every possible input row.
-Larger operands produce an unbound numeric aggregate for that group.
+non-minimum aggregate operands. Boolean BIND leaves errors unbound.
+SUM and AVG share one checked lexical read per input column. A column
+unique to one input of an indexed join can use the smaller source table.
+The inverse map selects its value once per joined occurrence. A shared
+column uses the joined table because either side can supply it.
+Generated plans accept all XSD integer subtypes and preserve the decimal scale
+even beyond the comparison key's 18 fractional places. The engine's
+exact domain uses signed 64-bit integers and signed 128-bit decimal
+mantissas. Integer lexicals outside the first range can enter the second.
+A type error leaves that aggregate unbound. This exact accumulator also
+returns unbound for float, double and arithmetic requiring IEEE promotion.
 
 Arithmetic comparisons in FILTER and OPTIONAL accept exact integer and decimal
 keys. The built-in XSD integer subtypes promote to integer, including in
@@ -771,14 +779,14 @@ would exceed the node budget, public VALUES counts can bound the number
 of captures in GRAPH. Oversized plans refuse with `plan structure`.
 An independent subquery applies ORDER BY before OFFSET and LIMIT. Its outer
 consumer sees the selected multiset. A hidden key is opened privately against
-the whole input. Plan version 17 records five feature flags in order for
-private ordering, GROUP_CONCAT, path origins, complete member tables
-and evaluated aggregate operands.
-It records the scan list and multiplicities, then lexical width, datatype
-and language bounds. Only constants reachable at a lexical read affect
-these widths. Unextended versions 6 and 7 retain their previous encoding.
+the whole input. Plan version 17 records six feature flags in order for
+private ordering, GROUP_CONCAT, path origins, complete member tables,
+evaluated aggregate operands and exact numeric openings.
+It records the scan list and multiplicities, then a list of read sites.
+Each entry gives the consumer node index and its lexical, datatype and
+language bounds. Only constants reachable at that site affect its widths. Unextended versions 6 and 7 retain their previous encoding.
 For stored bytes use `plan.recognizes_shape(mode, bytes)` with the matching
-plan shape. This also recognizes legacy headers 10, 11, 15 and 16.
+plan shape. Only an exact match for that version and mode is accepted.
 The verifier still derives the current plan hash and uses the current key.
 The wide profile admits datatype IRIs of up to 256 bytes and language tags
 of up to 128 bytes. The request and public constants determine these widths.
@@ -803,17 +811,28 @@ visits direct inline VALUES in source order. For other inputs it checks a
 permutation sorted by the operand's UTF-8 bytes. Its DISTINCT test uses RDF
 identity and unbound arguments contribute neither text nor a separator.
 SPARQL leaves member order unspecified, so scan order in another evaluation
-can give a different concatenation.
+can give a different concatenation. A blank member makes the aggregate
+unbound. ORDER BY compares credential blank nodes by their raw labels.
+The released sequence or slice can reveal how hidden labels compare.
 The compiler follows ORDER BY and GROUP_CONCAT operands through aliases.
-A request-scoped graph name uses a dedicated encoding, so a lexical read of
-that column fails during lowering. Unrelated public constants do not widen
-private reads. Graph scans and scoped paths retain every match before a
+A request-scoped graph name uses a dedicated encoding, so ORDER BY on
+that column fails during lowering. This includes subjects from the
+verified-issuer graph, scoped scans and path endpoints. The issuer IRI
+itself has a normal lexical opening. GROUP_CONCAT requires empty padding
+in place of a blank member’s opening, including synthetic graph names.
+Unrelated public constants do not widen private reads. Graph scans and scoped paths retain every match before a
 slice, including matches in the issuer graph when the pattern admits it.
 
 COUNT(DISTINCT *) ignores query blank labels when comparing solutions.
 A variable absent from all solutions is an unbound group key or argument.
 On nonempty input this key produces a single group. COUNT of an absent
-variable is zero and GROUP_CONCAT of that variable returns the empty string. A later sort or concatenation reads the full string. For a
+variable is zero and GROUP_CONCAT of that variable returns the empty string.
+A later sort, concatenation or relational FILTER on the result reads the
+full string. The same applies to HAVING. When comparing two string columns
+the circuit checks both openings. An absent or incompatible operand gives
+an expression error, so a true alternative in an OR can still retain the row.
+Repeated references to a column in one condition share the same opening.
+For a
 group with at most N members, L bytes per member and S bytes per separator,
 the output needs at most `N * L + (N - 1) * S` bytes. The compiler propagates
 this bound through aliases and takes the larger width at a union. The request
@@ -837,6 +856,14 @@ even when the outer statement has only one Boolean slot.
 The compiler rejects bounds that overflow the row counter
 or cannot be rounded to a table bucket. The indexed join checks the source
 pair count against the counter width, so either input can exceed 32 rows.
+Let D be the maximum credential count times the maximum quad count per
+credential. A join can check at most D² candidate pairs. A private member
+bucket larger than both input buckets uses the indexed join. If a plain join
+would scan more than D² output slots across those pairs, the planner uses
+the indexed join. Matching its output to each row of a maximum-size result
+must also fit D². Larger requests fail with `join work` before evaluation.
+The compiler checks these limits and the lexical lengths again with the
+final opening profile and public table and credential bounds.
 Release checks numeric aggregate spellings against the result cell, including
 SUM and AVG values absent from the original graph.
 A fixed-start path can reach at most two endpoints per quad.
@@ -1010,8 +1037,10 @@ for both signed objects and value reads. Even an unread ill-typed literal can
 prevent opening the credential. Decimal reads count trailing fractional zeros.
 Use boolean terms for effective boolean value, complete string keys for ordering
 and numeric operands for SUM, AVG, MIN and MAX. AVG requires an exact scaled
-quotient. Include newly computed SUM or AVG literals in the
-[result vocabulary](#result-vocabulary) with the exact datatype and canonical spelling.
+quotient. A missing variable contributes no value. A failed expression
+leaves the affected SUM or AVG unbound even if the count is zero.
+Release checks newly computed numeric literals against the result cell
+and can recover them without a supplied vocabulary entry.
 For example, the average of integers `1` and `4` uses the following decimal.
 
 ```rust

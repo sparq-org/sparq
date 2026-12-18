@@ -52,7 +52,7 @@ impl std::fmt::Debug for Lexical {
 }
 
 impl Lexical {
-    fn spellings(term: &Term) -> [&str; 3] {
+    pub(crate) fn spellings(term: &Term) -> [&str; 3] {
         match term {
             Term::NamedNode(n) => [n.as_str(), "", ""],
             Term::BlankNode(b) => [b.as_str(), "", ""],
@@ -61,38 +61,51 @@ impl Lexical {
         }
     }
 
-    const LAYOUT: [(usize, usize); 3] = [
-        (0, LEXICAL_BYTES),
-        (LEXICAL_BYTES, DATATYPE_BYTES),
-        (LEXICAL_BYTES + DATATYPE_BYTES, WIDE.language as usize),
-    ];
+    const LIMITS: [usize; 3] = [LEXICAL_BYTES, DATATYPE_BYTES, WIDE.language as usize];
 
     pub(crate) fn fits(term: &Term) -> bool {
         Self::spellings(term)
             .iter()
-            .zip(Self::LAYOUT)
-            .all(|(part, (_, limit))| part.len() <= limit)
+            .zip(Self::LIMITS)
+            .all(|(part, limit)| part.len() <= limit)
     }
 
     pub(crate) fn new(term: &Term) -> Self {
+        // Keep the same bounded backing. A computed decimal can need a
+        // leading zero and a sign in addition to its source's precision.
+        // Its short datatype leaves room even at the widest input profile.
         let mut out = Self::default();
-        let strings = Self::spellings(term);
-        for (i, (start, limit)) in Self::LAYOUT.into_iter().enumerate() {
-            let bytes = strings[i].as_bytes();
-            if bytes.len() <= limit {
-                out.bytes[start..start + bytes.len()].copy_from_slice(bytes);
-                out.lengths[i] = bytes.len() as u16;
+        let mut start = 0;
+        let [text, dt, lang] = Self::spellings(term);
+        for (i, text) in [dt, lang, text].into_iter().enumerate() {
+            let end = start + text.len();
+            if end <= OPENING_BYTES {
+                out.bytes[start..end].copy_from_slice(text.as_bytes());
+                out.lengths[i] = text.len() as u16;
+                start = end;
             }
         }
         out
     }
 
     pub(crate) fn parts(&self) -> [&str; 3] {
-        std::array::from_fn(|i| {
-            let start = Self::LAYOUT[i].0;
-            std::str::from_utf8(&self.bytes[start..start + self.lengths[i] as usize])
-                .expect("UTF-8 term")
-        })
+        let mut start = 0;
+        let [dt, lang, text] = self.lengths.map(|n| {
+            let end = start + n as usize;
+            let part = std::str::from_utf8(&self.bytes[start..end]).expect("UTF-8 term");
+            start = end;
+            part
+        });
+        [text, dt, lang]
+    }
+
+    pub(crate) fn exact_term(&self) -> Option<Term> {
+        use oxrdf::vocab::xsd;
+        let [text, datatype, _] = self.parts();
+        let dt = [xsd::INTEGER, xsd::DECIMAL]
+            .into_iter()
+            .find(|dt| dt.as_str() == datatype)?;
+        Some(oxrdf::Literal::new_typed_literal(text, dt).into())
     }
 }
 
@@ -122,6 +135,24 @@ impl Cell {
         match derived.get(&self.enc) {
             Some(Term::Literal(l)) => l.value(),
             _ => self.opening.parts()[0],
+        }
+    }
+
+    // Blank members cause an aggregate error. Their raw labels, including
+    // synthetic graph identities, never participate in the lexical proof.
+    pub(crate) fn concat_operand(self) -> Self {
+        if self.kind == 2 {
+            Self::default()
+        } else {
+            self
+        }
+    }
+
+    pub(crate) fn string_operand(self) -> Self {
+        if self.bound && self.kind == 3 && self.dt == *STRING_DATATYPE {
+            self
+        } else {
+            Self::default()
         }
     }
 
@@ -293,6 +324,7 @@ pub fn evaluate_dataset(
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
     plan.check_credential_counts(&input_dataset.counts)?;
+    let reads = plan.read_capacities()?;
     let params = parameter_cells(&plan.parameters, encoder)?;
     let mut dataset = vec![];
     for quad in &input_dataset.quads {
@@ -317,27 +349,9 @@ pub fn evaluate_dataset(
         } else {
             plan.bounds.rows_per_table
         };
-        let text = plan.text_filter(&node.operator);
         let mut rows = match &node.operator {
-            _ if text.is_some() => {
-                let site = text.unwrap();
-                let rhs = params[site.parameter as usize].expect("string filter constant");
-                input(site.input)
-                    .iter()
-                    .filter(|row| {
-                        let c = row[site.column];
-                        if !c.bound || c.kind != 3 || c.dt != *STRING_DATATYPE {
-                            return false;
-                        }
-                        let cmp = c.lexical(&computed).cmp(rhs.lexical(&computed));
-                        if cmp.is_eq() {
-                            site.inclusive
-                        } else {
-                            cmp.is_gt() == site.descending
-                        }
-                    })
-                    .cloned()
-                    .collect()
+            _ if reads[index].text.is_some() => {
+                reads[index].text.as_ref().unwrap().evaluate(plan, &tables, &params, &computed)?
             }
             Operator::Closed(op) => {
                 closed::evaluate(op, node, plan, &tables, &dataset, input_dataset, &params)?
@@ -562,7 +576,14 @@ pub(crate) fn concat_members<'a>(
     if let Operator::Values(bindings) = &plan.nodes[input as usize].operator {
         (values(bindings, params).into(), order)
     } else {
-        order.sort_by_key(|&i| rows[i][column].lexical(derived));
+        order.sort_by_key(|&i| {
+            let cell = &rows[i][column];
+            if cell.kind == 2 {
+                ""
+            } else {
+                cell.lexical(derived)
+            }
+        });
         (rows.into(), order)
     }
 }
@@ -901,6 +922,65 @@ fn identity_equality(a: Cell, b: Cell) -> Value<'static> {
     Value::Boolean(same, !same && unknown)
 }
 
+impl crate::plan_reads::TextFilter {
+    fn evaluate(
+        &self,
+        plan: &Plan,
+        tables: &[Table],
+        params: &[Option<Cell>],
+        computed: &DerivedTerms,
+    ) -> Result<Vec<Row>, Error> {
+        use crate::plan_reads::{TextOperand, TextStep as S};
+        let schema = &plan.nodes[self.input as usize].output.variables;
+        let mut result = Vec::new();
+        for (index, row) in tables[self.input as usize].rows.iter().enumerate() {
+            let cell = |operand| match self.operands[operand] {
+                TextOperand::Column(c) => row.get(c).copied().unwrap_or_default(),
+                TextOperand::Parameter(p) => params[p as usize].expect("term parameter"),
+            };
+            let mut values: Vec<(bool, bool)> = Vec::with_capacity(self.steps.len());
+            for step in &self.steps {
+                let test = match *step {
+                    S::Ordinary(ref p) => closed::predicate_value::<false>(
+                        p, index, schema, row, params, tables, plan,
+                    )?,
+                    S::Not(a) => (!values[a].0, values[a].1),
+                    S::And(a, b) | S::Or(a, b) => {
+                        logical(values[a], values[b], matches!(step, S::And(..)))
+                    }
+                    S::Compare(op, a, b) => {
+                        let x = cell(a).string_operand();
+                        let y = cell(b).string_operand();
+                        let cmp = x.lexical(computed).cmp(y.lexical(computed));
+                        let value = match op {
+                            Compare::Less => cmp.is_lt(),
+                            Compare::Greater => cmp.is_gt(),
+                            Compare::LessOrEqual => cmp.is_le(),
+                            Compare::GreaterOrEqual => cmp.is_ge(),
+                            Compare::Equal => unreachable!("equality uses RDF identity"),
+                        };
+                        let valid = x.bound && y.bound;
+                        (valid && value, !valid)
+                    }
+                };
+                values.push(test);
+            }
+            if values.last() == Some(&(true, false)) {
+                result.push(row.clone());
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn logical((a, ae): (bool, bool), (b, be): (bool, bool), and: bool) -> (bool, bool) {
+    if and {
+        (a && b, (ae || be) && !(!a && !ae || !b && !be))
+    } else {
+        (a || b, (ae || be) && !(a && !ae || b && !be))
+    }
+}
+
 fn eval<'a, const RELEASED: bool>(
     e: &Expr,
     schema: &[Var],
@@ -923,11 +1003,8 @@ fn eval<'a, const RELEASED: bool>(
         Expr::And(a, b) | Expr::Or(a, b) => {
             let (a, ae) = operand(a)?.ebv()?;
             let (b, be) = operand(b)?.ebv()?;
-            if matches!(e, Expr::And(..)) {
-                Value::Boolean(a && b, (ae || be) && !(!a && !ae || !b && !be))
-            } else {
-                Value::Boolean(a || b, (ae || be) && !(a && !ae || b && !be))
-            }
+            let (v, error) = logical((a, ae), (b, be), matches!(e, Expr::And(..)));
+            Value::Boolean(v, error)
         }
         Expr::InList {
             value,

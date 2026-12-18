@@ -229,9 +229,6 @@ fn check_lexical_sources() {
         "SELECT ?g { GRAPH ?g { ?s <urn:p> ?o } } ORDER BY ?g",
         "SELECT ?s { GRAPH ?g { ?s <urn:p> ?o } } ORDER BY ?g LIMIT 1",
         "SELECT ?s { { SELECT ?s (?g AS ?k) { GRAPH ?g { ?s <urn:p> ?o } } } } ORDER BY ?k",
-        "SELECT (GROUP_CONCAT(?g) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } }",
-        "SELECT (GROUP_CONCAT(?k) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } BIND(?g AS ?k) }",
-        "SELECT (GROUP_CONCAT(?k) AS ?s) { { SELECT (?g AS ?k) { GRAPH ?g { ?s1 <urn:p> ?o } } } }",
     ] {
         assert!(
             matches!(
@@ -273,30 +270,6 @@ fn private_concat_order_uses_the_full_result_and_public_member_bound() {
         assert_eq!(rows, vec![vec![Some(fixture::integer(expected))]]);
         fixture::assert_engine(query, &rdf, &trace.result);
     }
-}
-
-#[test]
-fn nested_concat_checks_framed_lengths_before_reading_credentials() {
-    let bounds = Bounds {
-        credentials: 1,
-        quads_per_credential: 64,
-        rows_per_table: 64,
-    };
-    let mut query = "SELECT (GROUP_CONCAT(?x) AS ?s0) { ?a <urn:p> ?x }".to_owned();
-    // A join can replicate the previous string once per matching triple.
-    for i in 1..=4 {
-        assert!(lower(&query, bounds).is_ok());
-        query = format!(
-            "SELECT (GROUP_CONCAT(?s{}) AS ?s{i}) {{ {{ {query} }} ?a <urn:p> ?x }}",
-            i - 1
-        );
-    }
-    assert!(matches!(
-        lower(&query, bounds),
-        Err(sparq_zk_query::Error::Capacity(reason)) if reason == "GROUP_CONCAT lexical bytes"
-    ));
-    // Same query, smaller public member bucket.
-    assert!(lower(&query, SMALL).is_ok());
 }
 
 #[test]
@@ -484,6 +457,25 @@ fn reduced_members_before_set_or_global_group_release() {
 }
 
 #[test]
+fn sum_keeps_the_leading_zero_at_full_operand_width() {
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate};
+    let text = format!(".{}1", "0".repeat(254));
+    let query = format!(
+        r#"SELECT (SUM(?v) AS ?sum) {{ VALUES ?v {{ "{text}"^^<http://www.w3.org/2001/XMLSchema#decimal> }} }}"#
+    );
+    let plan = lower(&query, SMALL)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    let mut trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+    let answer = trace.release(&plan, &[], &SuiteEncoder).unwrap();
+    fixture::assert_engine_sequence(&query, "", &answer);
+    assert_eq!(
+        answer.encode_for_plan(&plan).unwrap(),
+        trace.witness_result(&plan).unwrap()
+    );
+}
+
+#[test]
 fn grouped_numeric_results_release_without_source_literals() {
     use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate};
     let query = "SELECT ?g (SUM(?v) AS ?s) (AVG(?v) AS ?a) {
@@ -597,6 +589,41 @@ fn public_predicates_bound_private_join_members_and_group_keys() {
             "{query}"
         );
     }
+}
+
+#[test]
+fn expanded_join_pairs_account_for_every_group_member() {
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate, witness::prover_toml};
+    let query = "SELECT ?g (SUM(?n) AS ?s) {
+        ?x <urn:g> ?g ; <urn:n> ?n
+    } GROUP BY ?g HAVING (COUNT(*) > 1)";
+    let rdf = (0..8).map(|i| format!(
+        "<urn:s> <urn:g> <urn:g{i}> .\n<urn:s> <urn:n> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#int> .\n"
+    )).collect::<String>();
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 16,
+            rows_per_table: 8,
+        },
+    )
+    .unwrap();
+    let (data, _) = fixture::dataset(&rdf);
+    let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+    fixture::assert_engine(query, &rdf, &trace.result);
+    let text = prover_toml(&plan, &data, &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
+    let pairs = text
+        .lines()
+        .find(|l| l.starts_with("closed_pairs_"))
+        .unwrap();
+    let mut pairs: Vec<[u32; 2]> = serde_json::from_str(pairs.split_once('=').unwrap().1).unwrap();
+    pairs.sort_unstable();
+    let expected: Vec<_> = (0..8).flat_map(|a| (0..8).map(move |b| [a, b])).collect();
+    assert_eq!(pairs, expected);
+    let numbers = text.lines().find(|l| l.starts_with("numbers_")).unwrap();
+    assert_eq!(numbers.matches("lexical_len = ").count(), 16);
+    assert_eq!(numbers.matches("bound = true").count(), 8);
 }
 
 #[test]

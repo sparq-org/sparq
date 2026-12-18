@@ -128,23 +128,28 @@ pub(crate) fn parts<let L: u32>(text: BoundedVec<u8, L>) -> Parts<L> {
     let mut nonzero = false;
     let mut digits: [u8; L] = [0; L];
     for i in 0..L {
-        if (i >= start) & (i < text.len()) {
-            let b = at(text, i);
+        let active = (i >= start) & (i < text.len());
+        let b = text.get_unchecked(i);
+        let is_digit = digit(b);
+        let d = if is_digit { b - 48 } else { 0 };
+        // Write only to the next unused slot. It exists even on the last
+        // iteration because each preceding byte produced at most one digit.
+        assert(mantissa_digits < L);
+        let mantissa = active & !in_exp & (b != 101) & (b != 69) & (b != 46);
+        digits[mantissa_digits] = if mantissa { d } else { 0 };
+        if active {
             if in_exp {
                 if (i == exp_start) & ((b == 43) | (b == 45)) { exp_negative = b == 45; }
                 else {
-                    valid = valid & digit(b);
+                    valid = valid & is_digit;
                     exp_digits = exp_digits + 1;
-                    let next = exp * 10 + if digit(b) { (b - 48) as u32 } else { 0 };
+                    let next = exp * 10 + d as u32;
                     exp = if next > L + 400 { L + 400 } else { next };
                 }
             } else if (b == 101) | (b == 69) { in_exp = true; exp_start = i + 1; }
             else if b == 46 { valid = valid & !dot; dot = true; }
             else {
-                valid = valid & digit(b);
-                let d = if digit(b) { (b - 48) as u32 } else { 0 };
-                assert(mantissa_digits < L);
-                digits[mantissa_digits] = d as u8;
+                valid = valid & is_digit;
                 mantissa_digits = mantissa_digits + 1;
                 if dot { fraction = fraction + 1; }
                 nonzero = nonzero | (d != 0);

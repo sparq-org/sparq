@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { compile_program, createFileManager } from '@noir-lang/noir_wasm';
 import { Barretenberg, BackendType, UltraHonkBackend } from '@aztec/bb.js';
@@ -49,6 +50,12 @@ const options = { backend: BackendType.Wasm, threads: 1 };
 if (crsPath) options.crsPath = crsPath;
 const api = await Barretenberg.new(options);
 try {
+  // Size the CRS from the independently compiled program. The default
+  // WebAssembly SRS can be smaller than an admitted private group or sort.
+  const bytecode = gunzipSync(Buffer.from(program.bytecode, 'base64'));
+  const [, dyadic] = await api.acirGetCircuitSizes(bytecode, true, false);
+  assert(Number.isSafeInteger(dyadic) && dyadic > 0, 'WebAssembly circuit size');
+  if (dyadic + 1 > api.getDefaultSrsSize()) await api.initSRSChonk(dyadic + 1);
   const backend = new UltraHonkBackend(program.bytecode, api);
   const key = Buffer.from(await backend.getVerificationKey({ verifierTarget: 'noir-recursive' }));
   keyAgreement(key, fs.readFileSync(nativeKey));

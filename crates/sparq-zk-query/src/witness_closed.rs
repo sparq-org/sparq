@@ -5,7 +5,7 @@ use crate::{
     plan::{Parameter, Plan},
     Error,
 };
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{Literal, Term};
 use std::fmt::Write;
 fn toml(v: &serde_json::Value) -> String {
     match v {
@@ -41,23 +41,9 @@ pub(crate) fn recover(cell: Cell, literals: &[(Cell, Term)], trace: &Trace) -> R
             return Ok(term);
         }
     }
-    for decimal in [false, true] {
-        let dt = NamedNode::new_unchecked(format!(
-            "http://www.w3.org/2001/XMLSchema#{}",
-            if decimal { "decimal" } else { "integer" }
-        ));
-        if cell.dt
-            == SuiteEncoder
-                .encode(&Literal::new_typed_literal("0", dt.clone()).into())?
-                .dt
-        {
-            let mut key = cell.key;
-            key[1] = 0;
-            let text = crate::interp_closed_group::key_lexical(key, decimal)?;
-            let term = Term::Literal(Literal::new_typed_literal(text, dt));
-            if SuiteEncoder.encode(&term)? == cell {
-                return Ok(term);
-            }
+    if let Some(term) = cell.opening.exact_term() {
+        if SuiteEncoder.encode(&term)? == cell {
+            return Ok(term);
         }
     }
     Err(Error::Invalid("closed value-read opening".into()))
@@ -94,8 +80,9 @@ pub(crate) fn append_reads(
     let string_datatype = SuiteEncoder
         .encode(&Literal::new_simple_literal("").into())?
         .dt;
-    for (i, width) in widths.into_iter().enumerate() {
-        for site in crate::reads_closed::sites(plan, i) {
+    for (i, shape) in widths.into_iter().enumerate() {
+        let width = shape.widths[0];
+        for site in shape.sites {
             let mut rows = vec![];
             for r in 0..plan.nodes()[site.input as usize].output.capacity as usize {
                 let mut row = vec![];
@@ -127,11 +114,10 @@ pub(crate) fn append_reads(
             .unwrap();
         }
     }
-    append_join_pairs(plan, trace, out)?;
     Ok(())
 }
 
-fn append_join_pairs(plan: &Plan, trace: &Trace, out: &mut String) -> Result<(), Error> {
+pub(crate) fn append_join_pairs(plan: &Plan, trace: &Trace, out: &mut String) -> Result<(), Error> {
     for (i, node) in plan.nodes().iter().enumerate() {
         if let crate::plan::Operator::Closed(crate::plan_closed::ClosedOperator::Join {
             left,
@@ -160,15 +146,4 @@ fn append_join_pairs(plan: &Plan, trace: &Trace, out: &mut String) -> Result<(),
 }
 /// Supplied-cell operator fixture, including private join inverse maps.
 /// This entry point establishes no credential authentication.
-pub fn operator_prover_toml(
-    plan: &Plan,
-    credentials: &[crate::interp::CredentialCells],
-    encoder: &impl EncodeTerm,
-    trace: &Trace,
-    digest: [u8; 32],
-    salt: [u8; 32],
-) -> Result<String, Error> {
-    let mut out = crate::witness::prover_toml(plan, credentials, encoder, trace, digest, salt)?;
-    append_join_pairs(plan, trace, &mut out)?;
-    Ok(out)
-}
+pub use crate::witness::prover_toml as operator_prover_toml;

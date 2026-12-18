@@ -196,17 +196,9 @@ impl Answer {
             // COUNT, SUM and AVG can produce terms absent from the source.
             // Check the exact RDF identity before returning any such spelling.
             // This also avoids enumerating every possible count of a large join.
-            if cell.kind == 3 {
-                let [text, datatype, _] = cell.opening.parts();
-                use oxrdf::vocab::xsd;
-                let numeric = [xsd::INTEGER, xsd::DECIMAL]
-                    .into_iter()
-                    .find(|dt| dt.as_str() == datatype);
-                if let Some(dt) = numeric {
-                    let term: Term = oxrdf::Literal::new_typed_literal(text, dt).into();
-                    if released_cell(encoder.encode(&term)?) == *cell {
-                        return Ok(Some(term));
-                    }
+            if let Some(term) = cell.opening.exact_term() {
+                if released_cell(encoder.encode(&term)?) == *cell {
+                    return Ok(Some(term));
                 }
             }
             catalog

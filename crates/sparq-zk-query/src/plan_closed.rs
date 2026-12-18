@@ -38,6 +38,11 @@ pub struct GroupAggregate {
 }
 
 impl GroupAggregate {
+    pub(crate) fn needs_number(&self) -> bool {
+        use crate::interp_closed_group::AggregateKind as K;
+        matches!(self.kind, K::Sum | K::Avg)
+    }
+
     pub(crate) fn needs_error_mask(aggregates: &[Self]) -> bool {
         aggregates.iter().any(|a| a.evaluated)
     }
@@ -719,7 +724,7 @@ pub fn with_row_bounds(
     for (&index, (_, original)) in &mut plan.member_domains {
         *original = plan.nodes[index].output.capacity;
     }
-    plan.size_member_scans()?;
+    plan.size_member_scans(true)?;
     if captures
         .iter()
         .any(|&(input, width)| plan.nodes[input].output.capacity != width)
@@ -727,21 +732,6 @@ pub fn with_row_bounds(
         return Err(Error::Capacity(
             "OPTIONAL row bucket requires matching capture skeleton".into(),
         ));
-    }
-    for i in 0..plan.nodes.len() {
-        if let crate::plan::Operator::Join(left, right) = plan.nodes[i].operator {
-            if [
-                plan.nodes[left as usize].output.capacity,
-                plan.nodes[right as usize].output.capacity,
-                plan.nodes[i].output.capacity,
-            ]
-            .into_iter()
-            .any(|r| r > 4)
-            {
-                plan.nodes[i].operator =
-                    crate::plan::Operator::Closed(ClosedOperator::Join { left, right });
-            }
-        }
     }
     // The shared public result ABI uses this bucket. Other tables carry their
     // own capacities above; the request ceiling remains in plan.bounds.

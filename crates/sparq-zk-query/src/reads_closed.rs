@@ -55,56 +55,68 @@ fn identity_strings(p: &Predicate) -> bool {
         Predicate::Membership { .. } => true,
     }
 }
-pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
-    if plan.text_filter(&plan.nodes()[node].operator).is_some() {
-        return vec![];
-    }
+pub(crate) fn sites(
+    plan: &Plan,
+    node: usize,
+    text: Option<&crate::plan_reads::TextFilter>,
+) -> Vec<ReadSite> {
     let mut inputs = vec![];
     let mut identities = false;
     let mut typed = BTreeMap::new();
-    match &plan.nodes()[node].operator {
-        Operator::Closed(
-            C::Filter {
-                input,
-                predicate: p,
-                context,
+    if let Some(filter) = text {
+        inputs.push(filter.input);
+        identities = true;
+        for step in &filter.steps {
+            if let crate::plan_reads::TextStep::Ordinary(p) = step {
+                profiles(p, plan, &mut typed);
+                identities &= identity_strings(p);
             }
-            | C::BindBoolean {
-                input,
-                predicate: p,
+        }
+    } else {
+        match &plan.nodes()[node].operator {
+            Operator::Closed(
+                C::Filter {
+                    input,
+                    predicate: p,
+                    context,
+                }
+                | C::BindBoolean {
+                    input,
+                    predicate: p,
+                    context,
+                    ..
+                },
+            ) => {
+                profiles(p, plan, &mut typed);
+                identities = identity_strings(p);
+                inputs.push(*input);
+                inputs.extend(context);
+            }
+            Operator::Closed(C::LeftJoin {
+                left,
+                right,
+                condition: Some(e),
                 context,
-                ..
-            },
-        ) => {
-            profiles(p, plan, &mut typed);
-            identities = identity_strings(p);
-            inputs.push(*input);
-            inputs.extend(context);
+            }) => {
+                crate::codegen::read_profiles(e, plan.parameters(), &mut typed);
+                identities = crate::codegen::identity_string_reads(e);
+                inputs.extend([*left, *right]);
+                inputs.extend(context);
+            }
+            Operator::Closed(C::Group {
+                input, aggregates, ..
+            }) => {
+                use crate::interp_closed_group::AggregateKind as A;
+                typed.extend(
+                    aggregates
+                        .iter()
+                        .filter(|a| matches!(a.kind, A::Min | A::Max))
+                        .filter_map(|a| a.operand.map(|v| (v, READ_ALL))),
+                );
+                inputs.push(*input);
+            }
+            _ => (),
         }
-        Operator::Closed(C::LeftJoin {
-            left,
-            right,
-            condition: Some(e),
-            context,
-        }) => {
-            crate::codegen::read_profiles(e, plan.parameters(), &mut typed);
-            identities = crate::codegen::identity_string_reads(e);
-            inputs.extend([*left, *right]);
-            inputs.extend(context);
-        }
-        Operator::Closed(C::Group {
-            input, aggregates, ..
-        }) => {
-            use crate::interp_closed_group::AggregateKind as A;
-            typed.extend(
-                aggregates
-                    .iter()
-                    .filter(|a| matches!(a.kind, A::Sum | A::Avg | A::Min | A::Max))
-                    .filter_map(|a| a.operand.map(|v| (v, READ_ALL))),
-            );
-            inputs.push(*input);
-        }
-        _ => (),
     }
     inputs.sort_unstable();
     inputs.dedup();
@@ -154,19 +166,40 @@ mod tests {
                 FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
             } }",
             "SELECT (SUM(?n) AS ?sum) WHERE { ?s <urn:p> ?n }",
+            "SELECT (SUM(?n) AS ?sum) (MIN(?n) AS ?lo) WHERE { ?s <urn:p> ?n }",
             "ASK { GRAPH ?g { ?s <urn:p> ?n } FILTER (?n + 1 > 3) }",
         ] {
             let plan = lower(query, bounds).unwrap();
             let names: Vec<_> = (0..plan.nodes().len())
-                .flat_map(|i| sites(&plan, i).into_iter().map(move |site| site.name(i)))
+                .flat_map(|i| {
+                    sites(&plan, i, None)
+                        .into_iter()
+                        .map(move |site| site.name(i))
+                })
                 .collect();
-            assert!(!names.is_empty(), "{query}");
+            let totals: Vec<_> = plan
+                .read_capacities()
+                .unwrap()
+                .into_iter()
+                .enumerate()
+                .flat_map(|(i, site)| {
+                    site.numbers
+                        .into_iter()
+                        .map(move |c| format!("numbers_{i}_{c}"))
+                })
+                .collect();
+            assert!(!names.is_empty() || !totals.is_empty(), "{query}");
+            assert_eq!(totals.len(), usize::from(query.contains("SUM")));
             for (package, expected) in [
                 (generate(&plan).unwrap(), names.as_slice()),
                 (generate_suite_fixture(&plan).unwrap(), names.as_slice()),
                 (generate_operator_fixture(&plan).unwrap(), &[][..]),
             ] {
                 let source = &package.files[&format!("{}/src/main.nr", package.name)];
+                for name in &totals {
+                    assert_eq!(source.matches(&format!("{name}: ")).count(), 1, "{query}");
+                    assert!(source.contains(&format!(", {name});")), "{query}");
+                }
                 let calls: Vec<_> = source
                     .lines()
                     .filter(|line| line.contains("ops_core_reads::"))
@@ -223,7 +256,7 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(context.is_some(), contextual);
-            let sites = sites(&plan, node);
+            let sites = sites(&plan, node, None);
             assert_eq!(sites.len(), 1 + usize::from(contextual));
             for table in [Some(input), context].into_iter().flatten() {
                 let site = sites.iter().find(|site| site.input == table).unwrap();

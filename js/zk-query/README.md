@@ -56,6 +56,11 @@ The default graph is the merge of credential claims. The method derives
 `vcq:verifiedIssuer` assertions from the authenticated trust members and places them
 in `<https://w3id.org/sparq/vcq#verifiedIssuers>`. `GRAPH ?g` ranges over the
 credential graphs and that reserved graph.
+A blank node in GROUP_CONCAT leaves that aggregate unbound. ORDER BY
+compares blank nodes by their raw credential labels. The released order
+or slice can therefore reveal how those labels compare, even if the
+query omits the key from its result.
+
 `notBefore` and `notAfter` are Unix seconds; defaults start at request creation
 and end an hour later. `maxResultSize` defaults to the table bound and
 `maxPresentationBytes` to sixteen mebibytes. `inputCommitment` optionally binds

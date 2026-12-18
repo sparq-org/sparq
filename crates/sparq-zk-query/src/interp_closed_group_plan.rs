@@ -50,6 +50,41 @@ impl NumericCodec for Codec {
         )
     }
 }
+// Comparison keys discard fractional places after the eighteenth. Read
+// the original lexical to preserve Dec's signed mantissa and written scale.
+// Integration with the expression lane will select its shared promoting
+// accumulator for float, double and operations that promote to IEEE.
+fn opened_total(values: &[Cell], average: bool) -> Result<Cell, Error> {
+    use sparq_substrate::numeric::{ArithOp, Num};
+    let exact = |v| matches!(v, Num::Int(_) | Num::Dec(_));
+    let mut sum = Num::Int(0);
+    for cell in values {
+        let [text, datatype, _] = cell.opening.parts();
+        let Some(value) = Num::of_parts(text, datatype).filter(|v| exact(*v)) else {
+            return Ok(Cell::default());
+        };
+        let Some(next) = sum.binop(value, ArithOp::Add).filter(|v| exact(*v)) else {
+            return Ok(Cell::default());
+        };
+        sum = next;
+    }
+    if average && !values.is_empty() {
+        let Some(mean) = sum
+            .binop(Num::Int(values.len() as i64), ArithOp::Div)
+            .filter(|v| exact(*v))
+        else {
+            return Ok(Cell::default());
+        };
+        sum = mean;
+    }
+    let mut text = sum.lexical();
+    if let Some(dot) = text.find('.') {
+        text.truncate(text.trim_end_matches('0').len().max(dot + 2));
+    }
+    let term = oxrdf::Literal::new_typed_literal(text, sum.datatype()).into();
+    normalize(SuiteEncoder.encode(&term)?)
+}
+
 pub(crate) fn evaluate(
     input: &Table,
     schema: &[Var],
@@ -89,7 +124,7 @@ pub(crate) fn evaluate(
                 .collect()
         })
         .collect();
-    let mut result = group(&normalized, &errors, &spec, &Codec)?;
+    let mut result = group_with(&normalized, &errors, &spec, &Codec, Some(opened_total))?;
     let lang = SuiteEncoder.encode(&oxrdf::Literal::from(0).into())?.lang;
     for r in &mut result.rows {
         for c in r {

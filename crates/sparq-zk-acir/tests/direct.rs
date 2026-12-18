@@ -1691,30 +1691,58 @@ fn changed_salt_and_rebound_issuer_root_are_rejected() {
     );
 }
 
+fn check_values_against_engine(f: &Fixture, query: &str) -> Answer {
+    let engine = sparq_engine::query(&sparq_core::Graph::default(), query).unwrap();
+    let expected = Answer::Select {
+        variables: engine.vars.iter().map(|v| v.as_str().to_owned()).collect(),
+        rows: engine.rows,
+    };
+    assert_eq!(
+        expected.encode_for_plan(&f.plan).unwrap(),
+        f.trace.witness_result(&f.plan).unwrap(),
+        "{query}"
+    );
+    expected
+}
+
 #[test]
-fn computed_average_needs_its_canonical_decimal_in_the_release_vocabulary() {
-    let f = with_object("SELECT (AVG(?x) AS ?v) { VALUES ?x { 1 4 } }", "<urn:o>");
+fn computed_average_recovers_its_canonical_decimal_without_a_supplied_result_term() {
+    let query = "SELECT (AVG(?x) AS ?v) { VALUES ?x { 1 4 } }";
+    let f = with_object(query, "<urn:o>");
     emit(&f.plan, Some(f.input())).unwrap();
-    let release =
-        |terms: &[oxrdf::Term]| Answer::release(&f.trace.result, &f.plan, terms, &SuiteEncoder);
-    assert_eq!(
-        release(&[]),
-        Err(Error::Invalid("missing RDF result term".into()))
-    );
+    let expected = check_values_against_engine(&f, query);
     let value = oxrdf::Literal::new_typed_literal("2.5", oxrdf::vocab::xsd::DECIMAL).into();
-    f.check_release(std::slice::from_ref(&value)).unwrap();
-    let answer = release(std::slice::from_ref(&value)).unwrap();
-    assert_eq!(
-        answer,
-        Answer::Select {
-            variables: vec!["v".into()],
-            rows: vec![vec![Some(value)]]
-        }
-    );
-    assert_eq!(
-        answer.encode_for_plan(&f.plan).unwrap(),
-        f.trace.witness_result(&f.plan).unwrap()
-    );
+    for terms in [&[][..], std::slice::from_ref(&value)] {
+        f.check_release(terms).unwrap();
+        assert_eq!(
+            Answer::release(&f.trace.result, &f.plan, terms, &SuiteEncoder).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn aggregate_errors_and_absent_variables_match_the_engine_and_noir_trace() {
+    // Exercise the same mixed bag as the generated Noir coverage runner.
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../zk/noir-query/coverage.d/order.json")).unwrap();
+    let mixed = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["id"] == "operand-undef")
+        .unwrap();
+    for query in [
+        mixed["fixture"]["query"].as_str().unwrap(),
+        "SELECT (AVG(?x > 0) AS ?a) WHERE { VALUES ?x { UNDEF } }",
+    ] {
+        let f = with_object(query, "<urn:o>");
+        check_values_against_engine(&f, query);
+        let solved = emit(&f.plan, Some(f.input())).unwrap();
+        assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+        assert!(!f.noir_toml().unwrap().is_empty());
+        f.controls();
+    }
 }
 
 #[test]
@@ -1739,11 +1767,14 @@ fn exact_average_and_canonical_sample_match_the_shared_trace() {
             assert!(f.trace.tables[0].rows.iter().any(|r| r.contains(&other)));
         }
     }
-    let mut x = catalogue("bgp");
-    x["query"] = "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 0 0 1 } }".into();
+    // The shared trace rounds the quotient. Direct ACIR still requires
+    // exact divisibility when constructing its own arithmetic witness.
+    let query = "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 0 0 1 } }";
+    let f = with_object(query, "<urn:o>");
+    check_values_against_engine(&f, query);
     assert!(matches!(
-        Fixture::new(&x),
-        Err(Error::Capacity(_) | Error::EvaluationCapacity)
+        emit(&f.plan, Some(f.input())),
+        Err(Error::Capacity(reason)) if reason == "ACIR average precision"
     ));
 }
 

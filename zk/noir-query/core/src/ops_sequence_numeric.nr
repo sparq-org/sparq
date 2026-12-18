@@ -76,16 +76,17 @@ fn lexical<let L: u32>(p: Parts<L>, effective: i32) -> Magnitude {
         if i < shift % 18 { place = place * 10; }
     }
     let mut out = [0_u64; 78];
+    assert((p.significant <= p.count) & (p.count <= L), "numeric digit count");
     for i in 0..L {
-        if i < p.significant {
-            assert((i < p.count) & (p.count <= L) & (limb < 78), "numeric digit index");
-            let digit = p.digits[p.count - 1 - i];
-            out[limb] = out[limb] + digit as u64 * place;
-            if place == 100000000000000000 {
-                place = 1;
-                limb = limb + 1;
-            } else { place = place * 10; }
-        }
+        let active = i < p.significant;
+        let index = if active { p.count - 1 - i } else { 0 };
+        let target = if active { limb } else { 0 };
+        assert((index < L) & (target < 78), "numeric digit index");
+        let digit = if active { p.digits[index] } else { 0 };
+        out[target] = out[target] + digit as u64 * place;
+        let carry = place == 100000000000000000;
+        place = if carry { 1 } else { place * 10 };
+        limb = limb + carry as u32;
     }
     out
 }
@@ -141,11 +142,10 @@ fn arithmetic<let L: u32>(p: Parts<L>) -> (bool, bool) {
     (fits, fits & (mantissa == (1_u128 << 127)))
 }
 
-pub(crate) fn exact<let L: u32, let M: u32>(
-    p: Parts<L>, absolute: bool, minima: [u64; M],
+fn exact<let L: u32, let M: u32>(
+    p: Parts<L>, magnitude: Magnitude, absolute: bool, minima: [u64; M],
 ) -> (bool, Number) {
     let (valid, overflow) = if absolute { arithmetic(p) } else { (true, false) };
-    let magnitude = lexical(p, p.effective);
     let mut number = finite(p.negative & !absolute, p.significant == 0, false, magnitude);
     if overflow {
         // abs(i128::MIN) promotes to double. The last table entry
@@ -161,35 +161,49 @@ pub(crate) fn exact<let L: u32, let M: u32>(
     (valid, number)
 }
 
-pub(crate) fn ieee<let L: u32>(
-    p: Parts<L>, single: bool, absolute: bool, class: u8, key: Field,
+// Both exact order and the IEEE rounding proof consume the same decimal
+// limbs. Extreme IEEE exponents are checked directly against zero/infinity.
+pub(crate) fn parse<let L: u32, let M: u32>(
+    p: Parts<L>, floating: bool, single: bool, absolute: bool, minima: [u64; M],
+    class: u8, key: Field,
 ) -> (bool, Number) {
-    let mut result = empty();
-    if p.nan {
-        assert(class == CLASS_UNREPRESENTABLE, "IEEE NaN");
-        result.kind = 0;
-    } else if p.inf | p.valid {
-        assert(class == CLASS_DOUBLE, "IEEE key class");
-        let wide = crate::expr_open::ieee_bits(key - CLASS_DOUBLE as Field * PREFIX);
-        let magnitude = wide & 0x7fffffffffffffff;
-        assert((wide >> 63) == (p.negative & (magnitude != 0)) as u64, "IEEE sign");
-        let bits = if single { crate::expr_open::single_bits(magnitude) as u64 } else { magnitude };
-        let order = p.effective + p.significant as i32;
-        let nonzero = p.significant != 0;
-        let huge = p.inf | (nonzero & (order > 309));
-        let tiny = !p.inf & (!nonzero | (order < -325));
-        if huge | tiny {
-            let inf: u64 = if single { 0x7f800000 } else { 0x7ff0000000000000 };
-            assert(bits == if huge { inf } else { 0 }, "IEEE extreme");
-            result = finite(p.negative & !absolute, tiny, huge, [0; 78]);
-        } else {
-            let (value, infinite) = rounded(lexical(p, p.effective), bits, single);
-            result = finite(p.negative & !absolute, bits == 0, infinite, value);
-        }
-    } else {
-        assert(class == CLASS_NONE, "IEEE invalid");
+    let order = p.effective + p.significant as i32;
+    let nonzero = p.significant != 0;
+    let huge = p.inf | (nonzero & (order > 309));
+    let tiny = !p.inf & (!nonzero | (order < -325));
+    let skip = floating & (huge | tiny | !p.valid);
+    let mut digits = p;
+    if skip {
+        digits.significant = 0;
+        digits.effective = 0;
     }
-    (p.nan | p.inf | p.valid, result)
+    let x = lexical(digits, digits.effective);
+    let mut result = empty();
+    if !floating {
+        exact(p, x, absolute, minima)
+    } else {
+        if p.nan {
+            assert(class == CLASS_UNREPRESENTABLE, "IEEE NaN");
+            result.kind = 0;
+        } else if p.inf | p.valid {
+            assert(class == CLASS_DOUBLE, "IEEE key class");
+            let wide = crate::expr_open::ieee_bits(key - CLASS_DOUBLE as Field * PREFIX);
+            let magnitude = wide & 0x7fffffffffffffff;
+            assert((wide >> 63) == (p.negative & (magnitude != 0)) as u64, "IEEE sign");
+            let bits = if single { crate::expr_open::single_bits(magnitude) as u64 } else { magnitude };
+            if huge | tiny {
+                let inf: u64 = if single { 0x7f800000 } else { 0x7ff0000000000000 };
+                assert(bits == if huge { inf } else { 0 }, "IEEE extreme");
+                result = finite(p.negative & !absolute, tiny, huge, [0; 78]);
+            } else {
+                let (value, infinite) = rounded(x, bits, single);
+                result = finite(p.negative & !absolute, bits == 0, infinite, value);
+            }
+        } else {
+            assert(class == CLASS_NONE, "IEEE invalid");
+        }
+        (p.nan | p.inf | p.valid, result)
+    }
 }
 
 fn check<let L: u32>(text: [u8; L], bits: u64, single: bool) -> Number {
@@ -234,5 +248,5 @@ fn order_profile_reject_supplied_ieee_key() {
         "0.1".as_bytes(), 3,
     ));
     let payload: Field = 0xbff0000000000000 * 0x100000000000000000000000000000000000000000000;
-    let _bad = ieee(p, false, false, CLASS_DOUBLE, CLASS_DOUBLE as Field * PREFIX + payload);
+    let _bad = parse(p, true, false, false, [0], CLASS_DOUBLE, CLASS_DOUBLE as Field * PREFIX + payload);
 }

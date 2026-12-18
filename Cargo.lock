@@ -6437,6 +6437,8 @@ dependencies = [
  "oxttl 0.2.3",
  "serde_json",
  "sha2 0.10.9",
+ "sparq-core",
+ "sparq-engine",
  "sparq-merkle-suite",
  "sparq-query-protocol",
  "sparq-zk",

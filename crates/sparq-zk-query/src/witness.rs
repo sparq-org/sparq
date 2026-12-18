@@ -7,7 +7,8 @@ use crate::{
 };
 use std::{collections::HashMap, fmt::Write};
 
-/// A research execution input. The method layer supplies its stored request digest.
+/// A research execution input, including private pair indices for indexed joins.
+/// The method layer supplies its stored request digest.
 pub fn prover_toml(
     plan: &Plan,
     credentials: &[CredentialCells],
@@ -179,26 +180,58 @@ fn prover_toml_with_scan_dataset(
     )
     .unwrap();
     let widths = plan.read_capacities()?;
-    let metadata = plan.read_metadata();
     for (i, (t, node)) in trace.tables.iter().zip(plan.nodes()).enumerate() {
         writeln!(out, "t{i} = {}", table(&t.rows, &node.output)?).unwrap();
-        if let Some(site) = plan.text_filter(&node.operator) {
-            let Parameter::Term(term) = &plan.parameters()[site.parameter as usize] else {
-                unreachable!("string filter constant")
-            };
-            let read = |cell| lexical_read(cell, widths[i], metadata, &trace.computed);
-            let reference = read(encoder.encode(term)?);
+        if let Operator::Closed(crate::plan_closed::ClosedOperator::Group { input, .. }) =
+            &node.operator
+        {
+            for &column in &widths[i].numbers {
+                let (source, col, _) = plan.number_source(*input, column);
+                let n = plan.nodes()[source as usize].output.capacity as usize;
+                let rows = &trace.tables[source as usize].rows;
+                let reads = array((0..n).map(|r| {
+                    let cell = rows.get(r).map(|row| row[col]).unwrap_or_default();
+                    let datatype = cell.opening.parts()[1];
+                    let number = if cell.kind == 3
+                        && (sparq_core::is_integer_datatype(datatype)
+                            || datatype == oxrdf::vocab::xsd::DECIMAL.as_str())
+                    {
+                        cell
+                    } else {
+                        Cell::default()
+                    };
+                    lexical_read(number, widths[i].widths, &trace.computed)
+                }));
+                writeln!(out, "numbers_{i}_{column} = {reads}").unwrap();
+            }
+        }
+        if let Some(site) = &widths[i].text {
+            use crate::plan_reads::TextOperand;
+            let read =
+                |cell: Cell| lexical_read(cell.string_operand(), widths[i].widths, &trace.computed);
             let n = plan.nodes()[site.input as usize].output.capacity as usize;
             let members = &trace.tables[site.input as usize].rows;
-            let values = array((0..n).map(|r| {
-                read(
-                    members
-                        .get(r)
-                        .map(|row| row[site.column])
-                        .unwrap_or_default(),
-                )
-            }));
-            writeln!(out, "reference_{i} = {reference}\ntexts_{i} = {values}").unwrap();
+            for (k, operand) in site.operands.iter().enumerate() {
+                let name = operand.name(i, k);
+                let value = match *operand {
+                    TextOperand::Parameter(id) => {
+                        let Parameter::Term(term) = &plan.parameters()[id as usize] else {
+                            unreachable!("string filter constant")
+                        };
+                        read(encoder.encode(term)?)
+                    }
+                    TextOperand::Column(col) => array((0..n).map(|r| {
+                        read(
+                            members
+                                .get(r)
+                                .and_then(|row| row.get(col))
+                                .copied()
+                                .unwrap_or_default(),
+                        )
+                    })),
+                };
+                writeln!(out, "{name} = {value}").unwrap();
+            }
         }
         if let Operator::Concat { input, column, .. } = &node.operator {
             let params = crate::interp::parameter_cells(plan.parameters(), encoder)?;
@@ -220,7 +253,7 @@ fn prover_toml_with_scan_dataset(
                     .and_then(|row| row.get(*column))
                     .copied()
                     .unwrap_or_default();
-                lexical_read(c, widths[i], metadata, &trace.computed)
+                lexical_read(c.concat_operand(), widths[i].widths, &trace.computed)
             }));
             writeln!(out, "members_{i} = {reads}").unwrap();
         }
@@ -243,7 +276,7 @@ fn prover_toml_with_scan_dataset(
                         .and_then(|col| rows.get(index)?.get(col))
                         .copied()
                         .unwrap_or_default();
-                    lexical_read(c, widths[i], metadata, &trace.computed)
+                    lexical_read(c, widths[i].widths, &trace.computed)
                 }))
             }));
             writeln!(out, "keys_{i} = {reads}").unwrap();
@@ -256,6 +289,7 @@ fn prover_toml_with_scan_dataset(
     {
         append_scan_hints(plan, encoder, trace, &scan_dataset(), &mut out)?;
     }
+    crate::witness_closed::append_join_pairs(plan, trace, &mut out)?;
     Ok(out)
 }
 
@@ -815,7 +849,7 @@ fn render_slots(
         .encode(&oxrdf::Literal::new_simple_literal("").into())?
         .dt;
     for (i, node) in plan.nodes().iter().enumerate() {
-        if plan.text_filter(&node.operator).is_some() {
+        if widths[i].text.is_some() {
             continue;
         }
         if let Operator::Filter(input, expr) = &node.operator {
@@ -845,7 +879,7 @@ fn render_slots(
                     } else {
                         None
                     };
-                    row.push(value_read_opening(term.as_ref(), widths[i])?);
+                    row.push(value_read_opening(term.as_ref(), widths[i].widths[0])?);
                 }
                 reads.push(serde_json::Value::Array(row));
             }
@@ -930,8 +964,7 @@ fn metadata_opening(
 }
 fn lexical_read(
     cell: Cell,
-    capacity: usize,
-    (datatype, language): (usize, usize),
+    [capacity, datatype, language]: [usize; 3],
     derived: &crate::interp::DerivedTerms,
 ) -> String {
     let [_, dt, lang] = cell.opening.parts();

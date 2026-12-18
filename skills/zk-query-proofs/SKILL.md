@@ -82,9 +82,10 @@ ORDER BY retains all fractional digits of dateTime and dateTimeStamp keys.
 It compares dates as a separate family at midnight. Equal instants place an
 absent timezone before an explicit zone in ascending order.
 A GROUP_CONCAT string can feed another GROUP_CONCAT, a private ORDER BY
-or a relational FILTER or HAVING against a simple string constant.
-These consumers use the complete string even when it exceeds a single input slot.
-For example, `HAVING (GROUP_CONCAT(?v) < "z")` compares all the UTF-8 bytes.
+or a relational FILTER or HAVING against a constant or another simple
+string column. For example, `HAVING (GROUP_CONCAT(?v) < SAMPLE(?m))`
+compares all the UTF-8 bytes. Logical AND, OR and NOT retain the error
+state of each comparison until the filter has evaluated the whole condition.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
 Present credentials in holder order. Use a default graph with one VerifiableCredential
 root, one issuer IRI on that root and at least one `cred:credentialSubject` on it.
@@ -140,17 +141,28 @@ keep their public source order. Use
 `trace.release(&plan, &vocabulary, &SuiteEncoder)?` to resolve GROUP_CONCAT
 literals. An absent grouping variable gives one unbound key on nonempty input.
 A blank GROUP_CONCAT member leaves that group’s result unbound.
+ORDER BY compares blank nodes by their raw credential labels, as the
+engine does. Even a hidden key can reveal the relative order of those
+labels through the rows you release.
 COUNT(DISTINCT *) compares solution variables, excluding query blank labels.
 COUNT, SUM, AVG, MIN, MAX and GROUP_CONCAT skip absent variable arguments.
 For a supported BIND expression such as `COUNT(?v + 1 > 2)`, the compiler
 sets `GroupAggregate::evaluated`. A missing computed operand signals an
 expression error. COUNT and the extrema skip that row.
 An empty numeric input gives zero for SUM and AVG. Expression errors and
-bound nonnumeric inputs leave SUM and AVG unbound. Exact aggregate operands
-use a scaled magnitude below 2^128. A larger member leaves only the affected
-SUM or AVG unbound. AVG rounds half up at 18 decimal places. The compiler rejects
-credential graph names as ORDER BY or GROUP_CONCAT operands, including
-aliases. Other columns of GRAPH matches can feed either operation.
+bound nonnumeric inputs leave SUM and AVG unbound. Generated SUM and AVG
+open exact numeric spellings, including XSD integer subtypes. Decimal
+operands use a signed 128-bit mantissa and retain their written scale.
+Choose Wide for credentials with datatype IRIs longer than 41 bytes.
+AVG rounds a nonterminating result half up at 18 decimal places. Float,
+double and calculations requiring promotion to double remain outside
+the exact accumulator and currently yield an unbound aggregate.
+The compiler rejects ORDER BY on a synthetic credential graph name,
+including an alias,
+the subject of a verified-issuer assertion or a path endpoint that can
+carry that identity. An issuer IRI can be an order key. GROUP_CONCAT
+handles a synthetic graph name like any other blank member. It leaves
+the group result unbound without reading a label.
 The public `OpeningProfile::Wide` allows 256-byte object spellings and IRIs
 (including datatype IRIs) with up to 128 language-tag bytes. The same
 profile applies to active and padded openings for all issuer suites.
@@ -176,6 +188,9 @@ Private slices over a fixed-start path reserve both endpoints per quad.
 Use `Plan::with_credential_quad_bounds` for smaller public limits per slot.
 Request planning, generation and evaluation reject oversized closures with
 `Error::Capacity("path closure relation")` before inspecting graph contents.
+The same public checks reject excessive join products with `join work`
+and oversized nested concatenations with `GROUP_CONCAT lexical bytes`.
+They include the selected opening profile and per-credential bounds.
 See the [path contract](references/query-method-contracts.md#noir-query-compiler)
 for the public admission rule.
 With two variable endpoints, a private window or aggregate reserves
@@ -188,10 +203,17 @@ plan can restrict the suffix to the private prefix's midpoints and
 retains one result per matching route. The plan encoding binds both the
 prefix table and the column used by `PathReach.origins`. Extended shapes
 use version 17 with explicit fields for ordering, concatenation, path origins
-and complete private member tables, plus expression operands of groups.
+and complete private member tables, plus expression operands of groups
+and exact numeric openings.
+Each lexical read records its own byte, datatype and language capacities.
+A private join whose member bucket exceeds both inputs uses a checked
+inverse map. Both the supplied-cell `witness::prover_toml` and the signed
+witness path include the private source indices. SUM and AVG can use
+those indices to reuse an opening for each repeated source row.
+A wide parameter in one column leaves unrelated consumers unchanged.
 `plan.recognizes_shape(mode, bytes)`
-also recognizes matching stored headers from earlier compilers. Always
-derive the active program and verification key from the current plan.
+requires an exact match for the active layout and mode. Unextended
+plans retain versions 6 and 7. Derive the verification key from the current plan.
 When a CONSTRUCT template omits WHERE bindings, the planner keeps
 matching rows through any ordered window and then removes duplicate
 template bindings. Templates with fresh blank nodes keep each occurrence.

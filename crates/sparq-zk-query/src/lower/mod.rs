@@ -151,7 +151,7 @@ pub(crate) fn lower_with_table_rows(
     if let Some(rows) = table_rows {
         return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
     }
-    builder.plan.size_member_scans()?;
+    builder.plan.size_member_scans(false)?;
     builder.plan.read_capacities()?;
     builder.plan.check_graph_capacity()?;
     Ok(builder.plan)

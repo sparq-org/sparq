@@ -2,6 +2,7 @@ use sparq_zk_query::{
     capacity::Bounds,
     lower::lower,
     plan::{Operator, Parameter},
+    plan_closed::ClosedOperator,
     Error,
 };
 
@@ -58,7 +59,7 @@ fn plan_has_topological_inputs_and_parameterized_values_and_slice() {
     assert!(p
         .nodes()
         .iter()
-        .any(|n| matches!(n.operator, Operator::Join(..))));
+        .any(|n| matches!(n.operator, Operator::Closed(ClosedOperator::Join { .. }))));
     assert!(p.parameters().contains(&Parameter::Index(2)));
     assert!(p.parameters().contains(&Parameter::Index(1)));
     assert_eq!(p.result_schema().variables.len(), 1);

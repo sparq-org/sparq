@@ -39,7 +39,7 @@ pub(super) fn generate(
 ) -> Result<(), Error> {
     let plan = wiring.plan;
     if wiring.mode != GenerationMode::Operator {
-        emit_reads(i, plan, wiring.widths[i], &mut wiring.inputs, out);
+        emit_reads(i, wiring, out);
     }
     let schema = |id: NodeId| plan.nodes[id as usize].output.variables.as_slice();
     let vars = &plan.nodes[i].output.variables;
@@ -158,7 +158,7 @@ pub(super) fn generate(
             input,
             keys,
             aggregates,
-        } => group_source(*input, keys, aggregates, i, plan, out),
+        } => group_source(*input, keys, aggregates, i, wiring, out),
         C::Union { left, right } => writeln!(
             out,
             "    core::ops_closed_union::union(t{left}, t{right}, {}, {}, t{i});",
@@ -465,9 +465,10 @@ fn group_source(
     keys: &[Var],
     aggregates: &[crate::plan_closed::GroupAggregate],
     i: usize,
-    plan: &Plan,
+    wiring: &mut Wiring<'_>,
     out: &mut String,
 ) {
+    let plan = wiring.plan;
     let vars = &plan.nodes[input as usize].output.variables;
     let column = |v: Var| {
         vars.iter()
@@ -483,8 +484,43 @@ fn group_source(
             a.distinct
         )
     }));
-    let (name, extra) = if crate::plan_closed::GroupAggregate::needs_error_mask(aggregates) {
-        let mask = array(aggregates.iter().map(|a| a.evaluated.to_string()));
+    let mask = array(aggregates.iter().map(|a| a.evaluated.to_string()));
+    let site = &wiring.widths[i];
+    let (name, extra) = if !site.numbers.is_empty() {
+        let [l, d, g] = site.widths;
+        let n = plan.nodes[input as usize].output.capacity;
+        for c in &site.numbers {
+            let raw = format!("numbers_{i}_{c}");
+            let (source, col, side) = plan.number_source(input, *c);
+            let slots = plan.nodes[source as usize].output.capacity;
+            writeln!(
+                wiring.inputs,
+                "    {raw}: [core::suite_entry::BoundedTermOpening<{l}, {d}, {g}>; {slots}],"
+            )
+            .unwrap();
+            let args = format!("t{source}, {col}, {raw}");
+            let read = match side {
+                Some(side) => {
+                    format!("read_joined({args}, t{input}, {c}, closed_pairs_{input}, {side})")
+                }
+                None => format!("read({args})"),
+            };
+            writeln!(
+                out,
+                "    let decimal_{i}_{c} = core::ops_group_exact::{read};"
+            )
+            .unwrap();
+        }
+        let values = array(aggregates.iter().map(|a| {
+            if a.needs_number() {
+                let c = column(a.operand.expect("numeric operand"));
+                format!("decimal_{i}_{c}")
+            } else {
+                format!("core::ops_group_exact::empty::<{n}, {l}>()")
+            }
+        }));
+        ("group_opened", format!(", {mask}, {values}"))
+    } else if crate::plan_closed::GroupAggregate::needs_error_mask(aggregates) {
         ("group_evaluated", format!(", {mask}"))
     } else {
         ("group", String::new())
@@ -716,8 +752,70 @@ fn ensure_graphs(wiring: &mut Wiring<'_>, out: &mut String) {
     }
 }
 
-fn emit_reads(i: usize, plan: &Plan, lexical: usize, inputs: &mut String, out: &mut String) {
-    for site in crate::reads_closed::sites(plan, i) {
+pub(super) fn text_filter(
+    site: &crate::plan_reads::TextFilter,
+    i: usize,
+    wiring: &mut Wiring<'_>,
+    ids: &[u32],
+    out: &mut String,
+) {
+    use crate::plan_reads::{TextOperand, TextStep as S};
+    let plan = wiring.plan;
+    let input = site.input;
+    let n = plan.nodes[input as usize].output.capacity;
+    let [l, d, g] = wiring.widths[i].widths;
+    let ty = format!("core::suite_entry::BoundedTermOpening<{l}, {d}, {g}>");
+    if wiring.mode != GenerationMode::Operator {
+        emit_reads(i, wiring, out);
+    }
+    for (k, operand) in site.operands.iter().enumerate() {
+        let name = operand.name(i, k);
+        let rhs = match *operand {
+            TextOperand::Column(c) => {
+                writeln!(wiring.inputs, "    {name}: [{ty}; {n}],").unwrap();
+                format!("core::ops_concat::string_column(t{input}, {c}, {name})")
+            }
+            TextOperand::Parameter(p) => {
+                writeln!(wiring.inputs, "    {name}: {ty},").unwrap();
+                format!(
+                    "[core::ops_concat::string_parameter({}, {name}); {n}]",
+                    term(p, ids)
+                )
+            }
+        };
+        writeln!(out, "    let operand_{i}_{k} = {rhs};").unwrap();
+    }
+    let mut next = 0;
+    for (k, step) in site.steps.iter().enumerate() {
+        let combine = |a, b, op| {
+            format!("core::ops_closed_common::combine(test_{i}_{a}, test_{i}_{b}, {op})")
+        };
+        let rhs = match step {
+            S::Ordinary(p) => predicate_source(p, input, None, i, &mut next, plan, ids, out),
+            S::Not(a) => combine(a, a, 0),
+            S::And(a, b) => combine(a, b, 1),
+            S::Or(a, b) => combine(a, b, 2),
+            S::Compare(op, a, b) => {
+                let descending = matches!(op, Compare::Greater | Compare::GreaterOrEqual);
+                let inclusive = matches!(op, Compare::LessOrEqual | Compare::GreaterOrEqual);
+                format!("core::ops_concat::compare_openings(operand_{i}_{a}, operand_{i}_{b}, {descending}, {inclusive})")
+            }
+        };
+        writeln!(out, "    let test_{i}_{k} = {rhs};").unwrap();
+    }
+    let last = site.steps.len() - 1;
+    writeln!(
+        out,
+        "    ops_core::filter(t{input}, test_{i}_{last}, t{i});"
+    )
+    .unwrap();
+}
+
+fn emit_reads(i: usize, wiring: &mut Wiring<'_>, out: &mut String) {
+    let plan = wiring.plan;
+    let lexical = wiring.widths[i].widths[0];
+    let inputs = &mut wiring.inputs;
+    for site in &wiring.widths[i].sites {
         let name = site.name(i);
         writeln!(
             inputs,

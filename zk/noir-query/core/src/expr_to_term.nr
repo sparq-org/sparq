@@ -87,18 +87,18 @@ pub fn numeric_lexical(input: Numeric) -> BoundedVec<u8, 64> {
     check_numeric(input);
     assert(input.ty <= DECIMAL, "computed numeric term type");
     let magnitude = input.magnitude as u128;
-    scaled_lexical(input.negative, input.ty == DECIMAL,
+    scaled_lexical::<34>(input.negative, input.ty == DECIMAL,
         magnitude / (SCALE as u128), magnitude % (SCALE as u128))
 }
 
-fn scaled_lexical(negative: bool, decimal: bool, mut whole: u128, mut fraction: u128) -> BoundedVec<u8, 64> {
+fn scaled_lexical<let N: u32>(negative: bool, decimal: bool, mut whole: u128, mut fraction: u128) -> BoundedVec<u8, 64> {
     let mut out = BoundedVec::new();
     if negative {
         out.push(45);
     }
-    let mut reverse = [0; 34];
+    let mut reverse = [0; N];
     let mut len: u32 = 0;
-    for i in 0..34 {
+    for i in 0..N {
         if (whole != 0) | (i == 0) {
             reverse[i] = (whole % 10) as u8 + 48;
             whole = whole / 10;
@@ -106,7 +106,7 @@ fn scaled_lexical(negative: bool, decimal: bool, mut whole: u128, mut fraction: 
         }
     }
     assert(whole == 0, "computed numeric lexical capacity");
-    for i in 0..34 {
+    for i in 0..N {
         if i < len {
             out.push(reverse[len - 1 - i]);
         }
@@ -157,7 +157,7 @@ where
 }
 
 // Group totals can exceed the scalar expression lane. Dividing the bounded
-// magnitude by 10^18 yields at most 101 whole bits and 60 fraction bits.
+// magnitude by 10^18 yields a signed decimal mantissa and 60 fraction bits.
 pub(crate) fn aggregate<E>(key: Field, decimal: bool) -> TermCell
 where
     E: ComputedTermEncoder,
@@ -165,10 +165,17 @@ where
     key.assert_max_bit_size::<240>();
     let negative = key.lt(OFFSET);
     let magnitude = if negative { OFFSET - key } else { key - OFFSET };
-    magnitude.assert_max_bit_size::<160>();
-    let (whole, fraction) = crate::expr_arith::divmod(magnitude, SCALE);
-    assert(decimal | (fraction == 0), "fractional aggregate integer");
-    let text = scaled_lexical(negative, decimal, whole as u128, fraction as u128);
+    magnitude.assert_max_bit_size::<187>();
+    let text = if decimal {
+        let (whole, fraction) = crate::expr_arith::divmod(magnitude, SCALE);
+        scaled_lexical::<39>(negative, true, whole as u128, fraction as u128)
+    } else {
+        // A u128 times the scale fits in the field. Recomposition proves
+        // both that the division is exact and that the quotient fits.
+        let whole = (magnitude / SCALE) as u128;
+        assert(whole as Field * SCALE == magnitude, "fractional aggregate integer");
+        crate::ops_number_format::render::<64>(negative, whole, 0, false, false)
+    };
     exact_term::<E>(text, decimal, key)
 }
 

@@ -440,9 +440,9 @@ impl Plan {
             for index in old.keys() {
                 self.reserve_members(*index as NodeId);
             }
-            self.size_member_scans()?;
-            self.check_path_capacity()?;
+            self.size_member_scans(false)?;
         }
+        self.check_final_shape()?;
         Ok(self)
     }
     pub fn credential_quad_bounds(&self) -> Vec<u32> {
@@ -453,7 +453,7 @@ impl Plan {
         }
     }
     pub(crate) fn check_credential_counts(&self, counts: &[usize]) -> Result<(), crate::Error> {
-        self.check_path_capacity()?;
+        self.check_final_shape()?;
         self.bounds.check_credentials(counts)?;
         if counts
             .iter()
@@ -512,6 +512,70 @@ impl Plan {
                 .unwrap_or(self.bounds.quads_per_credential),
             None => self.quad_bound(),
         }
+    }
+
+    // The compiler can still refine the provisional table sizes and switch
+    // opening profiles after lowering. Check the resulting public dimensions
+    // at every entry point before allocating tables or processing credentials.
+    pub(crate) fn check_final_shape(&self) -> Result<(), crate::Error> {
+        use crate::plan_closed::ClosedOperator as C;
+        self.check_path_capacity()?;
+        self.read_capacities()?;
+        self.check_graph_capacity()?;
+        for node in &self.nodes {
+            let cap = |id: NodeId| self.nodes[id as usize].output.capacity;
+            let output = node.output.capacity;
+            let check = |a, b, repetitions| {
+                if Self::fits_join(cap(a), cap(b), repetitions)
+                    // Also bound a pass matching the join bag to each result row.
+                    && Self::fits_join(output, crate::capacity::MAX_ROWS, 1)
+                {
+                    Ok(())
+                } else {
+                    Err(crate::Error::Capacity("join work".into()))
+                }
+            };
+            match node.operator {
+                Operator::Join(a, b) => check(a, b, output)?,
+                Operator::Closed(
+                    C::Join { left, right }
+                    | C::LeftJoin { left, right, .. }
+                    | C::Minus { left, right },
+                ) => check(left, right, 1)?,
+                Operator::Closed(
+                    C::Filter {
+                        input,
+                        ref predicate,
+                        ..
+                    }
+                    | C::BindBoolean {
+                        input,
+                        ref predicate,
+                        ..
+                    },
+                ) => {
+                    // A semijoin can occur under a Boolean connective.
+                    let mut rights = Vec::new();
+                    predicate.inputs(&mut rights);
+                    for right in rights {
+                        check(input, right, 1)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    // A single pair matrix can cover both sides of a complete credential
+    // dataset. The plain join scans the output once for every pair, whereas
+    // the indexed join checks the inverse map in a separate pass.
+    fn fits_join(left: u32, right: u32, repetitions: u32) -> bool {
+        use crate::capacity::{MAX_CREDENTIALS, MAX_QUADS};
+        const DOMAIN: u32 = MAX_CREDENTIALS * MAX_QUADS;
+        left.checked_mul(right)
+            .and_then(|pairs| pairs.checked_mul(repetitions))
+            .is_some_and(|work| work <= DOMAIN * DOMAIN)
     }
 
     // Bound both the checked successor array and the row pairs needed
@@ -635,12 +699,8 @@ impl Plan {
         }
     }
 
-    fn issuer_graph(&self, selector: &Slot) -> bool {
-        matches!(selector, Slot::Parameter(p) if matches!(
-            &self.parameters[*p as usize],
-            Parameter::Term(Term::NamedNode(n))
-                if n.as_str() == crate::credential::VERIFIED_ISSUERS
-        ))
+    pub(crate) fn issuer_graph(&self, selector: &Slot) -> bool {
+        matches!(selector, Slot::Parameter(p) if self.iri_parameter(*p, crate::credential::VERIFIED_ISSUERS))
     }
 
     // The published issuer-policy joins have explicit per-table buckets,
@@ -693,14 +753,7 @@ impl Plan {
             Operator::Closed(C::GraphScan { ref pattern, .. }) => {
                 // GRAPH ?g scans named credential quads and may also
                 // include one derived issuer assertion per credential.
-                let issuer = match pattern[1] {
-                    Slot::Variable(_) => true,
-                    Slot::Parameter(p) => matches!(
-                        &self.parameters[p as usize],
-                        Parameter::Term(Term::NamedNode(n))
-                            if n.as_str() == crate::credential::VERIFIED_ISSUER
-                    ),
-                };
+                let issuer = self.admits_issuer(&pattern[1]);
                 (domain + u32::from(issuer) * self.bounds.credentials, true)
             }
             Operator::Closed(C::Scan { credential, .. }) => (self.edge_bound(credential), true),
@@ -843,7 +896,7 @@ impl Plan {
         (rows, private)
     }
 
-    pub(crate) fn size_member_scans(&mut self) -> Result<(), crate::Error> {
+    pub(crate) fn size_member_scans(&mut self, table_buckets: bool) -> Result<(), crate::Error> {
         use crate::plan_closed::ClosedOperator as C;
         for i in 0..self.nodes.len() {
             let input = match &self.nodes[i].operator {
@@ -879,6 +932,22 @@ impl Plan {
             self.reserve_members(self.result);
         }
         self.apply_member_bounds()?;
+        for i in 0..self.nodes.len() {
+            if let Operator::Join(left, right) = self.nodes[i].operator {
+                let a = self.nodes[left as usize].output.capacity;
+                let b = self.nodes[right as usize].output.capacity;
+                let rows = self.nodes[i].output.capacity;
+                // When a private bag can outgrow both sources, avoid
+                // rescanning the expanded output once for every pair.
+                let expanded = self.member_scans.contains_key(&i) && rows > a.max(b);
+                if expanded
+                    || (table_buckets && a.max(b).max(rows) > 4)
+                    || !Self::fits_join(a, b, rows)
+                {
+                    self.nodes[i].operator = Operator::Closed(C::Join { left, right });
+                }
+            }
+        }
         crate::plan_closed::check_capture_rows(self)
     }
 
@@ -901,154 +970,6 @@ impl Plan {
             }
         }
         Ok(())
-    }
-
-    // All sort and concatenation reads can come from the credential
-    // profile, a query constant, or a computed xsd:string.
-    fn opening_widths<'a>(&self, terms: impl Iterator<Item = &'a Term>) -> [usize; 3] {
-        let limits = self.opening_profile.limits();
-        let mut lexical = limits.object.max(limits.resource) as usize;
-        let mut datatype = 64.max(limits.datatype as usize);
-        let mut language = 16.max(limits.language as usize);
-        for term in terms {
-            if let Term::Literal(l) = term {
-                lexical = lexical.max(l.value().len());
-                datatype = datatype.max(l.datatype().as_str().len());
-                language = language.max(l.language().map_or(0, str::len));
-            } else if let Term::NamedNode(iri) = term {
-                lexical = lexical.max(iri.as_str().len());
-            }
-        }
-        [lexical, datatype, language]
-    }
-
-    pub(crate) fn read_metadata(&self) -> (usize, usize) {
-        let [_, datatype, language] = self.opening_widths(self.read_terms());
-        (datatype, language)
-    }
-
-    /// Upper bounds for the private preimages read at each operator. Only
-    /// GROUP_CONCAT can produce a spelling wider than the base term bucket.
-    /// Compute widths from the public shape even for empty and DISTINCT groups.
-    pub(crate) fn read_capacities(&self) -> Result<Vec<usize>, crate::Error> {
-        use crate::plan_closed::ClosedOperator as C;
-        use std::collections::BTreeMap;
-        let [base, datatype, language] = self.opening_widths(self.read_terms());
-        let object = self.opening_profile.limits().object as usize;
-        let mut reads: Vec<_> = self
-            .nodes
-            .iter()
-            .map(|node| {
-                if matches!(
-                    node.operator,
-                    Operator::Concat { .. } | Operator::Ordered { .. }
-                ) {
-                    base
-                } else {
-                    object
-                }
-            })
-            .collect();
-        if !self
-            .nodes
-            .iter()
-            .any(|n| matches!(n.operator, Operator::Concat { .. }))
-        {
-            return Ok(reads);
-        }
-        let mut widths: Vec<BTreeMap<Var, usize>> = Vec::with_capacity(self.nodes.len());
-        for (i, node) in self.nodes.iter().enumerate() {
-            let mut output = BTreeMap::new();
-            // Keep the widest possible source of a variable across unions
-            // and joins. An Extend can also rename a computed term.
-            for input in node.operator.inputs() {
-                for (&var, &width) in &widths[input as usize] {
-                    let slot = output.entry(var).or_insert(base);
-                    *slot = (*slot).max(width);
-                }
-            }
-            let column_width = |id: NodeId, col: usize| {
-                let var = self.nodes[id as usize].output.variables[col];
-                widths[id as usize].get(&var).copied().unwrap_or(base)
-            };
-            // A site reads only its referenced columns. Track full
-            // computed strings across projections and subquery aliases.
-            if let Some(site) = self.text_filter(&node.operator) {
-                reads[i] = column_width(site.input, site.column);
-            } else {
-                let mut extend = |id: NodeId, columns: &[usize]| {
-                    for &col in columns {
-                        let var = self.nodes[id as usize].output.variables[col];
-                        if let Some(&size) = widths[id as usize].get(&var) {
-                            reads[i] = reads[i].max(size);
-                        }
-                    }
-                };
-                if let Operator::Filter(input, expr) = &node.operator {
-                    extend(
-                        *input,
-                        &crate::codegen::read_columns(
-                            expr,
-                            &self.nodes[*input as usize].output.variables,
-                        ),
-                    );
-                }
-                for site in crate::reads_closed::sites(self, i) {
-                    extend(site.input, &site.columns);
-                }
-            }
-            match &node.operator {
-                Operator::Concat {
-                    input,
-                    column,
-                    separator,
-                    ..
-                } => {
-                    let n = self.nodes[*input as usize].concat_capacity();
-                    reads[i] = column_width(*input, *column);
-                    // Noir allocates n * (L + S) bytes and frames the resulting
-                    // literal. The last member never needs a trailing separator.
-                    // Framing adds datatype, language, length prefixes and
-                    // rounding to the next 31-byte Poseidon word.
-                    let framing = datatype + language + 13 + 30;
-                    let size = reads[i]
-                        .checked_add(separator.len())
-                        .and_then(|stride| stride.checked_mul(n))
-                        .filter(|&size| size <= u32::MAX as usize - framing)
-                        .ok_or_else(|| {
-                            crate::Error::Capacity("GROUP_CONCAT lexical bytes".into())
-                        })?;
-                    let result = *node.output.variables.last().expect("concat output");
-                    output.insert(result, size - separator.len());
-                }
-                Operator::Ordered { input, keys, .. } => {
-                    for column in keys.iter().filter_map(|key| key.column) {
-                        reads[i] = reads[i].max(column_width(*input, column));
-                    }
-                }
-                Operator::Closed(C::Extend {
-                    variable,
-                    value: Slot::Variable(src),
-                    ..
-                }) => {
-                    if let Some(width) = output.get(src).copied() {
-                        output.insert(*variable, width);
-                    }
-                }
-                Operator::Closed(C::Group { aggregates, .. }) => {
-                    for aggregate in aggregates {
-                        if let Some(width) = aggregate.operand.and_then(|v| output.get(&v)).copied()
-                        {
-                            output.insert(aggregate.variable, width);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            output.retain(|var, _| node.output.variables.contains(var));
-            widths.push(output);
-        }
-        Ok(reads)
     }
 
     pub fn result_schema(&self) -> &Schema {
@@ -1079,14 +1000,12 @@ impl Plan {
     /// reads. When the planner uses distinct public predicates to tighten
     /// a join, the resulting capacities and scan multipliers are encoded.
     pub fn canonical_bytes_for(&self, mode: GenerationMode) -> Vec<u8> {
-        self.shape_encoding(mode, false)
+        self.shape_encoding(mode)
     }
 
-    /// Recognize a stored shape from an earlier compiler. This does not
-    /// authorize an old proving program or substitute an old key at verification.
+    /// Check that stored bytes match the current program shape and mode.
     pub fn recognizes_shape(&self, mode: GenerationMode, bytes: &[u8]) -> bool {
         self.canonical_bytes_for(mode) == bytes
-            || (!self.evaluated_groups() && self.shape_encoding(mode, true) == bytes)
     }
 
     fn evaluated_groups(&self) -> bool {
@@ -1099,7 +1018,7 @@ impl Plan {
 
     // Fixed positions, each encoded as a byte. An extension never prefixes a
     // second version number. All extension layouts include disclosure fields.
-    fn layout_features(&self) -> [bool; 5] {
+    fn layout_features(&self) -> [bool; 6] {
         use crate::plan_closed::ClosedOperator as C;
         let has =
             |predicate: fn(&Operator) -> bool| self.nodes.iter().any(|n| predicate(&n.operator));
@@ -1117,50 +1036,12 @@ impl Plan {
             }),
             !self.member_scans.is_empty(),
             self.evaluated_groups(),
+            has(|op| {
+                matches!(op,
+                    Operator::Closed(C::Group { aggregates, .. }) if aggregates.iter().any(|a| a.needs_number())
+                )
+            }),
         ]
-    }
-
-    // Compatibility reader for the historical extension headers only.
-    // Old layouts sized every parameter, including unused constants.
-    fn archived_header(&self, w: &mut Encoding<'_>) -> bool {
-        let [sequence, concat, origins, members, ..] = self.layout_features();
-        if origins {
-            w.u8(16);
-        }
-        let lexical = sequence || concat;
-        let alternatives = self.member_scans.values().any(|&n| n > 1);
-        if !lexical && !members {
-            return self.base_header(w);
-        }
-        w.u8(if lexical {
-            15
-        } else if alternatives {
-            11
-        } else {
-            10
-        });
-        self.encode_members(w, lexical || alternatives);
-        let [width, dt, lang] =
-            self.opening_widths(self.parameters.iter().filter_map(|p| match p {
-                Parameter::Term(term) => Some(term),
-                _ => None,
-            }));
-        w.len(width);
-        if lexical {
-            w.len(dt);
-            w.len(lang);
-        }
-        true
-    }
-
-    fn encode_members(&self, w: &mut Encoding<'_>, multipliers: bool) {
-        w.len(self.member_scans.len());
-        for (&index, &scans) in &self.member_scans {
-            w.len(index);
-            if multipliers {
-                w.u32(scans);
-            }
-        }
     }
 
     // Retain the published, unextended plan identities.
@@ -1170,20 +1051,37 @@ impl Plan {
         disclosure
     }
 
-    fn shape_encoding(&self, mode: GenerationMode, archived: bool) -> Vec<u8> {
+    fn shape_encoding(&self, mode: GenerationMode) -> Vec<u8> {
         let mut w = Encoding(b"sparq.noir-query.plan\0".to_vec(), &self.parameters);
         let flags = self.layout_features();
-        let disclosure = if archived {
-            self.archived_header(&mut w)
-        } else if flags.iter().any(|&active| active) {
+        let disclosure = if flags.iter().any(|&active| active) {
             w.u8(EXTENDED_PLAN_VERSION);
             w.len(flags.len());
             for flag in flags {
                 w.u8(u8::from(flag));
             }
-            self.encode_members(&mut w, true);
-            for width in self.opening_widths(self.read_terms()) {
-                w.len(width);
+            w.len(self.member_scans.len());
+            for (&index, &scans) in &self.member_scans {
+                w.len(index);
+                w.u32(scans);
+            }
+            // Bind the actual private read sites, in node order. Invalid
+            // provisional shapes cannot be generated or used in a request.
+            if let Ok(reads) = self.read_capacities() {
+                let sites: Vec<_> = reads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, shape)| shape.widths[1] != 0)
+                    .collect();
+                w.len(sites.len());
+                for (i, shape) in sites {
+                    w.len(i);
+                    for width in shape.widths {
+                        w.len(width);
+                    }
+                }
+            } else {
+                w.u32(u32::MAX);
             }
             true
         } else {
@@ -1494,6 +1392,139 @@ mod tests {
     use super::*;
     use crate::{lower::lower, plan_closed::with_row_bounds, Error};
 
+    fn final_shape(query: &str, bounds: Bounds, profile: OpeningProfile) -> Result<Plan, Error> {
+        crate::request::shaped_plan(
+            query,
+            bounds,
+            profile,
+            EnvelopeFeatures::default(),
+            None,
+            None,
+            CommitmentHash::Sha256,
+        )
+    }
+
+    fn refused_before_input(query: &str, bounds: Bounds, profile: OpeningProfile, reason: &str) {
+        let expected = Error::Capacity(reason.into());
+        let plan = lower(query, bounds).unwrap().with_opening_profile(profile);
+        assert_eq!(final_shape(query, bounds, profile).unwrap_err(), expected);
+        assert_eq!(crate::codegen::generate(&plan).unwrap_err(), expected);
+        assert_eq!(
+            crate::interp::evaluate(&plan, &[], &crate::credential::SuiteEncoder).unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    fn check_final_shape() {
+        let bounds = Bounds {
+            credentials: 4,
+            quads_per_credential: 256,
+            rows_per_table: 64,
+        };
+        for query in [
+            "SELECT (COUNT(*) AS ?n) WHERE { ?a <urn:p>/<urn:p>/<urn:p> ?b }",
+            "SELECT DISTINCT ?a WHERE { ?a <urn:p>/<urn:p>/<urn:p> ?b }",
+            "SELECT ?a WHERE { ?a <urn:p>/<urn:p>/<urn:p> ?b } ORDER BY ?b LIMIT 1",
+            "SELECT (COUNT(*) AS ?n) WHERE { ?a <urn:p> ?v . ?b <urn:p> ?v . ?c <urn:p> ?v }",
+        ] {
+            refused_before_input(query, bounds, OpeningProfile::Wide, "join work");
+            let small = Bounds {
+                credentials: 1,
+                quads_per_credential: 4,
+                rows_per_table: 16,
+            };
+            let plan = final_shape(query, small, OpeningProfile::Wide).unwrap();
+            crate::codegen::generate(&plan).unwrap();
+        }
+    }
+
+    #[test]
+    fn nested_concat_checks_framed_lengths_before_reading_credentials() {
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 64,
+            rows_per_table: 64,
+        };
+        let mut query = "SELECT (GROUP_CONCAT(?x) AS ?s0) { ?a <urn:p> ?x }".to_owned();
+        // A join can replicate the previous string once per matching triple.
+        for i in 1..=4 {
+            let plan = final_shape(&query, bounds, OpeningProfile::Solid).unwrap();
+            crate::codegen::generate(&plan).unwrap();
+            if i == 4 {
+                refused_before_input(
+                    &query,
+                    bounds,
+                    OpeningProfile::Wide,
+                    "GROUP_CONCAT lexical bytes",
+                );
+            }
+            query = format!(
+                "SELECT (GROUP_CONCAT(?s{}) AS ?s{i}) {{ {{ {query} }} ?a <urn:p> ?x }}",
+                i - 1
+            );
+        }
+        assert!(matches!(
+            lower(&query, bounds),
+            Err(Error::Capacity(reason)) if reason == "GROUP_CONCAT lexical bytes"
+        ));
+        // Same query, smaller public member bucket.
+        assert!(lower(
+            &query,
+            Bounds {
+                quads_per_credential: 8,
+                rows_per_table: 8,
+                ..bounds
+            }
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn lexical_consumers_keep_independent_public_capacities() {
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 4,
+        };
+        let shapes = |x: &str, y: &str| {
+            let query = format!(
+                "SELECT (GROUP_CONCAT(?a) AS ?first) (GROUP_CONCAT(?b) AS ?second)
+                 WHERE {{ VALUES (?x ?b) {{ ({x} {y}) }} BIND(?x AS ?a) }}"
+            );
+            let plan = lower(&query, bounds).unwrap();
+            let sizes = plan.read_capacities().unwrap();
+            let dims = plan
+                .nodes()
+                .iter()
+                .zip(sizes)
+                .filter_map(|(n, size)| {
+                    matches!(n.operator, Operator::Concat { .. }).then_some(size.widths)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(dims.len(), 2);
+            (plan.hash(), dims)
+        };
+        let narrow = r#""x""#;
+        let (_, baseline) = shapes(narrow, narrow);
+        for wide in [
+            format!("<urn:{}>", "i".repeat(124)),
+            format!(r#""x"^^<urn:{}>"#, "t".repeat(100)),
+            r#""x"@de-x-abcdefg-hijklmn-opqrst"#.to_owned(),
+        ] {
+            let (left, a) = shapes(&wide, narrow);
+            let (right, b) = shapes(narrow, &wide);
+            assert_ne!(a[0], baseline[0]);
+            assert_eq!(a[1], baseline[1]);
+            assert_eq!(b[0], baseline[0]);
+            assert_eq!(b[1], a[0]);
+            assert_ne!(
+                left, right,
+                "equal maxima at different sites must not collide"
+            );
+        }
+    }
+
     #[test]
     fn group_program_binds_each_expression_error_flag() {
         let plan = lower(
@@ -1506,7 +1537,6 @@ mod tests {
         )
         .unwrap();
         let mode = GenerationMode::Operator;
-        assert!(!plan.recognizes_shape(mode, &plan.shape_encoding(mode, true)));
         let mut changed = plan.clone();
         for node in &mut changed.nodes {
             if let Operator::Closed(crate::plan_closed::ClosedOperator::Group {
@@ -1526,8 +1556,7 @@ mod tests {
 
     #[test]
     fn stored_operator_shapes_remain_recognizable() {
-        // Digests from the pre-extension compiler, independent of the
-        // compatibility encoder. Check the published header and mode too.
+        // Published operator digests must remain byte-for-byte identical.
         let cases = [
             (
                 6,
@@ -1539,26 +1568,6 @@ mod tests {
                 "SELECT ?x WHERE { ?s <urn:p> ?x } ORDER BY ?x",
                 "c0cf953293d78052479c05fe9c2604c5108fbbc373695ae9418d304d4a6534b3",
             ),
-            (
-                10,
-                "SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:p> ?x }",
-                "5a803c07726e7b949988b0c99b0278dcbe95bdf3153abec53228c239bfaba895",
-            ),
-            (
-                11,
-                "SELECT (COUNT(*) AS ?c) WHERE { { ?s <urn:p> ?x } UNION { ?s <urn:q> ?x } }",
-                "b8298ed69faeb3d022839479dc818f6ce7a874a3f02eb01041a8e0a309c241f7",
-            ),
-            (
-                15,
-                "SELECT ?s { ?s <urn:p> ?x } ORDER BY ?x",
-                "3e4702f2f7d7372990c32b6f8de78ed7a5f57859a02587e09c6c9bda2d201798",
-            ),
-            (
-                16,
-                "SELECT ?s ?o { ?s <urn:p>/<urn:q>* ?o }",
-                "58cf5a3aeb6322dbeb505e06493998bf34817c734687b2d3628284f8502a48b2",
-            ),
         ];
         let bounds = Bounds {
             credentials: 1,
@@ -1569,17 +1578,10 @@ mod tests {
         let offset = b"sparq.noir-query.plan\0".len();
         for (version, query, hash) in cases {
             let plan = lower(query, bounds).unwrap();
-            let stored = plan.shape_encoding(mode, true);
+            let stored = plan.canonical_bytes_for(mode);
             assert_eq!(stored[offset], version, "{query}");
             assert_eq!(blake3::hash(&stored).to_hex().as_str(), hash, "{query}");
             assert!(plan.recognizes_shape(mode, &stored));
-            let current = plan.canonical_bytes_for(mode);
-            assert!(plan.recognizes_shape(mode, &current));
-            if version <= 7 {
-                assert_eq!(current, stored);
-            } else {
-                assert_eq!(current[offset], EXTENDED_PLAN_VERSION);
-            }
             let mut tampered = stored;
             tampered[offset + 1] ^= 1;
             assert!(!plan.recognizes_shape(mode, &tampered));
@@ -1600,10 +1602,14 @@ mod tests {
         let prefix = b"sparq.noir-query.plan\0";
         assert_eq!(plan.canonical_bytes()[prefix.len()], EXTENDED_PLAN_VERSION);
         let mode = GenerationMode::CanonicalEnvelope;
-        let archived = plan.shape_encoding(mode, true);
-        assert_eq!(archived[prefix.len()], 16);
-        assert!(plan.recognizes_shape(mode, &archived));
-        assert!(!plan.recognizes_shape(GenerationMode::Operator, &archived));
+        let stored = plan.canonical_bytes_for(mode);
+        for old in [10, 11, 15, 16] {
+            let mut other = stored.clone();
+            other[prefix.len()] = old;
+            assert!(!plan.recognizes_shape(mode, &other));
+        }
+        assert!(plan.recognizes_shape(mode, &stored));
+        assert!(!plan.recognizes_shape(GenerationMode::Operator, &stored));
         for change_column in [true, false] {
             let mut changed = plan.clone();
             for node in &mut changed.nodes {
@@ -1620,7 +1626,7 @@ mod tests {
                 }
             }
             assert_ne!(plan.hash(), changed.hash());
-            assert!(!changed.recognizes_shape(mode, &archived));
+            assert!(!changed.recognizes_shape(mode, &stored));
         }
     }
 
