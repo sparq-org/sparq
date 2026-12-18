@@ -1875,8 +1875,15 @@ mod tests {
         assert!(store.contains([0, 0, 0]));
 
         // Queue independent builds together. A worker waiting for
-        // a stolen chunk can pick up another caller's build on the same stack.
+        // a stolen chunk can pick up another caller's build on the same stack,
+        // so one stack may hold up to one build per caller. Size the shared
+        // pool for that nesting; the single build above keeps the tight bound.
         let callers = 8;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .stack_size(stack_kib * 1024 * callers)
+            .build()
+            .unwrap();
         let start = std::sync::Barrier::new(callers);
         std::thread::scope(|scope| {
             for _ in 0..callers {
