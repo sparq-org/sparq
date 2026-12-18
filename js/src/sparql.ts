@@ -88,10 +88,28 @@ function annotationAt(match: RegExpExecArray, start: number): LiteralAnnotation 
 
 interface CompactField {
   name: string;
-  type: TermType;
-  // Use null for per-row captures. A fixed plain literal has undefined here.
+  // Null means captured per row. A fixed plain literal has undefined annotation.
+  type: TermType | null;
   annotation: LiteralAnnotation | undefined | null;
   pattern: RegExp;
+  captures: number;
+  // Row zero establishes the layout, so it cannot be a kind mismatch.
+  lastKindChange: number;
+}
+
+function capturedTerm<T, Row>(
+  field: CompactField, match: RegExpExecArray, start: number, decode: CompactDecoder<T, Row>,
+): T {
+  if (field.type === null) {
+    // The node branch captures kind and value. The literal branch follows
+    // with its own value and the three annotation captures.
+    const kind = match[start] as 'uri' | 'bnode' | undefined;
+    return kind === undefined
+      ? decode.term('literal', match[start + 2]!, annotationAt(match, start + 3))
+      : decode.term(kind, match[start + 1]!);
+  }
+  const annotation = field.annotation === null ? annotationAt(match, start + 1) : field.annotation;
+  return decode.term(field.type, match[start]!, annotation);
 }
 
 // Keep the loop over verified captures separate from layout discovery.
@@ -105,13 +123,8 @@ function appendMatchedRows<T, Row>(
     const terms: Record<string, T> = capture === 1 ? row : {};
     for (let j = 0; j < layout.length; j++) {
       const column = layout[j]!;
-      const value = values[capture++]!;
-      let annotation = column.annotation;
-      if (annotation === null) {
-        annotation = annotationAt(values, capture);
-        capture += 3;
-      }
-      terms[column.name] = decode.term(column.type, value, annotation);
+      terms[column.name] = capturedTerm(column, values, capture, decode);
+      capture += column.captures;
     }
     rows.push(decode.row(terms, layout.length));
   }
@@ -139,6 +152,7 @@ function parseRowBatch<T, Row>(
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // Bound both individual patterns and the number of grouped captures.
   const maxLayout = 1024;
+  const groupSize = 4;
   const layout: CompactField[] = [];
   let repeated: RegExp | undefined;
   const rows: (Row | JsonRow)[] = [];
@@ -156,8 +170,7 @@ function parseRowBatch<T, Row>(
       if (known) known.pattern.lastIndex = i;
       const captured = known?.pattern.exec(buf);
       if (known && captured) {
-        const annotation = known.annotation === null ? annotationAt(captured, 2) : known.annotation;
-        row[known.name] = decode.term(known.type, captured[1]!, annotation);
+        row[known.name] = capturedTerm(known, captured, 1, decode);
         i = known.pattern.lastIndex;
       } else {
         COMPACT_FIELD.lastIndex = i;
@@ -170,16 +183,29 @@ function parseRowBatch<T, Row>(
         const annotation = annotationAt(match, 6);
         if (typeof annotation === 'object' && type !== 'literal') break batch;
         row[name] = decode.term(type, match[4]!, annotation);
-        // A changed literal annotation keeps the verified name and kind.
-        // Capture only that column's suffix and rebuild the grouped pattern
-        // because subsequent capture positions have moved.
-        const varying = known && known.name === name && known.type === type && type === 'literal';
-        if (varying || (!rows.length && i - start <= maxLayout)) {
+        // Widen only the changed column. Rebuild the group because the
+        // capture positions of later columns and rows have moved.
+        const sameColumn = known && known.name === name;
+        const varying = sameColumn && known.type === type && type === 'literal';
+        const changed = sameColumn && known.type !== null && known.type !== type;
+        if (changed && known.lastKindChange !== 0 && rows.length - known.lastKindChange <= groupSize) {
+          // Keep annotations exclusive to literals, even in a mixed column.
+          const node = String.raw`"(uri|bnode)","value":${valuePattern}\}`;
+          const literal = `"literal","value":${valuePattern}${COMPACT_SUFFIX}`;
+          const pattern = new RegExp(String.raw`"${escape(name)}":\{"type":(?:${node}|${literal})`, 'y');
+          layout[size] = { name, type: null, annotation: null, pattern, captures: 6, lastKindChange: 0 };
+          repeated = undefined;
+        } else if (varying || (!rows.length && i - start <= maxLayout)) {
           const suffix = varying ? COMPACT_SUFFIX : escape(match[5]!);
           const pattern = new RegExp(escape(match[1]!) + valuePattern + suffix, 'y');
-          layout[size] = { name, type, annotation: varying ? null : annotation, pattern };
+          layout[size] = {
+            name, type, annotation: varying ? null : annotation, pattern, captures: varying ? 4 : 1, lastKindChange: 0,
+          };
           repeated = undefined;
         } else {
+          // An isolated exception costs less than capturing the kind for
+          // every following row. Widen on a second miss within a group.
+          if (changed) known.lastKindChange = rows.length;
           // Only a matching prefix inherits the first row's duplicate-name check.
           matching = false;
         }
@@ -207,7 +233,7 @@ function parseRowBatch<T, Row>(
       const fields = layout.map(col => col.pattern.source);
       // Share a match array across adjacent rows. A short tail or any
       // mismatch leaves the field parser at the start of the group.
-      const group = Array(4).fill(fields.join(',')).join('\\},\\{');
+      const group = Array(groupSize).fill(fields.join(',')).join('\\},\\{');
       repeated = new RegExp(group + '(?=\\})', 'y');
     }
     start = i + 1;

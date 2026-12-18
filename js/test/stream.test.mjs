@@ -599,7 +599,9 @@ function trackBatch(t, input) {
   exec.mock.restore();
   parse.mock.restore();
   const parsed = parse.mock.calls.map(call => call.arguments[0]);
-  return { result, parsed, matches: exec.mock.calls.filter(call => call.this.sticky).length };
+  const matches = exec.mock.calls.filter(call => call.this.sticky);
+  const groups = matches.map(call => call.result).filter(match => match?.[0].includes('}},{'));
+  return { result, parsed, matches: matches.length, groups };
 }
 
 function parseCompactBatch(t, rows) {
@@ -607,6 +609,12 @@ function parseCompactBatch(t, rows) {
   assert.deepEqual(parsed, []);
   assert.deepEqual(result, rows);
   return { result, matches };
+}
+
+function checkFallback(t, doc, suffix) {
+  const { result, parsed } = trackBatch(t, doc);
+  assert.deepEqual(result, JSON.parse(doc).results.bindings);
+  assert.deepEqual(parsed, suffix ? [suffix] : []);
 }
 
 test('compact language literals reuse only the exact tag and direction of a repeated field', (t) => {
@@ -639,11 +647,6 @@ test('changing literal annotations still allow adjacent rows to be decoded toget
     { datatype: 'urn:字' },
   ];
   const literal = (value, i) => ({ type: 'literal', value, ...variants[i % variants.length] });
-  function checkFallback(doc, suffix) {
-    const { result, parsed } = trackBatch(t, doc);
-    assert.deepEqual(result, JSON.parse(doc).results.bindings);
-    assert.deepEqual(parsed, suffix ? [suffix] : []);
-  }
   for (const change of [1, 9]) {
     const rows = Array.from({ length: 107 }, (_, i) => ({
       'x.': literal('text ' + i, i < change ? 0 : i),
@@ -668,14 +671,58 @@ test('changing literal annotations still allow adjacent rows to be decoded toget
       [{ ...rows[22], y: { ...x, 'xml:lang': 'en--GB' } }, true],
     ]) {
       const varied = rows.slice().fill(different, 22, 24);
-      checkFallback(bindingsDoc(varied), fallback && JSON.stringify(varied.slice(22)));
+      checkFallback(t, bindingsDoc(varied), fallback && JSON.stringify(varied.slice(22)));
     }
     // A renamed field can duplicate a later column of the original layout.
     const original = JSON.stringify(rows[22]);
     const duplicate = original.replace('"x."', '"middle"');
-    checkFallback(bindingsDoc(rows).replace(original, duplicate),
+    checkFallback(t, bindingsDoc(rows).replace(original, duplicate),
       JSON.stringify(rows.slice(22)).replace(original, duplicate));
   }
+});
+
+test('mixed term kinds share a row layout while preserving each term and fallback boundary', (t) => {
+  const variants = [
+    { type: 'uri', value: '' }, { type: 'bnode', value: 'b' },
+    { type: 'literal', value: '字' }, { type: 'literal', value: '', datatype: 'urn:dt' },
+    { type: 'literal', value: 'نص', 'xml:lang': 'ar', 'its:dir': 'rtl' },
+  ];
+  for (const change of [1, 9]) {
+    const rows = Array.from({ length: 107 }, (_, i) => ({
+      'x.': variants[i < change ? 0 : i % variants.length],
+      y: variants[i < 17 ? 2 + i % 3 : (i + 2) % variants.length],
+      tail: { type: 'uri', value: 'urn:' + i },
+    }));
+    const { matches } = parseCompactBatch(t, rows);
+    assert.ok(matches < rows.length, 'group rows even after the term kind changes');
+    const doc = bindingsDoc(rows);
+    const terms = rdfRowsParser(row => Object.values(row)).push(doc);
+    assert.deepEqual(terms, rows.map(row => Object.values(row).map(term =>
+      term.type === 'uri' ? term.value : termFromSparqlJson(term))));
+
+    // Try a duplicate on the first miss, on widening, and after both columns have changed.
+    const secondMiss = rows.findIndex((row, i) => i > change && row['x.'].type !== 'uri');
+    for (const [index, key, replacement] of [
+      [change, '"x."', '"tail"'], [secondMiss, '"x."', '"tail"'], [23, '"x."', '"tail"'],
+      [23, '"literal"', '"typed-literal"'], [23, '"urn:dt"', '"urn:\\u0064t"'],
+      [24, '"literal"', '"bnode"'],
+    ]) {
+      const original = JSON.stringify(rows[index]);
+      const changed = original.replace(key, replacement);
+      checkFallback(t, doc.replace(original, changed), JSON.stringify(rows.slice(index)).replace(original, changed));
+    }
+    const renamed = doc.replace(JSON.stringify(rows[23]), JSON.stringify(rows[23]).replace('"x."', '"xa"'));
+    checkFallback(t, renamed);
+    const escaped = doc.replaceAll('"字"', '"a\\n"').replace('"urn:90"', '"urn:\\u00390"');
+    assert.deepEqual(new SparqlJsonRowsParser().push(escaped), JSON.parse(escaped).results.bindings);
+  }
+
+  // Isolated changes should leave the surrounding groups capturing only values.
+  const sparse = Array.from({ length: 160 }, (_, i) => ({ x: i % 12 === 5 ? variants[1] : variants[2] }));
+  const { result, groups } = trackBatch(t, bindingsDoc(sparse));
+  assert.deepEqual(result, sparse);
+  assert.ok(groups.length > 0);
+  for (const group of groups) assert.ok(group.slice(1).every(value => value === '字'));
 });
 
 test('escaped term values preserve grouped decoding and JSON fallback boundaries', (t) => {
