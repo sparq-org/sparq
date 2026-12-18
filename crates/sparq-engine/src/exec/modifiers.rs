@@ -2,23 +2,54 @@ use super::*;
 
 // ---- Modifiers ----------------------------------------------------------------
 
-pub(super) fn project_bindings(b: Bindings, vars: &[Variable]) -> Bindings {
+pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
+    // A selective filter can leave the entire join allocation live while
+    // a sibling subquery runs. Keep ordinary growth slack, but compact
+    // buffers less than a quarter full, even for an identity projection.
+    if b.rows.capacity() > b.rows.len().saturating_mul(4) {
+        b.rows.shrink_to_fit();
+    }
     let cols: Vec<Option<usize>> = vars.iter().map(|v| b.col(v)).collect();
     // A join can already emit the requested columns in order. Reuse its
     // rows instead of copying the full fan-out into a second buffer.
     if cols.len() == b.vars.len() && cols.iter().enumerate().all(|(i, c)| *c == Some(i)) {
         return b;
     }
-    let rows = b
-        .rows
-        .iter()
-        .map(|row| cols.iter().map(|c| c.map(|i| row[i]).unwrap_or(NO_ID)).collect())
-        .collect();
-    let sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
-    Bindings { vars: vars.to_vec(), rows, sorted_by, bnode_scope: b.bnode_scope }
+    // Read every source cell before overwriting the row (permutations and
+    // repeated columns). For wide permutations recycle the previous row's
+    // allocation. A narrowing projection should release its excess storage.
+    let mut scratch = Row::new();
+    let recycle = cols.len() == b.vars.len() && cols.len() > scratch.inline_size();
+    for row in &mut b.rows {
+        let cells = cols.iter().map(|c| c.map_or(NO_ID, |i| row[i]));
+        if recycle {
+            scratch.clear();
+            scratch.extend(cells);
+            std::mem::swap(row, &mut scratch);
+        } else {
+            *row = cells.collect();
+        }
+    }
+    b.sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
+    b.vars = vars.to_vec();
+    b
 }
 
 pub(super) fn distinct_bindings(b: &mut Bindings) {
+    // All rows share one width. For narrow solutions the pair is the
+    // complete key, including NO_ID for unbound cells. Retain the first
+    // occurrence in input order, including its BNODE(str) identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    if b.vars.len() <= 2 {
+        let mut seen = FxHashSet::default();
+        b.retain_rows(|r| {
+            seen.insert((
+                r.first().copied().unwrap_or(NO_ID),
+                r.get(1).copied().unwrap_or(NO_ID),
+            ))
+        });
+        return;
+    }
     let mut seen = WorkSet::new();
     b.retain_rows(|r| seen.insert(r.clone()));
 }
@@ -572,4 +603,95 @@ pub(super) fn order_bindings(
     b.rows = keyed.into_iter().map(|(_, i)| std::mem::take(&mut b.rows[i])).collect();
     b.sorted_by = None;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_releases_filtered_rows_before_the_next_subquery() {
+        let x = Variable::new("x").unwrap();
+        let y = Variable::new("y").unwrap();
+        let vars = vec![x.clone(), y.clone()];
+        for keep in [0, 1, 8, 255, 256, 512, 1024] {
+            for projection in [std::slice::from_ref(&x), vars.as_slice()] {
+                let rows = (0..1024).map(|i| Row::from_slice(&[i, i % 2])).collect();
+                let mut input = Bindings::new(vars.clone(), rows, Some(x.clone()));
+                let scope = input.bnode_solution(0).0;
+                input.retain_rows(|row| row[0] >= 1024 - keep);
+                let capacity = input.rows.capacity();
+                let projected = project_bindings(input, projection);
+
+                assert_eq!(projected.vars, projection);
+                assert_eq!(projected.sorted_by.as_ref(), Some(&x));
+                assert_eq!(projected.rows.len(), keep as usize);
+                for (i, row) in projected.rows.iter().enumerate() {
+                    let original = 1024 - keep + i as Id;
+                    assert_eq!(row.as_slice(), &[original, original % 2][..projection.len()]);
+                    assert_eq!(projected.bnode_solution(i), (scope, u64::from(original)));
+                }
+                let expected_capacity = if keep < 256 { keep as usize } else { capacity };
+                assert_eq!(projected.rows.capacity(), expected_capacity);
+            }
+        }
+    }
+
+    #[test]
+    fn projection_reuses_rows_and_distinct_keeps_the_first_solution() {
+        // Include repeated, absent and reordered columns, both sides of the
+        // compact key cutoff, and rows that spill their inline storage.
+        let vars: Vec<_> = (0..6)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let rows: Vec<Row> = (0..256)
+            .map(|i| Row::from_slice(&[i % 7, i % 3, i % 2, i % 5, NO_ID, u32::MAX - i % 3]))
+            .collect();
+        for columns in [
+            &[][..],
+            &[0],
+            &[0, 1],
+            &[1, 0],
+            &[5, 5],
+            &[6, 0],
+            &[0, 1, 2],
+            &[5, 3, 2, 1, 0],
+            &[5, 3, 2, 1, 0, 6],
+        ] {
+            let input = Bindings::new(vars.clone(), rows.clone(), Some(vars[0].clone()));
+            let scope_id = input.bnode_solution(0).0;
+            let buffer = input.rows.as_ptr();
+            let spill = input.rows[0].as_ptr();
+            let projection: Vec<_> = columns
+                .iter()
+                .map(|&i| Variable::new(format!("v{i}")).unwrap())
+                .collect();
+            let mut b = project_bindings(input, &projection);
+            assert_eq!(b.rows.as_ptr(), buffer);
+            assert_eq!(b.vars, projection);
+            assert_eq!(b.sorted_by.is_some(), columns.contains(&0));
+            if columns.len() == vars.len() {
+                assert_eq!(b.rows[1].as_ptr(), spill);
+            }
+
+            let mut seen = WorkSet::new();
+            let mut expected = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                let key: Row = columns
+                    .iter()
+                    .map(|&c| row.get(c).copied().unwrap_or(NO_ID))
+                    .collect();
+                assert_eq!(b.rows[i], key);
+                if seen.insert(key.clone()) {
+                    expected.push((key, (scope_id, i as u64)));
+                }
+            }
+            distinct_bindings(&mut b);
+            assert_eq!(b.rows.len(), expected.len());
+            for (i, (key, scope)) in expected.iter().enumerate() {
+                assert_eq!(&b.rows[i], key);
+                assert_eq!(b.bnode_solution(i), *scope);
+            }
+        }
+    }
 }

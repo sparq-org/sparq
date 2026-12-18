@@ -49,6 +49,8 @@ pub mod extsort;
 #[cfg(feature = "iri-fast")]
 pub mod iri;
 pub mod json;
+#[cfg(feature = "mmap")]
+mod load_file;
 pub mod meter;
 mod named_index;
 #[cfg(test)]
@@ -75,9 +77,9 @@ use temporal::Temporal;
 
 /// Per-chunk parse output: a partial dictionary + that chunk's local-id triples, one
 /// element per parallel chunk (the parallelizable half of ingest, merged downstream).
-// Used only by `parse_block` (`#[cfg(feature = "parallel")]`); match that gating
-// so neither the default non-parallel build nor the no-default-features (wasm) build flags
-// the alias as dead code under the `-D warnings` clippy gate.
+//
+// Match the gating of the parallel parsers and merge helpers so builds
+// without the feature avoid an unused type alias.
 #[cfg(feature = "parallel")]
 type ChunkPartials = Vec<(Dict, Vec<[Id; 3]>)>;
 // sq-dvyi: JSON-LD parser is OPT-IN behind the `jsonld` feature so the
@@ -1023,9 +1025,14 @@ impl Graph {
     /// depend on `sparq-reason`) parses, materializes the entailed triples, then calls
     /// [`from_parts`](Self::from_parts) — keeping all reasoning out of the core engine.
     pub fn parse_to_triples(text: &str, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String> {
+        Self::parse_utf8(text.as_bytes(), format)
+    }
+
+    // A file load can relinquish its validated bytes as soon as the chunks own their terms.
+    fn parse_utf8(input: impl AsRef<[u8]>, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String> {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
-        let bytes = text.as_bytes();
+        let bytes = input.as_ref();
 
         macro_rules! push_triple {
             ($s:expr, $p:expr, $o:expr) => {{
@@ -1046,7 +1053,7 @@ impl Graph {
                 // builds a partial dictionary, then the partials are merged).
                 #[cfg(feature = "parallel")]
                 {
-                    return parse_ntriples_parallel(bytes);
+                    return parse_ntriples_parallel(input);
                 }
                 #[cfg(not(feature = "parallel"))]
                 {
@@ -1099,7 +1106,7 @@ impl Graph {
                 // parallel with a serial fallback on any mis-split — see parse_turtle_parallel.
                 #[cfg(feature = "parallel")]
                 {
-                    return parse_turtle_parallel(bytes);
+                    return parse_turtle_parallel(input);
                 }
                 // (sq-jocpn) The non-parallel build (e.g. wasm) also routes through the
                 // native parser under `native-ttl` — a whole-document parse with no base.
@@ -2047,7 +2054,7 @@ impl Graph {
                 if sharded {
                     // Propagate a malformed-triple-term error (the streaming sharded
                     // path is not triple-term-guarded) instead of panicking.
-                    sharded_extend(&mut sd, &partials, &mut all)?;
+                    sharded_extend(&mut sd, partials, &mut all)?;
                 } else {
                     for (pd, pt) in partials {
                         let remap = global.merge_remap(&pd);
@@ -2816,6 +2823,7 @@ impl Graph {
             let _ = sharded;
             false
         };
+        #[cfg(all(feature = "mmap", feature = "parallel"))]
         let mut sharded_remap: Option<(Vec<u64>, u32)> = None;
         // [sq-3l43] Serial dict-consolidation seconds (`into_merged`) on the sharded
         // default path, folded into the phase report so the FULL dict-consolidation bucket
@@ -9475,8 +9483,10 @@ pub fn bench_remap(n: usize, dict_size: usize, iters: usize) -> f64 {
 /// local-id triples, then the partials are merged into one global dictionary with the
 /// local ids remapped. Interning is per-thread (no shared lock); the merge is linear.
 #[cfg(feature = "parallel")]
-fn parse_ntriples_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
-    Ok(merge_partials(parse_block(bytes)?))
+fn parse_ntriples_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let partials = parse_block(input.as_ref())?;
+    drop(input);
+    Ok(merge_partials(partials))
 }
 
 /// (sq-25r3) Consolidates a set of per-chunk partial dicts + local-id triples into one
@@ -9518,7 +9528,8 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     // referencing an unpopulated slot. `parse_block` produces well-formed partials (children
     // precede their parent triple in arena order), so an error here is an internal invariant
     // breach, not recoverable input. Surface it loudly.
-    sharded_extend(&mut sd, &partials, &mut all).expect("sharded merge: well-formed partials must not error");
+    sharded_extend(&mut sd, partials, &mut all)
+        .expect("sharded merge: well-formed partials must not error");
     finish_sharded(sd, all)
 }
 
@@ -9601,24 +9612,45 @@ fn compress_perm_file_in_place(path: &std::path::Path) -> Result<(), String> {
 
 /// Interns a parsed block's partial dicts into the sharded dict and appends the block's
 /// triples (remapped to TEMPORARY sharded ids, inline ids passing through) to `all` — the
-/// parallel-merge step shared by the in-memory N-Triples loaders. The remap gather runs
-/// in parallel (indexed `par_extend`, deterministic order).
+/// parallel-merge step shared by the in-memory N-Triples loaders.
 // Returns `Err` (propagated, not panicking) when a partial carries a malformed
 // triple term — see `ShardedDict::intern_partials`.
 #[cfg(feature = "parallel")]
 fn sharded_extend(
     sd: &mut dict::ShardedDict,
-    partials: &[(Dict, Vec<[Id; 3]>)],
+    partials: ChunkPartials,
     all: &mut Vec<[Id; 3]>,
 ) -> Result<(), String> {
-    use rayon::prelude::*;
-    let remaps = sd.intern_partials(partials)?;
-    for (pidx, (_, ptriples)) in partials.iter().enumerate() {
-        let rm = &remaps[pidx];
-        let map = |id: Id| if id >= dict::INLINE_BASE { id } else { rm[id as usize] };
-        all.par_extend(ptriples.par_iter().map(|&[s, p, o]| [map(s), map(p), map(o)]));
+    let remaps = sd.intern_partials(&partials)?;
+    for rows in remap_chunks(partials, remaps) {
+        all.extend_from_slice(&rows);
     }
     Ok(())
+}
+
+/// Release the dictionaries on the remap workers and keep both the chunk list
+/// and its row buffers in place. Consuming that list in order preserves the
+/// in-memory append order and the external builder's spill boundaries.
+#[cfg(feature = "parallel")]
+fn remap_chunks(
+    mut partials: ChunkPartials,
+    remaps: Vec<Vec<Id>>,
+) -> impl Iterator<Item = Vec<[Id; 3]>> {
+    use rayon::prelude::*;
+    partials
+        .par_iter_mut()
+        .zip_eq(&remaps)
+        .for_each(|((dict, rows), remap)| {
+            *dict = Dict::new();
+            for row in rows {
+                for id in row {
+                    if *id < dict::INLINE_BASE {
+                        *id = remap[*id as usize];
+                    }
+                }
+            }
+        });
+    partials.into_iter().map(|(_, rows)| rows)
 }
 
 /// Consolidates the sharded dict into one `Dict` (parallel arena move + parallel-hash
@@ -9935,6 +9967,116 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+#[cfg(feature = "parallel")]
+enum TurtleUnit {
+    Directive(std::ops::Range<usize>),
+    Statement(std::ops::Range<usize>),
+}
+
+#[cfg(feature = "parallel")]
+struct TurtleBlock {
+    units: Vec<TurtleUnit>,
+    statements: usize,
+}
+
+/// Scan from a proposed statement boundary up to the end of `bytes`.
+/// Offsets stay relative to the document so a parse chunk can span blocks.
+#[cfg(feature = "parallel")]
+fn scan_turtle_block(bytes: &[u8], start: usize) -> Option<TurtleBlock> {
+    // Use line count only as a capacity hint. Cap it for whitespace-heavy
+    // input and allow the vector to grow for multiple statements per line.
+    let lines = memchr::memchr_iter(b'\n', &bytes[start..]).count();
+    let mut block = TurtleBlock {
+        units: Vec::with_capacity(lines.min(estimate_turtle_triples(bytes.len() - start))),
+        statements: 0,
+    };
+    let mut j = skip_ws_comments(bytes, start);
+    while j < bytes.len() {
+        let sparql = is_sparql_directive_start(bytes, j);
+        let end = if sparql {
+            next_sparql_directive_end(bytes, j)?
+        } else {
+            next_terminator(bytes, j)?
+        };
+        if sparql || bytes[j] == b'@' {
+            block.units.push(TurtleUnit::Directive(j..end));
+        } else {
+            block.units.push(TurtleUnit::Statement(j..end));
+            block.statements += 1;
+        }
+        j = skip_ws_comments(bytes, end);
+    }
+    Some(block)
+}
+
+#[cfg(feature = "parallel")]
+fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
+    use rayon::prelude::*;
+
+    // A newline is only a candidate cut. Each non-final block includes
+    // its trailing LF, so a successful scan from a known boundary ends in
+    // top-level whitespace or a finished comment. By induction the next
+    // block then starts in the same state as a whole-document scan.
+    let count = target.min(bytes.len() / (256 * 1024));
+    if count > 1 {
+        let bounds = newline_chunk_bounds(bytes, count);
+        if bounds.len() > 1 {
+            let blocks: Option<Vec<_>> = bounds
+                .into_par_iter()
+                .map(|(start, end)| scan_turtle_block(&bytes[..end], start))
+                .collect();
+            if blocks.is_some() {
+                return blocks;
+            }
+        }
+    }
+    // A statement, long string or directive may cross the proposed cut.
+    // Retry the scanner with full context before giving up parallel parsing.
+    Some(vec![scan_turtle_block(bytes, 0)?])
+}
+
+#[cfg(all(feature = "parallel", not(feature = "native-ttl")))]
+mod turtle_lines;
+
+#[cfg(feature = "parallel")]
+struct TurtleChunks<'a> {
+    // Each snapshot is a prefix of the same ordered directive history.
+    directives: Vec<u8>,
+    // End of the snapshot and the original, contiguous statement bytes.
+    bodies: Vec<(usize, &'a [u8])>,
+}
+
+#[cfg(feature = "parallel")]
+impl TurtleChunks<'_> {
+    fn len(&self) -> usize {
+        self.bodies.len()
+    }
+
+    fn parse(&self, index: usize) -> Result<(Dict, Vec<[Id; 3]>), String> {
+        // All partial dictionaries live through routing. Start smaller than the
+        // serial dictionary and count only statements, excluding replayed directives.
+        let body = self.bodies[index].1;
+        let capacity = estimate_turtle_triples(body.len()) / 4;
+        #[cfg(not(feature = "native-ttl"))]
+        if let Some(partial) =
+            turtle_lines::parse(&self.directives[..self.bodies[index].0], body, capacity)
+        {
+            return Ok(partial);
+        }
+        let mut dict = Dict::with_capacity(capacity);
+        parse_turtle_chunk(&self.input(index), &mut dict).map(|rows| (dict, rows))
+    }
+
+    /// Assemble only on the worker about to parse this chunk.
+    fn input(&self, index: usize) -> std::borrow::Cow<'_, [u8]> {
+        let (end, body) = self.bodies[index];
+        if end == 0 {
+            return std::borrow::Cow::Borrowed(body);
+        }
+        std::borrow::Cow::Owned([&self.directives[..end], body].concat())
+    }
+}
+
 /// Split Turtle `bytes` into independently-parseable chunks for parallel parsing, or `None` to
 /// fall back to serial. Each chunk is `directive-snapshot + a run of statements`, so every
 /// prefix/base in scope at that chunk's start is re-declared in the chunk.
@@ -9981,87 +10123,38 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
 /// The parallel result therefore equals the serial parse up to anonymous blank-node ids,
 /// which differ run-to-run even between two serial parses.
 #[cfg(feature = "parallel")]
-fn turtle_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
-    let n = bytes.len();
-
-    // A parsed statement: its byte span `[start, end)` and how many `@`-directive spans precede
-    // it (so its chunk's synthetic preamble = the in-order concatenation of `dirs[..dirs_before]`).
-    struct Stmt {
-        start: usize,
-        end: usize,
-        dirs_before: usize,
-    }
-
-    // (T3) Single pass over the top level: classify each unit as a directive (recorded
-    // as an ordered byte-span) or a statement (recorded with the directive count in scope).
-    // Directives — BOTH the Turtle `@prefix`/`@base` form (`.`-terminated) AND the SPARQL-style
-    // `PREFIX`/`BASE` form (no `.`, delimited at its IRIREF by `next_sparql_directive_end`) — and
-    // statements may interleave freely. Each chunk's synthetic preamble replays every directive in
-    // scope verbatim, so a mid-body redefinition (either form) is correct.
-    let mut dirs: Vec<(usize, usize)> = Vec::new();
-    let mut stmts: Vec<Stmt> = Vec::new();
-    let mut j = skip_ws_comments(bytes, 0);
-    while j < n {
-        if is_sparql_directive_start(bytes, j) {
-            // SPARQL-style `PREFIX`/`BASE`: a directive span with no `.` terminator.
-            let end = next_sparql_directive_end(bytes, j)?;
-            dirs.push((j, end));
-            j = skip_ws_comments(bytes, end);
-            continue;
-        }
-        let is_directive = bytes[j] == b'@';
-        let end = next_terminator(bytes, j)?;
-        if is_directive {
-            dirs.push((j, end));
-        } else {
-            stmts.push(Stmt { start: j, end, dirs_before: dirs.len() });
-        }
-        j = skip_ws_comments(bytes, end);
-    }
-    if stmts.len() < 2 {
+fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
+    let blocks = turtle_blocks(bytes, target)?;
+    let statements: usize = blocks.iter().map(|b| b.statements).sum();
+    if statements < 2 {
         return None;
     }
 
-    // Build each chunk's synthetic preamble lazily: it depends only on `dirs_before`, which is
-    // monotonically non-decreasing in document order, so consecutive statements usually share it.
-    // The preamble is the verbatim, in-order bytes of `dirs[..dirs_before]`, joined by `\n` so
-    // adjacent directives never run together — an exact replay of the document's directive
-    // prelude as seen at that point (correct for redefinitions and relative `@base`).
-    let snapshot = |dirs_before: usize| -> Vec<u8> {
-        let mut pre = Vec::new();
-        for &(s, e) in &dirs[..dirs_before] {
-            pre.extend_from_slice(&bytes[s..e]);
-            pre.push(b'\n');
-        }
-        pre
-    };
-
-    // Partition the statements into ~target contiguous groups. A group must not straddle a
-    // change in `dirs_before` (a directive appearing mid-group), or the statements after the
-    // directive would parse under a stale snapshot — so split a group at any such change too.
-    let per = (stmts.len() / target.max(1)).max(1);
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut idx = 0;
-    while idx < stmts.len() {
-        let dirs_before = stmts[idx].dirs_before;
-        let group_start = stmts[idx].start;
-        let mut end_i = (idx + per).min(stmts.len());
-        // Shrink the group so every statement in it shares the same directive snapshot.
-        // (Range bounds are snapshotted at loop entry, so the in-loop `end_i` write only
-        // takes effect via the immediate `break`.)
-        for (k, stmt) in stmts.iter().enumerate().take(end_i).skip(idx + 1) {
-            if stmt.dirs_before != dirs_before {
-                end_i = k;
-                break;
+    // Keep the same grouping regardless of scan boundaries. Replay all
+    // directives in document order, including redefinitions and relative bases.
+    let per = (statements / target.max(1)).max(1);
+    let mut directives = Vec::new();
+    let mut bodies = Vec::new();
+    let mut units = blocks.into_iter().flat_map(|b| b.units).peekable();
+    while let Some(unit) = units.next() {
+        match unit {
+            TurtleUnit::Directive(span) => {
+                directives.extend_from_slice(&bytes[span]);
+                directives.push(b'\n');
+            }
+            TurtleUnit::Statement(mut span) => {
+                for _ in 1..per {
+                    let Some(TurtleUnit::Statement(next)) = units.peek() else {
+                        break;
+                    };
+                    span.end = next.end;
+                    units.next();
+                }
+                bodies.push((directives.len(), &bytes[span]));
             }
         }
-        let body_end = stmts[end_i - 1].end;
-        let mut chunk = snapshot(dirs_before);
-        chunk.extend_from_slice(&bytes[group_start..body_end]);
-        chunks.push(chunk);
-        idx = end_i;
     }
-    Some(chunks)
+    Some(TurtleChunks { directives, bodies })
 }
 
 /// Parse Turtle in parallel by statement-boundary chunking (see [`turtle_chunks`]). If the input
@@ -10070,7 +10163,8 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
 /// blank-node ids (which differ run-to-run even between two serial parses; labeled blank nodes
 /// and all ground terms are byte-identical).
 #[cfg(feature = "parallel")]
-fn parse_turtle_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
+fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let bytes = input.as_ref();
     let threads = rayon::current_num_threads().max(1);
     if threads == 1 {
         // No parallelism available: chunking is pure overhead (measured ~16% at 1T on the
@@ -10085,14 +10179,18 @@ fn parse_turtle_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
         return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
     }
     let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
-    parse_turtle_chunked(bytes, target)
+    parse_turtle_chunked(input, target)
 }
 
 /// [`parse_turtle_parallel`] with an explicit chunk-count target — separated so the
 /// differential tests can force small documents to fan out.
 #[cfg(feature = "parallel")]
-fn parse_turtle_chunked(bytes: &[u8], target: usize) -> Result<(Dict, Vec<[Id; 3]>), String> {
+fn parse_turtle_chunked(
+    input: impl AsRef<[u8]>,
+    target: usize,
+) -> Result<(Dict, Vec<[Id; 3]>), String> {
     use rayon::prelude::*;
+    let bytes = input.as_ref();
     let serial = || {
         let mut dict = Dict::new();
         parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t))
@@ -10101,18 +10199,16 @@ fn parse_turtle_chunked(bytes: &[u8], target: usize) -> Result<(Dict, Vec<[Id; 3
         Some(c) if c.len() > 1 => c,
         _ => return serial(),
     };
-    type Partials = Vec<(Dict, Vec<[Id; 3]>)>;
-    let partials: Result<Partials, String> = chunks
-        .par_iter()
-        .map(|chunk| {
-            let mut dict = Dict::new();
-            parse_turtle_chunk(chunk, &mut dict).map(|t| (dict, t))
-        })
+    let partials: Result<ChunkPartials, String> = (0..chunks.len())
+        .into_par_iter()
+        .map(|i| chunks.parse(i))
         .collect();
+    drop(chunks);
     let partials = match partials {
         Ok(p) => p,
         Err(_) => return serial(), // an over-eager split produced invalid Turtle — redo serially
     };
+    drop(input);
     // (sq-eq26, T4) Consolidate the per-chunk partial dicts through the SHARED
     // `merge_partials`: serial `merge_remap` on one thread (proven byte-reference the
     // differential oracles pin), but on ≥2 threads the SHARDED `ShardedDict` merge the
@@ -10505,18 +10601,13 @@ fn build_external_ntriples_sharded<R: std::io::Read + Send>(
     // (review 1357) Cache timing-enabled once; copied into the merge/remap stages.
     let timing = build_timing::enabled();
     let (tx, rx) = sync_channel::<Vec<u8>>(3);
-    type Partials = Vec<(Dict, Vec<[Id; 3]>)>;
-    let (ptx, prx) = sync_channel::<Partials>(2);
+    let (ptx, prx) = sync_channel::<ChunkPartials>(2);
 
     std::thread::scope(|scope| -> Result<(), String> {
         // Stage 1 — decompress (identical to the non-sharded pipeline).
         let producer =
             scope.spawn(move || read_line_blocks(reader, BLOCK, |block| tx.send(block).is_ok()));
         // Stage 2 — parse (identical).
-        // (sq-t3rt) The sharded consolidation now handles RDF 1.2 triple terms
-        // (`ShardedDict::intern_partials` interns them structurally into a dedicated triple
-        // shard), so no rejection here — unlike the dict-spill path (sq-jvbr), which still
-        // cannot and keeps `reject_triple_terms_in_external_build`.
         let parser = scope.spawn(move || -> Result<(), String> {
             for block in rx {
                 if block.is_empty() {
@@ -10529,24 +10620,13 @@ fn build_external_ntriples_sharded<R: std::io::Read + Send>(
             }
             Ok(())
         });
-        // Stage 4 — triple REMAP + spill on its own thread, so it runs CONCURRENTLY with
-        // stage 3's interning of the next batch (they were one serial stage — the measured
-        // ~200 s/1 B "dict bucket"; now the critical path is max(intern, remap), not the
-        // sum). The remap gather itself is rayon-parallel (indexed map into a scratch that
-        // is appended at exact `chunk` boundaries, so the run files — and every downstream
-        // byte — stay identical to the old serial loop's).
-        type Batch = (Vec<(Dict, Vec<[Id; 3]>)>, Vec<Vec<Id>>);
-        let (rtx, rrx) = sync_channel::<Batch>(1);
+        // Remap and spill this batch while stage 3 interns the next one.
+        let (rtx, rrx) = sync_channel::<(ChunkPartials, Vec<Vec<Id>>)>(1);
         let remapper = scope.spawn(move || -> Result<(), String> {
-            use rayon::prelude::*;
-            let mut scratch: Vec<[Id; 3]> = Vec::new();
             for (partials, remaps) in rrx {
                 let t_remap = build_timing::start(timing);
-                for (pidx, (_, ptriples)) in partials.iter().enumerate() {
-                    let rm = &remaps[pidx];
-                    let map = |id: Id| if id >= dict::INLINE_BASE { id } else { rm[id as usize] };
-                    ptriples.par_iter().map(|&[s, p, o]| [map(s), map(p), map(o)]).collect_into_vec(&mut scratch);
-                    let mut rest: &[[Id; 3]] = &scratch;
+                for rows in remap_chunks(partials, remaps) {
+                    let mut rest = rows.as_slice();
                     while !rest.is_empty() {
                         let take = (chunk - buf.len()).min(rest.len());
                         buf.extend_from_slice(&rest[..take]);
@@ -11403,6 +11483,130 @@ mod tests {
         let iri = |s: &str| Term::NamedNode(NamedNode::new(s).unwrap());
         assert!(sub1.id_of(&iri("http://ex/a")).is_some()); // ex:a is in ex:g1
         assert!(sub1.id_of(&iri("http://ex/c")).is_none()); // ex:c is NOT in ex:g1
+    }
+
+    #[cfg(feature = "parallel")]
+    fn assert_turtle_matches_serial(bytes: &[u8], target: usize) {
+        let (dict, triples) = parse_turtle_chunked(bytes, target).unwrap();
+        let mut serial = Dict::new();
+        let reference = parse_turtle_chunk(bytes, &mut serial).unwrap();
+        assert_eq!(
+            canon_bnodes(&dict, &triples),
+            canon_bnodes(&serial, &reference)
+        );
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_scan_preserves_groups_and_scope() {
+        let header = "BASE <http://first/>\n@prefix ex: <names/> .\n";
+        let change = "@base <more/> .\nPREFIX ex: <other/>\n";
+        let rows = [
+            "_:shared ex:p <before> .",
+            r#"ex:a ex:p "literal . # \" hi" ."#,
+            "ex:b ex:q 1.5 .",
+            "ex:c ex:p _:shared .",
+            "ex:d ex:q <after> .",
+            "ex:e ex:p ex:escaped\\#name .",
+            "ex:f ex:p 'é' .",
+            "_:shared ex:q ex:z .",
+        ];
+        // Place scan boundaries in the gaps between statements. Groups can
+        // cross these boundaries but must stop at the prefix redefinition.
+        let gap = format!(" # . {}\r\n", "x".repeat(140_000));
+        let doc = format!(
+            "{header}{}{gap}{change}{}",
+            rows[..3].join(&gap),
+            rows[3..].join(&gap)
+        );
+        let bytes = doc.as_bytes();
+        for target in [2, 3, 4, 8] {
+            assert!(turtle_blocks(bytes, target).unwrap().len() > 1);
+            let chunks = turtle_chunks(bytes, target).unwrap();
+            assert_eq!(chunks.directives.len(), header.len() + change.len());
+            let mut actual = (0..chunks.len()).map(|i| chunks.input(i));
+            let per = rows.len() / target;
+            for (prefix, group) in [
+                (header.to_owned(), &rows[..3]),
+                (format!("{header}{change}"), &rows[3..]),
+            ] {
+                for part in group.chunks(per) {
+                    let expected = format!("{prefix}{}", part.join(&gap));
+                    assert_eq!(actual.next().unwrap().as_ref(), expected.as_bytes());
+                }
+            }
+            assert!(actual.next().is_none());
+            assert_turtle_matches_serial(bytes, target);
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_dict_reservation_counts_only_body_bytes() {
+        let directive = b"@prefix ex: <urn:ex:> .\n";
+        let row = b"ex:s ex:p ex:o .\n";
+        let repeated = row.repeat(512);
+        let chunks = TurtleChunks {
+            directives: directive.repeat(512),
+            bodies: vec![
+                (directive.len(), row),
+                (directive.len(), &repeated),
+                (directive.len() * 512, &repeated),
+            ],
+        };
+        let (small, one) = chunks.parse(0).unwrap();
+        let (large, rows) = chunks.parse(1).unwrap();
+        let (replayed, again) = chunks.parse(2).unwrap();
+        assert_eq!(one, [[1, 2, 3]]);
+        assert_eq!(rows, one.repeat(512));
+        assert_eq!(again, rows);
+        for id in 1..=3 {
+            assert_eq!(small.term(id), large.term(id));
+            assert_eq!(small.term(id), replayed.term(id));
+        }
+        assert!(large.heap_bytes() > small.heap_bytes());
+        assert_eq!(large.heap_bytes(), replayed.heap_bytes());
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_scan_retries_incomplete_blocks() {
+        // The first newline past the midpoint cuts through each construct.
+        let padding = " ".repeat(540_000);
+        for (before, after) in [
+            (
+                "<urn:s> <urn:p> \"\"\"not a terminator .",
+                "still in the string\"\"\" .",
+            ),
+            ("<urn:s> <urn:p> 1 ;", "<urn:q> 2 ."),
+            ("PREFIX ex:", "<urn:ex:>"),
+        ] {
+            let doc =
+                format!("{padding}{before}\n{after}\n<urn:a> <urn:p> 3 .\n<urn:b> <urn:p> 4 .");
+            let bytes = doc.as_bytes();
+            let cut = newline_chunk_bounds(bytes, 2)[0].1;
+            assert!(scan_turtle_block(&bytes[..cut], 0).is_none());
+            assert_eq!(turtle_blocks(bytes, 2).unwrap().len(), 1);
+            let chunks = turtle_chunks(bytes, 2).unwrap();
+            assert!(chunks.len() > 1);
+            if !before.starts_with("PREFIX") {
+                assert!(matches!(chunks.input(0), std::borrow::Cow::Borrowed(_)));
+            }
+            assert_turtle_matches_serial(bytes, 2);
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_scan_preserves_rejection() {
+        let gap = format!("# {}\n", "x".repeat(540_000));
+        let doc = format!(
+            "<urn:s> <urn:p> 1 .\n{gap}bad:s bad:p 2 .\nPREFIX bad: <urn:b:>\nbad:a bad:p 3 ."
+        );
+        let bytes = doc.as_bytes();
+        assert!(turtle_blocks(bytes, 2).unwrap().len() > 1);
+        let expected = parse_turtle_chunk(bytes, &mut Dict::new()).unwrap_err();
+        assert_eq!(parse_turtle_chunked(bytes, 2).err(), Some(expected));
     }
 
     #[cfg(feature = "parallel")]
@@ -14138,6 +14342,26 @@ mod tests {
             v
         };
         assert_eq!(dump(&par), dump(&seq));
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn remap_chunks_reuses_buffers_and_preserves_order() {
+        let inline = dict::INLINE_BASE;
+        let batches = vec![
+            (Dict::new(), vec![[1, 2, inline], [2, 1, 1], [1, 2, inline]]),
+            (Dict::new(), vec![]),
+            (Dict::new(), vec![[1, 2, Id::MAX]]),
+        ];
+        let first = batches[0].1.as_ptr();
+        let last = batches[2].1.as_ptr();
+        let rows: Vec<_> =
+            remap_chunks(batches, vec![vec![0, 8, 6], vec![0], vec![0, 4, 3]]).collect();
+        assert_eq!(rows[0], [[8, 6, inline], [6, 8, 8], [8, 6, inline]]);
+        assert!(rows[1].is_empty());
+        assert_eq!(rows[2], [[4, 3, Id::MAX]]);
+        assert_eq!(rows[0].as_ptr(), first);
+        assert_eq!(rows[2].as_ptr(), last);
     }
 
     /// (sq-87bq) The NON-streaming in-memory merge (`merge_partials`, behind
