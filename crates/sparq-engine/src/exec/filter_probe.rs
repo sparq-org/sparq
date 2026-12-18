@@ -19,7 +19,7 @@ struct Probe {
     identity_probe: bool,
 }
 
-/// For two patterns the ordinary bind join sees the seed range directly
+/// The first ordinary bind join sees the seed range directly
 /// (the first block for ASK). Only a single shared variable can drive it.
 fn prefer_grouped_bind(graph: &Graph, seed: &Prepared, rhs: &Prepared, ask: bool) -> bool {
     let rows = if ask {
@@ -84,6 +84,18 @@ fn repeated_bind_key(graph: &Graph, seed: &Prepared, key: usize) -> bool {
         .any(|row| !seen.insert(seed_scan.to_spo(row)[key]))
 }
 
+/// These checks are independent of which IRIs the prefix supplies.
+fn filtered_bgp(arm: &GraphPattern) -> Option<(&Expression, &[TriplePattern])> {
+    let GraphPattern::Filter { expr, inner } = arm else {
+        return None;
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        return None;
+    };
+    ((2..=8).contains(&patterns.len()) && eqjoin::eligible(patterns, std::slice::from_ref(expr)))
+        .then_some((expr, patterns))
+}
+
 impl Probe {
     fn plan(
         graph: &Graph,
@@ -91,17 +103,11 @@ impl Probe {
         arm: &GraphPattern,
         ask: bool,
     ) -> Result<Option<Self>, String> {
-        let GraphPattern::Filter { expr, inner } = arm else {
+        let Some((expr, patterns)) = filtered_bgp(arm) else {
             return Ok(None);
         };
-        let GraphPattern::Bgp { patterns } = inner.as_ref() else {
-            return Ok(None);
-        };
-        // Bound both recursive depth and speculative work. Decline unusual
-        // slots so every variable written by a scan has a unique position.
-        if !(2..=8).contains(&patterns.len())
-            || !is_conjunctive(arm)
-            || !eqjoin::eligible(patterns, std::slice::from_ref(expr))
+        // Decline unusual slots so every variable written by a scan has a unique position.
+        if !is_conjunctive(arm)
             || !bgp_uses_binary(patterns)
             || patterns.iter().any(|p| {
                 has_intra_triple_repeated_var(p)
@@ -136,8 +142,6 @@ impl Probe {
         let seed_rows = prepared[seed].est;
         if prepared.iter().any(|p| p.unsatisfiable)
             || (alias.is_none() && seed_rows > CAPPED_SEED_BLOCK)
-            || (prepared.len() == 2
-                && prefer_grouped_bind(graph, &prepared[seed], &prepared[1 - seed], ask))
         {
             return Ok(None);
         }
@@ -159,6 +163,14 @@ impl Probe {
         let mut card = seed_rows as f64;
         let mut estimated_rows = seed_rows;
         let mut i = seed;
+        // Capped ASK always uses greedy joins. A longer SELECT can instead
+        // use a bushy tree with independent scans and no grouped lookup.
+        #[cfg(feature = "dp-planner")]
+        let greedy = ask
+            || patterns.len() == 2
+            || crate::dp::active().is_none_or(|cfg| cfg.max_subgraphs == 0);
+        #[cfg(not(feature = "dp-planner"))]
+        let greedy = true;
         // Allow setup on tiny relations and at most one range scan on larger ones.
         let allowance = |p: &Prepared| p.est.max(Prepared::BIND_COST.pow(2));
         loop {
@@ -215,6 +227,13 @@ impl Probe {
             }
             let (next, out, connected) = goo_pick(graph, &prepared, &done, &ndv, card, &cs);
             if !connected {
+                return Ok(None);
+            }
+            // Only the first join has the seed's ordering and key statistics.
+            if greedy
+                && steps.len() == 1
+                && prefer_grouped_bind(graph, &prepared[seed], &prepared[next], ask)
+            {
                 return Ok(None);
             }
             // Match visit's charges for both seeks and returned candidates.
@@ -349,6 +368,7 @@ pub(super) fn try_union(
     let Some(r) = Probe::plan(graph, local, right, ask)? else {
         return Ok(None);
     };
+    eqjoin::record_probe();
     // A completed arm belongs to this group even if its sibling runs
     // out of work. Only the inconclusive arm needs ordinary evaluation.
     let l = l.run(graph, local)?;
@@ -397,14 +417,18 @@ pub(super) fn try_root(
             let Some(b) = plan.run(graph, local)? else {
                 return Ok(None);
             };
+            eqjoin::record_probe();
             b
         }
         G::Join { left, right } => {
-            let (G::Bgp { patterns }, G::Union { .. }) = (left.as_ref(), right.as_ref()) else {
+            let (G::Bgp { patterns }, G::Union { left: l, right: r }) =
+                (left.as_ref(), right.as_ref())
+            else {
                 return Ok(None);
             };
-            // Only revisit a small, pure prefix if the correlated probe declines.
             if !sip::enabled()
+                || filtered_bgp(l).is_none()
+                || filtered_bgp(r).is_none()
                 || !(1..=2).contains(&patterns.len())
                 || !eqjoin::eligible(patterns, &[])
                 || collect_vars(patterns).len() != 1
@@ -420,16 +444,18 @@ pub(super) fn try_root(
                 return Ok(None);
             }
             let prefix = eval_graph_pattern(graph, local, left)?;
-            let Some(joined) =
-                try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot { ask })?
-            else {
-                return Ok(None);
-            };
-            joined
+            if prefix.rows.is_empty() {
+                return Ok(Some(project_bindings(prefix, variables)));
+            }
+            // If the prefix supplies no usable IRI key, finish the ordinary
+            // join here so the caller never has to evaluate the prefix again.
+            match try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot { ask })? {
+                Some(joined) => joined,
+                None => join_bindings(prefix, eval_graph_pattern(graph, local, right)?),
+            }
         }
         _ => return Ok(None),
     };
-    eqjoin::record_probe();
     result = project_bindings(result, variables);
     if distinct {
         distinct_bindings(&mut result);

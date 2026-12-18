@@ -1981,7 +1981,7 @@ mod tests {
             ttl.push_str(&format!(" ex:k{i} a ex:Item ."));
         }
         for i in 0..1024 {
-            ttl.push_str(&format!(" ex:x{i} ex:ref ex:u{i} ."));
+            ttl.push_str(&format!(" ex:x{i} ex:ref ex:u{i} ; ex:tag ex:t ."));
         }
         for hits in [0, 1] {
             if hits == 1 {
@@ -1994,6 +1994,20 @@ mod tests {
                 );
                 // One bound lookup, then the predicate range in the same order.
                 assert_grouped_bind(&g, &q, hits, 2);
+
+                // The seed is in the middle. Only the reference pattern
+                // connects to it, and each match then needs a tag lookup.
+                let q = format!(
+                    "{PFX} {form} WHERE {{ ?x ex:tag ?t . ?k a ex:Item .
+                    ?x ex:ref ?k FILTER(?k != ?x) }}"
+                );
+                #[cfg(feature = "dp-planner")]
+                if form != "ASK" {
+                    // A bushy SELECT would scan the whole relation.
+                    assert_eq!(assert_on_off_equal(&g, &q).len(), hits);
+                    continue;
+                }
+                assert_grouped_bind(&g, &q, hits, 3 + hits);
             }
         }
     }
@@ -2022,6 +2036,86 @@ mod tests {
                 // Each distinct parent is decoded once, before the residual filter.
                 assert_grouped_bind(&g, &q, rows, 4);
             }
+        }
+    }
+
+    #[test]
+    fn filtered_union_declines_scan_the_prefix_once() {
+        let mut ttl = format!("{PFX} ex:s0 ex:issued 1 ; ex:owner ex:a .");
+        for i in 0..32 {
+            ttl.push_str(&format!(" ex:s{i} a ex:Item ."));
+        }
+        for i in 0..512 {
+            ttl.push_str(&format!(" ex:u{i} ex:issued 1 ."));
+        }
+        // After substitution the two ranges are comparable, so a filtered
+        // arm passes the shape check but declines at planning time.
+        for i in 0..16 {
+            ttl.push_str(&format!(" ex:s0 ex:link ex:m{i} . ex:m{i} ex:name {i} ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let plain = "?s ex:owner ?m";
+        let filtered = "?s ex:link ?m . ?m ex:name ?n FILTER(?s != ?m)";
+        let item = iri_id(&g, "http://ex/Item");
+        let link = iri_id(&g, "http://ex/link");
+        for (l, r) in [
+            (plain, plain),
+            (filtered, plain),
+            (plain, filtered),
+            (filtered, filtered),
+        ] {
+            for form in ["ASK", "SELECT ?s ?m"] {
+                let q = format!(
+                    "{PFX} {form} WHERE {{ ?s a ex:Item ; ex:issued 1 .
+                    {{ {l} }} UNION {{ {r} }} }}"
+                );
+                let expected = general_bag(&g, &q);
+                assert!(!expected.is_empty());
+                if form == "ASK" && (l == plain || r == plain) {
+                    let parsed = spargebra::SparqlParser::new().parse_query(&q).unwrap();
+                    let spargebra::Query::Ask { pattern, .. } = parsed else {
+                        unreachable!()
+                    };
+                    let mut local = LocalVocab::for_dataset(&g);
+                    let (probe, scans) = with_scans(|| {
+                        filter_probe::try_root(&g, &mut local, &pattern, true).unwrap()
+                    });
+                    assert!(probe.is_none() && scans.is_empty(), "{q}");
+                }
+                bind_join_run_grouping::take_observed();
+                PROBE_SCANS.set(0);
+                let (actual, scans) = with_scans(|| assert_declines(&g, &q));
+                assert_eq!(actual, expected, "{q}");
+                assert_eq!(PROBE_SCANS.get(), 0, "{q}");
+                assert_eq!(bind_join_run_grouping::take_observed().1, 32, "{q}");
+                let seeds = scans.iter().filter(|p| p[2] == Some(item)).count();
+                assert_eq!(seeds, 1, "{q}");
+                // A cost decline must still use the substituted subject.
+                assert!(
+                    scans.iter().all(|p| p[1] != Some(link) || p[0].is_some()),
+                    "{q}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_union_reuses_empty_and_non_iri_prefixes() {
+        let g = Graph::load_str(
+            &format!("{PFX} _:a ex:tag ex:start ; ex:link ex:m . ex:m ex:name 1 ."),
+            "turtle",
+        )
+        .unwrap();
+        let arm = "?s ex:link ?m . ?m ex:name ?n FILTER(?s != ?m)";
+        let tag = iri_id(&g, "http://ex/tag");
+        for (key, count) in [("ex:start", 2), ("ex:m", 0)] {
+            let q = format!(
+                "{PFX} SELECT ?s ?n WHERE {{ ?s ex:tag {key} . {{ {arm} }} UNION {{ {arm} }} }}"
+            );
+            let (rows, scans) = with_scans(|| assert_declines(&g, &q));
+            assert_eq!(rows, general_bag(&g, &q));
+            assert_eq!(rows.len(), count);
+            assert_eq!(scans.iter().filter(|p| p[1] == Some(tag)).count(), 1);
         }
     }
 
@@ -2104,11 +2198,17 @@ mod tests {
     fn filtered_probe_bounds_work_across_skew_and_updates() {
         for (drivers, fanout) in [(12, 2), (24, 4), (48, 32), (96, 64)] {
             let mut ttl = PFX.to_owned();
+            // Keep first keys unique so the probe runs. Concentrate the
+            // expansion on fewer hubs as their individual fan-out grows.
             for i in 0..drivers {
-                ttl.push_str(&format!(" ex:s{i} ex:link ex:hub ."));
+                ttl.push_str(&format!(" ex:s{i} ex:link ex:hub{i} ."));
             }
-            for i in 0..fanout {
-                ttl.push_str(&format!(" ex:hub ex:edge ex:m{i} ."));
+            for i in 0..drivers * fanout.min(4) {
+                ttl.push_str(&format!(
+                    " ex:hub{} ex:edge ex:m{} .",
+                    i / fanout,
+                    i % fanout
+                ));
             }
             for i in 0..drivers * 16 {
                 ttl.push_str(&format!(" ex:u{i} ex:edge ex:v{i} ; ex:name ex:n{i} ."));

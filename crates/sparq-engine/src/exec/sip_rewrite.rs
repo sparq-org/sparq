@@ -603,13 +603,9 @@ pub(super) fn try_sip_join(
                 if *ask && in_scope_vars(&subst).iter().any(|v| left.col(v).is_some()) {
                     return Ok(None);
                 }
-                let probed = filter_probe::try_union(graph, local, &subst, *ask)?;
-                // Substitution preserves the shape across groups, but costs
-                // vary by key. Keep completed groups when a later plan declines.
-                if probed.is_none() && index == 0 {
-                    return Ok(None);
-                }
-                probed
+                // Costs vary by key. Even for the first group, a decline
+                // can evaluate the substituted UNION below without restarting.
+                filter_probe::try_union(graph, local, &subst, *ask)?
             }
             (
                 SipJoin::CappedOptional {
