@@ -151,7 +151,7 @@ fn materialise_budgeted<T>(rows: &[Row], materialise: impl Fn(&Row) -> T) -> Vec
 #[inline]
 pub(super) fn write_id_json(graph: &Graph, local: &LocalVocab, id: Id, s: &mut String) {
     #[cfg(all(test, feature = "parallel"))]
-    parallel_json_tests::ENCODED.set(parallel_json_tests::ENCODED.get() + 1);
+    parallel_json_tests::CELLS.with(|n| n.set(n.get() + 1));
     if dict::is_inline(id) {
         crate::json::inline_int_json(s, id - dict::INLINE_BASE);
     } else if is_local(id) {
@@ -438,10 +438,10 @@ pub fn eval_select_json(graph: &Graph, pattern: &GraphPattern) -> Result<String,
 
 /// [`eval_select_json`] as an ordered chunk sequence: the concatenation of the chunks
 /// is byte-identical to the single-string result. `flush = Some(n)` starts a new chunk
-/// roughly every `n` serialised bytes. The threshold is a minimum for flushing,
-/// so a chunk can exceed it. A complete parallel fragment can pass straight to
-/// the sink when it reaches the threshold on its own. Smaller fragments are
-/// combined in order. `flush = None` produces a single string.
+/// roughly every `n` serialised bytes (and hands each parallel fragment over without
+/// re-copying); `flush = None` produces the single-string layout (one chunk on the
+/// sequential paths, head+fragments concatenated on the parallel path — exactly the
+/// old behaviour and allocation profile).
 pub fn eval_select_json_chunks(graph: &Graph, pattern: &GraphPattern, flush: Option<usize>) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     eval_select_json_emit(graph, pattern, flush, &mut |c| {
@@ -456,11 +456,11 @@ pub fn eval_select_json_chunks(graph: &Graph, pattern: &GraphPattern, flush: Opt
 ///
 /// (sq-7d3dj.34.2) This is the emit core both the buffered `Vec` API (above)
 /// and the server's TTFB-streaming HTTP body ([`crate::query_json_stream_with_budget`])
-/// share, so the byte layout is defined once. Serial encoding can flush as it goes.
-/// A single-pattern scan can even flush before the scan finishes. Parallel encoding
-/// completes before the first call to `emit`, so waiting on the HTTP socket never
-/// interrupts a parallel pass. Returning [`ControlFlow::Break`] from `emit` stops
-/// further delivery, for example when the HTTP client disconnects.
+/// share, so the byte layout is defined once. Each serialised chunk is handed to `emit`
+/// **as it is produced**: on the streaming path the server writes the results header +
+/// early solutions to the socket before the whole result is serialised, and — for the
+/// single-pattern scan fast path — before the scan even finishes. `emit` returns
+/// [`ControlFlow::Break`] to abandon the rest of the work (the HTTP client disconnected).
 ///
 /// The concatenation of the chunks handed to `emit` is **byte-identical** to
 /// [`eval_select_json`]/[`eval_select_json_chunks`] for the same `flush`; only the chunk
@@ -496,28 +496,25 @@ pub fn eval_select_json_emit(
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
-    // Reuse the escaped variable names in the header for every solution.
-    let mut cols = Vec::with_capacity(out_vars.len());
+    let col_of: Vec<Option<usize>> = out_vars.iter().map(|v| bindings.col(v)).collect();
+
     let mut head = String::from("{\"head\":{\"vars\":[");
     for (i, v) in out_vars.iter().enumerate() {
         if i > 0 {
             head.push(',');
         }
-        let start = head.len();
         head.push('"');
         crate::json::escape_into(&mut head, v.as_str());
         head.push('"');
-        if let Some(col) = bindings.col(v) {
-            cols.push((col, start..head.len()));
-        }
     }
     head.push_str("]},\"results\":{\"bindings\":[");
 
     let write_row = |row: &Row, s: &mut String, recent: &mut [RecentTerm]| {
         s.push('{');
         let mut first = true;
-        for (col, key) in &cols {
-            let id = row[*col];
+        for (vi, &col) in col_of.iter().enumerate() {
+            let Some(ci) = col else { continue };
+            let id = row[ci];
             if id == NO_ID {
                 continue; // unbound (e.g. OPTIONAL) — omitted from the binding
             }
@@ -525,13 +522,15 @@ pub fn eval_select_json_emit(
                 s.push(',');
             }
             first = false;
-            s.push_str(&head[key.clone()]);
-            s.push(':');
+            s.push('"');
+            crate::json::escape_into(s, out_vars[vi].as_str());
+            s.push_str("\":");
             write_recent_term(s, id, recent, |s| write_id_json(graph, &local, id, s));
         }
         s.push('}');
     };
 
+    let mut s = head;
     // (sq-yfcu2) The serialize loops below are budget-checked too: the
     // pre-serialize `budget::check` above prices the ROW / BYTE caps exactly (the rows
     // are already materialised, so the count is known — unlike the single-pattern
@@ -543,46 +542,66 @@ pub fn eval_select_json_emit(
     #[cfg(feature = "parallel")]
     if bindings.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // Finish the single indexed pass before calling the sink. In
-        // particular, a blocked sink must never need to re-enter the pool.
+        // Limit snapshot the workers re-check at each par-chunk boundary (the installing
+        // thread's sticky flag is out of reach inside rayon).
         let limits = budget::snapshot();
-        let chunk = bindings
-            .rows
-            .len()
-            .div_ceil(rayon::current_num_threads() * 4)
-            .max(1);
-        let fragments = bindings
+        // One string per chunk (≈ per worker), not per row. Chunks stay in order → identical bytes.
+        let chunk = bindings.rows.len().div_ceil(rayon::current_num_threads() * 4).max(1);
+        let frags: Vec<String> = bindings
             .rows
             .par_chunks(chunk)
-            .enumerate()
-            .map(|(part, rows)| {
-                if let Some(cause) = limits.why(0) {
-                    return Err(cause);
+            .map(|rows| {
+                // Coarse deadline/cancel re-check at the chunk boundary: once the budget is
+                // past, every later chunk produces nothing, so at most the chunks already in
+                // flight (~one per worker) run to completion. The post-fan-out gate below
+                // turns that into the budget error and discards this (now partial) result —
+                // a skipped chunk never escapes as a truncated body. Under no budget this is
+                // one non-tripping read per chunk.
+                if limits.hit(0) {
+                    return String::new();
                 }
-                // Include the header or leading comma in the allocation
-                // that will be passed to the sink.
-                let mut f = if part == 0 {
-                    head.clone()
-                } else {
-                    String::new()
-                };
+                let mut f = String::new();
+                // Offsets belong to this fragment and never cross a flush boundary.
                 let mut recent = [None; RECENT_TERMS];
-                for (i, row) in rows.iter().enumerate() {
-                    if part != 0 || i != 0 {
+                for (k, row) in rows.iter().enumerate() {
+                    if k > 0 {
                         f.push(',');
                     }
                     write_row(row, &mut f, &mut recent);
                 }
-                Ok(f)
+                f
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|cause| {
-                budget::record_worker_failure(cause);
-                format!("query budget exceeded ({cause})")
-            })?;
-        return emit_json_fragments(fragments, bindings.rows.len(), flush, emit);
+            .collect();
+        // Accumulate into `s` (which already holds the head) and hand a chunk to `emit` at
+        // each flush boundary. The concatenation is byte-identical to the old `emit_chunk`
+        // Vec layout; only the chunk boundaries differ. A skipped (empty) fragment is
+        // dropped rather than separated by a comma; every non-skipped chunk holds at least
+        // one row object, so on the untripped path the `wrote` flag is exactly `i > 0`.
+        let mut wrote = false;
+        for f in frags {
+            if f.is_empty() {
+                continue;
+            }
+            if wrote {
+                s.push(',');
+            }
+            wrote = true;
+            s.push_str(&f);
+            if flush.is_some_and(|n| s.len() >= n) {
+                // The previous sink call may have cancelled the query.
+                budget::check(bindings.rows.len())?;
+                if emit(std::mem::take(&mut s)).is_break() {
+                    return Ok(());
+                }
+            }
+        }
+        // Post-serialization gate: a deadline that fell due (or a cancellation raised)
+        // while the fan-out ran is the query's answer, not this now-late result.
+        budget::check(bindings.rows.len())?;
+        s.push_str("]}}");
+        let _ = emit(s);
+        return Ok(());
     }
-    let mut s = head.clone();
     for (i, row) in bindings.rows.iter().enumerate() {
         // Coarse re-check every 1024 serialised rows; the post-loop gate turns the early
         // stop into the budget error, so a truncated body is never returned as success.
@@ -600,35 +619,6 @@ pub fn eval_select_json_emit(
     budget::check(bindings.rows.len())?; // post-serialization gate (sticky)
     s.push_str("]}}");
     let _ = emit(s);
-    Ok(())
-}
-
-#[cfg(feature = "parallel")]
-fn emit_json_fragments(
-    fragments: Vec<String>,
-    rows: usize,
-    flush: Option<usize>,
-    emit: &mut dyn FnMut(String) -> ControlFlow<()>,
-) -> Result<(), String> {
-    let mut pending = String::new();
-    for fragment in fragments {
-        // Keep the first allocation of each chunk. Only copy when a
-        // previous fragment was too small to flush on its own.
-        if pending.is_empty() {
-            pending = fragment;
-        } else {
-            pending.push_str(&fragment);
-        }
-        if flush.is_some_and(|n| pending.len() >= n) {
-            budget::check(rows)?;
-            if emit(std::mem::take(&mut pending)).is_break() {
-                return Ok(());
-            }
-        }
-    }
-    budget::check(rows)?;
-    pending.push_str("]}}");
-    let _ = emit(pending);
     Ok(())
 }
 
@@ -1091,49 +1081,16 @@ mod materialise_budget_tests {
 #[cfg(all(test, feature = "parallel"))]
 mod parallel_json_tests {
     use super::*;
-    use crate::{query, query_json_stream_with_budget, QueryBudget};
+    use crate::{query_json_stream_with_budget, QueryBudget};
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     thread_local! {
-        pub(super) static ENCODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CELLS: Cell<usize> = const { Cell::new(0) };
     }
 
-    #[test]
-    fn complete_fragments_reach_the_sink_in_their_original_allocations() {
-        let parts = [
-            r#"{"head":{"vars":[]},"results":{"bindings":[{}"#,
-            ",{}",
-            ",{}",
-            ",{}",
-        ];
-        let expected = parts.concat() + "]}}";
-        for (flush, lengths) in [
-            (Some(1), vec![parts[0].len(), 3, 3, 3, 3]),
-            (Some(5), vec![parts[0].len(), 6, 6]),
-            (Some(expected.len()), vec![expected.len()]),
-            (None, vec![expected.len()]),
-        ] {
-            let fragments = parts.map(String::from);
-            let buffers = fragments.each_ref().map(|s| s.as_ptr());
-            let mut chunks = Vec::new();
-            emit_json_fragments(Vec::from(fragments), parts.len(), flush, &mut |chunk| {
-                chunks.push(chunk);
-                ControlFlow::Continue(())
-            })
-            .unwrap();
-            assert_eq!(chunks.concat(), expected);
-            assert_eq!(chunks.iter().map(String::len).collect::<Vec<_>>(), lengths);
-            if flush == Some(1) {
-                for (chunk, original) in chunks.iter().zip(buffers) {
-                    assert_eq!(chunk.as_ptr(), original);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn ordered_fragments_preserve_json_bytes_and_stop_at_cancel() {
+    fn materialised_json() -> (Graph, String, String, usize) {
         let graph = Graph::load_str(
             r#"<http://ex/s> <http://ex/p> "line\n\"quote\""@en ."#,
             "turtle",
@@ -1147,33 +1104,111 @@ mod parallel_json_tests {
                 ?s ?p ?é VALUES ?x {{ UNDEF {values} \"local\" }} VALUES ?y {{ 1 {values} UNDEF }}
             }}"
         );
-        let result = query(&graph, &q).unwrap();
+        let result = crate::query(&graph, &q).unwrap();
         assert_eq!(result.len(), 257 * 257);
         assert!(result.len() >= PAR_THRESHOLD);
-        let bound = result.rows.iter().flatten().flatten().count();
         let expected = crate::json::to_sparql_json(&result);
+        let bound = result.rows.iter().flatten().flatten().count();
+        (graph, q, expected, bound)
+    }
+
+    #[test]
+    fn other_streams_finish_encoding_on_the_pool_while_a_sink_is_busy() {
+        let (graph, q, expected, bound) = materialised_json();
         assert!(crate::query_json(&graph, &q).unwrap() == expected);
         // An active evaluation capacity keeps serialization sequential.
         let serial = QueryBudget {
             strict_numeric_capacity: true,
             ..QueryBudget::unlimited()
         };
-        ENCODED.set(0);
+        CELLS.set(0);
         let chunks = crate::query_json_chunks_with_budget(&graph, &q, &serial).unwrap();
         assert!(chunks.concat() == expected);
-        assert_eq!(ENCODED.get(), bound);
+        assert_eq!(CELLS.get(), bound);
+
+        let budget = QueryBudget::unlimited();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let stream = || {
+            let mut body = String::new();
+            CELLS.set(0);
+            query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+                // A worker may help with the initial fan-out. After delivery
+                // starts, neither kind of caller should encode cells inline.
+                if body.is_empty() && rayon::current_thread_index().is_some() {
+                    CELLS.set(0);
+                }
+                body.push_str(&chunk);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            assert!(body == expected, "different solution order or bytes");
+            CELLS.get()
+        };
+
+        // Keep the outer sink on the stack while both kinds of caller run.
+        // Its final callback still holds any stream-lifetime resources.
+        let mut inline = None;
+        query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+            if chunk.ends_with("]}}") {
+                inline = Some((stream(), pool.install(stream)));
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(inline, Some((0, 0)), "inline cells (external, Rayon)");
+    }
+
+    #[test]
+    fn complete_fragments_reach_the_sink_in_order() {
+        // A single worker encodes four equal fragments. Exercise the reviewed
+        // accumulator through the real emitter, including coalesced flushes.
+        let graph = Graph::new();
+        let n = PAR_THRESHOLD.next_multiple_of(4);
+        let pattern = GraphPattern::Values {
+            variables: Vec::new(),
+            bindings: vec![Vec::new(); n],
+        };
+        let first = r#"{"head":{"vars":[]},"results":{"bindings":[{}"#;
+        let expected = first.to_owned() + &",{}".repeat(n - 1) + "]}}";
+        let part = 3 * (n / 4);
+        let head = first.len() - 3;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                for (flush, lengths) in [
+                    (Some(1), vec![head + part, part, part, part, 3]),
+                    (Some(part + 1), vec![head + part, 2 * part, part + 3]),
+                    (Some(expected.len()), vec![expected.len()]),
+                    (None, vec![expected.len()]),
+                ] {
+                    let chunks = eval_select_json_chunks(&graph, &pattern, flush).unwrap();
+                    assert_eq!(chunks.concat(), expected);
+                    assert_eq!(chunks.iter().map(String::len).collect::<Vec<_>>(), lengths);
+                }
+            });
+    }
+
+    #[test]
+    fn parallel_batches_preserve_json_bytes_and_stop_at_cancel() {
+        let (graph, q, expected, bound) = materialised_json();
         for workers in [1, 3] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
                 .build()
                 .unwrap();
             pool.install(|| {
-                ENCODED.set(0);
+                CELLS.set(0);
                 let mut body = String::new();
                 let mut chunks = 0;
                 let mut encoded_at_first_flush = None;
                 query_json_stream_with_budget(&graph, &q, &QueryBudget::unlimited(), |chunk| {
-                    encoded_at_first_flush.get_or_insert(ENCODED.get());
+                    encoded_at_first_flush.get_or_insert(CELLS.get());
                     chunks += 1;
                     body.push_str(&chunk);
                     ControlFlow::Continue(())
@@ -1184,11 +1219,11 @@ mod parallel_json_tests {
                 if workers == 1 {
                     // Every worker call was on this thread. Repetitions
                     // must bypass the term writer inside each fragment.
-                    assert!((1..bound).contains(&ENCODED.get()));
-                    assert_eq!(encoded_at_first_flush, Some(ENCODED.get()));
+                    assert!((1..bound).contains(&CELLS.get()));
+                    assert_eq!(encoded_at_first_flush, Some(CELLS.get()));
                 }
 
-                // Even fully encoded fragments must stop at cancellation.
+                // All fragments are ready, but cancellation must stop delivery.
                 for stop in [1, 2] {
                     let flag = Arc::new(AtomicBool::new(false));
                     let budget = QueryBudget::cancelled_by(flag.clone());

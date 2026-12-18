@@ -6,14 +6,24 @@
 //! (bound-prefix range scan on the best permutation), never a full-graph filter.
 
 use oxrdf::{NamedNode, Term};
+use rustc_hash::FxHashMap;
 use sparq_core::dict::Id;
+use sparq_core::store::Perm;
 use sparq_core::Graph;
+use std::borrow::Cow;
 
 pub(crate) const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 pub(crate) const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
 pub(crate) const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
 pub(crate) const RDF_NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 pub(crate) const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OUTGOING_POINT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TERM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TERM_OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A borrowed, term-level view of a graph.
 #[derive(Clone, Copy)]
@@ -82,19 +92,19 @@ impl<'g> GraphView<'g> {
 
     /// Materialises the term for `id` (the report boundary).
     pub(crate) fn term_of(&self, id: Id) -> Term {
+        #[cfg(test)]
+        TERM_READS.with(|n| n.set(n.get() + 1));
         self.g.dict().term(id)
     }
 
     /// Object ids of `(s, p, ?)` — id twin of [`Self::objects`], same row order.
-    pub(crate) fn objects_ids(&self, s: Id, p: Id) -> Vec<Id> {
-        let scan = self.g.store().scan(&[Some(s), Some(p), None]);
-        scan.rows.iter().map(|r| scan.to_spo(r)[2]).collect()
+    pub(crate) fn object_ids(&self, s: Id, p: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
+        last_column(point_rows(self.g, s, p, true))
     }
 
     /// Subject ids of `(?, p, o)` — id twin of [`Self::subjects`], same row order.
-    pub(crate) fn subjects_ids(&self, p: Id, o: Id) -> Vec<Id> {
-        let scan = self.g.store().scan(&[None, Some(p), Some(o)]);
-        scan.rows.iter().map(|r| scan.to_spo(r)[0]).collect()
+    pub(crate) fn subject_ids(&self, p: Id, o: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
+        last_column(point_rows(self.g, o, p, false))
     }
 
     /// `(predicate, object)` id pairs of triples with subject `s` — id twin of
@@ -122,6 +132,8 @@ impl<'g> GraphView<'g> {
     }
 
     pub fn objects(&self, s: &Term, p: &str) -> Vec<Term> {
+        #[cfg(test)]
+        TERM_OBJECT_LOOKUPS.with(|n| n.set(n.get() + 1));
         self.triples(Some(s), Some(p), None)
             .into_iter()
             .map(|[_, _, o]| o)
@@ -303,6 +315,157 @@ impl<'g> GraphView<'g> {
     }
 }
 
+/// One predicate in PSO or POS order. The remaining columns are the
+/// lookup key and its neighbours, in the same order as a point scan.
+struct PredicateCursor<'g> {
+    rows: Cow<'g, [[Id; 3]]>,
+    next: usize,
+}
+
+impl PredicateCursor<'_> {
+    fn seek(&mut self, key: Id) -> &[[Id; 3]] {
+        let rows = &self.rows;
+        // Class targets usually arrive in dictionary order. Seek by binary
+        // search on a revisit, a backwards step or a long gap, so arbitrary
+        // path traversals never repeatedly walk a whole predicate.
+        let mut i = self.next;
+        if (i > 0 && rows[i - 1][1] >= key) || rows.get(i + 8).is_some_and(|r| r[1] < key) {
+            i = rows.partition_point(|r| r[1] < key);
+        } else {
+            while i < rows.len() && rows[i][1] < key {
+                i += 1;
+            }
+        }
+        let start = i;
+        while i < rows.len() && rows[i][1] == key {
+            i += 1;
+        }
+        self.next = i;
+        &rows[start..i]
+    }
+}
+
+/// Keep point scans when there are too few probes to amortize range setup.
+pub(crate) const MIN_RANGE_PROBES: usize = 32;
+/// Bound range and membership materialization relative to the focus set.
+pub(crate) const ROWS_PER_FOCUS: usize = 16;
+
+/// Lazy per-focus-set scans shared by property paths and indexed SELECTs.
+pub(crate) struct PredicateRanges<'g> {
+    pub(crate) data: &'g Graph,
+    remaining: usize,
+    // Single-edge checks revisit the same predicate and direction for
+    // every focus. Keep that first lookup (including a declined scan)
+    // inline and allocate the map only when another key is used.
+    first: Option<((Id, bool), Option<PredicateCursor<'g>>)>,
+    cursors: FxHashMap<(Id, bool), Option<PredicateCursor<'g>>>,
+}
+
+impl<'g> PredicateRanges<'g> {
+    pub(crate) fn new(data: &'g Graph, foci: usize) -> Self {
+        // Bound decoding and overlay merges to a small multiple of the
+        // number of point probes the scan could replace.
+        let remaining = if foci < MIN_RANGE_PROBES {
+            0
+        } else {
+            foci.saturating_mul(ROWS_PER_FOCUS)
+        };
+        Self {
+            data,
+            remaining,
+            first: None,
+            cursors: FxHashMap::default(),
+        }
+    }
+
+    fn cursor(&mut self, predicate: Id, forward: bool) -> Option<&mut PredicateCursor<'g>> {
+        if self.remaining == 0 && self.first.is_none() {
+            return None;
+        }
+        let key = (predicate, forward);
+        let mut open = || {
+            if self.remaining == 0 {
+                return None;
+            }
+            let pattern = [None, Some(predicate), None];
+            let store = self.data.store();
+            let count = store.estimate(&pattern);
+            if count > self.remaining {
+                return None;
+            }
+            let perm = if forward { Perm::Pso } else { Perm::Pos };
+            let rows = match store.scan_perm(&pattern, perm) {
+                Some(scan) => scan.rows,
+                // Compact indexes have POS but no PSO. Restore subject
+                // order once for sparse predicates or when point scans
+                // would repeatedly walk the deletion table.
+                None if forward
+                    && (store.has_overlay() || count <= self.remaining / ROWS_PER_FOCUS) =>
+                {
+                    let mut rows = store.scan_perm(&pattern, Perm::Pos)?.rows.into_owned();
+                    for row in &mut rows {
+                        row.swap(1, 2);
+                    }
+                    rows.sort_unstable();
+                    Cow::Owned(rows)
+                }
+                None => return None,
+            };
+            // Charge decoded, merged or reordered rows to the batch.
+            if matches!(rows, Cow::Owned(_)) {
+                self.remaining -= rows.len();
+            }
+            Some(PredicateCursor { rows, next: 0 })
+        };
+        let (first, cursor) = self.first.get_or_insert_with(|| (key, open()));
+        if *first == key {
+            cursor.as_mut()
+        } else {
+            self.cursors.entry(key).or_insert_with(open).as_mut()
+        }
+    }
+
+    /// Point scans can walk the deletion table per focus. Even a small
+    /// overlay can retain a large table after reinsertion, so require a
+    /// reusable range whenever updates are pending.
+    pub(crate) fn can_probe_outgoing(&mut self, predicate: Id) -> bool {
+        !self.data.store().has_overlay() || self.cursor(predicate, true).is_some()
+    }
+
+    pub(crate) fn neighbors(
+        &mut self,
+        node: Id,
+        predicate: Id,
+        forward: bool,
+    ) -> impl ExactSizeIterator<Item = Id> + '_ {
+        let data = self.data;
+        let rows = match self.cursor(predicate, forward) {
+            Some(c) => Cow::Borrowed(c.seek(node)),
+            None => point_rows(data, node, predicate, forward),
+        };
+        last_column(rows)
+    }
+}
+
+// In a point scan both bound positions lead the chosen permutation.
+// The remaining column has the same order as in the predicate cursor.
+fn point_rows(data: &Graph, node: Id, predicate: Id, forward: bool) -> Cow<'_, [[Id; 3]]> {
+    #[cfg(test)]
+    if forward {
+        OUTGOING_POINT_SCANS.with(|n| n.set(n.get() + 1));
+    }
+    let pattern = if forward {
+        [Some(node), Some(predicate), None]
+    } else {
+        [None, Some(predicate), Some(node)]
+    };
+    data.store().scan(&pattern).rows
+}
+
+fn last_column(rows: Cow<'_, [[Id; 3]]>) -> impl ExactSizeIterator<Item = Id> + '_ {
+    (0..rows.len()).map(move |i| rows[i][2])
+}
+
 /// Order-preserving dedup.
 pub(crate) fn dedup(items: impl IntoIterator<Item = Term>) -> Vec<Term> {
     let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
@@ -375,6 +538,95 @@ mod tests {
             })
             .collect();
         crate::graph_from_triples(ts)
+    }
+
+    #[test]
+    fn one_edge_needs_no_cursor_map_even_when_the_range_is_declined() {
+        let graph = Graph::load_str(
+            "<urn:a> <urn:p> <urn:b>, <urn:c> . <urn:b> <urn:q> <urn:c> .",
+            "turtle",
+        )
+        .unwrap();
+        let view = GraphView::new(&graph);
+        let a = view.pred_id("urn:a").unwrap();
+        let b = view.pred_id("urn:b").unwrap();
+        let p = view.pred_id("urn:p").unwrap();
+        let q = view.pred_id("urn:q").unwrap();
+        for forward in [false, true] {
+            let (key, count) = if forward { (a, 2) } else { (b, 1) };
+            for budget in [1, 2] {
+                let mut ranges = PredicateRanges::new(&graph, MIN_RANGE_PROBES);
+                ranges.remaining = budget;
+                for _ in 0..2 {
+                    assert_eq!(ranges.neighbors(key, p, forward).len(), count);
+                }
+                assert_eq!(ranges.cursors.capacity(), 0);
+                // Neither another predicate nor the opposite direction
+                // can use the first range, even for the same lookup key.
+                assert_eq!(ranges.neighbors(key, q, forward).len(), 0);
+                assert_eq!(ranges.neighbors(key, p, !forward).len(), 0);
+                assert_eq!(ranges.neighbors(key, p, forward).len(), count);
+            }
+        }
+    }
+
+    #[test]
+    fn predicate_ranges_match_point_scans_across_jumps_and_revisits() {
+        let triples: String = (0..320)
+            .map(|i| format!("<urn:n{i}> <urn:p> <urn:n{}>, <urn:hub> .\n", i % 7))
+            .collect();
+        let mut data = Graph::load_str(&triples, "turtle").unwrap();
+        let compressed = data.fork().into_compressed();
+        data.apply_delta_nquads(
+            "<urn:n1> <urn:p> <urn:added> .",
+            "<urn:n1> <urn:p> <urn:hub> .",
+        )
+        .unwrap();
+        for graph in [&data, &compressed] {
+            let view = GraphView::new(graph);
+            let p = view.pred_id("urn:p").unwrap();
+            let mut ids: Vec<_> = graph.iter_ids().flat_map(|[s, _, o]| [s, o]).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let has_pso = graph
+                .store()
+                .scan_perm(&[None, Some(p), None], Perm::Pso)
+                .is_some();
+            // Exercise hits, misses, long jumps, and rewinds from the end.
+            for (batch, enabled) in [(1, false), (32, false), (96, true)] {
+                let mut ranges = PredicateRanges::new(graph, batch);
+                for id in ids.iter().step_by(19).chain(ids.iter().rev()).chain(&ids) {
+                    for forward in [true, false] {
+                        let node = view.term_of(*id);
+                        let terms = if forward {
+                            view.objects(&node, "urn:p")
+                        } else {
+                            view.subjects("urn:p", &node)
+                        };
+                        let expected: Vec<_> =
+                            terms.iter().map(|t| view.id_of(t).unwrap()).collect();
+                        for _ in 0..2 {
+                            let actual = ranges.neighbors(*id, p, forward);
+                            assert_eq!(actual.len(), expected.len());
+                            assert_eq!(actual.collect::<Vec<_>>(), expected);
+                        }
+                    }
+                }
+                for forward in [true, false] {
+                    let key = (p, forward);
+                    let cached = ranges
+                        .first
+                        .as_ref()
+                        .filter(|(first, _)| *first == key)
+                        .map(|(_, cursor)| cursor)
+                        .or_else(|| ranges.cursors.get(&key));
+                    assert_eq!(
+                        cached.is_some_and(Option::is_some),
+                        enabled && (!forward || has_pso || graph.store().has_overlay())
+                    );
+                }
+            }
+        }
     }
 
     // ---- pattern scans + invalid-IRI guards ----

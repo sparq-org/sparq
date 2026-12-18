@@ -3,6 +3,12 @@ use super::*;
 // ---- Modifiers ----------------------------------------------------------------
 
 pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
+    // A selective filter can leave the entire join allocation live while
+    // a sibling subquery runs. Keep ordinary growth slack, but compact
+    // buffers less than a quarter full, even for an identity projection.
+    if b.rows.capacity() > b.rows.len().saturating_mul(4) {
+        b.rows.shrink_to_fit();
+    }
     let cols: Vec<Option<usize>> = vars.iter().map(|v| b.col(v)).collect();
     // A join can already emit the requested columns in order. Reuse its
     // rows instead of copying the full fan-out into a second buffer.
@@ -22,21 +28,30 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
     b
 }
 
+#[cfg(test)]
+thread_local! {
+    #[cfg(feature = "parallel")]
+    pub(super) static PARALLEL_PROJECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "dp-planner")]
+    pub(super) static NARROW_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Extra synchronous submissions can wait behind unrelated work past a
+// deadline or cancellation. Keep the original passes for budgeted queries.
 #[cfg(feature = "parallel")]
-pub(super) fn parallel_rows_allowed(len: usize) -> bool {
-    len >= PAR_THRESHOLD
-        && !budget::working_set_limited()
-        && !budget::evaluation_capacity_active()
-        && rayon::current_num_threads() > 1
+pub(super) fn extra_rayon_pass_allowed() -> bool {
+    !budget::active() && rayon::current_num_threads() > 1
 }
 
 #[cfg(feature = "parallel")]
 fn try_parallel_project(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) -> bool {
     use rayon::prelude::*;
 
-    if !parallel_rows_allowed(rows.len()) {
+    if rows.len() < PAR_THRESHOLD || !extra_rayon_pass_allowed() {
         return false;
     }
+    #[cfg(test)]
+    PARALLEL_PROJECTS.set(PARALLEL_PROJECTS.get() + 1);
     // Each block owns its scratch row. Rewriting disjoint slots in place
     // preserves solution order and the associated blank-node identities.
     rows.par_chunks_mut(2048)
@@ -85,6 +100,8 @@ pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable])
     if left_vars.len() + right_vars.len() > limit {
         return join_bindings(left, right);
     }
+    #[cfg(test)]
+    NARROW_JOINS.set(NARROW_JOINS.get() + 1);
     // If one projection suffices, avoid rewriting a large probe input
     // whose rows might mostly miss. Never swap the join's input order.
     let left_only = left_vars.len() + right.vars.len() <= limit;
@@ -101,77 +118,19 @@ pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable])
     )
 }
 
-// Width is fixed for a binding set, so padding with NO_ID preserves
-// equality even when some cells are unbound.
-#[cfg(not(target_arch = "wasm32"))]
-fn narrow_key(row: &Row) -> (Id, Id) {
-    (
-        row.first().copied().unwrap_or(NO_ID),
-        row.get(1).copied().unwrap_or(NO_ID),
-    )
-}
-
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn try_parallel_distinct(b: &mut Bindings) -> bool {
-    if !(1..=2).contains(&b.vars.len()) || !parallel_rows_allowed(b.rows.len()) {
-        return false;
-    }
-
-    // Free the partition offsets before compaction. Retaining in input
-    // order also preserves the first occurrence's BNODE(str) identity.
-    let mut flags = duplicate_flags(&b.rows).into_iter();
-    b.retain_rows(|_| !flags.next().unwrap().into_inner());
-    true
-}
-
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn distinct_partition(row: &Row) -> usize {
-    use std::hash::BuildHasher;
-
-    // DISTINCT has no external probe. Leave the low bits free for
-    // each private set's buckets when routing keys to partitions.
-    let hash = rustc_hash::FxBuildHasher.hash_one(narrow_key(row));
-    (hash >> (usize::BITS / 2)) as usize % JOIN_PARTS
-}
-
-/// Mark every occurrence after the first for one- and two-column rows.
-///
-/// Equal keys always reach the same set, even across block boundaries.
-/// Each set sees its rows in input order, so the choice of which row
-/// survives is independent of the order in which workers finish.
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn duplicate_flags(rows: &[Row]) -> Vec<std::sync::atomic::AtomicBool> {
-    use rayon::prelude::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let partitions = partition::RowPartitions::new(rows, distinct_partition);
-
-    // Each offset belongs to exactly one partition. Relaxed stores suffice
-    // because each flag has one writer and the loop joins before any read.
-    let duplicates: Vec<_> = (0..rows.len()).map(|_| AtomicBool::new(false)).collect();
-
-    (0..JOIN_PARTS).into_par_iter().for_each(|part| {
-        let mut seen = FxHashSet::default();
-        for i in partitions.indices(part) {
-            if !seen.insert(narrow_key(&rows[i])) {
-                duplicates[i].store(true, Ordering::Relaxed);
-            }
-        }
-    });
-    duplicates
-}
-
 pub(super) fn distinct_bindings(b: &mut Bindings) {
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if try_parallel_distinct(b) {
-        return;
-    }
-
-    // Stable retention also preserves the first solution's BNODE(str) identity.
+    // All rows share one width. For narrow solutions the pair is the
+    // complete key, including NO_ID for unbound cells. Retain the first
+    // occurrence in input order, including its BNODE(str) identity.
     #[cfg(not(target_arch = "wasm32"))]
     if b.vars.len() <= 2 {
         let mut seen = FxHashSet::default();
-        b.retain_rows(|r| seen.insert(narrow_key(r)));
+        b.retain_rows(|r| {
+            seen.insert((
+                r.first().copied().unwrap_or(NO_ID),
+                r.get(1).copied().unwrap_or(NO_ID),
+            ))
+        });
         return;
     }
     let mut seen = WorkSet::new();
@@ -875,12 +834,14 @@ mod tests {
             strict_numeric_capacity: true,
             ..free.clone()
         };
+        let cancellable = QueryBudget::cancelled_by(Default::default());
         let vars = [Variable::new("a").unwrap(), Variable::new("b").unwrap()];
         for (workers, n, limits) in [
             (2, PAR_THRESHOLD - 1, &free),
             (1, PAR_THRESHOLD, &free),
             (2, PAR_THRESHOLD, &limited),
             (2, PAR_THRESHOLD, &strict),
+            (2, PAR_THRESHOLD, &cancellable),
         ] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
@@ -897,6 +858,34 @@ mod tests {
                     assert!(out.rows.iter().all(|r| r.as_slice() == [2]));
                 })
             });
+        }
+    }
+
+    #[test]
+    fn projection_releases_filtered_rows_before_the_next_subquery() {
+        let x = Variable::new("x").unwrap();
+        let y = Variable::new("y").unwrap();
+        let vars = vec![x.clone(), y.clone()];
+        for keep in [0, 1, 8, 255, 256, 512, 1024] {
+            for projection in [std::slice::from_ref(&x), vars.as_slice()] {
+                let rows = (0..1024).map(|i| Row::from_slice(&[i, i % 2])).collect();
+                let mut input = Bindings::new(vars.clone(), rows, Some(x.clone()));
+                let scope = input.bnode_solution(0).0;
+                input.retain_rows(|row| row[0] >= 1024 - keep);
+                let capacity = input.rows.capacity();
+                let projected = project_bindings(input, projection);
+
+                assert_eq!(projected.vars, projection);
+                assert_eq!(projected.sorted_by.as_ref(), Some(&x));
+                assert_eq!(projected.rows.len(), keep as usize);
+                for (i, row) in projected.rows.iter().enumerate() {
+                    let original = 1024 - keep + i as Id;
+                    assert_eq!(row.as_slice(), &[original, original % 2][..projection.len()]);
+                    assert_eq!(projected.bnode_solution(i), (scope, u64::from(original)));
+                }
+                let expected_capacity = if keep < 256 { keep as usize } else { capacity };
+                assert_eq!(projected.rows.capacity(), expected_capacity);
+            }
         }
     }
 
@@ -960,7 +949,7 @@ mod tests {
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     #[test]
-    fn parallel_distinct_preserves_first_positions_across_blocks() {
+    fn distinct_preserves_first_positions_across_blocks() {
         let block = usize::from(u16::MAX) + 1;
         let n = block * 2 + 7;
         let vars = [Variable::new("a").unwrap(), Variable::new("b").unwrap()];
@@ -992,7 +981,7 @@ mod tests {
                 let mut b = Bindings::unsorted(vars[..width].to_vec(), rows);
                 let scope = b.bnode_solution(0).0;
                 b.bnode_scope.get_mut().unwrap().remap((0..n).rev());
-                assert!(try_parallel_distinct(&mut b));
+                distinct_bindings(&mut b);
                 assert_eq!(b.rows.len(), expected.len());
                 for (i, (key, original)) in expected.iter().enumerate() {
                     assert_eq!(&b.rows[i], key);
@@ -1004,7 +993,7 @@ mod tests {
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     #[test]
-    fn parallel_distinct_threshold_and_declines() {
+    fn distinct_across_thresholds_and_budgets() {
         use crate::QueryBudget;
 
         let vars: Vec<_> = (0..3)
@@ -1018,14 +1007,14 @@ mod tests {
             strict_numeric_capacity: true,
             ..QueryBudget::unlimited()
         };
-        for (workers, width, n, limits, eligible) in [
-            (2, 2, PAR_THRESHOLD, QueryBudget::unlimited(), true),
-            (2, 0, PAR_THRESHOLD, QueryBudget::unlimited(), false),
-            (2, 3, PAR_THRESHOLD, QueryBudget::unlimited(), false),
-            (2, 2, PAR_THRESHOLD - 1, QueryBudget::unlimited(), false),
-            (1, 2, PAR_THRESHOLD, QueryBudget::unlimited(), false),
-            (2, 2, PAR_THRESHOLD, limited, false),
-            (2, 2, PAR_THRESHOLD, strict, false),
+        for (workers, width, n, limits) in [
+            (2, 2, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 0, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 3, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 2, PAR_THRESHOLD - 1, QueryBudget::unlimited()),
+            (1, 2, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 2, PAR_THRESHOLD, limited),
+            (2, 2, PAR_THRESHOLD, strict),
         ] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
@@ -1038,11 +1027,7 @@ mod tests {
                     let mut rows = vec![first.clone(); n];
                     rows[n - 1] = last.clone();
                     let mut b = Bindings::unsorted(vars[..width].to_vec(), rows);
-                    assert_eq!(try_parallel_distinct(&mut b), eligible);
-                    if !eligible {
-                        assert_eq!(b.rows.len(), n);
-                        distinct_bindings(&mut b);
-                    }
+                    distinct_bindings(&mut b);
                     let expected = if first == last {
                         vec![first]
                     } else {
