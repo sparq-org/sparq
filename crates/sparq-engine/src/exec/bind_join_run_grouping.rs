@@ -1152,11 +1152,15 @@ fn generic_dp_bag(g: &Graph, q: &str) -> Vec<String> {
 #[cfg(feature = "dp-planner")]
 #[test]
 fn dp_distant_endpoints_keep_indexed_work_independent_of_catalogue_size() {
-    let q = "PREFIX : <urn:> SELECT ?s ?item WHERE {
-        ?s :name 'Big' . ?s :stocks ?item . ?item :brand ?brand . ?brand :label 'Brand0'
-    }";
     for products in [800, 2400] {
         let mut ttl = String::from("@prefix : <urn:> . :big :name 'Big' .\n");
+        // Store the repeated key in object position so compact indexes
+        // have the same distinct counts for both store properties.
+        for i in 0..100 {
+            for j in 0..8 {
+                ttl.push_str(&format!(":t{j} :tags :s{i} . :c{j} :contacts :s{i} .\n"));
+            }
+        }
         for i in 0..products {
             let brand = i / 40;
             if i % 40 == 0 {
@@ -1164,40 +1168,59 @@ fn dp_distant_endpoints_keep_indexed_work_independent_of_catalogue_size() {
             }
             ttl.push_str(&format!(
                 ":i{i} :brand :b{brand} . :s{} :stocks :i{i} .\n",
-                i / 8
+                i % 100
             ));
             if i % 2 == 0 {
                 ttl.push_str(&format!(":big :stocks :i{i} .\n"));
             }
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
-        let expected = generic_dp_bag(&g, q);
-        assert_eq!(expected.len(), 20);
-        DP_WORK.take();
-        DP_JOINS.take();
-        assert_eq!(query_bag(crate::query(&g, q).unwrap()), expected);
-        assert_eq!(DP_JOINS.take(), (3, 0));
-        // Only the selected brand's items and their stock entries need
-        // to be joined, regardless of how many other items the store stocks.
-        let work = DP_WORK.take();
-        assert!(work <= 40 + 60 + 20, "{products} products, {work} rows");
+        // The selected brand has a fixed set of items and stock entries.
+        // Joining two store properties can expand a separate subtree, but
+        // must not walk the stock of every store to find the brand.
+        for (store, joins, rows, extra) in [
+            ("?s :name 'Big'", 3, 20, 0),
+            ("?t :tags ?s . ?c :contacts ?s", 4, 40 * 8 * 8, 100 * 8 * 8),
+        ] {
+            let q = format!(
+                "PREFIX : <urn:> SELECT ?s ?item WHERE {{
+                    {store} . ?s :stocks ?item . ?item :brand ?b . ?b :label 'Brand0'
+                }}"
+            );
+            let expected = generic_dp_bag(&g, &q);
+            assert_eq!(expected.len(), rows);
+            DP_WORK.take();
+            DP_JOINS.take();
+            assert_eq!(query_bag(crate::query(&g, &q).unwrap()), expected);
+            assert_eq!(DP_JOINS.take(), (joins, 0));
+            let work = DP_WORK.take();
+            assert!(
+                work <= 40 + 60 + rows + extra,
+                "{store}, {products} products, {work} rows"
+            );
+        }
     }
 }
 
 #[cfg(feature = "dp-planner")]
 #[test]
-fn dp_compressed_small_products_defer_non_key_lookups() {
+fn dp_compressed_low_opposite_fanout_defers_non_key_lookups() {
     let q = "PREFIX : <urn:> SELECT ?s WHERE {
         ?s :offer ?o . ?s :tag ?t . ?o :price ?v
     }";
     // The tagged subjects have more offers than average. Their cumulative
-    // product exceeds the allowance, though each run is small. A sparse
-    // set of tags makes the first join use bind instead of two scans.
-    for (tagged, offers, others, binds) in [
-        (320, 6, 480, 0),
-        // A large relation would trigger the optional semijoin prepass.
+    // product exceeds the allowance. Even a wide offer run only saves
+    // two pairs per rejected offer. Sparse tags force a bind join.
+    for (tagged, offers, others, extra_prices, binds) in [
+        (320, 6, 480, 0, 0),
+        (45, 72, 200, 0, 0),
+        // Large relations would trigger the optional semijoin prepass.
         #[cfg(not(feature = "yannakakis"))]
-        (70, 30, 3500, 70),
+        (45, 72, 200, 3000, 0),
+        #[cfg(not(feature = "yannakakis"))]
+        (70, 30, 3500, 0, 70),
+        #[cfg(not(feature = "yannakakis"))]
+        (35, 72, 1500, 0, 35),
     ] {
         let mut ttl = String::from("@prefix : <urn:> .\n");
         for i in 0..tagged + others {
@@ -1211,20 +1234,37 @@ fn dp_compressed_small_products_defer_non_key_lookups() {
                 }
             }
         }
+        for i in 0..extra_prices {
+            ttl.push_str(&format!(":other{i} :price 0 .\n"));
+        }
         let g = Graph::load_str_compressed(&ttl, "turtle").unwrap();
         let expected = generic_dp_bag(&g, q);
         assert_eq!(expected.len(), tagged * 2 * (offers - 1));
-        DP_JOINS.take();
-        DP_WORK.take();
-        take_observed();
-        let budget = crate::QueryBudget::cancelled_by(Arc::default());
-        let got = crate::query_with_budget(&g, q, &budget).unwrap();
-        assert_eq!(query_bag(got), expected);
-        assert_eq!(DP_JOINS.take(), (2, 0));
-        assert_eq!(take_observed().1, binds);
-        // The first join emits every offer/tag pair. Only the subsequent
-        // price join drops unpriced offers, with no speculative seeks.
-        assert_eq!(DP_WORK.take(), tagged * 2 * offers + expected.len());
+        for budget in [
+            crate::QueryBudget::unlimited(),
+            crate::QueryBudget::cancelled_by(Arc::default()),
+        ] {
+            DP_JOINS.take();
+            DP_WORK.take();
+            take_observed();
+            let got = crate::query_with_budget(&g, q, &budget).unwrap();
+            assert_eq!(query_bag(got), expected);
+            assert_eq!(DP_JOINS.take(), (2, 0));
+            assert_eq!(take_observed().1, binds);
+            // With no selective leaf, Cout joins prices first. Extra prices
+            // make scan pricing eligible while still testing a tag/offer scan.
+            // Neither that scan nor a bind should seek per offer.
+            let first = if binds == 0 && extra_prices == 0 {
+                tagged * (offers - 1) + 2 * others
+            } else {
+                tagged * 2 * offers
+            };
+            assert_eq!(
+                DP_WORK.take(),
+                first + expected.len(),
+                "{tagged}, {extra_prices}"
+            );
+        }
     }
 }
 

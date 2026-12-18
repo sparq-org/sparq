@@ -433,19 +433,27 @@ pub(super) fn eval_bgp_dp(
     // Endpoint seeks can constrain one link, but cannot see a selective
     // endpoint beyond it. Keep the original unbudgeted indexed join order
     // when no single pattern contains all the join variables.
-    let pricing = probe_cost.filter(|_| {
-        budget::active()
-            || var_pats
-                .iter()
-                .filter(|pats| pats.count_ones() > 1)
-                .fold(u64::MAX, |common, pats| common & pats)
-                != 0
+    let shared = var_pats.iter().filter(|pats| pats.count_ones() > 1);
+    let pruning = probe_cost.filter(|_| {
+        budget::active() || shared.clone().fold(u64::MAX, |common, pats| common & pats) != 0
+    });
+    // Keep Cout for broad compressed chains with no single-variable
+    // endpoint and no leaf selective enough to drive a bind. Otherwise
+    // pricing scans can favor a broad bridge over a selective join.
+    let largest = prepared.iter().max_by_key(|p| p.est).unwrap();
+    let pricing = pruning.filter(|&cost| {
+        cost == BIND_PROBE_COST
+            || shared.count() == 1
+            || prepared.iter().any(|p| {
+                p.pos_vars.iter().flatten().count() == 1 || largest.prefer_bind(p.est, cost)
+            })
     });
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     if let Some(probe_cost) = probe_cost {
-        // Share the speculative work allowance across the entire tree.
-        let mut remaining = prepared.iter().map(|p| p.est).max().unwrap().min(UNCHECKED_PAIRS);
+        // A distant endpoint can be in a separate subtree. Let that
+        // subtree run instead of walking the chain speculatively from here.
+        let mut remaining = pruning.map(|_| largest.est.min(UNCHECKED_PAIRS));
         let result = eval_plain_tree(graph, prepared, &tree, &mut remaining, probe_cost);
         #[cfg(test)]
         if let Ok(b) = &result {
@@ -509,7 +517,7 @@ fn eval_plain_tree(
     graph: &Graph,
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
-    remaining: &mut usize,
+    remaining: &mut Option<usize>,
     probe_cost: usize,
 ) -> Result<Bindings, String> {
     use crate::dp::JoinTree::{Join, Leaf};
@@ -559,10 +567,13 @@ fn eval_plain_tree(
         .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
         .expect("connected split");
     if p.prefer_bind(driver.rows.len(), probe_cost) {
-        // No remaining pattern can prune the last join.
-        if leaves(tree).count_ones() as usize == prepared.len() {
+        // Pruning requires both an allowance and pending leaves.
+        let Some(remaining) = remaining
+            .as_mut()
+            .filter(|_| leaves(tree).count_ones() as usize != prepared.len())
+        else {
             return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
-        }
+        };
         // Only pending leaves can share a new variable in this one-key tree.
         // A singleton fixes its slot for every run. Other endpoints
         // are worth reading only when the actual bound range is wide.
@@ -614,12 +625,26 @@ fn eval_plain_tree(
                 let wide_single = run.len() == 1 && matches >= 1024;
                 let prune = wide_single
                     || (needs_pruning(remaining, run.len(), matches)
-                        && worth_probing(run.len(), matches, probe_cost));
+                        && worth_probing(run.len().saturating_mul(matches), probe_cost));
                 let (kept, probes) = if prune {
                     let (left, right) = pending
                         .get_or_init(|| pending_probes(prepared, tree, vars, |v| p.var_pos(v)));
-                    let probes = if wide_single { &[][..] } else { right.as_slice() };
-                    (prune_bind_run(graph, left, run)?, probes)
+                    let kept = if worth_probing(matches, probe_cost) {
+                        prune_bind_run(graph, left, run)?
+                    } else if left
+                        .iter()
+                        .any(|p| p.col == col && !p.matches(graph, run[0][col]))
+                    {
+                        0
+                    } else {
+                        run.len()
+                    };
+                    let probes = if !wide_single && worth_probing(kept, probe_cost) {
+                        right.as_slice()
+                    } else {
+                        &[]
+                    };
+                    (kept, probes)
                 } else {
                     (run.len(), &[][..])
                 };
@@ -928,10 +953,10 @@ fn needs_pruning(remaining: &mut usize, left: usize, right: usize) -> bool {
 }
 
 #[cfg(feature = "dp-planner")]
-fn worth_probing(left: usize, right: usize, probe_cost: usize) -> bool {
-    // Even rejecting the whole product must save enough pairs to pay
-    // for one compressed block lookup. Raw probes keep their old policy.
-    probe_cost == BIND_PROBE_COST || left.saturating_mul(right) >= probe_cost
+fn worth_probing(pairs_per_lookup: usize, probe_cost: usize) -> bool {
+    // A key can reject the whole product. A non-key value can be distinct
+    // in every row, so credit only its matches on the opposite side.
+    probe_cost == BIND_PROBE_COST || pairs_per_lookup >= probe_cost
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1025,15 +1050,14 @@ fn prune_inputs(
         probe.preload(graph, counts.keys().copied())?;
     }
     let probe_cost = bind_probe_cost(graph);
-    for (input, key, probes) in [(left, col, l), (right, rhs, r)] {
+    for (input, key, probes, is_left) in [(left, col, l, true), (right, rhs, r, false)] {
         if !probes.is_empty() {
             input.retain_rows(|row| {
                 let Some(&(l, r)) = counts.get(&row[key]) else {
                     return true;
                 };
-                // Shared keys can use preloaded support. Defer other
-                // columns of small products to their mandatory join.
-                let probe_all = worth_probing(l, r, probe_cost);
+                // Shared keys can use preloaded support on either plan.
+                let probe_all = worth_probing(if is_left { r } else { l }, probe_cost);
                 !budget::exhausted(0)
                     && probes
                         .iter()
@@ -1052,10 +1076,13 @@ fn join_dp_inputs(
     tree: &crate::dp::JoinTree,
     mut driver: Bindings,
     mut other: Bindings,
-    remaining: &mut usize,
+    remaining: &mut Option<usize>,
 ) -> Result<Bindings, String> {
     budget::check(0)?;
-    if leaves(tree).count_ones() as usize != prepared.len() {
+    if let Some(remaining) = remaining
+        .as_mut()
+        .filter(|_| leaves(tree).count_ones() as usize != prepared.len())
+    {
         prune_inputs(graph, prepared, tree, &mut driver, &mut other, remaining)?;
     }
     // Compact indexes can decline a requested scan order.
