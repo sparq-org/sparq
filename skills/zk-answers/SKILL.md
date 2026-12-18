@@ -273,9 +273,10 @@ then smaller frames, then fewer disclosed facts. Each tried cover has a
 quota. Try larger covers if smaller ones fail the cap. Unsliced, ungrouped
 SELECT bags can retry one row per tuple after a failed proof or a row
 or byte overflow. The retry takes the remaining full selection budget
-minus one. Prefer a feasible full answer. A reduced proof of the same
-answer still competes on cost. Count each successful document set once
-per answer and weight ties by group size. Bounded sampling can be uneven.
+minus one, with at least one trial. Prefer a feasible full answer.
+A reduction of the same answer still competes on cost. Count each
+successful document set once per answer. Weight ties by estimated group
+size. Bounded sampling can be uneven.
 The holder caches envelope room per answer for one request and accounts
 for multibase expansion.
 For these profiles, wallet-dependent refusals after admission use

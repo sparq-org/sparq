@@ -963,15 +963,15 @@ impl<'a> Search<'a> {
                 })
             });
         match attempt {
-            Err(error @ (Error::Capacity | Error::ResultNotProvable))
-                if !self.reduced && remaining > 0 =>
-            {
+            Err(error @ (Error::Capacity | Error::ResultNotProvable)) if !self.reduced => {
                 let count = groups.count;
                 if plan
                     .bag_representatives(groups)
                     .is_some_and(|c| c.count < count)
                 {
-                    Ok(Some(remaining - 1))
+                    // Provider backtracking can exhaust the full search.
+                    // Still allow a smaller cover to try the lower bound.
+                    Ok(Some(remaining.saturating_sub(1).max(1)))
                 } else {
                     Err(error)
                 }
@@ -1096,8 +1096,8 @@ fn try_cover<'a>(
             holder,
         )
     };
-    // Reserve one trial for marginal cost across rows. Keep the
-    // original prefix intact, including its provider retries.
+    // One extra trial per cover, outside the enumeration allowance.
+    // Keep the original prefix intact, including its provider retries.
     let marginal = if choices.exceeds(*remaining + 1) {
         choices
             .marginal(plan, holder.policy)
@@ -1162,22 +1162,23 @@ fn try_cover<'a>(
     // A sampled assignment may join the reservoir only at the exact
     // established cost. Its weight counts the represented alternatives
     // outside the deterministic prefix. It never overrides the draw.
-    let shuffled = alternate
-        .as_ref()
-        .and_then(|_| plan.alternate_masks(facts(credentials), true));
-    let sample = if let Some(other) = shuffled {
-        // A new mask order can repeat the forward or reverse choice.
-        other.draw(plan, 0, query::draw_index).filter(|(rows, _)| {
-            !std::iter::once(choices)
-                .chain(compatible)
-                .flat_map(query::Witnesses::selections)
-                .take(tried)
-                .any(|visited| visited == *rows)
-        })
-    } else if truncated {
-        choices.draw(plan, tried, query::draw_index)
-    } else {
+    let sample = if !truncated {
         None
+    } else if alternate.is_some() {
+        // A shuffled mask order overlaps both deterministic orders.
+        // Credit only the observed combination, and only if it is new.
+        plan.alternate_masks(facts(credentials), true)
+            .and_then(|other| other.draw(plan, 0, query::draw_index))
+            .filter(|(rows, _)| {
+                !std::iter::once(choices)
+                    .chain(compatible)
+                    .flat_map(query::Witnesses::selections)
+                    .take(tried)
+                    .any(|visited| visited == *rows)
+            })
+            .map(|(rows, _)| (rows, 1))
+    } else {
+        choices.draw(plan, tried, query::draw_index)
     };
     if let Some((rows, weight)) = sample {
         if let Ok(mut candidate) = check(&rows) {

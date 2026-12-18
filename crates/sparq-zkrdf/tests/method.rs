@@ -4172,3 +4172,141 @@ fn published_ask_exchange_checks_acceptance_and_refusal_codes() {
     }
     assert!(command.status().unwrap().success());
 }
+
+#[test]
+fn an_expensive_shared_statement_can_make_the_whole_answer_fit() {
+    let key = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let direct = format!("<urn:{}>", "z".repeat(85));
+    let common = format!("<urn:j> <urn:k> <urn:{}> .", "l".repeat(440));
+    let a = format!("{{ ?s {direct} <urn:v> }}");
+    let b = format!("{{ ?s <urn:q> <urn:v> . {common} }}");
+    let query = |left: &str, right: &str| {
+        request(
+            &format!("SELECT DISTINCT ?s {{ {left} UNION {right} }}"),
+            &[&key],
+        )
+    };
+    let empty = "{ ?s <urn:absent> <urn:v> }";
+    for n in [2, 10] {
+        let mut body = format!("{common}\n");
+        for i in 0..n {
+            body.push_str(&format!(
+                "<urn:s{i}> <urn:q> <urn:v> .\n<urn:s{i}> {direct} <urn:v> .\n"
+            ));
+        }
+        let docs = [(&key, document(0, &body))];
+        let wallet = [Profile::Matches.issue(&key, &docs[0].1).unwrap()];
+        // Use the same signed statement count and change only which arm matches.
+        let independent = checked_select(&query(&a, empty), &docs);
+        let shared = checked_select(&query(empty, &b), &docs);
+        assert_eq!(independent.result, shared.result);
+        let lengths = [independent, shared].map(|p| p.encode().unwrap().len());
+        assert_eq!(lengths[1] < lengths[0], n == 10);
+        let cap = lengths[0].min(lengths[1]);
+        for (left, right) in [(&a, &b), (&b, &a)] {
+            let mut req = query(left, right);
+            req.max_presentation_bytes = cap;
+            let mut proof = checked_select(&req, &docs);
+            assert_eq!(proof.encode().unwrap().len(), cap);
+            let shown = &mut proof.view[0].statements;
+            let ground = shown
+                .iter_mut()
+                .find(|f| f.as_ref().is_some_and(|v| v[1].to_string() == "<urn:k>"));
+            assert_eq!(ground.is_some(), n == 10);
+            if let Some(fact) = ground {
+                *fact = None;
+                assert!(verify(&req, &proof).is_err());
+            }
+            req.max_presentation_bytes -= 1;
+            assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+        }
+    }
+}
+
+#[test]
+fn limit_only_credits_a_shared_statement_once_across_interchangeable_rows() {
+    let key = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let ground = "<urn:j> <urn:k> <urn:l> .";
+    let long = "z".repeat(85);
+    let mut body = format!("{ground}\n");
+    for i in 0..10 {
+        body.push_str(&format!(
+            "<urn:a> <urn:p{i}> <urn:v> .\n<urn:a> <urn:{long}{i}> <urn:w> .\n"
+        ));
+    }
+    let docs = [(&key, document(0, &body))];
+    let wallet = [Profile::Matches.issue(&key, &docs[0].1).unwrap()];
+    let query = |left: &str, right: &str| {
+        request(
+            &format!("SELECT ?s {{ {left} UNION {right} }} LIMIT 10"),
+            &[&key],
+        )
+    };
+    let short = "{ ?s ?p <urn:v> }";
+    let shared = format!("{{ ?s ?p <urn:w> . {ground} }}");
+    let single = format!("{{ ?s <urn:{long}0> <urn:w> . {ground} }}");
+    let control = checked_select(&query(short, &single), &docs);
+    let cap = control.encode().unwrap().len();
+    for (left, right) in [(short, shared.as_str()), (shared.as_str(), short)] {
+        let mut req = query(left, right);
+        req.max_presentation_bytes = cap;
+        let mut proof = checked_select(&req, &docs);
+        assert_eq!(proof.result, control.result);
+        assert_eq!(proof.encode().unwrap().len(), cap);
+        let shown = proof.view[0].statements.iter().flatten();
+        assert_eq!(
+            shown
+                .clone()
+                .filter(|f| f[2].to_string() == "<urn:w>")
+                .count(),
+            1
+        );
+        assert_eq!(shown.filter(|f| f[2].to_string() == "<urn:v>").count(), 9);
+        let Answer::Select { rows, .. } = &mut proof.result else {
+            unreachable!()
+        };
+        rows.pop();
+        assert!(verify(&req, &proof).is_err());
+        req.max_presentation_bytes -= 1;
+        assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+    }
+}
+
+#[test]
+fn duplicate_providers_cannot_spend_the_bag_reduction() {
+    let [a, b] = [1, 2].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut req = request("SELECT ?o { ?s <urn:p> ?o }", &[&a, &b]);
+    // Each of seven facts has two providers. Even the full allowance
+    // cannot visit every assignment before reaching the smaller bag.
+    let body: String = (0..7)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:m> .\n"))
+        .collect();
+    let docs = [(&a, document(0, &body)), (&b, document(1, &body))];
+    let full = checked_select(&req, &docs);
+    let single = checked_select(&req, &[(&a, document(0, "<urn:s0> <urn:p> <urn:m> ."))]);
+    let mut wallet = docs
+        .each_ref()
+        .map(|(k, doc)| req.profile.issue(k, doc).unwrap());
+    // Preserve the signed statement count when measuring a single row.
+    req.max_result_size = 1;
+    let lower = prove(&req, &wallet[..1]).unwrap();
+    assert_eq!(lower.result, single.result);
+    let cap = lower.encode().unwrap().len();
+    assert!(cap < full.encode().unwrap().len());
+    req.max_result_size = 10;
+    for _ in 0..2 {
+        req.max_presentation_bytes = cap;
+        let raw = prove(&req, &wallet).unwrap().encode().unwrap();
+        assert_eq!(raw.len(), cap);
+        let mut proof = Presentation::decode(&req, &raw).unwrap();
+        assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
+        assert_eq!(proof.result, single.result);
+        assert_eq!(proof.view.len(), 1);
+        assert_eq!(proof.view[0].statements.iter().flatten().count(), 3);
+        proof.result = full.result.clone();
+        assert!(verify(&req, &proof).is_err());
+        req.max_presentation_bytes -= 1;
+        assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+        wallet.reverse();
+    }
+}

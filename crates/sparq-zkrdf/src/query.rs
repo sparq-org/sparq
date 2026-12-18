@@ -524,6 +524,7 @@ impl Plan {
                 continue;
             }
             let previous = reuse.statements.get(fact);
+            let uses = reuse.frequency.get(fact).map_or(1, Uses::count);
             if let Some(masked) = previous {
                 bytes -= crate::rdf::statement_delta(masked);
             } else {
@@ -534,7 +535,14 @@ impl Plan {
                     *term = Term::BlankNode(crate::placeholder(0));
                 }
             }
-            bytes += crate::rdf::statement_delta(fact);
+            let delta = crate::rdf::statement_delta(fact);
+            // A costly shared statement can pay for itself over several
+            // rows. A saving is credited once when we first reveal it.
+            bytes += if previous.is_none() && uses > 1 && delta > 0 {
+                (delta as usize).div_ceil(uses) as i128
+            } else {
+                delta
+            };
         }
         for (_, var, scope) in local.ranges {
             let bounds = self.patterns.scopes[scope].ranges[&var];
@@ -552,7 +560,7 @@ impl Plan {
             let uses = reuse
                 .ranges
                 .get(&(scope, &var, &row[&var]))
-                .map_or(1, |&(_, n)| n);
+                .map_or(1, Uses::count);
             if uses != 0 {
                 bytes += (header + 1 + bounds.bit_bytes()).div_ceil(uses) as i128;
             }
@@ -1025,13 +1033,41 @@ fn substitute(pattern: &[TermPattern; 3], row: &Row) -> Fact {
     })
 }
 
+// Alternatives for one group compete for a single output occurrence.
+// At a LIMIT boundary only the unfilled seats can share a charge.
+#[derive(Default)]
+struct Uses {
+    last: Option<usize>,
+    fixed: usize,
+    tied: usize,
+}
+
+impl Uses {
+    fn observe(&mut self, group: usize, choices: &Witnesses) {
+        if self.last == Some(group) {
+            return;
+        }
+        self.last = Some(group);
+        if group < choices.tied_from {
+            self.fixed += 1;
+        } else {
+            self.tied = (self.tied + 1).min(choices.count - choices.tied_from);
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.fixed + self.tied
+    }
+}
+
 // Marginal estimates are local to one trial. The full view still
 // determines all transitive visibility links and provider assignments.
 #[derive(Default)]
 struct Reuse<'a> {
     statements: HashMap<Fact, Fact>,
-    // Last group counted and number of potential users. Zero once paid.
-    ranges: HashMap<(usize, &'a Variable, &'a Term), (usize, usize)>,
+    frequency: HashMap<Fact, Uses>,
+    // Zero once the range has been included.
+    ranges: HashMap<(usize, &'a Variable, &'a Term), Uses>,
 }
 
 impl<'a> Reuse<'a> {
@@ -1050,8 +1086,8 @@ impl<'a> Reuse<'a> {
         }
         for (_, var, scope) in local.ranges {
             let (var, term) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
-            if let Some((_, uses)) = self.ranges.get_mut(&(scope, var, term)) {
-                *uses = 0;
+            if let Some(uses) = self.ranges.get_mut(&(scope, var, term)) {
+                *uses = Uses::default();
             }
         }
         Ok(())
@@ -1104,21 +1140,23 @@ impl Witnesses {
             return None;
         }
         let mut reuse = Reuse::default();
-        if policy != Selection::SeparateMasks
-            && plan.patterns.scopes.iter().any(|s| !s.ranges.is_empty())
-        {
-            for (i, group) in self.groups.iter().enumerate() {
-                for row in group {
+        let share_ranges = policy != Selection::SeparateMasks
+            && plan.patterns.scopes.iter().any(|s| !s.ranges.is_empty());
+        for (i, group) in self.groups.iter().enumerate() {
+            for row in group {
+                for pattern in plan.patterns.triples(row) {
+                    let fact = substitute(pattern, row);
+                    reuse.frequency.entry(fact).or_default().observe(i, self);
+                }
+                if share_ranges {
                     let (_, disclosure) = plan.row_disclosure(row).ok()?;
                     for (_, var, scope) in disclosure.ranges {
                         let (var, value) = row.get_key_value(&var)?;
-                        let (last, count) =
-                            reuse.ranges.entry((scope, var, value)).or_insert((i, 1));
-                        // Alternatives within a group compete for one seat.
-                        if *last != i {
-                            *last = i;
-                            *count = self.count.min(*count + 1);
-                        }
+                        reuse
+                            .ranges
+                            .entry((scope, var, value))
+                            .or_default()
+                            .observe(i, self);
                     }
                 }
             }
@@ -1132,8 +1170,18 @@ impl Witnesses {
             rows.push(row);
         }
         if self.tied_from < self.count {
-            // Only the fixed prefix is certain to contribute to a LIMIT.
+            // Price the provisional slice in order. Later occurrences
+            // cannot earn the first one's saving on a common statement.
             rows[self.tied_from..].sort_by_cached_key(|row| plan.estimate(row, &reuse));
+            let mut priced = Vec::with_capacity(rows.len() - self.tied_from);
+            for (i, row) in rows.drain(self.tied_from..).enumerate() {
+                priced.push((plan.estimate(row, &reuse), row));
+                if i < self.count - self.tied_from {
+                    reuse.record(plan, row).ok()?;
+                }
+            }
+            priced.sort_by_key(|(cost, _)| *cost);
+            rows.extend(priced.into_iter().map(|(_, row)| row));
         }
         rows.truncate(self.count);
         rows.iter()
@@ -1355,4 +1403,20 @@ fn construct(
     Ok(Answer::Construct {
         nquads: graph.into_iter().collect(),
     })
+}
+
+#[test]
+fn shared_charges_count_distinct_groups_and_only_available_limit_seats() {
+    let choices = Witnesses {
+        groups: vec![vec![Row::new()]; 6],
+        count: 4,
+        tied_from: 2,
+    };
+    let mut uses = Uses::default();
+    // One fixed group and four interchangeable ones. Only two of the
+    // latter can contribute. The other fixed group never uses the fact.
+    for (group, total) in [(0, 1), (0, 1), (2, 2), (2, 2), (3, 3), (4, 3), (5, 3)] {
+        uses.observe(group, &choices);
+        assert_eq!(uses.count(), total);
+    }
 }

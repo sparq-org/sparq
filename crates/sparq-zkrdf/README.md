@@ -45,8 +45,8 @@ Multiplicities are lower bounds. Without DISTINCT the number and shape of
 witness statements can be visible. Distinct labels alone prove no inequality.
 Issuers must deduplicate triples. Unsliced SELECT bags without GROUP BY can
 retry one row per tuple after a failed proof or a row or byte overflow. A retry
-takes the remaining full selection budget minus one. Full answers take
-priority. A reduced proof of that same answer still competes on cost.
+gets the remaining full selection budget minus one, with at least one trial.
+Full answers take priority. A reduction of the same answer competes on cost.
 Both endpoints fill LIMIT in lexical N-Triples projection order, with all
 named CONSTRUCT variables. Count SELECT rows after modifiers and unique
 graph triples for `max_result_size`.
@@ -57,11 +57,10 @@ Try up to `MAX_SELECTIONS` issuer choices. Original ASK refuses excess
 choices up front. Prefer the wallet answer, then the first feasible answer
 in issuer and document hash order. Try larger covers when smaller ones fail
 the cap. For a given answer rank feasible proofs by fewest views, then bytes,
-then disclosed facts. Check shared statements and ranges across rows.
-Weight ties by group size and count each successful document set once.
-Bounded search can miss solutions and sample unevenly.
-Use up to four views with distinct issuer IRIs, two hundred and fifty-six
-statements each and one hundred thousand working rows.
+then disclosed facts. Estimate shared statement and range costs across rows.
+Count successful document sets once and weight ties by estimated group size.
+Search can miss solutions and sample unevenly. Use up to four views with distinct
+issuer IRIs, two hundred and fifty-six statements each and one hundred thousand working rows.
 
 All profiles allow conjunctive variable-versus-constant FILTERs with
 `<`, `<=`, `=`, `>=` or `>` on canonical signed 64-bit `xsd:integer`
@@ -95,7 +94,8 @@ BBS, discrete logs and the composite proof construction. No trusted setup.
 Views reveal issuer indices, graph sizes, visible terms, equality and bounds.
 Original ASK reveals lexical rank. Matches and ASK v2 use derived suite keys
 for HMAC-SHA-256 order. Verifiers cannot check it. Positions can link views.
-Ranking signals that no preferred proof was found. Holder time scales with the search.
+Ranking signals that no preferred proof was found. Consider asynchronous
+delivery to limit exposure of wallet-dependent search time.
 
 Supply `QueryRequest.trusted_issuers` as `IssuerKey` entries sorted by
 verification method IRI. Each binds an issuer IRI to a unique method and key.

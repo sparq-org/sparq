@@ -2146,16 +2146,9 @@ fn reduction_charges_one_retry_and_only_the_winning_view_starts_a_proof() {
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };
-    for quota in [0, 1, MAX_SELECTIONS] {
+    for quota in [0, 1, 2, MAX_SELECTIONS] {
         let retry = Search::default().build(&req, &plan, &cover, rows.clone(), holder, quota);
-        assert_eq!(
-            retry,
-            if quota == 0 {
-                Err(Error::ResultNotProvable)
-            } else {
-                Ok(Some(quota - 1))
-            }
-        );
+        assert_eq!(retry, Ok(Some(if quota <= 2 { 1 } else { quota - 1 })));
     }
 }
 
@@ -2188,4 +2181,63 @@ fn unvisited_tie_weights_exclude_the_prefix_exactly() {
     let (last, weight) = choices.draw(&plan, 32, |n| n - 1).unwrap();
     assert_eq!(last, all[127]);
     assert_eq!(weight, 96);
+}
+
+#[test]
+fn overlapping_mask_orders_credit_only_the_new_sample() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let req = cover_request(
+        "SELECT DISTINCT ?x { { ?x <urn:p> ?y . ?y <urn:q> ?a } UNION { ?z <urn:p> ?x . ?z <urn:r> ?b } }", &keys,
+    );
+    let plan = req.plan().unwrap();
+    let mut body = String::new();
+    for x in ["<urn:a>", "<urn:b>"] {
+        body.push_str(&format!("{x} <urn:p> {x} .\n"));
+        for p in ["<urn:q>", "<urn:r>"] {
+            body.push_str(&format!("{x} {p} <urn:y> .\n{x} {p} <urn:z> .\n"));
+        }
+    }
+    let doc = cover_document(&keys, 0, &body);
+    let cover = [&doc];
+    let holder = Holder {
+        policy: Selection::SeparateMasks,
+        budget: &|_| usize::MAX,
+    };
+    let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
+    let result = plan.answer(&choices.first(), None, 2).unwrap();
+    assert_eq!(choices.selections().count(), 4);
+    let reverse = plan.alternate_masks(facts(&cover), false).unwrap();
+    assert_eq!(reverse.selections().count(), 4);
+    // Four combinations per order. After an exhaustive search there
+    // must be no further sample. With a short prefix a shuffle can
+    // repeat a visited combination or add one checked choice.
+    for (quota, visited) in [(MAX_SELECTIONS, 8), (4, 5)] {
+        let mut weights = HashSet::new();
+        for _ in 0..64 {
+            let mut remaining = quota;
+            let best = try_cover(
+                &req,
+                &plan,
+                &cover,
+                &choices,
+                &result,
+                holder,
+                &mut remaining,
+            )
+            .unwrap();
+            assert_eq!(quota - remaining, visited - 1);
+            assert!(
+                best.ties == visited as u128
+                    || (remaining == 0 && best.ties == visited as u128 + 1)
+            );
+            if weights.insert(best.ties) {
+                let proof = best.finish(&req).unwrap();
+                assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
+            }
+            if weights.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(weights.len(), if quota == MAX_SELECTIONS { 1 } else { 2 });
+    }
 }

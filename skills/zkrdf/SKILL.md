@@ -115,17 +115,22 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   Provider assignment is bounded and scored by overlap. It can miss
   a fitting proof. When many witnesses compete, the holder can check
   one additional combination per cover before enumeration. It prices
-  the change in mask visibility and hidden responses on reused facts.
+  changes in visibility and hidden responses on reused facts. It splits
+  positive statement costs across possible uses, counts only available
+  LIMIT slots and credits each saving on a shared statement once.
   Ordinary and available holders can also split a range cost across
   rows with the same RDF term, variable and FILTER scope. Sharing a
   range reveals equality. Separate masks do not assume such reuse.
   For a fixed answer rank proofs by fewest views, smallest encoded
   frame, then fewest disclosed facts. A draw from an unvisited group
   enters the sample only after checking the full signed view, answer
-  and exact cost. The draw has the weight of its remaining group,
-  capped at `u64::MAX`. Estimated ties can differ in cost or feasibility.
+  and exact cost. Each visited provider assignment has one vote. A
+  sample from the remaining group uses its first providers and carries
+  the estimated group size, capped at `u64::MAX`. Shuffled masks are an
+  exception described below. Estimated ties can differ in cost or feasibility.
   Sampling need not be uniform across all feasible combinations.
-  Ranking can signal no preferred proof was found. Search time depends on the wallet. Consider asynchronous delivery.
+  Ranking can signal no preferred proof was found. Search time depends
+  on the wallet. Consider asynchronous delivery to reduce exposure.
   Strict selection can use positive rows to locate alternative credentials
   when their union has unsupported comparisons or unmatched OPTIONAL rows.
   It runs the original strict query on each choice. A surviving unsupported
@@ -145,9 +150,10 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   GROUP BY, with bound variable keys. Placeholders cannot be answer terms.
   For SELECT without GROUP BY or LIMIT, a failed full bag can retry one
   row per tuple, including after a row or byte overflow. The retry uses
-  the remaining full selection budget minus one and shares that allowance
-  with its smaller covers. A full answer takes priority over a different
-  lower bound. A reduction proving the same answer still competes on cost.
+  the remaining full selection budget minus one, with a minimum of
+  one trial. It shares this allowance with its smaller covers.
+  Prefer a full answer over a different lower bound. A reduction proving
+  the same answer still competes on cost.
   The verifier always checks the original query and both limits.
 - `prove` can return `Error::UntrustedIssuer` when an issuer check fails and
   no eligible match remains. With eligible input and no matching rows it
@@ -177,8 +183,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   `sparq_zkrdf::prove_with_separate_masks(&request, &credentials)`.
   This also allows the omissions above. In lexical projection order the
   holder keeps a row if each shared position can keep the visibility it
-  would have in that row alone. It can try reversed and shuffled orders
-  within projection ties for the same answer. This can still omit provable
+  would have in that row alone. It can reverse projection ties for the
+  same answer. If enumeration stops early, a shuffled order can add
+  one new tied witness with weight one. This can still omit provable
   rows. Each independent hidden binding gets its own placeholder,
   even for equal terms. Required joins and credential roots remain linked.
   Repeated comparisons may need more range proofs. A short LIMIT or a byte
