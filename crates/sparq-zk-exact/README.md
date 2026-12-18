@@ -67,7 +67,7 @@ The circuit folds the recomputed digests into the public input and retains the f
 
 ## Setup and trust model
 
-The `algebra-bn254-v12` profile binds requests and statements to the compiler that orders constraint factors from public matrices. Upgrade both endpoints together. Regenerate setup, record the compiler revision alongside the artifact and verifier key pins in trusted configuration and recreate outstanding requests. Check the revision before fetching. `ReleaseSlot::receive` rejects earlier profiles before download and still validates the entire artifact.
+The `algebra-bn254-v12` profile identifies the ordered constraint convention in requests and proof statements. Upgrade both endpoints together. Regenerate setup, record the compiler revision alongside the artifact and verifier key pins in trusted configuration and recreate outstanding requests. The setup header carries no compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`. It rejects earlier profiles before download and validates the artifact, but `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.
 Use `Setup::generate_for(&request)` per shape and retain `setup.verifier()?`. The artifact contains the public template query. Vary constants only within the same access plan. Publish only `setup.encode()`.
 For `VerifierKey::register_own`, keep a separate SHA-256 pin of the entire artifact. Only use your own setup or an exclusively trusted registry. Never reuse another verifier's key.
 Fixed-base setup uses variable-time table lookups indexed by secret scalars.
@@ -81,7 +81,7 @@ The default capacity is eight artifacts. `HolderCache::with_capacity(n)` sets a 
 
 Setup decoding recovers public query coordinates with BN254 field arithmetic and checks the curve equation, sign and subgroup membership of every point. For the G2 query, points share field inversions but each must pass its own subgroup test. The full encoding must match arkworks reserialization.
 Local approval and registration report inconsistent vector lengths within the encoded key as `Error::Key`. Consistent dimensions that differ from the locally compiled template give `Error::Plan`.
-On a holder cache miss and during verifier key registration, both builds use the same setup decoder and variable-time validation even when `fast-prover` is disabled. The checks of powers, quotient relations and query vectors use a local Libsnark reduction and independent random batches. They read signed windows of the coefficients and their field transforms.
+On a holder cache miss and during verifier key registration, both builds use the same setup decoder and variable-time validation even when `fast-prover` is disabled. The checks of powers, quotient relations and query vectors use a local Libsnark reduction and independent random batches. They read signed windows of the coefficients and their field transforms. Large validation sums batch affine additions within each window after individual point checks. Each equation keeps its own original coefficients.
 During presentation the holder checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
 
 The public input binds the request digest, domain, challenge, window, entry, key digest, policy, bounds, query constants, canonical answer, decoded rows and compressed commitment.

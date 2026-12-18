@@ -318,6 +318,27 @@ fn e2e() {
     draft(&approved, &verifier, &c);
 }
 
+#[test]
+fn ordered_profile_statement_context() {
+    let req = request([1; 32]);
+    let statement = statement::Statement::new(
+        &req,
+        &req.admit([1; 32]).unwrap(),
+        true,
+        Default::default(),
+        Default::default(),
+    );
+    // SHA-256 of the v12 ASK context, split into big-endian limbs.
+    // Both endpoints share the encoder, so a round trip cannot pin this.
+    assert_eq!(
+        statement.context,
+        [
+            Fr::from(0x456d394579af49ef076aa049b947e214_u128),
+            Fr::from(0x19d466a79d002c45faaae46b687b0f66_u128),
+        ]
+    );
+}
+
 fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
     use service::{Incoming, IssuerSource, ReleaseSlot, StoredRequest};
     struct Once(std::cell::Cell<bool>);
@@ -333,6 +354,10 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
     expired.until = 10;
     let expired = StoredRequest::create(expired, v, [23; 32]).unwrap();
     let mut malformed: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
+    assert_eq!(
+        malformed["proofMethod"][0]["parameters"]["profile"],
+        "algebra-bn254-v12"
+    );
     malformed["query"] = "invalid query".into();
     let malformed = serde_json::to_vec(&malformed).unwrap();
     // Reject an earlier profile before downloading a key, even if all

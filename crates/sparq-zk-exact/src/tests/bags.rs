@@ -482,11 +482,6 @@ fn first_request_checks_local_matrices_before_selection() {
         assert_eq!(e.answer, sparq_engine::ask(&graph, &req.query).unwrap());
         e
     };
-    refuse(&bad_digest, &other);
-    // A different source must still be synthesized, even when the
-    // substituted template and its recorded digest agree with each other.
-    swapped.matrix_digest = swapped.template.digest();
-    refuse(&swapped, &other);
     // These queries have the same matrix digest. Check the actual input
     // to synthesis, including a return to the original after a cache miss.
     let comparisons = || key.comparisons.load(std::sync::atomic::Ordering::Relaxed);
@@ -509,6 +504,12 @@ fn first_request_checks_local_matrices_before_selection() {
         (first, second)
     });
     assert_eq!(sources, [Some(other.query.clone())]);
+    // The clones now share a populated cache for r. A different source
+    // must check its fresh synthesis against this approval's digest,
+    // even when the cached digest would match the new synthesis.
+    refuse(&bad_digest, &other);
+    swapped.matrix_digest = swapped.template.digest();
+    refuse(&swapped, &other);
     assert_ne!(first.answer, second.answer);
     assert_eq!(first.proof.len(), second.proof.len());
     assert!(owner.verify(&r, &second).is_err());

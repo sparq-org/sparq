@@ -659,7 +659,7 @@ impl Artifact {
             }
         }
         let r = random(t.variables);
-        let b2 = |r: &[Fr]| sum::checked::<G2>(&p.b_g2_query, r);
+        let b2 = |r: &[Fr]| sum::checked(&p.b_g2_query, r);
         if Bn254::pairing(msm(&p.b_g1_query, &r)?, q) != Bn254::pairing(g, b2(&r)?) {
             return Err(Error::Key);
         }
@@ -688,7 +688,7 @@ impl Artifact {
 }
 
 fn msm(points: &[G1Affine], r: &[Fr]) -> crate::Result<G1> {
-    sum::checked::<G1>(points, r)
+    sum::checked(points, r)
 }
 
 #[cfg(test)]

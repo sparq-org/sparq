@@ -318,7 +318,7 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 ### General exact queries
 
 Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v12` for ordered constraint factors. Regenerate setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
-Check the revision before fetching. `ReleaseSlot::receive` rejects earlier profiles before download and still validates the key. The [existing schemas](../merkle-credentials/SKILL.md#signed-tables) retain their encodings.
+The setup header omits the compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`, which rejects earlier profiles before download and validates the key. `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes. The [existing schemas](../merkle-credentials/SKILL.md#signed-tables) retain their encodings.
 Use fresh issuance for [name views](references/exact-order.md#signed-name-views) with `columns::TEXT_SCHEMA`
 or relative IRIs with `columns::REFERENCE_SCHEMA`. Read `Width::encoding` before
 using numeric bounds for [terminal products](references/exact-order.md#terminal-products) or signed views.
