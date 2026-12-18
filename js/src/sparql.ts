@@ -62,6 +62,31 @@ interface CompactDecoder<T, Row> {
   row(terms: Record<string, T>, size: number): Row;
 }
 
+interface CompactField {
+  name: string;
+  type: TermType;
+  datatype?: string;
+  prefix: string;
+  suffix: string;
+}
+
+// Keep the loop over verified captures separate from layout discovery.
+// The first row can reuse the object prepared for the field parser.
+function appendMatchedRows<T, Row>(
+  values: RegExpExecArray, layout: CompactField[], decode: CompactDecoder<T, Row>,
+  rows: (Row | JsonRow)[], row: Record<string, T>,
+): void {
+  let capture = 1;
+  while (capture < values.length) {
+    const terms: Record<string, T> = capture === 1 ? row : {};
+    for (let j = 0; j < layout.length; j++) {
+      const column = layout[j]!;
+      terms[column.name] = decode.term(column.type, values[capture++]!, column.datatype);
+    }
+    rows.push(decode.row(terms, layout.length));
+  }
+}
+
 /**
  * Read a prefix of complete rows in the serializer's compact layout. Each
  * field must match in full at the current position. Escapes,
@@ -76,13 +101,7 @@ function parseRowBatch<T, Row>(
   const field = /"([^"\\\x00-\x1f]*)":\{"type":"(uri|bnode|literal)","value":"([^"\\\x00-\x1f]*)"(?:,"datatype":"([^"\\\x00-\x1f]*)")?\}/y;
   const value = /([^"\\\x00-\x1f]*)"/y;
   // Remember the exact text around each lexical value in the first row.
-  const layout: {
-    name: string;
-    type: TermType;
-    datatype?: string;
-    prefix: string;
-    suffix: string;
-  }[] = [];
+  const layout: CompactField[] = [];
   let repeated: RegExp | undefined;
   const rows: (Row | JsonRow)[] = [];
   batch: while (buf.length <= maxBatch && buf[start] === '{') {
@@ -130,15 +149,7 @@ function parseRowBatch<T, Row>(
     if (buf[i++] !== '}') break;
     if (i !== end && buf[i] !== ',') break;
     if (values) {
-      let capture = 1;
-      while (capture < values.length) {
-        const terms: Record<string, T> = capture === 1 ? row : {};
-        for (let j = 0; j < layout.length; j++) {
-          const column = layout[j]!;
-          terms[column.name] = decode.term(column.type, values[capture++]!, column.datatype);
-        }
-        rows.push(decode.row(terms, layout.length));
-      }
+      appendMatchedRows(values, layout, decode, rows, row);
     } else {
       rows.push(decode.row(row, size));
     }
@@ -146,8 +157,8 @@ function parseRowBatch<T, Row>(
 
     // Combine field checks only after two rows agree on the whole layout.
     // Cap the source row length (which also bounds the number of captures)
-    // and leave short batches and single fields on the simpler path.
-    if (rows.length === 2 && matching && size === layout.length && size > 1 && i - start <= 1024 && end - i >= 4096) {
+    // and leave short batches on the simpler path.
+    if (rows.length === 2 && matching && size === layout.length && i - start <= 1024 && end - i >= 4096) {
       // Names and datatypes are literal text. Only the unescaped value
       // captures vary, each ending at its first quote. Require the closing
       // brace so a row with extra fields goes through the field parser.

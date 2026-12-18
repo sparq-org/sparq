@@ -577,6 +577,22 @@ test('SparqlJsonRowsParser reuses verified fields without assuming a fixed row l
   assert.throws(() => new SparqlJsonRowsParser().push(invalid), SyntaxError);
 });
 
+function bindingsDoc(bindings) {
+  return JSON.stringify({ head: {}, results: { bindings } });
+}
+
+function parseCompactBatch(t, rows) {
+  const input = bindingsDoc(rows);
+  const parse = t.mock.method(JSON, 'parse');
+  const exec = t.mock.method(RegExp.prototype, 'exec');
+  const result = new SparqlJsonRowsParser().push(input);
+  exec.mock.restore();
+  parse.mock.restore();
+  assert.equal(parse.mock.callCount(), 0);
+  assert.deepEqual(result, rows);
+  return { result, matches: exec.mock.calls.filter(call => call.this.sticky).length };
+}
+
 test('a repeated compact layout matches whole rows and declines a different field', (t) => {
   const name = 'a.*[b](c)?^$+{|}🙂';
   const type = 'urn:型/(a|b)+[.]$';
@@ -586,18 +602,9 @@ test('a repeated compact layout matches whole rows and declines a different fiel
     end: { type: 'bnode', value: 'x' },
   });
   const rows = Array.from({ length: 80 }, (_, i) => row(['', '字🙂},]', 'urn:a'][i % 3]));
-  const doc = bindings => JSON.stringify({ head: {}, results: { bindings } });
   // An extra field must fall back to individual field checks without losing the compact prefix.
-  const input = doc([...rows, { ...rows[0], extra: rows[0].o }]);
-  const parse = t.mock.method(JSON, 'parse');
-  const exec = t.mock.method(RegExp.prototype, 'exec');
-  const result = new SparqlJsonRowsParser().push(input);
-  exec.mock.restore();
-  parse.mock.restore();
-  assert.equal(parse.mock.callCount(), 0);
-  assert.deepEqual(result, JSON.parse(input).results.bindings);
-  assert.ok(exec.mock.calls.filter(call => call.this.sticky).length <= rows.length + 9,
-    'after reading the layout, match the fields together');
+  const { result, matches } = parseCompactBatch(t, [...rows, { ...rows[0], extra: rows[0].o }]);
+  assert.ok(matches <= rows.length + 9, 'after reading the layout, match the fields together');
   assert.notEqual(result[0].o, result[3].o);
 
   const first = rows[0];
@@ -609,10 +616,10 @@ test('a repeated compact layout matches whole rows and declines a different fiel
     { [name.toUpperCase()]: first[name], o: first.o, end: first.end },
     { [name]: first[name], o: first.o }, {},
   ]) {
-    const text = doc([first, first, changed, ...rows]);
+    const text = bindingsDoc([first, first, changed, ...rows]);
     assert.deepEqual(new SparqlJsonRowsParser().push(text), JSON.parse(text).results.bindings);
   }
-  const invalid = doc([first, first, row('bad'), ...rows]).replace('bad', '\x1f');
+  const invalid = bindingsDoc([first, first, row('bad'), ...rows]).replace('bad', '\x1f');
   assert.throws(() => new SparqlJsonRowsParser().push(invalid), SyntaxError);
 });
 
@@ -621,13 +628,8 @@ test('compact results match adjacent rows together and resume at the first misma
     s: { type: 'uri', value: 'urn:' + i },
     o: { type: 'literal', value: i % 3 ? '字 ' + i : '', datatype: 'urn:[t]' },
   }));
-  const doc = bindings => JSON.stringify({ head: {}, results: { bindings } });
-  const exec = t.mock.method(RegExp.prototype, 'exec');
-  const result = new SparqlJsonRowsParser().push(doc(rows));
-  exec.mock.restore();
-  assert.deepEqual(result, rows);
-  assert.ok(exec.mock.calls.filter(call => call.this.sticky).length < rows.length,
-    'use fewer matches than rows on a uniform batch');
+  const { matches } = parseCompactBatch(t, rows);
+  assert.ok(matches < rows.length, 'use fewer matches than rows on a uniform batch');
 
   // Change one row at different positions, including the tail of a group.
   for (const [index, changed] of [
@@ -641,10 +643,10 @@ test('compact results match adjacent rows together and resume at the first misma
   ]) {
     const varied = rows.slice();
     varied[index] = changed;
-    const input = doc(varied);
+    const input = bindingsDoc(varied);
     assert.deepEqual(new SparqlJsonRowsParser().push(input), JSON.parse(input).results.bindings);
   }
-  const input = doc(rows);
+  const input = bindingsDoc(rows);
   const parser = new SparqlJsonRowsParser();
   const split = input.indexOf(JSON.stringify(rows[7]));
   assert.deepEqual([...parser.push(input.slice(0, split - 1)), ...parser.push(input.slice(split - 1))], rows);
@@ -654,5 +656,47 @@ test('compact results match adjacent rows together and resume at the first misma
     assert.throws(() => new SparqlJsonRowsParser().push(invalid), /unexpected .* in bindings array/);
     const missingBrace = input.slice(0, comma - 1) + 'x' + input.slice(comma);
     assert.throws(() => new SparqlJsonRowsParser().push(missingBrace), SyntaxError);
+  }
+});
+
+test('single-column batches share field checks and preserve mixed rows and chunk boundaries', (t) => {
+  for (const [name, type, extra] of [
+    ['s', 'uri'],
+    ['a.*[b]?🙂', 'literal', { datatype: 'urn:(x)+|y' }],
+    ['7', 'bnode'],
+  ]) {
+    const row = value => ({ [name]: { type, value, ...extra } });
+    const rows = Array.from({ length: 175 }, (_, i) => row(['', 'a}},{}', '字🙂', String(i)][i % 4]));
+    const { result, matches } = parseCompactBatch(t, rows);
+    assert.notEqual(result[0][name], result[4][name]);
+    assert.ok(matches < rows.length, 'avoid matching each value separately on a uniform column');
+
+    const input = bindingsDoc(rows);
+    const split = input.indexOf(JSON.stringify(rows[151]));
+    for (const offset of [-1, 0, 1, 2]) {
+      const parser = new SparqlJsonRowsParser();
+      assert.deepEqual(parser.push(input.slice(0, split + offset)), rows.slice(0, 151));
+      assert.deepEqual(parser.push(input.slice(split + offset)), rows.slice(151));
+    }
+    // An extra field at the end of a group still fits the compact field parser.
+    const extraField = rows.slice();
+    extraField[5] = { ...rows[5], other: rows[5][name] };
+    parseCompactBatch(t, extraField);
+
+    for (const [index, changed] of [
+      [2, {}], [3, { x: rows[3][name] }],
+      [5, row('a"b')], [6, row('a\\nb')], [7, row('line\nbreak')],
+      [8, { [name]: { type: 'literal', value: 'v', datatype: 'urn:(x)+|z' } }],
+      [rows.length - 1, { [name]: { type: 'literal', value: 'v', 'xml:lang': 'en' } }],
+    ]) {
+      const varied = rows.slice();
+      varied[index] = changed;
+      const text = bindingsDoc(varied);
+      assert.deepEqual(new SparqlJsonRowsParser().push(text), JSON.parse(text).results.bindings);
+    }
+    const broken = input.slice(0, split - 1) + 'x' + input.slice(split);
+    assert.throws(() => new SparqlJsonRowsParser().push(broken), /unexpected .* in bindings array/);
+    const control = input.replace('"151"', '"a\x1fb"');
+    assert.throws(() => new SparqlJsonRowsParser().push(control), SyntaxError);
   }
 });
