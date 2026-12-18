@@ -8,7 +8,7 @@ use crate::model::{
 use crate::path::{Path, PathIds};
 use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
 use crate::sparql::{PreparedSparql, PreparedValidator, SparqlBatch};
-use crate::view::{GraphView, PredicateRanges, MIN_RANGE_PROBES};
+use crate::view::{GraphView, PredicateRanges, MIN_RANGE_PROBES, ROWS_PER_FOCUS};
 use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, split_lang_dir, Id, TermParts};
@@ -353,7 +353,7 @@ impl UniqueTargets {
             if count == 0 {
                 return 0;
             }
-            let scan = count >= MIN_RANGE_PROBES
+            let oversized = count >= MIN_RANGE_PROBES
                 && keys
                     .predicates
                     .iter()
@@ -361,7 +361,7 @@ impl UniqueTargets {
                     .any(|&p| !ranges.can_probe_outgoing(p));
             // Conditions may admit only a value without a key. Avoid building
             // the index for it, but don't repeat expensive overlay lookups.
-            if (first || !scan)
+            if (first || !oversized)
                 && !values.iter().filter_map(|v| data.id_of(v)).any(|s| {
                     keys.predicates
                         .iter()
@@ -371,15 +371,29 @@ impl UniqueTargets {
             {
                 return 0;
             }
-            // A single early match can settle the only check that passes
-            // the condition. Cap this search once per component, even if
-            // subsequent foci also pass.
+            // Streaming can afford a wider range than materialization. Bound
+            // the total across the key so unrelated updates stay selective.
+            let scan = oversized
+                && keys
+                    .predicates
+                    .iter()
+                    .flatten()
+                    .try_fold(count.saturating_mul(2 * ROWS_PER_FOCUS), |left, &p| {
+                        left.checked_sub(data.graph().store().estimate(&[None, Some(p), None]))
+                    })
+                    .is_some();
+            // A condition may admit only one value. If streaming is too
+            // costly, finish its peer search instead of reading peers twice.
             if first && conditional && !self.nodes.is_empty() {
                 if let [value] = values {
                     let key = value_signature(ranges, value, &keys.predicates);
-                    if self.nodes.iter().take(MIN_RANGE_PROBES).any(|peer| {
+                    let matches = |peer: &Term| {
                         peer != value && value_signature(ranges, peer, &keys.predicates) == key
-                    }) {
+                    };
+                    if oversized && !scan {
+                        return usize::from(self.nodes.iter().any(matches));
+                    }
+                    if self.nodes.iter().take(MIN_RANGE_PROBES).any(matches) {
                         return 1;
                     }
                 }
@@ -434,6 +448,8 @@ impl UniqueKeys {
         for (slot, &predicate) in self.predicates.iter().enumerate() {
             let Some(p) = predicate else { continue };
             let _ = store.scan_batches(&[None, Some(p), None], None, |scan| {
+                #[cfg(test)]
+                crate::view::OUTGOING_ROWS.with(|n| n.set(n.get() + scan.rows.len()));
                 for row in scan.rows.iter() {
                     let [s, _, o] = scan.to_spo(row);
                     if let Some(&i) = targets.get(&s) {
@@ -2587,9 +2603,7 @@ impl<'a> Validator<'a> {
             return false;
         };
         let mut ranges = PredicateRanges::new(self.data.graph(), ids.len());
-        let Some(plan) =
-            prepared.indexed_select(&mut ranges, constraint, ids.iter().copied().map(Some))
-        else {
+        let Some(plan) = prepared.indexed_select(&mut ranges, constraint, ids.len()) else {
             return false;
         };
         if !ids
@@ -3916,6 +3930,41 @@ mod tests {
     }
 
     #[test]
+    fn selective_uniqueness_bounds_rows_with_pending_insertions() {
+        let mut text = String::from("@prefix ex: <urn:ex:> . ");
+        for i in 0..63 {
+            text.push_str(&format!("ex:u{i} a ex:Manager ; ex:email ex:e{i} . "));
+        }
+        text.push_str("ex:u63 a ex:Manager . ");
+        // A non-target with the same key must not cause a conflict.
+        for i in 0..8192 {
+            text.push_str(&format!("ex:x{i} ex:email ex:e{i} . "));
+        }
+        let raw = Graph::load_str(&text, "trig").unwrap();
+        for mut data in [raw.fork(), raw.into_compressed()] {
+            for (insert, condition, conflicts, limit) in [
+                ("<urn:ex:u0> <urn:office> <urn:HQ> .", "ex:u0", 0, 65),
+                ("<urn:ex:u63> <urn:ex:email> <urn:ex:e0> .", "ex:u0", 1, 65),
+                ("", "ex:u0 ex:u1 ex:u63", 2, 129),
+            ] {
+                let shapes = ttl(&format!(
+                    "ex:S sh:targetClass ex:Manager ; sh:condition [ sh:in ({condition}) ] ;
+                          sh:uniqueValuesFor ex:email ."
+                ));
+                data.apply_delta_nquads(insert, "").unwrap();
+                assert!(data.store().has_overlay());
+                let reference = crate::validate(&data.fork().into_compressed(), &shapes);
+                let before = crate::view::OUTGOING_ROWS.with(Cell::get);
+                let report = crate::validate(&data, &shapes);
+                let rows = crate::view::OUTGOING_ROWS.with(Cell::get) - before;
+                assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+                assert_eq!(report.results.len(), conflicts);
+                assert!((63..=limit).contains(&rows), "visited {rows} rows");
+            }
+        }
+    }
+
+    #[test]
     fn conditional_uniqueness_bounds_scans_for_oversized_pending_keys() {
         let mut text = String::from("@prefix ex: <urn:ex:> . ");
         let mut removed = String::new();
@@ -4326,7 +4375,13 @@ mod tests {
     fn indexed_select_declines_repeated_probes_when_members_outnumber_edges() {
         // Most matching subjects have no incoming edge. A small set of
         // objects is shared across foci, with two hits in different rows.
-        for (degree, members, calls) in [(30, 1600, 1), (15, 800, 1), (30, 400, 0)] {
+        for (degree, members, calls) in [
+            (1, 120, 1),
+            (2, 120, 1),
+            (15, 800, 1),
+            (30, 1600, 1),
+            (30, 400, 0),
+        ] {
             let mut text = String::from("ex:s0 ex:p ex:m1 . ex:s1 ex:p ex:m0 . ");
             for i in 0..members {
                 text.push_str(&format!("ex:m{i} ex:q ex:yes . "));

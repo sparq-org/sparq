@@ -132,17 +132,11 @@ enum Membership {
 }
 
 impl Membership {
-    fn plan(
-        data: &Graph,
-        edge: Id,
-        p: Id,
-        o: Id,
-        foci: impl ExactSizeIterator<Item = Option<Id>>,
-    ) -> Option<Self> {
+    fn plan(data: &Graph, edge: Id, p: Id, o: Id, foci: usize) -> Option<Self> {
         let pattern = [None, Some(p), Some(o)];
         let store = data.store();
         let count = store.estimate(&pattern);
-        let budget = foci.len().saturating_mul(ROWS_PER_FOCUS);
+        let budget = foci.saturating_mul(ROWS_PER_FOCUS);
         let edges = store.estimate(&[None, Some(edge), None]);
         // A reverse join can start with the matching subjects. Even with
         // cheap hash probes, shared objects cost a visit per incoming edge.
@@ -157,22 +151,10 @@ impl Membership {
         // Cap the estimated probes since the predicate also includes non-targets.
         let probes = edges.min(budget);
         if probes < MIN_RANGE_PROBES || count > probes {
-            // Each edge now costs a separate store lookup. Allow a narrow
-            // scan, even on a predicate with many non-target subjects.
-            // Compact indexes lack distinct-subject counts, so count the
-            // actual target edges only until the probe allowance runs out.
-            let mut remaining = MIN_RANGE_PROBES.max(foci.len().saturating_mul(2));
-            if edges > remaining {
-                // Per-focus estimates can themselves walk pending deletions.
-                if store.has_overlay() || edges > count.saturating_add(budget) {
-                    return None;
-                }
-                for subject in foci.flatten() {
-                    let degree = store.estimate(&[Some(subject), Some(edge), None]);
-                    remaining = remaining.checked_sub(degree)?;
-                }
-            }
-            return Some(Self::Triple(p, o));
+            // The predicate size bounds the number of store lookups.
+            // Counting individual degrees can decode the same compressed
+            // blocks again before the batched join.
+            return (edges <= foci.max(MIN_RANGE_PROBES)).then_some(Self::Triple(p, o));
         }
         Some(Self::Subjects(
             GraphView::new(data).subject_ids(p, o).collect(),
@@ -203,7 +185,7 @@ impl PreparedSparql {
         &self,
         ranges: &mut PredicateRanges<'_>,
         constraint: &SparqlConstraint,
-        foci: impl ExactSizeIterator<Item = Option<Id>>,
+        foci: usize,
     ) -> Option<IndexedSelect> {
         use spargebra::term::{NamedNodePattern, TermPattern};
         if sparq_engine::view_empties_default_graph() {
@@ -493,9 +475,7 @@ impl PreparedSparql {
         single_use: bool,
     ) -> SparqlBatch {
         if single_use && foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
-            let data = ranges.data;
-            let ids = foci.iter().map(|focus| data.id_of(focus));
-            if let Some(plan) = self.indexed_select(ranges, constraint, ids) {
+            if let Some(plan) = self.indexed_select(ranges, constraint, foci.len()) {
                 return SparqlBatch::Indexed(plan);
             }
         }
@@ -3821,12 +3801,13 @@ mod tests {
         let constraint = &model.sparql[0];
         let query = constraint.prepared.as_ref().unwrap();
         // Tiny batch, balanced ranges, rare outgoing edge, oversized ranges.
-        for (targets, linked, extra, indexed) in [
-            (3, 3, 0, false),
-            (48, 48, 0, true),
-            (48, 2, 0, false),
-            (96, 16, 0, false),
-            (48, 48, 900, false),
+        for (targets, linked, extra, plan) in [
+            (3, 3, 0, "triple"),
+            (48, 48, 0, "subjects"),
+            (48, 2, 0, "triple"),
+            (96, 16, 0, "triple"),
+            (96, 20, 0, "triple"),
+            (48, 48, 900, "batch"),
         ] {
             let mut text = String::from("@prefix ex: <urn:> . ex:x ex:q ex:o . ");
             for i in 0..targets {
@@ -3844,20 +3825,19 @@ mod tests {
             let data = graph(&text);
             let foci: Vec<_> = (0..targets).map(|i| iri(&format!("urn:n{i}"))).collect();
             let mut ranges = PredicateRanges::new(&data, foci.len());
-            let SparqlBatch::Indexed(plan) =
-                query.evaluate_batch(&mut ranges, &foci, constraint, true)
-            else {
-                panic!("expected an indexed projection");
+            let actual_plan = match query.evaluate_batch(&mut ranges, &foci, constraint, true) {
+                SparqlBatch::Grouped { .. } => "batch",
+                SparqlBatch::Indexed(index) => match index.required.unwrap() {
+                    Membership::Triple(..) => "triple",
+                    Membership::Subjects(_) => "subjects",
+                },
             };
-            assert_eq!(
-                matches!(plan.required, Some(Membership::Subjects(_))),
-                indexed
-            );
+            assert_eq!(actual_plan, plan);
             let run = || crate::validate_with_model(&data, &model);
             let expected = with_id_fastpath_disabled(|| with_sparql_batching_disabled(run));
             let before = exec_count();
             let actual = run();
-            assert_eq!(exec_count(), before);
+            assert_eq!(exec_count() - before, u64::from(plan == "batch"));
             assert!(!actual.conforms);
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
         }
@@ -3906,8 +3886,9 @@ mod tests {
                 assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
                 if calls == 0 {
                     let mut ranges = PredicateRanges::new(data, courses);
-                    let ids = (0..courses).map(|i| data.id_of(&iri(&format!("urn:c{i}"))));
-                    let plan = query.indexed_select(&mut ranges, constraint, ids).unwrap();
+                    let plan = query
+                        .indexed_select(&mut ranges, constraint, courses)
+                        .unwrap();
                     assert!(matches!(plan.required, Some(Membership::Subjects(_))));
                 }
             }
