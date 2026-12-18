@@ -11,6 +11,8 @@
 // 2c349fdfc  legacy-ask.json, compact-ask.json, directional-ask.json, zero-ask.json
 // afedbf89a  incomparable-ask.json
 // dccaf8870  previous-matches.json
+// SHA256SUMS pins all archived bytes. From the repository root, run
+// python3 crates/sparq-zkrdf/tests/fixtures/compat.py for a fresh exchange.
 
 use sparq_zkrdf::*;
 use std::fs;
@@ -35,7 +37,7 @@ fn main() {
     let body = r#"{ ?s <urn:p> ?n ; <urn:q> "7"^^<http://www.w3.org/2001/XMLSchema#unsignedInt> FILTER(4 <= ?n && ?n <= 7) }"#;
     let emit = |name: &str, doc: &str, query: &str, rows, cap| {
         let request = QueryRequest {
-            #[cfg(issuer_afedbf89a)]
+            #[cfg(any(issuer_afedbf89a, issuer_current))]
             profile: Profile::Ask,
             #[cfg(issuer_dccaf8870)]
             profile: Profile::Matches,
@@ -50,6 +52,23 @@ fn main() {
             max_result_size: rows,
             max_presentation_bytes: cap,
         };
+        if std::env::args().nth(1).as_deref() == Some("verify") {
+            let mut request = request;
+            let raw = fs::read_to_string(format!("{name}.json")).unwrap();
+            let pair = raw.trim_end().strip_suffix(']').unwrap();
+            let (pk, proof) = pair.split_once(',').unwrap();
+            let key =
+                hex::decode(pk.strip_prefix("[\"").unwrap().strip_suffix('"').unwrap()).unwrap();
+            request.trusted_issuers[0].key =
+                bbs::PublicKey::from_bytes(&key.try_into().unwrap()).unwrap();
+            let p = Presentation::decode(&request, proof.as_bytes()).unwrap();
+            assert_eq!(p.encode().unwrap(), proof.as_bytes());
+            assert_eq!(verify(&request, &p), Ok(ResultKind::Contained));
+            request.challenge[0] ^= 1;
+            assert!(verify(&request, &p).is_err());
+            println!("verified {name} and rejected a different challenge");
+            return;
+        }
         let wallet = [issue(&key, doc).unwrap()];
         for _ in 0..128 {
             let p = match prove(&request, &wallet) {
@@ -70,7 +89,7 @@ fn main() {
         }
         panic!("no compact frame fit the signed budget");
     };
-    if cfg!(issuer_2c349fdfc) {
+    if cfg!(any(issuer_2c349fdfc, issuer_current)) {
         emit("legacy-ask", &unsigned, &format!("ASK {body}"), 1, 100_000);
         emit(
             "compact-ask",

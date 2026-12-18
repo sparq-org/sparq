@@ -100,22 +100,30 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   from the same signing key count once. Documents of one issuer covering
   the same used facts share a choice, retaining individual sizes and layouts.
   On a strict retry, facts matching any triple pattern can also distinguish
-  providers. This includes inputs to rejected rows and OPTIONAL branches.
+  providers. Repeated variables in one triple require the same RDF term.
+  Include possible inputs to rejected rows and OPTIONAL branches.
   When an issuer has alternatives, `prove` prefers the answer obtained from
   all eligible credentials. If no choice proves it, the holder keeps the
   first feasible answer in issuer IRI and signed document hash order.
-  Beyond `MAX_SELECTIONS` choices it returns
-  `Error::SelectionLimit`. Each choice has two retry budgets of this
-  size. Smaller covers share one with a quota for each cover at a given
-  size. The full wallet has the other.
+  If there are more than `MAX_SELECTIONS` choices it tries that many
+  and returns `Error::SelectionLimit` if the search fails. Original ASK
+  refuses excess choices up front. Each newer profile has two retry
+  budgets of this size per choice. Smaller covers share one with a quota
+  per cover at a given size. The full selection has the other.
+  Repeated single-document covers can reuse an earlier check for the
+  same answer, bag policy and quota within this search.
   Provider assignment is a bounded search scored by overlap. It may miss a
-  feasible assignment. The holder checks the signed view and exact size.
+  feasible assignment. For interchangeable rows the holder estimates
+  each signed statement once, with the required masks, range keys,
+  responses and bit proofs. Sharing facts across rows can alter the size.
+  The holder checks the signed view and exact size.
   For the same answer it ranks by fewest views, smallest encoded frame,
-  then fewest disclosed facts. It draws uniformly among visited ties.
-  For large sets it can draw one witness per tied key independently.
+  then fewest disclosed facts. It samples among visited ties and can
+  draw one witness per tied key independently when search truncates.
   Only a successful trial with identical cost and answer can replace
   the deterministic fallback. Sampling need not be uniform over all
-  feasible combinations.
+  feasible combinations. Ranking can signal no preferred proof was
+  found. Search time depends on the wallet. Consider asynchronous delivery.
   Strict selection can use positive rows to locate alternative credentials
   when their union has unsupported comparisons or unmatched OPTIONAL rows.
   It runs the original strict query on each choice. A surviving unsupported
@@ -135,12 +143,14 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   GROUP BY, with bound variable keys. Placeholders cannot be answer terms.
   If the full bag cannot be proved, the holder may try one row per tuple
   for SELECT without GROUP BY or LIMIT. It looks for a smaller set of
-  credentials for that reduced answer too.
+  credentials for each reduced answer and ranks them by the same rules.
 - `prove` can return `Error::UntrustedIssuer` when an issuer check fails and
   no eligible match remains. With eligible input and no matching rows it
   returns `Error::ResultNotProvable`.
   It is the specification's `RESULT_NOT_PROVABLE_ERROR`. `FalseAsk` remains
-  the refusal of a false ASK answer by `Declaration::admit_answer` and `verify`.
+  the legacy refusal of a false ASK by `Declaration::admit_answer`, even
+  for a foreign method IRI. The matches profile refuses any ASK answer.
+  `Answer` implements `Hash` for local caches. Scope byte budgets to one request.
 - Use the same matches profile for `CONSTRUCT WHERE { ?s <urn:age> ?age }`.
   Expect `Answer::Construct { nquads }` with sorted default-graph triples.
   The verifier sees the entire named projection, including unused bindings.

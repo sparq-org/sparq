@@ -286,17 +286,23 @@ scoped FILTERs. The verifier applies visible comparisons in the same scope.
 Hidden operands still require range proofs.
 
 ASK v2 and matches group equivalent providers by the facts they cover.
-Strict retries also distinguish facts matching any triple pattern.
+Strict retries check repeated variables in potential input triples.
+Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
+refuses excess choices before the search.
 The bounded search can miss a feasible assignment. It prefers the eligible
 wallet's answer, falling back to the first feasible answer in issuer IRI
 and signed document hash order. For that answer it prefers fewer views,
 then smaller frames, then fewer disclosed facts. Each tried cover has a
-quota. Sampling among ties can miss feasible combinations. The holder
-accounts for the result, envelope and multibase expansion before proving.
+quota. Try larger covers if smaller ones fail the cap. Rank reduced bags
+only after all full choices fail. Sampling can miss ties. The holder reuses
+single-document checks with the same answer and quota. It caches envelope
+room per answer for one request and accounts for multibase expansion.
 For these profiles, wallet-dependent refusals after admission use
 `Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)`.
 
 Original ASK retains detailed errors and the generic query restrictions.
+Its verifier rejects a CONSTRUCT result or `authenticatedMatches` kind
+as `Rejection::Malformed` before validating the digest.
 SELECT gives `Rejection::RequiresCompleteDataset`. In an integer FILTER,
 `-1` is admissible while `- 1` and `+ 7` give `Rejection::UnsupportedQuery`.
 Keep refusal details local. Verify the received envelope against the

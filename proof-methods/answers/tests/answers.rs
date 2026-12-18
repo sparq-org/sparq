@@ -1894,7 +1894,12 @@ fn zk_profiles_bind_different_methods_and_result_kinds_into_the_request() {
         );
         let store = Store::default();
         let v = verifier(&store);
-        assert_eq!(verify(other, &req, &p.encode(), &v), Err(Rejection::Method));
+        let expected = if q == SELECT {
+            Rejection::Malformed
+        } else {
+            Rejection::Method
+        };
+        assert_eq!(verify(other, &req, &p.encode(), &v), Err(expected));
         let mut wrong = p.clone();
         wrong.method = other.declaration().iri.into();
         wrong.suite = other.declaration().suite.into();
@@ -2489,5 +2494,47 @@ fn zk_ask_versions_pin_their_credentials_keys_and_envelopes() {
     assert_eq!(
         prove(&ZkRdfAskV2, &offer, &original, &options()),
         Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+    );
+}
+
+#[test]
+fn original_ask_refuses_new_carrier_variants_before_the_digest() {
+    let (wallet, keys) = bank_with_matches();
+    let req = request(POSITIVE, &keys, &[&ZkRdf]);
+    let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
+    let store = Store::default();
+    let v = verifier(&store);
+    for stale in [false, true] {
+        let mut bad = p.clone();
+        if stale {
+            bad.request_digest[0] ^= 1;
+            assert_eq!(
+                verify(&ZkRdf, &req, &bad.encode(), &v),
+                Err(Rejection::RequestDigest)
+            );
+        }
+        let mut kind = bad.clone();
+        kind.result_kind = ResultKind::AuthenticatedMatches;
+        bad.result = Answer::Construct {
+            nquads: String::new(),
+        };
+        for changed in [kind, bad] {
+            assert_eq!(
+                verify(&ZkRdf, &req, &changed.encode(), &v),
+                Err(Rejection::Malformed)
+            );
+        }
+    }
+    assert_eq!(verify(&ZkRdf, &req, &p.encode(), &v), Ok(p));
+    let req = request(SELECT, &keys, &[&ZkRdfMatches]);
+    let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    assert_eq!(
+        verify(
+            &ZkRdfMatches,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Ok(p)
     );
 }

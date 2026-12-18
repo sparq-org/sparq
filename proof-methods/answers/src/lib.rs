@@ -348,6 +348,15 @@ pub fn verify(
         return Err(Rejection::PresentationSize);
     }
     let p: AnswerPresentation = serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)?;
+    // The original ASK carrier could not decode either matches variant.
+    // Select this rule locally, before inspecting the untrusted digest.
+    let declaration = method.declaration();
+    if declaration == ZkRdf.declaration()
+        && (p.result_kind == ResultKind::AuthenticatedMatches
+            || matches!(p.result, Answer::Construct { .. }))
+    {
+        return Err(Rejection::Malformed);
+    }
     if p.request_digest != request.digest()? {
         return Err(Rejection::RequestDigest);
     }
@@ -358,7 +367,6 @@ pub fn verify(
     if p.audience != request.audience || p.audience != verifier.audience {
         return Err(Rejection::Audience);
     }
-    let declaration = method.declaration();
     admit(request, &declaration, &p.method, &p.suite)?;
     check_statement(request, &declaration, &p)?;
     let proof = decode(&p.proof)?;

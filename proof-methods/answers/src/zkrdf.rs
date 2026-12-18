@@ -52,6 +52,21 @@ impl MaskedMethod for ZkRdfMatches {
     const PROFILE: Profile = Profile::Matches;
 }
 
+// A request fixes all envelope fields except the answer and the proof.
+// Keep the measured room local to this call, including during bag retries.
+fn cached_budget(measure: impl Fn(&NativeAnswer) -> usize) -> impl Fn(&NativeAnswer) -> usize {
+    let rooms = std::cell::RefCell::new(std::collections::HashMap::new());
+    move |answer| {
+        let mut rooms = rooms.borrow_mut();
+        if let Some(&room) = rooms.get(answer) {
+            return room;
+        }
+        let room = measure(answer);
+        rooms.insert(answer.clone(), room);
+        room
+    }
+}
+
 fn refusal(error: Error) -> Rejection {
     match error {
         // `ResultNotProvable` is the specification's RESULT_NOT_PROVABLE_ERROR.
@@ -166,7 +181,7 @@ impl<T: MaskedMethod> ProofMethod for T {
         // empty proof already includes the multibase prefix. Its unpadded
         // base64url payload needs ceil(4 * bytes / 3) additional characters.
         let declaration = self.declaration();
-        let budget = |candidate: &NativeAnswer| {
+        let budget = cached_budget(|candidate| {
             let frame = envelope(
                 req,
                 digest,
@@ -179,7 +194,7 @@ impl<T: MaskedMethod> ProofMethod for T {
             );
             let room = (req.max_presentation_bytes as usize).saturating_sub(frame.encode().len());
             room / 4 * 3 + room % 4 * 3 / 4
-        };
+        });
         let p = T::SELECTION
             .prove_with_budget(&request, &wallet.zkrdf, budget)
             .map_err(|error| match error {
@@ -209,5 +224,28 @@ impl<T: MaskedMethod> ProofMethod for T {
             return Err(Rejection::ResultForm);
         }
         p.check_result(view.input_commitment, answer(view.result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_room_is_reused_only_for_the_same_answer() {
+        let calls = std::cell::Cell::new(0);
+        let budget = cached_budget(|_| {
+            calls.set(calls.get() + 1);
+            calls.get()
+        });
+        let ask = NativeAnswer::Ask(true);
+        let graph = NativeAnswer::Construct {
+            nquads: "<urn:x> <urn:p> <urn:y> .".into(),
+        };
+        assert_eq!(budget(&ask), 1);
+        assert_eq!(budget(&graph), 2);
+        assert_eq!(budget(&ask), 1);
+        assert_eq!(budget(&graph.clone()), 2);
+        assert_eq!(calls.get(), 2);
     }
 }

@@ -3425,3 +3425,356 @@ fn a_public_excluded_operand_cannot_supply_the_only_witness() {
         }
     }
 }
+
+#[test]
+fn tight_caps_use_the_masked_statement_cost_across_distinct_keys() {
+    // Nine independent keys exceed the retry budget. Measure the cheapest
+    // branch on this same credential, keeping even the unused slots.
+    let key = SecretKey::from_bytes(&[2; 32]).unwrap();
+    for (object, branch, length, prefer_first) in [
+        (
+            r#""7"^^<http://www.w3.org/2001/XMLSchema#integer>"#,
+            "?s <urn:p> ?n . VALUES ?n { 7 } FILTER(?n>=0)",
+            90,
+            true,
+        ),
+        (
+            "<urn:v>",
+            "?s <urn:p> <urn:v> . ?s <urn:p> <urn:v> .",
+            12,
+            true,
+        ),
+        ("<urn:secret>", "?s <urn:p> ?hidden", 64, false),
+    ] {
+        let pred = format!("urn:{}", "w".repeat(length));
+        let other = format!("?s <{pred}> <urn:v>");
+        let claims = (0..9)
+            .map(|i| format!("<urn:s{i}> <urn:p> {object} .\n<urn:s{i}> <{pred}> <urn:v> .\n"))
+            .collect::<String>();
+        let doc = document(0, &claims);
+        let wallet = [Profile::Matches.issue(&key, &doc).unwrap()];
+        let query =
+            |pattern: &str| request(&format!("SELECT DISTINCT ?s {{ {pattern} }}"), &[&key]);
+        let reference = checked_select(
+            &query(if prefer_first { branch } else { &other }),
+            &[(&key, doc.clone())],
+        );
+        let size = reference.encode().unwrap().len();
+        let mut req = query(&format!("{{ {branch} }} UNION {{ {other} }}"));
+        req.max_presentation_bytes = size;
+        let mut p = checked_select(&req, &[(&key, doc)]);
+        assert_eq!(p.result, reference.result);
+        assert_eq!(p.encode().unwrap().len(), size);
+        let chosen =
+            Term::from(NamedNode::new(if prefer_first { "urn:p" } else { &pred }).unwrap());
+        let shown: Vec<_> = p.view[0].statements.iter().flatten().collect();
+        assert_eq!(shown.len(), 11);
+        assert_eq!(shown.iter().filter(|fact| fact[1] == chosen).count(), 9);
+        assert!(!std::str::from_utf8(&p.encode().unwrap())
+            .unwrap()
+            .contains("urn:secret"));
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["ranges"],
+            serde_json::json!([])
+        );
+        let Answer::Select { rows, .. } = &mut p.result else {
+            unreachable!()
+        };
+        assert_eq!(rows.len(), 9);
+        rows.pop();
+        assert!(verify(&req, &p).is_err());
+        req.max_presentation_bytes -= 1;
+        assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+    }
+}
+
+#[test]
+fn bounded_issuer_prefix_is_tried_before_refusal() {
+    use sparq_zkrdf::Selection;
+    use std::cell::Cell;
+    let key = SecretKey::generate();
+    for (profile, form) in [
+        (Profile::Matches, "SELECT DISTINCT ?s"),
+        (Profile::AskV2, "ASK"),
+    ] {
+        let mut req = request(&format!("{form} {{ ?s ?p <urn:v> }}"), &[&key]);
+        req.profile = profile;
+        // Shared witness, distinct used-fact sets. Every issuer choice
+        // has two rows, and the shorter one gives the same answer.
+        let mut text = String::new();
+        let mut docs = Vec::new();
+        for i in 0..=MAX_SELECTIONS {
+            let body = format!("<urn:s> <urn:p> <urn:v> .\n<urn:s> <urn:other{i}> <urn:v> .\n");
+            text.push_str(&body);
+            docs.push(profile.issue(&key, &document(0, &body)).unwrap());
+        }
+        let graph = sparq_core::Graph::load_str(&document(0, &text), "nt").unwrap();
+        let expected = if profile == Profile::AskV2 {
+            Answer::Ask(sparq_engine::ask(&graph, &req.query).unwrap())
+        } else {
+            let rows = sparq_engine::query(&graph, &req.query).unwrap().rows;
+            assert_eq!(rows.len(), 1);
+            Answer::Select {
+                variables: vec!["s".into()],
+                rows: vec![vec![rows[0][0].clone().unwrap()]],
+            }
+        };
+        let attempts = Cell::new(0);
+        let budget = |answer: &Answer| {
+            assert_eq!(answer, &expected);
+            attempts.set(attempts.get() + 1);
+            usize::MAX
+        };
+        for _ in 0..2 {
+            attempts.set(0);
+            let mut p = Selection::Strict
+                .prove_with_budget(&req, &docs, budget)
+                .unwrap();
+            assert_eq!(attempts.get(), MAX_SELECTIONS * 2);
+            assert_eq!(verify(&req, &p), Ok(profile.declaration().result_kind));
+            assert_eq!(p.result, expected);
+            assert_eq!(p.view.len(), 1);
+            let wire = p.encode().unwrap();
+            assert!(!std::str::from_utf8(&wire).unwrap().contains("urn:other"));
+            req.max_presentation_bytes = wire.len();
+            p.input_commitment[0] ^= 1;
+            assert!(verify(&req, &p).is_err());
+            docs.reverse();
+        }
+        req.max_presentation_bytes -= 1;
+        attempts.set(0);
+        assert_eq!(
+            Selection::Strict
+                .prove_with_budget(&req, &docs, budget)
+                .unwrap_err(),
+            Error::SelectionLimit {
+                limit: MAX_SELECTIONS
+            }
+        );
+        assert_eq!(attempts.get(), MAX_SELECTIONS * 2);
+    }
+}
+
+#[test]
+fn reduced_bags_compete_across_issuer_choices_before_proving() {
+    let a = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let b = SecretKey::from_bytes(&[2; 32]).unwrap();
+    let mut req = request("SELECT ?o { ?s <urn:p> ?o }", &[&a, &b]);
+    let short = document(0, "<urn:a> <urn:p> <urn:m> .\n<urn:a> <urn:p> <urn:z> .");
+    let padded = document(0, "<urn:b0> <urn:p> <urn:m> .\n<urn:a> <urn:p> <urn:z> .\n<urn:unused> <urn:pad> <urn:more> .");
+    let third = document(1, "<urn:c> <urn:p> <urn:m> .");
+    let graph = sparq_core::Graph::load_str(&format!("{short}\n{padded}\n{third}"), "nt").unwrap();
+    assert_eq!(
+        sparq_engine::query(&graph, &req.query).unwrap().rows.len(),
+        4
+    );
+    let mut wallet =
+        [(&a, &short), (&a, &padded), (&b, &third)].map(|(k, d)| req.profile.issue(k, d).unwrap());
+    let expected = checked_select(&req, &[(&a, short)]);
+    let len = expected.encode().unwrap().len();
+    assert_eq!(len, 2298);
+    for cap in [len, 100_000] {
+        req.max_presentation_bytes = cap;
+        for _ in 0..2 {
+            let mut p = prove(&req, &wallet).unwrap();
+            assert_eq!(p.result, expected.result);
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            assert_eq!(p.view.len(), 1);
+            assert_eq!(p.view[0].issuer, 0);
+            assert_eq!(p.encode().unwrap().len(), len);
+            let Answer::Select { rows, .. } = &mut p.result else {
+                unreachable!()
+            };
+            assert_eq!(rows.len(), 2);
+            rows.push(rows[0].clone());
+            assert!(verify(&req, &p).is_err());
+            wallet.reverse();
+        }
+    }
+    req.max_presentation_bytes = len - 1;
+    assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+}
+
+#[test]
+fn strict_retry_prefers_the_full_distinct_answer() {
+    let key = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let req = request(
+        "SELECT DISTINCT ?s { ?s <urn:p> ?n FILTER(?n = 7) }",
+        &[&key],
+    );
+    let n = r#""7"^^<http://www.w3.org/2001/XMLSchema#integer>"#;
+    let good = format!("<urn:a> <urn:p> {n} .");
+    let texts = [
+        document(0, &format!("{good}\n<urn:f> <urn:foo> <urn:bar1> .")),
+        document(0, &format!("{good}\n<urn:b> <urn:p> {n} .")),
+        document(0, &good.replace("#integer", "#int")),
+    ];
+    let mut docs = texts
+        .each_ref()
+        .map(|t| req.profile.issue(&key, t).unwrap());
+    assert_eq!(
+        prove(&req, &docs[2..]).unwrap_err(),
+        Error::UnsupportedComparison
+    );
+    let expected = checked_select(&req, &[(&key, texts[1].clone())]);
+    let graph = sparq_core::Graph::load_str(&texts.join("\n"), "nt").unwrap();
+    assert_eq!(
+        sparq_engine::query(&graph, &req.query).unwrap().rows.len(),
+        2
+    );
+    for _ in 0..2 {
+        let p = prove(&req, &docs).unwrap();
+        assert_eq!(p.result, expected.result);
+        assert_eq!(p.encode().unwrap().len(), expected.encode().unwrap().len());
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+        docs.reverse();
+    }
+}
+
+#[test]
+fn repeated_variable_padding_is_not_an_issuer_choice() {
+    let keys = [(); 4].map(|_| SecretKey::generate());
+    let req = request(
+        "SELECT DISTINCT ?s { ?s ?s ?n FILTER(?n = 7) }",
+        &keys.iter().collect::<Vec<_>>(),
+    );
+    let good = r#"<urn:a> <urn:a> "7"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+    let bad = good.replace("#integer", "#int");
+    let mut wallet = vec![];
+    let mut text = String::new();
+    for (i, key) in keys.iter().enumerate() {
+        for j in 0..3 {
+            let d = document(i, &format!("{good}\n<urn:m> <urn:p> <urn:pad{j}> .\n"));
+            wallet.push(req.profile.issue(key, &d).unwrap());
+            text.push_str(&d);
+        }
+    }
+    let reference = prove(&req, &wallet).unwrap();
+    let extra = document(0, &bad);
+    text.push_str(&extra);
+    wallet.push(req.profile.issue(&keys[0], &extra).unwrap());
+    let graph = sparq_core::Graph::load_str(&text, "nt").unwrap();
+    assert_eq!(
+        sparq_engine::query(&graph, &req.query).unwrap().rows.len(),
+        1
+    );
+    for _ in 0..2 {
+        let p = prove(&req, &wallet).unwrap();
+        assert_eq!(p.result, reference.result);
+        assert_eq!(p.encode().unwrap().len(), reference.encode().unwrap().len());
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+        wallet.reverse();
+    }
+    let mixed = document(0, &format!("{good}\n{bad}"));
+    let doc = req.profile.issue(&keys[0], &mixed).unwrap();
+    assert_eq!(
+        prove(&req, &[doc]).unwrap_err(),
+        Error::UnsupportedComparison
+    );
+}
+
+#[test]
+fn issuer_count_takes_priority_only_among_proofs_that_fit() {
+    let keys = [(); 3].map(|_| SecretKey::generate());
+    let query = "SELECT DISTINCT ?s { { ?s <urn:age> ?n FILTER(?n >= 18) } UNION { ?s <urn:id> ?x . ?x <urn:eligible> <urn:yes> } }";
+    let mut req = request(query, &keys.iter().collect::<Vec<_>>());
+    let text = [
+        document(
+            0,
+            r#"<urn:a> <urn:age> "29"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        ),
+        document(1, "<urn:a> <urn:id> <urn:x5> ."),
+        document(2, "<urn:x5> <urn:eligible> <urn:yes> ."),
+    ];
+    let graph = sparq_core::Graph::load_str(&text.join("\n"), "nt").unwrap();
+    assert_eq!(sparq_engine::query(&graph, query).unwrap().rows.len(), 1);
+    let wallet = [0, 1, 2].map(|i| req.profile.issue(&keys[i], &text[i]).unwrap());
+    let short = prove(&req, &wallet[1..]).unwrap();
+    let long = prove(&req, &wallet).unwrap();
+    assert_eq!(long.view.len(), 1);
+    assert_eq!(long.view[0].issuer, 0);
+    assert_eq!(verify(&req, &long), Ok(ResultKind::AuthenticatedMatches));
+    assert_eq!(long.result, short.result);
+    req.max_presentation_bytes = short.encode().unwrap().len();
+    assert!(long.encode().unwrap().len() > req.max_presentation_bytes);
+    let mut p = prove(&req, &wallet).unwrap();
+    assert_eq!(p.result, short.result);
+    assert_eq!(p.view.len(), 2);
+    assert_eq!(p.encode().unwrap().len(), req.max_presentation_bytes);
+    assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+    p.view.pop();
+    assert!(verify(&req, &p).is_err());
+}
+
+#[test]
+fn false_ask_precedes_foreign_declaration_rejection() {
+    let mut foreign = declaration();
+    foreign.method = "urn:x";
+    assert_eq!(
+        foreign.admit_answer(&Answer::Ask(false)),
+        Err(Error::FalseAsk)
+    );
+    assert_eq!(
+        foreign.admit_answer(&Answer::Ask(true)),
+        Err(Error::WrongAnswer)
+    );
+    assert_eq!(
+        Profile::Matches
+            .declaration()
+            .admit_answer(&Answer::Ask(false)),
+        Err(Error::WrongAnswer)
+    );
+}
+
+#[test]
+fn range_key_bytes_can_decide_which_union_witness_fits() {
+    let key = SecretKey::generate();
+    let mut body = String::new();
+    for i in 1..=7 {
+        for predicate in ["a", "other"] {
+            body.push_str(&format!(
+                "<urn:s{i}> <urn:{predicate}> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+            ));
+        }
+    }
+    let docs = [(&key, document(0, &body))];
+    let branch = |p: &str, var: &str| {
+        format!("{{ ?s <urn:{p}> ?{var} FILTER (?{var} >= 1 && ?{var} <= 7) }}")
+    };
+    let query =
+        |a: &str, b: &str| request(&format!("SELECT DISTINCT ?s {{ {a} UNION {b} }}"), &[&key]);
+    let long = branch("a", &"operand".repeat(16));
+    let short = branch("other", "n");
+    // Keep the scope field in the reference. Both real arms have the same
+    // number of range bits. Enumerating the first 64 of 128 assignments
+    // cannot undo a wrong initial choice for the first subject.
+    let reference = checked_select(&query("{ ?s <urn:missing> ?x }", &short), &docs);
+    let cap = reference.encode().unwrap().len();
+    for (a, b) in [(&long, &short), (&short, &long)] {
+        let mut req = query(a, b);
+        req.max_presentation_bytes = cap;
+        let p = checked_select(&req, &docs);
+        assert_eq!(p.result, reference.result);
+        assert_eq!(p.encode().unwrap().len(), cap);
+        let proof = serde_json::to_value(&p).unwrap();
+        let entries = proof["ranges"].as_array().unwrap();
+        assert_eq!(entries.len(), 7);
+        assert!(entries.iter().all(|entry| entry[0]["variable"] == "n"));
+        let chosen = Term::from(NamedNode::new("urn:other").unwrap());
+        let shown = p.view[0].statements.iter().flatten();
+        assert_eq!(shown.clone().count(), 9);
+        assert_eq!(
+            shown
+                .filter(|fact| fact[1] == chosen && fact[2].is_blank_node())
+                .count(),
+            7
+        );
+        let mut wrong = req.clone();
+        wrong.query = wrong.query.replace("?n ", "?changed ");
+        assert!(verify(&wrong, &p).is_err());
+        req.max_presentation_bytes -= 1;
+        let cred = Profile::Matches.issue(&key, &docs[0].1).unwrap();
+        assert_eq!(prove(&req, &[cred]).unwrap_err(), Error::Capacity);
+    }
+}

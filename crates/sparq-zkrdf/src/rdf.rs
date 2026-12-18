@@ -185,19 +185,35 @@ fn check_issuer<'a>(issuer: &str, statements: impl Iterator<Item = &'a Fact>) ->
     Ok(())
 }
 
+// A partially disclosed statement hides the statement message and
+// each masked slot. Omitting it hides all four messages.
+fn hidden_responses(fact: &Fact) -> usize {
+    let hidden = fact.iter().filter(|t| t.is_blank_node()).count();
+    hidden + usize::from(hidden > 0)
+}
+
+// Relative to a null statement and four hidden responses. A fully
+// visible short statement can actually shrink a fixed-width proof.
+// The exact frame check also handles an empty response array.
+pub(crate) fn statement_delta(fact: &Fact) -> i128 {
+    use std::sync::LazyLock;
+    static RESPONSE: LazyLock<usize> = LazyLock::new(|| {
+        crate::encode_presentation(&Scalar::ZERO)
+            .expect("serializable scalar")
+            .len()
+            + 1
+    });
+    let bytes = crate::encode_presentation(fact)
+        .expect("serializable fact")
+        .len();
+    bytes as i128 - b"null".len() as i128 - ((4 - hidden_responses(fact)) * *RESPONSE) as i128
+}
+
 impl View {
-    // Every omitted statement hides all four messages. A partially
-    // disclosed one hides the statement message and each masked slot.
     pub(crate) fn hidden_responses(&self) -> usize {
         self.statements
             .iter()
-            .map(|entry| match entry {
-                None => 4,
-                Some(fact) => {
-                    let hidden = fact.iter().filter(|t| t.is_blank_node()).count();
-                    hidden + usize::from(hidden > 0)
-                }
-            })
+            .map(|entry| entry.as_ref().map_or(4, hidden_responses))
             .sum()
     }
 

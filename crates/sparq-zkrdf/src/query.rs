@@ -68,8 +68,11 @@ impl Plan {
                 pattern
                     .iter()
                     .zip(fact)
-                    .all(|(part, term)| match (part, term) {
-                        (TermPattern::Variable(_), _) => true,
+                    .enumerate()
+                    .all(|(i, (part, term))| match (part, term) {
+                        (TermPattern::Variable(_), _) => {
+                            (0..i).all(|j| pattern[j] != *part || fact[j] == *term)
+                        }
                         (TermPattern::NamedNode(a), Term::NamedNode(b)) => a == b,
                         (TermPattern::Literal(a), Term::Literal(b)) => a == b,
                         _ => false,
@@ -288,6 +291,25 @@ impl Plan {
         (rows.len() < count).then(|| self.witnesses(rows))
     }
 
+    // Price alternatives with the same per-position visibility used for
+    // mask compatibility. Repeated patterns may use one signed position.
+    fn row_disclosure(&self, row: &Row) -> Result<(Vec<Fact>, Disclosure)> {
+        let single = std::slice::from_ref(row);
+        let facts: Vec<_> = self.origins(single).into_iter().collect();
+        let origins = facts.iter().enumerate().map(|(i, f)| (f, 3 * i)).collect();
+        let mut roots = HashMap::new();
+        let mut links = vec![];
+        for (i, fact) in facts.iter().enumerate() {
+            if crate::rdf::required(fact) {
+                if let Some(other) = roots.insert(&fact[0], i) {
+                    links.push((other, i));
+                }
+            }
+        }
+        let local = self.disclosure(single, &facts.iter().collect::<Vec<_>>(), &origins, &links)?;
+        Ok((facts, local))
+    }
+
     // A signed slot has one visibility in a view. Compare the visibility
     // needed by each match alone, before combining their join equalities.
     // Ignoring a conflicting row must not reserve any of its other slots.
@@ -296,21 +318,8 @@ impl Plan {
         let mut masks = HashMap::new();
         let mut kept = Vec::new();
         for row in rows.drain(..) {
-            let single = std::slice::from_ref(&row);
-            let facts = self.origins(single);
-            let facts: Vec<_> = facts.iter().collect();
-            let origins = facts.iter().enumerate().map(|(i, &f)| (f, 3 * i)).collect();
-            let mut roots = HashMap::new();
-            let mut links = vec![];
-            for (i, &fact) in facts.iter().enumerate() {
-                if crate::rdf::required(fact) {
-                    if let Some(other) = roots.insert(&fact[0], i) {
-                        links.push((other, i));
-                    }
-                }
-            }
-            let local = self.disclosure(single, &facts, &origins, &links)?;
-            let required = facts.iter().enumerate().map(|(i, &fact)| {
+            let (facts, local) = self.row_disclosure(&row)?;
+            let required = facts.iter().enumerate().map(|(i, fact)| {
                 // Both mandatory statements share the root subject, and their
                 // predicates and objects are always public.
                 let key = if crate::rdf::required(fact) {
@@ -447,7 +456,11 @@ impl Plan {
     }
 
     pub(crate) fn ranked_witnesses(&self, rows: Vec<Row>, tie: impl FnMut() -> u64) -> Witnesses {
-        let keys = match &self.form {
+        self.by_keys(rows, self.witness_keys(), |r| self.witness_cost(r), tie)
+    }
+
+    fn witness_keys(&self) -> Option<&[Variable]> {
+        match &self.form {
             Form::Ask => Some(&[][..]),
             // Equal named bindings produce the same graph triples. Retain
             // multiplicity if each solution can allocate fresh template
@@ -469,8 +482,7 @@ impl Plan {
             } => Some(variables.as_slice()),
             _ if !self.group.is_empty() => Some(self.group.as_slice()),
             _ => None,
-        };
-        self.by_keys(rows, keys, tie)
+        }
     }
 
     // The holder may omit indistinguishable duplicates from an unsliced
@@ -486,12 +498,56 @@ impl Plan {
         if self.limit.is_some() || !self.group.is_empty() {
             return None;
         }
-        Some(self.by_keys(choices.take_first(), Some(variables), || 0))
+        Some(self.by_keys(
+            choices.take_first(),
+            Some(variables),
+            |r| self.witness_cost(r),
+            || 0,
+        ))
     }
 
-    // Estimate only for ordering. Include public predicate and constant
-    // lengths, mandatory statements already present, and hidden range bits.
-    fn witness_cost(&self, row: &Row) -> usize {
+    // Estimate the change from leaving each statement omitted in this
+    // credential. Only the complete frame can account for cross-row reuse,
+    // mandatory roots and the eventual choice of providers.
+    fn witness_cost(&self, row: &Row) -> (i128, usize) {
+        let Ok((mut facts, local)) = self.row_disclosure(row) else {
+            return (i128::MAX, usize::MAX);
+        };
+        let mut bytes = 0;
+        let mut count = 0;
+        for (fact, classes) in facts.iter_mut().zip(local.classes.chunks_exact(3)) {
+            if crate::rdf::required(fact) {
+                continue;
+            }
+            for (term, class) in fact.iter_mut().zip(classes) {
+                if class.is_some() {
+                    *term = Term::BlankNode(crate::placeholder(0));
+                }
+            }
+            bytes += crate::rdf::statement_delta(fact);
+            count += 1;
+        }
+        for (_, var, scope) in local.ranges {
+            let bounds = self.patterns.scopes[scope].ranges[&var];
+            // The variable and optional scope are part of the wire key.
+            // Count a separator per entry. The complete frame handles the
+            // first entry and claims shared across rows.
+            let key = crate::RangeKey {
+                node: crate::placeholder(0),
+                variable: var.as_str().to_owned(),
+                scope,
+            };
+            let header = crate::encode_presentation(&key.size_sample())
+                .expect("serializable range entry")
+                .len();
+            bytes += header as i128 + 1 + bounds.bit_bytes() as i128;
+        }
+        (bytes, count)
+    }
+
+    // Retain the original signed-view order. A holder estimate must
+    // never change which occurrences a verifier uses to check a bag.
+    fn view_rank(&self, row: &Row) -> usize {
         let mut cost = 0usize;
         for pattern in self.patterns.triples(row) {
             let fact = substitute(pattern, row);
@@ -532,10 +588,11 @@ impl Plan {
         });
     }
 
-    fn by_keys(
+    fn by_keys<K: Ord>(
         &self,
         rows: Vec<Row>,
         keys: Option<&[Variable]>,
+        price: impl Fn(&Row) -> K,
         mut tie: impl FnMut() -> u64,
     ) -> Witnesses {
         let mut groups: Vec<Vec<Row>> = Vec::new();
@@ -553,7 +610,7 @@ impl Plan {
             // before the bounded search starts enumerating alternatives.
             // Final cost and random ties use the exact candidate frame.
             for group in groups.iter_mut().filter(|g| g.len() > 1) {
-                group.sort_by_cached_key(|row| (self.witness_cost(row), tie()));
+                group.sort_by_cached_key(|row| (price(row), tie()));
             }
         } else {
             groups = rows.into_iter().map(|row| vec![row]).collect();
@@ -577,7 +634,7 @@ impl Plan {
                 }
                 groups.truncate(count + extra);
                 if extra > 0 {
-                    groups[tied_from..].sort_by_cached_key(|g| self.witness_cost(&g[0]));
+                    groups[tied_from..].sort_by_cached_key(|g| price(&g[0]));
                 }
             }
         }
@@ -633,9 +690,11 @@ impl Plan {
             other => other,
         };
         let rows = self
-            .ranked_witnesses(
+            .by_keys(
                 self.evaluate(facts, claims, Evaluation::SignedView)
                     .map_err(as_verification_error)?,
+                self.witness_keys(),
+                |row| self.view_rank(row),
                 || 0,
             )
             .take_first();
@@ -992,7 +1051,9 @@ impl Witnesses {
     // Nested enumeration can exhaust the budget before the first key
     // varies. Draw across every tied key, including the LIMIT boundary.
     // The caller rechecks the complete candidate against a feasible one.
-    pub fn draw(&self, plan: &Plan, mut choose: impl FnMut(usize) -> usize) -> Vec<Row> {
+    // Report whether every alternative had a chance in this draw.
+    pub fn draw(&self, plan: &Plan, mut choose: impl FnMut(usize) -> usize) -> (Vec<Row>, bool) {
+        let mut all = true;
         let mut seats: Vec<_> = (0..self.groups.len()).collect();
         if self.tied_from < self.count {
             let price = |i: usize| plan.witness_cost(&self.groups[i][0]);
@@ -1000,20 +1061,26 @@ impl Witnesses {
             let tied = &mut seats[self.tied_from..];
             let start = tied.partition_point(|&i| price(i) < boundary);
             let end = tied.partition_point(|&i| price(i) <= boundary);
+            all = start == 0 && end == tied.len();
             for i in start..self.count - self.tied_from {
                 tied.swap(i, i + choose(end - i));
             }
         }
         seats[..self.count].sort_unstable();
-        seats[..self.count]
+        let rows = seats[..self.count]
             .iter()
             .map(|&seat| {
                 let group = &self.groups[seat];
+                if group.len() == 1 {
+                    return group[0].clone();
+                }
                 let first = plan.witness_cost(&group[0]);
                 let n = group.partition_point(|row| plan.witness_cost(row) == first);
+                all &= n == group.len();
                 group[choose(n)].clone()
             })
-            .collect()
+            .collect();
+        (rows, all)
     }
 
     // Only the last projected tuple can have surplus occurrences. Iterate
