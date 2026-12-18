@@ -452,8 +452,21 @@ pub fn bind_combine_rows(result_rows: &[Row], new_vals: &[Id], out: &mut Vec<Row
 // Indexed and contiguous groups share the same row construction.
 #[inline]
 fn bind_emit(row: &Row, new_vals: &[Id], out: &mut Vec<Row>) {
-    let mut combined = row.clone();
-    combined.extend(new_vals.iter().copied());
+    // The final width is known. Fill the inline buffer directly or
+    // allocate once for the whole tuple, including the new columns.
+    let width = row.len() + new_vals.len();
+    let mut inline = [NO_ID; 4];
+    let combined = if width <= inline.len() {
+        for (slot, &id) in inline.iter_mut().zip(row.iter().chain(new_vals)) {
+            *slot = id;
+        }
+        Row::from_buf_and_len(inline, width)
+    } else {
+        let mut wide = Row::with_capacity(width);
+        wide.extend_from_slice(row);
+        wide.extend_from_slice(new_vals);
+        wide
+    };
     out.push(combined);
 }
 
@@ -1449,10 +1462,16 @@ mod tests {
     // rows and projections, and append-to-existing-output semantics.
     #[test]
     fn bind_combine_rows_matches_indexed_groups_and_tuple_concatenation() {
-        let result = vec![row(&[1, 10]), row(&[2, 20, 30, 40]), row(&[2, 20, 30, 40]), row(&[3])];
+        let result = vec![
+            row(&[1, 10]),
+            row(&[2, 20, 30, 40]),
+            row(&[2, 20, 30, 40]),
+            row(&[3]),
+            row(&[4, 5, 6, 7, 8]),
+        ];
         for start in 0..=result.len() {
             for end in start..=result.len() {
-                for new_vals in [&[][..], &[99][..], &[7, 8, 9][..]] {
+                for new_vals in [&[][..], &[99][..], &[6, 7][..], &[7, 8, 9][..]] {
                     let prefix = vec![row(&[42, 43])];
                     let mut sliced = prefix.clone();
                     bind_combine_rows(&result[start..end], new_vals, &mut sliced);
@@ -1464,6 +1483,11 @@ mod tests {
                     ).collect();
                     assert_eq!(sliced, expected, "slice {start}..{end}, projection {new_vals:?}");
                     assert_eq!(indexed, expected, "indexed {start}..{end}, projection {new_vals:?}");
+                    // Each completed tuple knows its final width. Growing an
+                    // already spilled driver can leave spare capacity per match.
+                    for joined in sliced.iter().chain(&indexed) {
+                        assert_eq!(joined.capacity(), joined.len().max(joined.inline_size()));
+                    }
                 }
             }
         }
