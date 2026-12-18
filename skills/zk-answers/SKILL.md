@@ -392,7 +392,8 @@ bytes. The holder applies the local matrix checks or reuses the validated compar
 Budget for temporary memory beyond the serialized cap. For dynamic templates,
 holder approval and owner registration synthesize the full symbolic circuit
 under the plan limits even for a small key. They check dimensions before
-expanding symbolic rows unless instance outlining can change the counts.
+expanding symbolic rows. Only synthetic tests enable instance outlining.
+Production synthesis rejects it with `Error::Plan`.
 The fixed age template builds its matrix once per process on first use,
 before the dimension check. The A query length must equal the variable count
 and the H query length plus one must equal the evaluation domain size.

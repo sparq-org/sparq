@@ -21,8 +21,9 @@ use std::{
 };
 
 // Different insertion and sorted orders in the binding and in the typed literal.
-// Equal rows must remain two occurrences in both presentations.
-const QUERY: &str = r#"SELECT ?2 ?10 WHERE { VALUES (?2 ?10) { (1 "é") (1 "é") } }"#;
+// The leading unbound cell makes a row reversal visible even with duplicates.
+const QUERY: &str =
+    r#"SELECT ?2 ?10 WHERE { VALUES (?2 ?10) { (1 "é") (2 UNDEF) (1 "é") } } ORDER BY DESC(?2)"#;
 
 struct Clock(Cell<u64>);
 impl ReleaseClock for Clock {
@@ -44,7 +45,7 @@ fn template() -> exact::Request {
         from,
         until: from + 3600,
         max_bytes: 65536,
-        max_results: 2,
+        max_results: 3,
         min_credentials: 1,
         max_credentials: 1,
         verification_key: [0; 32],
@@ -161,7 +162,12 @@ fn exchange(peer: &std::ffi::OsStr, peer_map: &str) {
     let select = accepted.select.unwrap();
     assert_eq!(select.variables, ["2", "10"]);
     let one = r#""1"^^<http://www.w3.org/2001/XMLSchema#integer>"#;
-    let rows = vec![vec![Some(one.into()), Some(r#""é""#.into())]; 2];
+    let two = r#""2"^^<http://www.w3.org/2001/XMLSchema#integer>"#;
+    let rows = vec![
+        vec![Some(two.into()), None],
+        vec![Some(one.into()), Some(r#""é""#.into())],
+        vec![Some(one.into()), Some(r#""é""#.into())],
+    ];
     let cells: Vec<Vec<_>> = select
         .rows
         .iter()

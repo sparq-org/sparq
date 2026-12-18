@@ -231,7 +231,20 @@ jobs:
         run: bash scripts/tests/test_exact_json.sh
       - name: Exact JSON fixtures with insertion-ordered maps
         if: matrix.group == 'other' && matrix.backend == 'portable'
-        run: cargo test --locked -p sparq-zk-exact --lib --features serde_json/preserve_order -- canonical_json_ profile_screen_precedes_setup --test-threads=2
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p sparq-zk-exact --lib --features serde_json/preserve_order -- canonical_json_ profile_screen_precedes_setup --test-threads=2 | tee exact-json.log
+          for name in \
+            plan::release::canonical_json_blank_node_ties_use_sorted_object_keys \
+            service::canonical_json_request_matches_the_default_profile \
+            service::profile_screen_precedes_setup_and_requires_one_unambiguous_method \
+            service::canonical_json_select_preserves_row_order_and_multiplicity \
+            tests::bags::canonical_json_numeric_variable_names_and_utf8 \
+            tests::bags::canonical_json_construct_round_trip
+          do
+            grep -Fxq "test $name ... ok" exact-json.log
+          done
 
   test-backing:
     name: storage backing (${{ matrix.backing }})

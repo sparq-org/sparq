@@ -359,12 +359,26 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     // pin must fail before selection, even after a successful presentation.
     let mut cache = HolderCache::default();
     let first = cache.prefetch(v.digest(), artifact).unwrap();
-    for changed in [false, true, false] {
+    let mut corrupt = artifact.to_vec();
+    corrupt.push(0);
+    let stale_bytes = stale.encode();
+    assert_ne!(stale.verifier().unwrap().digest(), v.digest());
+    for download in [artifact, &corrupt, &stale_bytes, artifact] {
+        let changed = download != artifact;
         let clock = Clock::new(2);
         let fetches = std::cell::Cell::new(0);
         let selected = std::cell::Cell::new(false);
         let msg = StoredRequest::create(req.clone(), v, [42; 32]).unwrap();
-        let outcome = clock.slot().receive_with_cache(
+        let consented = std::cell::Cell::new(false);
+        let slot = ReleaseSlot {
+            consent: &|_, _| {
+                consented.set(true);
+                true
+            },
+            ..clock.slot()
+        };
+        let before = artifacts::body_decodes();
+        let outcome = slot.receive_with_cache(
             &mut cache,
             Incoming {
                 request: msg.bytes(),
@@ -374,11 +388,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
             },
             || {
                 fetches.set(fetches.get() + 1);
-                let mut bytes = artifact.to_vec();
-                if changed {
-                    bytes.push(0);
-                }
-                Ok(bytes)
+                Ok(download.to_vec())
             },
             std::slice::from_ref(c),
             &Inputs::default(),
@@ -390,6 +400,12 @@ fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
         assert_eq!(fetches.get(), 1);
         assert_eq!(clock.0.get(), 3);
         assert_eq!(selected.get(), !changed);
+        assert_eq!(consented.get(), !changed);
+        // A stale but otherwise valid setup must fail on its verifier pin
+        // before decoding the full key, even with the correct key cached.
+        if download == stale_bytes {
+            assert_eq!(artifacts::body_decodes(), before);
+        }
         if changed {
             assert_eq!(outcome, Err(Error::Refused));
         } else {

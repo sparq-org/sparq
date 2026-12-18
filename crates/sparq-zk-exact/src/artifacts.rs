@@ -1,6 +1,7 @@
 //! Verifier setup, independent holder compilation and CRS validation.
 mod decode;
 mod fixed;
+mod matrix;
 mod orient;
 mod sum;
 
@@ -14,9 +15,10 @@ use ark_groth16::{
     PreparedVerifyingKey, ProvingKey, VerifyingKey,
 };
 use ark_poly::{EvaluationDomain, GeneralEvaluationDomain as Domain};
+#[cfg(test)]
+use ark_relations::gr1cs::R1CS_PREDICATE_LABEL;
 use ark_relations::gr1cs::{
     ConstraintSynthesizer, ConstraintSystem, ConstraintSystemRef, Matrix, SynthesisMode,
-    R1CS_PREDICATE_LABEL,
 };
 #[cfg(test)]
 use ark_serialize::CanonicalDeserialize;
@@ -126,8 +128,15 @@ fn synthesize(shape: Shape) -> crate::Result<ConstraintSystemRef<Fr>> {
     Relation::template(shape).generate_constraints(cs.clone())?;
     // The early dimension checks rely on ordinary inlining. Only the
     // synthetic tests of the finalization helpers install an outliner.
-    assert!(!cs.should_outline_instances());
+    require_inline(&cs)?;
     Ok(cs)
+}
+
+fn require_inline(cs: &ConstraintSystemRef<Fr>) -> crate::Result<()> {
+    if cs.should_outline_instances() {
+        return Err(Error::Plan);
+    }
+    Ok(())
 }
 
 fn system_bytes(shape: &Shape, cs: &ConstraintSystemRef<Fr>) -> crate::Result<usize> {
@@ -143,36 +152,31 @@ fn preview_bytes(shape: &Shape, cs: &ConstraintSystemRef<Fr>) -> crate::Result<u
     system_bytes(shape, cs)
 }
 
-// With ordinary inlining, check the symbolic system before it can grow.
-// Instance outlining can add rows and witnesses. Check the final counts
-// in either case and only finalize once.
+// Check before expanding ordinary symbolic rows and again against the
+// extracted dimensions. An outliner changes the counts, so let arkworks
+// finalize such systems before taking either measurement.
 fn finalize_checked<T>(
-    cs: &ConstraintSystemRef<Fr>,
-    check: impl Fn() -> crate::Result<T>,
-) -> crate::Result<T> {
+    cs: ConstraintSystemRef<Fr>,
+    check: impl Fn(usize, usize) -> crate::Result<T>,
+) -> crate::Result<(T, Template)> {
     if cs.should_outline_instances() {
         cs.finalize();
-    } else {
-        check()?;
-        let counts = || (cs.num_witness_variables(), cs.num_constraints());
-        let before = counts();
-        cs.finalize();
-        debug_assert_eq!(
-            before,
-            counts(),
-            "inlining must preserve preview dimensions"
-        );
     }
-    check()
+    let variables = cs.num_witness_variables() + 2;
+    let rows = cs.num_constraints();
+    check(variables, rows)?;
+    let t = template(cs);
+    debug_assert_eq!((variables, rows), (t.variables, t.matrices[0].len()));
+    Ok((check(t.variables, t.matrices[0].len())?, t))
 }
 
 fn finalize_for_generation(
     shape: &Shape,
-    cs: &ConstraintSystemRef<Fr>,
+    cs: ConstraintSystemRef<Fr>,
     limit: usize,
-) -> crate::Result<usize> {
-    finalize_checked(cs, || {
-        let bytes = system_bytes(shape, cs)?;
+) -> crate::Result<(usize, Template)> {
+    finalize_checked(cs, |variables, rows| {
+        let bytes = encoded_bytes(shape, variables, rows)?;
         if bytes > limit {
             return Err(Error::Capacity);
         }
@@ -181,22 +185,24 @@ fn finalize_for_generation(
 }
 
 fn finalize_for_approval(
-    cs: &ConstraintSystemRef<Fr>,
+    cs: ConstraintSystemRef<Fr>,
     variables: usize,
     domain: usize,
-) -> crate::Result<()> {
-    finalize_checked(cs, || {
+) -> crate::Result<Template> {
+    let (_, t) = finalize_checked(cs, |local_variables, rows| {
         // Different pairs can have the same compressed length. Check both
         // lengths independently against the locally synthesized circuit.
-        if cs.num_witness_variables() + 2 != variables
-            || Domain::<Fr>::new(cs.num_constraints() + 2).map(|d| d.size()) != Some(domain)
+        if local_variables != variables
+            || Domain::<Fr>::new(rows + 2).map(|d| d.size()) != Some(domain)
         {
             return Err(Error::Plan);
         }
         Ok(())
-    })
+    })?;
+    Ok(t)
 }
 
+#[cfg(test)]
 fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
     let cs = synthesize(shape).expect("static relation");
     cs.finalize();
@@ -204,11 +210,19 @@ fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
 }
 
 fn template(cs: ConstraintSystemRef<Fr>) -> Template {
-    let mut t = extract(cs);
+    assert_eq!(cs.num_instance_variables(), 2);
+    let mut t = Template {
+        variables: cs.num_witness_variables() + 2,
+        domain: Domain::new(cs.num_constraints() + 2).expect("bounded domain"),
+        matrices: matrix::matrices(&cs),
+    };
+    drop(cs);
     orient::orient(&mut t);
     t
 }
 
+// Independent reference for the raw rows before factor ordering.
+#[cfg(test)]
 fn extract(cs: ConstraintSystemRef<Fr>) -> Template {
     assert_eq!(cs.num_instance_variables(), 2);
     let domain = Domain::new(cs.num_constraints() + 2).expect("bounded domain");
@@ -225,8 +239,12 @@ fn extract(cs: ConstraintSystemRef<Fr>) -> Template {
 }
 
 // Only locally compiled matrices and the local reduction determine this template.
+static BASE_TEMPLATE: LazyLock<crate::Result<Arc<Template>>> =
+    LazyLock::new(|| synthesize(Shape::BASE).map(|cs| Arc::new(template(cs))));
+
+#[cfg(test)]
 pub(crate) static TEMPLATE: LazyLock<Arc<Template>> =
-    LazyLock::new(|| Arc::new(template(compile(Shape::BASE))));
+    LazyLock::new(|| BASE_TEMPLATE.clone().expect("fixed test template"));
 
 #[cfg(test)]
 thread_local! {
@@ -239,6 +257,7 @@ pub(crate) fn observe_local<T>(run: impl FnOnce() -> T) -> (T, Vec<Option<String
     (run(), LOCAL_SOURCES.take().unwrap())
 }
 
+#[cfg(test)]
 pub(crate) fn local(shape: Shape) -> Arc<Template> {
     local_template(&shape, None).expect("static relation")
 }
@@ -246,16 +265,14 @@ pub(crate) fn local(shape: Shape) -> Arc<Template> {
 fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Result<Arc<Template>> {
     // BASE is one fixed process-wide matrix, independent of peer input.
     // For any other shape reuse the checked synthesis for extraction.
-    let cs = if *shape == Shape::BASE {
-        None
+    let local = if *shape == Shape::BASE {
+        BASE_TEMPLATE.clone()?
     } else {
         let cs = synthesize(shape.clone())?;
-        if let Some(pk) = key {
-            finalize_for_approval(&cs, pk.a_query.len(), pk.h_query.len() + 1)?;
-        } else {
-            cs.finalize();
-        }
-        Some(cs)
+        Arc::new(match key {
+            Some(pk) => finalize_for_approval(cs, pk.a_query.len(), pk.h_query.len() + 1)?,
+            None => template(cs),
+        })
     };
     #[cfg(test)]
     LOCAL_SOURCES.with_borrow_mut(|trace| {
@@ -263,10 +280,7 @@ fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Resu
             sources.push(shape.program.as_ref().map(|p| p.source.clone()));
         }
     });
-    Ok(match cs {
-        None => TEMPLATE.clone(),
-        Some(cs) => Arc::new(template(cs)),
-    })
+    Ok(local)
 }
 
 #[derive(Clone, CanonicalSerialize)]
@@ -344,7 +358,7 @@ impl Approved {
             let template = if shape.same_template(&self.verifier.shape) {
                 self.template.clone()
             } else {
-                local(shape)
+                local_template(&shape, None).map_err(|_| Error::Refused)?
             };
             if template.digest() != matrix {
                 return Err(Error::Refused);
@@ -688,8 +702,7 @@ impl Setup {
     }
     fn generate_shape(shape: Shape) -> crate::Result<Self> {
         let cs = synthesize(shape.clone())?;
-        let bytes = finalize_for_generation(&shape, &cs, MAX_ARTIFACT)?;
-        let t = template(cs);
+        let (bytes, t) = finalize_for_generation(&shape, cs, MAX_ARTIFACT)?;
         let artifact = Artifact::generate(&t)?;
         artifact.check_shape(&t)?;
         if artifact.compressed_size() + 7 + shape.program.as_ref().map_or(0, |p| p.source.len())
@@ -1004,6 +1017,13 @@ mod tests {
         }
     }
 
+    fn reference_template(cs: ConstraintSystemRef<Fr>) -> Template {
+        cs.finalize();
+        let mut t = extract(cs);
+        orient::orient(&mut t);
+        t
+    }
+
     fn outlined_system() -> ConstraintSystemRef<Fr> {
         use ark_relations::gr1cs::instance_outliner::{outline_r1cs, InstanceOutliner};
         let (cs, _) = sizing_system(6);
@@ -1018,8 +1038,9 @@ mod tests {
     #[test]
     fn preview_includes_outlined_witnesses_and_rows() {
         let cs = outlined_system();
+        assert_eq!(require_inline(&cs), Err(Error::Plan));
         let preview = preview_bytes(&Shape::BASE, &cs).unwrap();
-        let t = extract(cs);
+        let t = extract(cs.clone());
         // Six constraints plus the two input rows exactly fill the smaller
         // domain. Outlining adds two rows and two witness columns.
         assert_eq!(
@@ -1027,7 +1048,12 @@ mod tests {
             (5, 8, 16)
         );
         assert_eq!(preview, 479 + 160 * 5 + 64 * 16);
-        let check = |limit| finalize_for_generation(&Shape::BASE, &outlined_system(), limit);
+        let check = |limit| {
+            finalize_for_generation(&Shape::BASE, outlined_system(), limit).map(|(bytes, t)| {
+                assert_eq!(t.matrices, reference_template(cs.clone()).matrices);
+                bytes
+            })
+        };
         assert_eq!(check(preview - 1), Err(Error::Capacity));
         assert_eq!(check(preview), Ok(preview));
     }
@@ -1036,12 +1062,15 @@ mod tests {
     fn generation_refuses_before_inlining_but_finalizes_at_the_limit() {
         let (cs, outer) = sizing_system(7);
         let bytes = 479 + 160 * 3 + 64 * 16;
-        let check = |limit| finalize_for_generation(&Shape::BASE, &cs, limit);
-        assert_eq!(check(bytes - 1), Err(Error::Capacity));
+        let check = |limit| finalize_for_generation(&Shape::BASE, cs.clone(), limit);
+        let before = matrix::EXTRACTIONS.get();
+        assert_eq!(check(bytes - 1).err(), Some(Error::Capacity));
+        assert_eq!(matrix::EXTRACTIONS.get(), before);
         assert!(cs.get_lc(outer).unwrap().iter().any(|(_, v)| v.is_lc()));
-        assert_eq!(check(bytes), Ok(bytes));
-        assert!(cs.get_lc(outer).unwrap().iter().all(|(_, v)| !v.is_lc()));
-        let t = extract(cs);
+        let (actual, t) = check(bytes).unwrap();
+        assert_eq!(matrix::EXTRACTIONS.get(), before + 1);
+        assert_eq!(actual, bytes);
+        assert_eq!(t.matrices, reference_template(cs).matrices);
         assert_eq!(t.variables, 3);
         assert_eq!(t.matrices[0].len(), 7);
     }
@@ -1056,20 +1085,24 @@ mod tests {
             system_bytes(&Shape::BASE, &cs).unwrap(),
             encoded_bytes(&Shape::BASE, 27, 1).unwrap()
         );
+        let before = matrix::EXTRACTIONS.get();
         for (variables, domain) in [(4, 64), (3, 32), (27, 4)] {
             assert_eq!(
-                finalize_for_approval(&cs, variables, domain),
-                Err(Error::Plan)
+                finalize_for_approval(cs.clone(), variables, domain).err(),
+                Some(Error::Plan)
             );
             assert!(nested());
         }
-        finalize_for_approval(&cs, 3, 64).unwrap();
-        assert!(!nested());
+        assert_eq!(matrix::EXTRACTIONS.get(), before);
+        let t = finalize_for_approval(cs.clone(), 3, 64).unwrap();
+        assert_eq!(matrix::EXTRACTIONS.get(), before + 1);
+        assert_eq!(t.matrices, reference_template(cs).matrices);
         assert_eq!(
-            finalize_for_approval(&outlined_system(), 3, 8),
-            Err(Error::Plan)
+            finalize_for_approval(outlined_system(), 3, 8).err(),
+            Some(Error::Plan)
         );
-        finalize_for_approval(&outlined_system(), 5, 16).unwrap();
+        let outlined = finalize_for_approval(outlined_system(), 5, 16).unwrap();
+        assert_eq!((outlined.variables, outlined.matrices[0].len()), (5, 8));
     }
 
     #[test]
@@ -1091,6 +1124,7 @@ mod tests {
         let digest = artifact_digest(&bytes).unwrap();
         let mut cache = HolderCache::default();
         let before = body_decodes();
+        let extractions = matrix::EXTRACTIONS.get();
         let (_, compiled) = observe_local(|| {
             assert_eq!(cache.prefetch(pin, &bytes).err(), Some(Error::Plan));
             assert_eq!(
@@ -1100,6 +1134,7 @@ mod tests {
         });
         assert_eq!(body_decodes() - before, 2);
         assert!(compiled.is_empty());
+        assert_eq!(matrix::EXTRACTIONS.get(), extractions);
         assert!(!cache.evict(pin));
     }
 
@@ -1430,7 +1465,7 @@ mod tests {
             &lru.prefetch(pin, &bytes).unwrap().pk
         ));
         assert_eq!(lru.retained_bytes(), two);
-        assert!(lru.prefetch(pin, &other.encode()).is_err());
+        assert_eq!(lru.prefetch(pin, &other.encode()).err(), Some(Error::Key));
         let third = Setup::generate().unwrap();
         let third_pin = third.verifier().unwrap().digest();
         let third_bytes = third.encode();
