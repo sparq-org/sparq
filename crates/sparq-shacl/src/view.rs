@@ -344,8 +344,10 @@ impl PredicateCursor<'_> {
     }
 }
 
-/// Keep point scans when there are too few foci to amortize range setup.
-pub(crate) const MIN_RANGE_FOCI: usize = 32;
+/// Keep point scans when there are too few probes to amortize range setup.
+pub(crate) const MIN_RANGE_PROBES: usize = 32;
+/// Bound range and membership materialization relative to the focus set.
+pub(crate) const ROWS_PER_FOCUS: usize = 16;
 
 /// Lazy per-focus-set scans shared by property paths and indexed SELECTs.
 pub(crate) struct PredicateRanges<'g> {
@@ -358,10 +360,10 @@ impl<'g> PredicateRanges<'g> {
     pub(crate) fn new(data: &'g Graph, foci: usize) -> Self {
         // Bound decoding and overlay merges to a small multiple of the
         // number of point probes the scan could replace.
-        let remaining = if foci < MIN_RANGE_FOCI {
+        let remaining = if foci < MIN_RANGE_PROBES {
             0
         } else {
-            foci.saturating_mul(16)
+            foci.saturating_mul(ROWS_PER_FOCUS)
         };
         Self {
             data,
@@ -394,11 +396,11 @@ impl<'g> PredicateRanges<'g> {
             .as_mut()
     }
 
-    /// Point scans can traverse every pending deletion per focus. For a
-    /// large overlay require a reusable range, including on stores without
-    /// PSO. Keep the cursor so planning and execution share the same scan.
+    /// Point scans can walk the deletion table per focus. Even a small
+    /// overlay can retain a large table after reinsertion, so require a
+    /// reusable range whenever updates are pending.
     pub(crate) fn can_probe_outgoing(&mut self, predicate: Id) -> bool {
-        self.data.store().overlay_len() <= 32 || self.cursor(predicate, true).is_some()
+        !self.data.store().has_overlay() || self.cursor(predicate, true).is_some()
     }
 
     pub(crate) fn neighbors(

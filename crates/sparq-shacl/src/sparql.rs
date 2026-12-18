@@ -11,7 +11,7 @@
 
 use crate::model::SparqlConstraint;
 use crate::report::ValidationResult;
-use crate::view::{GraphView, PredicateRanges, MIN_RANGE_FOCI};
+use crate::view::{GraphView, PredicateRanges, MIN_RANGE_PROBES, ROWS_PER_FOCUS};
 use oxrdf::{Term, Variable};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{Expression, Function, GraphPattern};
@@ -136,22 +136,25 @@ impl Membership {
         let pattern = [None, Some(p), Some(o)];
         let store = data.store();
         let count = store.estimate(&pattern);
-        // Let the engine join in reverse when the edge is wide and only
-        // a small fraction of its distinct objects can qualify. Count edges
-        // separately since many targets can share the same objects. Leave
-        // a margin for the cost of grouping the engine's results.
+        let budget = foci.saturating_mul(ROWS_PER_FOCUS);
+        // Let the engine join in reverse for a wide, selective scan.
+        // With a subject set, estimate selectivity over distinct objects.
+        // Without one, each edge needs its own store lookup, even when
+        // several foci share the same object.
         const MARGIN: usize = 16;
-        if store.pred_stat(edge).is_some_and(|stat| {
-            stat.count > foci.saturating_mul(MARGIN) && stat.ndv_obj > count.saturating_mul(MARGIN)
-        }) {
-            return None;
+        if let Some(stat) = store.pred_stat(edge) {
+            let candidates = if count > budget {
+                stat.count
+            } else {
+                stat.ndv_obj
+            };
+            if stat.count > budget && candidates > count.saturating_mul(MARGIN) {
+                return None;
+            }
         }
-        // Neither a small target set nor a rare outgoing edge can
-        // justify building a large set of potential matches.
-        if foci < MIN_RANGE_FOCI
-            || count > foci
-            || count > store.estimate(&[None, Some(edge), None])
-        {
+        // Cap the estimated probes since the predicate also includes non-targets.
+        let probes = store.estimate(&[None, Some(edge), None]).min(budget);
+        if probes < MIN_RANGE_PROBES || count > probes {
             return Some(Self::Triple(p, o));
         }
         Some(Self::Subjects(
@@ -3803,6 +3806,7 @@ mod tests {
             (3, 3, 0, false),
             (48, 48, 0, true),
             (48, 2, 0, false),
+            (96, 16, 0, false),
             (48, 48, 900, false),
         ] {
             let mut text = String::from("@prefix ex: <urn:> . ex:x ex:q ex:o . ");
@@ -3837,6 +3841,58 @@ mod tests {
             assert_eq!(exec_count(), before);
             assert!(!actual.conforms);
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+    }
+
+    #[test]
+    fn indexed_membership_reuses_matches_across_shared_objects() {
+        let shapes = graph(
+            r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+               <urn:S> sh:targetClass <urn:Course> ; sh:sparql <urn:Q> .
+               <urn:Q> sh:select """SELECT $this ?value WHERE {
+                   $this <urn:enrolled> ?value . ?value <urn:status> <urn:Overdue>
+               }""" ."#,
+        );
+        let model = crate::ShapesModel::parse(&shapes);
+        let constraint = &model.sparql[0];
+        let query = constraint.prepared.as_ref().unwrap();
+        // Each student occurs in five courses. More students qualify than
+        // there are foci, but far fewer than there are enrolments. With
+        // very few foci the matching set exceeds the materialization budget.
+        for (courses, calls) in [(50, 0), (10, 0), (5, 1)] {
+            let mut text = String::from("@prefix ex: <urn:> . ");
+            for course in 0..courses {
+                text.push_str(&format!("ex:c{course} a ex:Course . "));
+            }
+            for student in 0..1000 {
+                let status = if student % 10 == 0 {
+                    "Overdue"
+                } else {
+                    "Current"
+                };
+                text.push_str(&format!("ex:s{student} ex:status ex:{status} . "));
+                for offset in 0..5 {
+                    let course = (student + offset * 7) % courses;
+                    text.push_str(&format!("ex:c{course} ex:enrolled ex:s{student} . "));
+                }
+            }
+            let raw = graph(&text);
+            for data in [&raw, &raw.fork().into_compressed()] {
+                let run = || crate::validate_with_model(data, &model);
+                let expected = crate::eval::with_sparql_batching_disabled(run);
+                let before = exec_count();
+                let actual = run();
+                assert_eq!(exec_count() - before, calls, "{courses} courses");
+                assert_eq!(actual.results.len(), 500);
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                if calls == 0 {
+                    let mut ranges = PredicateRanges::new(data, courses);
+                    let plan = query
+                        .indexed_select(&mut ranges, constraint, courses)
+                        .unwrap();
+                    assert!(matches!(plan.required, Some(Membership::Subjects(_))));
+                }
+            }
         }
     }
 

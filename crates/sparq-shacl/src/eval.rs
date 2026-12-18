@@ -4101,6 +4101,14 @@ mod tests {
         assert_eq!(data.store().overlay_len(), 1280);
         check(&data, 1);
 
+        // Restoring almost all rows leaves a sparse deletion table. A point
+        // scan still traverses its retained capacity for every focus.
+        let mut refreshed = data.fork();
+        let (_, restored) = removed.split_once('\n').unwrap();
+        refreshed.apply_delta_nquads(restored, "").unwrap();
+        assert_eq!(refreshed.store().overlay_len(), 1);
+        check(&refreshed, 1);
+
         // A smaller predicate still fits the shared range when PSO is available.
         data.apply_delta_nquads("", "<urn:ex:s1> <urn:ex:r> <urn:ex:v> .")
             .unwrap();
