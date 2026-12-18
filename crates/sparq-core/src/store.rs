@@ -1849,8 +1849,14 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     fn check_concurrent_builds(workers: usize, n: Id) {
-        // Unoptimized Rayon iterator frames need more room.
-        let stack_kib = if cfg!(debug_assertions) { 48 } else { 24 };
+        // Unoptimized Rayon iterator frames need more room, and MSVC debug
+        // frames are larger still. Both stay far below the default 2 MiB.
+        let stack_kib = match (cfg!(windows), cfg!(debug_assertions)) {
+            (true, true) => 128,
+            (true, false) => 64,
+            (false, true) => 48,
+            (false, false) => 24,
+        };
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .stack_size(stack_kib * 1024)
