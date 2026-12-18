@@ -1308,12 +1308,13 @@ SPARQL Update `USING` identity behavior.
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
   The library leaves the feature off by default. When compiled, DP is active on
   eligible binary groups with at least three patterns. It minimizes the sum
-  of estimated intermediate cardinalities (`Cout`) for generic plans. Indexed
-  plans can also price scans and probes. Without an active budget, if no
-  pattern contains all join variables, the executor keeps the `Cout` order
-  and uses indexes without probing ahead through the chain. Compressed
-  plans with multiple join variables also keep that order when there is no
-  single-variable pattern and no leaf small enough to drive a bind join.
+  of estimated intermediate cardinalities (`Cout`). Chains and independent
+  subtrees use this order with or without a deadline. For a star with a
+  deadline or cancellation flag, the planner can also price leaf scans
+  and index lookups. This requires a common key, a pattern whose only
+  variable is that key, and no pending updates. At most one arm may lack
+  evidence of uniqueness on the key. The planner treats distinct subject
+  counts as evidence only if the store has the PSO index.
   Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
@@ -1328,21 +1329,11 @@ SPARQL Update `USING` identity behavior.
   winning splits with ordered scans and index bind joins. Each split must
   share exactly one variable, and each pattern must have distinct variable
   slots. A selective subtree can drive a leaf lookup. Other scans can use
-  the optional `semijoin-bitmap` prefilter. For block-compressed indexes the
-  planner and executor price block decoding into each lookup, so a moderately
-  selective driver can use an ordered scan instead. Matching actual orders allow a
-  merge join. Other connected inputs use a hash join. The executor counts
-  potential many-to-many pairs across keys and joins. For large cumulative
-  expansions it checks bindings on both inputs against the remaining mandatory
-  patterns, following chains as needed. It can reject a driver binding before
-  decoding or merging a large probe range. If a mandatory pattern at the far
-  end of a chain is cheaper to probe than the actual range is to scan, the
-  executor streams distinct keys from that pattern. Each key can select one
-  triple or a range of triples, preserving every matching predicate. For dense
-  shared keys, one scan of a remaining leaf can establish membership.
-  On compressed indexes, a check on a non-key column must save enough
-  pairs per lookup to justify decoding a block. If the opposite input has
-  too few matches, the mandatory join checks the column and keeps duplicates.
+  the optional `semijoin-bitmap` prefilter. Under a deadline or cancellation
+  flag, the executor accounts for block decoding when choosing between
+  compressed lookups and an ordered scan. Matching orders allow a merge
+  join. Other connected inputs use a hash join. Each subtree evaluates
+  its own leaves, with no lookups into pending subtrees.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
   checks the budget before choosing a fallback, during large merge and bind

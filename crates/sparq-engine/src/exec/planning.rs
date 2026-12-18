@@ -24,7 +24,7 @@ pub(super) const BIND_PROBE_COST: usize = 8;
 /// block cost because a full scan also projects and joins every decoded row.
 #[cfg(feature = "dp-planner")]
 fn bind_probe_cost(graph: &Graph) -> usize {
-    if graph.store().is_compressed() {
+    if budget::active() && graph.store().is_compressed() {
         sparq_core::compress::BLOCK / 2
     } else {
         BIND_PROBE_COST
@@ -430,38 +430,56 @@ pub(super) fn eval_bgp_dp(
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
     let probe_cost = single_key.then(|| bind_probe_cost(graph));
-    // Endpoint seeks can constrain one link, but cannot see a selective
-    // endpoint beyond it. Keep the original unbudgeted indexed join order
-    // when no single pattern contains all the join variables.
-    let shared = var_pats.iter().filter(|pats| pats.count_ones() > 1);
-    let pruning = probe_cost.filter(|_| {
-        budget::active() || shared.clone().fold(u64::MAX, |common, pats| common & pats) != 0
-    });
-    // Keep Cout for broad compressed chains with no single-variable
-    // endpoint and no leaf selective enough to drive a bind. Otherwise
-    // pricing scans can favor a broad bridge over a selective join.
-    let largest = prepared.iter().max_by_key(|p| p.est).unwrap();
-    let pricing = pruning.filter(|&cost| {
-        cost == BIND_PROBE_COST
-            || shared.count() == 1
-            || prepared.iter().any(|p| {
-                p.pos_vars.iter().flatten().count() == 1 || largest.prefer_bind(p.est, cost)
+    // Only reprice interruptible stars driven by a key-only leaf. All
+    // patterns must share that key. Keep Cout for independent subtrees
+    // and whenever two arms could multiply each other's matching rows.
+    let pricing = probe_cost.filter(|_| {
+        budget::active()
+            && !graph.store().has_overlay()
+            && prepared
+                .iter()
+                .any(|p| p.pos_vars.iter().flatten().count() == 1)
+            && var_idx.iter().any(|(key, &k)| {
+                var_pats[k].count_ones() as usize == n
+                    && prepared
+                        .iter()
+                        .filter(|p| !unique_on(graph, p, key))
+                        .count()
+                        <= 1
             })
     });
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    if let Some(probe_cost) = probe_cost {
-        // A distant endpoint can be in a separate subtree. Let that
-        // subtree run instead of walking the chain speculatively from here.
-        let mut remaining = pruning.map(|_| largest.est.min(UNCHECKED_PAIRS));
-        let result = eval_plain_tree(graph, prepared, &tree, &mut remaining, probe_cost);
+    let result = if let Some(cost) = probe_cost {
+        let result = eval_plain_tree(graph, prepared, &tree, cost);
         #[cfg(test)]
         if let Ok(b) = &result {
             bind_join_run_grouping::observe_dp_work(b.rows.len());
         }
-        Some(result)
+        result
     } else {
-        Some(Ok(eval_join_tree(graph, prepared, &tree, pat_filters)))
+        Ok(eval_join_tree(graph, prepared, &tree, pat_filters))
+    };
+    #[cfg(test)]
+    bind_join_run_grouping::DP_PLAN.set(Some(tree));
+    Some(result)
+}
+
+/// A key-only pattern is unique by triple identity. For open predicate
+/// ranges use base statistics only when the index counts that column.
+#[cfg(feature = "dp-planner")]
+fn unique_on(graph: &Graph, p: &Prepared, key: &Variable) -> bool {
+    use sparq_core::store::Perm;
+    if p.pos_vars.iter().flatten().count() == 1 {
+        return true;
+    }
+    let Some(stats) = p.id_pat[1].and_then(|id| graph.store().pred_stat(id)) else {
+        return false;
+    };
+    match p.var_pos(key) {
+        Some(0) if graph.store().has_perm(Perm::Pso) => stats.ndv_subj == stats.count,
+        Some(2) => stats.ndv_obj == stats.count,
+        _ => false,
     }
 }
 
@@ -517,7 +535,6 @@ fn eval_plain_tree(
     graph: &Graph,
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
-    remaining: &mut Option<usize>,
     probe_cost: usize,
 ) -> Result<Bindings, String> {
     use crate::dp::JoinTree::{Join, Leaf};
@@ -527,8 +544,8 @@ fn eval_plain_tree(
     #[cfg(test)]
     bind_join_run_grouping::observe_dp_join(true);
     budget::check(0)?;
-    let mut eval = |child| {
-        let rows = eval_plain_tree(graph, prepared, child, remaining, probe_cost)?;
+    let eval = |child| {
+        let rows = eval_plain_tree(graph, prepared, child, probe_cost)?;
         #[cfg(test)]
         bind_join_run_grouping::observe_dp_work(rows.rows.len());
         Ok::<_, String>(rows)
@@ -554,9 +571,7 @@ fn eval_plain_tree(
             (seed, rhs)
         }
         (Leaf(i), child) | (child, Leaf(i)) => (eval(child)?, &prepared[*i]),
-        (left, right) => {
-            return join_dp_inputs(graph, prepared, tree, eval(left)?, eval(right)?, remaining);
-        }
+        (left, right) => return join_dp_inputs(eval(left)?, eval(right)?),
     };
     // A parallel scan or a completed subtree can outlive the deadline.
     budget::check(driver.rows.len())?;
@@ -567,101 +582,7 @@ fn eval_plain_tree(
         .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
         .expect("connected split");
     if p.prefer_bind(driver.rows.len(), probe_cost) {
-        // Pruning requires both an allowance and pending leaves.
-        let Some(remaining) = remaining
-            .as_mut()
-            .filter(|_| leaves(tree).count_ones() as usize != prepared.len())
-        else {
-            return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
-        };
-        // Only pending leaves can share a new variable in this one-key tree.
-        // A singleton fixes its slot for every run. Other endpoints
-        // are worth reading only when the actual bound range is wide.
-        let mut probe = p.id_pat;
-        let mut endpoint: Option<ChainEndpoint> = None;
-        for (slot, var) in p.pos_vars.iter().enumerate() {
-            let Some(var) = var else { continue };
-            if slot == pos {
-                continue;
-            }
-            let Some((leaf, key)) = prepared
-                .iter()
-                .filter(|other| other.est < p.est)
-                .filter_map(|other| other.var_pos(var).map(|key| (other, key)))
-                .min_by_key(|(other, _)| other.est)
-            else {
-                continue;
-            };
-            if leaf.est == 1 {
-                let _ = graph.store().scan_batches(&leaf.id_pat, None, |batch| {
-                    probe[slot] = Some(batch.to_spo(&batch.rows[0])[key]);
-                    ControlFlow::Break(())
-                });
-            } else if endpoint.is_none_or(|e| leaf.est < e.est) {
-                endpoint = Some(ChainEndpoint {
-                    pat: leaf.id_pat,
-                    est: leaf.est,
-                    key,
-                    slot,
-                });
-            }
-        }
-        let pending = std::cell::OnceCell::new();
-        return bind_join_runs(
-            (graph, graph.store()),
-            driver,
-            &probe,
-            &p.pos_vars,
-            (col, pos),
-            None,
-            |vars, run, matches| {
-                let mut bound = probe;
-                bound[pos] = Some(run[0][col]);
-                let matches = matches.unwrap_or_else(|| graph.store().estimate(&bound));
-                let restricted = endpoint.filter(|e| e.est.saturating_mul(probe_cost) < matches);
-                // A single binding can still fan out over a large index range.
-                // Check the driver once before copying it into every match.
-                // Probing the other side per match would lose that advantage.
-                let wide_single = run.len() == 1 && matches >= 1024;
-                let prune = wide_single
-                    || (needs_pruning(remaining, run.len(), matches)
-                        && worth_probing(run.len().saturating_mul(matches), probe_cost));
-                let (kept, probes) = if prune {
-                    let (left, right) = pending
-                        .get_or_init(|| pending_probes(prepared, tree, vars, |v| p.var_pos(v)));
-                    let kept = if worth_probing(matches, probe_cost) {
-                        prune_bind_run(graph, left, run)?
-                    } else if left
-                        .iter()
-                        .any(|p| p.col == col && !p.matches(graph, run[0][col]))
-                    {
-                        0
-                    } else {
-                        run.len()
-                    };
-                    let probes = if !wide_single && worth_probing(kept, probe_cost) {
-                        right.as_slice()
-                    } else {
-                        &[]
-                    };
-                    (kept, probes)
-                } else {
-                    (run.len(), &[][..])
-                };
-                let keep_probe = move |spo: &[Id; 3]| {
-                    if probes.is_empty() {
-                        return Ok(true);
-                    }
-                    budget::check(0)?;
-                    Ok(supported(graph, probes, spo))
-                };
-                Ok(BindRun {
-                    kept,
-                    restricted,
-                    keep_probe,
-                })
-            },
-        );
+        return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
     }
     let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);
     // A balanced merge with unique driver keys gains little from
@@ -685,406 +606,12 @@ fn eval_plain_tree(
         #[cfg(feature = "semijoin-bitmap")]
         keys.as_ref().map(|k| (pos, k)),
     );
-    join_dp_inputs(graph, prepared, tree, driver, other, remaining)
-}
-
-/// Distinct keys supplied by a mandatory leaf. The original join still
-/// supplies its other columns and all copies of repeated endpoint keys.
-#[cfg(feature = "dp-planner")]
-#[derive(Clone, Copy)]
-pub(super) struct ChainEndpoint {
-    pat: IdPattern,
-    est: usize,
-    key: usize,
-    slot: usize,
+    join_dp_inputs(driver, other)
 }
 
 #[cfg(feature = "dp-planner")]
-impl ChainEndpoint {
-    pub(super) fn visit_matches(
-        self,
-        graph: &Graph,
-        mut bound: IdPattern,
-        mut emit: impl FnMut([Id; 3]) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let store = graph.store();
-        // With one free column, ascending keys can seek forward through
-        // a borrowed range. Never decode or merge the range just to seek it.
-        let range = (bound.iter().flatten().count() == 2
-            && !store.has_overlay()
-            && !store.is_compressed())
-            .then(|| store.scan(&bound));
-        let mut cursor = 0;
-        let mut last = None;
-        // Request key order so a single previous id suffices across batches.
-        // A compact index can lack that order. In that case only the first
-        // row of the key's bound range represents it, even across batches.
-        visit_chain_rows(store, &self.pat, Some(self.key), |row, sorted| {
-            let id = row[self.key];
-            if last == Some(id) {
-                return Ok(());
-            }
-            if !sorted {
-                let mut pat = self.pat;
-                pat[self.key] = Some(id);
-                let mut first = false;
-                let _ = store.scan_batches(&pat, None, |batch| {
-                    first = batch.to_spo(&batch.rows[0]) == row;
-                    ControlFlow::Break(())
-                });
-                if !first {
-                    return Ok(());
-                }
-            }
-            last = Some(id);
-            #[cfg(test)]
-            bind_join_run_grouping::ENDPOINT_SEEKS.with(|n| n.set(n.get() + 1));
-            bound[self.slot] = Some(id);
-            if let [Some(s), Some(p), Some(o)] = bound {
-                let found = if let Some(scan) = range.as_ref().filter(|_| sorted) {
-                    #[cfg(test)]
-                    bind_join_run_grouping::FORWARD_SEEKS.with(|n| n.set(n.get() + 1));
-                    cursor += bind_seek(&scan.rows[cursor..], 2, |v| v < id);
-                    scan.rows.get(cursor).is_some_and(|r| r[2] == id)
-                } else {
-                    store.contains([s, p, o])
-                };
-                if found {
-                    emit([s, p, o])?;
-                }
-                Ok(())
-            } else {
-                // Two bound positions still form a prefix. Emit every value
-                // of the free slot, including multiple linking predicates.
-                visit_chain_rows(store, &bound, None, |triple, _| emit(triple))
-            }
-        })
-    }
-}
-
-/// Neither the endpoint nor an individual two-column seek needs a full
-/// buffer. Raw scans can lend an entire range, so also poll within batches.
-#[cfg(feature = "dp-planner")]
-fn visit_chain_rows(
-    store: &sparq_core::store::TripleStore,
-    pat: &IdPattern,
-    key: Option<usize>,
-    mut visit: impl FnMut([Id; 3], bool) -> Result<(), String>,
-) -> Result<(), String> {
-    let mut result = Ok(());
-    let _ = store.scan_batches(pat, key, |batch| {
-        let sorted = batch.perm.order().into_iter().find(|&i| pat[i].is_none()) == key;
-        for chunk in batch.rows.chunks(1024) {
-            result = budget::check(0).and_then(|()| {
-                chunk
-                    .iter()
-                    .try_for_each(|r| visit(batch.to_spo(r), sorted))
-            });
-            if result.is_err() {
-                return ControlFlow::Break(());
-            }
-        }
-        ControlFlow::Continue(())
-    });
-    result
-}
-
-/// One-key splits form an acyclic join. Each pending pattern that touches
-/// this subtree has exactly one bound variable, on the key or on one input.
-/// A missing range rules out a binding, never any of its matching copies.
-#[cfg(feature = "dp-planner")]
-struct PendingProbe {
-    col: usize,
-    pat: IdPattern,
-    pos: usize,
-    est: usize,
-    children: Vec<PendingProbe>,
-    support: std::cell::RefCell<FxHashMap<Id, bool>>,
-}
-
-#[cfg(feature = "dp-planner")]
-impl PendingProbe {
-    // Follow only newly introduced variables. Siblings on the incoming
-    // variable are checked together at the parent. The incidence graph
-    // is a tree, so no two branches can constrain each other.
-    fn build(prepared: &[Prepared], seen: &mut u64, i: usize, col: usize, pos: usize) -> Self {
-        *seen |= 1 << i;
-        let p = &prepared[i];
-        let mut children = Vec::new();
-        for (j, next) in prepared.iter().enumerate() {
-            if *seen & (1 << j) != 0 {
-                continue;
-            }
-            for (slot, v) in p.pos_vars.iter().enumerate() {
-                if slot != pos {
-                    if let Some(bound) = v.as_ref().and_then(|v| next.var_pos(v)) {
-                        children.push(Self::build(prepared, seen, j, slot, bound));
-                        break;
-                    }
-                }
-            }
-        }
-        Self {
-            col,
-            pat: p.id_pat,
-            pos,
-            est: p.est,
-            children,
-            support: Default::default(),
-        }
-    }
-
-    // For a dense set of shared keys, fill the same support memo in one
-    // pass over the leaf. Retain only requested keys, including misses.
-    fn preload(
-        &mut self,
-        graph: &Graph,
-        keys: impl ExactSizeIterator<Item = Id>,
-    ) -> Result<(), String> {
-        if !self.children.is_empty() || keys.len().saturating_mul(bind_probe_cost(graph)) < self.est
-        {
-            return Ok(());
-        }
-        let support = self.support.get_mut();
-        for (i, id) in keys.enumerate() {
-            if i & 4095 == 0 {
-                budget::check(0)?;
-            }
-            support.insert(id, false);
-        }
-        let _ = graph.store().scan_batches(&self.pat, None, |batch| {
-            for (i, row) in batch.rows.iter().enumerate() {
-                if i & 4095 == 0 && budget::exhausted(0) {
-                    return ControlFlow::Break(());
-                }
-                if let Some(hit) = support.get_mut(&batch.to_spo(row)[self.pos]) {
-                    *hit = true;
-                }
-            }
-            ControlFlow::Continue(())
-        });
-        budget::check(0)
-    }
-
-    fn matches(&self, graph: &Graph, id: Id) -> bool {
-        // Repeated values can reach the same remaining chain many times.
-        // Remember support only within this split, never the matching rows.
-        *self.support.borrow_mut().entry(id).or_insert_with(|| {
-            #[cfg(test)]
-            bind_join_run_grouping::observe_dp_work(1);
-            let mut pat = self.pat;
-            pat[self.pos] = Some(id);
-            graph
-                .store()
-                .scan_batches(&pat, None, |batch| {
-                    if self.children.is_empty() {
-                        return ControlFlow::Break(());
-                    }
-                    for (i, row) in batch.rows.iter().enumerate() {
-                        if i & 1023 == 0 && budget::exhausted(0) {
-                            return ControlFlow::Break(());
-                        }
-                        #[cfg(test)]
-                        bind_join_run_grouping::observe_dp_work(1);
-                        if supported(graph, &self.children, &batch.to_spo(row)) {
-                            return ControlFlow::Break(());
-                        }
-                    }
-                    ControlFlow::Continue(())
-                })
-                .is_break()
-        })
-    }
-}
-
-#[cfg(feature = "dp-planner")]
-fn leaves(tree: &crate::dp::JoinTree) -> u64 {
-    use crate::dp::JoinTree::{Join, Leaf};
-    match tree {
-        Leaf(i) => 1 << i,
-        Join(l, r) => leaves(l) | leaves(r),
-    }
-}
-
-#[cfg(feature = "dp-planner")]
-fn pending_probes(
-    prepared: &[Prepared],
-    tree: &crate::dp::JoinTree,
-    driver: &[Variable],
-    other_col: impl Fn(&Variable) -> Option<usize>,
-) -> (Vec<PendingProbe>, Vec<PendingProbe>) {
-    let mut covered = leaves(tree);
-    let (mut left, mut right) = (Vec::new(), Vec::new());
-    for (i, p) in prepared.iter().enumerate() {
-        if covered & (1 << i) != 0 {
-            continue;
-        }
-        for (pos, v) in p.pos_vars.iter().enumerate() {
-            let Some(v) = v else { continue };
-            // Assign a shared key to the driver once. Its support is
-            // memoized for the whole run, just like any repeated value.
-            let (probes, col) = if let Some(col) = driver.iter().position(|x| x == v) {
-                (&mut left, col)
-            } else if let Some(col) = other_col(v) {
-                (&mut right, col)
-            } else {
-                continue;
-            };
-            probes.push(PendingProbe::build(prepared, &mut covered, i, col, pos));
-            break;
-        }
-    }
-    (left, right)
-}
-
-// Count candidate pairs across the plan. A key unique on either side
-// costs at most a scan of the opposite input. Only many-to-many products
-// can exceed that bound. Once over budget, consider pruning each product.
-#[cfg(feature = "dp-planner")]
-const UNCHECKED_PAIRS: usize = 4096;
-
-#[cfg(feature = "dp-planner")]
-fn needs_pruning(remaining: &mut usize, left: usize, right: usize) -> bool {
-    if left < 2 || right < 2 {
-        return false;
-    }
-    *remaining = remaining.saturating_sub(left.saturating_mul(right));
-    *remaining == 0
-}
-
-#[cfg(feature = "dp-planner")]
-fn worth_probing(pairs_per_lookup: usize, probe_cost: usize) -> bool {
-    // A key can reject the whole product. A non-key value can be distinct
-    // in every row, so credit only its matches on the opposite side.
-    probe_cost == BIND_PROBE_COST || pairs_per_lookup >= probe_cost
-}
-
-#[cfg(feature = "dp-planner")]
-fn supported(graph: &Graph, probes: &[PendingProbe], row: &[Id]) -> bool {
-    probes.iter().all(|p| p.matches(graph, row[p.col]))
-}
-
-/// Compact the driver before a bind expansion. Probe-only bindings are
-/// checked in canonical triple order as the range is consumed.
-#[cfg(feature = "dp-planner")]
-fn prune_bind_run(
-    graph: &Graph,
-    probes: &[PendingProbe],
-    run: &mut [Row],
-) -> Result<usize, String> {
-    if probes.is_empty() {
-        return Ok(run.len());
-    }
-    let mut kept = 0;
-    for i in 0..run.len() {
-        if i & 1023 == 0 {
-            budget::check(0)?;
-        }
-        if supported(graph, probes, &run[i]) {
-            run.swap(kept, i);
-            kept += 1;
-        }
-    }
-    Ok(kept)
-}
-
-/// For merge and hash joins both inputs are already available. Count
-/// repeated keys once, then reduce both sides before emitting any pairs.
-#[cfg(feature = "dp-planner")]
-fn prune_inputs(
-    graph: &Graph,
-    prepared: &[Prepared],
-    tree: &crate::dp::JoinTree,
-    left: &mut Bindings,
-    right: &mut Bindings,
-    remaining: &mut usize,
-) -> Result<(), String> {
-    if left.rows.len() < 2 || right.rows.len() < 2 {
-        return Ok(());
-    }
-    let (col, rhs) = left
-        .vars
-        .iter()
-        .enumerate()
-        .find_map(|(col, v)| right.col(v).map(|rhs| (col, rhs)))
-        .expect("connected split");
-    let mut counts = FxHashMap::default();
-    if left.sorted_by.as_ref() == Some(&left.vars[col]) || left.rows.is_sorted_by_key(|r| r[col]) {
-        for (i, run) in left.rows.chunk_by(|a, b| a[col] == b[col]).enumerate() {
-            if i & 4095 == 0 {
-                budget::check(0)?;
-            }
-            if run.len() > 1 {
-                counts.insert(run[0][col], (run.len(), 0usize));
-            }
-        }
-    } else {
-        for (i, row) in left.rows.iter().enumerate() {
-            if i & 4095 == 0 {
-                budget::check(0)?;
-            }
-            counts.entry(row[col]).or_default().0 += 1;
-        }
-        counts.retain(|_, (l, _)| *l > 1);
-    }
-    if counts.is_empty() {
-        return Ok(());
-    }
-    for (i, row) in right.rows.iter().enumerate() {
-        if i & 4095 == 0 {
-            budget::check(0)?;
-        }
-        if let Some((_, r)) = counts.get_mut(&row[rhs]) {
-            *r += 1;
-        }
-    }
-    if !counts
-        .values()
-        .any(|&(l, r)| needs_pruning(remaining, l, r))
-    {
-        return Ok(());
-    }
-    counts.retain(|_, (_, r)| *r > 1);
-    let (mut l, r) = pending_probes(prepared, tree, &left.vars, |v| right.col(v));
-    for probe in l.iter_mut().filter(|probe| probe.col == col) {
-        probe.preload(graph, counts.keys().copied())?;
-    }
-    let probe_cost = bind_probe_cost(graph);
-    for (input, key, probes, is_left) in [(left, col, l, true), (right, rhs, r, false)] {
-        if !probes.is_empty() {
-            input.retain_rows(|row| {
-                let Some(&(l, r)) = counts.get(&row[key]) else {
-                    return true;
-                };
-                // Shared keys can use preloaded support on either plan.
-                let probe_all = worth_probing(if is_left { r } else { l }, probe_cost);
-                !budget::exhausted(0)
-                    && probes
-                        .iter()
-                        .all(|p| (!probe_all && p.col != key) || p.matches(graph, row[p.col]))
-            });
-            budget::check(0)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "dp-planner")]
-fn join_dp_inputs(
-    graph: &Graph,
-    prepared: &[Prepared],
-    tree: &crate::dp::JoinTree,
-    mut driver: Bindings,
-    mut other: Bindings,
-    remaining: &mut Option<usize>,
-) -> Result<Bindings, String> {
+fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String> {
     budget::check(0)?;
-    if let Some(remaining) = remaining
-        .as_mut()
-        .filter(|_| leaves(tree).count_ones() as usize != prepared.len())
-    {
-        prune_inputs(graph, prepared, tree, &mut driver, &mut other, remaining)?;
-    }
     // Compact indexes can decline a requested scan order.
     Ok(match driver.sorted_by.as_ref() {
         Some(key) if other.sorted_by.as_ref() == Some(key) => merge_join_ref(&driver, &other, key),

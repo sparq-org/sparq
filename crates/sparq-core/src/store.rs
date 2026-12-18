@@ -1157,11 +1157,12 @@ impl TripleStore {
             + self.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1)
     }
 
-    /// A full reader can open a compact image with only SPO, POS and OSP.
+    /// Whether this store can scan the given order. A full reader can open
+    /// a compact image with only SPO, POS and OSP.
     /// Compare optional orders with the immutable SPO row count before merging
     /// any overlay. An empty base can serve every compiled order from the overlay.
     #[inline]
-    fn has_perm(&self, perm: Perm) -> bool {
+    pub fn has_perm(&self, perm: Perm) -> bool {
         BUILT.contains(&perm)
             && (!cfg!(feature = "mmap")
                 || COMPACT.contains(&perm)
@@ -1268,10 +1269,11 @@ impl TripleStore {
         // An unbound scan intersects every nonempty overlay. Skip the deletion
         // count there and whenever we already know we must merge insertions.
         if lead > 0 && add.is_empty() {
-            if matches!(base, PermData::Compressed(_)) {
-                // Never decode ahead of the visitor. For a large deletion
-                // set, let merge_base probe the hash set one block at a time.
-                if !overlay.probe_deletions(BLOCK) && overlay.deleted_count(perm, lo, hi) == 0 {
+            if let PermData::Compressed(index) = base {
+                // Use the whole directory span, without decoding ahead of the visitor.
+                // Count deletions once for broad ranges so untouched blocks pass through.
+                let upper = index.block_span(lo, hi).len().saturating_mul(BLOCK);
+                if !overlay.probe_deletions(upper) && overlay.deleted_count(perm, lo, hi) == 0 {
                     return base.visit_range(lo, hi, emit);
                 }
             } else {
@@ -2046,7 +2048,9 @@ mod tests {
                 assert_eq!(&*scan.rows, &[[2, 4, 1], [2, 5, 1]]);
                 assert_scan_batches(store, &pattern, sort, scan.perm, &scan.rows);
             }
+            assert!(store.has_perm(Perm::Pos));
             for perm in missing {
+                assert!(!store.has_perm(perm));
                 assert!(store.scan_perm(&[None; 3], perm).is_none());
             }
         };

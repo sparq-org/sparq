@@ -652,17 +652,17 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
     Bindings::unsorted(out_vars, rows)
 }
 
-/// Exponential search keeps adjacent probes cheap and skips both sparse
-/// gaps and wide runs without walking every row before pruning.
-pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, before: impl Fn(Id) -> bool) -> usize {
+/// Skip a gap between successive bind keys. Exponential search keeps adjacent
+/// probes cheap and avoids walking the intervening rows of a sparse index.
+fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
     let mut start = 0;
     let mut step = 1;
-    while start + step <= rows.len() && before(rows[start + step - 1][col]) {
+    while start + step <= rows.len() && rows[start + step - 1][col] < key {
         start += step;
         step *= 2;
     }
     let end = rows.len().min(start + step - 1);
-    start + rows[start..end].partition_point(|row| before(row[col]))
+    start + rows[start..end].partition_point(|row| row[col] < key)
 }
 
 fn sort_bind_rows(rows: &mut [Row], rk: usize) {
@@ -688,46 +688,12 @@ pub(super) fn bind_join(
 
 pub(super) fn bind_join_from(
     (graph, store): (&Graph, &sparq_core::store::TripleStore),
-    result: Bindings,
+    mut result: Bindings,
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     rk: usize,
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
-) -> Result<Bindings, String> {
-    bind_join_runs(
-        (graph, store),
-        result,
-        id_pat,
-        pos_vars,
-        (rk, pp),
-        filt,
-        |_, run, _| {
-            Ok(BindRun {
-                kept: run.len(),
-                #[cfg(feature = "dp-planner")]
-                restricted: None,
-                keep_probe: |_: &[Id; 3]| Ok(true),
-            })
-        },
-    )
-}
-
-pub(super) struct BindRun<F> {
-    pub(super) kept: usize,
-    #[cfg(feature = "dp-planner")]
-    pub(super) restricted: Option<ChainEndpoint>,
-    pub(super) keep_probe: F,
-}
-
-pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
-    (graph, store): (&Graph, &sparq_core::store::TripleStore),
-    mut result: Bindings,
-    id_pat: &IdPattern,
-    pos_vars: &[Option<Variable>; 3],
-    (rk, pp): (usize, usize),
-    filt: Option<(usize, ScanCmp)>,
-    mut prune: impl FnMut(&[Variable], &mut [Row], Option<usize>) -> Result<BindRun<F>, String>,
 ) -> Result<Bindings, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
@@ -735,7 +701,6 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
         .filter(|&p| p != pp && pos_vars[p].is_some())
         .collect();
     let mut out_vars = result.vars;
-    let driver_width = out_vars.len();
     for &p in &new_positions {
         out_vars.push(pos_vars[p].clone().unwrap());
     }
@@ -762,64 +727,52 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
     // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
-    let driver_len = result.rows.len();
-    let mut borrowed = false;
-    for run in result.rows.chunk_by_mut(|a, b| a[rk] == b[rk]) {
+    for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
         if budget::exhausted(out_rows.len()) {
             break;
         }
         let val = run[0][rk];
-        // Before a potentially owned scan, let the planner check support
-        // using just the range count. Once we know every probe borrows a
-        // slice, use its length directly and avoid a second index search.
-        let lookup = || {
+        let scan = if let Some(source) = &batch {
+            cursor += bind_seek(&source.rows[cursor..], col, val);
+            let start = cursor;
+            while cursor < source.rows.len() && source.rows[cursor][col] == val {
+                cursor += 1;
+            }
+            sparq_core::store::Scan {
+                rows: std::borrow::Cow::Borrowed(&source.rows[start..cursor]),
+                perm: source.perm,
+            }
+        } else {
             let mut bound = *id_pat;
             bound[pp] = Some(val);
             let probe = store.scan(&bound);
-            #[cfg(all(test, feature = "dp-planner"))]
-            if let std::borrow::Cow::Owned(rows) = &probe.rows {
-                bind_join_run_grouping::OWNED_PROBE_ROWS
-                    .set(bind_join_run_grouping::OWNED_PROBE_ROWS.get() + rows.len());
-            }
             #[cfg(test)]
             bind_join_run_grouping::observe_scan(probe.perm);
+            // All keys have the same bound positions, so the first probe
+            // determines the exact permutation for every subsequent probe.
+            // Removing the key leaves a valid prefix in that permutation
+            // only if the key followed all constants. Otherwise scan_perm
+            // declines and we keep making individual bound probes.
+            if i == 0
+                && run.len() < result.rows.len()
+                && !store.has_overlay()
+                && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
+            {
+                batch = store.scan_perm(id_pat, probe.perm);
+                #[cfg(test)]
+                if let Some(source) = &batch {
+                    bind_join_run_grouping::observe_scan(source.perm);
+                }
+            }
             probe
         };
-        let slice = if let Some(source) = &batch {
-            cursor += bind_seek(&source.rows[cursor..], col, |id| id < val);
-            let start = cursor;
-            cursor += bind_seek(&source.rows[start..], col, |id| id == val);
-            Some(sparq_core::store::Scan {
-                rows: std::borrow::Cow::Borrowed(&source.rows[start..cursor]),
-                perm: source.perm,
-            })
-        } else {
-            borrowed.then(lookup)
-        };
-        let BindRun {
-            kept,
-            #[cfg(feature = "dp-planner")]
-            restricted,
-            keep_probe,
-        } = prune(
-            &out_vars[..driver_width],
-            run,
-            slice.as_ref().map(|s| s.rows.len()),
-        )?;
-        if kept == 0 {
-            continue;
-        }
-        let run = &run[..kept];
-        // Bound both dimensions of a run's product, including a long
-        // sequence of matches with only a few driver rows per match.
+        // Bound both dimensions of the product, even for a single key.
         let mut until_poll = 1024;
-        let mut emit = |pspo: [Id; 3]| -> Result<(), String> {
-            if !keep_probe(&pspo)? {
-                return Ok(());
-            }
+        for prow in scan.rows.iter() {
+            let pspo = scan.to_spo(prow);
             if let Some((fpos, cmp)) = filt {
                 if !cmp.test_id(graph, pspo[fpos]) {
-                    return Ok(());
+                    continue;
                 }
             }
             #[cfg(feature = "zk")]
@@ -840,39 +793,6 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
                 }
                 rest = tail;
             }
-            Ok(())
-        };
-        #[cfg(feature = "dp-planner")]
-        if let Some(endpoint) = restricted {
-            let mut bound = *id_pat;
-            bound[pp] = Some(val);
-            endpoint.visit_matches(graph, bound, emit)?;
-            continue;
-        }
-        let scan = if let Some(slice) = slice {
-            slice
-        } else {
-            let probe = lookup();
-            // All keys have the same bound positions, so the first probe
-            // determines the exact permutation for every subsequent probe.
-            // Removing the key leaves a valid prefix in that permutation
-            // only if the key followed all constants. Otherwise scan_perm
-            // declines and we keep making individual bound probes.
-            if run.len() < driver_len
-                && !store.has_overlay()
-                && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
-            {
-                borrowed = true;
-                batch = store.scan_perm(id_pat, probe.perm);
-                #[cfg(test)]
-                if let Some(source) = &batch {
-                    bind_join_run_grouping::observe_scan(source.perm);
-                }
-            }
-            probe
-        };
-        for prow in scan.rows.iter() {
-            emit(scan.to_spo(prow))?;
         }
     }
     // The last run has no following poll. Charge the full intermediate

@@ -207,6 +207,11 @@ cargo build -p sparq-cli --features hdt
 Pending updates leave this property unchanged. After `graph.decompress_indexes()`, check it
 again because shared indexes can stay compressed.
 
+Use `graph.store().has_perm(sparq_core::store::Perm::Pso)` to check whether the store
+can scan in predicate, subject, object order without issuing a scan. A full build can
+open a compact store that lacks this order. The pattern supplied to `scan_perm` must
+also bind a leading prefix of the requested order.
+
 To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
 Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
 Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.

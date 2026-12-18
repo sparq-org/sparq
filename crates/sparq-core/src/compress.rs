@@ -872,11 +872,12 @@ impl CompressedPerm {
     /// so this is O(block) regardless of how many rows the range spans — the planner's
     /// cheap cardinality estimate.
     pub fn count_range(&self, lo: [Id; 3], hi: [Id; 3]) -> usize {
-        if self.dir.is_empty() || lo > hi {
+        let blocks = self.block_span(lo, hi);
+        if blocks.is_empty() {
             return 0;
         }
-        let first = self.dir.partition_point(|&(k, _)| k <= lo).saturating_sub(1);
-        let last = self.dir.partition_point(|&(k, _)| k <= hi).saturating_sub(1).max(first);
+        let first = blocks.start;
+        let last = blocks.end - 1;
         let mut buf = Vec::with_capacity(BLOCK);
         self.decode_block_at(self.dir[first].1 as usize, &mut buf);
         if first == last {
@@ -892,15 +893,21 @@ impl CompressedPerm {
         first_count + (last - first - 1) * BLOCK + last_count
     }
 
-    /// Candidate block offsets in index order, shared by buffered and lazy scans.
-    fn range_blocks(&self, lo: [Id; 3], hi: [Id; 3]) -> impl Iterator<Item = usize> + '_ {
+    /// Candidate directory entries for an inclusive range, without decoding.
+    pub(crate) fn block_span(&self, lo: [Id; 3], hi: [Id; 3]) -> std::ops::Range<usize> {
+        if self.dir.is_empty() || lo > hi {
+            return 0..0;
+        }
         // First block whose first-key could contain `lo`: the last block with first-key
         // <= lo (a key in [lo,hi] could start partway into that block).
         let first = self.dir.partition_point(|&(k, _)| k <= lo).saturating_sub(1);
         // Last block whose first-key <= hi (blocks after it are entirely > hi).
         let last = self.dir.partition_point(|&(k, _)| k <= hi).saturating_sub(1);
-        let end = if self.dir.is_empty() || lo > hi { 0 } else { last + 1 };
+        first..last + 1
+    }
 
+    /// Candidate block offsets in index order, shared by buffered and lazy scans.
+    fn range_blocks(&self, lo: [Id; 3], hi: [Id; 3]) -> impl Iterator<Item = usize> + '_ {
         // sq-wihld — when the LEADING column is equality-bound (`lo[0] == hi[0]`,
         // i.e. a point/prefix lookup on a constant subject/object), an OPT-IN per-block Bloom
         // filter can skip blocks whose `[min,max]` zone-map span overlaps the constant but
@@ -914,7 +921,7 @@ impl CompressedPerm {
             _ => None,
         };
 
-        let blocks = first..end;
+        let blocks = self.block_span(lo, hi);
         #[cfg(feature = "block-bloom")]
         let blocks = blocks.filter(move |&b| match (bloom_key, &self.bloom) {
             (Some(key), Some(bloom)) => bloom.maybe_contains(b, key),

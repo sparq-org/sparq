@@ -429,6 +429,33 @@ fn range_counts_scan_deletions_when_the_range_is_comparable() {
 
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
+fn broad_compressed_batches_count_unrelated_deletions_once() {
+    use crate::compress::DECODED_BLOCKS;
+    use std::ops::ControlFlow;
+
+    let deleted: Vec<_> = (1..=4096).map(|s| [s, 1, s]).collect();
+    let live: Vec<_> = (1..=8192).map(|s| [s, 2, s]).collect();
+    let mut store = TripleStore::from_triples_compressed([&deleted[..], &live[..]].concat());
+    let scan = |store: &TripleStore| {
+        DECODED_BLOCKS.take();
+        let mut rows = Vec::new();
+        let flow = store.scan_batches(&[None, Some(2), None], None, |batch| {
+            rows.extend(batch.rows.iter().map(|row| batch.to_spo(row)));
+            ControlFlow::Continue(())
+        });
+        assert!(flow.is_continue());
+        assert_eq!(rows, live);
+        DECODED_BLOCKS.take()
+    };
+    let clean = scan(&store);
+    store.apply_delta(&[], &deleted);
+    DELETIONS_SCANNED.take();
+    assert_eq!(scan(&store), clean);
+    assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
 fn bound_lookups_do_not_walk_unrelated_deletions() {
     use std::ops::ControlFlow;
 
