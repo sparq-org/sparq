@@ -1246,8 +1246,9 @@ SPARQL Update `USING` identity behavior.
   merges them directly.
   When only the larger input is ordered on that variable, the anti-join sorts
   the smaller input in place before merging.
-  These plans decline under row or byte limits, evaluation capacity
-  checks, proof recording and EXPLAIN ANALYZE. The ordinary plans handle other shapes.
+  These plans decline for pending inserts or deletions, row or byte limits,
+  evaluation capacity checks, proof recording and EXPLAIN ANALYZE.
+  The ordinary join planner handles those cases.
 - **Characteristic-set anchor-incidence prune** is the opt-in `cs-anchor-incidence` Cargo feature
   (off by default). For large anchors, the DISTINCT semijoin builds a set of predicates that
   relate at least one anchor member at the join position. It skips absent predicates and checks

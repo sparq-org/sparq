@@ -17,7 +17,10 @@ pub(super) fn try_join(
     if crate::zk::enabled() {
         return Ok(None);
     }
-    if !local.correlation.is_empty()
+    // An overlay prevents batching index probes, so each new probe
+    // can rescan all pending deletions.
+    if graph.store().has_overlay()
+        || !local.correlation.is_empty()
         || local.substitute_exists_domains
         || view::default_is_empty()
         || budget::working_set_limited()
@@ -366,8 +369,8 @@ fn unique_on(graph: &Graph, p: &Prepared, pos: usize) -> bool {
     all_keys(graph, p, pos, |id| last.replace(id) != Some(id))
 }
 
-/// Check a sorted column of a live predicate range, including pending
-/// updates. A compact index may lack the requested order.
+/// Check a sorted column of a predicate range. A compact index may lack
+/// the requested order.
 fn all_keys(graph: &Graph, p: &Prepared, pos: usize, mut accept: impl FnMut(Id) -> bool) -> bool {
     #[cfg(test)]
     eqjoin::observe_scan(p.id_pat);
@@ -881,8 +884,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ordered_pairs_decline_mixed_labels_before_sorting() {
+    fn site_data() -> String {
         use std::fmt::Write;
         let mut data = String::from("@prefix : <urn:test:> .");
         for i in 0..48 {
@@ -892,16 +894,50 @@ mod tests {
             )
             .unwrap();
         }
-        let q = "SELECT DISTINCT ?x ?y WHERE {
-            ?a :at ?s ; :alert ?y . ?e :site ?s ; :label ?x . FILTER(?x < ?y)
-        }";
+        data
+    }
+
+    const SITE_PAIRS: &str = "SELECT DISTINCT ?x ?y WHERE {
+        ?a :at ?s ; :alert ?y . ?e :site ?s ; :label ?x . FILTER(?x < ?y)
+    }";
+
+    #[test]
+    fn pending_deletions_decline_distinct_joins_until_compaction() {
+        let membership = "SELECT DISTINCT ?e ?x { ?e :site ?s ; :label ?x . ?a :at ?s }";
+        let optional = "SELECT DISTINCT ?e { ?e :site ?s .
+            OPTIONAL { ?a :at ?s . OPTIONAL { ?a :alert ?y } FILTER(!BOUND(?y)) }
+            FILTER(!BOUND(?a)) }";
+        let check = |graph: &Graph, fires| {
+            for (q, count) in [(membership, 47), (optional, 47), (SITE_PAIRS, 47 * 48)] {
+                let rows = compare_graph(graph, q, fires, QueryBudget::unlimited());
+                assert_eq!(rows, count, "{q}");
+            }
+        };
+        let data = site_data();
+        for load in [Graph::load_str, Graph::load_str_compressed] {
+            let mut graph = load(&data, "turtle").unwrap();
+            crate::update_in_place(
+                &mut graph,
+                "PREFIX : <urn:test:> DELETE DATA { :e0 :site :s }",
+            )
+            .unwrap();
+            assert!(graph.store().has_overlay());
+            check(&graph, false);
+            graph.compact().unwrap();
+            check(&graph, true);
+        }
+    }
+
+    #[test]
+    fn ordered_pairs_decline_mixed_labels_before_sorting() {
+        let mut data = site_data();
         // Only a label at a site with alerts can affect the comparison.
         data.push_str(r#":other :site :quiet ; :label "A"@en ."#);
         for (extra, fires) in [("", true), (":other :site :s .", false)] {
             data.push_str(extra);
             SORTED.set(0);
             assert_eq!(
-                compare_on(&data, q, fires, QueryBudget::unlimited()),
+                compare_on(&data, SITE_PAIRS, fires, QueryBudget::unlimited()),
                 48 * 48
             );
             assert_eq!(SORTED.get(), if fires { 96 } else { 0 });
@@ -1593,6 +1629,8 @@ mod tests {
         }",
         )
         .unwrap();
+        // Exercise the multiplicity check without the overlay guard.
+        graph.compact().unwrap();
         assert_eq!(compare_graph(&graph, q, false, QueryBudget::unlimited()), 1);
     }
 
@@ -1758,6 +1796,11 @@ mod tests {
                 "PREFIX : <urn:test:> INSERT DATA { :other :name 42 }",
             )
             .unwrap();
+            let (rows, scans) = compare_with_scans(&graph, q, false, QueryBudget::unlimited());
+            assert_eq!(rows, 5);
+            // Even an insert-only overlay declines before the range check.
+            assert_eq!(scans.len(), 3, "{scans:?}");
+            graph.compact().unwrap();
             let (rows, scans) = compare_with_scans(&graph, q, false, QueryBudget::unlimited());
             assert_eq!(rows, 5);
             // One live range check plus the ordinary plan's three scans.
