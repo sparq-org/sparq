@@ -626,6 +626,54 @@ test('compact language literals reuse only the exact tag and direction of a repe
   }
 });
 
+test('changing literal annotations still allow adjacent rows to be decoded together', (t) => {
+  const variants = [
+    {}, { datatype: 'urn:t(a|b)' }, { 'xml:lang': 'de-AT' },
+    { 'xml:lang': 'ar', 'its:dir': 'rtl' }, { 'xml:lang': 'ar', 'its:dir': 'ltr' },
+    { datatype: 'urn:字' },
+  ];
+  const literal = (value, i) => ({ type: 'literal', value, ...variants[i % variants.length] });
+  function checkFallback(doc, suffix) {
+    const parse = t.mock.method(JSON, 'parse');
+    const actual = new SparqlJsonRowsParser().push(doc);
+    parse.mock.restore();
+    assert.deepEqual(actual, JSON.parse(doc).results.bindings);
+    assert.deepEqual(parse.mock.calls.map(call => call.arguments[0]), suffix ? [suffix] : []);
+  }
+  for (const change of [1, 9]) {
+    const rows = Array.from({ length: 107 }, (_, i) => ({
+      'x.': literal('text ' + i, i < change ? 0 : i),
+      middle: { type: 'bnode', value: 'b' + i },
+      y: literal(i % 2 ? '' : '🙂', i < 15 ? 1 : i + 1),
+      end: literal('end ' + i, 2),
+    }));
+    const { matches } = parseCompactBatch(t, rows);
+    assert.ok(matches < rows.length, 'reuse the layout across annotation changes');
+    const terms = rdfRowsParser(row => Object.values(row)).push(bindingsDoc(rows));
+    assert.deepEqual(terms, rows.map(row => Object.values(row).map(termFromSparqlJson)));
+
+    // Repeat the changed row so the next match exposes any stale name or kind.
+    const { 'x.': x, ...rest } = rows[22];
+    for (const [different, fallback] of [
+      [{ xa: x, ...rest }, false],
+      [{ ...rows[22], middle: x }, false],
+      [{ ...rows[22], 'x.': rest.middle }, false],
+      [{ ...rows[22], extra: x }, false],
+      [{ ...rows[22], y: { ...x, 'its:dir': 'other' } }, true],
+      [{ ...rows[22], y: literal('a"b', 3) }, true],
+      [{ ...rows[22], y: { ...x, 'xml:lang': 'en--GB' } }, true],
+    ]) {
+      const varied = rows.slice().fill(different, 22, 24);
+      checkFallback(bindingsDoc(varied), fallback && JSON.stringify(varied.slice(22)));
+    }
+    // A renamed field can duplicate a later column of the original layout.
+    const original = JSON.stringify(rows[22]);
+    const duplicate = original.replace('"x."', '"middle"');
+    checkFallback(bindingsDoc(rows).replace(original, duplicate),
+      JSON.stringify(rows.slice(22)).replace(original, duplicate));
+  }
+});
+
 test('large fields stay on the compact parser without compiling their text as a pattern', (t) => {
   const name = '(x|y)+'.repeat(4000);
   const rows = ['a', 'b'].map(value => ({ [name]: { type: 'literal', value, 'xml:lang': 'fr' } }));

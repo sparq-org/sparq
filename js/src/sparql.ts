@@ -65,10 +65,28 @@ interface CompactDecoder<T, Row> {
   row(terms: Record<string, T>, size: number): Row;
 }
 
+// Only unescaped JSON strings without raw control characters qualify.
+// The same suffix grammar captures datatype, language and direction in
+// both the initial field match and any column whose annotation varies.
+const COMPACT_STRING = /"([^"\\\x00-\x1f]*)"/.source;
+const LANGTAG_SOURCE = /[a-zA-Z]+(?:-[a-zA-Z0-9]+)*/.source;
+const COMPACT_SUFFIX = String.raw`(?:,"datatype":${COMPACT_STRING}|,"xml:lang":"(${LANGTAG_SOURCE})"(?:,"its:dir":"(ltr|rtl)")?)?\}`;
+// Capture the prefix, name, kind, lexical value and suffix before its three parts.
+const COMPACT_FIELD = new RegExp(
+  String.raw`(${COMPACT_STRING}:\{"type":"(uri|bnode|literal)","value":)${COMPACT_STRING}(${COMPACT_SUFFIX})`, 'y',
+);
+
+function annotationAt(match: RegExpExecArray, start: number): LiteralAnnotation | undefined {
+  const language = match[start + 1];
+  if (language === undefined) return match[start];
+  return { language, direction: match[start + 2] as SparqlJsonTerm['its:dir'] };
+}
+
 interface CompactField {
   name: string;
   type: TermType;
-  annotation?: LiteralAnnotation;
+  // Use null for per-row captures. A fixed plain literal has undefined here.
+  annotation: LiteralAnnotation | undefined | null;
   pattern: RegExp;
 }
 
@@ -83,7 +101,13 @@ function appendMatchedRows<T, Row>(
     const terms: Record<string, T> = capture === 1 ? row : {};
     for (let j = 0; j < layout.length; j++) {
       const column = layout[j]!;
-      terms[column.name] = decode.term(column.type, values[capture++]!, column.annotation);
+      const value = values[capture++]!;
+      let annotation = column.annotation;
+      if (annotation === null) {
+        annotation = annotationAt(values, capture);
+        capture += 3;
+      }
+      terms[column.name] = decode.term(column.type, value, annotation);
     }
     rows.push(decode.row(terms, layout.length));
   }
@@ -99,10 +123,6 @@ function parseRowBatch<T, Row>(
 ): (Row | JsonRow)[] | undefined {
   // Captures can retain their input buffer. Use JSON.parse for oversized batches.
   const maxBatch = 128 * 1024;
-  // Accept only unescaped JSON strings, excluding raw control characters.
-  // Capture the exact suffix, including any datatype, language and direction.
-  const field = /"([^"\\\x00-\x1f]*)":\{"type":"(uri|bnode|literal)","value":"([^"\\\x00-\x1f]*)"((?:,"datatype":"([^"\\\x00-\x1f]*)"|,"xml:lang":"([^"\\\x00-\x1f]*)"(?:,"its:dir":"(ltr|rtl)")?)?\})/y;
-  const value = /([^"\\\x00-\x1f]*)"/;
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // Bound both individual patterns and the number of grouped captures.
   const maxLayout = 1024;
@@ -123,31 +143,32 @@ function parseRowBatch<T, Row>(
       if (known) known.pattern.lastIndex = i;
       const captured = known?.pattern.exec(buf);
       if (known && captured) {
-        row[known.name] = decode.term(known.type, captured[1]!, known.annotation);
+        const annotation = known.annotation === null ? annotationAt(captured, 2) : known.annotation;
+        row[known.name] = decode.term(known.type, captured[1]!, annotation);
         i = known.pattern.lastIndex;
       } else {
-        // Only a matching prefix inherits the first row's duplicate-name check.
-        // On any difference, check this and all remaining fields individually.
-        matching = false;
-        field.lastIndex = i;
-        const match = field.exec(buf);
+        COMPACT_FIELD.lastIndex = i;
+        const match = COMPACT_FIELD.exec(buf);
         // Leave duplicates and inherited names (including __proto__) to JSON.parse.
-        if (!match || match[1]! in row) break batch;
-        const type = match[2] as TermType;
-        const datatype = match[5];
-        const language = match[6];
-        const direction = match[7] as SparqlJsonTerm['its:dir'];
-        if (language !== undefined && (type !== 'literal' || !LANGTAG.test(language))) break batch;
-        const annotation = language === undefined ? datatype : { language, direction };
-        row[match[1]!] = decode.term(type, match[3]!, annotation);
-        i = field.lastIndex;
-        if (!rows.length && i - start <= maxLayout) {
-          // Verify the entire field in one match. Only the lexical value
-          // can vary, even when the tag or direction has the same length.
-          const suffix = match[4]!;
-          const prefix = buf.slice(match.index, i - suffix.length - match[3]!.length - 1);
-          const pattern = new RegExp(escape(prefix) + value.source + escape(suffix), 'y');
-          layout.push({ name: match[1]!, type, annotation, pattern });
+        if (!match || match[2]! in row) break batch;
+        i = COMPACT_FIELD.lastIndex;
+        const name = match[2]!;
+        const type = match[3] as TermType;
+        const annotation = annotationAt(match, 6);
+        if (typeof annotation === 'object' && type !== 'literal') break batch;
+        row[name] = decode.term(type, match[4]!, annotation);
+        // A changed literal annotation keeps the verified name and kind.
+        // Capture only that column's suffix and rebuild the grouped pattern
+        // because subsequent capture positions have moved.
+        const varying = known && known.name === name && known.type === type && type === 'literal';
+        if (varying || (!rows.length && i - start <= maxLayout)) {
+          const suffix = varying ? COMPACT_SUFFIX : escape(match[5]!);
+          const pattern = new RegExp(escape(match[1]!) + COMPACT_STRING + suffix, 'y');
+          layout[size] = { name, type, annotation: varying ? null : annotation, pattern };
+          repeated = undefined;
+        } else {
+          // Only a matching prefix inherits the first row's duplicate-name check.
+          matching = false;
         }
       }
       size++;
@@ -166,7 +187,10 @@ function parseRowBatch<T, Row>(
 
     // Combine checks only after two rows agree on the whole layout.
     if (rows.length === 1 && size !== layout.length) layout.length = 0;
-    if (rows.length === 2 && matching && size === layout.length && i - start <= maxLayout && end - i >= 4096) {
+    if (
+      !repeated && rows.length >= 2 && matching && size === layout.length &&
+      i - start <= maxLayout && end - i >= 4096
+    ) {
       const fields = layout.map(col => col.pattern.source);
       // Share a match array across adjacent rows. A short tail or any
       // mismatch leaves the field parser at the start of the group.
@@ -392,7 +416,7 @@ const PN_CHARS_BASE =
   + '\\u{10000}-\\u{EFFFF}';
 const PN_CHARS = `${PN_CHARS_BASE}_:\\-0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040`;
 const BLANK_NODE_LABEL = new RegExp(`^[${PN_CHARS_BASE}_:0-9](?:[${PN_CHARS}.]*[${PN_CHARS}])?$`, 'u');
-const LANGTAG = /^[a-zA-Z]+(?:-[a-zA-Z0-9]+)*$/;
+const LANGTAG = new RegExp(`^${LANGTAG_SOURCE}$`);
 
 function noLoneSurrogate(value: string, what: string): string {
   if (LONE_SURROGATE.test(value)) {
