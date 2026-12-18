@@ -3297,7 +3297,32 @@ enum StagedTerm<'a> {
     Other(&'a Term),
 }
 
-impl StagedTerm<'_> {
+// One slot per hash bucket bounds memory and the cost of a collision.
+// The borrowed keys live only as long as this traversal of the closure.
+const IRI_SLOTS: usize = 4096;
+
+impl<'a> StagedTerm<'a> {
+    fn cached_endpoint(
+        self,
+        dict: &mut Dict,
+        slots: &mut [Option<(&'a str, Id)>],
+    ) -> Result<Id, String> {
+        use std::hash::BuildHasher;
+        let Self::Iri(iri) = self else {
+            return self.intern(dict);
+        };
+        let hash = rustc_hash::FxBuildHasher.hash_one(iri) as usize;
+        let slot = &mut slots[hash % IRI_SLOTS];
+        if let Some((key, id)) = *slot {
+            if key == iri {
+                return Ok(id);
+            }
+        }
+        let id = self.intern(dict)?;
+        *slot = Some((iri, id));
+        Ok(id)
+    }
+
     fn intern(self, dict: &mut Dict) -> Result<Id, String> {
         match self {
             Self::Iri(iri) => {
@@ -3321,14 +3346,45 @@ fn intern_atomic(dict: &mut Dict, facts: &FactIndex) -> Result<Option<Vec<[Id; 3
         return Ok(None);
     }
 
+    // Choose the endpoint lookup once per batch. When the vocabulary
+    // keeps growing, the inner loop only needs ordinary dictionary calls.
+    fn emit<'a>(
+        batch: &[[StagedTerm<'a>; 3]],
+        dict: &mut Dict,
+        predicates: &mut [Option<(StagedTerm<'a>, Id)>; 2],
+        out: &mut Vec<[Id; 3]>,
+        mut endpoint: impl FnMut(StagedTerm<'a>, &mut Dict) -> Result<Id, String>,
+    ) -> Result<(), String> {
+        for &[s, p, o] in batch {
+            let subject = endpoint(s, dict)?;
+            let predicate = match *predicates {
+                [Some((key, id)), _] | [_, Some((key, id))] if key == p => id,
+                _ => {
+                    let id = p.intern(dict)?;
+                    *predicates = [Some((p, id)), predicates[0]];
+                    id
+                }
+            };
+            out.push([subject, predicate, endpoint(o, dict)?]);
+        }
+        Ok(())
+    }
+
     // Dictionary IDs depend on first occurrence in the global fact order.
     // Gather a bounded batch in that order, then intern it left to right.
     // Keep the predicate cache across batch boundaries.
+    const SAMPLE: usize = 1024;
+    let mut slots = Vec::new();
     let mut predicates = [None; 2];
     let mut out = Vec::with_capacity(facts.all.len());
     let mut rows = facts.iter();
     let mut batch = [[StagedTerm::Iri(""); 3]; 32];
     while rows.len() > 0 {
+        // A small vocabulary after the initial rows suggests repeated
+        // endpoints. Only allocate if enough rows remain to reuse their IDs.
+        if out.len() == SAMPLE && rows.len() >= SAMPLE && dict.len() <= SAMPLE {
+            slots.resize(IRI_SLOTS, None);
+        }
         let n = rows.len().min(batch.len());
         for (slot, row) in batch[..n].iter_mut().zip(&mut rows) {
             *slot = row.each_ref().map(|t| match t {
@@ -3336,17 +3392,13 @@ fn intern_atomic(dict: &mut Dict, facts: &FactIndex) -> Result<Option<Vec<[Id; 3
                 _ => StagedTerm::Other(t),
             });
         }
-        for &[s, p, o] in &batch[..n] {
-            let subject = s.intern(dict)?;
-            let predicate = match predicates {
-                [Some((key, id)), _] | [_, Some((key, id))] if key == p => id,
-                _ => {
-                    let id = p.intern(dict)?;
-                    predicates = [Some((p, id)), predicates[0]];
-                    id
-                }
-            };
-            out.push([subject, predicate, o.intern(dict)?]);
+        let batch = &batch[..n];
+        if slots.is_empty() {
+            emit(batch, dict, &mut predicates, &mut out, StagedTerm::intern)?;
+        } else {
+            emit(batch, dict, &mut predicates, &mut out, |term, dict| {
+                term.cached_endpoint(dict, &mut slots)
+            })?;
         }
     }
     Ok(Some(out))
@@ -11379,6 +11431,45 @@ mod tests {
             assert_eq!(general, endpoints + usize::from(size > 2));
             assert_eq!(iris, 2 * size - endpoints + usize::from(size > 0));
         }
+    }
+
+    #[test]
+    fn atomic_interning_reuses_repeated_iri_endpoints_only() {
+        let iri = |i| Term::Iri(format!("urn:node:{i}"));
+        let pred = Term::Iri("urn:edge".into());
+        for (n, unique, reuse) in [
+            (2047, false, false),
+            (2048, false, true),
+            (4099, false, true),
+            (4099, true, false),
+        ] {
+            let facts = FactIndex::from_iter((0..n).map(|i| {
+                let s = iri(if unique { i } else { i / 64 });
+                let o = match i % 64 {
+                    0 => Term::Blank("urn:node:1".into()),
+                    1 => Term::Lit("urn:node:1".into(), "urn:type".into(), None),
+                    j => iri(j),
+                };
+                [s, pred.clone(), o]
+            }));
+            let (other, probes) = check_atomic_interning(&facts);
+            assert_eq!(other, (0..n).filter(|i| i % 64 < 2).count());
+            assert_eq!(other + probes < 2 * n + 1, reuse, "{n}, {unique}");
+        }
+    }
+
+    #[test]
+    fn atomic_iri_collision_requires_an_exact_match() {
+        let mut dict = Dict::new();
+        let old = dict.intern_iri("urn:old");
+        let mut slots = vec![Some(("urn:old", old)); IRI_SLOTS];
+        let before = STAGED_IRIS.get();
+        let term = StagedTerm::Iri("urn:new");
+        let id = term.cached_endpoint(&mut dict, &mut slots).unwrap();
+        assert_ne!(id, old);
+        assert_eq!(id, dict.intern_iri("urn:new"));
+        assert_eq!(term.cached_endpoint(&mut dict, &mut slots).unwrap(), id);
+        assert_eq!(STAGED_IRIS.get() - before, 1);
     }
 
     #[test]
