@@ -369,14 +369,14 @@ fn date_comparison_before_epoch_across_leap_day() {
 }
 
 #[test]
-fn selects_are_refused_at_admission_proving_and_verification() {
+fn reject_modifiers_subqueries_and_form_substitution() {
     let a = SecretKey::generate();
     let creds = [issue(&a, &record(-2)).unwrap()];
     let ask = request("ASK { ?s <urn:score> ?x FILTER(?x >= -2) }", &[&a]);
     let mut p = prove(&ask, &creds).unwrap();
     for query in [
-        "SELECT ?x { ?s <urn:score> ?x }",
-        "SELECT DISTINCT * { ?s <urn:score> ?x }",
+        "SELECT ?unbound { ?s <urn:score> ?x }",
+        "SELECT ?x { ?s <urn:score> ?x } ORDER BY ?x",
         "SELECT DISTINCT ?x { ?s <urn:score> ?x } LIMIT 1",
         "ASK { { SELECT ?x { ?s <urn:score> ?x } } }",
         "ASK { ?s <urn:score> ?x } LIMIT 1",
@@ -393,10 +393,7 @@ fn selects_are_refused_at_admission_proving_and_verification() {
         variables: vec!["x".into()],
         rows: vec![vec![Literal::from(-2i64).into()]],
     };
-    assert_eq!(
-        declaration().admit_answer(&p.result),
-        Err(Error::WrongAnswer)
-    );
+    declaration().admit_answer(&p.result).unwrap();
     assert_eq!(verify(&ask, &p), Err(Error::WrongAnswer));
 }
 
@@ -421,7 +418,7 @@ fn named_refusals_and_true_ask_only() {
         ),
         (
             "SELECT (SUM(?o) AS ?sum) { ?s <urn:p> ?o }",
-            Error::UnsupportedQuery,
+            Error::Aggregate,
         ),
         (
             "ASK { ?s <urn:p> ?o FILTER (?o >= 3.5) }",
@@ -541,5 +538,177 @@ fn issuer_table_binds_both_iris_and_requires_distinct_keys() {
             row.verification_method.clear();
         }
         assert_eq!(verify(&invalid, &p), Err(Error::InvalidRequest));
+    }
+}
+
+fn checked_select(req: &QueryRequest, docs: &[(&SecretKey, String)]) -> Presentation {
+    let graph = sparq_core::Graph::load_str(
+        &docs
+            .iter()
+            .map(|(_, doc)| doc.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "nt",
+    )
+    .unwrap();
+    let reference = sparq_engine::query(&graph, &req.query).unwrap();
+    let mut rows: Vec<Vec<Term>> = reference
+        .rows
+        .into_iter()
+        .map(|row| row.into_iter().map(Option::unwrap).collect())
+        .collect();
+    rows.sort_by_cached_key(|r| r.iter().map(ToString::to_string).collect::<Vec<_>>());
+    let expected = Answer::Select {
+        variables: reference
+            .vars
+            .iter()
+            .map(|v| v.as_str().to_owned())
+            .collect(),
+        rows,
+    };
+    let creds: Vec<_> = docs
+        .iter()
+        .map(|(key, doc)| issue(key, doc).unwrap())
+        .collect();
+    declaration().admit(&req.query).unwrap();
+    let bytes = prove(req, &creds).unwrap().encode().unwrap();
+    let p = Presentation::decode(req, &bytes).unwrap();
+    assert_eq!(verify(req, &p), Ok(ResultKind::Contained));
+    assert_eq!(p.result, expected);
+    p
+}
+
+#[test]
+fn select_projects_only_the_requested_terms_across_issuers() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let docs = [
+        (&a, record(24)),
+        (&b, document(1, "<urn:alice> <urn:works> <urn:publisher> .")),
+    ];
+    let req = request(&JOIN.replace("ASK", "SELECT ?org"), &[&a, &b]);
+    let p = checked_select(&req, &docs);
+    let wire = String::from_utf8(p.encode().unwrap()).unwrap();
+    assert!(wire.contains("urn:publisher"));
+    for private in [
+        "urn:file",
+        "urn:alice",
+        "urn:extra",
+        "unrelated",
+        "XMLSchema#integer",
+    ] {
+        assert!(!wire.contains(private));
+    }
+    let mut bad = p.clone();
+    let Answer::Select { rows, .. } = &mut bad.result else {
+        unreachable!()
+    };
+    rows[0][0] = NamedNode::new("urn:elsewhere").unwrap().into();
+    assert!(verify(&req, &bad).is_err());
+    let mut bad = p.clone();
+    let Answer::Select { variables, .. } = &mut bad.result else {
+        unreachable!()
+    };
+    variables[0] = "person".into();
+    assert_eq!(verify(&req, &bad), Err(Error::WrongAnswer));
+    let mut bad = p.clone();
+    bad.result_kind = ResultKind::Exact;
+    assert_eq!(verify(&req, &bad), Err(Error::WrongAnswer));
+    let mut changed = req.clone();
+    changed.query = JOIN.replace("ASK", "SELECT ?person");
+    assert!(verify(&changed, &p).is_err());
+    let mut changed = req.clone();
+    changed.max_result_size = 0;
+    assert_eq!(verify(&changed, &p), Err(Error::Capacity));
+    let other = [
+        (&a, record(59).replace("urn:alice", "urn:other-longer")),
+        (
+            &b,
+            document(1, "<urn:other-longer> <urn:works> <urn:publisher> ."),
+        ),
+    ];
+    let q = checked_select(&req, &other);
+    assert_eq!(p.result, q.result);
+    assert_eq!(p.encode().unwrap().len(), q.encode().unwrap().len());
+    assert_ne!(p.input_commitment, q.input_commitment);
+}
+
+#[test]
+fn projected_bags_distinct_and_visible_comparisons_match_the_engine() {
+    let a = SecretKey::generate();
+    let data = document(
+        0,
+        r#"<urn:a> <urn:score> "7"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        <urn:b> <urn:score> "7"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        <urn:c> <urn:score> "2"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+    );
+    let docs = [(&a, data.clone())];
+    for projection in ["?v", "DISTINCT ?v", "?v ?s", "*"] {
+        let req = request(
+            &format!("SELECT {projection} {{ ?s <urn:score> ?v FILTER(2 < ?v && ?v <= 7) }}"),
+            &[&a],
+        );
+        let p = checked_select(&req, &docs);
+        let wire = serde_json::to_value(&p).unwrap();
+        assert_eq!(wire["ranges"], serde_json::json!([]));
+        let Answer::Select { rows, .. } = &p.result else {
+            unreachable!()
+        };
+        assert_eq!(rows.len(), if projection == "DISTINCT ?v" { 1 } else { 2 });
+        let shown = p.view[0]
+            .statements
+            .iter()
+            .flatten()
+            .filter(|fact| fact[1].to_string() == "<urn:score>")
+            .count();
+        assert_eq!(shown, rows.len());
+        let mut bad = p.clone();
+        let Answer::Select { rows, .. } = &mut bad.result else {
+            unreachable!()
+        };
+        rows.push(rows[0].clone());
+        assert!(verify(&req, &bad).is_err());
+    }
+    let mut req = request("SELECT ?v { ?s <urn:score> ?v }", &[&a]);
+    req.max_result_size = 2;
+    let creds = [issue(&a, &data).unwrap()];
+    assert_eq!(prove(&req, &creds).unwrap_err(), Error::Capacity);
+    req.query = "SELECT ?v { ?s <urn:missing> ?v }".into();
+    assert_eq!(prove(&req, &creds).unwrap_err(), Error::ResultNotProvable);
+    req.query = "SELECT ?v { ?s <urn:score> ?v FILTER (?v > 7) }".into();
+    assert_eq!(prove(&req, &creds).unwrap_err(), Error::ResultNotProvable);
+}
+
+#[test]
+fn select_masks_intermediate_bindings_and_date_filters() {
+    let key = SecretKey::generate();
+    let docs = [(
+        &key,
+        document(
+            0,
+            r#"<urn:x> <urn:record> <urn:secret> .
+        <urn:secret> <urn:name> "same"@en .
+        <urn:secret> <urn:born> "1968-02-29"^^<http://www.w3.org/2001/XMLSchema#date> ."#,
+        ),
+    )];
+    for query in [
+        "SELECT * { <urn:x> <urn:record>/<urn:name> ?name }",
+        r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+           SELECT ?name { ?s <urn:name> ?name ; <urn:born> ?d .
+             FILTER ("1968-03-01"^^xsd:date > ?d && ?d >= "1968-02-29"^^xsd:date) }"#,
+    ] {
+        let req = request(query, &[&key]);
+        let p = checked_select(&req, &docs);
+        let wire = String::from_utf8(p.encode().unwrap()).unwrap();
+        assert!(!wire.contains("urn:secret") && !wire.contains("1968-02-29"));
+        assert_eq!(
+            p.result,
+            Answer::Select {
+                variables: vec!["name".into()],
+                rows: vec![vec![Literal::new_language_tagged_literal("same", "en")
+                    .unwrap()
+                    .into()]],
+            }
+        );
     }
 }

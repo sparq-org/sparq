@@ -381,3 +381,117 @@ fn selection_count_is_bounded_by_the_product() {
     assert_eq!(selection_count([MAX_SELECTIONS + 1]), over);
     assert_eq!(selection_count([usize::MAX, 2]), over);
 }
+
+// An independent holder can choose the public labels and answer before
+// finalizing the joint challenge. Exercise verification with valid signatures.
+fn signed_views(
+    query: &str,
+    docs: &[&str],
+    result: Answer,
+    hide: bool,
+) -> (QueryRequest, Presentation) {
+    let mut req = QueryRequest {
+        query: query.into(),
+        domain: "urn:verifier".into(),
+        challenge: [91; 32],
+        trusted_issuers: vec![],
+        max_result_size: 12,
+        max_presentation_bytes: 100_000,
+    };
+    let mut commitments = Vec::new();
+    let mut proofs = Vec::new();
+    let mut view = Vec::new();
+    for (issuer, doc) in docs.iter().enumerate() {
+        let key = SecretKey::generate();
+        req.trusted_issuers.push(IssuerKey {
+            issuer: format!("urn:i{issuer}"),
+            verification_method: format!("urn:k{issuer}"),
+            key: key.public_key(),
+        });
+        let text = format!("<urn:root> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+             <urn:root> <https://www.w3.org/2018/credentials#issuer> <urn:i{issuer}> .\n{doc}");
+        let signed = issue(&key, &text).unwrap();
+        let graph = View {
+            issuer,
+            statements: signed
+                .facts
+                .iter()
+                .cloned()
+                .map(|mut fact| {
+                    if hide && !rdf::required(&fact) {
+                        fact[0] = Term::BlankNode(BlankNode::default());
+                    }
+                    Some(fact)
+                })
+                .collect(),
+        };
+        let (init, input) = signed.init(&graph, &mut HashMap::new()).unwrap();
+        frame(&mut commitments, &input);
+        proofs.push(init);
+        view.push(graph);
+    }
+    let p = assemble(&req, view, result, proofs, vec![], commitments).unwrap();
+    (req, p)
+}
+
+#[test]
+fn verifier_recomputes_bags_even_if_the_holder_binds_a_different_answer() {
+    let query = "SELECT ?o { ?s <urn:p> ?o }";
+    let doc = "<urn:s> <urn:p> <urn:o> .";
+    let select = |value: &str, n| Answer::Select {
+        variables: vec!["o".into()],
+        rows: vec![vec![iri_term(value)]; n],
+    };
+    for answer in [select("urn:other", 1), select("urn:o", 2)] {
+        let (req, p) = signed_views(query, &[doc], answer, true);
+        assert_eq!(verify(&req, &p), Err(Error::WrongAnswer));
+    }
+    // A shared ground triple is one fact in the union, even if the
+    // presentations use different placeholders for the subject.
+    let (req, p) = signed_views(query, &[doc, doc], select("urn:o", 2), true);
+    assert_eq!(verify(&req, &p), Err(Error::ResultNotProvable));
+    let (req, p) = signed_views(
+        "SELECT DISTINCT ?o { ?s <urn:p> ?o }",
+        &[doc, doc],
+        select("urn:o", 1),
+        true,
+    );
+    assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    let (req, p) = signed_views(
+        "SELECT ?s { ?s <urn:p> ?o }",
+        &[doc],
+        Answer::Select {
+            variables: vec!["s".into()],
+            rows: vec![vec![iri_term("urn:s")]],
+        },
+        true,
+    );
+    assert_eq!(verify(&req, &p), Err(Error::WrongAnswer));
+}
+
+#[test]
+fn check_result_requires_the_requested_columns_form_and_row_budget() {
+    let plan = Plan::parse("SELECT ?o { ?s <urn:p> ?o }").unwrap();
+    let select = |name: &str, rows| Answer::Select {
+        variables: vec![name.into()],
+        rows,
+    };
+    let row = vec![iri_term("urn:o")];
+    let answer = select("o", vec![row.clone()]);
+    assert_eq!(plan.check_result(&answer, 1), Ok(()));
+    assert_eq!(plan.check_result(&answer, 0), Err(Error::Capacity));
+    for bad in [select("s", vec![row]), Answer::Ask(true)] {
+        assert_eq!(plan.check_result(&bad, 1), Err(Error::WrongAnswer));
+    }
+    assert_eq!(
+        declaration().admit_answer(&select("o", vec![])),
+        Err(Error::NoSolutions)
+    );
+    for bad in [
+        select("o", vec![vec![]]),
+        select("o", vec![vec![BlankNode::default().into()]]),
+        select("?", vec![vec![iri_term("urn:value")]]),
+    ] {
+        assert_eq!(declaration().admit_answer(&bad), Err(Error::WrongAnswer));
+    }
+}

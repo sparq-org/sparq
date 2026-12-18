@@ -24,6 +24,10 @@ fn refusal(error: Error) -> Rejection {
     }
 }
 
+pub(super) fn admit(query: &str) -> Outcome<()> {
+    sparq_zkrdf::declaration().admit(query).map_err(refusal)
+}
+
 fn inner(req: &Request, digest: Digest) -> QueryRequest {
     // The RDF request is a set. Give the view's issuer indices a stable order.
     let issuers: BTreeMap<_, _> = req

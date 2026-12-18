@@ -54,12 +54,26 @@ fn licence_has_a_fixed_layout_and_one_extra_claim_in_the_flag_variant() {
 }
 
 #[test]
-fn disclosure_methods_and_zkrdf_admit_only_the_true_asks() {
+fn selective_asks_and_masked_projections() {
     let authority = Authority::generate();
     let ask = Ok(Answer::Ask(true));
     for m in [Method::EcdsaSd, Method::Bbs, Method::ZkRdf] {
         for id in ["age", "flag", "flag-open"] {
             assert_eq!(outcome(&authority, m, id), ask, "{} {id}", m.name());
+        }
+        if m == Method::ZkRdf {
+            for id in ["export-select", "name"] {
+                assert_eq!(
+                    outcome(&authority, m, id),
+                    outcome(&authority, Method::Full, id),
+                    "{id}"
+                );
+            }
+            assert_eq!(
+                outcome(&authority, m, "export-construct"),
+                Err(Rejection::UnsupportedQuery)
+            );
+            continue;
         }
         for (id, refusal) in [
             ("export-select", Rejection::RequiresCompleteDataset),

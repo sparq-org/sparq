@@ -1,8 +1,8 @@
 //! Parse once, expose every BGP binding to trace the contributing facts,
-//! then apply FILTER to establish a positive ASK. On the verifier
+//! then apply FILTER and the requested projection. On the verifier
 //! side a hidden FILTER is a lookup in the verified range relation.
 use crate::range::{Bounds, Kind};
-use crate::{Answer, Error, Fact, Result};
+use crate::{Answer, Error, Fact, Result, View};
 use oxrdf::{vocab::xsd, BlankNode, Literal, Term, Variable};
 use oxsdatatypes::Date;
 use spargebra::algebra::{Expression as Expr, GraphPattern as Pattern};
@@ -107,7 +107,16 @@ fn filters(expr: &Expr, ranges: &mut BTreeMap<Variable, Bounds>) -> Result<()> {
     Ok(())
 }
 
+enum Form {
+    Ask,
+    Select {
+        variables: Vec<Variable>,
+        distinct: bool,
+    },
+}
+
 pub(crate) struct Plan {
+    form: Form,
     bgp: PreparedQuery,
     patterns: Vec<[TermPattern; 3]>,
     pub ranges: BTreeMap<Variable, Bounds>,
@@ -118,24 +127,47 @@ impl Plan {
         let (query, versions) = SparqlParser::new()
             .parse_query_with_versions(text)
             .map_err(|_| Error::UnsupportedQuery)?;
-        let Query::Ask {
-            dataset: None,
-            mut pattern,
-            ..
-        } = query
-        else {
-            return Err(Error::UnsupportedQuery);
+        let (form, mut pattern) = match query {
+            Query::Ask {
+                dataset: None,
+                pattern,
+                ..
+            } => {
+                // Strip just the implicit ASK projection, never a subquery.
+                let inner = match pattern {
+                    Pattern::Project { inner, .. } => *inner,
+                    other => other,
+                };
+                (Form::Ask, inner)
+            }
+            Query::Select {
+                dataset: None,
+                pattern,
+                ..
+            } => {
+                let (distinct, pattern) = match pattern {
+                    Pattern::Distinct { inner } => (true, *inner),
+                    other => (false, other),
+                };
+                let Pattern::Project { variables, inner } = pattern else {
+                    return Err(Error::UnsupportedQuery);
+                };
+                (
+                    Form::Select {
+                        variables,
+                        distinct,
+                    },
+                    *inner,
+                )
+            }
+            _ => return Err(Error::UnsupportedQuery),
         };
-        // The parser wraps ASK in the implicit projection of all variables.
-        if let Pattern::Project { inner, .. } = pattern {
-            pattern = *inner;
-        }
         let mut ranges = BTreeMap::new();
         while let Pattern::Filter { expr, inner } = pattern {
             filters(&expr, &mut ranges)?;
             pattern = *inner;
         }
-        let triples = match pattern {
+        let mut triples = match pattern {
             Pattern::Bgp { patterns } if !patterns.is_empty() => patterns,
             Pattern::Minus { .. } => return Err(Error::AbsenceDependent),
             Pattern::Group { .. } => return Err(Error::Aggregate),
@@ -152,16 +184,16 @@ impl Plan {
             _ => return Err(Error::UnsupportedQuery),
         };
         let mut variables = Vec::new();
-        let mut patterns = vec![];
         for triple in &triples {
-            let parts = [
-                triple.subject.clone(),
-                triple.predicate.clone().into(),
-                triple.object.clone(),
-            ];
-            for part in &parts {
+            for part in [
+                &triple.subject,
+                &triple.predicate.clone().into(),
+                &triple.object,
+            ] {
                 match part {
-                    TermPattern::NamedNode(_) | TermPattern::Literal(_) => (),
+                    TermPattern::NamedNode(_)
+                    | TermPattern::Literal(_)
+                    | TermPattern::BlankNode(_) => (),
                     TermPattern::Variable(v) => {
                         if !variables.contains(v) {
                             variables.push(v.clone());
@@ -170,10 +202,36 @@ impl Plan {
                     _ => return Err(Error::UnsupportedQuery),
                 }
             }
-            patterns.push(parts);
         }
-        if ranges.keys().any(|v| !variables.contains(v)) {
+        if ranges.keys().any(|v| !variables.contains(v))
+            || matches!(&form, Form::Select { variables: projected, .. }
+                if projected.iter().any(|v| !variables.contains(v)))
+        {
             return Err(Error::UnsupportedQuery);
+        }
+        // Query blank nodes are existential variables, including the intermediate
+        // nodes of fixed sequences lowered by the parser. Keep them out of SELECT *.
+        let mut anonymous = HashMap::new();
+        let mut patterns = Vec::new();
+        for triple in &mut triples {
+            for part in [&mut triple.subject, &mut triple.object] {
+                if let TermPattern::BlankNode(node) = part {
+                    let var = anonymous.entry(node.clone()).or_insert_with(|| {
+                        let v = (variables.len()..)
+                            .map(|i| Variable::new_unchecked(format!("zkrdf_{i}")))
+                            .find(|v| !variables.contains(v))
+                            .expect("finite variable list");
+                        variables.push(v.clone());
+                        v
+                    });
+                    *part = TermPattern::Variable(var.clone());
+                }
+            }
+            patterns.push([
+                triple.subject.clone(),
+                triple.predicate.clone().into(),
+                triple.object.clone(),
+            ]);
         }
         let bgp = PreparedQuery::from_query_with_versions(
             Query::Select {
@@ -188,6 +246,7 @@ impl Plan {
         )
         .map_err(|_| Error::UnsupportedQuery)?;
         Ok(Self {
+            form,
             bgp,
             patterns,
             ranges,
@@ -199,6 +258,7 @@ impl Plan {
         graph
             .apply_delta(&facts, &[])
             .map_err(|_| Error::Evaluation)?;
+        let signed: HashSet<_> = facts.into_iter().collect();
         let budget = QueryBudget {
             max_rows: Some(100_000),
             ..QueryBudget::unlimited()
@@ -229,17 +289,141 @@ impl Plan {
                 };
             }
             if matches {
+                if !self
+                    .patterns
+                    .iter()
+                    .all(|p| signed.contains(&substitute(p, &row)))
+                {
+                    return Err(Error::Evaluation);
+                }
                 rows.push(row);
             }
+        }
+        // One witness suffices for each DISTINCT answer. Discard the others
+        // before tracing origins, choosing issuers or generating range proofs.
+        if let Form::Select {
+            variables,
+            distinct: true,
+        } = &self.form
+        {
+            let mut keys = HashSet::new();
+            rows.retain(|row| {
+                keys.insert(variables.iter().map(|v| row[v].clone()).collect::<Vec<_>>())
+            });
         }
         Ok(rows)
     }
 
-    pub fn answer(&self, rows: &[Row]) -> Result<Answer> {
-        if rows.is_empty() {
-            return Err(Error::FalseAsk);
+    pub fn check_result(&self, result: &Answer, max_size: usize) -> Result<()> {
+        match (&self.form, result) {
+            (Form::Ask, Answer::Ask(true)) => Ok(()),
+            (
+                Form::Select { variables, .. },
+                Answer::Select {
+                    variables: names,
+                    rows,
+                },
+            ) if variables
+                .iter()
+                .map(Variable::as_str)
+                .eq(names.iter().map(String::as_str)) =>
+            {
+                if rows.len() > max_size {
+                    return Err(Error::Capacity);
+                }
+                Ok(())
+            }
+            _ => Err(Error::WrongAnswer),
         }
-        Ok(Answer::Ask(true))
+    }
+
+    pub fn answer(&self, rows: &[Row], view: Option<&[View]>) -> Result<Answer> {
+        let Form::Select {
+            variables,
+            distinct,
+        } = &self.form
+        else {
+            return if rows.is_empty() {
+                Err(Error::FalseAsk)
+            } else {
+                Ok(Answer::Ask(true))
+            };
+        };
+        if rows.is_empty() {
+            return Err(Error::NoSolutions);
+        }
+        let mut projected = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut cells = Vec::with_capacity(variables.len());
+            for var in variables {
+                let value = row.get(var).ok_or(Error::WrongAnswer)?;
+                if !matches!(value, Term::NamedNode(_) | Term::Literal(_)) {
+                    return Err(Error::WrongAnswer);
+                }
+                cells.push(value.clone());
+            }
+            projected.push(cells);
+        }
+        // The two graphs can enumerate solutions in different orders.
+        projected.sort_by_cached_key(|r| r.iter().map(ToString::to_string).collect::<Vec<_>>());
+        if let Some(view) = view {
+            if !distinct && projected.windows(2).any(|p| p[0] == p[1]) {
+                self.check_multiplicity(rows, view, variables)?;
+            }
+        }
+        Ok(Answer::Select {
+            variables: variables.iter().map(|v| v.as_str().to_owned()).collect(),
+            rows: projected,
+        })
+    }
+
+    // Equal placeholders prove equality. Different labels alone do not prove
+    // inequality. Distinct signed positions in ONE deduplicated credential do,
+    // as do different public terms. Keep only pattern columns whose matches
+    // cannot coalesce when the hidden terms are restored. Their joint key must
+    // still distinguish every solution before projecting a bag.
+    fn check_multiplicity(
+        &self,
+        rows: &[Row],
+        view: &[View],
+        projected: &[Variable],
+    ) -> Result<()> {
+        let mut sources = HashMap::<&Fact, u8>::new();
+        for (index, graph) in view.iter().enumerate() {
+            for fact in graph.statements.iter().flatten() {
+                *sources.entry(fact).or_default() |= 1 << index;
+            }
+        }
+        let mut certified: Vec<_> = projected.iter().collect();
+        for pattern in &self.patterns {
+            let facts: HashSet<_> = rows.iter().map(|row| substitute(pattern, row)).collect();
+            let facts: Vec<_> = facts.into_iter().collect();
+            if facts.iter().enumerate().all(|(i, a)| {
+                facts[..i].iter().all(|b| {
+                    sources[a] & sources[b] != 0
+                        || a.iter().zip(b).any(|(x, y)| {
+                            x != y
+                                && !matches!(x, Term::BlankNode(_))
+                                && !matches!(y, Term::BlankNode(_))
+                        })
+                })
+            }) {
+                for part in pattern {
+                    if let TermPattern::Variable(v) = part {
+                        certified.push(v);
+                    }
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        if rows
+            .iter()
+            .all(|row| seen.insert(certified.iter().map(|&v| &row[v]).collect::<Vec<_>>()))
+        {
+            Ok(())
+        } else {
+            Err(Error::ResultNotProvable)
+        }
     }
 
     // Resolve origins by substituting each full solution into every pattern.
@@ -248,19 +432,27 @@ impl Plan {
         let mut used = HashSet::new();
         let mut visible = HashSet::new();
         for row in rows {
+            if let Form::Select { variables, .. } = &self.form {
+                visible.extend(variables.iter().map(|v| row[v].clone()));
+            }
             for pattern in &self.patterns {
-                let fact = pattern.each_ref().map(|part| match part {
-                    TermPattern::Variable(v) => row[v].clone(),
-                    _ => {
-                        let term = Term::try_from(part.clone()).expect("admitted constant");
-                        visible.insert(term.clone());
-                        term
+                let fact = substitute(pattern, row);
+                for (part, value) in pattern.iter().zip(&fact) {
+                    if !matches!(part, TermPattern::Variable(_)) {
+                        visible.insert(value.clone());
                     }
-                });
+                }
                 visible.insert(fact[1].clone());
                 used.insert(fact);
             }
         }
         (used, visible)
     }
+}
+
+fn substitute(pattern: &[TermPattern; 3], row: &Row) -> Fact {
+    pattern.each_ref().map(|part| match part {
+        TermPattern::Variable(v) => row[v].clone(),
+        _ => Term::try_from(part.clone()).expect("admitted constant"),
+    })
 }

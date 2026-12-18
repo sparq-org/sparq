@@ -14,8 +14,9 @@ uses the BBS byte API with accelerated pairings in its guest build. Its
 Use the unpublished `crates/sparq-zkrdf` path dependency for positive answers over
 a disclosed view. The verifier sees the issuer indices, statement positions,
 predicates, credential types, issuer IRIs, constants, repeated placeholders and
-tested bounds. Only true ASK answers are accepted. Every SELECT is refused,
-including `SELECT DISTINCT … LIMIT`.
+tested bounds. Ask for a true ASK or a nonempty SELECT over a basic graph
+pattern. A contained answer establishes the returned matches. The holder
+can omit other facts and credentials.
 
 Run `cargo run -p sparq-zkrdf --example eligibility` for the
 [two-issuer join](../../crates/sparq-zkrdf/examples/eligibility.rs).
@@ -53,6 +54,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 }
 ```
 
+- Use `Presentation::encode` for native evidence. For a containing JSON envelope
+  use `encode_presentation`, which keeps random digest byte fields at fixed width.
 - Use the verifier's original request and independently trusted public keys.
   Import a compressed G2 key with `bbs::PublicKey::from_bytes`. The method IRI is
   `urn:sparq:vcq:method:zkrdf:v1`, signature mode `disclosed`.
@@ -75,7 +78,14 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   signed N-Triples, and presents the first that proves. A failing choice moves
   to the next. Beyond `MAX_SELECTIONS` choices it returns
   `Error::SelectionLimit`.
-- `prove` returns `Error::ResultNotProvable` when no choice makes the ASK true.
+- For SELECT use bound variables or `*`, optionally with DISTINCT. For example,
+  replace the ASK query above with `SELECT ?s { ?s <urn:age> ?age FILTER (?age >= 18) }`
+  and inspect `Answer::Select { variables, rows }`. This reveals the subject
+  and keeps the age hidden. Column names omit the question mark. Rows sort
+  lexically by N-Triples cells and must fit `max_result_size`. Repeated rows
+  require independently distinguishable matches. A placeholder can never
+  serve as an answer term.
+- `prove` returns `Error::ResultNotProvable` when no choice gives a match.
   It is the specification's `RESULT_NOT_PROVABLE_ERROR`. `FalseAsk` remains
   the refusal of a false ASK answer by `Declaration::admit_answer` and `verify`.
 - Use a single BGP and conjunctive variable-versus-constant FILTERs. The

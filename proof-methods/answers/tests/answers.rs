@@ -339,7 +339,7 @@ fn zkrdf_refuses_empty_results_absence_and_unsupported_patterns() {
     for (query, reason) in [
         (
             "SELECT ?x { ?x <urn:missing> ?y }",
-            Rejection::RequiresCompleteDataset,
+            Rejection::ZkRdf(Error::ResultNotProvable),
         ),
         (
             "ASK { ?s ?p ?o MINUS { ?s <urn:p> ?x } }",
@@ -1260,12 +1260,11 @@ fn result_kind_is_pinned_and_returned_by_the_verifier() {
 }
 
 #[test]
-fn open_world_methods_refuse_select_at_both_protocol_boundaries() {
+fn selective_methods_refuse_select_at_both_protocol_boundaries() {
     let (wallet, keys) = bank();
     for method in [
         &SelectiveDisclosure as &dyn ProofMethod,
         &SelectiveDisclosureBbs,
-        &ZkRdf,
     ] {
         let mut req = request(POSITIVE, &keys, &[method]);
         let mut p = prove(method, &req, &wallet, &options()).unwrap();
@@ -1722,4 +1721,62 @@ fn selective_limits_apply_across_the_whole_frame() {
         wallet.selective.pop();
         prove(&SelectiveDisclosure, &req, &wallet, &options()).unwrap();
     }
+}
+
+#[test]
+fn zkrdf_binds_contained_projection_and_hidden_range_before_consumption() {
+    let (wallet, keys) = bank();
+    let req = request(SELECT, &keys, &[&ZkRdf, &SelectiveDisclosure]);
+    let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
+    assert_eq!(p.result_kind, ResultKind::Contained);
+    assert_eq!(
+        p.result,
+        Answer::Select {
+            variables: vec!["s".into()],
+            rows: vec![vec![Some("<urn:payment:2026-07>".into())]],
+        }
+    );
+    let inner: serde_json::Value = serde_json::from_slice(&proof_bytes(&p)).unwrap();
+    assert!(!inner["view"].to_string().contains("\"1310\""));
+    assert_eq!(inner["ranges"].as_array().unwrap().len(), 1);
+    let again = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
+    assert_eq!(proof_bytes(&p).len(), proof_bytes(&again).len());
+    assert_eq!(p.encode().len(), again.encode().len());
+    let mut changed = p.clone();
+    changed.commitment = [0; 32];
+    let zero_bytes = changed.encode().len();
+    changed.commitment = [255; 32];
+    assert_eq!(zero_bytes, changed.encode().len());
+    assert_ne!(p.commitment, again.commitment);
+    let store = Store::default();
+    let v = verifier(&store);
+    for cell in [Some("<urn:other>".into()), None] {
+        let mut bad = p.clone();
+        let Answer::Select { rows, .. } = &mut bad.result else {
+            unreachable!()
+        };
+        rows[0][0] = cell;
+        assert!(verify(&ZkRdf, &req, &bad.encode(), &v).is_err());
+    }
+    let mut bad = p.clone();
+    bad.result_kind = ResultKind::Exact;
+    assert_eq!(
+        verify(&ZkRdf, &req, &bad.encode(), &v),
+        Err(Rejection::ResultForm)
+    );
+    let mut bad = p.clone();
+    edit_proof(&mut bad, |proof| proof["ranges"] = serde_json::json!([]));
+    assert_eq!(
+        verify(&ZkRdf, &req, &bad.encode(), &v),
+        Err(Rejection::InvalidProof)
+    );
+    assert_eq!(verify(&ZkRdf, &req, &p.encode(), &v), Ok(p.clone()));
+    assert_eq!(
+        verify(&ZkRdf, &req, &p.encode(), &v),
+        Err(Rejection::Replay)
+    );
+    assert_eq!(
+        prove(&SelectiveDisclosure, &req, &wallet, &options()),
+        Err(Rejection::RequiresCompleteDataset)
+    );
 }

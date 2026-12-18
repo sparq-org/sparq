@@ -76,12 +76,10 @@ fn full_disclosure_admits_ask_and_select_over_four_credentials() {
 }
 
 #[test]
-fn open_world_methods_admit_only_true_positive_asks() {
+fn only_masked_views_admit_the_contained_projection() {
     for method in [Method::EcdsaSd, Method::Bbs, Method::ZkRdf] {
-        assert_eq!(
-            outcome(method, "Q2", 1),
-            Some(Rejection::RequiresCompleteDataset)
-        );
+        let expected = (method != Method::ZkRdf).then_some(Rejection::RequiresCompleteDataset);
+        assert_eq!(outcome(method, "Q2", 1), expected);
         assert_eq!(outcome(method, "Q3", 1), Some(Rejection::UnsupportedQuery));
         assert_eq!(outcome(method, "Q2-ask", 4), None, "{method:?}");
         assert_eq!(outcome(method, "Q4-ask-int", 1), None, "{method:?}");

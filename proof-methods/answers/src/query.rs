@@ -23,9 +23,20 @@ pub(crate) fn check(
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
     let query = parse(&req.query)?;
-    let pattern = admitted_pattern(method, &query)?;
     let mut patterns = Vec::new();
-    collect(pattern, method, &mut patterns)?;
+    // Only the pinned masked-view backend can prove a contained projection.
+    // Its native allowlist also runs inside the proof and verification calls.
+    let pattern = if method == &ZkRdf.declaration() {
+        zkrdf::admit(&req.query)?;
+        match &query {
+            Query::Ask { pattern, .. } | Query::Select { pattern, .. } => pattern,
+            _ => return Err(Rejection::UnsupportedQuery),
+        }
+    } else {
+        let pattern = admitted_pattern(method, &query)?;
+        collect(pattern, method, &mut patterns)?;
+        pattern
+    };
     if let Some(answer) = result {
         match (&query, answer) {
             (Query::Ask { .. }, Answer::Ask(value)) => {
@@ -36,6 +47,11 @@ pub(crate) fn check(
             (Query::Select { .. }, Answer::Select { variables, rows }) => {
                 if rows.len() > req.max_result_size as usize {
                     return Err(Rejection::ResultSize);
+                }
+                if method.disclosure == Disclosure::MaskedStatements
+                    && (rows.is_empty() || rows.iter().flatten().any(Option::is_none))
+                {
+                    return Err(Rejection::ResultForm);
                 }
                 let inner = match pattern {
                     G::Distinct { inner } => inner.as_ref(),

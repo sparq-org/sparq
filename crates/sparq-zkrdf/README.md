@@ -16,14 +16,10 @@ cargo run -p sparq-zkrdf --example eligibility
 cargo test -p sparq-zkrdf
 ```
 
-The example joins two issuers' statements and checks a hidden age. It prints the
-verifier's view with blank nodes for the person and age, then the ASK result.
-
-For a multi-method request, use the detached
-[`sparq_zk_answers::ZkRdf` adapter](../../proof-methods/answers/README.md#zkrdf).
-Its common verifier checks the audience, validity window and method pins and
-consumes the original challenge across methods. The adapter uses the outer
-request digest as the challenge for this crate's standalone proof.
+The example joins issuers' statements and checks a hidden age. The detached
+[`ZkRdf` adapter](../../proof-methods/answers/README.md#zkrdf) also checks the
+audience, validity window and method pins, consumes challenges across methods
+and uses the outer request digest as the challenge for the standalone proof.
 
 ## ✨ Features
 
@@ -33,40 +29,42 @@ request digest as the challenge for this crate's standalone proof.
 - `issue` accepts one ground N-Triples graph per credential. Canonicalization here
   means parsed terms, one N-Triples line per statement, sorted and deduplicated.
   Source blank nodes, named graphs and triple terms are outside this profile.
-- `prove` runs a basic graph pattern on the union of the graphs. It traces each
-  successful binding to its statements. It adds the credential type and issuer for
-  each contributing view, reveals predicates, constants and type and issuer objects,
-  and assigns a fresh shared blank node to each remaining term. If a term
-  must be visible anywhere, it stays visible throughout the view.
-- `verify` checks the issuer proofs, equalities and ranges, then evaluates the BGP
-  with `sparq-engine`. It tests visible bounds directly and joins hidden operands
-  against verified (placeholder, filter variable) pairs. A successful call
-  returns `ResultKind::Contained` after checking the presentation's `result_kind`
-  and confirming `Answer::Ask(true)` over the view.
+- `prove` traces bindings to signed statements in the union. It shows each
+  contributing credential's type and issuer, projected terms, predicates,
+  constants and type and issuer objects. Other terms share fresh placeholders
+  across the view. A term visible anywhere stays visible throughout.
+- `verify` checks issuer proofs, equalities and ranges. It recomputes the
+  result over the view with `sparq-engine`, testing visible values directly
+  and hidden operands against verified placeholder and variable pairs.
 
 ### Query and answer limits
 
-This **open-world** method accepts only positive ASK queries that evaluate to
-true. It refuses every SELECT, including `SELECT DISTINCT … LIMIT`. A holder
-can omit facts and credentials, so a refusal cannot establish absence.
+This **open-world** method accepts true ASK and nonempty SELECT results.
+A holder can omit facts and credentials. A verified result establishes the
+returned matches only. Neither completeness nor absence follows.
 
-The holder and verifier allow one to four contributing credentials, at most
-one per authorized issuer IRI across all keys. Unused wallet entries do not
-count. `prove` tries one credential per issuer in issuer IRI order, then by
-hash of the signed N-Triples. It presents the first combination that proves
-the ASK. More than `MAX_SELECTIONS` combinations yield `Error::SelectionLimit`.
-If no combination makes the ASK true, `prove` returns `Error::ResultNotProvable`,
-the specification's `RESULT_NOT_PROVABLE_ERROR`.
+SELECT supports bound variables, `*` and DISTINCT. It reveals projected RDF
+terms in query column order. The wire order sorts rows by their N-Triples
+cells and preserves duplicate solutions unless DISTINCT is requested.
+Different placeholders alone cannot establish multiplicity. Repeated rows
+need distinguishable matches through visible terms or distinct statements
+of the same deduplicated credential. Otherwise the method refuses the bag.
+`max_result_size` limits the returned rows after projection.
+
+Use at most one credential per authorized issuer IRI across keys. Only
+contributing credentials count toward the view limit. `prove` tries issuer IRI
+then signed N-Triples hash order. Exceeding `MAX_SELECTIONS` yields
+`Error::SelectionLimit`. No match yields `Error::ResultNotProvable`.
 
 Use one nonempty basic graph pattern with variable joins. Optional conjunctive FILTERs
 compare a variable with an integer or date constant using `<`, `<=`, `=`, `>=` or `>`.
 Integers use canonical signed 64-bit decimal lexical forms. Dates use valid
 timezone-free `YYYY-MM-DD` in years 0001 through 9999, encoded as days from 1970-01-01.
-Each credential holds at most 256 statements. Evaluation sets an engine working
-row budget of 100000. SELECT, false ASK, MINUS, NOT EXISTS, aggregates,
-expressions in projection, OPTIONAL, UNION, GRAPH, paths, SERVICE, FROM, subqueries,
-query blank nodes, solution modifiers and other comparisons
-are outside the fragment. Admission operates on parsed algebra.
+Query blank nodes are existential variables. Fixed
+sequences and inverses lowered to triple patterns by the parser are BGPs.
+False ASK, MINUS, NOT EXISTS, aggregates, projection expressions, OPTIONAL,
+UNION, GRAPH, remaining path operators, SERVICE, FROM, subqueries, ordering,
+slicing and other comparisons are outside the fragment.
 
 ### Evidence and trust
 

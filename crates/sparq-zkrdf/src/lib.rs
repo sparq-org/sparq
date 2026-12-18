@@ -21,7 +21,7 @@ pub enum Error {
     Capacity,
     Evaluation,
     WrongAnswer,
-    /// No choice of the holder's credentials makes the ASK true, as `prove`
+    /// No choice of the holder's credentials establishes a positive result, as `prove`
     /// reports it. The specification names this `RESULT_NOT_PROVABLE_ERROR`
     /// (Choose Selection). [`Error::FalseAsk`] stays the refusal of a false ASK
     /// answer by the declaration and the verifier.
@@ -101,7 +101,7 @@ pub fn declaration() -> Declaration {
 }
 
 impl Declaration {
-    /// Admit a positive ASK query for a contained result.
+    /// Admit a query for a contained result.
     pub fn admit(&self, query: &str) -> Result<()> {
         if self.method != iri() || self.result_kind != ResultKind::Contained {
             return Err(Error::UnsupportedQuery);
@@ -111,14 +111,31 @@ impl Declaration {
 
     /// Positive evidence cannot attest to the absence of solutions.
     pub fn admit_answer(&self, result: &Answer) -> Result<()> {
+        if self.method != iri() || self.result_kind != ResultKind::Contained {
+            return Err(Error::WrongAnswer);
+        }
         match result {
             Answer::Ask(false) => Err(Error::FalseAsk),
-            Answer::Ask(true)
-                if self.method == iri() && self.result_kind == ResultKind::Contained =>
-            {
+            Answer::Ask(true) => Ok(()),
+            Answer::Select { variables, rows } => {
+                if rows.is_empty() {
+                    return Err(Error::NoSolutions);
+                }
+                let mut seen = HashSet::new();
+                if variables
+                    .iter()
+                    .any(|v| Variable::new(v.as_str()).is_err() || !seen.insert(v))
+                    || rows.iter().any(|row| {
+                        row.len() != variables.len()
+                            || row
+                                .iter()
+                                .any(|t| !matches!(t, Term::NamedNode(_) | Term::Literal(_)))
+                    })
+                {
+                    return Err(Error::WrongAnswer);
+                }
                 Ok(())
             }
-            _ => Err(Error::WrongAnswer),
         }
     }
 }
@@ -223,8 +240,29 @@ impl Presentation {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(self).map_err(|_| Error::InvalidProof)
+        encode_presentation(self).map_err(|_| Error::InvalidProof)
     }
+}
+
+/// Serialize a zkRDF presentation or its enclosing protocol envelope.
+/// Write digest bytes in fixed-width JSON number fields so random bytes
+/// cannot change the wire size. Transcript hashing uses compact JSON.
+pub fn encode_presentation(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    struct FixedBytes;
+    impl serde_json::ser::Formatter for FixedBytes {
+        fn write_u8<W: std::io::Write + ?Sized>(
+            &mut self,
+            out: &mut W,
+            value: u8,
+        ) -> std::io::Result<()> {
+            write!(out, "{value:3}")
+        }
+    }
+    let mut bytes = Vec::new();
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut bytes, FixedBytes,
+    ))?;
+    Ok(bytes)
 }
 
 fn digest(value: impl Serialize) -> Result<[u8; 32]> {
@@ -304,16 +342,16 @@ fn conflicts<'a>(
         .collect()
 }
 
-/// Include the facts supporting the ASK and the root metadata of each contributing credential.
+/// Include the facts supporting the answer and the root metadata of each contributing credential.
 ///
 /// A view holds at most one credential per issuer IRI. Only contributing
 /// credentials count: when those of the whole wallet have distinct issuer IRIs,
 /// `prove` presents them. Otherwise it keeps one contributing credential of
 /// each such issuer and tries the choices in order of issuer IRI and then of
 /// the hash of the signed N-Triples, at most [`MAX_SELECTIONS`] of them. It
-/// presents the first choice under which the ASK holds with one credential per
+/// presents the first choice yielding a positive result with one credential per
 /// issuer IRI and the proof succeeds. A choice that fails moves to the next.
-/// When none makes the ASK true, it returns [`Error::ResultNotProvable`].
+/// When no choice establishes a result, it returns [`Error::ResultNotProvable`].
 pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Presentation> {
     let plan = request.plan()?;
     let wallet: Vec<_> = credentials.iter().collect();
@@ -383,13 +421,26 @@ fn selection_count(sizes: impl IntoIterator<Item = usize>) -> Result<usize> {
         })
 }
 
+fn fresh_placeholder(labels: &mut HashSet<BlankNode>) -> BlankNode {
+    use rand_core::{OsRng, RngCore};
+    loop {
+        let mut nonce = [0; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let node = BlankNode::new_unchecked(format!("{:032x}", u128::from_be_bytes(nonce)));
+        if labels.insert(node.clone()) {
+            return node;
+        }
+    }
+}
+
 fn build(
     request: &QueryRequest,
     plan: &Plan,
     credentials: Vec<&Credential>,
     rows: Vec<Row>,
 ) -> Result<Presentation> {
-    let result = plan.answer(&rows)?;
+    let result = plan.answer(&rows, None)?;
+    plan.check_result(&result, request.max_result_size)?;
     let (mut used, mut visible) = plan.origins(&rows);
     // Select credentials before adding mandatory statements. A shared root
     // fact still needs its own signed position in each contributing view.
@@ -423,6 +474,7 @@ fn build(
         selected.push((credential, issuer, filled));
     }
     let mut placeholders = HashMap::<Term, BlankNode>::new();
+    let mut labels = HashSet::new();
     let mut masks = HashMap::new();
     let mut view = vec![];
     let mut pending = vec![];
@@ -438,7 +490,12 @@ fn build(
                         if visible.contains(term) {
                             term.clone()
                         } else {
-                            Term::BlankNode(placeholders.entry(term.clone()).or_default().clone())
+                            Term::BlankNode(
+                                placeholders
+                                    .entry(term.clone())
+                                    .or_insert_with(|| fresh_placeholder(&mut labels))
+                                    .clone(),
+                            )
                         }
                     })
                 })
@@ -514,7 +571,7 @@ fn assemble(
     Ok(presentation)
 }
 
-/// Check every credential against the verifier's key table and require a true ASK.
+/// Check every credential against the verifier's key table and recompute the contained result.
 pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<ResultKind> {
     let p = presentation;
     check_view_count(p.view.len())?;
@@ -523,6 +580,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
         return Err(Error::Capacity);
     }
     declaration().admit_answer(&p.result)?;
+    plan.check_result(&p.result, request.max_result_size)?;
     if p.result_kind != declaration().result_kind {
         return Err(Error::WrongAnswer);
     }
@@ -586,7 +644,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
         .flat_map(|g| g.statements.iter().flatten().cloned())
         .collect();
     let rows = plan.evaluate(facts, &claims)?;
-    if plan.answer(&rows)? != p.result {
+    if plan.answer(&rows, Some(&p.view))? != p.result {
         return Err(Error::WrongAnswer);
     }
     Ok(p.result_kind)

@@ -105,8 +105,8 @@ several suites. The local JSON presentation identifies the selected pair with
 the result kind to each offer. Regenerate earlier requests and presentations.
 Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
 disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
-dataset except that every ECDSA SD adapter, selective disclosure and zkRDF return `ResultKind::Contained` for a
-positive ASK. The JSON values are `exact` and `contained`.
+dataset except that every ECDSA SD adapter, selective disclosure and zkRDF
+return `ResultKind::Contained`. The JSON values are `exact` and `contained`.
 
 To enable receipts, build the local helper with the
 [guest toolchain](../../zk/sparql-evaluator/README.md). Set `RISC0_SERVER_PATH`
@@ -228,6 +228,8 @@ compares the verified result and view commitment with the envelope.
 The method supports positive basic graph patterns over the default graph,
 including hidden joins and integer or date bounds. The verifier learns statement
 positions, issuer indices, predicates, visible terms, equality patterns and bounds.
-Only a true ASK is accepted. Every SELECT is refused. The commitment
+A true ASK or nonempty SELECT establishes contained matches. SELECT reveals
+the projected terms and supports DISTINCT. Repeated rows require evidence
+for their multiplicity. The commitment
 covers only the holder-selected view, including its fresh
 placeholders. `Options::salt` has no effect on it.

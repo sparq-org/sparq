@@ -174,7 +174,13 @@ pub struct AnswerPresentation {
 
 impl AnswerPresentation {
     pub fn encode(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("serializable answer")
+        // The outer commitment is randomized along with the masked view.
+        if self.method == sparq_zkrdf::iri() {
+            sparq_zkrdf::encode_presentation(self)
+        } else {
+            serde_json::to_vec(self)
+        }
+        .expect("serializable answer")
     }
 
     fn check_result(&self, commitment: Digest, result: Answer) -> Outcome<()> {

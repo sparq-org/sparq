@@ -71,9 +71,9 @@ fn exchange(
 The request digest binds each offer's `result_kind`. Regenerate earlier requests
 and presentations. Full disclosure, circuit and V5 methods return
 `ResultKind::Exact` for the chosen dataset except under ECDSA SD. All
-ECDSA SD methods, selective disclosure and zkRDF
-return `ResultKind::Contained` with `Answer::Ask(true)`. They refuse all SELECT
-queries, including `SELECT DISTINCT` with `LIMIT`.
+ECDSA SD methods, selective disclosure and zkRDF return
+`ResultKind::Contained`. The selective disclosure and ECDSA SD methods
+accept only true ASK answers. zkRDF also accepts nonempty SELECT results.
 
 Resolve the adapter and its verification key or image ID from local policy.
 Pass the original presentation bytes to `verify`. Configure the verifier's clock,
@@ -207,5 +207,7 @@ specification's `RESULT_NOT_PROVABLE_ERROR`. Treat each refusal as a failure
 to establish the answer.
 
 `ZkRdf` accepts one basic graph pattern with optional integer or date bounds.
-The verifier sees the masked statements and tested bounds. The lender demo's
+Use a true ASK or SELECT bound variables or `*`, optionally with DISTINCT.
+The verifier sees projected RDF terms, masked statements and tested bounds.
+Read `Answer::Select { variables, rows }` as contained matches. The lender demo's
 positive ASK hides the amount.
