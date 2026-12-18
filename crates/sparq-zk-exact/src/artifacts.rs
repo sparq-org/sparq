@@ -312,7 +312,8 @@ impl HolderCache {
             self.0.push(entry);
             return Ok(approved);
         }
-        let Setup(artifact, shape) = Setup::decode(bytes)?;
+        let Setup(artifact, shape) = Setup::decode_with_pin(bytes, Some(pin))?;
+        // Check the independently decoded key even after the prefix match.
         if vk_digest(&artifact.pk.vk) != pin {
             return Err(Error::Key);
         }
@@ -425,6 +426,9 @@ impl Setup {
         bytes
     }
     fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        Self::decode_with_pin(bytes, None)
+    }
+    fn decode_with_pin(bytes: &[u8], pin: Option<Digest>) -> crate::Result<Self> {
         let &[slots, holder @ 0..=1, flags @ 0..=127, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
@@ -464,6 +468,15 @@ impl Setup {
             linkable: flags & 2 != 0,
         }
         .check()?;
+        // Every accepted body round-trips to its canonical bytes, starting
+        // with the compressed verifier key. A mismatch can therefore reject
+        // a cache miss before any point recovery. A match grants no trust.
+        if let Some(expected) = pin {
+            let (vk, _) = decode::split_vk(rest)?;
+            if Digest::from(Sha256::digest(vk)) != expected {
+                return Err(Error::Key);
+            }
+        }
         let setup = Self(Artifact::decode(rest)?, shape);
         if setup.header() != bytes[..bytes.len() - rest.len()] {
             return Err(Error::Key);
@@ -1058,7 +1071,14 @@ mod tests {
         assert!(lru.prefetch(pin, &other.encode()).is_err());
         let third = Setup::generate().unwrap();
         let third_pin = third.verifier().unwrap().digest();
-        lru.prefetch(third_pin, &third.encode()).unwrap();
+        let third_bytes = third.encode();
+        let before = lru.0.iter().map(|(d, _)| *d).collect::<Vec<_>>();
+        decode::BODY_DECODES.set(0);
+        assert!(matches!(lru.prefetch(pin, &third_bytes), Err(Error::Key)));
+        assert_eq!(decode::BODY_DECODES.get(), 0);
+        assert!(lru.0.iter().map(|(d, _)| *d).eq(before));
+        lru.prefetch(third_pin, &third_bytes).unwrap();
+        assert_eq!(decode::BODY_DECODES.get(), 1);
         assert!(!lru.evict(other_pin));
         assert!(lru.evict(third_pin));
         assert!(lru.evict(pin));

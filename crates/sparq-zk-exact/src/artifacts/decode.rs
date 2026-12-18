@@ -49,6 +49,13 @@ fn take<'a>(input: &mut &'a [u8], size: usize) -> crate::Result<&'a [u8]> {
     Ok(bytes)
 }
 
+// The constant and the single statement input have one IC point each.
+// The prefix length is independent of the encoded vector length.
+pub(super) fn split_vk(bytes: &[u8]) -> crate::Result<(&[u8], &[u8])> {
+    let size = VerifyingKey::<Bn254>::default().compressed_size() + 2 * G1_BYTES;
+    bytes.split_at_checked(size).ok_or(Error::Key)
+}
+
 fn vector<'a>(input: &mut &'a [u8], width: usize) -> crate::Result<&'a [u8]> {
     let len = usize::try_from(read::<u64>(input)?).map_err(|_| Error::Key)?;
     take(input, len.checked_mul(width).ok_or(Error::Key)?)
@@ -91,15 +98,19 @@ fn g2(bytes: &[u8]) -> crate::Result<Vec<G2Affine>> {
     Ok(points)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BODY_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Artifact {
     pub(super) fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        #[cfg(test)]
+        BODY_DECODES.set(BODY_DECODES.get() + 1);
         if bytes.len() > MAX_ARTIFACT {
             return Err(Error::Capacity);
         }
-        let mut input = bytes;
-        // The constant and the single statement input have one IC point each.
-        let size = VerifyingKey::<Bn254>::default().compressed_size() + 2 * G1_BYTES;
-        let mut vk_bytes = take(&mut input, size)?;
+        let (mut vk_bytes, mut input) = split_vk(bytes)?;
         let vk = read(&mut vk_bytes)?;
         if !vk_bytes.is_empty() {
             return Err(Error::Key);

@@ -556,19 +556,80 @@ fn first_request_checks_local_matrices_before_selection() {
     assert!(owner.verify(&other, &first).is_err());
 }
 
-#[test]
-fn exchange_and_layout() {
-    use service::{AcceptOnce, StoredRequest};
-    struct Once(std::sync::Mutex<bool>);
-    impl AcceptOnce for Once {
-        fn accept_once(&self, _: Digest, _: u64, _: u64) -> Result<()> {
-            if std::mem::replace(&mut *self.0.lock().unwrap(), true) {
-                Err(Error::Replay)
-            } else {
-                Ok(())
-            }
+struct Once(std::sync::Mutex<bool>);
+impl service::AcceptOnce for Once {
+    fn accept_once(&self, _: Digest, _: u64, _: u64) -> Result<()> {
+        if std::mem::replace(&mut *self.0.lock().unwrap(), true) {
+            Err(Error::Replay)
+        } else {
+            Ok(())
         }
     }
+}
+
+#[test]
+fn canonical_json_construct_round_trip() {
+    use service::StoredRequest;
+    let mut r = req(
+        r#"CONSTRUCT { <urn:item> :cost ?v . <urn:item> :title "pay"@en }
+           WHERE { ?s :amount ?v }"#,
+        1,
+    );
+    let credential = payments(1, 1);
+    let wallet = [Imported::import(&credential).unwrap()];
+    let graph = sparq_core::Graph::load_str(&credential.document, "ntriples").unwrap();
+    let relation = evaluate(&r, &[&wallet[0]]);
+    compare(&r, &graph, &relation);
+
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let stored = StoredRequest::create(r.clone(), &owner, [9; 32]).unwrap();
+    StoredRequest::check_profile(stored.bytes()).unwrap();
+    let key = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let local = StoredRequest::read(stored.bytes(), r.issuers.clone(), &key).unwrap();
+    let wire = local
+        .present(&key, &r.domain, &wallet, Clock::new(4).slot(), |_| Some(0))
+        .unwrap();
+    let text = std::str::from_utf8(&wire).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    let once = Once(Default::default());
+    // Swap only nested keys. The RDF graph, proof and parsed JSON are
+    // identical, but a noncanonical presentation must not consume the session.
+    for (sorted, swapped) in [
+        (
+            r#"{"@type":"http://www.w3.org/2001/XMLSchema#decimal","@value":"1250.00"}"#,
+            r#"{"@value":"1250.00","@type":"http://www.w3.org/2001/XMLSchema#decimal"}"#,
+        ),
+        (
+            r#"{"@language":"en","@value":"pay"}"#,
+            r#"{"@value":"pay","@language":"en"}"#,
+        ),
+    ] {
+        assert_eq!(text.matches(sorted).count(), 1);
+        let bad = text.replacen(sorted, swapped, 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&bad).unwrap(),
+            parsed
+        );
+        assert_eq!(
+            stored.verify(&owner, bad.as_bytes(), &r.domain, &once),
+            Err(Error::Encoding)
+        );
+    }
+    let accepted = stored.verify(&owner, &wire, &r.domain, &once).unwrap();
+    assert_eq!(accepted.graph, relation.statement.release.graph);
+    assert_eq!(
+        stored.verify(&owner, &wire, &r.domain, &once),
+        Err(Error::Replay)
+    );
+}
+
+#[test]
+fn exchange_and_layout() {
+    use service::StoredRequest;
     let cases = [
         (B, vec![1, 0]),
         (C, vec![7, 7]),

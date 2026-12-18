@@ -31,6 +31,86 @@ fn public_body() -> Artifact {
     }
 }
 
+#[test]
+fn cold_pin_mismatch_stops_before_point_decoding() {
+    let query = "ASK { ?s <urn:payments:amount> ?v }";
+    let program =
+        crate::plan::Program::compile(query, 1, 1, Shape::BASE.schema, &mut Default::default())
+            .unwrap();
+    let setup = Setup(
+        public_body(),
+        Shape {
+            program: Some(Arc::new(program)),
+            ..Shape::BASE
+        },
+    );
+    let mut bytes = setup.encode();
+    let start = 7 + query.len();
+    let vk = encode(&setup.0.pk.vk);
+    let pin = vk_digest(&setup.0.pk.vk);
+    assert_eq!(decode::split_vk(&bytes[start..]).unwrap().0, vk);
+    let mut cache = HolderCache::default();
+    decode::BODY_DECODES.set(0);
+    for i in 0..pin.len() {
+        let mut wrong = pin;
+        wrong[i] ^= 1;
+        assert!(matches!(cache.prefetch(wrong, &bytes), Err(Error::Key)));
+    }
+    for i in start..start + vk.len() {
+        assert!(matches!(cache.prefetch(pin, &bytes[..i]), Err(Error::Key)));
+        bytes[i] ^= 1;
+        assert!(matches!(cache.prefetch(pin, &bytes), Err(Error::Key)));
+        bytes[i] ^= 1;
+    }
+    assert_eq!(decode::BODY_DECODES.get(), 0);
+    assert!(cache.0.is_empty());
+
+    // Malformed program errors still take precedence over a stale pin.
+    bytes[7] = b'!';
+    assert!(matches!(
+        cache.prefetch([0; 32], &bytes),
+        Err(Error::UnsupportedQuery)
+    ));
+    bytes[7] = b'A';
+
+    // The original verifier key begins after the whole program header.
+    let decoded = Setup::decode_with_pin(&bytes, Some(pin)).unwrap();
+    assert_eq!(decoded.encode(), bytes);
+    assert_eq!(decode::BODY_DECODES.get(), 1);
+}
+
+#[test]
+fn matching_pin_still_requires_the_complete_body_and_local_shape() {
+    let setup = Setup(public_body(), Shape::BASE);
+    let mut bytes = setup.encode();
+    let pin = vk_digest(&setup.0.pk.vk);
+    let mut cache = HolderCache::default();
+    decode::BODY_DECODES.set(0);
+
+    // An intact prefix cannot authenticate the rest of the setup.
+    bytes.push(0);
+    assert!(matches!(cache.prefetch(pin, &bytes), Err(Error::Key)));
+    bytes.pop();
+    assert!(matches!(
+        cache.prefetch(pin, &bytes[..bytes.len() - 1]),
+        Err(Error::Key)
+    ));
+    assert_eq!(decode::BODY_DECODES.get(), 2);
+    // The small fixture is canonical but has the wrong dimensions for BASE.
+    assert!(matches!(cache.prefetch(pin, &bytes), Err(Error::Plan)));
+    assert_eq!(decode::BODY_DECODES.get(), 3);
+
+    // Even a pin over a malformed prefix must not bypass the checked
+    // verifier key reader. Change the encoded number of IC points.
+    let end = 7 + encode(&setup.0.pk.vk).len();
+    let (_, prefixes) = layout(&bytes[7..]);
+    bytes[7 + prefixes[0]] = 1;
+    let malformed = Sha256::digest(&bytes[7..end]).into();
+    assert!(matches!(cache.prefetch(malformed, &bytes), Err(Error::Key)));
+    assert_eq!(decode::BODY_DECODES.get(), 4);
+    assert!(cache.0.is_empty());
+}
+
 fn edits(original: &[u8], changed: &[u8]) -> Vec<(usize, u8)> {
     original
         .iter()
