@@ -1216,6 +1216,25 @@ fn fixed_subject_and_trimmed_orders_reject_swapped_rows() {
 
 #[test]
 fn unknown_examples_retry_both_rows() {
+    let doc = issue(2, &[("a", "0", "integer"), ("a", "-1", "integer")]);
+    let wallet = Imported::import(&doc).unwrap();
+    let graph = reference(&[&doc]);
+    for (cut, expected, other) in [("LIMIT 1", -1, 0), ("OFFSET 1", 0, -1)] {
+        let q = format!("SELECT ?x {{ <urn:a> :p ?x }} ORDER BY (IF(EXISTS {{ ?t :p 1 }}, EXISTS {{ ?t :q ?v }}, ?x=0)) {cut}");
+        let r = numeric_request(&q, 1);
+        let p = evaluate(&r, &[&wallet]);
+        compare(&r, &graph, &p);
+        let mut result = p.statement.release.select.clone().unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![Some(oxrdf::Literal::from(expected).into())]]
+        );
+        let t = local(r.shape().unwrap());
+        assert!(valid(&t, p.clone()));
+        result.rows[0][0] = Some(oxrdf::Literal::from(other).into());
+        assert!(!valid(&t, repack(&p, result)));
+    }
+
     let doc = issue(1, &[("c", "-1", "integer"), ("d", "1", "integer")]);
     let wallet = Imported::import(&doc).unwrap();
     let graph = reference(&[&doc]);
@@ -1291,6 +1310,48 @@ fn bound_fallbacks_keep_the_direct_matrix() {
 
 #[test]
 fn restricted_pages_keep_the_varying_branch() {
+    for (a, b, kind, key) in [
+        ("1", "1.00", "integer", "(sameTerm(?x,1)||sameTerm(?x,1.0))"),
+        (
+            "0.123456789012345678",
+            "00.123456789012345678",
+            "decimal",
+            "(sameTerm(?x,0.123456789012345678))",
+        ),
+    ] {
+        let doc = issue(4, &[("a", a, kind), ("b", b, "decimal")]);
+        // NUMERIC4 allows two rows per quantity page. Vary a hidden
+        // amount and reverse the two input terms on the queried page.
+        let extra = numeric_facts(&format!(
+            "<urn:b> <urn:payments:p> \"{b}\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n\
+             <urn:c> <urn:payments:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
+             <urn:a> <urn:payments:p> \"{a}\"^^<http://www.w3.org/2001/XMLSchema#{kind}> .\n"
+        ));
+        let wallet = Imported::import(&doc).unwrap();
+        let other_wallet = Imported::import(&extra).unwrap();
+        for (cut, expected, other) in [
+            ("LIMIT 1", "urn:b", "urn:a"),
+            ("OFFSET 1", "urn:a", "urn:b"),
+        ] {
+            let q =
+                format!("SELECT ?s {{ ?s :p ?x FILTER(?x IN ({a},{b})) }} ORDER BY {key} {cut}");
+            let r = numeric_request(&q, 1);
+            let p = evaluate(&r, &[&wallet]);
+            compare(&r, &reference(&[&doc]), &p);
+            let second = evaluate(&r, &[&other_wallet]);
+            compare(&r, &reference(&[&extra]), &second);
+            assert_eq!(p.statement.release.words, second.statement.release.words);
+            let mut result = p.statement.release.select.clone().unwrap();
+            let iri = |s| Some(Term::from(oxrdf::NamedNode::new(s).unwrap()));
+            assert_eq!(result.rows, [vec![iri(expected)]]);
+            let t = local(r.shape().unwrap());
+            assert!(valid(&t, p.clone()));
+            assert!(valid(&t, second));
+            result.rows[0][0] = iri(other);
+            assert!(!valid(&t, repack(&p, result)));
+        }
+    }
+
     let peers = issue(3, &[("a", "1", "integer"), ("b", "1.0", "decimal")]);
     let both = Imported::import(&peers).unwrap();
     let graph = reference(&[&peers]);
@@ -1463,6 +1524,25 @@ fn bound_copies_share_public_sort_and_count_demand() {
         reject_swap(&r, p);
     }
     assert!(name("(COALESCE(?v,RAND()))").shape().is_err());
+    for order in [
+        "(COALESCE(?v,IF(true,0,RAND())))",
+        "(COALESCE(?v,false && RAND()))",
+    ] {
+        assert!(name(order).shape().is_err());
+    }
+    for key in ["?out", "DESC(COALESCE(?v,''))"] {
+        let mut r = name("?v");
+        r.query = format!("{PREFIX}SELECT (COALESCE(?a,'') AS ?out) {{ ?s <https://schema.org/name> ?v BIND(COALESCE(?v,'') AS ?a) }} ORDER BY {key}");
+        let p = evaluate(&r, &[&wallet]);
+        compare(&r, &reference(&[&doc]), &p);
+        assert_eq!(p.statement.release.select.as_ref().unwrap().rows.len(), 2);
+        assert!(valid(&local(r.shape().unwrap()), p.clone()));
+        reject_swap(&r, p);
+    }
+    let lookup = name("(COALESCE(?v, true || EXISTS { ?s :q ?y }))")
+        .shape()
+        .unwrap();
+    assert!(lookup.program.as_ref().unwrap().requires_selection);
     let lookup = name("(COALESCE(?v, EXISTS { ?s :q ?y }))").shape().unwrap();
     assert!(lookup.program.as_ref().unwrap().requires_selection);
 
@@ -1485,8 +1565,21 @@ fn bound_copies_share_public_sort_and_count_demand() {
         local(simplified.shape().unwrap()).digest()
     );
     assert!(count("COALESCE(?s,RAND())").shape().is_err());
+    assert!(count("COALESCE(?s,IF(false,RAND(),1))").shape().is_err());
+    let chain = |expr: &str| {
+        numeric_request(&format!("SELECT (COUNT(*) AS ?n) {{ {{ SELECT (COALESCE(?v,<urn:empty>) AS ?out) {{ {{ SELECT ?s ?x {{ ?s :p ?x }} ORDER BY ABS(?x) LIMIT 1 }} BIND({expr} AS ?v) }} }} }}"),4)
+    };
+    let twice = chain("COALESCE(?s,<urn:empty>)");
+    assert_eq!(
+        local(chain("?s").shape().unwrap()).digest(),
+        local(twice.shape().unwrap()).digest()
+    );
+    assert_eq!(twice.explain().comparison_bits, report.comparison_bits);
     let doc = issue(1, &[("s", "2", "integer"), ("t", "3", "integer")]);
     let wallet = Imported::import(&doc).unwrap();
+    let p = evaluate(&twice, &[&wallet]);
+    compare(&twice, &reference(&[&doc]), &p);
+    assert!(valid(&local(twice.shape().unwrap()), p));
     let p = evaluate(&simplified, &[&wallet]);
     compare(&simplified, &reference(&[&doc]), &p);
     assert!(valid(&local(simplified.shape().unwrap()), p));

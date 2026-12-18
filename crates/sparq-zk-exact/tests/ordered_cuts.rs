@@ -327,3 +327,213 @@ fn proven_copies_keep_the_direct_work_and_retry_unknown_pairs() {
         FIXED,
     );
 }
+
+#[test]
+fn fixed_sources_must_meet_the_entire_filter() {
+    for source in [
+        "?s :p ?x",
+        "VALUES (?s ?x) { (<urn:a> 1) (<urn:b> 1.0) (<urn:c> 01) } FILTER EXISTS { ?s :p ?n }",
+    ] {
+        for cut in ["LIMIT 1", "OFFSET 1"] {
+            let query = |test: &str, key: &str| {
+                format!("SELECT ?s {{ {source} FILTER({test}) }} ORDER BY {key} {cut}")
+            };
+            for condition in [
+                "?x=1 && !sameTerm(?x,1)",
+                "!sameTerm(1,?x) && ?x IN (1,1.0)",
+                "?x>=1 && ?x<=1 && !sameTerm(1,?x)",
+            ] {
+                check_cut(&query(condition, "(sameTerm(?x,1))"), FIXED);
+                check_cut(&query(condition, "(sameTerm(?x,1)) ?s"), None);
+            }
+            check_cut(&query("?x=1", "(sameTerm(?x,1))"), None);
+            for conflict in [
+                "?x>=2",
+                "2<=?x",
+                "?x<=0",
+                "0>=?x",
+                "1<?x",
+                "?x<1",
+                "?x>1",
+                "1>?x",
+                "!(?x<=1)",
+                "!(?x>=1)",
+                "?x!=1.0",
+                "?x NOT IN (1,2)",
+                "!(?x>'z')",
+            ] {
+                check_cut(&query(&format!("?x=1 && {conflict}"), "?s"), FIXED);
+            }
+            check_cut(
+                &query("?x=1 && 2>?x && ?x<=1 && ?x NOT IN (0,2)", "?s"),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn discarded_arms_are_checked_recursively() {
+    let wide = sparq_merkle_suite::columns::WIDE_SCHEMA;
+    for dead in [
+        "IF(true,0,RAND())",
+        "IF(false,<urn:fn>(?v),0)",
+        "IF(true,0,EXISTS { { SELECT ?s { ?s :p ?y } } })",
+        "true || RAND()",
+        "false && RAND()",
+        "IF(true,0,true || RAND())",
+        "false && EXISTS { { SELECT ?s { ?s :p ?y } } }",
+    ] {
+        for q in [
+            format!("SELECT ?v {{ ?s schema:name ?v }} ORDER BY (COALESCE(?v,{dead}))"),
+            format!("SELECT (COUNT(*) AS ?n) {{ {{ SELECT (COALESCE(?s,{dead}) AS ?u) {{ ?s schema:name ?v }} }} }}"),
+            format!("SELECT ?v {{ ?s schema:name ?v FILTER(true || ({dead})) }}"),
+        ] {
+            let q=format!("{PREFIX}{q}");
+            assert!(Plan::with_schema(&q,1,64,wide).is_err(),"{q}");
+        }
+    }
+}
+
+#[test]
+fn qualifying_spellings_and_both_unknown_anchors_are_available() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for (a, b, key) in [
+            ("1", "1.00", "(sameTerm(?x,1)||sameTerm(?x,1.0))"),
+            (
+                "0.123456789012345678",
+                "00.123456789012345678",
+                "(sameTerm(?x,0.123456789012345678))",
+            ),
+        ] {
+            for test in [
+                format!("?x IN ({a},{b})"),
+                format!("?x IN ({b},{a})"),
+                format!("?x={a} || ?x={b}"),
+                format!("?x>={a} && ?x<={b}"),
+            ] {
+                let q = format!("SELECT ?s {{ ?s :p ?x FILTER({test}) }} ORDER BY");
+                check_cut(&format!("{q} {key} {cut}"), None);
+                check_cut(&format!("{q} ?x {cut}"), FIXED);
+            }
+        }
+        for x in ["0.123456789012345678", "-0.123456789012345678"] {
+            check_cut(
+                &format!(
+                    "SELECT ?s {{ ?s :p ?x FILTER(?x={x}) }} ORDER BY (sameTerm(?x,{x})) {cut}"
+                ),
+                None,
+            );
+        }
+        for (unknown, marked) in [(0, 1), (1, 0)] {
+            check_cut(&format!("SELECT ?x {{ <urn:a> :p ?x }} ORDER BY (IF(EXISTS {{ ?t :p {unknown} }}, EXISTS {{ ?t :q ?v }}, ?x={marked})) {cut}"),None);
+        }
+    }
+}
+
+#[test]
+fn boolean_restrictions_use_value_and_identity_separately() {
+    let other = r#""1"^^<http://www.w3.org/2001/XMLSchema#boolean>"#;
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for condition in [
+            "?b",
+            "?b=true",
+            "true=?b",
+            "?b IN (true)",
+            "?b!=false",
+            "sameTerm(?b,true)",
+            "?b NOT IN (false)",
+            &format!("?b IN (true,{other})"),
+        ] {
+            let q =
+                format!("SELECT ?s {{ ?s :p ?x BIND(?x=1 AS ?b) FILTER({condition}) }} ORDER BY");
+            check_cut(&format!("{q} ?x {cut}"), FIXED);
+            check_cut(&format!("{q} ?x ?s {cut}"), None);
+        }
+        let q = format!(
+            "SELECT ?s {{ ?s :p ?x BIND(?x!=1 AS ?b) FILTER(?b=false) }} ORDER BY ?x {cut}"
+        );
+        check_cut(&q, FIXED);
+        let vals=format!("VALUES (?s ?b) {{ (<urn:a> true) (<urn:b> {other}) (<urn:c> false) }} FILTER EXISTS {{ ?s :p ?n }}");
+        let q = format!("SELECT ?s {{ {vals} FILTER(?b IN (true,{other})) }} ORDER BY");
+        check_cut(&format!("{q} ?b {cut}"), FIXED);
+        check_cut(&format!("{q} (sameTerm(?b,true)) {cut}"), None);
+    }
+}
+
+#[test]
+fn joint_rows_respect_computed_and_temporal_restrictions() {
+    let rows = "VALUES (?x ?s ?k) { (5 <urn:a> 0) (5 <urn:b> 1) (6 <urn:c> 2) (6 <urn:d> 2) }";
+    let date = |t: &str| format!(r#""{t}"^^<http://www.w3.org/2001/XMLSchema#dateTime>"#);
+    let a = date("2024-01-01T00:00:00Z");
+    let b = date("2024-01-01T01:00:00+01:00");
+    let c = date("2025-01-01T00:00:00Z");
+    let times = format!("VALUES (?x ?s ?k) {{ ({a} <urn:a> 0) ({b} <urn:b> 0) ({c} <urn:c> 1) }}");
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        let check = |source: &str, condition: &str, key: &str, expected| {
+            let q = format!("SELECT ?s {{ {source} {condition} FILTER EXISTS {{ ?s :p ?n }} }} ORDER BY {key} {cut}");
+            check_cut(&q, expected);
+        };
+        for condition in [
+            "BIND(?x+0 AS ?y) FILTER(?y=6)",
+            "BIND(?x+0 AS ?y) BIND(?y AS ?z) FILTER(?z=6)",
+            "BIND(?x=5 AS ?b) FILTER(!?b)",
+            "BIND(?x=5 AS ?b) FILTER(?b=false)",
+        ] {
+            check(rows, condition, "?k", FIXED);
+            check(rows, condition, "?k ?s", None);
+        }
+        check(rows, "BIND(?x!=5 AS ?b) FILTER(!?b)", "?x", FIXED);
+        check(rows, "BIND(?x!=5 AS ?b) FILTER(!?b)", "?k", None);
+        for condition in [
+            format!("FILTER(?x IN ({a},{b}))"),
+            format!("FILTER(?x={a} || ?x={b})"),
+            format!("FILTER(?x>={a} && ?x<={b})"),
+        ] {
+            check(&times, &condition, "?k", FIXED);
+            check(&times, &condition, &format!("(sameTerm(?x,{a}))"), None);
+        }
+        let identity = "(sameTerm(?x,1.0)||sameTerm(?x,1.00))";
+        let q = format!("SELECT ?s {{ ?s :p ?x FILTER{identity} }} ORDER BY");
+        check_cut(&format!("{q} {identity} {cut}"), FIXED);
+        check_cut(&format!("{q} (sameTerm(?x,1.0)) {cut}"), None);
+    }
+}
+
+#[test]
+fn guaranteed_aliases_preserve_scope_and_demand() {
+    let wide = sparq_merkle_suite::columns::WIDE_SCHEMA;
+    let report = |q: &str, slots, schema| {
+        let query = format!("{PREFIX}{q}");
+        let r = Plan::explain(&query, slots, 64, schema);
+        assert_eq!(r.first_failure, None, "{query}");
+        (r.work, r.comparison_bits)
+    };
+    for q in [
+        "SELECT (COALESCE(?v,'') AS ?out) { ?s schema:name ?v } ORDER BY ?out",
+        "SELECT ?out { ?s schema:name ?v BIND(COALESCE(?v,'') AS ?out) } ORDER BY ?out",
+        "SELECT (COALESCE(?a,'') AS ?out) { ?s schema:name ?v BIND(COALESCE(?v,'') AS ?a) } ORDER BY ?out",
+        "SELECT (COALESCE(?v,'') AS ?out) { ?s schema:name ?v } ORDER BY DESC(COALESCE(?v,''))",
+    ] {
+        assert_eq!(report(q,1,wide),report(&q.replace("COALESCE(?a,'')","?a").replace("COALESCE(?v,'')","?v"),1,wide));
+    }
+    let count = "SELECT (COUNT(*) AS ?n) { { SELECT (COALESCE(?v,<urn:empty>) AS ?out) { { SELECT ?s ?x { ?s :p ?x } ORDER BY ABS(?x) LIMIT 1 } BIND(?s AS ?v) } } }";
+    let twice = count.replace("?s AS ?v", "COALESCE(?s,<urn:empty>) AS ?v");
+    assert_eq!(
+        report(count, 4, NUMERIC_SCHEMA),
+        report(&twice, 4, NUMERIC_SCHEMA)
+    );
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        check_cut(
+            &format!("SELECT ?s {{ ?s :p ?x FILTER(COALESCE(?x,0)=1) }} ORDER BY ?x {cut}"),
+            FIXED,
+        );
+        check_cut(&format!("SELECT ?s {{ ?s :p ?x BIND(COALESCE(?x,0) AS ?y) FILTER(COALESCE(?y,0)=1) }} ORDER BY ?x {cut}"),FIXED);
+        for body in [
+            "{ SELECT ?s { ?s :p ?x } } BIND(COALESCE(?x,0) AS ?k)",
+            "VALUES (?s ?x) { (<urn:a> UNDEF) (<urn:b> 0) } FILTER EXISTS { ?s :p ?n } BIND(COALESCE(?x,0) AS ?k)",
+        ] {
+            check_cut(&format!("SELECT ?s {{ {body} }} ORDER BY ?k {cut}"),FIXED);
+        }
+    }
+}

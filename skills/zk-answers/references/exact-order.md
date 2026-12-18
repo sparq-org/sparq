@@ -86,17 +86,18 @@ string part of the second budget.
 Repeated RDF terms count once. An integer and a decimal can supply
 separate examples even when their numeric ranks tie. The predicate and
 schema can rule out any of these examples. Two schema-valid rows must
-yield different final keys in the same example. When the first row has
-no known key, try the second row with the next candidate, even if both
-were unknown together. Evaluate both again because EXISTS can observe
-either member of the pair.
+yield different final keys in the same example. When neither key is known, retry each
+row with the next legal candidate. Charge both rows for each attempt
+and recompute both keys because EXISTS can observe either member.
 
 A FILTER can fix an operand. For example,
 `FILTER(sameTerm(?x,5)) ORDER BY ?x LIMIT 1` cannot use `?x` to
 authorize a cut. The check recognizes equality, `sameTerm`, IN lists
 with one common value and matching inclusive lower and upper bounds.
 It follows constants, direct copies and Boolean tests through BIND
-within their scope. Negation can turn a strict comparison into an
+within their scope. A Boolean test can be required directly or through
+equality or IN. For example, `BIND(?x=1 AS ?b) FILTER(?b=true)` fixes
+the numeric rank of `?x`. Negation can turn a strict comparison into an
 inclusive bound. Both alternatives of OR must imply the restriction.
 For instance, `?x=5 || ?x IN (5,5.0)` fixes the numeric rank while
 `?x=5 || ?x=6` leaves it free.
@@ -105,9 +106,14 @@ The planner keeps restrictions on all source columns, including those
 seen only through joint VALUES rows or a lookup. It combines restrictions
 through copies. For `sameTerm(?x,1) && ?x=1.0` the example must use
 integer `1` in either conjunct order. Conflicting requirements supply
-no example. A scan starts with a written representative. For a value
-restriction it tries up to four more matching key terms or numeric
-spellings. VALUES retains each qualifying spelling. Thus `?x IN (1,1)`
+no example. For a fixed value the planner checks all recognized bounds
+and exclusions. For instance, `?x=1 && !sameTerm(?x,1)` disallows the
+integer spelling. An OR of identity tests for one value permits only
+the named terms. The planner tries up to five distinct qualifying
+spellings, taking written restrictions first, then key constants and a
+possible numeric peer. Boolean and temporal comparisons also distinguish
+term identity from equal comparison values. VALUES checks restrictions
+on computed columns before using any other cell in the row. Thus `?x IN (1,1)`
 can leave integer `1` and decimal `1.0` tied under `ORDER BY ?x` while
 `ORDER BY (sameTerm(?x,1))` can separate them. Resolve direct aliases
 before pairing bounds or combining alternatives, even across a projection.
@@ -130,8 +136,9 @@ row adds no bindings or occurrences to the other input.
 
 When a first variable is guaranteed bound and COALESCE has a fallback,
 a complete single-column release can use the same public sort as the
-direct variable. A count can pass through such a copy without requesting
-unobserved inner ranks. Nullable inputs keep their fallback and a cut
+direct variable, including through successive BIND and SELECT copies.
+A count can pass through these copies without requesting unobserved
+inner ranks. Nullable inputs keep their fallback and a cut
 that determines DISTINCT membership still needs its ranks. The planner
 checks discarded expressions for validity, scope and selection policy.
 
@@ -150,9 +157,10 @@ whose variation the planner could not establish
 The latter can include useful expressions such as thresholds beyond the
 tested values or a key computed across a join.
 
-When lowering BIND and ORDER BY, a constant or a variable known to be
+When lowering BIND, FILTER and ORDER BY, a constant or a variable known to be
 bound on every live row ends COALESCE. The remaining arms still undergo
-syntax, scope and selection checks. They add no page reads or comparator
+syntax, scope and selection checks, including branches skipped by IF or
+Boolean short-circuiting. They add no page reads or comparator
 work. An optional column or a VALUES column containing UNDEF needs its
 fallback. Empty VALUES guarantees each listed column on every live row
 because there are no live rows. On a guaranteed quantity, `COALESCE(?x,1) * 0` always sorts as zero. With an unbound

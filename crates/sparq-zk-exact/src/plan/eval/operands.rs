@@ -133,7 +133,7 @@ impl Trials {
 // binding of the same name. Row masks can still select only tied rows.
 struct Key<'a> {
     expr: &'a Expr,
-    steps: Vec<&'a Node>,
+    steps: Vec<(&'a Node, Option<&'a pins::Pin>)>,
     source: &'a Node,
     inputs: Inputs,
     pins: &'a BTreeMap<Var, pins::Pin>,
@@ -144,21 +144,25 @@ impl<'a> Key<'a> {
         let mut inputs = Inputs::default();
         inputs.expr(expr);
         let mut steps = vec![];
-        for &(node, blocked) in &trace.steps {
+        let values = matches!(trace.source.op, Op::Values(_));
+        for (node, restriction) in &trace.steps {
             match &node.op {
                 Op::Extend(v, e, _) => {
                     // We cannot invert a pinned computation to build its input.
-                    if blocked && inputs.vars.contains(v) {
+                    if !values && restriction.is_some() && inputs.vars.contains(v) {
                         return None;
                     }
-                    if inputs.vars.remove(v) {
+                    // A computed filter restricts a whole VALUES row even
+                    // when the key reads only another column.
+                    let check = restriction.as_ref().filter(|_| values);
+                    if inputs.vars.remove(v) || check.is_some() {
                         inputs.expr(e);
-                        steps.push(node);
+                        steps.push((*node, check));
                     }
                 }
                 Op::Project(_) => {
                     inputs.vars.retain(|v| node.schema.contains(v));
-                    steps.push(node);
+                    steps.push((*node, None));
                 }
                 Op::Filter(..) => {}
                 _ => return None,
@@ -190,9 +194,13 @@ impl<'a> Key<'a> {
             }
             _ => return None,
         }
-        source
-            .params
-            .extend(self.pins.values().map(|pin| pin.index));
+        for pin in self
+            .pins
+            .values()
+            .chain(self.steps.iter().filter_map(|(_, pin)| *pin))
+        {
+            source.params.extend(pin.indices());
+        }
         let mut cells = vec![Cell::empty(); params.len()];
         for &i in self.inputs.params.union(&source.params) {
             cells[i] = cell(params.get(i)?)?;
@@ -215,13 +223,13 @@ impl<'a> Key<'a> {
             }
             // Even an unreferenced column constrains a joint VALUES row
             // or the page seen by a correlated lookup.
-            for (&v, &pin) in self.pins {
-                if !pin.accepts(&row.get(v), &db.params[pin.index])? {
+            for (&v, pin) in self.pins {
+                if !pin.accepts(&row.get(v), db)? {
                     continue 'rows;
                 }
             }
             db.unknown = Some(Scope::new());
-            for node in self.steps.iter().rev() {
+            for &(node, check) in self.steps.iter().rev() {
                 match &node.op {
                     Op::Project(_) => {
                         row.cells.retain(|v, _| node.schema.contains(v));
@@ -232,8 +240,14 @@ impl<'a> Key<'a> {
                     }
                     Op::Extend(v, e, _) => match db.expr(e, &row, None) {
                         Ok(x) => {
+                            if let Some(pin) = check {
+                                if !pin.accepts(&x, db)? {
+                                    continue 'rows;
+                                }
+                            }
                             row.cells.insert(*v, x);
                         }
+                        Err(_) if check.is_some() => continue 'rows,
                         Err(_) => {
                             db.unknown.as_mut().unwrap().insert(*v);
                         }
@@ -271,7 +285,7 @@ impl<'a> Key<'a> {
                     .map(|&i| (&params[i], &db.params[i]));
                 let fixed = |a: &Atom| match a {
                     Atom::Param(i) => Some(*i),
-                    Atom::Var(v) => self.pins.get(v).map(|pin| pin.index),
+                    Atom::Var(v) => self.pins.get(v).and_then(pins::Pin::fixed),
                 };
                 // Bound public work even when a key contains a long IN list.
                 // An incomplete search cannot authorize a private cut.
@@ -357,7 +371,7 @@ impl<'a> Key<'a> {
                     );
                 }
                 let pred = db.params[*p].clone();
-                let mut first: Option<[Cell; 3]> = None;
+                let mut anchors: Vec<[Cell; 3]> = Vec::with_capacity(2);
                 // Subjects and objects of a scan vary independently. Validate
                 // each row and run the real scan, including repeated variables.
                 for subject in &subjects {
@@ -374,24 +388,36 @@ impl<'a> Key<'a> {
                             continue;
                         }
                         let cells = [subject.clone(), pred.clone(), object.clone()];
-                        let Some(anchor) = &first else {
-                            first = Some(cells);
-                            continue;
-                        };
-                        if !trials.charge(2) {
-                            return false;
+                        // If neither key is known, retry *both* rows with
+                        // the next legal candidate. Never reuse an evaluated
+                        // key across pages, even when a row is unchanged.
+                        let mut keep = None;
+                        for anchor in &anchors {
+                            if !trials.charge(2) {
+                                return false;
+                            }
+                            let rows = [anchor.clone(), cells.clone()].map(|cells| Triple {
+                                live: Bit::TRUE,
+                                unique: Bit::TRUE,
+                                cells,
+                                slot: 0,
+                            });
+                            db.pages.insert(*page, rows.into());
+                            match self.varies(db) {
+                                Ok(Variation::Different) => return true,
+                                Ok(Variation::KeepFirst) => keep = Some(anchor.clone()),
+                                Ok(Variation::KeepSecond) => keep = Some(cells.clone()),
+                                _ => {}
+                            }
                         }
-                        let rows = [anchor.clone(), cells.clone()].map(|cells| Triple {
-                            live: Bit::TRUE,
-                            unique: Bit::TRUE,
-                            cells,
-                            slot: 0,
-                        });
-                        db.pages.insert(*page, rows.into());
-                        match self.varies(db) {
-                            Ok(Variation::Different) => return true,
-                            Ok(Variation::KeepSecond | Variation::Neither) => first = Some(cells),
-                            _ => {}
+                        if let Some(row) = keep {
+                            anchors.clear();
+                            anchors.push(row);
+                        } else {
+                            if anchors.len() == 2 {
+                                anchors.remove(0);
+                            }
+                            anchors.push(cells);
                         }
                     }
                 }
@@ -448,7 +474,10 @@ impl Node {
         }
         checks.sort_by_key(|key| {
             !matches!(key.expr, Expr::Term(Atom::Var(_)))
-                || key.steps.iter().any(|n| matches!(n.op, Op::Extend(..)))
+                || key
+                    .steps
+                    .iter()
+                    .any(|(n, _)| matches!(n.op, Op::Extend(..)))
         });
         for key in checks {
             if key

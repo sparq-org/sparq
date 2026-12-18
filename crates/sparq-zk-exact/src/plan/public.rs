@@ -292,7 +292,7 @@ pub(super) fn fold(result: &sparq_engine::QueryResult, compiler: &mut Compiler) 
 // Try the ordinary public-sort rules on the first arm only when the
 // original order is a guaranteed copy of the complete output. The caller
 // checks the full expression in its original scope after lowering.
-pub(super) fn take_bound_order(pattern: &mut G, profile: u64) -> Option<(bool, E)> {
+pub(super) fn take_bound_order(pattern: &mut G, profile: u64) -> Option<(bool, E, Variable)> {
     let G::Project { inner, variables } = pattern else {
         return None;
     };
@@ -306,17 +306,15 @@ pub(super) fn take_bound_order(pattern: &mut G, profile: u64) -> Option<(bool, E
     let [OrderExpression::Asc(key) | OrderExpression::Desc(key)] = expression.as_slice() else {
         return None;
     };
-    let [output] = variables.as_slice() else {
-        return None;
-    };
-    if bound_copy(key, input)? != output {
+    if !matches!(key, E::Coalesce(_)) {
         return None;
     }
+    let from = bound_copy(key, input)?.clone();
     let original = key.clone();
     let mut trial = G::Project {
         inner: Box::new(G::OrderBy {
             inner: input.clone(),
-            expression: vec![OrderExpression::Asc(E::Variable(output.clone()))],
+            expression: vec![OrderExpression::Asc(E::Variable(from.clone()))],
         }),
         variables: variables.clone(),
     };
@@ -324,7 +322,7 @@ pub(super) fn take_bound_order(pattern: &mut G, profile: u64) -> Option<(bool, E
     let desc = matches!(expression[0], OrderExpression::Desc(_));
     take_order(&mut trial, profile, false)?;
     *pattern = trial;
-    Some((desc, original))
+    Some((desc, original, from))
 }
 
 // A final, unsliced ORDER BY on the sole released variable needs no
@@ -366,6 +364,11 @@ pub(super) fn take_order(pattern: &mut G, profile: u64, checked_domain: bool) ->
         loop {
             match source {
                 G::Filter { inner, .. } => source = inner,
+                G::Project { inner, variables }
+                    if variables.contains(output) && variables.contains(operand) =>
+                {
+                    source = inner;
+                }
                 G::Extend {
                     inner, variable, ..
                 } if variable != output && variable != operand => {
@@ -374,8 +377,12 @@ pub(super) fn take_order(pattern: &mut G, profile: u64, checked_domain: bool) ->
                 G::Extend {
                     inner,
                     variable,
-                    expression: E::Variable(from),
-                } => {
+                    expression,
+                } if matches!(expression, E::Variable(_) | E::Coalesce(_)) => {
+                    let from = match expression {
+                        E::Variable(v) => v,
+                        _ => bound_copy(expression, inner)?,
+                    };
                     if variable == output {
                         output = from;
                     }

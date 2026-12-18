@@ -237,6 +237,9 @@ struct Compiler<'a> {
     params: Vec<Term>,
     work: usize,
     validation_work: usize,
+    // Closed queries have already had every branch checked against
+    // the wider closed grammar, including its selection rules.
+    inspected_closed: bool,
     nodes: usize,
     named_graphs: bool,
     requires_selection: bool,
@@ -252,6 +255,18 @@ struct Context {
     guaranteed: Scope,
     basic_minus: bool,
 }
+// A fallback is transparent only if the first arm cannot be missing.
+fn copy_source(e: &E) -> Option<&Variable> {
+    match e {
+        E::Variable(v) => Some(v),
+        E::Coalesce(args) => match args.as_slice() {
+            [E::Variable(v), _, ..] => Some(v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 // Demand and a possible public sort are chosen before constructing the
 // child node. Use only transparent paths to a binding source here. The
 // lowered expression must independently simplify to the same direct copy.
@@ -282,7 +297,7 @@ fn bound_copy<'a>(e: &'a E, input: &G) -> Option<&'a Variable> {
                 expression,
             } => {
                 if variable == v {
-                    matches!(expression, E::Variable(from) if guaranteed(from,inner))
+                    copy_source(expression).is_some_and(|from| guaranteed(from, inner))
                 } else {
                     guaranteed(v, inner)
                 }
@@ -290,11 +305,8 @@ fn bound_copy<'a>(e: &'a E, input: &G) -> Option<&'a Variable> {
             _ => false,
         }
     }
-    let E::Coalesce(args) = e else { return None };
-    match args.as_slice() {
-        [E::Variable(v), _, ..] if guaranteed(v, input) => Some(v),
-        _ => None,
-    }
+    let v = copy_source(e)?;
+    guaranteed(v, input).then_some(v)
 }
 
 fn boolean_literal(e: &E) -> Option<bool> {
@@ -325,6 +337,7 @@ impl<'a> Compiler<'a> {
         Self {
             work: report.work,
             validation_work: 0,
+            inspected_closed: false,
             profile,
             report,
             slots: slots as usize,
@@ -409,15 +422,17 @@ impl<'a> Compiler<'a> {
         self.requires_selection |= matches!(e, E::Exists(..) | E::If(..) | E::And(..) | E::Or(..));
         Ok(match e {
             E::Variable(_) | E::Literal(_) | E::NamedNode(_) => Expr::Term(self.atom(e)?),
-            E::If(a, b, d) if boolean_literal(a).is_some() => self.expr(
-                if boolean_literal(a) == Some(true) {
-                    b
+            E::If(a, b, d) if boolean_literal(a).is_some() => {
+                let (live, skipped) = if boolean_literal(a) == Some(true) {
+                    (b, d)
                 } else {
-                    d
-                },
-                c,
-                n,
-            )?,
+                    (d, b)
+                };
+                if !self.inspected_closed {
+                    self.validate_only(|compiler| compiler.expr(skipped, c, 1).map(drop))?;
+                }
+                self.expr(live, c, n)?
+            }
             E::If(a, b, d) => Expr::If(
                 Box::new(self.test(a, c, n)?),
                 Box::new(self.expr(b, c, n)?),
@@ -685,8 +700,12 @@ impl<'a> Compiler<'a> {
                 self.requires_selection = true;
                 Test::Not(Box::new(self.test(a, c, n)?))
             }
-            E::And(a, _) if boolean_literal(a) == Some(false) => self.test(a, c, n)?,
-            E::Or(a, _) if boolean_literal(a) == Some(true) => self.test(a, c, n)?,
+            E::And(a, b) | E::Or(a, b) if boolean_literal(a) == Some(matches!(e, E::Or(..))) => {
+                if !self.inspected_closed {
+                    self.validate_only(|compiler| compiler.test(b, c, 1).map(drop))?;
+                }
+                self.test(a, c, n)?
+            }
             E::And(a, b) => Test::And(Box::new(self.test(a, c, n)?), Box::new(self.test(b, c, n)?)),
             E::Or(a, b) => Test::Or(Box::new(self.test(a, c, n)?), Box::new(self.test(b, c, n)?)),
             E::In(a, items) => {
@@ -897,6 +916,7 @@ impl<'a> Compiler<'a> {
     fn filter(&mut self, c: &Context, expr: &E, a: Node) -> Result<Node> {
         let ctx = Context {
             outer: &a.schema | &c.outer,
+            guaranteed: a.guaranteed(),
             ..c.clone()
         };
         let test = self.test(expr, &ctx, a.bound)?;
@@ -1420,12 +1440,11 @@ impl<'a> Compiler<'a> {
             } => {
                 // A direct copy preserves the consumer's cardinality or
                 // membership demand. Other expressions inspect actual rows.
-                let simplified = demand != Demand::Rows && bound_copy(expression, inner).is_some();
-                let input = if matches!(expression, E::Variable(_)) || simplified {
-                    demand
-                } else {
-                    Demand::Rows
+                let copy = match expression {
+                    E::Variable(from) => Some(from),
+                    _ => bound_copy(expression, inner),
                 };
+                let input = if copy.is_some() { demand } else { Demand::Rows };
                 let a = self.lower_node(inner, c, None, input)?;
                 let mut schema = a.schema.clone();
                 let var = self.var(variable);
@@ -1441,8 +1460,12 @@ impl<'a> Compiler<'a> {
                     },
                     a.bound,
                 )?;
-                if simplified && !matches!(arg, Expr::Term(Atom::Var(_))) {
-                    return Err(NO);
+                // Confirm the source used by the demand and sort prepasses.
+                if let Some(from) = copy {
+                    if !matches!(arg, Expr::Term(Atom::Var(v)) if self.vars.get(from.as_str()) == Some(&v))
+                    {
+                        return Err(NO);
+                    }
                 }
                 let bound = a.bound;
                 self.build(
@@ -1766,7 +1789,10 @@ impl Program {
                 source,
                 query.clone(),
                 max,
-                Compiler::new(&mut ordinary, profile, slots),
+                Compiler {
+                    inspected_closed: true,
+                    ..Compiler::new(&mut ordinary, profile, slots)
+                },
                 public_order,
                 None,
             ) {
@@ -1865,7 +1891,7 @@ impl Program {
         } else {
             None
         };
-        let public_order = public_order.or_else(|| candidate.as_ref().map(|(desc, _)| *desc));
+        let public_order = public_order.or_else(|| candidate.as_ref().map(|(desc, ..)| *desc));
         let existence = if wide && names.is_none() && template.is_none() {
             compiler.existence(&pattern)?
         } else {
@@ -1921,7 +1947,7 @@ impl Program {
             }
         };
         let mut output: Vec<_> = names.iter().flatten().map(|v| compiler.vars[v]).collect();
-        if let Some((_, original)) = candidate {
+        if let Some((_, original, from)) = candidate {
             // Check the original expression on the actual child. Discarded
             // arms still undergo syntax, selection and scope validation.
             let Op::Project(input) = &root.op else {
@@ -1933,7 +1959,7 @@ impl Program {
                 ..Context::default()
             };
             compiler.validate_only(|c| match c.expr(&original, &ctx, 1)? {
-                Expr::Term(Atom::Var(v)) if output == [v] => Ok(()),
+                Expr::Term(Atom::Var(v)) if c.vars.get(from.as_str()) == Some(&v) => Ok(()),
                 _ => Err(NO),
             })?;
         }
