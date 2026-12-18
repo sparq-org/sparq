@@ -1012,3 +1012,84 @@ fn distinct_subject_cuts() {
         }
     }
 }
+
+#[test]
+fn projected_page_keys_use_legal_scan_terms() {
+    let name = "<https://schema.org/name>";
+    for (profile, predicate, test) in [
+        (columns::SCHEMA, ":category", "?x = <urn:food>"),
+        (columns::SCHEMA, name, r#"?x = "Bob""#),
+        (columns::SCHEMA, name, r#"STRSTARTS(?x,"B")"#),
+        (columns::WIDE_SCHEMA, name, "isBLANK(?s)"),
+    ] {
+        let doc = columns::issue_for(
+            profile,
+            &(licence(1, &[], false).document
+                + r#"_:person <https://schema.org/name> "Bob" .
+<urn:a> <urn:payments:category> <urn:food> .
+<urn:b> <urn:payments:category> <urn:books> .
+"#),
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [1; 32],
+            Default::default(),
+        )
+        .unwrap();
+        let wallet = Imported::import(&doc).unwrap();
+        let graph = reference(&[&doc]);
+        let key = format!(r#"IF({test},"Y","N")"#);
+        for (order, cut, answer) in [
+            (
+                format!("SELECT ({key} AS ?k) {{ ?s {predicate} ?x }} ORDER BY ?k"),
+                "LIMIT 1",
+                "N",
+            ),
+            (
+                format!("SELECT ?k {{ ?s {predicate} ?x BIND({key} AS ?k) }} ORDER BY ?k"),
+                "OFFSET 1",
+                "Y",
+            ),
+        ] {
+            let mut r = req(&format!("{order} {cut}"), 1);
+            for i in &mut r.issuers {
+                i.schema = profile;
+            }
+            let p = evaluate(&r, &[&wallet]);
+            compare(&r, &graph, &p);
+            let result = p.statement.release.select.as_ref().unwrap();
+            assert_eq!(
+                result.rows,
+                [vec![Some(oxrdf::Literal::from(answer).into())]]
+            );
+            if predicate == ":category" && answer == "N" {
+                let t = local(r.shape().unwrap());
+                assert!(valid(&t, p.clone()));
+                let mut other = result.clone();
+                other.rows[0][0] = Some(oxrdf::Literal::from("Y").into());
+                assert!(!valid(&t, repack(&p, other)));
+            }
+        }
+    }
+    // A differing example cannot establish the order of two nonmatching IRIs.
+    consumers::refuse(
+        &req(
+            "SELECT ?x { ?s :category ?x } ORDER BY (?x=<urn:food>) LIMIT 1",
+            1,
+        ),
+        "slice input order is not determined",
+    );
+    for (predicate, test) in [
+        (":category", "isBLANK(?s)"),
+        (name, r#"?x = "longer than twelve""#),
+        (name, "sameTerm(?x,<urn:food>)"),
+        (name, r#"IF(true,false,?x = "Bob")"#),
+    ] {
+        let q = format!(
+            r#"SELECT (IF({test},"Y","N") AS ?k) {{ ?s {predicate} ?x }} ORDER BY ?k LIMIT 1"#
+        );
+        consumers::refuse(
+            &req(&q, 1),
+            "private slice ORDER BY key variation not established",
+        );
+    }
+}

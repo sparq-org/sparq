@@ -198,6 +198,7 @@ jobs:
             private_pages_check_the_effective_order_operand
             order_ignores_unrelated_lookups
             fractional_and_iri_branches_can_order_pages
+            projected_page_keys_use_legal_scan_terms
             distinct_subject_cuts
             count_discards_ranks_but_keeps_distinct_membership
             object_copies_use_one_public_tie_or_one_signed_key

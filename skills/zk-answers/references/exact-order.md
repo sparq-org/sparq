@@ -66,10 +66,18 @@ requires an unavailable lookup, that example remains unknown. It cannot
 supply an unbound value that enables a COALESCE fallback.
 
 The check keeps complete VALUES rows together. For a direct signed
-scan it tries subjects and objects independently. Examples include
-nonintegral decimals and a bounded selection of terms from the key.
+scan it tries subjects and objects independently, including blank subjects
+where permitted and nonintegral decimals. It considers up to four IRI
+examples from the key for subjects, four quantity literals for numeric
+objects and four IRI or plain string parameters for other objects.
+The predicate and schema can rule out any of these examples.
 Two schema-valid input rows with different final sort keys demonstrate
 variation. A filter may still select only tied rows.
+
+For example, `SELECT (IF(?c=<urn:food>,"Y","N") AS ?k)
+{ ?s <urn:payments:category> ?c } ORDER BY ?k LIMIT 1` can use the IRI
+in its key. The separate tie check still applies. Projecting `?c` and
+ordering by `(?c=<urn:food>)` could tie two different categories.
 `Request::explain()` distinguishes a missing order
 (`unordered slice may distinguish private members`) from a key
 whose variation the planner could not establish
@@ -98,8 +106,8 @@ A projection followed by a global non-distinct `COUNT(*)` can use
 just the number of occurrences in a page. The same applies to an ASK or
 EXISTS that only tests for a row. These pages compare the live count to
 the offset and limit. They can skip unused sort keys and ranks
-through nested ORDER BY clauses and direct projection aliases. A DISTINCT inside that projection
-still checks full tuple equality. A page below DISTINCT must retain
+through nested ORDER BY clauses and direct copies (SELECT aliases and BIND).
+A DISTINCT inside that projection still checks full tuple equality. A page below DISTINCT must retain
 the rows that determine which distinct tuples survive. Discarded keys
 still undergo syntax, scope and selection checks. A filter or join
 consuming the page still needs actual rows. LIMIT zero discards every row.

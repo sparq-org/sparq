@@ -3,7 +3,8 @@
 //! key collapses numeric peers. The examples contain no wallet data.
 use super::*;
 use crate::plan::{Expr, Scope};
-use oxrdf::{Literal, Term};
+use oxrdf::{BlankNode, Literal, Term};
+use sparq_merkle_suite::columns::{WIDE_IRI_BYTES, WIDE_TEXT_BYTES};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -129,6 +130,33 @@ impl<'a> Key<'a> {
         }
     }
 
+    // Only the source and the selected key's expression tree are evaluated.
+    // Keep source parameters separate from the examples drawn from the key.
+    fn database(&self, params: &[Term]) -> Option<Database> {
+        let mut source = Inputs::default();
+        match &self.source.op {
+            Op::Values(rows) => {
+                for (_, atom) in rows.iter().flatten() {
+                    source.atom(atom);
+                }
+            }
+            Op::Scan(_, atoms) => {
+                for atom in atoms {
+                    source.atom(atom);
+                }
+            }
+            _ => return None,
+        }
+        let mut cells = vec![Cell::empty(); params.len()];
+        for &i in self.inputs.params.union(&source.params) {
+            cells[i] = cell(params.get(i)?)?;
+        }
+        Some(Database {
+            params: cells,
+            ..Default::default()
+        })
+    }
+
     fn varies(&self, db: &mut Database) -> Result<bool> {
         let mut first = None;
         for mut row in db.eval(self.source, &Row::unit(), None)? {
@@ -173,7 +201,11 @@ impl<'a> Key<'a> {
             Op::Values(_) => self.varies(db).unwrap_or(false),
             Op::Scan(page, [s, Atom::Param(p), o]) if *page != 0 && *page < PAGES.len() => {
                 let predicate = PAGES[*page].0;
-                let terms = self.inputs.params.iter().map(|i| &params[*i]);
+                let terms = self
+                    .inputs
+                    .params
+                    .iter()
+                    .map(|&i| (&params[i], &db.params[i]));
                 // Bound public work even when a key contains a long IN list.
                 // An incomplete search cannot authorize a private cut.
                 let iris = || {
@@ -181,20 +213,24 @@ impl<'a> Key<'a> {
                     examples.extend(
                         terms
                             .clone()
-                            .filter(|t| {
-                                matches!(t, Term::NamedNode(i)
-                        if i.as_str().len()<=sparq_merkle_suite::columns::WIDE_IRI_BYTES)
-                            })
+                            .filter(|(t, _)| matches!(t, Term::NamedNode(i) if i.as_str().len() <= WIDE_IRI_BYTES))
                             .take(4)
-                            .filter_map(cell),
+                            .map(|(_, x)| x.clone()),
                     );
                     examples
                 };
                 let subjects = match s {
                     Atom::Param(i) => vec![db.params[*i].clone()],
-                    Atom::Var(_) => iris(),
+                    Atom::Var(_) => {
+                        let mut subjects = iris();
+                        if !ground(predicate) && !ordered_subject(*page, profile) {
+                            let blank = BlankNode::new("example").unwrap();
+                            subjects.push(cell(&blank.into()).unwrap());
+                        }
+                        subjects
+                    }
                 };
-                let objects = if let Atom::Param(i) = o {
+                let mut objects = if let Atom::Param(i) = o {
                     vec![db.params[*i].clone()]
                 } else if account_iri(predicate, profile) {
                     iris()
@@ -220,12 +256,38 @@ impl<'a> Key<'a> {
                         .collect::<Vec<_>>();
                     objects.extend(
                         terms
-                            .filter(|t| matches!(t,Term::Literal(l) if quantity_key(l).is_some()))
+                            .clone()
+                            .filter(
+                                |(t, _)| matches!(t, Term::Literal(l) if quantity_key(l).is_some()),
+                            )
                             .take(4)
-                            .filter_map(cell),
+                            .map(|(_, x)| x.clone()),
                     );
                     objects
                 };
+                if matches!(o, Atom::Var(_))
+                    && !account_iri(predicate, profile)
+                    && !quantity(predicate, profile)
+                {
+                    // Keep the quantity examples independent of this budget.
+                    // The row check below also enforces the compact text and
+                    // IRI widths and the object family of the predicate.
+                    objects.extend(
+                        terms
+                            .filter(|(t, _)| match t {
+                                Term::NamedNode(i) => {
+                                    predicate != NAME && i.as_str().len() <= WIDE_IRI_BYTES
+                                }
+                                Term::Literal(l) => {
+                                    l.datatype() == oxrdf::vocab::xsd::STRING
+                                        && l.value().len() <= WIDE_TEXT_BYTES
+                                }
+                                _ => false,
+                            })
+                            .take(4)
+                            .map(|(_, x)| x.clone()),
+                    );
+                }
                 let pred = db.params[*p].clone();
                 let mut first: Option<[Cell; 3]> = None;
                 // Subjects and objects of a scan vary independently. Validate
@@ -284,20 +346,44 @@ impl Node {
             return Err("unordered slice may distinguish private members");
         };
         let reason = "private slice ORDER BY key variation not established";
-        let cells = params
-            .iter()
-            .map(cell)
-            .collect::<Option<Vec<_>>>()
-            .ok_or(reason)?;
-        let mut db = Database {
-            params: cells,
-            ..Default::default()
-        };
         for (expr, _) in keys {
-            if Key::new(expr, input).prove(&mut db, params, profile) {
+            let key = Key::new(expr, input);
+            if key
+                .database(params)
+                .is_some_and(|mut db| key.prove(&mut db, params, profile))
+            {
                 return Ok(());
             }
         }
         Err(reason)
+    }
+}
+
+#[test]
+fn order_checks_only_referenced_parameters() {
+    use crate::plan::ResourceReport;
+    let schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
+    let mut plan = Program::compile(
+        "SELECT ?x { ?s <urn:payments:p> ?x } ORDER BY (?x + 1) LIMIT 1",
+        1,
+        64,
+        schema,
+        &mut ResourceReport::default(),
+    )
+    .unwrap();
+    let Op::Slice(_, _, _, input) = &plan.root.op else {
+        panic!("expected a page");
+    };
+    // Inject an unencodable term after compilation to isolate this helper.
+    let iri = NamedNode::new("urn:t").unwrap();
+    let invalid = Term::Triple(Box::new(oxrdf::Triple::new(iri.clone(), iri.clone(), iri)));
+    assert!(cell(&invalid).is_none());
+    assert_eq!(plan.params.len(), 2);
+    plan.params.push(invalid.clone());
+    assert!(input.row_order(&plan.params, schema).is_ok());
+    for i in 0..2 {
+        let mut params = plan.params.clone();
+        params[i] = invalid.clone();
+        assert!(input.row_order(&params, schema).is_err());
     }
 }
