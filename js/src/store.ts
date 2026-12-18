@@ -301,7 +301,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   query(sparql: string): Bindings[] | boolean {
     const form = detectQueryForm(sparql)?.form;
     if (form === 'ASK') return this.queryBoolean(sparql);
-    return this.#collect(sparql, () => asBinding, b => b);
+    return SparqStore.#collect(this, sparql, () => asBinding, b => b);
   }
 
   /**
@@ -348,7 +348,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    * for an RDF/JS event-stream pipeline.
    */
   querySolutions(sparql: string): Map<string, RDF.Term>[] {
-    return this.#collect(sparql, solutionProjector, b => b.toMap());
+    return SparqStore.#collect(this, sparql, solutionProjector, b => b.toMap());
   }
 
   /**
@@ -387,14 +387,19 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
     }
   }
 
-  #collect<T>(sparql: string, projection: () => (row: CursorRow) => T, wrapped: (binding: Bindings) => T): T[] {
-    // A caller may have wrapped the row stream to filter or transform it.
-    const stream = this.queryBindingsStream;
+  static #collect<T>(
+    store: SparqStore,
+    sparql: string,
+    projection: () => (row: CursorRow) => T,
+    wrapped: (binding: Bindings) => T,
+  ): T[] {
+    // A proxy can provide a bound stream without access to the store's private fields.
+    const stream = store.queryBindingsStream;
     if (stream !== defaultBindingsStream) {
-      return [...Reflect.apply(stream, this, [sparql])].map(wrapped);
+      return [...Reflect.apply(stream, store, [sparql])].map(wrapped);
     }
     const result: T[] = [];
-    for (const rows of this.#bindingBatches(sparql)) {
+    for (const rows of store.#bindingBatches(sparql)) {
       const project = projection();
       for (let i = 0; i < rows.length; i++) result.push(project(rows[i]!));
     }

@@ -72,7 +72,7 @@ class QueryRow {
   }
 
   get orderedEntries(): readonly Entry[] {
-    // Create stable variable/term pairs only when the caller needs variable keys.
+    // Create stable variable/term pairs on first iteration.
     // A private cache keeps structural equality independent of iteration history.
     if (!this.#ordered) {
       const pairs: Record<string, CursorTerm | Entry> = { ...this.terms };
@@ -199,14 +199,7 @@ export class Bindings implements RDF.Bindings {
   }
 
   *values(): IterableIterator<RDF.Term> {
-    const row = this.entriesMap;
-    if (row instanceof QueryRow && row.unpairedTerms) {
-      const values: RDF.Term[] = [];
-      for (const name in row.unpairedTerms) if (row.has(name)) values.push(row.term(name));
-      yield* values;
-    } else {
-      for (const [, term] of row.values()) yield term;
-    }
+    for (const entry of this.entriesMap.values()) yield entry[1];
   }
 
   entries(): IterableIterator<Entry> {

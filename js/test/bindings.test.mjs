@@ -97,18 +97,40 @@ test('compact bindings defer IRI objects and preserve identity in every read ord
       assert.notEqual(other.get('x'), first);
     }
   }
+});
 
-  const [compact] = rdfRowsParser(compactRow).push(
-    JSON.stringify({ results: { bindings: [{ x: uri('urn:x'), y: uri('urn:y') }] } }),
-  );
-  const row = asBinding(compact);
-  const values = row.values();
-  assert.equal(values.next().value, row.get('x'));
-  const [, pair] = row.entries();
-  const original = pair[1];
-  pair[1] = DF.namedNode('urn:changed');
-  assert.equal(values.next().value, original, 'an active value iterator keeps its snapshot');
-  assert.equal(row.get('y'), pair[1]);
+test('active value iterators read the current term of each exposed pair', async (t) => {
+  const store = await SparqStore.empty();
+  t.after(() => store.free());
+  const rows = store.query(`SELECT ?x ?y WHERE {
+    VALUES (?x ?y) { (<urn:x> <urn:y>) (<urn:x> "salut"@fr) }
+  }`);
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    const values = row.values();
+    assert.equal(values.next().value, row.get('x'));
+    const [, pair] = row.entries();
+    pair[1] = DF.namedNode('urn:changed');
+    assert.equal(values.next().value, pair[1]);
+    assert.equal(values.next().done, true);
+    assert.equal(row.get('y'), pair[1]);
+  }
+});
+
+test('repeated first-value reads reuse the cursor row order', () => {
+  let scans = 0;
+  const terms = new Proxy({ x: 'urn:x', y: 'urn:y' }, {
+    ownKeys(target) {
+      scans++;
+      return Reflect.ownKeys(target);
+    },
+  });
+  const row = asBinding(compactRow(terms, 2));
+  const first = row.values().next().value;
+  assert.equal(first.value, 'urn:x');
+  scans = 0;
+  assert.equal(row.values().next().value, first);
+  assert.equal(scans, 0, 'reading the first value again must not enumerate every column');
 });
 
 test('cursor conversion visits own fields without allocating a key array', (t) => {
