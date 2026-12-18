@@ -511,6 +511,13 @@ fn radix_chunk_len(rows: usize) -> Option<usize> {
     (threads >= 4).then(|| rows.div_ceil(threads).max(32 * 1024))
 }
 
+#[cfg(feature = "parallel")]
+thread_local! {
+    // While waiting for stolen work, Rayon can run another caller's build
+    // on this worker. Only the outer build may submit more parallel work.
+    static PERM_BUILD: std::cell::RefCell<()> = const { std::cell::RefCell::new(()) };
+}
+
 #[cfg(all(test, feature = "parallel"))]
 thread_local! {
     // The caller drives each sort synchronously, even as workers steal chunks.
@@ -750,20 +757,34 @@ impl TripleStore {
     #[cfg(feature = "parallel")]
     fn build_raw_perms(triples: Vec<[Id; 3]>) -> [PermData; 6] {
         let chunk_len = radix_chunk_len(triples.len());
-        // Enter the pool once for the entire large build. This avoids a
-        // handoff per pass and gives the first histogram a worker to compare
-        // against even when the caller is outside Rayon.
+        // Borrow the output in place so that entering the pool doesn't
+        // put a whole array of permutation descriptors on the worker stack.
+        let mut perms = std::array::from_fn(|_| PermData::default());
+        let build = || {
+            PERM_BUILD.with(|active| {
+                let guard = active.try_borrow_mut();
+                Self::build_perms(triples, &mut perms, chunk_len, guard.is_ok());
+            });
+        };
+        // Enter the pool once for the entire large build. Check for nesting
+        // on the executing worker, even when the caller is outside Rayon.
         if chunk_len.is_some() && rayon::current_thread_index().is_none() {
-            rayon::scope(|_| Self::build_perms(triples, chunk_len))
+            rayon::scope(|_| build());
         } else {
-            Self::build_perms(triples, chunk_len)
+            build();
         }
+        perms
     }
 
     #[cfg(feature = "parallel")]
-    fn build_perms(mut triples: Vec<[Id; 3]>, chunk_len: Option<usize>) -> [PermData; 6] {
+    fn build_perms(
+        mut triples: Vec<[Id; 3]>,
+        perms: &mut [PermData; 6],
+        chunk_len: Option<usize>,
+        parallel: bool,
+    ) {
         let mut scratch = Vec::new();
-        let shared = if let Some(len) = chunk_len {
+        let shared = if let Some(len) = chunk_len.filter(|_| parallel) {
             parallel_radix_sort(&mut triples, &mut scratch, 3, len)
         } else {
             radix_sort_rows(&mut triples);
@@ -777,7 +798,6 @@ impl TripleStore {
         triples.shrink_to_fit();
 
         let n = triples.len();
-        let mut perms: [PermData; 6] = std::array::from_fn(|_| PermData::default());
         perms[Perm::Spo as usize] = PermData::Owned(triples);
         // Keep the SPO scheduling decision after deduplication. When workers
         // shared the sort, parallelize *within* each permutation. Walk the plan
@@ -798,7 +818,7 @@ impl TripleStore {
                 parallel_radix_sort(&mut rows, &mut scratch, 1, len);
                 perms[dst as usize] = PermData::Owned(rows);
             }
-            return perms;
+            return;
         }
         drop(scratch);
         for wave in DERIVE_PLAN {
@@ -807,7 +827,7 @@ impl TripleStore {
             let derive = |&(src, dst): &(Perm, Perm)| {
                 (dst, Self::derive_perm(perms[src as usize].as_slice(), src, dst))
             };
-            let built: Vec<(Perm, Vec<[Id; 3]>)> = if n < SERIAL_PERM_ROWS {
+            let built: Vec<(Perm, Vec<[Id; 3]>)> = if !parallel || n < SERIAL_PERM_ROWS {
                 wave.iter().map(derive).collect()
             } else {
                 wave.par_iter().map(derive).collect()
@@ -816,7 +836,6 @@ impl TripleStore {
                 perms[p as usize] = PermData::Owned(v);
             }
         }
-        perms
     }
 
     /// Derives the `dst` permutation from the ALREADY-SORTED `src` permutation's rows: re-map
@@ -1746,6 +1765,9 @@ mod tests {
             let wave = build(&narrow, false, 0);
             let raw = build(&wide, false, sorts);
             let compressed = build(&wide, true, sorts);
+            // Model a second build picked up while this worker is waiting.
+            // Even with idle helpers, it must finish without splitting a pass.
+            let nested = wide.install(|| PERM_BUILD.with_borrow_mut(|_| build(&wide, false, 0)));
             for &perm in BUILT {
                 let expected = reference_permutation(&triples, perm);
                 let i = perm as usize;
@@ -1761,6 +1783,10 @@ mod tests {
                 assert!(
                     wave.perms[i].as_slice() == expected,
                     "wave {perm:?} differs"
+                );
+                assert!(
+                    nested.perms[i].as_slice() == expected,
+                    "nested {perm:?} differs"
                 );
                 assert!(matches!(compressed.perms[i], PermData::Compressed(_)));
                 let decoded = compressed.perms[i].rows_in([Id::MIN; 3], [Id::MAX; 3]);
@@ -1820,14 +1846,39 @@ mod tests {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .stack_size(stack_kib * 1024)
-            .start_handler(|_| REQUIRE_RADIX_HELPER.set(true))
             .build()
             .unwrap();
         let n = 262_147;
-        let triples = (0..n).rev().map(|i| [i, i % 7, i % 257]).collect();
-        let store = pool.install(|| TripleStore::from_triples(triples));
+        let triples: Vec<_> = (0..n).rev().map(|i| [i, i % 7, i % 257]).collect();
+        let store = pool.install(|| {
+            REQUIRE_RADIX_HELPER.set(true);
+            let store = TripleStore::from_triples(triples.clone());
+            REQUIRE_RADIX_HELPER.set(false);
+            store
+        });
         assert_eq!(store.len(), n as usize);
         assert!(store.contains([0, 0, 0]));
+
+        // Queue more independent builds than workers. A worker waiting for
+        // a stolen chunk can pick up another caller's build on the same stack.
+        let callers = 8;
+        let start = std::sync::Barrier::new(callers);
+        std::thread::scope(|scope| {
+            for _ in 0..callers {
+                scope.spawn(|| {
+                    let input = triples.clone();
+                    start.wait();
+                    let built = pool.install(|| TripleStore::from_triples(input));
+                    for &perm in BUILT {
+                        let i = perm as usize;
+                        assert!(
+                            built.perms[i].as_slice() == store.perms[i].as_slice(),
+                            "concurrent {perm:?} differs"
+                        );
+                    }
+                });
+            }
+        });
     }
 
     /// End-to-end build equivalence: each BUILT permutation of a radix-built store must
