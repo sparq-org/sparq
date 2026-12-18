@@ -582,9 +582,14 @@ fn split(
     best
 }
 
-/// For a strict comparison of the two projected strings, sort each right
-/// posting list lexically. A single seek skips all non-matches for a left
-/// value. The dictionary check excludes other SPARQL comparison families.
+/// Charge a linear pass to build postings and a comparison sort per arm.
+/// Sorting an entire arm bounds the cost of sorting its individual lists.
+fn posting_cost(rows: f64) -> f64 {
+    rows * (1.0 + rows.max(1.0).log2())
+}
+
+/// Split a strict comparison of two projected strings when the estimated
+/// join would cost more than building and sorting both arms.
 fn join_arms(
     graph: &Graph,
     patterns: &[TriplePattern],
@@ -614,15 +619,12 @@ fn join_arms(
     {
         return Ok(None);
     }
-    // Charge a linear pass for building the postings and a comparison
-    // sort for each arm. Sorting the entire right arm bounds the cost of
-    // sorting its individual lists even if all rows share one key.
     let mut setup = 0.0;
     for (arm, plan) in arms.iter().zip(plans) {
         let Some(rows) = arm_estimate(graph, arm, &plan, original) else {
             return Ok(None);
         };
-        setup += rows * (1.0 + rows.max(1.0).log2());
+        setup += posting_cost(rows);
     }
     if original.rows <= setup {
         return Ok(None);
@@ -676,9 +678,9 @@ fn ordered_pairs(
         true
     });
     budget::check(0)?;
-    if product <= left.len().saturating_add(right_rows) {
-        // Comparing directly is linear here. Reuse the matched postings
-        // instead of restarting the whole query on the ordinary planner.
+    if product as f64 <= posting_cost(left.len() as f64) + posting_cost(right_rows as f64) {
+        // A long posting can meet very few rows. Compare directly using
+        // the matched postings instead of restarting the ordinary plan.
         let order = if reversed {
             Ordering::Greater
         } else {
@@ -705,8 +707,19 @@ fn ordered_pairs(
                 .collect(),
         ));
     }
+    // The right strings were checked while building the postings. Check
+    // matching left values before paying for either sort.
+    for chunk in left.chunks(4096) {
+        budget::check(0)?;
+        if chunk
+            .iter()
+            .any(|&(x, _)| graph.dict().plain_string_value(x).is_none())
+        {
+            return Ok(None);
+        }
+    }
     #[cfg(test)]
-    SORTED.set(left.len() + right.values().map(Vec::len).sum::<usize>());
+    SORTED.set(left.len() + right_rows);
     left.sort_unstable();
     left.dedup();
     for values in right.values_mut() {
@@ -834,23 +847,22 @@ mod tests {
             )
             .unwrap();
         }
-        for shared in [0, 1, 48] {
+        for (readings, alerts, sorted) in [(0, 0, 0), (1, 1, 0), (2, 48, 0), (48, 48, 98)] {
             let mut fixture = data.clone();
-            for i in 0..shared {
-                writeln!(
-                    fixture,
-                    r#":event{i} :site :both ; :reading "A{i}" . :both :alert "Z{i}" ."#
-                )
-                .unwrap();
+            for i in 0..readings {
+                writeln!(fixture, r#":event{i} :site :both ; :reading "A{i}" ."#).unwrap();
             }
-            if shared > 0 {
+            for i in 0..alerts {
+                writeln!(fixture, r#":both :alert "Z{i}" ."#).unwrap();
+            }
+            if readings > 0 {
                 // Reach the same pair through a second key.
                 fixture.push_str(r#":event0 :site :other . :other :alert "Z0" ."#);
             }
             let graph = Graph::load_str(&fixture, "turtle").unwrap();
             for (projection, cmp, expected) in [
-                ("?r ?a", "<", shared * shared),
-                ("?a ?r", "<", shared * shared),
+                ("?r ?a", "<", readings * alerts),
+                ("?a ?r", "<", readings * alerts),
                 ("?r ?a", ">", 0),
             ] {
                 let q = format!(
@@ -861,15 +873,35 @@ mod tests {
                 SORTED.set(0);
                 let count = compare_graph(&graph, &q, pso, QueryBudget::unlimited());
                 assert_eq!(count, expected);
-                assert_eq!(
-                    SORTED.get(),
-                    if pso && shared > 1 {
-                        2 * (shared + 1)
-                    } else {
-                        0
-                    }
-                );
+                assert_eq!(SORTED.get(), if pso { sorted } else { 0 }, "{q}");
             }
+        }
+    }
+
+    #[test]
+    fn ordered_pairs_decline_mixed_labels_before_sorting() {
+        use std::fmt::Write;
+        let mut data = String::from("@prefix : <urn:test:> .");
+        for i in 0..48 {
+            writeln!(
+                data,
+                r#":e{i} :site :s ; :label "A{i}" . :a{i} :at :s ; :alert "Z{i}" ."#
+            )
+            .unwrap();
+        }
+        let q = "SELECT DISTINCT ?x ?y WHERE {
+            ?a :at ?s ; :alert ?y . ?e :site ?s ; :label ?x . FILTER(?x < ?y)
+        }";
+        // Only a label at a site with alerts can affect the comparison.
+        data.push_str(r#":other :site :quiet ; :label "A"@en ."#);
+        for (extra, fires) in [("", true), (":other :site :s .", false)] {
+            data.push_str(extra);
+            SORTED.set(0);
+            assert_eq!(
+                compare_on(&data, q, fires, QueryBudget::unlimited()),
+                48 * 48
+            );
+            assert_eq!(SORTED.get(), if fires { 96 } else { 0 });
         }
     }
 
@@ -1456,10 +1488,13 @@ mod tests {
         let mut data = String::from(
             r#"@prefix : <urn:test:> .
                :big :name "A" ; :tag :many, :shared .
-               :another :name "A" ; :tag :many .
                :first :for :shared, :small ; :alt "Z0" .
                :second :for :small ; :alt "Z1" ."#,
         );
+        // Make sorting worthwhile without changing the distinct pairs.
+        for i in 0..24 {
+            writeln!(data, r#":another{i} :name "A" ; :tag :many ."#).unwrap();
+        }
         // Keep the shared key in object position on both sides so compact
         // indexes have exact distinct counts for the expansion estimate.
         for i in 0..120 {
@@ -1590,6 +1625,10 @@ mod tests {
                :c :right "cold" ; :in :other .
             "#,
         );
+        // Additional witnesses keep the long posting on the sorted path.
+        for i in 0..16 {
+            writeln!(data, r#":w{i} :left "A" ; :in :hot ."#).unwrap();
+        }
         for i in 0..4097 {
             writeln!(data, r#":b :right "Z{i}" ."#).unwrap();
         }
