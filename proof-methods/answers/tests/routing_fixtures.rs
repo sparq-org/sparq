@@ -79,9 +79,6 @@ fn selective_asks_and_authenticated_projections() {
             assert_eq!(outcome(&authority, m, id), ask, "{} {id}", m.name());
         }
         if m == Method::ZkRdf {
-            for id in ["export-select", "name", "export-construct"] {
-                assert_eq!(outcome(&authority, m, id), Err(Rejection::UnsupportedQuery));
-            }
             for id in ["export-select", "name"] {
                 assert_eq!(
                     outcome_with(&authority, m, &ZkRdfMatches, id),
@@ -95,7 +92,6 @@ fn selective_asks_and_authenticated_projections() {
                     nquads: licence::document(Variant::Base)
                 })
             );
-            continue;
         }
         for (id, refusal) in [
             ("export-select", Rejection::RequiresCompleteDataset),

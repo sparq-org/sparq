@@ -162,14 +162,20 @@ impl Declaration {
             (false, _) => Profile::Matches,
         }
         .declaration();
+        // Original ASK admission checked only the method and result kind.
+        // Actual requests always use the declaration pinned by the profile.
         self.method == expected.method
             && self.result_kind == expected.result_kind
-            && self.cryptosuite == expected.cryptosuite
+            && (self.method == iri() || self.cryptosuite == expected.cryptosuite)
     }
 
     fn plan(&self, query: &str) -> Result<Plan> {
+        let ask = self.method != matches_iri();
+        if !self.permits(ask) {
+            return Err(Error::UnsupportedQuery);
+        }
         let plan = Plan::parse(query, self.method == iri())?;
-        if !self.permits(plan.is_ask()) {
+        if plan.is_ask() != ask {
             return Err(Error::UnsupportedQuery);
         }
         Ok(plan)
@@ -182,6 +188,9 @@ impl Declaration {
 
     /// Positive evidence cannot attest to the absence of solutions.
     pub fn admit_answer(&self, result: &Answer) -> Result<()> {
+        if matches!(result, Answer::Ask(false)) && self.method == iri() {
+            return Err(Error::FalseAsk);
+        }
         if !self.permits(matches!(result, Answer::Ask(_))) {
             return Err(Error::WrongAnswer);
         }
@@ -323,13 +332,18 @@ fn root_scope(index: &usize) -> bool {
 }
 
 /// The proof contains the randomized signature and range proofs, never issuer signatures.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Only the request distinguishes compact ASK from fixed-width ASK. Use
+/// [`Presentation::decode`] for every receiving path, including cached JSON.
+///
+/// ```compile_fail
+/// let _: sparq_zkrdf::Presentation = serde_json::from_slice(b"{}").unwrap();
+/// ```
+#[derive(Clone, Debug, Serialize)]
 pub struct Presentation {
-    // Local encoding preference only. Verification takes its profile and
-    // byte accounting exclusively from the independently supplied request.
-    #[serde(skip)]
-    fixed_ask: bool,
+    // Derived only from the request at construction or decoding. Never
+    // take a framing hint from an untrusted proof.
+    #[serde(skip_serializing)]
+    profile: Profile,
     pub request_digest: [u8; 32],
     pub input_commitment: [u8; 32],
     pub view: Vec<View>,
@@ -342,24 +356,52 @@ pub struct Presentation {
 
 impl Presentation {
     /// Decode the standalone JSON evidence within the request's byte budget.
+    /// The profile comes from the independently pinned request. Neither ASK
+    /// wire format carries a version flag.
     pub fn decode(request: &QueryRequest, bytes: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            request_digest: [u8; 32],
+            input_commitment: [u8; 32],
+            view: Vec<View>,
+            result_kind: ResultKind,
+            result: Answer,
+            signatures: Vec<Proof>,
+            ranges: Vec<(RangeKey, [range::Side; 2])>,
+            challenge: Scalar,
+        }
         if bytes.len() > request.max_presentation_bytes {
             return Err(Error::Capacity);
         }
-        let mut presentation: Self =
-            serde_json::from_slice(bytes).map_err(|_| Error::InvalidProof)?;
+        let presentation: Wire = serde_json::from_slice(bytes).map_err(|_| Error::InvalidProof)?;
+        if request.profile == Profile::Ask
+            && (matches!(presentation.result, Answer::Construct { .. })
+                || presentation.result_kind == ResultKind::AuthenticatedMatches)
+        {
+            return Err(Error::InvalidProof);
+        }
         if request.profile != Profile::Matches
             && presentation.ranges.iter().any(|(key, _)| key.scope != 0)
         {
             return Err(Error::InvalidProof);
         }
-        presentation.fixed_ask = request.profile == Profile::AskV2;
         check_view_count(presentation.view.len())?;
-        Ok(presentation)
+        Ok(Self {
+            profile: request.profile,
+            request_digest: presentation.request_digest,
+            input_commitment: presentation.input_commitment,
+            view: presentation.view,
+            result_kind: presentation.result_kind,
+            result: presentation.result,
+            signatures: presentation.signatures,
+            ranges: presentation.ranges,
+            challenge: presentation.challenge,
+        })
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if matches!(self.result, Answer::Ask(_)) && !self.fixed_ask {
+        if self.profile == Profile::Ask {
             serde_json::to_vec(self)
         } else {
             encode_presentation(self)
@@ -473,13 +515,13 @@ fn conflicts<'a>(
 
 // Two documents that support exactly the same facts of the target
 // are interchangeable for counting issuer choices. Keep every physical
-// document in the bucket for the provider, mask and byte checks. After
-// a failed strict evaluation extra rows may still distinguish documents.
+// document in the bucket for the provider, mask and byte checks. On a
+// strict retry also distinguish facts that can contribute rejected rows.
 fn provider_choices<'a>(
     request: &QueryRequest,
     candidates: &[&'a Credential],
     used: &HashSet<Fact>,
-    strict_retry: bool,
+    strict_retry: Option<&Plan>,
 ) -> Vec<Vec<Vec<&'a Credential>>> {
     let mut choices = Vec::new();
     for group in conflicts(request, candidates) {
@@ -489,7 +531,9 @@ fn provider_choices<'a>(
             let mut facts: Vec<_> = doc
                 .facts
                 .iter()
-                .filter(|fact| strict_retry || used.contains(*fact))
+                .filter(|fact| {
+                    used.contains(*fact) || strict_retry.is_some_and(|plan| plan.may_use(fact))
+                })
                 .collect();
             // Keyed statement order can differ even for the same issuer.
             facts.sort_by_cached_key(|f| f.each_ref().map(ToString::to_string));
@@ -514,9 +558,10 @@ fn provider_choices<'a>(
 /// that fail the issuer check. Only these eligible graphs enter the query.
 /// A view holds at most one credential per issuer IRI. Only contributing
 /// credentials count. Equivalent providers can share one issuer choice.
-/// Visit choices by issuer IRI then signed document hash. Try covers with
-/// fewer credentials first. Among feasible candidates prefer smaller
-/// frames and sample uniformly on ties. The search is bounded by
+/// Prefer the eligible wallet's answer when a choice proves it. Otherwise
+/// keep the first feasible answer in issuer IRI and document hash order.
+/// For that answer prefer fewer views, then smaller frames, and sample
+/// uniformly on ties. The search is bounded by
 /// [`MAX_SELECTIONS`] covers per choice. The full selection is the fallback.
 /// For an ungrouped SELECT bag without LIMIT, if no full choice works,
 /// try a lower bound with one witness per projected tuple. The verifier
@@ -657,7 +702,7 @@ fn prove_with(
         request,
         &candidates,
         &plan.origins(&rows),
-        first_error.is_some(),
+        first_error.map(|_| &plan),
     );
     if let Some(error) = first_error {
         // Replace only issuers with a candidate. An unsupported row from
@@ -674,7 +719,18 @@ fn prove_with(
         }
     }
     let choices = selection_count(groups.iter().map(Vec::len))?;
-    let mut initial = (groups.is_empty() && first_error.is_none()).then_some(rows);
+    let mut initial = first_error.is_none().then_some(rows);
+    // A conflicting issuer can have both a partial document and a
+    // complete one. Resolve this preference before comparing byte sizes.
+    let target = if groups.is_empty() {
+        None
+    } else {
+        initial.take().and_then(|rows| {
+            plan.answer(&plan.witnesses(rows).first(), None, request.max_result_size)
+                .ok()
+        })
+    };
+    let mut best = None;
     let mut fallback = None;
     for choice in 0..choices {
         // The last group varies fastest.
@@ -707,12 +763,15 @@ fn prove_with(
                 build(request, &plan, selection, rows, holder, &mut fallback).map(Some)
             });
         match outcome {
-            Ok(Some(presentation)) => return Ok(presentation),
+            Ok(Some(candidate)) => Feasible::consider_answer(&mut best, candidate, target.as_ref()),
             Ok(None) => (),
             Err(error) => {
                 first_error.get_or_insert(error);
             }
         }
+    }
+    if let Some(candidate) = best {
+        return candidate.finish(request);
     }
     // Prefer a later complete selection to an earlier smaller answer.
     if let Some((credentials, choices, mut remaining)) = fallback {
@@ -775,7 +834,7 @@ fn build<'a>(
     rows: Vec<Row>,
     holder: Holder<'_>,
     fallback: &mut Option<BagFallback<'a>>,
-) -> Result<Presentation> {
+) -> Result<Feasible<'a>> {
     let candidates = contributors(plan, &credentials, &rows);
     let groups = plan.witnesses(rows);
     let result = plan.answer(&groups.first(), None, request.max_result_size)?;
@@ -790,7 +849,7 @@ fn build<'a>(
         &mut remaining,
         false,
     ) {
-        return p.finish(request);
+        return Ok(p);
     }
     // A smaller cover can exhaust its retries. Reserve independent retries
     // for the full selection and any lower bound derived from it.
@@ -810,7 +869,7 @@ fn build<'a>(
             *fallback = Some((candidates, choices, remaining - 1));
         }
     }
-    outcome?.finish(request)
+    outcome
 }
 
 // Repeat the same cover search for the reduced bag only after every
@@ -828,11 +887,17 @@ fn smaller_cover<'a>(
     let mut candidates = credentials.to_vec();
     candidates.sort_by_cached_key(|c| (c.facts.len(), c.document_hash(), c.issuer.to_bytes()));
     for size in 1..=candidates.len().saturating_sub(1).min(MAX_CREDENTIALS) {
+        // Share the budget across covers of this size. Bound the binomial
+        // calculation by the number of candidates we can actually reach.
+        let n = candidates.len().min(MAX_SELECTIONS);
+        let mut covers = (0..size).fold(1, |count, i| count * (n - i) / (i + 1));
         let mut indices: Vec<_> = (0..size).collect();
         loop {
             if *remaining == 0 {
                 return best;
             }
+            let share = (*remaining).div_ceil(covers);
+            covers -= 1;
             *remaining -= 1;
             let cover: Vec<_> = indices.iter().map(|&i| candidates[i]).collect();
             if let Ok(matches) = plan.wallet_rows(facts(&cover), holder.policy) {
@@ -842,10 +907,19 @@ fn smaller_cover<'a>(
                 } else {
                     choices
                 };
-                if let Ok(p) = try_cover(request, plan, &cover, &choices, result, holder, remaining)
-                {
+                let mut retries = share - 1;
+                if let Ok(p) = try_cover(
+                    request,
+                    plan,
+                    &cover,
+                    &choices,
+                    result,
+                    holder,
+                    &mut retries,
+                ) {
                     Feasible::consider(&mut best, p);
                 }
+                *remaining -= share - 1 - retries;
             }
             if !query::next_combination(&mut indices, candidates.len()) {
                 break;
@@ -891,18 +965,21 @@ fn try_cover<'a>(
     // compete only for the very same public answer and uses the same
     // budget, after all the primary candidates.
     let alternate = if holder.policy == Selection::SeparateMasks {
-        plan.alternate_masks(facts(credentials)).filter(|other| {
-            let first = other.first();
-            first != choices.first()
-                && plan.answer(&first, None, request.max_result_size).as_ref() == Ok(expected)
-        })
+        plan.alternate_masks(facts(credentials), false)
     } else {
         None
     };
-    let sets = std::iter::once(choices).chain(alternate.as_ref());
+    let compatible = alternate.as_ref().filter(|other| {
+        let first = other.first();
+        first != choices.first()
+            && plan.answer(&first, None, request.max_result_size).as_ref() == Ok(expected)
+    });
+    let sets = std::iter::once(choices).chain(compatible);
+    let mut truncated = false;
     for (attempt, rows) in sets.flat_map(query::Witnesses::selections).enumerate() {
         if attempt > 0 {
             if *remaining == 0 {
+                truncated = true;
                 break;
             }
             *remaining -= 1;
@@ -938,7 +1015,38 @@ fn try_cover<'a>(
             }
         }
     }
-    best.ok_or(error.unwrap_or(Error::ResultNotProvable))
+    let mut best = best.ok_or(error.unwrap_or(Error::ResultNotProvable))?;
+    // Only sample once a deterministic search has established feasibility.
+    // Even a coupled draw that would disclose more or change the answer
+    // cannot revoke or replace that fallback.
+    if truncated || alternate.is_some() {
+        let shuffled = alternate.and_then(|_| plan.alternate_masks(facts(credentials), true));
+        let rows = shuffled
+            .as_ref()
+            .unwrap_or(choices)
+            .draw(plan, query::draw_index);
+        if plan.answer(&rows, None, request.max_result_size).as_ref() == Ok(expected) {
+            let selected = providers(plan, &rows, credentials)
+                .into_iter()
+                .map(|(fact, available)| (fact, available[0]))
+                .collect();
+            if let Ok(mut draw) = prepare_candidate(
+                request,
+                plan,
+                credentials,
+                &rows,
+                expected.clone(),
+                selected,
+                holder,
+            ) {
+                if draw.cost() == best.cost() {
+                    draw.ties = best.ties;
+                    best = draw;
+                }
+            }
+        }
+    }
+    Ok(best)
 }
 
 // Choose a signed position independently for each required fact. Prefer
@@ -1121,7 +1229,7 @@ fn prepare_candidate<'a>(
         return Err(Error::Capacity);
     }
     let sample = Presentation {
-        fixed_ask: request.profile == Profile::AskV2,
+        profile: request.profile,
         request_digest: [0; 32],
         input_commitment: [0; 32],
         result_kind: request.profile.declaration().result_kind,
@@ -1157,6 +1265,30 @@ fn prepare_candidate<'a>(
 }
 
 impl<'a> Feasible<'a> {
+    fn cost(&self) -> (usize, usize, usize) {
+        let facts = self
+            .view
+            .iter()
+            .map(|v| v.statements.iter().flatten().count())
+            .sum();
+        (self.view.len(), self.predicted, facts)
+    }
+
+    // Competing answers must never enter the random draw. Keep the
+    // deterministic fallback until a choice can supply the whole target.
+    fn consider_answer(best: &mut Option<Self>, next: Self, target: Option<&Answer>) {
+        if best
+            .as_ref()
+            .is_some_and(|current| current.result != next.result)
+        {
+            if target == Some(&next.result) {
+                *best = Some(next);
+            }
+            return;
+        }
+        Self::consider(best, next);
+    }
+
     // Compare only candidates that already fit and reproduce the answer.
     // Reservoir sampling gives a uniform draw among equally small feasible
     // alternatives, including when joining the samples from smaller covers.
@@ -1167,8 +1299,7 @@ impl<'a> Feasible<'a> {
             *best = Some(next);
             return;
         };
-        let cost = |c: &Self| (c.view.len(), c.predicted);
-        match cost(&next).cmp(&cost(current)) {
+        match next.cost().cmp(&current.cost()) {
             std::cmp::Ordering::Greater => return,
             std::cmp::Ordering::Less => (),
             std::cmp::Ordering::Equal => {
@@ -1257,7 +1388,7 @@ fn assemble(
         commitments,
     )?;
     let presentation = Presentation {
-        fixed_ask: request.profile == Profile::AskV2,
+        profile: request.profile,
         request_digest,
         input_commitment,
         view,

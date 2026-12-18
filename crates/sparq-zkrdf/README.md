@@ -52,19 +52,20 @@ Both endpoints fill LIMIT in lexical N-Triples projection order, with all
 named CONSTRUCT variables. Count SELECT rows after modifiers and unique
 graph triples for `max_result_size`.
 
-ASK v2 and matches first check key and root eligibility. They group equivalent
-providers by the facts used, retaining the physical documents. The bounded
-search scores providers by overlap and tries alternative assignments. It can
-miss a feasible combination. The holder prefers fewer views, then smaller
-frames, sampling uniformly among equally suitable candidates that fit.
+ASK v2 and matches check key and root eligibility, then group providers by
+used facts. Strict retries also distinguish potential inputs to rejected rows.
+The overlap heuristic gives each tried cover a quota and can miss solutions.
+Prefer the eligible wallet's answer, then the first feasible answer in issuer
+and document hash order. Rank by view count, encoded bytes and revealed facts.
+Random draws among ties need not reach every feasible combination.
 Use up to four views with distinct issuer IRIs, two hundred and fifty-six
 statements each and one hundred thousand working rows. `MAX_SELECTIONS` bounds
 issuer choices and separate retries for smaller covers and the full selection.
 
 All profiles allow conjunctive variable-versus-constant FILTERs with
 `<`, `<=`, `=`, `>=` or `>` on canonical signed 64-bit `xsd:integer`
-and timezone-free `YYYY-MM-DD` dates. Strict matches check provability
-after the plaintext engine applies the scoped filters.
+and timezone-free `YYYY-MM-DD` dates. Matches evaluate visible operands in
+their FILTER scope and require range proofs for hidden operands.
 
 Matches support joins, UNION, VALUES, static term BIND and OPTIONAL. Each row needs a signed triple, bound projection and key terms.
 `prove` refuses missing OPTIONAL witnesses and unprovable comparisons.
@@ -93,8 +94,8 @@ its signed occurrences and the weighted bit commitments. The verifier relies on
 trusted issuance, the BBS and discrete-log assumptions and the composite proof
 construction. There is no trusted setup. The verifier learns issuer indices,
 graph sizes, visible terms, equality and bounds. Original ASK indices reveal
-lexical rank. New issuance for matches and ASK v2 uses HMAC-SHA-256 order
-keyed by the issuer. Stable positions can still link presentations.
+lexical rank. Matches and ASK v2 issuers use HMAC-SHA-256 order with a derived
+suite key. Verifiers cannot check this order. Stable positions can link views.
 
 Supply `QueryRequest.trusted_issuers` as `IssuerKey` entries sorted by
 verification method IRI. Each binds an issuer IRI to a unique method and key.
@@ -103,9 +104,9 @@ and one `cred:issuer` with the listed issuer IRI. Their subject must be the same
 IRI or the same placeholder. Every filled type entry must show its object.
 The verifier rejects `vcq:verifiedIssuer` in any filled entry.
 
-Decode the received bytes within the signed cap, including compact ASK proofs.
-Upgrade matches verifiers before holders. Older verifiers can reject signed
-facts that recombine into left-only OPTIONAL rows. Reissue interim
+Use `Presentation::decode(&request, bytes)` even for cached JSON. The request
+sets the encoding and cap. Upgrade matches verifiers first for OPTIONAL rows
+and public operands eliminated by a FILTER. Reissue interim
 `zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
 Enforce expiry, consume challenges once and keep refusal details local.
 

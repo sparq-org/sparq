@@ -51,17 +51,22 @@ impl SecretKey {
         scalar(bytes).map(Self).map_err(|_| Error::InvalidKey)
     }
 
-    // Derive a deterministic, non-lexical order without exporting the
-    // signing scalar. Separate statement order from every signature domain.
-    pub(crate) fn statement_order(&self, header: &[u8], line: &str) -> [u8; 32] {
+    // Derive the issuer's order key once per issuance. Only this
+    // profile-specific key is used to authenticate individual lines.
+    pub(crate) fn statement_order(&self, header: &[u8]) -> impl Fn(&str) -> [u8; 32] {
         use hmac::{Hmac, Mac};
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0.to_be_bytes())
+        let mut derive = Hmac::<Sha256>::new_from_slice(&self.0.to_be_bytes())
+            .expect("HMAC accepts any key length");
+        derive.update(b"SPARQ_ZKRDF_LINE_ORDER_KEY_");
+        derive.update(header);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&derive.finalize().into_bytes())
             .expect("HMAC accepts any key length");
         mac.update(b"SPARQ_ZKRDF_LINE_ORDER_");
-        mac.update(header);
-        mac.update(&[0]);
-        mac.update(line.as_bytes());
-        mac.finalize().into_bytes().into()
+        move |line| {
+            let mut order = mac.clone();
+            order.update(line.as_bytes());
+            order.finalize().into_bytes().into()
+        }
     }
 
     pub fn public_key(&self) -> PublicKey {

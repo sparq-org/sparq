@@ -153,16 +153,20 @@ impl<T: MaskedMethod> ProofMethod for T {
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let request = inner(T::PROFILE, req, digest);
-        // Compact legacy commitments vary in length. Check their actual
-        // envelope once the evidence has been generated.
+        // Keep original ASK's precise errors and compact envelope check.
+        if T::PROFILE == Profile::Ask {
+            let p = sparq_zkrdf::prove(&request, &wallet.zkrdf).map_err(refusal)?;
+            return Ok(Evidence {
+                proof: p.encode().map_err(refusal)?,
+                commitment: p.input_commitment,
+                result: answer(p.result),
+            });
+        }
         // The outer digest and commitment have fixed-width encodings. The
         // empty proof already includes the multibase prefix. Its unpadded
         // base64url payload needs ceil(4 * bytes / 3) additional characters.
         let declaration = self.declaration();
         let budget = |candidate: &NativeAnswer| {
-            if T::PROFILE == Profile::Ask {
-                return req.max_presentation_bytes as usize;
-            }
             let frame = envelope(
                 req,
                 digest,

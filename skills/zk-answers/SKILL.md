@@ -188,10 +188,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   the inner challenge. Use distinct keys. Present one to four contributing
   credentials, at most one per issuer IRI. Unused wallet entries do not count.
   For ASK v2 and matches the holder checks each credential's profile, key and
-  mandatory issuer statements against the offer. When contributing
-  credentials share an issuer IRI, the holder tries the
-  choices first by issuer IRI, then by the hash of the signed N-Triples, and
-  presents the first that proves under the requested policy. Exceeding
+  mandatory issuer statements against the offer. Each issuer choice
+  must satisfy the requested holder policy. Exceeding
   `sparq_zkrdf::MAX_SELECTIONS` and exhausting the choices both return
   `Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)`.
   Each contributing view must show the
@@ -258,21 +256,34 @@ unsupported operands, refuses directional query literals and returns
 
 Upgrade matches verifiers first. Earlier verifiers under the same ordered
 identifier can reject positive rows if their signed facts also produce an
-unmatched OPTIONAL row. Reissue interim `zkrdf-matches:v1` credentials
-and authorize `Key::BbsMatches`. Strict selection checks proof support
-after the plaintext engine applies the original scoped FILTERs.
+unmatched OPTIONAL row or a public operand eliminated by a FILTER.
+Reissue interim `zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
+Strict selection checks proof support after the engine applies the original
+scoped FILTERs. The verifier applies visible comparisons in the same scope.
+Hidden operands still require range proofs.
 
 ASK v2 and matches group equivalent providers by the facts they cover.
-The bounded search can miss a feasible assignment. It accounts for the
-result, envelope and multibase expansion before proving, preferring fewer
-views, then smaller frames, with a uniform draw among feasible ties.
-After admission, wallet-dependent refusals use
+Strict retries also distinguish facts matching any triple pattern.
+The bounded search can miss a feasible assignment. It prefers the eligible
+wallet's answer, falling back to the first feasible answer in issuer IRI
+and signed document hash order. For that answer it prefers fewer views,
+then smaller frames, then fewer disclosed facts. Each tried cover has a
+quota. Sampling among ties can miss feasible combinations. The holder
+accounts for the result, envelope and multibase expansion before proving.
+For these profiles, wallet-dependent refusals after admission use
 `Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)`.
-Admission and verification retain their specific errors.
+
+Original ASK retains detailed errors and the generic query restrictions.
+SELECT gives `Rejection::RequiresCompleteDataset`. In an integer FILTER,
+`-1` is admissible while `- 1` and `+ 7` give `Rejection::UnsupportedQuery`.
+Keep refusal details local. Verify the received envelope against the
+original request. Native `Presentation::decode` also needs that request
+to recover the correct encoding from cached JSON.
 
 Original ASK statement indices reveal lexical rank. New matches and
-ASK v2 issuance uses HMAC-SHA-256 order keyed by the issuer. Reissue
-older matches credentials to change their order. Stable positions can
+ASK v2 issuance uses HMAC-SHA-256 order with a suite key derived from
+the issuer secret. Verifiers rely on issuers to follow this order.
+Reissue older matches credentials to change their order. Stable positions can
 still link presentations. Without DISTINCT, the
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.

@@ -22,13 +22,13 @@ pub(crate) fn check(
     method: &Declaration,
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
-    let legacy = method == &ZkRdf.declaration();
-    let masked =
-        legacy || method == &ZkRdfAskV2.declaration() || method == &ZkRdfMatches.declaration();
-    if masked && !legacy && req.max_result_size == 0 {
+    // Original ASK also passed the carrier's positive algebra checks at
+    // both endpoints. In particular, they exclude unary sign expressions.
+    let extended = method == &ZkRdfAskV2.declaration() || method == &ZkRdfMatches.declaration();
+    if extended && req.max_result_size == 0 {
         return Err(Rejection::ResultSize);
     }
-    let query = if masked {
+    let query = if extended {
         zkrdf::admit(method, &req.query)?;
         SparqlParser::new()
             .parse_query(&req.query)
@@ -39,7 +39,7 @@ pub(crate) fn check(
     let mut patterns = Vec::new();
     // Only the pinned masked-view extension can prove an individual projection.
     // Its native allowlist also runs inside the proof and verification calls.
-    let pattern = if masked {
+    let pattern = if extended {
         match &query {
             Query::Ask { pattern, .. }
             | Query::Select { pattern, .. }
@@ -58,7 +58,7 @@ pub(crate) fn check(
                     return Err(Rejection::RequiresCompleteDataset);
                 }
             }
-            (Query::Construct { .. }, Answer::Construct { nquads }) if masked => {
+            (Query::Construct { .. }, Answer::Construct { nquads }) if extended => {
                 if nquads.is_empty() {
                     return Err(Rejection::ResultForm);
                 }
@@ -80,7 +80,7 @@ pub(crate) fn check(
                         inner,
                         length: Some(n),
                         ..
-                    } if masked && *n == rows.len() => inner.as_ref(),
+                    } if extended && *n == rows.len() => inner.as_ref(),
                     other => other,
                 };
                 let inner = match pattern {

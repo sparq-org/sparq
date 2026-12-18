@@ -95,12 +95,10 @@ fn the_matches_extension_admits_projections() {
 #[test]
 fn open_world_methods_admit_only_true_positive_asks() {
     for method in [Method::EcdsaSd, Method::Bbs, Method::ZkRdf] {
-        let refusal = if method == Method::ZkRdf {
-            Rejection::UnsupportedQuery
-        } else {
-            Rejection::RequiresCompleteDataset
-        };
-        assert_eq!(outcome(method, "Q2", 1), Some(refusal));
+        assert_eq!(
+            outcome(method, "Q2", 1),
+            Some(Rejection::RequiresCompleteDataset)
+        );
         assert_eq!(outcome(method, "Q3", 1), Some(Rejection::UnsupportedQuery));
         assert_eq!(outcome(method, "Q2-ask", 4), None, "{method:?}");
         assert_eq!(outcome(method, "Q4-ask-int", 1), None, "{method:?}");

@@ -127,7 +127,8 @@ impl Profile {
             return Err(Error::Capacity);
         }
         if self != Profile::Ask {
-            facts.sort_by_cached_key(|fact| key.statement_order(self.header(), &line(fact)));
+            let order = key.statement_order(self.header());
+            facts.sort_by_cached_key(|fact| order(&line(fact)));
         }
         let issuer = key.public_key();
         let values = messages(self, &facts)?;

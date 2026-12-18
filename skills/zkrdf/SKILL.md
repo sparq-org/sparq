@@ -57,6 +57,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 ```
 
 - Use `Presentation::encode` and `Presentation::decode` for native evidence.
+  Decode cached JSON the same way. `Presentation` no longer implements
+  `Deserialize`. Framing comes from the pinned request alone.
   Keep the verifier's request and public keys independent. Import a compressed
   G2 key with `bbs::PublicKey::from_bytes`. All profiles use disclosed mode.
 - The example uses `iri()`, `urn:sparq:vcq:method:zkrdf:v1` and `issue`.
@@ -64,7 +66,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   credentials. It uses the first owner of each shared fact in wallet order.
   A visible term is visible throughout the view. Compact JSON lengths vary.
   A zero result cap is allowed. Any unsupported operand aborts evaluation,
-  including issuer IRIs selected by a wildcard comparison.
+  including issuer IRIs selected by a wildcard comparison. Pin the suite
+  yourself. Original native ASK admission checks the method and result kind.
+  The detached adapter also checks the suite.
 - For one witness, set `profile` to `sparq_zkrdf::Profile::AskV2`, replace
   `issue` with `sparq_zkrdf::Profile::AskV2.issue` and call
   `request.profile.declaration().admit(&request.query)?`. This pins
@@ -95,22 +99,29 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   cannot supply a binding, satisfy a join or fill a LIMIT. Identical copies
   from the same signing key count once. Documents of one issuer covering
   the same used facts share a choice, retaining individual sizes and layouts.
-  A failed strict query can require distinguishing their extra rows.
-  When an issuer has alternatives,
-  `prove` tries the choices first by issuer IRI, then by the hash of the
-  signed N-Triples, and presents the first that proves. A failing choice moves
-  to the next. Beyond `MAX_SELECTIONS` choices it returns
+  On a strict retry, facts matching any triple pattern can also distinguish
+  providers. This includes inputs to rejected rows and OPTIONAL branches.
+  When an issuer has alternatives, `prove` prefers the answer obtained from
+  all eligible credentials. If no choice proves it, the holder keeps the
+  first feasible answer in issuer IRI and signed document hash order.
+  Beyond `MAX_SELECTIONS` choices it returns
   `Error::SelectionLimit`. Each choice has two retry budgets of this
-  size. The smaller covers share one and the full wallet has the other.
+  size. Smaller covers share one with a quota for each cover at a given
+  size. The full wallet has the other.
   Provider assignment is a bounded search scored by overlap. It may miss a
-  feasible assignment. For a given choice the holder tries inexpensive
-  witnesses first, checks the signed view and exact size, then samples
-  uniformly among the smallest feasible candidates at the chosen view count.
-  A random draw cannot use up retries.
+  feasible assignment. The holder checks the signed view and exact size.
+  For the same answer it ranks by fewest views, smallest encoded frame,
+  then fewest disclosed facts. It draws uniformly among visited ties.
+  For large sets it can draw one witness per tied key independently.
+  Only a successful trial with identical cost and answer can replace
+  the deterministic fallback. Sampling need not be uniform over all
+  feasible combinations.
   Strict selection can use positive rows to locate alternative credentials
   when their union has unsupported comparisons or unmatched OPTIONAL rows.
-  It runs the original strict query on each choice. Only operands that
-  survive the engine's scoped FILTERs need proofs, with or without OPTIONAL.
+  It runs the original strict query on each choice. A surviving unsupported
+  operand still causes refusal. In signed views the engine applies each
+  visible comparison in its FILTER or OPTIONAL scope. A hidden comparison
+  needs a verified range claim in that scope.
 - For SELECT issue a separate credential with
   `sparq_zkrdf::Profile::Matches.issue(&issuer, triples)?` on the same
   N-Triples text. Set the request profile to `sparq_zkrdf::Profile::Matches`, admit
@@ -151,8 +162,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   `sparq_zkrdf::prove_with_separate_masks(&request, &credentials)`.
   This also allows the omissions above. In lexical projection order the
   holder keeps a row if each shared position can keep the visibility it
-  would have in that row alone. It can try the opposite order within
-  projection ties for the same answer. This can still omit provable rows. Each independent hidden binding gets its own placeholder,
+  would have in that row alone. It can try reversed and shuffled orders
+  within projection ties for the same answer. This can still omit provable
+  rows. Each independent hidden binding gets its own placeholder,
   even for equal terms. Required joins and credential roots remain linked.
   Repeated comparisons may need more range proofs. A short LIMIT or a byte
   cap can cause refusal. The holder never retries with shared masks.
@@ -193,8 +205,10 @@ Bob. With separate masks the holder can return just Alice and hide Bob.
 An unrelated position holding
 the same term stays masked. Original ASK positions reveal lexical rank.
 New matches and ASK v2 issuance deduplicates lines and orders them by
-HMAC-SHA-256 with the issuer key, suite header and canonical line. Positions
-can still link repeated disclosures. Reissue older matches credentials to
+HMAC-SHA-256 of each domain-tagged canonical line. A separate HMAC over
+a key derivation label and suite header derives the ordering key from the
+issuer secret. The verifier relies on the issuer to follow this procedure.
+Positions can still link repeated disclosures. Reissue older matches credentials to
 replace their lexical ordering. By default,
 equal hidden terms share a placeholder across rows. Without DISTINCT, the
 witness count and shape are visible. Multiplicities are lower bounds. The
@@ -227,5 +241,8 @@ ordered encoding could change integer ranges and unsigned or timestamp
 messages. Reissue those ASK credentials with `issue` and `Key::Bbs`.
 Upgrade matches verifiers before holders. Earlier verifiers under the
 same ordered identifier may reject a view whose facts recombine into an
-unmatched OPTIONAL row. The adapter reserves envelope space for ASK v2
-and matches. Wallet-dependent failures appear as `Rejection::ZkRdf(Error::ResultNotProvable)`.
+unmatched OPTIONAL row or a public operand eliminated by a FILTER.
+For ASK v2 and matches the adapter reserves envelope space and reports
+wallet-dependent failures as `Rejection::ZkRdf(Error::ResultNotProvable)`.
+Original ASK retains the adapter's generic query restrictions and detailed
+errors. For example, `-1` is admissible and `- 1` is refused. Keep details local.

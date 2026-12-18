@@ -6,7 +6,7 @@ use crate::query::Row;
 use crate::range::Bounds;
 use crate::{Error, Result};
 use oxrdf::{Literal, Term, Variable};
-use spargebra::algebra::{Expression as Expr, GraphPattern as Pattern};
+use spargebra::algebra::{Expression as Expr, Function, GraphPattern as Pattern};
 use spargebra::term::{GroundTerm, TermPattern};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -149,11 +149,16 @@ impl Patterns {
                 // Missing right matches would require absence evidence.
                 // A fresh marker detects even a ground OPTIONAL with no new columns.
                 self.optional = true;
-                if let Some(expr) = &expression {
-                    add_filter(&mut self.scopes[scope], expr, |v| {
-                        binds(&left, v) || binds(&right, v)
-                    })?;
-                }
+                let expression = expression
+                    .map(|expr| {
+                        lower_filter(
+                            &mut self.scopes[scope],
+                            expr,
+                            &|v| binds(&left, v) || binds(&right, v),
+                            self.keep_filters,
+                        )
+                    })
+                    .transpose()?;
                 let marker = self.fresh();
                 let value = Literal::from(true);
                 self.scopes[scope]
@@ -166,19 +171,19 @@ impl Patterns {
                         variable: marker,
                         expression: Expr::Literal(value),
                     }),
-                    expression: if self.keep_filters { expression } else { None },
+                    expression,
                 }
             }
             Pattern::Filter { expr, inner } => {
-                add_filter(&mut self.scopes[scope], &expr, |v| binds(&inner, v))?;
-                let inner = self.lower(*inner, scope)?;
-                if self.keep_filters {
-                    Pattern::Filter {
-                        expr,
-                        inner: Box::new(inner),
-                    }
-                } else {
-                    inner
+                let expr = lower_filter(
+                    &mut self.scopes[scope],
+                    expr,
+                    &|v| binds(&inner, v),
+                    self.keep_filters,
+                )?;
+                Pattern::Filter {
+                    expr,
+                    inner: Box::new(self.lower(*inner, scope)?),
                 }
             }
             Pattern::Extend {
@@ -288,15 +293,35 @@ impl Patterns {
     }
 }
 
-// A deferred comparison must be bound inside its own FILTER scope. A
-// subsequent join may otherwise supply a value for an unbound operand.
-fn add_filter(scope: &mut Scope, expr: &Expr, bound: impl Fn(&Variable) -> bool) -> Result<()> {
+// Preserve each public comparison in its original scope, even if another
+// operand in the conjunction is hidden. Only a placeholder can defer the
+// engine test. Evaluation still requires an authenticated claim for it.
+fn lower_filter(
+    scope: &mut Scope,
+    expr: Expr,
+    bound: &impl Fn(&Variable) -> bool,
+    keep_filters: bool,
+) -> Result<Expr> {
+    if let Expr::And(a, b) = expr {
+        return Ok(Expr::And(
+            Box::new(lower_filter(scope, *a, bound, keep_filters)?),
+            Box::new(lower_filter(scope, *b, bound, keep_filters)?),
+        ));
+    }
     let mut local = BTreeMap::new();
-    filters(expr, false, &mut local)?;
-    if !local.keys().all(bound) {
+    filters(&expr, false, &mut local)?;
+    // A later join must not supply a value missing at the FILTER.
+    let mut vars = local.into_keys();
+    let var = vars.next().ok_or(Error::UnsupportedComparison)?;
+    if vars.next().is_some() || !bound(&var) {
         return Err(Error::UnsupportedQuery);
     }
-    filters(expr, false, &mut scope.ranges)
+    filters(&expr, false, &mut scope.ranges)?;
+    if keep_filters {
+        return Ok(expr);
+    }
+    let hidden = Expr::FunctionCall(Function::IsBlank, vec![Expr::Variable(var)]);
+    Ok(Expr::Or(Box::new(hidden), Box::new(expr)))
 }
 
 fn binds(p: &Pattern, v: &Variable) -> bool {

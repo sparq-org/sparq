@@ -58,6 +58,26 @@ impl Plan {
     pub fn is_ask(&self) -> bool {
         matches!(self.form, Form::Ask)
     }
+
+    // A failed strict evaluation can involve facts absent from every
+    // positive row. Keep all possible inputs to every arm, including
+    // OPTIONAL, without counting unrelated padding as another choice.
+    pub fn may_use(&self, fact: &Fact) -> bool {
+        self.patterns.scopes.iter().any(|scope| {
+            scope.patterns.iter().any(|pattern| {
+                pattern
+                    .iter()
+                    .zip(fact)
+                    .all(|(part, term)| match (part, term) {
+                        (TermPattern::Variable(_), _) => true,
+                        (TermPattern::NamedNode(a), Term::NamedNode(b)) => a == b,
+                        (TermPattern::Literal(a), Term::Literal(b)) => a == b,
+                        _ => false,
+                    })
+            })
+        })
+    }
+
     pub fn parse(text: &str, v1: bool) -> Result<Self> {
         let (query, versions) = SparqlParser::new()
             .parse_query_with_versions(text)
@@ -72,13 +92,13 @@ impl Plan {
                 dataset: None,
                 pattern,
                 ..
-            } => (pattern, None, false),
+            } if !v1 => (pattern, None, false),
             Query::Construct {
                 dataset: None,
                 pattern,
                 template,
                 ..
-            } if !template.is_empty() => (pattern, Some(template), false),
+            } if !v1 && !template.is_empty() => (pattern, Some(template), false),
             _ => return Err(Error::UnsupportedQuery),
         };
         // Check the legacy contract on the original algebra. Once the
@@ -100,6 +120,17 @@ impl Plan {
                 Pattern::Bgp { patterns } if !patterns.is_empty() => patterns,
                 Pattern::Minus { .. } => return Err(Error::AbsenceDependent),
                 Pattern::Group { .. } => return Err(Error::Aggregate),
+                Pattern::Extend { inner, .. } if v1 => {
+                    let mut input = inner.as_ref();
+                    while let Pattern::Extend { inner, .. } = input {
+                        input = inner;
+                    }
+                    return Err(if matches!(input, Pattern::Group { .. }) {
+                        Error::Aggregate
+                    } else {
+                        Error::UnsupportedQuery
+                    });
+                }
                 _ => return Err(Error::UnsupportedQuery),
             };
             for part in triples.iter().flat_map(|p| [&p.subject, &p.object]) {
@@ -243,10 +274,16 @@ impl Plan {
     // Reverse the input before the stable projection sort to explore
     // the opposite order within ties. With no discarded row all these
     // alternatives are already available to the ordinary witness search.
-    pub fn alternate_masks(&self, facts: Vec<Fact>) -> Option<Witnesses> {
+    pub fn alternate_masks(&self, facts: Vec<Fact>, shuffle: bool) -> Option<Witnesses> {
         let mut rows = self.wallet_rows(facts, Selection::Available).ok()?;
         let count = rows.len();
-        rows.reverse();
+        if shuffle {
+            for i in (1..count).rev() {
+                rows.swap(i, draw_index(i + 1));
+            }
+        } else {
+            rows.reverse();
+        }
         self.retain_compatible(&mut rows).ok()?;
         (rows.len() < count).then(|| self.witnesses(rows))
     }
@@ -364,8 +401,7 @@ impl Plan {
                     };
                     matches &= match test {
                         Err(Error::UnsupportedComparison)
-                            if mode == Evaluation::AvailableWallet
-                                || (self.is_ask() && !self.v1) =>
+                            if !self.v1 && mode != Evaluation::StrictWallet =>
                         {
                             unsupported = true;
                             continue 'solution;
@@ -921,6 +957,22 @@ pub(crate) struct Witnesses {
     tied_from: usize,
 }
 
+// Uniform independent choices without modulo bias.
+pub(crate) fn draw_index(len: usize) -> usize {
+    use rand_core::{OsRng, RngCore};
+    if len == 1 {
+        return 0;
+    }
+    let n = len as u64;
+    let threshold = n.wrapping_neg() % n;
+    loop {
+        let r = OsRng.next_u64();
+        if r >= threshold {
+            return (r % n) as usize;
+        }
+    }
+}
+
 impl Witnesses {
     fn take_first(self) -> Vec<Row> {
         self.groups
@@ -934,6 +986,33 @@ impl Witnesses {
         self.groups[..self.count]
             .iter()
             .map(|group| group[0].clone())
+            .collect()
+    }
+
+    // Nested enumeration can exhaust the budget before the first key
+    // varies. Draw across every tied key, including the LIMIT boundary.
+    // The caller rechecks the complete candidate against a feasible one.
+    pub fn draw(&self, plan: &Plan, mut choose: impl FnMut(usize) -> usize) -> Vec<Row> {
+        let mut seats: Vec<_> = (0..self.groups.len()).collect();
+        if self.tied_from < self.count {
+            let price = |i: usize| plan.witness_cost(&self.groups[i][0]);
+            let boundary = price(self.count - 1);
+            let tied = &mut seats[self.tied_from..];
+            let start = tied.partition_point(|&i| price(i) < boundary);
+            let end = tied.partition_point(|&i| price(i) <= boundary);
+            for i in start..self.count - self.tied_from {
+                tied.swap(i, i + choose(end - i));
+            }
+        }
+        seats[..self.count].sort_unstable();
+        seats[..self.count]
+            .iter()
+            .map(|&seat| {
+                let group = &self.groups[seat];
+                let first = plan.witness_cost(&group[0]);
+                let n = group.partition_point(|row| plan.witness_cost(row) == first);
+                group[choose(n)].clone()
+            })
             .collect()
     }
 

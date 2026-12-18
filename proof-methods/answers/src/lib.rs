@@ -318,10 +318,12 @@ pub fn prove(
     });
     let evidence = method.make_evidence(request, digest, wallet, salt, options.now)?;
     let answer = envelope(request, digest, &declaration, evidence);
-    // Once a masked holder has consulted the wallet, even a local
-    // commitment mismatch or a carrier size failure is private.
+    // The original ASK adapter exposes its precise local errors.
+    // New masked methods coalesce all wallet-dependent failures.
     let public_error = |error| {
-        if declaration.disclosure == Disclosure::MaskedStatements {
+        if declaration.disclosure == Disclosure::MaskedStatements
+            && declaration != ZkRdf.declaration()
+        {
             zkrdf::HOLDER_REFUSAL
         } else {
             error
