@@ -89,6 +89,14 @@ mod tests {
             let len = if required { 1 } else { prefix.len() };
             assert_eq!(super::safe_prefix_len(&prefix), len, "byte {byte}");
         }
+        for s in ["", "é名", "é名\n\\", "\"a\t", "a\0b"] {
+            let offset = super::safe_prefix_len(s.as_bytes());
+            let (safe, rest) = s.split_at(offset);
+            let expected = reference_escape(s);
+            assert_eq!(esc(s), expected);
+            assert_eq!(format!("{safe}{}", esc(rest)), expected);
+            assert_eq!(rest.is_empty(), expected == s);
+        }
     }
 
     #[test]
@@ -98,7 +106,10 @@ mod tests {
         assert_eq!(esc("a\"b"), "a\\\"b");
         assert_eq!(esc("a\\b"), "a\\\\b");
         assert_eq!(esc("a\nb\tc\rd"), "a\\nb\\tc\\rd");
-        assert_eq!(esc("\u{0}\u{1f}\u{7}\u{8}\u{c}"), "\\u0000\\u001f\\u0007\\u0008\\u000c");
+        assert_eq!(
+            esc("\u{0}\u{1f}\u{7}\u{8}\u{c}"),
+            "\\u0000\\u001f\\u0007\\u0008\\u000c"
+        );
         assert_eq!(esc("café — 日本語 😀"), "café — 日本語 😀");
         assert_eq!(esc("http://ex/a\"x/é"), "http://ex/a\\\"x/é");
         assert_eq!(esc("\u{7f}"), "\u{7f}");
