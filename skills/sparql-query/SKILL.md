@@ -1309,7 +1309,9 @@ SPARQL Update `USING` identity behavior.
   The library leaves the feature off by default. When compiled, DP is active on
   eligible binary groups with at least three patterns. It minimizes the sum
   of estimated intermediate cardinalities (`Cout`) for generic plans. Indexed
-  plans also account for the cost of scanning or probing each leaf.
+  plans also price scans and probes when a deadline or cancellation flag is
+  active or one pattern contains all join variables. Longer unbudgeted chains
+  keep the original `Cout` ordering and still use indexes.
   Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
@@ -1335,8 +1337,9 @@ SPARQL Update `USING` identity behavior.
   end of a chain is cheaper to probe than the actual range is to scan, the
   executor streams distinct keys from that pattern. Each key can select one
   triple or a range of triples, preserving every matching predicate. For dense
-  shared keys, one scan of a remaining leaf can establish
-  membership. The original join still runs and preserves matching duplicates.
+  shared keys, one scan of a remaining leaf can establish membership.
+  On compressed indexes, small per-key products defer checks on other
+  columns to the mandatory join. That join preserves matching duplicates.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
   checks the budget before choosing a fallback, during large merge and bind

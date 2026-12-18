@@ -13,8 +13,8 @@
 //! subgraph of the BGP join graph and, for each, its connected complements, filling
 //! a DP table `best[S]` with the minimum cost and split for each pattern set `S`.
 //! It considers **bushy** trees without cross products. Generic plans minimize
-//! the sum of intermediate cardinalities (`Cout`). Indexed plans also charge
-//! for reading each leaf, since its parent can avoid a full scan.
+//! the sum of intermediate cardinalities (`Cout`). Indexed plans can also
+//! charge for reading each leaf, since its parent can avoid a full scan.
 //!
 //! ## Execution
 //!
@@ -222,7 +222,7 @@ pub(crate) struct QueryGraph {
     neigh: Vec<u64>,
     /// Join variables (those in ≥2 patterns), for the cardinality model.
     vars: Vec<VarEntry>,
-    /// Scan rows per indexed lookup, or None for generic natural joins.
+    /// Scan rows per indexed lookup, or None to minimize Cout alone.
     probe_cost: Option<usize>,
 }
 
@@ -305,7 +305,7 @@ impl QueryGraph {
     }
 
     /// Estimated output cardinality of joining every pattern in the set `s`.
-    /// For indexed joins, assume the smallest key domain is contained in the
+    /// When pricing probes, assume the smallest key domain is contained in the
     /// others. The output is its size times each input's rows per key. Thus
     /// two inputs divide by max(ndv), as in GOO, and a star divides by every
     /// ndv except the smallest. Dividing repeatedly by the smallest instead

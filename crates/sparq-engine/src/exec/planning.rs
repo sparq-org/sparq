@@ -430,7 +430,18 @@ pub(super) fn eval_bgp_dp(
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
     let probe_cost = single_key.then(|| bind_probe_cost(graph));
-    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, probe_cost);
+    // Endpoint seeks can constrain one link, but cannot see a selective
+    // endpoint beyond it. Keep the original unbudgeted indexed join order
+    // when no single pattern contains all the join variables.
+    let pricing = probe_cost.filter(|_| {
+        budget::active()
+            || var_pats
+                .iter()
+                .filter(|pats| pats.count_ones() > 1)
+                .fold(u64::MAX, |common, pats| common & pats)
+                != 0
+    });
+    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     if let Some(probe_cost) = probe_cost {
         // Share the speculative work allowance across the entire tree.
@@ -601,7 +612,10 @@ fn eval_plain_tree(
                 // Check the driver once before copying it into every match.
                 // Probing the other side per match would lose that advantage.
                 let wide_single = run.len() == 1 && matches >= 1024;
-                let (kept, probes) = if wide_single || needs_pruning(remaining, run.len(), matches) {
+                let prune = wide_single
+                    || (needs_pruning(remaining, run.len(), matches)
+                        && worth_probing(run.len(), matches, probe_cost));
+                let (kept, probes) = if prune {
                     let (left, right) = pending
                         .get_or_init(|| pending_probes(prepared, tree, vars, |v| p.var_pos(v)));
                     let probes = if wide_single { &[][..] } else { right.as_slice() };
@@ -900,7 +914,7 @@ fn pending_probes(
 
 // Count candidate pairs across the plan. A key unique on either side
 // costs at most a scan of the opposite input. Only many-to-many products
-// can exceed that bound. Once over budget, check every such product.
+// can exceed that bound. Once over budget, consider pruning each product.
 #[cfg(feature = "dp-planner")]
 const UNCHECKED_PAIRS: usize = 4096;
 
@@ -911,6 +925,13 @@ fn needs_pruning(remaining: &mut usize, left: usize, right: usize) -> bool {
     }
     *remaining = remaining.saturating_sub(left.saturating_mul(right));
     *remaining == 0
+}
+
+#[cfg(feature = "dp-planner")]
+fn worth_probing(left: usize, right: usize, probe_cost: usize) -> bool {
+    // Even rejecting the whole product must save enough pairs to pay
+    // for one compressed block lookup. Raw probes keep their old policy.
+    probe_cost == BIND_PROBE_COST || left.saturating_mul(right) >= probe_cost
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1003,11 +1024,20 @@ fn prune_inputs(
     for probe in l.iter_mut().filter(|probe| probe.col == col) {
         probe.preload(graph, counts.keys().copied())?;
     }
+    let probe_cost = bind_probe_cost(graph);
     for (input, key, probes) in [(left, col, l), (right, rhs, r)] {
         if !probes.is_empty() {
             input.retain_rows(|row| {
-                !counts.contains_key(&row[key])
-                    || (!budget::exhausted(0) && supported(graph, &probes, row))
+                let Some(&(l, r)) = counts.get(&row[key]) else {
+                    return true;
+                };
+                // Shared keys can use preloaded support. Defer other
+                // columns of small products to their mandatory join.
+                let probe_all = worth_probing(l, r, probe_cost);
+                !budget::exhausted(0)
+                    && probes
+                        .iter()
+                        .all(|p| (!probe_all && p.col != key) || p.matches(graph, row[p.col]))
             });
             budget::check(0)?;
         }

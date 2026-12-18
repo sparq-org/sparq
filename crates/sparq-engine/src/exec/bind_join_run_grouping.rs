@@ -1139,6 +1139,95 @@ fn dp_single_driver_checks_support_before_large_bind_expansion() {
     }
 }
 
+// A working-set limit selects the generic DP executor.
+#[cfg(feature = "dp-planner")]
+fn generic_dp_bag(g: &Graph, q: &str) -> Vec<String> {
+    let budget = crate::QueryBudget {
+        max_rows: Some(10_000),
+        ..Default::default()
+    };
+    query_bag(crate::query_with_budget(g, q, &budget).unwrap())
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_distant_endpoints_keep_indexed_work_independent_of_catalogue_size() {
+    let q = "PREFIX : <urn:> SELECT ?s ?item WHERE {
+        ?s :name 'Big' . ?s :stocks ?item . ?item :brand ?brand . ?brand :label 'Brand0'
+    }";
+    for products in [800, 2400] {
+        let mut ttl = String::from("@prefix : <urn:> . :big :name 'Big' .\n");
+        for i in 0..products {
+            let brand = i / 40;
+            if i % 40 == 0 {
+                ttl.push_str(&format!(":b{brand} :label 'Brand{brand}' .\n"));
+            }
+            ttl.push_str(&format!(
+                ":i{i} :brand :b{brand} . :s{} :stocks :i{i} .\n",
+                i / 8
+            ));
+            if i % 2 == 0 {
+                ttl.push_str(&format!(":big :stocks :i{i} .\n"));
+            }
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let expected = generic_dp_bag(&g, q);
+        assert_eq!(expected.len(), 20);
+        DP_WORK.take();
+        DP_JOINS.take();
+        assert_eq!(query_bag(crate::query(&g, q).unwrap()), expected);
+        assert_eq!(DP_JOINS.take(), (3, 0));
+        // Only the selected brand's items and their stock entries need
+        // to be joined, regardless of how many other items the store stocks.
+        let work = DP_WORK.take();
+        assert!(work <= 40 + 60 + 20, "{products} products, {work} rows");
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_compressed_small_products_defer_non_key_lookups() {
+    let q = "PREFIX : <urn:> SELECT ?s WHERE {
+        ?s :offer ?o . ?s :tag ?t . ?o :price ?v
+    }";
+    // The tagged subjects have more offers than average. Their cumulative
+    // product exceeds the allowance, though each run is small. A sparse
+    // set of tags makes the first join use bind instead of two scans.
+    for (tagged, offers, others, binds) in [
+        (320, 6, 480, 0),
+        // A large relation would trigger the optional semijoin prepass.
+        #[cfg(not(feature = "yannakakis"))]
+        (70, 30, 3500, 70),
+    ] {
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for i in 0..tagged + others {
+            if i < tagged {
+                ttl.push_str(&format!(":s{i} :tag 1, 2 .\n"));
+            }
+            for j in 0..if i < tagged { offers } else { 2 } {
+                ttl.push_str(&format!(":s{i} :offer :o{i}_{j} .\n"));
+                if j != offers - 1 {
+                    ttl.push_str(&format!(":o{i}_{j} :price {j} .\n"));
+                }
+            }
+        }
+        let g = Graph::load_str_compressed(&ttl, "turtle").unwrap();
+        let expected = generic_dp_bag(&g, q);
+        assert_eq!(expected.len(), tagged * 2 * (offers - 1));
+        DP_JOINS.take();
+        DP_WORK.take();
+        take_observed();
+        let budget = crate::QueryBudget::cancelled_by(Arc::default());
+        let got = crate::query_with_budget(&g, q, &budget).unwrap();
+        assert_eq!(query_bag(got), expected);
+        assert_eq!(DP_JOINS.take(), (2, 0));
+        assert_eq!(take_observed().1, binds);
+        // The first join emits every offer/tag pair. Only the subsequent
+        // price join drops unpriced offers, with no speculative seeks.
+        assert_eq!(DP_WORK.take(), tagged * 2 * offers + expected.len());
+    }
+}
+
 #[cfg(feature = "dp-planner")]
 #[test]
 fn dp_selective_chain_avoids_expanding_the_wide_endpoint() {
@@ -1161,11 +1250,7 @@ fn dp_selective_chain_avoids_expanding_the_wide_endpoint() {
                 "?item :sku 'sku0' . ?s :stocks ?item . ?s :name 'Big'",
             ] {
                 let q = format!("PREFIX : <urn:> SELECT ?s ?item WHERE {{ {body} }}");
-                let generic = crate::QueryBudget {
-                    max_rows: Some(10000),
-                    ..Default::default()
-                };
-                let expected = query_bag(crate::query_with_budget(&g, &q, &generic).unwrap());
+                let expected = generic_dp_bag(&g, &q);
                 assert_eq!(expected.len(), rows);
                 for budget in [
                     crate::QueryBudget::unlimited(),
