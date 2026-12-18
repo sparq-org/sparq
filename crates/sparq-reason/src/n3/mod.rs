@@ -214,19 +214,160 @@ impl std::fmt::Debug for SharedFact {
     }
 }
 
-type FactSet = FxHashSet<SharedFact>;
+// Preserve the exact Fx hash and insertion history of the global set and
+// round deltas. Both determine scan order. Growth can reuse the digest
+// without walking the stored terms again.
+mod fact_set {
+    use super::{SharedFact, Term};
+    use std::collections::HashSet;
+    use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub(super) struct HashedFact {
+        hash: u64,
+        row: SharedFact,
+    }
+
+    impl HashedFact {
+        pub(super) fn row(&self) -> &SharedFact {
+            &self.row
+        }
+    }
+
+    impl From<SharedFact> for HashedFact {
+        fn from(row: SharedFact) -> Self {
+            Self {
+                hash: digest(&row),
+                row,
+            }
+        }
+    }
+
+    fn digest(row: &[Term; 3]) -> u64 {
+        #[cfg(test)]
+        super::tests::FACT_HASHES.set(super::tests::FACT_HASHES.get() + 1);
+        rustc_hash::FxBuildHasher.hash_one(row)
+    }
+
+    impl Hash for HashedFact {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write(&self.hash.to_ne_bytes());
+        }
+    }
+
+    // A plain array's Hash would feed its terms to Digest. This borrowed
+    // view instead supplies the same complete hash as the stored key,
+    // without allocating a shared row or tagging every bucket.
+    trait Terms: 'static {
+        fn terms(&self) -> &[Term; 3];
+    }
+
+    impl Terms for [Term; 3] {
+        fn terms(&self) -> &[Term; 3] {
+            self
+        }
+    }
+
+    impl std::borrow::Borrow<dyn Terms> for HashedFact {
+        fn borrow(&self) -> &dyn Terms {
+            &*self.row
+        }
+    }
+
+    impl Hash for dyn Terms {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write(&digest(self.terms()).to_ne_bytes());
+        }
+    }
+
+    impl PartialEq for dyn Terms {
+        fn eq(&self, other: &Self) -> bool {
+            self.terms() == other.terms()
+        }
+    }
+
+    impl Eq for dyn Terms {}
+
+    // The key and its borrowed view supply the finished digest in a single write.
+    #[derive(Default)]
+    struct Digest(u64);
+
+    impl Hasher for Digest {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0 = u64::from_ne_bytes(bytes.try_into().expect("one fact digest"));
+        }
+
+        fn finish(&self) -> u64 {
+            self.0
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct FactSet(HashSet<HashedFact, BuildHasherDefault<Digest>>);
+
+    impl FactSet {
+        pub(super) fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        pub(super) fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
+
+        pub(super) fn insert(&mut self, fact: HashedFact) -> bool {
+            self.0.insert(fact)
+        }
+
+        pub(crate) fn contains(&self, row: &[Term; 3]) -> bool {
+            self.0.contains(row as &dyn Terms)
+        }
+
+        pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &SharedFact> {
+            self.0.iter().map(|f| &f.row)
+        }
+
+        pub(super) fn into_rows(self) -> Vec<[Term; 3]> {
+            self.0.into_iter().map(|f| f.row.into_terms()).collect()
+        }
+    }
+
+    #[test]
+    fn fact_set_collisions_compare_complete_triples() {
+        let row = |o| SharedFact::new([Term::Iri("urn:s".into()), Term::Iri("urn:p".into()), o]);
+        let a = row(Term::Iri("urn:o".into()));
+        let b = row(Term::Blank("urn:o".into()));
+        let mut set = FactSet::default();
+        // Force the first insertion into the probe sequence for b.
+        let hash = digest(&b);
+        assert!(set.insert(HashedFact {
+            hash,
+            row: a.clone(),
+        }));
+        assert!(!set.contains(&b));
+        assert!(set.insert(HashedFact::from(b.clone())));
+        assert!(set.contains(&b));
+        assert!(!set.insert(HashedFact { hash, row: a }));
+        assert_eq!(set.len(), 2);
+    }
+}
+
+use fact_set::{FactSet, HashedFact};
 
 /// Facts newly inserted in one round. Keep a lone row inline. On the
 /// second insertion replay both rows into the usual set in arrival order
 /// so that subsequent joins see exactly the same iteration order.
 #[derive(Default)]
 struct RoundDelta {
-    single: Option<SharedFact>,
+    single: Option<HashedFact>,
     many: FactSet,
 }
 
 impl RoundDelta {
-    fn push(&mut self, row: SharedFact) {
+    fn push(&mut self, row: HashedFact) {
         if self.many.is_empty() {
             let Some(first) = self.single.take() else {
                 self.single = Some(row);
@@ -238,7 +379,10 @@ impl RoundDelta {
     }
 
     fn iter(&self) -> impl Iterator<Item = &SharedFact> {
-        self.single.iter().chain(&self.many)
+        self.single
+            .iter()
+            .map(HashedFact::row)
+            .chain(self.many.iter())
     }
 
     fn len(&self) -> usize {
@@ -557,12 +701,14 @@ impl FactIndex {
         // Release the predicate references first so term-level callers can
         // take ownership of each row without copying its strings or subterms.
         drop(self.p);
-        self.all.into_iter().map(SharedFact::into_terms).collect()
+        self.all.into_rows()
     }
-    fn insert(&mut self, t: SharedFact) -> bool {
+    fn insert(&mut self, fact: impl Into<HashedFact>) -> bool {
+        let fact = fact.into();
+        let t = fact.row().clone();
         // Insert directly, including duplicates at capacity. A prior membership
         // check can skip growth and change the scan order seen by log:collectAllIn.
-        if !self.all.insert(t.clone()) {
+        if !self.all.insert(fact) {
             return false;
         }
         let pred = match self.p.get_mut(&t[1]) {
@@ -2540,7 +2686,7 @@ impl<'a> Composition<'a> {
     /// so the other relation stays fixed and projected endpoints stay atomic.
     fn advance(
         &self,
-        seed: &mut SharedFact,
+        seed: &mut HashedFact,
         facts: &mut FactIndex,
         allowance: &mut bounded::ClosureRounds,
         truncated: &Truncation,
@@ -2568,21 +2714,22 @@ impl<'a> Composition<'a> {
         // A duplicate insert into a full set could reorder the global scan.
         // Resume ordinary scheduling before growth or at a branch.
         while facts.all.len() < facts.all.capacity() {
+            let current = seed.row();
             let row = if seed_right {
-                only(edges.objects.matching(&edges.rows, &seed.column(0)))
-                    .map(|left| self.project(left, seed))
+                only(edges.objects.matching(&edges.rows, &current.column(0)))
+                    .map(|left| self.project(left, current))
             } else {
-                only(edges.subjects.matching(&edges.rows, &seed.column(2)))
-                    .map(|right| self.project(seed, right))
+                only(edges.subjects.matching(&edges.rows, &current.column(2)))
+                    .map(|right| self.project(current, right))
             };
             let Some(row) = row else {
                 break;
             };
-            let next = SharedFact::new(row);
+            let next = HashedFact::from(SharedFact::new(row));
             if !facts.all.insert(next.clone()) {
                 break;
             }
-            target.append(next.clone());
+            target.append(next.row().clone());
             *seed = next;
             #[cfg(test)]
             tests::CHAIN_STEPS.set(tests::CHAIN_STEPS.get() + 1);
@@ -2608,10 +2755,10 @@ impl<'a> Composition<'a> {
         let handled = self.visit(&facts.p, Some(delta), |row, _| {
             // Every duplicate is from this round, so insert even at capacity
             // to preserve the queued evaluator's growth and scan order.
-            let row = SharedFact::new(row);
-            if facts.all.insert(row.clone()) {
-                next.push(row.clone());
-                target.append(row);
+            let fact = HashedFact::from(SharedFact::new(row));
+            if facts.all.insert(fact.clone()) {
+                target.append(fact.row().clone());
+                next.push(fact);
             }
         });
         if !target.rows.is_empty() {
@@ -2755,6 +2902,8 @@ impl<'a> PredicateJoin<'a> {
         #[cfg(test)]
         tests::PREDICATE_JOINS.set(tests::PREDICATE_JOINS.get() + 1);
         let mut pair = |map: &[Term; 3], fact: &[Term; 3]| {
+            #[cfg(test)]
+            tests::PREDICATE_PAIRS.set(tests::PREDICATE_PAIRS.get() + 1);
             let g = self.head.map(|source| match source {
                 Projection::Fact(i) => fact[i].clone(),
                 Projection::Mapped => map[2].clone(),
@@ -2777,7 +2926,7 @@ impl<'a> PredicateJoin<'a> {
                 }
             }
         } else {
-            for fact in &facts.all {
+            for fact in facts.all.iter() {
                 for map in maps.subjects.matching(&maps.rows, &fact.column(1)) {
                     pair(map, fact);
                 }
@@ -2986,7 +3135,7 @@ fn run_closure_in(
     struct TransState {
         pred: Term,                          // the ground predicate P
         gen_out: FxHashMap<Term, Vec<Term>>, // generator edges: subject -> objects
-        gen_set: FactSet,                    // generator membership
+        gen_set: FxHashSet<SharedFact>,      // generator membership
     }
     let mut trans_states: Vec<TransState> = Vec::new();
     let mut trans_rules: FxHashMap<usize, usize> = FxHashMap::default(); // rule -> state index
@@ -3037,7 +3186,7 @@ fn run_closure_in(
     let need_gen_set = track_generators || read_further || cfg!(debug_assertions);
     // Seed the generators: every input P-edge.
     for st in trans_states.iter_mut() {
-        for f in &facts.all {
+        for f in facts.all.iter() {
             if f[1] == st.pred {
                 if need_gen_set {
                     st.gen_set.insert(f.clone());
@@ -3168,9 +3317,9 @@ fn run_closure_in(
                     let (single, rows) = if naive_round {
                         (None, &facts.all)
                     } else {
-                        (delta.single.as_ref(), &delta.many)
+                        (delta.single.as_ref().map(HashedFact::row), &delta.many)
                     };
-                    for f in single.into_iter().chain(rows) {
+                    for f in single.into_iter().chain(rows.iter()) {
                         if f[1] != st.pred {
                             continue;
                         }
@@ -3409,7 +3558,9 @@ fn run_closure_in(
                 }
             }
             for (g, ri, prem) in produced.drain(..) {
-                let is_new = facts.insert(g.clone());
+                let fact = HashedFact::from(g);
+                let is_new = facts.insert(fact.clone());
+                let g = fact.row();
                 // With generator tracking every producer checked absence
                 // against the frozen store, so duplicates are new this round.
                 if track_generators && trans_states.iter().any(|st| st.pred == g[1]) {
@@ -3417,9 +3568,9 @@ fn run_closure_in(
                 }
                 if is_new {
                     if mode != StepMode::None {
-                        steps.push(((*g).clone(), ri, prem));
+                        steps.push(((**g).clone(), ri, prem));
                     }
-                    new_delta.push(g);
+                    new_delta.push(fact);
                 }
             }
             #[cfg(test)]
@@ -11965,6 +12116,42 @@ mod tests {
     }
 
     #[test]
+    fn fact_sets_hash_each_inserted_row_once_across_growth_and_deltas() {
+        let iri = |i: usize| Term::Iri(format!("urn:item:{i}"));
+        let pred = Term::Iri("urn:p".into());
+        for size in [1, 2, 3, 4, 7, 8, 63, 257] {
+            let mut doc = String::from("{ ?x <urn:p> ?y } => { ?x <urn:q> ?y } .");
+            let mut expected = FxHashSet::default();
+            for i in 0..size {
+                doc.push_str(&format!(" <urn:item:{i}> <urn:p> <urn:item:{}> .", i + 1));
+                expected.insert([iri(i), pred.clone(), iri(i + 1)]);
+            }
+            let start = FACT_HASHES.get();
+            let (facts, steps, _) = run_closure(
+                parser::parse(&doc).unwrap(),
+                None,
+                None,
+                &Truncation::top_level(),
+                StepMode::Conclusions,
+                NegationCycles::Reject,
+                None,
+            )
+            .unwrap()
+            .top_level();
+            let hashes = FACT_HASHES.get() - start;
+            assert_eq!(steps.len(), size);
+            for (row, _, _) in steps {
+                assert!(expected.insert(row));
+            }
+            assert!(facts.iter().eq(expected.iter()));
+            // Each assertion is inserted once. Every conclusion has one
+            // absence probe and one insertion shared with its delta.
+            // Debug builds also probe in the closing naive round.
+            assert_eq!(hashes, (3 + usize::from(cfg!(debug_assertions))) * size);
+        }
+    }
+
+    #[test]
     fn round_delta_preserves_set_order_through_growth() {
         let iri = |i| Term::Iri(format!("urn:{i}"));
         let mut random = rng(123);
@@ -11976,7 +12163,7 @@ mod tests {
             let mut expected = FxHashSet::default();
             for row in &rows {
                 expected.insert(&**row);
-                delta.push(row.clone());
+                delta.push(row.clone().into());
                 assert!(delta.iter().map(|f| &**f).eq(expected.iter().copied()));
             }
             assert_eq!(delta.len(), expected.len());
@@ -12309,6 +12496,7 @@ mod tests {
     }
 
     thread_local! {
+        pub(super) static FACT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static STAGED_IRIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static FACT_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -12318,6 +12506,7 @@ mod tests {
         pub(super) static OBJECT_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static GENERATOR_MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PREDICATE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static PREDICATE_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn check_atomic_interning(facts: &FactIndex) -> (usize, usize) {
@@ -12859,8 +13048,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn predicate_joins_project_each_pair_once_per_scan() {
+    fn predicate_join_growth_cases(mut check: impl FnMut(&str, usize)) {
         for atoms in ["?p :map ?v . ?s ?p ?o", "?s ?p ?o . ?p :map ?v"] {
             // New facts can match old mappings, new mappings can expose old
             // facts, and a pair with both sides new must fire only once.
@@ -12877,19 +13065,41 @@ mod tests {
                      {{ :a :p :b }} => {{ {added} }} .
                      {{ {atoms} }} => {{ ?s :out ?v }} ."
                 );
-                compare_join_with_metered(&src);
-                // Variable predicates scan the full store each round. Check
-                // the exact pair count once both inputs have grown.
-                let parsed = parser::parse(&src).unwrap();
-                let plan = PredicateJoin::detect(&parsed.rules[1]).unwrap();
-                let facts = FactIndex::from_iter(reason_n3_terms(&src, None).unwrap().facts);
-                let mut seen = FxHashSet::default();
-                assert!(plan.visit(&facts, |_, premises| {
-                    assert!(seen.insert(premises.map(Clone::clone)), "{src}");
-                }));
-                assert_eq!(seen.len(), pairs, "{src}");
+                check(&src, pairs);
             }
         }
+    }
+
+    #[test]
+    fn predicate_joins_project_each_pair_once_before_the_closing_check() {
+        predicate_join_growth_cases(|src, pairs| {
+            let before = PREDICATE_PAIRS.get();
+            compare_join_with_metered(src);
+            // Variable predicates rescan the store once per round in each
+            // unmetered mode. Only cases adding pairs to the initial two
+            // derive more output in round two and require a third scan.
+            let rescans = 1 + usize::from(pairs > 2) + usize::from(cfg!(debug_assertions));
+            assert_eq!(
+                PREDICATE_PAIRS.get() - before,
+                3 * (2 + rescans * pairs),
+                "{src}"
+            );
+        });
+    }
+
+    #[test]
+    fn predicate_joins_project_each_pair_once_per_scan() {
+        predicate_join_growth_cases(|src, pairs| {
+            // Check the exact pair count once both inputs have grown.
+            let parsed = parser::parse(src).unwrap();
+            let plan = PredicateJoin::detect(&parsed.rules[1]).unwrap();
+            let facts = FactIndex::from_iter(reason_n3_terms(src, None).unwrap().facts);
+            let mut seen = FxHashSet::default();
+            assert!(plan.visit(&facts, |_, premises| {
+                assert!(seen.insert(premises.map(Clone::clone)), "{src}");
+            }));
+            assert_eq!(seen.len(), pairs, "{src}");
+        });
     }
 
     #[test]
@@ -13075,44 +13285,55 @@ mod tests {
         };
         let seed = ":s :src :d, :e . { ?x :src ?y } => { ?x :p ?y } .";
         for body in ["?x :p ?y . ?y :q ?z", "?y :q ?z . ?x :p ?y"] {
-            let rule = format!("{{ {body} }} => {{ ?x :out ?z }} .");
-            let paths = format!("@prefix : <urn:> . {seed} :d :q :f . :e :q :f .");
-            // A later q edge joins the p rows after the output is populated.
-            check(
-                &format!("{paths} {{ :s :out :f }} => {{ :e :q :g }} . {rule}"),
-                1,
-            );
-            for (before, after) in [
-                ("{ ?x :p ?y } <= { ?x :missing ?y } .", ""),
-                (":z :out :other .", ""),
-                (":z :q (:list) .", ""),
-                (":z :p (:list) .", ""),
-                ("{ ?x :p :d } => { ?x :other :y } .", ""),
-                ("{ ?x :t ?y . ?y :t ?z } => { ?x :t ?z } .", ""),
-                ("", "{ ?x :missing ?y } => { ?x :p ?y } ."),
+            // A fresh output can stream. The recursive variant already has
+            // p rows and must use the scheduler, even for a wide delta.
+            let recursive = ":s :p :b, :c . :b :q :d . :c :q :e .";
+            for (input, output, later, stream) in [
+                (seed, ":out", "{ :s :out :f } => { :e :q :g } .", true),
+                (recursive, ":p", "{ :s :p :f } => { :f :q :g } .", false),
             ] {
-                check(&format!("{paths} {before} {rule} {after}"), 0);
-            }
-
-            // Fill the global set before the duplicate. An old fact was
-            // filtered before queueing, but a second derivation of a new
-            // fact still went through insertion, which can grow the set.
-            let mut set = FxHashSet::<[Term; 3]>::default();
-            set.reserve(12);
-            for (extra, asserted, fresh) in [
-                (":s :out :f .", 5, 0),
-                ("", 4, 1),
-                (":d :q :g . :e :q :g .", 6, 2),
-            ] {
-                let mut doc = format!("{paths} {extra} {rule}");
-                for i in asserted + 2 + fresh..set.capacity() {
-                    doc.push_str(&format!(" :pad :tag :n{i} ."));
+                let rule = format!("{{ {body} }} => {{ ?x {output} ?z }} .");
+                let paths = format!("@prefix : <urn:> . {input} :d :q :f . :e :q :f .");
+                check(&format!("{paths} {later} {rule}"), usize::from(stream));
+                for (before, after) in [
+                    ("{ ?x :p ?y } <= { ?x :missing ?y } .", ""),
+                    (":z :out :other .", ""),
+                    (":z :q (:list) .", ""),
+                    (":z :p (:list) .", ""),
+                    ("{ ?x :p :d } => { ?x :other :y } .", ""),
+                    ("{ ?x :t ?y . ?y :t ?z } => { ?x :t ?z } .", ""),
+                    ("", "{ ?x :missing ?y } => { ?x :p ?y } ."),
+                ] {
+                    check(&format!("{paths} {before} {rule} {after}"), 0);
                 }
-                check(&doc, fresh);
+
+                // Fill the global set before the duplicate. An old fact was
+                // filtered before queueing, but a second derivation of a new
+                // fact still went through insertion, which can grow the set.
+                let mut set = FxHashSet::<[Term; 3]>::default();
+                set.reserve(12);
+                let asserted = parser::parse(&paths).unwrap().facts.len();
+                let old = format!(":s {output} :f .");
+                for (extra, added, fresh) in [
+                    (old.as_str(), 1, 0),
+                    ("", 0, 1),
+                    (":d :q :g . :e :q :g .", 2, 2),
+                ] {
+                    let mut doc = format!("{paths} {extra} {rule}");
+                    for i in asserted + added + 2 + fresh..set.capacity() {
+                        doc.push_str(&format!(" :pad :tag :n{i} ."));
+                    }
+                    check(&doc, if stream { fresh } else { 0 });
+                }
             }
         }
 
         // A lone delta continues through the existing scheduler.
+        check(
+            "@prefix : <urn:> . :s :p :a . :a :q :b . :b :q :c, :d .
+             { ?x :p ?y . ?y :q ?z } => { ?x :p ?z } .",
+            0,
+        );
         check(
             "@prefix : <urn:> . :s :src :b . :b :q :c, :d .
              { ?x :src ?y } => { ?x :p ?y } . { ?x :p ?y . ?y :q ?z } => { ?x :out ?z } .",
@@ -13175,7 +13396,7 @@ mod tests {
         let row = SharedFact::new([iri("b"), iri("q"), Term::List(vec![iri("d")])]);
         assert!(facts.insert(row.clone()));
         let mut delta = RoundDelta::default();
-        delta.push(row);
+        delta.push(row.into());
         for changes in [None, Some(&delta)] {
             assert!(!chain.visit(&facts.p, changes, |_, _| panic!("partial firing")));
         }
