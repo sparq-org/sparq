@@ -19,26 +19,33 @@ struct Probe {
     identity_probe: bool,
 }
 
-/// The first ordinary bind join sees the seed range directly
-/// (the first block for ASK). Only a single shared variable can drive it.
-fn prefer_grouped_bind(graph: &Graph, seed: &Prepared, rhs: &Prepared, ask: bool) -> bool {
-    let rows = if ask {
-        seed.est.min(CAPPED_SEED_BLOCK)
-    } else {
-        seed.est
-    };
+#[derive(Clone, Copy)]
+enum ProbeMode {
+    Select,
+    RootAsk,
+    UnionAsk,
+}
+
+/// A bind join can sort the accumulated rows on any single shared
+/// variable. Only the first join has exact seed key statistics.
+fn prefer_grouped_bind(
+    graph: &Graph,
+    bound: &Bindings,
+    rows: usize,
+    seed: Option<&Prepared>,
+    rhs: &Prepared,
+) -> bool {
     if rows < 2 || !rhs.prefer_bind(rows) {
         return false;
     }
-    let mut shared = seed
-        .pos_vars
+    let mut shared = bound
+        .vars
         .iter()
-        .enumerate()
-        .filter_map(|(i, v)| rhs.var_pos(v.as_ref()?).map(|j| (i, j)));
+        .filter_map(|v| rhs.var_pos(v).map(|pos| (v, pos)));
     let (Some((key, pos)), None) = (shared.next(), shared.next()) else {
         return false;
     };
-    if repeated_bind_key(graph, seed, key) {
+    if seed.is_some_and(|s| repeated_bind_key(graph, s, s.var_pos(key).unwrap())) {
         return true;
     }
 
@@ -101,8 +108,9 @@ impl Probe {
         graph: &Graph,
         local: &LocalVocab,
         arm: &GraphPattern,
-        ask: bool,
+        mode: ProbeMode,
     ) -> Result<Option<Self>, String> {
+        let ask = !matches!(mode, ProbeMode::Select);
         let Some((expr, patterns)) = filtered_bgp(arm) else {
             return Ok(None);
         };
@@ -163,10 +171,11 @@ impl Probe {
         let mut card = seed_rows as f64;
         let mut estimated_rows = seed_rows;
         let mut i = seed;
-        // Capped ASK always uses greedy joins. A longer SELECT can instead
-        // use a bushy tree with independent scans and no grouped lookup.
+        // Only a standalone ASK falls back to the capped greedy chain.
+        // A substituted UNION arm, like SELECT, can use a bushy tree.
+        let capped = matches!(mode, ProbeMode::RootAsk);
         #[cfg(feature = "dp-planner")]
-        let greedy = ask
+        let greedy = capped
             || patterns.len() == 2
             || crate::dp::active().is_none_or(|cfg| cfg.max_subgraphs == 0);
         #[cfg(not(feature = "dp-planner"))]
@@ -229,16 +238,20 @@ impl Probe {
             if !connected {
                 return Ok(None);
             }
-            // Only the first join has the seed's ordering and key statistics.
-            if greedy
-                && steps.len() == 1
-                && prefer_grouped_bind(graph, &prepared[seed], &prepared[next], ask)
-            {
+            // ASK caps the first seed block, but later joins see its full
+            // expansion. Equality aliases are not ordinary shared columns.
+            let first = (steps.len() == 1).then_some(&prepared[seed]);
+            let rows = if capped && first.is_some() {
+                seed_rows.min(CAPPED_SEED_BLOCK)
+            } else {
+                card.ceil() as usize
+            };
+            if greedy && prefer_grouped_bind(graph, &result, rows, first, &prepared[next]) {
                 return Ok(None);
             }
             // Match visit's charges for both seeks and returned candidates.
             // An identity search samples only a bounded part of the join.
-            let driver = (card.ceil() as usize).min(remaining);
+            let driver = rows.min(remaining);
             let candidates = (out.ceil() as usize).min(remaining);
             // SELECT must also finish all steps within the shared row cap.
             // ASK can stop at a witness.
@@ -362,20 +375,28 @@ pub(super) fn try_union(
     let GraphPattern::Union { left, right } = union else {
         return Ok(None);
     };
-    let Some(l) = Probe::plan(graph, local, left, ask)? else {
-        return Ok(None);
+    let mode = if ask {
+        ProbeMode::UnionAsk
+    } else {
+        ProbeMode::Select
     };
-    let Some(r) = Probe::plan(graph, local, right, ask)? else {
+    let l = Probe::plan(graph, local, left, mode)?;
+    let r = Probe::plan(graph, local, right, mode)?;
+    if l.is_none() && r.is_none() {
         return Ok(None);
-    };
+    }
     eqjoin::record_probe();
-    // A completed arm belongs to this group even if its sibling runs
-    // out of work. Only the inconclusive arm needs ordinary evaluation.
-    let l = l.run(graph, local)?;
+    // A sibling that prefers a grouped bind or runs out of work can
+    // still be skipped if the other arm supplies an ASK witness.
+    let run = |plan: Option<Probe>| match plan {
+        Some(p) => p.run(graph, local),
+        None => Ok(None),
+    };
+    let l = run(l)?;
     if ask && l.as_ref().is_some_and(|b| !b.rows.is_empty()) {
         return Ok(l);
     }
-    let r = r.run(graph, local)?;
+    let r = run(r)?;
     if ask && r.as_ref().is_some_and(|b| !b.rows.is_empty()) {
         return Ok(r);
     }
@@ -411,7 +432,12 @@ pub(super) fn try_root(
     budget::check(0)?;
     let mut result = match inner.as_ref() {
         G::Filter { .. } => {
-            let Some(plan) = Probe::plan(graph, local, inner, ask)? else {
+            let mode = if ask {
+                ProbeMode::RootAsk
+            } else {
+                ProbeMode::Select
+            };
+            let Some(plan) = Probe::plan(graph, local, inner, mode)? else {
                 return Ok(None);
             };
             let Some(b) = plan.run(graph, local)? else {
@@ -443,15 +469,35 @@ pub(super) fn try_root(
             {
                 return Ok(None);
             }
-            let prefix = eval_graph_pattern(graph, local, left)?;
+            let mut prefix = eval_graph_pattern(graph, local, left)?;
             if prefix.rows.is_empty() {
                 return Ok(Some(project_bindings(prefix, variables)));
             }
-            // If the prefix supplies no usable IRI key, finish the ordinary
-            // join here so the caller never has to evaluate the prefix again.
+            // The prefix binds just one column. ASK can try the IRI groups
+            // first, while SELECT needs the full bag from every group.
+            let deferred: Vec<_> = if ask && prefix.rows.len() > 1 {
+                prefix
+                    .rows
+                    .extract_if(.., |row| {
+                        !matches!(term_of(graph, local, row[0]), Some(Term::NamedNode(_)))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             match try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot { ask })? {
-                Some(joined) => joined,
-                None => join_bindings(prefix, eval_graph_pattern(graph, local, right)?),
+                Some(joined) if deferred.is_empty() || !joined.rows.is_empty() => joined,
+                probe => {
+                    // An exhaustive miss rules out the IRIs. A substitution
+                    // decline leaves every prefix row eligible.
+                    if probe.is_some() {
+                        prefix.rows = deferred;
+                    } else if !deferred.is_empty() {
+                        prefix.rows.extend(deferred);
+                        prefix.sorted_by = None;
+                    }
+                    join_bindings(prefix, eval_graph_pattern(graph, local, right)?)
+                }
             }
         }
         _ => return Ok(None),

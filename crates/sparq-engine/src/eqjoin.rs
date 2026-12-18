@@ -2013,6 +2013,37 @@ mod tests {
     }
 
     #[test]
+    fn filtered_probe_keeps_ordered_bind_after_member_expansion() {
+        let mut ttl = format!("{PFX} ex:team ex:id \"chosen\" ; ex:lead ex:m0 .");
+        for i in 0..32 {
+            ttl.push_str(&format!(" ex:team ex:member ex:m{i} ."));
+        }
+        for i in 0..1024 {
+            ttl.push_str(&format!(" ex:t{i} ex:member ex:u{i} ; ex:lead ex:u{i} ."));
+        }
+        for hits in [0, 1] {
+            if hits == 1 {
+                ttl.push_str(" ex:other ex:lead ex:m31 .");
+            }
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            for form in ["ASK", "SELECT ?other"] {
+                let q = format!(
+                    "{PFX} {form} WHERE {{ ?team ex:id \"chosen\" ; ex:member ?m .
+                    ?other ex:lead ?m FILTER(?team != ?other) }}"
+                );
+                // One team lookup, then one lead lookup and its ordered range.
+                let check = || assert_grouped_bind(&g, &q, hits, 3);
+                #[cfg(feature = "dp-planner")]
+                if form != "ASK" {
+                    crate::without_dp_planner(check);
+                    continue;
+                }
+                check();
+            }
+        }
+    }
+
+    #[test]
     fn filtered_probe_keeps_repeated_bind_keys_grouped_on_compressed_indexes() {
         let mut ttl = PFX.to_owned();
         for i in 0..64 {
@@ -2120,6 +2151,72 @@ mod tests {
     }
 
     #[test]
+    fn filtered_union_ask_probes_iris_before_falling_back_on_mixed_keys() {
+        for (owner, expected) in [
+            ("ex:a", true),
+            ("_:b", true),
+            ("\"c\"", true),
+            ("ex:d", false),
+        ] {
+            let g = Graph::load_str(
+                &format!(
+                    "{PFX} ex:start ex:owner _:b, ex:a, \"c\" ; a ex:A, ex:B .
+                    ex:other ex:owner {owner} ; a ex:A ."
+                ),
+                "turtle",
+            )
+            .unwrap();
+            let body = "ex:start ex:owner ?key .
+                { ?s ex:owner ?key ; a ex:A FILTER(?s != ex:start) } UNION
+                { ?s ex:owner ?key ; a ex:B FILTER(?s != ex:start) }";
+            let q = format!("{PFX} ASK {{ {body} }}");
+            PROBE_SCANS.set(0);
+            let (actual, scans) = with_scans(|| bag(&g, &q));
+            assert_eq!(!actual.is_empty(), expected, "{owner}");
+            assert_eq!(actual, general_bag(&g, &q), "{owner}");
+            assert!(PROBE_SCANS.get() > 0, "skipped IRI probe for {owner}");
+            let start = iri_id(&g, "http://ex/start");
+            assert_eq!(scans.iter().filter(|p| p[0] == Some(start)).count(), 1);
+            if owner == "ex:a" {
+                assert_eq!(scans.len(), 1, "scanned beyond the prefix: {scans:?}");
+            }
+            let select = format!("{PFX} SELECT ?key WHERE {{ {body} }}");
+            assert_eq!(bag(&g, &select), general_bag(&g, &select));
+
+            // BOUND on the shared key prevents substitution altogether.
+            // Both the deferred rows and the IRI must survive this decline.
+            let q = q.replace("?s != ex:start", "BOUND(?key) && ?s != ex:start");
+            let (rows, scans) = with_scans(|| assert_declines(&g, &q));
+            assert_eq!(rows, actual, "{owner}");
+            assert_eq!(scans.iter().filter(|p| p[0] == Some(start)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn filtered_union_probes_one_arm_when_the_other_declines() {
+        let g = Graph::load_str(
+            &format!("{PFX} ex:s ex:tag ex:start ; ex:link ex:m . ex:m ex:name 1 ."),
+            "turtle",
+        )
+        .unwrap();
+        let ordinary = "?s ex:link ?m . ?m ex:name ?n FILTER(!sameTerm(?s, ?m))";
+        for (filter, count) in [("?s != ?m", 2), ("?m != ?m", 1)] {
+            let probe = format!("?s ex:link ?m . ?m ex:name ?n FILTER({filter})");
+            for (l, r) in [(ordinary, probe.as_str()), (probe.as_str(), ordinary)] {
+                let body = format!("?s ex:tag ex:start . {{ {l} }} UNION {{ {r} }}");
+                let q = format!("{PFX} ASK {{ {body} }}");
+                let (rows, scans) = with_scans(|| bag(&g, &q));
+                assert_eq!(rows, general_bag(&g, &q));
+                assert_eq!(rows.len(), 1);
+                // Only the prefix is scanned when the probe succeeds.
+                assert_eq!(scans.len() == 1, count == 2, "{q}: {scans:?}");
+                let q = format!("{PFX} SELECT ?n WHERE {{ {body} }}");
+                assert_eq!(assert_on_off_equal(&g, &q).len(), count);
+            }
+        }
+    }
+
+    #[test]
     fn filtered_probe_keeps_groups_before_an_empty_union_arm() {
         let mut ttl = format!("{PFX} ex:boss ex:name \"0_0\" .");
         for i in 0..40 {
@@ -2190,7 +2287,8 @@ mod tests {
             };
             assert_eq!(scans_of("http://ex/tag"), 1);
             assert_eq!(scans_of("http://ex/admin"), 1);
-            assert_eq!(scans_of("http://ex/member"), usize::from(declined));
+            // A decline at either stage must leave the sibling probe intact.
+            assert_eq!(scans_of("http://ex/member"), 0);
         }
     }
 
