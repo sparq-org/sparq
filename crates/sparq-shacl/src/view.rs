@@ -20,6 +20,7 @@ pub(crate) const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static OUTGOING_POINT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -379,15 +380,34 @@ impl<'g> PredicateRanges<'g> {
         self.cursors
             .entry((predicate, forward))
             .or_insert_with(|| {
+                if self.remaining == 0 {
+                    return None;
+                }
                 let pattern = [None, Some(predicate), None];
                 let store = self.data.store();
-                if self.remaining == 0 || store.estimate(&pattern) > self.remaining {
+                let count = store.estimate(&pattern);
+                if count > self.remaining {
                     return None;
                 }
                 let perm = if forward { Perm::Pso } else { Perm::Pos };
-                let rows = store.scan_perm(&pattern, perm)?.rows;
-                // Raw ranges borrow the index. Cap retained decoded or
-                // overlay-merged rows across the entire batch.
+                let rows = match store.scan_perm(&pattern, perm) {
+                    Some(scan) => scan.rows,
+                    // Compact indexes have POS but no PSO. Restore subject
+                    // order once for sparse predicates or when point scans
+                    // would repeatedly walk the deletion table.
+                    None if forward
+                        && (store.has_overlay() || count <= self.remaining / ROWS_PER_FOCUS) =>
+                    {
+                        let mut rows = store.scan_perm(&pattern, Perm::Pos)?.rows.into_owned();
+                        for row in &mut rows {
+                            row.swap(1, 2);
+                        }
+                        rows.sort_unstable();
+                        Cow::Owned(rows)
+                    }
+                    None => return None,
+                };
+                // Charge decoded, merged or reordered rows to the batch.
                 if matches!(rows, Cow::Owned(_)) {
                     self.remaining -= rows.len();
                 }
@@ -421,6 +441,10 @@ impl<'g> PredicateRanges<'g> {
 // In a point scan both bound positions lead the chosen permutation.
 // The remaining column has the same order as in the predicate cursor.
 fn point_rows(data: &Graph, node: Id, predicate: Id, forward: bool) -> Cow<'_, [[Id; 3]]> {
+    #[cfg(test)]
+    if forward {
+        OUTGOING_POINT_SCANS.with(|n| n.set(n.get() + 1));
+    }
     let pattern = if forward {
         [Some(node), Some(predicate), None]
     } else {
@@ -555,7 +579,7 @@ mod tests {
                             .cursors
                             .get(&(p, forward))
                             .is_some_and(Option::is_some),
-                        enabled && (!forward || has_pso)
+                        enabled && (!forward || has_pso || graph.store().has_overlay())
                     );
                 }
             }

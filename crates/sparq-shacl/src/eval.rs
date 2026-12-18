@@ -329,6 +329,7 @@ type ValueSignature = Vec<Vec<String>>;
 
 /// A target conflicts only if another target owns its key. A value outside
 /// the target set (e.g. reached via a property path) can match any owner.
+#[derive(Default)]
 struct UniqueKeys {
     predicates: Vec<Option<Id>>,
     owners: FxHashMap<ValueSignature, usize>,
@@ -336,25 +337,17 @@ struct UniqueKeys {
 }
 
 impl UniqueKeys {
-    fn build(data: &GraphView, positions: &FxHashMap<Term, usize>, props: &[String]) -> Self {
-        // Keep missing predicates as empty slots in a composite key.
-        let predicates: Vec<_> = props.iter().map(|p| data.pred_id(p)).collect();
-        let mut owners = FxHashMap::default();
-        let mut repeated = vec![false; positions.len()];
+    fn build(&mut self, ranges: &mut PredicateRanges<'_>, positions: &FxHashMap<Term, usize>) {
+        self.repeated.resize(positions.len(), false);
         for (node, &index) in positions {
-            let key = value_signature(data, node, &predicates);
+            let key = value_signature(ranges, node, &self.predicates);
             if key.iter().all(Vec::is_empty) {
                 continue;
             }
-            if let Some(previous) = owners.insert(key, index) {
-                repeated[previous] = true;
-                repeated[index] = true;
+            if let Some(previous) = self.owners.insert(key, index) {
+                self.repeated[previous] = true;
+                self.repeated[index] = true;
             }
-        }
-        Self {
-            predicates,
-            owners,
-            repeated,
         }
     }
 }
@@ -2758,17 +2751,36 @@ impl<'a> Validator<'a> {
             positions,
             by_component,
         } = self.uvf_targets.get_mut(&sid).unwrap();
-        let keys = by_component
-            .entry(comp_idx)
-            .or_insert_with(|| UniqueKeys::build(&self.data, positions, props));
+        let keys = by_component.entry(comp_idx).or_insert_with(|| UniqueKeys {
+            // Keep missing predicates as empty slots in a composite key.
+            predicates: props.iter().map(|p| self.data.pred_id(p)).collect(),
+            ..UniqueKeys::default()
+        });
+        if keys.repeated.is_empty() {
+            // Conditions may admit only nodes without a key. Wait until
+            // some value has at least one property before indexing peers.
+            if positions.is_empty()
+                || !values.iter().filter_map(|v| self.data.id_of(v)).any(|s| {
+                    keys.predicates
+                        .iter()
+                        .flatten()
+                        .any(|&p| self.ranges.neighbors(s, p, true).len() != 0)
+                })
+            {
+                return;
+            }
+            keys.build(&mut self.ranges, positions);
+        }
         // Each conflict reports the focus, with no sh:value. Keep multiplicity.
         let conflicts = values
             .iter()
             .filter(|v| match positions.get(*v) {
                 Some(&index) => keys.repeated[index],
-                None => keys
-                    .owners
-                    .contains_key(&value_signature(&self.data, v, &keys.predicates)),
+                None => keys.owners.contains_key(&value_signature(
+                    &mut self.ranges,
+                    v,
+                    &keys.predicates,
+                )),
             })
             .count();
         for _ in 0..conflicts {
@@ -3039,9 +3051,14 @@ fn iri_set_message(label: &str, iris: &[String]) -> String {
 /// listed property (IN ORDER), the SORTED, deduplicated set of its data-graph
 /// values (rendered as terms). Two nodes share a key iff their signatures are
 /// equal — exact term match, so `"04"^^xsd:byte` ≠ `"4"^^xsd:integer`.
-fn value_signature(data: &GraphView, node: &Term, predicates: &[Option<Id>]) -> ValueSignature {
+fn value_signature(
+    ranges: &mut PredicateRanges<'_>,
+    node: &Term,
+    predicates: &[Option<Id>],
+) -> ValueSignature {
     #[cfg(test)]
     KEY_READS.with(|n| n.set(n.get() + 1));
+    let data = GraphView::new(ranges.data);
     let subject = data.id_of(node);
     predicates
         .iter()
@@ -3049,8 +3066,8 @@ fn value_signature(data: &GraphView, node: &Term, predicates: &[Option<Id>]) -> 
             let (Some(s), Some(p)) = (subject, predicate) else {
                 return Vec::new();
             };
-            let mut vs: Vec<_> = data
-                .object_ids(s, p)
+            let mut vs: Vec<_> = ranges
+                .neighbors(s, p, true)
                 .map(|o| data.term_of(o).to_string())
                 .collect();
             vs.sort();
@@ -3749,13 +3766,13 @@ mod tests {
                             .collect()
                     };
                     for value in &values {
-                        indexed = targets.len();
                         outside += usize::from(!targets.contains(value));
                         let key = signature(value);
-                        if key.iter().any(|part| !part.is_empty())
-                            && targets.iter().any(|t| t != value && signature(t) == key)
-                        {
-                            reference.push(focus);
+                        if key.iter().any(|part| !part.is_empty()) {
+                            indexed = targets.len();
+                            if targets.iter().any(|t| t != value && signature(t) == key) {
+                                reference.push(focus);
+                            }
                         }
                     }
                 }
@@ -3775,6 +3792,47 @@ mod tests {
                 lookups,
                 "{path} {keys}"
             );
+        }
+    }
+
+    #[test]
+    fn conditional_uniqueness_skips_empty_keys_and_shares_pending_ranges() {
+        let shapes = ttl(
+            "ex:S sh:targetClass ex:User ; sh:condition [ sh:in (ex:new) ] ;
+                  sh:uniqueValuesFor (ex:missing ex:email) .",
+        );
+        let mut text = String::from("ex:new a ex:User . ");
+        let mut removed = String::new();
+        for i in 0..80 {
+            text.push_str(&format!(
+                "ex:u{i} a ex:User ; ex:email ex:e{i}, ex:shared . "
+            ));
+            removed.push_str(&format!("<urn:ex:u{i}> <urn:location> <urn:ex:old> .\n"));
+        }
+        let base = ttl(&(text + &removed));
+        for mut data in [base.fork(), base.into_compressed()] {
+            data.apply_delta_nquads(&removed.replace(":old>", ":current>"), &removed)
+                .unwrap();
+            assert!(data.store().has_overlay());
+            let before = KEY_READS.with(Cell::get);
+            let empty = crate::validate(&data, &shapes);
+            assert!(empty.conforms && empty.results.is_empty());
+            assert_eq!(KEY_READS.with(Cell::get), before);
+
+            // A new email in the overlay conflicts with a target that doesn't
+            // pass the condition. It still owns its key.
+            data.apply_delta_nquads(
+                "<urn:ex:new> <urn:ex:email> <urn:ex:shared> .\n\
+                 <urn:ex:new> <urn:ex:email> <urn:ex:e7> .",
+                "",
+            )
+            .unwrap();
+            let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
+            let report = crate::validate(&data, &shapes);
+            assert!(!report.conforms);
+            assert_eq!(report.results.len(), 1);
+            assert_eq!(report.results[0].focus_node.to_string(), "<urn:ex:new>");
+            assert_eq!(crate::view::OUTGOING_POINT_SCANS.with(Cell::get), before);
         }
     }
 
@@ -4080,6 +4138,48 @@ mod tests {
     }
 
     #[test]
+    fn indexed_select_costs_all_edges_to_shared_objects() {
+        // Both graphs have few distinct objects relative to the membership
+        // set. One set exceeds the focus budget, the other fits.
+        for (members, objects, copies) in [(800, 800, 10), (32, 320, 30)] {
+            let mut text = String::from("ex:s0 ex:p ex:m0, ex:m1 . ");
+            for i in 0..40 {
+                text.push_str(&format!("ex:s{i} a ex:T . "));
+            }
+            for i in 0..members {
+                text.push_str(&format!("ex:m{i} ex:q ex:yes . "));
+            }
+            for i in 0..objects {
+                for j in 0..copies {
+                    text.push_str(&format!("ex:s{} ex:p ex:o{i} . ", (i + j) % 40));
+                }
+            }
+            let data = ttl(&text);
+            for graph in [&data, &data.fork().into_compressed()] {
+                check_select_plan(
+                    graph,
+                    "sh:targetClass ex:T",
+                    "$this ex:p ?value . ?value ex:q ex:yes",
+                    2,
+                    1,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_projection_reuses_an_outgoing_range() {
+        let mut text = String::from("ex:s7 ex:p ex:z, ex:a . ex:s37 ex:p ex:a . ");
+        for i in 0..128 {
+            text.push_str(&format!("ex:s{i} a ex:T . "));
+        }
+        let data = ttl(&text).into_compressed();
+        let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
+        check_select_plan(&data, "sh:targetClass ex:T", "$this ex:p ?value", 3, 0);
+        assert_eq!(crate::view::OUTGOING_POINT_SCANS.with(Cell::get), before);
+    }
+
+    #[test]
     fn indexed_select_avoids_repeated_scans_with_pending_deletions() {
         let mut text = String::new();
         let mut removed = String::new();
@@ -4109,17 +4209,10 @@ mod tests {
         assert_eq!(refreshed.store().overlay_len(), 1);
         check(&refreshed, 1);
 
-        // A smaller predicate still fits the shared range when PSO is available.
+        // A sparse predicate fits a shared range even on compact indexes.
         data.apply_delta_nquads("", "<urn:ex:s1> <urn:ex:r> <urn:ex:v> .")
             .unwrap();
-        let has_pso = sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso);
-        check_select_plan(
-            &data,
-            "sh:targetClass ex:T",
-            "$this ex:r ?value",
-            63,
-            u64::from(!has_pso),
-        );
+        check_select_plan(&data, "sh:targetClass ex:T", "$this ex:r ?value", 63, 0);
     }
 
     #[test]

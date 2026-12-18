@@ -137,23 +137,26 @@ impl Membership {
         let store = data.store();
         let count = store.estimate(&pattern);
         let budget = foci.saturating_mul(ROWS_PER_FOCUS);
-        // Let the engine join in reverse for a wide, selective scan.
-        // With a subject set, estimate selectivity over distinct objects.
-        // Without one, each edge needs its own store lookup, even when
-        // several foci share the same object.
-        const MARGIN: usize = 16;
-        if let Some(stat) = store.pred_stat(edge) {
-            let candidates = if count > budget {
-                stat.count
-            } else {
-                stat.ndv_obj
-            };
-            if stat.count > budget && candidates > count.saturating_mul(MARGIN) {
-                return None;
-            }
+        let edges = store.estimate(&[None, Some(edge), None]);
+        // A reverse join can start with the matching subjects. Without a
+        // subject set we pay a store lookup per edge, so only allow the
+        // focus budget in extra probes. Hash probes are cheaper, but even
+        // shared objects still cost a visit for every incoming edge.
+        let visit_limit = if count > budget {
+            count.saturating_add(budget)
+        } else {
+            count.saturating_mul(64)
+        };
+        if edges > budget
+            && (edges > visit_limit
+                || store
+                    .pred_stat(edge)
+                    .is_some_and(|stat| stat.ndv_obj > count.saturating_mul(16)))
+        {
+            return None;
         }
         // Cap the estimated probes since the predicate also includes non-targets.
-        let probes = store.estimate(&[None, Some(edge), None]).min(budget);
+        let probes = edges.min(budget);
         if probes < MIN_RANGE_PROBES || count > probes {
             return Some(Self::Triple(p, o));
         }
