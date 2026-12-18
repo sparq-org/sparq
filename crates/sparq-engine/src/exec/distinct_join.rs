@@ -178,6 +178,7 @@ struct Probe<'a> {
 
 #[derive(Default)]
 struct PairPlan<'a> {
+    seed_rows: usize,
     peak: f64,
     rows: f64,
     probes: FxHashMap<&'a TriplePattern, Probe<'a>>,
@@ -257,6 +258,11 @@ fn pairs(
         let prepared = prepare_bgp(graph, component)?;
         if prepared.iter().any(|p| p.est == 0) {
             return Ok(None);
+        }
+        // Only the component containing the projected pair can be split.
+        // A disconnected equality has its own independent seed.
+        if component.iter().any(|p| binds(p, x)) {
+            original.seed_rows = prepared[goo_seed(&prepared)].est;
         }
         original.add_component(graph, component, &prepared);
     }
@@ -420,8 +426,13 @@ fn restrict_edge(
             (col, &vars[col])
         };
         let plan = prepare_bgp(graph, &group)?;
-        let seed = plan[goo_seed(&plan)].est;
-        arms.push((seed, group, plan, col, key));
+        let seed = &plan[goo_seed(&plan)];
+        // Each arm starts with a full scan. Under skew, earlier probes
+        // may leave just the original seed even after a predicted fan-out.
+        if vars.contains(key) && seed.prefer_bind(original.seed_rows) {
+            return Ok(None);
+        }
+        arms.push((seed.est, group, plan, col, key));
     }
     if alias.is_some() && !used_alias {
         return Ok(None);
@@ -566,12 +577,20 @@ fn join_arms(
     let Some((key, arms)) = split(patterns, vars) else {
         return Ok(None);
     };
+    // Check both seed scans before inspecting either arm for uniqueness.
+    let plans = [prepare_bgp(graph, &arms[0])?, prepare_bgp(graph, &arms[1])?];
+    if plans
+        .iter()
+        .any(|plan| plan[goo_seed(plan)].prefer_bind(original.seed_rows))
+    {
+        return Ok(None);
+    }
     // Charge a linear pass for building the postings and a comparison
     // sort for each arm. Sorting the entire right arm bounds the cost of
     // sorting its individual lists even if all rows share one key.
     let mut setup = 0.0;
-    for arm in &arms {
-        let Some(rows) = arm_estimate(graph, arm, &prepare_bgp(graph, arm)?, original) else {
+    for (arm, plan) in arms.iter().zip(plans) {
+        let Some(rows) = arm_estimate(graph, arm, &plan, original) else {
             return Ok(None);
         };
         setup += rows * (1.0 + rows.max(1.0).log2());
@@ -922,6 +941,50 @@ mod tests {
             "{scans:?}"
         );
         pattern
+    }
+
+    #[test]
+    fn membership_keeps_the_site_probe_under_skew() {
+        check_site_probe("?org ?site", "");
+    }
+
+    #[test]
+    fn ordered_pairs_keep_the_site_probe_under_skew() {
+        check_site_probe("?name ?code", "?org :name ?name FILTER(?name < ?code)");
+    }
+
+    fn check_site_probe(projection: &str, tail: &str) {
+        use std::fmt::Write;
+        let mut data = String::from(
+            r#"@prefix : <urn:test:> .
+               :pilot :pilotSite :small ; :order :only ; :name "A" . :small :code "Z" ."#,
+        );
+        // Average orders per organization predict a scan of all codes.
+        // The selected organization actually supplies just one probe key.
+        for i in 1..2048 {
+            writeln!(data, ":org{} :order :o{i} .", i % 7).unwrap();
+        }
+        for i in 1..1024 {
+            writeln!(data, r#":other :code "Z{i}" ."#).unwrap();
+        }
+        // Exceed the default DP budget so the ordinary plan uses greedy joins.
+        let mut flags = String::new();
+        for i in 0..11 {
+            writeln!(data, ":pilot :flag{i} true .").unwrap();
+            write!(flags, "?org :flag{i} true . ").unwrap();
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let q = format!(
+            "SELECT DISTINCT {projection} WHERE {{
+                ?org :pilotSite ?site ; :order ?o . ?site :code ?code . {flags} {tail}
+            }}"
+        );
+        let (rows, scans) = compare_with_scans(&graph, &q, false, QueryBudget::unlimited());
+        assert_eq!(rows, 1);
+        // Only the ordinary plan scans the site, flags and (for ordered
+        // pairs) name. Neither attempt should scan all orders or codes.
+        assert_eq!(scans.len(), 1 + 11 + usize::from(!tail.is_empty()));
+        assert!(scans.iter().all(|p| graph.store().estimate(p) == 1));
     }
 
     #[test]
