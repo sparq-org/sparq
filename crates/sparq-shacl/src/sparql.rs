@@ -165,19 +165,20 @@ pub(crate) struct IndexedSelect {
     bind_this: bool,
 }
 
-impl IndexedSelect {
-    fn plan(
+impl PreparedSparql {
+    /// Plan a projection shared by the ID-only and materialized focus walks.
+    pub(crate) fn indexed_select(
+        &self,
         data: &Graph,
-        query: &Query,
         constraint: &SparqlConstraint,
         foci: usize,
-    ) -> Option<Self> {
+    ) -> Option<IndexedSelect> {
         use spargebra::term::{NamedNodePattern, TermPattern};
         let Query::Select {
             dataset: None,
             pattern: GraphPattern::Project { inner, variables },
             ..
-        } = query
+        } = self.query.query()
         else {
             return None;
         };
@@ -243,26 +244,29 @@ impl IndexedSelect {
                 .templates
                 .iter()
                 .any(|m| m.slots.iter().any(|s| s.column == 0));
-        Some(Self {
+        Some(IndexedSelect {
             predicate,
             required,
             columns,
             bind_this,
         })
     }
+}
 
-    fn emit(
+impl IndexedSelect {
+    pub(crate) fn emit(
         &self,
         ranges: &mut PredicateRanges<'_>,
-        focus: &Term,
+        focus: Option<&Term>,
         fid: Id,
         constraint: &SparqlConstraint,
-        mut stamp: impl FnMut(ResultFields) -> ValidationResult,
+        mut stamp: impl FnMut(Term, ResultFields) -> ValidationResult,
         out: &mut Vec<ValidationResult>,
     ) {
         let mut row = [None, None];
         let data = ranges.data;
-        for object in ranges.neighbors(fid, self.predicate, true) {
+        let mut objects = ranges.neighbors(fid, self.predicate, true);
+        while let Some(object) = objects.next() {
             if self
                 .required
                 .as_ref()
@@ -270,14 +274,29 @@ impl IndexedSelect {
             {
                 continue;
             }
-            if self.bind_this {
-                row[0].get_or_insert_with(|| focus.clone());
+            // For ID-only targets, the ?this binding doubles as the focus.
+            // Resolve it on the first match, after testing the object.
+            if focus.is_none() || self.bind_this {
+                row[0].get_or_insert_with(|| {
+                    focus
+                        .cloned()
+                        .unwrap_or_else(|| GraphView::new(data).term_of(fid))
+                });
             }
             if self.columns.names.len() == 2 {
                 row[1] = Some(data.dict().term(object));
             }
             if let Some(fields) = self.columns.focus_fields(&mut row, focus, constraint) {
-                out.push(stamp(fields));
+                // The final edge can transfer the binding into the report.
+                let node = if objects.len() == 0 {
+                    row[0].take()
+                } else {
+                    row[0].clone()
+                };
+                let node = node
+                    .or_else(|| focus.cloned())
+                    .expect("indexed SELECT always binds the focus");
+                out.push(stamp(node, fields));
             }
         }
     }
@@ -308,13 +327,13 @@ impl SparqlBatch {
         focus: &Term,
         fid: Option<Id>,
         constraint: &SparqlConstraint,
-        stamp: impl FnMut(ResultFields) -> ValidationResult,
+        mut stamp: impl FnMut(Term, ResultFields) -> ValidationResult,
         out: &mut Vec<ValidationResult>,
     ) -> bool {
         let (groups, single_use) = match self {
             Self::Indexed(plan) => {
                 if let Some(id) = fid.or_else(|| ranges.data.id_of(focus)) {
-                    plan.emit(ranges, focus, id, constraint, stamp, out);
+                    plan.emit(ranges, Some(focus), id, constraint, stamp, out);
                 }
                 return true;
             }
@@ -327,6 +346,7 @@ impl SparqlBatch {
         for _ in 0..group.failures {
             crate::functions::record_failure(&constraint.node);
         }
+        let stamp = |fields| stamp(focus.clone(), fields);
         if single_use {
             out.extend(group.results.drain(..).map(stamp));
         } else {
@@ -417,7 +437,7 @@ impl PreparedSparql {
         let messages = crate::functions::messages(&constraint.node);
         let columns = SolutionColumns::new(&result.vars, messages);
         for mut row in result.rows {
-            if let Some(fields) = columns.focus_fields(&mut row, focus, constraint) {
+            if let Some(fields) = columns.focus_fields(&mut row, Some(focus), constraint) {
                 out.push(make_result(fields));
             }
         }
@@ -434,9 +454,7 @@ impl PreparedSparql {
         single_use: bool,
     ) -> SparqlBatch {
         if single_use && foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
-            if let Some(plan) =
-                IndexedSelect::plan(data, self.query.query(), constraint, foci.len())
-            {
+            if let Some(plan) = self.indexed_select(data, constraint, foci.len()) {
                 return SparqlBatch::Indexed(plan);
             }
         }
@@ -533,14 +551,14 @@ impl SolutionColumns {
     fn focus_fields(
         &self,
         row: &mut [Option<Term>],
-        focus: &Term,
+        focus: Option<&Term>,
         constraint: &SparqlConstraint,
     ) -> Option<ResultFields> {
         if self.failure(row) {
             crate::functions::record_failure(&constraint.node);
             return None;
         }
-        Some(self.fields(row, Some(focus), constraint.message.as_deref()))
+        Some(self.fields(row, focus, constraint.message.as_deref()))
     }
 
     /// SHACL §5.2.2 and §6.3 share the same solution mapping. A single-focus

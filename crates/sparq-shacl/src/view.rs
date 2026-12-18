@@ -20,6 +20,7 @@ pub(crate) const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static TERM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -90,6 +91,8 @@ impl<'g> GraphView<'g> {
 
     /// Materialises the term for `id` (the report boundary).
     pub(crate) fn term_of(&self, id: Id) -> Term {
+        #[cfg(test)]
+        TERM_READS.with(|n| n.set(n.get() + 1));
         self.g.dict().term(id)
     }
 
