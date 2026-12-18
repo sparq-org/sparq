@@ -2628,17 +2628,14 @@ impl<'a> Validator<'a> {
         if !self.iri_targets(ids) {
             return false;
         }
-        let mut ranges = PredicateRanges::new(data, ids.len());
-        for &id in ids {
-            plan.emit(
-                &mut ranges,
-                None,
-                id,
-                constraint,
-                |focus, fields| Self::stamp_sparql(self.shapes, sid, *idx, focus, fields),
-                out,
-            );
-        }
+        plan.emit_targets(
+            data,
+            self.shapes.targeted.len() > 1,
+            ids,
+            constraint,
+            |focus, fields| Self::stamp_sparql(self.shapes, sid, *idx, focus, fields),
+            out,
+        );
         true
     }
 
@@ -4231,6 +4228,56 @@ mod tests {
                 format!("http://www.w3.org/ns/shacl#{kind}ConstraintComponent")
             );
             assert_eq!(component.capacity(), component.len());
+        }
+    }
+
+    #[test]
+    fn indexed_select_sizes_the_report_from_matching_edges() {
+        // The class reaches the batch threshold. Targeting subjects of
+        // ex:p yields the same matches from a smaller set of foci.
+        let padding: String = (0..26).map(|n| format!("ex:t{n} a ex:T . ")).collect();
+        let data = ttl(&format!(
+            r#"ex:a a ex:T ; ex:p ex:x, ex:y, ex:z ; ex:flag true, false .
+               ex:b a ex:T ; ex:p ex:y, ex:x ; ex:flag true ; ex:bad true .
+               ex:c a ex:T ; ex:p ex:z ; ex:flag false .
+               ex:d a ex:T ; ex:p ex:y, ex:z, ex:x ; ex:flag true ; ex:bad true .
+               ex:e a ex:T ; ex:p ex:x, "hello"@fr .
+               ex:f a ex:T .
+               ex:x ex:q ex:yes . ex:y ex:q ex:yes . ex:z ex:q ex:no . {padding}"#
+        ));
+        let second = r#"ex:U sh:targetClass ex:T ;
+            sh:sparql [ sh:select "SELECT ?value WHERE { $this <urn:ex:flag> ?value }" ] ."#;
+        let class = "sh:targetClass ex:T";
+        let small = "sh:targetSubjectsOf ex:p";
+        let join = "$this ex:p ?v . ?v ex:q ex:yes";
+        for (target, projection, pattern, extra, count, reads, capacity) in [
+            (class, "?value", "$this ex:p ?value", "", 11, 5, 11),
+            (class, "?path", "$this ex:p ?path", "", 11, 5, 11),
+            (class, "?message", "$this ex:p ?message", "", 11, 5, 11),
+            (class, "$this", join, "", 7, 4, 7),
+            (class, "?value", "$this ex:q ?value", "", 0, 0, 0),
+            (class, "?value", "$this ex:p ?value", second, 16, 9, 16),
+            (class, "?failure", "$this ex:flag ?failure", "", 2, 4, 4),
+            (class, "?failure", "$this ex:bad ?failure", "", 0, 2, 0),
+            (small, "?value", "$this ex:p ?value", "", 11, 5, 16),
+        ] {
+            let shapes = ttl(&format!(
+                r#"ex:S {target} ; sh:sparql ex:Q .
+                   ex:Q sh:message "For {{$this}} and {{?value}}"@en ;
+                     sh:select """PREFIX ex: <urn:ex:> SELECT {projection} WHERE {{ {pattern} }}""" .
+                   {extra}"#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let before = crate::view::TERM_READS.with(Cell::get);
+            let report = run();
+            let read = crate::view::TERM_READS.with(Cell::get) - before;
+            let reference = with_sparql_batching_disabled(|| with_id_fastpath_disabled(run));
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.len(), count, "{pattern}");
+            assert_eq!(!report.diagnostics.is_empty(), projection == "?failure");
+            assert_eq!(read, reads, "{pattern}");
+            assert_eq!(report.results.capacity(), capacity, "{pattern}");
         }
     }
 

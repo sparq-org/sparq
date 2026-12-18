@@ -254,26 +254,73 @@ impl PreparedSparql {
 }
 
 impl IndexedSelect {
-    pub(crate) fn emit(
-        &self,
-        ranges: &mut PredicateRanges<'_>,
-        focus: Option<&Term>,
+    fn matches<'a>(
+        &'a self,
+        ranges: &'a mut PredicateRanges<'_>,
         fid: Id,
+    ) -> impl Iterator<Item = (Id, Id)> + 'a {
+        let data = ranges.data;
+        ranges
+            .neighbors(fid, self.predicate, true)
+            .filter(move |&id| {
+                self.required
+                    .as_ref()
+                    .is_none_or(|test| test.matches(data, id))
+            })
+            .map(move |id| (fid, id))
+    }
+
+    /// An indexed node shape visits each target once. Keep the matching
+    /// IDs in traversal order so we can size the report before decoding
+    /// terms. Stream small target sets to avoid allocating a second
+    /// buffer, and projected ?failure rows because they can suppress results.
+    pub(crate) fn emit_targets(
+        &self,
+        data: &Graph,
+        multiple_shapes: bool,
+        ids: &[Id],
+        constraint: &SparqlConstraint,
+        mut stamp: impl FnMut(Term, ResultFields) -> ValidationResult,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        let mut ranges = PredicateRanges::new(data, ids.len());
+        if ids.len() < MIN_RANGE_FOCI || self.columns.failure.is_some() {
+            for &fid in ids {
+                let pairs = self.matches(&mut ranges, fid);
+                self.emit(data, None, pairs, constraint, &mut stamp, out);
+            }
+            return;
+        }
+
+        let mut pairs = Vec::new();
+        for &fid in ids {
+            for pair in self.matches(&mut ranges, fid) {
+                pairs.push(pair);
+            }
+        }
+        // With several shapes, leave the spare capacity that successive
+        // pushes would have provided. Otherwise the next shape's first
+        // result can force a copy of the entire report.
+        out.reserve(if multiple_shapes && out.capacity() == 0 {
+            pairs.capacity()
+        } else {
+            pairs.len()
+        });
+        self.emit(data, None, pairs.into_iter(), constraint, stamp, out);
+    }
+
+    fn emit(
+        &self,
+        data: &Graph,
+        focus: Option<&Term>,
+        pairs: impl Iterator<Item = (Id, Id)>,
         constraint: &SparqlConstraint,
         mut stamp: impl FnMut(Term, ResultFields) -> ValidationResult,
         out: &mut Vec<ValidationResult>,
     ) {
         let mut row = [None, None];
-        let data = ranges.data;
-        let mut objects = ranges.neighbors(fid, self.predicate, true);
-        while let Some(object) = objects.next() {
-            if self
-                .required
-                .as_ref()
-                .is_some_and(|test| !test.matches(data, object))
-            {
-                continue;
-            }
+        let mut pairs = pairs.peekable();
+        while let Some((fid, object)) = pairs.next() {
             // For ID-only targets, the ?this binding doubles as the focus.
             // Resolve it on the first match, after testing the object.
             if focus.is_none() || self.bind_this {
@@ -287,8 +334,9 @@ impl IndexedSelect {
                 row[1] = Some(data.dict().term(object));
             }
             if let Some(fields) = self.columns.focus_fields(&mut row, focus, constraint) {
-                // The final edge can transfer the binding into the report.
-                let node = if objects.len() == 0 {
+                // Matches for one focus are adjacent. Move its binding into
+                // the last result so the next focus starts with an empty slot.
+                let node = if pairs.peek().is_none_or(|&(next, _)| next != fid) {
                     row[0].take()
                 } else {
                     row[0].clone()
@@ -333,7 +381,9 @@ impl SparqlBatch {
         let (groups, single_use) = match self {
             Self::Indexed(plan) => {
                 if let Some(id) = fid.or_else(|| ranges.data.id_of(focus)) {
-                    plan.emit(ranges, Some(focus), id, constraint, stamp, out);
+                    let data = ranges.data;
+                    let pairs = plan.matches(ranges, id);
+                    plan.emit(data, Some(focus), pairs, constraint, stamp, out);
                 }
                 return true;
             }
