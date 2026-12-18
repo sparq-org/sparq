@@ -21,6 +21,7 @@ pub(crate) const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#
 #[cfg(test)]
 thread_local! {
     pub(crate) static TERM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PREDICATE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -85,6 +86,8 @@ impl<'g> GraphView<'g> {
     /// dictionary — either way the predicate matches nothing, exactly like the
     /// Term-level `triples` guard).
     pub(crate) fn pred_id(&self, iri: &str) -> Option<Id> {
+        #[cfg(test)]
+        PREDICATE_LOOKUPS.with(|n| n.set(n.get() + 1));
         let n = NamedNode::new(iri).ok()?;
         self.g.id_of(&Term::NamedNode(n))
     }
@@ -104,19 +107,6 @@ impl<'g> GraphView<'g> {
     /// Subject ids of `(?, p, o)` — id twin of [`Self::subjects`], same row order.
     pub(crate) fn subject_ids(&self, p: Id, o: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
         last_column(point_rows(self.g, o, p, false))
-    }
-
-    /// `(predicate, object)` id pairs of triples with subject `s` — id twin of
-    /// [`Self::predicate_objects`] (`sh:closed`), same row order. (sq-j9hls)
-    pub(crate) fn predicate_objects_ids(&self, s: Id) -> Vec<(Id, Id)> {
-        let scan = self.g.store().scan(&[Some(s), None, None]);
-        scan.rows
-            .iter()
-            .map(|r| {
-                let [_, p, o] = scan.to_spo(r);
-                (p, o)
-            })
-            .collect()
     }
 
     /// True iff the fully-ground triple is present.

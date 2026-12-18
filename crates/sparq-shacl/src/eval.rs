@@ -414,6 +414,48 @@ impl UniqueKeys {
     }
 }
 
+/// Properties common to every value of this constraint. In ByTypes mode
+/// the value's own types can supply additional properties.
+fn closed_base<'a>(
+    shapes: &'a ShapesModel,
+    sid: usize,
+    ignored: &'a [Term],
+    by_types: bool,
+) -> Vec<&'a str> {
+    let mut names: Vec<_> = ignored
+        .iter()
+        .filter_map(|t| match t {
+            Term::NamedNode(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    let shape = &shapes.shapes[sid];
+    if by_types {
+        names.push(crate::view::RDF_TYPE);
+        if let Some(props) = shapes.by_types_closure(&shape.node) {
+            names.extend(props.iter().map(String::as_str));
+        }
+    } else {
+        for &child in &shape.property_children {
+            if let Some(Path::Predicate(p)) = &shapes.shapes[child].path {
+                names.push(p);
+            }
+        }
+    }
+    names
+}
+
+/// ByTypes compares the lexical names from the shapes graph, including
+/// unchecked named nodes supplied by a caller. Fixed shapes retain the
+/// validated predicate lookup used by their original ID scan.
+fn closed_predicate_id(data: GraphView, name: &str, by_types: bool) -> Option<Id> {
+    if by_types {
+        data.id_of(&oxrdf::NamedNode::new_unchecked(name).into())
+    } else {
+        data.pred_id(name)
+    }
+}
+
 struct Validator<'a> {
     data: GraphView<'a>,
     ranges: PredicateRanges<'a>,
@@ -497,6 +539,10 @@ struct Validator<'a> {
     /// (`sh:hasValue` / `sh:in` members), memoised per term (`None` = absent
     /// from the data dictionary — such a constant can exactly-equal no data id).
     term_ids: FxHashMap<Term, Option<Id>>,
+    /// Predicate IDs belong to the current data dictionary. Cache fixed
+    /// properties by constraint occurrence and type closures by type ID.
+    closed: FxHashMap<(usize, usize), FxHashSet<Id>>,
+    type_properties: FxHashMap<Id, Rc<FxHashSet<Id>>>,
 }
 
 impl<'a> Validator<'a> {
@@ -553,6 +599,8 @@ impl<'a> Validator<'a> {
             class_closures: FxHashMap::default(),
             compiled_comparands,
             term_ids: FxHashMap::default(),
+            closed: FxHashMap::default(),
+            type_properties: FxHashMap::default(),
         }
     }
 
@@ -905,39 +953,79 @@ impl<'a> Validator<'a> {
         list.iter().any(|m| self.term_id(m) == Some(v))
     }
 
-    /// Id-level `sh:closed` scan of one value node: walks the value's
-    /// `(predicate, object)` id pairs and reports every predicate outside
-    /// `allowed`, materialising terms only for VIOLATING pairs. A data predicate
-    /// is always in the dictionary, so string membership in the Term-level
-    /// allowed set ⟺ id membership here; the non-IRI-predicate skip mirrors the
-    /// Term-level arm (an id in `allowed` is the id of an IRI, so a non-IRI
-    /// predicate is skipped on both routes regardless of check order).
+    /// Resolve a shapes-graph property closure once per encountered type.
+    /// Unknown types do not grow the cache. Decode the type for the model
+    /// lookup so the key has the same identity as on the term-level walk.
+    fn type_properties(&mut self, ty: Id) -> Option<Rc<FxHashSet<Id>>> {
+        if let Some(props) = self.type_properties.get(&ty) {
+            return Some(Rc::clone(props));
+        }
+        let names = self.shapes.by_types_closure(&self.data.term_of(ty))?;
+        let props = Rc::new(
+            names
+                .iter()
+                .filter_map(|p| closed_predicate_id(self.data, p, true))
+                .collect(),
+        );
+        self.type_properties.insert(ty, Rc::clone(&props));
+        Some(props)
+    }
+
+    /// Inspect the same outgoing rows for types and violations. A type
+    /// assertion may follow the properties it permits in index order.
     fn closed_scan_id(
         &mut self,
         sid: usize,
+        comp_idx: usize,
         focus: &Term,
         v: Id,
-        allowed: &FxHashSet<Id>,
+        by_types: bool,
         out: &mut Vec<ValidationResult>,
     ) {
-        for (pid, oid) in self.data.predicate_objects_ids(v) {
-            if allowed.contains(&pid) {
+        let scan = self.data.graph().store().scan(&[Some(v), None, None]);
+        let triples = || scan.rows.iter().map(|row| scan.to_spo(row));
+        let mut extra = None;
+        if by_types {
+            for [_, pid, ty] in triples() {
+                if Some(pid) == self.rdf_type_id {
+                    if let Some(props) = self.type_properties(ty) {
+                        // Share a single type's set. Only a union needs a
+                        // private copy, scoped to this value.
+                        match &mut extra {
+                            None => extra = Some(props),
+                            Some(set) => Rc::make_mut(set).extend(props.iter().copied()),
+                        }
+                    }
+                }
+            }
+        }
+        let allowed = &self.closed[&(sid, comp_idx)];
+        for [_, pid, oid] in triples() {
+            if allowed.contains(&pid) || extra.as_ref().is_some_and(|set| set.contains(&pid)) {
                 continue;
             }
-            let p_str = match self.data.term_of(pid) {
-                Term::NamedNode(n) => n.as_str().to_string(),
-                _ => continue,
-            };
-            let mut r = self.result(
-                sid,
-                focus,
-                Some(self.data.term_of(oid)),
-                "ClosedConstraintComponent",
-                format!("Predicate <{p_str}> is not allowed (closed shape)"),
-            );
-            r.path = Some(Path::Predicate(p_str));
-            out.push(r);
+            if let Term::NamedNode(p) = self.data.term_of(pid) {
+                out.push(self.closed_result(sid, focus, p, self.data.term_of(oid)));
+            }
         }
+    }
+
+    fn closed_result(
+        &self,
+        sid: usize,
+        focus: &Term,
+        p: oxrdf::NamedNode,
+        object: Term,
+    ) -> ValidationResult {
+        let mut result = self.result(
+            sid,
+            focus,
+            Some(object),
+            "ClosedConstraintComponent",
+            format!("Predicate <{}> is not allowed (closed shape)", p.as_str()),
+        );
+        result.path = Some(Path::Predicate(p.into_string()));
+        result
     }
 
     /// (sq-f8gu) Validate `node` against shape `sid` and RETURN the
@@ -2138,67 +2226,42 @@ impl<'a> Validator<'a> {
                 }
             }
             Component::Closed { ignored, by_types } => {
-                let ignored_preds: Vec<String> = ignored
-                    .iter()
-                    .filter_map(|t| match t {
-                        Term::NamedNode(n) => Some(n.as_str().to_string()),
-                        _ => None,
-                    })
-                    .collect();
-                // `sh:closed true`: the allowed set is fixed (this shape's
-                // sh:property/sh:path predicates), so compute it once. `sh:closed
-                // sh:ByTypes`: the allowed set is recomputed PER value node from its
-                // rdf:type(s) (SHACL-1.2 §4.8.1 collectProperties), so defer it.
-                // (sq-vg3y) added the ByTypes branch.
-                let fixed_allowed: Option<Vec<String>> = if *by_types {
-                    None
-                } else {
-                    let mut allowed = ignored_preds.clone();
-                    for &child in &self.shapes.shapes[sid].property_children {
-                        if let Some(Path::Predicate(p)) = &self.shapes.shapes[child].path {
-                            allowed.push(p.clone());
-                        }
-                    }
-                    Some(allowed)
-                };
-                // (sq-j9hls) With a resolved focus id and a FIXED
-                // allowed set, scan each value's (predicate, object) pairs at
-                // the id level — an allowed IRI absent from the data dictionary
-                // can never appear as a data predicate, so id-set membership ⟺
-                // the Term-level string membership; a value absent from the
-                // dictionary has no triples (no violations) on both routes. The
-                // per-value `sh:ByTypes` allowed set stays on the Term route.
-                if let (Some(f), Some(a)) = (fid, &fixed_allowed) {
+                let names = || closed_base(self.shapes, sid, ignored, *by_types);
+                // Keep the existing fixed-ID route. ByTypes used to resolve
+                // every value by term, so keep that route for sensitive foci.
+                if let Some(f) = fid.filter(|_| !*by_types || !needs_focus_id_check(focus)) {
                     tick_idfast_ext();
-                    let allowed_ids: FxHashSet<Id> =
-                        a.iter().filter_map(|p| g.pred_id(p)).collect();
+                    self.closed.entry((sid, comp_idx)).or_insert_with(|| {
+                        names()
+                            .into_iter()
+                            .filter_map(|p| closed_predicate_id(g, p, *by_types))
+                            .collect()
+                    });
                     for v in values {
                         if let Some(vid) = self.value_id(focus, f, v) {
-                            self.closed_scan_id(sid, focus, vid, &allowed_ids, out);
+                            self.closed_scan_id(sid, comp_idx, focus, vid, *by_types, out);
                         }
                     }
                     return;
                 }
+
+                // A value supplied by sh:values can have outgoing triples
+                // even if the focus itself is absent from the dictionary.
+                let base = names();
                 for v in values {
-                    let allowed = match &fixed_allowed {
-                        Some(a) => a.clone(),
-                        None => self.close_by_types_allowed(sid, v, &ignored_preds),
-                    };
+                    let mut allowed: FxHashSet<_> = base.iter().copied().collect();
+                    if *by_types {
+                        for ty in self.data.objects(v, crate::view::RDF_TYPE) {
+                            if let Some(props) = self.shapes.by_types_closure(&ty) {
+                                allowed.extend(props.iter().map(String::as_str));
+                            }
+                        }
+                    }
                     for (p, o) in self.data.predicate_objects(v) {
-                        let p_str = match &p {
-                            Term::NamedNode(n) => n.as_str().to_string(),
-                            _ => continue,
-                        };
-                        if !allowed.contains(&p_str) {
-                            let mut r = self.result(
-                                sid,
-                                focus,
-                                Some(o),
-                                "ClosedConstraintComponent",
-                                format!("Predicate <{p_str}> is not allowed (closed shape)"),
-                            );
-                            r.path = Some(Path::Predicate(p_str));
-                            out.push(r);
+                        if let Term::NamedNode(p) = p {
+                            if !allowed.contains(p.as_str()) {
+                                out.push(self.closed_result(sid, focus, p, o));
+                            }
                         }
                     }
                 }
@@ -2840,33 +2903,6 @@ impl<'a> Validator<'a> {
                 );
             }
         }
-    }
-
-    /// (sq-vg3y) The allowed-predicate set P for `sh:closed sh:ByTypes`
-    /// at value node `v` (SHACL-1.2 §4.8.1 `collectProperties`): the IRI properties
-    /// reachable via `sh:property/sh:path` from every shape that the value node's
-    /// `rdf:type`s pull in — transitively through `rdfs:subClassOf`, inbound
-    /// `sh:targetClass`, and `sh:node` — plus `rdf:type` and the shape's own
-    /// `sh:ignoredProperties`. The shapes-graph traversal is DATA-INDEPENDENT, so
-    /// it is precomputed once per shapes node into [`ShapesModel::by_types_closure`]
-    /// at parse time; here we just union the closures for the shape's own node and
-    /// for each `rdf:type` of the value node (read from the DATA graph).
-    fn close_by_types_allowed(&self, sid: usize, v: &Term, ignored: &[String]) -> Vec<String> {
-        const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-        let mut allowed: rustc_hash::FxHashSet<String> = ignored.iter().cloned().collect();
-        allowed.insert(RDF_TYPE.to_string());
-        let mut add = |node: &Term| {
-            if let Some(props) = self.shapes.by_types_closure(node) {
-                allowed.extend(props.iter().cloned());
-            }
-        };
-        // The shape's own node carries sh:closed and is the rdfs:Class in the
-        // closed-003/004 tests, then every rdf:type of the value node.
-        add(&self.shapes.shapes[sid].node);
-        for ty in self.data.objects(v, RDF_TYPE) {
-            add(&ty);
-        }
-        allowed.into_iter().collect()
     }
 
     /// Compare each value node's exact key against the shape's target nodes.
@@ -3854,6 +3890,98 @@ mod tests {
     fn ttl(body: &str) -> Graph {
         let prefixes = "@prefix ex: <urn:ex:> . @prefix sh: <http://www.w3.org/ns/shacl#> .";
         Graph::load_str(&format!("{prefixes} {body}"), "turtle").unwrap()
+    }
+
+    #[test]
+    fn closed_predicates_are_resolved_once_per_constraint_and_graph() {
+        let shapes = ttl(r#"ex:S sh:targetSubjectsOf ex:p ; sh:closed true ;
+                    sh:ignoredProperties (ex:q ex:missing "ignored") ;
+                    sh:property [ sh:path ex:p ], [ sh:path [ sh:inversePath ex:r ] ] .
+               ex:T sh:targetSubjectsOf ex:p ; sh:closed true ;
+                    sh:ignoredProperties (ex:p ex:r) ."#);
+        let model = ShapesModel::parse(&shapes);
+        // Reuse the shapes with different dictionary assignments.
+        for first in ["", "ex:x ex:missing ex:q ; ex:r ex:p ."] {
+            let data = ttl(&format!(
+                "{first} ex:a ex:p 1 ; ex:q 2 ; ex:r 3, 4 . ex:b ex:p 5 ."
+            ));
+            let run = || crate::validate_with_model(&data, &model);
+            let report = run();
+            let reference = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.len(), 3);
+
+            let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
+            for &sid in &model.targeted {
+                let mut out = Vec::new();
+                let targets = v.focus_nodes(sid);
+                let before = crate::view::PREDICATE_LOOKUPS.with(Cell::get);
+                v.validate_shape_at(sid, &targets[0], None, &mut out);
+                let lookups = crate::view::PREDICATE_LOOKUPS.with(Cell::get);
+                assert!(lookups > before);
+                v.validate_shape_at(sid, &targets[1], None, &mut out);
+                assert_eq!(crate::view::PREDICATE_LOOKUPS.with(Cell::get), lookups);
+            }
+        }
+    }
+
+    #[test]
+    fn closed_by_types_uses_the_types_of_each_value_in_report_order() {
+        let mut data = ttl(r#"ex:f ex:link ex:a, ex:b, ex:c, ex:d, ex:e .
+               ex:a ex:p 1 ; ex:q 2 ; a ex:A, ex:B ; ex:own true .
+               ex:b a ex:B ; ex:p 3, 4 ; ex:q 5 .
+               ex:c ex:q 6 ; ex:p 7 .
+               ex:d a ex:A ; ex:p 8 ; ex:q "no"@en .
+               ex:e a ex:Unknown ; ex:skip 1 ; ex:own 2 .
+               ex:root ex:focus "hello"@en, "hi"@ar--rtl, <<(ex:a ex:p ex:b)>> ."#);
+        // Graphs supplied as RDF terms can contain unchecked named nodes.
+        let iri = oxrdf::NamedNode::new_unchecked;
+        data.insert_triple(iri("urn:ex:a"), iri("urn:raw p"), iri("urn:o"))
+            .unwrap();
+        for (target, count, indexed) in [
+            ("sh:targetObjectsOf ex:link", 5, true),
+            ("sh:targetNode ex:f ; sh:path ex:link", 5, true),
+            // An unknown focus can still contribute a value via sh:values.
+            ("sh:targetNode ex:missing ; sh:values ex:b", 2, false),
+            ("sh:targetObjectsOf ex:focus ; sh:values ex:b", 6, false),
+        ] {
+            let mut shapes = ttl(&format!(
+                r#"ex:S {target} ; sh:closed sh:ByTypes ; sh:severity sh:Warning ;
+                        sh:ignoredProperties (ex:skip) ; sh:property [ sh:path ex:own ] .
+                   ex:A <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:Base .
+                   ex:Base sh:property [ sh:path ex:p ] .
+                   ex:B sh:node ex:Q . ex:Q sh:property [ sh:path ex:q ], ex:Raw ."#
+            ));
+            shapes
+                .insert_triple(
+                    iri("urn:ex:Raw"),
+                    iri("http://www.w3.org/ns/shacl#path"),
+                    iri("urn:raw p"),
+                )
+                .unwrap();
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let before = crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get);
+            let report = run();
+            let reads = crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get) - before;
+            let reference = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{target}");
+            assert_eq!(report.results.len(), count, "{target}");
+            assert_eq!(reads == 0, indexed, "{target}");
+            if target == "sh:targetObjectsOf ex:link" {
+                // Repeating the same typed value needs neither a type
+                // decode nor a new result. The first visit fills the cache.
+                let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
+                let sid = model.targeted[0];
+                let mut out = Vec::new();
+                let focus = iri("urn:ex:a").into();
+                v.validate_shape_at(sid, &focus, None, &mut out);
+                let first = crate::view::TERM_READS.with(Cell::get);
+                v.validate_shape_at(sid, &focus, None, &mut out);
+                assert_eq!(crate::view::TERM_READS.with(Cell::get), first);
+                assert!(out.is_empty());
+            }
+        }
     }
 
     #[test]
