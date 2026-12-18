@@ -322,8 +322,8 @@ struct ClassClosure {
 /// All `sh:uniqueValuesFor` constraints on a shape share its target set.
 #[derive(Default)]
 struct UniqueTargets {
-    // Keep target order for the first probe, then move the nodes into
-    // positions when a component needs the full index.
+    // Conditional components can still need target order for a peer
+    // search after a different component has built its index.
     nodes: Vec<Term>,
     positions: FxHashMap<Term, usize>,
     by_component: FxHashMap<usize, UniqueKeys>,
@@ -349,7 +349,7 @@ impl UniqueTargets {
                 ..UniqueKeys::default()
             });
         if keys.repeated.is_empty() {
-            let count = self.nodes.len() + self.positions.len();
+            let count = self.nodes.len().max(self.positions.len());
             if count == 0 {
                 return 0;
             }
@@ -382,26 +382,28 @@ impl UniqueTargets {
                         left.checked_sub(data.graph().store().estimate(&[None, Some(p), None]))
                     })
                     .is_some();
-            // A condition may admit only one value. If streaming is too
-            // costly, finish its peer search instead of reading peers twice.
-            if first && conditional && !self.nodes.is_empty() {
-                if let [value] = values {
-                    let key = value_signature(ranges, value, &keys.predicates);
-                    let matches = |peer: &Term| {
-                        peer != value && value_signature(ranges, peer, &keys.predicates) == key
-                    };
-                    if oversized && !scan {
-                        return usize::from(self.nodes.iter().any(matches));
-                    }
-                    if self.nodes.iter().take(MIN_RANGE_PROBES).any(matches) {
-                        return 1;
-                    }
+            // Normally only try a few peers on the first conditional check.
+            // If indexing needs a point scan per target, allow one full pass
+            // across checks. Empty keys and early matches can stay selective.
+            if conditional && !self.nodes.is_empty() {
+                let limit = if oversized && !scan {
+                    count
+                } else if first && values.len() == 1 {
+                    MIN_RANGE_PROBES
+                } else {
+                    0
+                };
+                if let Some(conflicts) = keys.probe_peers(ranges, &self.nodes, values, limit) {
+                    return conflicts;
                 }
             }
-            self.positions.reserve(self.nodes.len());
-            for node in std::mem::take(&mut self.nodes) {
-                let index = self.positions.len();
-                self.positions.entry(node).or_insert(index);
+            if self.positions.is_empty() {
+                let nodes = if conditional && ranges.data.store().has_overlay() {
+                    self.nodes.clone()
+                } else {
+                    std::mem::take(&mut self.nodes)
+                };
+                self.positions = nodes.into_iter().zip(0..).collect();
             }
             keys.repeated.resize(self.positions.len(), false);
             if scan {
@@ -433,9 +435,42 @@ struct UniqueKeys {
     predicates: Vec<Option<Id>>,
     owners: FxHashMap<ValueSignature, usize>,
     repeated: Vec<bool>,
+    peers_checked: usize,
 }
 
 impl UniqueKeys {
+    // On budget exhaustion the index answers the entire call, including
+    // earlier values of a multi-valued path. Never emit partial results.
+    fn probe_peers(
+        &mut self,
+        ranges: &mut PredicateRanges<'_>,
+        nodes: &[Term],
+        values: &[Term],
+        limit: usize,
+    ) -> Option<usize> {
+        let mut conflicts = 0;
+        for value in values {
+            if self.peers_checked >= limit {
+                return None;
+            }
+            let key = value_signature(ranges, value, &self.predicates);
+            if key.iter().all(Vec::is_empty) {
+                continue;
+            }
+            for peer in nodes {
+                if self.peers_checked >= limit {
+                    return None;
+                }
+                self.peers_checked += 1;
+                if peer != value && value_signature(ranges, peer, &self.predicates) == key {
+                    conflicts += 1;
+                    break;
+                }
+            }
+        }
+        Some(conflicts)
+    }
+
     // Point scans would walk pending deletions per target. Stream each
     // predicate in bounded batches and retain only the target keys.
     fn scan_targets(&mut self, data: GraphView<'_>, positions: &FxHashMap<Term, usize>) {
@@ -3960,6 +3995,71 @@ mod tests {
                 assert_eq!(format!("{report:?}"), format!("{reference:?}"));
                 assert_eq!(report.results.len(), conflicts);
                 assert!((63..=limit).contains(&rows), "visited {rows} rows");
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_uniqueness_stops_at_empty_keys_and_early_matches_with_deletions() {
+        let mut text = String::from("@prefix ex: <urn:ex:> . ");
+        let mut removed = String::new();
+        for i in 0..64 {
+            text.push_str(&format!("ex:m{i} a ex:Manager ; ex:badge {i} . "));
+            if i >= 2 {
+                text.push_str(&format!("ex:m{i} ex:email ex:e{i} . "));
+            }
+        }
+        text.push_str(
+            "ex:m0 ex:link ex:m0, ex:m1, ex:absent ; ex:more ex:m0, ex:m1, ex:copy .
+             ex:copy ex:email ex:e63 . ",
+        );
+        for i in 0..2304 {
+            text.push_str(&format!("ex:x{i} ex:email ex:e{i} . "));
+            if i < 128 {
+                removed.push_str(&format!("<urn:ex:x{i}> <urn:office> <urn:old> .\n"));
+            }
+        }
+        // Serial parsing keeps the two admitted managers first in target order.
+        let raw = Graph::load_str(&(text + &removed), "trig").unwrap();
+        for mut data in [raw.fork(), raw.into_compressed()] {
+            data.apply_delta_nquads("", &removed).unwrap();
+            for shared in [false, true] {
+                if shared {
+                    data.apply_delta_nquads(
+                        "<urn:ex:m0> <urn:ex:email> <urn:shared> .\n\
+                         <urn:ex:m1> <urn:ex:email> <urn:shared> .",
+                        "",
+                    )
+                    .unwrap();
+                }
+                assert!(data.store().has_overlay());
+                let rebuilt = data.fork().into_compressed();
+                // A sibling can index badges first. After two early matches
+                // the last path needs the index to find ex:copy's late match.
+                for (path, props, limit, extra) in [
+                    ("", "ex:email", 5, 0),
+                    ("", "ex:badge, ex:email", 5, 0),
+                    ("sh:path ex:link ;", "ex:email", 6, 0),
+                    ("sh:path ex:more ;", "ex:email", 132, 1),
+                ] {
+                    let shapes = ttl(&format!(
+                        "ex:S sh:targetClass ex:Manager ; {path}
+                              sh:condition [ sh:in (ex:m0 ex:m1) ] ;
+                              sh:uniqueValuesFor {props} ."
+                    ));
+                    let reference = crate::validate(&rebuilt, &shapes);
+                    let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
+                    let report = crate::validate(&data, &shapes);
+                    let scans = crate::view::OUTGOING_POINT_SCANS.with(Cell::get) - before;
+                    assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+                    let expected = extra + if shared { 2 } else { 0 };
+                    assert_eq!(report.conforms, expected == 0);
+                    assert_eq!(report.results.len(), expected);
+                    assert!(
+                        (2..=limit).contains(&scans),
+                        "{scans} scans for {path} {props}"
+                    );
+                }
             }
         }
     }
