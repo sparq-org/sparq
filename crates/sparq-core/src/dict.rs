@@ -2834,9 +2834,9 @@ impl ShardedDict {
         // occupying a separate arena per partial. Keep ordinary growth there.
         let owned = partials.iter().all(|(dict, _)| dict.base == 0);
         let intern_shard = |s: usize, shard: &mut Dict| {
-            // Sample the first group on a fresh shard. Project its distinct
-            // count across the remaining groups with one extra for skew.
-            // Bound the request by the number of incoming leaf IDs.
+            // A single partial cannot reveal overlap. With a larger sample,
+            // project its distinct count with one extra group for skew,
+            // bounded by the remaining leaf IDs.
             const GROUPS: usize = 8;
             let sample = routed.len().div_ceil(GROUPS);
             let fresh = owned && shard.is_empty();
@@ -2856,7 +2856,7 @@ impl ShardedDict {
                 reserve(shard, count(&routed[..sample]));
             }
             for (pidx, per_partial) in routed.iter().enumerate() {
-                if fresh && pidx == sample {
+                if fresh && sample > 1 && pidx == sample {
                     let extra = count(&routed[sample..]).min(shard.len().saturating_mul(GROUPS));
                     reserve(shard, extra);
                 }
@@ -3607,12 +3607,18 @@ mod tests {
 
     #[test]
     fn fresh_shard_sizes_for_overlap_and_keeps_ids_across_batches() {
-        for (chunks, distinct, shared) in [
-            (1, 1, false),
-            (73, 1, false),
-            (73, 73, false),
-            (73, 1, true),
+        // Expected arena slots for owned partials, in units of one chunk.
+        // Overlapping samples distinguish explicit table sizing from growth
+        // driven only by the distinct terms.
+        for (chunks, distinct, reserved) in [
+            (1, 1, Some(1)),
+            (8, 1, Some(1)),   // One partial cannot reveal cross-chunk overlap.
+            (16, 1, Some(9)),  // Two sampled partials, then a bounded projection.
+            (73, 1, Some(10)), // The sample itself covers the projection.
+            (73, 73, Some(73)),
+            (73, 1, None), // Shared base.
         ] {
+            let shared = reserved.is_none();
             let partials: Vec<_> = (0..chunks)
                 .map(|chunk| {
                     let mut dict = Dict::new();
@@ -3626,14 +3632,14 @@ mod tests {
             let maps = shards.intern_partials(&partials).unwrap();
             let shard = &shards.shards[0];
             assert_eq!(shard.len(), distinct * 83);
-            if shared {
-                assert!(shard.terms.capacity() < 2 * shard.len());
-            } else if distinct < chunks {
-                assert!(shard.terms.capacity() <= 10 * 83);
+            if let Some(reserved) = reserved {
+                let slots = reserved * 83;
+                assert_eq!(shard.terms.capacity(), slots);
+                let table = HashTable::<Id>::with_capacity(slots);
+                assert_eq!(shard.table.capacity(), table.capacity());
             } else {
-                // An uneven number of disjoint chunks should fit in one
-                // reservation after the sample, without geometric slack.
-                assert_eq!(shard.terms.capacity(), shard.len());
+                assert!(shard.terms.capacity() < 2 * shard.len());
+                assert!(shard.table.capacity() < 2 * shard.len());
             }
             for (chunk, map) in maps.iter().enumerate() {
                 for i in 0..83 {
