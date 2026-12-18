@@ -500,7 +500,10 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     base: String,
-    prefixes: std::collections::HashMap<String, String>,
+    // Prefix names are unescaped spans of the source. Resolve the first
+    // directly and use the table only for additional declarations.
+    first_prefix: Option<(&'a str, String)>,
+    prefixes: std::collections::HashMap<&'a str, String>,
     /// `@forAll`/`@forSome` quantifier scopes (document level at index 0, one
     /// frame per open formula): resolved IRI → the Var/Blank it stands for.
     quants: Vec<std::collections::HashMap<String, Term>>,
@@ -541,6 +544,7 @@ impl<'a> Parser<'a> {
             s: src.as_bytes(),
             i: 0,
             base: String::new(),
+            first_prefix: None,
             prefixes: Default::default(),
             quants: vec![Default::default()],
             strict: false,
@@ -837,8 +841,16 @@ impl<'a> Parser<'a> {
         let pfx = self.read_pname_prefix()?;
         self.ws();
         let iri = self.read_iriref()?;
-        self.charge(std::mem::size_of::<(String, String)>())?; // the map entry
-        self.prefixes.insert(pfx, iri);
+        // Preserve the per-declaration charge for both storage locations,
+        // including redeclarations, even though the key now borrows its text.
+        self.charge(std::mem::size_of::<(String, String)>())?;
+        match &mut self.first_prefix {
+            None => self.first_prefix = Some((pfx, iri)),
+            Some((name, ns)) if *name == pfx => *ns = iri,
+            Some(_) => {
+                self.prefixes.insert(pfx, iri);
+            }
+        }
         self.ws();
         let dotted = self.eat(b'.');
         if self.strict && at_form != dotted {
@@ -1286,7 +1298,7 @@ impl<'a> Parser<'a> {
         char::from_u32(cp).ok_or_else(|| format!("invalid code point U+{cp:X}"))
     }
 
-    fn read_pname_prefix(&mut self) -> Result<String, String> {
+    fn read_pname_prefix(&mut self) -> Result<&'a str, String> {
         // read up to ':' (dots are legal inside a prefix name: `e.g:`)
         let start = self.i;
         while self.i < self.s.len() && self.s[self.i] != b':' && !is_ws_byte(self.s[self.i]) {
@@ -1297,7 +1309,9 @@ impl<'a> Parser<'a> {
         }
         let pfx = self.token_span(start)?;
         self.i += 1;
-        self.new_string(&[pfx])
+        // A borrowed prefix costs the same parse allowance as an owned one.
+        self.charge(pfx.len())?;
+        Ok(pfx)
     }
 
     fn pname_token(&mut self) -> Result<Cow<'a, str>, String> {
@@ -1367,20 +1381,28 @@ impl<'a> Parser<'a> {
         self.finish_token(span, tok)
     }
 
+    fn namespace(&self, prefix: &str) -> Option<&str> {
+        match &self.first_prefix {
+            Some((name, ns)) if *name == prefix => Some(ns),
+            _ => self.prefixes.get(prefix).map(String::as_str),
+        }
+    }
+
     /// Expand a prefixed name or a bare word under `@keywords`. Only the
     /// expanded IRI is kept, and is charged before allocation.
     fn read_prefixed_name(&mut self) -> Result<String, String> {
         let start = self.i;
         let token = self.pname_token()?;
         let tok = token.as_ref();
-        let (pfx, local) = match tok.split_once(':') {
-            Some(parts) => parts,
+        // A prefix ends at the first ASCII colon, always a UTF-8 boundary.
+        let (pfx, local) = match tok.bytes().position(|b| b == b':') {
+            Some(i) => (&tok[..i], &tok[i + 1..]),
             None if self.keywords.as_ref().is_some_and(|kws| !tok.is_empty() && !kws.contains(tok)) => {
                 ("", tok)
             }
             None => return Err(format!("bad token '{tok}' at {start}")),
         };
-        let Some(mut ns) = self.prefixes.get(pfx) else {
+        let Some(mut ns) = self.namespace(pfx) else {
             if self.strict {
                 return Err(format!("unknown prefix '{pfx}:'"));
             }
@@ -1401,7 +1423,7 @@ impl<'a> Parser<'a> {
         // Only a charged parse needs to reborrow the namespace after mutating the parser.
         if self.left.is_some() {
             self.charge(len)?;
-            ns = &self.prefixes[pfx];
+            ns = self.namespace(pfx).expect("declared prefix");
         }
         let mut out = String::with_capacity(len);
         out.push_str(ns);
@@ -2146,6 +2168,46 @@ pub(super) mod parse_surface_tests {
             Parser::new("<>").iriref_token(),
             Ok(Cow::Borrowed(""))
         ));
+    }
+
+    #[test]
+    fn inline_namespace_matches_the_map_through_redeclarations() {
+        // Declare an unused prefix first to force all the tested names
+        // through the map. Equal offsets make diagnostics comparable too.
+        let extra = "@prefix unused: <urn:other:> . ";
+        for (name, body) in [
+            ("", r#":s :p :o, :a:b . @prefix : <new/> . :s :p "x"^^:dt ."#),
+            ("é", r"é:s é:p é:a\#b . @prefix éx: <urn:q:> . éx:s é:p é:x:y ."),
+            ("e.g", "e.g:s e.g:p e.g:o . @prefix e.g: <#> . e.g:s a e.g:v ."),
+            ("a", "a:s a a:o . @prefix ab: <urn:q:> . ab:s a:p ab:x ."),
+            ("p", "@prefix q: <urn:q:> . q:x p:y q:z . PREFIX p: <urn:new:> p:s q:p p:o ."),
+            ("p", "{ @prefix p: <urn:inner:> . p:x p:y p:z } => { p:s p:p p:o } ."),
+            ("rdf", "rdf:s rdf:type rdf:nil . @prefix rdf: <urn:next:> . rdf:s a rdf:o ."),
+            ("", "@keywords a, is . s a o ."),
+            ("e", "@forAll e:s . { e:s e:p e:o } => { e:s e:q e:o } ."),
+            ("e", "e:s e:p missing:o ."),
+            ("e", "e:s e:p bad ."),
+        ] {
+            let doc = format!("@prefix {name}: <urn:first:> . {body}");
+            let direct = format!("{}{doc}", " ".repeat(extra.len()));
+            let mapped = format!("{extra}{doc}");
+            for (strict, limit) in [(false, None), (true, None), (false, Some(usize::MAX))] {
+                let run = |src: &str, in_map| {
+                    let mut p = Parser::new(src);
+                    p.strict = strict;
+                    p.left = limit;
+                    p.allowance = limit.unwrap_or(0);
+                    let result = p.document();
+                    let entry = p.prefixes.get_key_value(name);
+                    assert_eq!(entry.is_some(), in_map, "{src}");
+                    if let Some((key, _)) = entry {
+                        assert!(src.as_bytes().as_ptr_range().contains(&key.as_ptr()));
+                    }
+                    result
+                };
+                assert_eq!(run(&direct, false), run(&mapped, true), "{doc}");
+            }
+        }
     }
 
     #[test]
