@@ -185,6 +185,17 @@ struct PairPlan<'a> {
 }
 
 impl<'a> PairPlan<'a> {
+    // Under skew the original join can still have only the seed rows
+    // after several joins. A large arm seed would force a full scan.
+    // For later inputs we need a predicted probe so arm_estimate can
+    // verify its direction and the restrictions on its keys.
+    fn risks_losing_probe(&self, arm: &[TriplePattern], plan: &[Prepared]) -> bool {
+        let seed = goo_seed(plan);
+        plan.iter().enumerate().any(|(i, p)| {
+            p.prefer_bind(self.seed_rows) && (i == seed || !self.probes.contains_key(&arm[i]))
+        })
+    }
+
     fn add_component(
         &mut self,
         graph: &Graph,
@@ -426,13 +437,10 @@ fn restrict_edge(
             (col, &vars[col])
         };
         let plan = prepare_bgp(graph, &group)?;
-        let seed = &plan[goo_seed(&plan)];
-        // Each arm starts with a full scan. Under skew, earlier probes
-        // may leave just the original seed even after a predicted fan-out.
-        if vars.contains(key) && seed.prefer_bind(original.seed_rows) {
+        if vars.contains(key) && original.risks_losing_probe(&group, &plan) {
             return Ok(None);
         }
-        arms.push((seed.est, group, plan, col, key));
+        arms.push((plan[goo_seed(&plan)].est, group, plan, col, key));
     }
     if alias.is_some() && !used_alias {
         return Ok(None);
@@ -577,11 +585,12 @@ fn join_arms(
     let Some((key, arms)) = split(patterns, vars) else {
         return Ok(None);
     };
-    // Check both seed scans before inspecting either arm for uniqueness.
+    // Check both arms before inspecting either for uniqueness.
     let plans = [prepare_bgp(graph, &arms[0])?, prepare_bgp(graph, &arms[1])?];
-    if plans
+    if arms
         .iter()
-        .any(|plan| plan[goo_seed(plan)].prefer_bind(original.seed_rows))
+        .zip(&plans)
+        .any(|(arm, plan)| original.risks_losing_probe(arm, plan))
     {
         return Ok(None);
     }
@@ -985,6 +994,46 @@ mod tests {
         // pairs) name. Neither attempt should scan all orders or codes.
         assert_eq!(scans.len(), 1 + 11 + usize::from(!tail.is_empty()));
         assert!(scans.iter().all(|p| graph.store().estimate(p) == 1));
+    }
+
+    #[test]
+    fn membership_keeps_the_runtime_code_probe() {
+        check_runtime_code_probe("?site ?mgr", "");
+    }
+
+    #[test]
+    fn ordered_pairs_keep_the_runtime_code_probe() {
+        check_runtime_code_probe("?name ?code", "FILTER(?name < ?code)");
+    }
+
+    fn check_runtime_code_probe(projection: &str, filter: &str) {
+        use std::fmt::Write;
+        let n = 60;
+        let mut data = String::from("@prefix : <urn:test:> . :unused :manager :unused .");
+        // Keep the full join above the default DP budget.
+        let flags: String = (0..11).map(|j| format!(" ; :flag{j} true")).collect();
+        for i in 0..n {
+            writeln!(
+                data,
+                r#":org{i} :name "A{i}" ; :order :s{i}{flags} . :s{i} :manager :m{i} .
+                   :m{i} :code "Z0" . :allowed :includes "Z{i}" ."#
+            )
+            .unwrap();
+            // Only unnamed organizations have many orders. Probing by
+            // allowed code instead of manager would reach every other user.
+            for j in 0..n {
+                writeln!(data, r#":other{i} :order :s{j} . :user{i} :code "Z{j}" ."#).unwrap();
+            }
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let q = format!(
+            "SELECT DISTINCT {projection} WHERE {{
+                ?org :name ?name ; :order ?site{flags} . ?site :manager ?mgr .
+                ?mgr :code ?code . :allowed :includes ?code . {filter}
+            }}"
+        );
+        let code = check_probe(&graph, &q, "code", false, n);
+        assert_eq!(LAST_PROBE.get(), Some((code, 0, n)));
     }
 
     #[test]
