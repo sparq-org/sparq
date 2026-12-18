@@ -9519,6 +9519,9 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     // precede their parent triple in arena order), so an error here is an internal invariant
     // breach, not recoverable input. Surface it loudly.
     sharded_extend(&mut sd, &partials, &mut all).expect("sharded merge: well-formed partials must not error");
+    // All triples now use shard IDs. Free the per-chunk dictionaries and
+    // triples before allocating the final dictionary and permutation indexes.
+    drop(partials);
     finish_sharded(sd, all)
 }
 
@@ -10109,6 +10112,9 @@ fn parse_turtle_chunked(bytes: &[u8], target: usize) -> Result<(Dict, Vec<[Id; 3
             parse_turtle_chunk(chunk, &mut dict).map(|t| (dict, t))
         })
         .collect();
+    // The chunks own copies of the document with directive preambles.
+    // Neither consolidation nor the serial retry needs those copies.
+    drop(chunks);
     let partials = match partials {
         Ok(p) => p,
         Err(_) => return serial(), // an over-eager split produced invalid Turtle — redo serially
