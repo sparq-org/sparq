@@ -480,10 +480,11 @@ pub(super) fn try_root(
             if prefix.rows.is_empty() {
                 return Ok(Some(project_bindings(prefix, variables)));
             }
-            // The prefix binds just one column. ASK can try the IRI groups
-            // first, while SELECT needs the full bag from every group.
+            // Capped ASK takes one key from a single scan, but a joined
+            // prefix can return mixed keys together. Keep those together
+            // so substituting the first IRI cannot disconnect the UNION arms.
             let first = prefix.rows[0][0];
-            let deferred: Vec<_> = if ask && prefix.rows.len() > 1 {
+            let deferred: Vec<_> = if ask && patterns.len() == 1 && prefix.rows.len() > 1 {
                 prefix
                     .rows
                     .extract_if(.., |row| {

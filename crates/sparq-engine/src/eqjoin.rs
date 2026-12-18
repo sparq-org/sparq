@@ -2243,7 +2243,8 @@ mod tests {
     fn mixed_ask_decline_keeps_the_shared_key_for_ordinary_joins() {
         const N: usize = 64;
         let mut ttl = format!(
-            "{PFX} ex:start ex:interest ex:rare, \"misc\", ex:popular . ex:other a ex:Expert ."
+            "{PFX} ex:start ex:interest ex:rare, \"misc\", ex:popular, 10 ;
+                ex:likes ex:popular, 10 . ex:other a ex:Expert ."
         );
         for i in 0..N {
             ttl.push_str(&format!(
@@ -2254,16 +2255,20 @@ mod tests {
         let category = "?y ex:category ?k ; a ex:Expert FILTER(?y != ex:start)";
         // With no category predicate both arms decline. A category miss
         // alone cannot rule out the IRI whose topic arm declined.
-        for (extra, hit) in [
-            ("", false),
-            (" ex:x0 ex:category ex:popular .", false),
-            (" ex:x0 a ex:Expert . ex:s0 ex:category ex:rare .", true),
-            (" ex:other ex:category \"misc\" .", true),
+        for (suffix, extra, hit) in [
+            ("", "", false),
+            ("", " ex:x0 ex:category ex:popular .", false),
+            ("", " ex:x0 a ex:Expert . ex:s0 ex:category ex:rare .", true),
+            ("", " ex:other ex:category \"misc\" .", true),
+            // The joined prefix starts with the popular IRI. Binding it
+            // separately would disconnect the two topic scans.
+            ("; ex:likes ?k", "", false),
+            ("; ex:likes ?k", " ex:other ex:category 10 .", true),
         ] {
             let g = Graph::load_str(&format!("{ttl}{extra}"), "turtle").unwrap();
             let check = |(left, right)| {
                 let q = format!(
-                    "{PFX} ASK {{ ex:start ex:interest ?k .
+                    "{PFX} ASK {{ ex:start ex:interest ?k {suffix} .
                     {{ {left} }} UNION {{ {right} }} }}"
                 );
                 let expected = general_bag(&g, &q);
@@ -2272,7 +2277,7 @@ mod tests {
                 let (rows, scans) = with_scans(|| bag(&g, &q));
                 assert_eq!(rows, expected, "{extra}");
                 let peak = PEAK_ROWS.get();
-                assert!((1..=2 * N).contains(&peak), "{extra}: peak {peak}");
+                assert!((1..=2 * N).contains(&peak), "{q} {extra}: peak {peak}");
                 let interest = iri_id(&g, "http://ex/interest");
                 assert_eq!(scans.iter().filter(|p| p[1] == Some(interest)).count(), 1);
             };

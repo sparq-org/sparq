@@ -93,6 +93,8 @@ fn select_bindings(
     #[cfg(feature = "algebra-rewrite")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if matches!(inner.as_ref(), GraphPattern::Filter { .. })
+            // A bind join can revisit every pending deletion for each lookup.
+            && !graph.store().has_overlay()
             && !trace::enabled()
             && filter_reordering_allowed()
         {
@@ -1041,13 +1043,20 @@ thread_local! {
 fn prepared_iri_filters_bind_before_scanning_and_preserve_the_projected_bag() {
     let g = Graph::load_str(
         r#"<urn:a> a <urn:T> ; <urn:p> 1, 2 ; <urn:q> 3 .
-           <urn:b> a <urn:T> ; <urn:q> 1 ."#,
+           <urn:b> a <urn:T> ; <urn:q> 1 .
+           <urn:x> <urn:extra> <urn:y> ."#,
         "turtle",
     )
     .unwrap();
+    let mut updated = g.fork();
+    updated
+        .apply_delta_nquads("", "<urn:x> <urn:extra> <urn:y> .")
+        .unwrap();
+    assert!(updated.store().has_overlay());
     let general = crate::QueryBudget { strict_numeric_capacity: true, ..Default::default() };
     for (filter, fires, n) in [
         ("?p = <urn:p>", true, 2),
+        ("?v = <urn:T>", true, 2),
         ("<urn:q> = ?p", true, 2),
         ("sameTerm(?p, <urn:missing>)", true, 0),
         ("?v = 1.0", false, 2),
@@ -1070,7 +1079,13 @@ fn prepared_iri_filters_bind_before_scanning_and_preserve_the_projected_bag() {
                 rows.sort();
                 rows
             };
-            assert_eq!(bag(actual), bag(expected), "{q}");
+            let expected = bag(expected);
+            assert_eq!(bag(actual), expected, "{q}");
+            // An unrelated deletion leaves the answers unchanged, but the
+            // same prepared query must keep the original join on this graph.
+            let pending = crate::query_prepared(&updated, &prepared).unwrap();
+            assert!(!IRI_FILTER_USED.take(), "{q}");
+            assert_eq!(bag(pending), expected, "{q}");
         }
     }
 }
