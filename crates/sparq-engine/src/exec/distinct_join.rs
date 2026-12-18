@@ -125,9 +125,10 @@ fn nested_anti(
 
 /// These BGPs bind every shared variable. For one key in ascending ID
 /// order a single cursor suffices, even with duplicates on either side.
-/// Check the actual rows: a scan ordered by another column can also be
-/// monotone on the join key.
-fn anti_join(mut left: Bindings, right: Bindings) -> Bindings {
+/// Check the actual rows since another scan order can also be monotone
+/// on the key. If only the larger input is ordered, sort the smaller one
+/// in place as for a single-key OPTIONAL.
+fn anti_join(mut left: Bindings, mut right: Bindings) -> Bindings {
     if left.rows.is_empty() || right.rows.is_empty() {
         return left;
     }
@@ -137,17 +138,28 @@ fn anti_join(mut left: Bindings, right: Bindings) -> Bindings {
         .enumerate()
         .filter_map(|(l, v)| right.col(v).map(|r| (l, r)));
     if let (Some((l, r)), None) = (shared.next(), shared.next()) {
-        if left.rows.is_sorted_by_key(|row| row[l]) && right.rows.is_sorted_by_key(|row| row[r]) {
-            #[cfg(test)]
-            MERGES.set(MERGES.get() + 1);
-            let mut rows = right.rows.as_slice();
-            left.retain_rows(|row| {
-                let key = row[l];
-                rows = &rows[gallop(rows, |other| other[r] < key)..];
-                rows.first().is_none_or(|other| other[r] != key)
-            });
-            return left;
+        let left_sorted = left.rows.is_sorted_by_key(|row| row[l]);
+        let right_sorted = right.rows.is_sorted_by_key(|row| row[r]);
+        match (left_sorted, right_sorted) {
+            (true, true) => {}
+            (false, true) if left.rows.len() < right.rows.len() => {
+                left.rows.sort_unstable_by_key(|row| row[l]);
+                left.sorted_by = Some(left.vars[l].clone());
+            }
+            (true, false) if right.rows.len() < left.rows.len() => {
+                right.rows.sort_unstable_by_key(|row| row[r]);
+            }
+            _ => return minus_bindings(left, right),
         }
+        #[cfg(test)]
+        MERGES.set(MERGES.get() + 1);
+        let mut rows = right.rows.as_slice();
+        left.retain_rows(|row| {
+            let key = row[l];
+            rows = &rows[gallop(rows, |other| other[r] < key)..];
+            rows.first().is_none_or(|other| other[r] != key)
+        });
+        return left;
     }
     minus_bindings(left, right)
 }
@@ -155,7 +167,7 @@ fn anti_join(mut left: Bindings, right: Bindings) -> Bindings {
 #[derive(Default)]
 struct PairPlan {
     peak: f64,
-    probes: Vec<TriplePattern>,
+    probes: FxHashMap<TriplePattern, usize>,
 }
 
 fn pairs(
@@ -213,8 +225,8 @@ fn pairs(
         if prepared.iter().any(|p| p.est == 0) {
             return Ok(None);
         }
-        let (_, peak) = binary_cardinalities(graph, &prepared, |i| {
-            original.probes.push(component[i].clone());
+        let (_, peak) = binary_cardinalities(graph, &prepared, |(i, pos)| {
+            original.probes.insert(component[i].clone(), pos);
         });
         original.peak = original.peak.max(peak);
     }
@@ -238,15 +250,17 @@ fn arm_exceeds_plan(
     // A singleton always scans its entire range in isolation. Larger
     // arms may still use an indexed probe within the arm.
     if let [p] = prepared.as_slice() {
-        return Ok(original.probes.contains(&arm[0]) || p.est as f64 > original.peak);
+        return Ok(original.probes.contains_key(&arm[0]) || p.est as f64 > original.peak);
     }
-    let mut probes = SmallVec::<[usize; 4]>::new();
-    let (_, peak) = binary_cardinalities(graph, &prepared, |i| probes.push(i));
+    let mut probes = SmallVec::<[Option<usize>; 4]>::from_elem(None, arm.len());
+    let (_, peak) = binary_cardinalities(graph, &prepared, |(i, pos)| probes[i] = Some(pos));
     if peak > original.peak
-        || arm
-            .iter()
-            .enumerate()
-            .any(|(i, p)| original.probes.contains(p) && !probes.contains(&i))
+        || arm.iter().enumerate().any(|(i, p)| {
+            original
+                .probes
+                .get(p)
+                .is_some_and(|&pos| probes[i] != Some(pos))
+        })
     {
         return Ok(true);
     }
@@ -281,7 +295,7 @@ fn arm_exceeds_plan(
     // A uniqueness scan would defeat an indexed probe. Charge that
     // relation as potentially expanding without reading its range.
     let mut expanding = binary.clone().filter(|(i, p)| {
-        probes.contains(i)
+        probes[*i].is_some()
             || p.pos_vars
                 .iter()
                 .enumerate()
@@ -536,6 +550,8 @@ fn join_arms(
 #[cfg(test)]
 thread_local! {
     static FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static LAST_PROBE: std::cell::Cell<Option<(IdPattern, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
     static MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RETAINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -571,6 +587,7 @@ mod tests {
         let text = format!("PREFIX : <urn:test:> {q}");
         let run = |enabled| {
             FIRED.set(false);
+            LAST_PROBE.set(None);
             let prev = distinct_pushdown::set_enabled(enabled);
             let result = query_with_budget(graph, &text, &budget);
             distinct_pushdown::set_enabled(prev);
@@ -610,13 +627,24 @@ mod tests {
         }
     }
 
-    fn check_probe(graph: &Graph, q: &str, predicate: &str, fires: bool, expected: usize) {
+    fn check_probe(
+        graph: &Graph,
+        q: &str,
+        predicate: &str,
+        fires: bool,
+        expected: usize,
+    ) -> IdPattern {
         let iri = oxrdf::NamedNode::new_unchecked(format!("urn:test:{predicate}"));
-        let id = graph.id_of(&Term::NamedNode(iri)).unwrap();
+        let pattern = [
+            None,
+            Some(graph.id_of(&Term::NamedNode(iri)).unwrap()),
+            None,
+        ];
         let (rows, scans) =
             eqjoin::with_scans(|| compare_graph(graph, q, fires, QueryBudget::unlimited()));
         assert_eq!(rows, expected);
-        assert!(!scans.contains(&[None, Some(id), None]), "{scans:?}");
+        assert!(!scans.contains(&pattern), "{scans:?}");
+        pattern
     }
 
     #[test]
@@ -656,6 +684,43 @@ mod tests {
         ] {
             let q = format!("SELECT DISTINCT ?p ?n WHERE {{ {body} }}");
             check_probe(&graph, &q, "name", false, count);
+        }
+    }
+
+    #[test]
+    fn selective_membership_keeps_the_bound_endpoint() {
+        use std::fmt::Write;
+        let mut data = String::from(
+            r#"@prefix : <urn:test:> .
+               :public :featured true . :private0 :featured true .
+               :u0 :badge "A" . :u1 :badge "B" ."#,
+        );
+        for i in 0..256 {
+            writeln!(data, ":u{i} :member :public, :private{i} .").unwrap();
+        }
+        let mut extra = String::new();
+        for i in 0..11 {
+            writeln!(data, ":u0 :key{i} true . :u1 :key{i} true .").unwrap();
+            write!(extra, "?x :key{i} true . ").unwrap();
+        }
+        for load in [Graph::load_str, Graph::load_str_compressed] {
+            let graph = load(&data, "turtle").unwrap();
+            let check = |suffix: &str| {
+                let q = format!(
+                    "SELECT DISTINCT ?x ?b WHERE {{
+                    ?x :badge ?b ; :member ?g . ?g :featured true . {suffix} }}"
+                );
+                let member = check_probe(&graph, &q, "member", false, 2);
+                // Each badge holder has two memberships. Starting from the
+                // featured groups instead would enumerate the whole public group.
+                assert_eq!(LAST_PROBE.get(), Some((member, 0, 4)));
+            };
+            #[cfg(feature = "dp-planner")]
+            crate::without_dp_planner(|| check(""));
+            #[cfg(not(feature = "dp-planner"))]
+            check("");
+            // The wider star exceeds the default DP planning budget.
+            check(&extra);
         }
     }
 
@@ -726,6 +791,34 @@ mod tests {
         crate::without_dp_planner(check);
         #[cfg(not(feature = "dp-planner"))]
         check();
+    }
+
+    #[test]
+    fn mixed_order_nested_optional_merges_the_smaller_input_on_either_side() {
+        // TriG assigns IDs in encounter order. Tickets are out of user
+        // order in PSO, and emails are ordered on the user in either index.
+        let data = "@prefix : <urn:test:> .
+            :a :status :flagged . :b :status :flagged .
+            :c :status :flagged . :d :status :flagged .
+            :a :email :e1, :e2 . :c :email :e3 . :d :email :e4, :e5 .
+            :t1 :assignedTo :d . :t2 :assignedTo :b .
+            :t3 :assignedTo :a . :t4 :assignedTo :b .";
+        let graph = Graph::load_str(data, "trig").unwrap();
+        let tickets = "?t :assignedTo ?u";
+        let emails = "?u :email ?e";
+        for (left, right, inner, outer) in
+            [(tickets, emails, "?e", "?t"), (emails, tickets, "?t", "?e")]
+        {
+            let q = format!(
+                "SELECT DISTINCT ?u WHERE {{
+                ?u :status :flagged .
+                OPTIONAL {{ {left} OPTIONAL {{ {right} }} FILTER(!BOUND({inner})) }}
+                FILTER(!BOUND({outer})) }}"
+            );
+            MERGES.set(0);
+            assert_eq!(compare_graph(&graph, &q, true, QueryBudget::unlimited()), 3);
+            assert_eq!(MERGES.get(), 2, "{q}");
+        }
     }
 
     #[test]

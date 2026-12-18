@@ -783,6 +783,8 @@ pub(super) fn bind_join_from(
     // The last run has no following poll. Charge the full intermediate
     // before a residual filter or another join can shrink it.
     budget::check_with_width(out_rows.len(), out_vars.len())?;
+    #[cfg(all(test, feature = "value-join"))]
+    distinct_join::LAST_PROBE.set(Some((*id_pat, pp, out_rows.len())));
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         crate::zk::record_scan_ids(graph, id_pat, pos_vars, &zk_matched, true);

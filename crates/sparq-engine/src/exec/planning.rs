@@ -142,13 +142,13 @@ fn estimate_flat(
 }
 
 /// Estimated final and largest materialized relation sizes in the greedy binary plan.
-/// Report indexed probe steps separately: a large estimated output need not
-/// imply a full scan of the corresponding input.
+/// Report the pattern index and bound triple position for each indexed probe.
+/// Reversing the probe can change the fan-out even at the same estimated size.
 #[cfg(any(feature = "explain-json", feature = "value-join"))]
 pub(super) fn binary_cardinalities(
     graph: &Graph,
     prepared: &[Prepared],
-    mut on_probe: impl FnMut(usize),
+    mut on_probe: impl FnMut((usize, usize)),
 ) -> (f64, f64) {
     let mut cs_ctx = CsCtx::new(prepared);
     let seed = goo_seed(prepared);
@@ -164,12 +164,14 @@ pub(super) fn binary_cardinalities(
         // An indexed probe materializes the join result, not the complete
         // right relation. Mirror the binary executor's bind crossover.
         let p = &prepared[i];
-        let probe = connected
-            && p.prefer_bind(cur_card.ceil() as usize)
-            && distinct_pattern_vars(&p.pos_vars)
-            && p.pos_vars.iter().flatten().filter(|v| var_ndv.contains_key(*v)).count() == 1;
-        if probe {
-            on_probe(i);
+        let probe = if connected && p.prefer_bind(cur_card.ceil() as usize) && distinct_pattern_vars(&p.pos_vars) {
+            let mut shared = (0..3).filter(|&pos| p.pos_vars[pos].as_ref().is_some_and(|v| var_ndv.contains_key(v)));
+            shared.next().filter(|_| shared.next().is_none())
+        } else {
+            None
+        };
+        if let Some(pos) = probe {
+            on_probe((i, pos));
         } else {
             peak = peak.max(p.est as f64);
         }
