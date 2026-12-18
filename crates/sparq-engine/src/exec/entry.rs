@@ -92,20 +92,13 @@ fn select_bindings(
 ) -> Result<Bindings, String> {
     #[cfg(feature = "algebra-rewrite")]
     if let GraphPattern::Project { inner, variables } = pattern {
-        if matches!(inner.as_ref(), GraphPattern::Filter { .. })
-            // A bind join can revisit every pending deletion for each lookup.
-            && !graph.store().has_overlay()
-            && !trace::enabled()
-            && filter_reordering_allowed()
-        {
-            if let Some(rewritten) = crate::rewrite::projected_iri_filter(inner, variables) {
-                #[cfg(test)]
-                IRI_FILTER_USED.set(true);
-                return Ok(project_bindings(eval_modified(graph, local, &rewritten)?, variables));
-            }
+        if let Some(b) = predicate_bind_filter(graph, inner)? {
+            #[cfg(test)]
+            IRI_FILTER_USED.set(true);
+            return Ok(project_bindings(b, variables));
         }
     }
-    #[cfg(feature = "value-join")]
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
     if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
         return Ok(b);
     }
@@ -120,6 +113,60 @@ fn select_bindings(
         }
     }
     eval_query_root(graph, local, pattern)
+}
+
+/// A one-column subject range drives grouped lookups in an all-variable
+/// pattern. Test the predicate inside those lookups without replacing a
+/// variable or changing the planner's cardinalities.
+#[cfg(feature = "algebra-rewrite")]
+fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<Bindings>, String> {
+    let GraphPattern::Filter { expr, inner } = inner else {
+        return Ok(None);
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        return Ok(None);
+    };
+    let Some((var, iri)) = crate::rewrite::as_iri_equality(expr) else {
+        return Ok(None);
+    };
+    if patterns.len() != 2
+        || cfg!(feature = "yannakakis")
+        || trace::enabled()
+        || view::default_is_empty()
+        || !filter_reordering_allowed()
+        || graph.store().has_overlay()
+        || patterns.iter().any(|p| {
+            !matches!(p.subject, TermPattern::Variable(_))
+                || !matches!(
+                    p.object,
+                    TermPattern::NamedNode(_) | TermPattern::Literal(_) | TermPattern::Variable(_)
+                )
+        })
+    {
+        return Ok(None);
+    }
+    budget::check(0)?;
+    let prepared = prepare_bgp(graph, patterns)?;
+    let seed = goo_seed(&prepared);
+    let (anchor, lookup) = (&prepared[seed], &prepared[1 - seed]);
+    let [Some(subject), None, None] = &anchor.pos_vars else {
+        return Ok(None);
+    };
+    let [Some(key), Some(predicate), Some(_)] = &lookup.pos_vars else {
+        return Ok(None);
+    };
+    if anchor.unsatisfiable
+        || subject != key
+        || var != predicate
+        || !distinct_pattern_vars(&lookup.pos_vars)
+        || !lookup.prefer_bind(anchor.est)
+    {
+        return Ok(None);
+    }
+    let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
+    let mut filters = [None; 2];
+    filters[1 - seed] = Some((1, ScanCmp::Predicate(id)));
+    eval_bgp_binary(graph, patterns, &filters).map(Some)
 }
 
 #[cfg(feature = "dp-planner")]
@@ -635,6 +682,11 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
     }
     let mut local = LocalVocab::for_dataset(graph);
     #[cfg(feature = "value-join")]
+    if let Some(answer) = eqjoin::try_ask(graph, &mut local, &simplified)? {
+        budget::check(0)?;
+        return Ok(answer);
+    }
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
     if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified, true)? {
         budget::check(b.rows.len())?;
         return Ok(!b.rows.is_empty());
@@ -1040,11 +1092,11 @@ thread_local! {
 
 #[cfg(all(test, feature = "algebra-rewrite"))]
 #[test]
-fn prepared_iri_filters_bind_before_scanning_and_preserve_the_projected_bag() {
+fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
     let g = Graph::load_str(
         r#"<urn:a> a <urn:T> ; <urn:p> 1, 2 ; <urn:q> 3 .
            <urn:b> a <urn:T> ; <urn:q> 1 .
-           <urn:x> <urn:extra> <urn:y> ."#,
+           <urn:x> <urn:extra> <urn:y> ; <urn:q> 1,2,3,4,5,6,7,8,9,10 ."#,
         "turtle",
     )
     .unwrap();
@@ -1053,24 +1105,36 @@ fn prepared_iri_filters_bind_before_scanning_and_preserve_the_projected_bag() {
         .apply_delta_nquads("", "<urn:x> <urn:extra> <urn:y> .")
         .unwrap();
     assert!(updated.store().has_overlay());
-    let general = crate::QueryBudget { strict_numeric_capacity: true, ..Default::default() };
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
     for (filter, fires, n) in [
         ("?p = <urn:p>", true, 2),
-        ("?v = <urn:T>", true, 2),
+        ("?v = <urn:T>", false, 2),
         ("<urn:q> = ?p", true, 2),
         ("sameTerm(?p, <urn:missing>)", true, 0),
         ("?v = 1.0", false, 2),
         ("?p = <urn:p> || ?p = <urn:q>", false, 4),
     ] {
         for projection in ["?s", "?s ?p ?v"] {
-            let q = format!("SELECT {projection} WHERE {{
-                ?s a <urn:T> . ?s ?p ?v FILTER({filter}) }}");
+            let q = format!(
+                "SELECT {projection} WHERE {{
+                ?s a <urn:T> . ?s ?p ?v FILTER({filter}) }}"
+            );
             let raw = spargebra::SparqlParser::new().parse_query(&q).unwrap();
             let prepared = crate::PreparedQuery::from_query_with_versions(raw, vec![]).unwrap();
             IRI_FILTER_USED.set(false);
+            bind_join_run_grouping::take_observed();
             let actual = crate::query_prepared(&g, &prepared).unwrap();
-            assert_eq!(IRI_FILTER_USED.take(), fires, "{q}");
+            let lookups = bind_join_run_grouping::take_observed();
+            assert_eq!(
+                IRI_FILTER_USED.take(),
+                fires && !cfg!(feature = "yannakakis"),
+                "{q}"
+            );
             let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+            assert_eq!(lookups, bind_join_run_grouping::take_observed(), "{q}");
             assert!(!IRI_FILTER_USED.take());
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.len(), n, "{q}");
@@ -1085,6 +1149,9 @@ fn prepared_iri_filters_bind_before_scanning_and_preserve_the_projected_bag() {
             // same prepared query must keep the original join on this graph.
             let pending = crate::query_prepared(&updated, &prepared).unwrap();
             assert!(!IRI_FILTER_USED.take(), "{q}");
+            let lookups = bind_join_run_grouping::take_observed();
+            crate::query_prepared_with_budget(&updated, &prepared, &general).unwrap();
+            assert_eq!(lookups, bind_join_run_grouping::take_observed(), "{q}");
             assert_eq!(bag(pending), expected, "{q}");
         }
     }

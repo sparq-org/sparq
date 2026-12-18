@@ -451,8 +451,8 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
 
 pub(super) enum SipJoin<'a> {
     Inner,
-    #[cfg(feature = "value-join")]
-    FilteredRoot { ask: bool, mixed_first: Option<Id> },
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    FilteredRoot,
     CappedOptional {
         expression: Option<&'a Expression>,
         cap: usize,
@@ -585,8 +585,8 @@ pub(super) fn try_sip_join(
             return Ok(None);
         };
         let remaining = match join {
-            #[cfg(feature = "value-join")]
-            SipJoin::FilteredRoot { .. } => usize::MAX,
+            #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+            SipJoin::FilteredRoot => usize::MAX,
             SipJoin::Inner => usize::MAX,
             SipJoin::CappedOptional { cap, .. } => {
                 cap - result.as_ref().map_or(0, |b| b.rows.len())
@@ -596,21 +596,9 @@ pub(super) fn try_sip_join(
         // solution matches every member. Otherwise, a late match could
         // invalidate an apparent unmatched row.
         let capped = match (&join, &subst) {
-            #[cfg(feature = "value-join")]
-            (SipJoin::FilteredRoot { ask, mixed_first }, _) => {
-                // A partial right side is sound only when every solution
-                // matches the left group.
-                if *ask && in_scope_vars(&subst).iter().any(|v| left.col(v).is_some()) {
-                    return Ok(None);
-                }
-                // Keep ordinary SIP for the key capped ASK would try first.
-                // Substituting later IRIs can disconnect joins.
-                let probes_only = mixed_first.is_some_and(|first| left.rows[ri0][0] != first);
-                let probe = filter_probe::try_union(graph, local, &subst, *ask, probes_only)?;
-                if probes_only && probe.is_none() {
-                    return Ok(None);
-                }
-                probe
+            #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+            (SipJoin::FilteredRoot, _) if left.rows.len() == 1 => {
+                filter_probe::try_union(graph, local, &subst, left.rows[0][0])?
             }
             (
                 SipJoin::CappedOptional {
@@ -641,17 +629,8 @@ pub(super) fn try_sip_join(
         // outside this partition could match a member. The original left
         // rows supply the substituted columns to the OPTIONAL condition.
         let joined = match join {
-            #[cfg(feature = "value-join")]
-            SipJoin::FilteredRoot { ask: true, .. } => {
-                // An empty UNION rules out only this group of prefix bindings.
-                if b_prime.rows.is_empty() && index + 1 < order.len() {
-                    continue;
-                }
-                sip::record(total_child_rows, index + 1);
-                return Ok(Some(join_bindings(a_c, b_prime)));
-            }
-            #[cfg(feature = "value-join")]
-            SipJoin::FilteredRoot { ask: false, .. } => join_bindings(a_c, b_prime),
+            #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+            SipJoin::FilteredRoot => join_bindings(a_c, b_prime),
             SipJoin::Inner => join_bindings(a_c, b_prime),
             SipJoin::CappedOptional { expression, .. } => {
                 left_outer_join_capped(graph, local, a_c, b_prime, expression, remaining)?
@@ -662,7 +641,7 @@ pub(super) fn try_sip_join(
             // Avoid repeatedly copying the prefix when the layouts agree.
             // Different constants can change the planner's column order.
             Some(mut acc)
-                if !matches!(join, SipJoin::Inner) && acc.vars == joined.vars =>
+                if matches!(join, SipJoin::CappedOptional { .. }) && acc.vars == joined.vars =>
             {
                 acc.rows.extend(joined.rows);
                 acc.sorted_by = None;

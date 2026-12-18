@@ -332,10 +332,10 @@
   features: "value-join,explain-json"
   test: true
 
-# Compare filtered probes with ID-level filtering on the same RDF 1.2 terms.
+# Check filtered plans with the server planner and ID comparisons enabled.
 - name: "sparq-engine (value-join + id-filter-fastpath)"
   crate: "sparq-engine"
-  features: "value-join,id-filter-fastpath"
+  features: "value-join,id-filter-fastpath,algebra-rewrite,dp-planner"
   test: true
 
 # sq-7d3dj.30.11 (#1785): the `id-filter-fastpath` opt-in id-level `=`/`!=`

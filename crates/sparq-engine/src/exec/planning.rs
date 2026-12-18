@@ -17,13 +17,10 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
-    /// Cost of an index seek in units of sequentially scanned rows.
-    pub(super) const BIND_COST: usize = 8;
-
     /// The bind crossover for a pattern with one shared variable.
     #[inline]
     pub(super) fn prefer_bind(&self, rows: usize) -> bool {
-        rows.saturating_mul(Self::BIND_COST) < self.est
+        rows.saturating_mul(8) < self.est
     }
 
     /// Canonical position (0=s, 1=p, 2=o) of `v` in this pattern, if present.
@@ -382,6 +379,21 @@ pub(super) fn eval_bgp_dp(
     cfg: crate::dp::DpConfig,
     plain_select: bool,
 ) -> Option<Result<Bindings, String>> {
+    let (tree, single_key) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
+    if single_key {
+        Some(eval_plain_tree(graph, prepared, &tree))
+    } else {
+        Some(Ok(eval_join_tree(graph, prepared, &tree, pat_filters)))
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn plan_bgp_dp(
+    graph: &Graph,
+    prepared: &[Prepared],
+    cfg: crate::dp::DpConfig,
+    plain_select: bool,
+) -> Option<(crate::dp::JoinTree, bool)> {
     let n = prepared.len();
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
         return None;
@@ -420,11 +432,7 @@ pub(super) fn eval_bgp_dp(
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    if single_key {
-        Some(eval_plain_tree(graph, prepared, &tree))
-    } else {
-        Some(Ok(eval_join_tree(graph, prepared, &tree, pat_filters)))
-    }
+    Some((tree, single_key))
 }
 
 // ---- (sq-7d3dj.30.14) membership-cluster pre-materialisation ---------

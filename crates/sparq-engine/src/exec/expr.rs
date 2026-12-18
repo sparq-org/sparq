@@ -25,6 +25,27 @@ pub(super) fn apply_filter(graph: &Graph, local: &LocalVocab, b: &mut Bindings, 
     apply_filter_scalar(graph, local, b, expr)
 }
 
+/// Both capped and full BGP evaluation can consume every filter in
+/// the scan. Without a residual comparison no column needs classifying.
+#[cfg(feature = "id-filter-fastpath")]
+pub(super) fn residual_filter_cols(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    b: &Bindings,
+    residual: &[Expression],
+) -> FxHashSet<usize> {
+    if residual.is_empty() || b.rows.is_empty() {
+        return FxHashSet::default();
+    }
+    nonliteral_filter_cols(
+        graph,
+        &GraphPattern::Bgp {
+            patterns: patterns.to_vec(),
+        },
+        b,
+    )
+}
+
 /// Columns whose bound values are always IRIs or blank nodes. Classify each
 /// constant predicate once per FILTER against the current graph snapshot.
 /// Different triple-term IDs may still compare equal by object value.
@@ -36,6 +57,8 @@ pub(super) fn nonliteral_filter_cols(graph: &Graph, inner: &GraphPattern, b: &Bi
             return v;
         }
         let needs_values = graph.id_of(&Term::NamedNode(pred.clone())).is_none_or(|pid| {
+            #[cfg(all(test, feature = "value-join"))]
+            eqjoin::CLASSIFICATIONS.set(eqjoin::CLASSIFICATIONS.get() + 1);
             let scan = graph.store().scan(&[None, Some(pid), None]);
             scan.rows.iter().any(|row| {
                 let id = scan.to_spo(row)[2];
@@ -133,7 +156,7 @@ pub(super) fn columnar_filter(
             return Ok(None);
         }
         Some((v, ScanCmp::Num(c))) => (v, c),
-        Some((_, ScanCmp::Temp(..))) => {
+        Some(_) => {
             vec_dispatch::record_decline();
             return Ok(None);
         }

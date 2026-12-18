@@ -1163,7 +1163,8 @@ SPARQL Update `USING` identity behavior.
   `bench/feature-off-declarations/1785.json` per the feature-OFF-declaration mechanism.
   **Predicate-range widening (`sq-1ivw7`)** also admits object variables of constant predicates
   whose objects are all IRIs or blank nodes in the current snapshot. The engine scans the
-  predicate once per filter and stops at the first literal or RDF 1.2 triple term. Distinct
+  predicate once per filter and stops at the first literal or RDF 1.2 triple term. A basic
+  graph pattern without residual filters skips this classification, including under ASK. Distinct
   triple terms can compare equal by value when their objects compare equal, so these columns
   use the exact comparison. Variable predicates and mixed uses that may bind such terms also
   decline the shortcut. **Graph scoping (soundness):** the credit is scoped to ONE graph's object column, so an
@@ -1370,9 +1371,10 @@ SPARQL Update `USING` identity behavior.
   `sparq-conformance` harness lights it, and the nightly sparq-vs-oxigraph differential fuzzer covers
   the `FILTER(?v = <iri>)` trigger shape ON too since sq-7d3dj.30.13), and a shape that does
   not exactly meet a rewrite's conditions is left **verbatim** (conservative). `From<Query>` and
-  `from_query_with_versions` retain the supplied algebra. At execution, a plain projection over
-  an IRI equality on a basic graph pattern of up to two triples can still use the indexed rewrite.
-  The executor restores the constant column only if projected. Prepared execution under
+  `from_query_with_versions` retain the supplied algebra. For a plain projection over
+  `?s <urn:kind> <urn:T> . ?s ?p ?o FILTER(?p = <urn:property>)`, the executor can
+  test the predicate ID during the original grouped lookups. All variables remain available
+  for projection and the executor keeps the original join key and index. Prepared execution under
   `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
   bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
   Prepared parameter binding retains both plans; `with_query` evaluates its replacement algebra
@@ -1410,15 +1412,15 @@ SPARQL Update `USING` identity behavior.
   EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
   temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
   join, and the join polls it. Literal seeding declines correlated evaluation and constants
-  without a safe key, including floats and dates. ASK can first probe equal dictionary IDs
-  for a witness within a budget that grows sublinearly with the seed size. Each candidate
-  must satisfy the actual FILTER. A miss falls back to the value join because distinct RDF
-  terms can denote equal values. LIMIT retains the value join.
-  An unordered SELECT or ASK over a selective basic graph pattern or a join with filtered
-  UNION arms can also test variable inequalities as soon as both operands are bound.
-  The planner orders connected probes by estimated join output.
-  These probes decline during tracing and discard any incomplete SELECT before retrying
-  the general plan.
+  without a safe key, including floats and dates. ASK can check for equal IDs among the bound endpoints
+  of two anchored paths. The equality must hold under SPARQL value comparison. A miss
+  uses the same component results for the value join, since distinct RDF terms can
+  denote equal values. LIMIT retains the value join.
+  With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
+  in filtered UNION arms. Two constant tests on one subject must supply a single key.
+  Ordinary sideways information passing binds the IRI before the arm checks a mandatory
+  inequality against it. Each arm keeps its planned join tree and index ranges, and
+  evaluates the complete FILTER on the surviving rows.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
