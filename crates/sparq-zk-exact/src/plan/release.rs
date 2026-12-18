@@ -165,7 +165,7 @@ impl Select {
                     }
                 }
             }
-            let key = candidate.json().to_string();
+            let key = crate::compact_json(&mut candidate.json());
             if best.as_ref().is_none_or(|(k, _, _, _)| &key < k) {
                 best = Some((key, candidate, labels, indices));
             }

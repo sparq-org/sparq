@@ -14,6 +14,31 @@ const G1_BYTES: usize = 32;
 const G2_BYTES: usize = 64;
 const BLOCK: usize = 1024;
 
+// Compare arkworks' output with the unread suffix of the public input.
+// A large setup must not require a second body-sized buffer for this check.
+struct CheckBytes<'a>(&'a [u8]);
+
+impl std::io::Write for CheckBytes<'_> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.0 = self
+            .0
+            .strip_prefix(bytes)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn read<T: CanonicalDeserialize>(input: &mut &[u8]) -> crate::Result<T> {
     T::deserialize_compressed(input).map_err(|_| Error::Key)
 }
@@ -114,15 +139,19 @@ impl Artifact {
         };
         #[cfg(test)]
         let artifact = tests::inject_sign_error(artifact);
-        // Check the full canonical encoding independently with arkworks.
-        let mut canonical = Vec::with_capacity(bytes.len());
-        artifact
-            .serialize_compressed(&mut canonical)
-            .expect("vector");
-        if canonical != bytes {
+        artifact.check_encoding(bytes)?;
+        Ok(artifact)
+    }
+
+    fn check_encoding(&self, bytes: &[u8]) -> crate::Result<()> {
+        let mut expected = CheckBytes(bytes);
+        self.serialize_compressed(&mut expected)
+            .map_err(|_| Error::Key)?;
+        // A matching prefix alone would allow trailing data.
+        if !expected.0.is_empty() {
             return Err(Error::Key);
         }
-        Ok(artifact)
+        Ok(())
     }
 }
 
@@ -263,6 +292,40 @@ mod tests {
         assert!(matches!(Artifact::decode(&bytes), Err(Error::Key)));
         assert!(!FLIP_SIGN.get());
         Artifact::decode(&bytes).unwrap();
+    }
+
+    #[test]
+    fn canonical_writes_consume_only_matching_chunks() {
+        use std::io::Write;
+        let mut expected = CheckBytes(b"abcdef");
+        assert_eq!(expected.write(b"ab").unwrap(), 2);
+        expected.write_all(b"").unwrap();
+        assert!(expected.write(b"cX").is_err());
+        assert!(expected.write_all(b"cdefg").is_err());
+        assert_eq!(expected.0, b"cdef");
+        expected.write_all(b"cde").unwrap();
+        expected.flush().unwrap();
+        assert_eq!(expected.0, b"f");
+        assert_eq!(expected.write(b"f").unwrap(), 1);
+        assert!(expected.0.is_empty());
+        assert!(expected.write_all(b"g").is_err());
+    }
+
+    #[test]
+    fn canonical_check_requires_the_exact_arkworks_body() {
+        let (artifact, _) = super::super::tests::fixture();
+        let mut bytes = encode(&artifact);
+        assert_eq!(artifact.check_encoding(&bytes), Ok(()));
+        // Test the comparison directly. A prior point or length rejection
+        // in the decoder would otherwise hide a skipped byte or suffix.
+        for i in 0..bytes.len() {
+            assert_eq!(artifact.check_encoding(&bytes[..i]), Err(Error::Key));
+            bytes[i] ^= 1;
+            assert_eq!(artifact.check_encoding(&bytes), Err(Error::Key));
+            bytes[i] ^= 1;
+        }
+        bytes.push(0);
+        assert_eq!(artifact.check_encoding(&bytes), Err(Error::Key));
     }
 
     fn encoded(points: &[G2Affine]) -> Vec<u8> {

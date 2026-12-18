@@ -30,6 +30,7 @@ fn window_width(terms: usize) -> usize {
 thread_local! {
     static BATCH_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     pub(super) static LAST_BATCH_TERMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static L_BATCH_TERMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REINSERTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TANGENTS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
     static CANCELLATIONS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
@@ -397,6 +398,13 @@ mod tests {
     }
 
     fn exercise_batches<P: SWCurveConfig<ScalarField = Fr>>() {
+        // Each scenario starts with fresh counters on this single worker.
+        // Index zero is insertion, index one is reinsertion during reduction.
+        fn check_branches(tangents: [bool; 2], cancellations: [bool; 2]) {
+            assert_eq!(TANGENTS.replace([0; 2]).map(|n| n > 0), tangents);
+            assert_eq!(CANCELLATIONS.replace([0; 2]).map(|n| n > 0), cancellations);
+        }
+
         let g = Projective::<P>::generator();
         let p = g.into_affine();
         let q = g.double().into_affine();
@@ -411,11 +419,13 @@ mod tests {
         let short = checked(&bases[..n - 1], &r[..n - 1]).unwrap();
         assert_eq!(short, g * Fr::from((n - 1) as u64));
         assert_eq!(BATCH_STATS.get(), (0, 0));
+        check_branches([false; 2], [false; 2]);
         let dense = checked(&bases, &r).unwrap();
         assert_eq!(dense, g * Fr::from(n as u64));
         assert_eq!(dense, Projective::<P>::msm(&bases, &r).unwrap());
         assert_eq!(BATCH_STATS.get().0, 128);
         assert!(BATCH_STATS.get().1 > 0);
+        check_branches([true; 2], [false; 2]);
 
         // Cross the larger scratch cap and drain a final odd term.
         BATCH_STATS.set((0, 0));
@@ -426,6 +436,7 @@ mod tests {
         );
         assert_eq!(BATCH_STATS.get().0, 256);
         assert!(BATCH_STATS.get().1 > 0);
+        check_branches([true; 2], [false; 2]);
 
         // Opposite runs straddle full batches. Every positive run
         // cancels its negative counterpart, leaving the short tail.
@@ -434,6 +445,14 @@ mod tests {
         }
         let tail = g * Fr::from((n % 600) as u64);
         assert_eq!(checked(&bases, &r).unwrap(), tail);
+        check_branches([true; 2], [false, true]);
+
+        // Cancel on input, then collide doubled points of both signs.
+        for run in bases.chunks_exact_mut(8) {
+            run.copy_from_slice(&[p, -p, p, p, -p, -p, p, p]);
+        }
+        assert_eq!(checked(&bases, &r).unwrap(), g * Fr::from((n / 4) as u64));
+        check_branches([true; 2], [true; 2]);
 
         let mut rng = StdRng::seed_from_u64(148);
         for (i, (base, scalar)) in bases.iter_mut().zip(&mut r).enumerate() {
@@ -448,10 +467,6 @@ mod tests {
         r.extend([Fr::ONE, Fr::ONE, Fr::ZERO]);
         let expected = Projective::<P>::msm(&bases, &r).unwrap();
         assert_eq!(checked(&bases, &r).unwrap(), expected);
-        // On this single worker, both special cases must occur both
-        // on input and when a completed sum collides on reinsertion.
-        assert!(TANGENTS.get().into_iter().all(|n| n > 0));
-        assert!(CANCELLATIONS.get().into_iter().all(|n| n > 0));
         rayon::ThreadPoolBuilder::new()
             .num_threads(3)
             .build()

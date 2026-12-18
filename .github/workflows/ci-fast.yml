@@ -170,6 +170,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Native exact proofs and key validation
         run: cargo test --locked -p sparq-zk-exact -- --test-threads=2
+      - name: Exact JSON fixtures with insertion-ordered maps
+        run: cargo test --locked -p sparq-zk-exact --lib --features serde_json/preserve_order -- canonical_json_ profile_screen_precedes_setup --test-threads=2
 
   test-backing:
     name: storage backing (${{ matrix.backing }})

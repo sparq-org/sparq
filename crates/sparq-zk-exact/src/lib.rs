@@ -25,6 +25,15 @@ pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:compa
 /// The earlier parallel template revision already uses v11.
 pub const PROFILE: &str = "algebra-bn254-v12";
 pub type Digest = [u8; 32];
+
+// Compact JSON for exact carriers and statement inputs. Feature unification
+// can enable serde_json's insertion-ordered maps. Keep the default key order
+// at every depth, including objects in arrays, without reordering the arrays.
+fn compact_json(value: &mut serde_json::Value) -> String {
+    value.sort_all_objects();
+    value.to_string()
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Error {
     UnsupportedQuery,

@@ -673,7 +673,15 @@ impl Artifact {
         ] {
             let mut r = vec![Fr::zero(); t.variables];
             r[range.clone()].copy_from_slice(&random(range.len()));
-            if Bn254::pairing(msm(query, &r[range])?, divisor)
+            #[cfg(test)]
+            sum::LAST_BATCH_TERMS.set(0);
+            let left = msm(query, &r[range])?;
+            // Capture this sum before any of the right-hand sums run.
+            #[cfg(test)]
+            if std::ptr::eq(query, &p.l_query) {
+                sum::L_BATCH_TERMS.set(sum::LAST_BATCH_TERMS.get());
+            }
+            if Bn254::pairing(left, divisor)
                 != Bn254::pairing(msm(&p.a_query, &r)?, v.beta_g2)
                     + Bn254::pairing(v.alpha_g1, b2(&r)?)
                     + Bn254::pairing(eval(2, &r)?, q)
@@ -1082,9 +1090,9 @@ mod tests {
         assert!(setup.0.pk.l_query.iter().filter(|p| !p.is_zero()).count() >= 1 << 13);
         let changed = setup.encode();
         assert_eq!(setup.verifier().unwrap().digest(), pin);
-        sum::LAST_BATCH_TERMS.set(0);
+        sum::L_BATCH_TERMS.set(0);
         assert!(matches!(cache.prefetch(pin, &changed), Err(Error::Key)));
-        assert!(sum::LAST_BATCH_TERMS.get() >= 1 << 13);
+        assert!(sum::L_BATCH_TERMS.get() >= 1 << 13);
         assert!(Arc::ptr_eq(
             &replacement.pk,
             &cache.prefetch(pin, &bytes).unwrap().pk
