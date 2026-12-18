@@ -153,9 +153,11 @@ function parseRowBatch<T, Row>(
   // Bound both individual patterns and the number of grouped captures.
   const maxLayout = 1024;
   const groupSize = 4;
-  const layout: CompactField[] = [];
+  let layout: CompactField[] = [];
   let discoveringLayout = true;
   let repeated: RegExp | undefined;
+  let previousSize = 0;
+  let alternate: { pattern: RegExp; layout: CompactField[] } | undefined;
   const rows: (Row | JsonRow)[] = [];
   batch: while (compact && buf[start] === '{') {
     const row: Record<string, T> = {};
@@ -166,7 +168,13 @@ function parseRowBatch<T, Row>(
     // of the surrounding rows and validate its delimiter as usual.
     const empty = buf[i] === '}';
     if (repeated) repeated.lastIndex = i;
-    const values = empty ? undefined : repeated?.exec(buf);
+    let values = empty ? undefined : repeated?.exec(buf);
+    let columns = layout;
+    if (!values && alternate && !empty) {
+      alternate.pattern.lastIndex = i;
+      values = alternate.pattern.exec(buf);
+      columns = alternate.layout;
+    }
     if (values) {
       i += values[0].length;
     } else if (!empty) for (;;) {
@@ -222,18 +230,27 @@ function parseRowBatch<T, Row>(
     if (buf[i++] !== '}') break;
     if (i !== end && buf[i] !== ',') break;
     if (values) {
-      appendMatchedRows(values, layout, decode, rows, row);
+      appendMatchedRows(values, columns, decode, rows, row);
     } else {
       rows.push(decode.row(row, size));
     }
     if (i === end) return rows;
 
-    // Combine checks only after two nonempty rows agree on the whole layout.
-    if (!repeated && size > 0) {
+    // A run of partially bound rows can have a different projection. Keep
+    // the verified group for when it returns, and learn at most one more.
+    // Group matches and empty rows both reset the consecutive width check.
+    const canGroup = size > 0 && i - start <= maxLayout && end - i >= 4096;
+    if (canGroup && repeated && !alternate && size !== layout.length && size === previousSize) {
+      alternate = { pattern: repeated, layout };
+      layout = [];
+      discoveringLayout = true;
+      repeated = undefined;
+    } else if (!repeated && size > 0) {
+      // Combine checks only after two nonempty rows agree on the whole layout.
       if (discoveringLayout) {
         discoveringLayout = false;
         if (size !== layout.length) layout.length = 0;
-      } else if (matching && size === layout.length && i - start <= maxLayout && end - i >= 4096) {
+      } else if (canGroup && matching && size === layout.length) {
         const fields = layout.map(col => col.pattern.source);
         // Share a match array across adjacent rows. A short tail or any
         // mismatch leaves the field parser at the start of the group.
@@ -241,6 +258,7 @@ function parseRowBatch<T, Row>(
         repeated = new RegExp(group + '(?=\\})', 'y');
       }
     }
+    previousSize = size;
     start = i + 1;
   }
 

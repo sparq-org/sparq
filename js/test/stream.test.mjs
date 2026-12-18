@@ -645,6 +645,47 @@ test('empty bindings preserve multiplicity and let nonempty rows share a layout'
   }
 });
 
+test('runs of partially bound solutions reuse both layouts and keep the general suffix intact', (t) => {
+  for (const position of [0, 1, 2]) {
+    const rows = Array.from({ length: 160 }, (_, i) => {
+      const fields = [
+        ['s', { type: 'uri', value: 'urn:' + i }],
+        ['o', { type: 'literal', value: String(i), datatype: 'urn:int' }],
+      ];
+      if ((Math.floor(i / 16) + position) % 2) {
+        fields.splice(position, 0, ['x.', { type: 'literal', value: 'نص', 'xml:lang': 'ar', 'its:dir': 'rtl' }]);
+      }
+      return Object.fromEntries(fields);
+    });
+    const other = { other: { type: 'bnode', value: 'blank' } };
+    rows[6] = other; // An isolated change must not displace the first layout.
+    for (const i of [10, 11]) {
+      const { s, ...rest } = rows[i];
+      rows[i] = { renamed: s, ...rest };
+    }
+    rows[67] = {};
+    rows.fill(other, 80, 96); // A third layout stays on the field parser.
+    const doc = bindingsDoc(rows);
+    const { result, parsed, groups } = trackBatch(t, doc);
+    assert.deepEqual(result, rows);
+    assert.deepEqual(parsed, []);
+    const widths = groups.map(group => Object.keys(JSON.parse('[{' + group[0] + '}]')[0]).length);
+    assert.deepEqual(new Set(widths), new Set([2, 3]));
+    const runs = widths.filter((width, index) => width !== widths[index - 1]);
+    assert.deepEqual(runs.slice(0, 3), [0, 16, 32].map(i => Object.keys(rows[i]).length));
+    const decoded = rdfRowsParser((row, size) => [size, Object.entries(row)]).push(doc);
+    assert.deepEqual(decoded, rows.map(row => [Object.keys(row).length, Object.entries(row).map(
+      ([name, term]) => [name, term.type === 'uri' ? term.value : termFromSparqlJson(term)],
+    )]));
+
+    for (const index of [20, 39, 99]) {
+      const original = JSON.stringify(rows[index]);
+      const duplicate = original.replace('"o":', '"s":');
+      checkFallback(t, doc.replace(original, duplicate), JSON.stringify(rows.slice(index)).replace(original, duplicate));
+    }
+  }
+});
+
 test('compact language literals reuse only the exact tag and direction of a repeated field', (t) => {
   const plain = { type: 'literal', value: 'نص' };
   const tagged = { ...plain, 'xml:lang': 'ar-EG' };
