@@ -581,7 +581,7 @@ fn try_indexed_probe(
 
     // Collecting matches and filling rows require separate Rayon submissions.
     // Keep the single-submission probe for every active budget.
-    if budget::active() || rayon::current_num_threads() == 1 {
+    if !extra_rayon_pass_allowed() {
         return None;
     }
     // A posting descriptor costs about as much as an inline row. Only
@@ -632,14 +632,21 @@ fn try_indexed_probe(
 #[cfg(feature = "parallel")]
 fn try_partitioned_build(build: &[Row], keys: &sjoin::JoinKeys) -> Option<Vec<sjoin::JoinTable>> {
     use rayon::prelude::*;
-    if !parallel_rows_allowed(build.len()) {
+    if build.len() < PAR_THRESHOLD || budget::evaluation_capacity_active() {
         return None;
+    }
+    let partition = |row: &Row| (key_hash(&keys.left_key(row)) % JOIN_PARTS as u64) as usize;
+    // Keep the partitioned layout even when only the tagging pass can
+    // run on Rayon. Build the private tables on the caller in row order.
+    if !extra_rayon_pass_allowed() {
+        let tags: Vec<_> = build.par_iter().map(|row| partition(row) as u8).collect();
+        return Some(sjoin::build_partitioned(build, keys, &tags));
     }
     // Route each row once. Each worker constructs a private map from its
     // ordered indices, so posting order matches the serial build.
-    let partitions = partition::RowPartitions::new(build, |row| {
-        (key_hash(&keys.left_key(row)) % JOIN_PARTS as u64) as usize
-    });
+    let partitions = partition::RowPartitions::new(build, partition);
+    #[cfg(test)]
+    indexed_probe_tests::INDEXED_BUILD.set(true);
     Some(
         (0..JOIN_PARTS)
             .into_par_iter()
@@ -690,6 +697,8 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
         .unwrap_or_else(|| vec![sjoin::build_table(&build.rows, &keys)]);
     #[cfg(not(feature = "parallel"))]
     let tables = vec![sjoin::build_table(&build.rows, &keys)];
+    #[cfg(all(test, feature = "parallel"))]
+    indexed_probe_tests::BUILD_TABLES.set(tables.len());
     // The probe is read-only over the (partitioned) table, so for a large probe side build the
     // output in parallel on native.
     #[cfg(feature = "parallel")]
@@ -948,6 +957,8 @@ mod indexed_probe_tests {
 
     thread_local! {
         pub(super) static INDEXED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static INDEXED_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static BUILD_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -1040,14 +1051,15 @@ mod indexed_probe_tests {
     }
 
     #[test]
-    fn partitioned_build_declines_to_serial_tables() {
+    fn hash_join_selects_build_for_budget_and_preserves_probe_order() {
+        const N: usize = 50_000;
         let keys = sjoin::JoinKeys {
-            key_cols: vec![(0, 0)],
-            right_only: vec![1],
+            key_cols: vec![(0, 1), (1, 0)],
+            right_only: vec![2],
         };
         let free = QueryBudget::unlimited();
         let rows = QueryBudget {
-            max_rows: Some(PAR_THRESHOLD),
+            max_rows: Some(N),
             ..free.clone()
         };
         let bytes = QueryBudget {
@@ -1058,42 +1070,62 @@ mod indexed_probe_tests {
             strict_numeric_capacity: true,
             ..free.clone()
         };
+        let temporal = QueryBudget {
+            temporal_year_range: Some((1, 9999)),
+            ..free.clone()
+        };
         let cancellable = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
         #[cfg(not(target_arch = "wasm32"))]
         let timed = QueryBudget {
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
             ..free.clone()
         };
-        let vars = |name: &str| vec![Variable::new("k").unwrap(), Variable::new(name).unwrap()];
-        for (workers, n, budget) in [
-            (3, PAR_THRESHOLD - 1, &free),
-            (1, PAR_THRESHOLD, &free),
-            (3, PAR_THRESHOLD, &rows),
-            (3, PAR_THRESHOLD, &bytes),
-            (3, PAR_THRESHOLD, &strict),
-            (3, PAR_THRESHOLD, &cancellable),
+        let vars = |names: [&str; 3]| names.map(|name| Variable::new(name).unwrap()).to_vec();
+        for (workers, n, budget, tables, indexed) in [
+            (3, N, &free, JOIN_PARTS, true),
             #[cfg(not(target_arch = "wasm32"))]
-            (3, PAR_THRESHOLD, &timed),
+            (3, N, &timed, JOIN_PARTS, false),
+            (3, N - 1, &free, 1, false),
+            (1, N, &free, JOIN_PARTS, false),
+            (3, N, &rows, JOIN_PARTS, false),
+            (3, N, &bytes, JOIN_PARTS, false),
+            (3, N, &strict, 1, false),
+            (3, N, &temporal, 1, false),
+            (3, N, &cancellable, JOIN_PARTS, false),
         ] {
+            // Duplicate composite keys, reversed probes and misses make both
+            // posting order and probe order visible in the output.
             let build = Bindings::unsorted(
-                vars("a"),
-                (0..n as Id).map(|i| Row::from_slice(&[i, i])).collect(),
-            );
-            let probe = Bindings::unsorted(
-                vars("b"),
+                vars(["i", "j", "a"]),
                 (0..n as Id)
-                    .rev()
-                    .map(|i| Row::from_slice(&[i, i + 1]))
+                    .map(|i| {
+                        let k = i % (N / 2) as Id;
+                        Row::from_slice(&[k / 257, k % 257, i])
+                    })
                     .collect(),
             );
+            let probe = Bindings::unsorted(
+                vars(["j", "i", "b"]),
+                (0..n as Id)
+                    .rev()
+                    .map(|i| Row::from_slice(&[i % 257, i / 257, i + 1]))
+                    .collect(),
+            );
+            let reference = [sjoin::build_table(&build.rows, &keys)];
+            let expected = serial(&build.rows, &probe.rows, &keys, &reference);
+            assert_eq!(expected.len(), n);
             pool(workers).install(|| {
                 budget::with_budget(budget, || {
-                    assert!(try_partitioned_build(&build.rows, &keys).is_none());
+                    BUILD_TABLES.set(0);
+                    INDEXED_BUILD.set(false);
                     let out = hash_join_ref(&build, &probe);
-                    assert_eq!(out.rows.len(), n);
-                    for (row, i) in out.rows.iter().zip((0..n as Id).rev()) {
-                        assert_eq!(row.as_slice(), &[i, i, i + 1]);
-                    }
+                    assert_eq!(
+                        (BUILD_TABLES.get(), INDEXED_BUILD.get()),
+                        (tables, indexed),
+                        "{workers} workers, {n} rows, {budget:?}"
+                    );
+                    budget::check(out.rows.len()).unwrap();
+                    assert_eq!(out.rows, expected);
                 });
             });
         }

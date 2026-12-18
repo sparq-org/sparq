@@ -36,18 +36,18 @@ thread_local! {
     pub(super) static NARROW_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// A synchronous submission can wait behind unrelated work past a deadline
-// or cancellation. Keep budgeted projections and table builds on the caller.
+// Extra synchronous submissions can wait behind unrelated work past a
+// deadline or cancellation. Keep the original passes for budgeted queries.
 #[cfg(feature = "parallel")]
-pub(super) fn parallel_rows_allowed(len: usize) -> bool {
-    len >= PAR_THRESHOLD && !budget::active() && rayon::current_num_threads() > 1
+pub(super) fn extra_rayon_pass_allowed() -> bool {
+    !budget::active() && rayon::current_num_threads() > 1
 }
 
 #[cfg(feature = "parallel")]
 fn try_parallel_project(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) -> bool {
     use rayon::prelude::*;
 
-    if !parallel_rows_allowed(rows.len()) {
+    if rows.len() < PAR_THRESHOLD || !extra_rayon_pass_allowed() {
         return false;
     }
     #[cfg(test)]
