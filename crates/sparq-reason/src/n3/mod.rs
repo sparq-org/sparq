@@ -284,6 +284,15 @@ struct PredicateFacts {
     has_non_atomic_terms: bool,
 }
 
+impl PredicateFacts {
+    fn append(&mut self, row: SharedFact) {
+        self.has_non_atomic_terms |= !is_atomic(&row[0]) || !is_atomic(&row[2]);
+        self.subjects.append(&row, self.rows.len());
+        self.objects.append(&row, self.rows.len());
+        self.rows.push(row);
+    }
+}
+
 /// Keep the global set for deduplication and unbound-predicate scans. Within
 /// each predicate, joins and list walks borrow the same rows in every index.
 #[derive(Default)]
@@ -324,10 +333,7 @@ impl FactIndex {
             Some(pred) => pred,
             None => self.p.entry(t[1].clone()).or_default(),
         };
-        pred.has_non_atomic_terms |= !is_atomic(&t[0]) || !is_atomic(&t[2]);
-        pred.subjects.append(&t, pred.rows.len());
-        pred.objects.append(&t, pred.rows.len());
-        pred.rows.push(t);
+        pred.append(t);
         true
     }
 
@@ -2275,6 +2281,72 @@ impl<'a> Composition<'a> {
         })
     }
 
+    fn seed_right(&self, position: usize) -> bool {
+        self.reversed ^ (position == 1)
+    }
+
+    fn project(&self, left: &[Term; 3], right: &[Term; 3]) -> [Term; 3] {
+        [left[0].clone(), self.output.clone(), right[2].clone()]
+    }
+
+    /// Follow a lone delta while it has exactly one continuation. The caller
+    /// has just this rule and needs no proof. Only its head predicate grows,
+    /// so the other relation stays fixed and projected endpoints stay atomic.
+    fn advance(
+        &self,
+        seed: &mut SharedFact,
+        facts: &mut FactIndex,
+        allowance: &mut bounded::ClosureRounds,
+        truncated: &Truncation,
+    ) -> Result<(), String> {
+        fn only<T>(mut hits: impl ExactSizeIterator<Item = T>) -> Option<T> {
+            if hits.len() == 1 {
+                hits.next()
+            } else {
+                None
+            }
+        }
+
+        let Some(pos) = self.predicates.iter().position(|&p| p == self.output) else {
+            return Ok(());
+        };
+        // Transitive rules have their own evaluator, so the predicates differ.
+        let other = self.predicates[1 - pos];
+        let [Some(edges), Some(target)] = facts.p.get_disjoint_mut([other, self.output]) else {
+            return Ok(());
+        };
+        if edges.has_non_atomic_terms || target.has_non_atomic_terms {
+            return Ok(());
+        }
+        let seed_right = self.seed_right(pos);
+        // A duplicate insert into a full set could reorder the global scan.
+        // Resume ordinary scheduling before growth or at a branch.
+        while facts.all.len() < facts.all.capacity() {
+            let row = if seed_right {
+                only(edges.objects.matching(&edges.rows, &seed[0]))
+                    .map(|left| self.project(left, seed))
+            } else {
+                only(edges.subjects.matching(&edges.rows, &seed[2]))
+                    .map(|right| self.project(seed, right))
+            };
+            let Some(row) = row else {
+                break;
+            };
+            let next = Rc::new(row);
+            if !facts.all.insert(Rc::clone(&next)) {
+                break;
+            }
+            target.append(Rc::clone(&next));
+            *seed = next;
+            #[cfg(test)]
+            tests::CHAIN_STEPS.set(tests::CHAIN_STEPS.get() + 1);
+            // The current round was charged already. Check the next one
+            // even when it will resume in the ordinary evaluator.
+            allowance.round(facts.all.len(), truncated)?;
+        }
+        Ok(())
+    }
+
     /// Visit the same firings as the general join, in premise order even
     /// when the second atom seeds a delta join. With atomic endpoints the
     /// only unification constraint is equality of the shared middle term.
@@ -2292,14 +2364,14 @@ impl<'a> Composition<'a> {
             return false;
         }
         let mut pair = |left: &[Term; 3], right: &[Term; 3]| {
-            let g = [left[0].clone(), self.output.clone(), right[2].clone()];
+            let g = self.project(left, right);
             let premises = if self.reversed { [right, left] } else { [left, right] };
             emit(g, premises);
         };
         // A naive round seeds just the first atom. Delta rounds seed each
         // position in turn, including both occurrences of a shared predicate.
         for (i, other) in [b, a].into_iter().enumerate() {
-            let seed_right = self.reversed ^ (i == 1);
+            let seed_right = self.seed_right(i);
             let mut extend = |seed: &[Term; 3]| {
                 if seed_right {
                     for left in other.objects.matching(&other.rows, &seed[0]) {
@@ -2667,6 +2739,10 @@ fn run_closure_in(
         };
         trans_rules.insert(ri, si);
     }
+    let walk = match direct_joins.as_slice() {
+        [Some(DirectJoin::Chain(chain))] if mode == StepMode::None => Some(chain),
+        _ => None,
+    };
     // With only transitivity rules the input already contains every
     // generator. Mixed programs must still mark all derivations of a row.
     let track_generators = !trans_states.is_empty() && trans_rules.len() < rules.len();
@@ -2733,6 +2809,9 @@ fn run_closure_in(
             }
             // A round with `first_round` set is NAIVE: every rule over the whole fact set.
             let naive_round = first_round;
+            if let (false, Some(chain), Some(seed)) = (naive_round, walk, &mut delta.single) {
+                chain.advance(seed, &mut facts, &mut allowance, truncated)?;
+            }
             // On delta joins, let insertion reject duplicates in a bounded
             // prefix of the queue. Proof selection and mixed transitivity
             // need to know which rows were absent at the start of the round.
@@ -11041,6 +11120,7 @@ mod tests {
     thread_local! {
         pub(super) static STAGED_IRIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CHAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DEFERRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static GENERATOR_MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PREDICATE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -11499,10 +11579,15 @@ mod tests {
         for mode in [StepMode::None, StepMode::Conclusions, StepMode::Full] {
             let before = PREDICATE_JOINS.get();
             let deferred = DEFERRED_PROBES.get();
+            let steps = CHAIN_STEPS.get();
             let general = run(src, mode, metered);
+            assert_eq!(CHAIN_STEPS.get(), steps);
             assert_eq!(PREDICATE_JOINS.get(), before);
             assert_eq!(DEFERRED_PROBES.get(), deferred);
             assert_eq!(run(src, mode, ClosureLimits::default()), general, "{src}");
+            if mode != StepMode::None {
+                assert_eq!(CHAIN_STEPS.get(), steps);
+            }
             if mode == StepMode::Full {
                 assert_eq!(DEFERRED_PROBES.get(), deferred);
             }
@@ -11616,6 +11701,61 @@ mod tests {
             let before = DEFERRED_PROBES.get();
             compare_join_with_metered(&src);
             assert_eq!(DEFERRED_PROBES.get(), before);
+        }
+    }
+
+    #[test]
+    fn single_chain_steps_preserve_branches_cycles_and_round_limits() {
+        let edges = ":a :q :b . :b :q :c . :c :q :d . :d :q :e . :e :q :f . :f :q :g .";
+        for (seed, left, right) in [
+            ("_:x :p :a .", "?x :p ?y", "?y :q ?z"),
+            (":g :p 7 .", "?x :q ?y", "?y :p ?z"),
+        ] {
+            for (a, b) in [(left, right), (right, left)] {
+                let rule = format!("{{ {a} . {b} }} => {{ ?x :p ?z }} .");
+                for (extra, fast) in [
+                    ("", true),
+                    (":g :q :a .", true),
+                    (":d :q :branch . :fork :q :d .", true),
+                    (
+                        ":a :q :other . :other :q :g . :other :q :a . :g :q :other .",
+                        true,
+                    ),
+                    (":u :q ( :v ) .", false),
+                    (":u :p ( :v ) .", false),
+                    (":s :p :a . :g :p :t .", false),
+                    ("{ ?x :absent ?y } => { ?x :p ?y } .", false),
+                ] {
+                    let doc = format!("@prefix : <urn:> . {seed} {edges} {rule} {extra}");
+                    let before = CHAIN_STEPS.get();
+                    compare_join_with_metered(&doc);
+                    assert_eq!(CHAIN_STEPS.get() > before, fast, "{doc}");
+                }
+            }
+        }
+
+        let before = CHAIN_STEPS.get();
+        compare_join_with_metered(
+            "@prefix : <urn:> . :a :p :b . :b :q :c . { ?s :p ?x . ?x :q ?o } => { ?s :r ?o } .",
+        );
+        assert_eq!(CHAIN_STEPS.get(), before);
+
+        let doc = format!(
+            "@prefix : <urn:> . :s :p :a . {edges} {{ ?x :p ?y . ?y :q ?z }} => {{ ?x :p ?z }} ."
+        );
+        for (max_rounds, max_facts) in [(3, 20), (20, 10), (20, 13)] {
+            let run = |max_join_rows| {
+                let limits = ClosureLimits {
+                    max_rounds,
+                    max_facts,
+                    max_join_rows,
+                    ..ClosureLimits::default()
+                };
+                reason_n3_with_limits(&mut Dict::new(), &doc, NegationCycles::Reject, limits)
+            };
+            let general = run(10_000);
+            assert_eq!(general.is_ok(), max_facts == 13);
+            assert_eq!(run(usize::MAX), general);
         }
     }
 
