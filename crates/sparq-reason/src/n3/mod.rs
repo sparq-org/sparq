@@ -151,11 +151,15 @@ type DerivationStep<Row = [Term; 3]> = (Row, usize, Vec<Evidence>);
 // so a separately derived copy still deduplicates in the same traversal order.
 type SharedFact = Rc<[Term; 3]>;
 
+fn own_projection([s, p, o]: [&Term; 3]) -> [Term; 3] {
+    [s.clone(), p.clone(), o.clone()]
+}
+
 // Preserve the exact Fx hash and insertion history of the global set and
 // round deltas. Both determine scan order. Growth can reuse the digest
 // without walking the stored terms again.
 mod fact_set {
-    use super::{SharedFact, Term};
+    use super::{own_projection, SharedFact, Term};
     use std::collections::HashSet;
     use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 
@@ -180,7 +184,7 @@ mod fact_set {
         }
     }
 
-    fn digest(row: &[Term; 3]) -> u64 {
+    fn digest(row: &[impl Hash; 3]) -> u64 {
         #[cfg(test)]
         super::tests::FACT_HASHES.set(super::tests::FACT_HASHES.get() + 1);
         rustc_hash::FxBuildHasher.hash_one(row)
@@ -195,35 +199,57 @@ mod fact_set {
     // A plain array's Hash would feed its terms to Digest. This borrowed
     // view instead supplies the same complete hash as the stored key,
     // without allocating a shared row or tagging every bucket.
-    trait Terms: 'static {
-        fn terms(&self) -> &[Term; 3];
+    trait Terms {
+        fn terms(&self) -> [&Term; 3];
+        fn digest(&self) -> u64;
     }
 
     impl Terms for [Term; 3] {
-        fn terms(&self) -> &[Term; 3] {
-            self
+        fn terms(&self) -> [&Term; 3] {
+            self.each_ref()
+        }
+
+        fn digest(&self) -> u64 {
+            digest(self)
         }
     }
 
-    impl std::borrow::Borrow<dyn Terms> for HashedFact {
-        fn borrow(&self) -> &dyn Terms {
+    // Reference and value arrays hash identically. A miss can pass this
+    // digest straight to the owned row without hashing its terms again.
+    struct ProjectedFact<'a> {
+        row: [&'a Term; 3],
+        hash: u64,
+    }
+
+    impl Terms for ProjectedFact<'_> {
+        fn terms(&self) -> [&Term; 3] {
+            self.row
+        }
+
+        fn digest(&self) -> u64 {
+            self.hash
+        }
+    }
+
+    impl<'a> std::borrow::Borrow<dyn Terms + 'a> for HashedFact {
+        fn borrow(&self) -> &(dyn Terms + 'a) {
             self.row.as_ref()
         }
     }
 
-    impl Hash for dyn Terms {
+    impl Hash for dyn Terms + '_ {
         fn hash<H: Hasher>(&self, state: &mut H) {
-            state.write(&digest(self.terms()).to_ne_bytes());
+            state.write(&self.digest().to_ne_bytes());
         }
     }
 
-    impl PartialEq for dyn Terms {
+    impl PartialEq for dyn Terms + '_ {
         fn eq(&self, other: &Self) -> bool {
             self.terms() == other.terms()
         }
     }
 
-    impl Eq for dyn Terms {}
+    impl Eq for dyn Terms + '_ {}
 
     // The key and its borrowed view supply the finished digest in a single write.
     #[derive(Default)]
@@ -259,6 +285,36 @@ mod fact_set {
             self.0.insert(fact)
         }
 
+        pub(super) fn insert_projection(
+            &mut self,
+            row: [&Term; 3],
+            probe: bool,
+            next: &super::RoundDelta,
+        ) -> Option<HashedFact> {
+            let hash = digest(&row);
+            let full = self.len() == self.capacity();
+            if full || probe {
+                #[cfg(test)]
+                super::tests::STREAM_PROBES.set(super::tests::STREAM_PROBES.get() + 1);
+                let key = ProjectedFact { row, hash };
+                if let Some(existing) = self.0.get(&key as &dyn Terms) {
+                    // Earlier rounds' duplicates are filtered before insertion.
+                    // Same-round duplicates can trigger growth and reorder scans.
+                    if full && next.contains(existing.row()) {
+                        self.insert(existing.clone());
+                    }
+                    return None;
+                }
+            }
+            #[cfg(test)]
+            super::tests::STREAM_COPIES.set(super::tests::STREAM_COPIES.get() + 1);
+            let fact = HashedFact {
+                hash,
+                row: SharedFact::new(own_projection(row)),
+            };
+            self.insert(fact.clone()).then_some(fact)
+        }
+
         pub(crate) fn contains(&self, row: &[Term; 3]) -> bool {
             self.0.contains(row as &dyn Terms)
         }
@@ -288,7 +344,10 @@ mod fact_set {
             row: a.clone(),
         }));
         assert!(!set.contains(&b));
-        assert!(set.insert(HashedFact::from(b.clone())));
+        let next = super::RoundDelta::default();
+        let fresh = set.insert_projection(b.each_ref(), true, &next).unwrap();
+        assert_eq!(fresh.row(), &b);
+        assert!(set.insert_projection(b.each_ref(), true, &next).is_none());
         assert!(set.contains(&b));
         assert!(!set.insert(HashedFact { hash, row: a }));
         assert_eq!(set.len(), 2);
@@ -2457,8 +2516,8 @@ impl<'a> Composition<'a> {
         self.reversed ^ (position == 1)
     }
 
-    fn project(&self, left: &[Term; 3], right: &[Term; 3]) -> [Term; 3] {
-        [left[0].clone(), self.output.clone(), right[2].clone()]
+    fn project<'t>(&'t self, left: &'t [Term; 3], right: &'t [Term; 3]) -> [&'t Term; 3] {
+        [&left[0], self.output, &right[2]]
     }
 
     /// Follow a lone delta while it has exactly one continuation. The caller
@@ -2504,7 +2563,7 @@ impl<'a> Composition<'a> {
             let Some(row) = row else {
                 break;
             };
-            let next = HashedFact::from(Rc::new(row));
+            let next = HashedFact::from(Rc::new(own_projection(row)));
             if !facts.all.insert(next.clone()) {
                 break;
             }
@@ -2529,19 +2588,15 @@ impl<'a> Composition<'a> {
         next: &mut RoundDelta,
     ) -> bool {
         let mut pending = Vec::new();
+        // Apart from the growth check, insert directly until the first
+        // duplicate. Then probe before copying endpoints for this round.
+        let mut probe = false;
         let handled = self.visit(&facts.p, Some(delta), |row, _| {
-            // Only duplicates from earlier rounds were filtered before
-            // insertion. At capacity this distinction affects scan order.
-            if facts.all.len() == facts.all.capacity()
-                && facts.all.contains(&row)
-                && !next.contains(&row)
-            {
-                return;
-            }
-            let fact = HashedFact::from(Rc::new(row));
-            if facts.all.insert(fact.clone()) {
+            if let Some(fact) = facts.all.insert_projection(row, probe, next) {
                 pending.push(Rc::clone(fact.row()));
                 next.push(fact);
+            } else {
+                probe = true;
             }
         });
         if !pending.is_empty() {
@@ -2563,7 +2618,7 @@ impl<'a> Composition<'a> {
         &self,
         predicates: &FxHashMap<Term, PredicateFacts>,
         delta: Option<&RoundDelta>,
-        mut emit: impl FnMut([Term; 3], [&[Term; 3]; 2]),
+        mut emit: impl FnMut([&Term; 3], [&[Term; 3]; 2]),
     ) -> bool {
         let [Some(a), Some(b)] = self.predicates.map(|p| predicates.get(p)) else {
             return true;
@@ -3189,7 +3244,7 @@ fn run_closure_in(
                 }
                 if let Some(join) = &direct_joins[ri] {
                     let changes = (!naive_round).then_some(&delta);
-                    let emit = |g, pair: [&[Term; 3]; 2]| {
+                    let mut emit = |g, pair: [&[Term; 3]; 2]| {
                         if !should_queue(&g) {
                             return;
                         }
@@ -3201,7 +3256,9 @@ fn run_closure_in(
                         queue(g, prem);
                     };
                     let handled = match join {
-                        DirectJoin::Chain(chain) => chain.visit(&facts.p, changes, emit),
+                        DirectJoin::Chain(chain) => chain.visit(&facts.p, changes, |row, pair| {
+                            emit(own_projection(row), pair)
+                        }),
                         DirectJoin::Predicate(plan) => plan.visit(&facts, changes, emit),
                     };
                     if handled {
@@ -11544,6 +11601,8 @@ mod tests {
         pub(super) static FACT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static STAGED_IRIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static STREAM_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static STREAM_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static STREAMED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static CHAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DEFERRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -12259,6 +12318,43 @@ mod tests {
     }
 
     #[test]
+    fn final_chain_borrows_repeated_projections_and_skips_probes_for_fresh_paths() {
+        for body in ["?x :p ?y . ?y :q ?z", "?y :q ?z . ?x :p ?y"] {
+            // The first rule seeds a whole delta. Compare every scan and proof
+            // with the general join, including the round after publication.
+            for (target, known, fresh, copies, probes) in [
+                (":end", "", 1, 2, 4),
+                (":end", ":s :p :end .", 0, 1, 5),
+                (r#":end, "urn:end", _:end"#, "", 3, 4, 14),
+                (":out%", "", 6, 6, 0),
+            ] {
+                let mut doc = format!(
+                    "@prefix : <urn:> . {known} {{ ?x :src ?y }} => {{ ?x :p ?y }} .
+                     {{ {body} }} => {{ ?x :p ?z }} ."
+                );
+                for i in 0..6 {
+                    let end = target.replace('%', &i.to_string());
+                    doc.push_str(&format!(" :s :src :m{i} . :m{i} :q {end} ."));
+                }
+                let counts = || {
+                    [
+                        STREAMED_ROWS.get(),
+                        STREAM_COPIES.get(),
+                        STREAM_PROBES.get(),
+                    ]
+                };
+                let [rows, cloned, checked] = counts();
+                compare_join_with_metered(&doc);
+                assert_eq!(
+                    counts(),
+                    [rows + fresh, cloned + copies, checked + probes],
+                    "{doc}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn final_chain_deduplicates_wide_deltas_in_firing_order() {
         let check = |doc: &str, expected| {
             let before = STREAMED_ROWS.get();
@@ -12358,7 +12454,7 @@ mod tests {
         let chain = Composition::detect(rule).unwrap();
         let mut facts = FactIndex::from_iter(parsed.facts);
         let mut joined = Vec::new();
-        assert!(chain.visit(&facts.p, None, |g, _| joined.push(g)));
+        assert!(chain.visit(&facts.p, None, |g, _| joined.push(own_projection(g))));
         let iri = |name: &str| Term::Iri(format!("http://ex/{name}"));
         assert_eq!(joined, [[iri("a"), iri("r"), iri("c")]]);
 
