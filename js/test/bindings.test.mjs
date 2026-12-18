@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Bindings, DataFactory as DF, SparqStore, termFromSparqlJson } from '../dist/index.js';
-import { bindingsFromRow, bindingsFromTerms } from '../dist/bindings.js';
+import { asBinding, bindingsFromRow, compactRow } from '../dist/bindings.js';
 import { rdfRowsParser } from '../dist/sparql.js';
 
 test('compact bindings defer IRI objects and preserve identity in every read order', () => {
@@ -22,7 +22,7 @@ test('compact bindings defer IRI objects and preserve identity in every read ord
     ]) {
       const parser = rdfRowsParser((terms, size) => {
         assert.equal(terms.x, input.x.value, 'pass the lexical IRI through the compact decoder');
-        return bindingsFromTerms(terms, size);
+        return asBinding(compactRow(terms, size));
       });
       const [row, other] = parser.push(doc);
       assert.equal(row.size, expected.size);
@@ -41,9 +41,10 @@ test('compact bindings defer IRI objects and preserve identity in every read ord
     }
   }
 
-  const [row] = rdfRowsParser(bindingsFromTerms).push(
+  const [compact] = rdfRowsParser(compactRow).push(
     JSON.stringify({ results: { bindings: [{ x: uri('urn:x'), y: uri('urn:y') }] } }),
   );
+  const row = asBinding(compact);
   const values = row.values();
   assert.equal(values.next().value, row.get('x'));
   const [, pair] = row.entries();

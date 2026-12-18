@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Bindings, SparqlJsonRowsParser, SparqStore } from '../dist/index.js';
+import { rdfRowsParser } from '../dist/sparql.js';
 import { QueryChunks } from '../wasm/sparq_wasm.js';
 
 /** N-Triples with `n` subjects × 3 predicates — big enough for several 64 KiB chunks. */
@@ -88,6 +89,93 @@ test('eager SELECT collects batches and agrees with the row stream', async (t) =
   const query = 'SELECT ?x WHERE { VALUES ?x { 1 UNDEF 1 2 } }';
   for (const rows of [store.query(query), store.querySolutions(query)]) {
     assert.deepEqual(rows.map(b => b.get('x')?.value), ['1', '1', '2']);
+  }
+});
+
+test('solution maps consume compact rows without retaining an intermediate binding', async (t) => {
+  const store = await SparqStore.fromString('', 'turtle');
+  t.after(() => store.free());
+  const parser = Object.getPrototypeOf(rdfRowsParser(() => {}));
+  for (const query of [
+    'SELECT * WHERE { VALUES (?s ?o) { (<urn:a> <urn:a>) (<urn:a> <urn:a>) } }',
+    'SELECT * WHERE { VALUES (?s ?2 ?1) { (<urn:a> 2 1) (<urn:b> UNDEF "hi"@en) (UNDEF UNDEF UNDEF) } }',
+    'SELECT * WHERE { VALUES (?s ?constructor) { (<urn:a> UNDEF) (<urn:b> 1) } }',
+    'SELECT * WHERE { VALUES ?s { <urn:a> "a\\nb" <urn:a> } }',
+  ]) {
+    const expected = [...store.queryBindingsStream(query)].map(b =>
+      Array.from(b, ([variable, term]) => [variable.value, term]),
+    );
+    const push = t.mock.method(parser, 'push');
+    const descriptors = t.mock.method(Object, 'getOwnPropertyDescriptor');
+    const maps = store.querySolutions(query);
+    descriptors.mock.restore();
+    push.mock.restore();
+    const checks = descriptors.mock.calls.filter(({ arguments: [target, key] }) =>
+      target === Bindings.prototype && key === 'toMap',
+    );
+    assert.equal(checks.length, push.mock.callCount(), 'check for custom conversion once per batch');
+    assert.deepEqual(maps.map(m => [...m]), expected);
+    const [first] = push.mock.calls[0].result;
+    assert.ok(!(first instanceof Bindings), 'leave the compact row unwrapped');
+    assert.notEqual(first.get('s'), maps[0].get('s'), 'the cursor row should not cache the projected node');
+    assert.notEqual(maps[0].get('s'), maps[1].get('s'));
+    maps[0].clear();
+    assert.deepEqual([...maps[1]], expected[1]);
+  }
+});
+
+test('solution streams project on demand and respect conversion and stream overrides', async (t) => {
+  const store = await SparqStore.fromString('', 'turtle');
+  t.after(() => store.free());
+  const query = 'SELECT * WHERE { VALUES ?s { <urn:a> <urn:b> <urn:c> } }';
+  const next = t.mock.method(Object.getPrototypeOf(store.queryBindingsStream(query)), 'next');
+  const free = t.mock.method(QueryChunks.prototype, 'free');
+  const stream = store.querySolutionsStream(query);
+  const maps = t.mock.method(globalThis, 'Map');
+  const first = stream.next().value;
+  maps.mock.restore();
+  next.mock.restore();
+  assert.equal(first.get('s').value, 'urn:a');
+  assert.equal(maps.mock.callCount(), 1, 'do not project the rest of the batch');
+  assert.equal(next.mock.callCount(), 0, 'skip the intermediate bindings generator');
+
+  const convert = t.mock.method(Bindings.prototype, 'toMap', function () {
+    return new Map([['renamed', this.get('s')]]);
+  });
+  assert.equal(stream.next().value.get('renamed').value, 'urn:b');
+  convert.mock.restore();
+  assert.equal(stream.next().value.get('s').value, 'urn:c');
+  stream.return();
+  assert.equal(free.mock.callCount(), 1);
+  free.mock.restore();
+
+  const descriptor = Object.getOwnPropertyDescriptor(Bindings.prototype, 'toMap');
+  try {
+    Object.defineProperty(Bindings.prototype, 'toMap', {
+      configurable: true,
+      get() {
+        const term = this.get('s');
+        return () => new Map([['custom', term]]);
+      },
+    });
+    assert.deepEqual(store.querySolutions(query).map(m => m.get('custom').value), ['urn:a', 'urn:b', 'urn:c']);
+    assert.equal([...store.querySolutionsStream(query)][1].get('custom').value, 'urn:b');
+  } finally {
+    Object.defineProperty(Bindings.prototype, 'toMap', descriptor);
+  }
+
+  const unsupported = 'SELECT * WHERE { VALUES ?s { <urn:a> <<( <urn:s> <urn:p> <urn:o> )>> } }';
+  const rows = store.querySolutionsStream(unsupported);
+  assert.equal(rows.next().value.get('s').value, 'urn:a');
+  assert.throws(() => rows.next(), /unsupported SPARQL JSON term type: triple/);
+
+  const original = store.queryBindingsStream.bind(store);
+  store.queryBindingsStream = function* (q) {
+    for (const b of original(q)) if (b.get('s').value !== 'urn:b') yield b;
+  };
+  for (const projected of [store.querySolutions(query), [...store.querySolutionsStream(query)]]) {
+    assert.ok(projected.every(m => m instanceof Map));
+    assert.deepEqual(projected.map(m => m.get('s').value), ['urn:a', 'urn:c']);
   }
 });
 

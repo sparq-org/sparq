@@ -50,6 +50,14 @@ class QueryRow {
     return node;
   }
 
+  toMap(cache: boolean): Map<string, RDF.Term> {
+    const map = new Map<string, RDF.Term>();
+    for (const name in this.terms) {
+      if (this.has(name)) map.set(name, this.term(name, cache));
+    }
+    return map;
+  }
+
   get unpairedTerms(): Record<string, CursorTerm> | undefined {
     return this.#entries ? undefined : this.terms;
   }
@@ -91,8 +99,31 @@ export function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
   return new Bindings(new QueryRow(lexical ?? terms, size, terms));
 }
 
-export function bindingsFromTerms(terms: Record<string, CursorTerm>, size: number): Bindings {
-  return new Bindings(new QueryRow(terms, size));
+export type CursorRow = QueryRow | Record<string, SparqlJsonTerm>;
+
+export function compactRow(terms: Record<string, CursorTerm>, size: number) {
+  return new QueryRow(terms, size);
+}
+
+export function asBinding(row: CursorRow): Bindings {
+  return row instanceof QueryRow ? new Bindings(row) : bindingsFromRow(row);
+}
+
+function bindingSolution(row: CursorRow): Map<string, RDF.Term> {
+  return asBinding(row).toMap();
+}
+
+function directSolution(row: CursorRow): Map<string, RDF.Term> {
+  // The map owns its terms. The discarded compact row needs no lookup
+  // cache. Convert any remaining JSON rows in consumption order as usual.
+  return row instanceof QueryRow ? row.toMap(false) : bindingSolution(row);
+}
+
+export function solutionProjector() {
+  // Looking up the method itself could call a getter on the prototype.
+  return Object.getOwnPropertyDescriptor(Bindings.prototype, 'toMap')?.value === defaultToMap
+    ? directSolution
+    : bindingSolution;
 }
 
 export class Bindings implements RDF.Bindings {
@@ -206,15 +237,10 @@ export class Bindings implements RDF.Bindings {
    * `Map<string, Term>`. The conversion is O(size) and allocates one `Map` — no wasm round-trip.
    */
   toMap(): Map<string, RDF.Term> {
-    const map = new Map<string, RDF.Term>();
     const row = this.entriesMap;
-    if (row instanceof QueryRow && row.unpairedTerms) {
-      for (const name in row.unpairedTerms) {
-        if (row.has(name)) map.set(name, row.term(name));
-      }
-    } else {
-      for (const [variable, term] of this.entriesMap.values()) map.set(variable.value, term);
-    }
+    if (row instanceof QueryRow && row.unpairedTerms) return row.toMap(true);
+    const map = new Map<string, RDF.Term>();
+    for (const [variable, term] of row.values()) map.set(variable.value, term);
     return map;
   }
 
@@ -241,3 +267,5 @@ export class Bindings implements RDF.Bindings {
     return next;
   }
 }
+
+const defaultToMap = Bindings.prototype.toMap;
