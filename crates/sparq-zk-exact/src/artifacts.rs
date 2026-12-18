@@ -1,10 +1,7 @@
 //! Verifier setup, independent holder compilation and CRS validation.
 mod decode;
 mod fixed;
-<<<<<<< HEAD
 mod orient;
-=======
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 mod sum;
 
 use crate::{admission::Shape, relation::Relation, Digest, Error, Request};
@@ -127,6 +124,9 @@ fn synthesize(shape: Shape) -> crate::Result<ConstraintSystemRef<Fr>> {
     let cs = ConstraintSystem::new_ref();
     cs.set_mode(SynthesisMode::Setup);
     Relation::template(shape).generate_constraints(cs.clone())?;
+    // The early dimension checks rely on ordinary inlining. Only the
+    // synthetic tests of the finalization helpers install an outliner.
+    assert!(!cs.should_outline_instances());
     Ok(cs)
 }
 
@@ -233,7 +233,6 @@ thread_local! {
     static LOCAL_SOURCES: std::cell::RefCell<Option<Vec<Option<String>>>> = const { std::cell::RefCell::new(None) };
 }
 
-<<<<<<< HEAD
 #[cfg(test)]
 pub(crate) fn observe_local<T>(run: impl FnOnce() -> T) -> (T, Vec<Option<String>>) {
     assert!(LOCAL_SOURCES.replace(Some(Vec::new())).is_none());
@@ -270,8 +269,6 @@ fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Resu
     })
 }
 
-=======
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 #[derive(Clone, CanonicalSerialize)]
 #[cfg_attr(test, derive(CanonicalDeserialize))]
 struct Artifact {
@@ -475,15 +472,11 @@ impl HolderCache {
         self.entries.retain(|e| e.approved.digest() != pin);
         self.entries.len() != n
     }
-<<<<<<< HEAD
+
     /// Approve local bytes before wallet inspection. Supply the VK digest
     /// in X. Call [`crate::service::StoredRequest::check_profile`] first
     /// for a stored request. Use [`crate::service::ReleaseSlot::receive`]
     /// when the peer can choose the artifact or observe retrieval.
-=======
-
-    /// Call on arrival, before wallet inspection. Supply the VK digest in X.
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
     pub fn prefetch(&mut self, pin: Digest, bytes: &[u8]) -> crate::Result<Approved> {
         let digest = artifact_digest(bytes)?;
         if let Some(i) = self
@@ -718,7 +711,6 @@ fn random(n: usize) -> Vec<Fr> {
         .collect()
 }
 
-<<<<<<< HEAD
 impl Template {
     // LibsnarkReduction::instance_map_with_evaluation on the same ordered
     // matrices that the holder checks and the prover uses. The constant
@@ -743,11 +735,6 @@ impl Artifact {
     fn generate(t: &Template) -> crate::Result<Self> {
         let d = &t.domain;
         let n = d.size();
-=======
-impl Artifact {
-    fn generate(cs: ConstraintSystemRef<Fr>) -> crate::Result<Self> {
-        let d = Domain::<Fr>::new(cs.num_constraints() + 2).ok_or(Error::Plan)?;
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         let tau = Zeroizing::new(d.sample_element_outside_domain(&mut OsRng));
         let secrets = Zeroizing::new(std::array::from_fn::<_, 4, _>(|_| Fr::rand(&mut OsRng)));
         let [alpha, beta, gamma, delta] = &*secrets;
@@ -878,11 +865,7 @@ impl Artifact {
             }
         }
         let r = random(t.variables);
-<<<<<<< HEAD
         let b2 = |r: &[Fr]| sum::checked(&p.b_g2_query, r);
-=======
-        let b2 = |r: &[Fr]| sum::checked::<G2>(&p.b_g2_query, r);
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         if Bn254::pairing(msm(&p.b_g1_query, &r)?, q) != Bn254::pairing(g, b2(&r)?) {
             return Err(Error::Key);
         }
@@ -919,11 +902,7 @@ impl Artifact {
 }
 
 fn msm(points: &[G1Affine], r: &[Fr]) -> crate::Result<G1> {
-<<<<<<< HEAD
     sum::checked(points, r)
-=======
-    sum::checked::<G1>(points, r)
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 }
 
 #[cfg(test)]
@@ -1455,11 +1434,19 @@ mod tests {
         let third = Setup::generate().unwrap();
         let third_pin = third.verifier().unwrap().digest();
         let third_bytes = third.encode();
-        let before = lru.0.iter().map(|(d, _)| *d).collect::<Vec<_>>();
+        let digests = |cache: &HolderCache| {
+            cache
+                .entries
+                .iter()
+                .map(|e| e.approved.artifact_digest)
+                .collect::<Vec<_>>()
+        };
+        let before = digests(&lru);
         decode::BODY_DECODES.set(0);
         assert!(matches!(lru.prefetch(pin, &third_bytes), Err(Error::Key)));
         assert_eq!(decode::BODY_DECODES.get(), 0);
-        assert!(lru.0.iter().map(|(d, _)| *d).eq(before));
+        assert_eq!(digests(&lru), before);
+        assert_eq!(lru.retained_bytes(), two);
         lru.prefetch(third_pin, &third_bytes).unwrap();
         assert_eq!(decode::BODY_DECODES.get(), 1);
         assert!(!lru.evict(other_pin));

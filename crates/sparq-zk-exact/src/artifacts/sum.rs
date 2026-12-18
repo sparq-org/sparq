@@ -4,16 +4,11 @@
 use super::fixed::window;
 use crate::Error;
 use ark_bn254::Fr;
-<<<<<<< HEAD
 use ark_ec::{
     short_weierstrass::{Affine, Bucket, Projective, SWCurveConfig},
     AffineRepr,
 };
 use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField, Zero};
-=======
-use ark_ec::{AffineRepr, CurveGroup};
-use ark_ff::{BigInteger, PrimeField, Zero};
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 use rayon::prelude::*;
 
 // Signed Booth digit. The high bit subtracts one radix here and adds one
@@ -31,7 +26,6 @@ fn window_width(terms: usize) -> usize {
     (terms.ilog2() as usize).saturating_sub(3).clamp(4, 15)
 }
 
-<<<<<<< HEAD
 #[cfg(test)]
 thread_local! {
     static BATCH_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -196,12 +190,6 @@ pub(super) fn checked<P: SWCurveConfig<ScalarField = Fr>>(
     points: &[Affine<P>],
     coefficients: &[Fr],
 ) -> crate::Result<Projective<P>> {
-=======
-pub(super) fn checked<G: CurveGroup<ScalarField = Fr>>(
-    points: &[G::Affine],
-    coefficients: &[Fr],
-) -> crate::Result<G> {
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
     if points.len() != coefficients.len() {
         return Err(Error::Plan);
     }
@@ -217,18 +205,13 @@ pub(super) fn checked<G: CurveGroup<ScalarField = Fr>>(
         }
     }
     if terms.is_empty() {
-<<<<<<< HEAD
         return Ok(Projective::<P>::ZERO);
-=======
-        return Ok(G::ZERO);
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
     }
 
     // Use actual canonical bit lengths (including full-width IFFT outputs)
     // and one extra bit for the carry when the last window is full.
     let width = window_width(terms.len());
     let windows = (bits + 1).div_ceil(width);
-<<<<<<< HEAD
     // For small windows keep the original projective additions.
     let sums: Vec<_> = if width >= 10 {
         batched(&terms, width, windows)?
@@ -257,31 +240,6 @@ pub(super) fn checked<G: CurveGroup<ScalarField = Fr>>(
             .collect()
     };
     let mut result = Projective::<P>::ZERO;
-=======
-    let sums: Vec<_> = (0..windows)
-        .into_par_iter()
-        .map(|i| {
-            let mut buckets = vec![G::ZERO_BUCKET; 1 << (width - 1)];
-            for &(point, ref limbs) in &terms {
-                let d = digit(limbs, i * width, width);
-                if d > 0 {
-                    buckets[d as usize - 1] += point;
-                } else if d < 0 {
-                    buckets[(-d) as usize - 1] -= point;
-                }
-            }
-            // The bucket at index j contributes j + 1 times.
-            let mut running = G::ZERO_BUCKET;
-            let mut sum = G::ZERO_BUCKET;
-            for bucket in buckets.iter().rev() {
-                running += bucket;
-                sum += &running;
-            }
-            sum
-        })
-        .collect();
-    let mut result = G::ZERO;
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
     for sum in sums.iter().rev() {
         for _ in 0..width {
             result.double_in_place();
@@ -294,14 +252,9 @@ pub(super) fn checked<G: CurveGroup<ScalarField = Fr>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-<<<<<<< HEAD
     use ark_bn254::{g1, g2};
     use ark_ec::{CurveGroup, PrimeGroup, VariableBaseMSM};
     use ark_ff::UniformRand;
-=======
-    use ark_bn254::{G1Projective as G1, G2Projective as G2};
-    use ark_ff::{AdditiveGroup, Field, UniformRand};
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
     use rand::{rngs::StdRng, SeedableRng};
 
     #[test]
@@ -325,7 +278,6 @@ mod tests {
         }
     }
 
-<<<<<<< HEAD
     fn compare<P: SWCurveConfig<ScalarField = Fr>>() {
         let g = Projective::<P>::generator();
         let p = g.into_affine();
@@ -353,24 +305,6 @@ mod tests {
         let points: Vec<_> = (0..521)
             .map(|_| Projective::<P>::rand(&mut rng).into_affine())
             .collect();
-=======
-    fn compare<G: CurveGroup<ScalarField = Fr>>() {
-        let g = G::generator();
-        let p = g.into_affine();
-        let max = Fr::from(u128::MAX);
-        assert_eq!(checked::<G>(&[p], &[]), Err(Error::Plan));
-        assert_eq!(checked::<G>(&[], &[max]), Err(Error::Plan));
-        assert_eq!(checked::<G>(&[], &[]).unwrap(), G::ZERO);
-        assert_eq!(checked::<G>(&[p], &[max]).unwrap(), g * max);
-        assert_eq!(checked::<G>(&[p], &[Fr::ZERO]).unwrap(), G::ZERO);
-        assert_eq!(checked::<G>(&[G::Affine::zero()], &[max]).unwrap(), G::ZERO);
-        let neg = (-g).into_affine();
-        assert_eq!(checked::<G>(&[p, p, neg], &[max; 3]).unwrap(), g * max);
-        assert_eq!(checked::<G>(&[p, neg], &[max; 2]).unwrap(), G::ZERO);
-
-        let mut rng = StdRng::seed_from_u64(7);
-        let points: Vec<_> = (0..521).map(|_| G::rand(&mut rng).into_affine()).collect();
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         let mut r: Vec<_> = points.iter().map(|_| Fr::rand(&mut rng)).collect();
         // Keep two nonzero positions, including the last, on the sparse pass.
         for sparse in [false, true] {
@@ -378,96 +312,55 @@ mod tests {
                 r[1..520].fill(Fr::ZERO);
             }
             assert_eq!(
-<<<<<<< HEAD
                 checked::<P>(&points, &r).unwrap(),
                 Projective::<P>::msm(&points, &r).unwrap()
-=======
-                checked::<G>(&points, &r).unwrap(),
-                G::msm(&points, &r).unwrap()
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
             );
         }
     }
 
     #[test]
     fn validation_sums_match_arkworks_in_both_groups() {
-<<<<<<< HEAD
         compare::<g1::Config>();
         compare::<g2::Config>();
     }
 
     fn exceptional_buckets<P: SWCurveConfig<ScalarField = Fr>>() {
         let g = Projective::<P>::generator();
-=======
-        compare::<G1>();
-        compare::<G2>();
-    }
-
-    fn exceptional_buckets<G: CurveGroup<ScalarField = Fr>>() {
-        let g = G::generator();
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         let p = g.into_affine();
         let neg = (-g).into_affine();
         // At width four the running sum encounters P and then -P in
         // different buckets, so it must pass through the identity.
         let r = [Fr::from(5), Fr::from(3)];
-<<<<<<< HEAD
         assert_eq!(checked::<P>(&[p, neg], &r).unwrap(), g.double());
-=======
-        assert_eq!(checked::<G>(&[p, neg], &r).unwrap(), g.double());
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         let mut rng = StdRng::seed_from_u64(292);
         let weights = [Fr::rand(&mut rng), Fr::rand(&mut rng)];
         assert_ne!(weights[0], weights[1]);
         for points in [[p, neg], [p, p]] {
             assert_eq!(
-<<<<<<< HEAD
                 checked::<P>(&points, &weights).unwrap(),
                 Projective::<P>::msm(&points, &weights).unwrap()
-=======
-                checked::<G>(&points, &weights).unwrap(),
-                G::msm(&points, &weights).unwrap()
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
             );
         }
         let mut points = Vec::new();
         for _ in 0..128 {
-<<<<<<< HEAD
             let q = Projective::<P>::rand(&mut rng);
-=======
-            let q = G::rand(&mut rng);
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
             points.extend([q, q, -q, -q].map(CurveGroup::into_affine));
         }
         let r: Vec<_> = points.iter().map(|_| Fr::rand(&mut rng)).collect();
         assert_eq!(
-<<<<<<< HEAD
             checked::<P>(&points, &r).unwrap(),
             Projective::<P>::msm(&points, &r).unwrap()
-=======
-            checked::<G>(&points, &r).unwrap(),
-            G::msm(&points, &r).unwrap()
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         );
     }
 
     #[test]
     fn duplicate_and_opposite_buckets_match_arkworks() {
-<<<<<<< HEAD
         exceptional_buckets::<g1::Config>();
         exceptional_buckets::<g2::Config>();
     }
 
     fn widths<P: SWCurveConfig<ScalarField = Fr>>() {
         let g = Projective::<P>::generator();
-=======
-        exceptional_buckets::<G1>();
-        exceptional_buckets::<G2>();
-    }
-
-    fn widths<G: CurveGroup<ScalarField = Fr>>() {
-        let g = G::generator();
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         let p = g.into_affine();
         for width in 4..=15 {
             // Exercise the real selector with exactly this many nonzero
@@ -486,7 +379,6 @@ mod tests {
             r[1] = Fr::from(2).pow([(240 / width * width) as u64]) - Fr::ONE;
             r[n - 1] = Fr::from(u128::MAX);
             let net: Fr = r.chunks_exact(2).map(|pair| pair[0] - pair[1]).sum();
-<<<<<<< HEAD
             bases.extend([p, Affine::<P>::zero()]);
             r.extend([Fr::ZERO, Fr::ONE]);
             let actual = checked::<P>(&bases, &r).unwrap();
@@ -496,19 +388,11 @@ mod tests {
                 Projective::<P>::msm(&bases, &r).unwrap(),
                 "width {width}"
             );
-=======
-            bases.extend([p, G::Affine::zero()]);
-            r.extend([Fr::ZERO, Fr::ONE]);
-            let actual = checked::<G>(&bases, &r).unwrap();
-            assert_eq!(actual, g * net, "signed sum at width {width}");
-            assert_eq!(actual, G::msm(&bases, &r).unwrap(), "width {width}");
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         }
     }
 
     #[test]
     fn every_validation_width_matches_arkworks() {
-<<<<<<< HEAD
         widths::<g1::Config>();
         widths::<g2::Config>();
     }
@@ -642,9 +526,5 @@ mod tests {
                 exercise_batches::<g1::Config>();
                 exercise_batches::<g2::Config>();
             });
-=======
-        widths::<G1>();
-        widths::<G2>();
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
     }
 }

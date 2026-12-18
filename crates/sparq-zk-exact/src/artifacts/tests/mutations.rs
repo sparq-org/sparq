@@ -31,7 +31,6 @@ fn public_body() -> Artifact {
     }
 }
 
-<<<<<<< HEAD
 #[test]
 fn cold_pin_mismatch_stops_before_point_decoding() {
     let query = "ASK { ?s <urn:payments:amount> ?v }";
@@ -64,7 +63,7 @@ fn cold_pin_mismatch_stops_before_point_decoding() {
         bytes[i] ^= 1;
     }
     assert_eq!(decode::BODY_DECODES.get(), 0);
-    assert!(cache.0.is_empty());
+    assert!(cache.entries.is_empty());
 
     // Malformed program errors still take precedence over a stale pin.
     bytes[7] = b'!';
@@ -109,11 +108,9 @@ fn matching_pin_still_requires_the_complete_body_and_local_shape() {
     let malformed = Sha256::digest(&bytes[7..end]).into();
     assert!(matches!(cache.prefetch(malformed, &bytes), Err(Error::Key)));
     assert_eq!(decode::BODY_DECODES.get(), 4);
-    assert!(cache.0.is_empty());
+    assert!(cache.entries.is_empty());
 }
 
-=======
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 fn edits(original: &[u8], changed: &[u8]) -> Vec<(usize, u8)> {
     original
         .iter()

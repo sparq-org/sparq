@@ -186,11 +186,6 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Native exact proofs and key validation
-<<<<<<< HEAD
-        run: cargo test --locked -p sparq-zk-exact -- --test-threads=2
-      - name: Exact JSON fixtures with insertion-ordered maps
-        run: cargo test --locked -p sparq-zk-exact --lib --features serde_json/preserve_order -- canonical_json_ profile_screen_precedes_setup --test-threads=2
-=======
         if: matrix.group != 'routing'
         shell: bash
         run: |
@@ -231,7 +226,12 @@ jobs:
           fi
           grep -F "EXACT_PROVER does not match the running executable ($EXPECTED)" mismatch.log
           if grep -q '^SPARQ-BENCH-RESULT ' mismatch.log; then exit 1; fi
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
+      - name: Verify default and insertion-ordered proofs across builds
+        if: matrix.group == 'routing' && matrix.backend == 'portable'
+        run: bash scripts/tests/test_exact_json.sh
+      - name: Exact JSON fixtures with insertion-ordered maps
+        if: matrix.group == 'other' && matrix.backend == 'portable'
+        run: cargo test --locked -p sparq-zk-exact --lib --features serde_json/preserve_order -- canonical_json_ profile_screen_precedes_setup --test-threads=2
 
   test-backing:
     name: storage backing (${{ matrix.backing }})

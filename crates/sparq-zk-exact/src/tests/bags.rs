@@ -668,8 +668,8 @@ fn exchange_and_layout() {
         r.verification_key = owner.digest();
         let mut cache = HolderCache::default();
         let bytes = setup.encode();
-<<<<<<< HEAD
-=======
+        let stored = StoredRequest::create(r.clone(), &owner, [9; 32]).unwrap();
+        StoredRequest::check_profile(stored.bytes()).unwrap();
         let key = cache.prefetch(owner.digest(), &bytes).unwrap();
         if q == C {
             // Equivalent source text permits a second canonical artifact
@@ -691,10 +691,6 @@ fn exchange_and_layout() {
             assert!(cache.evict(pin));
             assert_eq!(cache.retained_bytes(), 0);
         }
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
-        let stored = StoredRequest::create(r.clone(), &owner, [9; 32]).unwrap();
-        StoredRequest::check_profile(stored.bytes()).unwrap();
-        let key = cache.prefetch(owner.digest(), &bytes).unwrap();
         let local = StoredRequest::read(stored.bytes(), r.issuers.clone(), &key).unwrap();
         let store = Once(Default::default());
         let mut layouts = vec![];
@@ -729,6 +725,13 @@ fn exchange_and_layout() {
                     .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
                     .unwrap();
                 owner.verify(&r, &e).unwrap();
+                if q == C {
+                    use sha2::{Digest as _, Sha256};
+                    let pin = Sha256::digest(&bytes).into();
+                    let restored = VerifierKey::register_own(&bytes, pin).unwrap();
+                    assert_eq!(restored.digest(), owner.digest());
+                    restored.verify(&r, &e).unwrap();
+                }
                 for offset in [0, 32, 96] {
                     let mut altered = e.clone();
                     altered.proof[offset] ^= 1;

@@ -220,17 +220,11 @@ slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean va
 an issuer-certified collection or an agreed dataset. Include a credential
 count in the query if the verifier needs to see it.
 
-<<<<<<< HEAD
 Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v12` for ordered constraint factors on all exact shapes, including age and linkable answers. Regenerate setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
 The setup header omits the compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`, which rejects earlier profiles before download and validates the key. `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.
 Local matrix validation checks the actual order. For stored requests call `StoredRequest::check_profile(bytes)?` before setup retrieval or `HolderCache::prefetch`. It checks the size limit, exact compact JSON round trip, `QueryRequest` type and a single exact proof method with the current profile. Duplicate members fail this check. Use compact JSON with object keys recursively sorted in Rust string order, including inside arrays. In other languages compare Unicode code points. UTF-16 code unit sorting as used in JCS can give a different order for supplementary characters. The profile screen follows the active JSON number backend. Only the full reader checks the typed request. Keep array order and duplicates in result rows. This rule also covers RDF JSON parameters, SELECT statement inputs and presentations, even with `serde_json/preserve_order`. Recreate any insertion-ordered requests with `StoredRequest::create` and produce fresh presentations. Reordering an old request by hand can leave a stale digest. After approval, always use `read` or `read_pinned` on the same bytes. `ReleaseSlot::receive` already screens incoming requests. Direct `prove_many` timing can reveal cache reuse.
 On a cache miss, `HolderCache::prefetch` checks the supplied verifier pin against the compressed verifier key after parsing the setup header and before decoding points. A mismatch returns `Error::Key`. A match still requires full decoding, a pin check on the decoded key and local validation. The cache lookup and `VerifierKey::register_own` use the digest of the entire setup.
 
-For the experimental `exact-g16` row, generate the verifier's own `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call `HolderCache::prefetch` with the requested VK digest and encoded setup before accessing the wallet. Fetch unconditionally, including on cache hits.
-The default `fast-prover` feature uses the portable holder. Disable default features on
-`sparq-zk-exact` for stock arkworks. Check `sparq_zk_exact::PROVER` or the routing row's
-`prover` field (`portable` or `arkworks`). Both are [variable-time](../../crates/sparq-zk-exact/README.md#holder-prover-and-timing).
-=======
 For the experimental `exact-g16` row, generate the verifier's own
 `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call
 `HolderCache::prefetch` with the requested VK digest and encoded setup before
@@ -238,7 +232,6 @@ accessing the wallet. Fetch unconditionally, including on cache hits.
 The adapter forwards its default `fast-prover` feature to `sparq-zk-exact`. [Run either backend](references/exact-prover.md) with defaults for portable Rust or `--no-default-features` for stock arkworks.
 Check `sparq_zk_exact::PROVER` and the routing row's `prover` field (`portable` or `arkworks`). Both are [variable-time](../../crates/sparq-zk-exact/README.md#holder-prover-and-timing).
 Both use the same setup decoder and key checks. Local approval and registration report inconsistent key vector lengths as `Error::Key` and consistent dimensions that disagree with the local template as `Error::Plan`.
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 Use `ExactG16::new(owner, approved, origin, select, consent)?` with an independently
 authenticated peer origin. At wallet import push the result of
 `sparq_zk_exact::Imported::import(&credential)?` into `Wallet::columns`.
@@ -345,18 +338,12 @@ The holder recompiles this query and compares the actual request's algebra,
 page selection, variable wiring and bounds with the validated template.
 A new challenge, policy values or different scalar constants can reuse
 a key if the shape matches. Never select a plan from wallet contents.
-<<<<<<< HEAD
-`HolderCache::with_capacity(n)` retains the `n` most recently used valid
-artifacts by full digest. The default is eight. Zero disables retention.
+Use [`HolderCache::with_limits(n, bytes)`](references/exact-prover.md#holder-memory) for a count and byte budget. The defaults are eight artifacts and one GiB of tables.
+`ReleaseSlot::receive_with_cache` permits reuse in one trust context after fetching the complete artifact. Use `receive` for isolated requests.
 `evict(pin)` removes all matching entries and leaves existing handles valid.
 After admission, matching the last query text, result limit, full template inputs and digest reuses only the matrix comparison. This includes a fresh challenge on a query different from the artifact.
 On a miss, budget for rehashing the approved matrices if the synthesis inputs match the artifact or compiling the incoming program afresh otherwise. The digest check precedes wallet selection.
-=======
-Use [`HolderCache::with_limits(n, bytes)`](references/exact-prover.md#holder-memory) for a count and byte budget. The defaults are eight artifacts and one GiB of tables.
-`ReleaseSlot::receive_with_cache` permits reuse in one trust context after fetching the complete artifact. Use `receive` for isolated requests.
-The holder independently compiles the request, compares the matrix digest
-with the approval and checks every constraint before producing the proof.
->>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
+The holder checks every constraint before producing the proof.
 
 For a single licence with a linked birth date, call
 `request.subject_age("2009-05-23", validity_ms, accepted_digests)?`.
@@ -402,9 +389,13 @@ per key bit in `comparison_bits`, including repeated orders, cuts and aggregate 
 early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source
 bytes. The holder applies the local matrix checks or reuses the validated comparison as described above.
-Budget for temporary memory beyond the serialized cap. On fresh compilation,
-holder approval and owner registration check the decoded key dimensions
-before expanding symbolic rows unless instance outlining can change them.
+Budget for temporary memory beyond the serialized cap. For dynamic templates,
+holder approval and owner registration synthesize the full symbolic circuit
+under the plan limits even for a small key. They check dimensions before
+expanding symbolic rows unless instance outlining can change the counts.
+The fixed age template builds its matrix once per process on first use,
+before the dimension check. The A query length must equal the variable count
+and the H query length plus one must equal the evaluation domain size.
 Matching dimensions still require full validation against local matrices.
 Ordered rows use query keys then the projected tie keys below.
 Unordered bags use RDF spelling and result-local blank labels.
