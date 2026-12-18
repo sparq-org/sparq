@@ -358,12 +358,16 @@ fn arm_estimate(
     expanding.nth(1).is_none().then_some(candidate.rows)
 }
 
-/// Check the live predicate range, including pending updates. A compact
-/// index may lack the requested order, in which case assume fan-out.
 fn unique_on(graph: &Graph, p: &Prepared, pos: usize) -> bool {
+    let mut last = None;
+    all_keys(graph, p, pos, |id| last.replace(id) != Some(id))
+}
+
+/// Check a sorted column of a live predicate range, including pending
+/// updates. A compact index may lack the requested order.
+fn all_keys(graph: &Graph, p: &Prepared, pos: usize, mut accept: impl FnMut(Id) -> bool) -> bool {
     #[cfg(test)]
     eqjoin::observe_scan(p.id_pat);
-    let mut last = None;
     graph
         .store()
         .scan_batches(&p.id_pat, Some(pos), |scan| {
@@ -371,7 +375,7 @@ fn unique_on(graph: &Graph, p: &Prepared, pos: usize) -> bool {
                 return ControlFlow::Break(());
             }
             for rows in scan.rows.chunks(4096) {
-                if budget::exhausted(0) || rows.iter().any(|r| last.replace(r[1]) == Some(r[1])) {
+                if budget::exhausted(0) || !rows.iter().all(|r| accept(r[1])) {
                     return ControlFlow::Break(());
                 }
             }
@@ -391,20 +395,31 @@ fn restrict_edge(
     filters: &[Expression],
     original: &PairPlan<'_>,
 ) -> Result<Option<Vec<Row>>, String> {
-    // A sole equality may connect a disconnected arm to an endpoint. ID
-    // membership implements value equality only after proving both columns
-    // are plain strings in this graph. Other terms use the general value join.
+    // A single predicate range must cover both equality keys. Subjects
+    // cannot be strings, and different predicates need independent checks.
     let alias = match filters {
         [] => None,
         [expr] => {
             let Some((a, b)) = eqjoin::as_var_eq(expr) else {
                 return Ok(None);
             };
-            match (vars.contains(a), vars.contains(b)) {
-                (true, false) => Some((a, b)),
-                (false, true) => Some((b, a)),
+            let (target, hidden) = match (vars.contains(a), vars.contains(b)) {
+                (true, false) => (a, b),
+                (false, true) => (b, a),
                 _ => return Ok(None),
+            };
+            if !term_pattern_has_var(&edge.object, target)
+                || rest.iter().any(|p| {
+                    term_pattern_has_var(&p.subject, target)
+                        || term_pattern_has_var(&p.subject, hidden)
+                })
+                || !rest.iter().any(|p| {
+                    p.predicate == edge.predicate && term_pattern_has_var(&p.object, hidden)
+                })
+            {
+                return Ok(None);
             }
+            Some((target, hidden))
         }
         _ => return Ok(None),
     };
@@ -419,14 +434,12 @@ fn restrict_edge(
         groups[label].push(tp);
     }
     let mut arms = Vec::new();
-    let mut used_alias = false;
     for group in groups {
         let bound = collect_vars(&group);
         let (col, key) = if let Some((target, hidden)) = alias.filter(|(_, v)| bound.contains(v)) {
             if vars.iter().any(|v| bound.contains(v)) {
                 return Ok(None);
             }
-            used_alias = true;
             (usize::from(target == &vars[1]), hidden)
         } else {
             let col = match (bound.contains(&vars[0]), bound.contains(&vars[1])) {
@@ -442,7 +455,15 @@ fn restrict_edge(
         }
         arms.push((plan[goo_seed(&plan)].est, group, plan, col, key));
     }
-    if alias.is_some() && !used_alias {
+    // Rule out non-string ranges before materialising any arm. Never
+    // scan a whole column just to qualify a potential indexed probe.
+    let p = &edge_plan[0];
+    if alias.is_some()
+        && (p.prefer_bind(original.seed_rows)
+            || !all_keys(graph, p, 2, |id| {
+                graph.dict().plain_string_value(id).is_some()
+            }))
+    {
         return Ok(None);
     }
 
@@ -452,7 +473,6 @@ fn restrict_edge(
     arms.sort_by_key(|(seed, _, _, _, key)| (!vars.contains(key), *seed));
     let mut allowed: [Option<FxHashSet<Id>>; 2] = [None, None];
     let mut equality = None;
-    let p = &edge_plan[0];
     for (_, group, plan, col, key) in arms {
         // Leave a chain of selective probes to the ordinary planner.
         // Check before even scanning a range to establish uniqueness.
@@ -1290,7 +1310,7 @@ mod tests {
         use std::fmt::Write;
         let mut data = String::from(
             r#"@prefix : <urn:test:> .
-               :x :badge "A" . :org1 :name "A" . :org2 :name "B" ."#,
+               :x :badge "A" . :org1 :name "A" ."#,
         );
         for i in 0..8193 {
             writeln!(data, ":p{i} :member :org{i} .").unwrap();
@@ -1298,18 +1318,22 @@ mod tests {
         let q = "SELECT DISTINCT ?x ?n WHERE {
             ?x :badge ?n . ?p :member ?org . ?org :name ?v . FILTER(?n = ?v)
         }";
+        let same = q.replace(":badge", ":name");
         // Without PSO the name relation cannot prove subject uniqueness.
         // A second name also forces fallback, even with that index.
         let pso = sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso);
-        for (extra, fires) in [
-            ("", false),
-            (r#":y :badge "Y" ."#, pso),
-            (r#":org1 :name "C" ."#, false),
+        for (extra, fires, names) in [
+            ("", false, 1),
+            (r#":y :badge "Y" . :org2 :name "B" ."#, pso, 2),
+            (r#":org1 :name "C" ."#, false, 3),
         ] {
             data.push_str(extra);
             for load in [Graph::load_str, Graph::load_str_compressed] {
                 let graph = load(&data, "turtle").unwrap();
-                check_probe(&graph, q, "member", fires, 1);
+                // Both the different-predicate fallback and the eligible
+                // same-predicate split must preserve the membership probe.
+                check_probe(&graph, q, "member", false, 1);
+                check_probe(&graph, &same, "member", fires, names);
             }
         }
     }
@@ -1647,6 +1671,55 @@ mod tests {
                 ?l :type :one ; :p ?who . ?who :name ?name . ?r :type :two . {join} }}"
             );
             assert_eq!(compare(&q, count != 0, QueryBudget::unlimited()), count);
+        }
+    }
+
+    #[test]
+    fn membership_declines_other_equality_keys_before_scanning_arms() {
+        let graph = Graph::load_str(
+            r#"@prefix : <urn:test:> .
+               :a :name "Ana" ; :uid 1 ; :status :active ; :region :west .
+               :b :name "Bob" ; :uid 2 ; :status :active ; :region :west .
+               :r :manager :a ; :number 1.0 . :t :manager :b ."#,
+            "turtle",
+        )
+        .unwrap();
+        for (edge, other, restricted, filter, expected) in [
+            (":uid ?v", "?r :number ?id", "?s", "?v = ?id", 1),
+            (":name ?v", "?r :manager ?id", "?s", "?s = ?id", 2),
+            (":name ?v", "?r :name ?id", "?r", "?s = ?id", 0),
+            (":name ?v", "?id :name ?other", "?s", "?id = ?v", 0),
+            (":manager ?v", "?r :manager ?id", "?id", "?id = ?v", 2),
+        ] {
+            let q = format!(
+                "SELECT DISTINCT ?s ?v WHERE {{
+                    ?s {edge} . {other} . {restricted} :status :active ; :region :west .
+                    FILTER({filter})
+                }}"
+            );
+            let (rows, scans) = compare_with_scans(&graph, &q, false, QueryBudget::unlimited());
+            assert_eq!(rows, expected, "{q}");
+            assert_eq!(scans.len(), 4, "{q}: {scans:?}");
+        }
+    }
+
+    #[test]
+    fn membership_checks_the_live_string_range_before_scanning_arms() {
+        let q = "SELECT DISTINCT ?s ?v WHERE {
+            ?s :name ?v ; :tag :on . ?r :name ?id FILTER(?id = ?v)
+        }";
+        for load in [Graph::load_str, Graph::load_str_compressed] {
+            let mut graph = load(DATA, "turtle").unwrap();
+            assert_eq!(compare_graph(&graph, q, true, QueryBudget::unlimited()), 5);
+            crate::update_in_place(
+                &mut graph,
+                "PREFIX : <urn:test:> INSERT DATA { :other :name 42 }",
+            )
+            .unwrap();
+            let (rows, scans) = compare_with_scans(&graph, q, false, QueryBudget::unlimited());
+            assert_eq!(rows, 5);
+            // One live range check plus the ordinary plan's three scans.
+            assert_eq!(scans.len(), 4, "{scans:?}");
         }
     }
 

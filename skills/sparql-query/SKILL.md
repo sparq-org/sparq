@@ -1211,7 +1211,11 @@ SPARQL Update `USING` identity behavior.
 - With **`value-join`** enabled, an unordered, unsliced `SELECT DISTINCT` can also
   avoid materialising hidden join witnesses. When a triple binds both projected variables,
   independent groups constraining one endpoint act as membership tests. A single equality
-  to a disconnected group can use this plan when both keys are plain strings.
+  to a disconnected group can use this plan when both keys occur as objects of the
+  same predicate and neither occurs as a subject. Before evaluating the groups,
+  the executor checks that every object of that predicate is a plain string
+  in the current graph. It skips this check and uses the ordinary join if the
+  projected triple favors an indexed probe from the smallest input.
   The executor evaluates endpoint restrictions starting with the smallest index range.
   It uses the surviving keys to choose between probing the projected triple and
   scanning it. A chain of selective probes stays with the ordinary planner.
