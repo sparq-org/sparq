@@ -500,15 +500,18 @@ fn radix_sort_rows_by_col0(v: &mut Vec<[Id; 3]>) {
     }
 }
 
+// Bound Rayon's split depth for both radix passes and remaps, even when
+// work is stolen in a wide pool. Each chunk also needs its own bucket tables.
+#[cfg(feature = "parallel")]
+const PERM_CHUNKS: usize = 4;
+
 /// Keep small inputs and narrow pools on the existing wave-parallel build.
-/// Splitting a pass needs a histogram and a set of bucket cursors per chunk.
 #[cfg(feature = "parallel")]
 fn radix_chunk_len(rows: usize) -> Option<usize> {
-    if rows < 256 * 1024 {
+    if rows < 256 * 1024 || rayon::current_num_threads() < PERM_CHUNKS {
         return None;
     }
-    let threads = rayon::current_num_threads();
-    (threads >= 4).then(|| rows.div_ceil(threads).max(32 * 1024))
+    Some(rows.div_ceil(PERM_CHUNKS))
 }
 
 #[cfg(feature = "parallel")]
@@ -719,7 +722,7 @@ impl TripleStore {
     /// bandwidth is not the binding constraint.
     ///
     /// For the wave schedule, parallelism depends on how many independent
-    /// permutations are available. The large build can use the whole pool
+    /// permutations are available. The large build can split work into chunks
     /// even for the initial SPO sort, so the following trade-offs between
     /// wave scheduling and concurrent-N apply only to the original schedule:
     ///
@@ -810,9 +813,8 @@ impl TripleStore {
                 let mut rows = perms[src as usize]
                     .as_slice()
                     .par_iter()
-                    // Bound recursive splits when a worker steals a remap.
-                    // Allow a half chunk since Rayon divides ranges in two.
-                    .with_min_len(len / 2)
+                    // Rayon halves ranges, so round down to allow uneven quarters.
+                    .with_min_len(n / PERM_CHUNKS)
                     .map(Self::derive_mapping(src, dst))
                     .collect();
                 parallel_radix_sort(&mut rows, &mut scratch, 1, len);
@@ -1841,25 +1843,32 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn large_build_on_small_worker_stacks() {
+        check_concurrent_builds(4, 262_147);
+        check_concurrent_builds(22, 750_001);
+    }
+
+    #[cfg(feature = "parallel")]
+    fn check_concurrent_builds(workers: usize, n: Id) {
         // Unoptimized Rayon iterator frames need more room.
         let stack_kib = if cfg!(debug_assertions) { 48 } else { 24 };
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
+            .num_threads(workers)
             .stack_size(stack_kib * 1024)
             .build()
             .unwrap();
-        let n = 262_147;
         let triples: Vec<_> = (0..n).rev().map(|i| [i, i % 7, i % 257]).collect();
         let store = pool.install(|| {
+            PARALLEL_RADIX_SORTS.set(0);
             REQUIRE_RADIX_HELPER.set(true);
             let store = TripleStore::from_triples(triples.clone());
             REQUIRE_RADIX_HELPER.set(false);
+            assert_eq!(PARALLEL_RADIX_SORTS.get(), BUILT.len());
             store
         });
         assert_eq!(store.len(), n as usize);
         assert!(store.contains([0, 0, 0]));
 
-        // Queue more independent builds than workers. A worker waiting for
+        // Queue independent builds together. A worker waiting for
         // a stolen chunk can pick up another caller's build on the same stack.
         let callers = 8;
         let start = std::sync::Barrier::new(callers);
