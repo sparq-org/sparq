@@ -256,6 +256,7 @@ pub(super) fn try_eq_component_join(
             local,
             &component.patterns,
             component.filters,
+            None,
         )?));
     }
 

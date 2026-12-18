@@ -400,7 +400,7 @@ pub(super) fn eval_bgp_dp(
     prepared: &[Prepared],
     pat_filters: &[Option<(usize, ScanCmp)>],
     cfg: crate::dp::DpConfig,
-    plain_select: bool,
+    output: BgpOutput,
 ) -> Option<Result<Bindings, String>> {
     let n = prepared.len();
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
@@ -434,7 +434,7 @@ pub(super) fn eval_bgp_dp(
     // A variable present in k leaves crosses exactly k - 1 splits of
     // any binary tree. A connected DP tree has n - 1 splits, each sharing
     // at least one variable. Equality rules out every multi-key split.
-    let single_key = plain_select
+    let single_key = matches!(output, BgpOutput::PlainSelect)
         && var_pats.iter().map(|m| m.count_ones() as usize - 1).sum::<usize>() == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
@@ -443,7 +443,17 @@ pub(super) fn eval_bgp_dp(
     if single_key {
         Some(eval_plain_tree(graph, prepared, &tree))
     } else {
-        Some(Ok(eval_join_tree(graph, prepared, &tree, pat_filters)))
+        let projection = match output {
+            BgpOutput::General(vars) => vars,
+            BgpOutput::PlainSelect => None,
+        };
+        Some(Ok(eval_join_tree(
+            graph,
+            prepared,
+            &tree,
+            pat_filters,
+            projection,
+        )))
     }
 }
 
@@ -583,6 +593,7 @@ pub(super) fn eval_join_tree(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     pat_filters: &[Option<(usize, ScanCmp)>],
+    projection: Option<&[Variable]>,
 ) -> Bindings {
     match tree {
         crate::dp::JoinTree::Leaf(i) => {
@@ -601,8 +612,11 @@ pub(super) fn eval_join_tree(
         crate::dp::JoinTree::Join(l, r) => {
             #[cfg(test)]
             bind_join_run_grouping::observe_dp_join(false);
-            let left = eval_join_tree(graph, prepared, l, pat_filters);
-            let right = eval_join_tree(graph, prepared, r, pat_filters);
+            let left = eval_join_tree(graph, prepared, l, pat_filters, None);
+            let right = eval_join_tree(graph, prepared, r, pat_filters, None);
+            if let Some(vars) = projection {
+                return join_projected(left, right, vars);
+            }
             join_bindings(left, right)
         }
     }

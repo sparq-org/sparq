@@ -49,9 +49,12 @@ pub(super) fn try_join(
 /// so the same indexed plans as a plain SELECT are available with a deadline.
 fn arm_rows(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
     budget::check(0)?;
-    let rows = eval_flat_binary_inner::<false>(graph, patterns, &[], &[], None, None, true)?;
+    #[cfg(feature = "dp-planner")]
+    let rows = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect)?;
+    #[cfg(not(feature = "dp-planner"))]
+    let rows = eval_bgp(graph, patterns)?;
     budget::check(0)?;
-    Ok(rows.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
+    Ok(rows)
 }
 
 /// A OPTIONAL { B OPTIONAL { C } FILTER(!BOUND(c)) } FILTER(!BOUND(b))

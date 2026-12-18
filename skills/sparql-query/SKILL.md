@@ -318,7 +318,9 @@ Extension functions (SPARQL 17.6) and dataset views:
   "Local SERVICE handlers" below.
 - `DatasetView { base: &Graph, named: Arc<FxHashSet<Term>>, default: DefaultGraphMode }`;
   `query_view` / `ask_view` / `count_view` / `query_json_view` (+ `_with_budget`), or
-  `with_view(&v, || …)`.
+  `with_view(&v, || …)`. Call `sparq_engine::view_empties_default_graph()` to check
+  whether the current scope applies `DefaultGraphMode::Empty`. It returns false
+  without a view, under `StoreDefault` and inside a named `GRAPH` pattern.
 - *(opt-in `window-functions`)* `CustomAggregateRegistry::new()` + `.register(iri, |members:
   &[Option<Term>]| -> Result<Option<Term>, String>)`; `query_with_aggregates(&Graph, &str, &reg)`
   (+ `_and_budget`) parses+installs, `with_aggregates(&reg, || …)` scopes it. Window functions:
