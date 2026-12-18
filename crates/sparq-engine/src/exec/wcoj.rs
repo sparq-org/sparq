@@ -576,40 +576,31 @@ fn try_indexed_probe(
     probe: &[Row],
     keys: &sjoin::JoinKeys,
     tables: &[sjoin::JoinTable],
-    snap: &EngineSnapshot,
 ) -> Option<Vec<Row>> {
     use rayon::prelude::*;
 
-    // A posting descriptor costs about as much as an inline row. Keep
-    // the existing probe when too few build rows share each key to pay
-    // for it, or when the working set is capped.
-    let distinct = tables.iter().map(|t| t.len()).sum::<usize>();
-    if snap.0.working_set_limited()
-        || rayon::current_num_threads() == 1
-        || distinct == 0
-        || build.len() / 2 < distinct
-    {
+    // Collecting matches and filling rows require separate Rayon submissions.
+    // Keep the single-submission probe for every active budget.
+    if budget::active() || rayon::current_num_threads() == 1 {
         return None;
     }
+    // A posting descriptor costs about as much as an inline row. Only
+    // allocate it when enough build rows share each key to pay for it.
+    let distinct = tables.iter().map(|t| t.len()).sum::<usize>();
+    if distinct == 0 || build.len() / 4 < distinct {
+        return None;
+    }
+    #[cfg(test)]
+    indexed_probe_tests::INDEXED_PROBES.set(indexed_probe_tests::INDEXED_PROBES.get() + 1);
     // The parallel collector preserves probe order. Each nonempty posting
     // occupies one contiguous range, with its indices already in build order.
-    let runs = probe
+    let mut runs: Vec<_> = probe
         .par_iter()
         .filter_map(|row| {
-            if let Some(cause) = snap.0.why(0) {
-                return Some(Err(cause));
-            }
             let matches = sjoin::probe_matches(row, keys, tables);
-            (!matches.is_empty()).then_some(Ok((0, row, matches)))
+            (!matches.is_empty()).then_some((0, row, matches))
         })
-        .collect::<Result<Vec<_>, _>>();
-    let mut runs = match runs {
-        Ok(runs) => runs,
-        Err(cause) => {
-            budget::record_worker_failure(cause);
-            return Some(Vec::new());
-        }
-    };
+        .collect();
     let mut total = 0usize;
     for (end, _, matches) in &mut runs {
         total = total.checked_add(matches.len())?;
@@ -617,35 +608,24 @@ fn try_indexed_probe(
     }
 
     let mut rows = Vec::new();
-    if budget::exhausted(0) {
-        return Some(rows);
-    }
     rows.try_reserve_exact(total).ok()?;
-    // Bound work between cancellation checks even if one posting is huge.
-    const BATCH: usize = 1 << 20;
-    for start in (0..total).step_by(BATCH) {
-        if budget::exhausted(start) {
-            break;
-        }
-        let end = (start + BATCH).min(total);
-        rows.par_extend((start..end).into_par_iter().with_min_len(1024).map_init(
-            || (0, 0),
-            |(next, run), i| {
-                // Seek once when a worker starts inside a posting, then
-                // advance linearly as it fills consecutive output slots.
-                if i != *next {
-                    *run = runs.partition_point(|&(end, _, _)| end <= i);
-                }
-                let (end, prow, matches) = runs[*run];
-                *next = i + 1;
-                if *next == end {
-                    *run += 1;
-                }
-                let bi = matches[matches.len() - (end - i)];
-                sjoin::merge_rows(&build[bi], prow, &[], &keys.right_only)
-            },
-        ));
-    }
+    rows.par_extend((0..total).into_par_iter().with_min_len(1024).map_init(
+        || (0, 0),
+        |(next, run), i| {
+            // Seek once when a worker starts inside a posting, then
+            // advance linearly as it fills consecutive output slots.
+            if i != *next {
+                *run = runs.partition_point(|&(end, _, _)| end <= i);
+            }
+            let (end, prow, matches) = runs[*run];
+            *next = i + 1;
+            if *next == end {
+                *run += 1;
+            }
+            let bi = matches[matches.len() - (end - i)];
+            sjoin::merge_rows(&build[bi], prow, &[], &keys.right_only)
+        },
+    ));
     Some(rows)
 }
 
@@ -674,11 +654,13 @@ pub(super) fn hash_join(left: Bindings, right: Bindings) -> Bindings {
 
 // Borrow rows so the capped caller can reuse its RHS without cloning it.
 pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
+    // Build the hash table on the smaller side.
     let (build, probe) = if left.rows.len() <= right.rows.len() {
         (left, right)
     } else {
         (right, left)
     };
+    // Shared vars relative to (build, probe).
     let shared: Vec<(usize, usize)> = build
         .vars
         .iter()
@@ -696,6 +678,9 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
             i
         })
         .collect();
+    // The join column layout for the shared substrate kernel: `key_cols` are the (build, probe)
+    // shared-variable index pairs (the equi-join key); the probe-only columns are appended after
+    // the build row. Both probe paths share the substrate lookup and row layout.
     let keys = sjoin::JoinKeys {
         key_cols: shared,
         right_only: probe_only,
@@ -705,14 +690,15 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
         .unwrap_or_else(|| vec![sjoin::build_table(&build.rows, &keys)]);
     #[cfg(not(feature = "parallel"))]
     let tables = vec![sjoin::build_table(&build.rows, &keys)];
-
+    // The probe is read-only over the (partitioned) table, so for a large probe side build the
+    // output in parallel on native.
     #[cfg(feature = "parallel")]
     if probe.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // Workers cannot see the installing thread's budget.
-        let snap = EngineSnapshot(budget::snapshot());
-        let rows = try_indexed_probe(&build.rows, &probe.rows, &keys, &tables, &snap)
-            .unwrap_or_else(|| {
+        let rows =
+            try_indexed_probe(&build.rows, &probe.rows, &keys, &tables).unwrap_or_else(|| {
+                // Workers cannot see the installing thread's budget.
+                let snap = EngineSnapshot(budget::snapshot());
                 probe
                     .rows
                     .par_iter()
@@ -948,12 +934,47 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
 mod indexed_probe_tests {
     use super::*;
     use crate::QueryBudget;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
     fn pool(threads: usize) -> rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .unwrap()
+    }
+
+    thread_local! {
+        pub(super) static INDEXED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn select_uses_indexed_probe_and_parallel_projection() {
+        let graph = Graph::load_str("", "turtle").unwrap();
+        // The product probes a repeated key. OFFSET keeps the final answer
+        // small without limiting either the probe or the projection.
+        let query = format!(
+            "SELECT ?v ?b WHERE {{
+                VALUES ?k {{ {} }} VALUES ?v {{ {} }}
+                VALUES (?k ?b) {{ (1 2) (1 3) (1 4) (1 5) }}
+            }} OFFSET 262140",
+            "1 ".repeat(256),
+            (0..256).map(|v| format!(" {v}")).collect::<String>()
+        );
+        let run = |workers| {
+            pool(workers).install(|| {
+                INDEXED_PROBES.set(0);
+                PARALLEL_PROJECTS.set(0);
+                let answer = crate::query(&graph, &query).unwrap();
+                assert_eq!(INDEXED_PROBES.get(), usize::from(workers > 1));
+                assert_eq!(PARALLEL_PROJECTS.get(), usize::from(workers > 1));
+                assert_eq!(answer.rows.len(), 4);
+                answer.rows
+            })
+        };
+        assert_eq!(run(2), run(1));
     }
 
     fn serial(
@@ -1037,6 +1058,12 @@ mod indexed_probe_tests {
             strict_numeric_capacity: true,
             ..free.clone()
         };
+        let cancellable = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        #[cfg(not(target_arch = "wasm32"))]
+        let timed = QueryBudget {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..free.clone()
+        };
         let vars = |name: &str| vec![Variable::new("k").unwrap(), Variable::new(name).unwrap()];
         for (workers, n, budget) in [
             (3, PAR_THRESHOLD - 1, &free),
@@ -1044,6 +1071,9 @@ mod indexed_probe_tests {
             (3, PAR_THRESHOLD, &rows),
             (3, PAR_THRESHOLD, &bytes),
             (3, PAR_THRESHOLD, &strict),
+            (3, PAR_THRESHOLD, &cancellable),
+            #[cfg(not(target_arch = "wasm32"))]
+            (3, PAR_THRESHOLD, &timed),
         ] {
             let build = Bindings::unsorted(
                 vars("a"),
@@ -1070,7 +1100,7 @@ mod indexed_probe_tests {
     }
 
     #[test]
-    fn ordered_matches_across_worker_and_batch_boundaries() {
+    fn ordered_matches_across_worker_boundaries() {
         pool(3).install(|| {
             // Include long postings, near misses on a composite key, repeated
             // payloads, and rows spilling their inline storage.
@@ -1102,14 +1132,7 @@ mod indexed_probe_tests {
                     sjoin::build_partitioned(&build, &keys, &parts),
                 ] {
                     let expected = serial(&build, &probe, &keys, &tables);
-                    let got = try_indexed_probe(
-                        &build,
-                        &probe,
-                        &keys,
-                        &tables,
-                        &EngineSnapshot(budget::snapshot()),
-                    )
-                    .unwrap();
+                    let got = try_indexed_probe(&build, &probe, &keys, &tables).unwrap();
                     assert_eq!(got.len(), expected.len());
                     for (actual, wanted) in got.iter().zip(&expected) {
                         assert_eq!(actual, wanted);
@@ -1120,7 +1143,7 @@ mod indexed_probe_tests {
     }
 
     #[test]
-    fn declines_low_multiplicity_single_worker_and_working_set_limits() {
+    fn declines_low_multiplicity_single_worker_and_active_budgets() {
         let key = Variable::new("k").unwrap();
         let keys = sjoin::JoinKeys {
             key_cols: vec![(0, 0)],
@@ -1140,14 +1163,25 @@ mod indexed_probe_tests {
             max_bytes: Some(1 << 24),
             ..QueryBudget::unlimited()
         };
+        let cancellable = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        #[cfg(not(target_arch = "wasm32"))]
+        let timed = QueryBudget {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..QueryBudget::unlimited()
+        };
         let free = QueryBudget::unlimited();
         for (threads, repeats, limits, eligible) in [
             (2, 4, &free, true),
             (1, 4, &free, false),
+            (2, 3, &free, false),
+            (2, 2, &free, false),
             (2, 1, &free, false),
             (2, 0, &free, false),
             (2, 4, &rows, false),
             (2, 4, &bytes, false),
+            (2, 4, &cancellable, false),
+            #[cfg(not(target_arch = "wasm32"))]
+            (2, 4, &timed, false),
         ] {
             let build = Bindings::unsorted(
                 vec![key.clone(), Variable::new("b").unwrap()],
@@ -1157,13 +1191,9 @@ mod indexed_probe_tests {
             let expected = serial(&build.rows, &probe.rows, &keys, &tables);
             pool(threads).install(|| {
                 budget::with_budget(limits, || {
-                    let snap = EngineSnapshot(budget::snapshot());
-                    assert_eq!(
-                        try_indexed_probe(&build.rows, &probe.rows, &keys, &tables, &snap)
-                            .is_some(),
-                        eligible
-                    );
+                    INDEXED_PROBES.set(0);
                     let actual = hash_join_ref(&probe, &build);
+                    assert_eq!(INDEXED_PROBES.get(), usize::from(eligible));
                     budget::check(actual.rows.len()).unwrap();
                     assert_eq!(actual.rows, expected);
                 })
@@ -1172,24 +1202,23 @@ mod indexed_probe_tests {
     }
 
     #[test]
-    fn cancelled_probe_reports_worker_failure_even_after_flag_clears() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
+    fn cancelled_probe_reports_cancellation_even_after_flag_clears() {
         let flag = Arc::new(AtomicBool::new(true));
         let limits = QueryBudget::cancelled_by(flag.clone());
-        let keys = sjoin::JoinKeys {
-            key_cols: vec![(0, 0)],
-            right_only: vec![],
+        let input = |n| {
+            Bindings::unsorted(
+                vec![Variable::new("k").unwrap()],
+                vec![Row::from_slice(&[1]); n],
+            )
         };
-        let rows = vec![Row::from_slice(&[1]); 4];
-        let tables = [sjoin::build_table(&rows, &keys)];
+        let build = input(4);
+        let probe = input(PAR_THRESHOLD);
         pool(2).install(|| {
             budget::with_budget(&limits, || {
-                let snap = EngineSnapshot(budget::snapshot());
-                let out = try_indexed_probe(&rows, &rows, &keys, &tables, &snap).unwrap();
-                assert!(out.is_empty());
+                INDEXED_PROBES.set(0);
+                let out = hash_join_ref(&build, &probe);
+                assert_eq!(INDEXED_PROBES.get(), 0);
+                assert!(out.rows.is_empty());
                 flag.store(false, Ordering::Relaxed);
                 assert_eq!(
                     budget::check(0).unwrap_err(),

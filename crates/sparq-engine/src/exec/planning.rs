@@ -424,7 +424,13 @@ pub(super) fn eval_bgp_dp(
             BgpOutput::General(vars) => vars,
             BgpOutput::PlainSelect => None,
         };
-        Some(Ok(eval_join_tree(graph, prepared, &tree, pat_filters, projection)))
+        Some(Ok(eval_join_tree(
+            graph,
+            prepared,
+            &tree,
+            pat_filters,
+            projection,
+        )))
     }
 }
 

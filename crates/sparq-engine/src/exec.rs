@@ -639,8 +639,7 @@ pub(crate) use self::wcoj::*;
 // fallbacks and the hash-join build/probe call them under these private aliases, so every
 // existing `Bindings`-side call site is unchanged.
 use sjoin::{any_unbound, compatible, merge_rows};
-// Only parallel builds partition rows. Hash joins use the probe's routing
-// hash, while DISTINCT shares the partition count and chooses its own bits.
+// The parallel build routes rows to the same partitions as the probe.
 #[cfg(feature = "parallel")]
 use sjoin::{key_hash, JOIN_PARTS};
 /// Bag equivalence, physical scan counts, and real-query reachability for bind joins.

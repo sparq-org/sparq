@@ -816,6 +816,21 @@ pub fn with_view<T>(v: &DatasetView, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether the current scope applies a dataset view's empty default graph.
+/// This follows [`with_view`] on the calling thread and returns false in a
+/// named `GRAPH` scope. It does not inspect the store's contents.
+///
+/// ```
+/// use sparq_engine::{DatasetView, DefaultGraphMode, view_empties_default_graph, with_view};
+/// let data = sparq_core::Graph::new();
+/// let view = DatasetView { base: &data, named: Default::default(), default: DefaultGraphMode::Empty };
+/// assert!(with_view(&view, view_empties_default_graph));
+/// assert!(!view_empties_default_graph());
+/// ```
+pub fn view_empties_default_graph() -> bool {
+    exec::view::default_is_empty()
+}
+
 /// [`query`] restricted to a [`DatasetView`]: `GRAPH` only sees the view's
 /// named graphs and the default graph follows the view's mode.
 pub fn query_view(v: &DatasetView, sparql: &str) -> Result<QueryResult, String> {
@@ -1419,13 +1434,13 @@ pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &Query
 }
 
 /// Streams the SPARQL-JSON serialisation of a SELECT (or ASK) result, invoking `sink` for
-/// each output chunk in order. The chunks concatenate to the same bytes as
-/// [`query_json_chunks_with_budget`].
+/// each serialised chunk **as it is produced** rather than materialising the whole
+/// `Vec<String>` first ([`query_json_chunks_with_budget`]).
 ///
 /// [OPUS-4.8] (sq-7d3dj.34.2) This is the TTFB-streaming entry point: the server sinks each
-/// chunk straight onto the HTTP socket. The serial path can flush early solutions during
-/// serialisation and the single-pattern scan can flush during the scan. Parallel encoding
-/// finishes before the first flush. The concatenation of the chunks handed to `sink` is
+/// chunk straight onto the HTTP socket, so the results header + early solutions are written
+/// before the whole result is serialised — and, for the single-pattern scan fast path,
+/// before the scan even finishes. The concatenation of the chunks handed to `sink` is
 /// **byte-identical** to [`query_json_with_budget`] for the same query and budget.
 ///
 /// `sink` returns [`std::ops::ControlFlow::Break`] to stop early (the consumer went away —
@@ -3533,7 +3548,8 @@ mod tests {
     /// pre-serialize gate has passed and while the body is still being produced — exactly
     /// the mid-serialize window a deadline falls into, and `budget::exhausted` treats the
     /// two identically. Covers BOTH branches: a below-threshold result (the cooperative
-    /// serial loop) and a >`PAR_THRESHOLD` one (all fragments ready at the first flush).
+    /// serial loop) and a >`PAR_THRESHOLD` one (the Rayon fan-out, where cancellation
+    /// during delivery must stop the remaining already-encoded fragments).
     #[test]
     fn json_serialize_is_budget_bounded_mid_stream() {
         use std::ops::ControlFlow;
