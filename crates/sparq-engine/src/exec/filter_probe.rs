@@ -222,6 +222,10 @@ pub(super) fn try_root(
     }
     budget::check(0)?;
     let prepared = prepare_bgp(graph, patterns)?;
+    // Both arms require this prefix. A missing constant rules out the whole join.
+    if prepared.iter().any(|p| p.unsatisfiable) {
+        return Ok(Some(Bindings::unsorted(variables.clone(), vec![])));
+    }
     if prepared[goo_seed(&prepared)].est != 1 {
         return Ok(None);
     }

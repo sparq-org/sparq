@@ -164,10 +164,10 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     }
     budget::check(0)?;
     let prepared = prepare_bgp(graph, patterns)?;
-    if prepared[seed].unsatisfiable
-        || goo_seed(&prepared) != seed
-        || !prepared[i].prefer_bind(prepared[seed].est)
-    {
+    if prepared[seed].unsatisfiable {
+        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+    }
+    if goo_seed(&prepared) != seed || !prepared[i].prefer_bind(prepared[seed].est) {
         return Ok(None);
     }
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
@@ -1196,6 +1196,49 @@ fn declined_iri_filters_prepare_the_bgp_once() {
         let subject = Term::NamedNode(oxrdf::NamedNode::new("urn:d").unwrap());
         assert_eq!(result.rows, [[Some(subject)]], "{q}");
         assert_eq!(BGP_PREPARATIONS.get(), 1, "{q}");
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
+#[test]
+fn missing_filter_anchors_prepare_the_bgp_once() {
+    let g = Graph::load_str_compressed(
+        r#"@prefix : <urn:> .
+           :a a :Employee ; :id "A" ; :team :t ; :role :lead .
+           :b :role :staff . :project :member :a, :b ; :reviewer :a, :b ."#,
+        "turtle",
+    )
+    .unwrap();
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    let check = |q: &str| {
+        let prepared = prepare_without_rewrite(&format!("PREFIX : <urn:> {q}"));
+        let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+        assert!(expected.is_empty(), "{q}");
+        BGP_PREPARATIONS.set(0);
+        let actual = crate::query_prepared(&g, &prepared).unwrap();
+        assert_eq!(actual.vars, expected.vars, "{q}");
+        assert_eq!(actual.rows, expected.rows, "{q}");
+        assert_eq!(BGP_PREPARATIONS.get(), 1, "{q}");
+    };
+    check(r#"SELECT ?v WHERE { ?s :id "absent" . ?s ?p ?v FILTER(?p = :role) }"#);
+    check("SELECT ?v ?s WHERE { ?s ?p ?v . ?s :team :absent FILTER(?p = :role) }");
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    for (form, prefix) in [
+        ("ASK", r#"?s a :Employee ; :id "absent""#),
+        ("SELECT ?r ?s", r#"?s a :absent ; :id "A""#),
+        ("SELECT DISTINCT ?r", r#"?s :unknown "A" ; a :Employee"#),
+    ] {
+        check(&format!(
+            r#"{form} WHERE {{
+                {prefix} .
+                {{ ?p :member ?s, ?o . ?o :role ?r FILTER(?o != ?s) }}
+                UNION
+                {{ ?p :reviewer ?s, ?o . ?o :role ?r FILTER(?o != ?s) }}
+            }}"#
+        ));
     }
 }
 
