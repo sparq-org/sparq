@@ -29,6 +29,12 @@ class QueryRow {
     this.#resolved = resolved;
   }
 
+  // Let observers that proxy plain objects skip this row, as they do a Map.
+  // Its methods need the original receiver to access private fields.
+  get [Symbol.toStringTag](): string {
+    return 'QueryRow';
+  }
+
   // Keep the same JSON representation as the Map used for iterable input.
   toJSON() {
     return {};

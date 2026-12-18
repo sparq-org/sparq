@@ -35,6 +35,31 @@ test('immutable updates work through a transparent proxy on cursor and iterable 
   }
 });
 
+test('SELECT bindings support recursive proxies for ordinary objects', async (t) => {
+  function observe(value) {
+    if (Object.prototype.toString.call(value) !== '[object Object]') return value;
+    return new Proxy(value, {
+      get(target, key, receiver) { return observe(Reflect.get(target, key, receiver)); },
+    });
+  }
+
+  const store = await SparqStore.empty();
+  t.after(() => store.free());
+  for (const [value, expected] of [
+    ['<urn:x>', DF.namedNode('urn:x')],
+    ['"salut"@fr', DF.literal('salut', 'fr')],
+  ]) {
+    const [row] = store.query(`SELECT ?x WHERE { VALUES ?x { ${value} } }`);
+    const observed = observe(row);
+    assert.notEqual(observed, row);
+    const term = observed.get('x');
+    assert.deepEqual(term, expected);
+    assert.equal(observed.toMap().get('x'), term);
+    assert.deepEqual([...observed], [[DF.variable('x'), expected]]);
+    assert.equal(observed.get('x'), term);
+  }
+});
+
 test('sparse numeric names use map-backed bindings for compact and general rows', async (t) => {
   const store = await SparqStore.fromString('', 'turtle');
   t.after(() => store.free());
