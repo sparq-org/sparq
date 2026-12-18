@@ -1,5 +1,0 @@
-perf(reason): share N3 join hashes across indexed facts and deltas
-
-Keep one immutable row across the fact set, directional postings, and
-round deltas. Reuse lazy fingerprints in direct and general joins while
-preserving duplicate scan order, premise limits, and proof ordering.
