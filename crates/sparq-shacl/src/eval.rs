@@ -2901,7 +2901,8 @@ impl<'a> Validator<'a> {
         if values.is_empty() {
             return;
         }
-        let conditional = self.has_shape_conditions(sid);
+        let conditional =
+            self.has_shape_conditions(sid) || self.shapes.shapes[sid].deactivated_expr.is_some();
         let targets = self.uvf_targets.get_mut(&sid).unwrap();
         // Each conflict reports the focus, with no sh:value. Keep multiplicity.
         let conflicts = targets.conflicts(&mut self.ranges, comp_idx, props, values, conditional);
@@ -4001,6 +4002,17 @@ mod tests {
 
     #[test]
     fn conditional_uniqueness_stops_at_empty_keys_and_early_matches_with_deletions() {
+        check_selective_uniqueness_with_deletions("sh:condition [ sh:in (ex:m0 ex:m1) ]");
+    }
+
+    #[test]
+    fn dynamic_deactivation_keeps_uniqueness_checks_selective_with_deletions() {
+        check_selective_uniqueness_with_deletions(
+            r#"sh:deactivated [ sh:sparqlExpr "$this NOT IN (<urn:ex:m0>, <urn:ex:m1>)" ]"#,
+        );
+    }
+
+    fn check_selective_uniqueness_with_deletions(guard: &str) {
         let mut text = String::from("@prefix ex: <urn:ex:> . ");
         let mut removed = String::new();
         for i in 0..64 {
@@ -4043,8 +4055,7 @@ mod tests {
                     ("sh:path ex:more ;", "ex:email", 132, 1),
                 ] {
                     let shapes = ttl(&format!(
-                        "ex:S sh:targetClass ex:Manager ; {path}
-                              sh:condition [ sh:in (ex:m0 ex:m1) ] ;
+                        "ex:S sh:targetClass ex:Manager ; {path} {guard} ;
                               sh:uniqueValuesFor {props} ."
                     ));
                     let reference = crate::validate(&rebuilt, &shapes);
