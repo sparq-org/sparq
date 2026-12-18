@@ -1,5 +1,6 @@
 """Validate Cargo output and the private result streams of bench-routing.sh."""
 from collections import Counter
+from hashlib import sha256
 import json
 import math
 import os
@@ -44,6 +45,29 @@ def executable(package_dir, example):
 SELECT = {"payment-bag": ("v",), "group-count": ("g", "n"),
           "name": ("name",), "export-select": ("o", "p", "s")}
 XSD = "http://www.w3.org/2001/XMLSchema#"
+FIXTURE = json.loads(Path(__file__).with_name("routing-fixtures.json").read_text(encoding="utf-8"))
+QUERY_DIGESTS = {q: sha256(text.encode()).digest() for q, text in FIXTURE["text"].items()}
+LICENCE_BAGS = {q: Counter(map(tuple, rows)) for q, rows in FIXTURE["select"].items()}
+LICENCE_GRAPH = frozenset(f"{s} {p} {o} ." for o, p, s in FIXTURE["select"]["export-select"])
+
+
+def check_query(query, text):
+    # The policy variants use the age query against different request data.
+    key = "age" if query.startswith("age-") and query != "age-subject" else query
+    if not isinstance(text, str) or sha256(text.encode()).digest() != QUERY_DIGESTS[key]:
+        sys.exit(f"Unexpected query text for {query}")
+
+
+def check_measurement(row, method, query, parent=None):
+    # Nested drafts inherit the comparison's metadata. Explicit fields must agree.
+    inherited = parent or {}
+    if row.get("unit", inherited.get("unit")) != "milliseconds":
+        sys.exit(f"Expected milliseconds for {method}, {query}")
+    expected = "contained" if method in ("ecdsa-sd", "bbs", "zkrdf") else "exact"
+    if method == "tee-native" and "result_kind" not in row:
+        return
+    if row.get("result_kind", inherited.get("result_kind")) != expected:
+        sys.exit(f"Unexpected result kind for {method}, {query}")
 
 
 def positive(value):
@@ -98,8 +122,11 @@ def select_bag(query, result, draft):
     else:
         if set(result) != {"Select"} or not isinstance(result["Select"], dict):
             sys.exit(f"Expected SELECT for {query}")
-        names = result["Select"].get("variables")
-        rows = result["Select"].get("rows")
+        select = result["Select"]
+        if set(select) - {"variables", "rows", "order"} or select.get("order", "Bag") != "Bag":
+            sys.exit(f"Expected unordered SELECT for {query}")
+        names = select.get("variables")
+        rows = select.get("rows")
     if (not isinstance(names, list) or not all(isinstance(n, str) for n in names)
             or sorted(names) != list(columns) or not isinstance(rows, list)):
         sys.exit(f"Invalid SELECT projection or rows for {query}")
@@ -115,6 +142,8 @@ def select_bag(query, result, draft):
                 sys.exit(f"Invalid SELECT row for {query}")
             values = tuple(row[names.index(n)] for n in columns)
         bag[values] += 1
+    if query in LICENCE_BAGS and bag != LICENCE_BAGS[query]:
+        sys.exit(f"Unexpected {query} bindings")
     # Match checked.rs even when the optional linkable rows are absent.
     if query == "payment-bag":
         expected = Counter((f'"{v}"^^<{XSD}decimal>',) for v in ("1250.00", "1250.00", "1310.50"))
@@ -135,9 +164,15 @@ def answer(query, row, draft=False):
         return select_bag(query, result, draft)
     if query == "export-construct":
         graph = result.get("Graph")
-        if set(result) != {"Graph"} or not isinstance(graph, dict) or not isinstance(graph.get("ntriples"), str):
+        if (set(result) != {"Graph"} or not isinstance(graph, dict) or set(graph) != {"ntriples"}
+                or not isinstance(graph["ntriples"], str)):
             sys.exit("Expected a CONSTRUCT graph")
-        return graph["ntriples"]
+        # These drivers emit one ground triple per line in the same RDF spelling.
+        triples = frozenset(line.strip(" \t\r") for line in graph["ntriples"].split("\n")
+                            if line.strip(" \t\r"))
+        if triples != LICENCE_GRAPH:
+            sys.exit("Unexpected export-construct triples")
+        return triples
     if set(result) != {"Ask"} or result["Ask"] is not (query != "age-subject"):
         sys.exit(f"Unexpected ASK result for {query}")
     return result["Ask"]
@@ -157,6 +192,7 @@ def check_record(row, expected, reps):
                 sys.exit(f"Missing or invalid {key} for {query}")
     if not isinstance(row.get("admitted"), bool):
         sys.exit(f"Missing or invalid admission decision for {method}, {query}")
+    check_query(query, row.get("query_text"))
     if not row["admitted"]:
         if query == "age" and answers:
             sys.exit("Missing admitted age answer")
@@ -166,6 +202,7 @@ def check_record(row, expected, reps):
         return None
     if not positive(row.get("reps")) or row["reps"] != reps:
         sys.exit(f"Unexpected repetitions for {method}, {query}")
+    check_measurement(row, method, query)
     timings(row, "holder", "verifier")
     check_sizes(row, "presentation_bytes")
     if method == "tee-native":
@@ -181,6 +218,8 @@ def check_record(row, expected, reps):
         draft = row.get("draft")
         if not isinstance(draft, dict) or draft.get("api") != "draft" or draft.get("prover") != expected:
             sys.exit(f"Missing or unexpected exact draft for {query}")
+        check_query(query, draft.get("query_text", row["query_text"]))
+        check_measurement(draft, method, query, row)
         timings(draft, "holder", "verifier")
         check_sizes(draft, "proof_bytes", "presentation_bytes")
         if answer(query, draft, draft=True) != result:
@@ -217,7 +256,10 @@ def queries():
     return requested
 
 
-def results(step, expected, build_id):
+def results(step, expected):
+    build_id = os.environ.get("SPARQ_ROUTING_BUILD_ID")
+    if not build_id:
+        sys.exit("Missing routing build ID")
     requested = queries()
     selected = LICENCE if step == "tee-native" else requested & LICENCE
     if step == "exact-g16":
@@ -242,7 +284,7 @@ def results(step, expected, build_id):
         if (method, query) in seen:
             sys.exit(f"Duplicate result for {method}, {query}")
         seen[method, query] = check_record(row, expected, reps)
-        # The wrapper publishes this file only after the entire step succeeds.
+        # The wrapper holds all rows until every step and the summary pass.
         sys.stdout.buffer.write(MARKER + raw)
     if missing := required - seen.keys():
         sys.exit(f"Missing routing results for {sorted(missing)}")
@@ -254,6 +296,9 @@ if __name__ == "__main__":
         executable(*sys.argv[2:])
     elif sys.argv[1] == "done":
         rows = [json.loads(line[len(MARKER):]) for line in sys.stdin.buffer]
+        # All steps must have used the same reference, even across a fixture edit.
+        for row in rows:
+            check_query(row["query"], row.get("query_text"))
         print(json.dumps(dict(status="ok", reps=repetitions(rows, False, int(os.environ["REPS"])),
                               circuit_reps=repetitions(rows, True, int(os.environ["CIRCUIT_REPS"])),
                               routing_queries=sorted(queries()),

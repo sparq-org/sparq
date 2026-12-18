@@ -15,13 +15,19 @@ Cargo unifies features. When embedding, disable defaults on every dependency pat
 The full routing script accepts `EXACT_PROVER=portable` (default) or `EXACT_PROVER=arkworks`. It passes that choice to the executable, which exits before setup on a mismatch. When run directly, the driver checks this variable only if set.
 
 Give each checkout its own `CARGO_TARGET_DIR`. The wrapper uses Python 3 and `sha256sum` or `shasum`. It copies the executables reported by Cargo, including when targeting a specific triple, and checks both paths against each saved hash before use.
-Leave `SPARQ_ROUTING_BUILD_ID` and `SPARQ_ROUTING_FRAMED` unset. The wrapper supplies a fresh ID at compile time and requests tagged output at run time. It checks every tag and method, removes the tags and publishes a step only after it succeeds. Direct runs keep the usual result format.
+Leave `SPARQ_ROUTING_BUILD_ID` and `SPARQ_ROUTING_FRAMED` unset. The wrapper supplies a fresh ID through the environment to Cargo and the row checker. It requests tagged output at run time, checks every tag and method, and removes the tags. The ID helps detect stale or mixed builds. Direct runs keep the usual result format.
+
+The wrapper buffers all rows until every requested step and the final summary succeed. A driver or validation failure produces only an error completion record on stdout.
 
 With `ROUTING_QUERIES` unset or empty the wrapper expects one ordinary `exact-g16` row for each of six licence and twelve draft queries. Set it to a comma-separated list such as `age,flag` to limit the answers driver. Every method must report a Boolean `admitted`, with a result on admission or a nonblank reason on refusal. All exact rows must identify the requested `prover`.
 
-The `age` fixture requires a true ASK and a matching nested draft. The `age-subject` fixture returns false. Linkable rows are additional and their admitted answers must agree with the ordinary result. Compare SELECT answers as bags of typed bindings. Row order can vary, but both occurrences of the repeated decimal in `payment-bag` must survive.
+Each row must carry the original `query_text`, including whitespace. The checker compares its UTF-8 SHA-256 digest with the text in `proof-methods/routing-fixtures.json`. The policy variants reuse the `age` query. The `age-subject` query is different and returns false. All other admitted ASK results are true. The `age` fixture requires a matching nested draft. Additional admitted linkable rows must agree with the ordinary result.
+
+The checker compares SELECT answers as bags of typed bindings. Row and projection order may vary. Expect one name literal, eight licence export rows and both occurrences of the repeated decimal in `payment-bag`. CONSTRUCT uses the same eight ground triples as a set, with one triple per line in the driver's N-Triples spelling. The Rust test `routing_reference_matches_the_plain_licence_queries` checks the reference against the plain engine. When changing a fixture, update the reference and refresh any standalone collector with the same data.
 
 TEE always runs all six licence queries. Each selected licence query needs one row each for `full`, `ecdsa-sd`, `bbs` and `zkrdf`, plus `circuit` unless `SKIP_CIRCUIT=1`. A draft-only selection such as `payment-bag` leaves the disclosure and circuit streams empty. Duplicate method and query pairs fail the step. Keep results only if the final `SPARQ-BENCH-DONE` reports `ok`. Its `routing_queries` and `skip_circuit` fields record the selection for offline checks.
+
+Admitted rows must declare `result_kind` as `contained` for `ecdsa-sd`, `bbs` and `zkrdf`, and `exact` for the other methods. Native TEE may omit it. Set `unit` to `milliseconds` for the timing quartiles. Nested drafts inherit these declarations. Fields ending in `_s` remain in seconds.
 
 Admitted measurements need finite, ordered timing quartiles and positive byte counts. Each admitted row must match `REPS` (default 21) or, for `circuit`, `CIRCUIT_REPS` (default 5). Positional arguments override those settings. The completion record uses the observed counts, retaining the configured count for a group with no admitted measurements.
 

@@ -30,7 +30,7 @@ ciborium = "0.2"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.129"
 sha2 = "0.10"
 # Confidential Space workload: HTTPS fetch of the issuer's signing keys.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"], optional = true }

@@ -90,6 +90,65 @@ fn licence_has_a_fixed_layout_and_one_extra_claim_in_the_flag_variant() {
 }
 
 #[test]
+fn routing_reference_matches_the_plain_licence_queries() {
+    use std::collections::BTreeSet;
+
+    // The offline collector and the wrapper use the same typed reference.
+    // Recompute it from the plain graph independently of the proof methods.
+    let reference: serde_json::Value =
+        serde_json::from_str(include_str!("../../routing-fixtures.json")).unwrap();
+    for q in licence::QUERIES {
+        let id = q.query.id;
+        let text = q.query.text;
+        assert_eq!(reference["text"][id], text, "{id}");
+        let graph = sparq_core::Graph::load_str(&licence::document(q.variant), "ntriples").unwrap();
+        match id {
+            "age" | "flag" | "flag-open" => assert!(sparq_engine::ask(&graph, text).unwrap()),
+            "export-construct" => {
+                let rows: Vec<[String; 3]> =
+                    serde_json::from_value(reference["select"]["export-select"].clone()).unwrap();
+                let expected: BTreeSet<_> = rows
+                    .iter()
+                    .map(|[o, p, s]| format!("{s} {p} {o} ."))
+                    .collect();
+                let triples = sparq_engine::construct_ntriples(&graph, text).unwrap();
+                assert_eq!(
+                    triples.lines().map(str::to_owned).collect::<BTreeSet<_>>(),
+                    expected
+                );
+            }
+            "name" | "export-select" => {
+                let result = sparq_engine::query(&graph, text).unwrap();
+                let mut columns: Vec<_> = (0..result.vars.len()).collect();
+                columns.sort_by_key(|&i| result.vars[i].as_str());
+                let names: Vec<_> = columns.iter().map(|&i| result.vars[i].as_str()).collect();
+                assert_eq!(
+                    names,
+                    if id == "name" {
+                        vec!["name"]
+                    } else {
+                        vec!["o", "p", "s"]
+                    }
+                );
+                let mut rows: Vec<Vec<_>> = result
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        columns
+                            .iter()
+                            .map(|&i| row[i].as_ref().unwrap().to_string())
+                            .collect()
+                    })
+                    .collect();
+                rows.sort();
+                assert_eq!(reference["select"][id], serde_json::json!(rows), "{id}");
+            }
+            _ => panic!("missing routing reference for {id}"),
+        }
+    }
+}
+
+#[test]
 fn disclosure_methods_and_zkrdf_admit_only_the_true_asks() {
     let authority = Authority::generate();
     let ask = Ok(Answer::Ask(true));

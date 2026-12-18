@@ -1,14 +1,17 @@
 """Exercise the routing wrapper with replaceable Cargo artifacts."""
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 WRAPPER = Path(__file__).resolve().parents[2] / "proof-methods/bench-routing.sh"
+FIXTURE = json.loads(WRAPPER.with_name("routing-fixtures.json").read_text())
 RESULT = "SPARQ-BENCH-RESULT "
 DONE = "SPARQ-BENCH-DONE "
 
@@ -108,6 +111,10 @@ def select(names, rows):
     return dict(head=dict(vars=names), results=dict(bindings=rows))
 
 
+def query_text(query):
+    return FIXTURE["text"][query if query in FIXTURE["text"] else "age"]
+
+
 def result(query):
     if query == "payment-bag":
         return select(["v"], [{"v": literal(v, "decimal")} for v in ("1250.00", "1250.00", "1310.50")])
@@ -116,12 +123,12 @@ def result(query):
             dict(g=dict(type="uri", value=f"urn:g{i}"), n=literal("16", "integer"))
             for i in range(4)
         ])
-    if query == "name":
-        return {"Select": dict(variables=["name"], rows=[['"Alex Example"']])}
-    if query == "export-select":
-        return {"Select": dict(variables=["o", "p", "s"], rows=[['"Alex"', "<urn:p>", "<urn:s>"]])}
+    if query in ("name", "export-select"):
+        variables = ["name"] if query == "name" else ["o", "p", "s"]
+        return {"Select": dict(variables=variables, rows=deepcopy(FIXTURE["select"][query]))}
     if query == "export-construct":
-        return {"Graph": dict(ntriples='<urn:s> <urn:p> "Alex" .\n')}
+        lines = [f"{s} {p} {o} .\n" for o, p, s in FIXTURE["select"]["export-select"]]
+        return {"Graph": dict(ntriples="".join(lines))}
     return {"Ask": query != "age-subject"}
 
 
@@ -132,13 +139,16 @@ def comparisons(methods, queries, reps=1):
             if ((method == "full" and q == "export-construct")
                     or (method in ("ecdsa-sd", "bbs", "zkrdf")
                         and q in ("export-select", "export-construct", "name"))):
-                rows.append(dict(method_name=method, query=q, admitted=False, reason="Refused"))
+                rows.append(dict(method_name=method, query=q, query_text=query_text(q),
+                                 admitted=False, reason="Refused"))
                 continue
-            row = dict(method_name=method, query=q, admitted=True, reps=reps,
+            row = dict(method_name=method, query=q, query_text=query_text(q),
+                       admitted=True, reps=reps, unit="milliseconds",
                        result=result(q), **measurement())
             if method == "tee-native":
                 row.update(evaluation=summary(), token_sign=summary(), attestation_bytes=1)
             else:
+                row["result_kind"] = "exact" if method in ("full", "circuit") else "contained"
                 row.update(issuer=summary())
             if method == "circuit":
                 row["prepare_s"] = 1
@@ -148,6 +158,7 @@ def comparisons(methods, queries, reps=1):
 
 def draft(label, query, method="exact-g16", reps=1):
     return dict(method_name=method, query=query, api="draft", prover=label, admitted=True,
+                query_text=query_text(query), unit="milliseconds", result_kind="exact",
                 result=result(query), reps=reps, issuer=summary(), proof_bytes=1,
                 **setup(), **measurement())
 
@@ -158,7 +169,7 @@ def payment(label):
 
 def refusal(label, query):
     return dict(method_name="exact-g16", query=query, api="answers", admitted=False,
-                prover=label, reason="Refused", **setup())
+                query_text=query_text(query), prover=label, reason="Refused", **setup())
 
 
 def complete(label, reps=1):
@@ -203,6 +214,19 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
                        CARGO_BUILD_TARGET="x86_64-unknown-linux-gnu", ARTIFACT=artifact,
                        SKIP_CIRCUIT="1" if circuit is None else "0",
                        SWAP=swap, STATUS=str(status))
+            if failure == "summary":
+                # Observe the argument count without recording the build ID.
+                # Fail only the final summary, after every real row check.
+                env["TEST_PYTHON"] = sys.executable
+                (root / "python3").write_text(r"""#!/usr/bin/env bash
+set -eu
+if [[ $1 == */check_routing.py && $2 != artifact ]]; then
+  if [[ $2 == done ]]; then exit 1; fi
+  echo "$2 $# ${SPARQ_ROUTING_BUILD_ID:+set}" >> "$TMPDIR/checks"
+fi
+exec "$TEST_PYTHON" "$@"
+""")
+                (root / "python3").chmod(0o755)
             if queries is None:
                 env.pop("ROUTING_QUERIES", None)
             else:
@@ -236,17 +260,19 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
                 self.assertIn("driver changed", Path(done["log"]).read_text())
             if artifact in ("foreign", "mixed"):
                 self.assertIn("another build", Path(done["log"]).read_text())
-            # A failed step must publish none of its rows, even the valid prefix.
-            forwarded = []
-            for step, records in streams.items():
-                if failure in ("build-answers", step):
-                    break
-                forwarded.extend(RESULT + json.dumps(row) for row in records)
-            self.assertEqual(lines[:-1], forwarded)
+            if failure == "summary":
+                self.assertEqual((root / "checks").read_text().splitlines(),
+                                 [f"{step} 3 set" for step in streams])
+            if failure:
+                self.assertEqual(lines[:-1], [])
+            else:
+                self.assertEqual(lines[:-1], [RESULT + json.dumps(row)
+                                              for records in streams.values() for row in records])
 
     @staticmethod
     def answer(label, reps=1):
         return dict(query="age", method_name="exact-g16", api="answers", admitted=True,
+                    query_text=query_text("age"), unit="milliseconds", result_kind="exact",
                     prover=label, result={"Ask": True}, issuer=summary(), reps=reps,
                     proving_ms=summary(), **setup(), **measurement(),
                     draft=dict(api="draft", prover=label, result={"Ask": True}, proof_bytes=1,
@@ -288,7 +314,7 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
         for label in ("portable", "arkworks"):
             age = [self.answer(label)]
             disclosure = comparisons(DISCLOSURE, ["age"])
-            bbs = dict(method_name="bbs", query="age")
+            bbs = dict(method_name="bbs", query="age", query_text=query_text("age"))
             refused = dict(bbs, admitted=False, reason="Refused")
             disclosure[2] = refused
             self.invoke(label, age, disclosure=disclosure)
@@ -320,7 +346,7 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
 
     def test_adapter_and_draft_select_agree_as_typed_bags(self):
         row = self.answer("portable")
-        row.update(query="name", result=result("name"))
+        row.update(query="name", query_text=query_text("name"), result=result("name"))
         cells = [{"name": dict(type="literal", value="Alex Example")}]
         row["draft"]["result"] = select(["name"], cells)
         linked = draft("portable", "name", "exact-g16-linkable-ed25519")
@@ -330,9 +356,93 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
         row["result"]["Select"]["rows"] *= 2
         self.invoke(None, [row], queries="name", failure="exact-g16")
         cells *= 2
-        self.invoke(None, [linked, row], queries="name")
-        row["draft"]["result"]["results"]["bindings"][0] = {"name": literal("Alex Example", "decimal")}
+        self.invoke(None, [linked, row], queries="name", failure="exact-g16")
+        row["result"] = result("name")
+        row["draft"]["result"] = select(["name"], [{"name": literal("Alex Example", "decimal")}])
         self.invoke(None, [row], queries="name", failure="exact-g16")
+
+    def test_licence_selects_match_the_plain_engine(self):
+        query = "export-select"
+        exact = [refusal("portable", query)]
+        circuit = comparisons(["circuit"], [query])
+        export = circuit[0]["result"]["Select"]
+        export["variables"].reverse()
+        export["rows"].reverse()
+        for row in export["rows"]:
+            row.reverse()
+        self.invoke(None, exact, queries=query, circuit=circuit)
+        rows = export["rows"]
+        for wrong in (rows[:-1], rows + rows[:1], rows[:-1] + rows[:1]):
+            export["rows"] = wrong
+            self.invoke(None, exact, queries=query, circuit=circuit, failure="circuit")
+        disclosure = comparisons(DISCLOSURE, ["name"])
+        for wrong in ([], [['<urn:Alex>']], [['"Alex Example"'], ['"Alex Example"']]):
+            disclosure[0]["result"]["Select"]["rows"] = wrong
+            self.invoke(None, [refusal("portable", "name")], queries="name",
+                        disclosure=disclosure, failure="disclosure-zkrdf")
+
+    def test_construct_compares_sets_of_complete_triples(self):
+        tee = comparisons(["tee-native"], LICENCE)
+        graph = next(r for r in tee if r["query"] == "export-construct")["result"]["Graph"]
+        triples = graph["ntriples"].splitlines()
+        graph["ntriples"] = "\n".join(triples[::-1] + triples[:1])
+        self.invoke(None, [self.answer("portable")], tee=tee)
+        for wrong in ("", "\n".join(triples[1:]), graph["ntriples"].replace("Alex Example", "Alex"),
+                      graph["ntriples"] + "\n<urn:s> <urn:p> <urn:o> ."):
+            graph["ntriples"] = wrong
+            self.invoke(None, [self.answer("portable")], tee=tee, failure="tee-native")
+
+    def test_quartiles_require_milliseconds(self):
+        circuit = comparisons(["circuit"], ["age"])
+        del circuit[0]["unit"]
+        self.invoke(None, [self.answer("portable")], circuit=circuit, failure="circuit")
+        circuit[0]["unit"] = "seconds"
+        for key in ("holder", "verifier", "issuer"):
+            circuit[0][key] = {k: v / 1000 for k, v in circuit[0][key].items()}
+        self.invoke(None, [self.answer("portable")], circuit=circuit, failure="circuit")
+        row = self.answer("portable")
+        row["draft"]["unit"] = "seconds"
+        self.invoke(None, [row], failure="exact-g16")
+
+    def test_query_text_is_bound_even_without_a_comparison(self):
+        circuit = comparisons(["circuit"], ["age"])
+        circuit[0]["query_text"] = "ASK {}"
+        self.invoke(None, [self.answer("portable")], circuit=circuit, failure="circuit")
+        row = payment("portable")
+        row["query_text"] = query_text("group-count")
+        self.invoke(None, [row], queries="payment-bag", failure="exact-g16")
+        row = refusal("portable", "name")
+        del row["query_text"]
+        self.invoke(None, [row], queries="name", failure="exact-g16")
+        row = self.answer("portable")
+        row["draft"]["query_text"] = "ASK {}"
+        self.invoke(None, [row], failure="exact-g16")
+
+    def test_summary_rechecks_query_text_across_staged_steps(self):
+        rows = [self.answer("portable"), *comparisons(["circuit"], ["age"])]
+        rows[1]["query_text"] = "ASK {}"
+        proc = subprocess.run([sys.executable, WRAPPER.with_name("check_routing.py"), "done"],
+                              env=dict(os.environ, REPS="1", CIRCUIT_REPS="1", ROUTING_QUERIES="age"),
+                              input="".join(RESULT + json.dumps(row) + "\n" for row in rows),
+                              text=True, capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("query text", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+    def test_guarantee_matches_each_method(self):
+        disclosure = comparisons(DISCLOSURE, ["age"])
+        disclosure[2]["result_kind"] = "exact"
+        self.invoke(None, [self.answer("portable")], disclosure=disclosure, failure="disclosure-zkrdf")
+        for nested in (False, True):
+            row = self.answer("portable")
+            target = row["draft"] if nested else row
+            target["result_kind"] = "contained"
+            self.invoke(None, [row], failure="exact-g16")
+        tee = comparisons(["tee-native"], LICENCE)
+        tee[0]["result_kind"] = "exact"
+        self.invoke(None, [self.answer("portable")], tee=tee)
+        tee[0]["result_kind"] = "contained"
+        self.invoke(None, [self.answer("portable")], tee=tee, failure="tee-native")
 
     def test_default_queries_and_repetition_counts(self):
         for selection, label in ((None, "portable"), ("", "arkworks")):
@@ -360,7 +470,8 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
                 continue
             for obj in (row, row.get("draft", {})):
                 for key, value in list(obj.items()):
-                    if key.endswith(("_bytes", "_s")) or isinstance(value, dict) and "median" in value:
+                    if (key in ("unit", "result_kind", "query_text") or key.endswith(("_bytes", "_s"))
+                            or isinstance(value, dict) and "median" in value):
                         with self.subTest(method=row["method_name"], query=row["query"], key=key):
                             del obj[key]
                             with self.assertRaises(SystemExit):
@@ -479,6 +590,10 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
     def test_require_results_and_successful_exit(self):
         self.invoke(None, [], failure="exact-g16")
         self.invoke(None, [self.answer("portable")], status=1, failure="exact-g16")
+
+    def test_checker_uses_environment_and_summary_failure_withholds_all_rows(self):
+        self.invoke(None, [self.answer("portable")], circuit=comparisons(["circuit"], ["age"]),
+                    failure="summary")
 
 
 if __name__ == "__main__":

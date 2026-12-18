@@ -1,0 +1,63 @@
+{
+  "select": {
+    "export-select": [
+      [
+        "\"1990-04-12\"^^<http://www.w3.org/2001/XMLSchema#date>",
+        "<https://schema.org/birthDate>",
+        "<did:example:driver-7f3a2c>"
+      ],
+      [
+        "\"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+        "<https://www.w3.org/2018/credentials#validFrom>",
+        "<urn:uuid:3f0b8e2a-9c41-4d7e-b6a5-1c2d3e4f5a6b>"
+      ],
+      [
+        "\"Alex Example\"",
+        "<https://schema.org/name>",
+        "<did:example:driver-7f3a2c>"
+      ],
+      [
+        "\"EXAMP904120AB9\"",
+        "<https://licensing.example/vocab#licenceNumber>",
+        "<did:example:driver-7f3a2c>"
+      ],
+      [
+        "<did:example:driver-7f3a2c>",
+        "<https://www.w3.org/2018/credentials#credentialSubject>",
+        "<urn:uuid:3f0b8e2a-9c41-4d7e-b6a5-1c2d3e4f5a6b>"
+      ],
+      [
+        "<https://licensing.example/issuers/1>",
+        "<https://www.w3.org/2018/credentials#issuer>",
+        "<urn:uuid:3f0b8e2a-9c41-4d7e-b6a5-1c2d3e4f5a6b>"
+      ],
+      [
+        "<https://licensing.example/vocab#DrivingLicence>",
+        "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
+        "<urn:uuid:3f0b8e2a-9c41-4d7e-b6a5-1c2d3e4f5a6b>"
+      ],
+      [
+        "<https://www.w3.org/2018/credentials#VerifiableCredential>",
+        "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
+        "<urn:uuid:3f0b8e2a-9c41-4d7e-b6a5-1c2d3e4f5a6b>"
+      ]
+    ],
+    "name": [
+      [
+        "\"Alex Example\""
+      ]
+    ]
+  },
+  "text": {
+    "age": "PREFIX schema: <https://schema.org/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\nASK { ?driver schema:birthDate ?dob . FILTER(?dob <= \"2009-05-23\"^^xsd:date) }\n",
+    "age-subject": "PREFIX cred: <https://www.w3.org/2018/credentials#> PREFIX schema: <https://schema.org/> ASK { ?vc a cred:VerifiableCredential . ?vc cred:credentialSubject ?driver . ?driver schema:birthDate ?dob . FILTER(?dob <= \"2009-05-23\"^^<http://www.w3.org/2001/XMLSchema#date>) }",
+    "export-construct": "CONSTRUCT WHERE { ?s ?p ?o }\n",
+    "export-select": "SELECT * WHERE { ?s ?p ?o }\n",
+    "flag": "PREFIX lic: <https://licensing.example/vocab#>\nASK { <did:example:driver-7f3a2c> lic:ageOver18 true }\n",
+    "flag-open": "PREFIX lic: <https://licensing.example/vocab#>\nASK { ?driver lic:ageOver18 true }\n",
+    "group-count": "PREFIX : <urn:payments:> SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g",
+    "join-absence": "PREFIX : <urn:payments:> ASK { ?s :account ?a . ?s :amount ?v . FILTER NOT EXISTS { ?s :returned true } }",
+    "name": "PREFIX schema: <https://schema.org/>\nSELECT ?name WHERE { ?driver schema:name ?name }\n",
+    "payment-bag": "PREFIX : <urn:payments:> SELECT ?v { ?s :amount ?v }"
+  }
+}
