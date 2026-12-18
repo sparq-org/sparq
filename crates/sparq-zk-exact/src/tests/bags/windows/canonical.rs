@@ -1732,3 +1732,72 @@ fn distinguishing_spellings_match_issued_quantities() {
         }
     }
 }
+
+#[test]
+fn signed_subject_examples_match_issued_order_words() {
+    for len in [30, 31, 256] {
+        let prefix = "a".repeat(len - 5);
+        let [a, b] = ["a", "b"].map(|suffix| format!("{prefix}{suffix}"));
+        let doc = issue(1, &[(&b, "7", "integer"), (&a, "6", "integer")]);
+        let iri = |name: &str| {
+            Some(Term::from(
+                oxrdf::NamedNode::new(format!("urn:{name}")).unwrap(),
+            ))
+        };
+        for (key, first, last) in [("?s", &a, &b), ("DESC(?copy)", &b, &a)] {
+            for (cut, expected, other) in [("LIMIT 1", first, last), ("OFFSET 1", last, first)] {
+                let q = format!("SELECT ?s {{ ?s :p ?x FILTER(?s IN (<urn:{a}>,<urn:{b}>)) BIND(?s AS ?copy) }} ORDER BY {key} {cut}");
+                let r = numeric_request(&q, 1);
+                let p = checked_ordered_rows(&r, &doc, &[iri(expected)]);
+                let t = local(r.shape().unwrap());
+                let mut bad = p.statement.release.select.clone().unwrap();
+                bad.rows[0][0] = iri(other);
+                assert!(!valid(&t, repack(&p, bad)));
+                let mut changed = p;
+                changed.slots[0].table.subject_keys[6][0][(len - 1) / 30] += Fr::from(1);
+                assert!(!valid(&t, changed));
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_page_examples_match_issued_membership() {
+    let numbers = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
+    let same = issue(2, &[("a", "5", "integer"), ("b", "5", "integer")]);
+    let one = issue(3, &[("a", "5", "integer"), ("b", "7", "integer")]);
+    let neither = issue(4, &[("a", "6", "integer"), ("b", "7", "integer")]);
+    let subjects =
+        ["urn:a", "urn:b"].map(|name| Some(Term::from(oxrdf::NamedNode::new(name).unwrap())));
+    let constants = (0..16).map(|n| format!("({n}) ")).collect::<String>();
+    for (cut, i) in [("LIMIT 1", 0), ("OFFSET 1", 1)] {
+        for (filter, key, expected) in [
+            ("FILTER(?x>5 && ?x<10)", "?x", i),
+            ("FILTER(?x NOT IN (2,3,4,5))", "(sameTerm(?x,6))", 1 - i),
+            (
+                "BIND(?x+0 AS ?y) FILTER(?y!=0)",
+                &*format!("{constants}?s"),
+                i,
+            ),
+        ] {
+            let q = format!("SELECT ?s {{ ?s :p ?x {filter} }} ORDER BY {key} {cut}");
+            let r = numeric_request(&q, 1);
+            let p = checked_ordered_rows(&r, &numbers, &subjects[expected..=expected]);
+            let mut bad = p.statement.release.select.clone().unwrap();
+            bad.rows[0][0] = subjects[1 - expected].clone();
+            assert!(!valid(&local(r.shape().unwrap()), repack(&p, bad)));
+        }
+        for body in [
+            "?s :p ?x FILTER EXISTS { ?s :p 5 }",
+            "VALUES (?x ?s) { (1 <urn:a>) (1 <urn:b>) (2 <urn:c>) } BIND(EXISTS { ?s :p 5 } && ?x=1 AS ?ok) FILTER(?ok)",
+        ] {
+            let q = format!("SELECT ?s {{ {body} }} ORDER BY ?s {cut}");
+            let r = numeric_request(&q,1);
+            let releases = [(&same,2), (&one,1), (&neither,0)].map(|(doc,n)| {
+                let expected = if i<n { &subjects[i..=i] } else { &[][..] };
+                checked_ordered_rows(&r,doc,expected).statement.release.words
+            });
+            assert_eq!(releases[i],releases[i+1]);
+        }
+    }
+}

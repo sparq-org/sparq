@@ -519,12 +519,11 @@ impl Database {
                     if row.live == Bit::FALSE {
                         return Ok(Truth(Bit::FALSE, Bit::FALSE));
                     }
-                    // Scan atoms are the only references evaluated by a
-                    // public lookup. Other outer variables are irrelevant.
-                    let Op::Scan(page, atoms) = &n.op else {
+                    // The guard, if present, checks its own binding.
+                    let Some((page, atoms)) = operands::lookup(n) else {
                         return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
                     };
-                    if !self.pages.contains_key(page)
+                    if !self.pages.contains_key(&page)
                         || atoms
                             .iter()
                             .filter_map(Atom::variable)

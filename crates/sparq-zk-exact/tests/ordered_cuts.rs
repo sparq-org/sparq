@@ -607,6 +607,16 @@ fn known_filters_apply_to_the_whole_scan_row() {
     for cut in ["LIMIT 1", "OFFSET 1"] {
         for condition in [
             "FILTER(?x=5 || false)",
+            "FILTER(?x=5 || (EXISTS { ?s :q ?v } && !EXISTS { ?s :q ?v }))",
+            "FILTER(IF(EXISTS { ?s :q ?v },?x+0=5,?x+0=5))",
+            "FILTER(sameTerm(EXISTS { ?s :q ?v } && ?x+0=5,true))",
+            "FILTER(?x=5 || sameTerm(EXISTS { ?s :q ?v },5))",
+            "FILTER(?x=5 || (EXISTS { ?s :q 1 } && !EXISTS { ?s :q ?v }))",
+            "FILTER(?x=5 || EXISTS { ?s :q <urn:invalid> })",
+            "FILTER(COALESCE(EXISTS { ?s :q ?v } && ?x+0=5,true))",
+            "BIND(EXISTS { ?s :q ?v } AS ?e) FILTER(?x=5 || !BOUND(?e))",
+            "BIND(EXISTS { ?s :q ?v } AS ?e) FILTER(?x=5 || (?e && !?e))",
+            "FILTER(IF(?x+0=0, EXISTS { ?t :q 1 }, ?x+0=5 && !EXISTS { ?t :q 1 }))",
             "FILTER(1=2 || ?x=5)",
             "FILTER(?x=5 || ?missing=1)",
             "FILTER(?x+0=5)",
@@ -646,6 +656,19 @@ fn joint_filters_distinguish_missing_lookups_from_known_failures() {
     let table = "VALUES (?x ?s ?k) { (1 <urn:a> 0) (2 <urn:b> 0) (3 <urn:c> 1) }";
     let lookup = "EXISTS { ?s :p ?n }";
     for cut in ["LIMIT 1", "OFFSET 1"] {
+        let rows = "VALUES (?x ?s ?k) { (1 <urn:a> 0) (1 <urn:b> 0) (2 <urn:c> 1) }";
+        for binding in [format!("{lookup} && ?x=1"), format!("?x=1 && {lookup}")] {
+            for condition in ["?ok", "?ok=true", "?ok IN (true)", "?copy"] {
+                let q = format!("SELECT ?s {{ {rows} BIND({binding} AS ?ok) BIND(?ok AS ?copy) FILTER({condition}) }} ORDER BY");
+                check_cut(&format!("{q} ?x {cut}"), FIXED);
+                check_cut(&format!("{q} ?x ?s {cut}"), None);
+            }
+        }
+        let q = format!("SELECT ?s {{ {rows} BIND({lookup} AS ?ok) FILTER(?ok=true && ?ok=false) }} ORDER BY ?s {cut}");
+        check_cut(&q, FIXED);
+        let q = format!("SELECT ?s {{ {rows} FILTER(IF({lookup},?x+0=1,?x+0=1)) }} ORDER BY");
+        check_cut(&format!("{q} ?k {cut}"), FIXED);
+        check_cut(&format!("{q} ?k ?s {cut}"), None);
         let direct = format!("SELECT ?s {{ VALUES (?x ?s ?k) {{ (1 <urn:a> 0) (1 <urn:b> 0) (2 <urn:c> 1) }} FILTER(?x+0=1) FILTER {lookup} }} ORDER BY");
         check_cut(&format!("{direct} ?k {cut}"), FIXED);
         check_cut(&format!("{direct} ?k ?s {cut}"), None);
@@ -687,5 +710,98 @@ fn a_tie_and_an_unknown_pair_retain_the_new_candidate() {
             &format!("SELECT ?x {{ ?s :p ?x }} ORDER BY ({key}) {cut}"),
             None,
         );
+    }
+}
+
+#[test]
+fn signed_subject_examples_use_all_words() {
+    for n in [30, 31, 256] {
+        let prefix = format!("urn:{}", "a".repeat(n - 5));
+        for cut in ["LIMIT 1", "OFFSET 1"] {
+            for key in ["?s", "DESC(?s)", "DESC(?copy)"] {
+                let q = format!("SELECT ?s {{ ?s :p ?x FILTER(?s IN (<{prefix}a>,<{prefix}b>)) BIND(?s AS ?copy) }} ORDER BY {key} {cut}");
+                check_cut(&q, None);
+                if n > 30 {
+                    let query = format!("{PREFIX}{q}");
+                    assert!(Plan::with_schema(&query, 1, 64, SCHEMA).is_err(), "{query}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_bounds_and_exclusions_leave_room_for_key_terms() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for test in [
+            "?x>5 && ?x<10",
+            "?x<10 && ?x>5",
+            "-10 < ?x && -5 > ?x",
+            "?x > 5 && ?x < 5.000000000000000003",
+        ] {
+            check_cut(
+                &format!("SELECT ?s {{ ?s :p ?x FILTER({test}) }} ORDER BY ?x {cut}"),
+                None,
+            );
+        }
+        let q = "SELECT ?s { ?s :p ?x FILTER(?x>5 && ?x<5.000000000000000002) } ORDER BY";
+        check_cut(&format!("{q} ?x {cut}"), FIXED);
+        check_cut(&format!("{q} ?x ?s {cut}"), None);
+        for test in ["?x NOT IN (2,3,4,5)", "?x+0 NOT IN (2,3,4,5)"] {
+            let q = format!("SELECT ?s {{ ?s :p ?x FILTER({test}) }} ORDER BY");
+            check_cut(&format!("{q} (sameTerm(?x,6)) {cut}"), None);
+            check_cut(&format!("{q} (sameTerm(?x,5)) {cut}"), FIXED);
+        }
+    }
+}
+
+#[test]
+fn correlated_lookups_can_require_the_same_object_twice() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        let q = "SELECT ?s { ?s :p ?x FILTER EXISTS { ?s :p 5 }";
+        check_cut(&format!("{q} }} ORDER BY ?s {cut}"), None);
+        check_cut(
+            &format!("{q} FILTER(?s=<urn:a>) }} ORDER BY ?s {cut}"),
+            FIXED,
+        );
+        let q = "SELECT ?s { ?s :p ?x FILTER EXISTS { ?s :q 1 } FILTER NOT EXISTS { ?s :q 2 } } ORDER BY ?s";
+        check_cut(&format!("{q} {cut}"), None);
+    }
+}
+
+#[test]
+fn a_filter_binding_keeps_direct_key_priority() {
+    let keys = (0..16).map(|i| format!("({i}) ")).collect::<String>();
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for filter in ["BIND(?x+0 AS ?y) FILTER(?y!=0)", "FILTER(?x+0!=0)"] {
+            check_cut(
+                &format!("SELECT ?s {{ ?s :p ?x {filter} }} ORDER BY {keys}?s {cut}"),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn auxiliary_pages_obey_substitution_and_issuer_limits() {
+    let too_long = format!(
+        "{}1",
+        "0".repeat(sparq_merkle_suite::columns::WIDE_TEXT_BYTES)
+    );
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        let values = "VALUES ?s { <urn:c> <urn:d> } BIND(?s AS ?alias) BIND(?alias AS ?copy)";
+        for (pattern, expected) in [
+            ("?copy :p 5", None),
+            ("?copy :p ?copy", FIXED),
+            ("?copy :p <urn:i>", FIXED),
+            (&*format!("?copy :p {too_long}"), FIXED),
+        ] {
+            let q =
+                format!("SELECT ?s {{ {values} FILTER EXISTS {{ {pattern} }} }} ORDER BY ?s {cut}");
+            check_cut(&q, expected);
+        }
+        // Only a page that contains one of these subjects can keep both rows.
+        let q = format!("SELECT ?s {{ VALUES (?s ?x) {{ (<urn:c> 0) (<urn:d> 1) }} FILTER(IF(?x=0,EXISTS {{ ?s :p 1 }},!EXISTS {{ ?s :p 1 }})) }} ORDER BY ?s {cut}");
+        check_cut(&q, None);
     }
 }

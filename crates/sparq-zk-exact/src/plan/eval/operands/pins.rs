@@ -102,23 +102,23 @@ impl Pin {
 
     // Try the written terms before generated peers. Filter and deduplicate
     // before consuming any of the five slots, including the initial slot.
-    pub fn examples(
+    pub fn examples<'a>(
         &self,
-        params: &[Term],
+        params: &'a [Term],
         db: &Database,
-        inputs: &Inputs,
-        object: impl Fn(&Term) -> Option<Cell>,
-    ) -> Vec<Cell> {
+        terms: impl Iterator<Item = &'a Term>,
+        object: impl Fn(&Term) -> Option<Example>,
+    ) -> Vec<Example> {
         let Some(i) = self.fixed() else { return vec![] };
         let peers = peers(&params[i]);
         let mut candidates = self
             .spellings
             .iter()
-            .chain(&inputs.params)
             .map(|&i| &params[i])
-            .chain(&peers)
-            .filter_map(object)
-            .filter(|x| self.accepts(x, db).unwrap_or(false));
+            .chain(terms)
+            .filter_map(&object)
+            .chain(peers.iter().filter_map(&object))
+            .filter(|x| self.accepts(&x.cell, db).unwrap_or(false));
         let mut cells: Vec<_> = candidates.next().into_iter().collect();
         add_examples(&mut cells, candidates);
         cells
@@ -370,9 +370,7 @@ fn restrictions(facts: Facts, params: &[Term]) -> BTreeMap<Var, Pin> {
         if matches!(side, Side::Lower | Side::Upper) {
             continue;
         }
-        if let Some(pin) = pins.get_mut(&v) {
-            pin.checks.push((side, ids));
-        }
+        pins.entry(v).or_default().checks.push((side, ids));
     }
     // A scan can use fixed source terms directly. Evaluate computed
     // restrictions on each example instead of trying to invert them.

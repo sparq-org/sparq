@@ -53,10 +53,18 @@ pub const IRI_WORDS: usize = super::WIDE_IRI_BYTES.div_ceil(30);
 pub fn ordered_subject(page: usize, schema: u64) -> bool {
     schema == super::NUMERIC_SCHEMA && matches!(page, 1 | 2 | 6 | 7)
 }
-fn subject_key(iri: &str) -> [Fr; IRI_WORDS] {
+/// Signed subject sort words for a validated IRI, or `None` beyond the
+/// issuer's byte limit. Compare the fields in order, including padding.
+pub fn subject_key(iri: &NamedNode) -> Option<[Fr; IRI_WORDS]> {
+    let iri = iri.as_str().as_bytes();
+    if iri.len() > super::WIDE_IRI_BYTES {
+        return None;
+    }
     let mut bytes = [0u8; IRI_WORDS * 30];
-    bytes[..iri.len()].copy_from_slice(iri.as_bytes());
-    std::array::from_fn(|i| Fr::from_be_bytes_mod_order(&bytes[30 * i..30 * (i + 1)]))
+    bytes[..iri.len()].copy_from_slice(iri);
+    Some(std::array::from_fn(|i| {
+        Fr::from_be_bytes_mod_order(&bytes[30 * i..30 * (i + 1)])
+    }))
 }
 /// Object type guaranteed by the issuer under the numeric profile.
 pub fn quantity(predicate: &str, schema: u64) -> bool {
@@ -540,7 +548,7 @@ impl Table {
                         let oxrdf::NamedOrBlankNode::NamedNode(iri) = &q.subject else {
                             return Err(INVALID);
                         };
-                        table.subject_keys[i].push(subject_key(iri.as_str()));
+                        table.subject_keys[i].push(subject_key(iri).ok_or(INVALID)?);
                     }
                     if quantity(name, schema) {
                         let Term::Literal(l) = &q.object else {
@@ -587,4 +595,32 @@ impl Table {
         }
         Ok(table)
     }
+}
+
+#[test]
+fn subject_words_preserve_byte_order_and_zero_padding() {
+    use super::WIDE_IRI_BYTES;
+    use ark_ff::BigInteger;
+
+    for n in [30, 31, 60, 61, WIDE_IRI_BYTES] {
+        let prefix = format!("urn:{}", "a".repeat(n - 5));
+        let [a, b] = ["a", "b"].map(|end| {
+            let iri = NamedNode::new(format!("{prefix}{end}")).unwrap();
+            let words = subject_key(&iri).unwrap();
+            let bytes = words
+                .iter()
+                .flat_map(|word| {
+                    let raw = word.into_bigint().to_bytes_be();
+                    assert_eq!(&raw[..2], &[0; 2]);
+                    raw.into_iter().skip(2)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(&bytes[..n], iri.as_str().as_bytes());
+            assert!(bytes[n..].iter().all(|byte| *byte == 0));
+            words
+        });
+        assert!(a < b);
+    }
+    let over = NamedNode::new(format!("urn:{}", "a".repeat(WIDE_IRI_BYTES - 3))).unwrap();
+    assert!(subject_key(&over).is_none());
 }

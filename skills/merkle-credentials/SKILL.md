@@ -462,7 +462,10 @@ profile cannot be opened as another.
   have IRI objects. The other three have integer or decimal objects.
   `table::quantity` and `table::account_iri` expose these guarantees.
   `table::ordered_subject` identifies pages whose roots also bind full
-  IRI sort keys. Amount, p and q also bind `Table::quantity_keys` for
+  IRI sort keys. For a validated `oxrdf::NamedNode`, use
+  `table::subject_key(&iri)` to obtain the same big-endian, zero-padded
+  words. It returns `None` beyond `WIDE_IRI_BYTES`.
+  Amount, p and q also bind `Table::quantity_keys` for
   [numeric windows and tied ranks](../zk-answers/SKILL.md#query-profile).
   Keep both arrays private. `table::quantity_key(&literal)` returns the
   fixed `NUMERIC4` spelling key, or `None` outside the quantity domain.

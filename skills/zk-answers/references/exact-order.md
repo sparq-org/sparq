@@ -83,15 +83,22 @@ where permitted and nonintegral decimals. In addition to the built-in
 examples it tries up to four query IRIs for subjects and for IRI-only
 account objects. Generic objects have two independent budgets of four
 terms each, one for quantities and one for IRIs and plain strings together.
-The planner may try the closest fixed-point values above and below
-numeric bounds within that budget. Quantity-only pages use the quantity budget. Name objects use the plain
-string part of the second budget.
+Key constants precede constants needed only by filters. The planner
+skips known exclusions before counting examples and tries the two
+closest fixed-point values on either side of numeric bounds within the
+same budget. Quantity-only pages use the quantity budget. Name objects
+use the plain string part of the second budget.
+Direct subjects and their copies on `NUMERIC4` pages with signed subject
+order use the issuer's complete IRI words up to 256 bytes. The scalar
+IRI key elsewhere remains limited to 30 bytes.
 Repeated RDF terms count once. An integer and a decimal can supply
 separate examples even when their numeric ranks tie. The predicate and
 schema can rule out any of these examples. Two schema-valid rows must
-yield different final keys in the same example. When neither key is known, retry each
-row with the next legal candidate. Charge both rows for each attempt
-and recompute both keys because EXISTS can observe either member.
+yield different final keys in the same example. For a correlated lookup
+such as `FILTER EXISTS { ?s :p 5 }` on the p page, try the written
+object on two subjects early. When neither key is known, retry each
+row with the next legal candidate. Charge both rows and recompute
+both keys on each new source page because EXISTS can observe either member.
 When one retry ties and another needs an unavailable lookup, keep the
 new candidate alongside the known row for the next comparison.
 
@@ -125,18 +132,27 @@ spelling against the issuer's byte limit before counting an example.
 Boolean and temporal comparisons also distinguish term identity from
 equal comparison values. On both VALUES and scans, the planner evaluates
 the original filters, including computed operands, on each candidate.
-A condition known to fail excludes the row even when another conjunct
-depends on a private lookup. Thus `?x IN (1,1)`
+Both candidates must pass every filter against the same pages.
+Thus `?x IN (1,1)`
 can leave integer `1` and decimal `1.0` tied under `ORDER BY ?x` while
 `ORDER BY (sameTerm(?x,1))` can separate them. Resolve direct aliases
 before pairing bounds or combining alternatives, even across a projection.
-The search is bounded and can miss a qualifying example.
-A private lookup outside the example can still leave only ties. The original filter and all
-keys run during execution.
+For filter membership, a lookup can read a listed predicate page
+through a single triple pattern, optionally guarded by BOUND.
+Start with empty pages outside the source. Then try filling them
+from both candidates, using at most two different valid triples per
+predicate. For one pattern, also try each candidate alone. For several,
+also try the first two patterns separately. All lookups read the same
+pages within an attempt. For example, `EXISTS { ?s :q 1 }` and
+`NOT EXISTS { ?s :q ?v }` cannot both pass on the same subject.
+An unresolved test cannot pass a filter. Only the source page is
+available for evaluating keys. The search can miss legal examples.
+The original filters and all keys run on the actual data during execution.
 
 The planner checks at most 32 distinct lowered keys and 512 example rows
-per private cut. It tries direct keys first, sharing a check for repeated
-operands. Repeated expressions share the check when their parameter
+per private cut. Each additional lookup trial charges both rows.
+Direct keys and their copies retain priority even when a filter uses
+a computed binding. The planner shares a check for repeated operands. Repeated expressions share the check when their parameter
 slots refer to identical RDF terms. Integer `1` and decimal `1.0` remain
 distinct here. This leaves execution order and ASC or DESC unchanged.
 Exceeding either budget refuses the cut before setup.

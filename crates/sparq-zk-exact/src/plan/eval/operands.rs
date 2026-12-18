@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 struct Inputs {
     vars: Scope,
     params: BTreeSet<usize>,
+    scans: Vec<(usize, [Atom; 3])>,
 }
 
 impl Inputs {
@@ -29,11 +30,14 @@ impl Inputs {
     fn test(&mut self, t: &Test) {
         match t {
             Test::Exists(n) => {
-                // Only a scan on the example page can be evaluated here.
-                if let Op::Scan(_, atoms) = &n.op {
+                if let Some((page, atoms)) = lookup(n) {
                     for a in atoms {
                         self.atom(a);
                     }
+                    if let Op::Filter(t, _) = &n.op {
+                        self.test(t);
+                    }
+                    self.scans.push((page, atoms.clone()));
                 }
             }
             Test::Not(a) => self.test(a),
@@ -81,6 +85,20 @@ impl Inputs {
     }
 }
 
+// Keep the lookup fragment finite. A BOUND guard can refer to the
+// substituted outer row as well as the scanned triple.
+pub(super) fn lookup(node: &Node) -> Option<(usize, &[Atom; 3])> {
+    let scan = match &node.op {
+        Op::Filter(Test::Bound(_), scan) => scan.as_ref(),
+        _ => node,
+    };
+    let Op::Scan(page, atoms @ [_, Atom::Param(_), _]) = &scan.op else {
+        return None;
+    };
+    (node.graph.is_none() && scan.graph.is_none() && (1..PAGES.len()).contains(page))
+        .then_some((*page, atoms))
+}
+
 fn cell(term: &Term) -> Option<Cell> {
     let [id, kind, value] = promotion::encode(term).ok()?.map(Wire::Constant);
     Some(Cell { id, kind, value })
@@ -89,10 +107,10 @@ fn cell(term: &Term) -> Option<Cell> {
 // Include at most four additional term identities per family. Deduplicate
 // the built-ins and the parameter slots before charging the limit. The
 // comparison value would collapse distinct lexical peers.
-fn add_examples(cells: &mut Vec<Cell>, candidates: impl Iterator<Item = Cell>) {
+fn add_examples(cells: &mut Vec<Example>, candidates: impl Iterator<Item = Example>) {
     let limit = cells.len() + 4;
     for candidate in candidates {
-        if cells.iter().any(|x| x.id.value() == candidate.id.value()) {
+        if cells.iter().any(|x| x.term == candidate.term) {
             continue;
         }
         cells.push(candidate);
@@ -119,7 +137,9 @@ fn neighbors(term: &Term) -> Option<[Term; 4]> {
     Some([step, -step, 2 * step, -2 * step].map(|delta| number(n + delta, DEC)))
 }
 
+mod examples;
 mod identity;
+use examples::{Example, Page};
 mod pins;
 
 // No comparison may cross example databases. A same-page EXISTS can
@@ -152,41 +172,78 @@ impl Trials {
 // binding of the same name. Row masks can still select only tied rows.
 struct Key<'a> {
     expr: &'a Expr,
-    steps: Vec<&'a Node>,
+    key_steps: Vec<&'a Node>,
+    filters: Vec<&'a Node>,
+    masks: Inputs,
+    signed: bool,
+    direct: bool,
     source: &'a Node,
     inputs: Inputs,
     pins: &'a BTreeMap<Var, pins::Pin>,
 }
 
 impl<'a> Key<'a> {
-    fn new(expr: &'a Expr, trace: &'a pins::Trace<'a>) -> Option<Self> {
+    fn new(expr: &'a Expr, trace: &'a pins::Trace<'a>, signed: bool) -> Option<Self> {
         let mut inputs = Inputs::default();
         inputs.expr(expr);
-        let mut steps = vec![];
+        let mut masks = Inputs::default();
+        let mut key_steps = Vec::new();
+        let mut filters = Vec::new();
+        let mut direct = matches!(expr, Expr::Term(Atom::Var(_)));
         for &node in &trace.steps {
             match &node.op {
                 Op::Extend(v, e, _) => {
                     if inputs.vars.remove(v) {
                         inputs.expr(e);
-                        steps.push(node);
+                        key_steps.push(node);
+                        direct &= matches!(e, Expr::Term(Atom::Var(_)));
+                    }
+                    if masks.vars.remove(v) {
+                        // Propose a correlated triple using the source of a
+                        // direct copy. Evaluation still uses the bound name.
+                        if let Expr::Term(origin) = e {
+                            for (_, atoms) in &mut masks.scans {
+                                for atom in atoms {
+                                    if atom.variable() == Some(*v) {
+                                        *atom = origin.clone();
+                                    }
+                                }
+                            }
+                        }
+                        masks.expr(e);
+                        filters.push(node);
                     }
                 }
                 Op::Project(_) => {
                     inputs.vars.retain(|v| node.schema.contains(v));
-                    steps.push(node);
+                    masks.vars.retain(|v| node.schema.contains(v));
+                    key_steps.push(node);
+                    filters.push(node);
                 }
                 Op::Filter(test, _) => {
-                    // An example must survive the original filter, including
-                    // any computed columns used only by that filter.
-                    inputs.test(test);
-                    steps.push(node);
+                    masks.test(test);
+                    filters.push(node);
                 }
                 _ => return None,
             }
         }
+        // Repeated references to the same pattern can have different
+        // parameter slots. Seed that pattern once, even across IF arms.
+        let mut patterns = BTreeSet::new();
+        masks.scans.retain(|(page, atoms)| {
+            let pattern = atoms.each_ref().map(|atom| match atom {
+                Atom::Var(v) => (false, *v),
+                Atom::Param(i) => (true, trace.ids[*i]),
+            });
+            patterns.insert((*page, pattern))
+        });
         Some(Self {
             expr,
-            steps,
+            key_steps,
+            filters,
+            masks,
+            direct,
+            signed,
             source: trace.source,
             inputs,
             pins: &trace.pins,
@@ -213,6 +270,7 @@ impl<'a> Key<'a> {
         for pin in self.pins.values() {
             source.params.extend(pin.indices());
         }
+        source.params.extend(&self.masks.params);
         let mut cells = vec![Cell::empty(); params.len()];
         for &i in self.inputs.params.union(&source.params) {
             cells[i] = cell(params.get(i)?)?;
@@ -223,81 +281,169 @@ impl<'a> Key<'a> {
         })
     }
 
-    // An unknown lookup is neither an unbound RDF term nor a failed
-    // condition. Check the other conjunct even if the first needs a page
-    // we don't have. A defined expression error passes neither polarity.
-    fn possible(db: &Database, row: &Row, test: &Test, positive: bool) -> Result<bool> {
-        match test {
-            Test::Not(child) => Self::possible(db, row, child, !positive),
-            Test::And(a, b) | Test::Or(a, b) => {
-                let both = matches!(test, Test::And(..)) == positive;
-                let left = Self::possible(db, row, a, positive)?;
-                if left == both {
-                    Self::possible(db, row, b, positive)
-                } else {
-                    Ok(left)
+    // Walk just the dependencies of one consumer. Unsupported lookups
+    // propagate through bindings, including copies and BOUND. They can
+    // never pass a filter by themselves or expose a fallback.
+    fn apply(db: &mut Database, source: &Row, steps: &[&Node]) -> Result<Option<Row>> {
+        let mut row = source.clone();
+        db.unknown = Some(Scope::new());
+        for node in steps.iter().rev() {
+            match &node.op {
+                Op::Project(_) => {
+                    row.cells.retain(|v, _| node.schema.contains(v));
+                    db.unknown
+                        .as_mut()
+                        .unwrap()
+                        .retain(|v| node.schema.contains(v));
                 }
+                Op::Filter(test, _) => {
+                    if !db.test(test, &row, None)?.yes().value()? {
+                        return Ok(None);
+                    }
+                }
+                Op::Extend(v, e, _) => match db.expr(e, &row, None) {
+                    Ok(x) => {
+                        row.cells.insert(*v, x);
+                    }
+                    Err(AssignmentMissing) => {
+                        db.unknown.as_mut().unwrap().insert(*v);
+                    }
+                    Err(e) => return Err(e),
+                },
+                _ => unreachable!(),
             }
-            _ => match db.test(test, row, None) {
-                Ok(x) => (if positive { x.yes() } else { x.no() }).value(),
-                Err(AssignmentMissing) => Ok(true),
-                Err(e) => Err(e),
-            },
         }
+        Ok(Some(row))
     }
 
-    fn varies(&self, db: &mut Database) -> Result<Variation> {
+    fn value(&self, db: &mut Database, row: &Row, subject: Option<&Example>) -> Option<Vec<Fr>> {
+        if row.live != Bit::TRUE {
+            return None;
+        }
+        for (&v, pin) in self.pins {
+            if !pin.accepts(&row.get(v), db).ok()? {
+                return None;
+            }
+        }
+        let row = Self::apply(db, row, &self.key_steps).ok()??;
+        let x = db.expr(self.expr, &row, None).ok()?;
+        if self.signed {
+            let subject = subject?;
+            let Term::NamedNode(iri) = &subject.term else {
+                return None;
+            };
+            if x.id.value().ok()? != subject.cell.id.value().ok()? {
+                return None;
+            }
+            return Some(subject_key(iri)?.to_vec());
+        }
+        Some(vec![order::key(&x, &row.live).ok()?.value().ok()?])
+    }
+
+    fn passes(&self, db: &mut Database, row: &Row) -> bool {
+        matches!(Self::apply(db, row, &self.filters), Ok(Some(_)))
+    }
+
+    fn varies(
+        &self,
+        db: &mut Database,
+        params: &[Term],
+        profile: u64,
+        trials: &mut Trials,
+        source: &[(&Example, &Example)],
+    ) -> Result<Variation> {
+        // Drop all auxiliary pages before reading keys. Even when a
+        // filter uses a lookup, that lookup cannot supply an order key.
+        let primary = match self.source.op {
+            Op::Scan(page, _) => Some(page),
+            _ => None,
+        };
+        db.pages.retain(|&page, _| Some(page) == primary);
+        let rows = db.eval(self.source, &Row::unit(), None)?;
+        if !trials.charge(rows.len()) {
+            return Err(AssignmentMissing);
+        }
+        let keys: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| self.value(db, row, source.get(i).map(|p| p.0)))
+            .collect();
+        let scans: Vec<_> = self
+            .masks
+            .scans
+            .iter()
+            .filter(|(page, _)| Some(*page) != primary)
+            .collect();
+        for (page, _) in &scans {
+            db.pages.entry(*page).or_default();
+        }
+
+        // First try empty auxiliary pages. Each eligible row must pass
+        // every original FILTER, including its computed dependencies.
         let mut first = None;
         let mut tied = false;
-        'rows: for (i, mut row) in db
-            .eval(self.source, &Row::unit(), None)?
-            .into_iter()
-            .enumerate()
-        {
-            if row.live != Bit::TRUE {
-                continue;
-            }
-            // Even an unreferenced column constrains a joint VALUES row
-            // or the page seen by a correlated lookup.
-            for (&v, pin) in self.pins {
-                if !pin.accepts(&row.get(v), db)? {
-                    continue 'rows;
+        for (i, key) in keys.iter().enumerate() {
+            let Some(key) = key else { continue };
+            if self.passes(db, &rows[i]) {
+                tied = first.is_some();
+                if first.get_or_insert((i, key)).1 != key {
+                    return Ok(Variation::Different);
                 }
             }
-            db.unknown = Some(Scope::new());
-            for node in self.steps.iter().rev() {
-                match &node.op {
-                    Op::Project(_) => {
-                        row.cells.retain(|v, _| node.schema.contains(v));
-                        db.unknown
-                            .as_mut()
-                            .unwrap()
-                            .retain(|v| node.schema.contains(v));
+        }
+        if !scans.is_empty() {
+            // Try the combined page, then the first two patterns alone
+            // (or each row alone for a single pattern). All occurrences
+            // of a predicate see exactly the same triples in each trial.
+            for (i, a) in keys.iter().enumerate() {
+                let Some(a) = a else { continue };
+                for (j, b) in keys.iter().enumerate().skip(i + 1) {
+                    let Some(b) = b else { continue };
+                    // A tie cannot authorize a cut. On a scan we still
+                    // need to know which row can anchor the next pair.
+                    if a == b && (primary.is_none() || tied) {
+                        continue;
                     }
-                    Op::Filter(test, _) => {
-                        if !Self::possible(db, &row, test, true)? {
-                            continue 'rows;
+                    for attempt in 0..3 {
+                        if !trials.charge(2) {
+                            return Err(AssignmentMissing);
+                        }
+                        for (page, _) in &scans {
+                            db.pages.get_mut(page).unwrap().clear();
+                        }
+                        for (k, scan) in scans.iter().enumerate() {
+                            for (r, index) in [i, j].into_iter().enumerate() {
+                                let seed = if scans.len() == 1 { r } else { k };
+                                if attempt == 0 || attempt == seed + 1 {
+                                    examples::propose(
+                                        db,
+                                        profile,
+                                        params,
+                                        source,
+                                        &rows[index],
+                                        scan,
+                                    );
+                                }
+                            }
+                        }
+                        let left = self.passes(db, &rows[i]);
+                        let right = self.passes(db, &rows[j]);
+                        if left && right {
+                            return Ok(if a == b {
+                                Variation::Tied
+                            } else {
+                                Variation::Different
+                            });
+                        }
+                        // A lone survivor is only a hint for a later retry.
+                        if left {
+                            first.get_or_insert((i, a));
+                        }
+                        if right {
+                            first.get_or_insert((j, b));
                         }
                     }
-                    Op::Extend(v, e, _) => match db.expr(e, &row, None) {
-                        Ok(x) => {
-                            row.cells.insert(*v, x);
-                        }
-                        Err(AssignmentMissing) => {
-                            db.unknown.as_mut().unwrap().insert(*v);
-                        }
-                        Err(e) => return Err(e),
-                    },
-                    _ => unreachable!(),
                 }
-            }
-            let Ok(x) = db.expr(self.expr, &row, None) else {
-                continue;
-            };
-            let key = order::key(&x, &row.live)?.value()?;
-            tied = first.is_some();
-            if first.get_or_insert((i, key)).1 != key {
-                return Ok(Variation::Different);
             }
         }
         Ok(match first {
@@ -311,90 +457,65 @@ impl<'a> Key<'a> {
     fn prove(&self, db: &mut Database, params: &[Term], profile: u64, trials: &mut Trials) -> bool {
         match &self.source.op {
             // Preserve the actual joint rows and UNDEF cells.
-            Op::Values(rows) => {
-                trials.charge(rows.len()) && matches!(self.varies(db), Ok(Variation::Different))
-            }
+            Op::Values(_) => matches!(
+                self.varies(db, params, profile, trials, &[]),
+                Ok(Variation::Different)
+            ),
             Op::Scan(page, [s, Atom::Param(p), o]) if *page != 0 && *page < PAGES.len() => {
                 let predicate = PAGES[*page].0;
-                let terms = self.inputs.params.iter().map(|&i| &params[i]);
-                let pred = db.params[*p].clone();
-                let valid = |subject: &Cell, object: &Cell| {
-                    let words = [
-                        subject.id.clone(),
-                        subject.kind.clone(),
-                        pred.id.clone(),
-                        object.id.clone(),
-                        object.kind.clone(),
-                        object.value.clone(),
-                    ];
-                    schema::row(profile, *page, &words, &Bit::TRUE).is_ok()
+                let terms = self
+                    .inputs
+                    .params
+                    .iter()
+                    .chain(self.masks.params.difference(&self.inputs.params))
+                    .map(|&i| &params[i]);
+                let sample = Page {
+                    index: *page,
+                    profile,
+                    predicate: db.params[*p].clone(),
                 };
-                // Check issuer limits while we still have the lexical
-                // spelling. The encoded cell alone cannot recover its length.
-                let iri_limit = if profile == sparq_merkle_suite::columns::SCHEMA
-                    && predicate != NAME
-                    && text_limit(predicate).is_some()
-                {
-                    30
-                } else {
-                    WIDE_IRI_BYTES
+                let pin = |a: &Atom| a.variable().and_then(|v| self.pins.get(&v));
+                let allowed = |a: &Atom, x: &Example| {
+                    pin(a).is_none_or(|p| p.accepts(&x.cell, db).unwrap_or(false))
                 };
-                let fits_iri = |term: &Term| matches!(term, Term::NamedNode(i) if i.as_str().len() <= iri_limit);
-                let example = iri("urn:a");
-                let object = |term: &Term| {
-                    let legal = if quantity(predicate, profile) {
-                        matches!(term, Term::Literal(l) if quantity_key(l).is_some())
-                    } else {
-                        match term {
-                            Term::Literal(l) => {
-                                l.value().len() <= WIDE_TEXT_BYTES
-                                    && l.language().is_none_or(|tag| tag.len() <= WIDE_TEXT_BYTES)
-                            }
-                            _ => fits_iri(term),
-                        }
-                    };
-                    if !legal {
-                        return None;
-                    }
-                    let x = cell(term)?;
-                    valid(&example, &x).then_some(x)
-                };
+                let object = |t: &Term| sample.object(t).filter(|x| allowed(o, x));
                 let fixed = |a: &Atom| match a {
                     Atom::Param(i) => Some(*i),
                     Atom::Var(v) => self.pins.get(v).and_then(pins::Pin::fixed),
                 };
                 // Bound public work even when a key contains a long IN list.
                 // An incomplete search cannot authorize a private cut.
-                let iris = || {
-                    let mut examples = vec![iri("urn:a"), iri("urn:b")];
-                    add_examples(
-                        &mut examples,
-                        terms.clone().filter(|t| fits_iri(t)).filter_map(cell),
-                    );
+                let iris = |a: &Atom| {
+                    let iri = |t: &Term| sample.subject(t).filter(|x| allowed(a, x));
+                    let mut examples = ["urn:a", "urn:b"]
+                        .into_iter()
+                        .filter_map(|s| iri(&NamedNode::new_unchecked(s).into()))
+                        .collect();
+                    add_examples(&mut examples, terms.clone().filter_map(iri));
                     examples
                 };
                 let subjects = match fixed(s) {
-                    Some(i) if fits_iri(&params[i]) => vec![db.params[i].clone()],
-                    Some(_) => return false,
+                    Some(i) => sample.subject(&params[i]).into_iter().collect(),
                     None => {
-                        let mut subjects = iris();
+                        let mut subjects = iris(s);
                         if !ground(predicate) && !ordered_subject(*page, profile) {
                             let blank = BlankNode::new("example").unwrap();
-                            subjects.push(cell(&blank.into()).unwrap());
+                            subjects.push(Example::new(&blank.into()).unwrap());
                         }
                         subjects
                     }
                 };
-                let mut objects = if let Some(pin) = o.variable().and_then(|v| self.pins.get(&v)) {
-                    pin.examples(params, db, &self.inputs, object)
+                let mut objects = if let Some(pin) = pin(o).filter(|p| p.fixed().is_some()) {
+                    pin.examples(params, db, terms.clone(), |t| sample.object(t))
                 } else if let Atom::Param(i) = o {
                     object(&params[*i]).into_iter().collect()
                 } else if account_iri(predicate, profile) {
-                    iris()
+                    iris(o)
                 } else if predicate == NAME {
                     ["", "a"]
-                        .map(|s| cell(&Literal::new_simple_literal(s).into()).unwrap())
-                        .to_vec()
+                        .into_iter()
+                        .filter_map(|s| object(&Literal::new_simple_literal(s).into()))
+                        .collect()
                 } else {
                     let decimal = |s| Literal::new_typed_literal(s, oxrdf::vocab::xsd::DECIMAL);
                     let mut examples = vec![
@@ -409,7 +530,7 @@ impl<'a> Key<'a> {
                     }
                     let mut objects = examples
                         .into_iter()
-                        .filter_map(|l| cell(&l.into()))
+                        .filter_map(|l| object(&l.into()))
                         .collect::<Vec<_>>();
                     add_examples(
                         &mut objects,
@@ -450,15 +571,35 @@ impl<'a> Key<'a> {
                             .filter_map(object),
                     );
                 }
-                let mut anchors: Vec<[Cell; 3]> = Vec::with_capacity(2);
+                let mut compare = |pair: [(&Example, &Example); 2]| {
+                    let rows = pair.map(|row| sample.triple(row));
+                    db.pages.insert(*page, rows.into());
+                    self.varies(db, params, profile, trials, &pair)
+                };
+                // Both subjects may need the same written object. Try that
+                // pair before a tie can discard one of its members.
+                if let [left, right, ..] = subjects.as_slice() {
+                    for object in &objects {
+                        if self.masks.scans.iter().any(|(i, atoms)| {
+                            i == page && matches!(atoms, [_,_,Atom::Param(j)] if params[*j] == object.term)
+                        }) && sample.valid(&left.cell,&object.cell) && sample.valid(&right.cell,&object.cell) {
+                            match compare([(left,object),(right,object)]) {
+                                Ok(Variation::Different) => return true,
+                                Err(_) => return false,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let mut anchors = Vec::with_capacity(2);
                 // Subjects and objects of a scan vary independently. Validate
                 // each row and run the real scan, including repeated variables.
                 for subject in &subjects {
                     for object in &objects {
-                        if !valid(subject, object) {
+                        if !sample.valid(&subject.cell, &object.cell) {
                             continue;
                         }
-                        let cells = [subject.clone(), pred.clone(), object.clone()];
+                        let cells = (subject, object);
                         // If neither key is known, retry *both* rows with
                         // the next legal candidate. Never reuse an evaluated
                         // key across pages, even when a row is unchanged.
@@ -466,26 +607,14 @@ impl<'a> Key<'a> {
                         let mut known = false;
                         let mut incomplete = false;
                         for anchor in &anchors {
-                            if !trials.charge(2) {
-                                return false;
-                            }
-                            let rows = [anchor.clone(), cells.clone()].map(|cells| Triple {
-                                live: Bit::TRUE,
-                                unique: Bit::TRUE,
-                                cells,
-                                slot: 0,
-                            });
-                            db.pages.insert(*page, rows.into());
-                            let Ok(outcome) = self.varies(db) else {
+                            let Ok(outcome) = compare([*anchor, cells]) else {
                                 return false;
                             };
                             incomplete |= !matches!(outcome, Variation::Tied);
                             known |= matches!(outcome, Variation::Tied | Variation::KeepSecond);
                             match outcome {
                                 Variation::Different => return true,
-                                Variation::Tied | Variation::KeepFirst => {
-                                    keep = Some(anchor.clone())
-                                }
+                                Variation::Tied | Variation::KeepFirst => keep = Some(*anchor),
                                 Variation::KeepSecond | Variation::Neither => {}
                             }
                         }
@@ -554,14 +683,14 @@ impl Node {
                 return Err("private slice ORDER BY distinct key budget exceeded");
             }
             seen.push(identity);
-            if let Some(key) = Key::new(expr, &trace) {
+            let signed = input
+                .subject_page(expr)
+                .is_some_and(|p| ordered_subject(p, profile));
+            if let Some(key) = Key::new(expr, &trace, signed) {
                 checks.push(key);
             }
         }
-        checks.sort_by_key(|key| {
-            !matches!(key.expr, Expr::Term(Atom::Var(_)))
-                || key.steps.iter().any(|n| matches!(n.op, Op::Extend(..)))
-        });
+        checks.sort_by_key(|key| !key.direct);
         for key in checks {
             if key
                 .database(params)
@@ -636,4 +765,29 @@ fn repeated_aliases_share_example_work() {
     let mut trials = Trials::default();
     assert!(trials.charge(512));
     assert!(!trials.charge(1));
+}
+
+#[test]
+fn filter_only_bindings_preserve_direct_trial_cost() {
+    use crate::plan::ResourceReport;
+    let schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
+    let constants = (0..16).map(|n| format!("({n}) ")).collect::<String>();
+    let cost = |filter: &str, keys: &str| {
+        let q =
+            format!("SELECT ?s {{ ?s <urn:payments:p> ?x {filter} }} ORDER BY {keys}?s LIMIT 1");
+        let program = Program::compile(&q, 1, 64, schema, &mut ResourceReport::default()).unwrap();
+        let Op::Slice(_, _, _, input) = &program.root.op else {
+            panic!("expected a page")
+        };
+        let mut trials = Trials::default();
+        input
+            .check_order(&program.params, schema, &mut trials)
+            .unwrap();
+        trials.rows
+    };
+    let inline = "FILTER(?x+0!=0)";
+    let expected = cost(inline, "");
+    assert!(expected > 0);
+    assert_eq!(cost(inline, &constants), expected);
+    assert_eq!(cost("BIND(?x+0 AS ?y) FILTER(?y!=0)", &constants), expected);
 }
