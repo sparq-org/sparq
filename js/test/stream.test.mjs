@@ -880,6 +880,45 @@ test('mixed term kinds share a row layout while preserving each term and fallbac
   for (const group of groups) assert.ok(group.slice(1).every(value => value === '字'));
 });
 
+test('wide rows switch to batch decoding when columns start varying', async (t) => {
+  const iri = { type: 'uri', value: 'urn:x' };
+  const tagged = { type: 'literal', value: 'salut', 'xml:lang': 'fr' };
+  const wide = (width, offset) => Object.fromEntries(Array.from({ length: width }, (_, j) =>
+    ['v' + j, (j + offset) % 2 ? iri : tagged]));
+  const stable = wide(16, 0);
+  const rows = Array(48).fill(stable);
+  parseCompactBatch(t, rows);
+  for (const [index, changed] of [
+    [1, wide(16, 1)],
+    [9, { ...stable, v15: tagged }],
+    [9, { ...stable, v14: { ...tagged, 'xml:lang': 'en' } }],
+  ]) {
+    const varied = rows.map((row, i) => i >= index && (i - index) % 2 === 0 ? changed : row);
+    const doc = bindingsDoc(varied);
+    checkFallback(t, doc, JSON.stringify(varied.slice(index)));
+    await checkCursor(t, doc);
+  }
+  // A wide first row may itself be too large to record a complete layout.
+  const oversized = [wide(32, 0), wide(32, 1), wide(32, 0)];
+  checkFallback(t, bindingsDoc(oversized), JSON.stringify(oversized));
+});
+
+test('long escaped rows use one batch parse from the first oversized match', async (t) => {
+  const row = value => ({ s: { type: 'uri', value: 'urn:s' }, text: { type: 'literal', value } });
+  const long = Array.from({ length: 12 }, (_, i) => row('line\n'.repeat(300) + i));
+  // Exercise layout discovery, a known field and a group after a compact prefix.
+  for (const prefix of [0, 1, 6]) {
+    const doc = bindingsDoc([...Array(prefix).fill(row('short')), ...long]);
+    checkFallback(t, doc, JSON.stringify(long));
+    await checkCursor(t, doc);
+  }
+  const limit = '\n' + 'x'.repeat(1024 - JSON.stringify(row('\n')).length);
+  const rows = [row(limit), row(limit + 'x')];
+  const { result, parsed } = trackBatch(t, bindingsDoc(rows));
+  assert.deepEqual(result, rows);
+  assert.deepEqual(parsed, [JSON.stringify(limit), JSON.stringify(rows.slice(1))]);
+});
+
 test('escaped term values preserve grouped decoding and JSON fallback boundaries', async (t) => {
   const special = ['a"b', 'x\\y', 'line\n\r\t', '\b\f\0\x1f', '\\n', '🙂"},{', '字', '\ud800', ''];
   const term = (type, value) => ({ type, value });

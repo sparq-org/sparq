@@ -151,8 +151,9 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
   if (buf.length > maxBatch) return undefined;
   const escaped = buf.includes('\\');
   const value = escaped ? escapedValue : plainValue;
-  // Bound the source text and capture count of the grouped pattern.
+  // Bound the grouped pattern and the work spent decoding escaped scalars.
   const maxLayout = 1024;
+  const maxVaryingWidth = 4;
   const groupSize = 4;
   const layout: CompactField[] = [];
   let repeated: RegExp | undefined;
@@ -164,8 +165,11 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
     let size = 0;
     if (repeated) repeated.lastIndex = i;
     const values = repeated?.exec(buf);
+    // Check before decoding any oversized escaped value. A group is one
+    // match, and i still points before the final closing brace.
     if (values) {
       i += values[0].length;
+      if (escaped && i - start >= maxLayout) break;
     } else for (;;) {
       const known = matching && size < layout.length ? layout[size] : undefined;
       const pos = known ? i + known.prefix.length : i;
@@ -176,6 +180,7 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
         buf.slice(value.lastIndex, value.lastIndex + known.suffix.length) === known.suffix
       ) {
         i = value.lastIndex + known.suffix.length;
+        if (escaped && i - start >= maxLayout) break batch;
         row[known.name] = compactTerm(escaped, known.type, buf.slice(pos + 1, value.lastIndex - 1), known.annotation);
       } else {
         COMPACT_FIELD.lastIndex = i;
@@ -183,16 +188,19 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
         // Leave duplicates and inherited names (including __proto__) to JSON.parse.
         if (!match || match[2]! in row || isMultiDigitIndex(match[2]!)) break batch;
         i = COMPACT_FIELD.lastIndex;
+        // Without a complete layout a wide row would need every field matched again.
+        if (i - start >= maxLayout && (escaped || size >= maxVaryingWidth)) break batch;
         const name = match[2]!;
         const type = match[3] as TermType;
         const annotation = annotationAt(match, 6);
         if (annotation !== undefined && type !== 'literal') break batch;
-        row[name] = compactTerm(escaped, type, match[4]!, annotation);
-        // Widen only the changed column. Rebuild the group because the
-        // capture positions of later columns and rows have moved.
+        // Each newly varying column shifts later captures. Avoid rebuilding
+        // a wide pattern for every such column in the chunk.
         const sameColumn = known && known.name === name;
         const varying = sameColumn && known.type === type && type === 'literal' && known.annotation !== null;
         const changed = sameColumn && known.type !== null && known.type !== type;
+        if ((changed || varying) && layout.length > maxVaryingWidth) break batch;
+        row[name] = compactTerm(escaped, type, match[4]!, annotation);
         if (changed && known.lastKindChange !== 0 && rows.length - known.lastKindChange <= groupSize) {
           layout[size] = {
             name, type: null, annotation: null, escaped, prefix: `"${name}":{"type":`, suffix: '',
