@@ -792,7 +792,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
             }
             let v = rows[i][k];
             out.push(v);
-            i += rows[i..].partition_point(|r| r[k] <= v).max(1);
+            i += equal_run_len(&rows[i..], |r| r[k] <= v);
         }
         // `out` is strictly increasing by construction (each pushed value exceeds the
         // previous block's) — already sorted + deduped.
@@ -814,7 +814,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
 /// (sq-7d3dj.30.10) Existence check for the loose semi-join: does the
 /// join-sorted `block` (join value at column `jk`) share ANY id with `anchor`? Drives from
 /// whichever side is shorter and early-exits on the first common id:
-/// * anchor ≥ block: gallop the block's DISTINCT join values, O(1) hash-probe each into
+/// * anchor ≥ block: gallop the block's DISTINCT join values, test each for membership in
 ///   the anchor (the original per-value probe — best when the block is short or hits fast);
 /// * anchor <  block: walk the (shorter) sorted anchor, binary-searching each member into
 ///   the block's join column over a monotonically shrinking window (`O(|anchor|·log|block|)`
@@ -823,7 +823,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
 /// Both strategies are exact and order-independent; the choice only affects work, never the
 /// boolean. `examined` (distinct values touched) feeds the diagnostic scan counter.
 pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &AnchorSet) -> (bool, usize) {
-    // Cost model: the hash gallop touches ~`distinct(block)` values at O(1) each; the
+    // Cost model: the block scan touches ~`distinct(block)` values at O(1) each; the
     // anchor walk does `|anchor|` binary searches at O(log|block|) each. Prefer the anchor
     // walk only when it is strictly cheaper — i.e. when the anchor is small enough that
     // `|anchor|·log|block|` beats the block's distinct-value count (bounded by `block.len()`).
@@ -832,16 +832,16 @@ pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &Anc
     let log_block = usize::BITS as usize - block_len.leading_zeros() as usize; // ~ceil(log2)
     let anchor_driven = block_len > 0 && anchor.sorted.len().saturating_mul(log_block.max(1)) < block_len;
     if !anchor_driven {
-        // Gallop the block's distinct join values; O(1) hash membership.
+        // Check membership once for each distinct join value in the block.
         let mut examined = 0usize;
         let mut bi = 0usize;
         while bi < block.len() {
             let jv = block[bi][jk];
             examined += 1;
-            if anchor.hash.contains(&jv) {
+            if anchor.contains(jv) {
                 return (true, examined);
             }
-            bi += block[bi..].partition_point(|r| r[jk] <= jv).max(1);
+            bi += equal_run_len(&block[bi..], |r| r[jk] <= jv);
         }
         (false, examined)
     } else {
@@ -889,10 +889,7 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
         let v = rows[i][k];
         out.push(v);
         scanned += 1;
-        // Gallop to the end of this value's contiguous block (all rows[i..] have
-        // `col >= v`, so `col <= v` is exactly the v-block).
-        let block_len = rows[i..].partition_point(|r| r[k] <= v).max(1);
-        i += block_len;
+        i += equal_run_len(&rows[i..], |r| r[k] <= v);
     }
     Some((out, scanned))
 }
@@ -1059,12 +1056,12 @@ pub(super) fn two_pattern_distinct(
 /// Prepared-pattern triple `(id_pat, pos_vars, unsat)` passed by reference.
 pub(super) type PreparedRef<'a> = (&'a IdPattern, &'a [Option<Variable>; 3], bool);
 
-/// (sq-7d3dj.30.10) The anchor membership set, in BOTH forms needed by the
-/// per-predicate existence probe: a `hash` set for O(1) membership, and the same ids
-/// `sorted` ascending so a large block can be clipped to the anchor's id window and the
-/// smaller side can drive a galloping intersection.
+/// Exact membership for probing, with sorted IDs for clipping and intersection.
 pub(super) struct AnchorSet {
-    pub(super) hash: FxHashSet<Id>,
+    #[cfg(not(target_arch = "wasm32"))]
+    members: crate::semijoin::KeyFilter,
+    #[cfg(target_arch = "wasm32")]
+    members: FxHashSet<Id>,
     pub(super) sorted: Vec<Id>,
 }
 
@@ -1088,8 +1085,11 @@ pub(super) fn cached_anchor_ids(
         return Some(v.clone());
     }
     let sorted = collect_var_ids_sorted(graph, anchor_ip, anchor_jpos)?;
-    let hash: FxHashSet<Id> = sorted.iter().copied().collect();
-    let set = std::rc::Rc::new(AnchorSet { hash, sorted });
+    #[cfg(not(target_arch = "wasm32"))]
+    let members = crate::semijoin::KeyFilter::from_sorted(&sorted);
+    #[cfg(target_arch = "wasm32")]
+    let members = sorted.iter().copied().collect();
+    let set = std::rc::Rc::new(AnchorSet { members, sorted });
     cache.insert(key, set.clone());
     Some(set)
 }
@@ -1163,7 +1163,7 @@ pub(super) fn anchor_probe_incidence(
         }
         // Only rows whose join value is an ACTUAL anchor member contribute (the window can
         // include non-member ids that merely fall inside `[a_min, a_max]`).
-        if anchor.hash.contains(&r[jk]) {
+        if anchor.contains(r[jk]) {
             inc.insert(r[pk]);
         }
     }
@@ -1296,7 +1296,7 @@ pub(super) fn probe_anchor_distinct(
     if jpos == ppos {
         return Ok(None);
     }
-    // The anchor's join-variable membership set (hash + sorted), shared across the
+    // The anchor's join-variable membership set, shared across the
     // pushdown's UNION branches (SP2Bench q09's two branches share the same anchor).
     let a = match cached_anchor_ids(graph, anchor_ip, anchor_jpos, anchor_cache) {
         Some(s) => s,
@@ -1371,7 +1371,7 @@ pub(super) fn probe_anchor_distinct(
             return Ok(None);
         }
         let pv_id = rows[i][kp];
-        let block_len = rows[i..].partition_point(|r| r[kp] <= pv_id).max(1);
+        let block_len = equal_run_len(&rows[i..], |r| r[kp] <= pv_id);
         let block = &rows[i..i + block_len];
         i += block_len;
         // Already emitted by an earlier branch — no re-check needed.
@@ -1412,7 +1412,7 @@ pub(super) fn probe_anchor_distinct(
         let clipped = &block[cs..ce];
         // Existence: does any join value in the clipped block belong to the anchor set?
         // Drive from whichever side is shorter: gallop the clipped block's distinct values
-        // with an O(1) hash probe when the block (post-clip) is the shorter side; otherwise
+        // with a membership test when the block (post-clip) is the shorter side; otherwise
         // walk the sorted anchor and binary-search each member into the block. Early-exit
         // on the first common id. (sq-7d3dj.30.10)
         let (hit, examined) = block_intersects_anchor(clipped, jk, &a);
@@ -3860,5 +3860,121 @@ fn projected_join_respects_filter_scope_and_budget() {
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.rows, expected.rows);
         });
+    }
+}
+
+impl AnchorSet {
+    #[inline]
+    fn contains(&self, id: Id) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.members.contains(id);
+        #[cfg(target_arch = "wasm32")]
+        self.members.contains(&id)
+    }
+}
+
+/// Length of the first equal-key run in a nonempty sorted slice. Check
+/// the next row first, then double the search window to bracket the end
+/// and binary search just the remaining gap.
+#[inline]
+fn equal_run_len(rows: &[[Id; 3]], same: impl FnMut(&[Id; 3]) -> bool) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut same = same;
+        let mut hi = 1;
+        while hi < rows.len() && same(&rows[hi]) {
+            hi *= 2;
+        }
+        // Index zero and every power of two below hi matched.
+        let lo = hi / 2 + 1;
+        lo + rows[lo..hi.min(rows.len())].partition_point(same)
+    }
+    #[cfg(target_arch = "wasm32")]
+    rows.partition_point(same).max(1)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod distinct_scan_tests {
+    use super::*;
+
+    #[test]
+    fn run_search_stays_local_and_stops_at_first_change() {
+        for len in [1, 2, 3, 4, 5, 7, 8, 9, 63, 64, 65, 1023, 1024, 1025] {
+            let mut rows = vec![[0, 7, 0]; len];
+            for tail in [0, 1, 4096] {
+                rows.resize(len + tail, [0, Id::MAX, 0]);
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row[0] = i as Id;
+                }
+                let end = equal_run_len(&rows, |r| {
+                    assert!(r[0] as usize <= len.next_power_of_two());
+                    r[1] <= 7
+                });
+                assert_eq!(end, len);
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_anchor_membership_matches_full_join_for_dense_and_sparse_ids() {
+        use crate::distinct_pushdown_testing as pushdown;
+        use std::fmt::Write;
+
+        for sparse in [false, true] {
+            let mut data = String::new();
+            for i in 0..320 {
+                writeln!(data, "<urn:s{i}> <urn:member> {} .", 2 * i).unwrap();
+                // Long and singleton runs in holes between anchor members.
+                for j in 0..=i % 9 {
+                    writeln!(data, "<urn:x{j}> <urn:miss> {} .", 2 * i + 1).unwrap();
+                }
+            }
+            data.push_str(
+                "<urn:x> <urn:member> 128 ; <urn:hit> 63, 65, 128, 638 ; <urn:far> <urn:z> .",
+            );
+            if sparse {
+                // Mixing a dictionary ID with inline integers rules out a bitmap.
+                data.push_str("\n<urn:x> <urn:member> <urn:z> .");
+            }
+            let g = Graph::load_str(&data, "turtle").unwrap();
+            let pred = Term::NamedNode(oxrdf::NamedNode::new("urn:member").unwrap());
+            let anchor = cached_anchor_ids(
+                &g,
+                &[None, Some(g.id_of(&pred).unwrap()), None],
+                2,
+                &mut AnchorCache::default(),
+            )
+            .unwrap();
+            assert_eq!(anchor.members.is_bitmap(), !sparse);
+            assert_eq!(anchor.sorted.len(), 320 + usize::from(sparse));
+            for i in 0..640 {
+                assert_eq!(anchor.contains(dict::INLINE_BASE + i), i % 2 == 0);
+            }
+
+            for (extra, eligible) in [("", true), ("FILTER(?s != ?t)", false)] {
+                let query = format!(
+                    "SELECT DISTINCT ?p WHERE {{ ?s <urn:member> ?v . ?t ?p ?v . {extra} }}"
+                );
+                let run = |enabled| {
+                    let prev = pushdown::set_enabled(enabled);
+                    pushdown::reset_stats();
+                    let result = crate::query(&g, &query);
+                    pushdown::set_enabled(prev);
+                    assert_eq!(pushdown::stats().0, enabled && eligible);
+                    let mut rows: Vec<_> = result
+                        .unwrap()
+                        .rows
+                        .iter()
+                        .map(|r| r[0].as_ref().unwrap().to_string())
+                        .collect();
+                    rows.sort();
+                    rows
+                };
+                let expected = run(false);
+                assert_eq!(run(true), expected);
+                assert!(!expected.iter().any(|p| p == "<urn:miss>"));
+                assert!(expected.iter().any(|p| p == "<urn:hit>"));
+            }
+        }
     }
 }

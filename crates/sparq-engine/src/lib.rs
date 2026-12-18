@@ -557,16 +557,16 @@ pub(crate) mod chunk_select;
 // (CIDR'26 "Not Yannakakis"; research/optimization-techniques.md §1.1/§2(a)). The binary
 // BGP executor builds a membership filter over a join's connecting-variable ids and
 // passes it to the next pattern's scan, dropping rows whose join key cannot match before
-// they enter the join. INTERNAL (`pub(crate)`) — the executor's only consumer is
-// `exec.rs`, so no public surface is added. NON-DEFAULT `semijoin-bitmap` feature: when
-// off, zero of this code compiles and the default native + wasm builds are byte-identical
-// (no new dependencies — sparq-core + rustc-hash are already direct deps; no `unsafe`).
+// they enter the join. The scan prefilter requires `semijoin-bitmap`.
+// Native DISTINCT scans also use the private KeyFilter to represent an
+// already sorted set of anchor IDs. They need no join prefilter or changes
+// to the query plan.
 //
 // [OPUS-4.8] (sq-5zf8i, survey §A4) The same module also hosts the PURE join-tree topology
 // (`build_join_tree`) of the opt-in `yannakakis` Yannakakis bottom-up full-semijoin prepass
 // for acyclic BGPs, which reuses `KeyFilter` for the exact membership test; `yannakakis`
 // implies `semijoin-bitmap`, so the module is available whenever the prepass is.
-#[cfg(feature = "semijoin-bitmap")]
+#[cfg(any(feature = "semijoin-bitmap", not(target_arch = "wasm32")))]
 pub(crate) mod semijoin;
 
 // [OPUS-4.8] (sq-xj29q) Oxigraph-shaped per-solution view over `QueryResult` —
