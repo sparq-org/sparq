@@ -1216,16 +1216,21 @@ SPARQL Update `USING` identity behavior.
   ordinary value join handles the equality.
   For a strict comparison of two projected plain strings, a shared variable can split
   the group into independent joins. The executor keeps unique pairs across all shared keys.
+  It uses this split only when the estimated join output justifies sorting the
+  left input and building and sorting the right posting lists.
   Both pair plans fall back if a full input scan or an isolated group would exceed
   the greedy plan's estimated peak size. They also fall back if a split would
-  replace an expected index probe with a full scan or change which end of
-  the triple is bound. For large potential products, they check shared keys in
-  the live indexes and fall back if more than one pattern in a group could
+  replace an expected index probe with a full scan, change which end of
+  the triple is bound, or remove a restriction on the keys feeding that probe.
+  For large potential products, they check shared keys in the live indexes
+  and fall back if more than one pattern in a group could
   multiply matches. Probed inputs count as potential sources of multiple
   matches without a full uniqueness scan.
   Nested OPTIONALs with mandatory, right-only `!BOUND` witnesses and shared keys can use
-  two anti-joins. An empty mandatory input skips both OPTIONALs. When both inputs
-  are ordered on their only shared variable, the anti-join merges them directly.
+  two anti-joins. An empty mandatory input skips both OPTIONALs. With
+  `yannakakis`, eligible arms run the semijoin prepass with either join planner.
+  When both inputs are ordered on their only shared variable, the anti-join
+  merges them directly.
   When only the larger input is ordered on that variable, the anti-join sorts
   the smaller input in place before merging.
   These plans decline under row or byte limits, evaluation capacity

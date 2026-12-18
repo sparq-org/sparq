@@ -98,7 +98,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static SCANS: std::cell::RefCell<Option<Vec<IdPattern>>> = const { std::cell::RefCell::new(None) };
-    static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]

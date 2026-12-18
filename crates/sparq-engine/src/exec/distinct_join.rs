@@ -164,10 +164,36 @@ fn anti_join(mut left: Bindings, mut right: Bindings) -> Bindings {
     minus_bindings(left, right)
 }
 
+struct Probe<'a> {
+    position: usize,
+    inputs: SmallVec<[&'a TriplePattern; 4]>,
+}
+
 #[derive(Default)]
-struct PairPlan {
+struct PairPlan<'a> {
     peak: f64,
-    probes: FxHashMap<TriplePattern, usize>,
+    rows: f64,
+    probes: FxHashMap<&'a TriplePattern, Probe<'a>>,
+}
+
+impl<'a> PairPlan<'a> {
+    fn add_component(
+        &mut self,
+        graph: &Graph,
+        patterns: &'a [TriplePattern],
+        prepared: &[Prepared],
+    ) {
+        let (rows, peak) = binary_cardinalities(graph, prepared, |(i, position, done)| {
+            let inputs = patterns
+                .iter()
+                .zip(done)
+                .filter_map(|(p, &joined)| joined.then_some(p))
+                .collect();
+            self.probes.insert(&patterns[i], Probe { position, inputs });
+        });
+        self.peak = self.peak.max(peak);
+        self.rows += rows;
+    }
 }
 
 fn pairs(
@@ -225,44 +251,52 @@ fn pairs(
         if prepared.iter().any(|p| p.est == 0) {
             return Ok(None);
         }
-        let (_, peak) = binary_cardinalities(graph, &prepared, |(i, pos)| {
-            original.probes.insert(component[i].clone(), pos);
-        });
-        original.peak = original.peak.max(peak);
+        original.add_component(graph, component, &prepared);
     }
     if let Some(i) = edge {
-        let edge = patterns.remove(i);
-        if arm_exceeds_plan(graph, std::slice::from_ref(&edge), &original)? {
+        if arm_estimate(graph, std::slice::from_ref(&patterns[i]), &original)?.is_none() {
             return Ok(None);
         }
-        restrict_edge(graph, edge, &patterns, variables, &filters, &original)
+        let mut rest = patterns.clone();
+        let edge = rest.remove(i);
+        restrict_edge(graph, edge, rest, variables, &filters, &original)
     } else {
         join_arms(graph, &patterns, variables, &filters, &original)
     }
 }
 
-fn arm_exceeds_plan(
+/// Return the estimated arm size only if it preserves the original plan's
+/// scan bounds. A probe on the same endpoint can still reach new keys if
+/// the split removes an earlier restriction, even several joins upstream.
+fn arm_estimate(
     graph: &Graph,
     arm: &[TriplePattern],
-    original: &PairPlan,
-) -> Result<bool, String> {
+    original: &PairPlan<'_>,
+) -> Result<Option<f64>, String> {
     let prepared = prepare_bgp(graph, arm)?;
-    // A singleton always scans its entire range in isolation. Larger
-    // arms may still use an indexed probe within the arm.
+    // An isolated pattern always scans its entire range.
     if let [p] = prepared.as_slice() {
-        return Ok(original.probes.contains_key(&arm[0]) || p.est as f64 > original.peak);
+        let rows = p.est as f64;
+        return Ok(
+            (!original.probes.contains_key(&arm[0]) && rows <= original.peak).then_some(rows),
+        );
     }
-    let mut probes = SmallVec::<[Option<usize>; 4]>::from_elem(None, arm.len());
-    let (_, peak) = binary_cardinalities(graph, &prepared, |(i, pos)| probes[i] = Some(pos));
-    if peak > original.peak
-        || arm.iter().enumerate().any(|(i, p)| {
-            original
-                .probes
-                .get(p)
-                .is_some_and(|&pos| probes[i] != Some(pos))
-        })
-    {
-        return Ok(true);
+    let mut candidate = PairPlan::default();
+    candidate.add_component(graph, arm, &prepared);
+    if candidate.peak > original.peak {
+        return Ok(None);
+    }
+    for p in arm {
+        if let Some(required) = original.probes.get(p) {
+            let Some(probe) = candidate.probes.get(p) else {
+                return Ok(None);
+            };
+            if probe.position != required.position
+                || !required.inputs.iter().all(|v| probe.inputs.contains(v))
+            {
+                return Ok(None);
+            }
+        }
     }
 
     // Average fan-out can hide a single hot key. Unary patterns only
@@ -279,7 +313,7 @@ fn arm_exceeds_plan(
             .fold(1usize, |n, (_, p)| n.saturating_mul(p.est))
             <= SMALL_PRODUCT
     {
-        return Ok(false);
+        return Ok(Some(candidate.rows));
     }
 
     // Any connected intermediate can be enumerated from its one
@@ -295,13 +329,13 @@ fn arm_exceeds_plan(
     // A uniqueness scan would defeat an indexed probe. Charge that
     // relation as potentially expanding without reading its range.
     let mut expanding = binary.clone().filter(|(i, p)| {
-        probes[*i].is_some()
+        candidate.probes.contains_key(&arm[*i])
             || p.pos_vars
                 .iter()
                 .enumerate()
                 .any(|(pos, var)| var.as_ref().is_some_and(&shared) && !unique_on(graph, p, pos))
     });
-    Ok(expanding.nth(1).is_some())
+    Ok(expanding.nth(1).is_none().then_some(candidate.rows))
 }
 
 /// Check the live predicate range, including pending updates. A compact
@@ -332,10 +366,10 @@ fn unique_on(graph: &Graph, p: &Prepared, pos: usize) -> bool {
 fn restrict_edge(
     graph: &Graph,
     edge: TriplePattern,
-    rest: &[TriplePattern],
+    rest: Vec<TriplePattern>,
     vars: &[Variable],
     filters: &[Expression],
-    original: &PairPlan,
+    original: &PairPlan<'_>,
 ) -> Result<Option<Vec<Row>>, String> {
     // A sole equality may connect a disconnected arm to an endpoint. ID
     // membership implements value equality only after proving both columns
@@ -354,10 +388,10 @@ fn restrict_edge(
         }
         _ => return Ok(None),
     };
-    let (labels, n) = pattern_components(rest, |v| vars.contains(v));
+    let (labels, n) = pattern_components(&rest, |v| vars.contains(v));
     let mut groups = vec![Vec::new(); n];
-    for (tp, label) in rest.iter().zip(labels) {
-        groups[label].push(tp.clone());
+    for (tp, label) in rest.into_iter().zip(labels) {
+        groups[label].push(tp);
     }
     let mut arms = Vec::new();
     let mut used_alias = false;
@@ -377,7 +411,7 @@ fn restrict_edge(
             };
             (col, &vars[col])
         };
-        if arm_exceeds_plan(graph, &group, original)? {
+        if arm_estimate(graph, &group, original)?.is_none() {
             return Ok(None);
         }
         arms.push((group, col, key));
@@ -459,7 +493,7 @@ fn join_arms(
     patterns: &[TriplePattern],
     vars: &[Variable],
     filters: &[Expression],
-    original: &PairPlan,
+    original: &PairPlan<'_>,
 ) -> Result<Option<Vec<Row>>, String> {
     let (a, b) = match filters {
         [Expression::Less(a, b)] | [Expression::Greater(b, a)] => (a, b),
@@ -474,17 +508,34 @@ fn join_arms(
     let Some((key, arms)) = split(patterns, vars) else {
         return Ok(None);
     };
+    // Charge a linear pass for building the postings and a comparison
+    // sort for each arm. Sorting the entire right arm bounds the cost of
+    // sorting its individual lists even if all rows share one key.
+    let mut setup = 0.0;
     for arm in &arms {
-        if arm_exceeds_plan(graph, arm, original)? {
+        let Some(rows) = arm_estimate(graph, arm, original)? else {
             return Ok(None);
-        }
+        };
+        setup += rows * (1.0 + rows.max(1.0).log2());
     }
-    let reversed = a == &vars[1];
+    if original.rows <= setup {
+        return Ok(None);
+    }
+    ordered_pairs(graph, vars, &key, &arms, a == &vars[1])
+}
+
+fn ordered_pairs(
+    graph: &Graph,
+    vars: &[Variable],
+    key: &Variable,
+    arms: &[Vec<TriplePattern>; 2],
+    reversed: bool,
+) -> Result<Option<Vec<Row>>, String> {
     let mut left = Vec::new();
     let mut right: FxHashMap<Id, Vec<(&str, Id)>> = FxHashMap::default();
     for (i, arm) in arms.iter().enumerate() {
         let rows = arm_rows(graph, arm)?;
-        let (Some(k), Some(v)) = (rows.col(&key), rows.col(&vars[i])) else {
+        let (Some(k), Some(v)) = (rows.col(key), rows.col(&vars[i])) else {
             return Ok(Some(Vec::new()));
         };
         for (j, r) in rows.rows.iter().enumerate() {
@@ -584,6 +635,15 @@ mod tests {
     }
 
     fn compare_graph(graph: &Graph, q: &str, fires: bool, budget: QueryBudget) -> usize {
+        compare_with_scans(graph, q, fires, budget).0
+    }
+
+    fn compare_with_scans(
+        graph: &Graph,
+        q: &str,
+        fires: bool,
+        budget: QueryBudget,
+    ) -> (usize, Vec<IdPattern>) {
         let text = format!("PREFIX : <urn:test:> {q}");
         let run = |enabled| {
             FIRED.set(false);
@@ -596,14 +656,54 @@ mod tests {
             (table.vars, table.rows)
         };
         let expected = run(false);
-        let actual = run(true);
+        eqjoin::PEAK_ROWS.set(0);
+        let (actual, scans) = eqjoin::with_scans(|| run(true));
         assert_eq!(actual, expected, "{q}");
         assert_eq!(FIRED.get(), fires, "{q}");
-        actual.1.len()
+        (actual.1.len(), scans)
+    }
+
+    #[test]
+    fn ordered_pairs_decline_when_postings_cost_more_than_the_join() {
+        use std::fmt::Write;
+        // With several labels per subject the estimated join exceeds
+        // the combined arm sizes, but still does not pay for sorting.
+        for labels in [1, 4] {
+            let mut data = String::from("@prefix : <urn:test:> .");
+            for i in 0..64 {
+                writeln!(data, ":a{i} :in :g{i} .").unwrap();
+                for j in 0..labels {
+                    writeln!(
+                        data,
+                        r#":a{i} :label "Z{i}-{j}" . :g{i} :label "A{i}-{j}" ."#
+                    )
+                    .unwrap();
+                }
+            }
+            let graph = Graph::load_str(&data, "turtle").unwrap();
+            for (cmp, count) in [(">", 64 * labels * labels), ("<", 0)] {
+                let q = format!(
+                    "SELECT DISTINCT ?name ?title WHERE {{
+                        ?a :label ?title ; :in ?g . ?g :label ?name . FILTER(?title {cmp} ?name)
+                    }}"
+                );
+                assert_eq!(
+                    compare_graph(&graph, &q, false, QueryBudget::unlimited()),
+                    count
+                );
+            }
+        }
     }
 
     #[test]
     fn overlapping_arms_emit_each_ordered_pair_once() {
+        use std::fmt::Write;
+        // Many witnesses for the same pairs make the ordered split worthwhile.
+        let mut data = DATA.to_owned();
+        for i in 0..48 {
+            writeln!(data, r#":other{i} :name "Ana" ; :in :g, :h ; :tag :on ."#).unwrap();
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
         for (projection, cmp) in [
             ("?x ?y", "?x < ?y"),
             ("?y ?x", "?x < ?y"),
@@ -614,16 +714,22 @@ mod tests {
                 ?a :name ?x ; :in ?k ; :tag :on . ?b :in ?k ; :name ?y ; :tag :on .
                 FILTER({cmp}) }}"
             );
-            assert_eq!(compare(&q, true, QueryBudget::unlimited()), 6);
-            compare(
+            assert_eq!(compare_graph(&graph, &q, true, QueryBudget::unlimited()), 6);
+            compare_graph(
+                &graph,
                 &q,
                 false,
                 QueryBudget {
-                    max_rows: Some(1000),
+                    max_rows: Some(10_000),
                     ..QueryBudget::unlimited()
                 },
             );
-            compare(&format!("{q} LIMIT 1"), false, QueryBudget::unlimited());
+            compare_graph(
+                &graph,
+                &format!("{q} LIMIT 1"),
+                false,
+                QueryBudget::unlimited(),
+            );
         }
     }
 
@@ -640,11 +746,84 @@ mod tests {
             Some(graph.id_of(&Term::NamedNode(iri)).unwrap()),
             None,
         ];
-        let (rows, scans) =
-            eqjoin::with_scans(|| compare_graph(graph, q, fires, QueryBudget::unlimited()));
+        let (rows, scans) = compare_with_scans(graph, q, fires, QueryBudget::unlimited());
         assert_eq!(rows, expected);
-        assert!(!scans.contains(&pattern), "{scans:?}");
+        // The prepass materializes each large input once. A separate
+        // uniqueness check would add another scan of this predicate.
+        #[cfg(feature = "yannakakis")]
+        let expected_scans = usize::from(graph.store().estimate(&pattern) >= YANNAKAKIS_MIN_REL);
+        #[cfg(not(feature = "yannakakis"))]
+        let expected_scans = 0;
+        assert_eq!(
+            scans.iter().filter(|&&p| p == pattern).count(),
+            expected_scans,
+            "{scans:?}"
+        );
         pattern
+    }
+
+    #[test]
+    fn membership_keeps_restrictions_before_a_same_direction_probe() {
+        use std::fmt::Write;
+        let mut data = String::from(
+            "@prefix : <urn:test:> .
+             :a0 :manages :small . :a1 :manages :small . :small :member :u .
+             :unnamed :manages :large .",
+        );
+        let mut flags = String::new();
+        for i in 0..12 {
+            write!(flags, "?x :flag{i} true . ").unwrap();
+        }
+        for i in 0..8 {
+            writeln!(data, r#":a{i} :name "A{i}" ."#).unwrap();
+            for j in 0..12 {
+                writeln!(data, ":a{i} :flag{j} true .").unwrap();
+            }
+        }
+        for i in 0..1024 {
+            writeln!(data, ":large :member :u{i} .").unwrap();
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let check = |extra: &str| {
+            let q = format!(
+                "SELECT DISTINCT ?x ?n WHERE {{
+                    ?x :name ?n ; :manages ?g . ?g :member ?u . {extra}
+                }}"
+            );
+            let member = check_probe(&graph, &q, "member", false, 2);
+            assert_eq!(LAST_PROBE.get(), Some((member, 0, 2)));
+        };
+        #[cfg(feature = "dp-planner")]
+        crate::without_dp_planner(|| check(""));
+        #[cfg(not(feature = "dp-planner"))]
+        check("");
+        check(&flags);
+    }
+
+    #[cfg(feature = "yannakakis")]
+    #[test]
+    fn nested_optional_reduces_unmatched_bags_before_joining_values() {
+        use std::fmt::Write;
+        let mut data = String::from("@prefix : <urn:test:> . :u :flag true . :v :permit :ok .");
+        for i in 0..128 {
+            writeln!(data, ":u :has :x{i} ; :bag :b{i} .").unwrap();
+        }
+        for i in 0..8192 {
+            writeln!(data, ":other{i} :active true .").unwrap();
+        }
+        let q = "SELECT DISTINCT ?u WHERE {
+            ?u :flag true .
+            OPTIONAL {
+                ?u :has ?x ; :bag ?b . ?b :active true .
+                OPTIONAL { ?u :permit ?p } FILTER(!BOUND(?p))
+            }
+            FILTER(!BOUND(?x))
+        }";
+        for (extra, count) in [("", 1), (":b0 :active true .", 0), (":u :permit :ok .", 1)] {
+            data.push_str(extra);
+            assert_eq!(compare_on(&data, q, true, QueryBudget::unlimited()), count);
+            assert!(eqjoin::PEAK_ROWS.get() <= 128);
+        }
     }
 
     #[test]
@@ -871,22 +1050,25 @@ mod tests {
         let mut data = String::from(
             r#"@prefix : <urn:test:> .
                :big :name "A" ; :tag :many, :shared .
-               :shared :alt "Z0" . :small :alt "Z0", "Z1" ."#,
+               :first :for :shared, :small ; :alt "Z0" .
+               :second :for :small ; :alt "Z1" ."#,
         );
-        for i in 0..512 {
-            writeln!(data, r#":many :alt "Z{i}" ."#).unwrap();
+        // Keep the shared key in object position on both sides so compact
+        // indexes have exact distinct counts for the expansion estimate.
+        for i in 0..120 {
+            writeln!(data, r#":alt{i} :for :many ; :alt "Z{i}" ."#).unwrap();
         }
         for i in 0..64 {
             writeln!(data, r#":item{i} :name "B{i}" ; :tag :small, :shared ."#).unwrap();
         }
         let q = "SELECT DISTINCT ?x ?y WHERE {
-            ?k :alt ?y . ?item :tag ?k ; :name ?x . FILTER(?x < ?y)
+            ?other :for ?k ; :alt ?y . ?item :tag ?k ; :name ?x . FILTER(?x < ?y)
         }";
         RETAINED.set(0);
         // The serial TriG reader assigns the large group the first name ID.
         let graph = Graph::load_str(&data, "trig").unwrap();
         let rows = compare_graph(&graph, q, true, QueryBudget::unlimited());
-        assert_eq!(rows, 512 + 64 * 2);
+        assert_eq!(rows, 120 + 64 * 2);
         // Clearing a table costs its capacity. A single large group must
         // not make that cost recur for every subsequent pair of hits.
         assert!(
@@ -1023,7 +1205,10 @@ mod tests {
         // but a row limit gives a deterministic probe of the deadline poll.
         // Both inputs and the first posting fit. Only a poll inside the
         // last posting can see the excess before returning the result.
-        let run = || pairs(&graph, &inner, &variables);
+        let mut patterns = Vec::new();
+        flatten_conjunction(&inner, &mut patterns, &mut Vec::new());
+        let (key, arms) = split(&patterns, &variables).unwrap();
+        let run = || ordered_pairs(&graph, &variables, &key, &arms, false);
         assert_eq!(run().unwrap().unwrap().len(), 8194);
         let limit = QueryBudget {
             max_rows: Some(6000),

@@ -294,8 +294,9 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
         return Ok(None);
     }
 
-    #[cfg(all(feature = "dp-planner", feature = "yannakakis"))]
-    if !MIXED && _plain_select && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
+    // DISTINCT arms also use this entry point with the greedy planner.
+    #[cfg(feature = "yannakakis")]
+    if !MIXED && _plain_select && patterns.len() > 1 && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
         return eval_bgp_yannakakis(graph, patterns, pat_filters).map(Some);
     }
 

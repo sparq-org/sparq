@@ -142,13 +142,13 @@ fn estimate_flat(
 }
 
 /// Estimated final and largest materialized relation sizes in the greedy binary plan.
-/// Report the pattern index and bound triple position for each indexed probe.
+/// Report each indexed probe's pattern, bound position and preceding inputs.
 /// Reversing the probe can change the fan-out even at the same estimated size.
 #[cfg(any(feature = "explain-json", feature = "value-join"))]
 pub(super) fn binary_cardinalities(
     graph: &Graph,
     prepared: &[Prepared],
-    mut on_probe: impl FnMut((usize, usize)),
+    mut on_probe: impl FnMut((usize, usize, &[bool])),
 ) -> (f64, f64) {
     let mut cs_ctx = CsCtx::new(prepared);
     let seed = goo_seed(prepared);
@@ -171,7 +171,7 @@ pub(super) fn binary_cardinalities(
             None
         };
         if let Some(pos) = probe {
-            on_probe((i, pos));
+            on_probe((i, pos, &done));
         } else {
             peak = peak.max(p.est as f64);
         }
