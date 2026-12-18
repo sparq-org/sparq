@@ -386,7 +386,7 @@ impl Analysis<'_> {
             }
         }
         let covered = projection.iter().all(|v| {
-            vars.get(v).is_none_or(|d| {
+            vars.get(v).is_some_and(|d| {
                 (public_sort || input.projects_order_key(*v)) && !d.typed && !d.blank && !d.tagged
             })
         });
@@ -1033,5 +1033,32 @@ fn divisor_at_the_remainder_boundary() {
     assert_eq!(
         report.first_failure.as_deref(),
         Some("AVG divisor 8193 > 8192")
+    );
+}
+
+#[test]
+fn a_missing_domain_cannot_establish_tie_order() {
+    let mut report = ResourceReport::default();
+    let program = Program::compile(
+        "SELECT ?x { ?s <urn:payments:p> ?x }",
+        1,
+        64,
+        sparq_merkle_suite::columns::NUMERIC_SCHEMA,
+        &mut report,
+    )
+    .unwrap();
+    let analysis = Analysis(
+        &program.params,
+        &program.root,
+        program.profile,
+        std::cell::RefCell::new(&mut report),
+    );
+    assert!(!program.output.is_empty());
+    assert!(analysis
+        .complete_order(&program.root, &Domains::new(), None, None, &program.output)
+        .is_err());
+    assert_eq!(
+        report.first_failure.as_deref(),
+        Some("slice input order is not determined")
     );
 }

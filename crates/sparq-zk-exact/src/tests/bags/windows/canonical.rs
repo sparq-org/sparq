@@ -918,6 +918,19 @@ fn order_ignores_unrelated_lookups() {
         );
         assert!(valid(&local(r.shape().unwrap()), p));
     }
+    // Planning may use the second key as evidence. Execution still has
+    // to compare the private first key, in the requested direction.
+    for (cut, expected) in [("LIMIT 1", 2), ("OFFSET 1", 1)] {
+        let q = format!("SELECT ?x {{ ?s :p ?x {lookup} }} ORDER BY DESC(?ok) ?x {cut}");
+        let r = numeric_request(&q, 1);
+        let p = evaluate(&r, &[&wallet]);
+        compare(&r, &graph, &p);
+        assert_eq!(
+            p.statement.release.select.as_ref().unwrap().rows,
+            [vec![Some(oxrdf::Literal::from(expected).into())]]
+        );
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
     // A lookup we cannot model is unknown. Substituting UNDEF would
     // incorrectly expose a varying fallback or an unreachable branch.
     for key in [
@@ -1091,5 +1104,122 @@ fn projected_page_keys_use_legal_scan_terms() {
             &req(&q, 1),
             "private slice ORDER BY key variation not established",
         );
+    }
+}
+
+#[test]
+fn private_cuts_respect_conjunctive_filter_constants() {
+    for (body, order) in [
+        ("FILTER(sameTerm(?x,5))", "?x"),
+        ("FILTER(5=?x)", "?x"),
+        ("FILTER(?x > 1 && ?x=5)", "(?x+1)"),
+        ("FILTER(?x IN (5))", "?x"),
+        ("BIND(?x AS ?y) FILTER(sameTerm(5,?y))", "?x"),
+        ("BIND(?x AS ?y) FILTER(sameTerm(?x,5))", "?y"),
+        ("BIND(?x+1 AS ?y) FILTER(?y=6)", "?y"),
+        ("FILTER(?x=5)", "(IF(?x=5,0,IF(?s=<urn:a>,1,2)))"),
+    ] {
+        for cut in ["LIMIT 1", "OFFSET 1"] {
+            let q = format!("SELECT ?s {{ ?s :p ?x {body} }} ORDER BY {order} {cut}");
+            consumers::refuse(
+                &numeric_request(&q, 1),
+                "private slice ORDER BY key variation not established",
+            );
+        }
+    }
+    for q in [
+        "SELECT (?x AS ?k) { ?s :p ?x FILTER(?x=5) } ORDER BY ?k LIMIT 1",
+        "SELECT ?k { VALUES (?x ?k) { (5 <urn:z>) (6 <urn:a>) } FILTER(?x=5) FILTER EXISTS { ?k :p ?n } } ORDER BY ?x LIMIT 1",
+    ] {
+        consumers::refuse(&numeric_request(q, 1), "private slice ORDER BY key variation not established");
+    }
+    for order in ["", "ORDER BY (1)"] {
+        let q = format!("SELECT ?s {{ ?s :account ?x }} {order} LIMIT 1");
+        consumers::refuse(
+            &numeric_request(&q, 1),
+            "slice input order is not determined",
+        );
+    }
+
+    let doc = issue(1, &[("a", "5", "integer"), ("b", "5", "integer")]);
+    let wallet = Imported::import(&doc).unwrap();
+    for q in [
+        "SELECT ?s { ?s :p ?x FILTER(?x=5) } ORDER BY ?x DESC(?s) LIMIT 1",
+        "SELECT ?s { ?s :p ?x FILTER(?x=5) } ORDER BY (IF(?x=5,IF(?s=<urn:a>,1,2),0)) LIMIT 1",
+        "SELECT ?s { ?s :p ?x FILTER(?x=5 || ?x=6) } ORDER BY ?x LIMIT 1",
+        "SELECT ?s { ?s :p ?x FILTER(?x=5) } ORDER BY ?x",
+        "SELECT ?x { ?s :p ?x FILTER(?s=<urn:a>) } ORDER BY ?x LIMIT 1",
+    ] {
+        let r = numeric_request(q, 1);
+        let p = evaluate(&r, &[&wallet]);
+        compare(&r, &reference(&[&doc]), &p);
+    }
+}
+
+#[test]
+fn unknown_examples_retry_both_rows() {
+    let doc = issue(1, &[("c", "-1", "integer"), ("d", "1", "integer")]);
+    let wallet = Imported::import(&doc).unwrap();
+    let graph = reference(&[&doc]);
+    for guard in ["?x=0", "?x=1", "?s=<urn:a>", "?s=<urn:b>"] {
+        let key = format!("IF({guard},IF(EXISTS {{ ?s :q ?y }},5,6),?x)");
+        for (cut, expected) in [("LIMIT 1", -1), ("OFFSET 1", 1)] {
+            let q = format!("SELECT ?x {{ ?s :p ?x }} ORDER BY ({key}) {cut}");
+            let r = numeric_request(&q, 1);
+            let p = evaluate(&r, &[&wallet]);
+            compare(&r, &graph, &p);
+            assert_eq!(
+                p.statement.release.select.as_ref().unwrap().rows,
+                [vec![Some(oxrdf::Literal::from(expected).into())]]
+            );
+        }
+    }
+    for key in [
+        "IF(EXISTS { ?s :q ?y },?x,0)",
+        "EXISTS { ?s :p ?other }",
+        // The lookup is constant within each pair, but changes across pairs.
+        "EXISTS { <urn:b> :p ?z }",
+    ] {
+        let q = format!("SELECT ?x {{ ?s :p ?x BIND(EXISTS {{ ?s :q ?n }} AS ?other) }} ORDER BY ({key}) LIMIT 1");
+        consumers::refuse(
+            &numeric_request(&q, 1),
+            "private slice ORDER BY key variation not established",
+        );
+    }
+}
+
+#[test]
+fn bound_fallbacks_keep_the_direct_matrix() {
+    let simple = "SELECT ?x { ?s :p ?x } ORDER BY ?x LIMIT 1";
+    let direct = numeric_request(simple, 1);
+    let digest = local(direct.shape().unwrap()).digest();
+    for predicate in [":category", ":other"] {
+        let key = format!("COALESCE(?x, EXISTS {{ ?s {predicate} ?y }})");
+        let q = simple.replace("BY ?x", &format!("BY ({key})"));
+        let r = numeric_request(&q, 1);
+        assert_eq!(local(r.shape().unwrap()).digest(), digest, "{q}");
+        assert_eq!(numeric_request(&q, 4).explain().first_failure, None);
+    }
+    let bad = simple.replace("BY ?x", "BY (COALESCE(?x,RAND()))");
+    assert!(numeric_request(&bad, 1).explain().first_failure.is_some());
+    let doc = issue(1, &[("a", "2", "integer"), ("c", "3", "integer")]);
+    let wallet = Imported::import(&doc).unwrap();
+    let graph = reference(&[&doc]);
+    let r = numeric_request("SELECT ?s (COALESCE(?v, EXISTS { ?s :p ?x }) AS ?ok) { VALUES (?s ?v) { (<urn:a> UNDEF) (<urn:b> UNDEF) (<urn:c> false) } }",1);
+    let p = evaluate(&r, &[&wallet]);
+    compare(&r, &graph, &p);
+    for row in &p.statement.release.select.as_ref().unwrap().rows {
+        let yes = row[0] == Some(oxrdf::NamedNode::new("urn:a").unwrap().into());
+        assert_eq!(row[1], Some(oxrdf::Literal::from(yes).into()));
+    }
+    assert!(valid(&local(r.shape().unwrap()), p));
+    for rest in [
+        "<urn:a>,<urn:a>,<urn:a>,<urn:a>",
+        "<urn:z1>,<urn:z2>,<urn:z3>,<urn:z4>",
+    ] {
+        let q=format!("SELECT ?x {{ ?s :p ?x BIND(COALESCE(?s,{rest}) AS ?k) }} ORDER BY (IF(?k=<urn:target>,?x,0)) LIMIT 1");
+        let r = numeric_request(&q, 1);
+        let p = evaluate(&r, &[&wallet]);
+        compare(&r, &graph, &p);
     }
 }

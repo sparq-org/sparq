@@ -519,8 +519,16 @@ impl Database {
                     if row.live == Bit::FALSE {
                         return Ok(Truth(Bit::FALSE, Bit::FALSE));
                     }
-                    if !matches!(&n.op, Op::Scan(p, _) if self.pages.contains_key(p))
-                        || !n.correlation.is_disjoint(unknown)
+                    // Scan atoms are the only references evaluated by a
+                    // public lookup. Other outer variables are irrelevant.
+                    let Op::Scan(page, atoms) = &n.op else {
+                        return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
+                    };
+                    if !self.pages.contains_key(page)
+                        || atoms
+                            .iter()
+                            .filter_map(Atom::variable)
+                            .any(|v| unknown.contains(&v))
                     {
                         return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
                     }

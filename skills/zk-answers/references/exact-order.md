@@ -58,34 +58,63 @@ or a key copied from a constant supplies no row operand and cannot
 authorize that cut.
 
 The planner traces each key back through its own BIND and SELECT
-aliases before applying row filters. Unrelated bindings cannot establish
+aliases. Unrelated bindings cannot establish
 or cancel a key difference. For example, adding
 `BIND(EXISTS { ?s :q ?y } AS ?ok) FILTER(?ok)` to a quantity scan
 does not change the operand in `ORDER BY ?x`. If evaluating a key
 requires an unavailable lookup, that example remains unknown. It cannot
 supply an unbound value that enables a COALESCE fallback.
 
+Only VALUES and scans on the signed predicate pages can supply this
+evidence. A scan of a predicate outside that table refuses an observable
+private cut, even when the credential has a complete triple table.
 The check keeps complete VALUES rows together. For a direct signed
 scan it tries subjects and objects independently, including blank subjects
-where permitted and nonintegral decimals. It considers up to four IRI
-examples from the key for subjects, four quantity literals for numeric
-objects and four IRI or plain string parameters for other objects.
-The predicate and schema can rule out any of these examples.
-Two schema-valid input rows with different final sort keys demonstrate
-variation. A filter may still select only tied rows.
+where permitted and nonintegral decimals. In addition to the built-in
+examples it tries up to four key IRIs for subjects and for IRI-only
+account objects. Generic objects have two independent budgets of four
+terms each, one for quantities and one for IRIs and plain strings together.
+Quantity-only pages use the quantity budget. Name objects use the plain
+string part of the second budget.
+Repeated RDF terms count once. An integer and a decimal can supply
+separate examples even when their numeric ranks tie. The predicate and
+schema can rule out any of these examples. Two schema-valid rows must
+yield different final keys in the same example. If only the second row
+has a known key, the planner retries it with the next candidate. It
+evaluates both rows again because EXISTS can observe either one.
+
+A positive FILTER conjunct comparing a variable to a constant with
+`sameTerm`, `=` or a singleton IN pins that operand. For example,
+`FILTER(sameTerm(?x,5)) ORDER BY ?x LIMIT 1` cannot use `?x` to
+authorize a cut. Direct copies carry the restriction. For value equality
+the check tries only the written spelling. A second key can still vary.
+Other filters can leave only ties in a particular wallet.
+
+The planner checks at most 32 distinct lowered keys and 512 example rows
+per private cut. It tries direct keys first, sharing a check for repeated
+operands. This leaves execution order and ASC or DESC unchanged.
+Exceeding either budget refuses the cut before setup.
 
 For example, `SELECT (IF(?c=<urn:food>,"Y","N") AS ?k)
 { ?s <urn:payments:category> ?c } ORDER BY ?k LIMIT 1` can use the IRI
 in its key. The separate tie check still applies. Projecting `?c` and
 ordering by `(?c=<urn:food>)` could tie two different categories.
-`Request::explain()` distinguishes a missing order
+
+`Request::explain()` checks complete tie order first. For example,
+`SELECT ?s { ?s :account ?x } LIMIT 1` under `NUMERIC4` can report
+`slice input order is not determined` with or without `ORDER BY (1)`.
+Once that check passes, it distinguishes a missing order
 (`unordered slice may distinguish private members`) from a key
 whose variation the planner could not establish
 (`private slice ORDER BY key variation not established`).
 The latter can include useful expressions such as thresholds beyond the
 tested values or a key computed across a join.
 
-Only reachable IF and COALESCE arms contribute. On a guaranteed
+When lowering BIND and ORDER BY, a constant or a variable known to be
+bound on every live row ends COALESCE. The remaining arms still undergo
+syntax, scope and selection checks. They add no page reads or comparator
+work. An optional column or a VALUES column containing UNDEF needs its
+fallback. On a guaranteed
 quantity, `COALESCE(?x,1) * 0` always sorts as zero. With an unbound
 input a zero product can still distinguish an error from a number.
 Integer and decimal zero tie in numeric order but can differ inside

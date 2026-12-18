@@ -248,6 +248,9 @@ esac
             "order_ignores_unrelated_lookups",
             "fractional_and_iri_branches_can_order_pages",
             "projected_page_keys_use_legal_scan_terms",
+            "private_cuts_respect_conjunctive_filter_constants",
+            "unknown_examples_retry_both_rows",
+            "bound_fallbacks_keep_the_direct_matrix",
             "distinct_subject_cuts",
             "count_discards_ranks_but_keeps_distinct_membership",
             "object_copies_use_one_public_tie_or_one_signed_key",
@@ -256,6 +259,12 @@ esac
         expected = [f"test tests::bags::windows::canonical::{name} ... ok" for name in canonical]
         expected.append("test tests::bags::windows::extrema::"
                         "construct_cut_distinguishes_subjects_with_the_same_object ... ok")
+        expected.extend([
+            "test tests::bags::windows::aggregates::sum_and_avg_follow_the_engines_missing_variable_rule ... ok",
+            "test plan::eval::operands::order_checks_only_referenced_parameters ... ok",
+            "test plan::eval::operands::repeated_aliases_share_example_work ... ok",
+            "test plan::bounds::a_missing_domain_cannot_establish_tie_order ... ok",
+        ])
         with tempfile.TemporaryDirectory() as tmp:
             cargo = Path(tmp) / "cargo"
             cargo.write_text("""#!/bin/bash

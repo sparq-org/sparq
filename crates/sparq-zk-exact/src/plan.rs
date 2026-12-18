@@ -247,6 +247,9 @@ struct Compiler<'a> {
 struct Context {
     graph: Option<Atom>,
     outer: Scope,
+    // Names proven to be bound on each live input of this expression.
+    // Scope alone also includes optional and UNDEF cells.
+    guaranteed: Scope,
     basic_minus: bool,
 }
 fn boolean_literal(e: &E) -> Option<bool> {
@@ -375,11 +378,37 @@ impl<'a> Compiler<'a> {
                 Box::new(self.expr(b, c, n)?),
                 Box::new(self.expr(d, c, n)?),
             ),
-            E::Coalesce(args) if !args.is_empty() => Expr::Coalesce(
-                args.iter()
-                    .map(|x| self.expr(x, c, n))
-                    .collect::<Result<_>>()?,
-            ),
+            E::Coalesce(args) if !args.is_empty() => {
+                let mut live = Vec::new();
+                for (i, arg) in args.iter().enumerate() {
+                    let value = self.expr(arg, c, n)?;
+                    let total = match &value {
+                        Expr::Term(Atom::Param(_)) => true,
+                        Expr::Term(Atom::Var(v)) => c.guaranteed.contains(v),
+                        _ => false,
+                    };
+                    live.push(value);
+                    if total && i + 1 < args.len() {
+                        // A dead fallback still has to compile. Its selection
+                        // policy and scope checks apply before any wallet read.
+                        self.validate_only(|compiler| {
+                            for tail in &args[i + 1..] {
+                                compiler.expr(tail, c, 1)?;
+                            }
+                            Ok(())
+                        })?;
+                        break;
+                    }
+                }
+                // Only unwrap a proven total first arm after removing a tail.
+                // SUM and AVG distinguish a missing bare variable from the
+                // expression error raised by COALESCE(?x) on that same row.
+                if live.len() == 1 && args.len() > 1 {
+                    live.pop().unwrap()
+                } else {
+                    Expr::Coalesce(live)
+                }
+            }
             E::UnaryPlus(a) => Expr::Plus(Box::new(self.operand(a, false, c, n)?)),
             E::UnaryMinus(a) => {
                 self.arithmetic(n, '-')?;
@@ -583,19 +612,16 @@ impl<'a> Compiler<'a> {
                 let bits = self.report.comparison_bits;
                 let basic_minus = matches!(g.as_ref(),G::Minus{left,right}
                     if matches!(left.as_ref(),G::Bgp{..})&&matches!(right.as_ref(),G::Bgp{..}));
-                let start = self.mentions.len();
-                let mut node = self.lower_node(
+                let node = self.lower_node(
                     g,
                     &Context {
                         basic_minus,
+                        guaranteed: Scope::new(),
                         ..c.clone()
                     },
                     None,
                     Demand::Cardinality,
                 )?;
-                // Only actual outer references correlate an EXISTS.
-                node.correlation
-                    .retain(|v| self.mentions[start..].contains(v));
                 self.report
                     .comparisons(n.saturating_sub(1), self.report.comparison_bits - bits)?;
                 self.charge((self.work - before).saturating_mul(n.saturating_sub(1)))?;
@@ -978,10 +1004,16 @@ impl<'a> Compiler<'a> {
     // its parameters or count its per-row work against the real circuit.
     fn validate_order(&mut self, keys: &[OrderExpression], ctx: &Context) -> Result<()> {
         self.ordered_comparison = true;
+        self.validate_only(|compiler| compiler.order_keys(keys, ctx, 1).map(drop))
+    }
+
+    // Keep compiler flags, node counts and variable mentions even for discarded
+    // keys and fallbacks. Their effects on selection and scope are conservative.
+    fn validate_only(&mut self, check: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let params = self.params.len();
         let report = std::mem::take(self.report);
         let work = std::mem::take(&mut self.work);
-        let checked = self.order_keys(keys, ctx, 1);
+        let checked = check(self);
         self.validation_work = self.validation_work.saturating_add(self.work);
         self.work = work;
         self.params.truncate(params);
@@ -1193,6 +1225,7 @@ impl<'a> Compiler<'a> {
 
                 let ctx = Context {
                     outer: &c.outer | &a.schema,
+                    guaranteed: a.guaranteed(),
                     ..c.clone()
                 };
                 if demand != Demand::Rows {
@@ -1346,6 +1379,7 @@ impl<'a> Compiler<'a> {
                     expression,
                     &Context {
                         outer: &c.outer | &a.schema,
+                        guaranteed: a.guaranteed(),
                         ..c.clone()
                     },
                     a.bound,
@@ -1486,6 +1520,36 @@ impl Atom {
     }
 }
 impl Node {
+    // Transfer only positive evidence. In particular a nullable join, a
+    // failed expression or a VALUES column containing UNDEF cannot prove
+    // that a later COALESCE arm is unreachable.
+    fn guaranteed(&self) -> Scope {
+        match &self.op {
+            Op::Scan(..) => self.schema.clone(),
+            Op::Values(rows) => self
+                .schema
+                .iter()
+                .copied()
+                .filter(|v| rows.iter().all(|row| row.iter().any(|(name, _)| name == v)))
+                .collect(),
+            Op::Extend(v, e, child) => {
+                let mut bound = child.guaranteed();
+                if matches!(e, Expr::Term(Atom::Param(_)))
+                    || matches!(e, Expr::Term(Atom::Var(from)) if bound.contains(from))
+                {
+                    bound.insert(*v);
+                }
+                bound
+            }
+            Op::Project(child) => &self.schema & &child.guaranteed(),
+            Op::Order(_, child)
+            | Op::Filter(_, child)
+            | Op::Slice(_, _, _, child)
+            | Op::Distinct(_, child) => child.guaranteed(),
+            _ => Scope::new(),
+        }
+    }
+
     // These operators mask or decorate each original occurrence in place.
     // Even a graph-dependent filter cannot reorder an inline VALUES table.
     fn inline_order(&self) -> bool {

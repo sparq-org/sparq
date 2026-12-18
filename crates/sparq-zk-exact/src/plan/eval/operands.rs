@@ -2,7 +2,7 @@
 //! Keep complete cells through expression evaluation. Only the final sort
 //! key collapses numeric peers. The examples contain no wallet data.
 use super::*;
-use crate::plan::{Expr, Scope};
+use crate::plan::{Comparison, Expr, Scope};
 use oxrdf::{BlankNode, Literal, Term};
 use sparq_merkle_suite::columns::{WIDE_IRI_BYTES, WIDE_TEXT_BYTES};
 use std::collections::BTreeSet;
@@ -28,12 +28,10 @@ impl Inputs {
     fn test(&mut self, t: &Test) {
         match t {
             Test::Exists(n) => {
-                self.vars.extend(&n.correlation);
+                // Only a scan on the example page can be evaluated here.
                 if let Op::Scan(_, atoms) = &n.op {
                     for a in atoms {
-                        if matches!(a, Atom::Param(_)) {
-                            self.atom(a);
-                        }
+                        self.atom(a);
                     }
                 }
             }
@@ -87,6 +85,66 @@ fn cell(term: &Term) -> Option<Cell> {
     Some(Cell { id, kind, value })
 }
 
+// Include at most four additional term identities per family. Deduplicate
+// the built-ins and the parameter slots before charging the limit. The
+// comparison value would collapse distinct lexical peers.
+fn add_examples<'a>(cells: &mut Vec<Cell>, candidates: impl Iterator<Item = &'a Cell>) {
+    let limit = cells.len() + 4;
+    for candidate in candidates {
+        if cells.iter().any(|x| x.id.value() == candidate.id.value()) {
+            continue;
+        }
+        cells.push(candidate.clone());
+        if cells.len() == limit {
+            break;
+        }
+    }
+}
+
+// Only positive conjuncts restrict every surviving row. A disjunction,
+// negated test or an optional condition does not supply such a restriction.
+fn restrictions(test: &Test, pins: &mut BTreeMap<Var, usize>) {
+    let (left, right) = match test {
+        Test::And(a, b) => {
+            restrictions(a, pins);
+            restrictions(b, pins);
+            return;
+        }
+        Test::Compare(Comparison::Same | Comparison::Eq, a, b) => (a, b),
+        Test::In(a, xs) if xs.len() == 1 => (a, &xs[0]),
+        _ => return,
+    };
+    if let (Expr::Term(Atom::Var(v)), Expr::Term(Atom::Param(i)))
+    | (Expr::Term(Atom::Param(i)), Expr::Term(Atom::Var(v))) = (left, right)
+    {
+        pins.insert(*v, *i);
+    }
+}
+
+// No comparison may cross example databases. A same-page EXISTS can
+// observe the other member, so retry the whole pair with a known row.
+enum Variation {
+    Different,
+    KeepFirst,
+    KeepSecond,
+}
+
+// The limit covers all attempted keys together, including VALUES.
+const EXAMPLE_ROWS: usize = 512;
+const DISTINCT_KEYS: usize = 32;
+
+#[derive(Default)]
+struct Trials {
+    rows: usize,
+}
+
+impl Trials {
+    fn charge(&mut self, rows: usize) -> bool {
+        self.rows = self.rows.saturating_add(rows);
+        self.rows <= EXAMPLE_ROWS
+    }
+}
+
 // Trace each key from consumer to source. A projection can hide an earlier
 // binding of the same name. Row masks can still select only tied rows.
 struct Key<'a> {
@@ -94,16 +152,27 @@ struct Key<'a> {
     steps: Vec<&'a Node>,
     source: &'a Node,
     inputs: Inputs,
+    pins: BTreeMap<Var, usize>,
 }
 
 impl<'a> Key<'a> {
-    fn new(expr: &'a Expr, mut source: &'a Node) -> Self {
+    fn new(expr: &'a Expr, mut source: &'a Node) -> Option<Self> {
+        let mut pins = BTreeMap::new();
         let mut inputs = Inputs::default();
         inputs.expr(expr);
         let mut steps = vec![];
         loop {
             match &source.op {
                 Op::Extend(v, e, inner) => {
+                    if let Some(i) = pins.remove(v) {
+                        if let Expr::Term(Atom::Var(from)) = e {
+                            pins.insert(*from, i);
+                        } else if inputs.vars.contains(v) {
+                            // A fixed computed binding cannot be inverted to
+                            // construct a legal input. Try the next key.
+                            return None;
+                        }
+                    }
                     if inputs.vars.remove(v) {
                         inputs.expr(e);
                         steps.push(source);
@@ -112,22 +181,28 @@ impl<'a> Key<'a> {
                 }
                 Op::Project(inner) => {
                     inputs.vars.retain(|v| source.schema.contains(v));
+                    pins.retain(|v, _| source.schema.contains(v));
                     steps.push(source);
                     source = inner;
                 }
-                Op::Filter(_, inner)
-                | Op::Distinct(_, inner)
-                | Op::Order(_, inner)
-                | Op::Slice(_, _, _, inner) => source = inner,
+                Op::Filter(test, inner) => {
+                    restrictions(test, &mut pins);
+                    source = inner;
+                }
+                Op::Distinct(_, inner) | Op::Order(_, inner) | Op::Slice(_, _, _, inner) => {
+                    source = inner
+                }
                 _ => break,
             }
         }
-        Self {
+        pins.retain(|v, _| inputs.vars.contains(v));
+        Some(Self {
             expr,
             steps,
             source,
             inputs,
-        }
+            pins,
+        })
     }
 
     // Only the source and the selected key's expression tree are evaluated.
@@ -147,6 +222,7 @@ impl<'a> Key<'a> {
             }
             _ => return None,
         }
+        source.params.extend(self.pins.values().copied());
         let mut cells = vec![Cell::empty(); params.len()];
         for &i in self.inputs.params.union(&source.params) {
             cells[i] = cell(params.get(i)?)?;
@@ -157,10 +233,23 @@ impl<'a> Key<'a> {
         })
     }
 
-    fn varies(&self, db: &mut Database) -> Result<bool> {
+    fn varies(&self, db: &mut Database) -> Result<Variation> {
         let mut first = None;
-        for mut row in db.eval(self.source, &Row::unit(), None)? {
+        for (i, mut row) in db
+            .eval(self.source, &Row::unit(), None)?
+            .into_iter()
+            .enumerate()
+        {
             if row.live != Bit::TRUE {
+                continue;
+            }
+            // For value equality, choosing only the written RDF spelling
+            // conservatively excludes other equal numeric spellings.
+            if self
+                .pins
+                .iter()
+                .any(|(&v, &p)| row.get(v).id.value() != db.params[p].id.value())
+            {
                 continue;
             }
             db.unknown = Some(Scope::new());
@@ -181,24 +270,30 @@ impl<'a> Key<'a> {
                             db.unknown.as_mut().unwrap().insert(*v);
                         }
                     },
-                    _ => return Ok(false),
+                    _ => return Ok(Variation::KeepFirst),
                 }
             }
             let Ok(x) = db.expr(self.expr, &row, None) else {
                 continue;
             };
             let key = order::key(&x, &row.live)?.value()?;
-            if *first.get_or_insert(key) != key {
-                return Ok(true);
+            if first.get_or_insert((i, key)).1 != key {
+                return Ok(Variation::Different);
             }
         }
-        Ok(false)
+        Ok(if matches!(first, Some((1, _))) {
+            Variation::KeepSecond
+        } else {
+            Variation::KeepFirst
+        })
     }
 
-    fn prove(&self, db: &mut Database, params: &[Term], profile: u64) -> bool {
+    fn prove(&self, db: &mut Database, params: &[Term], profile: u64, trials: &mut Trials) -> bool {
         match &self.source.op {
             // Preserve the actual joint rows and UNDEF cells.
-            Op::Values(_) => self.varies(db).unwrap_or(false),
+            Op::Values(rows) => {
+                trials.charge(rows.len()) && matches!(self.varies(db), Ok(Variation::Different))
+            }
             Op::Scan(page, [s, Atom::Param(p), o]) if *page != 0 && *page < PAGES.len() => {
                 let predicate = PAGES[*page].0;
                 let terms = self
@@ -206,22 +301,25 @@ impl<'a> Key<'a> {
                     .params
                     .iter()
                     .map(|&i| (&params[i], &db.params[i]));
+                let fixed = |a: &Atom| match a {
+                    Atom::Param(i) => Some(*i),
+                    Atom::Var(v) => self.pins.get(v).copied(),
+                };
                 // Bound public work even when a key contains a long IN list.
                 // An incomplete search cannot authorize a private cut.
                 let iris = || {
                     let mut examples = vec![iri("urn:a"), iri("urn:b")];
-                    examples.extend(
+                    add_examples(&mut examples,
                         terms
                             .clone()
                             .filter(|(t, _)| matches!(t, Term::NamedNode(i) if i.as_str().len() <= WIDE_IRI_BYTES))
-                            .take(4)
-                            .map(|(_, x)| x.clone()),
+                            .map(|(_, x)| x),
                     );
                     examples
                 };
-                let subjects = match s {
-                    Atom::Param(i) => vec![db.params[*i].clone()],
-                    Atom::Var(_) => {
+                let subjects = match fixed(s) {
+                    Some(i) => vec![db.params[i].clone()],
+                    None => {
                         let mut subjects = iris();
                         if !ground(predicate) && !ordered_subject(*page, profile) {
                             let blank = BlankNode::new("example").unwrap();
@@ -230,8 +328,8 @@ impl<'a> Key<'a> {
                         subjects
                     }
                 };
-                let mut objects = if let Atom::Param(i) = o {
-                    vec![db.params[*i].clone()]
+                let mut objects = if let Some(i) = fixed(o) {
+                    vec![db.params[i].clone()]
                 } else if account_iri(predicate, profile) {
                     iris()
                 } else if predicate == NAME {
@@ -254,25 +352,26 @@ impl<'a> Key<'a> {
                         .into_iter()
                         .filter_map(|l| cell(&l.into()))
                         .collect::<Vec<_>>();
-                    objects.extend(
+                    add_examples(
+                        &mut objects,
                         terms
                             .clone()
                             .filter(
                                 |(t, _)| matches!(t, Term::Literal(l) if quantity_key(l).is_some()),
                             )
-                            .take(4)
-                            .map(|(_, x)| x.clone()),
+                            .map(|(_, x)| x),
                     );
                     objects
                 };
-                if matches!(o, Atom::Var(_))
+                if fixed(o).is_none()
                     && !account_iri(predicate, profile)
                     && !quantity(predicate, profile)
                 {
                     // Keep the quantity examples independent of this budget.
                     // The row check below also enforces the compact text and
                     // IRI widths and the object family of the predicate.
-                    objects.extend(
+                    add_examples(
+                        &mut objects,
                         terms
                             .filter(|(t, _)| match t {
                                 Term::NamedNode(i) => {
@@ -284,8 +383,7 @@ impl<'a> Key<'a> {
                                 }
                                 _ => false,
                             })
-                            .take(4)
-                            .map(|(_, x)| x.clone()),
+                            .map(|(_, x)| x),
                     );
                 }
                 let pred = db.params[*p].clone();
@@ -310,15 +408,20 @@ impl<'a> Key<'a> {
                             first = Some(cells);
                             continue;
                         };
-                        let rows = [anchor.clone(), cells].map(|cells| Triple {
+                        if !trials.charge(2) {
+                            return false;
+                        }
+                        let rows = [anchor.clone(), cells.clone()].map(|cells| Triple {
                             live: Bit::TRUE,
                             unique: Bit::TRUE,
                             cells,
                             slot: 0,
                         });
                         db.pages.insert(*page, rows.into());
-                        if self.varies(db).unwrap_or(false) {
-                            return true;
+                        match self.varies(db) {
+                            Ok(Variation::Different) => return true,
+                            Ok(Variation::KeepSecond) => first = Some(cells),
+                            _ => {}
                         }
                     }
                 }
@@ -335,6 +438,15 @@ impl Node {
         params: &[Term],
         profile: u64,
     ) -> std::result::Result<(), &'static str> {
+        self.check_order(params, profile, &mut Trials::default())
+    }
+
+    fn check_order(
+        &self,
+        params: &[Term],
+        profile: u64,
+        trials: &mut Trials,
+    ) -> std::result::Result<(), &'static str> {
         let mut a = self;
         if let Op::Distinct(_, inner) = &a.op {
             a = inner;
@@ -346,13 +458,35 @@ impl Node {
             return Err("unordered slice may distinguish private members");
         };
         let reason = "private slice ORDER BY key variation not established";
+        // This order is for public examples only. The execution comparator
+        // still evaluates every original key, direction and tie in order.
+        let mut seen = Vec::new();
+        let mut checks = Vec::new();
         for (expr, _) in keys {
-            let key = Key::new(expr, input);
+            if seen.contains(&expr) {
+                continue;
+            }
+            if seen.len() == DISTINCT_KEYS {
+                return Err("private slice ORDER BY distinct key budget exceeded");
+            }
+            seen.push(expr);
+            if let Some(key) = Key::new(expr, input) {
+                checks.push(key);
+            }
+        }
+        checks.sort_by_key(|key| {
+            !matches!(key.expr, Expr::Term(Atom::Var(_)))
+                || key.steps.iter().any(|n| matches!(n.op, Op::Extend(..)))
+        });
+        for key in checks {
             if key
                 .database(params)
-                .is_some_and(|mut db| key.prove(&mut db, params, profile))
+                .is_some_and(|mut db| key.prove(&mut db, params, profile, trials))
             {
                 return Ok(());
+            }
+            if trials.rows > EXAMPLE_ROWS {
+                return Err("private slice ORDER BY example budget exceeded");
             }
         }
         Err(reason)
@@ -386,4 +520,36 @@ fn order_checks_only_referenced_parameters() {
         params[i] = invalid.clone();
         assert!(input.row_order(&params, schema).is_err());
     }
+}
+
+#[test]
+fn repeated_aliases_share_example_work() {
+    use crate::plan::ResourceReport;
+    let schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
+    let measure = |n, suffix: &str| {
+        let q = format!(
+            "PREFIX : <urn:payments:> SELECT ?x {{ ?s :p ?x
+            BIND(IF(?s IN (<urn:a>,<urn:b>,<urn:c>,<urn:d>),ROUND(?x)*0,?x-?x) AS ?k)
+            }} ORDER BY {}{suffix} LIMIT 1",
+            "?k ".repeat(n)
+        );
+        let p = Program::compile(&q, 4, 64, schema, &mut ResourceReport::default()).unwrap();
+        let Op::Slice(_, _, _, a) = &p.root.op else {
+            panic!("expected a page")
+        };
+        let mut trials = Trials::default();
+        a.check_order(&p.params, schema, &mut trials).unwrap();
+        trials.rows
+    };
+    // A direct key is cheap, an arithmetic key requires trying the alias.
+    // Neither path can charge the repeated alias more than once.
+    let cost = measure(1, "(?x + 1)");
+    assert!(cost > 2);
+    for n in [1, 8, 20] {
+        assert_eq!(measure(n, "?x"), 2);
+        assert_eq!(measure(n, "(?x + 1)"), cost);
+    }
+    let mut trials = Trials::default();
+    assert!(trials.charge(EXAMPLE_ROWS));
+    assert!(!trials.charge(1));
 }
