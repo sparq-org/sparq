@@ -5,6 +5,9 @@ use sparq_zkrdf::{Answer as NativeAnswer, Error, Presentation, Profile, QueryReq
 /// Open-world selective disclosure with hidden joins and integer or date bounds.
 pub struct ZkRdf;
 
+/// Single-witness ASK with fixed-width presentation framing.
+pub struct ZkRdfAskV2;
+
 /// Individually authenticated matches under a separate method and result kind.
 pub struct ZkRdfMatches;
 
@@ -42,6 +45,9 @@ trait MaskedMethod {
 impl MaskedMethod for ZkRdf {
     const PROFILE: Profile = Profile::Ask;
 }
+impl MaskedMethod for ZkRdfAskV2 {
+    const PROFILE: Profile = Profile::AskV2;
+}
 impl MaskedMethod for ZkRdfMatches {
     const PROFILE: Profile = Profile::Matches;
 }
@@ -68,6 +74,8 @@ fn refusal(error: Error) -> Rejection {
 pub(super) fn admit(method: &Declaration, query: &str) -> Outcome<()> {
     let profile = if method == &ZkRdf.declaration() {
         Profile::Ask
+    } else if method == &ZkRdfAskV2.declaration() {
+        Profile::AskV2
     } else if method == &ZkRdfMatches.declaration() {
         Profile::Matches
     } else {
@@ -82,7 +90,9 @@ fn inner(profile: Profile, req: &Request, digest: Digest) -> QueryRequest {
         .keys
         .iter()
         .filter_map(|k| match (profile, &k.key) {
-            (Profile::Ask, Key::Bbs(pk)) | (Profile::Matches, Key::BbsMatches(pk)) => Some((
+            (Profile::Ask, Key::Bbs(pk))
+            | (Profile::AskV2, Key::BbsAskV2(pk))
+            | (Profile::Matches, Key::BbsMatches(pk)) => Some((
                 &k.verification_method,
                 sparq_zkrdf::IssuerKey {
                     issuer: k.issuer.clone(),
@@ -143,11 +153,16 @@ impl<T: MaskedMethod> ProofMethod for T {
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let request = inner(T::PROFILE, req, digest);
+        // Compact legacy commitments vary in length. Check their actual
+        // envelope once the evidence has been generated.
         // The outer digest and commitment have fixed-width encodings. The
         // empty proof already includes the multibase prefix. Its unpadded
         // base64url payload needs ceil(4 * bytes / 3) additional characters.
         let declaration = self.declaration();
         let budget = |candidate: &NativeAnswer| {
+            if T::PROFILE == Profile::Ask {
+                return req.max_presentation_bytes as usize;
+            }
             let frame = envelope(
                 req,
                 digest,

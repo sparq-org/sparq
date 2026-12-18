@@ -16,6 +16,7 @@ impl Profile {
     fn api(self) -> &'static [u8] {
         match self {
             Self::Ask => RDF,
+            Self::AskV2 => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V2_",
             Self::Matches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_ORDERED_V1_",
         }
     }
@@ -23,6 +24,7 @@ impl Profile {
     fn header(self) -> &'static [u8] {
         match self {
             Self::Ask => b"urn:sparq:vcq:zkrdf:ground-statements:v1",
+            Self::AskV2 => b"urn:sparq:vcq:zkrdf:ground-statements:v2",
             Self::Matches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:ordered-v1",
         }
     }
@@ -52,7 +54,7 @@ fn line([s, p, o]: &Fact) -> String {
 fn encode(profile: Profile, t: &Term) -> Result<Scalar> {
     match t {
         Term::Literal(l)
-            if profile == Profile::Ask
+            if profile != Profile::Matches
                 && (l.datatype() == xsd::INTEGER || l.datatype() == xsd::DATE) =>
         {
             let (kind, x) = number(l).ok_or(Error::UnsupportedRdf)?;
@@ -90,6 +92,11 @@ pub struct Credential {
 }
 
 impl Credential {
+    // These statements must be in every presentation of this credential.
+    pub(crate) fn check_issuer(&self, issuer: &str) -> Result<()> {
+        check_issuer(issuer, self.facts.iter().filter(|fact| required(fact)))
+    }
+
     // Order a holder's credentials by their signed N-Triples.
     pub(crate) fn document_hash(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
@@ -106,7 +113,8 @@ pub fn issue(key: &SecretKey, triples: &str) -> Result<Credential> {
 }
 
 impl Profile {
-    /// Sign sorted, deduplicated ground N-Triples for this profile only.
+    /// Sign deduplicated ground N-Triples for this profile only. The original
+    /// ASK profile uses lexical order. The others order by a keyed digest.
     pub fn issue(self, key: &SecretKey, triples: &str) -> Result<Credential> {
         let mut facts = vec![];
         for t in NTriplesParser::new().for_slice(triples) {
@@ -117,6 +125,9 @@ impl Profile {
         facts.dedup();
         if facts.is_empty() || facts.len() > MAX_STATEMENTS {
             return Err(Error::Capacity);
+        }
+        if self != Profile::Ask {
+            facts.sort_by_cached_key(|fact| key.statement_order(self.header(), &line(fact)));
         }
         let issuer = key.public_key();
         let values = messages(self, &facts)?;
@@ -147,6 +158,32 @@ pub(crate) struct Layout {
     pub links: Vec<Option<BlankNode>>,
 }
 
+// Check the mandatory statements on the holder's input and every filled
+// position on the verifier's view. The root can be a shared placeholder.
+fn check_issuer<'a>(issuer: &str, statements: impl Iterator<Item = &'a Fact>) -> Result<()> {
+    let mut root = None;
+    let mut issuer_subject = None;
+    for [subject, predicate, object] in statements {
+        if is_iri(predicate, rdf::TYPE.as_str()) {
+            if matches!(object, Term::BlankNode(_))
+                || (is_iri(object, VC_TYPE) && root.replace(subject).is_some())
+            {
+                return Err(Error::InvalidProof);
+            }
+        } else if is_iri(predicate, ISSUER) {
+            if !is_iri(object, issuer) || issuer_subject.replace(subject).is_some() {
+                return Err(Error::UntrustedIssuer);
+            }
+        } else if is_iri(predicate, VERIFIED_ISSUER) {
+            return Err(Error::InvalidProof);
+        }
+    }
+    if root.is_none() || root != issuer_subject {
+        return Err(Error::UntrustedIssuer);
+    }
+    Ok(())
+}
+
 impl View {
     // Every omitted statement hides all four messages. A partially
     // disclosed one hides the statement message and each masked slot.
@@ -163,29 +200,8 @@ impl View {
             .sum()
     }
 
-    // Subjects may share a placeholder. Type and issuer objects must be visible.
     pub(crate) fn check_issuer(&self, issuer: &str) -> Result<()> {
-        let mut root = None;
-        let mut issuer_subject = None;
-        for [subject, predicate, object] in self.statements.iter().flatten() {
-            if is_iri(predicate, rdf::TYPE.as_str()) {
-                if matches!(object, Term::BlankNode(_))
-                    || (is_iri(object, VC_TYPE) && root.replace(subject).is_some())
-                {
-                    return Err(Error::InvalidProof);
-                }
-            } else if is_iri(predicate, ISSUER) {
-                if !is_iri(object, issuer) || issuer_subject.replace(subject).is_some() {
-                    return Err(Error::UntrustedIssuer);
-                }
-            } else if is_iri(predicate, VERIFIED_ISSUER) {
-                return Err(Error::InvalidProof);
-            }
-        }
-        if root.is_none() || root != issuer_subject {
-            return Err(Error::UntrustedIssuer);
-        }
-        Ok(())
+        check_issuer(issuer, self.statements.iter().flatten())
     }
 
     pub(crate) fn layout(&self, profile: Profile, key: PublicKey) -> Result<Layout> {

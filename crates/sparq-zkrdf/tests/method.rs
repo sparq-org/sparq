@@ -1044,13 +1044,23 @@ fn zoned_datetime_ranges_use_the_instant_in_both_directions() {
             Error::ResultNotProvable
         );
     }
+    // A filtered-out operand has no bearing on the strict result.
     for value in ["1970-01-01T00:00:00", "1969-12-31T23:59:59.5Z"] {
         let doc = typed_record(value, "dateTime");
+        let graph = sparq_core::Graph::load_str(&doc, "nt").unwrap();
+        assert!(sparq_engine::query(&graph, &query).unwrap().rows.is_empty());
         assert_eq!(
             prove(&req, &[Profile::Matches.issue(&key, &doc).unwrap()]).unwrap_err(),
-            Error::UnsupportedComparison
+            Error::ResultNotProvable
         );
     }
+    let within = typed_record("1969-12-31T23:59:58.5Z", "dateTime");
+    let graph = sparq_core::Graph::load_str(&within, "nt").unwrap();
+    assert_eq!(sparq_engine::query(&graph, &query).unwrap().rows.len(), 1);
+    assert_eq!(
+        prove(&req, &[req.profile.issue(&key, &within).unwrap()]).unwrap_err(),
+        Error::UnsupportedComparison
+    );
 }
 
 #[test]
@@ -1223,7 +1233,7 @@ fn prove_duplicates_per_projected_tuple_and_choose_the_smallest_cover() {
 #[test]
 fn result_capacity_counts_an_ask_and_applies_after_distinct() {
     let key = SecretKey::generate();
-    let creds = [Profile::Ask, Profile::Matches].map(|profile| {
+    let creds = [Profile::AskV2, Profile::Matches].map(|profile| {
         profile
             .issue(
                 &key,
@@ -1237,6 +1247,9 @@ fn result_capacity_counts_an_ask_and_applies_after_distinct() {
         ("SELECT DISTINCT ?o { ?s <urn:p> ?o }", 1),
     ] {
         let mut req = request(q, &[&key]);
+        if req.profile == Profile::Ask {
+            req.profile = Profile::AskV2;
+        }
         req.max_result_size = size;
         let p = prove(&req, &creds).unwrap();
         verify(&req, &p).unwrap();
@@ -1399,8 +1412,17 @@ fn recorded_presentation(
     profile: Profile,
     query: &str,
     json: &str,
+    max_result_size: usize,
 ) -> (QueryRequest, Presentation) {
-    let (bytes, proof): (String, Presentation) = serde_json::from_str(json).unwrap();
+    let (key_json, proof) = json
+        .trim_end()
+        .strip_prefix('[')
+        .unwrap()
+        .strip_suffix(']')
+        .unwrap()
+        .split_once(',')
+        .unwrap();
+    let bytes: String = serde_json::from_str(key_json).unwrap();
     let key =
         sparq_zkrdf::bbs::PublicKey::from_bytes(&hex::decode(bytes).unwrap().try_into().unwrap())
             .unwrap();
@@ -1415,9 +1437,15 @@ fn recorded_presentation(
             key,
         }],
         max_presentation_bytes: 100_000,
-        max_result_size: 1,
+        max_result_size,
     };
-    let decoded = Presentation::decode(&req, &proof.encode().unwrap()).unwrap();
+    let decoded = Presentation::decode(&req, proof.as_bytes()).unwrap();
+    let mut too_small = req.clone();
+    too_small.max_presentation_bytes = proof.len() - 1;
+    assert_eq!(
+        Presentation::decode(&too_small, proof.as_bytes()).unwrap_err(),
+        Error::Capacity
+    );
     (req, decoded)
 }
 
@@ -1429,6 +1457,7 @@ fn legacy_ask_ranges_and_disclosed_literals_verify_unchanged() {
         Profile::Ask,
         r#"ASK { ?s <urn:p> ?n ; <urn:q> "7"^^<http://www.w3.org/2001/XMLSchema#unsignedInt> FILTER(4 <= ?n && ?n <= 7) }"#,
         include_str!("legacy-ask.json"),
+        1,
     );
     assert_eq!(verify(&req, &decoded), Ok(ResultKind::Contained));
     let mut changed = req.clone();
@@ -1637,6 +1666,7 @@ fn publicly_distinct_group_keys_are_evidence_even_without_key_triples() {
 fn ask_reveals_one_complete_witness_with_one_range() {
     let key = SecretKey::generate();
     let mut req = request("ASK { ?s <urn:p> ?n FILTER (?n > 0) }", &[&key]);
+    req.profile = Profile::AskV2;
     req.max_presentation_bytes = 50_000;
     let mut sizes = Vec::new();
     for n in [0, 1] {
@@ -1647,7 +1677,7 @@ fn ask_reveals_one_complete_witness_with_one_range() {
 <urn:b> <urn:p> "{n}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
             ),
         );
-        let cred = issue(&key, &doc).unwrap();
+        let cred = req.profile.issue(&key, &doc).unwrap();
         let p = prove(&req, std::slice::from_ref(&cred)).unwrap();
         let encoded = p.encode().unwrap();
         let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
@@ -1715,7 +1745,9 @@ fn ask_rejects_extended_comparison_domains_and_directional_query_literals() {
         Error::UnsupportedComparison
     );
     assert_eq!(
-        declaration().admit(r#"ASK { ?s <urn:p> "word"@en--ltr }"#),
+        Profile::AskV2
+            .declaration()
+            .admit(r#"ASK { ?s <urn:p> "word"@en--ltr }"#),
         Err(Error::UnsupportedQuery)
     );
 }
@@ -1757,13 +1789,16 @@ fn alternate_witnesses_in_one_credential_can_meet_the_byte_limit() {
         "SELECT ?s { ?s ?p <urn:v> } GROUP BY ?s",
     ] {
         let mut req = request(q, &[&key]);
+        if req.profile == Profile::Ask {
+            req.profile = Profile::AskV2;
+        }
         req.max_presentation_bytes = 4_500;
         let only_long = req.profile.issue(&key, &document(0, &claim)).unwrap();
         assert_eq!(prove(&req, &[only_long]).unwrap_err(), Error::Capacity);
         let p = match req.profile {
-            Profile::Ask => {
+            Profile::Ask | Profile::AskV2 => {
                 assert!(sparq_engine::ask(&graph, q).unwrap());
-                let p = prove(&req, &[issue(&key, &both).unwrap()]).unwrap();
+                let p = prove(&req, &[req.profile.issue(&key, &both).unwrap()]).unwrap();
                 assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
                 assert_eq!(p.result, Answer::Ask(true));
                 p
@@ -1795,17 +1830,19 @@ fn a_projected_position_reveals_its_join_partner_in_another_row() {
         .filter(|t| t[1].to_string() == "<urn:knows>")
         .collect::<Vec<_>>();
     assert_eq!(facts.len(), 3);
-    assert_eq!(facts[0][0].to_string(), "<urn:alice>");
-    assert_eq!(facts[0][2].to_string(), "<urn:bob>");
-    assert_eq!(facts[0][2], facts[1][0]);
-    assert_eq!(facts[1][2], facts[2][0]);
-    assert!(matches!(facts[1][2], Term::BlankNode(_)));
-    assert!(matches!(facts[2][2], Term::BlankNode(_)));
-    assert_ne!(facts[1][2], facts[2][2]);
+    let alice = facts
+        .iter()
+        .find(|t| t[0].to_string() == "<urn:alice>")
+        .unwrap();
+    let bob = facts.iter().find(|t| t[0] == alice[2]).unwrap();
+    let last = facts.iter().find(|t| t[0] == bob[2]).unwrap();
+    assert_eq!(bob[0].to_string(), "<urn:bob>");
+    assert!(bob[2].is_blank_node() && last[2].is_blank_node());
+    assert_ne!(bob[2], last[2]);
 }
 
 #[test]
-fn hidden_siblings_can_change_the_index_of_a_disclosed_statement() {
+fn only_original_ask_exposes_the_lexical_index_of_a_disclosed_statement() {
     let key = SecretKey::generate();
     let q = "SELECT ?s { ?s <urn:score> ?n FILTER(?n = 7) } GROUP BY ?s";
     let req = request(q, &[&key]);
@@ -1818,12 +1855,22 @@ fn hidden_siblings_can_change_the_index_of_a_disclosed_statement() {
 <urn:a> <urn:score> "{sibling}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
             ),
         );
+        let old = request("ASK { ?s <urn:score> ?n FILTER(?n = 7) }", &[&key]);
+        let v1 = prove(&old, &[issue(&key, &doc).unwrap()]).unwrap();
+        assert_eq!(verify(&old, &v1), Ok(ResultKind::Contained));
+        let lines = &v1.view[0].statements;
+        assert!(lines[position].as_ref().unwrap()[2].is_blank_node());
+        assert!(lines[1 - position].is_none());
         let p = checked_select(&req, &[(&key, doc)]);
         let lines = &p.view[0].statements;
-        let fact = lines[position].as_ref().unwrap();
+        assert_eq!(lines.iter().flatten().count(), 3);
+        let fact = lines
+            .iter()
+            .flatten()
+            .find(|f| f[1].to_string() == "<urn:score>")
+            .unwrap();
         assert_eq!(fact[0].to_string(), "<urn:a>");
-        assert!(matches!(fact[2], Term::BlankNode(_)));
-        assert!(lines[1 - position].is_none());
+        assert!(fact[2].is_blank_node());
         sizes.push(p.encode().unwrap().len());
     }
     assert_eq!(sizes[0], sizes[1]);
@@ -1986,10 +2033,10 @@ fn separate_masks_skip_only_conflicting_rows_in_a_chain() {
                 .collect::<Vec<_>>();
             // Skipping Bob must leave Carol's row free to contribute.
             assert_eq!(edges.len(), 2 * count);
-            for (pair, row) in edges.chunks_exact(2).zip(&expected) {
-                assert_eq!(pair[0][0], row[0]);
-                assert_eq!(pair[0][2], pair[1][0]);
-                assert!(pair[0][2].is_blank_node() && pair[1][2].is_blank_node());
+            for row in &expected {
+                let left = edges.iter().find(|edge| edge[0] == row[0]).unwrap();
+                let right = edges.iter().find(|edge| edge[0] == left[2]).unwrap();
+                assert!(left[2].is_blank_node() && right[2].is_blank_node());
             }
             for secret in ["urn:bob", "urn:dave", "urn:eve"] {
                 assert!(!std::str::from_utf8(&bytes).unwrap().contains(secret));
@@ -2043,9 +2090,15 @@ fn separate_masks_keep_independent_range_proofs_the_same_shape() {
         sizes.push(bytes.len());
         let mut wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(!wire["view"].to_string().contains("XMLSchema"));
-        let facts = &p.view[0].statements;
-        let a = &facts[0].as_ref().unwrap()[2];
-        let b = &facts[1].as_ref().unwrap()[2];
+        let facts: Vec<_> = p.view[0]
+            .statements
+            .iter()
+            .flatten()
+            .filter(|f| f[1].to_string() == "<urn:p>")
+            .collect();
+        assert_eq!(facts.len(), 2);
+        let a = &facts[0][2];
+        let b = &facts[1][2];
         assert!(a.is_blank_node() && b.is_blank_node());
         assert_ne!(a, b);
         assert_eq!(wire["ranges"].as_array().unwrap().len(), 2);
@@ -2103,14 +2156,30 @@ fn separate_masks_link_only_required_hidden_positions_across_issuers() {
             sizes.push(bytes.len());
             let text = std::str::from_utf8(&bytes).unwrap();
             assert!(!text.contains("urn:alice") && !text.contains("urn:unrelated"));
-            let fact = |i: usize, j: usize| p.view[i].statements[j].as_ref().unwrap();
-            let (also, holder, works) = (fact(0, 0), fact(0, 1), fact(1, 0));
+            let fact = |i: usize, predicate: &str| {
+                p.view[i]
+                    .statements
+                    .iter()
+                    .flatten()
+                    .find(|f| f[1].to_string() == predicate)
+                    .unwrap()
+            };
+            let (also, holder, works) = (
+                fact(0, "<urn:also>"),
+                fact(0, "<urn:holder>"),
+                fact(1, "<urn:works>"),
+            );
             assert_eq!(also[0], holder[0]);
             assert_eq!(holder[2], works[0]);
             assert_ne!(also[2], works[0]);
             assert!(works[0].is_blank_node() && also[2].is_blank_node());
             let wrong = also[2].clone();
-            p.view[1].statements[0].as_mut().unwrap()[0] = wrong;
+            p.view[1]
+                .statements
+                .iter_mut()
+                .flatten()
+                .find(|f| f[1].to_string() == "<urn:works>")
+                .unwrap()[0] = wrong;
             assert_eq!(verify(&req, &p), Err(Error::InvalidProof));
         }
     }
@@ -2203,24 +2272,27 @@ fn matches_method_and_suite_are_pinned_against_the_previous_issuance() {
         Profile::Matches,
         r#"SELECT ?s { ?s <urn:p> ?n ; <urn:q> "7"^^<http://www.w3.org/2001/XMLSchema#unsignedInt> FILTER(4 <= ?n && ?n <= 7) }"#,
         include_str!("previous-matches.json"),
+        1,
     );
     assert_eq!(p.result_kind, ResultKind::AuthenticatedMatches);
     assert_eq!(verify(&req, &p), Err(Error::InvalidProof));
 }
 
 #[test]
-fn legacy_ask_skips_unprovable_candidates_and_incomparable_rows() {
+fn ask_v2_skips_unprovable_candidates_and_incomparable_rows() {
     let (wildcard, p) = recorded_presentation(
         Profile::Ask,
         "ASK { ?s ?p ?n FILTER(4 <= ?n && ?n <= 7) }",
         include_str!("incomparable-ask.json"),
+        1,
     );
     // With a wildcard predicate both mandatory root objects are operands.
-    // The original verifier refused the whole view. As in the plain
-    // engine, a type error now eliminates just its own solution.
-    assert_eq!(verify(&wildcard, &p), Ok(ResultKind::Contained));
+    // The original verifier refuses this interim proof. Only the new
+    // profile can discard a candidate with an unsupported operand.
+    assert_eq!(verify(&wildcard, &p), Err(Error::UnsupportedComparison));
     let key = SecretKey::generate();
-    let req = request("ASK { ?s <urn:age> ?n FILTER(?n >= 18) }", &[&key]);
+    let mut req = request("ASK { ?s <urn:age> ?n FILTER(?n >= 18) }", &[&key]);
+    req.profile = Profile::AskV2;
     for extra in [
         r#""20"^^<http://www.w3.org/2001/XMLSchema#int>"#,
         "<urn:iri>",
@@ -2236,11 +2308,23 @@ fn legacy_ask_skips_unprovable_candidates_and_incomparable_rows() {
         );
         let graph = sparq_core::Graph::load_str(&doc, "nt").unwrap();
         assert!(sparq_engine::ask(&graph, &req.query).unwrap());
-        let wallet = [issue(&key, &doc).unwrap()];
+        let wallet = [req.profile.issue(&key, &doc).unwrap()];
         let p = prove(&req, &wallet).unwrap();
         assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
-        assert!(p.view[0].statements[0].is_some());
-        assert!(p.view[0].statements[1].is_none());
+        assert_eq!(p.view[0].statements.iter().flatten().count(), 3);
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["ranges"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut original = req.clone();
+        original.profile = Profile::Ask;
+        assert_eq!(
+            prove(&original, &[issue(&key, &doc).unwrap()]).unwrap_err(),
+            Error::UnsupportedComparison
+        );
         let mut all = req.clone();
         all.query = "ASK { ?s ?p ?n FILTER(?n >= 18) }".into();
         let p = prove(&all, &wallet).unwrap();
@@ -2345,7 +2429,8 @@ fn compact_ask_bytes_still_verify_at_the_signed_cap() {
     let p = Presentation::decode(&req, proof.as_bytes()).unwrap();
     assert!(proof.len() < req.max_presentation_bytes);
     assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
-    let padded = p.encode().unwrap();
+    assert_eq!(p.encode().unwrap(), proof.as_bytes());
+    let padded = sparq_zkrdf::encode_presentation(&p).unwrap();
     assert!(padded.len() > req.max_presentation_bytes);
     assert_eq!(
         Presentation::decode(&req, &padded).unwrap_err(),
@@ -2397,14 +2482,17 @@ fn shared_facts_keep_the_only_complete_document_eligible() {
     let both = document(0, &format!("{left}\n{right}"));
     let graph = sparq_core::Graph::load_str(&both, "nt").unwrap();
     for form in ["ASK", "SELECT ?s"] {
-        let req = request(&format!("{form} {{ ?s <urn:p> ?x ; <urn:r> ?y }}"), &[&key]);
+        let mut req = request(&format!("{form} {{ ?s <urn:p> ?x ; <urn:r> ?y }}"), &[&key]);
+        if req.profile == Profile::Ask {
+            req.profile = Profile::AskV2;
+        }
         let mut wallet = [document(0, left), document(0, right), both.clone()]
             .map(|doc| req.profile.issue(&key, &doc).unwrap());
         assert_eq!(
             prove(&req, &wallet[..2]).unwrap_err(),
             Error::ResultNotProvable
         );
-        let expected = if req.profile == Profile::Ask {
+        let expected = if req.profile == Profile::AskV2 {
             assert!(sparq_engine::ask(&graph, &req.query).unwrap());
             Answer::Ask(true)
         } else {
@@ -2479,7 +2567,11 @@ fn filled_bag_limits_keep_interchangeable_occurrences_without_replacement() {
         };
         assert_eq!(rows.len(), limit);
         assert_eq!(p.view[0].statements.iter().flatten().count(), 2 + limit);
-        assert!(p.view[0].statements[0].is_none());
+        assert!(p.view[0]
+            .statements
+            .iter()
+            .flatten()
+            .all(|f| !f[1].to_string().contains("a.org")));
         // Too few short witnesses. Repeating the sole short occurrence
         // cannot fill LIMIT 2.
         let short = if limit == 1 {
@@ -2525,6 +2617,432 @@ fn reduced_bag_keeps_both_issuers_when_each_supplies_a_unique_value() {
         assert_eq!(p.view.len(), 2);
         p.view.pop();
         assert!(verify(&req, &p).is_err());
+        wallet.reverse();
+    }
+}
+
+#[test]
+fn only_eligible_documents_shape_the_target_and_its_limits() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let other = SecretKey::generate();
+    let left = document(0, "<urn:a> <urn:p> <urn:x> .\n<urn:a> <urn:q> <urn:x> .");
+    let extra = "<urn:b> <urn:p> <urn:y> .";
+    let doc = document(1, extra);
+    let invalid = [
+        (&other, doc.clone()),
+        (&b, document(0, extra)),
+        (&b, doc.replacen("urn:vc:1", "urn:unrelated", 1)),
+        (
+            &b,
+            format!(
+                "{doc}\n<urn:extra> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:1> ."
+            ),
+        ),
+    ];
+    let mut req = request("SELECT ?s { ?s <urn:p> ?o }", &[&a, &b]);
+    req.max_result_size = 1;
+    let mut wallet = vec![req.profile.issue(&a, &left).unwrap()];
+    for (key, bad) in &invalid {
+        let credential = req.profile.issue(key, bad).unwrap();
+        assert!(prove(&req, std::slice::from_ref(&credential)).is_err());
+        wallet.push(credential);
+    }
+    for q in [
+        "SELECT ?s { ?s <urn:p> ?o }",
+        "SELECT ?s { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?v } }",
+        "SELECT ?s { ?s <urn:p> ?o } GROUP BY ?s",
+    ] {
+        req.query = q.into();
+        let expected = checked_select(&req, &[(&a, left.clone())]);
+        for _ in 0..2 {
+            let p = prove(&req, &wallet).unwrap();
+            assert_eq!(p.result, expected.result);
+            assert_eq!(p.encode().unwrap().len(), expected.encode().unwrap().len());
+            assert_eq!(p.view.len(), 1);
+            assert_eq!(p.view[0].issuer, 0);
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            wallet.reverse();
+        }
+    }
+    req.max_result_size = 2;
+    req.query = "SELECT ?s { ?s <urn:p> ?o } LIMIT 2".into();
+    for holder in [
+        prove,
+        sparq_zkrdf::prove_available_matches,
+        sparq_zkrdf::prove_with_separate_masks,
+    ] {
+        assert!(holder(&req, &wallet).is_err());
+    }
+    wallet.push(req.profile.issue(&b, &doc).unwrap());
+    let expected = checked_select(&req, &[(&a, left), (&b, doc)]);
+    let p = prove(&req, &wallet).unwrap();
+    assert_eq!(p.result, expected.result);
+    assert_eq!(p.view.len(), 2);
+    let mut changed = req.clone();
+    changed.trusted_issuers[1].key = other.public_key();
+    assert!(verify(&changed, &p).is_err());
+}
+
+#[test]
+fn strict_choices_are_evaluated_per_issuer_document() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let good = document(
+        0,
+        r#"<urn:a> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:a> <urn:q> <urn:ok> ."#,
+    );
+    let extra = r#"<urn:b> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#int> ."#;
+    let good_cred = Profile::Matches.issue(&a, &good).unwrap();
+    let mixed = Profile::Matches
+        .issue(&a, &format!("{good}\n{extra}"))
+        .unwrap();
+    let bad = Profile::Matches.issue(&b, &document(0, extra)).unwrap();
+    for (q, refusal) in [
+        (
+            "SELECT ?s { ?s <urn:p> ?n FILTER(?n = 7) }",
+            Error::UnsupportedComparison,
+        ),
+        (
+            "SELECT ?s { ?s <urn:p> ?n OPTIONAL { ?s <urn:q> ?v } }",
+            Error::ResultNotProvable,
+        ),
+    ] {
+        let mut req = request(q, &[&a, &b]);
+        req.trusted_issuers[1].issuer = "urn:issuer:0".into();
+        let expected = checked_select(&req, &[(&a, good.clone())]);
+        for alternative in [&bad, &mixed] {
+            let mut wallet = [good_cred.clone(), alternative.clone()];
+            for _ in 0..2 {
+                let p = prove(&req, &wallet).unwrap();
+                assert_eq!(p.result, expected.result);
+                assert_eq!(p.view.len(), 1);
+                assert_eq!(p.view[0].issuer, 0);
+                assert_eq!(p.encode().unwrap().len(), expected.encode().unwrap().len());
+                assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+                wallet.reverse();
+            }
+        }
+        // A candidate search cannot authorize omitting a bad row inside
+        // the chosen document or ignoring an unrelated issuer's failure.
+        assert_eq!(
+            prove(&req, &[mixed.clone(), bad.clone()]).unwrap_err(),
+            refusal
+        );
+        req.trusted_issuers[1].issuer = "urn:issuer:1".into();
+        let other = Profile::Matches.issue(&b, &document(1, extra)).unwrap();
+        let wallet = [good_cred.clone(), mixed.clone(), other];
+        assert_eq!(prove(&req, &wallet).unwrap_err(), refusal);
+        let p = sparq_zkrdf::prove_available_matches(&req, &wallet).unwrap();
+        assert_eq!(p.result, expected.result);
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+    }
+}
+
+#[test]
+fn original_ask_request_and_encoding_are_preserved() {
+    let (directional, p) = recorded_presentation(
+        Profile::Ask,
+        r#"ASK { ?s <urn:word> "word"@en--ltr }"#,
+        include_str!("directional-ask.json"),
+        1,
+    );
+    assert_eq!(verify(&directional, &p), Ok(ResultKind::Contained));
+    let (zero, p) = recorded_presentation(
+        Profile::Ask,
+        "ASK { ?s <urn:p> ?n FILTER(?n=7) }",
+        include_str!("zero-ask.json"),
+        0,
+    );
+    assert_eq!(verify(&zero, &p), Ok(ResultKind::Contained));
+    let compact = p.encode().unwrap();
+    assert_eq!(compact, serde_json::to_vec(&p).unwrap());
+    for index in [0, 1] {
+        let mut bad = serde_json::to_value(&p).unwrap();
+        bad["ranges"][0][0]["scope"] = index.into();
+        assert_eq!(
+            Presentation::decode(&zero, &serde_json::to_vec(&bad).unwrap()).unwrap_err(),
+            Error::InvalidProof
+        );
+    }
+    for q in [
+        "PREFIX : <urn:> ASK { [] :p ?n FILTER(?n=7) }",
+        "ASK { _:b <urn:p> ?n FILTER(?n=7) }",
+        "ASK { ?s <urn:q>/<urn:p> ?n FILTER(?n=7) }",
+        "SELECT ?s { ?s <urn:p> ?n FILTER(?n=7) }",
+    ] {
+        assert_eq!(declaration().admit(q), Err(Error::UnsupportedQuery));
+        let mut bad = zero.clone();
+        bad.query = q.into();
+        assert_eq!(verify(&bad, &p), Err(Error::UnsupportedQuery));
+    }
+    let key = SecretKey::generate();
+    let doc = document(0, "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:y> .");
+    let original = issue(&key, &doc).unwrap();
+    let mut req = request("ASK { ?s <urn:p> ?n }", &[&key]);
+    req.max_result_size = 0;
+    let p = prove(&req, &[original]).unwrap();
+    assert_eq!(p.view[0].statements.iter().flatten().count(), 4);
+    assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    let mut v2 = req.clone();
+    v2.profile = Profile::AskV2;
+    assert_eq!(verify(&v2, &p), Err(Error::Capacity));
+    v2.max_result_size = 1;
+    assert!(verify(&v2, &p).is_err());
+}
+
+#[test]
+fn original_ranges_follow_global_visibility_and_share_equal_operands() {
+    let key = SecretKey::generate();
+    let text = document(
+        0,
+        r#"<urn:a> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:b> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+    );
+    let wallet = [issue(&key, &text).unwrap()];
+    for (pattern, public) in [("", false), ("<urn:a> <urn:p> 7 .", true)] {
+        let query = format!("ASK {{ ?s <urn:p> ?n . {pattern} FILTER(?n = 7) }}");
+        let mut req = request(&query, &[&key]);
+        let p = prove(&req, &wallet).unwrap();
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+        let facts: Vec<_> = p.view[0]
+            .statements
+            .iter()
+            .flatten()
+            .filter(|f| f[1].to_string() == "<urn:p>")
+            .collect();
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0][2], facts[1][2]);
+        assert_eq!(facts[0][2].is_literal(), public);
+        let mut wire = serde_json::to_value(&p).unwrap();
+        let ranges = wire["ranges"].as_array_mut().unwrap();
+        assert_eq!(ranges.len(), usize::from(!public));
+        if !public {
+            ranges.clear();
+            let bad = Presentation::decode(&req, &serde_json::to_vec(&wire).unwrap()).unwrap();
+            assert!(verify(&req, &bad).is_err());
+        }
+        let local_cap = sparq_zkrdf::Selection::Strict.prove_with_budget(&req, &wallet, |_| 1);
+        assert_eq!(local_cap.unwrap_err(), Error::Capacity);
+        req.max_presentation_bytes = 1;
+        assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+    }
+}
+
+#[test]
+fn ask_v2_authenticates_one_surviving_signed_operand() {
+    let key = SecretKey::generate();
+    let q =
+        format!(r#"{XSD_PREFIX} ASK {{ ?s <urn:p> ?n ; <urn:p> "4"^^xsd:int . FILTER(?n = 7) }}"#);
+    let mut req = request(&q, &[&key]);
+    req.profile = Profile::AskV2;
+    let only = r#"<urn:a> <urn:p> "4"^^<http://www.w3.org/2001/XMLSchema#int> ."#;
+    let both = format!(
+        r#"{only}
+<urn:a> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
+    );
+    let data = document(0, &both);
+    assert!(sparq_engine::ask(&sparq_core::Graph::load_str(&data, "nt").unwrap(), &q).unwrap());
+    let p = prove(&req, &[req.profile.issue(&key, &data).unwrap()]).unwrap();
+    assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    assert_eq!(p.view[0].statements.iter().flatten().count(), 4);
+    let mut bad = serde_json::to_value(&p).unwrap();
+    assert_eq!(bad["ranges"].as_array().unwrap().len(), 1);
+    bad["ranges"] = serde_json::json!([]);
+    assert!(verify(&req, &serde_json::from_value(bad).unwrap()).is_err());
+    let data = document(0, only);
+    assert!(!sparq_engine::ask(&sparq_core::Graph::load_str(&data, "nt").unwrap(), &q).unwrap());
+    assert_eq!(
+        prove(&req, &[req.profile.issue(&key, &data).unwrap()]).unwrap_err(),
+        Error::UnsupportedComparison
+    );
+}
+
+#[test]
+fn redundant_optional_does_not_change_surviving_filter_operands() {
+    let key = SecretKey::generate();
+    for value in [4, 7] {
+        let text = document(
+            0,
+            &format!(
+                r#"<urn:a> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:b> <urn:p> "{value}"^^<http://www.w3.org/2001/XMLSchema#int> ."#
+            ),
+        );
+        let graph = sparq_core::Graph::load_str(&text, "nt").unwrap();
+        for extra in ["", "OPTIONAL { ?s <urn:p> ?n }"] {
+            let req = request(
+                &format!("SELECT ?s {{ ?s <urn:p> ?n {extra} FILTER(?n=7) }}"),
+                &[&key],
+            );
+            let rows = sparq_engine::query(&graph, &req.query).unwrap().rows;
+            if value == 4 {
+                assert_eq!(rows.len(), 1);
+                let mut p = checked_select(&req, &[(&key, text.clone())]);
+                assert_eq!(p.view[0].statements.iter().flatten().count(), 3);
+                let Answer::Select { rows, .. } = &mut p.result else {
+                    unreachable!()
+                };
+                rows[0][0] = NamedNode::new("urn:b").unwrap().into();
+                assert!(verify(&req, &p).is_err());
+            } else {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(
+                    prove(&req, &[req.profile.issue(&key, &text).unwrap()]).unwrap_err(),
+                    Error::UnsupportedComparison
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tight_budget_always_tries_the_inexpensive_combination() {
+    let key = SecretKey::generate();
+    let long = format!("urn:z{}", "x".repeat(190));
+    let claims = (0..7)
+        .map(|i| format!("<urn:s{i}> <{long}> <urn:v> .\n<urn:s{i}> <urn:a> <urn:v> .\n"))
+        .collect::<String>();
+    let text = document(0, &claims);
+    let mut req = request("SELECT DISTINCT ?s { ?s ?p <urn:v> }", &[&key]);
+    req.max_presentation_bytes = 4537;
+    let reference = checked_select(&req, &[(&key, text.clone())]);
+    assert!(matches!(&reference.result, Answer::Select{rows,..} if rows.len()==7));
+    let wallet = [req.profile.issue(&key, &text).unwrap()];
+    for _ in 0..16 {
+        let p = prove(&req, &wallet).unwrap();
+        assert_eq!(p.result, reference.result);
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+        let wire = p.encode().unwrap();
+        assert_eq!(wire.len(), reference.encode().unwrap().len());
+        assert!(!std::str::from_utf8(&wire).unwrap().contains(&long));
+    }
+    req.max_presentation_bytes = reference.encode().unwrap().len() - 1;
+    assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+}
+
+#[test]
+fn short_join_can_replace_an_expensive_range_at_either_cap() {
+    let key = SecretKey::generate();
+    let text = document(
+        0,
+        r#"<urn:a> <urn:age> "29"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:a> <urn:id> <urn:secret> .
+<urn:secret> <urn:eligible> <urn:yes> ."#,
+    );
+    let q="SELECT DISTINCT ?s { { ?s <urn:age> ?n FILTER(?n >= 18) } UNION { ?s <urn:id> ?x . ?x <urn:eligible> <urn:yes> } }";
+    let mut req = request(q, &[&key]);
+    let mut layout = None;
+    for cap in [4000, 100_000] {
+        req.max_presentation_bytes = cap;
+        let p = checked_select(&req, &[(&key, text.clone())]);
+        let bytes = p.encode().unwrap();
+        assert!(bytes.len() < 4000);
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["ranges"],
+            serde_json::json!([])
+        );
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains("urn:secret"));
+        let shape = (
+            p.result,
+            bytes.len(),
+            p.view[0]
+                .statements
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(layout.get_or_insert(shape.clone()), &shape);
+    }
+}
+
+#[test]
+fn exact_frame_can_favor_a_credential_with_more_statements() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let req = request("SELECT DISTINCT ?s { ?s ?p <urn:v> }", &[&a, &b]);
+    // The cover search visits the three-statement document first. Its
+    // disclosed predicate costs more than the other document's extra slot.
+    let long = document(0, &format!("<urn:a> <urn:{}> <urn:v> .", "x".repeat(1900)));
+    let short = document(
+        1,
+        "<urn:a> <urn:p> <urn:v> .\n<urn:a> <urn:z> <urn:padding> .",
+    );
+    let size = |p: &Presentation| p.encode().unwrap().len();
+    let first = checked_select(&req, &[(&a, long.clone())]);
+    let second = checked_select(&req, &[(&b, short.clone())]);
+    assert!(size(&first) > size(&second));
+    let mut docs = [(&a, long), (&b, short)];
+    for _ in 0..2 {
+        let p = checked_select(&req, &docs);
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(p.view[0].issuer, 1);
+        assert_eq!(size(&p), size(&second));
+        docs.reverse();
+    }
+}
+
+#[test]
+fn equivalent_providers_share_one_issuer_choice_and_keep_the_best_layout() {
+    let keys = [(); 4].map(|_| SecretKey::generate());
+    let refs = keys.iter().collect::<Vec<_>>();
+    let claim = "<urn:a> <urn:p> <urn:v> .";
+    for profile in [Profile::Ask, Profile::AskV2, Profile::Matches] {
+        let mut req = request(
+            if profile == Profile::Matches {
+                "SELECT ?s { ?s <urn:p> <urn:v> }"
+            } else {
+                "ASK { ?s <urn:p> <urn:v> }"
+            },
+            &refs,
+        );
+        req.profile = profile;
+        let mut wallet = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            for n in 0..3 {
+                wallet.push(
+                    profile
+                        .issue(
+                            key,
+                            &document(i, &format!("{claim}\n<urn:m> <urn:other> <urn:y{n}> .")),
+                        )
+                        .unwrap(),
+                );
+            }
+        }
+        for _ in 0..2 {
+            let p = prove(&req, &wallet).unwrap();
+            assert_eq!(p.view.len(), 1);
+            assert_eq!(verify(&req, &p), Ok(profile.declaration().result_kind));
+            assert!(!std::str::from_utf8(&p.encode().unwrap())
+                .unwrap()
+                .contains("urn:other"));
+            wallet.reverse();
+        }
+    }
+    let mut req = request("ASK { ?s <urn:p> ?x }", &[refs[0]]);
+    req.profile = Profile::AskV2;
+    let small = req.profile.issue(refs[0], &document(0, claim)).unwrap();
+    let p = prove(&req, std::slice::from_ref(&small)).unwrap();
+    req.max_presentation_bytes = p.encode().unwrap().len();
+    let mut wallet = (0..MAX_SELECTIONS)
+        .map(|i| {
+            req.profile
+                .issue(
+                    refs[0],
+                    &document(0, &format!("{claim}\n<urn:m> <urn:other> <urn:y{i}> .")),
+                )
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+    wallet.push(small);
+    for _ in 0..2 {
+        let p = prove(&req, &wallet).unwrap();
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+        assert_eq!(p.view[0].statements.len(), 3);
+        assert_eq!(p.encode().unwrap().len(), req.max_presentation_bytes);
         wallet.reverse();
     }
 }

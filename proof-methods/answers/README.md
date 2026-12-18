@@ -48,6 +48,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
+| `zkrdf:v2` | `ZkRdfAskV2` | `zkrdf-bbs-sha256-v2` | Disclosed, single-witness ASK |
 | `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Disclosed, individually authenticated matches |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
 | `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
@@ -106,7 +107,7 @@ several suites. The local JSON presentation identifies the selected pair with
 the result kind to each offer. Regenerate earlier requests and presentations.
 Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
 disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
-dataset except that every ECDSA SD adapter, selective disclosure and `ZkRdf`
+dataset except that every ECDSA SD adapter, selective disclosure, `ZkRdf` and `ZkRdfAskV2`
 return `ResultKind::Contained`. The `ZkRdfMatches` extension returns
 `ResultKind::AuthenticatedMatches`, encoded as `authenticatedMatches`.
 
@@ -216,19 +217,23 @@ Neither disclosure method supplies zero knowledge or holder authentication.
 
 The [native profiles](../../crates/sparq-zkrdf/README.md) use separate BBS
 signing domains and term encodings. Store their credentials in `Wallet::zkrdf`.
-For ASK use `sparq_zkrdf::issue(&issuer, triples)` with `Key::Bbs`. For matches
+For original ASK use `sparq_zkrdf::issue(&issuer, triples)` with `Key::Bbs`.
+For matches
 use `sparq_zkrdf::Profile::Matches.issue(&issuer, triples)` and authorize
 `Key::BbsMatches`. A `bbs-2023` credential cannot supply these term slots.
 
 The adapter orders issuer IRI, verification method IRI and key
 entries by verification method IRI. Keys must be unique. Each presentation
 contains one to four contributing credentials, at most one per issuer IRI.
+For ASK v2 and matches the holder first checks each credential against the
+offered suite, signing key and mandatory issuer statements. For alternative
+credentials of an issuer, each choice must satisfy the selected holder policy.
 Each view shows its credential type and the listed issuer on the same root. The
 adapter passes the audience, query and limits to the native verifier and
 compares the verified result and view commitment with the envelope.
 
-ASK proves one complete witness for a basic graph pattern with optional
-integer or date comparisons and no modifiers. Matches also support UNION,
+Both ASK methods require a basic graph pattern with optional integer or
+date comparisons and no modifiers. Matches also support UNION,
 VALUES, static term BIND, witnessed OPTIONAL and zoned timestamp bounds.
 The verifier learns statement
 positions, issuer indices, predicates, visible terms, equality patterns and bounds.
@@ -257,24 +262,38 @@ rows in lexical projection order and skips conflicting uses of a position.
 It separates independent hidden bindings, even when equal. This may cost
 more range proofs. Required joins and credential roots remain linked.
 A short LIMIT or byte cap can cause refusal. The verifier slices the
-view in the same lexical order, retaining local engine order on ties.
+view in the same lexical projection order. Tied witnesses can differ.
 At a LIMIT boundary the holder may try other occurrences of the same
 tuple without replacement. Left-only OPTIONAL combinations of signed
 facts never contribute to a verified result.
 
-ASK skips unprovable candidates and drops rows with type errors. Original
-ASK verifiers can refuse a wildcard comparison that includes root IRIs.
-Use original ASK credentials with `Key::Bbs`. Reissue interim ordered
-credentials, including `zkrdf-matches:v1` under the new matches suite,
-and authorize `Key::BbsMatches` for matches.
+Original `ZkRdf` uses compact JSON, allows a zero result limit, presents
+all matching witnesses in its chosen credentials and refuses incomparable
+operands, including issuer IRIs in wildcard comparisons. Keep `Key::Bbs`
+for original credentials. For one witness issue with
+`sparq_zkrdf::Profile::AskV2.issue(&issuer, triples)?`, authorize
+`Key::BbsAskV2(issuer.public_key())`, offer `ZkRdfAskV2.declaration()`
+and pass `&ZkRdfAskV2` at both ends. It requires a positive limit, skips
+unsupported operands, refuses directional query literals and returns
+`ResultKind::Contained`. The signing domains are separate.
 
-The holder randomizes tied witnesses within a key. It accounts for
-the encoded result, envelope and multibase expansion during selection.
+Upgrade matches verifiers first. Earlier verifiers under the same ordered
+identifier can reject positive rows if their signed facts also produce an
+unmatched OPTIONAL row. Reissue interim `zkrdf-matches:v1` credentials
+and authorize `Key::BbsMatches`. Strict selection checks proof support
+after the plaintext engine applies the original scoped FILTERs.
+
+ASK v2 and matches group equivalent providers by the facts they cover.
+The bounded search can miss a feasible assignment. It accounts for the
+result, envelope and multibase expansion before proving, preferring fewer
+views, then smaller frames, with a uniform draw among feasible ties.
 After admission, wallet-dependent refusals use
 `Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)`.
 Admission and verification retain their specific errors.
 
-Statement indices reveal lexical rank among sorted N-Triples lines,
-including undisclosed siblings, under all holder policies. Without DISTINCT, the
+Original ASK statement indices reveal lexical rank. New matches and
+ASK v2 issuance uses HMAC-SHA-256 order keyed by the issuer. Reissue
+older matches credentials to change their order. Stable positions can
+still link presentations. Without DISTINCT, the
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.

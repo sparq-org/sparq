@@ -199,7 +199,9 @@ The separate [`ZkRdfMatches` extension](answers/README.md#zkrdf) authenticates
 individual SELECT and CONSTRUCT matches with `AuthenticatedMatches`.
 It requires separate issuance with `sparq_zkrdf::Profile::Matches.issue` and
 `Key::BbsMatches`. The ASK driver still uses `sparq_zkrdf::issue` and
-`Key::Bbs` and proves one complete match.
+`Key::Bbs`. It includes all matching witnesses in its selected credentials.
+For single-witness ASK use `ZkRdfAskV2`, `sparq_zkrdf::Profile::AskV2.issue`
+and `Key::BbsAskV2`.
 A holder can use `ZkRdfMatches.available()` to skip rows missing an
 OPTIONAL witness or a provable operand. Verification uses the original
 offer and only counts positive matches. Selection accounts for envelope
@@ -208,8 +210,9 @@ Duplicate counts are lower bounds. By default, hidden equality is visible
 and a projection can reveal join partners across rows. To skip conflicting
 rows and separate independent hidden bindings, use
 `ZkRdfMatches.separate_masks()` at the holder. Without DISTINCT the number
-and shape of witnesses are visible. Positions reveal rank among sorted
-lines, even hidden ones.
+and shape of witnesses are visible. Original ASK positions reveal lexical
+rank. Newly issued matches and ASK v2 credentials use a keyed order.
+Stable statement positions can still link presentations.
 The verifier trusts issuers to deduplicate signed triples.
 `bench-methods.sh [reps]` builds and runs both drivers, prints only those
 lines and ends with a `SPARQ-BENCH-DONE` status line.

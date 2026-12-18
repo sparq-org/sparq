@@ -6,7 +6,6 @@ use crate::patterns::Patterns;
 use crate::range::Bounds;
 use crate::{Answer, Error, Fact, Result, Selection, View};
 use oxrdf::{BlankNode, Term, Variable};
-use rand_core::{OsRng, RngCore};
 use spargebra::algebra::GraphPattern as Pattern;
 use spargebra::term::TermPattern;
 use spargebra::{Query, SparqlParser};
@@ -46,11 +45,12 @@ impl Form {
 }
 
 pub(crate) struct Plan {
+    v1: bool,
     form: Form,
     group: Vec<Variable>,
     limit: Option<usize>,
     prepared: PreparedQuery,
-    optional: Option<PreparedQuery>,
+    plaintext: Option<PreparedQuery>,
     patterns: Patterns,
 }
 
@@ -58,7 +58,7 @@ impl Plan {
     pub fn is_ask(&self) -> bool {
         matches!(self.form, Form::Ask)
     }
-    pub fn parse(text: &str) -> Result<Self> {
+    pub fn parse(text: &str, v1: bool) -> Result<Self> {
         let (query, versions) = SparqlParser::new()
             .parse_query_with_versions(text)
             .map_err(|_| Error::UnsupportedQuery)?;
@@ -105,7 +105,7 @@ impl Plan {
             for part in triples.iter().flat_map(|p| [&p.subject, &p.object]) {
                 match part {
                     TermPattern::Variable(_) | TermPattern::NamedNode(_) => {}
-                    TermPattern::Literal(lit) if lit.direction().is_none() => {}
+                    TermPattern::Literal(lit) if v1 || lit.direction().is_none() => {}
                     _ => return Err(Error::UnsupportedQuery),
                 }
             }
@@ -196,7 +196,9 @@ impl Plan {
         };
         // On plaintext, retain the exact LeftJoin and FILTER scopes for
         // deciding whether a surviving solution needs absence evidence.
-        let optional = if patterns.optional {
+        let plaintext = if patterns.optional
+            || (!ask && patterns.scopes.iter().any(|s| !s.ranges.is_empty()))
+        {
             Some(prepare(Patterns::prepare(pattern, &required, true)?.1)?)
         } else {
             None
@@ -207,7 +209,8 @@ impl Plan {
             group,
             limit,
             prepared,
-            optional,
+            v1,
+            plaintext,
             patterns,
         })
     }
@@ -222,9 +225,9 @@ impl Plan {
     }
 
     pub fn wallet_rows(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
-        // True ASK needs just one witness. Omit unsupported alternatives
-        // only here, before building the strictly checked signed view.
-        let omit = self.is_ask() || policy != Selection::Strict;
+        // Only single-witness ASK can skip an unprovable candidate in
+        // both the wallet and signed view. The original ASK checks all.
+        let omit = (self.is_ask() && !self.v1) || policy != Selection::Strict;
         let mode = if omit {
             Evaluation::AvailableWallet
         } else {
@@ -235,6 +238,17 @@ impl Plan {
             self.retain_compatible(&mut rows)?;
         }
         Ok(rows)
+    }
+
+    // Reverse the input before the stable projection sort to explore
+    // the opposite order within ties. With no discarded row all these
+    // alternatives are already available to the ordinary witness search.
+    pub fn alternate_masks(&self, facts: Vec<Fact>) -> Option<Witnesses> {
+        let mut rows = self.wallet_rows(facts, Selection::Available).ok()?;
+        let count = rows.len();
+        rows.reverse();
+        self.retain_compatible(&mut rows).ok()?;
+        (rows.len() < count).then(|| self.witnesses(rows))
     }
 
     // A signed slot has one visibility in a view. Compare the visibility
@@ -299,7 +313,7 @@ impl Plan {
         // A subsequent VALUES cannot revive a mapping already filtered out.
         // For signed views evaluate bounds using the authenticated claims.
         let query = self
-            .optional
+            .plaintext
             .as_ref()
             .filter(|_| mode == Evaluation::StrictWallet)
             .unwrap_or(&self.prepared);
@@ -330,12 +344,28 @@ impl Plan {
                         Some(Term::BlankNode(node)) => {
                             Ok(claims.contains(&(node.clone(), var.clone(), index)))
                         }
+                        Some(Term::Literal(lit)) if self.v1 => {
+                            let (kind, x) =
+                                crate::filters::number(lit).ok_or(Error::UnsupportedComparison)?;
+                            if !matches!(
+                                (bounds.kind, kind),
+                                (
+                                    crate::range::Kind::LegacyInteger,
+                                    crate::range::Kind::Integer
+                                ) | (crate::range::Kind::Date, crate::range::Kind::Date)
+                            ) {
+                                return Err(Error::UnsupportedComparison);
+                            }
+                            Ok((bounds.lo..=bounds.hi).contains(&x))
+                        }
                         Some(Term::Literal(lit)) => satisfies(lit, *bounds),
+                        _ if self.v1 => return Err(Error::UnsupportedComparison),
                         _ => Ok(false),
                     };
                     matches &= match test {
                         Err(Error::UnsupportedComparison)
-                            if mode == Evaluation::AvailableWallet =>
+                            if mode == Evaluation::AvailableWallet
+                                || (self.is_ask() && !self.v1) =>
                         {
                             unsupported = true;
                             continue 'solution;
@@ -377,7 +407,7 @@ impl Plan {
     // verifies. DISTINCT after grouping needs only one witness per visible
     // tuple since every projected variable must be a key.
     pub fn witnesses(&self, rows: Vec<Row>) -> Witnesses {
-        self.ranked_witnesses(rows, || OsRng.next_u64())
+        self.ranked_witnesses(rows, || 0)
     }
 
     pub(crate) fn ranked_witnesses(&self, rows: Vec<Row>, tie: impl FnMut() -> u64) -> Witnesses {
@@ -420,7 +450,40 @@ impl Plan {
         if self.limit.is_some() || !self.group.is_empty() {
             return None;
         }
-        Some(self.by_keys(choices.take_first(), Some(variables), || OsRng.next_u64()))
+        Some(self.by_keys(choices.take_first(), Some(variables), || 0))
+    }
+
+    // Estimate only for ordering. Include public predicate and constant
+    // lengths, mandatory statements already present, and hidden range bits.
+    fn witness_cost(&self, row: &Row) -> usize {
+        let mut cost = 0usize;
+        for pattern in self.patterns.triples(row) {
+            let fact = substitute(pattern, row);
+            if crate::rdf::required(&fact) {
+                continue;
+            }
+            for (slot, part) in pattern.iter().enumerate() {
+                let visible = slot == 1
+                    || match part {
+                        TermPattern::Variable(v) => self.form.projection().contains(v),
+                        _ => true,
+                    };
+                let bytes = if visible {
+                    fact[slot].to_string().len()
+                } else {
+                    32
+                };
+                cost = cost.saturating_add(bytes);
+            }
+        }
+        for (_, scope) in self.patterns.active(row) {
+            for (var, bounds) in &scope.ranges {
+                if !self.form.projection().contains(var) {
+                    cost = cost.saturating_add(bounds.bit_bytes());
+                }
+            }
+        }
+        cost
     }
 
     fn sort_rows<T>(&self, rows: &mut [T], first: impl Fn(&T) -> &Row) {
@@ -450,19 +513,11 @@ impl Plan {
                 });
                 groups[index].push(row);
             }
-            // A mandatory statement is already in every participating view.
-            // Prefer it over adding a statement with a different mask.
-            // Only the holder randomizes ties, within a single output key.
-            // Keep the order of groups and the verifier's slice unchanged.
+            // Try the inexpensive combination first across all keys,
+            // before the bounded search starts enumerating alternatives.
+            // Final cost and random ties use the exact candidate frame.
             for group in groups.iter_mut().filter(|g| g.len() > 1) {
-                group.sort_by_cached_key(|row| {
-                    let extra = self
-                        .patterns
-                        .triples(row)
-                        .filter(|p| !crate::rdf::required(&substitute(p, row)))
-                        .count();
-                    (extra, tie())
-                });
+                group.sort_by_cached_key(|row| (self.witness_cost(row), tie()));
             }
         } else {
             groups = rows.into_iter().map(|row| vec![row]).collect();
@@ -485,6 +540,9 @@ impl Plan {
                     tied_from -= groups[..count].iter().rev().take_while(|g| same(g)).count();
                 }
                 groups.truncate(count + extra);
+                if extra > 0 {
+                    groups[tied_from..].sort_by_cached_key(|g| self.witness_cost(&g[0]));
+                }
             }
         }
         Witnesses {
@@ -730,6 +788,26 @@ impl Plan {
                 .extend(self.patterns.triples(row).map(|p| substitute(p, row)));
         }
         groups.into_values().collect()
+    }
+
+    pub fn original_ranges(&self) -> &BTreeMap<Variable, Bounds> {
+        &self.patterns.scopes[0].ranges
+    }
+
+    // In the original ASK method visibility propagates to every occurrence
+    // of a query constant or a disclosed predicate.
+    pub fn original_visible(&self, rows: &[Row]) -> HashSet<Term> {
+        let mut visible = HashSet::new();
+        for row in rows {
+            for pattern in self.patterns.triples(row) {
+                for (slot, part) in pattern.iter().enumerate() {
+                    if slot == 1 || !matches!(part, TermPattern::Variable(_)) {
+                        visible.insert(substitute(pattern, row)[slot].clone());
+                    }
+                }
+            }
+        }
+        visible
     }
 
     pub fn origins(&self, rows: &[Row]) -> HashSet<Fact> {

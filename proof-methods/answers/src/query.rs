@@ -22,8 +22,10 @@ pub(crate) fn check(
     method: &Declaration,
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
-    let masked = method == &ZkRdf.declaration() || method == &ZkRdfMatches.declaration();
-    if masked && req.max_result_size == 0 {
+    let legacy = method == &ZkRdf.declaration();
+    let masked =
+        legacy || method == &ZkRdfAskV2.declaration() || method == &ZkRdfMatches.declaration();
+    if masked && !legacy && req.max_result_size == 0 {
         return Err(Rejection::ResultSize);
     }
     let query = if masked {

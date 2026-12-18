@@ -1737,6 +1737,15 @@ fn bank_with_matches() -> (Wallet, Vec<IssuerKey>) {
         verification_method: "urn:bank:matches".into(),
         key: Key::BbsMatches(key.public_key()),
     });
+    let ask = sparq_zkrdf::bbs::SecretKey::generate();
+    wallet
+        .zkrdf
+        .push(sparq_zkrdf::Profile::AskV2.issue(&ask, DOCUMENT).unwrap());
+    keys.push(IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:ask-v2".into(),
+        key: Key::BbsAskV2(ask.public_key()),
+    });
     (wallet, keys)
 }
 
@@ -2136,7 +2145,7 @@ fn zk_detached_search_keeps_the_short_witness_as_the_budget_grows() {
         Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
     );
 
-    // Force the long predicate to rank first, regardless of random ties.
+    // One candidate uses a single long predicate.
     // Its native proof fits but the carrier needs the two-triple witness.
     let doc = doc.replace(
         "<urn:a> <urn:p> <urn:v> .",
@@ -2176,6 +2185,10 @@ fn zk_wallet_failures_share_a_public_refusal_after_admission() {
             "ASK { ?s <https://bank.example/vocab#amount> ?v }",
         ),
         (
+            &ZkRdfAskV2,
+            "ASK { ?s <https://bank.example/vocab#amount> ?v }",
+        ),
+        (
             &ZkRdfMatches,
             "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v }",
         ),
@@ -2201,8 +2214,12 @@ fn zk_wallet_failures_share_a_public_refusal_after_admission() {
         req.commitment = Some([0; 32]);
         assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
         req.commitment = None;
+        // Original compact JSON varies with the random commitment bytes.
+        // This exact incoming frame always exceeds the reduced limit.
         req.max_presentation_bytes = (p.encode().len() - 1) as u32;
-        assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
+        if method.declaration() != ZkRdf.declaration() {
+            assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
+        }
         assert_eq!(
             verify(method, &req, &p.encode(), &verifier(&Store::default())),
             Err(Rejection::PresentationSize)
@@ -2210,4 +2227,144 @@ fn zk_wallet_failures_share_a_public_refusal_after_admission() {
         req.max_presentation_bytes = 100;
         assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
     }
+}
+
+#[test]
+fn zk_unavailable_issuer_cannot_change_a_fixed_offer() {
+    use sparq_zkrdf::{Profile, bbs::SecretKey};
+
+    let (mut wallet, mut keys) = bank_with_matches();
+    let wrong_issuer = SecretKey::generate();
+    let wrong_suite = SecretKey::generate();
+    keys.extend([
+        IssuerKey {
+            issuer: "urn:registry".into(),
+            verification_method: "urn:registry#key".into(),
+            key: Key::BbsMatches(wrong_issuer.public_key()),
+        },
+        IssuerKey {
+            issuer: ISSUER.into(),
+            verification_method: "urn:bank:ask".into(),
+            key: Key::Bbs(wrong_suite.public_key()),
+        },
+    ]);
+    // Keep the request, signing keys, document lengths and issuer values
+    // fixed. A smaller subject from either unrelated graph would win LIMIT.
+    let extra = DOCUMENT.replace("2026-07", "2026-01");
+    assert_eq!(extra.len(), DOCUMENT.len());
+    let unrelated =
+        [&wrong_issuer, &wrong_suite].map(|key| Profile::Matches.issue(key, &extra).unwrap());
+    let base = wallet.zkrdf.clone();
+    let separate = ZkRdfMatches.separate_masks();
+    let available = ZkRdfMatches.available();
+    for q in [
+        "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v } LIMIT 1",
+        "CONSTRUCT { ?s <urn:amount> ?v } WHERE { ?s <https://bank.example/vocab#amount> ?v }",
+    ] {
+        let req = request(q, &keys, &[&ZkRdfMatches]);
+        wallet.zkrdf.clone_from(&base);
+        let mut expected = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+        let bytes = expected.encode().len();
+        expected.commitment = [0; 32];
+        expected.proof.clear();
+        for method in [&ZkRdfMatches as &dyn ProofMethod, &available, &separate] {
+            wallet.zkrdf = unrelated.to_vec();
+            assert_eq!(
+                prove(method, &req, &wallet, &options()),
+                Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+            );
+            wallet.zkrdf.extend_from_slice(&base);
+            let mut p = prove(method, &req, &wallet, &options()).unwrap();
+            let wire = p.encode();
+            assert_eq!(wire.len(), bytes);
+            let store = Store::default();
+            let v = verifier(&store);
+            let mut bad = p.clone();
+            edit_proof(&mut bad, |value| value["view"][0]["issuer"] = 1.into());
+            assert!(verify(&ZkRdfMatches, &req, &bad.encode(), &v).is_err());
+            assert_eq!(verify(&ZkRdfMatches, &req, &wire, &v), Ok(p.clone()));
+            assert_eq!(
+                verify(&ZkRdfMatches, &req, &wire, &v),
+                Err(Rejection::Replay)
+            );
+            p.commitment = [0; 32];
+            p.proof.clear();
+            assert_eq!(p, expected);
+        }
+    }
+}
+
+#[test]
+fn zk_ask_versions_pin_their_credentials_keys_and_envelopes() {
+    let (wallet, keys) = bank_with_matches();
+    let query = "ASK { ?s <https://bank.example/vocab#amount> ?v }";
+    let methods: [&dyn ProofMethod; 3] = [&ZkRdf, &ZkRdfAskV2, &ZkRdfMatches];
+    let req = request(query, &keys, &methods);
+    assert_eq!(
+        ZkRdfAskV2.declaration().iri,
+        "urn:sparq:vcq:method:zkrdf:v2"
+    );
+    assert_eq!(ZkRdfAskV2.declaration().suite, "zkrdf-bbs-sha256-v2");
+    for method in &methods[..2] {
+        let method = *method;
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        let mut missing = req.clone();
+        missing
+            .keys
+            .retain(|k| k.key.suite() != method.declaration().suite);
+        assert_eq!(
+            prove(method, &missing, &wallet, &options()),
+            Err(Rejection::Issuer)
+        );
+        let store = Store::default();
+        let v = verifier(&store);
+        for other in methods {
+            if other.declaration() == method.declaration() {
+                continue;
+            }
+            let mut rebound = p.clone();
+            rebound.method = other.declaration().iri.into();
+            rebound.suite = other.declaration().suite.into();
+            rebound.result_kind = other.declaration().result_kind;
+            assert!(verify(other, &req, &rebound.encode(), &v).is_err());
+        }
+        assert_eq!(verify(method, &req, &p.encode(), &v), Ok(p.clone()));
+        assert_eq!(
+            verify(method, &req, &p.encode(), &v),
+            Err(Rejection::Replay)
+        );
+    }
+    let mut zero = req.clone();
+    zero.max_result_size = 0;
+    let p = prove(&ZkRdf, &zero, &wallet, &options()).unwrap();
+    assert_eq!(p.encode(), serde_json::to_vec(&p).unwrap());
+    assert_eq!(
+        verify(&ZkRdf, &zero, &p.encode(), &verifier(&Store::default())),
+        Ok(p)
+    );
+    assert_eq!(
+        prove(&ZkRdfAskV2, &zero, &wallet, &options()),
+        Err(Rejection::ResultSize)
+    );
+    let (original, mut keys) = bank();
+    let pk = keys
+        .iter()
+        .find_map(|k| {
+            if let Key::Bbs(pk) = k.key {
+                Some(pk)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    keys.push(IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:other".into(),
+        key: Key::BbsAskV2(pk),
+    });
+    let offer = request(query, &keys, &methods);
+    assert_eq!(
+        prove(&ZkRdfAskV2, &offer, &original, &options()),
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+    );
 }

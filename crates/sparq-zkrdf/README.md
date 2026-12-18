@@ -16,29 +16,26 @@ offer, audience, expiry, method pins and replay.
 
 ## ✨ Features
 
-- `iri()` returns `urn:sparq:vcq:method:zkrdf:v1`. `declaration()` specifies
-  disclosed signature mode with `zkrdf-bbs-sha256-v1` and trusted issuer keys.
-- `issue` signs ground N-Triples for ASK. Use `Profile::Matches.issue` for
-  SELECT and CONSTRUCT. The profiles use separate BBS API identifiers,
-  signing headers and proof transcripts. Issuers sort and deduplicate
-  statements. Source blank nodes, named graphs and triple terms are refused.
-- `prove` shows issuer and type objects, predicates, constants and projected
-  terms. By default, equal hidden terms share a placeholder and projecting
-  a signed position can reveal its join partners in other rows.
-- `verify` checks issuer proofs, equalities and ranges. It recomputes the
-  result over the view with `sparq-engine`, testing visible values directly
-  and hidden operands against proofs for the placeholder, variable and branch.
+- Supply ground N-Triples without source blanks, named graphs or triple terms.
+  Each profile has a dedicated BBS signing domain and proof transcript.
+- `prove` reveals issuer and type objects, predicates, constants and projected
+  terms. A projection can reveal its join partners in other rows.
+- `verify` checks signatures, equalities and ranges. It recomputes the
+  answer from visible facts and authenticated hidden comparisons.
 
 ### Query and answer limits
 
-The request digest binds `QueryRequest.profile` and the result contract.
+Pin `QueryRequest.profile` and its declaration. Both ASK methods return
+`ResultKind::Contained` for true ASK over a basic graph pattern without
+query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
 
-- `Profile::Ask` returns `ResultKind::Contained` for true ASK only. Use a
-  basic graph pattern of IRIs, literals and variables with optional integer
-  or date comparisons. The holder skips unprovable candidates and proves
-  one witness. Type errors drop their own rows. Original ASK verifiers
-  can reject wildcard comparisons that also select issuer or type IRIs.
-  Modifiers, VALUES, OPTIONAL, UNION and BIND are refused.
+- `Profile::Ask` uses `iri()`, `issue` and `zkrdf-bbs-sha256-v1`. It includes
+  every matching witness, uses the first owner of each fact and reveals
+  public terms everywhere. Incomparable operands abort evaluation. Compact
+  JSON lengths vary. This profile permits a zero result limit.
+- `Profile::AskV2` uses `ask_v2_iri()` and `zkrdf-bbs-sha256-v2`. Issue with
+  `Profile::AskV2.issue`. It skips unsupported operands, proves one witness,
+  requires a positive result limit and refuses directional query literals.
 - `Profile::Matches` uses `matches_iri()` and its own declaration for nonempty
   SELECT and CONSTRUCT. Its suite is `zkrdf-matches-bbs-sha256-ordered-v1`.
   `ResultKind::AuthenticatedMatches` authenticates individual matches.
@@ -52,21 +49,24 @@ Issuers must deduplicate triples. The holder tries smaller covers and can
 choose different issuers for overlapping triples. If a SELECT bag cannot
 be proved, it may try one row per tuple without GROUP BY or LIMIT.
 Both endpoints fill LIMIT in lexical N-Triples projection order, with all
-named CONSTRUCT variables. Ties retain local engine order. The holder
-randomizes tied witnesses within a key. `max_result_size` counts true ASK
-as one, SELECT rows after modifiers and unique graph triples.
+named CONSTRUCT variables. Count SELECT rows after modifiers and unique
+graph triples for `max_result_size`.
 
-Use up to four views with distinct issuer IRIs. Each credential holds at most
-two hundred and fifty-six statements. The engine permits one hundred thousand
-working rows. `MAX_SELECTIONS` bounds issuer choices. Each choice gets
-separate retry budgets for smaller covers and the full selection.
+ASK v2 and matches first check key and root eligibility. They group equivalent
+providers by the facts used, retaining the physical documents. The bounded
+search scores providers by overlap and tries alternative assignments. It can
+miss a feasible combination. The holder prefers fewer views, then smaller
+frames, sampling uniformly among equally suitable candidates that fit.
+Use up to four views with distinct issuer IRIs, two hundred and fifty-six
+statements each and one hundred thousand working rows. `MAX_SELECTIONS` bounds
+issuer choices and separate retries for smaller covers and the full selection.
 
-Both profiles allow conjunctive variable-versus-constant FILTERs with
+All profiles allow conjunctive variable-versus-constant FILTERs with
 `<`, `<=`, `=`, `>=` or `>` on canonical signed 64-bit `xsd:integer`
-and timezone-free `YYYY-MM-DD` dates. Matches drop rows with type errors.
+and timezone-free `YYYY-MM-DD` dates. Strict matches check provability
+after the plaintext engine applies the scoped filters.
 
-For matches, combine triples with joins, UNION, VALUES, static RDF term BIND
-and OPTIONAL. Each row needs a signed triple, bound projection and key terms.
+Matches support joins, UNION, VALUES, static term BIND and OPTIONAL. Each row needs a signed triple, bound projection and key terms.
 `prove` refuses missing OPTIONAL witnesses and unprovable comparisons.
 `prove_available_matches` can skip these rows. `prove_with_separate_masks`
 also skips rows with conflicting visibility for a shared position and
@@ -82,32 +82,31 @@ offsets, general paths, named graphs and arbitrary expressions are refused.
 
 The `bbs` byte interface implements the BLS12-381-SHA-256 suite from
 [BBS draft revision 15](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bbs-signatures-15).
-The RDF profiles add signed subject, predicate and object slots to each
-canonical statement message. Issuance must construct these consistently.
+Issuers must bind the subject, predicate and object slots to each signed line.
 Only fully visible lines reveal the line message. This layout is incompatible
 with [bbs-2023](https://www.w3.org/TR/vc-di-bbs/).
 
-Ordinary terms map to hashed messages. In matches, integer bounds hide the
-subtype. The holder randomizes each signature and shares a Fiat–Shamir
+The holder randomizes each signature and shares a Fiat–Shamir
 challenge across the BBS proofs and Pedersen bit proofs for both distances to
 the endpoints. Each placeholder shares one hidden-message response across all
 its signed occurrences and the weighted bit commitments. The verifier relies on
 trusted issuance, the BBS and discrete-log assumptions and the composite proof
 construction. There is no trusted setup. The verifier learns issuer indices,
-graph sizes, visible terms, equality and bounds. Positions reveal lexical rank
-among sorted lines, even relative to hidden siblings. Views may be linkable.
+graph sizes, visible terms, equality and bounds. Original ASK indices reveal
+lexical rank. New issuance for matches and ASK v2 uses HMAC-SHA-256 order
+keyed by the issuer. Stable positions can still link presentations.
 
-The verifier supplies `QueryRequest.trusted_issuers` as `IssuerKey` entries
-with an issuer IRI, a verification method IRI and a BBS public key. Sort entries
-by increasing verification method IRI. Methods and keys must be unique.
+Supply `QueryRequest.trusted_issuers` as `IssuerKey` entries sorted by
+verification method IRI. Each binds an issuer IRI to a unique method and key.
 Every signed view must show exactly one `rdf:type cred:VerifiableCredential`
 and one `cred:issuer` with the listed issuer IRI. Their subject must be the same
 IRI or the same placeholder. Every filled type entry must show its object.
 The verifier rejects `vcq:verifiedIssuer` in any filled entry.
 
 Decode the received bytes within the signed cap, including compact ASK proofs.
-Original ASK credentials still work. Interim ordered credentials need fresh
-issuance, including `zkrdf-matches:v1` with the new `Key::BbsMatches` authorization.
+Upgrade matches verifiers before holders. Older verifiers can reject signed
+facts that recombine into left-only OPTIONAL rows. Reissue interim
+`zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
 Enforce expiry, consume challenges once and keep refusal details local.
 
 ## 📚 Learn more
