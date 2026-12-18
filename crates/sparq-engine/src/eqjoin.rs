@@ -2016,7 +2016,7 @@ mod tests {
     fn filtered_probe_keeps_ordered_bind_after_member_expansion() {
         let mut ttl = format!("{PFX} ex:team ex:id \"chosen\" ; ex:lead ex:m0 .");
         for i in 0..32 {
-            ttl.push_str(&format!(" ex:team ex:member ex:m{i} ."));
+            ttl.push_str(&format!(" ex:team ex:member ex:m{i} . ex:m{i} ex:in ex:team ."));
         }
         for i in 0..1024 {
             ttl.push_str(&format!(" ex:t{i} ex:member ex:u{i} ; ex:lead ex:u{i} ."));
@@ -2027,12 +2027,17 @@ mod tests {
             }
             let g = Graph::load_str(&ttl, "turtle").unwrap();
             for form in ["ASK", "SELECT ?other"] {
-                let q = format!(
-                    "{PFX} {form} WHERE {{ ?team ex:id \"chosen\" ; ex:member ?m .
-                    ?other ex:lead ?m FILTER(?team != ?other) }}"
-                );
-                // One team lookup, then one lead lookup and its ordered range.
-                let check = || assert_grouped_bind(&g, &q, hits, 3);
+                let check = || {
+                    // The variable predicate estimates just one row. Both
+                    // expansions need one lookup, then an ordered lead range.
+                    for members in ["?team ex:member ?m", "?m ?role ?team"] {
+                        let q = format!(
+                            "{PFX} {form} WHERE {{ ?team ex:id \"chosen\" . {members} .
+                            ?other ex:lead ?m FILTER(?team != ?other) }}"
+                        );
+                        assert_grouped_bind(&g, &q, hits, 3);
+                    }
+                };
                 #[cfg(feature = "dp-planner")]
                 if form != "ASK" {
                     crate::without_dp_planner(check);
@@ -2189,6 +2194,50 @@ mod tests {
             let (rows, scans) = with_scans(|| assert_declines(&g, &q));
             assert_eq!(rows, actual, "{owner}");
             assert_eq!(scans.iter().filter(|p| p[0] == Some(start)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn mixed_ask_decline_keeps_the_shared_key_for_ordinary_joins() {
+        const N: usize = 64;
+        let mut ttl = format!(
+            "{PFX} ex:start ex:interest ex:rare, \"misc\", ex:popular . ex:other a ex:Expert ."
+        );
+        for i in 0..N {
+            ttl.push_str(&format!(
+                " ex:x{i} ex:topic ex:popular . ex:s{i} ex:topic ex:t{i} . ex:e{i} a ex:Expert ."
+            ));
+        }
+        let topic = "?x ex:topic ?k . ?y ex:topic ?k . ?y a ex:Expert FILTER(?x != ?y)";
+        let category = "?y ex:category ?k ; a ex:Expert FILTER(?y != ex:start)";
+        // With no category predicate both arms decline. A category miss
+        // alone cannot rule out the IRI whose topic arm declined.
+        for (extra, hit) in [
+            ("", false),
+            (" ex:x0 ex:category ex:popular .", false),
+            (" ex:x0 a ex:Expert . ex:s0 ex:category ex:rare .", true),
+            (" ex:other ex:category \"misc\" .", true),
+        ] {
+            let g = Graph::load_str(&format!("{ttl}{extra}"), "turtle").unwrap();
+            let check = |(left, right)| {
+                let q = format!(
+                    "{PFX} ASK {{ ex:start ex:interest ?k .
+                    {{ {left} }} UNION {{ {right} }} }}"
+                );
+                let expected = general_bag(&g, &q);
+                assert_eq!(!expected.is_empty(), hit, "{extra}");
+                PEAK_ROWS.set(0);
+                let (rows, scans) = with_scans(|| bag(&g, &q));
+                assert_eq!(rows, expected, "{extra}");
+                let peak = PEAK_ROWS.get();
+                assert!((1..=2 * N).contains(&peak), "{extra}: peak {peak}");
+                let interest = iri_id(&g, "http://ex/interest");
+                assert_eq!(scans.iter().filter(|p| p[1] == Some(interest)).count(), 1);
+            };
+            #[cfg(feature = "dp-planner")]
+            let check = |arms| crate::without_dp_planner(|| check(arms));
+            check((topic, category));
+            check((category, topic));
         }
     }
 

@@ -35,7 +35,9 @@ fn prefer_grouped_bind(
     seed: Option<&Prepared>,
     rhs: &Prepared,
 ) -> bool {
-    if rows < 2 || !rhs.prefer_bind(rows) {
+    // Only the seed is an exact range count. A later join estimated at
+    // one row can still expand into many ordered lookup keys.
+    if seed.is_some_and(|p| p.est < 2) || !rhs.prefer_bind(rows) {
         return false;
     }
     let mut shared = bound
@@ -371,6 +373,7 @@ pub(super) fn try_union(
     local: &mut LocalVocab,
     union: &GraphPattern,
     ask: bool,
+    probes_only: bool,
 ) -> Result<Option<Bindings>, String> {
     let GraphPattern::Union { left, right } = union else {
         return Ok(None);
@@ -399,6 +402,11 @@ pub(super) fn try_union(
     let r = run(r)?;
     if ask && r.as_ref().is_some_and(|b| !b.rows.is_empty()) {
         return Ok(r);
+    }
+    // For a mixed prefix only two exhaustive misses rule out this IRI.
+    // Leave any inconclusive arm to the original, unbound UNION.
+    if probes_only && (l.is_none() || r.is_none()) {
+        return Ok(None);
     }
     let mut finish = |result, arm| match result {
         Some(b) => Ok(b),
@@ -485,11 +493,14 @@ pub(super) fn try_root(
             } else {
                 Vec::new()
             };
-            match try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot { ask })? {
+            let join = SipJoin::FilteredRoot {
+                ask,
+                probes_only: !deferred.is_empty(),
+            };
+            match try_sip_join(graph, local, &prefix, right, join)? {
                 Some(joined) if deferred.is_empty() || !joined.rows.is_empty() => joined,
                 probe => {
-                    // An exhaustive miss rules out the IRIs. A substitution
-                    // decline leaves every prefix row eligible.
+                    // Only an exhaustive miss rules out the IRIs.
                     if probe.is_some() {
                         prefix.rows = deferred;
                     } else if !deferred.is_empty() {

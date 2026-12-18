@@ -452,7 +452,7 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
 pub(super) enum SipJoin<'a> {
     Inner,
     #[cfg(feature = "value-join")]
-    FilteredRoot { ask: bool },
+    FilteredRoot { ask: bool, probes_only: bool },
     CappedOptional {
         expression: Option<&'a Expression>,
         cap: usize,
@@ -597,15 +597,19 @@ pub(super) fn try_sip_join(
         // invalidate an apparent unmatched row.
         let capped = match (&join, &subst) {
             #[cfg(feature = "value-join")]
-            (SipJoin::FilteredRoot { ask }, _) => {
+            (SipJoin::FilteredRoot { ask, probes_only }, _) => {
                 // A partial right side is sound only when every solution
-                // matches the left group. Keep ordinary SIP on a decline.
+                // matches the left group.
                 if *ask && in_scope_vars(&subst).iter().any(|v| left.col(v).is_some()) {
                     return Ok(None);
                 }
-                // Costs vary by key. Even for the first group, a decline
-                // can evaluate the substituted UNION below without restarting.
-                filter_probe::try_union(graph, local, &subst, *ask)?
+                let probe = filter_probe::try_union(graph, local, &subst, *ask, *probes_only)?;
+                // Substitution can disconnect joins. For speculative IRI
+                // groups retry the original right side with the full prefix.
+                if *probes_only && probe.is_none() {
+                    return Ok(None);
+                }
+                probe
             }
             (
                 SipJoin::CappedOptional {
@@ -637,7 +641,7 @@ pub(super) fn try_sip_join(
         // rows supply the substituted columns to the OPTIONAL condition.
         let joined = match join {
             #[cfg(feature = "value-join")]
-            SipJoin::FilteredRoot { ask: true } => {
+            SipJoin::FilteredRoot { ask: true, .. } => {
                 // An empty UNION rules out only this group of prefix bindings.
                 if b_prime.rows.is_empty() && index + 1 < order.len() {
                     continue;
@@ -646,7 +650,7 @@ pub(super) fn try_sip_join(
                 return Ok(Some(join_bindings(a_c, b_prime)));
             }
             #[cfg(feature = "value-join")]
-            SipJoin::FilteredRoot { ask: false } => join_bindings(a_c, b_prime),
+            SipJoin::FilteredRoot { ask: false, .. } => join_bindings(a_c, b_prime),
             SipJoin::Inner => join_bindings(a_c, b_prime),
             SipJoin::CappedOptional { expression, .. } => {
                 left_outer_join_capped(graph, local, a_c, b_prime, expression, remaining)?
