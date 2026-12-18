@@ -115,6 +115,32 @@ fn buffered_json_finishes_with_one_rayon_submission() {
 }
 
 #[test]
+fn live_hash_probe_finishes_with_one_rayon_submission() {
+    let _pool = POOL.lock().unwrap();
+    let graph = Graph::load_str("", "turtle").unwrap();
+    // The product probes a four-row posting. OFFSET leaves only the last
+    // probe's matches, so writing the answer needs no pool submission.
+    let query = format!(
+        "SELECT ?v ?b WHERE {{
+            VALUES ?k {{ {} }} VALUES ?v {{ {} }}
+            VALUES (?k ?b) {{ (1 2) (1 3) (1 4) (1 5) }}
+        }} OFFSET 262140",
+        "1 ".repeat(256),
+        (0..256).map(|v| format!(" {v}")).collect::<String>()
+    );
+    let expected = query_json(
+        &graph,
+        "SELECT ?v ?b WHERE { VALUES (?v ?b) { (255 2) (255 3) (255 4) (255 5) } }",
+    )
+    .unwrap();
+
+    let release = occupy_pool_after(1);
+    let result = query_json_with_budget(&graph, &query, &live_budget());
+    release();
+    assert_eq!(result.unwrap(), expected);
+}
+
+#[test]
 fn live_json_finishes_while_the_pool_is_busy_during_delivery() {
     let _pool = POOL.lock().unwrap();
     let graph = Graph::load_str("", "turtle").unwrap();
