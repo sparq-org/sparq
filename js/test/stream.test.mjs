@@ -622,7 +622,6 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
     { s: { type: 'bnode', value: 'b0' } },
     { o: { type: 'literal', value: '' }, s: { type: 'literal', value: '7', datatype: 'urn:number' } },
     { s: iri, o: plain },
-    { o: { type: 'literal', value: 'bonjour', 'xml:lang': 'fr', 'its:dir': 'ltr' } },
   ];
   const simple = JSON.stringify(rows).slice(1, -1);
   const parse = t.mock.method(JSON, 'parse');
@@ -632,6 +631,9 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
   assert.notEqual(first[0].s, first[3].s);
   assert.equal(parse.mock.callCount(), 0);
   // Decline a complex row after a valid prefix, then resume at the next chunk.
+  const tagged = { type: 'literal', value: 'bonjour', 'xml:lang': 'fr', 'its:dir': 'ltr' };
+  const prefix = [rows[0], { s: iri, o: tagged }];
+  const compact = JSON.stringify(prefix).slice(1, -1);
   const general = [
     {},
     { s: { type: 'literal', value: 'escape " \\ \n', datatype: 'urn:t"u' }, o: iri },
@@ -648,7 +650,7 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
   ];
   for (const row of general) {
     const before = parse.mock.callCount();
-    assert.deepEqual(parser.push(`,${simple},${JSON.stringify(row)}`), [...rows, row]);
+    assert.deepEqual(parser.push(`,${compact},${JSON.stringify(row)}`), [...prefix, row]);
     assert.equal(parse.mock.callCount(), before + 1);
     assert.equal(parse.mock.calls[before].arguments[0], JSON.stringify([row]), 'skip the decoded prefix');
   }
@@ -819,10 +821,10 @@ test('changing literal annotations still allow adjacent rows to be decoded toget
     // Repeat the changed row so the next match exposes any stale name or kind.
     const { 'x.': x, ...rest } = rows[22];
     for (const [different, fallback] of [
-      [{ xa: x, ...rest }, false],
+      [{ xa: x, ...rest }, true],
       [{ ...rows[22], middle: x }, false],
       [{ ...rows[22], 'x.': rest.middle }, false],
-      [{ ...rows[22], extra: x }, false],
+      [{ ...rows[22], extra: x }, true],
       [{ ...rows[22], y: { ...x, 'its:dir': 'other' } }, true],
       [{ ...rows[22], y: { ...x, 'xml:lang': 'a"b' } }, true],
       [{ ...rows[22], y: { ...x, 'xml:lang': 'en--GB' } }, true],
@@ -859,15 +861,13 @@ test('mixed term kinds share a row layout while preserving each term and fallbac
     const secondMiss = rows.findIndex((row, i) => i > change && row['x.'].type !== 'uri');
     for (const [index, key, replacement] of [
       [change, '"x."', '"tail"'], [secondMiss, '"x."', '"tail"'], [23, '"x."', '"tail"'],
-      [23, '"literal"', '"typed-literal"'], [23, '"urn:dt"', '"urn:\\u0064t"'],
+      [23, '"x."', '"xa"'], [23, '"literal"', '"typed-literal"'], [23, '"urn:dt"', '"urn:\\u0064t"'],
       [24, '"literal"', '"bnode"'],
     ]) {
       const original = JSON.stringify(rows[index]);
       const changed = original.replace(key, replacement);
       checkFallback(t, doc.replace(original, changed), JSON.stringify(rows.slice(index)).replace(original, changed));
     }
-    const renamed = doc.replace(JSON.stringify(rows[23]), JSON.stringify(rows[23]).replace('"x."', '"xa"'));
-    checkFallback(t, renamed);
     const escaped = doc.replaceAll('"字"', '"a\\n"').replace('"urn:90"', '"urn:\\u00390"');
     assert.deepEqual(new SparqlJsonRowsParser().push(escaped), JSON.parse(escaped).results.bindings);
   }
@@ -878,6 +878,27 @@ test('mixed term kinds share a row layout while preserving each term and fallbac
   assert.deepEqual(result, sparse);
   assert.ok(groups.length > 0);
   for (const group of groups) assert.ok(group.slice(1).every(value => value === '字'));
+});
+
+test('sparse OPTIONAL bindings batch the remaining escaped or language-tagged rows', async (t) => {
+  const tagged = { type: 'literal', value: 'écran', 'xml:lang': 'fr' };
+  const escaped = { type: 'literal', value: '24"\nHD' };
+  const brand = { type: 'uri', value: 'urn:brand' };
+  for (const name of [tagged, escaped]) {
+    const full = { name, brand };
+    // Change the layout immediately or after a complete group.
+    for (const [index, changed] of [
+      [1, { name }], [6, { name, color: brand }], [1, { brand, name }], [6, { ...full, color: name }],
+    ]) {
+      const suffix = Array.from({ length: 80 }, (_, i) => i % 2 ? full : changed);
+      const doc = bindingsDoc([...Array(index).fill(full), ...suffix]);
+      const { result, parsed, matches } = trackBatch(t, doc);
+      assert.deepEqual(result, JSON.parse(doc).results.bindings);
+      assert.ok(matches < suffix.length, 'stop matching individual fields after the layout changes');
+      assert.deepEqual(parsed.filter(s => s.startsWith('[')), [JSON.stringify(suffix)]);
+      await checkCursor(t, doc);
+    }
+  }
 });
 
 test('wide rows switch to batch decoding when columns start varying', async (t) => {

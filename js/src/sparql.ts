@@ -150,6 +150,10 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
   const maxBatch = 128 * 1024;
   if (buf.length > maxBatch) return undefined;
   const escaped = buf.includes('\\');
+  // Sparse bindings defeat grouping for escaped or language-tagged rows.
+  // Look for language tags only on the first column mismatch.
+  let tagged: boolean | undefined;
+  const batchSparse = () => escaped || (tagged ??= buf.includes(',"xml:lang":'));
   const value = escaped ? escapedValue : plainValue;
   // Bound the grouped pattern and the work spent decoding escaped scalars.
   const maxLayout = 1024;
@@ -191,6 +195,7 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
         // Without a complete layout a wide row would need every field matched again.
         if (i - start >= maxLayout && (escaped || size >= maxVaryingWidth)) break batch;
         const name = match[2]!;
+        if (rows.length && layout.length && layout[size]?.name !== name && batchSparse()) break batch;
         const type = match[3] as TermType;
         const annotation = annotationAt(match, 6);
         if (annotation !== undefined && type !== 'literal') break batch;
@@ -232,6 +237,7 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
     if (values) {
       appendMatchedRows(values, layout, rows, row);
     } else {
+      if (size < layout.length && batchSparse()) break;
       rows.push(row);
     }
     if (i === end) return rows;
