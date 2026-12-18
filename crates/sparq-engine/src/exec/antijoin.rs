@@ -149,8 +149,7 @@ pub(super) fn try_theta_antijoin(
     // depend on any left ROW), and a decline always yields the identical cold-plan result, so it
     // is BAG-RESULT-EQUIVALENT to the feature-off build. OPT-IN; when off, byte-identical.
     #[cfg(feature = "antijoin-static-decline")]
-    if seedable_inner_vars(cond, left, &b_certain).next().is_none() {
-        theta_antijoin::record_early_decline();
+    if static_decline(cond, left, &b_certain) {
         return Ok(None);
     }
 
@@ -747,6 +746,15 @@ pub(super) fn as_not_bound_var(e: &Expression) -> Option<Variable> {
         },
         _ => None,
     }
+}
+
+#[cfg(feature = "antijoin-static-decline")]
+pub(super) fn static_decline(cond: &Expression, left: &GraphPattern, certain: &FxHashSet<Variable>) -> bool {
+    if seedable_inner_vars(cond, left, certain).next().is_some() {
+        return false;
+    }
+    theta_antijoin::record_early_decline();
+    true
 }
 
 /// Find potential correlation slots before evaluating the left side. Mirror the

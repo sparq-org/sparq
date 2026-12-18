@@ -132,20 +132,22 @@ fn estimate_flat(
                 let mut total = 0.0;
                 for &id in ids {
                     let bound = prepare_bgp_seeded(graph, patterns, &[(plan.var, id)])?;
-                    total += estimate_binary(graph, &bound);
+                    total += binary_cardinalities(graph, &bound).0;
                 }
                 return Ok(total);
             }
         }
     }
-    Ok(estimate_binary(graph, &prepared))
+    Ok(binary_cardinalities(graph, &prepared).0)
 }
 
-#[cfg(feature = "explain-json")]
-fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
+/// Estimated final and largest relation sizes in the greedy binary plan.
+#[cfg(any(feature = "explain-json", feature = "value-join"))]
+pub(super) fn binary_cardinalities(graph: &Graph, prepared: &[Prepared]) -> (f64, f64) {
     let mut cs_ctx = CsCtx::new(prepared);
     let seed = goo_seed(prepared);
     let mut cur_card = prepared[seed].est as f64;
+    let mut peak = cur_card;
     let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
     let mut done = vec![false; prepared.len()];
     done[seed] = true;
@@ -154,11 +156,12 @@ fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
     for _ in 2..=prepared.len() {
         let (i, new_card, _connected) = goo_pick(graph, prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;
+        peak = peak.max(cur_card).max(prepared[i].est as f64);
         done[i] = true;
         cs_ctx.note_done(i);
         record_pattern_ndv(graph, prepared, i, cur_card, &mut var_ndv, &cs_ctx);
     }
-    cur_card.max(0.0)
+    (cur_card.max(0.0), peak)
 }
 
 /// GOO seed choice: the pattern with the smallest single-pattern cardinality.

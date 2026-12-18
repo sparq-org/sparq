@@ -40,6 +40,12 @@ fn eval_modifiers(
             // suppressed while armed (checked inside `try_distinct_pushdown`).
             // sq-7d3dj.30.4
             if distinct_pushdown::enabled() {
+                #[cfg(feature = "value-join")]
+                if root {
+                    if let Some(b) = distinct_join::try_join(graph, local, inner)? {
+                        return Ok(b);
+                    }
+                }
                 if let Some(b) = try_distinct_pushdown(graph, local, inner)? {
                     return Ok(b);
                 }
@@ -792,7 +798,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
             }
             let v = rows[i][k];
             out.push(v);
-            i += rows[i..].partition_point(|r| r[k] <= v).max(1);
+            i += gallop(&rows[i..], |r| r[k] <= v);
         }
         // `out` is strictly increasing by construction (each pushed value exceeds the
         // previous block's) — already sorted + deduped.
@@ -811,57 +817,20 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
     Some(out)
 }
 
-/// (sq-7d3dj.30.10) Existence check for the loose semi-join: does the
-/// join-sorted `block` (join value at column `jk`) share ANY id with `anchor`? Drives from
-/// whichever side is shorter and early-exits on the first common id:
-/// * anchor ≥ block: gallop the block's DISTINCT join values, O(1) hash-probe each into
-///   the anchor (the original per-value probe — best when the block is short or hits fast);
-/// * anchor <  block: walk the (shorter) sorted anchor, binary-searching each member into
-///   the block's join column over a monotonically shrinking window (`O(|anchor|·log|block|)`
-///   — best when a large no-hit block is checked against a smaller anchor).
-///
-/// Both strategies are exact and order-independent; the choice only affects work, never the
-/// boolean. `examined` (distinct values touched) feeds the diagnostic scan counter.
-pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &AnchorSet) -> (bool, usize) {
-    // Cost model: the hash gallop touches ~`distinct(block)` values at O(1) each; the
-    // anchor walk does `|anchor|` binary searches at O(log|block|) each. Prefer the anchor
-    // walk only when it is strictly cheaper — i.e. when the anchor is small enough that
-    // `|anchor|·log|block|` beats the block's distinct-value count (bounded by `block.len()`).
-    // A conservative proxy: anchor smaller than `block.len() / ilog2(block.len())`.
-    let block_len = block.len();
-    let log_block = usize::BITS as usize - block_len.leading_zeros() as usize; // ~ceil(log2)
-    let anchor_driven = block_len > 0 && anchor.sorted.len().saturating_mul(log_block.max(1)) < block_len;
-    if !anchor_driven {
-        // Gallop the block's distinct join values; O(1) hash membership.
-        let mut examined = 0usize;
-        let mut bi = 0usize;
-        while bi < block.len() {
-            let jv = block[bi][jk];
-            examined += 1;
-            if anchor.hash.contains(&jv) {
-                return (true, examined);
-            }
-            bi += block[bi..].partition_point(|r| r[jk] <= jv).max(1);
+/// Merge two sorted ranges until a common join key is found. Each step
+/// skips the whole prefix below the other head, including any duplicates.
+/// Galloping from the cursor keeps short gaps cheap even for a large block.
+fn block_intersects_anchor(mut block: &[[Id; 3]], jk: usize, mut anchor: &[Id]) -> (bool, usize) {
+    let mut examined = 0;
+    while let (Some(row), Some(&key)) = (block.first(), anchor.first()) {
+        examined += 1;
+        match row[jk].cmp(&key) {
+            Ordering::Less => block = &block[gallop(block, |r| r[jk] < key)..],
+            Ordering::Greater => anchor = &anchor[gallop(anchor, |&a| a < row[jk])..],
+            Ordering::Equal => return (true, examined),
         }
-        (false, examined)
-    } else {
-        // Walk the shorter sorted anchor; binary-search each member into the block.
-        let mut examined = 0usize;
-        let mut lo = 0usize; // block window shrinks monotonically (both sorted ascending)
-        for &av in &anchor.sorted {
-            examined += 1;
-            let rel = block[lo..].partition_point(|r| r[jk] < av);
-            let at = lo + rel;
-            if at < block.len() && block[at][jk] == av {
-                return (true, examined);
-            }
-            lo = at;
-            if lo >= block.len() {
-                break;
-            }
-        }
-        (false, examined)
     }
+    (false, examined)
 }
 
 /// Enumerates the DISTINCT ids at canonical position `target_pos` via a loose/skip scan
@@ -891,7 +860,7 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
         scanned += 1;
         // Gallop to the end of this value's contiguous block (all rows[i..] have
         // `col >= v`, so `col <= v` is exactly the v-block).
-        let block_len = rows[i..].partition_point(|r| r[k] <= v).max(1);
+        let block_len = gallop(&rows[i..], |r| r[k] <= v);
         i += block_len;
     }
     Some((out, scanned))
@@ -1059,11 +1028,9 @@ pub(super) fn two_pattern_distinct(
 /// Prepared-pattern triple `(id_pat, pos_vars, unsat)` passed by reference.
 pub(super) type PreparedRef<'a> = (&'a IdPattern, &'a [Option<Variable>; 3], bool);
 
-/// (sq-7d3dj.30.10) The anchor membership set, in BOTH forms needed by the
-/// per-predicate existence probe: a `hash` set for O(1) membership, and the same ids
-/// `sorted` ascending so a large block can be clipped to the anchor's id window and the
-/// smaller side can drive a galloping intersection.
+/// Only the optional incidence scan needs random membership probes.
 pub(super) struct AnchorSet {
+    #[cfg(feature = "cs-anchor-incidence")]
     pub(super) hash: FxHashSet<Id>,
     pub(super) sorted: Vec<Id>,
 }
@@ -1088,8 +1055,11 @@ pub(super) fn cached_anchor_ids(
         return Some(v.clone());
     }
     let sorted = collect_var_ids_sorted(graph, anchor_ip, anchor_jpos)?;
-    let hash: FxHashSet<Id> = sorted.iter().copied().collect();
-    let set = std::rc::Rc::new(AnchorSet { hash, sorted });
+    let set = std::rc::Rc::new(AnchorSet {
+        #[cfg(feature = "cs-anchor-incidence")]
+        hash: sorted.iter().copied().collect(),
+        sorted,
+    });
     cache.insert(key, set.clone());
     Some(set)
 }
@@ -1296,7 +1266,7 @@ pub(super) fn probe_anchor_distinct(
     if jpos == ppos {
         return Ok(None);
     }
-    // The anchor's join-variable membership set (hash + sorted), shared across the
+    // The anchor's join-variable sorted membership set, shared across the
     // pushdown's UNION branches (SP2Bench q09's two branches share the same anchor).
     let a = match cached_anchor_ids(graph, anchor_ip, anchor_jpos, anchor_cache) {
         Some(s) => s,
@@ -1410,12 +1380,7 @@ pub(super) fn probe_anchor_distinct(
         let cs = block.partition_point(|r| r[jk] < a_min);
         let ce = block.partition_point(|r| r[jk] <= a_max);
         let clipped = &block[cs..ce];
-        // Existence: does any join value in the clipped block belong to the anchor set?
-        // Drive from whichever side is shorter: gallop the clipped block's distinct values
-        // with an O(1) hash probe when the block (post-clip) is the shorter side; otherwise
-        // walk the sorted anchor and binary-search each member into the block. Early-exit
-        // on the first common id. (sq-7d3dj.30.10)
-        let (hit, examined) = block_intersects_anchor(clipped, jk, &a);
+        let (hit, examined) = block_intersects_anchor(clipped, jk, &a.sorted);
         scanned += examined;
         if hit {
             out.push(pv_id);

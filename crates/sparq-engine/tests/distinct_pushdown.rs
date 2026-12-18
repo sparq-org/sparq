@@ -506,16 +506,41 @@ fn slice_over_distinct_preserved() {
     }
 }
 
-/// (sq-7d3dj.30.10) DIRECT coverage of the block-scan strategy's ANCHOR-DRIVEN
-/// intersection side: a LARGE anchor (> the small-anchor threshold, so the block scan runs)
-/// that is nonetheless much smaller than a candidate `?p`-block, so `block_intersects_anchor`
-/// takes its "walk the shorter sorted anchor, binary-search into the block" branch. The
-/// invariant is unchanged — on == off — and the exact predicate set is asserted.
+/// A dense gap inside the anchor's ID window. The block cursor must skip
+/// all the intervening non-members, then find a hit at the far boundary.
+#[test]
+fn block_scan_gallops_across_a_gap() {
+    // Control ID order independently of the parallel parser.
+    let mut dict = sparq_core::dict::Dict::new();
+    let kind = dict.intern_iri("urn:kind");
+    let class = dict.intern_iri("urn:class");
+    let link = dict.intern_iri("urn:link");
+    let src = dict.intern_iri("urn:src");
+    let mut triples = vec![[dict.intern_iri("urn:first"), kind, class]];
+    for i in 0..1000 {
+        triples.push([src, link, dict.intern_iri(&format!("urn:item{i}"))]);
+    }
+    for i in 0..300 {
+        triples.push([dict.intern_iri(&format!("urn:p{i}")), kind, class]);
+    }
+    triples.push([src, link, dict.intern_iri("urn:p299")]);
+    let g = Graph::from_parts(dict, triples);
+    let q = "SELECT DISTINCT ?p WHERE { ?x <urn:kind> <urn:class> . ?s ?p ?x }";
+    distinct_pushdown_testing::reset_stats();
+    let (off, on) = on_off(&g, q);
+    assert_eq!(off, on);
+    assert_eq!(on, vec![vec![Some("<urn:link>".to_string())]]);
+    let (fired, _, scanned) = distinct_pushdown_testing::stats();
+    if sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pos) {
+        assert!(fired);
+        assert!(scanned < 300, "examined each key in the gap: {scanned}");
+    }
+}
+
+/// (sq-7d3dj.30.10) A large anchor and a much larger no-hit block.
+/// Check both join directions and the exact predicate set.
 #[test]
 fn block_scan_anchor_driven_side_equivalence() {
-    // 300 persons (> 256 threshold → block scan) but a huge `ex:bulk` predicate whose 6000
-    // distinct subjects/objects are documents, not persons (a large no-hit block that the
-    // anchor-driven intersection side sweeps by binary-searching the 300 persons into it).
     let mut ttl = String::new();
     for p in 0..300 {
         ttl.push_str(&format!("ex:p{p} rdf:type foaf:Person .\n"));

@@ -1203,20 +1203,24 @@ SPARQL Update `USING` identity behavior.
   cardinality (bead `sq-7d3dj.30.10`): a **small** anchor uses the per-member *pattern trick* (bind the
   join column to each anchor member, skip-enumerate its few `?p`, stopping once the `?p` universe is
   covered); a **large** anchor uses a per-`?p`-block existence scan whose `[P, J]`-ordered block is first
-  **clipped to the anchor's id window** and then intersected by galloping the **shorter** of block/anchor
+  **clipped to the anchor's id window**. The intersection advances the smaller current key
+  to the other key with exponential search
   (an O(1) id-range-disjointness fast reject still precedes it). The **sorted anchor set is cached across
   UNION branches** (q09's two branches share one anchor, built once). A **global already-seen `?p` set**
-  makes later branches near-free. It is **conservative**: it fires only for that exact single-variable
-  DISTINCT shape and only when a built permutation exposes the required column order (the compact/wasm
-  index {SPO, POS, OSP} lacks PSO, so a subject-side probe declines there); every other shape — REDUCED,
-  multi-variable projections, filters, three-pattern branches, `?p` used as the join variable, a pattern
-  with a variable repeated across S/P/O (`?x ?p ?x`), and any pattern embedding an RDF 1.2 quoted-triple
-  term (`<<?s ?p "o">> …`, decomposed by the general BGP planner) — falls back to the full
-  materialise-then-dedup path **bit-for-bit** (never erroring). The answer is DISTINCT-set identical
-  either way (proven on-vs-off by `tests/distinct_pushdown.rs`, incl. a q09-shaped anti-vacuity assertion
-  that the scanned rows collapse to a small fraction of the full join). SP2Bench q09: the 2-branch
-  `DISTINCT ?predicate` over persons answers a handful of predicates without materialising the ~77 k-row
-  join. Payoff on the canonical perf host is a measurable hypothesis, not a baked-in number.
+  skips blocks for previously emitted values. The skip scan declines if a required permutation
+  is unavailable, a variable repeats within a triple or a pattern includes a quoted triple term.
+  See the on/off differentials in `tests/distinct_pushdown.rs`.
+- With **`value-join`** enabled, an unordered, unsliced `SELECT DISTINCT` can also
+  avoid materialising hidden join witnesses. When a triple binds both projected variables,
+  independent groups constraining one endpoint act as membership tests. A single equality
+  to a disconnected group can use this plan when both keys are plain strings.
+  For a strict comparison of two projected plain strings, a shared variable can split
+  the group into independent joins. The executor keeps unique pairs across all shared keys.
+  Both pair plans fall back if the greedy planner estimates a larger intermediate
+  for an isolated group than for the full join.
+  Nested OPTIONALs with mandatory, right-only `!BOUND` witnesses and shared keys can use
+  two anti-joins. These plans decline under row or byte limits, evaluation capacity
+  checks, proof recording and EXPLAIN ANALYZE. The ordinary plans handle other shapes.
 - **Characteristic-set anchor-incidence prune** is the opt-in `cs-anchor-incidence` Cargo feature
   (off by default). For large anchors, the DISTINCT semijoin builds a set of predicates that
   relate at least one anchor member at the join position. It skips absent predicates and checks

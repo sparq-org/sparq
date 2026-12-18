@@ -745,17 +745,17 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
     Bindings::unsorted(out_vars, rows)
 }
 
-/// Skip a gap between successive bind keys. Exponential search keeps adjacent
+/// Skip a sorted prefix. Exponential search keeps adjacent
 /// probes cheap and avoids walking the intervening rows of a sparse index.
-fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
+pub(super) fn gallop<T>(rows: &[T], before: impl Fn(&T) -> bool) -> usize {
     let mut start = 0;
     let mut step = 1;
-    while start + step <= rows.len() && rows[start + step - 1][col] < key {
+    while start + step <= rows.len() && before(&rows[start + step - 1]) {
         start += step;
         step *= 2;
     }
     let end = rows.len().min(start + step - 1);
-    start + rows[start..end].partition_point(|row| row[col] < key)
+    start + rows[start..end].partition_point(before)
 }
 
 fn sort_bind_rows(rows: &mut [Row], rk: usize) {
@@ -822,7 +822,7 @@ pub(super) fn bind_join_from(
         }
         let val = run[0][rk];
         let scan = if let Some(source) = &batch {
-            cursor += bind_seek(&source.rows[cursor..], col, val);
+            cursor += gallop(&source.rows[cursor..], |row| row[col] < val);
             let start = cursor;
             while cursor < source.rows.len() && source.rows[cursor][col] == val {
                 cursor += 1;
