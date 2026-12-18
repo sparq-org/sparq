@@ -36,13 +36,18 @@ thread_local! {
     pub(super) static NARROW_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Extra synchronous submissions can wait behind unrelated work past a
+// deadline or cancellation. Keep the original passes for budgeted queries.
+#[cfg(feature = "parallel")]
+pub(super) fn extra_rayon_pass_allowed() -> bool {
+    !budget::active() && rayon::current_num_threads() > 1
+}
+
 #[cfg(feature = "parallel")]
 fn try_parallel_project(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) -> bool {
     use rayon::prelude::*;
 
-    // A synchronous submission can wait behind unrelated work past a
-    // deadline or cancellation. Keep budgeted projections on the caller.
-    if rows.len() < PAR_THRESHOLD || budget::active() || rayon::current_num_threads() == 1 {
+    if rows.len() < PAR_THRESHOLD || !extra_rayon_pass_allowed() {
         return false;
     }
     #[cfg(test)]
@@ -1078,6 +1083,98 @@ mod tests {
                 assert_eq!(&b.rows[i], key);
                 assert_eq!(b.bnode_solution(i), *scope);
             }
+        }
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn distinct_preserves_first_positions_across_blocks() {
+        let block = usize::from(u16::MAX) + 1;
+        let n = block * 2 + 7;
+        let vars = [Variable::new("a").unwrap(), Variable::new("b").unwrap()];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            // Keys repeat within and across blocks. Include a hot unbound
+            // key, high IDs, and distinct pairs that agree in just one cell.
+            for (width, period) in [(1, 1), (1, block + 1), (2, 97), (2, block - 1), (2, n)] {
+                let rows: Vec<Row> = (0..n)
+                    .map(|i| {
+                        let k = (i % period) as Id;
+                        let cells = [
+                            if k.is_multiple_of(7) { NO_ID } else { k % 257 },
+                            Id::MAX - k / 257,
+                        ];
+                        Row::from_slice(&cells[..width])
+                    })
+                    .collect();
+                let mut expected = Vec::new();
+                let mut seen = WorkSet::new();
+                for (i, row) in rows.iter().enumerate() {
+                    if seen.insert(row.clone()) {
+                        expected.push((row.clone(), (n - i - 1) as u64));
+                    }
+                }
+                let mut b = Bindings::unsorted(vars[..width].to_vec(), rows);
+                let scope = b.bnode_solution(0).0;
+                b.bnode_scope.get_mut().unwrap().remap((0..n).rev());
+                distinct_bindings(&mut b);
+                assert_eq!(b.rows.len(), expected.len());
+                for (i, (key, original)) in expected.iter().enumerate() {
+                    assert_eq!(&b.rows[i], key);
+                    assert_eq!(b.bnode_solution(i), (scope, *original));
+                }
+            }
+        });
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn distinct_across_thresholds_and_budgets() {
+        use crate::QueryBudget;
+
+        let vars: Vec<_> = (0..3)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let limited = QueryBudget {
+            max_rows: Some(PAR_THRESHOLD),
+            ..QueryBudget::unlimited()
+        };
+        let strict = QueryBudget {
+            strict_numeric_capacity: true,
+            ..QueryBudget::unlimited()
+        };
+        for (workers, width, n, limits) in [
+            (2, 2, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 0, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 3, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 2, PAR_THRESHOLD - 1, QueryBudget::unlimited()),
+            (1, 2, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 2, PAR_THRESHOLD, limited),
+            (2, 2, PAR_THRESHOLD, strict),
+        ] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                budget::with_budget(&limits, || {
+                    let first = Row::from_slice(&[NO_ID, 1, 2][..width]);
+                    let last = Row::from_slice(&[NO_ID, 1, 3][..width]);
+                    let mut rows = vec![first.clone(); n];
+                    rows[n - 1] = last.clone();
+                    let mut b = Bindings::unsorted(vars[..width].to_vec(), rows);
+                    distinct_bindings(&mut b);
+                    let expected = if first == last {
+                        vec![first]
+                    } else {
+                        vec![first, last]
+                    };
+                    assert_eq!(b.rows, expected);
+                })
+            });
         }
     }
 }

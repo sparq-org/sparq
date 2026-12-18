@@ -1393,6 +1393,38 @@ mod parallel_json_tests {
     }
 
     #[test]
+    fn complete_fragments_reach_the_sink_in_order() {
+        // A single worker encodes four equal fragments. Exercise the reviewed
+        // accumulator through the real emitter, including coalesced flushes.
+        let graph = Graph::new();
+        let n = PAR_THRESHOLD.next_multiple_of(4);
+        let pattern = GraphPattern::Values {
+            variables: Vec::new(),
+            bindings: vec![Vec::new(); n],
+        };
+        let first = r#"{"head":{"vars":[]},"results":{"bindings":[{}"#;
+        let expected = first.to_owned() + &",{}".repeat(n - 1) + "]}}";
+        let part = 3 * (n / 4);
+        let head = first.len() - 3;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                for (flush, lengths) in [
+                    (Some(1), vec![head + part, part, part, part, 3]),
+                    (Some(part + 1), vec![head + part, 2 * part, part + 3]),
+                    (Some(expected.len()), vec![expected.len()]),
+                    (None, vec![expected.len()]),
+                ] {
+                    let chunks = eval_select_json_chunks(&graph, &pattern, flush).unwrap();
+                    assert_eq!(chunks.concat(), expected);
+                    assert_eq!(chunks.iter().map(String::len).collect::<Vec<_>>(), lengths);
+                }
+            });
+    }
+
+    #[test]
     fn parallel_batches_preserve_json_bytes_and_stop_at_cancel() {
         let (graph, q, expected, bound) = materialised_json();
         for workers in [1, 3] {
@@ -1404,7 +1436,9 @@ mod parallel_json_tests {
                 CELLS.set(0);
                 let mut body = String::new();
                 let mut chunks = 0;
+                let mut encoded_at_first_flush = None;
                 query_json_stream_with_budget(&graph, &q, &QueryBudget::unlimited(), |chunk| {
+                    encoded_at_first_flush.get_or_insert(CELLS.get());
                     chunks += 1;
                     body.push_str(&chunk);
                     ControlFlow::Continue(())
@@ -1416,6 +1450,7 @@ mod parallel_json_tests {
                     // Every worker call was on this thread. Repetitions
                     // must bypass the term writer inside each fragment.
                     assert!((1..bound).contains(&CELLS.get()));
+                    assert_eq!(encoded_at_first_flush, Some(CELLS.get()));
                 }
 
                 // All fragments are ready, but cancellation must stop delivery.
