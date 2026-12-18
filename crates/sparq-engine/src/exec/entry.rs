@@ -138,37 +138,41 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
         || view::default_is_empty()
         || !filter_reordering_allowed()
         || graph.store().has_overlay()
-        || patterns.iter().any(|p| {
-            !matches!(p.subject, TermPattern::Variable(_))
-                || !matches!(
-                    p.object,
-                    TermPattern::NamedNode(_) | TermPattern::Literal(_) | TermPattern::Variable(_)
-                )
-        })
+    {
+        return Ok(None);
+    }
+    // Decline other shapes before resolving constants or estimating index ranges.
+    let Some(i) = patterns
+        .iter()
+        .position(|p| pattern_var_pos(p, var) == Some(1))
+    else {
+        return Ok(None);
+    };
+    let seed = 1 - i;
+    let (anchor, lookup) = (&patterns[seed], &patterns[i]);
+    if !matches!(lookup.subject, TermPattern::Variable(_))
+        || !matches!(lookup.object, TermPattern::Variable(_))
+        || has_intra_triple_repeated_var(lookup)
+        || anchor.subject != lookup.subject
+        || !matches!(anchor.predicate, NamedNodePattern::NamedNode(_))
+        || !matches!(
+            anchor.object,
+            TermPattern::NamedNode(_) | TermPattern::Literal(_)
+        )
     {
         return Ok(None);
     }
     budget::check(0)?;
     let prepared = prepare_bgp(graph, patterns)?;
-    let seed = goo_seed(&prepared);
-    let (anchor, lookup) = (&prepared[seed], &prepared[1 - seed]);
-    let [Some(subject), None, None] = &anchor.pos_vars else {
-        return Ok(None);
-    };
-    let [Some(key), Some(predicate), Some(_)] = &lookup.pos_vars else {
-        return Ok(None);
-    };
-    if anchor.unsatisfiable
-        || subject != key
-        || var != predicate
-        || !distinct_pattern_vars(&lookup.pos_vars)
-        || !lookup.prefer_bind(anchor.est)
+    if prepared[seed].unsatisfiable
+        || goo_seed(&prepared) != seed
+        || !prepared[i].prefer_bind(prepared[seed].est)
     {
         return Ok(None);
     }
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
     let mut filters = [None; 2];
-    filters[1 - seed] = Some((1, ScanCmp::Predicate(id)));
+    filters[i] = Some((1, ScanCmp::Predicate(id)));
     eval_bgp_binary(graph, patterns, &filters).map(Some)
 }
 
@@ -1164,6 +1168,38 @@ thread_local! {
 }
 
 #[cfg(all(test, feature = "algebra-rewrite"))]
+fn prepare_without_rewrite(q: &str) -> crate::PreparedQuery {
+    let (raw, versions) = crate::parse_versioned_query(spargebra::SparqlParser::new(), q).unwrap();
+    crate::PreparedQuery::from_query_with_versions(raw, versions).unwrap()
+}
+
+#[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
+#[test]
+fn declined_iri_filters_prepare_the_bgp_once() {
+    let g = Graph::load_str_compressed(
+        r#"<urn:d> <urn:title> "T" ; <urn:by> <urn:a>, <urn:b> ; a <urn:Article> ;
+                   <urn:self> <urn:self> ."#,
+        "turtle",
+    )
+    .unwrap();
+    for (lookup, filter) in [
+        ("?d <urn:by> ?a", "?a = <urn:a>"),
+        ("?d a ?a", "<urn:Article> = ?a"),
+        ("?d ?p ?a", "?a = <urn:a>"),
+        ("?d ?p <urn:a>", "?p = <urn:by>"),
+        ("?d ?p ?p", "sameTerm(?p, <urn:self>)"),
+    ] {
+        let q = format!(r#"SELECT ?d WHERE {{ ?d <urn:title> "T" . {lookup} FILTER({filter}) }}"#);
+        let prepared = prepare_without_rewrite(&q);
+        BGP_PREPARATIONS.set(0);
+        let result = crate::query_prepared(&g, &prepared).unwrap();
+        let subject = Term::NamedNode(oxrdf::NamedNode::new("urn:d").unwrap());
+        assert_eq!(result.rows, [[Some(subject)]], "{q}");
+        assert_eq!(BGP_PREPARATIONS.get(), 1, "{q}");
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
 #[test]
 fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
     let g = Graph::load_str(
@@ -1195,8 +1231,7 @@ fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
                 "SELECT {projection} WHERE {{
                 ?s a <urn:T> . ?s ?p ?v FILTER({filter}) }}"
             );
-            let raw = spargebra::SparqlParser::new().parse_query(&q).unwrap();
-            let prepared = crate::PreparedQuery::from_query_with_versions(raw, vec![]).unwrap();
+            let prepared = prepare_without_rewrite(&q);
             IRI_FILTER_USED.set(false);
             bind_join_run_grouping::take_observed();
             let actual = crate::query_prepared(&g, &prepared).unwrap();

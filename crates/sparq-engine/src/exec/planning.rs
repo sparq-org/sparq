@@ -30,6 +30,11 @@ impl Prepared {
     }
 }
 
+#[cfg(all(test, feature = "algebra-rewrite"))]
+thread_local! {
+    pub(super) static BGP_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Prepares every pattern of a BGP for planning (constant resolution + estimates).
 pub(crate) fn prepare_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Vec<Prepared>, String> {
     prepare_bgp_seeded(graph, patterns, &[])
@@ -40,6 +45,8 @@ pub(crate) fn prepare_bgp_seeded(
     patterns: &[TriplePattern],
     seeds: &[(&Variable, Id)],
 ) -> Result<Vec<Prepared>, String> {
+    #[cfg(all(test, feature = "algebra-rewrite"))]
+    BGP_PREPARATIONS.set(BGP_PREPARATIONS.get() + 1);
     let mut prepared: Vec<Prepared> = Vec::with_capacity(patterns.len());
     for tp in patterns {
         let (mut id_pat, mut pos_vars, mut unsat) = prepare_pattern(graph, tp)?;
