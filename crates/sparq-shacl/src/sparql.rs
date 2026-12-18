@@ -293,19 +293,19 @@ impl IndexedSelect {
 
     /// An indexed node shape visits each target once. Keep the matching
     /// IDs in traversal order so we can size the report before decoding
-    /// terms. Stream small target sets to avoid allocating a second
-    /// buffer, and projected ?failure rows because they can suppress results.
+    /// terms. Stream shared reports, small target sets and projected
+    /// ?failure rows, where the match count may not be the report size.
     pub(crate) fn emit_targets(
         &self,
         ranges: &mut PredicateRanges<'_>,
-        multiple_shapes: bool,
+        sole_batch: bool,
         ids: &[Id],
         constraint: &SparqlConstraint,
         mut stamp: impl FnMut(Term, ResultFields) -> ValidationResult,
         out: &mut Vec<ValidationResult>,
     ) {
         let data = ranges.data;
-        if ids.len() < MIN_RANGE_PROBES || self.columns.failure.is_some() {
+        if !sole_batch || ids.len() < MIN_RANGE_PROBES || self.columns.failure.is_some() {
             for &fid in ids {
                 let pairs = self.matches(ranges, fid);
                 self.emit(data, None, pairs, constraint, &mut stamp, out);
@@ -319,14 +319,7 @@ impl IndexedSelect {
                 pairs.push(pair);
             }
         }
-        // With several shapes, leave the spare capacity that successive
-        // pushes would have provided. Otherwise the next shape's first
-        // result can force a copy of the entire report.
-        out.reserve(if multiple_shapes && out.capacity() == 0 {
-            pairs.capacity()
-        } else {
-            pairs.len()
-        });
+        out.reserve(pairs.len());
         self.emit(data, None, pairs.into_iter(), constraint, stamp, out);
     }
 

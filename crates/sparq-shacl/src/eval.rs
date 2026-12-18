@@ -309,7 +309,7 @@ fn is_leaf_id_check(c: &Component) -> bool {
 }
 
 /// A leaf property only needs the focus when reporting. Siblings share
-/// the same dictionary read, including those that need a recursion guard.
+/// the same dictionary read.
 #[derive(Clone, Copy)]
 enum Focus<'f> {
     Known(&'f Term, Option<Id>),
@@ -1041,32 +1041,6 @@ impl<'a> Validator<'a> {
         // (see the take() above): the composite arm that recursed into this
         // frame reads it in `result()` after we return.
         self.active_meta = caller_meta;
-    }
-
-    fn validate_property(
-        &mut self,
-        child: usize,
-        v: &Term,
-        hint: Option<Option<Id>>,
-        out: &mut Vec<ValidationResult>,
-    ) {
-        // A cyclic sh:property reference counts as conforming on re-entry.
-        // Record its depth so enclosing conformance checks skip the memo,
-        // just as in conforms_at (#1616).
-        if let Some(i) = self.stack.iter().position(|(n, s)| n == v && *s == child) {
-            self.min_reentry = self.min_reentry.min(i);
-            return;
-        }
-        #[cfg(test)]
-        PROPERTY_FRAMES.with(|n| n.set(n.get() + 1));
-        let first_result = out.len();
-        let failures_before = crate::functions::failure_count();
-        self.stack.push((v.clone(), child));
-        self.validate_shape_at(child, v, hint, out);
-        self.stack.pop();
-        if crate::functions::failure_count() != failures_before {
-            out.truncate(first_result);
-        }
     }
 
     /// A result owned by shape `sid` for `focus`. (sq-pb0wm) When a
@@ -2024,10 +1998,30 @@ impl<'a> Validator<'a> {
             }
             Component::Property(child) => {
                 for v in values {
+                    // Guard the direct validate_shape recursion against cyclic
+                    // sh:property references (e.g. A sh:property B / B sh:property A): without the
+                    // (focus, shape) re-entry check this overflows the stack. Re-entry into a
+                    // (value, child) pair already on the stack counts as conforming (SHACL leaves
+                    // recursion undefined and the validator treats a cycle as satisfied), so we
+                    // skip it — emitting no further results — and record the cycle reach so any
+                    // enclosing `conforms` frame skips its memo. Mirrors `conforms`'s guard. 1616.
+                    if let Some(i) = self.stack.iter().position(|(n, s)| n == v && *s == *child) {
+                        self.min_reentry = self.min_reentry.min(i);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    PROPERTY_FRAMES.with(|n| n.set(n.get() + 1));
+                    let first_result = out.len();
+                    let failures_before = crate::functions::failure_count();
+                    self.stack.push((v.clone(), *child));
                     // An id inherited from a path can differ from the id of
                     // the materialized focus even when the terms are equal.
                     let hint = (!needs_focus_id_check(v) && v == focus).then_some(fid);
-                    self.validate_property(*child, v, hint, out);
+                    self.validate_shape_at(*child, v, hint, out);
+                    self.stack.pop();
+                    if crate::functions::failure_count() != failures_before {
+                        out.truncate(first_result);
+                    }
                 }
             }
             Component::Qualified {
@@ -2505,19 +2499,21 @@ impl<'a> Validator<'a> {
         if ids.is_empty() || !self.indexed_node_shape(sid) {
             return false;
         }
-        // Keep the component list only for properties we can check directly.
-        // Siblings that may recurse or fail retain their own guarded walk.
+        // If any property can recurse or fail, keep the entire shape on
+        // the ordinary guarded walk.
         let mut properties = Vec::new();
         for comp in &shape.components {
             let Component::Property(child) = *comp else {
                 return false;
             };
-            if self.compiled_paths[child].is_none() || !self.unconditional(child) {
+            let components = &self.shapes.shapes[child].components;
+            if self.compiled_paths[child].is_none()
+                || !self.unconditional(child)
+                || !components.iter().all(is_leaf_id_check)
+            {
                 return false;
             }
-            let components = &self.shapes.shapes[child].components;
-            let leaf = components.iter().all(is_leaf_id_check);
-            properties.push((child, leaf.then_some(components)));
+            properties.push((child, components));
         }
         if properties.is_empty() || !self.iri_targets(ids) {
             return false;
@@ -2527,10 +2523,6 @@ impl<'a> Validator<'a> {
             let term = OnceCell::new();
             let focus = Focus::Indexed(id, &term);
             for &(child, components) in &properties {
-                let Some(components) = components else {
-                    self.validate_property(child, focus.term(&self.data), Some(Some(id)), out);
-                    continue;
-                };
                 let path = self.compiled_paths[child].as_ref().expect("checked above");
                 let mut values = ValueNodes::from_path(path, &mut self.ranges, id);
                 for (i, comp) in components.iter().enumerate() {
@@ -2571,9 +2563,13 @@ impl<'a> Validator<'a> {
         if !self.iri_targets(ids) {
             return false;
         }
+        // Data-graph targets run after all shapes-graph targets and may
+        // append results even when this is the only targeted shape.
+        let sole_batch =
+            self.shapes.targeted.len() == 1 && self.data.pred_id(&sh("shape")).is_none();
         plan.emit_targets(
             &mut ranges,
-            self.shapes.targeted.len() > 1,
+            sole_batch,
             ids,
             constraint,
             |focus, fields| Self::stamp_sparql(self.shapes, sid, *idx, focus, fields),
@@ -3995,26 +3991,31 @@ mod tests {
     }
 
     #[test]
-    fn indexed_properties_keep_recursion_guards_for_non_leaf_siblings() {
+    fn indexed_properties_decline_the_whole_shape_for_non_leaf_siblings() {
         let data = ttl("ex:a a ex:T ; ex:p ex:b . ex:b a ex:T ; ex:p ex:a .");
-        for inner in ["ex:S", "ex:Other"] {
+        for (inner, count) in [
+            ("sh:property ex:P", 2),
+            ("sh:node ex:S", 4),
+            ("sh:node ex:Other", 4),
+        ] {
             let shapes = ttl(&format!(
                 "ex:S sh:targetClass ex:T ;
                    sh:property [ sh:path ex:q ; sh:minCount 1 ] ;
-                   sh:property [ sh:path ex:p ; sh:node {inner} ] .
+                   sh:property ex:P .
+                 ex:P sh:path ex:p ; {inner} .
                  ex:Other sh:nodeKind sh:Literal ."
             ));
             let model = ShapesModel::parse(&shapes);
-            let run = || crate::validate_with_model(&data, &model);
-            let before = PROPERTY_FRAMES.with(Cell::get);
-            let actual = run();
-            let frames = PROPERTY_FRAMES.with(Cell::get) - before;
-            let reference = with_id_fastpath_disabled(run);
+            let run = || {
+                let before = PROPERTY_FRAMES.with(Cell::get);
+                let report = crate::validate_with_model(&data, &model);
+                (report, PROPERTY_FRAMES.with(Cell::get) - before)
+            };
+            let (actual, frames) = run();
+            let (reference, expected_frames) = with_id_fastpath_disabled(run);
             assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
-            assert_eq!(actual.results.len(), 4);
-            if inner == "ex:Other" {
-                assert_eq!(frames, 2);
-            }
+            assert_eq!(actual.results.len(), count, "{inner}");
+            assert_eq!(frames, expected_frames, "{inner}");
         }
     }
 
@@ -4198,6 +4199,36 @@ mod tests {
             assert_eq!(!report.diagnostics.is_empty(), projection == "?failure");
             assert_eq!(read, reads, "{pattern}");
             assert_eq!(report.results.capacity(), capacity, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn indexed_select_streams_when_other_targets_share_the_report() {
+        let targets: String = (0..48)
+            .map(|i| format!("ex:t{i} a ex:T ; ex:p ex:x, ex:y . "))
+            .collect();
+        let before = "ex:A a sh:NodeShape ; sh:targetNode ex:t0 ; sh:nodeKind sh:Literal .";
+        let after = "ex:Z a sh:NodeShape ; sh:targetNode ex:t0 ; sh:nodeKind sh:Literal .";
+        let linked = "ex:Z a sh:NodeShape ; sh:nodeKind sh:Literal .";
+        for (first, last, link, count) in [
+            (before, after, "", 98),
+            (before, "", "", 97),
+            ("", linked, "ex:t0 sh:shape ex:Z .", 97),
+        ] {
+            let data = ttl(&format!("{targets} {link}"));
+            let shapes = ttl(&format!(
+                r#"{first}
+                   ex:S a sh:NodeShape ; sh:targetClass ex:T ; sh:sparql ex:Q .
+                   ex:Q sh:select "SELECT ?value WHERE {{ $this <urn:ex:p> ?value }}" .
+                   {last}"#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let report = run();
+            let reference = with_sparql_batching_disabled(run);
+            assert_eq!(report.results.len(), count);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.capacity(), reference.results.capacity());
         }
     }
 
