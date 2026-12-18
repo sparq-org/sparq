@@ -1201,9 +1201,9 @@ SPARQL Update `USING` identity behavior.
   cardinality (bead `sq-7d3dj.30.10`): a **small** anchor uses the per-member *pattern trick* (bind the
   join column to each anchor member, skip-enumerate its few `?p`, stopping once the `?p` universe is
   covered); a **large** anchor uses a per-`?p`-block existence scan whose `[P, J]`-ordered block is first
-  **clipped to the anchor's id window**. The intersection advances the smaller current key
-  to the other key with exponential search
-  (an O(1) id-range-disjointness fast reject still precedes it). The **sorted anchor set is cached across
+  **clipped to the anchor's id window**. Disjoint ranges are rejected immediately.
+  The intersection skips gaps with exponential search. Repeated short blocks can switch
+  to hash lookups while large blocks keep using sorted ranges. The **anchor set is cached across
   UNION branches** (q09's two branches share one anchor, built once). A **global already-seen `?p` set**
   skips blocks for previously emitted values. The skip scan declines if a required permutation
   is unavailable, a variable repeats within a triple or a pattern includes a quoted triple term.
@@ -1214,8 +1214,9 @@ SPARQL Update `USING` identity behavior.
   to a disconnected group can use this plan when both keys are plain strings.
   For a strict comparison of two projected plain strings, a shared variable can split
   the group into independent joins. The executor keeps unique pairs across all shared keys.
-  Both pair plans fall back if the greedy planner estimates a larger intermediate
-  for an isolated group than for the full join. For large potential products,
+  Both pair plans fall back if a full input scan or an isolated group would exceed
+  the greedy plan's estimated peak size. That estimate accounts for selective
+  index probes that avoid scanning an entire input. For large potential products,
   they also check shared keys in the live indexes and fall back if more than
   one pattern in a group could multiply matches.
   Nested OPTIONALs with mandatory, right-only `!BOUND` witnesses and shared keys can use

@@ -537,6 +537,43 @@ fn block_scan_gallops_across_a_gap() {
     }
 }
 
+#[test]
+fn short_blocks_do_not_repeatedly_walk_the_anchor() {
+    let mut dict = sparq_core::dict::Dict::new();
+    let kind = dict.intern_iri("urn:kind");
+    let class = dict.intern_iri("urn:class");
+    let link = dict.intern_iri("urn:link");
+    let mut triples = Vec::new();
+    let mut misses = Vec::new();
+    for i in 0..512 {
+        triples.push([dict.intern_iri(&format!("urn:a{i}")), kind, class]);
+        misses.push(dict.intern_iri(&format!("urn:b{i}")));
+    }
+    for i in 0..1024 {
+        let src = dict.intern_iri(&format!("urn:s{i}"));
+        for j in 0..8 {
+            triples.push([src, link, misses[(i + 59 * j) % 511]]);
+        }
+    }
+    let hit = dict.intern_iri("urn:hit");
+    // Reach the last member after duplicate non-members in a short block.
+    triples.push([hit, link, misses[200]]);
+    triples.push([hit, dict.intern_iri("urn:other"), misses[200]]);
+    triples.push([hit, link, dict.intern_iri("urn:a511")]);
+    let g = Graph::from_parts(dict, triples);
+    let q = "SELECT DISTINCT ?s WHERE { ?x <urn:kind> <urn:class> . ?s ?p ?x }";
+    distinct_pushdown_testing::reset_stats();
+    let (off, on) = on_off(&g, q);
+    assert_eq!(off, on);
+    assert_eq!(on, vec![vec![Some("<urn:hit>".to_string())]]);
+    let (fired, _, scanned) = distinct_pushdown_testing::stats();
+    if sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Sop) {
+        assert!(fired);
+        // Allow for range checks and the initial probes before switching.
+        assert!(scanned < 12 * 1024, "repeated anchor walks: {scanned}");
+    }
+}
+
 /// (sq-7d3dj.30.10) A large anchor and a much larger no-hit block.
 /// Check both join directions and the exact predicate set.
 #[test]

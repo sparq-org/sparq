@@ -143,19 +143,33 @@ fn pairs(
         return Ok(None);
     }
     budget::check(0)?;
-    // A selective endpoint can keep a high-fan-out arm small in the
-    // original plan. Do not isolate an arm if it would then build a
-    // larger intermediate than the planner expects for the whole join.
-    let prepared = prepare_bgp(graph, &patterns)?;
-    if prepared.iter().any(|p| p.est == 0) {
-        return Ok(None);
+    // Cost the same components as the ordinary value join. Counting a
+    // Cartesian product here would hide selective probes on either side.
+    let plan = component_join_plan(&patterns, &filters);
+    let components: SmallVec<[&[TriplePattern]; 2]> = match &plan {
+        Some(plan) => plan
+            .components
+            .iter()
+            .map(|c| c.patterns.as_slice())
+            .collect(),
+        None => smallvec::smallvec![patterns.as_slice()],
+    };
+    let mut peak = 0.0_f64;
+    for component in components {
+        let prepared = prepare_bgp(graph, component)?;
+        if prepared.iter().any(|p| p.est == 0) {
+            return Ok(None);
+        }
+        peak = peak.max(binary_cardinalities(graph, &prepared).1);
     }
-    let (_, peak) = binary_cardinalities(graph, &prepared);
     if let Some(i) = patterns.iter().position(|p| {
         let vars = collect_vars(std::slice::from_ref(p));
         vars.contains(x) && vars.contains(y)
     }) {
         let edge = patterns.remove(i);
+        if arm_exceeds_plan(graph, std::slice::from_ref(&edge), peak)? {
+            return Ok(None);
+        }
         restrict_edge(graph, edge, &patterns, variables, &filters, peak)
     } else {
         join_arms(graph, &patterns, variables, &filters, peak)
@@ -163,10 +177,12 @@ fn pairs(
 }
 
 fn arm_exceeds_plan(graph: &Graph, arm: &[TriplePattern], peak: f64) -> Result<bool, String> {
-    if arm.len() < 2 {
-        return Ok(false);
-    }
     let prepared = prepare_bgp(graph, arm)?;
+    // A singleton always scans its entire range in isolation. Larger
+    // arms may still use an indexed probe within the arm.
+    if let [p] = prepared.as_slice() {
+        return Ok(p.est as f64 > peak);
+    }
     if binary_cardinalities(graph, &prepared).1 > peak {
         return Ok(true);
     }
@@ -407,7 +423,15 @@ fn join_arms(
         budget::check(out.len())?;
         let x = group[0].0;
         let s = graph.dict().plain_string_value(x).unwrap();
-        seen.clear();
+        // Clearing visits the allocated table. Charge that work to the
+        // previous group's inserts, dropping excess capacity after skew.
+        if seen.capacity() > seen.len().saturating_mul(4) {
+            seen = FxHashSet::default();
+        } else {
+            seen.clear();
+        }
+        #[cfg(test)]
+        RETAINED.set(RETAINED.get() + seen.capacity());
         for &(_, key) in group {
             let Some(values) = right.get(&key) else {
                 continue;
@@ -433,6 +457,7 @@ fn join_arms(
 #[cfg(test)]
 thread_local! {
     static FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RETAINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -506,6 +531,82 @@ mod tests {
     }
 
     #[test]
+    fn selective_joins_keep_the_indexed_probe() {
+        use std::fmt::Write;
+        let mut data = String::from(
+            r#"@prefix : <urn:test:> .
+               :p1 :tag :on . :chosen :want "N1" ; :miss "N2" .
+               :chosen :pick "N1" ."#,
+        );
+        for i in 0..1024 {
+            writeln!(data, r#":p{i} :name "N{i}" ."#).unwrap();
+            if i < 40 {
+                writeln!(data, r#":p{i} :tag :active . :chosen :many "N{i}" ."#).unwrap();
+            }
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let name = oxrdf::NamedNode::new_unchecked("urn:test:name");
+        let name = graph.id_of(&Term::NamedNode(name)).unwrap();
+        for (body, count) in [
+            (
+                "?p :name ?n ; :tag :on . :chosen :want ?v FILTER(?n = ?v)",
+                1,
+            ),
+            (
+                "?p :name ?n ; :tag :on . :chosen :miss ?v FILTER(?n = ?v)",
+                0,
+            ),
+            (
+                ":chosen :pick ?n . ?p :name ?n . :chosen :want ?v FILTER(?n = ?v)",
+                1,
+            ),
+            // The equality join never builds the product of the two
+            // smaller inputs, even when their product exceeds the scan.
+            (
+                ":chosen :many ?v . ?p :name ?n ; :tag :active FILTER(?v = ?n)",
+                40,
+            ),
+        ] {
+            let q = format!("SELECT DISTINCT ?p ?n WHERE {{ {body} }}");
+            let (rows, scans) =
+                eqjoin::with_scans(|| compare_graph(&graph, &q, false, QueryBudget::unlimited()));
+            assert_eq!(rows, count);
+            assert!(!scans.contains(&[None, Some(name), None]), "{scans:?}");
+        }
+    }
+
+    #[test]
+    fn small_groups_release_oversized_pair_storage() {
+        use std::fmt::Write;
+        let mut data = String::from(
+            r#"@prefix : <urn:test:> .
+               :big :name "A" ; :tag :many, :shared .
+               :shared :alt "Z0" . :small :alt "Z0", "Z1" ."#,
+        );
+        for i in 0..512 {
+            writeln!(data, r#":many :alt "Z{i}" ."#).unwrap();
+        }
+        for i in 0..64 {
+            writeln!(data, r#":item{i} :name "B{i}" ; :tag :small, :shared ."#).unwrap();
+        }
+        let q = "SELECT DISTINCT ?x ?y WHERE {
+            ?k :alt ?y . ?item :tag ?k ; :name ?x . FILTER(?x < ?y)
+        }";
+        RETAINED.set(0);
+        // The serial TriG reader assigns the large group the first name ID.
+        let graph = Graph::load_str(&data, "trig").unwrap();
+        let rows = compare_graph(&graph, q, true, QueryBudget::unlimited());
+        assert_eq!(rows, 512 + 64 * 2);
+        // Clearing a table costs its capacity. A single large group must
+        // not make that cost recur for every subsequent pair of hits.
+        assert!(
+            (1..4 * rows).contains(&RETAINED.get()),
+            "retained {}",
+            RETAINED.get()
+        );
+    }
+
+    #[test]
     fn selective_endpoint_prevents_expanding_a_hot_arm() {
         check_hot_arm(false);
     }
@@ -554,7 +655,13 @@ mod tests {
         use std::fmt::Write;
         let mut data = String::from(r#"@prefix : <urn:test:> . :p1 :name "N" ."#);
         for i in 0..256 {
-            writeln!(data, ":p{i} :memberOf :team . :z{i} :zipOf :cold{i} .").unwrap();
+            // Keep the name scan comparable in size so only the live key
+            // multiplicity, not a cheaper indexed probe, changes the plan.
+            writeln!(
+                data,
+                r#":p{i} :memberOf :team . :z{i} :zipOf :cold{i} ; :name "Z" ."#
+            )
+            .unwrap();
         }
         let mut graph = Graph::load_str_compressed(&data, "turtle").unwrap();
         let q = "SELECT DISTINCT ?x ?name WHERE {

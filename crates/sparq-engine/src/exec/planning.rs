@@ -141,7 +141,7 @@ fn estimate_flat(
     Ok(binary_cardinalities(graph, &prepared).0)
 }
 
-/// Estimated final and largest relation sizes in the greedy binary plan.
+/// Estimated final and largest materialized relation sizes in the greedy binary plan.
 #[cfg(any(feature = "explain-json", feature = "value-join"))]
 pub(super) fn binary_cardinalities(graph: &Graph, prepared: &[Prepared]) -> (f64, f64) {
     let mut cs_ctx = CsCtx::new(prepared);
@@ -154,9 +154,19 @@ pub(super) fn binary_cardinalities(graph: &Graph, prepared: &[Prepared]) -> (f64
     cs_ctx.note_done(seed);
     record_pattern_ndv(graph, prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
     for _ in 2..=prepared.len() {
-        let (i, new_card, _connected) = goo_pick(graph, prepared, &done, &var_ndv, cur_card, &cs_ctx);
+        let (i, new_card, connected) = goo_pick(graph, prepared, &done, &var_ndv, cur_card, &cs_ctx);
+        // An indexed probe materializes the join result, not the complete
+        // right relation. Mirror the binary executor's bind crossover.
+        let p = &prepared[i];
+        let probe = connected
+            && p.prefer_bind(cur_card.ceil() as usize)
+            && distinct_pattern_vars(&p.pos_vars)
+            && p.pos_vars.iter().flatten().filter(|v| var_ndv.contains_key(*v)).count() == 1;
+        if !probe {
+            peak = peak.max(p.est as f64);
+        }
         cur_card = new_card;
-        peak = peak.max(cur_card).max(prepared[i].est as f64);
+        peak = peak.max(cur_card);
         done[i] = true;
         cs_ctx.note_done(i);
         record_pattern_ndv(graph, prepared, i, cur_card, &mut var_ndv, &cs_ctx);

@@ -1028,11 +1028,31 @@ pub(super) fn two_pattern_distinct(
 /// Prepared-pattern triple `(id_pat, pos_vars, unsat)` passed by reference.
 pub(super) type PreparedRef<'a> = (&'a IdPattern, &'a [Option<Variable>; 3], bool);
 
-/// Only the optional incidence scan needs random membership probes.
+/// Build a hash set only if repeated short probes justify it or
+/// an incidence scan needs it. UNION branches share both representations.
 pub(super) struct AnchorSet {
-    #[cfg(feature = "cs-anchor-incidence")]
-    pub(super) hash: FxHashSet<Id>,
+    hash: std::cell::OnceCell<FxHashSet<Id>>,
     pub(super) sorted: Vec<Id>,
+}
+
+impl AnchorSet {
+    fn membership(&self) -> &FxHashSet<Id> {
+        self.hash.get_or_init(|| self.sorted.iter().copied().collect())
+    }
+
+    fn probe_short_block(&self, mut block: &[[Id; 3]], jk: usize) -> (bool, usize) {
+        let members = self.membership();
+        let mut examined = 0;
+        while let Some(row) = block.first() {
+            let key = row[jk];
+            examined += 1;
+            if members.contains(&key) {
+                return (true, examined);
+            }
+            block = &block[gallop(block, |r| r[jk] <= key)..];
+        }
+        (false, examined)
+    }
 }
 
 /// (sq-7d3dj.30.10) Per-pushdown cache of anchor membership sets, keyed by the
@@ -1056,8 +1076,7 @@ pub(super) fn cached_anchor_ids(
     }
     let sorted = collect_var_ids_sorted(graph, anchor_ip, anchor_jpos)?;
     let set = std::rc::Rc::new(AnchorSet {
-        #[cfg(feature = "cs-anchor-incidence")]
-        hash: sorted.iter().copied().collect(),
+        hash: std::cell::OnceCell::new(),
         sorted,
     });
     cache.insert(key, set.clone());
@@ -1127,13 +1146,14 @@ pub(super) fn anchor_probe_incidence(
     let hi = rows.partition_point(|r| r[jk] <= a_max);
     let window = &rows[lo..hi];
     let mut inc: FxHashSet<Id> = FxHashSet::default();
+    let members = anchor.membership();
     for (n, r) in window.iter().enumerate() {
         if n & 4095 == 0 && budget::exhausted(inc.len()) {
             return None;
         }
         // Only rows whose join value is an ACTUAL anchor member contribute (the window can
         // include non-member ids that merely fall inside `[a_min, a_max]`).
-        if anchor.hash.contains(&r[jk]) {
+        if members.contains(&r[jk]) {
             inc.insert(r[pk]);
         }
     }
@@ -1336,12 +1356,17 @@ pub(super) fn probe_anchor_distinct(
     let mut i = 0usize;
     // `a.sorted` is non-empty (checked above) and sorted, so min/max are its ends.
     let (a_min, a_max) = (a.sorted[0], a.sorted[a.sorted.len() - 1]);
+    // Each short block restarts the search in the anchor. Amortize the
+    // hash build over actual searches. Large blocks can skip whole gaps
+    // with the sorted intersection even after the hash has been built.
+    let short = a.sorted.len() / (a.sorted.len().ilog2() as usize + 1);
+    let mut remaining = if a.hash.get().is_some() { 0 } else { short };
     while i < rows.len() {
         if budget::exhausted(out.len()) {
             return Ok(None);
         }
         let pv_id = rows[i][kp];
-        let block_len = rows[i..].partition_point(|r| r[kp] <= pv_id).max(1);
+        let block_len = gallop(&rows[i..], |r| r[kp] <= pv_id);
         let block = &rows[i..i + block_len];
         i += block_len;
         // Already emitted by an earlier branch — no re-check needed.
@@ -1380,7 +1405,14 @@ pub(super) fn probe_anchor_distinct(
         let cs = block.partition_point(|r| r[jk] < a_min);
         let ce = block.partition_point(|r| r[jk] <= a_max);
         let clipped = &block[cs..ce];
-        let (hit, examined) = block_intersects_anchor(clipped, jk, &a.sorted);
+        let (hit, examined) = if clipped.len() <= short && remaining == 0 {
+            a.probe_short_block(clipped, jk)
+        } else {
+            block_intersects_anchor(clipped, jk, &a.sorted)
+        };
+        if clipped.len() <= short {
+            remaining = remaining.saturating_sub(examined);
+        }
         scanned += examined;
         if hit {
             out.push(pv_id);
