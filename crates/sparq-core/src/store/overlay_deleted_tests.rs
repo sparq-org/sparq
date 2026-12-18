@@ -358,6 +358,53 @@ thread_local! {
 
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
+fn point_probes_skip_a_sparse_deletion_table_after_reinserts() {
+    use std::ops::ControlFlow;
+
+    let base: Vec<_> = (1..=4096).map(|s| [s, 1, s]).collect();
+    for mut store in [
+        TripleStore::from_triples(base.clone()),
+        TripleStore::from_triples_compressed(base.clone()),
+    ] {
+        store.apply_delta(&[], &base);
+        store.apply_delta(&base[1..], &[]);
+        assert_eq!(store.overlay_len(), 1);
+        DELETIONS_SCANNED.take();
+        for s in [1, 2, 4096] {
+            let pat = [Some(s), Some(1), None];
+            let expected: Vec<_> = (s != 1).then_some([s, 1, s]).into_iter().collect();
+            assert_eq!(store.estimate(&pat), expected.len());
+            assert_eq!(store.scan(&pat).rows, expected);
+            let mut rows = Vec::new();
+            let flow = store.scan_batches(&pat, None, |batch| {
+                rows.extend_from_slice(&batch.rows);
+                ControlFlow::Continue(())
+            });
+            assert!(flow.is_continue());
+            assert_eq!(rows, expected);
+        }
+        assert_eq!(DELETIONS_SCANNED.take(), 0);
+    }
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
+fn range_counts_scan_deletions_when_the_range_is_comparable() {
+    let deleted: Vec<_> = (1..=4096).map(|s| [s, 1, s]).collect();
+    let mut base = deleted.clone();
+    base.extend((1..=3072).map(|s| [s, 2, s]));
+    let mut store = TripleStore::from_triples(base);
+    store.apply_delta(&[], &deleted);
+    let pat = [None, Some(2), None];
+    DELETIONS_SCANNED.take();
+    assert_eq!(store.estimate(&pat), 3072);
+    assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
+    assert!(matches!(store.scan(&pat).rows, Cow::Borrowed(_)));
+    assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
 fn bound_lookups_do_not_walk_unrelated_deletions() {
     use std::ops::ControlFlow;
 

@@ -240,11 +240,14 @@ impl Overlay {
         }
     }
 
-    // Tombstones are distinct base triples. For selective probes it is cheaper
-    // to look up the matching base rows in the existing SPO hash set than to
-    // walk every tombstone. Sorted deletion projections already index ranges.
+    // Iteration visits the table's retained capacity, even after reinserts.
+    // Reserve random hash lookups for ranges well below that scan cost.
+    // Sorted deletion projections already index ranges.
     fn probe_deletions(&self, range_len: usize) -> bool {
-        !cfg!(feature = "overlay-deleted-projections") && range_len < self.deleted.len()
+        const PROBE_COST: usize = 8;
+        !cfg!(feature = "overlay-deleted-projections")
+            && !self.deleted.is_empty()
+            && range_len <= self.deleted.capacity() / PROBE_COST
     }
 
     fn is_deleted(&self, order: [usize; 3], row: &[Id; 3]) -> bool {

@@ -109,7 +109,12 @@ fn select_bindings(
 #[cfg(all(test, feature = "dp-planner"))]
 #[test]
 fn cancelled_merge_stops_before_projection() {
-    let mut ttl = String::from("@prefix : <http://ex/> . :a :r :hot .\n");
+    let mut ttl = String::from("@prefix : <http://ex/> . :a :r :warm, :hot .\n");
+    // Complete one group before the larger product. Merge polls report
+    // completed groups even while expanding the next group.
+    for i in 0..32 {
+        ttl.push_str(&format!(":x{i} :p :warm . :y{i} :q :warm .\n"));
+    }
     for i in 0..128 {
         ttl.push_str(&format!(":x{i} :p :hot . :y{i} :q :hot . :a :r :k{i} .\n"));
     }
@@ -130,7 +135,7 @@ fn cancelled_merge_stops_before_projection() {
         Some("query budget exceeded (cancelled)")
     );
     let projected = run().unwrap();
-    assert_eq!(projected.rows.len(), 128 * 128);
+    assert_eq!(projected.rows.len(), 32 * 32 + 128 * 128);
     assert!(projected.rows.iter().all(|row| row.len() == 1));
 }
 

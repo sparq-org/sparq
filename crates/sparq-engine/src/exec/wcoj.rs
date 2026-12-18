@@ -707,7 +707,7 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
     pos_vars: &[Option<Variable>; 3],
     (rk, pp): (usize, usize),
     filt: Option<(usize, ScanCmp)>,
-    mut prune: impl FnMut(&[Variable], &mut [Row], usize) -> Result<(usize, F), String>,
+    mut prune: impl FnMut(&[Variable], &mut [Row], Option<usize>) -> Result<(usize, F), String>,
 ) -> Result<Bindings, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
@@ -743,11 +743,24 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
     let driver_len = result.rows.len();
-    for (i, run) in result.rows.chunk_by_mut(|a, b| a[rk] == b[rk]).enumerate() {
+    let mut borrowed = false;
+    for run in result.rows.chunk_by_mut(|a, b| a[rk] == b[rk]) {
         if budget::exhausted(out_rows.len()) {
             break;
         }
         let val = run[0][rk];
+        // Before a potentially owned scan, let the planner check support
+        // using just the range count. Once we know every probe borrows a
+        // slice, use its length directly and avoid a second index search.
+        let early = if borrowed {
+            None
+        } else {
+            let decision = prune(&out_vars[..driver_width], run, None)?;
+            if decision.0 == 0 {
+                continue;
+            }
+            Some(decision)
+        };
         let scan = if let Some(source) = &batch {
             cursor += bind_seek(&source.rows[cursor..], col, val);
             let start = cursor;
@@ -762,6 +775,12 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
             let mut bound = *id_pat;
             bound[pp] = Some(val);
             let probe = store.scan(&bound);
+            #[cfg(all(test, feature = "dp-planner"))]
+            if let std::borrow::Cow::Owned(rows) = &probe.rows {
+                bind_join_run_grouping::OWNED_PROBE_ROWS.set(
+                    bind_join_run_grouping::OWNED_PROBE_ROWS.get() + rows.len(),
+                );
+            }
             #[cfg(test)]
             bind_join_run_grouping::observe_scan(probe.perm);
             // All keys have the same bound positions, so the first probe
@@ -769,11 +788,12 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
             // Removing the key leaves a valid prefix in that permutation
             // only if the key followed all constants. Otherwise scan_perm
             // declines and we keep making individual bound probes.
-            if i == 0
+            if !borrowed
                 && run.len() < driver_len
                 && !store.has_overlay()
                 && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
             {
+                borrowed = true;
                 batch = store.scan_perm(id_pat, probe.perm);
                 #[cfg(test)]
                 if let Some(source) = &batch {
@@ -782,7 +802,10 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
             }
             probe
         };
-        let (kept, keep_probe) = prune(&out_vars[..driver_width], run, scan.rows.len())?;
+        let (kept, keep_probe) = match early {
+            Some(decision) => decision,
+            None => prune(&out_vars[..driver_width], run, Some(scan.rows.len()))?,
+        };
         if kept == 0 {
             continue;
         }

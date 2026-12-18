@@ -809,6 +809,7 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 
 #[cfg(feature = "dp-planner")]
 thread_local! {
+    pub(super) static OWNED_PROBE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -924,30 +925,40 @@ fn dp_skew_work_is_bounded_by_generic_plan() {
 
 #[cfg(feature = "dp-planner")]
 #[test]
-fn dp_working_set_limits_apply_before_a_disjoint_join() {
-    let mut ttl = String::from("@prefix : <urn:> .\n");
+fn dp_merge_charges_completed_groups_at_the_next_boundary() {
+    // A fixed subject puts the shared predicate first after the prefix
+    // in both index sets, so this exercises merge even on compact indexes.
+    let text = "PREFIX : <urn:> SELECT ?s WHERE { :p ?s ?x . :q ?s ?y . :r ?s ?z }";
+    let mut ttl = String::from("@prefix : <urn:> . :p :hit 1 . :q :hit 2 . :r :hit 3 .\n");
     for i in 0..33 {
-        ttl.push_str(&format!(":a :p {i} ; :q {i} .\n"));
+        ttl.push_str(&format!(":p :a {i} . :q :a {i} .\n"));
     }
     for i in 0..60 {
-        ttl.push_str(&format!(":d{i} :r 1 .\n"));
+        ttl.push_str(&format!(":r :d{i} 1 .\n"));
     }
-    let g = Graph::load_str(&ttl, "turtle").unwrap();
-    let text = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?x ; :q ?y ; :r ?z }";
-    assert!(crate::query(&g, text).unwrap().is_empty());
-    for (max_rows, max_bytes, cause) in [
-        (Some(100), None, "max-rows"),
-        (None, Some(2000), "max-bytes"),
-    ] {
-        let limit = crate::QueryBudget {
-            max_rows,
-            max_bytes,
-            ..Default::default()
-        };
-        assert_eq!(
-            crate::query_with_budget(&g, text, &limit).unwrap_err(),
-            format!("query budget exceeded ({cause})")
-        );
+    for next_group in [false, true] {
+        if next_group {
+            ttl.push_str(":p :late 1 . :q :late 2 . :r :late 3 .");
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for (max_rows, max_bytes, cause) in [
+            (Some(100), None, "max-rows"),
+            (None, Some(2000), "max-bytes"),
+        ] {
+            let limit = crate::QueryBudget {
+                max_rows,
+                max_bytes,
+                ..Default::default()
+            };
+            let result = crate::query_with_budget(&g, text, &limit);
+            if next_group {
+                assert_eq!(result.unwrap_err(), format!("query budget exceeded ({cause})"));
+            } else {
+                // The last product is discarded by :r before the next group poll.
+                let hit = Term::NamedNode(NamedNode::new("urn:hit").unwrap());
+                assert_eq!(result.unwrap().rows, [vec![Some(hit)]]);
+            }
+        }
     }
 }
 
@@ -1038,18 +1049,27 @@ fn dp_single_driver_checks_support_before_large_bind_expansion() {
             ttl.push_str(&format!(":b{i} :link :hot .\n"));
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
-        for mut g in [g.fork(), g.into_compressed()] {
+        let mut deleted = g.fork();
+        deleted
+            .apply_delta_nquads("", "<urn:b0> <urn:link> <urn:hot> .")
+            .unwrap();
+        for (mut g, live) in [
+            (g.fork(), matches),
+            (g.into_compressed(), matches),
+            (deleted, matches - 1),
+        ] {
             for supported in [false, true] {
                 if supported {
                     g.apply_delta_nquads("<urn:hit> <urn:other> <urn:hot> .", "")
                         .unwrap();
                 }
                 let expected = crate::without_dp_planner(|| query_bag(crate::query(&g, q).unwrap()));
-                assert_eq!(expected.len(), if supported { matches } else { 0 });
+                assert_eq!(expected.len(), if supported { live } else { 0 });
                 for budget in [
                     crate::QueryBudget::unlimited(),
                     crate::QueryBudget::cancelled_by(Arc::default()),
                 ] {
+                    OWNED_PROBE_ROWS.take();
                     DP_WORK.take();
                     DP_JOINS.take();
                     let got = crate::query_with_budget(&g, q, &budget).unwrap();
@@ -1058,8 +1078,58 @@ fn dp_single_driver_checks_support_before_large_bind_expansion() {
                     if !supported {
                         // Small ranges decline pruning. A wide miss should
                         // cost one support lookup and emit no intermediate.
-                        assert_eq!(DP_WORK.take(), if matches == 8 { matches } else { 1 });
+                        assert_eq!(DP_WORK.take(), if matches == 8 { live } else { 1 });
+                        if matches > 8 {
+                            assert_eq!(
+                                OWNED_PROBE_ROWS.take(),
+                                0,
+                                "decoded or merged a rejected range"
+                            );
+                        } else if live < matches {
+                            // A small intersecting deletion must reach the owned merge.
+                            assert_eq!(OWNED_PROBE_ROWS.take(), live);
+                        }
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_selective_chain_avoids_expanding_the_wide_endpoint() {
+    let mut ttl = String::from("@prefix : <urn:> . :big :name 'Big' .\n");
+    for i in 0..1300 {
+        ttl.push_str(&format!(
+            ":big :stocks :i{i} . :i{i} :sku 'sku{i}' . :a{i} :stocks :i{i} . :b{i} :stocks :i{i} .\n"
+        ));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    for mut g in [g.fork(), g.into_compressed()] {
+        let old = "<urn:i0> <urn:sku> \"sku0\" .";
+        let new = "<urn:i1> <urn:sku> \"sku0\" .";
+        // Replacing the only key changes the seek. Restoring the old one
+        // alongside it must decline the restriction and preserve both rows.
+        for (add, del, rows) in [("", "", 1), (new, old, 1), (old, "", 2)] {
+            g.apply_delta_nquads(add, del).unwrap();
+            for body in [
+                "?s :name 'Big' . ?s :stocks ?item . ?item :sku 'sku0'",
+                "?item :sku 'sku0' . ?s :stocks ?item . ?s :name 'Big'",
+            ] {
+                let q = format!("PREFIX : <urn:> SELECT ?s ?item WHERE {{ {body} }}");
+                let generic = crate::QueryBudget {
+                    max_rows: Some(10000),
+                    ..Default::default()
+                };
+                let expected = query_bag(crate::query_with_budget(&g, &q, &generic).unwrap());
+                assert_eq!(expected.len(), rows);
+                DP_WORK.take();
+                OWNED_PROBE_ROWS.take();
+                assert_eq!(query_bag(crate::query(&g, &q).unwrap()), expected);
+                if rows == 1 {
+                    assert!(DP_WORK.take() <= 4);
+                    assert!(OWNED_PROBE_ROWS.take() <= 3);
                 }
             }
         }

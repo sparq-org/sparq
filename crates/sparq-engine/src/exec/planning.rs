@@ -535,15 +535,44 @@ fn eval_plain_tree(
         .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
         .expect("connected split");
     if p.prefer_bind(driver.rows.len()) {
+        // No remaining pattern can prune the last join.
+        if leaves(tree).count_ones() as usize == prepared.len() {
+            return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
+        }
+        // A mandatory singleton on the far end of a chain fixes its key.
+        // Seek with both keys instead of expanding a skewed range in either
+        // direction. Keep the original columns and join the singleton as
+        // usual, including any other variables it binds.
+        let mut probe = p.id_pat;
+        for other in prepared.iter().filter(|other| other.est == 1) {
+            for (slot, var) in p.pos_vars.iter().enumerate() {
+                if slot == pos {
+                    continue;
+                }
+                if let Some(key) = var.as_ref().and_then(|v| other.var_pos(v)) {
+                    // Prepared cardinalities are exact for a plain pattern.
+                    // Stop at the first live row even with pending deletions.
+                    let _ = graph.store().scan_batches(&other.id_pat, None, |batch| {
+                        probe[slot] = Some(batch.to_spo(&batch.rows[0])[key]);
+                        ControlFlow::Break(())
+                    });
+                }
+            }
+        }
         let pending = std::cell::OnceCell::new();
         return bind_join_runs(
             (graph, graph.store()),
             driver,
-            &p.id_pat,
+            &probe,
             &p.pos_vars,
             (col, pos),
             None,
             |vars, run, matches| {
+                let matches = matches.unwrap_or_else(|| {
+                    let mut bound = probe;
+                    bound[pos] = Some(run[0][col]);
+                    graph.store().estimate(&bound)
+                });
                 // A single binding can still fan out over a large index range.
                 // Check the driver once before copying it into every match.
                 // Probing the other side per match would lose that advantage.

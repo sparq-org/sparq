@@ -60,7 +60,7 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
   core numeric cache, sq-9781x). `Num::f32`/`Dec::f32` are the `xs:float` promotion — ONE
   correctly-rounded conversion, never f64-then-narrow (#3796). `Num::cmp_relational` is the
   XPath relational compare (`<`/`>`; NaN → `None`), vs `cmp_total` (`ORDER BY`). sq-v5evr
-- **`join`** — the four id-tuple join kernels over `&[Row]` slices: `merge_join` (sorted, polls within large groups and retains only complete groups on cancellation),
+- **`join`** — the four id-tuple join kernels over `&[Row]` slices: `merge_join` (sorted, polls within large groups using the completed row count and retains only complete groups on cancellation),
   `build_table` / `build_partitioned` / `probe_emit` / `probe_gather_indices` / `hash_probe_serial`
   (hash, `JoinTable` type alias backed by `hashbrown::HashMap<Key, Posting, FxBuildHasher>`,
   single-hash probe + batch-reserve), `bind_combine` (indexed groups) / `bind_combine_rows`

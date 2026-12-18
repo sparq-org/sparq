@@ -1328,9 +1328,10 @@ SPARQL Update `USING` identity behavior.
   merge join. Other connected inputs use a hash join. The executor counts
   potential many-to-many pairs across keys and joins. For large cumulative
   expansions it checks bindings on both inputs against the remaining mandatory
-  patterns, following chains as needed. A single driver binding with a large
-  index range also gets checked before expansion. It discards only bindings that cannot
-  extend to a solution and preserves matching duplicates.
+  patterns, following chains as needed. It can reject a driver binding before
+  decoding or merging a large probe range. When a mandatory pattern has exactly
+  one match, its key can also restrict the other end of a chain lookup. The
+  original join still runs and preserves matching duplicates.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
   checks the budget before choosing a fallback, during large merge and bind
@@ -1338,8 +1339,8 @@ SPARQL Update `USING` identity behavior.
   parallel hash probing or JSON serialization reports it even if the flag is
   later cleared. Row or byte limits, evaluation-capacity checks,
   FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
-  execution path. Row and byte limits apply during merge expansion even
-  when a later join would discard the entire intermediate. Nested groups
+  execution path. Merge joins check row and byte limits at group boundaries.
+  Within a group they continue polling for cancellation and deadlines. Nested groups
   and tracing also keep their existing plans. A declined optimization leaves
   the original generic DP executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration

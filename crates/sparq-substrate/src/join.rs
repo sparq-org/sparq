@@ -47,8 +47,8 @@ use std::cmp::Ordering;
 /// so the probe loop pays no vtable.
 pub trait Budget {
     /// Whether the join has produced enough output to stop (a sticky row/byte/time
-    /// cap, or an external cancellation). `rows` is the current output length, so a
-    /// caller can price the working set. Returning `true` cleanly truncates the
+    /// cap, or an external cancellation). `rows` is the output length through
+    /// the last completed group. Returning `true` cleanly truncates the
     /// result at a key-group boundary.
     fn exhausted(&self, rows: usize) -> bool;
 }
@@ -273,7 +273,9 @@ pub fn merge_join<B: Budget>(
                         // Count candidate pairs even if another shared column
                         // rejects most of them. Keep the group boundary contract.
                         if until_poll == 0 {
-                            if budget.exhausted(out.len()) {
+                            // Poll for interrupts with the same working set as
+                            // at group entry. Only the next group charges it.
+                            if budget.exhausted(start) {
                                 out.truncate(start);
                                 return;
                             }
@@ -1389,11 +1391,12 @@ mod tests {
 
     #[test]
     fn merge_cancels_inside_one_group_and_keeps_completed_groups() {
-        struct Cancel(std::cell::Cell<usize>);
+        struct Cancel(std::cell::RefCell<Vec<usize>>);
         impl Budget for Cancel {
             fn exhausted(&self, rows: usize) -> bool {
-                self.0.set(rows);
-                rows > 1
+                let mut polls = self.0.borrow_mut();
+                polls.push(rows);
+                polls.len() == 3
             }
         }
         for (m, n) in [(1, 5000), (5000, 1), (80, 80)] {
@@ -1402,10 +1405,10 @@ mod tests {
                 v.resize(len + 1, row(&[2]));
                 v
             };
-            let cancel = Cancel(std::cell::Cell::new(0));
+            let cancel = Cancel(Default::default());
             let mut out = Vec::new();
             merge_join(&group(m), 0, &group(n), 0, &[], &[], &cancel, &mut out);
-            assert!((2..=1025).contains(&cancel.0.get()));
+            assert_eq!(cancel.0.into_inner(), [0, 1, 1]);
             assert_eq!(out, [row(&[1])]);
         }
     }
