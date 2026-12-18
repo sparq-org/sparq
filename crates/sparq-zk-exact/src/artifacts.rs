@@ -140,25 +140,58 @@ fn preview_bytes(shape: &Shape, cs: &ConstraintSystemRef<Fr>) -> crate::Result<u
     system_bytes(shape, cs)
 }
 
+// With ordinary inlining, check the symbolic system before it can grow.
+// Instance outlining can add rows and witnesses. Check the final counts
+// in either case and only finalize once.
+fn finalize_checked<T>(
+    cs: &ConstraintSystemRef<Fr>,
+    check: impl Fn() -> crate::Result<T>,
+) -> crate::Result<T> {
+    if cs.should_outline_instances() {
+        cs.finalize();
+    } else {
+        check()?;
+        let counts = || (cs.num_witness_variables(), cs.num_constraints());
+        let before = counts();
+        cs.finalize();
+        debug_assert_eq!(
+            before,
+            counts(),
+            "inlining must preserve preview dimensions"
+        );
+    }
+    check()
+}
+
 fn finalize_for_generation(
     shape: &Shape,
     cs: &ConstraintSystemRef<Fr>,
     limit: usize,
 ) -> crate::Result<usize> {
-    // Reject oversized setups before expanding symbolic rows when possible.
-    // Always check the actual finalized system before generating a key.
-    let check = || {
+    finalize_checked(cs, || {
         let bytes = system_bytes(shape, cs)?;
         if bytes > limit {
             return Err(Error::Capacity);
         }
         Ok(bytes)
-    };
-    if !cs.should_outline_instances() {
-        check()?;
-    }
-    cs.finalize();
-    check()
+    })
+}
+
+fn finalize_for_approval(
+    cs: &ConstraintSystemRef<Fr>,
+    variables: usize,
+    domain: usize,
+) -> crate::Result<()> {
+    finalize_checked(cs, || {
+        // Different pairs can have the same compressed length. Check both
+        // lengths independently against the locally synthesized circuit.
+        if cs.num_witness_variables() + 2 != variables
+            || Domain::<Fr>::new(cs.num_constraints() + 2).map(|d| d.size()) != Some(domain)
+        {
+            return Err(Error::Plan);
+        }
+        Ok(())
+    })
 }
 
 fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
@@ -204,17 +237,33 @@ pub(crate) fn observe_local<T>(run: impl FnOnce() -> T) -> (T, Vec<Option<String
 }
 
 pub(crate) fn local(shape: Shape) -> Arc<Template> {
+    local_template(&shape, None).expect("static relation")
+}
+
+fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Result<Arc<Template>> {
+    // BASE is one fixed process-wide matrix, independent of peer input.
+    // For any other shape reuse the checked synthesis for extraction.
+    let cs = if *shape == Shape::BASE {
+        None
+    } else {
+        let cs = synthesize(shape.clone())?;
+        if let Some(pk) = key {
+            finalize_for_approval(&cs, pk.a_query.len(), pk.h_query.len() + 1)?;
+        } else {
+            cs.finalize();
+        }
+        Some(cs)
+    };
     #[cfg(test)]
     LOCAL_SOURCES.with_borrow_mut(|trace| {
         if let Some(sources) = trace {
             sources.push(shape.program.as_ref().map(|p| p.source.clone()));
         }
     });
-    if shape == Shape::BASE {
-        TEMPLATE.clone()
-    } else {
-        Arc::new(template(compile(shape)))
-    }
+    Ok(match cs {
+        None => TEMPLATE.clone(),
+        Some(cs) => Arc::new(template(cs)),
+    })
 }
 
 #[derive(Clone, CanonicalSerialize)]
@@ -354,7 +403,7 @@ impl HolderCache {
         if vk_digest(&artifact.pk.vk) != pin {
             return Err(Error::Key);
         }
-        let template = local(shape.clone());
+        let template = local_template(&shape, Some(&artifact.pk))?;
         artifact.validate_queries(&template)?;
         let approved = Approved {
             last: Arc::default(),
@@ -419,7 +468,7 @@ impl VerifierKey {
             return Err(Error::Key);
         }
         let Setup(artifact, shape) = Setup::decode(bytes)?;
-        let template = local(shape.clone());
+        let template = local_template(&shape, Some(&artifact.pk))?;
         artifact.validate_queries(&template)?;
         Self::new(&artifact, shape)
     }
@@ -889,6 +938,63 @@ mod tests {
         let t = extract(cs);
         assert_eq!(t.variables, 3);
         assert_eq!(t.matrices[0].len(), 7);
+    }
+
+    #[test]
+    fn approval_checks_both_dimensions_before_inlining() {
+        let (cs, outer) = sizing_system(31);
+        let nested = || cs.get_lc(outer).unwrap().iter().any(|(_, v)| v.is_lc());
+        // Both systems have at least one row. The second exchanges
+        // 60 domain elements for 24 variables at the same byte cost.
+        assert_eq!(
+            system_bytes(&Shape::BASE, &cs).unwrap(),
+            encoded_bytes(&Shape::BASE, 27, 1).unwrap()
+        );
+        for (variables, domain) in [(4, 64), (3, 32), (27, 4)] {
+            assert_eq!(
+                finalize_for_approval(&cs, variables, domain),
+                Err(Error::Plan)
+            );
+            assert!(nested());
+        }
+        finalize_for_approval(&cs, 3, 64).unwrap();
+        assert!(!nested());
+        assert_eq!(
+            finalize_for_approval(&outlined_system(), 3, 8),
+            Err(Error::Plan)
+        );
+        finalize_for_approval(&outlined_system(), 5, 16).unwrap();
+    }
+
+    #[test]
+    fn small_artifact_with_a_different_program_stops_before_extraction() {
+        let query = "ASK { ?s <urn:payments:amount> ?v }";
+        let program =
+            crate::plan::Program::compile(query, 1, 1, Shape::BASE.schema, &mut Default::default())
+                .unwrap();
+        let (key, _) = fixture();
+        let pin = vk_digest(&key.pk.vk);
+        let setup = Setup(
+            key,
+            Shape {
+                program: Some(Arc::new(program)),
+                ..Shape::BASE
+            },
+        );
+        let bytes = setup.encode();
+        let digest = artifact_digest(&bytes).unwrap();
+        let mut cache = HolderCache::default();
+        let before = body_decodes();
+        let (_, compiled) = observe_local(|| {
+            assert_eq!(cache.prefetch(pin, &bytes).err(), Some(Error::Plan));
+            assert_eq!(
+                VerifierKey::register_own(&bytes, digest).err(),
+                Some(Error::Plan)
+            );
+        });
+        assert_eq!(body_decodes() - before, 2);
+        assert!(compiled.is_empty());
+        assert!(!cache.evict(pin));
     }
 
     #[test]

@@ -380,6 +380,10 @@ per key bit in `comparison_bits`, including repeated orders, cuts and aggregate 
 early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source
 bytes. The holder applies the local matrix checks or reuses the validated comparison as described above.
+Budget for temporary memory beyond the serialized cap. On fresh compilation,
+holder approval and owner registration check the decoded key dimensions
+before expanding symbolic rows unless instance outlining can change them.
+Matching dimensions still require full validation against local matrices.
 Ordered rows use query keys then the projected tie keys below.
 Unordered bags use RDF spelling and result-local blank labels.
 The circuit checks multiplicity and, when ordered, the mapping to sorted positions.
