@@ -114,6 +114,20 @@ fn term(
         .map(|v| v.term.clone())
 }
 
+// Only the filter has access to this view. Build it from scratch after
+// each change to the listed pages so both candidates see the same set.
+pub(super) fn refresh_union(db: &mut Database) {
+    if db.pages.contains_key(&0) {
+        let all = db
+            .pages
+            .range(1..)
+            .flat_map(|(_, rows)| rows)
+            .cloned()
+            .collect();
+        db.pages.insert(0, all);
+    }
+}
+
 pub(super) fn propose(
     db: &mut Database,
     profile: u64,
@@ -142,10 +156,15 @@ pub(super) fn propose(
     if !page.valid(&subject.cell, &object.cell) {
         return None;
     }
+    // Each distinct pattern proposes at most one triple per candidate.
+    // The whole credential and each predicate have separate signed limits.
+    // The derived page zero must not count towards either limit.
+    let used: usize = db.pages.range(1..).map(|(_, rows)| rows.len()).sum();
+    if used >= page_capacity(0, profile) {
+        return None;
+    }
     let rows = db.pages.get_mut(index)?;
-    // Every auxiliary predicate has at most the same two rows as a
-    // primary example. Never count a repeated triple twice.
-    if rows.len() < page_capacity(*index, profile).min(2)
+    if rows.len() < page_capacity(*index, profile)
         && !rows.iter().any(|t| {
             t.cells[0].id.value() == subject.cell.id.value()
                 && t.cells[2].id.value() == object.cell.id.value()
@@ -154,4 +173,54 @@ pub(super) fn propose(
         rows.push(page.triple((&subject, &object)));
     }
     Some(())
+}
+
+#[test]
+fn union_tracks_the_current_pages_and_respects_the_document_limit() {
+    use sparq_merkle_suite::columns::SCHEMA;
+    let mut db = Database::default();
+    let mut params = Vec::new();
+    let mut add = |db: &mut Database, page: usize, n: usize| {
+        let offset = params.len();
+        let terms = [
+            Term::from(NamedNode::new(format!("urn:example:{n}")).unwrap()),
+            Term::from(NamedNode::new(PAGES[page].0).unwrap()),
+            Term::from(Literal::from(1)),
+        ];
+        db.params.extend(terms.iter().map(|t| cell(t).unwrap()));
+        params.extend(terms);
+        let scan = (page, [0, 1, 2].map(|i| Atom::Param(offset + i)));
+        db.pages.entry(page).or_default();
+        propose(db, SCHEMA, &params, &[], &Row::unit(), &scan);
+    };
+    add(&mut db, 6, 1);
+    add(&mut db, 6, 1);
+    assert_eq!(db.pages[&6].len(), 1);
+    refresh_union(&mut db);
+    assert!(!db.pages.contains_key(&0));
+    db.pages.insert(0, vec![]);
+    for page in [2, 3, 4, 6, 7, 8, 9] {
+        for i in 0..page_capacity(page, SCHEMA) {
+            add(&mut db, page, i);
+            refresh_union(&mut db);
+        }
+    }
+    assert_eq!(db.pages[&0].len(), page_capacity(0, SCHEMA));
+    add(&mut db, 10, 0);
+    assert!(db.pages[&10].is_empty());
+    db.pages.get_mut(&6).unwrap().clear();
+    add(&mut db, 10, 0);
+    refresh_union(&mut db);
+    assert_eq!(
+        db.pages[&0].len(),
+        page_capacity(0, SCHEMA) - page_capacity(6, SCHEMA) + 1
+    );
+    let count = |page: usize| {
+        db.pages[&0]
+            .iter()
+            .filter(|t| t.cells[1].id.value().unwrap() == iri(PAGES[page].0).id.value().unwrap())
+            .count()
+    };
+    assert_eq!(count(6), 0);
+    assert_eq!(count(10), 1);
 }

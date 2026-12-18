@@ -137,13 +137,21 @@ Thus `?x IN (1,1)`
 can leave integer `1` and decimal `1.0` tied under `ORDER BY ?x` while
 `ORDER BY (sameTerm(?x,1))` can separate them. Resolve direct aliases
 before pairing bounds or combining alternatives, even across a projection.
-For filter membership, a lookup can read a listed predicate page
-through a single triple pattern, optionally guarded by BOUND.
-Start with empty pages outside the source. Then try filling them
-from both candidates, using at most two different valid triples per
-predicate. For one pattern, also try each candidate alone. For several,
-also try the first two patterns separately. All lookups read the same
-pages within an attempt. For example, `EXISTS { ?s :q 1 }` and
+For filter membership the planner models one triple pattern with a
+fixed predicate in the default graph, optionally guarded by BOUND.
+GRAPH, directory lookups and other active forms outside this fragment
+can prevent admission. Start with empty pages outside the source.
+Then each distinct listed pattern can propose one triple per candidate.
+Repeated triples count once. Both the predicate and document capacities
+apply. Two subjects can each require two category triples if the page
+has room for all four. For one pattern, also try each candidate alone.
+For several, also try the first two patterns separately.
+
+All lookups read the same pages within an attempt. For a fixed
+unlisted predicate on the full document page, the planner reads
+the union of the listed example pages. In that example
+`NOT EXISTS { ?s <urn:other> ?v }` can pass. A real credential can
+contain this predicate and exclude the row. For example, `EXISTS { ?s :q 1 }` and
 `NOT EXISTS { ?s :q ?v }` cannot both pass on the same subject.
 An unresolved test cannot pass a filter. Only the source page is
 available for evaluating keys. The search can miss legal examples.

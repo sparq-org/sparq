@@ -805,3 +805,66 @@ fn auxiliary_pages_obey_substitution_and_issuer_limits() {
         check_cut(&q, None);
     }
 }
+
+#[test]
+fn a_missing_predicate_can_filter_but_cannot_supply_a_key() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        let request = |condition: &str, key: &str| {
+            format!("SELECT ?s {{ ?s :p ?x {condition} }} ORDER BY {key} {cut}")
+        };
+        let absent = "FILTER NOT EXISTS { ?s <urn:other> ?v }";
+        for condition in [
+            absent,
+            "FILTER NOT EXISTS { ?s <urn:other> 1 FILTER(BOUND(?s)) }",
+            "BIND(EXISTS { ?s <urn:other> ?v } AS ?e) FILTER(!?e)",
+            "FILTER(NOT EXISTS { ?s <urn:other> ?v } && EXISTS { ?s :q 1 })",
+        ] {
+            check_cut(&request(condition, "?x"), None);
+        }
+        for condition in [
+            "FILTER EXISTS { ?s <urn:other> ?v }",
+            "FILTER(?x=5 || EXISTS { ?s <urn:other> ?v })",
+            "FILTER(NOT EXISTS { ?s <urn:other> ?v } && ?x=5)",
+            "FILTER NOT EXISTS { ?s :p ?v }",
+            "FILTER NOT EXISTS { GRAPH ?g { ?s :q ?v } }",
+            "FILTER NOT EXISTS { ?s :q ?v FILTER(?v=1) }",
+        ] {
+            check_cut(&request(condition, "?x"), FIXED);
+        }
+        // The empty predicate in the filter must not make the IF
+        // expression usable as a key, even indirectly through a binding.
+        check_cut(
+            &request(absent, "(IF(EXISTS { ?s <urn:other> ?v },0,?x))"),
+            FIXED,
+        );
+        check_cut(
+            &request(
+                "BIND(EXISTS { ?s <urn:other> ?v } AS ?e) FILTER(!?e)",
+                "(IF(?e,0,?x))",
+            ),
+            FIXED,
+        );
+    }
+}
+
+#[test]
+fn auxiliary_examples_obey_each_signed_capacity() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for (page, expected) in [("category", None), ("q", FIXED)] {
+            let condition = format!("EXISTS {{ ?s :{page} 1 }} && EXISTS {{ ?s :{page} 2 }}");
+            let query =
+                |test: &str| format!("SELECT ?s {{ ?s :p ?x FILTER({test}) }} ORDER BY ?s {cut}");
+            check_cut(&query(&condition), expected);
+            check_cut(
+                &query(&format!("{condition} && NOT EXISTS {{ ?s :{page} 1 }}")),
+                FIXED,
+            );
+            check_cut(
+                &query(&format!(
+                    "{condition} && NOT EXISTS {{ ?s <urn:other> ?v }}"
+                )),
+                expected,
+            );
+        }
+    }
+}

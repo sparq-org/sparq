@@ -95,8 +95,7 @@ pub(super) fn lookup(node: &Node) -> Option<(usize, &[Atom; 3])> {
     let Op::Scan(page, atoms @ [_, Atom::Param(_), _]) = &scan.op else {
         return None;
     };
-    (node.graph.is_none() && scan.graph.is_none() && (1..PAGES.len()).contains(page))
-        .then_some((*page, atoms))
+    (node.graph.is_none() && scan.graph.is_none() && *page < PAGES.len()).then_some((*page, atoms))
 }
 
 fn cell(term: &Term) -> Option<Cell> {
@@ -368,15 +367,18 @@ impl<'a> Key<'a> {
             .enumerate()
             .map(|(i, row)| self.value(db, row, source.get(i).map(|p| p.0)))
             .collect();
-        let scans: Vec<_> = self
-            .masks
-            .scans
-            .iter()
-            .filter(|(page, _)| Some(*page) != primary)
-            .collect();
-        for (page, _) in &scans {
-            db.pages.entry(*page).or_default();
+        let mut scans = Vec::new();
+        for scan @ (page, _) in &self.masks.scans {
+            if Some(*page) != primary {
+                db.pages.entry(*page).or_default();
+                // Page zero is a view of the example, never a source of
+                // proposals. Only listed predicates can add a triple.
+                if *page != 0 {
+                    scans.push(scan);
+                }
+            }
         }
+        examples::refresh_union(db);
 
         // First try empty auxiliary pages. Each eligible row must pass
         // every original FILTER, including its computed dependencies.
@@ -426,6 +428,7 @@ impl<'a> Key<'a> {
                                 }
                             }
                         }
+                        examples::refresh_union(db);
                         let left = self.passes(db, &rows[i]);
                         let right = self.passes(db, &rows[j]);
                         if left && right {
@@ -580,10 +583,15 @@ impl<'a> Key<'a> {
                 // pair before a tie can discard one of its members.
                 if let [left, right, ..] = subjects.as_slice() {
                     for object in &objects {
-                        if self.masks.scans.iter().any(|(i, atoms)| {
-                            i == page && matches!(atoms, [_,_,Atom::Param(j)] if params[*j] == object.term)
-                        }) && sample.valid(&left.cell,&object.cell) && sample.valid(&right.cell,&object.cell) {
-                            match compare([(left,object),(right,object)]) {
+                        let requested = self.masks.scans.iter().any(|(i, atoms)| {
+                            i == page
+                                && matches!(atoms, [_, _, Atom::Param(j)] if params[*j] == object.term)
+                        });
+                        if requested
+                            && sample.valid(&left.cell, &object.cell)
+                            && sample.valid(&right.cell, &object.cell)
+                        {
+                            match compare([(left, object), (right, object)]) {
                                 Ok(Variation::Different) => return true,
                                 Err(_) => return false,
                                 _ => {}

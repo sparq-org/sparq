@@ -255,6 +255,7 @@ impl Row {
         Ok(same)
     }
 }
+#[derive(Clone)]
 struct Triple {
     live: Bit,
     unique: Bit,

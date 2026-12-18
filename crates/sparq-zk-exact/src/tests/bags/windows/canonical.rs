@@ -1792,12 +1792,53 @@ fn filtered_page_examples_match_issued_membership() {
             "VALUES (?x ?s) { (1 <urn:a>) (1 <urn:b>) (2 <urn:c>) } BIND(EXISTS { ?s :p 5 } && ?x=1 AS ?ok) FILTER(?ok)",
         ] {
             let q = format!("SELECT ?s {{ {body} }} ORDER BY ?s {cut}");
-            let r = numeric_request(&q,1);
-            let releases = [(&same,2), (&one,1), (&neither,0)].map(|(doc,n)| {
-                let expected = if i<n { &subjects[i..=i] } else { &[][..] };
-                checked_ordered_rows(&r,doc,expected).statement.release.words
+            let r = numeric_request(&q, 1);
+            let releases = [(&same, 2), (&one, 1), (&neither, 0)].map(|(doc, n)| {
+                let expected = if i < n { &subjects[i..=i] } else { &[][..] };
+                checked_ordered_rows(&r, doc, expected).statement.release.words
             });
-            assert_eq!(releases[i],releases[i+1]);
+            assert_eq!(releases[i], releases[i + 1]);
+        }
+    }
+}
+
+#[test]
+fn ordered_filters_use_the_issued_predicates_after_planning() {
+    let integer = "http://www.w3.org/2001/XMLSchema#integer";
+    let triple = |subject: &str, predicate: &str, n: usize| {
+        format!("<urn:{subject}> <urn:{predicate}> \"{n}\"^^<{integer}> .\n")
+    };
+    let source = triple("a", "payments:p", 1) + &triple("b", "payments:p", 2);
+    let categories = triple("a", "payments:category", 1)
+        + &triple("a", "payments:category", 2)
+        + &triple("b", "payments:category", 1);
+    let pair =
+        numeric_facts(&(source.clone() + &categories + &triple("b", "payments:category", 2)));
+    let one = numeric_facts(&(source + &categories + &triple("b", "other", 1)));
+    let subjects = ["urn:a", "urn:b"].map(|s| Some(Term::from(oxrdf::NamedNode::new(s).unwrap())));
+    for (condition, key) in [
+        ("FILTER NOT EXISTS { ?s <urn:other> ?v }", "?x"),
+        (
+            "FILTER(EXISTS { ?s :category 1 } && EXISTS { ?s :category 2 })",
+            "?s",
+        ),
+    ] {
+        for (cut, i) in [("LIMIT 1", 0), ("OFFSET 1", 1)] {
+            let q = format!("SELECT ?s {{ ?s :p ?x {condition} }} ORDER BY {key} {cut}");
+            let request = numeric_request(&q, 1);
+            let left = checked_ordered_rows(&request, &pair, &subjects[i..=i]);
+            let right = checked_ordered_rows(&request, &one, &subjects[i..1]);
+            assert_eq!(
+                left.statement.release.words == right.statement.release.words,
+                i == 0
+            );
+            if i == 1 {
+                let extra = left.statement.release.select.unwrap();
+                assert!(!valid(
+                    &local(request.shape().unwrap()),
+                    repack(&right, extra)
+                ));
+            }
         }
     }
 }
