@@ -351,8 +351,53 @@ fn deleted_cache_graph_snapshot_retains_warm_generation() {
     }
 }
 
-// Default-off must preserve main's representation and linear-count
-// behavior, not merely return the same rows after allocating a hidden projection.
+#[cfg(not(feature = "overlay-deleted-projections"))]
+thread_local! {
+    pub(super) static DELETIONS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
+fn bound_lookups_do_not_walk_unrelated_deletions() {
+    use std::ops::ControlFlow;
+
+    let deleted: Vec<_> = (1..=4096).map(|s| [s, 1, s + 10000]).collect();
+    let live: Vec<_> = (1..=8192).map(|s| [s, 1, s + 20000]).collect();
+    let base = [live.as_slice(), &deleted].concat();
+    let reference = TripleStore::from_triples(live);
+    for mut store in [
+        TripleStore::from_triples(base.clone()),
+        TripleStore::from_triples_compressed(base),
+    ] {
+        store.apply_delta(&[], &deleted);
+        DELETIONS_SCANNED.take();
+        for s in [1, 16, 4096, 4097, 8192, 8193] {
+            for pat in [
+                [Some(s), Some(1), None],
+                [None, Some(1), Some(s + 10000)],
+                [None, Some(1), Some(s + 20000)],
+                [Some(s), None, Some(s + 10000)],
+            ] {
+                let expected = reference.scan(&pat);
+                assert_eq!(store.scan(&pat).rows, expected.rows);
+                let mut rows = Vec::new();
+                let flow = store.scan_batches(&pat, None, |batch| {
+                    rows.extend_from_slice(&batch.rows);
+                    ControlFlow::Continue(())
+                });
+                assert!(flow.is_continue());
+                assert_eq!(rows, *expected.rows);
+                assert_eq!(store.estimate(&pat), expected.rows.len());
+            }
+        }
+        assert_eq!(DELETIONS_SCANNED.take(), 0);
+        // Exercise the counter and the opposite choice on a wide range.
+        assert_eq!(store.estimate(&[None, Some(1), None]), reference.len());
+        assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
+    }
+}
+
+// Default reads must not allocate a hidden deletion projection.
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
 fn deleted_projection_feature_off_preserves_main_layout_and_heap() {

@@ -1328,7 +1328,8 @@ SPARQL Update `USING` identity behavior.
   merge join. Other connected inputs use a hash join. The executor counts
   potential many-to-many pairs across keys and joins. For large cumulative
   expansions it checks bindings on both inputs against the remaining mandatory
-  patterns, following chains as needed. It discards only bindings that cannot
+  patterns, following chains as needed. A single driver binding with a large
+  index range also gets checked before expansion. It discards only bindings that cannot
   extend to a solution and preserves matching duplicates.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
@@ -1462,7 +1463,8 @@ SPARQL Update `USING` identity behavior.
 
   Cargo unifies this feature for engine queries using that same core package.
   No engine, CLI or runtime flag is required or added. It is off in default builds,
-  which keep linear deletion counting and no deletion-cache state. The experiment
+  which probe the existing deletion hash set for narrow ranges and can scan
+  the deletions directly for wider ranges. The experiment
   sorts all tombstones on first use of each permutation; actual tombstone changes
   invalidate projections, and concurrent first readers share a blocking initializer.
   Each requested vector retains twelve bytes per tombstone plus capacity slack,

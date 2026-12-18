@@ -544,10 +544,15 @@ fn eval_plain_tree(
             (col, pos),
             None,
             |vars, run, matches| {
-                let (kept, probes) = if needs_pruning(remaining, run.len(), matches) {
+                // A single binding can still fan out over a large index range.
+                // Check the driver once before copying it into every match.
+                // Probing the other side per match would lose that advantage.
+                let wide_single = run.len() == 1 && matches >= 1024;
+                let (kept, probes) = if wide_single || needs_pruning(remaining, run.len(), matches) {
                     let (left, right) = pending
                         .get_or_init(|| pending_probes(prepared, tree, vars, |v| p.var_pos(v)));
-                    (prune_bind_run(graph, left, run)?, right.as_slice())
+                    let probes = if wide_single { &[][..] } else { right.as_slice() };
+                    (prune_bind_run(graph, left, run)?, probes)
                 } else {
                     (run.len(), &[][..])
                 };

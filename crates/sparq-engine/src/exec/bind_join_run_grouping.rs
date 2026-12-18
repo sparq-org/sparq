@@ -1023,6 +1023,51 @@ fn dp_skewed_chain_checks_each_driver_binding_before_expansion() {
 
 #[cfg(feature = "dp-planner")]
 #[test]
+fn dp_single_driver_checks_support_before_large_bind_expansion() {
+    let q = "PREFIX : <urn:> SELECT ?s ?z WHERE {
+        ?s :flag true . ?item :link ?s . ?z :other ?s
+    }";
+    for matches in [8, 2048] {
+        let mut ttl = String::from("@prefix : <urn:> . :hot :flag true .\n");
+        // Distinct objects make :link look cheaper than :other on both
+        // index sets. Only the selected key has a wide :link range.
+        for i in 0..512 {
+            ttl.push_str(&format!(":a{i} :link :s{i} ; :other :cold .\n"));
+        }
+        for i in 0..matches {
+            ttl.push_str(&format!(":b{i} :link :hot .\n"));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for mut g in [g.fork(), g.into_compressed()] {
+            for supported in [false, true] {
+                if supported {
+                    g.apply_delta_nquads("<urn:hit> <urn:other> <urn:hot> .", "")
+                        .unwrap();
+                }
+                let expected = crate::without_dp_planner(|| query_bag(crate::query(&g, q).unwrap()));
+                assert_eq!(expected.len(), if supported { matches } else { 0 });
+                for budget in [
+                    crate::QueryBudget::unlimited(),
+                    crate::QueryBudget::cancelled_by(Arc::default()),
+                ] {
+                    DP_WORK.take();
+                    DP_JOINS.take();
+                    let got = crate::query_with_budget(&g, q, &budget).unwrap();
+                    assert_eq!(query_bag(got), expected);
+                    assert_eq!(DP_JOINS.take(), (2, 0));
+                    if !supported {
+                        // Small ranges decline pruning. A wide miss should
+                        // cost one support lookup and emit no intermediate.
+                        assert_eq!(DP_WORK.take(), if matches == 8 { matches } else { 1 });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
 fn dp_short_driver_checks_the_bound_probe_range() {
     let mut ttl = String::from("@prefix ex: <http://ex/> . ex:s0 ex:p ex:x .\n");
     for i in 0..16 {
