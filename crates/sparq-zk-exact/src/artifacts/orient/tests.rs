@@ -84,6 +84,38 @@ fn same_size_keys_require_the_same_factor_order() {
 }
 
 #[test]
+fn repeated_column_moves_to_b_in_both_products() {
+    let row = |j| vec![(Fr::from(1), j)];
+    let (x, y, z) = (row(2), row(3), row(4));
+    let outputs = vec![row(1), row(0)];
+    let mut t = Template {
+        matrices: vec![
+            vec![x.clone(), x.clone()],
+            vec![y.clone(), z.clone()],
+            outputs.clone(),
+        ],
+        variables: 5,
+        domain: Domain::new(4).unwrap(),
+    };
+    super::orient(&mut t);
+    // Without occurrence weighting the first row ties and neither swaps.
+    assert_eq!(t.matrices, [vec![y, z], vec![x.clone(), x], outputs]);
+}
+
+#[test]
+fn base_matrix_matches_the_ordered_profile() {
+    // A different digest requires an explicit setup migration decision,
+    // even if all assignment checks and dimensions still match.
+    assert_eq!(
+        TEMPLATE.digest(),
+        [
+            172, 205, 16, 119, 19, 246, 184, 56, 248, 1, 84, 163, 233, 54, 193, 134, 161, 84, 15,
+            88, 41, 244, 82, 32, 68, 17, 99, 30, 119, 135, 173, 79,
+        ]
+    );
+}
+
+#[test]
 fn retain_original_on_either_cost_tie() {
     let row = |indices: &[usize]| {
         indices

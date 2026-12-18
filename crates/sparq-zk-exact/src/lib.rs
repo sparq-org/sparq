@@ -21,7 +21,8 @@ pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v1";
 pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:compact:v2";
-pub const PROFILE: &str = "algebra-bn254-v10";
+/// Request and statement profile for setup with ordered constraint factors.
+pub const PROFILE: &str = "algebra-bn254-v12";
 pub type Digest = [u8; 32];
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Error {

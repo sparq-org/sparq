@@ -17,7 +17,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-Use timezone-free, positive four-digit years. Missing dates give false. Regenerate setup and update verifier pins for `algebra-bn254-v10`. Existing credential schemas retain their signed encodings.
+Use timezone-free, positive four-digit years. Missing dates give false. Existing credential schemas retain their signed encodings.
 
 Preview the compact shape with `Plan::bounded(query, slots, max_results)`. `Plan::explain(query, slots, max_results, schema)` reports operator bounds. Admission charges for key bits and field equalities, including repeated groups and DISTINCT width.
 `Request::explain()` includes carrier bytes, a separate 128 MiB serialized setup cap and the first failure. A zero `setup_bytes` means sizing has not run. A registered key provides the fixed size plus the request's source length.
@@ -67,22 +67,22 @@ The circuit folds the recomputed digests into the public input and retains the f
 
 ## Setup and trust model
 
-Setup and local validation now order the factors of each constraint product from public matrices alone. Regenerate setup, replace both the artifact and verifier key pins and recreate requests even within the same profile.
+The `algebra-bn254-v12` profile binds requests and statements to the compiler that orders constraint factors from public matrices. Upgrade both endpoints together. Regenerate setup, record the compiler revision alongside the artifact and verifier key pins in trusted configuration and recreate outstanding requests. Check the revision before fetching. `ReleaseSlot::receive` rejects earlier profiles before download and still validates the entire artifact.
 Use `Setup::generate_for(&request)` per shape and retain `setup.verifier()?`. The artifact contains the public template query. Vary constants only within the same access plan. Publish only `setup.encode()`.
 For `VerifierKey::register_own`, keep a separate SHA-256 pin of the entire artifact. Only use your own setup or an exclusively trusted registry. Never reuse another verifier's key.
 Fixed-base setup uses variable-time table lookups indexed by secret scalars.
 Isolate setup and destroy secrets including temporary copies and crash dumps. Soundness assumes honest generation and destruction. The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
 
 For incoming artifacts use [ReleaseSlot::receive](../../skills/zk-answers/SKILL.md#exact-bounded-answers). It checks public eligibility before fetching and validating inside the agreed interval. Budget for cold validation.
-For local reuse `HolderCache::prefetch(vk_digest, &bytes)` keys approvals by the entire artifact digest. Each approval remembers the last complete public request and validated plan.
-After admission the holder can rehash the matrices compiled at approval for identical template inputs. Different program source or parameters require fresh synthesis. A fresh challenge alone can reuse the last matrix comparison.
+For local reuse `HolderCache::prefetch(vk_digest, &bytes)` keys approvals by the entire artifact digest and checks the verifier pin. Each approval remembers one public request, its admitted plan and the matrix digest together. Only an identical request and digest reuse that plan. Otherwise the holder admits the incoming request and uses its own plan.
+Matching the last query text, result limit, full template inputs and digest reuses just the comparison, even for a fresh challenge on a query different from the artifact. On a miss the holder rehashes its approved matrices for identical synthesis inputs or synthesizes the incoming program afresh, then checks the digest before selection.
 The default capacity is eight artifacts. `HolderCache::with_capacity(n)` sets a different bound with least recently used eviction. Zero disables retention.
 `evict(pin)` removes all approvals under that verifier pin. Existing clones remain live.
 
 Setup decoding recovers public query coordinates with BN254 field arithmetic and checks the curve equation, sign and subgroup membership of every point. For the G2 query, points share field inversions but each must pass its own subgroup test. The full encoding must match arkworks reserialization.
 Local approval and registration report inconsistent vector lengths within the encoded key as `Error::Key`. Consistent dimensions that differ from the locally compiled template give `Error::Plan`.
 On a holder cache miss and during verifier key registration, both builds use the same setup decoder and variable-time validation even when `fast-prover` is disabled. The checks of powers, quotient relations and query vectors use a local Libsnark reduction and independent random batches. They read signed windows of the coefficients and their field transforms.
-The holder validates the request and compares the local matrix digest before wallet selection. During presentation the holder checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
+During presentation the holder checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
 
 The public input binds the request digest, domain, challenge, window, entry, key digest, policy, bounds, query constants, canonical answer, decoded rows and compressed commitment.
 Derive independent bases by SHA-256 of ASCII `sparq/exact-g16/commit/v1`, a byte index (blinder, high, low starting at zero) and big-endian u32 counter from zero.

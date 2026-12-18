@@ -1,6 +1,6 @@
 # Exact ordering and projection rules
 
-These rules apply to the experimental, externally unaudited `algebra-bn254-v10` request profile.
+These rules apply to the experimental, externally unaudited `algebra-bn254-v12` request profile.
 They affect unsliced orders and DISTINCT as well as pages. Regenerate setup and refresh pins
 when migrating, including for in-circuit dateTime comparisons, graph paths, direct compact
 birth-date sorts, repeated path endpoints and aggregates. Existing signed schemas still work.

@@ -482,13 +482,33 @@ fn first_request_checks_local_matrices_before_selection() {
         assert_eq!(e.answer, sparq_engine::ask(&graph, &req.query).unwrap());
         e
     };
-    let first = prove(&r);
     refuse(&bad_digest, &other);
     // A different source must still be synthesized, even when the
     // substituted template and its recorded digest agree with each other.
     swapped.matrix_digest = swapped.template.digest();
     refuse(&swapped, &other);
-    let second = prove(&other);
+    // These queries have the same matrix digest. Check the actual input
+    // to synthesis, including a return to the original after a cache miss.
+    let comparisons = || key.comparisons.load(std::sync::atomic::Ordering::Relaxed);
+    let before = comparisons();
+    let ((first, second), sources) = crate::artifacts::observe_local(|| {
+        let first = prove(&r);
+        assert_eq!(comparisons(), before + 1);
+        let second = prove(&other);
+        assert_eq!(comparisons(), before + 2);
+        let previous = key.validated(&other).unwrap();
+        let mut next = other.clone();
+        next.challenge[0] ^= 1;
+        let fresh = key.validated(&next).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&previous, &fresh));
+        assert_eq!(fresh.program.as_ref().unwrap().source, other.query);
+        assert_eq!(comparisons(), before + 2);
+        let back = key.validated(&r).unwrap();
+        assert_eq!(back.program.as_ref().unwrap().source, r.query);
+        assert_eq!(comparisons(), before + 3);
+        (first, second)
+    });
+    assert_eq!(sources, [Some(other.query.clone())]);
     assert_ne!(first.answer, second.answer);
     assert_eq!(first.proof.len(), second.proof.len());
     assert!(owner.verify(&r, &second).is_err());

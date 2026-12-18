@@ -271,9 +271,9 @@ For previously approved local keys use `StoredRequest::read_pinned(bytes, list_b
 `StoredRequest::read(bytes, issuers, &approved)?`. Call
 `present_many(&approved, origin, &wallet.columns, &inputs, slot, select)`
 with local `Inputs { keys, snapshots, agreement, allow_linkable: false }`.
-Each approval retains at most the last complete public request, validated plan
-and matrix digest. A fresh challenge can reuse the matrix comparison for the same
-query, bounds and shape. Each proof checks the assignment and verifies locally.
+Each approval keeps the last public request, its admitted plan and the local matrix digest together.
+Only the same complete request and digest reuse that plan. Otherwise the holder admits the new request and uses its own plan.
+Each proof checks the assignment and verifies locally.
 Selection returns `Some(vec![0, 1])` for two entries or `None` to decline.
 Before fetching the artifact choose `at`, an absolute UTC second inside
 the window. Allow time for cold validation, proof creation, approval and delivery.
@@ -317,8 +317,8 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-For experimental, externally unaudited `algebra-bn254-v10`, both endpoints must agree on the profile and public constraint factor order before selection.
-Regenerate setup, refresh artifact and verifier key pins and recreate requests even within this profile. The [existing schemas](../merkle-credentials/SKILL.md#signed-tables) retain their encodings.
+Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v12` for ordered constraint factors. Regenerate setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
+Check the revision before fetching. `ReleaseSlot::receive` rejects earlier profiles before download and still validates the key. The [existing schemas](../merkle-credentials/SKILL.md#signed-tables) retain their encodings.
 Use fresh issuance for [name views](references/exact-order.md#signed-name-views) with `columns::TEXT_SCHEMA`
 or relative IRIs with `columns::REFERENCE_SCHEMA`. Read `Width::encoding` before
 using numeric bounds for [terminal products](references/exact-order.md#terminal-products) or signed views.
@@ -333,8 +333,8 @@ a key if the shape matches. Never select a plan from wallet contents.
 `HolderCache::with_capacity(n)` retains the `n` most recently used valid
 artifacts by full digest. The default is eight. Zero disables retention.
 `evict(pin)` removes all matching entries and leaves existing handles valid.
-For identical template inputs the holder rehashes the locally compiled matrices.
-Otherwise it synthesizes them afresh. It checks the digest before selection and every constraint before proving.
+After admission, matching the last query text, result limit, full template inputs and digest reuses only the matrix comparison. This includes a fresh challenge on a query different from the artifact.
+On a miss, budget for rehashing the approved matrices if the synthesis inputs match the artifact or compiling the incoming program afresh otherwise. The digest check precedes wallet selection.
 
 For a single licence with a linked birth date, call
 `request.subject_age("2009-05-23", validity_ms, accepted_digests)?`.
@@ -379,7 +379,7 @@ early failure. Set `max_bytes` for the presentation. Admission charges 160 bytes
 per key bit in `comparison_bits`, including repeated orders, cuts and aggregate comparisons. This
 early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source
-bytes. The holder still checks the independently compiled request matrix.
+bytes. The holder applies the local matrix checks or reuses the validated comparison as described above.
 Ordered rows use query keys then the projected tie keys below.
 Unordered bags use RDF spelling and result-local blank labels.
 The circuit checks multiplicity and, when ordered, the mapping to sorted positions.

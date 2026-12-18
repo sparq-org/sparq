@@ -335,9 +335,16 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
     let mut malformed: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
     malformed["query"] = "invalid query".into();
     let malformed = serde_json::to_vec(&malformed).unwrap();
+    // Reject an earlier profile before downloading a key, even if all
+    // other request fields and the verifier pin match.
+    let current = std::str::from_utf8(stored.bytes()).unwrap();
+    let legacy = current.replace(PROFILE, "algebra-bn254-v10");
+    let other = current.replace(PROFILE, "algebra-bn254-v11");
+    assert_ne!(current, legacy);
+    assert_ne!(current, other);
     for case in [
         "late", "fetch", "artifact", "pin", "request", "expired", "origin", "syntax", "decline",
-        "ok",
+        "legacy", "other", "ok",
     ] {
         let fetched = std::cell::Cell::new(false);
         let clock = Clock::new(if case == "late" { 66 } else { 2 });
@@ -357,6 +364,8 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
                 "request" => b"{}",
                 "expired" => expired.bytes(),
                 "syntax" => &malformed,
+                "legacy" => legacy.as_bytes(),
+                "other" => other.as_bytes(),
                 _ => stored.bytes(),
             },
             origin: if case == "origin" {

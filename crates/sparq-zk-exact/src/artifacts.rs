@@ -154,7 +154,25 @@ fn extract(cs: ConstraintSystemRef<Fr>) -> Template {
 // Only locally compiled matrices and the local reduction determine this template.
 pub(crate) static TEMPLATE: LazyLock<Arc<Template>> =
     LazyLock::new(|| Arc::new(template(compile(Shape::BASE))));
+
+#[cfg(test)]
+thread_local! {
+    static LOCAL_SOURCES: std::cell::RefCell<Option<Vec<Option<String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn observe_local<T>(run: impl FnOnce() -> T) -> (T, Vec<Option<String>>) {
+    assert!(LOCAL_SOURCES.replace(Some(Vec::new())).is_none());
+    (run(), LOCAL_SOURCES.take().unwrap())
+}
+
 pub(crate) fn local(shape: Shape) -> Arc<Template> {
+    #[cfg(test)]
+    LOCAL_SOURCES.with_borrow_mut(|trace| {
+        if let Some(sources) = trace {
+            sources.push(shape.program.as_ref().map(|p| p.source.clone()));
+        }
+    });
     if shape == Shape::BASE {
         TEMPLATE.clone()
     } else {
@@ -174,9 +192,10 @@ struct Artifact {
 /// Generated locally. Only the public artifact has a wire encoding.
 pub struct Setup(Artifact, Shape);
 
-// Per validated artifact. Only public inputs and the result of local
-// compilation are reusable. A request digest supplied by the caller alone
-// cannot identify an admitted plan.
+// One entry per approval. Only a complete request and matrix digest match
+// can reuse this plan. Every other request gets its own admitted plan, even
+// when the previous comparison applies. Replace all three fields together
+// so concurrent callers never read another request's plan with this key.
 struct Validated {
     request: Request,
     matrix: Digest,

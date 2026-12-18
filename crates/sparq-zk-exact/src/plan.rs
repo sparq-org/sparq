@@ -194,6 +194,64 @@ impl Program {
     }
 }
 
+#[test]
+fn structurally_equal_programs_can_have_different_parameters() {
+    fn check(a: &Program, b: &Program) {
+        // Keep this exhaustive. A new field must be classified as
+        // structural or covered by the additional parameter comparison.
+        let Program {
+            profile: _,
+            private: _,
+            root: _,
+            ordered: _,
+            public_order: _,
+            product: _,
+            resolver: _,
+            limit: _,
+            label_capacity: _,
+            output: _,
+            slots: _,
+            params,
+            names,
+            source,
+            requires_selection,
+            projection,
+            text,
+        } = a;
+        assert_eq!(a, b);
+        assert_eq!(params, &b.params);
+        assert_eq!(names, &b.names);
+        assert_eq!(source, &b.source);
+        assert_eq!(
+            usize::from(*requires_selection != b.requires_selection)
+                + usize::from(*projection != b.projection)
+                + usize::from(*text != b.text),
+            1
+        );
+        assert!(!a.same_parameters(b));
+    }
+
+    let a = Program::compile(
+        "SELECT ?v { ?s <urn:payments:amount> ?v }",
+        1,
+        256,
+        sparq_merkle_suite::columns::SCHEMA,
+        &mut ResourceReport::default(),
+    )
+    .unwrap();
+    let mut b = a.clone();
+    b.requires_selection = !a.requires_selection;
+    check(&a, &b);
+    let (mut x, mut y) = (a.clone(), a.clone());
+    x.projection = Some(projection::Projection::Language("en".into()));
+    y.projection = Some(projection::Projection::Language("de".into()));
+    check(&x, &y);
+    let (mut x, mut y) = (a.clone(), a);
+    x.text = Some(text::Transform::Starts("ab".into()));
+    y.text = Some(text::Transform::Starts("ac".into()));
+    check(&x, &y);
+}
+
 struct Compiler<'a> {
     report: &'a mut ResourceReport,
     profile: u64,
