@@ -3533,7 +3533,9 @@ mod tests {
     /// pre-serialize gate has passed and while the body is still being produced — exactly
     /// the mid-serialize window a deadline falls into, and `budget::exhausted` treats the
     /// two identically. Covers BOTH branches: a below-threshold result (the cooperative
-    /// serial loop) and a >`PAR_THRESHOLD` one (ordered batches of parallel fragments).
+    /// serial loop) and a >`PAR_THRESHOLD` one (the rayon fan-out, where the whole set is
+    /// already serialised when the trip is seen, so only the post-serialization gate can
+    /// catch it).
     #[test]
     fn json_serialize_is_budget_bounded_mid_stream() {
         use std::ops::ControlFlow;
