@@ -1374,9 +1374,9 @@ impl TripleStore {
     }
 
     /// Estimated number of matches for a pattern (the range length) — the cardinality
-    /// estimate used by the greedy planner. Cheap for every storage mode: raw modes
-    /// subtract binary-search bounds; the compressed mode counts via the block directory
-    /// decoding at most two boundary blocks (never the whole range).
+    /// estimate used by the greedy planner. Compressed base counts decode only
+    /// boundary blocks. With pending deletions, correcting a narrow range can
+    /// also visit its interior blocks, using bounded scratch space.
     pub fn estimate(&self, pattern: &Pattern) -> usize {
         let (perm, lead) = self.choose(pattern);
         let (lo, hi) = Self::bounds(pattern, perm, lead);
@@ -1384,17 +1384,16 @@ impl TripleStore {
         let base = index.count_in(lo, hi);
         match &self.overlay {
             None => base,
-            // Keep compressed estimates bounded to boundary blocks.
-            Some(ov) if ov.probe_deletions(base)
-                && (base <= crate::compress::BLOCK || !matches!(index, PermData::Compressed(_))) =>
-            {
+            Some(ov) if ov.probe_deletions(base) => {
                 let order = perm.order();
-                let added = ov.added_rows(perm, lo, hi).len();
-                if base == 0 {
-                    return added;
+                let mut live = ov.added_rows(perm, lo, hi).len();
+                if base != 0 {
+                    let _ = index.visit_range(lo, hi, |rows| {
+                        live += rows.iter().filter(|r| !ov.is_deleted(order, r)).count();
+                        ControlFlow::Continue(())
+                    });
                 }
-                let rows = index.rows_in(lo, hi);
-                added + rows.iter().filter(|r| !ov.is_deleted(order, r)).count()
+                live
             }
             Some(ov) => {
                 let (add, del) = ov.count_correction(perm, lo, hi);

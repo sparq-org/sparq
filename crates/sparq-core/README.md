@@ -73,8 +73,8 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   a whole batch with `apply_delta` — in place, with an optional write-ahead log.
 - **Experimental deletion projections** — enable the default-off
   `overlay-deleted-projections` Cargo feature on `sparq-core` to cache sorted
-  tombstone projections for repeated range counts. Default scans use the deletion
-  hash set for narrow ranges and can scan deletions for wider ones. Each requested
+  tombstone projections for repeated range counts. Default counts probe the deletion
+  hash set in batches for narrow ranges and can scan deletions for wider ones. Each requested
   permutation first sorts the full tombstone set; an actual tombstone change
   invalidates those projections, and concurrent first readers wait for the same
   initializer. Each initialized vector retains twelve bytes per deleted triple

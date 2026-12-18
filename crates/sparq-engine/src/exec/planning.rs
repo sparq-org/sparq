@@ -539,26 +539,40 @@ fn eval_plain_tree(
         if leaves(tree).count_ones() as usize == prepared.len() {
             return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
         }
-        // A mandatory singleton on the far end of a chain fixes its key.
-        // Seek with both keys instead of expanding a skewed range in either
-        // direction. Keep the original columns and join the singleton as
-        // usual, including any other variables it binds.
+        // Only pending leaves can share a new variable in this one-key tree.
+        // A singleton fixes its slot for every run. Other small endpoints
+        // are worth reading only when the actual bound range is wide.
         let mut probe = p.id_pat;
-        for other in prepared.iter().filter(|other| other.est == 1) {
-            for (slot, var) in p.pos_vars.iter().enumerate() {
-                if slot == pos {
-                    continue;
-                }
-                if let Some(key) = var.as_ref().and_then(|v| other.var_pos(v)) {
-                    // Prepared cardinalities are exact for a plain pattern.
-                    // Stop at the first live row even with pending deletions.
-                    let _ = graph.store().scan_batches(&other.id_pat, None, |batch| {
-                        probe[slot] = Some(batch.to_spo(&batch.rows[0])[key]);
-                        ControlFlow::Break(())
-                    });
-                }
+        let mut endpoint = None;
+        for (slot, var) in p.pos_vars.iter().enumerate() {
+            let Some(var) = var else { continue };
+            if slot == pos {
+                continue;
+            }
+            let Some((leaf, key)) = prepared
+                .iter()
+                .filter(|other| other.est < p.est && other.est <= UNCHECKED_PAIRS)
+                .filter_map(|other| other.var_pos(var).map(|key| (other, key)))
+                .min_by_key(|(other, _)| other.est)
+            else {
+                continue;
+            };
+            if leaf.est == 1 {
+                let _ = graph.store().scan_batches(&leaf.id_pat, None, |batch| {
+                    probe[slot] = Some(batch.to_spo(&batch.rows[0])[key]);
+                    ControlFlow::Break(())
+                });
+            } else {
+                endpoint = Some(ChainEndpoint {
+                    leaf,
+                    key,
+                    slot,
+                    keys: Default::default(),
+                });
             }
         }
+        // With two free slots after binding the driver, keep the range scan.
+        let endpoint = endpoint.filter(|_| probe.iter().flatten().count() == 1);
         let pending = std::cell::OnceCell::new();
         return bind_join_runs(
             (graph, graph.store()),
@@ -568,11 +582,15 @@ fn eval_plain_tree(
             (col, pos),
             None,
             |vars, run, matches| {
-                let matches = matches.unwrap_or_else(|| {
-                    let mut bound = probe;
-                    bound[pos] = Some(run[0][col]);
-                    graph.store().estimate(&bound)
-                });
+                let mut bound = probe;
+                bound[pos] = Some(run[0][col]);
+                let matches = matches.unwrap_or_else(|| graph.store().estimate(&bound));
+                let restricted = endpoint
+                    .as_ref()
+                    .filter(|end| end.leaf.est * BIND_PROBE_COST < matches)
+                    .map(|end| end.point_matches(graph, bound))
+                    .transpose()?;
+                let matches = restricted.as_ref().map_or(matches, Vec::len);
                 // A single binding can still fan out over a large index range.
                 // Check the driver once before copying it into every match.
                 // Probing the other side per match would lose that advantage.
@@ -585,13 +603,18 @@ fn eval_plain_tree(
                 } else {
                     (run.len(), &[][..])
                 };
-                Ok((kept, move |spo: &[Id; 3]| {
+                let keep_probe = move |spo: &[Id; 3]| {
                     if probes.is_empty() {
                         return Ok(true);
                     }
                     budget::check(0)?;
                     Ok(supported(graph, probes, spo))
-                }))
+                };
+                Ok(BindRun {
+                    kept,
+                    restricted,
+                    keep_probe,
+                })
             },
         );
     }
@@ -620,6 +643,47 @@ fn eval_plain_tree(
     join_dp_inputs(graph, prepared, tree, driver, other, remaining)
 }
 
+/// Keys supplied by a mandatory leaf on the far side of a bind probe.
+/// Deduplicate only the restriction. The original join supplies all columns
+/// and multiplicities, including repeated values of the endpoint key.
+#[cfg(feature = "dp-planner")]
+struct ChainEndpoint<'a> {
+    leaf: &'a Prepared,
+    key: usize,
+    slot: usize,
+    keys: std::cell::OnceCell<Vec<Id>>,
+}
+
+#[cfg(feature = "dp-planner")]
+impl ChainEndpoint<'_> {
+    fn point_matches(&self, graph: &Graph, mut bound: IdPattern) -> Result<Vec<[Id; 3]>, String> {
+        let keys = self.keys.get_or_init(|| {
+            let mut ids = Vec::with_capacity(self.leaf.est);
+            let _ = graph
+                .store()
+                .scan_batches(&self.leaf.id_pat, None, |batch| {
+                    ids.extend(batch.rows.iter().map(|r| batch.to_spo(r)[self.key]));
+                    ControlFlow::Continue(())
+                });
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        });
+        let mut rows = Vec::new();
+        for (i, &id) in keys.iter().enumerate() {
+            if i & 1023 == 0 {
+                budget::check(0)?;
+            }
+            bound[self.slot] = Some(id);
+            let triple = bound.map(Option::unwrap);
+            if graph.store().contains(triple) {
+                rows.push(triple);
+            }
+        }
+        Ok(rows)
+    }
+}
+
 /// One-key splits form an acyclic join. Each pending pattern that touches
 /// this subtree has exactly one bound variable, on the key or on one input.
 /// A missing range rules out a binding, never any of its matching copies.
@@ -628,6 +692,7 @@ struct PendingProbe {
     col: usize,
     pat: IdPattern,
     pos: usize,
+    est: usize,
     children: Vec<PendingProbe>,
     support: std::cell::RefCell<FxHashMap<Id, bool>>,
 }
@@ -658,9 +723,41 @@ impl PendingProbe {
             col,
             pat: p.id_pat,
             pos,
+            est: p.est,
             children,
             support: Default::default(),
         }
+    }
+
+    // For a dense set of shared keys, fill the same support memo in one
+    // pass over the leaf. Retain only requested keys, including misses.
+    fn preload(
+        &mut self,
+        graph: &Graph,
+        keys: impl ExactSizeIterator<Item = Id>,
+    ) -> Result<(), String> {
+        if !self.children.is_empty() || keys.len().saturating_mul(BIND_PROBE_COST) < self.est {
+            return Ok(());
+        }
+        let support = self.support.get_mut();
+        for (i, id) in keys.enumerate() {
+            if i & 4095 == 0 {
+                budget::check(0)?;
+            }
+            support.insert(id, false);
+        }
+        let _ = graph.store().scan_batches(&self.pat, None, |batch| {
+            for (i, row) in batch.rows.iter().enumerate() {
+                if i & 4095 == 0 && budget::exhausted(0) {
+                    return ControlFlow::Break(());
+                }
+                if let Some(hit) = support.get_mut(&batch.to_spo(row)[self.pos]) {
+                    *hit = true;
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        budget::check(0)
     }
 
     fn matches(&self, graph: &Graph, id: Id) -> bool {
@@ -835,7 +932,10 @@ fn prune_inputs(
         return Ok(());
     }
     counts.retain(|_, (_, r)| *r > 1);
-    let (l, r) = pending_probes(prepared, tree, &left.vars, |v| right.col(v));
+    let (mut l, r) = pending_probes(prepared, tree, &left.vars, |v| right.col(v));
+    for probe in l.iter_mut().filter(|probe| probe.col == col) {
+        probe.preload(graph, counts.keys().copied())?;
+    }
     for (input, key, probes) in [(left, col, l), (right, rhs, r)] {
         if !probes.is_empty() {
             input.retain_rows(|row| {

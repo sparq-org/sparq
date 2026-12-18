@@ -1329,9 +1329,10 @@ SPARQL Update `USING` identity behavior.
   potential many-to-many pairs across keys and joins. For large cumulative
   expansions it checks bindings on both inputs against the remaining mandatory
   patterns, following chains as needed. It can reject a driver binding before
-  decoding or merging a large probe range. When a mandatory pattern has exactly
-  one match, its key can also restrict the other end of a chain lookup. The
-  original join still runs and preserves matching duplicates.
+  decoding or merging a large probe range. For a wide chain lookup, a small
+  mandatory pattern at the other end can supply distinct keys for exact triple
+  lookups. For dense shared keys, one scan of a remaining leaf can establish
+  membership. The original join still runs and preserves matching duplicates.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
   checks the budget before choosing a fallback, during large merge and bind

@@ -389,6 +389,30 @@ fn point_probes_skip_a_sparse_deletion_table_after_reinserts() {
 
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
+fn compressed_multiblock_estimates_skip_unrelated_deletions() {
+    let width = (crate::compress::BLOCK * 2 + 1) as Id;
+    let mut deleted: Vec<_> = (1..=width * 16).map(|s| [s, 1, s]).collect();
+    let mut base = deleted.clone();
+    for s in 1..=4 {
+        base.extend((1..=width).map(|o| [s, 2, o]));
+        // Cover a partial deletion, a fully deleted range and an untouched one.
+        deleted.extend(
+            (1..=width)
+                .filter(|o| s == 2 || (s == 1 && o % 3 == 0))
+                .map(|o| [s, 2, o]),
+        );
+    }
+    let mut store = TripleStore::from_triples_compressed(base);
+    store.apply_delta(&[[3, 2, width + 1]], &deleted);
+    DELETIONS_SCANNED.take();
+    for (s, expected) in [(1, width - width / 3), (2, 0), (3, width + 1), (4, width)] {
+        assert_eq!(store.estimate(&[Some(s), Some(2), None]), expected as usize);
+    }
+    assert_eq!(DELETIONS_SCANNED.take(), 0);
+}
+
+#[cfg(not(feature = "overlay-deleted-projections"))]
+#[test]
 fn range_counts_scan_deletions_when_the_range_is_comparable() {
     let deleted: Vec<_> = (1..=4096).map(|s| [s, 1, s]).collect();
     let mut base = deleted.clone();

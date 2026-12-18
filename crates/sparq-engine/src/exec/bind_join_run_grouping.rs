@@ -975,6 +975,46 @@ fn dp_checks_the_completed_driver_before_starting_probes() {
 
 #[cfg(feature = "dp-planner")]
 #[test]
+fn dp_dense_star_prunes_without_per_key_lookups() {
+    // Both index sets track distinct objects. Keep each leaf below the
+    // Yannakakis prepass threshold while the first product exceeds it.
+    let q = "PREFIX : <urn:> SELECT ?s ?x WHERE { ?x :p ?s . ?y :q ?s . ?z :r ?s }";
+    for sparse in [false, true] {
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for j in 0..4 {
+            for i in 0..400 {
+                ttl.push_str(&format!(":v{j} :p :s{i} ; :q :s{i} .\n"));
+            }
+        }
+        // Higher fanout makes :r the last arm in both distributions.
+        let subjects = if sparse { 720 } else { 400 };
+        for j in 0..5 {
+            for i in 360..360 + subjects {
+                ttl.push_str(&format!(":v{j} :r :s{i} .\n"));
+            }
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for g in [g.fork(), g.into_compressed()] {
+            let generic = crate::QueryBudget {
+                max_rows: Some(10000),
+                ..Default::default()
+            };
+            let expected = query_bag(crate::query_with_budget(&g, q, &generic).unwrap());
+            assert_eq!(expected.len(), 40 * 4 * 4 * 5);
+            DP_WORK.take();
+            let budget = crate::QueryBudget::cancelled_by(Arc::default());
+            let got = crate::query_with_budget(&g, q, &budget).unwrap();
+            assert_eq!(query_bag(got), expected);
+            // The dense case uses one scan. When the same keys cover only
+            // a small fraction of the remaining leaf, keep individual seeks.
+            let seeks = if sparse { 400 } else { 0 };
+            assert_eq!(DP_WORK.take(), seeks + 40 * 4 * 4 + expected.len());
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
 fn dp_skewed_star_checks_other_arms_before_expansion() {
     let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
     for i in 0..1600 {
@@ -1110,7 +1150,7 @@ fn dp_selective_chain_avoids_expanding_the_wide_endpoint() {
         let old = "<urn:i0> <urn:sku> \"sku0\" .";
         let new = "<urn:i1> <urn:sku> \"sku0\" .";
         // Replacing the only key changes the seek. Restoring the old one
-        // alongside it must decline the restriction and preserve both rows.
+        // alongside it must preserve both rows without expanding the range.
         for (add, del, rows) in [("", "", 1), (new, old, 1), (old, "", 2)] {
             g.apply_delta_nquads(add, del).unwrap();
             for body in [
@@ -1124,13 +1164,61 @@ fn dp_selective_chain_avoids_expanding_the_wide_endpoint() {
                 };
                 let expected = query_bag(crate::query_with_budget(&g, &q, &generic).unwrap());
                 assert_eq!(expected.len(), rows);
-                DP_WORK.take();
-                OWNED_PROBE_ROWS.take();
-                assert_eq!(query_bag(crate::query(&g, &q).unwrap()), expected);
-                if rows == 1 {
-                    assert!(DP_WORK.take() <= 4);
-                    assert!(OWNED_PROBE_ROWS.take() <= 3);
+                for budget in [
+                    crate::QueryBudget::unlimited(),
+                    crate::QueryBudget::cancelled_by(Arc::default()),
+                ] {
+                    DP_WORK.take();
+                    OWNED_PROBE_ROWS.take();
+                    let got = crate::query_with_budget(&g, &q, &budget).unwrap();
+                    assert_eq!(query_bag(got), expected);
+                    assert!(DP_WORK.take() <= 4 * rows);
+                    assert!(OWNED_PROBE_ROWS.take() <= 3 * rows);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_chain_seeks_distinct_keys_only_for_wide_ranges() {
+    let q = "PREFIX : <urn:> SELECT ?s ?item WHERE {
+        ?s :flag true . ?s :stocks ?item . ?item :tag ?tag
+    }";
+    for width in [8, 512] {
+        let mut ttl = String::from(
+            "@prefix : <urn:> . :small :flag true ; :stocks :i1, :i7 .
+             :big :flag true . :i1 :tag 1, 2 . :i7 :tag 3 . :absent :tag 4 .\n",
+        );
+        for i in 0..width {
+            ttl.push_str(&format!(
+                ":big :stocks :i{i} . :a{i} :stocks :i{i} . :b{i} :stocks :i{i} .\n"
+            ));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for mut g in [g.fork(), g.into_compressed()] {
+            for updated in [false, true] {
+                if updated {
+                    g.apply_delta_nquads(
+                        "<urn:big> <urn:stocks> <urn:absent> .",
+                        "<urn:big> <urn:stocks> <urn:i7> .",
+                    )
+                    .unwrap();
+                }
+                let generic = crate::QueryBudget {
+                    max_rows: Some(10000),
+                    ..Default::default()
+                };
+                let expected = query_bag(crate::query_with_budget(&g, q, &generic).unwrap());
+                assert_eq!(expected.len(), 6);
+                DP_WORK.take();
+                let got = crate::query(&g, q).unwrap();
+                assert_eq!(query_bag(got), expected);
+                // The narrow range declines extra seeks. A wide range emits
+                // only the two supported items before the full tag join.
+                let big = if width == 8 { 8 } else { 2 };
+                assert_eq!(DP_WORK.take(), 2 + big + expected.len());
             }
         }
     }
