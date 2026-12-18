@@ -18,6 +18,45 @@ pub(super) fn project_bindings(b: Bindings, vars: &[Variable]) -> Bindings {
     Bindings { vars: vars.to_vec(), rows, sorted_by, bnode_scope: b.bnode_scope }
 }
 
+/// Trim private columns before the final join replicates them across
+/// matches. Keep every shared key in its original order on both sides.
+/// Projection preserves row counts, including duplicate keys.
+#[cfg(feature = "dp-planner")]
+pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable]) -> Bindings {
+    let shared = left.vars.iter().filter(|v| right.vars.contains(v)).count();
+    // Shared columns appear only once in the combined row.
+    let limit = Row::new().inline_size() + shared;
+    if left.vars.len() + right.vars.len() <= limit {
+        return join_bindings(left, right);
+    }
+    let keep = |side: &Bindings, other: &Bindings| {
+        side.vars
+            .iter()
+            .filter(|v| vars.contains(v) || other.vars.contains(v))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let left_vars = keep(&left, &right);
+    let right_vars = keep(&right, &left);
+    if left_vars.len() + right_vars.len() > limit {
+        return join_bindings(left, right);
+    }
+    // If one projection suffices, avoid rewriting a large probe input
+    // whose rows might mostly miss. Never swap the join's input order.
+    let left_only = left_vars.len() + right.vars.len() <= limit;
+    let right_only = left.vars.len() + right_vars.len() <= limit;
+    if left_only && (!right_only || left.rows.len() <= right.rows.len()) {
+        return join_bindings(project_bindings(left, &left_vars), right);
+    }
+    if right_only {
+        return join_bindings(left, project_bindings(right, &right_vars));
+    }
+    join_bindings(
+        project_bindings(left, &left_vars),
+        project_bindings(right, &right_vars),
+    )
+}
+
 pub(super) fn distinct_bindings(b: &mut Bindings) {
     let mut seen = WorkSet::new();
     b.retain_rows(|r| seen.insert(r.clone()));

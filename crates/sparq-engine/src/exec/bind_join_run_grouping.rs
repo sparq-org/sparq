@@ -112,6 +112,31 @@ fn bind_cancels_within_a_single_key_in_either_dimension() {
 }
 
 #[test]
+fn bind_reports_the_first_limit_observed_within_a_run() {
+    use crate::{BudgetExceeded, PreparedQuery, QueryBudget, QueryFailure};
+
+    let mut ttl = String::from("@prefix : <urn:> . :s :active true .\n");
+    for i in 0..3000 {
+        ttl.push_str(&format!(":s :has {i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q =
+        PreparedQuery::parse("PREFIX : <urn:> SELECT ?s ?x WHERE { ?s :active true ; :has ?x }")
+            .unwrap();
+    // The first poll sees only the byte cap in the first case. If both
+    // limits are first observed at the same poll, rows take precedence.
+    for (bytes, cause) in [(7500, BudgetExceeded::Bytes), (16000, BudgetExceeded::Rows)] {
+        let budget = QueryBudget {
+            max_rows: Some(2000),
+            max_bytes: Some(bytes),
+            ..Default::default()
+        };
+        let err = crate::query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err();
+        assert_eq!(err, QueryFailure::Budget(cause));
+    }
+}
+
+#[test]
 fn scrambled_result_is_sorted_in_place_and_preserves_the_bag() {
     let g = Graph::load_str(TTL, "turtle").unwrap();
     // Scrambled join values, with `n1` DUPLICATED: the duplicate must be emitted twice
@@ -811,6 +836,7 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 #[cfg(feature = "dp-planner")]
 thread_local! {
     pub(super) static DP_PLAN: std::cell::Cell<Option<crate::dp::JoinTree>> = const { std::cell::Cell::new(None) };
+    pub(super) static DP_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -1335,6 +1361,80 @@ fn dp_skewed_star_preserves_matching_duplicates_after_updates() {
             assert_eq!(check_cout_plan(&g, q), expected);
         }
     }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_wide_star_keeps_the_final_product_inline() {
+    use crate::QueryBudget;
+    use std::time::{Duration, Instant};
+
+    let g = Graph::load_str(
+        "@prefix : <urn:> .
+         :a :likedBy :u, :v, :w ; :tag :x, :y ; :year 2001 ; :title 'A' ; :author :p .
+         :b :likedBy :u, :v ; :tag :x, :z ; :year 2002 ; :title 'B' ; :author :q .",
+        "turtle",
+    )
+    .unwrap();
+    let deadline = QueryBudget {
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        ..Default::default()
+    };
+    for g in [g.fork(), g.into_compressed()] {
+        for (vars, extra, joins, narrow) in [
+            ("?a", "", 3, true),
+            ("?user ?tag", "; :author ?who", 4, true),
+            ("?a ?title ?tag ?user", "", 3, true),
+            ("?missing ?title ?tag ?user", "", 3, true),
+            // The hidden join key must still fit beside the visible columns.
+            ("?year ?title ?tag ?user", "", 3, false),
+        ] {
+            let q = format!(
+                "PREFIX : <urn:> SELECT {vars} WHERE {{
+                    ?a :likedBy ?user ; :tag ?tag ; :year ?year ; :title ?title {extra} }}"
+            );
+            let run = |budget: &QueryBudget, spills, dispatch| {
+                DP_JOINS.take();
+                DP_SPILLS.take();
+                let bag = query_bag(crate::query_with_budget(&g, &q, budget).unwrap());
+                assert_eq!(DP_SPILLS.take(), spills, "{q} {budget:?}");
+                assert_eq!(DP_JOINS.take(), dispatch);
+                assert_eq!(bag.len(), 10);
+                bag
+            };
+            // A working-set cap requires the original width. Compare the
+            // complete bag, including duplicates when the key is hidden.
+            let capped = QueryBudget {
+                max_rows: Some(100),
+                ..Default::default()
+            };
+            let expected = run(&capped, 10, (0, joins));
+            assert_eq!(run(&QueryBudget::unlimited(), 10, (joins, 0)), expected);
+            for b in [&deadline, &QueryBudget::cancelled_by(Arc::default())] {
+                let got = if narrow {
+                    run(b, 0, (0, joins))
+                } else {
+                    run(b, 10, (joins, 0))
+                };
+                assert_eq!(got, expected);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_wide_star_probes_a_dominant_leaf() {
+    let mut ttl = String::from("@prefix : <urn:> . :s :p 1, 2 ; :q 3, 4 ; :r 5 ; :t 6 .\n");
+    for i in 0..1024 {
+        ttl.push_str(&format!(":other{i} :p {i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?p ; :q ?q ; :r ?r ; :t ?t }";
+    take_observed();
+    assert_eq!(check_cout_plan(&g, q).len(), 4);
+    // Both unrestricted and interruptible executions probe just the surviving key.
+    assert_eq!(take_observed().1, 2);
 }
 
 #[cfg(feature = "dp-planner")]

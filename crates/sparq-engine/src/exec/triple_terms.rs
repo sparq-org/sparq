@@ -250,7 +250,7 @@ pub(super) fn eval_flat_binary<const MIXED: bool>(
     alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<Bindings>,
 ) -> Result<Option<Bindings>, String> {
-    eval_flat_binary_inner::<MIXED>(graph, patterns, pat_filters, seeds, alternate, input, false)
+    eval_flat_binary_inner::<MIXED>(graph, patterns, pat_filters, seeds, alternate, input, None)
 }
 
 pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
@@ -260,7 +260,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     seeds: &[(&Variable, Id)],
     alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<Bindings>,
-    _plain_select: bool,
+    _plain_select: Option<&[Variable]>,
 ) -> Result<Option<Bindings>, String> {
     let (alternate, mut input) = if MIXED {
         (alternate, input)
@@ -295,7 +295,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     }
 
     #[cfg(all(feature = "dp-planner", feature = "yannakakis"))]
-    if !MIXED && _plain_select && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
+    if !MIXED && _plain_select.is_some() && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
         return eval_bgp_yannakakis(graph, patterns, pat_filters).map(Some);
     }
 

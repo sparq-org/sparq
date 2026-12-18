@@ -96,8 +96,16 @@ fn select_bindings(
             if plain_dp_candidate(patterns) {
                 // The flat path can still fall back to an ordinary parallel scan.
                 budget::check(0)?;
-                let b = eval_flat_binary_inner::<false>(graph, patterns, &[], &[], None, None, true)?
-                    .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]));
+                let b = eval_flat_binary_inner::<false>(
+                    graph,
+                    patterns,
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    Some(variables),
+                )?
+                .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]));
                 budget::check(b.rows.len())?;
                 return Ok(project_bindings(b, variables));
             }

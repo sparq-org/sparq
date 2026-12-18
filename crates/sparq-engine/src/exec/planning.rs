@@ -391,7 +391,7 @@ pub(super) fn eval_bgp_dp(
     prepared: &[Prepared],
     pat_filters: &[Option<(usize, ScanCmp)>],
     cfg: crate::dp::DpConfig,
-    plain_select: bool,
+    plain_select: Option<&[Variable]>,
 ) -> Option<Result<Bindings, String>> {
     let n = prepared.len();
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
@@ -425,32 +425,56 @@ pub(super) fn eval_bgp_dp(
     // A variable present in k leaves crosses exactly k - 1 splits of
     // any binary tree. A connected DP tree has n - 1 splits, each sharing
     // at least one variable. Equality rules out every multi-key split.
-    let single_key = plain_select
+    let single_key = plain_select.is_some()
         && var_pats.iter().map(|m| m.count_ones() as usize - 1).sum::<usize>() == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
     let probe_cost = single_key.then(|| bind_probe_cost(graph));
-    // Only reprice interruptible stars driven by a key-only leaf. All
-    // patterns must share that key. Keep Cout for independent subtrees
-    // and whenever two arms could multiply each other's matching rows.
-    let pricing = probe_cost.filter(|_| {
-        budget::active()
-            && !graph.store().has_overlay()
-            && prepared
-                .iter()
-                .any(|p| p.pos_vars.iter().flatten().count() == 1)
-            && var_idx.iter().any(|(key, &k)| {
-                var_pats[k].count_ones() as usize == n
-                    && prepared
-                        .iter()
-                        .filter(|p| !unique_on(graph, p, key))
-                        .count()
-                        <= 1
-            })
+    // Only a star has the same key at every split. Two repeating arms
+    // can multiply each other's matches. Keep Cout and let the generic
+    // final join drop private columns before that product if it fits inline.
+    let star = probe_cost.filter(|_| budget::active()).and_then(|cost| {
+        var_idx
+            .iter()
+            .find_map(|(key, &k)| (var_pats[k].count_ones() as usize == n).then_some((key, cost)))
     });
+    let mut pricing = None;
+    let mut projection = None;
+    if let Some((key, cost)) = star {
+        let repeats = graph.store().has_overlay()
+            || prepared
+                .iter()
+                .filter(|p| !unique_on(graph, p, key))
+                .count()
+                > 1;
+        if repeats {
+            let inline = Row::new().inline_size();
+            projection = plain_select.filter(|vars| {
+                if var_idx.len() <= inline || vars.len() > inline {
+                    return false;
+                }
+                // Keep indexed execution when even a probe per input row
+                // of all other arms looks cheaper than scanning one leaf.
+                let total = prepared
+                    .iter()
+                    .fold(0usize, |sum, p| sum.saturating_add(p.est));
+                !prepared.iter().any(|p| p.prefer_bind(total - p.est, cost))
+                    && var_idx
+                        .keys()
+                        .filter(|v| *v == key || vars.contains(v))
+                        .count()
+                        <= inline
+            });
+        } else if prepared
+            .iter()
+            .any(|p| p.pos_vars.iter().flatten().count() == 1)
+        {
+            pricing = probe_cost;
+        }
+    }
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    let result = if let Some(cost) = probe_cost {
+    let result = if let Some(cost) = probe_cost.filter(|_| projection.is_none()) {
         let result = eval_plain_tree(graph, prepared, &tree, cost);
         #[cfg(test)]
         if let Ok(b) = &result {
@@ -458,10 +482,21 @@ pub(super) fn eval_bgp_dp(
         }
         result
     } else {
-        Ok(eval_join_tree(graph, prepared, &tree, pat_filters))
+        Ok(eval_join_tree(
+            graph,
+            prepared,
+            &tree,
+            pat_filters,
+            projection,
+        ))
     };
     #[cfg(test)]
-    bind_join_run_grouping::DP_PLAN.set(Some(tree));
+    {
+        bind_join_run_grouping::DP_PLAN.set(Some(tree));
+        if let Ok(b) = &result {
+            bind_join_run_grouping::DP_SPILLS.set(b.rows.iter().filter(|r| r.spilled()).count());
+        }
+    }
     Some(result)
 }
 
@@ -629,6 +664,7 @@ pub(super) fn eval_join_tree(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     pat_filters: &[Option<(usize, ScanCmp)>],
+    projection: Option<&[Variable]>,
 ) -> Bindings {
     match tree {
         crate::dp::JoinTree::Leaf(i) => {
@@ -647,9 +683,12 @@ pub(super) fn eval_join_tree(
         crate::dp::JoinTree::Join(l, r) => {
             #[cfg(test)]
             bind_join_run_grouping::observe_dp_join(false);
-            let left = eval_join_tree(graph, prepared, l, pat_filters);
-            let right = eval_join_tree(graph, prepared, r, pat_filters);
-            let result = join_bindings(left, right);
+            let left = eval_join_tree(graph, prepared, l, pat_filters, None);
+            let right = eval_join_tree(graph, prepared, r, pat_filters, None);
+            let result = match projection {
+                Some(vars) => join_projected(left, right, vars),
+                None => join_bindings(left, right),
+            };
             #[cfg(test)]
             bind_join_run_grouping::observe_dp_work(result.rows.len());
             result
