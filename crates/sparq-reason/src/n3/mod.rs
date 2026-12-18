@@ -173,6 +173,10 @@ impl RoundDelta {
         self.many.insert(row);
     }
 
+    fn contains(&self, row: &[Term; 3]) -> bool {
+        self.single.as_deref() == Some(row) || self.many.contains(row)
+    }
+
     fn iter(&self) -> impl Iterator<Item = &SharedFact> {
         self.single.iter().chain(&self.many)
     }
@@ -2347,17 +2351,53 @@ impl<'a> Composition<'a> {
         Ok(())
     }
 
+    /// Publish the final rule's delta directly to the membership set. Its
+    /// inputs are the previous delta and predicate rows, which must stay
+    /// frozen until both seed directions have finished.
+    fn insert_delta(
+        &self,
+        facts: &mut FactIndex,
+        delta: &RoundDelta,
+        next: &mut RoundDelta,
+    ) -> bool {
+        let mut pending = Vec::new();
+        let handled = self.visit(&facts.p, Some(delta), |row, _| {
+            // Only duplicates from earlier rounds were filtered before
+            // insertion. At capacity this distinction affects scan order.
+            if facts.all.len() == facts.all.capacity()
+                && facts.all.contains(&row)
+                && !next.contains(&row)
+            {
+                return;
+            }
+            let row = Rc::new(row);
+            if facts.all.insert(Rc::clone(&row)) {
+                next.push(Rc::clone(&row));
+                pending.push(row);
+            }
+        });
+        if !pending.is_empty() {
+            #[cfg(test)]
+            tests::STREAMED_ROWS.set(tests::STREAMED_ROWS.get() + pending.len());
+            let target = facts.p.entry(self.output.clone()).or_default();
+            for row in pending {
+                target.append(row);
+            }
+        }
+        handled
+    }
+
     /// Visit the same firings as the general join, in premise order even
     /// when the second atom seeds a delta join. With atomic endpoints the
     /// only unification constraint is equality of the shared middle term.
     /// Decline before emitting anything if either relation needs substitution.
     fn visit(
         &self,
-        facts: &FactIndex,
+        predicates: &FxHashMap<Term, PredicateFacts>,
         delta: Option<&RoundDelta>,
         mut emit: impl FnMut([Term; 3], [&[Term; 3]; 2]),
     ) -> bool {
-        let [Some(a), Some(b)] = self.predicates.map(|p| facts.p.get(p)) else {
+        let [Some(a), Some(b)] = self.predicates.map(|p| predicates.get(p)) else {
             return true;
         };
         if a.has_non_atomic_terms || b.has_non_atomic_terms {
@@ -2822,6 +2862,7 @@ fn run_closure_in(
             } else {
                 delta.len().min(facts.all.capacity() - facts.all.len())
             };
+            let mut new_delta = RoundDelta::default();
             for (ri, rule) in rules.iter().enumerate() {
                 if strata
                     .rule_stratum
@@ -2831,6 +2872,20 @@ fn run_closure_in(
                     continue;
                 }
                 let (joins, needs_full) = &rule_meta[ri];
+                // The last rule can insert as it goes when no earlier
+                // candidate is waiting and no proof or generator needs ties.
+                if let Some(DirectJoin::Chain(chain)) = &direct_joins[ri] {
+                    if !naive_round
+                        && !delta.many.is_empty()
+                        && ri + 1 == rules.len()
+                        && produced.is_empty()
+                        && mode == StepMode::None
+                        && !track_generators
+                        && chain.insert_delta(&mut facts, &delta, &mut new_delta)
+                    {
+                        continue;
+                    }
+                }
                 let mut remaining = if *needs_full {
                     0
                 } else {
@@ -2937,7 +2992,7 @@ fn run_closure_in(
                         queue(g, prem);
                     };
                     let handled = match join {
-                        DirectJoin::Chain(chain) => chain.visit(&facts, changes, emit),
+                        DirectJoin::Chain(chain) => chain.visit(&facts.p, changes, emit),
                         DirectJoin::Predicate(plan) => plan.visit(&facts, emit),
                     };
                     if handled {
@@ -3043,7 +3098,6 @@ fn run_closure_in(
                     emit(&b, Some(&sk));
                 }
             }
-            let mut new_delta = RoundDelta::default();
             // Generator marking for the transitivity fast path: among this round's NEW facts on a
             // transitive predicate, those with at least one NON-transitive-rule derivation are
             // generators (a fact may be produced by several rules in one round — OR the flags).
@@ -11120,6 +11174,7 @@ mod tests {
     thread_local! {
         pub(super) static STAGED_IRIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static STREAMED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static CHAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DEFERRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static GENERATOR_MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -11579,14 +11634,17 @@ mod tests {
         for mode in [StepMode::None, StepMode::Conclusions, StepMode::Full] {
             let before = PREDICATE_JOINS.get();
             let deferred = DEFERRED_PROBES.get();
+            let streamed = STREAMED_ROWS.get();
             let steps = CHAIN_STEPS.get();
             let general = run(src, mode, metered);
             assert_eq!(CHAIN_STEPS.get(), steps);
+            assert_eq!(STREAMED_ROWS.get(), streamed);
             assert_eq!(PREDICATE_JOINS.get(), before);
             assert_eq!(DEFERRED_PROBES.get(), deferred);
             assert_eq!(run(src, mode, ClosureLimits::default()), general, "{src}");
             if mode != StepMode::None {
                 assert_eq!(CHAIN_STEPS.get(), steps);
+                assert_eq!(STREAMED_ROWS.get(), streamed);
             }
             if mode == StepMode::Full {
                 assert_eq!(DEFERRED_PROBES.get(), deferred);
@@ -11760,6 +11818,67 @@ mod tests {
     }
 
     #[test]
+    fn final_chain_deduplicates_wide_deltas_in_firing_order() {
+        let check = |doc: &str, expected| {
+            let before = STREAMED_ROWS.get();
+            compare_join_with_metered(doc);
+            assert_eq!(STREAMED_ROWS.get() - before, expected, "{doc}");
+        };
+        let seed = ":s :p :b, :c . :b :q :d . :c :q :e .";
+        for body in ["?x :p ?y . ?y :q ?z", "?y :q ?z . ?x :p ?y"] {
+            let rule = format!("{{ {body} }} => {{ ?x :p ?z }} .");
+            let paths = format!("@prefix : <urn:> . {seed} :d :q :f . :e :q :f .");
+            // The later q edge must see the accepted p row in the index.
+            check(
+                &format!("{paths} {{ :s :p :f }} => {{ :f :q :g }} . {rule}"),
+                1,
+            );
+            for (before, after) in [
+                ("{ ?x :p ?y } <= { ?x :missing ?y } .", ""),
+                (":z :q (:list) .", ""),
+                (":z :p (:list) .", ""),
+                ("{ ?x :p :d } => { ?x :other :y } .", ""),
+                ("{ ?x :t ?y . ?y :t ?z } => { ?x :t ?z } .", ""),
+                ("", "{ ?x :missing ?y } => { ?x :p ?y } ."),
+            ] {
+                check(&format!("{paths} {before} {rule} {after}"), 0);
+            }
+
+            // Fill the global set before the duplicate. An old fact was
+            // filtered before queueing, but a second derivation of a new
+            // fact still went through insertion, which can grow the set.
+            let mut set = FactSet::default();
+            set.reserve(12);
+            for (extra, asserted, fresh) in [
+                (":s :p :f .", 7, 0),
+                ("", 6, 1),
+                (":d :q :g . :e :q :g .", 8, 2),
+            ] {
+                let mut doc = format!("{paths} {extra} {rule}");
+                for i in asserted + 2 + fresh..set.capacity() {
+                    doc.push_str(&format!(" :pad :tag :n{i} ."));
+                }
+                check(&doc, fresh);
+            }
+        }
+
+        // A lone delta continues through the existing scheduler.
+        check(
+            "@prefix : <urn:> . :s :p :a . :a :q :b . :b :q :c, :d .
+             { ?x :p ?y . ?y :q ?z } => { ?x :p ?z } .",
+            0,
+        );
+
+        // Both atoms seed the same pair. The target relation starts empty.
+        check(
+            "@prefix : <urn:> . :a :src :b . :b :src :c .
+             { ?x :src ?y } => { ?x :p ?y } .
+             { ?x :p ?y . ?y :p ?z } => { ?x :out ?z } .",
+            1,
+        );
+    }
+
+    #[test]
     fn composition_matches_general_firings_and_proofs() {
         for (p, q, r) in [
             ("p", "q", "p"),
@@ -11798,7 +11917,7 @@ mod tests {
         let chain = Composition::detect(rule).unwrap();
         let mut facts = FactIndex::from_iter(parsed.facts);
         let mut joined = Vec::new();
-        assert!(chain.visit(&facts, None, |g, _| joined.push(g)));
+        assert!(chain.visit(&facts.p, None, |g, _| joined.push(g)));
         let iri = |name: &str| Term::Iri(format!("http://ex/{name}"));
         assert_eq!(joined, [[iri("a"), iri("r"), iri("c")]]);
 
@@ -11808,7 +11927,7 @@ mod tests {
         let mut delta = RoundDelta::default();
         delta.push(row);
         for changes in [None, Some(&delta)] {
-            assert!(!chain.visit(&facts, changes, |_, _| panic!("partial firing")));
+            assert!(!chain.visit(&facts.p, changes, |_, _| panic!("partial firing")));
         }
         let mixed = format!("{src} :b :seed :d . {{ :b :seed ?v }} => {{ :b :q ( ?v ) }} .");
         let out = reason_n3_terms(&mixed, None).unwrap();
