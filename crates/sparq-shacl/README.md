@@ -8,8 +8,8 @@
 </p>
 
 Opt-in **SHACL Core + SHACL-SPARQL** validation over [`sparq_core::Graph`]s.
-Core checks use dictionary IDs. For multiple IRI targets, `sh:sparql` can use indexes for
-outgoing projections with an optional object test and single-edge `EXISTS` or `NOT EXISTS` filters.
+Core checks use dictionary IDs. For multiple IRI targets, `sh:sparql` can use default graph indexes
+for outgoing projections with an optional object test and single-edge `EXISTS` or `NOT EXISTS` filters.
 Only calls to `sparq-engine` count toward `sparql_constraint_executions()`. Reports include
 `conforms` and result details via `to_turtle()`, `to_ntriples()`, `to_json()` and `to_text()`.
 

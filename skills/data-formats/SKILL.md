@@ -223,6 +223,11 @@ inserts in the store's cached permutation order.
 pub fn load_str(text: &str, format: &str) -> Result<Graph, String>
 pub fn load_str_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String>
 
+// With mmap, read a whole UTF-8 file. Same format aliases and folding of named
+// graphs as load_str. Invalid UTF-8 and RDF return std::io::ErrorKind::InvalidData.
+// On Unix with parallel enabled, large regular files can be read in parallel.
+pub fn load_file(path: impl AsRef<std::path::Path>, format: &str) -> std::io::Result<Graph>
+
 // Dataset load (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs
 // (so `GRAPH ?g {…}` works). Other formats defer to load_str. In-memory only.
 // N-Quads is parallel-chunked (per-graph routing + sharded-dict merge) when the

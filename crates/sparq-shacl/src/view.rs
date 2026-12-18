@@ -20,6 +20,7 @@ pub(crate) const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static OUTGOING_POINT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -344,8 +345,10 @@ impl PredicateCursor<'_> {
     }
 }
 
-/// Keep point scans when there are too few foci to amortize range setup.
-pub(crate) const MIN_RANGE_FOCI: usize = 32;
+/// Keep point scans when there are too few probes to amortize range setup.
+pub(crate) const MIN_RANGE_PROBES: usize = 32;
+/// Bound range and membership materialization relative to the focus set.
+pub(crate) const ROWS_PER_FOCUS: usize = 16;
 
 /// Lazy per-focus-set scans shared by property paths and indexed SELECTs.
 pub(crate) struct PredicateRanges<'g> {
@@ -362,10 +365,10 @@ impl<'g> PredicateRanges<'g> {
     pub(crate) fn new(data: &'g Graph, foci: usize) -> Self {
         // Bound decoding and overlay merges to a small multiple of the
         // number of point probes the scan could replace.
-        let remaining = if foci < MIN_RANGE_FOCI {
+        let remaining = if foci < MIN_RANGE_PROBES {
             0
         } else {
-            foci.saturating_mul(16)
+            foci.saturating_mul(ROWS_PER_FOCUS)
         };
         Self {
             data,
@@ -381,15 +384,34 @@ impl<'g> PredicateRanges<'g> {
         }
         let key = (predicate, forward);
         let mut open = || {
+            if self.remaining == 0 {
+                return None;
+            }
             let pattern = [None, Some(predicate), None];
             let store = self.data.store();
-            if self.remaining == 0 || store.estimate(&pattern) > self.remaining {
+            let count = store.estimate(&pattern);
+            if count > self.remaining {
                 return None;
             }
             let perm = if forward { Perm::Pso } else { Perm::Pos };
-            let rows = store.scan_perm(&pattern, perm)?.rows;
-            // Raw ranges borrow the index. Cap retained decoded or
-            // overlay-merged rows across the entire batch.
+            let rows = match store.scan_perm(&pattern, perm) {
+                Some(scan) => scan.rows,
+                // Compact indexes have POS but no PSO. Restore subject
+                // order once for sparse predicates or when point scans
+                // would repeatedly walk the deletion table.
+                None if forward
+                    && (store.has_overlay() || count <= self.remaining / ROWS_PER_FOCUS) =>
+                {
+                    let mut rows = store.scan_perm(&pattern, Perm::Pos)?.rows.into_owned();
+                    for row in &mut rows {
+                        row.swap(1, 2);
+                    }
+                    rows.sort_unstable();
+                    Cow::Owned(rows)
+                }
+                None => return None,
+            };
+            // Charge decoded, merged or reordered rows to the batch.
             if matches!(rows, Cow::Owned(_)) {
                 self.remaining -= rows.len();
             }
@@ -401,6 +423,13 @@ impl<'g> PredicateRanges<'g> {
         } else {
             self.cursors.entry(key).or_insert_with(open).as_mut()
         }
+    }
+
+    /// Point scans can walk the deletion table per focus. Even a small
+    /// overlay can retain a large table after reinsertion, so require a
+    /// reusable range whenever updates are pending.
+    pub(crate) fn can_probe(&mut self, predicate: Id, forward: bool) -> bool {
+        !self.data.store().has_overlay() || self.cursor(predicate, forward).is_some()
     }
 
     pub(crate) fn neighbors(
@@ -421,6 +450,10 @@ impl<'g> PredicateRanges<'g> {
 // In a point scan both bound positions lead the chosen permutation.
 // The remaining column has the same order as in the predicate cursor.
 fn point_rows(data: &Graph, node: Id, predicate: Id, forward: bool) -> Cow<'_, [[Id; 3]]> {
+    #[cfg(test)]
+    if forward {
+        OUTGOING_POINT_SCANS.with(|n| n.set(n.get() + 1));
+    }
     let pattern = if forward {
         [Some(node), Some(predicate), None]
     } else {
@@ -522,7 +555,7 @@ mod tests {
         for forward in [false, true] {
             let (key, count) = if forward { (a, 2) } else { (b, 1) };
             for budget in [1, 2] {
-                let mut ranges = PredicateRanges::new(&graph, MIN_RANGE_FOCI);
+                let mut ranges = PredicateRanges::new(&graph, MIN_RANGE_PROBES);
                 ranges.remaining = budget;
                 for _ in 0..2 {
                     assert_eq!(ranges.neighbors(key, p, forward).len(), count);
@@ -589,7 +622,7 @@ mod tests {
                         .or_else(|| ranges.cursors.get(&key));
                     assert_eq!(
                         cached.is_some_and(Option::is_some),
-                        enabled && (!forward || has_pso)
+                        enabled && (!forward || has_pso || graph.store().has_overlay())
                     );
                 }
             }
