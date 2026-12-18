@@ -132,18 +132,24 @@ fn estimate_flat(
                 let mut total = 0.0;
                 for &id in ids {
                     let bound = prepare_bgp_seeded(graph, patterns, &[(plan.var, id)])?;
-                    total += binary_cardinalities(graph, &bound).0;
+                    total += binary_cardinalities(graph, &bound, |_| {}).0;
                 }
                 return Ok(total);
             }
         }
     }
-    Ok(binary_cardinalities(graph, &prepared).0)
+    Ok(binary_cardinalities(graph, &prepared, |_| {}).0)
 }
 
 /// Estimated final and largest materialized relation sizes in the greedy binary plan.
+/// Report indexed probe steps separately: a large estimated output need not
+/// imply a full scan of the corresponding input.
 #[cfg(any(feature = "explain-json", feature = "value-join"))]
-pub(super) fn binary_cardinalities(graph: &Graph, prepared: &[Prepared]) -> (f64, f64) {
+pub(super) fn binary_cardinalities(
+    graph: &Graph,
+    prepared: &[Prepared],
+    mut on_probe: impl FnMut(usize),
+) -> (f64, f64) {
     let mut cs_ctx = CsCtx::new(prepared);
     let seed = goo_seed(prepared);
     let mut cur_card = prepared[seed].est as f64;
@@ -162,7 +168,9 @@ pub(super) fn binary_cardinalities(graph: &Graph, prepared: &[Prepared]) -> (f64
             && p.prefer_bind(cur_card.ceil() as usize)
             && distinct_pattern_vars(&p.pos_vars)
             && p.pos_vars.iter().flatten().filter(|v| var_ndv.contains_key(*v)).count() == 1;
-        if !probe {
+        if probe {
+            on_probe(i);
+        } else {
             peak = peak.max(p.est as f64);
         }
         cur_card = new_card;
