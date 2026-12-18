@@ -429,63 +429,39 @@ pub(super) fn eval_bgp_dp(
         && var_pats.iter().map(|m| m.count_ones() as usize - 1).sum::<usize>() == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let probe_cost = single_key.then(|| bind_probe_cost(graph));
-    // Only a star has the same key at every split. Two repeating arms
-    // can multiply each other's matches. Keep Cout and let the generic
-    // final join drop private columns before that product if it fits inline.
-    let star = probe_cost.filter(|_| budget::active()).and_then(|cost| {
-        var_idx
-            .iter()
-            .find_map(|(key, &k)| (var_pats[k].count_ones() as usize == n).then_some((key, cost)))
-    });
+    let mut probe_cost = single_key.then(|| bind_probe_cost(graph));
     let mut pricing = None;
-    let mut projection = match output {
-        BgpOutput::General(vars) => vars,
-        // Before indexed execution under deadlines, these groups went
-        // through eval_project_input. Preserve its generic join projection.
-        #[cfg(not(feature = "yannakakis"))]
-        BgpOutput::PlainSelect(vars)
-            if !single_key && budget::active() && vars.len() <= Row::new().inline_size() =>
-        {
-            Some(vars)
-        }
-        BgpOutput::PlainSelect(_) => None,
-    };
-    if let (Some((key, cost)), BgpOutput::PlainSelect(vars)) = (star, output) {
-        let repeats = graph.store().has_overlay()
+    if let (true, BgpOutput::PlainSelect(vars)) = (single_key && budget::active(), &output) {
+        // A subtree is unique on its boundary key if every leaf is unique
+        // on all its join keys. With at most one exception, each split has
+        // a functional side, even when successive joins use different keys.
+        let may_multiply = graph.store().has_overlay()
             || prepared
                 .iter()
-                .filter(|p| !unique_on(graph, p, key))
-                .count()
-                > 1;
-        if repeats {
-            let inline = Row::new().inline_size();
-            if var_idx.len() > inline && vars.len() <= inline {
-                // Keep indexed execution when even a probe per input row
-                // of all other arms looks cheaper than scanning one leaf.
-                let total = prepared
-                    .iter()
-                    .fold(0usize, |sum, p| sum.saturating_add(p.est));
-                if !prepared.iter().any(|p| p.prefer_bind(total - p.est, cost))
-                    && var_idx
-                        .keys()
-                        .filter(|v| *v == key || vars.contains(v))
-                        .count()
-                        <= inline
-                {
-                    projection = Some(vars);
-                }
-            }
-        } else if prepared
-            .iter()
-            .any(|p| p.pos_vars.iter().flatten().count() == 1)
+                .filter(|p| {
+                    p.pos_vars
+                        .iter()
+                        .flatten()
+                        .any(|v| var_pats[var_idx[v]].count_ones() > 1 && !unique_on(graph, p, v))
+                })
+                .nth(1)
+                .is_some();
+        if may_multiply && var_idx.keys().any(|v| !vars.contains(v)) {
+            // Keep the generic planner's projection before a product.
+            probe_cost = None;
+        } else if !may_multiply
+            && var_pats.iter().any(|m| m.count_ones() as usize == n)
+            && prepared
+                .iter()
+                .any(|p| p.pos_vars.iter().flatten().count() == 1)
         {
+            // Only a star has the same key at every split.
             pricing = probe_cost;
         }
     }
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    let result = if let Some(cost) = probe_cost.filter(|_| projection.is_none()) {
+    let result = if let Some(cost) = probe_cost {
         let result = eval_plain_tree(graph, prepared, &tree, cost);
         #[cfg(test)]
         if let Ok(b) = &result {
@@ -493,6 +469,18 @@ pub(super) fn eval_bgp_dp(
         }
         result
     } else {
+        let projection = match output {
+            BgpOutput::General(vars) => vars,
+            // Restore the generic root projection for interruptible SELECT.
+            BgpOutput::PlainSelect(vars)
+                if budget::active()
+                    && (single_key || !cfg!(feature = "yannakakis"))
+                    && vars.len() <= Row::new().inline_size() =>
+            {
+                Some(vars)
+            }
+            BgpOutput::PlainSelect(_) => None,
+        };
         Ok(eval_join_tree(
             graph,
             prepared,

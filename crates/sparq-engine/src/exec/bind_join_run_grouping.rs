@@ -917,7 +917,7 @@ fn dp_skew_work_is_bounded_by_generic_plan() {
             );
             let g = Graph::load_str(&ttl, "turtle").unwrap();
             for g in [g.fork(), g.into_compressed()] {
-                let rows = check_cout_plan(&g, &text);
+                let rows = check_cout_plan(&g, &text, false);
                 assert!(!rows.is_empty());
             }
         }
@@ -967,7 +967,7 @@ fn dp_merge_charges_completed_groups_at_the_next_boundary() {
 #[test]
 fn dp_checks_the_completed_driver_before_starting_probes() {
     let g = query_graph();
-    let q = "PREFIX ex: <http://ex/> SELECT ?k WHERE { ?k ex:seed 31 . ?k ex:payload ?x, ?y }";
+    let q = "PREFIX ex: <http://ex/> SELECT * WHERE { ?k ex:seed 31 . ?k ex:payload ?x, ?y }";
     take_observed();
     let err = cancel_at(1..2, |b| crate::query_with_budget(&g, q, b)).unwrap_err();
     assert_eq!(err, "query budget exceeded (cancelled)");
@@ -1000,7 +1000,7 @@ fn dp_skewed_star_keeps_the_original_plan_for_a_missing_key() {
         .unwrap(),
     );
     for g in [g.fork(), g.into_compressed()] {
-        assert_eq!(check_cout_plan(&g, q), expected);
+        assert_eq!(check_cout_plan(&g, q, true), expected);
     }
 }
 
@@ -1028,7 +1028,7 @@ fn dp_skewed_chain_keeps_the_original_splits_after_updates() {
             }
             let expected = crate::without_dp_planner(|| query_bag(crate::query(&g, q).unwrap()));
             assert_eq!(expected.len(), if updated { 164 } else { 4 });
-            assert_eq!(check_cout_plan(&g, q), expected);
+            assert_eq!(check_cout_plan(&g, q, false), expected);
         }
     }
 }
@@ -1044,20 +1044,20 @@ fn dp_single_driver_preserves_all_projected_duplicates() {
         ttl.push_str(&format!(":b{i} :link :hot . :a{i} :other :cold .\n"));
     }
     let mut g = Graph::load_str_compressed(&ttl, "turtle").unwrap();
-    assert!(check_cout_plan(&g, q).is_empty());
+    assert!(check_cout_plan(&g, q, false).is_empty());
     g.apply_delta_nquads(
         "<urn:hit> <urn:other> <urn:hot> .",
         "<urn:b0> <urn:link> <urn:hot> .",
     )
     .unwrap();
-    assert_eq!(check_cout_plan(&g, q).len(), 2047);
+    assert_eq!(check_cout_plan(&g, q, false).len(), 2047);
 }
 
 // A working-set limit uses the original Cout planner and generic executor.
 // Compare the actual splits, all intermediate row counts (including any
 // speculative visits), and the complete projected bag with both budget modes.
 #[cfg(feature = "dp-planner")]
-fn check_cout_plan(g: &Graph, q: &str) -> Vec<String> {
+fn check_cout_plan(g: &Graph, q: &str, interruptible_indexed: bool) -> Vec<String> {
     let run = |budget: &crate::QueryBudget| {
         DP_WORK.take();
         DP_JOINS.take();
@@ -1072,13 +1072,20 @@ fn check_cout_plan(g: &Graph, q: &str) -> Vec<String> {
     });
     assert_eq!(indexed, 0);
     assert!(joins > 0);
-    for b in [
-        crate::QueryBudget::unlimited(),
-        crate::QueryBudget::cancelled_by(Arc::default()),
+    for (b, indexed) in [
+        (crate::QueryBudget::unlimited(), true),
+        (
+            crate::QueryBudget::cancelled_by(Arc::default()),
+            interruptible_indexed,
+        ),
     ] {
         let (got, tree, actual, dispatch) = run(&b);
         assert_eq!(got, expected);
-        assert_eq!(dispatch, (joins, 0));
+        assert_eq!(
+            dispatch,
+            if indexed { (joins, 0) } else { (0, joins) },
+            "{q}"
+        );
         assert_eq!(tree, plan, "{q}");
         assert_eq!(actual, work, "{q}");
     }
@@ -1114,8 +1121,8 @@ fn check_catalogue(store: &str, brand: &str, rows: usize) {
         let q = format!(
             "PREFIX : <urn:> SELECT ?s ?item WHERE {{ {store} . ?s :stocks ?item . {brand} }}"
         );
-        assert_eq!(check_cout_plan(&g, &q).len(), rows);
-        assert_eq!(check_cout_plan(&g.into_compressed(), &q).len(), rows);
+        assert_eq!(check_cout_plan(&g, &q, false).len(), rows);
+        assert_eq!(check_cout_plan(&g.into_compressed(), &q, false).len(), rows);
     }
 }
 
@@ -1152,7 +1159,7 @@ fn dp_store_properties_leave_the_brand_subtree_independent() {
     let q = "PREFIX : <urn:> SELECT ?s ?item WHERE {
         ?s :tag ?t ; :contact ?c ; :stocks ?item . ?item :brand :b15
     }";
-    assert_eq!(check_cout_plan(&g, q).len(), 500 * 5 * 2 * 2);
+    assert_eq!(check_cout_plan(&g, q, false).len(), 500 * 5 * 2 * 2);
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1176,7 +1183,7 @@ fn check_compressed_offers(tagged: usize, offers: usize, others: usize, extra_pr
         ttl.push_str(&format!(":other{i} :price 0 .\n"));
     }
     let g = Graph::load_str_compressed(&ttl, "turtle").unwrap();
-    assert_eq!(check_cout_plan(&g, q).len(), tagged * 2 * (offers - 1));
+    assert_eq!(check_cout_plan(&g, q, false).len(), tagged * 2 * (offers - 1));
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1222,7 +1229,7 @@ fn dp_selective_chain_preserves_the_plan_after_updates() {
                 "?item :sku 'sku0' . ?s :stocks ?item . ?s :name 'Big'",
             ] {
                 let q = format!("PREFIX : <urn:> SELECT ?s ?item WHERE {{ {body} }}");
-                assert_eq!(check_cout_plan(&g, &q).len(), rows);
+                assert_eq!(check_cout_plan(&g, &q, true).len(), rows);
             }
         }
     }
@@ -1253,7 +1260,7 @@ fn dp_variable_predicate_keeps_all_predicates() {
                     "PREFIX : <urn:> SELECT ?item ?p WHERE {{
                         ?s :name 'Big' . {edge} . ?item :tag ?tag }}"
                 );
-                assert_eq!(check_cout_plan(&g, &q).len(), rows);
+                assert_eq!(check_cout_plan(&g, &q, false).len(), rows);
             }
         }
     }
@@ -1327,7 +1334,7 @@ fn dp_short_driver_keeps_the_skewed_join_order() {
                 let expected =
                     crate::without_dp_planner(|| query_bag(crate::query(&g, &q).unwrap()));
                 assert_eq!(expected.len(), rows);
-                assert_eq!(check_cout_plan(&g, &q), expected);
+                assert_eq!(check_cout_plan(&g, &q, false), expected);
             }
         }
     }
@@ -1358,21 +1365,23 @@ fn dp_skewed_star_preserves_matching_duplicates_after_updates() {
             }
             let expected = crate::without_dp_planner(|| query_bag(crate::query(&g, q).unwrap()));
             assert_eq!(expected.len(), 80 * 80);
-            assert_eq!(check_cout_plan(&g, q), expected);
+            assert_eq!(check_cout_plan(&g, q, false), expected);
         }
     }
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 #[test]
-fn dp_wide_star_keeps_the_final_product_inline() {
+fn dp_projected_joins_keep_the_final_product_inline() {
     use crate::QueryBudget;
     use std::time::{Duration, Instant};
 
     let g = Graph::load_str(
         "@prefix : <urn:> .
          :a :likedBy :u, :v, :w ; :tag :x, :y ; :year 2001 ; :title 'A' ; :author :p .
-         :b :likedBy :u, :v ; :tag :x, :z ; :year 2002 ; :title 'B' ; :author :q .",
+         :b :likedBy :u, :v ; :tag :x, :z ; :year 2002 ; :title 'B' ; :author :q .
+         :p :name 'P' . :q :name 'Q' .
+         :x :about :p . :y :about :q . :z :about :q .",
         "turtle",
     )
     .unwrap();
@@ -1381,17 +1390,26 @@ fn dp_wide_star_keeps_the_final_product_inline() {
         ..Default::default()
     };
     for g in [g.fork(), g.into_compressed()] {
-        for (vars, extra, joins, narrow) in [
-            ("?a", "", 3, true),
-            ("?user ?tag", "; :author ?who", 4, true),
-            ("?a ?title ?tag ?user", "", 3, true),
-            ("?missing ?title ?tag ?user", "", 3, true),
-            // The hidden join key must still fit beside the visible columns.
-            ("?year ?title ?tag ?user", "", 3, false),
+        let star = "; :year ?year ; :title ?title";
+        for (vars, tail, joins, spills) in [
+            ("?name", "; :author ?w . ?w :name ?name", 3, 0),
+            ("?name", ". ?tag :about ?w . ?w :name ?name", 3, 0),
+            ("?a", star, 3, 0),
+            (
+                "?user ?tag",
+                "; :year ?year ; :title ?title ; :author ?who",
+                4,
+                0,
+            ),
+            ("?a ?title ?tag ?user", star, 3, 0),
+            ("?missing ?title ?tag ?user", star, 3, 0),
+            // The hidden join key still needs a slot alongside the visible columns.
+            ("?year ?title ?tag ?user", star, 3, 10),
+            ("*", star, 3, 10),
         ] {
             let q = format!(
                 "PREFIX : <urn:> SELECT {vars} WHERE {{
-                    ?a :likedBy ?user ; :tag ?tag ; :year ?year ; :title ?title {extra} }}"
+                    ?a :likedBy ?user ; :tag ?tag {tail} }}"
             );
             let run = |budget: &QueryBudget, spills, dispatch| {
                 DP_JOINS.take();
@@ -1411,12 +1429,8 @@ fn dp_wide_star_keeps_the_final_product_inline() {
             let expected = run(&capped, 10, (0, joins));
             assert_eq!(run(&QueryBudget::unlimited(), 10, (joins, 0)), expected);
             for b in [&deadline, &QueryBudget::cancelled_by(Arc::default())] {
-                let got = if narrow {
-                    run(b, 0, (0, joins))
-                } else {
-                    run(b, 10, (joins, 0))
-                };
-                assert_eq!(got, expected);
+                let dispatch = if vars == "*" { (joins, 0) } else { (0, joins) };
+                assert_eq!(run(b, spills, dispatch), expected);
             }
         }
     }
@@ -1424,7 +1438,7 @@ fn dp_wide_star_keeps_the_final_product_inline() {
 
 #[cfg(feature = "dp-planner")]
 #[test]
-fn dp_wide_star_probes_a_dominant_leaf() {
+fn dp_projected_product_declines_even_with_a_dominant_leaf() {
     let mut ttl = String::from("@prefix : <urn:> . :s :p 1, 2 ; :q 3, 4 ; :r 5 ; :t 6 .\n");
     for i in 0..1024 {
         ttl.push_str(&format!(":other{i} :p {i} .\n"));
@@ -1432,9 +1446,9 @@ fn dp_wide_star_probes_a_dominant_leaf() {
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let q = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?p ; :q ?q ; :r ?r ; :t ?t }";
     take_observed();
-    assert_eq!(check_cout_plan(&g, q).len(), 4);
-    // Both unrestricted and interruptible executions probe just the surviving key.
-    assert_eq!(take_observed().1, 2);
+    assert_eq!(check_cout_plan(&g, q, false).len(), 4);
+    // Only the unrestricted execution probes the surviving key.
+    assert_eq!(take_observed().1, 1);
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1461,7 +1475,7 @@ fn dp_drives_a_wide_star_from_the_selective_key() {
         let got = query_bag(crate::query_with_budget(&g, &q, &budget).unwrap());
         assert_eq!(take_observed().1, 3, "{body}");
         assert_eq!(got, expected);
-        assert_eq!(check_cout_plan(&repeated, &q).len(), 4);
+        assert_eq!(check_cout_plan(&repeated, &q, false).len(), 4);
     }
 }
 
@@ -1477,15 +1491,23 @@ fn dp_interruptible_select_matches_generic_bags() {
         ..Default::default()
     };
     for g in [g.fork(), g.into_compressed()] {
-        for (body, rows) in [
-            ("?k ex:seed ?v . ?k ex:payload ?x, ?y", 128),
+        for (vars, body, rows) in [
+            ("*", "?k ex:seed ?v . ?k ex:payload ?x, ?y", 128),
             (
+                "*",
                 "?k ex:payload ?x . ?other ex:payload ?x . ?k ex:seed ?v",
                 64,
             ),
-            ("?k ex:payload ?x . ?k ex:seed 99 . ?k ex:payload ?y", 0),
+            // Each payload has one owner. Only the middle leaf can
+            // repeat a join key, so hiding ?other still permits probes.
+            (
+                "?k ?x",
+                "?k ex:payload ?x . ?other ex:payload ?x . ?k ex:seed 31",
+                2,
+            ),
+            ("*", "?k ex:payload ?x . ?k ex:seed 99 . ?k ex:payload ?y", 0),
         ] {
-            let q = format!("PREFIX ex: <http://ex/> SELECT ?k ?x WHERE {{ {body} }}");
+            let q = format!("PREFIX ex: <http://ex/> SELECT {vars} WHERE {{ {body} }}");
             let run = |b: &QueryBudget, joins| {
                 DP_JOINS.take();
                 let bag = query_bag(crate::query_with_budget(&g, &q, b).unwrap());
