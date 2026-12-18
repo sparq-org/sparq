@@ -47,10 +47,9 @@ export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
 
 type JsonRow = Record<string, SparqlJsonTerm>;
 
-function compactTerm(type: SparqlJsonTerm['type'], value: string, datatype?: string): SparqlJsonTerm {
-  const term: SparqlJsonTerm = { type, value: detached(value) };
-  if (datatype !== undefined) term.datatype = datatype;
-  return term;
+function compactTerm(type: SparqlJsonTerm['type'], rawValue: string, datatype?: string): SparqlJsonTerm {
+  const value = detached(rawValue);
+  return datatype === undefined ? { type, value } : { type, value, datatype };
 }
 
 interface CompactField {
@@ -93,8 +92,9 @@ function appendMatchedRows(values: RegExpExecArray, layout: CompactField[], rows
  * language tags and other layouts go through JSON.parse from the start of that row.
  */
 function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | undefined {
-  // Leave oversized batches to JSON.parse.
+  // Wrapping a large chunk in array brackets can exceed the string length limit.
   const maxBatch = 128 * 1024;
+  if (buf.length > maxBatch) return undefined;
   // Accept only unescaped JSON strings, excluding raw control characters.
   const field = /"([^"\\\x00-\x1f]*)":\{"type":"(uri|bnode|literal)","value":"([^"\\\x00-\x1f]*)"(?:,"datatype":"([^"\\\x00-\x1f]*)")?\}/y;
   const value = /([^"\\\x00-\x1f]*)"/y;
@@ -102,7 +102,7 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
   const layout: CompactField[] = [];
   let repeated: RegExp | undefined;
   const rows: JsonRow[] = [];
-  batch: while (buf.length <= maxBatch && buf[start] === '{') {
+  batch: while (buf[start] === '{') {
     const row: JsonRow = {};
     let i = start + 1;
     let matching = true;

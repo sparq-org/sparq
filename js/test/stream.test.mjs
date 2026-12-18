@@ -574,6 +574,25 @@ test('SparqlJsonRowsParser decodes complete batches and falls back on split rows
   }
 });
 
+for (const [kind, accessor] of [['getter', { get() {} }], ['setter', { set() {} }]]) {
+  test(`SELECT preserves a typed literal with an inherited datatype ${kind}`, async (t) => {
+    const store = await SparqStore.fromString('', 'turtle');
+    t.after(() => store.free());
+    const query = 'SELECT ?x WHERE { VALUES ?x { 42 } }';
+    const json = store.queryJson(query);
+    const expected = JSON.parse(json).results.bindings;
+    const original = Object.getOwnPropertyDescriptor(Object.prototype, 'datatype');
+    try {
+      Object.defineProperty(Object.prototype, 'datatype', { configurable: true, ...accessor });
+      assert.equal(store.query(query)[0].get('x').datatype.value, 'http://www.w3.org/2001/XMLSchema#integer');
+      assert.deepEqual(new SparqlJsonRowsParser().push(json), expected);
+    } finally {
+      if (original) Object.defineProperty(Object.prototype, 'datatype', original);
+      else delete Object.prototype.datatype;
+    }
+  });
+}
+
 test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON shapes', (t) => {
   const head = '{"head":{"vars":["s","o"]},"results":{"bindings":[';
   const iri = { type: 'uri', value: 'urn:名前' };
@@ -609,9 +628,11 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
   const duplicate = `{"s":${JSON.stringify(iri)},"s":${JSON.stringify(plain)}}`;
   assert.deepEqual(parser.push(`,${duplicate}`), [{ s: plain }]);
   const large = { s: { type: 'literal', value: 'x'.repeat(256 * 1024) } };
+  const largeJson = JSON.stringify(large);
   const prior = parse.mock.callCount();
-  assert.deepEqual(parser.push(`,${JSON.stringify(large)}`), [large]);
+  assert.deepEqual(parser.push(`,${largeJson}`), [large]);
   assert.equal(parse.mock.callCount(), prior + 1, 'avoid retaining oversized chunks in short captures');
+  assert.equal(parse.mock.calls[prior].arguments[0].length, largeJson.length, 'parse the row without adding array brackets');
 
   const before = parse.mock.callCount();
   assert.deepEqual(parser.push(`,${simple}]}}`), rows);
