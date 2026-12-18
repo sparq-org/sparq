@@ -816,6 +816,21 @@ pub fn with_view<T>(v: &DatasetView, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether the current scope applies a dataset view's empty default graph.
+/// This follows [`with_view`] on the calling thread and returns false in a
+/// named `GRAPH` scope. It does not inspect the store's contents.
+///
+/// ```
+/// use sparq_engine::{DatasetView, DefaultGraphMode, view_empties_default_graph, with_view};
+/// let data = sparq_core::Graph::new();
+/// let view = DatasetView { base: &data, named: Default::default(), default: DefaultGraphMode::Empty };
+/// assert!(with_view(&view, view_empties_default_graph));
+/// assert!(!view_empties_default_graph());
+/// ```
+pub fn view_empties_default_graph() -> bool {
+    exec::view::default_is_empty()
+}
+
 /// [`query`] restricted to a [`DatasetView`]: `GRAPH` only sees the view's
 /// named graphs and the default graph follows the view's mode.
 pub fn query_view(v: &DatasetView, sparql: &str) -> Result<QueryResult, String> {

@@ -384,7 +384,9 @@ and a sole `sh:sparql` constraint, a plain projection over `$this <p> ?object`
 can read the graph index directly. A second triple `?object <q> <constant>`
 can test membership with fixed IRIs. The same solution mapping handles
 messages, paths, failures and repeated results, even when the projection
-omits the object. This applies to the default graph without a dataset clause.
+omits the object. Direct scans require the store's default graph and no
+dataset clause. The validator can choose a batched engine query for selective
+joins or when pending updates make repeated point scans expensive.
 
 Other eligible queries use a multi-row `VALUES ?this` table and group solutions
 by focus. The validator uses individual queries for unbatchable cases such as
