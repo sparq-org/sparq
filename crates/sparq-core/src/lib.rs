@@ -77,9 +77,9 @@ use temporal::Temporal;
 
 /// Per-chunk parse output: a partial dictionary + that chunk's local-id triples, one
 /// element per parallel chunk (the parallelizable half of ingest, merged downstream).
-// Used only by `parse_block` (`#[cfg(feature = "parallel")]`); match that gating
-// so neither the default non-parallel build nor the no-default-features (wasm) build flags
-// the alias as dead code under the `-D warnings` clippy gate.
+//
+// Match the gating of the parallel parsers and merge helpers so builds
+// without the feature avoid an unused type alias.
 #[cfg(feature = "parallel")]
 type ChunkPartials = Vec<(Dict, Vec<[Id; 3]>)>;
 // sq-dvyi: JSON-LD parser is OPT-IN behind the `jsonld` feature so the
@@ -2054,7 +2054,7 @@ impl Graph {
                 if sharded {
                     // Propagate a malformed-triple-term error (the streaming sharded
                     // path is not triple-term-guarded) instead of panicking.
-                    sharded_extend(&mut sd, &partials, &mut all)?;
+                    sharded_extend(&mut sd, partials, &mut all)?;
                 } else {
                     for (pd, pt) in partials {
                         let remap = global.merge_remap(&pd);
@@ -9527,10 +9527,7 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     // referencing an unpopulated slot. `parse_block` produces well-formed partials (children
     // precede their parent triple in arena order), so an error here is an internal invariant
     // breach, not recoverable input. Surface it loudly.
-    sharded_extend(&mut sd, &partials, &mut all).expect("sharded merge: well-formed partials must not error");
-    // All triples now use shard IDs. Free the per-chunk dictionaries and
-    // triples before allocating the final dictionary and permutation indexes.
-    drop(partials);
+    sharded_extend(&mut sd, partials, &mut all).expect("sharded merge: well-formed partials must not error");
     finish_sharded(sd, all)
 }
 
@@ -9613,24 +9610,45 @@ fn compress_perm_file_in_place(path: &std::path::Path) -> Result<(), String> {
 
 /// Interns a parsed block's partial dicts into the sharded dict and appends the block's
 /// triples (remapped to TEMPORARY sharded ids, inline ids passing through) to `all` — the
-/// parallel-merge step shared by the in-memory N-Triples loaders. The remap gather runs
-/// in parallel (indexed `par_extend`, deterministic order).
+/// parallel-merge step shared by the in-memory N-Triples loaders.
 // Returns `Err` (propagated, not panicking) when a partial carries a malformed
 // triple term — see `ShardedDict::intern_partials`.
 #[cfg(feature = "parallel")]
 fn sharded_extend(
     sd: &mut dict::ShardedDict,
-    partials: &[(Dict, Vec<[Id; 3]>)],
+    partials: ChunkPartials,
     all: &mut Vec<[Id; 3]>,
 ) -> Result<(), String> {
-    use rayon::prelude::*;
-    let remaps = sd.intern_partials(partials)?;
-    for (pidx, (_, ptriples)) in partials.iter().enumerate() {
-        let rm = &remaps[pidx];
-        let map = |id: Id| if id >= dict::INLINE_BASE { id } else { rm[id as usize] };
-        all.par_extend(ptriples.par_iter().map(|&[s, p, o]| [map(s), map(p), map(o)]));
+    let remaps = sd.intern_partials(&partials)?;
+    for rows in remap_chunks(partials, remaps) {
+        all.extend_from_slice(&rows);
     }
     Ok(())
+}
+
+/// Release the dictionaries on the remap workers and keep both the chunk list
+/// and its row buffers in place. Consuming that list in order preserves the
+/// in-memory append order and the external builder's spill boundaries.
+#[cfg(feature = "parallel")]
+fn remap_chunks(
+    mut partials: ChunkPartials,
+    remaps: Vec<Vec<Id>>,
+) -> impl Iterator<Item = Vec<[Id; 3]>> {
+    use rayon::prelude::*;
+    partials
+        .par_iter_mut()
+        .zip_eq(&remaps)
+        .for_each(|((dict, rows), remap)| {
+            *dict = Dict::new();
+            for row in rows {
+                for id in row {
+                    if *id < dict::INLINE_BASE {
+                        *id = remap[*id as usize];
+                    }
+                }
+            }
+        });
+    partials.into_iter().map(|(_, rows)| rows)
 }
 
 /// Consolidates the sharded dict into one `Dict` (parallel arena move + parallel-hash
@@ -10029,6 +10047,14 @@ impl TurtleChunks<'_> {
         self.bodies.len()
     }
 
+    fn parse(&self, index: usize) -> Result<(Dict, Vec<[Id; 3]>), String> {
+        // All partial dictionaries live through routing. Start smaller than the
+        // serial dictionary and count only statements, excluding replayed directives.
+        let body = self.bodies[index].1;
+        let mut dict = Dict::with_capacity(estimate_turtle_triples(body.len()) / 4);
+        parse_turtle_chunk(&self.input(index), &mut dict).map(|rows| (dict, rows))
+    }
+
     /// Assemble only on the worker about to parse this chunk.
     fn input(&self, index: usize) -> std::borrow::Cow<'_, [u8]> {
         let (end, body) = self.bodies[index];
@@ -10161,14 +10187,8 @@ fn parse_turtle_chunked(
         Some(c) if c.len() > 1 => c,
         _ => return serial(),
     };
-    type Partials = Vec<(Dict, Vec<[Id; 3]>)>;
-    let partials: Result<Partials, String> = (0..chunks.len())
-        .into_par_iter()
-        .map(|i| {
-            let mut dict = Dict::new();
-            parse_turtle_chunk(&chunks.input(i), &mut dict).map(|t| (dict, t))
-        })
-        .collect();
+    let partials: Result<ChunkPartials, String> =
+        (0..chunks.len()).into_par_iter().map(|i| chunks.parse(i)).collect();
     drop(chunks);
     let partials = match partials {
         Ok(p) => p,
@@ -10567,18 +10587,13 @@ fn build_external_ntriples_sharded<R: std::io::Read + Send>(
     // (review 1357) Cache timing-enabled once; copied into the merge/remap stages.
     let timing = build_timing::enabled();
     let (tx, rx) = sync_channel::<Vec<u8>>(3);
-    type Partials = Vec<(Dict, Vec<[Id; 3]>)>;
-    let (ptx, prx) = sync_channel::<Partials>(2);
+    let (ptx, prx) = sync_channel::<ChunkPartials>(2);
 
     std::thread::scope(|scope| -> Result<(), String> {
         // Stage 1 — decompress (identical to the non-sharded pipeline).
         let producer =
             scope.spawn(move || read_line_blocks(reader, BLOCK, |block| tx.send(block).is_ok()));
         // Stage 2 — parse (identical).
-        // (sq-t3rt) The sharded consolidation now handles RDF 1.2 triple terms
-        // (`ShardedDict::intern_partials` interns them structurally into a dedicated triple
-        // shard), so no rejection here — unlike the dict-spill path (sq-jvbr), which still
-        // cannot and keeps `reject_triple_terms_in_external_build`.
         let parser = scope.spawn(move || -> Result<(), String> {
             for block in rx {
                 if block.is_empty() {
@@ -10591,24 +10606,13 @@ fn build_external_ntriples_sharded<R: std::io::Read + Send>(
             }
             Ok(())
         });
-        // Stage 4 — triple REMAP + spill on its own thread, so it runs CONCURRENTLY with
-        // stage 3's interning of the next batch (they were one serial stage — the measured
-        // ~200 s/1 B "dict bucket"; now the critical path is max(intern, remap), not the
-        // sum). The remap gather itself is rayon-parallel (indexed map into a scratch that
-        // is appended at exact `chunk` boundaries, so the run files — and every downstream
-        // byte — stay identical to the old serial loop's).
-        type Batch = (Vec<(Dict, Vec<[Id; 3]>)>, Vec<Vec<Id>>);
-        let (rtx, rrx) = sync_channel::<Batch>(1);
+        // Remap and spill this batch while stage 3 interns the next one.
+        let (rtx, rrx) = sync_channel::<(ChunkPartials, Vec<Vec<Id>>)>(1);
         let remapper = scope.spawn(move || -> Result<(), String> {
-            use rayon::prelude::*;
-            let mut scratch: Vec<[Id; 3]> = Vec::new();
             for (partials, remaps) in rrx {
                 let t_remap = build_timing::start(timing);
-                for (pidx, (_, ptriples)) in partials.iter().enumerate() {
-                    let rm = &remaps[pidx];
-                    let map = |id: Id| if id >= dict::INLINE_BASE { id } else { rm[id as usize] };
-                    ptriples.par_iter().map(|&[s, p, o]| [map(s), map(p), map(o)]).collect_into_vec(&mut scratch);
-                    let mut rest: &[[Id; 3]] = &scratch;
+                for rows in remap_chunks(partials, remaps) {
+                    let mut rest = rows.as_slice();
                     while !rest.is_empty() {
                         let take = (chunk - buf.len()).min(rest.len());
                         buf.extend_from_slice(&rest[..take]);
@@ -11520,6 +11524,34 @@ mod tests {
             assert!(actual.next().is_none());
             assert_turtle_matches_serial(bytes, target);
         }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_dict_reservation_counts_only_body_bytes() {
+        let directive = b"@prefix ex: <urn:ex:> .\n";
+        let row = b"ex:s ex:p ex:o .\n";
+        let repeated = row.repeat(512);
+        let chunks = TurtleChunks {
+            directives: directive.repeat(512),
+            bodies: vec![
+                (directive.len(), row),
+                (directive.len(), &repeated),
+                (directive.len() * 512, &repeated),
+            ],
+        };
+        let (small, one) = chunks.parse(0).unwrap();
+        let (large, rows) = chunks.parse(1).unwrap();
+        let (replayed, again) = chunks.parse(2).unwrap();
+        assert_eq!(one, [[1, 2, 3]]);
+        assert_eq!(rows, one.repeat(512));
+        assert_eq!(again, rows);
+        for id in 1..=3 {
+            assert_eq!(small.term(id), large.term(id));
+            assert_eq!(small.term(id), replayed.term(id));
+        }
+        assert!(large.heap_bytes() > small.heap_bytes());
+        assert_eq!(large.heap_bytes(), replayed.heap_bytes());
     }
 
     #[cfg(feature = "parallel")]
@@ -14296,6 +14328,26 @@ mod tests {
             v
         };
         assert_eq!(dump(&par), dump(&seq));
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn remap_chunks_reuses_buffers_and_preserves_order() {
+        let inline = dict::INLINE_BASE;
+        let batches = vec![
+            (Dict::new(), vec![[1, 2, inline], [2, 1, 1], [1, 2, inline]]),
+            (Dict::new(), vec![]),
+            (Dict::new(), vec![[1, 2, Id::MAX]]),
+        ];
+        let first = batches[0].1.as_ptr();
+        let last = batches[2].1.as_ptr();
+        let rows: Vec<_> =
+            remap_chunks(batches, vec![vec![0, 8, 6], vec![0], vec![0, 4, 3]]).collect();
+        assert_eq!(rows[0], [[8, 6, inline], [6, 8, 8], [8, 6, inline]]);
+        assert!(rows[1].is_empty());
+        assert_eq!(rows[2], [[4, 3, Id::MAX]]);
+        assert_eq!(rows[0].as_ptr(), first);
+        assert_eq!(rows[2].as_ptr(), last);
     }
 
     /// (sq-87bq) The NON-streaming in-memory merge (`merge_partials`, behind

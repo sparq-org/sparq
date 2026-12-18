@@ -40,8 +40,6 @@ use rustc_hash::FxHashMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// One shard's routed `(seq, serialized-term)` entries for a single ingest batch.
-type ShardEntries = Vec<(Id, Box<[u8]>)>;
 /// The byte-string-keyed ingest intern-cache map (`ShardState::cache`). Kept on FxHash:
 /// an A/B against foldhash (hashbrown's default hasher, already in-tree) on the
 /// custom-parsers-baseline synthetic corpus measured NO end-to-end win (sq-98w7z.6,
@@ -719,27 +717,7 @@ impl SpillInterner {
         use rayon::prelude::*;
         let n = self.shards.len();
 
-        // Route + serialize (parallel over partials; same hash routing as the sharded path).
-        let routed: Vec<Vec<ShardEntries>> = partials
-            .par_iter()
-            .map(|(pd, _)| {
-                let mut b: Vec<ShardEntries> = (0..n).map(|_| Vec::with_capacity(pd.len() / n + 1)).collect();
-                let mut scratch: Vec<u8> = Vec::new();
-                for i in 1..=pd.len() as Id {
-                    let tp = pd.term_parts(i);
-                    // (sq-jvbr) Triple terms are NOT hash-routed — they take the
-                    // serial triple-term arena pass below (same split as the sharded path's
-                    // `intern_partials`: leaf pass parallel, triple-term pass serial).
-                    if matches!(tp, TermParts::Triple(_)) {
-                        continue;
-                    }
-                    let s = (dict::hash_termparts(&tp) % n as u64) as usize;
-                    serialize_termparts(&tp, &mut scratch);
-                    b[s].push((i, scratch.as_slice().into()));
-                }
-                b
-            })
-            .collect();
+        let routed = dict::route_partials(partials, n);
 
         // Per-partial remap (local id -> staged u64 id), scattered by the shards with
         // DISJOINT writes — same SlotPtr pattern (and safety argument) as
@@ -761,10 +739,13 @@ impl SpillInterner {
             .par_iter_mut()
             .enumerate()
             .try_for_each(|(s, shard)| -> io::Result<()> {
+                let mut scratch = Vec::new();
                 for (pidx, per_partial) in routed.iter().enumerate() {
                     let SlotPtr(ptr, len) = scatter[pidx];
-                    for (i, bytes) in &per_partial[s] {
-                        let seq = shard.resolve(bytes)?;
+                    let pd = &partials[pidx].0;
+                    for i in &per_partial.leaves[s] {
+                        serialize_termparts(&pd.term_parts(*i), &mut scratch);
+                        let seq = shard.resolve(&scratch)?;
                         debug_assert!((*i as usize) < len);
                         // SAFETY: i < len and this (pidx, i) slot is hash-routed to
                         // exactly this shard — disjoint writes, no reads until the
@@ -782,36 +763,31 @@ impl SpillInterner {
         // `nt::parse_chunk` interns s/p/o before the triple). One arena entry per OCCURRENCE,
         // in (partial, arena) order — final dedup-by-component happens in `finalize_triple_terms`,
         // exactly as leaves dedup at consolidation, so a per-occurrence arena entry is correct.
-        // Skipped entirely (no per-term walk) unless a partial actually carries a triple term.
-        if partials.iter().any(|(pd, _)| pd.has_triple_terms()) {
-            for (pidx, (pd, _)) in partials.iter().enumerate() {
-                for i in 1..=pd.len() as Id {
-                    if let TermParts::Triple(local_ids) = pd.term_parts(i) {
-                        let rm = &remaps[pidx];
-                        let resolve = |id: Id| -> Result<u64, String> {
-                            if id >= dict::INLINE_BASE {
-                                return Ok(id as u64); // global inline-integer id
-                            }
-                            let v = *rm.get(id as usize).ok_or_else(|| {
-                                format!(
-                                    "dict-spill: malformed triple term in partial {pidx}: component local id {id} out of range (remap len {})",
-                                    rm.len()
-                                )
-                            })?;
-                            if v == 0 {
-                                return Err(format!(
-                                    "dict-spill: malformed triple term in partial {pidx}: component local id {id} references an \
-                                     unpopulated slot (not routed/interned, or violates children-first arena ordering)"
-                                ));
-                            }
-                            Ok(v)
-                        };
-                        let comps = [resolve(local_ids[0])?, resolve(local_ids[1])?, resolve(local_ids[2])?];
-                        let tt_index = self.triples.len() as u64;
-                        self.triples.push(comps);
-                        remaps[pidx][i as usize] = TRIPLE_TT_BASE | tt_index;
+        for (pidx, partial) in routed.iter().enumerate() {
+            for &(i, local_ids) in &partial.triples {
+                let rm = &remaps[pidx];
+                let resolve = |id: Id| -> Result<u64, String> {
+                    if id >= dict::INLINE_BASE {
+                        return Ok(id as u64); // global inline-integer id
                     }
-                }
+                    let v = *rm.get(id as usize).ok_or_else(|| {
+                        format!(
+                            "dict-spill: malformed triple term in partial {pidx}: component local id {id} out of range (remap len {})",
+                            rm.len()
+                        )
+                    })?;
+                    if v == 0 {
+                        return Err(format!(
+                            "dict-spill: malformed triple term in partial {pidx}: component local id {id} references an \
+                             unpopulated slot (not routed/interned, or violates children-first arena ordering)"
+                        ));
+                    }
+                    Ok(v)
+                };
+                let comps = [resolve(local_ids[0])?, resolve(local_ids[1])?, resolve(local_ids[2])?];
+                let tt_index = self.triples.len() as u64;
+                self.triples.push(comps);
+                remaps[pidx][i as usize] = TRIPLE_TT_BASE | tt_index;
             }
         }
 
@@ -1679,6 +1655,26 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         drop(win);
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn spill_stages_nested_terms_from_compacted_partials() {
+        let dir = crate::ScratchDir::create(&std::env::temp_dir(), "spill-terms").unwrap();
+        let cfg = SpillConfig { mem_budget: 1 << 20, disk_floor: 0 };
+        let mut state = SpillInterner::new(1, dir.path(), &cfg).unwrap();
+        let mut pd = Dict::new();
+        let s = pd.intern_iri("urn:s");
+        let p = pd.intern_iri("urn:p");
+        let inner = pd.intern_triple_ids([s, p, dict::INLINE_BASE]);
+        let outer = pd.intern_triple_ids([s, p, inner]);
+        state.intern_batch(&[(pd.into_blob(), vec![[s, p, outer]])]).unwrap();
+
+        let a = STAGED_DICT_BASE;
+        let b = STAGED_DICT_BASE | 1;
+        assert_eq!(state.triples, [[a, b, dict::INLINE_BASE as u64], [a, b, TRIPLE_TT_BASE]]);
+        state.staged.flush().unwrap();
+        let expected = [a, b, TRIPLE_TT_BASE | 1].map(u64::to_le_bytes).concat();
+        assert_eq!(std::fs::read(&state.staged_path).unwrap(), expected);
     }
 
     #[test]
