@@ -1,6 +1,6 @@
 //! Canonical ground statements plus fixed term slots under one signature.
 use crate::bbs::{message, random, Parameters, PublicKey, SecretKey, Signature, RDF};
-use crate::query::number;
+use crate::filters::number;
 use crate::{Error, Fact, Result};
 use bls12_381_plus::Scalar;
 use oxrdf::{
@@ -41,7 +41,11 @@ fn encode(t: &Term) -> Result<Scalar> {
             let (kind, x) = number(l).ok_or(Error::UnsupportedRdf)?;
             Ok(kind.encode(x))
         }
-        Term::NamedNode(_) | Term::Literal(_) => Ok(message(RDF, t.to_string().as_bytes())),
+        Term::Literal(l) => Ok(match number(l) {
+            Some((kind, x)) => kind.encode(x),
+            None => message(RDF, t.to_string().as_bytes()),
+        }),
+        Term::NamedNode(_) => Ok(message(RDF, t.to_string().as_bytes())),
         _ => Err(Error::UnsupportedRdf),
     }
 }

@@ -1,12 +1,13 @@
 //! A bit commitment C = G b + H r has a Schnorr OR proof for C or C-G
 //! having a known discrete logarithm to base H. Both distances to the
-//! endpoints must fit in at most 64 bits, so their sum cannot wrap in Fr.
+//! endpoints must fit in at most 65 bits, so their sum cannot wrap in Fr.
 //! The weighted sums, shifted by the endpoints, are two commitments to
 //! the signed message. Both opening proofs reuse its BBS response.
 use crate::bbs::random;
 use crate::{Error, Result};
 use bls12_381_plus::{G1Projective as Point, Scalar};
 use elliptic_curve::hash2curve::ExpandMsgXmd;
+use ff::PrimeField;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::sync::LazyLock;
@@ -22,17 +23,49 @@ static H: LazyLock<Point> = LazyLock::new(|| {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Integer,
+    UnsignedInt,
     Date,
+    DateTime,
 }
 
 impl Kind {
-    // Disjoint scalar intervals, with signed order preserved inside each.
-    pub(crate) fn encode(self, value: i64) -> Scalar {
-        let mut m = Scalar::from(value.abs_diff(i64::MIN)) + Scalar::ONE;
-        if self == Self::Date {
-            m += Scalar::from(u64::MAX) + Scalar::ONE;
+    pub(crate) fn family(self) -> Self {
+        match self {
+            Self::UnsignedInt => Self::Integer,
+            other => other,
         }
-        m
+    }
+
+    // Integer comparisons use twice the signed message. Adjacent even and odd
+    // positions represent the same value with different RDF datatypes. This
+    // preserves prior integer and date slots and keeps the subtype private.
+    fn ordinal(self, value: i64) -> u128 {
+        let n = u128::from(value.abs_diff(i64::MIN)) + 1;
+        match self {
+            Self::Integer => 2 * n,
+            Self::UnsignedInt => 2 * n + 1,
+            Self::Date => (1 << 64) + n,
+            Self::DateTime => (2 << 64) + n,
+        }
+    }
+
+    pub(crate) fn encode(self, value: i64) -> Scalar {
+        let m = Scalar::from_u128(self.ordinal(value));
+        if self.family() == Self::Integer {
+            m * Scalar::TWO_INV
+        } else {
+            m
+        }
+    }
+
+    // Apply the same public factor to the BBS nonce and response so that
+    // the opening remains bound to the signed message.
+    fn scale(self, x: Scalar) -> Scalar {
+        if self.family() == Self::Integer {
+            x.double()
+        } else {
+            x
+        }
     }
 }
 
@@ -44,8 +77,19 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
+    fn endpoints(self) -> [u128; 2] {
+        let lower = self.kind.family();
+        let upper = if lower == Kind::Integer {
+            Kind::UnsignedInt
+        } else {
+            lower
+        };
+        [lower.ordinal(self.lo), upper.ordinal(self.hi)]
+    }
+
     fn bits(self) -> usize {
-        (64 - self.hi.abs_diff(self.lo).leading_zeros()).max(1) as usize
+        let [lo, hi] = self.endpoints();
+        (u128::BITS - hi.abs_diff(lo).leading_zeros()).max(1) as usize
     }
 }
 
@@ -125,8 +169,10 @@ pub(crate) fn init(
     if !(bounds.lo..=bounds.hi).contains(&x) {
         return Err(Error::InvalidProof);
     }
-    Ok([bounds.lo, bounds.hi].map(|endpoint| {
-        let distance = x.abs_diff(endpoint);
+    let mask = bounds.kind.scale(mask);
+    let witness = bounds.kind.ordinal(x);
+    Ok(bounds.endpoints().map(|endpoint| {
+        let distance = witness.abs_diff(endpoint);
         let bits: Vec<_> = (0..bounds.bits())
             .map(|i| BitWitness::init(((distance >> i) & 1) as usize, out))
             .collect();
@@ -154,6 +200,8 @@ pub(crate) fn verify_init(
     c: Scalar,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    let response = bounds.kind.scale(response);
+    let [lo, hi] = bounds.endpoints();
     for (i, side) in proof.iter().enumerate() {
         if side.bits.len() != bounds.bits() {
             return Err(Error::InvalidProof);
@@ -175,9 +223,9 @@ pub(crate) fn verify_init(
             .rev()
             .fold(Point::IDENTITY, |sum, bit| sum.double() + bit.commitment);
         let commitment = if i == 0 {
-            G * bounds.kind.encode(bounds.lo) + sum
+            G * Scalar::from_u128(lo) + sum
         } else {
-            G * bounds.kind.encode(bounds.hi) - sum
+            G * Scalar::from_u128(hi) - sum
         };
         out.extend((G * response + *H * side.response - commitment * c).to_compressed());
     }

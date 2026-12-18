@@ -71,9 +71,9 @@ fn exchange(
 The request digest binds each offer's `result_kind`. Regenerate earlier requests
 and presentations. Full disclosure, circuit and V5 methods return
 `ResultKind::Exact` for the chosen dataset except under ECDSA SD. All
-ECDSA SD methods, selective disclosure and zkRDF return
-`ResultKind::Contained`. The selective disclosure and ECDSA SD methods
-accept only true ASK answers. zkRDF also accepts nonempty SELECT results.
+ECDSA SD methods, selective disclosure and `ZkRdf` return
+`ResultKind::Contained` for true ASK only. Use `ZkRdfMatches` for
+`ResultKind::AuthenticatedMatches` on nonempty SELECT or CONSTRUCT.
 
 Resolve the adapter and its verification key or image ID from local policy.
 Pass the original presentation bytes to `verify`. Configure the verifier's clock,
@@ -189,8 +189,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   credentials, at most one per issuer IRI. Unused wallet entries do not count.
   When contributing credentials share an issuer IRI, the holder tries the
   choices first by issuer IRI, then by the hash of the signed N-Triples, and
-  presents the first that proves. More than 64 choices give
-  `Rejection::SelectionLimit`; no proving choice gives
+  presents the first that proves. Exceeding `sparq_zkrdf::MAX_SELECTIONS`
+  gives `Rejection::SelectionLimit`. No proving choice gives
   `Rejection::ZkRdf(ResultNotProvable)`. Each contributing view must show the
   credential type and the authorized issuer IRI on one root. The commitment
   covers only the selected view, including hidden-term placeholders.
@@ -206,8 +206,18 @@ and `Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)` for zkRDF, the
 specification's `RESULT_NOT_PROVABLE_ERROR`. Treat each refusal as a failure
 to establish the answer.
 
-`ZkRdf` accepts one basic graph pattern with optional integer or date bounds.
-Use a true ASK or SELECT bound variables or `*`, optionally with DISTINCT.
-The verifier sees projected RDF terms, masked statements and tested bounds.
-Read `Answer::Select { variables, rows }` as contained matches. The lender demo's
-positive ASK hides the amount.
+Offer `ZkRdf.declaration()` for true ASK and check `ResultKind::Contained`.
+For nonempty SELECT or CONSTRUCT offer `ZkRdfMatches.declaration()` instead.
+Pass `&ZkRdfMatches` at both ends and check `ResultKind::AuthenticatedMatches`.
+Each returned match is authenticated. Added facts can change the overall answer.
+Use bound variables or `*`, DISTINCT, grouping keys and filled positive limits.
+Read `Answer::Select { variables, rows }` as projected RDF terms. CONSTRUCT
+reveals all named bindings and returns sorted default-graph triples in
+`Answer::Construct { nquads }`. Both profiles support integer, date and zoned
+timestamp bounds. See [the native profile](../zkrdf/SKILL.md) for accepted
+terms, positive patterns and limits.
+
+Visibility follows the projected positions and required equalities. Hidden
+values that repeat across rows share a placeholder. Without DISTINCT, the
+witness count and shape are visible. Multiplicities are lower bounds. The
+verifier relies on issuers deduplicating triples before signing.

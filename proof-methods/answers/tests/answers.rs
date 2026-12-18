@@ -339,7 +339,7 @@ fn zkrdf_refuses_empty_results_absence_and_unsupported_patterns() {
     for (query, reason) in [
         (
             "SELECT ?x { ?x <urn:missing> ?y }",
-            Rejection::ZkRdf(Error::ResultNotProvable),
+            Rejection::UnsupportedQuery,
         ),
         (
             "ASK { ?s ?p ?o MINUS { ?s <urn:p> ?x } }",
@@ -392,6 +392,7 @@ fn zkrdf_checks_issuer_method_and_entire_offer_before_consumption() {
         .unwrap();
     // Check interoperability independently of the adapter's request conversion.
     let native = sparq_zkrdf::QueryRequest {
+        profile: sparq_zkrdf::Profile::Ask,
         query: query.into(),
         trusted_issuers: vec![sparq_zkrdf::IssuerKey {
             issuer: ISSUER.into(),
@@ -1247,7 +1248,7 @@ fn result_kind_is_pinned_and_returned_by_the_verifier() {
         let mut wrong = p.clone();
         wrong.result_kind = match expected {
             ResultKind::Exact => ResultKind::Contained,
-            ResultKind::Contained => ResultKind::Exact,
+            ResultKind::Contained | ResultKind::AuthenticatedMatches => ResultKind::Exact,
         };
         assert_eq!(
             verify(method, &req, &wrong.encode(), &v),
@@ -1724,11 +1725,11 @@ fn selective_limits_apply_across_the_whole_frame() {
 }
 
 #[test]
-fn zkrdf_binds_contained_projection_and_hidden_range_before_consumption() {
+fn zkrdf_binds_authenticated_projection_and_hidden_range_before_consumption() {
     let (wallet, keys) = bank();
-    let req = request(SELECT, &keys, &[&ZkRdf, &SelectiveDisclosure]);
-    let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
-    assert_eq!(p.result_kind, ResultKind::Contained);
+    let req = request(SELECT, &keys, &[&ZkRdfMatches, &SelectiveDisclosure]);
+    let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    assert_eq!(p.result_kind, ResultKind::AuthenticatedMatches);
     assert_eq!(
         p.result,
         Answer::Select {
@@ -1739,7 +1740,7 @@ fn zkrdf_binds_contained_projection_and_hidden_range_before_consumption() {
     let inner: serde_json::Value = serde_json::from_slice(&proof_bytes(&p)).unwrap();
     assert!(!inner["view"].to_string().contains("\"1310\""));
     assert_eq!(inner["ranges"].as_array().unwrap().len(), 1);
-    let again = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
+    let again = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
     assert_eq!(proof_bytes(&p).len(), proof_bytes(&again).len());
     assert_eq!(p.encode().len(), again.encode().len());
     let mut changed = p.clone();
@@ -1756,27 +1757,123 @@ fn zkrdf_binds_contained_projection_and_hidden_range_before_consumption() {
             unreachable!()
         };
         rows[0][0] = cell;
-        assert!(verify(&ZkRdf, &req, &bad.encode(), &v).is_err());
+        assert!(verify(&ZkRdfMatches, &req, &bad.encode(), &v).is_err());
     }
     let mut bad = p.clone();
     bad.result_kind = ResultKind::Exact;
     assert_eq!(
-        verify(&ZkRdf, &req, &bad.encode(), &v),
+        verify(&ZkRdfMatches, &req, &bad.encode(), &v),
         Err(Rejection::ResultForm)
     );
     let mut bad = p.clone();
     edit_proof(&mut bad, |proof| proof["ranges"] = serde_json::json!([]));
     assert_eq!(
-        verify(&ZkRdf, &req, &bad.encode(), &v),
+        verify(&ZkRdfMatches, &req, &bad.encode(), &v),
         Err(Rejection::InvalidProof)
     );
-    assert_eq!(verify(&ZkRdf, &req, &p.encode(), &v), Ok(p.clone()));
+    assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &v), Ok(p.clone()));
     assert_eq!(
-        verify(&ZkRdf, &req, &p.encode(), &v),
+        verify(&ZkRdfMatches, &req, &p.encode(), &v),
         Err(Rejection::Replay)
     );
     assert_eq!(
         prove(&SelectiveDisclosure, &req, &wallet, &options()),
         Err(Rejection::RequiresCompleteDataset)
     );
+}
+
+#[test]
+fn zkrdf_binds_construct_group_and_limit_in_the_protocol() {
+    let (wallet, keys) = bank();
+    for q in [
+        "CONSTRUCT { ?s <urn:v> ?v } WHERE { ?s <https://bank.example/vocab#amount> ?v }",
+        "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v } GROUP BY ?s LIMIT 1",
+    ] {
+        let req = request(q, &keys, &[&ZkRdfMatches]);
+        let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+        let store = Store::default();
+        let v = verifier(&store);
+        let mut bad = p.clone();
+        match &mut bad.result {
+            Answer::Construct { nquads } => {
+                assert_eq!(
+                    nquads,
+                    "<urn:payment:2026-07> <urn:v> \"1310\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+                );
+                *nquads = nquads.replace("1310", "1010");
+            }
+            Answer::Select { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                rows[0][0] = Some("<urn:wrong>".into());
+            }
+            Answer::Ask(_) => unreachable!(),
+        }
+        assert_eq!(
+            verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+            Err(Rejection::ResultMismatch)
+        );
+        let mut bad = p.clone();
+        edit_proof(&mut bad, |proof| {
+            proof["signatures"] = serde_json::json!([])
+        });
+        assert_eq!(
+            verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+            Err(Rejection::InvalidProof)
+        );
+        assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &v), Ok(p));
+    }
+    let q = "SELECT ?s (COUNT(?v) AS ?n) { ?s <https://bank.example/vocab#amount> ?v } GROUP BY ?s";
+    let req = request(q, &keys, &[&ZkRdfMatches]);
+    assert_eq!(
+        prove(&ZkRdfMatches, &req, &wallet, &options()),
+        Err(Rejection::RequiresCompleteDataset)
+    );
+}
+
+#[test]
+fn zk_profiles_bind_different_methods_and_result_kinds_into_the_request() {
+    let (wallet, keys) = bank();
+    assert_ne!(ZkRdf.declaration().iri, ZkRdfMatches.declaration().iri);
+    for (q, method, other) in [
+        (
+            SELECT,
+            &ZkRdfMatches as &dyn ProofMethod,
+            &ZkRdf as &dyn ProofMethod,
+        ),
+        (
+            POSITIVE,
+            &ZkRdf as &dyn ProofMethod,
+            &ZkRdfMatches as &dyn ProofMethod,
+        ),
+    ] {
+        let req = request(q, &keys, &[method, other]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(
+            prove(other, &req, &wallet, &options()),
+            Err(Rejection::UnsupportedQuery)
+        );
+        let mut altered = req.clone();
+        altered
+            .methods
+            .iter_mut()
+            .find(|m| m.iri == p.method)
+            .unwrap()
+            .result_kind = other.declaration().result_kind;
+        assert_ne!(req.digest().unwrap(), altered.digest().unwrap());
+        assert_eq!(
+            prove(method, &altered, &wallet, &options()),
+            Err(Rejection::Pin)
+        );
+        let store = Store::default();
+        let v = verifier(&store);
+        assert_eq!(verify(other, &req, &p.encode(), &v), Err(Rejection::Method));
+        let mut wrong = p.clone();
+        wrong.method = other.declaration().iri.into();
+        wrong.result_kind = other.declaration().result_kind;
+        assert_eq!(
+            verify(other, &req, &wrong.encode(), &v),
+            Err(Rejection::UnsupportedQuery)
+        );
+        assert_eq!(verify(method, &req, &p.encode(), &v), Ok(p));
+    }
 }

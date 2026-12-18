@@ -1,9 +1,22 @@
 //! Positive answers over a holder-selected, BBS-authenticated RDF view.
 use super::*;
-use sparq_zkrdf::{Answer as NativeAnswer, Error, Presentation, QueryRequest};
+use sparq_zkrdf::{Answer as NativeAnswer, Error, Presentation, Profile, QueryRequest};
 
 /// Open-world selective disclosure with hidden joins and integer or date bounds.
 pub struct ZkRdf;
+
+/// Individually authenticated matches under a separate method and result kind.
+pub struct ZkRdfMatches;
+
+trait MaskedMethod {
+    const PROFILE: Profile;
+}
+impl MaskedMethod for ZkRdf {
+    const PROFILE: Profile = Profile::Ask;
+}
+impl MaskedMethod for ZkRdfMatches {
+    const PROFILE: Profile = Profile::Matches;
+}
 
 fn refusal(error: Error) -> Rejection {
     match error {
@@ -24,11 +37,18 @@ fn refusal(error: Error) -> Rejection {
     }
 }
 
-pub(super) fn admit(query: &str) -> Outcome<()> {
-    sparq_zkrdf::declaration().admit(query).map_err(refusal)
+pub(super) fn admit(method: &Declaration, query: &str) -> Outcome<()> {
+    let profile = if method == &ZkRdf.declaration() {
+        Profile::Ask
+    } else if method == &ZkRdfMatches.declaration() {
+        Profile::Matches
+    } else {
+        return Err(Rejection::Pin);
+    };
+    profile.declaration().admit(query).map_err(refusal)
 }
 
-fn inner(req: &Request, digest: Digest) -> QueryRequest {
+fn inner(profile: Profile, req: &Request, digest: Digest) -> QueryRequest {
     // The RDF request is a set. Give the view's issuer indices a stable order.
     let issuers: BTreeMap<_, _> = req
         .keys
@@ -46,6 +66,7 @@ fn inner(req: &Request, digest: Digest) -> QueryRequest {
         })
         .collect();
     QueryRequest {
+        profile,
         query: req.query.clone(),
         trusted_issuers: issuers.into_values().collect(),
         domain: req.audience.clone(),
@@ -59,6 +80,7 @@ fn inner(req: &Request, digest: Digest) -> QueryRequest {
 fn answer(result: NativeAnswer) -> Answer {
     match result {
         NativeAnswer::Ask(value) => Answer::Ask(value),
+        NativeAnswer::Construct { nquads } => Answer::Construct { nquads },
         NativeAnswer::Select { variables, rows } => Answer::Select {
             variables,
             rows: rows
@@ -69,9 +91,9 @@ fn answer(result: NativeAnswer) -> Answer {
     }
 }
 
-impl ProofMethod for ZkRdf {
+impl<T: MaskedMethod> ProofMethod for T {
     fn declaration(&self) -> Declaration {
-        let native = sparq_zkrdf::declaration();
+        let native = T::PROFILE.declaration();
         Declaration {
             iri: native.method,
             suite: native.cryptosuite,
@@ -92,7 +114,8 @@ impl ProofMethod for ZkRdf {
         _: Digest,
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
-        let p = sparq_zkrdf::prove(&inner(req, digest), &wallet.zkrdf).map_err(refusal)?;
+        let p =
+            sparq_zkrdf::prove(&inner(T::PROFILE, req, digest), &wallet.zkrdf).map_err(refusal)?;
         Ok(Evidence {
             proof: p.encode().map_err(refusal)?,
             commitment: p.input_commitment,
@@ -107,7 +130,7 @@ impl ProofMethod for ZkRdf {
         proof: &[u8],
         _: &dyn Fn() -> u64,
     ) -> Outcome<()> {
-        let expected = inner(req, p.request_digest);
+        let expected = inner(T::PROFILE, req, p.request_digest);
         let view = Presentation::decode(&expected, proof).map_err(refusal)?;
         let kind = sparq_zkrdf::verify(&expected, &view).map_err(refusal)?;
         if kind != p.result_kind {

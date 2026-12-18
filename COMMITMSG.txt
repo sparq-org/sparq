@@ -1,0 +1,10 @@
+feat(zk-exact): authenticate zkRDF matches under a separate method
+
+Keep the existing profile for true ASK. Bind the matches profile and
+result kind into requests and recompute SELECT rows and CONSTRUCT
+graphs over the signed view. Check witness multiplicity, grouping keys,
+positive patterns and integer and temporal bounds before acceptance.
+
+Select contributing credentials deterministically, reveal terms at the
+positions needed by each query and test the resulting views against
+plain SPARQL evaluation. Document the supported fragment and limits.

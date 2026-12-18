@@ -20,12 +20,31 @@ fn present_with_issuer(
     result: Answer,
     stated: &str,
 ) -> (QueryRequest, Presentation) {
+    present_range(
+        person,
+        &format!(r#""{score}"^^<http://www.w3.org/2001/XMLSchema#integer>"#),
+        result,
+        stated,
+        "?n >= 18 && ?n <= 31",
+        21,
+    )
+}
+
+fn present_range(
+    person: &str,
+    value: &str,
+    result: Answer,
+    stated: &str,
+    condition: &str,
+    witness: i64,
+) -> (QueryRequest, Presentation) {
     let registry = SecretKey::generate();
     let employer = SecretKey::generate();
     let req = QueryRequest {
-        query:
-            "ASK WHERE { ?s <urn:score> ?n . ?s <urn:works> ?org FILTER (?n >= 18 && ?n <= 31) }"
-                .into(),
+        profile: Profile::Ask,
+        query: format!(
+            "ASK WHERE {{ ?s <urn:score> ?n . ?s <urn:works> ?org FILTER ({condition}) }}"
+        ),
         domain: "urn:verifier".into(),
         challenge: [4; 32],
         trusted_issuers: vec![
@@ -53,7 +72,7 @@ fn present_with_issuer(
         issue(
             &registry,
             &format!(
-                r#"<urn:alice> <urn:score> "{score}"^^<http://www.w3.org/2001/XMLSchema#integer> .
+                r#"<urn:alice> <urn:score> {value} .
 {}"#,
                 metadata(stated)
             ),
@@ -99,12 +118,11 @@ fn present_with_issuer(
     }
     let mut input = vec![];
     let range = range::init(
-        Bounds {
-            kind: Kind::Integer,
-            lo: 18,
-            hi: 31,
-        },
-        21,
+        req.plan()
+            .unwrap()
+            .bounds(0, &oxrdf::Variable::new("n").unwrap())
+            .unwrap(),
+        witness,
         masks[&node],
         &mut input,
     )
@@ -112,6 +130,7 @@ fn present_with_issuer(
     frame(&mut commitments, &input);
     let ranges = vec![(
         RangeKey {
+            scope: 0,
             node,
             variable: "n".into(),
         },
@@ -132,6 +151,7 @@ fn each_issuer_can_contribute_only_one_signed_view() {
     let key = SecretKey::generate();
     let other = SecretKey::generate();
     let mut req = QueryRequest {
+        profile: Profile::Ask,
         query: "ASK { ?s <urn:role> <urn:editor> }".into(),
         domain: "urn:verifier".into(),
         challenge: [4; 32],
@@ -276,6 +296,9 @@ fn verify_signature_and_range_after_outer_digest_checks() {
     fake.ranges.clear();
     assert_eq!(verify(&req, &fake), Err(Error::InvalidProof));
     let mut fake = p.clone();
+    fake.ranges.push(p.ranges[0].clone());
+    assert_eq!(verify(&req, &fake), Err(Error::InvalidProof));
+    let mut fake = p.clone();
     fake.signatures.pop();
     assert_eq!(verify(&req, &fake), Err(Error::InvalidProof));
     let mut fake = p.clone();
@@ -306,6 +329,12 @@ fn proof_initializations_require_exact_response_and_bit_counts() {
         hi: 31,
     };
     let response = *p.signatures[0].hidden.last().unwrap();
+    for outside in [17, 32] {
+        assert!(matches!(
+            range::init(bounds, outside, Scalar::ONE, &mut vec![]),
+            Err(Error::InvalidProof)
+        ));
+    }
     let reconstruct =
         |bounds| range::verify_init(bounds, &p.ranges[0].1, response, p.challenge, &mut vec![]);
     assert!(reconstruct(bounds).is_ok());
@@ -319,6 +348,7 @@ fn proof_initializations_require_exact_response_and_bit_counts() {
 fn holder_skips_a_choice_that_exceeds_the_view_limit() {
     let keys: Vec<_> = (0..5).map(|_| SecretKey::generate()).collect();
     let req = QueryRequest {
+        profile: Profile::Ask,
         query: "ASK { ?a <urn:in> <urn:A> . ?a <urn:knows> ?y }".into(),
         domain: "urn:verifier".into(),
         challenge: [5; 32],
@@ -391,6 +421,7 @@ fn signed_views(
     hide: bool,
 ) -> (QueryRequest, Presentation) {
     let mut req = QueryRequest {
+        profile: Profile::Matches,
         query: query.into(),
         domain: "urn:verifier".into(),
         challenge: [91; 32],
@@ -449,14 +480,14 @@ fn verifier_recomputes_bags_even_if_the_holder_binds_a_different_answer() {
     // A shared ground triple is one fact in the union, even if the
     // presentations use different placeholders for the subject.
     let (req, p) = signed_views(query, &[doc, doc], select("urn:o", 2), true);
-    assert_eq!(verify(&req, &p), Err(Error::ResultNotProvable));
+    assert_eq!(verify(&req, &p), Err(Error::WrongAnswer));
     let (req, p) = signed_views(
         "SELECT DISTINCT ?o { ?s <urn:p> ?o }",
         &[doc, doc],
         select("urn:o", 1),
         true,
     );
-    assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
     let (req, p) = signed_views(
         "SELECT ?s { ?s <urn:p> ?o }",
         &[doc],
@@ -480,11 +511,27 @@ fn check_result_requires_the_requested_columns_form_and_row_budget() {
     let answer = select("o", vec![row.clone()]);
     assert_eq!(plan.check_result(&answer, 1), Ok(()));
     assert_eq!(plan.check_result(&answer, 0), Err(Error::Capacity));
+    let graph = Answer::Construct {
+        nquads: "<urn:x> <urn:p> <urn:o> .\n<urn:y> <urn:p> <urn:o> .\n".into(),
+    };
+    let construct = Plan::parse("CONSTRUCT WHERE { ?s <urn:p> ?o }").unwrap();
+    assert_eq!(construct.check_result(&graph, 2), Ok(()));
+    assert_eq!(construct.check_result(&graph, 1), Err(Error::Capacity));
+    assert_eq!(
+        Profile::Matches
+            .declaration()
+            .admit_answer(&Answer::Construct {
+                nquads: String::new(),
+            }),
+        Err(Error::NoSolutions)
+    );
     for bad in [select("s", vec![row]), Answer::Ask(true)] {
         assert_eq!(plan.check_result(&bad, 1), Err(Error::WrongAnswer));
     }
     assert_eq!(
-        declaration().admit_answer(&select("o", vec![])),
+        Profile::Matches
+            .declaration()
+            .admit_answer(&select("o", vec![])),
         Err(Error::NoSolutions)
     );
     for bad in [
@@ -492,6 +539,189 @@ fn check_result_requires_the_requested_columns_form_and_row_budget() {
         select("o", vec![vec![BlankNode::default().into()]]),
         select("?", vec![vec![iri_term("urn:value")]]),
     ] {
-        assert_eq!(declaration().admit_answer(&bad), Err(Error::WrongAnswer));
+        assert_eq!(
+            Profile::Matches.declaration().admit_answer(&bad),
+            Err(Error::WrongAnswer)
+        );
     }
+}
+
+#[test]
+fn signed_answers_still_need_a_full_construct_projection_and_distinct_groups() {
+    let doc = "<urn:s> <urn:p> <urn:o> .";
+    let q = "CONSTRUCT { <urn:x> <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
+    for (line, hidden) in [
+        ("<urn:x> <urn:q> <urn:wrong> .\n", false),
+        ("<urn:x> <urn:q> <urn:o> .\n", true),
+    ] {
+        let (req, p) = signed_views(
+            q,
+            &[doc],
+            Answer::Construct {
+                nquads: line.into(),
+            },
+            hidden,
+        );
+        assert_eq!(verify(&req, &p), Err(Error::WrongAnswer));
+    }
+    let select = Answer::Select {
+        variables: vec!["o".into()],
+        rows: vec![vec![iri_term("urn:o")]; 2],
+    };
+    let q = "SELECT ?o { ?s <urn:p> ?o } GROUP BY ?o";
+    let (req, p) = signed_views(q, &[doc, doc], select.clone(), true);
+    assert_eq!(verify(&req, &p), Err(Error::WrongAnswer));
+    let q = "SELECT ?o { ?s <urn:p> ?o } GROUP BY ?s ?o";
+    let (req, p) = signed_views(q, &[doc, doc], select, true);
+    assert_eq!(verify(&req, &p), Err(Error::WrongAnswer));
+    let (req, p) = signed_views(
+        "SELECT ?o { ?s <urn:p> ?o } LIMIT 2",
+        &[doc],
+        Answer::Select {
+            variables: vec!["o".into()],
+            rows: vec![vec![iri_term("urn:o")]],
+        },
+        false,
+    );
+    assert_eq!(verify(&req, &p), Err(Error::WrongAnswer));
+}
+
+#[test]
+fn signed_message_distinguishes_equal_numeric_and_temporal_values() {
+    use oxrdf::vocab::xsd;
+    let encode = |text: &str, datatype| {
+        let (kind, x) =
+            filters::number(&oxrdf::Literal::new_typed_literal(text, datatype)).unwrap();
+        kind.encode(x)
+    };
+    let mut seen = vec![];
+    for dt in [xsd::DATE_TIME, xsd::DATE_TIME_STAMP] {
+        for text in [
+            "1970-01-01T00:00:00Z",
+            "1970-01-01T00:00:00+00:00",
+            "1970-01-01T00:00:00-00:00",
+            "1970-01-01T01:00:00+01:00",
+        ] {
+            let slot = encode(text, dt);
+            assert!(!seen.contains(&slot));
+            seen.push(slot);
+        }
+    }
+    for dt in [xsd::INTEGER, xsd::UNSIGNED_INT] {
+        let slot = encode("0", dt);
+        assert!(!seen.contains(&slot));
+        seen.push(slot);
+    }
+    assert_eq!(Kind::Integer.encode(i64::MIN), Scalar::ONE);
+    assert_eq!(
+        Kind::Date.encode(i64::MIN),
+        Kind::Integer.encode(i64::MAX) + Scalar::ONE
+    );
+}
+
+#[test]
+fn holder_retries_when_the_masked_bag_cannot_distinguish_witnesses() {
+    let keys = [SecretKey::generate(), SecretKey::generate()];
+    let req = QueryRequest {
+        profile: Profile::Matches,
+        query: "SELECT ?o { ?s <urn:p> ?o }".into(),
+        domain: "urn:verifier".into(),
+        challenge: [7; 32],
+        trusted_issuers: keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| IssuerKey {
+                issuer: format!("urn:i{i}"),
+                verification_method: format!("urn:k{i}"),
+                key: key.public_key(),
+            })
+            .collect(),
+        max_result_size: 2,
+        max_presentation_bytes: 100_000,
+    };
+    let credential = |i: usize, obj: &str| {
+        issue(&keys[i], &format!(
+        "<urn:vc{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+        <urn:vc{i}> <https://www.w3.org/2018/credentials#issuer> <urn:i{i}> .\n\
+        <urn:s{i}> <urn:p> <urn:{obj}> .")).unwrap()
+    };
+    let mut choices = [(credential(0, "a"), "a"), (credential(0, "b"), "b")];
+    choices.sort_by_key(|(c, _)| c.document_hash());
+    let [(first, obj), (next, _)] = choices;
+    let other = credential(1, obj);
+    assert_eq!(
+        prove(&req, &[first.clone(), other.clone()]).unwrap_err(),
+        Error::ResultNotProvable
+    );
+    let p = prove(&req, &[first, next, other]).unwrap();
+    assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+    assert_eq!(
+        p.result,
+        Answer::Select {
+            variables: vec!["o".into()],
+            rows: vec![vec![iri_term("urn:a")], vec![iri_term("urn:b")]],
+        }
+    );
+}
+
+#[test]
+fn signed_witnesses_must_match_the_chosen_pattern_and_inline_data() {
+    let doc = "<urn:x> <urn:p> <urn:o> .";
+    for (body, n) in [
+        ("{ ?s <urn:p> ?o } UNION { ?s <urn:missing> ?o }", 2),
+        ("?s <urn:p> ?o OPTIONAL { ?s <urn:missing> ?v }", 1),
+        ("?s <urn:p> ?o VALUES ?o { <urn:missing> }", 1),
+        ("?s <urn:p> ?v BIND(<urn:missing> AS ?o)", 1),
+    ] {
+        let q = format!("SELECT ?o {{ {body} }}");
+        let result = Answer::Select {
+            variables: vec!["o".into()],
+            rows: vec![vec![iri_term("urn:o")]; n],
+        };
+        let (req, p) = signed_views(&q, &[doc], result, false);
+        assert!(verify(&req, &p).is_err(), "{q}");
+    }
+}
+
+#[test]
+fn range_openings_cannot_substitute_a_different_signed_type_or_instant() {
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let instant = format!(r#""1970-01-01T00:00:00Z"^^<{xsd}dateTime>"#);
+    for (value, filter, witness) in [
+        (
+            format!(r#""1970-01-01T00:00:01Z"^^<{xsd}dateTime>"#),
+            format!("?n = {instant}"),
+            840,
+        ),
+        (
+            format!(r#""0"^^<{xsd}integer>"#),
+            format!("?n = {instant}"),
+            840,
+        ),
+        (instant, "?n = 0".into(), 0),
+        (format!(r#""7"^^<{xsd}unsignedInt>"#), "?n = 8".into(), 8),
+    ] {
+        let (req, p) = present_range(
+            "urn:alice",
+            &value,
+            Answer::Ask(true),
+            "urn:registry",
+            &filter,
+            witness,
+        );
+        assert_eq!(verify(&req, &p), Err(Error::InvalidProof));
+    }
+}
+
+#[test]
+fn declarations_reject_cross_profile_queries_and_mixed_result_kinds() {
+    let ask = "ASK { ?s <urn:p> ?o }";
+    let select = "SELECT ?s { ?s <urn:p> ?o }";
+    let mut matches = Profile::Matches.declaration();
+    assert_eq!(matches.admit(ask), Err(Error::UnsupportedQuery));
+    assert_eq!(declaration().admit(select), Err(Error::UnsupportedQuery));
+    assert_eq!(matches.admit(select), Ok(()));
+    matches.result_kind = ResultKind::Contained;
+    assert_eq!(matches.admit(select), Err(Error::UnsupportedQuery));
+    assert_eq!(matches.admit(ask), Err(Error::UnsupportedQuery));
 }

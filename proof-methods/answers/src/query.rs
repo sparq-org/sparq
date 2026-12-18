@@ -22,14 +22,26 @@ pub(crate) fn check(
     method: &Declaration,
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
-    let query = parse(&req.query)?;
+    let masked = method == &ZkRdf.declaration() || method == &ZkRdfMatches.declaration();
+    if masked && req.max_result_size == 0 {
+        return Err(Rejection::ResultSize);
+    }
+    let query = if masked {
+        zkrdf::admit(method, &req.query)?;
+        SparqlParser::new()
+            .parse_query(&req.query)
+            .map_err(|_| Rejection::UnsupportedQuery)?
+    } else {
+        parse(&req.query)?
+    };
     let mut patterns = Vec::new();
-    // Only the pinned masked-view backend can prove a contained projection.
+    // Only the pinned masked-view extension can prove an individual projection.
     // Its native allowlist also runs inside the proof and verification calls.
-    let pattern = if method == &ZkRdf.declaration() {
-        zkrdf::admit(&req.query)?;
+    let pattern = if masked {
         match &query {
-            Query::Ask { pattern, .. } | Query::Select { pattern, .. } => pattern,
+            Query::Ask { pattern, .. }
+            | Query::Select { pattern, .. }
+            | Query::Construct { pattern, .. } => pattern,
             _ => return Err(Rejection::UnsupportedQuery),
         }
     } else {
@@ -44,6 +56,14 @@ pub(crate) fn check(
                     return Err(Rejection::RequiresCompleteDataset);
                 }
             }
+            (Query::Construct { .. }, Answer::Construct { nquads }) if masked => {
+                if nquads.is_empty() {
+                    return Err(Rejection::ResultForm);
+                }
+                if nquads.lines().count() > req.max_result_size as usize {
+                    return Err(Rejection::ResultSize);
+                }
+            }
             (Query::Select { .. }, Answer::Select { variables, rows }) => {
                 if rows.len() > req.max_result_size as usize {
                     return Err(Rejection::ResultSize);
@@ -53,6 +73,14 @@ pub(crate) fn check(
                 {
                     return Err(Rejection::ResultForm);
                 }
+                let pattern = match pattern {
+                    G::Slice {
+                        inner,
+                        length: Some(n),
+                        ..
+                    } if masked && *n == rows.len() => inner.as_ref(),
+                    other => other,
+                };
                 let inner = match pattern {
                     G::Distinct { inner } => inner.as_ref(),
                     _ => pattern,

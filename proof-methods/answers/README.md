@@ -47,7 +47,8 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `risc0-authenticated-rdf:v5` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, default graph only. No receipt produced for this comparison |
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
-| `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
+| `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
+| `zkrdf-matches:v1` | `ZkRdfMatches` | Same BBS credential suite | Disclosed, individually authenticated matches |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
 | `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
 | `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, default graph only |
@@ -105,8 +106,9 @@ several suites. The local JSON presentation identifies the selected pair with
 the result kind to each offer. Regenerate earlier requests and presentations.
 Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
 disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
-dataset except that every ECDSA SD adapter, selective disclosure and zkRDF
-return `ResultKind::Contained`. The JSON values are `exact` and `contained`.
+dataset except that every ECDSA SD adapter, selective disclosure and `ZkRdf`
+return `ResultKind::Contained`. The `ZkRdfMatches` extension returns
+`ResultKind::AuthenticatedMatches`, encoded as `authenticatedMatches`.
 
 To enable receipts, build the local helper with the
 [guest toolchain](../../zk/sparql-evaluator/README.md). Set `RISC0_SERVER_PATH`
@@ -143,7 +145,7 @@ The profile takes issuer keys directly. It supports bearer credentials and
 rejects additional required checks. ASK and unordered SELECT use a restricted
 SPARQL fragment with basic patterns, joins, unions and comparisons. SELECT cells
 are RDF term strings or null. Backend admission and capacity limits also apply.
-The shared answer format has no graph variant. Both `Circuit::prepare` and
+Only the matches extension uses `Answer::Construct { nquads }`. Both `Circuit::prepare` and
 `Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
 before compiling a key.
 
@@ -225,11 +227,18 @@ Each view shows its credential type and the listed issuer on the same root. The
 adapter passes the audience, query and limits to the native verifier and
 compares the verified result and view commitment with the envelope.
 
-The method supports positive basic graph patterns over the default graph,
-including hidden joins and integer or date bounds. The verifier learns statement
+The profiles support hidden joins, UNION, VALUES, static term BIND and
+matched OPTIONAL over the default graph, with integer, date and zoned
+timestamp bounds. The verifier learns statement
 positions, issuer indices, predicates, visible terms, equality patterns and bounds.
-A true ASK or nonempty SELECT establishes contained matches. SELECT reveals
-the projected terms and supports DISTINCT. Repeated rows require evidence
-for their multiplicity. The commitment
-covers only the holder-selected view, including its fresh
-placeholders. `Options::salt` has no effect on it.
+Use `ZkRdf` only for true ASK. Offer `ZkRdfMatches.declaration()` for
+nonempty SELECT and CONSTRUCT. This authenticates individual matches while
+allowing the overall answer to change as facts are added. SELECT supports
+DISTINCT, grouping keys and filled positive limits. CONSTRUCT reveals the
+full named projection. `nquads` holds sorted default-graph triples.
+The commitment covers the view and fresh placeholders. `Options::salt` has no effect.
+
+Visibility follows the projected positions and required equalities. Hidden
+values that repeat across rows share a placeholder. Without DISTINCT, the
+witness count and shape are visible. Multiplicities are lower bounds. The
+verifier relies on issuers deduplicating triples before signing.

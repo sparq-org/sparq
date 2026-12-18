@@ -35,6 +35,8 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+mod filters;
+mod patterns;
 mod query;
 mod range;
 mod rdf;
@@ -64,17 +66,49 @@ fn check_view_count(count: usize) -> Result<()> {
     Ok(())
 }
 
-/// Meaning of an accepted answer. zkRDF supports only contained results.
+/// Meaning of an accepted answer, pinned by the method declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ResultKind {
     Exact,
     Contained,
+    /// Each match is authenticated. The whole answer may grow with the graph.
+    #[serde(rename = "authenticatedMatches")]
+    AuthenticatedMatches,
 }
 
 /// Fixed version of the proof method. Its only signature mode is disclosed.
 pub fn iri() -> &'static str {
     "urn:sparq:vcq:method:zkrdf:v1"
+}
+
+/// Separate research method for individually authenticated SELECT and CONSTRUCT matches.
+pub fn matches_iri() -> &'static str {
+    "urn:sparq:vcq:method:zkrdf-matches:v1"
+}
+
+/// The verifier selects the method and result semantics before requesting a proof.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub enum Profile {
+    Ask,
+    Matches,
+}
+
+impl Profile {
+    fn is_ask(&self) -> bool {
+        *self == Self::Ask
+    }
+
+    pub fn declaration(self) -> Declaration {
+        match self {
+            Self::Ask => declaration(),
+            Self::Matches => Declaration {
+                method: matches_iri(),
+                result_kind: ResultKind::AuthenticatedMatches,
+                ..declaration()
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -101,22 +135,46 @@ pub fn declaration() -> Declaration {
 }
 
 impl Declaration {
-    /// Admit a query for a contained result.
-    pub fn admit(&self, query: &str) -> Result<()> {
-        if self.method != iri() || self.result_kind != ResultKind::Contained {
+    fn permits(&self, ask: bool) -> bool {
+        if ask {
+            self.method == iri() && self.result_kind == ResultKind::Contained
+        } else {
+            self.method == matches_iri() && self.result_kind == ResultKind::AuthenticatedMatches
+        }
+    }
+
+    fn plan(&self, query: &str) -> Result<Plan> {
+        let plan = Plan::parse(query)?;
+        if !self.permits(plan.is_ask()) {
             return Err(Error::UnsupportedQuery);
         }
-        Plan::parse(query).map(|_| ())
+        Ok(plan)
+    }
+
+    /// Check the query against this method's result contract.
+    pub fn admit(&self, query: &str) -> Result<()> {
+        self.plan(query).map(|_| ())
     }
 
     /// Positive evidence cannot attest to the absence of solutions.
     pub fn admit_answer(&self, result: &Answer) -> Result<()> {
-        if self.method != iri() || self.result_kind != ResultKind::Contained {
+        if !self.permits(matches!(result, Answer::Ask(_))) {
             return Err(Error::WrongAnswer);
         }
         match result {
             Answer::Ask(false) => Err(Error::FalseAsk),
             Answer::Ask(true) => Ok(()),
+            Answer::Construct { nquads } => {
+                let mut count = 0;
+                for triple in oxttl::NTriplesParser::new().for_slice(nquads.as_bytes()) {
+                    triple.map_err(|_| Error::WrongAnswer)?;
+                    count += 1;
+                }
+                if count == 0 {
+                    return Err(Error::NoSolutions);
+                }
+                Ok(())
+            }
             Answer::Select { variables, rows } => {
                 if rows.is_empty() {
                     return Err(Error::NoSolutions);
@@ -152,6 +210,9 @@ pub struct IssuerKey {
 /// Challenge issuance, expiry and atomic single use belong to the verifier service.
 #[derive(Clone, Debug, Serialize)]
 pub struct QueryRequest {
+    /// Pins both the method IRI and result kind in the request digest.
+    #[serde(skip_serializing_if = "Profile::is_ask")]
+    pub profile: Profile,
     pub query: String,
     /// Strictly ordered by verification method IRI, with distinct public keys.
     pub trusted_issuers: Vec<IssuerKey>,
@@ -176,6 +237,9 @@ impl QueryRequest {
     }
 
     fn plan(&self) -> Result<Plan> {
+        if self.max_result_size == 0 {
+            return Err(Error::Capacity);
+        }
         if self.domain.is_empty() || self.trusted_issuers.is_empty() {
             return Err(Error::InvalidRequest);
         }
@@ -193,7 +257,7 @@ impl QueryRequest {
             }
             previous = Some(entry.verification_method.as_str());
         }
-        Plan::parse(&self.query)
+        self.profile.declaration().plan(&self.query)
     }
 }
 
@@ -205,6 +269,10 @@ pub enum Answer {
         rows: Vec<Vec<Term>>,
     },
     Ask(bool),
+    /// Sorted default-graph N-Triples, one line per unique triple.
+    Construct {
+        nquads: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,6 +280,12 @@ pub enum Answer {
 struct RangeKey {
     node: BlankNode,
     variable: String,
+    #[serde(default, skip_serializing_if = "root_scope")]
+    scope: usize,
+}
+
+fn root_scope(index: &usize) -> bool {
+    *index == 0
 }
 
 /// The proof contains the randomized signature and range proofs, never issuer signatures.
@@ -298,13 +372,13 @@ fn facts(selection: &[&Credential]) -> Vec<Fact> {
 }
 
 // The credentials that `build` presents: those holding a fact of some
-// solution, in wallet order. A fact held by several counts for the first.
+// solution, in selection order. A fact held by several counts for the first.
 fn contributors<'a>(
     plan: &Plan,
     selection: &[&'a Credential],
     rows: &[Row],
 ) -> Vec<&'a Credential> {
-    let (mut used, _) = plan.origins(rows);
+    let mut used = plan.origins(rows);
     selection
         .iter()
         .filter(|c| c.facts.iter().fold(false, |hit, f| used.remove(f) | hit))
@@ -345,16 +419,25 @@ fn conflicts<'a>(
 /// Include the facts supporting the answer and the root metadata of each contributing credential.
 ///
 /// A view holds at most one credential per issuer IRI. Only contributing
-/// credentials count: when those of the whole wallet have distinct issuer IRIs,
-/// `prove` presents them. Otherwise it keeps one contributing credential of
+/// credentials count. If necessary, `prove` keeps one contributing credential of
 /// each such issuer and tries the choices in order of issuer IRI and then of
 /// the hash of the signed N-Triples, at most [`MAX_SELECTIONS`] of them. It
 /// presents the first choice yielding a positive result with one credential per
 /// issuer IRI and the proof succeeds. A choice that fails moves to the next.
+/// For matches, try covers with fewer credentials first, up to
+/// [`MAX_SELECTIONS`] covers per choice. The full selection is the fallback.
 /// When no choice establishes a result, it returns [`Error::ResultNotProvable`].
 pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Presentation> {
     let plan = request.plan()?;
-    let wallet: Vec<_> = credentials.iter().collect();
+    let mut wallet: Vec<_> = credentials.iter().collect();
+    wallet.sort_by_cached_key(|c| {
+        (
+            issuer_iri(request, c).is_none(),
+            issuer_iri(request, c),
+            c.document_hash(),
+            c.issuer.to_bytes(),
+        )
+    });
     let rows = plan.evaluate(facts(&wallet), &Claims::new())?;
     if rows.is_empty() {
         return Err(Error::ResultNotProvable);
@@ -439,15 +522,106 @@ fn build(
     credentials: Vec<&Credential>,
     rows: Vec<Row>,
 ) -> Result<Presentation> {
-    let result = plan.answer(&rows, None)?;
+    let alternatives = plan.origins(&rows);
+    let rows = plan.reduce(rows);
+    let result = plan.answer(&rows, None, request.max_result_size)?;
     plan.check_result(&result, request.max_result_size)?;
-    let (mut used, mut visible) = plan.origins(&rows);
+    if plan.is_ask() || credentials.len() <= 1 {
+        return present(request, plan, &credentials, &rows, result);
+    }
+    // Try smaller signed covers first. Re-evaluate each cover before
+    // selecting DISTINCT representatives, preserving the requested answer.
+    let mut candidates: Vec<_> = credentials
+        .iter()
+        .copied()
+        .filter(|c| c.facts.iter().any(|f| alternatives.contains(f)))
+        .collect();
+    candidates.sort_by_cached_key(|c| {
+        (
+            issuer_iri(request, c).is_none(),
+            c.facts.len(),
+            c.document_hash(),
+            c.issuer.to_bytes(),
+        )
+    });
+    let mut remaining = MAX_SELECTIONS;
+    for size in 1..=candidates.len().min(MAX_CREDENTIALS) {
+        let mut indices: Vec<_> = (0..size).collect();
+        loop {
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            let cover: Vec<_> = indices.iter().map(|&i| candidates[i]).collect();
+            if let Ok(matches) = plan.evaluate(facts(&cover), &Claims::new()) {
+                let matches = plan.reduce(matches);
+                if plan
+                    .answer(&matches, None, request.max_result_size)
+                    .as_ref()
+                    == Ok(&result)
+                {
+                    // When both issuers are needed, a shared statement can
+                    // distinguish a duplicate only in one of the two views.
+                    // Try other first contributors under the same work bound.
+                    let mut order = indices.clone();
+                    let mut ordered = cover;
+                    loop {
+                        match present(request, plan, &ordered, &matches, result.clone()) {
+                            Ok(p) => return Ok(p),
+                            Err(Error::ResultNotProvable) if remaining > 0 => {}
+                            Err(_) => break,
+                        }
+                        if !next_order(&mut order) {
+                            break;
+                        }
+                        remaining -= 1;
+                        ordered = order.iter().map(|&i| candidates[i]).collect();
+                    }
+                }
+            }
+            let Some(i) = (0..size)
+                .rev()
+                .find(|&i| indices[i] < candidates.len() - size + i)
+            else {
+                break;
+            };
+            indices[i] += 1;
+            for j in i + 1..size {
+                indices[j] = indices[j - 1] + 1;
+            }
+        }
+    }
+    // The full selection may still provide a valid cover after the bounded search.
+    present(request, plan, &credentials, &rows, result)
+}
+
+// Lexicographic successor of distinct candidate indices.
+fn next_order(order: &mut [usize]) -> bool {
+    let Some(i) = order.windows(2).rposition(|w| w[0] < w[1]) else {
+        return false;
+    };
+    let j = order.iter().rposition(|&k| k > order[i]).unwrap();
+    order.swap(i, j);
+    order[i + 1..].reverse();
+    true
+}
+
+fn present(
+    request: &QueryRequest,
+    plan: &Plan,
+    credentials: &[&Credential],
+    rows: &[Row],
+    result: Answer,
+) -> Result<Presentation> {
+    let mut used = plan.origins(rows);
     // Select credentials before adding mandatory statements. A shared root
     // fact still needs its own signed position in each contributing view.
     let mut selected = Vec::new();
+    let mut shown = Vec::new();
+    let mut roots = Vec::new();
     let mut issuers = HashSet::new();
-    for credential in credentials {
-        let mut filled: Vec<_> = credential
+    for &credential in credentials {
+        let filled: Vec<_> = credential
             .facts
             .iter()
             .map(|fact| used.remove(fact))
@@ -462,75 +636,101 @@ fn build(
             .position(|entry| entry.key == credential.issuer)
             .ok_or(Error::UntrustedIssuer)?;
         request.view_key(issuer, &mut issuers)?;
-        for (show, fact) in filled.iter_mut().zip(&credential.facts) {
-            *show |= rdf::required(fact);
-            if *show {
-                visible.insert(fact[1].clone());
-                if rdf::show_object(fact) {
-                    visible.insert(fact[2].clone());
+        let mut root = None;
+        let positions: Vec<_> = filled
+            .into_iter()
+            .zip(&credential.facts)
+            .map(|(show, fact)| {
+                let required = rdf::required(fact);
+                if !show && !required {
+                    return None;
                 }
-            }
-        }
-        selected.push((credential, issuer, filled));
+                let index = shown.len();
+                if required {
+                    if let Some(other) = root.replace(index) {
+                        roots.push((other, index));
+                    }
+                }
+                shown.push(fact);
+                Some(index)
+            })
+            .collect();
+        selected.push((credential, issuer, positions));
     }
-    let mut placeholders = HashMap::<Term, BlankNode>::new();
+    let disclosure = plan.disclosure(rows, &shown, &roots)?;
+    let mut placeholders = HashMap::new();
     let mut labels = HashSet::new();
-    let mut masks = HashMap::new();
     let mut view = vec![];
-    let mut pending = vec![];
-    let mut commitments = vec![];
-    for (credential, issuer, filled) in selected {
-        let statements: Vec<_> = credential
-            .facts
-            .iter()
-            .zip(filled)
-            .map(|(fact, show)| {
-                show.then(|| {
-                    fact.each_ref().map(|term| {
-                        if visible.contains(term) {
-                            term.clone()
-                        } else {
-                            Term::BlankNode(
-                                placeholders
-                                    .entry(term.clone())
-                                    .or_insert_with(|| fresh_placeholder(&mut labels))
-                                    .clone(),
-                            )
-                        }
+    let mut contributors = vec![];
+    for (credential, issuer, positions) in selected {
+        let statements = positions
+            .into_iter()
+            .map(|position| {
+                position.map(|index| {
+                    std::array::from_fn(|i| match disclosure.classes[3 * index + i] {
+                        None => shown[index][i].clone(),
+                        Some(_) => Term::BlankNode(
+                            placeholders
+                                .entry(&shown[index][i])
+                                .or_insert_with(|| fresh_placeholder(&mut labels))
+                                .clone(),
+                        ),
                     })
                 })
             })
             .collect();
-        let graph = View { issuer, statements };
-        let (init, input) = credential.init(&graph, &mut masks)?;
-        frame(&mut commitments, &input);
-        pending.push(init);
-        view.push(graph);
+        view.push(View { issuer, statements });
+        contributors.push(credential);
     }
     let mut claims = Claims::new();
-    let mut pending_ranges = vec![];
-    for row in &rows {
-        for (var, bounds) in &plan.ranges {
-            let term = &row[var];
-            let Some(node) = placeholders.get(term) else {
-                continue;
-            };
-            if !claims.insert((node.clone(), var.clone())) {
-                continue;
-            }
-            let Term::Literal(lit) = term else {
-                return Err(Error::UnsupportedComparison);
-            };
-            let (_, x) = query::number(lit).ok_or(Error::UnsupportedComparison)?;
-            let key = RangeKey {
-                node: node.clone(),
-                variable: var.as_str().to_owned(),
-            };
-            let mut input = vec![];
-            let init = range::init(*bounds, x, masks[node], &mut input)?;
-            frame(&mut commitments, &input);
-            pending_ranges.push((key, init));
+    let mut openings = vec![];
+    for (class, var, scope) in disclosure.ranges {
+        let term = &shown[class / 3][class % 3];
+        let node = &placeholders[term];
+        if claims.insert((node.clone(), var.clone(), scope)) {
+            openings.push((node, var, term, scope));
         }
+    }
+    // Check multiplicities with the same information as the verifier, before
+    // spending work on proofs. A failed selection can then yield to the next.
+    if plan
+        .view_answer(&view, &claims, request.max_result_size, &result)
+        .as_ref()
+        != Ok(&result)
+    {
+        return Err(Error::ResultNotProvable);
+    }
+    let mut masks = HashMap::new();
+    let mut pending = vec![];
+    let mut commitments = vec![];
+    for (credential, graph) in contributors.into_iter().zip(&view) {
+        let (init, input) = credential.init(graph, &mut masks)?;
+        frame(&mut commitments, &input);
+        pending.push(init);
+    }
+    let mut pending_ranges = vec![];
+    for (node, var, term, scope) in openings {
+        let Term::Literal(lit) = term else {
+            return Err(Error::UnsupportedComparison);
+        };
+        let (kind, x) = filters::number(lit).ok_or(Error::UnsupportedComparison)?;
+        let key = RangeKey {
+            scope,
+            node: node.clone(),
+            variable: var.as_str().to_owned(),
+        };
+        let mut input = vec![];
+        let init = range::init(
+            range::Bounds {
+                kind,
+                ..plan.bounds(scope, &var)?
+            },
+            x,
+            masks[node],
+            &mut input,
+        )?;
+        frame(&mut commitments, &input);
+        pending_ranges.push((key, init));
     }
     let presentation = assemble(request, view, result, pending, pending_ranges, commitments)?;
     verify(request, &presentation)?;
@@ -545,7 +745,7 @@ fn assemble(
     pending_ranges: Vec<(RangeKey, [range::Pending; 2])>,
     commitments: Vec<u8>,
 ) -> Result<Presentation> {
-    let request_digest = digest((declaration(), request))?;
+    let request_digest = digest((request.profile.declaration(), request))?;
     let input_commitment = digest(&view)?;
     let keys: Vec<_> = pending_ranges.iter().map(|(k, _)| k).collect();
     let c = challenge(
@@ -559,7 +759,7 @@ fn assemble(
         request_digest,
         input_commitment,
         view,
-        result_kind: ResultKind::Contained,
+        result_kind: request.profile.declaration().result_kind,
         result,
         signatures: pending.into_iter().map(|p| p.finish(c)).collect(),
         ranges: pending_ranges
@@ -571,7 +771,7 @@ fn assemble(
     Ok(presentation)
 }
 
-/// Check every credential against the verifier's key table and recompute the contained result.
+/// Check every credential against the verifier's key table and recompute the requested result.
 pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<ResultKind> {
     let p = presentation;
     check_view_count(p.view.len())?;
@@ -579,12 +779,13 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     if p.encode()?.len() > request.max_presentation_bytes {
         return Err(Error::Capacity);
     }
-    declaration().admit_answer(&p.result)?;
+    let method = request.profile.declaration();
+    method.admit_answer(&p.result)?;
     plan.check_result(&p.result, request.max_result_size)?;
-    if p.result_kind != declaration().result_kind {
+    if p.result_kind != method.result_kind {
         return Err(Error::WrongAnswer);
     }
-    if p.request_digest != digest((declaration(), request))?
+    if p.request_digest != digest((request.profile.declaration(), request))?
         || p.input_commitment != digest(&p.view)?
         || p.view.is_empty()
         || p.signatures.len() != p.view.len()
@@ -617,13 +818,13 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     let mut keys = vec![];
     for (key, proof) in &p.ranges {
         let var = Variable::new(&key.variable).map_err(|_| Error::InvalidProof)?;
-        let bounds = plan.ranges.get(&var).ok_or(Error::InvalidProof)?;
+        let bounds = plan.bounds(key.scope, &var)?;
         let response = responses.get(&key.node).ok_or(Error::InvalidProof)?;
         let mut input = vec![];
-        range::verify_init(*bounds, proof, *response, p.challenge, &mut input)?;
+        range::verify_init(bounds, proof, *response, p.challenge, &mut input)?;
         frame(&mut commitments, &input);
         keys.push(key);
-        if !claims.insert((key.node.clone(), var)) {
+        if !claims.insert((key.node.clone(), var, key.scope)) {
             return Err(Error::InvalidProof);
         }
     }
@@ -638,13 +839,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     {
         return Err(Error::InvalidProof);
     }
-    let facts = p
-        .view
-        .iter()
-        .flat_map(|g| g.statements.iter().flatten().cloned())
-        .collect();
-    let rows = plan.evaluate(facts, &claims)?;
-    if plan.answer(&rows, Some(&p.view))? != p.result {
+    if plan.view_answer(&p.view, &claims, request.max_result_size, &p.result)? != p.result {
         return Err(Error::WrongAnswer);
     }
     Ok(p.result_kind)

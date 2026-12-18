@@ -38,14 +38,19 @@ fn documents_follow_the_shared_credentials_with_one_issuer_each() {
 
 // Returns the refusal, or None when the presentation verifies.
 fn outcome(method: Method, query: &str, n: usize) -> Option<Rejection> {
+    outcome_with(method, method.proof_method(), query, n)
+}
+
+fn outcome_with(method: Method, pm: &dyn ProofMethod, query: &str, n: usize) -> Option<Rejection> {
     let q = fixtures::queries()
         .into_iter()
         .find(|q| q.id == query)
         .unwrap();
     let issuers = Issuers::generate(n);
     let wallet = issuers.issue(method, &Dataset::new(n, q.amounts));
-    let req = fixtures::request(&q.text, &issuers.keys(method), method);
-    let p = match prove(method.proof_method(), &req, &wallet, &fixtures::options()) {
+    let mut req = fixtures::request(&q.text, &issuers.keys(method), method);
+    req.methods = vec![pm.declaration()];
+    let p = match prove(pm, &req, &wallet, &fixtures::options()) {
         Ok(p) => p,
         Err(e) => return Some(e),
     };
@@ -55,7 +60,7 @@ fn outcome(method: Method, query: &str, n: usize) -> Option<Rejection> {
         now: &fixtures::now,
         challenges: &store,
     };
-    verify(method.proof_method(), &req, &p.encode(), &verifier).unwrap();
+    verify(pm, &req, &p.encode(), &verifier).unwrap();
     assert!(fixtures::credentials_in_proof(&p) > 0);
     None
 }
@@ -76,10 +81,21 @@ fn full_disclosure_admits_ask_and_select_over_four_credentials() {
 }
 
 #[test]
-fn only_masked_views_admit_the_contained_projection() {
+fn the_matches_extension_admits_projections() {
+    for id in ["Q2", "Q3"] {
+        assert_eq!(outcome_with(Method::ZkRdf, &ZkRdfMatches, id, 1), None);
+    }
+}
+
+#[test]
+fn open_world_methods_admit_only_true_positive_asks() {
     for method in [Method::EcdsaSd, Method::Bbs, Method::ZkRdf] {
-        let expected = (method != Method::ZkRdf).then_some(Rejection::RequiresCompleteDataset);
-        assert_eq!(outcome(method, "Q2", 1), expected);
+        let refusal = if method == Method::ZkRdf {
+            Rejection::UnsupportedQuery
+        } else {
+            Rejection::RequiresCompleteDataset
+        };
+        assert_eq!(outcome(method, "Q2", 1), Some(refusal));
         assert_eq!(outcome(method, "Q3", 1), Some(Rejection::UnsupportedQuery));
         assert_eq!(outcome(method, "Q2-ask", 4), None, "{method:?}");
         assert_eq!(outcome(method, "Q4-ask-int", 1), None, "{method:?}");

@@ -33,7 +33,7 @@ pub use sparq_query_protocol::{
 };
 pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
-pub use zkrdf::ZkRdf;
+pub use zkrdf::{ZkRdf, ZkRdfMatches};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
@@ -150,6 +150,10 @@ pub struct Wallet {
 #[serde(deny_unknown_fields)]
 pub enum Answer {
     Ask(bool),
+    /// Default-graph N-Triples from authenticated CONSTRUCT matches.
+    Construct {
+        nquads: String,
+    },
     Select {
         variables: Vec<String>,
         rows: Vec<Vec<Option<String>>>,
@@ -175,7 +179,7 @@ pub struct AnswerPresentation {
 impl AnswerPresentation {
     pub fn encode(&self) -> Vec<u8> {
         // The outer commitment is randomized along with the masked view.
-        if self.method == sparq_zkrdf::iri() {
+        if self.method == sparq_zkrdf::iri() || self.method == sparq_zkrdf::matches_iri() {
             sparq_zkrdf::encode_presentation(self)
         } else {
             serde_json::to_vec(self)

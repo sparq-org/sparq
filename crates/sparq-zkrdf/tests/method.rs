@@ -1,7 +1,7 @@
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_zkrdf::{
     bbs::SecretKey, declaration, iri, issue, prove, verify, Answer, Error, IssuerKey, Presentation,
-    QueryRequest, ResultKind, MAX_SELECTIONS,
+    Profile, QueryRequest, ResultKind, MAX_SELECTIONS,
 };
 
 const JOIN: &str = "ASK WHERE {
@@ -12,6 +12,13 @@ const JOIN: &str = "ASK WHERE {
 
 fn request(query: &str, issuers: &[&SecretKey]) -> QueryRequest {
     QueryRequest {
+        profile: if query.contains("SELECT") && !query.trim_start().starts_with("ASK")
+            || query.contains("CONSTRUCT")
+        {
+            Profile::Matches
+        } else {
+            Profile::Ask
+        },
         query: query.to_owned(),
         domain: "https://relying.example".into(),
         challenge: [17; 32],
@@ -377,9 +384,9 @@ fn reject_modifiers_subqueries_and_form_substitution() {
     for query in [
         "SELECT ?unbound { ?s <urn:score> ?x }",
         "SELECT ?x { ?s <urn:score> ?x } ORDER BY ?x",
-        "SELECT DISTINCT ?x { ?s <urn:score> ?x } LIMIT 1",
+        "SELECT DISTINCT ?x { ?s <urn:score> ?x } LIMIT 0",
         "ASK { { SELECT ?x { ?s <urn:score> ?x } } }",
-        "ASK { ?s <urn:score> ?x } LIMIT 1",
+        "ASK { ?s <urn:score> ?x } OFFSET 1",
     ] {
         let req = request(query, &[&a]);
         assert_eq!(declaration().admit(query), Err(Error::UnsupportedQuery));
@@ -393,7 +400,10 @@ fn reject_modifiers_subqueries_and_form_substitution() {
         variables: vec!["x".into()],
         rows: vec![vec![Literal::from(-2i64).into()]],
     };
-    declaration().admit_answer(&p.result).unwrap();
+    assert_eq!(
+        declaration().admit_answer(&p.result),
+        Err(Error::WrongAnswer)
+    );
     assert_eq!(verify(&ask, &p), Err(Error::WrongAnswer));
 }
 
@@ -429,11 +439,14 @@ fn named_refusals_and_true_ask_only() {
             Error::UnsupportedComparison,
         ),
         (
-            "SELECT * { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?q } }",
+            "SELECT * { ?s <urn:p> ?o BIND(STR(?o) AS ?label) }",
             Error::UnsupportedQuery,
         ),
         ("ASK FROM <urn:g> { ?s ?p ?o }", Error::UnsupportedQuery),
-        ("SELECT * { ?s ?p ?o } LIMIT 1", Error::UnsupportedQuery),
+        (
+            "SELECT * { ?s ?p ?o } OFFSET 1 LIMIT 1",
+            Error::UnsupportedQuery,
+        ),
     ] {
         assert_eq!(declaration.admit(query), Err(err), "{query}");
     }
@@ -570,10 +583,10 @@ fn checked_select(req: &QueryRequest, docs: &[(&SecretKey, String)]) -> Presenta
         .iter()
         .map(|(key, doc)| issue(key, doc).unwrap())
         .collect();
-    declaration().admit(&req.query).unwrap();
+    req.profile.declaration().admit(&req.query).unwrap();
     let bytes = prove(req, &creds).unwrap().encode().unwrap();
     let p = Presentation::decode(req, &bytes).unwrap();
-    assert_eq!(verify(req, &p), Ok(ResultKind::Contained));
+    assert_eq!(verify(req, &p), Ok(ResultKind::AuthenticatedMatches));
     assert_eq!(p.result, expected);
     p
 }
@@ -711,4 +724,629 @@ fn select_masks_intermediate_bindings_and_date_filters() {
             }
         );
     }
+}
+
+#[test]
+fn grouping_proves_positive_keys_and_saturated_limits() {
+    let key = SecretKey::generate();
+    let data = |name: &str| {
+        document(
+            0,
+            &format!(
+                r#"<urn:a> <urn:tag> <urn:{name}> .
+           <urn:a> <urn:tag> <urn:z> .
+           <urn:b> <urn:tag> <urn:y> ."#
+            ),
+        )
+    };
+    let docs = [(&key, data("hidden"))];
+    let query = "SELECT ?s { ?s <urn:tag> ?tag } GROUP BY ?s";
+    let req = request(query, &[&key]);
+    let p = checked_select(&req, &docs);
+    let other = checked_select(&req, &[(&key, data("another"))]);
+    assert_eq!(p.encode().unwrap().len(), other.encode().unwrap().len());
+    assert_eq!(p.result, other.result);
+    assert!(!String::from_utf8(p.encode().unwrap())
+        .unwrap()
+        .contains("urn:hidden"));
+    assert_eq!(p.view[0].statements.iter().flatten().count(), 4);
+    for q in [
+        "SELECT ?tag ?s { ?s <urn:tag> ?tag } GROUP BY ?s ?tag",
+        "SELECT DISTINCT ?s { ?s <urn:tag> ?tag } LIMIT 2",
+        "SELECT ?s { ?s <urn:tag> ?tag } GROUP BY ?s LIMIT 2",
+        "SELECT ?tag { <urn:b> <urn:tag> ?tag } LIMIT 1",
+    ] {
+        checked_select(&request(q, &[&key]), &docs);
+    }
+    let creds = [issue(&key, &docs[0].1).unwrap()];
+    let mut bad = p.clone();
+    let Answer::Select { rows, .. } = &mut bad.result else {
+        unreachable!()
+    };
+    rows.push(rows[0].clone());
+    assert!(verify(&req, &bad).is_err());
+    let changed = request("SELECT ?s { ?s <urn:tag> ?tag } GROUP BY ?s ?tag", &[&key]);
+    assert!(verify(&changed, &p).is_err());
+    let too_many = request(&format!("{query} LIMIT 3"), &[&key]);
+    assert_eq!(
+        prove(&too_many, &creds).unwrap_err(),
+        Error::ResultNotProvable
+    );
+    for aggregate in [
+        "COUNT",
+        "SUM",
+        "AVG",
+        "MIN",
+        "MAX",
+        "SAMPLE",
+        "GROUP_CONCAT",
+    ] {
+        let q = format!("SELECT ?s ({aggregate}(?tag) AS ?v) {{ ?s <urn:tag> ?tag }} GROUP BY ?s");
+        assert_eq!(
+            Profile::Matches.declaration().admit(&q),
+            Err(Error::Aggregate),
+            "{aggregate}"
+        );
+    }
+}
+
+#[test]
+fn construct_uses_the_full_projection_and_template_graph_semantics() {
+    let key = SecretKey::generate();
+    let data = |extra: &str| {
+        document(
+            0,
+            &format!(
+                r#"<urn:a> <urn:tag> "label"@en .
+           <urn:b> <urn:tag> "label"@en .
+           <urn:a> <urn:other> "{extra}" ."#
+            ),
+        )
+    };
+    let docs = [issue(&key, &data("private")).unwrap()];
+    let graph = sparq_core::Graph::load_str(&data("private"), "nt").unwrap();
+    for q in [
+        "CONSTRUCT WHERE { ?s <urn:tag> ?tag }",
+        "CONSTRUCT { <urn:c> <urn:value> ?tag } WHERE { ?s <urn:tag> ?tag }",
+        "CONSTRUCT { ?tag <urn:invalid> ?s . ?s <urn:value> ?tag . ?s <urn:p> ?missing } WHERE { ?s <urn:tag> ?tag }",
+    ] {
+        let req = request(q, &[&key]);
+        let p = prove(&req, &docs).unwrap();
+        let raw = p.encode().unwrap();
+        let text = std::str::from_utf8(&raw).unwrap();
+        assert!(text.contains("urn:a") && text.contains("urn:b"));
+        assert!(!text.contains("private") && !text.contains("urn:other"));
+        let other = prove(&req, &[issue(&key, &data("a longer value")).unwrap()]).unwrap();
+        assert_eq!(raw.len(), other.encode().unwrap().len());
+        assert_eq!(p.result, other.result);
+        assert_eq!(verify(&req, &Presentation::decode(&req, &raw).unwrap()), Ok(ResultKind::AuthenticatedMatches));
+        let mut expected = sparq_engine::construct_ntriples(&graph, q).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
+        expected.sort();
+        expected.dedup();
+        let Answer::Construct { nquads } = &p.result else { unreachable!() };
+        assert!(nquads.lines().eq(expected.iter().map(String::as_str)));
+        let mut changed = p.clone();
+        changed.result = Answer::Construct { nquads: "<urn:b> <urn:tag> <urn:false> .\n".into() };
+        assert!(verify(&req, &changed).is_err());
+        let changed = request(&q.replace("urn:tag", "urn:other"), &[&key]);
+        assert!(verify(&changed, &p).is_err());
+    }
+    let q = "CONSTRUCT { _:b <urn:tag> ?tag ; <urn:owner> ?s } WHERE { ?s <urn:tag> ?tag }";
+    let mut req = request(q, &[&key]);
+    let p = prove(&req, &docs).unwrap();
+    let Answer::Construct { nquads } = p.result else {
+        unreachable!()
+    };
+    let lines: Vec<_> = nquads.lines().collect();
+    assert_eq!(
+        lines.len(),
+        sparq_engine::construct(&graph, q).unwrap().len()
+    );
+    assert_eq!(lines.len(), 4);
+    assert!(lines[..2].iter().all(|l| l.starts_with("_:c0t0 ")));
+    assert!(lines[2..].iter().all(|l| l.starts_with("_:c1t0 ")));
+    req.max_result_size = 3;
+    assert_eq!(prove(&req, &docs).unwrap_err(), Error::Capacity);
+    let req = request(
+        "CONSTRUCT { ?tag <urn:p> ?s } WHERE { ?s <urn:tag> ?tag }",
+        &[&key],
+    );
+    assert_eq!(prove(&req, &docs).unwrap_err(), Error::NoSolutions);
+}
+
+#[test]
+fn projection_discloses_positions_only_along_required_equalities() {
+    let key = SecretKey::generate();
+    let query = "SELECT ?a { ?a <urn:knows> ?b }";
+    let req = request(query, &[&key]);
+    let docs = |who: &str| {
+        [(
+            &key,
+            document(
+                0,
+                &format!(
+                    "<urn:alice> <urn:knows> <urn:{who}> .\n<urn:bob> <urn:knows> <urn:carol> ."
+                ),
+            )
+            .replace("urn:vc:0", "urn:alice"),
+        )]
+    };
+    let p = checked_select(&req, &docs("bob"));
+    let other = checked_select(&req, &docs("someone-private"));
+    assert_eq!(p.result, other.result);
+    assert_eq!(p.encode().unwrap().len(), other.encode().unwrap().len());
+    for fact in p.view[0].statements.iter().flatten() {
+        if fact[1].to_string() == "<urn:knows>" {
+            assert!(matches!(fact[0], Term::NamedNode(_)));
+            assert!(matches!(fact[2], Term::BlankNode(_)));
+        } else {
+            assert!(matches!(fact[0], Term::BlankNode(_)));
+        }
+    }
+    // A predicate is always public. Reusing its variable as a subject
+    // requires the same visible value, even if it is absent from SELECT.
+    let q = "SELECT ?a { ?a ?p ?o . ?p <urn:relation> ?o }";
+    let p = checked_select(
+        &request(q, &[&key]),
+        &[(
+            &key,
+            document(
+                0,
+                "<urn:alice> <urn:knows> <urn:bob> .\n<urn:knows> <urn:relation> <urn:bob> .",
+            ),
+        )],
+    );
+    assert!(p.view[0]
+        .statements
+        .iter()
+        .flatten()
+        .any(|fact| fact[0].to_string() == "<urn:knows>"));
+    assert!(!String::from_utf8(p.encode().unwrap())
+        .unwrap()
+        .contains("urn:bob"));
+}
+
+fn typed_record(value: &str, datatype: &str) -> String {
+    document(
+        0,
+        &format!(
+            r#"<urn:file> <urn:value> "{value}"^^<http://www.w3.org/2001/XMLSchema#{datatype}> ."#
+        ),
+    )
+}
+
+const XSD_PREFIX: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+
+#[test]
+fn integer_subtypes_share_comparisons_and_proof_shape_but_keep_rdf_identity() {
+    let key = SecretKey::generate();
+    let query = format!(
+        r#"{XSD_PREFIX} SELECT ?s {{ ?s <urn:value> ?n
+        FILTER (xsd:integer("17") < ?n && ?n <= "20"^^xsd:unsignedByte) }}"#
+    );
+    let req = request(&query, &[&key]);
+    let mut proofs = vec![];
+    for (value, kind) in [("18", "integer"), ("20", "unsignedInt")] {
+        let doc = typed_record(value, kind);
+        let p = checked_select(&req, &[(&key, doc.clone())]);
+        let wire: serde_json::Value = serde_json::from_slice(&p.encode().unwrap()).unwrap();
+        assert!(!wire["view"].to_string().contains("XMLSchema"));
+        assert_eq!(wire["ranges"].as_array().unwrap().len(), 1);
+        let visible = request(&query.replace("SELECT ?s", "SELECT ?n"), &[&key]);
+        let public = checked_select(&visible, &[(&key, doc)]);
+        assert!(String::from_utf8(public.encode().unwrap())
+            .unwrap()
+            .contains(kind));
+        proofs.push(p);
+    }
+    assert_eq!(proofs[0].result, proofs[1].result);
+    assert_eq!(
+        proofs[0].encode().unwrap().len(),
+        proofs[1].encode().unwrap().len()
+    );
+    let changed = request(&query.replace("17", "18"), &[&key]);
+    assert!(verify(&changed, &proofs[0]).is_err());
+    for value in ["17", "21"] {
+        let signed = issue(&key, &typed_record(value, "unsignedInt")).unwrap();
+        assert_eq!(
+            prove(&req, &[signed]).unwrap_err(),
+            Error::ResultNotProvable
+        );
+    }
+    for bad in [
+        r#""256"^^xsd:unsignedByte"#,
+        r#""0"^^xsd:positiveInteger"#,
+        r#""-1"^^xsd:nonNegativeInteger"#,
+        "1.5",
+    ] {
+        let q = format!("{XSD_PREFIX} ASK {{ ?s <urn:value> ?v FILTER (?v < {bad}) }}");
+        assert_eq!(declaration().admit(&q), Err(Error::UnsupportedComparison));
+    }
+}
+
+#[test]
+fn zoned_datetime_ranges_use_the_instant_in_both_directions() {
+    let key = SecretKey::generate();
+    let query = format!(
+        r#"{XSD_PREFIX} SELECT ?s {{ ?s <urn:value> ?d FILTER (
+        xsd:dateTime("1969-12-31T23:59:57Z") < ?d && ?d <= "1969-12-31T23:59:59Z"^^xsd:dateTime) }}"#
+    );
+    let req = request(&query, &[&key]);
+    let mut sizes = vec![];
+    for (value, kind) in [
+        ("1969-12-31T23:59:59Z", "dateTime"),
+        ("1970-01-01T00:59:59+01:00", "dateTimeStamp"),
+        ("1969-12-31T18:59:59-05:00", "dateTime"),
+    ] {
+        let doc = typed_record(value, kind);
+        let p = checked_select(&req, &[(&key, doc.clone())]);
+        let bytes = p.encode().unwrap();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains(value));
+        sizes.push(bytes.len());
+        let mut bad: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        bad["ranges"][0][0]["variable"] = serde_json::json!("s");
+        assert_eq!(
+            verify(&req, &serde_json::from_value(bad).unwrap()),
+            Err(Error::InvalidProof)
+        );
+        let strict = request(&query.replace("?d <=", "?d <"), &[&key]);
+        assert!(verify(&strict, &p).is_err());
+        assert_eq!(
+            prove(&strict, &[issue(&key, &doc).unwrap()]).unwrap_err(),
+            Error::ResultNotProvable
+        );
+        let visible = request(&query.replace("SELECT ?s", "SELECT ?d"), &[&key]);
+        checked_select(&visible, &[(&key, doc)]);
+    }
+    assert!(sizes.windows(2).all(|pair| pair[0] == pair[1]));
+    for value in ["1969-12-31T23:59:57Z", "1970-01-01T00:00:00Z"] {
+        let doc = typed_record(value, "dateTime");
+        assert_eq!(
+            prove(&req, &[issue(&key, &doc).unwrap()]).unwrap_err(),
+            Error::ResultNotProvable
+        );
+    }
+    for value in ["1970-01-01T00:00:00", "1969-12-31T23:59:59.5Z"] {
+        let doc = typed_record(value, "dateTime");
+        assert_eq!(
+            prove(&req, &[issue(&key, &doc).unwrap()]).unwrap_err(),
+            Error::UnsupportedComparison
+        );
+    }
+}
+
+#[test]
+fn projected_literals_do_not_unmask_equal_range_operands() {
+    let key = SecretKey::generate();
+    let req = request(
+        "SELECT ?n { ?s <urn:name> ?n ; <urn:age> ?age FILTER (?age >= 18 && ?age < 22) }",
+        &[&key],
+    );
+    let docs = |age: &str| {
+        [(
+            &key,
+            document(
+                0,
+                &format!(
+                    r#"<urn:a> <urn:name> "20"^^<http://www.w3.org/2001/XMLSchema#integer> .
+           <urn:a> <urn:age> "{age}"^^<http://www.w3.org/2001/XMLSchema#integer> .
+           <urn:b> <urn:name> "Bob" .
+           <urn:b> <urn:age> "{age}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
+                ),
+            ),
+        )]
+    };
+    let p = checked_select(&req, &docs("20"));
+    let q = checked_select(&req, &docs("21"));
+    assert_eq!(p.result, q.result);
+    assert_eq!(p.encode().unwrap().len(), q.encode().unwrap().len());
+    let ages: Vec<_> = p.view[0]
+        .statements
+        .iter()
+        .flatten()
+        .filter(|f| f[1].to_string() == "<urn:age>")
+        .map(|f| &f[2])
+        .collect();
+    assert_eq!(ages.len(), 2);
+    assert!(matches!(ages[0], Term::BlankNode(_)));
+    assert_eq!(ages[0], ages[1]);
+    assert_eq!(
+        serde_json::to_value(p).unwrap()["ranges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn ask_and_matches_are_separate_verifier_choices() {
+    let key = SecretKey::generate();
+    let creds = [issue(&key, &record(20)).unwrap()];
+    for (query, wrong, expected) in [
+        (
+            "ASK { ?s <urn:score> ?o }",
+            Profile::Matches,
+            ResultKind::Contained,
+        ),
+        (
+            "SELECT ?s { ?s <urn:score> ?o }",
+            Profile::Ask,
+            ResultKind::AuthenticatedMatches,
+        ),
+        (
+            "CONSTRUCT WHERE { ?s <urn:score> ?o }",
+            Profile::Ask,
+            ResultKind::AuthenticatedMatches,
+        ),
+    ] {
+        let req = request(query, &[&key]);
+        let p = prove(&req, &creds).unwrap();
+        assert_eq!(verify(&req, &p), Ok(expected));
+        let mut swapped = req.clone();
+        swapped.profile = wrong;
+        assert_eq!(
+            prove(&swapped, &creds).unwrap_err(),
+            Error::UnsupportedQuery
+        );
+        assert_eq!(verify(&swapped, &p), Err(Error::UnsupportedQuery));
+        let mut altered = p.clone();
+        altered.result_kind = wrong.declaration().result_kind;
+        assert_eq!(verify(&req, &altered), Err(Error::WrongAnswer));
+        assert_eq!(
+            wrong.declaration().admit_answer(&p.result),
+            Err(Error::WrongAnswer)
+        );
+    }
+}
+
+#[test]
+fn incomparable_filter_inputs_only_discard_their_own_rows() {
+    let key = SecretKey::generate();
+    let docs = [(
+        &key,
+        document(
+            0,
+            r#"<urn:x> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#integer> .
+       <urn:y> <urn:p> <urn:iri> .
+       <urn:z> <urn:p> "string" ."#,
+        ),
+    )];
+    for predicate in ["<urn:p>", "?p"] {
+        let req = request(
+            &format!("SELECT ?s {{ ?s {predicate} ?v FILTER (?v > 3) }}"),
+            &[&key],
+        );
+        checked_select(&req, &docs);
+        let all_bad = document(0, "<urn:y> <urn:p> <urn:iri> .");
+        let graph = sparq_core::Graph::load_str(&all_bad, "nt").unwrap();
+        assert!(sparq_engine::query(&graph, &req.query)
+            .unwrap()
+            .rows
+            .is_empty());
+        assert_eq!(
+            prove(&req, &[issue(&key, &all_bad).unwrap()]).unwrap_err(),
+            Error::ResultNotProvable
+        );
+        let mixed = format!(
+            "{}\n<urn:q> <urn:p> \"3.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",
+            docs[0].1
+        );
+        assert_eq!(
+            prove(&req, &[issue(&key, &mixed).unwrap()]).unwrap_err(),
+            Error::UnsupportedComparison
+        );
+    }
+}
+
+#[test]
+fn prove_duplicates_per_projected_tuple_and_choose_the_smallest_cover() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let req = request("SELECT ?o { ?s <urn:p> ?v . ?v <urn:q> ?o }", &[&a, &b]);
+    let pair = "<urn:x> <urn:p> <urn:a> .\n<urn:y> <urn:p> <urn:a> .\n<urn:a> <urn:q> <urn:A> .";
+    let other = "<urn:z> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:B> .";
+    let p = checked_select(&req, &[(&a, document(0, pair)), (&b, document(1, other))]);
+    let Answer::Select { rows, .. } = &p.result else {
+        unreachable!()
+    };
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], rows[1]);
+    for (projection, extra) in [
+        ("?o", "<urn:x> <urn:p> <urn:A> .\n<urn:y> <urn:p> <urn:A> ."),
+        (
+            "DISTINCT ?o",
+            "<urn:y> <urn:p> <urn:A> .\n<urn:z> <urn:p> <urn:B> .",
+        ),
+    ] {
+        let req = request(
+            &format!("SELECT {projection} {{ ?s <urn:p> ?o }}"),
+            &[&a, &b],
+        );
+        let mut docs = [
+            (&a, document(0, "<urn:x> <urn:p> <urn:A> .")),
+            (&b, document(1, extra)),
+        ];
+        let first = checked_select(&req, &docs);
+        docs.reverse();
+        let next = checked_select(&req, &docs);
+        assert_eq!(first.view.len(), 1);
+        assert_eq!(first.view[0].issuer, 1);
+        assert_eq!(next.view.len(), 1);
+        assert_eq!(next.view[0].issuer, 1);
+        assert_eq!(first.result, next.result);
+        assert_eq!(first.encode().unwrap().len(), next.encode().unwrap().len());
+    }
+}
+
+#[test]
+fn result_capacity_counts_an_ask_and_applies_after_distinct() {
+    let key = SecretKey::generate();
+    let creds = [issue(
+        &key,
+        &document(0, "<urn:x> <urn:p> <urn:A> .\n<urn:y> <urn:p> <urn:A> ."),
+    )
+    .unwrap()];
+    for (q, size) in [
+        ("ASK { ?s <urn:p> ?o }", 1),
+        ("SELECT ?o { ?s <urn:p> ?o }", 2),
+        ("SELECT DISTINCT ?o { ?s <urn:p> ?o }", 1),
+    ] {
+        let mut req = request(q, &[&key]);
+        req.max_result_size = size;
+        let p = prove(&req, &creds).unwrap();
+        verify(&req, &p).unwrap();
+        req.max_result_size -= 1;
+        assert_eq!(verify(&req, &p), Err(Error::Capacity));
+        assert_eq!(prove(&req, &creds).unwrap_err(), Error::Capacity);
+    }
+}
+
+#[test]
+fn positive_combinations_keep_witnesses_and_public_branch_multiplicity() {
+    let key = SecretKey::generate();
+    let data = |value: &str| {
+        document(
+            0,
+            &format!(
+        "<urn:a> <urn:p> <urn:{value}> .\n<urn:a> <urn:q> <urn:other> .\n<urn:a> <urn:r> <urn:x> ."
+    ),
+        )
+    };
+    for q in [
+        "SELECT ?s { { ?s <urn:p> ?x } UNION { ?s <urn:q> ?y } }",
+        "SELECT ?s { { ?s <urn:p> ?x } UNION { ?s <urn:p> ?x } }",
+        "SELECT DISTINCT ?s { { ?s <urn:p> ?x } UNION { ?s <urn:q> ?y } }",
+        "SELECT ?s { ?s <urn:p> ?x OPTIONAL { ?s <urn:q> ?y } }",
+        "SELECT ?s ?tag { ?s <urn:p> ?x BIND(<urn:fixed> AS ?tag) }",
+        "SELECT ?s { VALUES ?s { <urn:a> <urn:a> } ?s <urn:p> ?x }",
+        "SELECT ?s { ?s <urn:p> ?x } VALUES (?s ?x) { (<urn:a> UNDEF) }",
+    ] {
+        let req = request(q, &[&key]);
+        let p = checked_select(&req, &[(&key, data("hidden"))]);
+        let other = checked_select(&req, &[(&key, data("different"))]);
+        assert_eq!(p.result, other.result);
+        assert_eq!(p.encode().unwrap().len(), other.encode().unwrap().len());
+        assert!(!String::from_utf8(p.encode().unwrap())
+            .unwrap()
+            .contains("urn:hidden"));
+        let mut bad = p.clone();
+        let Answer::Select { rows, .. } = &mut bad.result else {
+            unreachable!()
+        };
+        rows[0][0] = NamedNode::new("urn:fake").unwrap().into();
+        assert!(verify(&req, &bad).is_err());
+        let mut bad = p.clone();
+        bad.view[0].statements.iter_mut().flatten().next().unwrap()[1] =
+            NamedNode::new("urn:fake").unwrap().into();
+        assert!(verify(&req, &bad).is_err());
+    }
+    let creds = [issue(&key, &data("hidden")).unwrap()];
+    for q in [
+        "SELECT ?s { ?s <urn:p> ?x OPTIONAL { ?s <urn:missing> ?o } }",
+        "SELECT ?s { ?s <urn:p> ?x OPTIONAL { <urn:a> <urn:missing> <urn:b> } }",
+        "SELECT ?s { ?s <urn:p> ?x VALUES ?x { <urn:missing> } }",
+        "SELECT ?s { { ?s <urn:p> ?x } UNION { ?other <urn:q> ?x } }",
+    ] {
+        assert_eq!(
+            prove(&request(q, &[&key]), &creds).unwrap_err(),
+            Error::ResultNotProvable
+        );
+    }
+}
+
+#[test]
+fn range_claims_are_scoped_to_the_matching_union_arm() {
+    let key = SecretKey::generate();
+    let q = "SELECT ?s { { ?s <urn:score> ?n FILTER(?n >= 20 && ?n < 23) }
+        UNION { ?s <urn:score> ?n FILTER(?n >= 17 && ?n < 20) } }";
+    let req = request(q, &[&key]);
+    let p = checked_select(&req, &[(&key, record(20))]);
+    let mut wire = serde_json::to_value(&p).unwrap();
+    assert_eq!(wire["ranges"][0][0]["scope"], 1);
+    wire["ranges"][0][0]["scope"] = serde_json::json!(2);
+    assert!(verify(&req, &serde_json::from_value(wire).unwrap()).is_err());
+    let outside = "SELECT ?s { { ?s <urn:score> ?n FILTER(?late > 1) } ?s <urn:p> ?late }";
+    assert!(Profile::Matches.declaration().admit(outside).is_err());
+}
+
+#[test]
+fn overlapping_issuers_can_both_be_required_for_different_rows() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let req = request("SELECT ?o { ?s <urn:p> ?o }", &[&a, &b]);
+    let mut docs = [
+        (&a, document(0, "<urn:x> <urn:p> <urn:A> .\n<urn:z> <urn:p> <urn:B> .")),
+        (&b, document(1, "<urn:x> <urn:p> <urn:A> .\n<urn:y> <urn:p> <urn:A> .\n<urn:y> <urn:unused> <urn:extra> .")),
+    ];
+    for _ in 0..2 {
+        let p = checked_select(&req, &docs);
+        assert_eq!(p.view.len(), 2);
+        let second = p.view.iter().find(|v| v.issuer == 1).unwrap();
+        let sources = second
+            .statements
+            .iter()
+            .flatten()
+            .filter(|f| f[1].to_string() == "<urn:p>")
+            .collect::<Vec<_>>();
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().all(|f| matches!(f[0], Term::BlankNode(_))));
+        assert!(!String::from_utf8(p.encode().unwrap())
+            .unwrap()
+            .contains("urn:unused"));
+        docs.reverse();
+    }
+}
+
+#[test]
+fn filters_require_a_local_binding_in_every_active_branch() {
+    let key = SecretKey::generate();
+    let docs = [(&key, record(20))];
+    for body in [
+        "?s <urn:score> ?n FILTER(-1 < ?n && ?n <= +20)",
+        "?s <urn:score> ?n FILTER(- 1 < ?n && ?n <= + 20)",
+        "?s <urn:score> ?n BIND(20 AS ?v) FILTER(?v = 20)",
+        "?s <urn:score> ?n VALUES ?v { 20 } FILTER(?v = 20)",
+        "{ ?s <urn:score> ?n } UNION { ?s <urn:missing> ?n } FILTER(?n = 20)",
+        "?s <urn:score> ?n OPTIONAL { ?s <urn:score> ?v FILTER(?v = 20) }",
+        "{ ?s <urn:score> ?n FILTER(?n >= 20) } FILTER(?n <= 20)",
+    ] {
+        let req = request(&format!("SELECT ?s {{ {body} }}"), &[&key]);
+        let p = checked_select(&req, &docs);
+        let mut other = req.clone();
+        other.query = other.query.replace("20", "19");
+        assert!(verify(&other, &p).is_err());
+    }
+    for body in [
+        "{ ?s <urn:score> ?n } UNION { ?s <urn:missing> ?v } FILTER(?n = 20)",
+        "?s <urn:score> ?n VALUES ?v { 20 UNDEF } FILTER(?v = 20)",
+        "?s <urn:score> ?n FILTER(?n > 10 && ?n < 10)",
+        "?s <urn:score> ?n FILTER(?n > 10 || ?n < 3)",
+        "?s <urn:score> ?n FILTER(?n = ?s)",
+        "?s <urn:score> ?n FILTER(?n > 1 && ?n < xsd:date(\"2000-01-01\"))",
+        "?s <urn:score> ?n FILTER(?n > xsd:integer(1))",
+        "?s <urn:score> ?n FILTER(?n > xsd:integer(?s))",
+        "?s <urn:score> ?n FILTER(?n > 3 + 1)",
+        "BIND(20 AS ?s)",
+    ] {
+        let q = format!("{XSD_PREFIX} SELECT ?s {{ {body} }}");
+        assert!(Profile::Matches.declaration().admit(&q).is_err(), "{q}");
+    }
+}
+
+#[test]
+fn non_key_facts_and_different_union_arms_cannot_split_a_group() {
+    let key = SecretKey::generate();
+    let document = document(0, "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:y> .");
+    let docs = [issue(&key, &document).unwrap()];
+    let query = "SELECT ?v { ?s <urn:p> ?tag BIND(<urn:same> AS ?v) } GROUP BY ?s ?v";
+    assert_eq!(
+        prove(&request(query, &[&key]), &docs).unwrap_err(),
+        Error::ResultNotProvable
+    );
+    let query = "SELECT ?v { { ?s <urn:p> <urn:x> } UNION { ?s <urn:p> <urn:y> } BIND(<urn:same> AS ?v) } GROUP BY ?s ?v";
+    assert_eq!(
+        prove(&request(query, &[&key]), &docs).unwrap_err(),
+        Error::ResultNotProvable
+    );
 }
