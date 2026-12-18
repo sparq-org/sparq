@@ -17,6 +17,7 @@ use sparq_core::temporal::ExactTemporal;
 use sparq_core::Graph;
 use sparq_substrate::numeric::{cmp_decimal_parts, parse_xsd_f32};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -49,6 +50,8 @@ thread_local! {
     static IDFAST_WALKS: Cell<u64> = const { Cell::new(0) };
     /// Dictionary lookups required because a validation frame had no focus id hint.
     static FOCUS_LOOKUPS: Cell<u64> = const { Cell::new(0) };
+    /// Property visits that enter the recursion guard.
+    static PROPERTY_FRAMES: Cell<usize> = const { Cell::new(0) };
     /// Number of property signatures computed for uniqueness checks.
     static KEY_READS: Cell<usize> = const { Cell::new(0) };
     /// (sq-j9hls) Test-only: counts the id-level checks taken by the
@@ -124,7 +127,9 @@ pub(crate) fn validate_graph(
         // Non-batchable constraints and uncovered foci use individual queries.
         let targets = v.select_targets(sid);
         if let Targets::Indexed(ids) = &targets {
-            if v.validate_indexed_select(sid, ids, &mut out) {
+            if v.validate_indexed_select(sid, ids, &mut out)
+                || v.validate_indexed_core(sid, ids, &mut out)
+            {
                 continue;
             }
         }
@@ -282,6 +287,46 @@ fn has_value_overrides(shape: &Shape) -> bool {
         || shape.default_constant.is_some()
 }
 
+/// Only ID checks that cannot recurse or signal a processing failure can
+/// omit the property stack frame and its rollback.
+fn is_leaf_id_check(c: &Component) -> bool {
+    matches!(
+        c,
+        Component::MinCount(_)
+            | Component::MaxCount(_)
+            | Component::Datatype(_)
+            | Component::NodeKind(_)
+            | Component::MinLength(_)
+            | Component::MaxLength(_)
+            | Component::Pattern { .. }
+            | Component::Class(_)
+            | Component::ClassIn(_)
+            | Component::Equals(_)
+            | Component::Disjoint(_)
+            | Component::SubsetOf(_)
+            | Component::HasValue(_)
+            | Component::In(_)
+            | Component::UniqueLang
+    )
+}
+
+/// A leaf property only needs the focus when reporting. Siblings share
+/// the same dictionary read, including those that need a recursion guard.
+#[derive(Clone, Copy)]
+enum Focus<'f> {
+    Known(&'f Term, Option<Id>),
+    Indexed(Id, &'f OnceCell<Term>),
+}
+
+impl<'f> Focus<'f> {
+    fn term(self, g: &GraphView) -> &'f Term {
+        match self {
+            Self::Known(term, _) => term,
+            Self::Indexed(id, term) => term.get_or_init(|| g.term_of(id)),
+        }
+    }
+}
+
 /// A node shape borrows its focus as its sole value. A property shape
 /// starts with path results. The id form comes from the compiled-path walk and lets
 /// the id-capable constraint arms check values without materialising terms.
@@ -293,6 +338,12 @@ enum ValueNodes<'f> {
 }
 
 impl ValueNodes<'_> {
+    fn from_path(path: &PathIds, ranges: &mut PredicateRanges, id: Id) -> Self {
+        #[cfg(test)]
+        IDFAST_WALKS.with(|c| c.set(c.get() + 1));
+        Self::Ids(path.values_ids(ranges, id))
+    }
+
     /// The Term form, converting from ids on first use (then cached in place).
     fn materialize(&mut self, g: &GraphView) -> &[Term] {
         if let ValueNodes::Ids(ids) = self {
@@ -336,13 +387,17 @@ struct UniqueKeys {
 }
 
 impl UniqueKeys {
-    fn build(data: &GraphView, positions: &FxHashMap<Term, usize>, props: &[String]) -> Self {
+    fn build(
+        data: &GraphView,
+        targets: impl ExactSizeIterator<Item = (usize, Option<Id>)>,
+        props: &[String],
+    ) -> Self {
         // Keep missing predicates as empty slots in a composite key.
         let predicates: Vec<_> = props.iter().map(|p| data.pred_id(p)).collect();
         let mut owners = FxHashMap::default();
-        let mut repeated = vec![false; positions.len()];
-        for (node, &index) in positions {
-            let key = value_signature(data, node, &predicates);
+        let mut repeated = vec![false; targets.len()];
+        for (index, subject) in targets {
+            let key = value_signature(data, subject, &predicates);
             if key.iter().all(Vec::is_empty) {
                 continue;
             }
@@ -975,11 +1030,7 @@ impl<'a> Validator<'a> {
         }
         let mut values = match &shape.path {
             Some(path) => match (&self.compiled_paths[sid], fid) {
-                (Some(pids), Some(f)) => {
-                    #[cfg(test)]
-                    IDFAST_WALKS.with(|c| c.set(c.get() + 1));
-                    ValueNodes::Ids(pids.values_ids(&mut self.ranges, f))
-                }
+                (Some(pids), Some(f)) => ValueNodes::from_path(pids, &mut self.ranges, f),
                 _ => ValueNodes::Terms(path.values(&self.data, focus)),
             },
             None => ValueNodes::Focus(focus),
@@ -1027,13 +1078,39 @@ impl<'a> Validator<'a> {
                 Some(m) if !m.is_empty() => Some(m.clone()),
                 _ => None,
             };
-            self.eval_component(sid, focus, fid, i, &mut values, comp, out);
+            self.eval_component(sid, Focus::Known(focus, fid), i, &mut values, comp, out);
             self.active_meta = None;
         }
         // (sq-1jemy) Hand the caller's per-statement override back
         // (see the take() above): the composite arm that recursed into this
         // frame reads it in `result()` after we return.
         self.active_meta = caller_meta;
+    }
+
+    fn validate_property(
+        &mut self,
+        child: usize,
+        v: &Term,
+        hint: Option<Option<Id>>,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        // A cyclic sh:property reference counts as conforming on re-entry.
+        // Record its depth so enclosing conformance checks skip the memo,
+        // just as in conforms_at (#1616).
+        if let Some(i) = self.stack.iter().position(|(n, s)| n == v && *s == child) {
+            self.min_reentry = self.min_reentry.min(i);
+            return;
+        }
+        #[cfg(test)]
+        PROPERTY_FRAMES.with(|n| n.set(n.get() + 1));
+        let first_result = out.len();
+        let failures_before = crate::functions::failure_count();
+        self.stack.push((v.clone(), child));
+        self.validate_shape_at(child, v, hint, out);
+        self.stack.pop();
+        if crate::functions::failure_count() != failures_before {
+            out.truncate(first_result);
+        }
     }
 
     /// A result owned by shape `sid` for `focus`. (sq-pb0wm) When a
@@ -1102,21 +1179,24 @@ impl<'a> Validator<'a> {
             .collect()
     }
 
-    /// `fid`/`comp_idx` (sq-j9hls): the resolved focus id (`None` ⇒
-    /// every extended fast route is OFF — the Term-level original runs) and this
-    /// component's index in the shape (the compiled-comparand key).
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    /// `comp_idx` is the component's index in the shape (the compiled-comparand key).
+    /// With no resolved focus ID, every extended check takes the term route.
+    #[allow(clippy::too_many_lines)]
     fn eval_component(
         &mut self,
         sid: usize,
-        focus: &Term,
-        fid: Option<Id>,
+        focus: Focus<'_>,
         comp_idx: usize,
         values: &mut ValueNodes,
         comp: &Component,
         out: &mut Vec<ValidationResult>,
     ) {
         let g = self.data;
+        let fid = match focus {
+            Focus::Known(_, id) => id,
+            Focus::Indexed(id, _) => Some(id),
+        };
+        let focus = || focus.term(&g);
         // ---- id-level fast arms (sq-7d3dj.33.4, extended sq-j9hls) --
         // While the value nodes are still ids (from the compiled-path walk), the
         // hot Core components check them without materialising a single term —
@@ -1131,7 +1211,7 @@ impl<'a> Validator<'a> {
                     if (ids.len() as u64) < *n {
                         out.push(self.result(
                             sid,
-                            focus,
+                            focus(),
                             None,
                             "MinCountConstraintComponent",
                             format!("Fewer than {n} values"),
@@ -1143,7 +1223,7 @@ impl<'a> Validator<'a> {
                     if (ids.len() as u64) > *n {
                         out.push(self.result(
                             sid,
-                            focus,
+                            focus(),
                             None,
                             "MaxCountConstraintComponent",
                             format!("More than {n} values"),
@@ -1156,7 +1236,7 @@ impl<'a> Validator<'a> {
                         if !datatype_ok_id(&g, v, dts) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "DatatypeConstraintComponent",
                                 iri_set_message("datatype", dts),
@@ -1170,7 +1250,7 @@ impl<'a> Validator<'a> {
                         if !kinds.iter().any(|kind| node_kind_matches_id(&g, v, kind)) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "NodeKindConstraintComponent",
                                 iri_set_message("node kind", kinds),
@@ -1187,7 +1267,7 @@ impl<'a> Validator<'a> {
                         if !ok {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "MinLengthConstraintComponent",
                                 format!("Value is shorter than {n} characters"),
@@ -1204,7 +1284,7 @@ impl<'a> Validator<'a> {
                         if !ok {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "MaxLengthConstraintComponent",
                                 format!("Value is longer than {n} characters"),
@@ -1225,7 +1305,7 @@ impl<'a> Validator<'a> {
                                 if !ok {
                                     out.push(self.result(
                                         sid,
-                                        focus,
+                                        focus(),
                                         Some(g.term_of(v)),
                                         "PatternConstraintComponent",
                                         format!("Value does not match pattern \"{source}\""),
@@ -1241,7 +1321,7 @@ impl<'a> Validator<'a> {
                         if self.conforms_id(v, *inner) == Conformance::Nonconforming {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "NodeConstraintComponent",
                                 "Value does not conform to the node shape".into(),
@@ -1258,7 +1338,7 @@ impl<'a> Validator<'a> {
                         if !self.instance_in_closure(v, &closure) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "ClassConstraintComponent",
                                 format!("Value does not have class {cls}"),
@@ -1280,7 +1360,7 @@ impl<'a> Validator<'a> {
                                 .join(" ");
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "ClassConstraintComponent",
                                 format!("Value does not have any of the allowed classes {joined}"),
@@ -1301,7 +1381,7 @@ impl<'a> Validator<'a> {
                         if !others.contains(&v) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "EqualsConstraintComponent",
                                 format!("Value missing from {}", p.to_turtle()),
@@ -1312,7 +1392,7 @@ impl<'a> Validator<'a> {
                         if !ids.contains(&o) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(o)),
                                 "EqualsConstraintComponent",
                                 format!("Value of {} missing from the path values", p.to_turtle()),
@@ -1328,7 +1408,7 @@ impl<'a> Validator<'a> {
                         if others.contains(&v) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "DisjointConstraintComponent",
                                 format!("Value shared with {}", p.to_turtle()),
@@ -1344,7 +1424,7 @@ impl<'a> Validator<'a> {
                         if !others.contains(&v) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "SubsetOfConstraintComponent",
                                 format!("Value not in the value set of {}", p.to_turtle()),
@@ -1358,7 +1438,7 @@ impl<'a> Validator<'a> {
                     if !self.equal_value_ids(ids, t) {
                         out.push(self.result(
                             sid,
-                            focus,
+                            focus(),
                             None,
                             "HasValueConstraintComponent",
                             format!("Missing required value {t}"),
@@ -1372,7 +1452,7 @@ impl<'a> Validator<'a> {
                         if !self.in_list_id(v, list) {
                             out.push(self.result(
                                 sid,
-                                focus,
+                                focus(),
                                 Some(g.term_of(v)),
                                 "InConstraintComponent",
                                 "Value is not in the enumeration".into(),
@@ -1415,7 +1495,7 @@ impl<'a> Validator<'a> {
                     for lang in langs {
                         out.push(self.result(
                             sid,
-                            focus,
+                            focus(),
                             None,
                             "UniqueLangConstraintComponent",
                             format!("Language \"{}\" is used more than once", lang),
@@ -1426,6 +1506,7 @@ impl<'a> Validator<'a> {
                 _ => {} // no id twin — materialise and take the Term-level route
             }
         }
+        let focus = focus();
         let values: &[Term] = values.materialize(&g);
         match comp {
             Component::Class(cls) => {
@@ -1985,28 +2066,10 @@ impl<'a> Validator<'a> {
             }
             Component::Property(child) => {
                 for v in values {
-                    // Guard the direct validate_shape recursion against cyclic
-                    // sh:property references (e.g. A sh:property B / B sh:property A): without the
-                    // (focus, shape) re-entry check this overflows the stack. Re-entry into a
-                    // (value, child) pair already on the stack counts as conforming (SHACL leaves
-                    // recursion undefined and the validator treats a cycle as satisfied), so we
-                    // skip it — emitting no further results — and record the cycle reach so any
-                    // enclosing `conforms` frame skips its memo. Mirrors `conforms`'s guard. 1616.
-                    if let Some(i) = self.stack.iter().position(|(n, s)| n == v && *s == *child) {
-                        self.min_reentry = self.min_reentry.min(i);
-                        continue;
-                    }
-                    let first_result = out.len();
-                    let failures_before = crate::functions::failure_count();
-                    self.stack.push((v.clone(), *child));
                     // An id inherited from a path can differ from the id of
                     // the materialized focus even when the terms are equal.
                     let hint = (!needs_focus_id_check(v) && v == focus).then_some(fid);
-                    self.validate_shape_at(*child, v, hint, out);
-                    self.stack.pop();
-                    if crate::functions::failure_count() != failures_before {
-                        out.truncate(first_result);
-                    }
+                    self.validate_property(*child, v, hint, out);
                 }
             }
             Component::Qualified {
@@ -2457,8 +2520,90 @@ impl<'a> Validator<'a> {
         constraint.prepared.as_ref().filter(|p| p.is_batchable())
     }
 
-    /// Walk a sole, unconditional indexed SELECT directly in target order.
+    fn unconditional(&self, sid: usize) -> bool {
+        let shape = &self.shapes.shapes[sid];
+        !shape.deactivated
+            && shape.deactivated_expr.is_none()
+            && !self.has_shape_conditions(sid)
+            && !has_value_overrides(shape)
+            && shape.component_meta.iter().all(ComponentMeta::is_empty)
+    }
+
     /// Only IRIs can bypass the ordinary focus identity and pre-binding checks.
+    fn iri_targets(&self, ids: &[Id]) -> bool {
+        ids.iter()
+            .all(|&id| node_kind_matches_id(&self.data, id, "IRI"))
+    }
+
+    /// Walk Core checks in target order. Check the entire shape and
+    /// target set before emitting any results.
+    fn validate_indexed_core(
+        &mut self,
+        sid: usize,
+        ids: &[Id],
+        out: &mut Vec<ValidationResult>,
+    ) -> bool {
+        let shape = &self.shapes.shapes[sid];
+        if ids.is_empty() || !self.indexed_node_shape(sid) {
+            return false;
+        }
+        if let [Component::UniqueValuesFor(props)] = shape.components.as_slice() {
+            if !self.iri_targets(ids) {
+                return false;
+            }
+            // Each target is its own sole value. Its position already
+            // indexes the conflict flags, so no term-to-position map is needed.
+            let targets = ids.iter().copied().map(Some).enumerate();
+            let keys = UniqueKeys::build(&self.data, targets, props);
+            for (&id, repeated) in ids.iter().zip(keys.repeated) {
+                if repeated {
+                    out.push(self.unique_conflict(sid, &self.data.term_of(id)));
+                }
+            }
+            return true;
+        }
+        // Keep the component list only for properties we can check directly.
+        // Siblings that may recurse or fail retain their own guarded walk.
+        let mut properties = Vec::new();
+        for comp in &shape.components {
+            let Component::Property(child) = *comp else {
+                return false;
+            };
+            if self.compiled_paths[child].is_none() || !self.unconditional(child) {
+                return false;
+            }
+            let components = &self.shapes.shapes[child].components;
+            let leaf = components.iter().all(is_leaf_id_check);
+            properties.push((child, leaf.then_some(components)));
+        }
+        if properties.is_empty() || !self.iri_targets(ids) {
+            return false;
+        }
+        self.ranges = PredicateRanges::new(self.data.graph(), ids.len());
+        for &id in ids {
+            let term = OnceCell::new();
+            let focus = Focus::Indexed(id, &term);
+            for &(child, components) in &properties {
+                let Some(components) = components else {
+                    self.validate_property(child, focus.term(&self.data), Some(Some(id)), out);
+                    continue;
+                };
+                let path = self.compiled_paths[child].as_ref().expect("checked above");
+                let mut values = ValueNodes::from_path(path, &mut self.ranges, id);
+                for (i, comp) in components.iter().enumerate() {
+                    self.eval_component(child, focus, i, &mut values, comp, out);
+                }
+            }
+        }
+        self.ranges = PredicateRanges::new(self.data.graph(), 0);
+        true
+    }
+
+    fn indexed_node_shape(&self, sid: usize) -> bool {
+        self.shapes.shapes[sid].path.is_none() && self.unconditional(sid)
+    }
+
+    /// Walk a sole, unconditional indexed SELECT directly in target order.
     fn validate_indexed_select(
         &self,
         sid: usize,
@@ -2469,13 +2614,7 @@ impl<'a> Validator<'a> {
         let [Component::Sparql(idx)] = shape.components.as_slice() else {
             return false;
         };
-        if shape.deactivated
-            || shape.deactivated_expr.is_some()
-            || self.has_shape_conditions(sid)
-            || shape.path.is_some()
-            || has_value_overrides(shape)
-            || shape.component_meta.first().is_some_and(|m| !m.is_empty())
-        {
+        if !self.indexed_node_shape(sid) {
             return false;
         }
         let constraint = &self.shapes.sparql[*idx];
@@ -2486,10 +2625,7 @@ impl<'a> Validator<'a> {
         let Some(plan) = prepared.indexed_select(data, constraint, ids.len()) else {
             return false;
         };
-        if !ids
-            .iter()
-            .all(|&id| node_kind_matches_id(&self.data, id, "IRI"))
-        {
+        if !self.iri_targets(ids) {
             return false;
         }
         let mut ranges = PredicateRanges::new(data, ids.len());
@@ -2757,28 +2893,40 @@ impl<'a> Validator<'a> {
             positions,
             by_component,
         } = self.uvf_targets.get_mut(&sid).unwrap();
-        let keys = by_component
-            .entry(comp_idx)
-            .or_insert_with(|| UniqueKeys::build(&self.data, positions, props));
+        let keys = by_component.entry(comp_idx).or_insert_with(|| {
+            let targets = positions
+                .iter()
+                .map(|(node, &i)| (i, self.data.id_of(node)));
+            UniqueKeys::build(&self.data, targets, props)
+        });
         // Each conflict reports the focus, with no sh:value. Keep multiplicity.
         let conflicts = values
             .iter()
             .filter(|v| match positions.get(*v) {
                 Some(&index) => keys.repeated[index],
-                None => keys
-                    .owners
-                    .contains_key(&value_signature(&self.data, v, &keys.predicates)),
+                None => {
+                    let subject = self.data.id_of(v);
+                    keys.owners.contains_key(&value_signature(
+                        &self.data,
+                        subject,
+                        &keys.predicates,
+                    ))
+                }
             })
             .count();
         for _ in 0..conflicts {
-            out.push(self.result(
-                sid,
-                focus,
-                None,
-                "UniqueValuesForConstraintComponent",
-                "Another target node has the same values for the unique properties".into(),
-            ));
+            out.push(self.unique_conflict(sid, focus));
         }
+    }
+
+    fn unique_conflict(&self, sid: usize, focus: &Term) -> ValidationResult {
+        self.result(
+            sid,
+            focus,
+            None,
+            "UniqueValuesForConstraintComponent",
+            "Another target node has the same values for the unique properties".into(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)] // one call site per range component; a struct would obscure it
@@ -3038,10 +3186,13 @@ fn iri_set_message(label: &str, iris: &[String]) -> String {
 /// listed property (IN ORDER), the SORTED, deduplicated set of its data-graph
 /// values (rendered as terms). Two nodes share a key iff their signatures are
 /// equal — exact term match, so `"04"^^xsd:byte` ≠ `"4"^^xsd:integer`.
-fn value_signature(data: &GraphView, node: &Term, predicates: &[Option<Id>]) -> ValueSignature {
+fn value_signature(
+    data: &GraphView,
+    subject: Option<Id>,
+    predicates: &[Option<Id>],
+) -> ValueSignature {
     #[cfg(test)]
     KEY_READS.with(|n| n.set(n.get() + 1));
-    let subject = data.id_of(node);
     predicates
         .iter()
         .map(|&predicate| {
@@ -3817,6 +3968,134 @@ mod tests {
             );
             let reference = with_id_fastpath_disabled(|| crate::validate_with_model(&data, &model));
             assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{target}");
+        }
+    }
+
+    fn assert_indexed_report(data: &Graph, case: &str, results: usize, reads: usize) {
+        let model = ShapesModel::parse(&ttl(case));
+        let run = || crate::validate_with_model(data, &model);
+        let before = crate::view::TERM_READS.with(Cell::get);
+        let actual = run();
+        let materialized = crate::view::TERM_READS.with(Cell::get) - before;
+        let reference = with_id_fastpath_disabled(run);
+        assert_eq!(actual.results.len(), results, "{case}");
+        assert_eq!(format!("{actual:?}"), format!("{reference:?}"), "{case}");
+        assert_eq!(materialized, reads, "{case}");
+    }
+
+    #[test]
+    fn indexed_unique_checks_resolve_only_conflicting_foci() {
+        let data = ttl("ex:a a ex:T ; ex:k 1, 2 ; ex:other ex:x .
+             ex:b a ex:T ; ex:k 2, 1 . ex:c a ex:T ; ex:k 1 .
+             ex:d a ex:T . ex:e a ex:T .");
+        // Reads include each key value as well as the conflicting foci.
+        for (keys, extra, count, reads) in [
+            ("ex:k", "", 2, 7),
+            ("ex:absent", "", 0, 0),
+            ("(ex:k ex:other)", "", 0, 6),
+            ("(ex:k ex:absent)", "", 2, 7),
+            ("ex:absent", "sh:nodeKind sh:IRI ;", 0, 10),
+        ] {
+            let case = format!("ex:S sh:targetClass ex:T ; {extra} sh:uniqueValuesFor {keys} .");
+            assert_indexed_report(&data, &case, count, reads);
+        }
+        let literals = "ex:S sh:targetObjectsOf ex:k ; sh:uniqueValuesFor ex:absent .";
+        assert_indexed_report(&data, literals, 0, 4);
+    }
+
+    #[test]
+    fn indexed_properties_only_resolve_foci_for_reports() {
+        let data = ttl(
+            "ex:Sub <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:T .
+             ex:a a ex:T, ex:Sub ; ex:p ex:x, ex:y . ex:b a ex:Sub ; ex:p ex:x .
+             ex:c a ex:T . ex:x a ex:Item . ex:y a ex:Item .
+             ex:t ex:link ex:a, ex:b, ex:c ; ex:mixed ex:a, ex:b, 42 .",
+        );
+        let class = "sh:targetClass ex:T";
+        let covered = "sh:path ex:p ; sh:nodeKind sh:IRI ; sh:class ex:Item ; sh:maxCount 2";
+        let counts = "sh:path ex:p ; sh:minCount 1 ; sh:maxCount 1";
+        let siblings = "sh:targetClass ex:T ; sh:property [ sh:path ex:p ; sh:maxCount 1 ]";
+        let disabled = "sh:targetClass ex:T ; sh:property ex:P {| sh:deactivated true |}";
+        let inverse = "sh:path [ sh:inversePath ex:link ] ; sh:minCount 1";
+        let sequence = "sh:path ( ex:p ex:absent ) ; sh:maxCount 0";
+        let nested = "sh:path ex:p ; sh:property [ sh:path ex:q ; sh:maxCount 1 ]";
+        let annotated = "sh:path ex:p ; sh:datatype ex:Absent {| sh:deactivated true |}";
+        let conditional = "sh:path ex:p ; sh:condition [ sh:in (ex:b) ] ; sh:maxCount 0";
+        let failing = r#"sh:path ex:q ; sh:minCount 1 ;
+            sh:sparql [ sh:select "SELECT $this (true AS ?failure) WHERE {}" ]"#;
+        for (target, property, results, reads) in [
+            (class, covered, 0, 0),
+            (class, counts, 2, 2),
+            (siblings, counts, 3, 2),
+            (
+                class,
+                "sh:path ex:p ; sh:minCount 2 ; sh:hasValue ex:x",
+                3,
+                2,
+            ),
+            (class, "sh:path ex:p ; sh:datatype ex:Absent", 3, 5),
+            (
+                class,
+                "sh:path ex:p ; sh:equals ex:p ; sh:disjoint ex:link",
+                0,
+                0,
+            ),
+            ("sh:targetSubjectsOf ex:p", covered, 0, 0),
+            ("sh:targetObjectsOf ex:link", covered, 0, 0),
+            (class, inverse, 0, 0),
+            (class, sequence, 0, 0),
+            (class, r#"sh:path ex:p ; sh:pattern "^urn:""#, 0, 0),
+            (class, r#"sh:path ex:p ; sh:pattern "[""#, 0, 0),
+            // Mixed targets, recursion and shape-level checks still need terms.
+            ("sh:targetObjectsOf ex:mixed", covered, 0, 3),
+            ("sh:targetClass ex:T ; sh:nodeKind sh:IRI", covered, 0, 3),
+            ("sh:targetClass ex:T ; sh:deactivated true", counts, 0, 3),
+            (
+                class,
+                "sh:path ex:p ; sh:deactivated true ; sh:maxCount 0",
+                0,
+                3,
+            ),
+            (class, "sh:path ex:q ; sh:values ex:v ; sh:minCount 1", 0, 3),
+            (class, "sh:path ex:p ; sh:node [ sh:nodeKind sh:IRI ]", 0, 5),
+            (class, "sh:nodeKind sh:IRI", 0, 3),
+            (disabled, counts, 0, 3),
+            (class, nested, 0, 6),
+            (class, annotated, 0, 3),
+            (class, conditional, 1, 3),
+            // A processing failure discards this property's results, preserving siblings.
+            (siblings, failing, 1, 3),
+        ] {
+            let case = format!(
+                r#"ex:S {target} ; sh:property ex:P, ex:Q .
+                   ex:P {property} ; sh:severity sh:Warning ; sh:message "problem" .
+                   ex:Q sh:path ex:absent ; sh:maxCount 0 ."#
+            );
+            assert_indexed_report(&data, &case, results, reads);
+        }
+    }
+
+    #[test]
+    fn indexed_properties_keep_recursion_guards_for_non_leaf_siblings() {
+        let data = ttl("ex:a a ex:T ; ex:p ex:b . ex:b a ex:T ; ex:p ex:a .");
+        for inner in ["ex:S", "ex:Other"] {
+            let shapes = ttl(&format!(
+                "ex:S sh:targetClass ex:T ;
+                   sh:property [ sh:path ex:q ; sh:minCount 1 ] ;
+                   sh:property [ sh:path ex:p ; sh:node {inner} ] .
+                 ex:Other sh:nodeKind sh:Literal ."
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let before = PROPERTY_FRAMES.with(Cell::get);
+            let actual = run();
+            let frames = PROPERTY_FRAMES.with(Cell::get) - before;
+            let reference = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
+            assert_eq!(actual.results.len(), 4);
+            if inner == "ex:Other" {
+                assert_eq!(frames, 2);
+            }
         }
     }
 
