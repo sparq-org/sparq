@@ -899,6 +899,17 @@ test('sparse OPTIONAL bindings batch the remaining escaped or language-tagged ro
       await checkCursor(t, doc);
     }
   }
+
+  // The first row can outgrow the layout before an OPTIONAL column disappears.
+  const row = value => ({ s: brand, name: tagged, brand, body: { type: 'literal', value } });
+  const limit = 'x'.repeat(1024 - JSON.stringify(row('')).length);
+  for (const [value, from] of [[limit.repeat(2), 0], [limit, 1], [limit + 'x', 0]]) {
+    const first = row(value);
+    const rows = [first, { s: brand, name: tagged, body: first.body }, first];
+    const doc = bindingsDoc(rows);
+    checkFallback(t, doc, JSON.stringify(rows.slice(from)));
+    await checkCursor(t, doc);
+  }
 });
 
 test('wide rows switch to batch decoding when columns start varying', async (t) => {
@@ -976,11 +987,13 @@ test('escaped term values preserve grouped decoding and JSON fallback boundaries
   }
 });
 
-test('large fields stay on the compact parser without compiling their text as a pattern', (t) => {
+test('large fields never compile their text as a pattern', (t) => {
   const name = '(x|y)+'.repeat(4000);
-  const rows = ['a', 'b'].map(value => ({ [name]: { type: 'literal', value, 'xml:lang': 'fr' } }));
+  const rows = ['a', 'b'].map(value => ({ [name]: { type: 'literal', value } }));
+  const tagged = rows.map(row => ({ [name]: { ...row[name], 'xml:lang': 'fr' } }));
   const patterns = t.mock.method(globalThis, 'RegExp');
   parseCompactBatch(t, rows);
+  checkFallback(t, bindingsDoc(tagged), JSON.stringify(tagged));
   patterns.mock.restore();
   assert.equal(patterns.mock.callCount(), 0);
 });

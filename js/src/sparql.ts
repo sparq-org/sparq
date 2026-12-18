@@ -151,7 +151,7 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
   if (buf.length > maxBatch) return undefined;
   const escaped = buf.includes('\\');
   // Sparse bindings defeat grouping for escaped or language-tagged rows.
-  // Look for language tags only on the first column mismatch.
+  // Look for tags only when the layout changes or is too large to record.
   let tagged: boolean | undefined;
   const batchSparse = () => escaped || (tagged ??= buf.includes(',"xml:lang":'));
   const value = escaped ? escapedValue : plainValue;
@@ -192,8 +192,8 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
         // Leave duplicates and inherited names (including __proto__) to JSON.parse.
         if (!match || match[2]! in row || isMultiDigitIndex(match[2]!)) break batch;
         i = COMPACT_FIELD.lastIndex;
-        // Without a complete layout a wide row would need every field matched again.
-        if (i - start >= maxLayout && (escaped || size >= maxVaryingWidth)) break batch;
+        // An incomplete layout cannot detect missing columns on later rows.
+        if (i - start >= maxLayout && (size >= maxVaryingWidth || batchSparse())) break batch;
         const name = match[2]!;
         if (rows.length && layout.length && layout[size]?.name !== name && batchSparse()) break batch;
         const type = match[3] as TermType;
