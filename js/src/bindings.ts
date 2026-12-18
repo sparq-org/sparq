@@ -3,7 +3,7 @@
  * the RDF/JS Query specification), keyed on variable name.
  */
 import type * as RDF from '@rdfjs/types';
-import { termFromSparqlJson, type CursorTerm, type SparqlJsonTerm } from './sparql.js';
+import { isMultiDigitIndex, termFromSparqlJson, type CursorTerm, type SparqlJsonTerm } from './sparql.js';
 import { NamedNode, Variable } from './terms.js';
 
 type Entry = [RDF.Variable, RDF.Term];
@@ -82,6 +82,13 @@ class QueryRow {
 }
 
 export function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
+  // Check before reusing the parsed object or copying its indexed storage
+  // into the lazy term and entry caches.
+  for (const name in row) {
+    if (isMultiDigitIndex(name) && Object.hasOwn(row, name)) {
+      return new Bindings(Object.entries(row).map(([key, term]) => [new Variable(key), termFromSparqlJson(term)]));
+    }
+  }
   let size = 0;
   const data: Record<string, SparqlJsonTerm | RDF.Term> = row;
   let lexical: Record<string, CursorTerm> | undefined;
@@ -151,7 +158,7 @@ export class Bindings implements RDF.Bindings {
     return this.entriesMap.get(name)?.[1];
   }
 
-  private copy() {
+  #copy() {
     // The iterator always takes the general constructor, with an independent writable index.
     const next = new Bindings(this.entriesMap.values());
     return { next, map: next.entriesMap as Map<string, Entry> };
@@ -159,13 +166,13 @@ export class Bindings implements RDF.Bindings {
 
   set(key: RDF.Variable | string, value: RDF.Term): Bindings {
     const variable = typeof key === 'string' ? new Variable(key) : key;
-    const { next, map } = this.copy();
+    const { next, map } = this.#copy();
     map.set(variable.value, [variable, value]);
     return next;
   }
 
   delete(key: RDF.Variable | string): Bindings {
-    const { next, map } = this.copy();
+    const { next, map } = this.#copy();
     map.delete(keyName(key));
     return next;
   }
@@ -245,7 +252,7 @@ export class Bindings implements RDF.Bindings {
   }
 
   merge(other: RDF.Bindings): Bindings | undefined {
-    const { next, map } = this.copy();
+    const { next, map } = this.#copy();
     for (const [variable, term] of other) {
       const existing = map.get(variable.value);
       if (existing && !existing[1].equals(term)) return undefined;
@@ -258,7 +265,7 @@ export class Bindings implements RDF.Bindings {
     merger: (self: RDF.Term, other: RDF.Term, key: RDF.Variable) => RDF.Term,
     other: RDF.Bindings,
   ): Bindings {
-    const { next, map } = this.copy();
+    const { next, map } = this.#copy();
     for (const [variable, term] of other) {
       const existing = map.get(variable.value);
       const merged = existing && !existing[1].equals(term) ? merger(existing[1], term, variable) : term;

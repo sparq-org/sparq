@@ -389,8 +389,9 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
 
   #collect<T>(sparql: string, projection: () => (row: CursorRow) => T, wrapped: (binding: Bindings) => T): T[] {
     // A caller may have wrapped the row stream to filter or transform it.
-    if (this.queryBindingsStream !== defaultBindingsStream) {
-      return [...this.queryBindingsStream(sparql)].map(wrapped);
+    const stream = this.queryBindingsStream;
+    if (stream !== defaultBindingsStream) {
+      return [...stream.call(this, sparql)].map(wrapped);
     }
     const result: T[] = [];
     for (const rows of this.#bindingBatches(sparql)) {

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { Session } from 'node:inspector';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { Bindings, SparqlJsonRowsParser, SparqStore } from '../dist/index.js';
 import { rdfRowsParser } from '../dist/sparql.js';
 import { QueryChunks } from '../wasm/sparq_wasm.js';
@@ -58,6 +60,55 @@ test('queryBindingsStream decodes repeatable cursor results in batches', async (
   }
   assert.equal(i, N);
   store.free();
+});
+
+for (const method of ['queryBindingsStream', 'querySolutionsStream']) {
+  test(`${method} lets discarded columns be collected while lexical strings survive`, async (t) => {
+    const store = await load();
+    t.after(() => store.free());
+    const session = new Session();
+    session.connect();
+    t.after(() => session.disconnect());
+    const post = promisify(session.post.bind(session));
+    const liveBytes = async () => {
+      await post('HeapProfiler.collectGarbage');
+      return process.memoryUsage().heapUsed;
+    };
+
+    // Keep the IRIs from every row, including layout discovery, individual
+    // field reads and grouped captures. The literal bodies dominate the input.
+    const body = 'x'.repeat(768);
+    const type = 'urn:example:long-datatype';
+    const query = `SELECT ?s ("${body}"^^<${type}> AS ?body) WHERE { ?s <http://ex/name> ?n }`;
+    const before = await liveBytes();
+    const kept = [];
+    for (const row of store[method](query)) {
+      kept.push(row.get('s').value, row.get('body').datatype.value);
+    }
+    const retained = (await liveBytes()) - before;
+    assert.equal(kept.length, N * 2);
+    assert.ok(kept.every((iri, i) => i % 2 ? iri === type : iri.startsWith('http://ex/s')));
+    assert.ok(retained < N * body.length / 2, 'the strings still retain the discarded column');
+  });
+}
+
+test('eager SELECT uses the stream returned by a one-shot getter', async (t) => {
+  const store = await SparqStore.fromString('', 'turtle');
+  t.after(() => store.free());
+  const original = store.queryBindingsStream;
+  for (const method of ['query', 'querySolutions']) {
+    Object.defineProperty(store, 'queryBindingsStream', {
+      configurable: true,
+      get() {
+        delete this.queryBindingsStream;
+        return function* (query) {
+          for (const row of original.call(this, query)) if (row.get('x').value !== '2') yield row;
+        };
+      },
+    });
+    const rows = store[method]('SELECT ?x WHERE { VALUES ?x { 1 2 3 } }');
+    assert.deepEqual(rows.map(row => row.get('x').value), ['1', '3']);
+  }
 });
 
 test('eager SELECT collects batches and agrees with the row stream', async (t) => {

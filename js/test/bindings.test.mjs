@@ -4,6 +4,48 @@ import { Bindings, DataFactory as DF, SparqStore, termFromSparqlJson } from '../
 import { asBinding, bindingsFromRow, compactRow } from '../dist/bindings.js';
 import { rdfRowsParser } from '../dist/sparql.js';
 
+test('immutable binding operations leave a subclass copy method alone', () => {
+  class CustomBindings extends Bindings {
+    copy() { return new CustomBindings(this); }
+  }
+  const x = [DF.variable('x'), DF.literal('x')];
+  const y = [DF.variable('y'), DF.literal('y')];
+  const source = new CustomBindings([x]);
+  const other = new Bindings([y]);
+  const both = new Bindings([x, y]);
+  assert.deepEqual(source.delete('x'), new Bindings());
+  assert.deepEqual(source.set(...y), both);
+  assert.deepEqual(source.merge(other), both);
+  assert.deepEqual(source.mergeWith(() => assert.fail(), other), both);
+  assert.deepEqual([...source.copy()], [x]);
+});
+
+test('sparse numeric names use map-backed bindings for compact and general rows', async (t) => {
+  const store = await SparqStore.fromString('', 'turtle');
+  t.after(() => store.free());
+  for (const query of [
+    'SELECT ?999 WHERE { VALUES ?999 { <urn:a> <urn:b> } }',
+    'SELECT * WHERE { VALUES (?1 ?999 ?other) { (1 <urn:b> "hi"@en) (2 <urn:c> UNDEF) } }',
+    'SELECT * WHERE { VALUES (?x ?999) { (<urn:a> UNDEF) (<urn:b> <urn:c>) } }',
+  ]) {
+    const json = JSON.parse(store.queryJson(query)).results.bindings;
+    const expected = json.map(row => new Bindings(Object.entries(row).map(([name, term]) =>
+      [DF.variable(name), termFromSparqlJson(term)])));
+    for (const rows of [store.query(query), [...store.queryBindingsStream(query)]]) {
+      for (const [i, row] of rows.entries()) {
+        const term = row.get('999');
+        assert.deepEqual([...row], [...expected[i]]);
+        assert.equal(row.get('999'), term);
+        if (term) assert.deepEqual(row, expected[i], 'keep the map representation after reads');
+      }
+      assert.equal(rows.length, expected.length);
+    }
+    const maps = expected.map(b => b.toMap());
+    assert.deepEqual(store.querySolutions(query), maps);
+    assert.deepEqual([...store.querySolutionsStream(query)], maps);
+  }
+});
+
 test('compact bindings defer IRI objects and preserve identity in every read order', () => {
   const uri = value => ({ type: 'uri', value });
   const inputs = [

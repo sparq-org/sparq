@@ -70,6 +70,18 @@ interface CompactField {
   suffix: string;
 }
 
+// V8 can store captures and slices as views of the whole chunk. Slicing
+// a prefixed string flattens the concatenation into term-sized storage.
+function detached(value: string): string {
+  return (' ' + value).slice(1);
+}
+
+// An integer key can allocate indexed storage up to that key on every row.
+// Keep single digits bounded and leave larger decimal names to the Map path.
+export function isMultiDigitIndex(name: string): boolean {
+  return name.length > 1 && /^[1-9]\d+$/.test(name);
+}
+
 // Keep the loop over verified captures separate from layout discovery.
 // The first row can reuse the object prepared for the field parser.
 function appendMatchedRows<T, Row>(
@@ -81,7 +93,7 @@ function appendMatchedRows<T, Row>(
     const terms: Record<string, T> = capture === 1 ? row : {};
     for (let j = 0; j < layout.length; j++) {
       const column = layout[j]!;
-      terms[column.name] = decode.term(column.type, values[capture++]!, column.datatype);
+      terms[column.name] = decode.term(column.type, detached(values[capture++]!), column.datatype);
     }
     rows.push(decode.row(terms, layout.length));
   }
@@ -95,7 +107,7 @@ function appendMatchedRows<T, Row>(
 function parseRowBatch<T, Row>(
   buf: string, start: number, end: number, decode: CompactDecoder<T, Row>,
 ): (Row | JsonRow)[] | undefined {
-  // Captures can retain their input buffer. Use JSON.parse for oversized batches.
+  // Leave oversized batches to JSON.parse.
   const maxBatch = 128 * 1024;
   // Accept only unescaped JSON strings, excluding raw control characters.
   const field = /"([^"\\\x00-\x1f]*)":\{"type":"(uri|bnode|literal)","value":"([^"\\\x00-\x1f]*)"(?:,"datatype":"([^"\\\x00-\x1f]*)")?\}/y;
@@ -121,7 +133,7 @@ function parseRowBatch<T, Row>(
         known && buf.slice(i, pos) === known.prefix && value.test(buf) &&
         buf.slice(value.lastIndex, value.lastIndex + known.suffix.length) === known.suffix
       ) {
-        row[known.name] = decode.term(known.type, buf.slice(pos, value.lastIndex - 1), known.datatype);
+        row[known.name] = decode.term(known.type, detached(buf.slice(pos, value.lastIndex - 1)), known.datatype);
         i = value.lastIndex + known.suffix.length;
       } else {
         // Only a matching prefix inherits the first row's duplicate-name check.
@@ -130,10 +142,10 @@ function parseRowBatch<T, Row>(
         field.lastIndex = i;
         const match = field.exec(buf);
         // Leave duplicates and inherited names (including __proto__) to JSON.parse.
-        if (!match || match[1]! in row) break batch;
+        if (!match || match[1]! in row || isMultiDigitIndex(match[1]!)) break batch;
         const type = match[2] as TermType;
-        const datatype = match[4];
-        row[match[1]!] = decode.term(type, match[3]!, datatype);
+        const datatype = match[4] === undefined ? undefined : detached(match[4]);
+        row[match[1]!] = decode.term(type, detached(match[3]!), datatype);
         i = field.lastIndex;
         if (!rows.length) {
           const suffix = datatype === undefined ? '}' : `,"datatype":"${datatype}"}`;
