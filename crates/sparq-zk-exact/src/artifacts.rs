@@ -28,6 +28,11 @@ use zeroize::Zeroizing;
 
 pub(crate) const MAX_ARTIFACT: usize = 128 * 1024 * 1024;
 
+#[cfg(test)]
+pub(crate) fn body_decodes() -> usize {
+    decode::BODY_DECODES.get()
+}
+
 // Compressed BN254: A, B in G1 and G2 and L use 160 bytes per
 // variable, H and the powers use 64 per domain element. The fixed
 // fields include the seven-byte header, length prefixes, verification
@@ -63,13 +68,7 @@ pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
         if let Some((_, bytes)) = cache.iter().find(|(s, _)| s.same_template(&shape)) {
             return Ok(*bytes);
         }
-        // Use setup synthesis. The assignment-only prover mode omits the
-        // constraint rows and would undercount the evaluation domain.
-        let cs = ConstraintSystem::new_ref();
-        cs.set_mode(SynthesisMode::Setup);
-        Relation::template(shape.clone()).generate_constraints(cs.clone())?;
-        cs.finalize();
-        let bytes = encoded_bytes(&shape, cs.num_witness_variables() + 2, cs.num_constraints())?;
+        let bytes = preview_bytes(&shape, &synthesize(shape.clone())?)?;
         if cache.len() == 8 {
             cache.remove(0);
         }
@@ -120,12 +119,50 @@ impl Template {
     }
 }
 
-fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
+fn synthesize(shape: Shape) -> crate::Result<ConstraintSystemRef<Fr>> {
+    // Assignment-only mode omits the rows needed to size the domain.
     let cs = ConstraintSystem::new_ref();
     cs.set_mode(SynthesisMode::Setup);
-    Relation::template(shape)
-        .generate_constraints(cs.clone())
-        .expect("static relation");
+    Relation::template(shape).generate_constraints(cs.clone())?;
+    Ok(cs)
+}
+
+fn system_bytes(shape: &Shape, cs: &ConstraintSystemRef<Fr>) -> crate::Result<usize> {
+    encoded_bytes(shape, cs.num_witness_variables() + 2, cs.num_constraints())
+}
+
+fn preview_bytes(shape: &Shape, cs: &ConstraintSystemRef<Fr>) -> crate::Result<usize> {
+    // Inlining expands coefficients without changing either count.
+    // Instance outlining can add both witnesses and constraints.
+    if cs.should_outline_instances() {
+        cs.finalize();
+    }
+    system_bytes(shape, cs)
+}
+
+fn finalize_for_generation(
+    shape: &Shape,
+    cs: &ConstraintSystemRef<Fr>,
+    limit: usize,
+) -> crate::Result<usize> {
+    // Reject oversized setups before expanding symbolic rows when possible.
+    // Always check the actual finalized system before generating a key.
+    let check = || {
+        let bytes = system_bytes(shape, cs)?;
+        if bytes > limit {
+            return Err(Error::Capacity);
+        }
+        Ok(bytes)
+    };
+    if !cs.should_outline_instances() {
+        check()?;
+    }
+    cs.finalize();
+    check()
+}
+
+fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
+    let cs = synthesize(shape).expect("static relation");
     cs.finalize();
     cs
 }
@@ -495,11 +532,8 @@ impl Setup {
         Self::generate_shape(req.shape_for_generation()?)
     }
     fn generate_shape(shape: Shape) -> crate::Result<Self> {
-        let cs = compile(shape.clone());
-        let bytes = encoded_bytes(&shape, cs.num_witness_variables() + 2, cs.num_constraints())?;
-        if bytes > MAX_ARTIFACT {
-            return Err(Error::Capacity);
-        }
+        let cs = synthesize(shape.clone())?;
+        let bytes = finalize_for_generation(&shape, &cs, MAX_ARTIFACT)?;
         let t = template(cs);
         let artifact = Artifact::generate(&t)?;
         artifact.check_shape(&t)?;
@@ -779,6 +813,82 @@ mod tests {
         ] {
             assert!(!a.same_template(&changed));
         }
+    }
+
+    // A nested linear combination makes the cost of premature inlining
+    // observable without depending on allocator statistics or wall time.
+    fn sizing_system(rows: usize) -> (ConstraintSystemRef<Fr>, ark_relations::gr1cs::Variable) {
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Setup);
+        let y = cs.new_input_variable(|| Ok(Fr::from(4))).unwrap();
+        let x = cs.new_witness_variable(|| Ok(Fr::from(2))).unwrap();
+        let inner = cs.new_lc(|| lc!() + x + y).unwrap();
+        let outer = cs.new_lc(|| lc!() + inner + x).unwrap();
+        for _ in 0..rows {
+            cs.enforce_r1cs_constraint(|| lc!() + outer, || lc!() + x, || lc!() + y)
+                .unwrap();
+        }
+        (cs, outer)
+    }
+
+    #[test]
+    fn preview_keeps_symbolic_rows_and_matches_final_domains() {
+        for rows in [5, 6, 7, 13, 14, 15] {
+            let (cs, outer) = sizing_system(rows);
+            let nested = || cs.get_lc(outer).unwrap().iter().any(|(_, v)| v.is_lc());
+            assert!(nested());
+            let preview = preview_bytes(&Shape::BASE, &cs).unwrap();
+            assert!(nested());
+            cs.finalize();
+            assert!(!nested());
+            let t = extract(cs);
+            assert_eq!(t.matrices[0].len(), rows);
+            assert_eq!(t.variables, 3);
+            assert_eq!(t.domain.size(), (rows + 2).next_power_of_two());
+            assert_eq!(preview, 479 + 160 * t.variables + 64 * t.domain.size());
+        }
+    }
+
+    fn outlined_system() -> ConstraintSystemRef<Fr> {
+        use ark_relations::gr1cs::instance_outliner::{outline_r1cs, InstanceOutliner};
+        let (cs, _) = sizing_system(6);
+        cs.set_instance_outliner(InstanceOutliner {
+            pred_label: R1CS_PREDICATE_LABEL.into(),
+            func: std::rc::Rc::new(outline_r1cs),
+        });
+        assert!(cs.should_outline_instances());
+        cs
+    }
+
+    #[test]
+    fn preview_includes_outlined_witnesses_and_rows() {
+        let cs = outlined_system();
+        let preview = preview_bytes(&Shape::BASE, &cs).unwrap();
+        let t = extract(cs);
+        // Six constraints plus the two input rows exactly fill the smaller
+        // domain. Outlining adds two rows and two witness columns.
+        assert_eq!(
+            (t.variables, t.matrices[0].len(), t.domain.size()),
+            (5, 8, 16)
+        );
+        assert_eq!(preview, 479 + 160 * 5 + 64 * 16);
+        let check = |limit| finalize_for_generation(&Shape::BASE, &outlined_system(), limit);
+        assert_eq!(check(preview - 1), Err(Error::Capacity));
+        assert_eq!(check(preview), Ok(preview));
+    }
+
+    #[test]
+    fn generation_refuses_before_inlining_but_finalizes_at_the_limit() {
+        let (cs, outer) = sizing_system(7);
+        let bytes = 479 + 160 * 3 + 64 * 16;
+        let check = |limit| finalize_for_generation(&Shape::BASE, &cs, limit);
+        assert_eq!(check(bytes - 1), Err(Error::Capacity));
+        assert!(cs.get_lc(outer).unwrap().iter().any(|(_, v)| v.is_lc()));
+        assert_eq!(check(bytes), Ok(bytes));
+        assert!(cs.get_lc(outer).unwrap().iter().all(|(_, v)| !v.is_lc()));
+        let t = extract(cs);
+        assert_eq!(t.variables, 3);
+        assert_eq!(t.matrices[0].len(), 7);
     }
 
     #[test]

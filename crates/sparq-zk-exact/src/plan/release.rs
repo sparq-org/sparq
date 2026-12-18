@@ -733,6 +733,7 @@ fn computed(k: Fr, value: Fr) -> Result<Term> {
 
 #[test]
 fn canonical_json_blank_node_ties_use_sorted_object_keys() {
+    // Only the preserve_order CI run exposes a missing sort here.
     // Projection order differs from object key order. In each candidate
     // the first row is (b0, b1), so the second row's a cell breaks the tie.
     let pair = |x: &str, y: &str| {

@@ -19,8 +19,8 @@ ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 
 Use timezone-free, positive four-digit years. Missing dates give false. Existing credential schemas retain their signed encodings.
 
-Preview the compact shape with `Plan::bounded(query, slots, max_results)`. `Plan::explain(query, slots, max_results, schema)` reports operator bounds. Admission charges for key bits and field equalities, including repeated groups and DISTINCT width.
-`Request::explain()` includes carrier bytes, a separate 128 MiB serialized setup cap and the first failure. A zero `setup_bytes` means sizing has not run. A registered key provides the fixed size plus the request's source length.
+Preview the compact shape with `Plan::bounded(query, slots, max_results)`. `Plan::explain(query, slots, max_results, schema)` reports operator bounds. Admission charges for key bits and field equalities, including repeated groups and DISTINCT width. `Request::explain()` includes carrier bytes, a separate 128 MiB serialized setup cap and the first failure. A zero `setup_bytes` means sizing has not run. A registered key provides the fixed size plus the request's source length.
+The cap applies to serialized bytes. Temporary memory can exceed it. A fresh preview counts rows and witnesses before expanding symbolic expressions unless instance outlining can change the counts. Key generation always checks the finalized dimensions before creating a key.
 
 Integer overflow in bounded addition, subtraction, multiplication, negation and ABS can produce integral doubles. Admission checks magnitude, precision and subsequent operations. An out-of-range integer cast is an expression error.
 Both sides can compute closed public SELECTs with `sparq_engine`. Wide final [string projections](../../skills/zk-answers/references/exact-order.md#final-projections) accept a single bound name of up to 128 UTF-8 bytes or STR on a guaranteed IRI up to 256 bytes.

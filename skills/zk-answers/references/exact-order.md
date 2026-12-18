@@ -165,3 +165,58 @@ Read the `WidthEncoding` of each reported expression. For `Term` the
 `magnitude_scaled` field bounds fixed-point values. For `SignedIdentity`
 use lexical and IRI byte bounds. For `Product` use lexical and fractional
 widths. Both latter encodings leave the magnitude field unused at zero.
+
+## Exact result bytes
+
+The [SELECT fixture](../../../crates/sparq-zk-exact/src/tests/select-numeric-vars.json)
+contains the compact `result` object for this query. Ignore the file's final line feed.
+
+```sparql
+SELECT ?2 ?10 WHERE { VALUES (?2 ?10) { ("two" "é") } }
+```
+
+Keep the projection array in query order, `["2","10"]`. Write the binding
+members in string order, `"10"` before `"2"`. Encode `é` as UTF-8.
+Changing it to `\u00e9` preserves the JSON value but changes the bytes.
+
+These examples take the parsed SELECT result as `result` and return its
+compact bytes. Use them for the result object only. The service also
+checks the encoding of the surrounding presentation.
+
+In Python, sort the keys and disable ASCII escaping.
+
+```python
+import json
+
+encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+```
+
+In JavaScript, write sorted members directly. Rebuilding an object first
+lets `JSON.stringify` put integer keys back in numeric order. Compare keys
+by Unicode code point, including characters outside the BMP.
+
+```js
+const utf8 = new TextEncoder()
+function compareKeys(a, b) {
+  const x = utf8.encode(a)
+  const y = utf8.encode(b)
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] !== y[i]) return x[i] - y[i]
+  }
+  return x.length - y.length
+}
+
+function compact(value) {
+  if (Array.isArray(value)) return "[" + value.map(compact).join(",") + "]"
+  if (value === null || typeof value !== "object") return JSON.stringify(value)
+  const members = Object.keys(value).sort(compareKeys)
+    .map(k => JSON.stringify(k) + ":" + compact(value[k]))
+  return "{" + members.join(",") + "}"
+}
+
+const encoded = utf8.encode(compact(result))
+```
+
+For CONSTRUCT, sorting `Construct::json()` this way reproduces the
+presentation's `resultGraph`. The statement binds canonical N-Quads
+from `Construct::nquads()`.

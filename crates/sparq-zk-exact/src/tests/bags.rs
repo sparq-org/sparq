@@ -569,12 +569,39 @@ impl service::AcceptOnce for Once {
 
 #[test]
 fn canonical_json_construct_round_trip() {
-    use service::StoredRequest;
-    let mut r = req(
+    check_result_encoding(
         r#"CONSTRUCT { <urn:item> :cost ?v . <urn:item> :title "pay"@en }
            WHERE { ?s :amount ?v }"#,
-        1,
+        &[
+            (
+                r#"{"@type":"http://www.w3.org/2001/XMLSchema#decimal","@value":"1250.00"}"#,
+                r#"{"@value":"1250.00","@type":"http://www.w3.org/2001/XMLSchema#decimal"}"#,
+            ),
+            (
+                r#"{"@language":"en","@value":"pay"}"#,
+                r#"{"@value":"pay","@language":"en"}"#,
+            ),
+        ],
     );
+}
+
+#[test]
+fn canonical_json_numeric_variable_names_and_utf8() {
+    let expected = include_str!("select-numeric-vars.json")
+        .strip_suffix('\n')
+        .unwrap();
+    // Rebuilding a JavaScript object can restore numeric key order.
+    let numeric = r#"{"head":{"vars":["2","10"]},"results":{"bindings":[{"2":{"type":"literal","value":"two"},"10":{"type":"literal","value":"é"}}]}}"#;
+    let escaped = expected.replace('é', r"\u00e9");
+    check_result_encoding(
+        r#"SELECT ?2 ?10 WHERE { VALUES (?2 ?10) { ("two" "é") } }"#,
+        &[(expected, numeric), (expected, &escaped)],
+    );
+}
+
+fn check_result_encoding(query: &str, edits: &[(&str, &str)]) {
+    use service::StoredRequest;
+    let mut r = req(query, 1);
     let credential = payments(1, 1);
     let wallet = [Imported::import(&credential).unwrap()];
     let graph = sparq_core::Graph::load_str(&credential.document, "ntriples").unwrap();
@@ -596,20 +623,11 @@ fn canonical_json_construct_round_trip() {
     let text = std::str::from_utf8(&wire).unwrap();
     let parsed: serde_json::Value = serde_json::from_slice(&wire).unwrap();
     let once = Once(Default::default());
-    // Swap only nested keys. The RDF graph, proof and parsed JSON are
-    // identical, but a noncanonical presentation must not consume the session.
-    for (sorted, swapped) in [
-        (
-            r#"{"@type":"http://www.w3.org/2001/XMLSchema#decimal","@value":"1250.00"}"#,
-            r#"{"@value":"1250.00","@type":"http://www.w3.org/2001/XMLSchema#decimal"}"#,
-        ),
-        (
-            r#"{"@language":"en","@value":"pay"}"#,
-            r#"{"@value":"pay","@language":"en"}"#,
-        ),
-    ] {
-        assert_eq!(text.matches(sorted).count(), 1);
-        let bad = text.replacen(sorted, swapped, 1);
+    // Only the encoding changes. Refusal must leave the session usable.
+    for &(canonical, alternate) in edits {
+        assert_eq!(text.matches(canonical).count(), 1);
+        let bad = text.replacen(canonical, alternate, 1);
+        assert_ne!(bad, text);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&bad).unwrap(),
             parsed
@@ -621,6 +639,7 @@ fn canonical_json_construct_round_trip() {
     }
     let accepted = stored.verify(&owner, &wire, &r.domain, &once).unwrap();
     assert_eq!(accepted.graph, relation.statement.release.graph);
+    assert_eq!(accepted.select, relation.statement.release.select);
     assert_eq!(
         stored.verify(&owner, &wire, &r.domain, &once),
         Err(Error::Replay)

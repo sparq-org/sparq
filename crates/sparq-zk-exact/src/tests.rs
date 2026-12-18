@@ -304,7 +304,9 @@ fn e2e() {
         .unwrap();
     changed.proof = encode(&p);
     assert_eq!(verifier.verify(&req, &changed), Err(Error::Encoding));
-    let other = Setup::generate().unwrap().verifier().unwrap();
+    let stale = Setup::generate().unwrap();
+    let other = stale.verifier().unwrap();
+    assert_ne!(other.digest(), verifier.digest());
     assert_eq!(other.verify(&req, &e), Err(Error::Key));
     req.verification_key = other.digest();
     assert_eq!(other.verify(&req, &e), Err(Error::Proof));
@@ -314,7 +316,7 @@ fn e2e() {
     assert!(!prove(&req, &c).unwrap().answer);
     req.issuers[0] = issuer(3);
     assert!(matches!(prove(&req, &c), Err(Error::Refused)));
-    incoming(&verifier, &bytes, &c);
+    incoming(&verifier, &bytes, &stale, &c);
     draft(&approved, &verifier, &c);
 }
 
@@ -341,7 +343,7 @@ fn ordered_profile_statement_context() {
     );
 }
 
-fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
+fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     use service::{Incoming, IssuerSource, ReleaseSlot, StoredRequest};
     struct Once(std::cell::Cell<bool>);
     impl service::AcceptOnce for Once {
@@ -370,16 +372,18 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
     assert_ne!(current, legacy);
     assert_ne!(current, other);
     for case in [
-        "late", "fetch", "artifact", "pin", "request", "expired", "origin", "syntax", "decline",
-        "legacy", "other", "ok",
+        "late", "fetch", "artifact", "pin", "stale", "request", "expired", "origin", "syntax",
+        "decline", "legacy", "other", "ok",
     ] {
         let fetched = std::cell::Cell::new(false);
         let clock = Clock::new(if case == "late" { 66 } else { 2 });
         let called = std::cell::Cell::new(false);
+        let consent = std::cell::Cell::new(false);
         let slot = ReleaseSlot {
             at: 66,
             clock: &clock,
             consent: &|_, e| {
+                assert!(!consent.replace(true));
                 assert!(e.answer);
                 assert!(called.get());
                 assert_eq!(clock.0.get(), 4);
@@ -403,6 +407,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
             pin: if case == "pin" { [0; 32] } else { v.digest() },
             issuers: IssuerSource::Resolved(req.issuers.clone()),
         };
+        let before = artifacts::body_decodes();
         let result = slot.receive(
             incoming,
             || {
@@ -411,6 +416,8 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
                 match case {
                     "fetch" => Err(Error::Store),
                     "artifact" => Ok(artifact[..8].to_vec()),
+                    // The request and pin match. Only the download is stale.
+                    "stale" => Ok(stale.encode()),
                     _ => Ok(artifact.to_vec()),
                 }
             },
@@ -425,10 +432,17 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
         assert_eq!(clock.0.get(), 66);
         assert_eq!(
             fetched.get(),
-            matches!(case, "ok" | "decline" | "artifact" | "fetch"),
+            matches!(case, "ok" | "decline" | "artifact" | "fetch" | "stale"),
             "{case}"
         );
-        assert_eq!(called.get(), matches!(case, "ok" | "decline"));
+        let prepared = matches!(case, "ok" | "decline");
+        assert_eq!(
+            artifacts::body_decodes() - before,
+            usize::from(prepared),
+            "{case}"
+        );
+        assert_eq!(called.get(), prepared, "{case}");
+        assert_eq!(consent.get(), prepared, "{case}");
         if case == "ok" {
             assert!(
                 stored

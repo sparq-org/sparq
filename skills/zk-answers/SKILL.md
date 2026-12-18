@@ -358,7 +358,7 @@ SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g HAVING (COUNT(*) > 1)
 
 `Evidence::select` and `service::Acceptance::select` contain `Some(Select { variables, rows })`
 for SELECT, including the empty bag. The Boolean `answer` indicates nonemptiness.
-Each cell is an optional RDF term. `Select::json()` omits unbound variables. Both `Select::json()` and `Construct::json()` return JSON values. Serializing these values directly can give different object key orders across builds. The service sorts keys recursively for the presentation. To reproduce its compact result bytes, use `let mut value = select.json(); value.sort_all_objects(); let bytes = serde_json::to_vec(&value)?;` or start with `graph.json()`. Leave arrays in their original order.
+Each cell is an optional RDF term. `Select::json()` omits unbound variables. To reproduce the presentation's `result`, use `let mut value = select.json(); value.sort_all_objects(); let bytes = serde_json::to_vec(&value)?;` and preserve array order. Starting with `graph.json()` gives the presentation's `resultGraph`. The CONSTRUCT statement hashes canonical N-Quads. See [exact result bytes in Python and JavaScript](references/exact-order.md#exact-result-bytes) for numeric variable names and UTF-8.
 Use `Plan::bounded(query, slots, max_results)` before setup to check the public
 query and capacity. `Plan::lower` previews one slot and up to 64 results.
 `Plan::with_schema` takes a fourth argument, the signed schema. Set the
