@@ -120,6 +120,8 @@ fn distinct_constants_and_inequalities_leave_room_for_variation() {
         "FILTER(?x=5 || ?s=<urn:a>)",
         "FILTER(?x>=5 && ?x<=6)",
         "FILTER(5<=?x && ?x>=5)",
+        "FILTER(?x>5)",
+        "FILTER(?x < -10)",
         "FILTER(?x!=5)",
         "FILTER(!(?x=5))",
         "FILTER(!(?x<5 || ?x>6))",
@@ -535,5 +537,155 @@ fn guaranteed_aliases_preserve_scope_and_demand() {
         ] {
             check_cut(&format!("SELECT ?s {{ {body} }} ORDER BY ?k {cut}"),FIXED);
         }
+    }
+}
+
+#[test]
+fn empty_coalesce_is_an_expression_error() {
+    for query in [
+        "SELECT ?s { ?s :p ?x FILTER(true || COALESCE()) } ORDER BY ?s",
+        "SELECT (IF(true,?s,COALESCE()) AS ?v) { ?s :p ?x } ORDER BY ?v",
+        "SELECT (IF(false,COALESCE(),?s) AS ?v) { ?s :p ?x } ORDER BY ?v",
+        "SELECT ?s { ?s :p ?x FILTER(COALESCE()) } ORDER BY ?s",
+        "SELECT ?v { ?s :p ?x BIND(COALESCE() AS ?v) } ORDER BY ?s",
+        "SELECT (COALESCE(COALESCE(),?s) AS ?v) { ?s :p ?x } ORDER BY ?s",
+    ] {
+        check_cut(query, None);
+    }
+}
+
+#[test]
+fn scan_examples_must_fit_the_issued_page_before_counting() {
+    use sparq_merkle_suite::columns::WIDE_TEXT_BYTES;
+    let at = format!("{}1", "0".repeat(WIDE_TEXT_BYTES - 1));
+    let over = format!("0{at}");
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for (value, expected) in [(&at, None), (&over, FIXED)] {
+            let q = format!(
+                "SELECT ?s {{ ?s :p ?x FILTER(sameTerm(?x,+1) || sameTerm(?x,{value})) }}
+                 ORDER BY (sameTerm(?x,+1) || sameTerm(?x,+1.0)) {cut}"
+            );
+            check_cut(&q, expected);
+            check_cut(
+                &format!("SELECT ?s {{ ?s :p {value} }} ORDER BY ?s {cut}"),
+                expected,
+            );
+        }
+        // Overlong spellings in a value class cannot crowd out legal ones.
+        let list = (1..=6)
+            .map(|i| format!("{}1", "0".repeat(WIDE_TEXT_BYTES + i)))
+            .collect::<Vec<_>>()
+            .join(",");
+        check_cut(&format!("SELECT ?s {{ ?s :p ?x FILTER(?x IN ({list},1,1.00)) }} ORDER BY (sameTerm(?x,1)) {cut}"),None);
+    }
+}
+
+#[test]
+fn scan_examples_try_additional_legal_spellings_after_exclusions() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for (a, b) in [
+            ("1", "1.0"),
+            ("-1", "-1.0"),
+            ("+1", "+1.0"),
+            ("0.1", "0.10"),
+        ] {
+            let q = format!("SELECT ?s {{ ?s :p ?x FILTER(?x={a} && !sameTerm(?x,{a}) && !sameTerm(?x,{b})) }} ORDER BY");
+            check_cut(&format!("{q} ?s {cut}"), None);
+            check_cut(&format!("{q} (sameTerm(?x,{a})) {cut}"), FIXED);
+            check_cut(&format!("{q} (sameTerm(?x,{b})) {cut}"), FIXED);
+        }
+        let q =
+            "SELECT ?s { ?s :p ?x FILTER(?x=1 && !sameTerm(?x,1) && !sameTerm(?x,1.0)) } ORDER BY";
+        for peer in ["01", "1.00"] {
+            check_cut(&format!("{q} (sameTerm(?x,{peer})) {cut}"), None);
+        }
+    }
+}
+
+#[test]
+fn known_filters_apply_to_the_whole_scan_row() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for condition in [
+            "FILTER(?x=5 || false)",
+            "FILTER(1=2 || ?x=5)",
+            "FILTER(?x=5 || ?missing=1)",
+            "FILTER(?x+0=5)",
+            "BIND(?x+0 AS ?y) FILTER(?y=5)",
+            "BIND(?x=5 AS ?b) FILTER(?b || false)",
+            "BIND(?x=5 AS ?b) FILTER(COALESCE(?b,false))",
+            "BIND(?x=5 AS ?b) FILTER(IF(?b,true,false))",
+            "FILTER(?x > 0.999999999999999999 && ?x < 1.000000000000000001)",
+            "FILTER(EXISTS { ?s :q ?v } && ?x+0=5)",
+            "FILTER(?x+0=5 && EXISTS { ?s :q ?v })",
+            "FILTER(!(!(?x+0=5) || !EXISTS { ?s :q ?v }))",
+        ] {
+            let q = format!("SELECT ?s {{ ?s :p ?x {condition} }} ORDER BY");
+            check_cut(&format!("{q} ?x {cut}"), FIXED);
+            check_cut(&format!("{q} ?x ?s {cut}"), None);
+        }
+        let pred = "(sameTerm(?x,1) || sameTerm(?x,1.0))";
+        let other = r#""1"^^<http://www.w3.org/2001/XMLSchema#boolean>"#;
+        for condition in [
+            format!("sameTerm(?b,true) || sameTerm(?b,{other})"),
+            format!("sameTerm({other},?b) || sameTerm(true,?b)"),
+            format!("!(!sameTerm(?b,true) && !sameTerm(?b,{other}))"),
+        ] {
+            let q = format!("SELECT ?s {{ ?s :p ?x BIND({pred} AS ?b) FILTER(?x IN (1,1.00) && ({condition})) }} ORDER BY");
+            for key in [pred, "?b"] {
+                check_cut(&format!("{q} {key} {cut}"), FIXED);
+                check_cut(&format!("{q} {key} ?s {cut}"), None);
+            }
+        }
+        let q=format!("SELECT ?s {{ ?s :p ?x BIND({pred} AS ?b) FILTER(?x IN (1,1.00) && !sameTerm(?b,{other})) }} ORDER BY");
+        check_cut(&format!("{q} {pred} {cut}"), None);
+    }
+}
+
+#[test]
+fn joint_filters_distinguish_missing_lookups_from_known_failures() {
+    let table = "VALUES (?x ?s ?k) { (1 <urn:a> 0) (2 <urn:b> 0) (3 <urn:c> 1) }";
+    let lookup = "EXISTS { ?s :p ?n }";
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        let direct = format!("SELECT ?s {{ VALUES (?x ?s ?k) {{ (1 <urn:a> 0) (1 <urn:b> 0) (2 <urn:c> 1) }} FILTER(?x+0=1) FILTER {lookup} }} ORDER BY");
+        check_cut(&format!("{direct} ?k {cut}"), FIXED);
+        check_cut(&format!("{direct} ?k ?s {cut}"), None);
+        let other = r#""1"^^<http://www.w3.org/2001/XMLSchema#boolean>"#;
+        let prefix = format!("SELECT ?s {{ {table} BIND({lookup} AS ?found)");
+        check_cut(
+            &format!("{prefix} FILTER(sameTerm(?found,{other})) }} ORDER BY ?s {cut}"),
+            FIXED,
+        );
+        check_cut(&format!("{prefix} FILTER(sameTerm(?found,true) || sameTerm(?found,{other})) }} ORDER BY ?s {cut}"), None);
+        let q = format!("{prefix} FILTER(?found = true) }} ORDER BY");
+        for key in ["?found", "BOUND(?found)", "COALESCE(?found,?x=1)"] {
+            check_cut(&format!("{q} {key} {cut}"), FIXED);
+        }
+        check_cut(&format!("{q} ?s {cut}"), None);
+        for test in [
+            "?x IN (1,2)",
+            "?x=1 || ?x=2",
+            "!(?x!=1 && ?x!=2)",
+            "sameTerm(?x,1) || sameTerm(?x,2)",
+            "?x+0<=2",
+            "IF(?x=3,false,true)",
+        ] {
+            let q = format!("SELECT ?s {{ {table} FILTER({lookup} && ({test})) }} ORDER BY");
+            check_cut(&format!("{q} ?k {cut}"), FIXED);
+            check_cut(&format!("{q} ?k ?s {cut}"), None);
+        }
+        let q =
+            format!("SELECT ?s {{ {table} FILTER({lookup} && ?missing+0=1) }} ORDER BY ?s {cut}");
+        check_cut(&q, FIXED);
+    }
+}
+
+#[test]
+fn a_tie_and_an_unknown_pair_retain_the_new_candidate() {
+    let key = "IF(EXISTS { ?t :p 1 }, EXISTS { ?t :q ?v }, EXISTS { ?t :p 0 } || ?x=-1)";
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        check_cut(
+            &format!("SELECT ?x {{ ?s :p ?x }} ORDER BY ({key}) {cut}"),
+            None,
+        );
     }
 }

@@ -70,7 +70,9 @@ or cancel a key difference. For example, adding
 `BIND(EXISTS { ?s :q ?y } AS ?ok) FILTER(?ok)` to a quantity scan
 does not change the operand in `ORDER BY ?x`. If evaluating a key
 requires an unavailable lookup, that example remains unknown. It cannot
-supply an unbound value that enables a COALESCE fallback.
+supply an unbound value that enables a COALESCE fallback. An empty
+`COALESCE()` produces an expression error if evaluated. It can leave a
+BIND unbound, fail a FILTER or allow another fallback to run.
 
 Only VALUES and scans on the signed predicate pages can supply this
 evidence. A scan of a predicate outside that table refuses an observable
@@ -78,10 +80,11 @@ private cut, even when the credential has a complete triple table.
 The check keeps complete VALUES rows together. For a direct signed
 scan it tries subjects and objects independently, including blank subjects
 where permitted and nonintegral decimals. In addition to the built-in
-examples it tries up to four key IRIs for subjects and for IRI-only
+examples it tries up to four query IRIs for subjects and for IRI-only
 account objects. Generic objects have two independent budgets of four
 terms each, one for quantities and one for IRIs and plain strings together.
-Quantity-only pages use the quantity budget. Name objects use the plain
+The planner may try the closest fixed-point values above and below
+numeric bounds within that budget. Quantity-only pages use the quantity budget. Name objects use the plain
 string part of the second budget.
 Repeated RDF terms count once. An integer and a decimal can supply
 separate examples even when their numeric ranks tie. The predicate and
@@ -89,6 +92,8 @@ schema can rule out any of these examples. Two schema-valid rows must
 yield different final keys in the same example. When neither key is known, retry each
 row with the next legal candidate. Charge both rows for each attempt
 and recompute both keys because EXISTS can observe either member.
+When one retry ties and another needs an unavailable lookup, keep the
+new candidate alongside the known row for the next comparison.
 
 A FILTER can fix an operand. For example,
 `FILTER(sameTerm(?x,5)) ORDER BY ?x LIMIT 1` cannot use `?x` to
@@ -98,7 +103,10 @@ It follows constants, direct copies and Boolean tests through BIND
 within their scope. A Boolean test can be required directly or through
 equality or IN. For example, `BIND(?x=1 AS ?b) FILTER(?b=true)` fixes
 the numeric rank of `?x`. Negation can turn a strict comparison into an
-inclusive bound. Both alternatives of OR must imply the restriction.
+inclusive bound. Both possible alternatives of OR must imply the
+restriction for the planner to use it when generating examples. A bound
+test produces only canonical true or false. An identity comparison
+against a different spelling cannot select that outcome.
 For instance, `?x=5 || ?x IN (5,5.0)` fixes the numeric rank while
 `?x=5 || ?x=6` leaves it free.
 
@@ -110,16 +118,20 @@ no example. For a fixed value the planner checks all recognized bounds
 and exclusions. For instance, `?x=1 && !sameTerm(?x,1)` disallows the
 integer spelling. An OR of identity tests for one value permits only
 the named terms. The planner tries up to five distinct qualifying
-spellings, taking written restrictions first, then key constants and a
-possible numeric peer. Boolean and temporal comparisons also distinguish
-term identity from equal comparison values. VALUES checks restrictions
-on computed columns before using any other cell in the row. Thus `?x IN (1,1)`
+spellings. Written restrictions and query constants take priority over
+generated numeric alternatives. Leading zeros follow the sign. Decimal
+trailing zeros must fit the signed scale. The planner checks the original
+spelling against the issuer's byte limit before counting an example.
+Boolean and temporal comparisons also distinguish term identity from
+equal comparison values. On both VALUES and scans, the planner evaluates
+the original filters, including computed operands, on each candidate.
+A condition known to fail excludes the row even when another conjunct
+depends on a private lookup. Thus `?x IN (1,1)`
 can leave integer `1` and decimal `1.0` tied under `ORDER BY ?x` while
 `ORDER BY (sameTerm(?x,1))` can separate them. Resolve direct aliases
 before pairing bounds or combining alternatives, even across a projection.
-The check is syntactic. It does
-not solve arbitrary arithmetic equalities or invert computed bindings.
-Other filters can still leave only ties. The original filter and all
+The search is bounded and can miss a qualifying example.
+A private lookup outside the example can still leave only ties. The original filter and all
 keys run during execution.
 
 The planner checks at most 32 distinct lowered keys and 512 example rows

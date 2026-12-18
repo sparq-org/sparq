@@ -1216,6 +1216,21 @@ fn fixed_subject_and_trimmed_orders_reject_swapped_rows() {
 
 #[test]
 fn unknown_examples_retry_both_rows() {
+    let retry = issue(2, &[("a", "-1", "integer"), ("a", "1.0", "decimal")]);
+    let high = Term::from(oxrdf::Literal::from(-1));
+    let low = Term::from(oxrdf::Literal::new_typed_literal(
+        "1.0",
+        oxrdf::vocab::xsd::DECIMAL,
+    ));
+    for (cut, answer, other) in [("LIMIT 1", &low, &high), ("OFFSET 1", &high, &low)] {
+        let q = format!("SELECT ?x {{ ?s :p ?x }} ORDER BY (IF(EXISTS {{ ?t :p 1 }}, EXISTS {{ ?t :q ?v }}, EXISTS {{ ?t :p 0 }} || ?x=-1)) {cut}");
+        let r = numeric_request(&q, 1);
+        let p = checked_ordered_rows(&r, &retry, &[Some(answer.clone())]);
+        let mut result = p.statement.release.select.clone().unwrap();
+        result.rows[0][0] = Some(other.clone());
+        assert!(!valid(&local(r.shape().unwrap()), repack(&p, result)));
+    }
+
     let doc = issue(2, &[("a", "0", "integer"), ("a", "-1", "integer")]);
     let wallet = Imported::import(&doc).unwrap();
     let graph = reference(&[&doc]);
@@ -1583,4 +1598,137 @@ fn bound_copies_share_public_sort_and_count_demand() {
     let p = evaluate(&simplified, &[&wallet]);
     compare(&simplified, &reference(&[&doc]), &p);
     assert!(valid(&local(simplified.shape().unwrap()), p));
+}
+
+fn checked_ordered_rows(r: &Request, doc: &Credential, expected: &[Option<Term>]) -> Relation {
+    let wallet = Imported::import(doc).unwrap();
+    let p = evaluate(r, &[&wallet]);
+    compare(r, &reference(&[doc]), &p);
+    let mut result = p.statement.release.select.clone().unwrap();
+    assert_eq!(
+        result.rows,
+        expected
+            .iter()
+            .cloned()
+            .map(|cell| vec![cell])
+            .collect::<Vec<_>>(),
+        "{}",
+        r.query
+    );
+    let t = local(r.shape().unwrap());
+    assert!(valid(&t, p.clone()));
+    if result.rows.is_empty() {
+        result
+            .rows
+            .push(vec![Some(oxrdf::NamedNode::new("urn:a").unwrap().into())]);
+    } else {
+        result.rows.pop();
+    }
+    assert!(!valid(&t, repack(&p, result)), "{}", r.query);
+    p
+}
+
+#[test]
+fn empty_coalesce_matches_the_engine_in_live_and_skipped_arms() {
+    let doc = issue(1, &[("a", "1", "integer"), ("b", "2", "integer")]);
+    let both = ["urn:a", "urn:b"].map(|s| Some(Term::from(oxrdf::NamedNode::new(s).unwrap())));
+    for (q, rows) in [
+        (
+            "SELECT ?s { ?s :p ?x FILTER(true || COALESCE()) } ORDER BY ?s",
+            both.as_slice(),
+        ),
+        (
+            "SELECT (IF(true,?s,COALESCE()) AS ?v) { ?s :p ?x } ORDER BY ?v",
+            &both,
+        ),
+        (
+            "SELECT (IF(false,COALESCE(),?s) AS ?v) { ?s :p ?x } ORDER BY ?v",
+            &both,
+        ),
+        ("SELECT ?s { ?s :p ?x FILTER(COALESCE()) } ORDER BY ?s", &[]),
+        (
+            "SELECT ?v { ?s :p ?x BIND(COALESCE() AS ?v) } ORDER BY ?s",
+            &[None, None],
+        ),
+        (
+            "SELECT (COALESCE(COALESCE(),?s) AS ?v) { ?s :p ?x } ORDER BY ?s",
+            &both,
+        ),
+    ] {
+        checked_ordered_rows(&numeric_request(q, 1), &doc, rows);
+    }
+}
+
+#[test]
+fn private_lookup_masks_keep_independent_values_keys() {
+    let docs = [
+        issue(1, &[("a", "1", "integer"), ("b", "1", "integer")]),
+        issue(2, &[("a", "1", "integer"), ("c", "2", "integer")]),
+        issue(3, &[("d", "1", "integer"), ("c", "2", "integer")]),
+    ];
+    let subjects = ["urn:a", "urn:b"].map(|s| Some(Term::from(oxrdf::NamedNode::new(s).unwrap())));
+    for filter in [
+        "BIND(EXISTS { ?s :p ?n } AS ?found) FILTER(?found=true)",
+        "BIND(EXISTS { ?s :p ?n } AS ?found) FILTER(?found IN (true))",
+        "BIND(EXISTS { ?s :p ?n } AS ?found) FILTER(?found)",
+        "FILTER EXISTS { ?s :p ?n }",
+    ] {
+        for (cut, start) in [("LIMIT 1", 0), ("OFFSET 1", 1)] {
+            let q = format!(
+                "SELECT ?s {{ VALUES ?s {{ <urn:a> <urn:b> }} {filter} }} ORDER BY ?s {cut}"
+            );
+            let r = numeric_request(&q, 1);
+            let mut releases = Vec::new();
+            for (doc, count) in docs.iter().zip([2, 1, 0]) {
+                let expected = if count > start {
+                    &subjects[start..=start]
+                } else {
+                    &[]
+                };
+                releases.push(
+                    checked_ordered_rows(&r, doc, expected)
+                        .statement
+                        .release
+                        .words,
+                );
+            }
+            // Same graph sizes. The first page agrees when the second
+            // quantity changes from an equal value to a distinct one.
+            // With at most one survivor, both suffixes are empty.
+            assert_eq!(releases[start], releases[start + 1]);
+        }
+    }
+}
+
+#[test]
+fn distinguishing_spellings_match_issued_quantities() {
+    let padded = format!("{}1", "0".repeat(columns::WIDE_TEXT_BYTES - 1));
+    let at = issue(1, &[("a", "+1", "integer"), ("b", &padded, "integer")]);
+    let over = format!("0{padded}");
+    let oversized = oxrdf::Literal::new_typed_literal(&*over, oxrdf::vocab::xsd::INTEGER);
+    assert!(columns::table::quantity_key(&oversized).is_none());
+    let extra = issue(2, &[("a", "01", "integer"), ("b", "1.00", "decimal")]);
+    let canonical = issue(3, &[("a", "1", "integer"), ("b", "1.0", "decimal")]);
+    let wide = format!("SELECT ?s {{ ?s :p ?x FILTER(sameTerm(?x,+1) || sameTerm(?x,{padded})) }} ORDER BY (sameTerm(?x,+1) || sameTerm(?x,+1.0))");
+    let filtered =
+        "SELECT ?s { ?s :p ?x FILTER(?x=1 && !sameTerm(?x,1) && !sameTerm(?x,1.0)) } ORDER BY ?s";
+    let alias = r#"SELECT ?s { ?s :p ?x BIND(sameTerm(?x,1) || sameTerm(?x,1.0) AS ?b)
+        FILTER(?x IN (1,1.00) && (sameTerm(?b,true) || sameTerm(?b,"1"^^<http://www.w3.org/2001/XMLSchema#boolean>))) } ORDER BY ?b ?s"#;
+    for (cut, first, second) in [
+        ("LIMIT 1", "urn:a", "urn:b"),
+        ("OFFSET 1", "urn:b", "urn:a"),
+    ] {
+        for (doc, q, answer, other) in [
+            (&at, wide.as_str(), second, first),
+            (&extra, filtered, first, second),
+            (&canonical, alias, first, second),
+        ] {
+            let r = numeric_request(&format!("{q} {cut}"), 1);
+            let iri = |s| Some(Term::from(oxrdf::NamedNode::new(s).unwrap()));
+            let p = checked_ordered_rows(&r, doc, &[iri(answer)]);
+            let mut result = p.statement.release.select.clone().unwrap();
+            result.rows[0][0] = iri(other);
+            assert!(!valid(&local(r.shape().unwrap()), repack(&p, result)));
+        }
+    }
 }

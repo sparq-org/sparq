@@ -438,7 +438,9 @@ impl<'a> Compiler<'a> {
                 Box::new(self.expr(b, c, n)?),
                 Box::new(self.expr(d, c, n)?),
             ),
-            E::Coalesce(args) if !args.is_empty() => {
+            // COALESCE() is a valid expression error. Leave its list empty
+            // so evaluation returns an unbound cell even in a nested call.
+            E::Coalesce(args) => {
                 let mut live = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
                     // A proven direct copy has already paid for its one
@@ -655,7 +657,18 @@ impl<'a> Compiler<'a> {
                         .collect::<Result<_>>()?,
                 )
             }
-            _ => Expr::Truth(Box::new(self.test(e, c, n)?)),
+            E::Exists(_)
+            | E::Not(_)
+            | E::Or(..)
+            | E::And(..)
+            | E::Bound(_)
+            | E::In(..)
+            | E::Equal(..)
+            | E::SameTerm(..)
+            | E::Greater(..)
+            | E::GreaterOrEqual(..)
+            | E::Less(..)
+            | E::LessOrEqual(..) => Expr::Truth(Box::new(self.test(e, c, n)?)),
         })
     }
     fn operand(&mut self, e: &E, ordered: bool, c: &Context, n: usize) -> Result<Expr> {

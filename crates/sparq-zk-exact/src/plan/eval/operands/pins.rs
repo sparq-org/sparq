@@ -1,5 +1,5 @@
-//! Necessary conditions for a successful FILTER. These restrict only
-//! the public examples. The compiler retains the original expressions.
+//! Use necessary conditions to propose scan terms. Every example is
+//! checked against the original FILTER in scope, even without a pin.
 use super::*;
 use std::collections::HashMap;
 
@@ -100,45 +100,78 @@ impl Pin {
         Ok(true)
     }
 
-    // Prefer written identities to a synthetic peer. Check every candidate,
-    // including the first, against all restrictions before forming a page.
-    pub fn examples(&self, params: &[Term], db: &Database, inputs: &Inputs) -> Vec<Cell> {
-        use oxrdf::vocab::xsd;
+    // Try the written terms before generated peers. Filter and deduplicate
+    // before consuming any of the five slots, including the initial slot.
+    pub fn examples(
+        &self,
+        params: &[Term],
+        db: &Database,
+        inputs: &Inputs,
+        object: impl Fn(&Term) -> Option<Cell>,
+    ) -> Vec<Cell> {
         let Some(i) = self.fixed() else { return vec![] };
-        let peer = match &params[i] {
-            Term::Literal(l) if l.datatype() == xsd::INTEGER => Some(Literal::new_typed_literal(
-                format!("{}.0", l.value()),
-                xsd::DECIMAL,
-            )),
-            Term::Literal(l) if l.datatype() == xsd::DECIMAL => {
-                let (whole, part) = l.value().split_once('.').unwrap_or((l.value(), ""));
-                if part.bytes().all(|b| b == b'0') {
-                    Some(Literal::new_typed_literal(whole, xsd::INTEGER))
-                } else {
-                    let mut value = l.value().to_owned();
-                    if part.len() == 18 {
-                        value.insert(usize::from(value.starts_with(['+', '-'])), '0');
-                    } else {
-                        value.push('0');
-                    }
-                    Some(Literal::new_typed_literal(value, xsd::DECIMAL))
-                }
-            }
-            _ => None,
-        }
-        .filter(|l| quantity_key(l).is_some())
-        .and_then(|literal| cell(&literal.into()));
+        let peers = peers(&params[i]);
         let mut candidates = self
             .spellings
             .iter()
             .chain(&inputs.params)
-            .map(|&i| &db.params[i])
-            .chain(peer.iter())
+            .map(|&i| &params[i])
+            .chain(&peers)
+            .filter_map(object)
             .filter(|x| self.accepts(x, db).unwrap_or(false));
-        let mut cells: Vec<_> = candidates.next().cloned().into_iter().collect();
+        let mut cells: Vec<_> = candidates.next().into_iter().collect();
         add_examples(&mut cells, candidates);
         cells
     }
+}
+
+// A numeric value can have many spellings. Bound attempts independently
+// of the number that survive exclusions, width and scale checks.
+fn peers(term: &Term) -> Vec<Term> {
+    use oxrdf::vocab::xsd;
+    let Term::Literal(l) = term else {
+        return vec![];
+    };
+    if !matches!(l.datatype(), xsd::INTEGER | xsd::DECIMAL) {
+        return vec![];
+    }
+    let text = l.value();
+    let sign = &text[..usize::from(text.starts_with(['+', '-']))];
+    let digits = &text[sign.len()..];
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let fraction = fraction.trim_end_matches('0');
+    let mut result = Vec::new();
+    for n in 0..8 {
+        let zeros = "0".repeat(n);
+        if fraction.is_empty() {
+            result.push(
+                Literal::new_typed_literal(format!("{sign}{zeros}{whole}"), xsd::INTEGER).into(),
+            );
+            result.push(
+                Literal::new_typed_literal(format!("{sign}{whole}.0{zeros}"), xsd::DECIMAL).into(),
+            );
+        } else {
+            result.push(
+                Literal::new_typed_literal(
+                    format!("{sign}{zeros}{whole}.{fraction}"),
+                    xsd::DECIMAL,
+                )
+                .into(),
+            );
+            if fraction.len() + n < 18 {
+                result.push(
+                    Literal::new_typed_literal(
+                        format!("{sign}{whole}.{fraction}0{zeros}"),
+                        xsd::DECIMAL,
+                    )
+                    .into(),
+                );
+            }
+        }
+    }
+    result
 }
 
 fn class(term: &Term, id: usize) -> Class {
@@ -161,7 +194,7 @@ struct Bindings<'a> {
     params: &'a [Term],
     ids: &'a [usize],
     names: BTreeMap<Var, Binding>,
-    predicates: BTreeMap<Binding, [Facts; 2]>,
+    predicates: BTreeMap<Binding, [Option<Facts>; 2]>,
 }
 
 impl Bindings<'_> {
@@ -193,13 +226,27 @@ impl Bindings<'_> {
         }
     }
 
-    fn facts(&self, test: &Test, negated: bool) -> Facts {
+    // None means this outcome is impossible, including for a test whose
+    // lookup is unavailable. An empty map means no known restriction.
+    fn combine(a: Option<Facts>, b: Option<Facts>, either: bool) -> Option<Facts> {
+        match (a, b) {
+            (Some(mut a), Some(b)) => {
+                Self::merge(&mut a, b, either);
+                Some(a)
+            }
+            (a, b) if either => a.or(b),
+            _ => None,
+        }
+    }
+
+    fn facts(&self, test: &Test, negated: bool) -> Option<Facts> {
         let (cmp, left, right) = match test {
             Test::And(a, b) | Test::Or(a, b) => {
-                let mut facts = self.facts(a, negated);
-                let common = matches!(test, Test::Or(..)) != negated;
-                Self::merge(&mut facts, self.facts(b, negated), common);
-                return facts;
+                return Self::combine(
+                    self.facts(a, negated),
+                    self.facts(b, negated),
+                    matches!(test, Test::Or(..)) != negated,
+                );
             }
             Test::Not(a) => return self.facts(a, !negated),
             Test::Ebv(e) => {
@@ -207,20 +254,17 @@ impl Bindings<'_> {
                     .atom(e)
                     .and_then(|v| self.predicates.get(&v))
                     .map(|p| p[usize::from(negated)].clone())
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| Some(Facts::new()));
             }
             Test::Compare(cmp, a, b) => (cmp, self.atom(a), self.atom(b)),
             Test::In(a, xs) => {
-                let mut alternatives = xs
+                return xs
                     .iter()
-                    .map(|x| self.comparison(&Comparison::Eq, self.atom(a), self.atom(x), negated));
-                let mut common = alternatives.next().unwrap_or_default();
-                for other in alternatives {
-                    Self::merge(&mut common, other, !negated);
-                }
-                return common;
+                    .map(|x| self.comparison(&Comparison::Eq, self.atom(a), self.atom(x), negated))
+                    .reduce(|a, b| Self::combine(a, b, !negated))
+                    .unwrap_or_else(|| Some(Facts::new()));
             }
-            Test::Exists(_) | Test::Bound(_) => return Facts::new(),
+            Test::Exists(_) | Test::Bound(_) => return Some(Facts::new()),
         };
         self.comparison(cmp, left, right, negated)
     }
@@ -231,12 +275,12 @@ impl Bindings<'_> {
         left: Option<Binding>,
         right: Option<Binding>,
         negated: bool,
-    ) -> Facts {
+    ) -> Option<Facts> {
         let (v, id, reversed) = match (left, right) {
-            (Some(Binding::Param(_)), Some(Binding::Param(_))) => return Facts::new(),
+            (Some(Binding::Param(_)), Some(Binding::Param(_))) => return Some(Facts::new()),
             (Some(v), Some(Binding::Param(i))) => (v, i, false),
             (Some(Binding::Param(i)), Some(v)) => (v, i, true),
-            _ => return Facts::new(),
+            _ => return Some(Facts::new()),
         };
         let value = class(&self.params[id], id);
         use Side::*;
@@ -277,18 +321,26 @@ impl Bindings<'_> {
         if matches!(side, Identity | Equal | Le) {
             add(Upper, value);
         }
-        // A test BIND produces a canonical Boolean. A negated identity
-        // with a noncanonical spelling does not force either outcome.
-        if matches!(cmp, Comparison::Same | Comparison::Eq) {
-            if let (Some(pred), Term::Literal(l)) = (self.predicates.get(&v), &self.params[id]) {
-                if let Some(b) = crate::plan::boolean_value(l) {
-                    if matches!(cmp, Comparison::Eq) || matches!(l.value(), "true" | "false") {
-                        Self::merge(&mut facts, pred[usize::from(b == negated)].clone(), false);
-                    }
+        // A test BIND produces only the canonical true or false term.
+        // Prune impossible identities before intersecting OR branches.
+        if let Some(pred) = self.predicates.get(&v) {
+            let outcome = match &self.params[id] {
+                Term::Literal(l)
+                    if matches!(cmp, Comparison::Eq)
+                        || (matches!(cmp, Comparison::Same)
+                            && matches!(l.value(), "true" | "false")) =>
+                {
+                    crate::plan::boolean_value(l)
                 }
+                _ => None,
+            };
+            if let Some(b) = outcome {
+                Self::merge(&mut facts, pred[usize::from(b == negated)].clone()?, false);
+            } else if side == Identity {
+                return None;
             }
         }
-        facts
+        Some(facts)
     }
 
     fn extend(&mut self, v: Var, expr: &Expr, step: usize) {
@@ -301,7 +353,7 @@ impl Bindings<'_> {
     }
 }
 
-fn restrictions(facts: Facts, params: &[Term], values: bool) -> BTreeMap<Binding, Pin> {
+fn restrictions(facts: Facts, params: &[Term]) -> BTreeMap<Var, Pin> {
     let mut pins = BTreeMap::<Binding, Pin>::new();
     for (&(v, side, class), ids) in &facts {
         if side == Side::Lower {
@@ -318,23 +370,26 @@ fn restrictions(facts: Facts, params: &[Term], values: bool) -> BTreeMap<Binding
         if matches!(side, Side::Lower | Side::Upper) {
             continue;
         }
-        // VALUES already supplies the examples, so even an unmatched
-        // comparison can constrain the whole row. Scans need a fixed value.
-        if values || pins.contains_key(&v) {
-            pins.entry(v).or_default().checks.push((side, ids));
+        if let Some(pin) = pins.get_mut(&v) {
+            pin.checks.push((side, ids));
         }
     }
-    for pin in pins.values_mut() {
-        pin.spellings.sort_by_cached_key(|&i| params[i].to_string());
-    }
-    pins
+    // A scan can use fixed source terms directly. Evaluate computed
+    // restrictions on each example instead of trying to invert them.
+    pins.into_iter()
+        .filter_map(|(v, mut pin)| {
+            let Binding::Source(v) = v else { return None };
+            pin.spellings.sort_by_cached_key(|&i| params[i].to_string());
+            Some((v, pin))
+        })
+        .collect()
 }
 
 // Collect the common path once per order. Resolve constants and copies
 // before combining facts, including across separate filters.
 pub(super) struct Trace<'a> {
     pub source: &'a Node,
-    pub steps: Vec<(&'a Node, Option<Pin>)>,
+    pub steps: Vec<&'a Node>,
     pub pins: BTreeMap<Var, Pin>,
     pub ids: Vec<usize>,
 }
@@ -348,7 +403,7 @@ impl<'a> Trace<'a> {
         loop {
             match &source.op {
                 Op::Extend(_, _, inner) | Op::Project(inner) | Op::Filter(_, inner) => {
-                    steps.push((source, None));
+                    steps.push(source);
                     source = inner;
                 }
                 Op::Distinct(_, inner) | Op::Order(_, inner) | Op::Slice(_, _, _, inner) => {
@@ -366,7 +421,7 @@ impl<'a> Trace<'a> {
             .map(|(i, t)| *seen.entry(t).or_insert(i))
             .collect();
         let mut pins = BTreeMap::<Var, Pin>::new();
-        if steps.iter().any(|(n, _)| matches!(n.op, Op::Filter(..))) {
+        if steps.iter().any(|n| matches!(n.op, Op::Filter(..))) {
             let mut env = Bindings {
                 params,
                 ids: &ids,
@@ -378,26 +433,18 @@ impl<'a> Trace<'a> {
                 predicates: BTreeMap::new(),
             };
             let mut facts = Facts::new();
-            for (step, (node, _)) in steps.iter().enumerate().rev() {
+            for (step, node) in steps.iter().enumerate().rev() {
                 match &node.op {
                     Op::Extend(v, expr, _) => env.extend(*v, expr, step),
                     Op::Project(_) => env.names.retain(|v, _| node.schema.contains(v)),
                     Op::Filter(test, _) => {
-                        Bindings::merge(&mut facts, env.facts(test, false), false)
+                        Bindings::merge(&mut facts, env.facts(test, false)?, false)
                     }
                     _ => unreachable!(),
                 }
             }
-            let values = matches!(source.op, Op::Values(_));
-            for (origin, pin) in restrictions(facts, params, values) {
-                match origin {
-                    Binding::Source(v) => {
-                        pins.insert(v, pin);
-                    }
-                    Binding::Computed(step) => steps[step].1 = Some(pin),
-                    // Param/Param comparisons never create a fact.
-                    Binding::Unbound | Binding::Param(_) => return None,
-                }
+            if matches!(source.op, Op::Scan(..)) {
+                pins = restrictions(facts, params);
             }
         }
         Some(Self {
