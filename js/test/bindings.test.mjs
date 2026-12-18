@@ -1,7 +1,57 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Bindings, DataFactory as DF, SparqStore, termFromSparqlJson } from '../dist/index.js';
-import { bindingsFromRow } from '../dist/bindings.js';
+import { bindingsFromRow, bindingsFromTerms } from '../dist/bindings.js';
+import { rdfRowsParser } from '../dist/sparql.js';
+
+test('compact bindings defer IRI objects and preserve identity in every read order', () => {
+  const uri = value => ({ type: 'uri', value });
+  const inputs = [
+    { x: uri('urn:x') },
+    { x: uri('urn:x'), '2': uri('urn:x'), '1': uri('urn:字') },
+    { x: uri('urn:x'), l: { type: 'literal', value: 'urn:x' }, b: { type: 'bnode', value: 'b' } },
+  ];
+  for (const input of inputs) {
+    const doc = JSON.stringify({ results: { bindings: [input, input] } });
+    const expected = bindingsFromRow({ ...input });
+    for (const read of [
+      row => row.get('x'),
+      row => row.toMap().get('x'),
+      row => [...row.values()][Object.keys(input).indexOf('x')],
+      row => [...row.entries()].find(([v]) => v.value === 'x')[1],
+    ]) {
+      const parser = rdfRowsParser((terms, size) => {
+        assert.equal(terms.x, input.x.value, 'pass the lexical IRI through the compact decoder');
+        return bindingsFromTerms(terms, size);
+      });
+      const [row, other] = parser.push(doc);
+      assert.equal(row.size, expected.size);
+      assert.ok(row.has('x') && !row.has('constructor'));
+      assert.equal(row.get('constructor'), undefined);
+      const first = read(row);
+      assert.deepEqual(first, DF.namedNode('urn:x'));
+      assert.equal(row.get(DF.variable('x')), first);
+      assert.equal(row.toMap().get('x'), first);
+      assert.deepEqual([...row], [...expected]);
+      assert.equal(row.get('x'), first);
+      assert.notEqual(row.get('2'), first);
+      assert.deepEqual(row, other);
+      assert.deepEqual(row, expected);
+      assert.notEqual(other.get('x'), first);
+    }
+  }
+
+  const [row] = rdfRowsParser(bindingsFromTerms).push(
+    JSON.stringify({ results: { bindings: [{ x: uri('urn:x'), y: uri('urn:y') }] } }),
+  );
+  const values = row.values();
+  assert.equal(values.next().value, row.get('x'));
+  const [, pair] = row.entries();
+  const original = pair[1];
+  pair[1] = DF.namedNode('urn:changed');
+  assert.equal(values.next().value, original, 'an active value iterator keeps its snapshot');
+  assert.equal(row.get('y'), pair[1]);
+});
 
 test('cursor conversion visits own fields without allocating a key array', (t) => {
   const row = Object.create({ inherited: { type: 'literal', value: 'unused' } });

@@ -196,10 +196,17 @@ export class SparqlJsonRowsParser {
   }
 }
 
+// An IRI needs only its lexical string until a binding exposes the term.
+export type CursorTerm = RDF.Term | string;
+
+function cursorTerm(type: TermType, value: string, datatype?: string): CursorTerm {
+  return type === 'uri' ? value : rdfTerm(type, value, datatype);
+}
+
 // Internal cursor adapter. Keep the general JSON suffix unconverted so
 // unsupported terms still fail only when the consumer reaches that row.
-export function rdfRowsParser<Row>(row: (terms: Record<string, RDF.Term>, size: number) => Row) {
-  return new RowParser({ term: rdfTerm, row });
+export function rdfRowsParser<Row>(row: (terms: Record<string, CursorTerm>, size: number) => Row) {
+  return new RowParser({ term: cursorTerm, row });
 }
 
 class RowParser<T, Row> {

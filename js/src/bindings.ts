@@ -3,8 +3,8 @@
  * the RDF/JS Query specification), keyed on variable name.
  */
 import type * as RDF from '@rdfjs/types';
-import { termFromSparqlJson, type SparqlJsonTerm } from './sparql.js';
-import { Variable } from './terms.js';
+import { termFromSparqlJson, type CursorTerm, type SparqlJsonTerm } from './sparql.js';
+import { NamedNode, Variable } from './terms.js';
 
 type Entry = [RDF.Variable, RDF.Term];
 
@@ -16,8 +16,15 @@ function keyName(key: RDF.Variable | string): string {
  * give us unique names in the same order as the general constructor. */
 class QueryRow {
   #entries?: Record<string, Entry>;
+  #resolved?: Record<string, CursorTerm>;
 
-  constructor(private readonly terms: Record<string, RDF.Term>, readonly size: number) {}
+  constructor(
+    private readonly terms: Record<string, CursorTerm>,
+    readonly size: number,
+    resolved?: Record<string, RDF.Term>,
+  ) {
+    this.#resolved = resolved;
+  }
 
   // Keep the same JSON representation as the Map used for iterable input.
   toJSON() {
@@ -30,10 +37,20 @@ class QueryRow {
 
   get(name: string): RDF.Term | undefined {
     if (!this.has(name)) return undefined;
-    return this.#entries ? this.#entries[name]![1] : this.terms[name];
+    return this.#entries ? this.#entries[name]![1] : this.term(name);
   }
 
-  get unpairedTerms(): Record<string, RDF.Term> | undefined {
+  // A compact row keeps its lexical identity across reads. Once the caller
+  // requests entries, the pairs themselves retain the named nodes.
+  term(name: string, cache = true): RDF.Term {
+    const value = (this.#resolved ?? this.terms)[name]!;
+    if (typeof value !== 'string') return value;
+    const node = new NamedNode(value);
+    if (cache) (this.#resolved ??= { ...this.terms })[name] = node;
+    return node;
+  }
+
+  get unpairedTerms(): Record<string, CursorTerm> | undefined {
     return this.#entries ? undefined : this.terms;
   }
 
@@ -41,11 +58,12 @@ class QueryRow {
     // Create stable variable/term pairs only when the caller needs variable keys.
     // A private cache keeps structural equality independent of iteration history.
     if (!this.#entries) {
-      const pairs: Record<string, RDF.Term | Entry> = { ...this.terms };
+      const pairs: Record<string, CursorTerm | Entry> = { ...this.terms };
       for (const name in pairs) {
-        if (Object.hasOwn(pairs, name)) pairs[name] = [new Variable(name), this.terms[name]!];
+        if (Object.hasOwn(pairs, name)) pairs[name] = [new Variable(name), this.term(name, false)];
       }
       this.#entries = pairs as Record<string, Entry>;
+      this.#resolved = undefined;
     }
     return Object.values(this.#entries).values();
   }
@@ -58,15 +76,22 @@ class QueryRow {
 export function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
   let size = 0;
   const data: Record<string, SparqlJsonTerm | RDF.Term> = row;
+  let lexical: Record<string, CursorTerm> | undefined;
   for (const name in row) {
     if (!Object.hasOwn(row, name)) continue;
-    data[name] = termFromSparqlJson(row[name]!);
+    const term = termFromSparqlJson(row[name]!);
+    data[name] = term;
+    // Keep the same structural comparison as a compact row, even when
+    // the general decoder already constructed the named nodes.
+    if (term.termType === 'NamedNode') lexical ??= { ...data } as Record<string, CursorTerm>;
+    if (lexical) lexical[name] = term.termType === 'NamedNode' ? term.value : term;
     size++;
   }
-  return bindingsFromTerms(data as Record<string, RDF.Term>, size);
+  const terms = data as Record<string, RDF.Term>;
+  return new Bindings(new QueryRow(lexical ?? terms, size, terms));
 }
 
-export function bindingsFromTerms(terms: Record<string, RDF.Term>, size: number): Bindings {
+export function bindingsFromTerms(terms: Record<string, CursorTerm>, size: number): Bindings {
   return new Bindings(new QueryRow(terms, size));
 }
 
@@ -119,9 +144,14 @@ export class Bindings implements RDF.Bindings {
   }
 
   *values(): IterableIterator<RDF.Term> {
-    const terms = this.entriesMap instanceof QueryRow && this.entriesMap.unpairedTerms;
-    if (terms) yield* Object.values(terms);
-    else for (const [, term] of this.entriesMap.values()) yield term;
+    const row = this.entriesMap;
+    if (row instanceof QueryRow && row.unpairedTerms) {
+      const values: RDF.Term[] = [];
+      for (const name in row.unpairedTerms) if (row.has(name)) values.push(row.term(name));
+      yield* values;
+    } else {
+      for (const [, term] of row.values()) yield term;
+    }
   }
 
   entries(): IterableIterator<Entry> {
@@ -177,10 +207,10 @@ export class Bindings implements RDF.Bindings {
    */
   toMap(): Map<string, RDF.Term> {
     const map = new Map<string, RDF.Term>();
-    const terms = this.entriesMap instanceof QueryRow && this.entriesMap.unpairedTerms;
-    if (terms) {
-      for (const name in terms) {
-        if (Object.hasOwn(terms, name)) map.set(name, terms[name]!);
+    const row = this.entriesMap;
+    if (row instanceof QueryRow && row.unpairedTerms) {
+      for (const name in row.unpairedTerms) {
+        if (row.has(name)) map.set(name, row.term(name));
       }
     } else {
       for (const [variable, term] of this.entriesMap.values()) map.set(variable.value, term);
