@@ -38,33 +38,54 @@ def executable(package_dir, example):
     print(matches[0])
 
 
-def check_exact(row, expected, requested, primary):
+def check_exact(row, expected):
     query = row["query"]
-    if query not in requested or row.get("prover") != expected:
-        sys.exit(f"Unexpected exact query or prover for {query}")
-    if "draft" in row and row["draft"].get("prover") != expected:
-        sys.exit(f"Missing or unexpected draft prover for {query}")
-    if row["method_name"] != "exact-g16":
-        if row["api"] != "draft":
-            sys.exit(f"Unexpected linkable API for {query}")
+    answers = row["method_name"] == "exact-g16" and query in LICENCE
+    if row.get("prover") != expected or row.get("api") != ("answers" if answers else "draft"):
+        sys.exit(f"Unexpected exact prover or API for {query}")
+    if not isinstance(row.get("admitted"), bool):
+        sys.exit(f"Missing or invalid admission decision for {query}")
+    if not row["admitted"]:
+        if query == "age" and answers:
+            sys.exit("Missing admitted age answer")
+        reason = row.get("reason")
+        if not isinstance(reason, str) or not reason.strip() or "result" in row or "draft" in row:
+            sys.exit(f"Invalid exact refusal for {query}")
         return
-    if query in primary or row["api"] != ("answers" if query in LICENCE else "draft"):
-        sys.exit(f"Duplicate or unexpected exact result for {query}")
-    if query == "age" and row.get("admitted") is not True:
-        sys.exit("Missing admitted age answer")
-    if row["api"] == "answers" and row["admitted"] and "draft" not in row:
-        sys.exit(f"Missing exact draft for {query}")
-    primary.add(query)
+    result = row.get("result")
+    if not isinstance(result, dict) or not result or "reason" in row:
+        sys.exit(f"Missing or invalid exact result for {query}")
+    if query == "age" and (set(result) != {"Ask"} or result["Ask"] is not True):
+        sys.exit("Expected the true age ASK")
+    if answers:
+        draft = row.get("draft")
+        if not isinstance(draft, dict) or draft.get("api") != "draft" or draft.get("prover") != expected:
+            sys.exit(f"Missing or unexpected exact draft for {query}")
+        # Python considers True equal to 1. Compare JSON values with their types.
+        if json.dumps(draft.get("result"), sort_keys=True) != json.dumps(result, sort_keys=True):
+            sys.exit(f"Exact result and draft disagree for {query}")
+    elif "draft" in row:
+        sys.exit(f"Unexpected nested draft for {query}")
 
 
-def results(step, expected, build_id):
+def queries():
     selection = os.environ.get("ROUTING_QUERIES")
     requested = {q.strip() for q in selection.split(",")} if selection else LICENCE | DRAFT
     if requested - (LICENCE | DRAFT):
         sys.exit("Unknown routing query")
+    return requested
+
+
+def results(step, expected, build_id):
+    requested = queries()
+    selected = LICENCE if step == "tee-native" else requested & LICENCE
+    if step == "exact-g16":
+        selected = requested
+    # The optional linkable suites cannot fill an ordinary exact result slot.
+    methods = {"exact-g16"} if step == "exact-g16" else METHODS[step]
+    required = {(method, query) for method in methods for query in selected}
     tag = build_id.encode("ascii") + b" "
-    primary = set()
-    seen = False
+    seen = set()
     for line in sys.stdin.buffer:
         if not line.startswith(MARKER):
             continue
@@ -73,22 +94,29 @@ def results(step, expected, build_id):
             sys.exit("Routing result came from another build")
         raw = payload[len(tag):]
         row = json.loads(raw)
-        if row["method_name"] not in METHODS[step]:
-            sys.exit(f"Unexpected routing method for {step}")
+        method, query = row.get("method_name"), row.get("query")
+        if method not in METHODS[step] or query not in selected:
+            sys.exit(f"Unexpected method or query for {step}: {method}, {query}")
+        if (method, query) in seen:
+            sys.exit(f"Duplicate result for {method}, {query}")
+        seen.add((method, query))
         if step == "exact-g16":
-            check_exact(row, expected, requested, primary)
+            check_exact(row, expected)
         # The wrapper publishes this file only after the entire step succeeds.
         sys.stdout.buffer.write(MARKER + raw)
-        seen = True
-    if step == "exact-g16" and primary != requested:
-        sys.exit(f"Missing exact-g16 results for {sorted(requested - primary)}")
-    # Only the exact driver has draft-only fixtures.
-    if not seen and (step == "tee-native" or requested & LICENCE):
-        sys.exit(f"No routing results for {step}")
+    if missing := required - seen:
+        sys.exit(f"Missing routing results for {sorted(missing)}")
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "artifact":
         executable(*sys.argv[2:])
+    elif sys.argv[1] == "done":
+        # Let the offline summary check the intended selection independently.
+        print(json.dumps(dict(status="ok", reps=int(os.environ["REPS"]),
+                              circuit_reps=int(os.environ["CIRCUIT_REPS"]),
+                              routing_queries=sorted(queries()),
+                              skip_circuit=os.environ.get("SKIP_CIRCUIT") == "1"),
+                         separators=(",", ":")))
     else:
         results(*sys.argv[1:])

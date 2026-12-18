@@ -215,6 +215,23 @@ fn coordinated_query_lengths_still_require_the_local_template() {
 }
 
 #[test]
+fn coordinated_domain_lengths_still_require_the_local_template() {
+    let (original, template) = fixture();
+    assert_eq!(template.domain.size(), 4);
+    for domain in [2, 8] {
+        let mut changed = original.clone();
+        changed.pk.h_query.resize(domain - 1, G1Affine::generator());
+        changed.powers.resize(domain + 1, G1Affine::generator());
+        let body = encode(&changed);
+        let stock = Artifact::deserialize_compressed(&body[..]).unwrap();
+        assert_eq!(encode(&stock), body);
+        let decoded = Artifact::decode(&body).unwrap();
+        assert_eq!(encode(&decoded), body);
+        assert_eq!(decoded.validate_queries(&template), Err(Error::Plan));
+    }
+}
+
+#[test]
 fn accepted_body_edits_including_length_prefixes_are_canonical() {
     let body = encode(&public_body());
     let mut accepted = 0;

@@ -1,11 +1,13 @@
 //! Checked decoding of the arkworks compressed artifact. Bound every vector by
 //! the input slice before allocating points. Only the large B2 query uses the
 //! short subgroup test. The verification key and anchors use arkworks directly.
+mod recover;
+
 use super::{Artifact, Error, G1Affine, G2Affine, ProvingKey, VerifyingKey, G2, MAX_ARTIFACT};
 use ark_bn254::{Bn254, Config, Fq, Fq2};
-use ark_ec::{bn::BnConfig, short_weierstrass::SWFlags, AdditiveGroup, AffineRepr};
-use ark_ff::{biginteger::arithmetic::find_naf, Field, Zero};
-use ark_serialize::{CanonicalDeserialize, CanonicalDeserializeWithFlags, CanonicalSerialize};
+use ark_ec::{bn::BnConfig, AdditiveGroup, AffineRepr};
+use ark_ff::{biginteger::arithmetic::find_naf, Field};
+use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rayon::prelude::*;
 
 const G1_BYTES: usize = 32;
@@ -32,8 +34,8 @@ fn g1(bytes: &[u8]) -> crate::Result<Vec<G1Affine>> {
     points
         .par_iter_mut()
         .zip_eq(bytes.par_chunks_exact(G1_BYTES))
-        .try_for_each(|(p, mut b)| -> crate::Result<()> {
-            *p = read(&mut b)?;
+        .try_for_each(|(p, b)| -> crate::Result<()> {
+            *p = recover::g1(b)?;
             Ok(())
         })?;
     Ok(points)
@@ -53,18 +55,7 @@ fn g2(bytes: &[u8]) -> crate::Result<Vec<G2Affine>> {
             || Scratch::new(capacity),
             |scratch, (out, chunk)| {
                 for (p, encoded) in out.iter_mut().zip(chunk.chunks_exact(G2_BYTES)) {
-                    let (x, flags): (Fq2, SWFlags) =
-                        Fq2::deserialize_with_flags(encoded).map_err(|_| Error::Key)?;
-                    if let Some(positive) = flags.is_positive() {
-                        // Square-root recovery alone gives no subgroup guarantee.
-                        *p =
-                            G2Affine::get_point_from_x_unchecked(x, !positive).ok_or(Error::Key)?;
-                        if p.is_zero() || !p.is_on_curve() || p.to_flags() != flags {
-                            return Err(Error::Key);
-                        }
-                    } else if !x.is_zero() {
-                        return Err(Error::Key);
-                    }
+                    *p = recover::on_twist(encoded)?;
                 }
                 if !scratch.in_subgroup(out, &digits) {
                     return Err(Error::Key);
@@ -186,6 +177,10 @@ impl Scratch {
                     .all(|p| p.is_in_correct_subgroup_assuming_on_curve());
             }
         }
+        #[cfg(test)]
+        if acc.len() == BLOCK {
+            tests::FULL_BLOCKS.set(tests::FULL_BLOCKS.get() + 1);
+        }
         bases.iter().zip(acc.iter()).all(|(&p, &t)| {
             let t = t.into_group();
             let a = psi(t);
@@ -235,8 +230,12 @@ mod tests {
     use crate::witness::encode;
     use ark_bn254::Fr;
     use ark_ec::CurveGroup;
-    use ark_ff::{PrimeField, UniformRand};
+    use ark_ff::{PrimeField, UniformRand, Zero};
     use rand::{rngs::StdRng, SeedableRng};
+
+    thread_local! {
+        pub(super) static FULL_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn encoded(points: &[G2Affine]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -244,6 +243,20 @@ mod tests {
             p.serialize_compressed(&mut bytes).unwrap();
         }
         bytes
+    }
+
+    fn check_full_blocks(points: &[G2Affine], expected: usize) {
+        // Isolate the decoder's counter from other parallel tests. It
+        // counts only blocks of finite points that completed the fast path.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            FULL_BLOCKS.set(0);
+            assert_eq!(g2(&encoded(points)).unwrap(), points);
+            assert_eq!(FULL_BLOCKS.get(), expected);
+        });
     }
 
     fn cofactor_point() -> G2Affine {
@@ -291,7 +304,7 @@ mod tests {
             points.push(next.into_affine());
             next += g;
         }
-        assert_eq!(g2(&encoded(&points)).unwrap(), points);
+        check_full_blocks(&points, 2);
         // A complete fallback would also accept these members. Only the
         // normal path finishes [X]P in every accumulator of a full block.
         let mut scratch = Scratch::new(BLOCK);
@@ -398,7 +411,7 @@ mod tests {
     fn full_blocks_tail_infinity_and_opposite_nonmembers() {
         let g = G2Affine::generator();
         let mut points = vec![G2Affine::zero(); 2 * BLOCK + 1];
-        assert_eq!(g2(&encoded(&points)).unwrap(), points);
+        check_full_blocks(&points, 0);
         let mut next = g.into_group();
         for p in &mut points[..BLOCK] {
             *p = next.into_affine();
@@ -406,7 +419,7 @@ mod tests {
         }
         points[BLOCK] = -g;
         points[2 * BLOCK] = g;
-        assert_eq!(g2(&encoded(&points)).unwrap(), points);
+        check_full_blocks(&points, 1);
         let outside = (1u64..)
             .filter_map(|i| G2Affine::get_point_from_x_unchecked(Fq2::from(i), false))
             .find(|p| !p.is_in_correct_subgroup_assuming_on_curve())

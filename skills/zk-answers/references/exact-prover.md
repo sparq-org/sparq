@@ -17,7 +17,9 @@ The full routing script accepts `EXACT_PROVER=portable` (default) or `EXACT_PROV
 Give each checkout its own `CARGO_TARGET_DIR`. The wrapper uses Python 3 and `sha256sum` or `shasum`. It copies the executables reported by Cargo, including when targeting a specific triple, and checks both paths against each saved hash before use.
 Leave `SPARQ_ROUTING_BUILD_ID` and `SPARQ_ROUTING_FRAMED` unset. The wrapper supplies a fresh ID at compile time and requests tagged output at run time. It checks every tag and method, removes the tags and publishes a step only after it succeeds. Direct runs keep the usual result format.
 
-By default the wrapper expects one ordinary `exact-g16` row per fixture. Set `ROUTING_QUERIES` to a comma-separated list such as `age,flag` to limit the answers driver. Linkable rows are additional. Every exact row and nested draft must name the requested prover. The age fixture must include its admitted answer and draft. Keep results only if the final `SPARQ-BENCH-DONE` reports `ok`.
+By default the wrapper expects one ordinary `exact-g16` row per fixture. Set `ROUTING_QUERIES` to a comma-separated list such as `age,flag` to limit the answers driver. Linkable rows are additional. Every exact row requires a Boolean `admitted` and the requested `prover`. Expect a result on admission and a reason on refusal. The age answer must be a true ASK with an identical result and prover in its nested `draft`.
+
+TEE always runs all six licence queries. Each selected licence query needs one row each for `full`, `ecdsa-sd`, `bbs` and `zkrdf`, plus `circuit` unless `SKIP_CIRCUIT=1`. A draft-only selection such as `payment-bag` leaves the disclosure and circuit streams empty. Duplicate method and query pairs fail the step. Keep results only if the final `SPARQ-BENCH-DONE` reports `ok`. Its `routing_queries` and `skip_circuit` fields record the selection for offline checks.
 
 Run both without the external circuit toolchain.
 

@@ -62,10 +62,14 @@ if [[ $2 == exact-g16 ]]; then
   while read -r row; do
     printf 'SPARQ-BENCH-RESULT %s %s\n' "$tag" "$row"
     if [[ $ARTIFACT == mixed ]]; then tag=other; fi
-  done < "$TMPDIR/rows"
+  done < "$TMPDIR/exact-g16"
   exit "$STATUS"
 fi
-echo "SPARQ-BENCH-RESULT @ID@ $DISCLOSURE"
+if [[ $2 == circuit ]]; then
+  while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMPDIR/circuit"
+  exit 0
+fi
+while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMPDIR/disclosure-zkrdf"
 case $SWAP in
   shared) mv "$TMPDIR/replacement" "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/examples/measure_routing" ;;
   private) mv "$TMPDIR/replacement" "$0" ;;
@@ -73,27 +77,52 @@ esac
 '''
 
 
+LICENCE = ("age", "flag", "flag-open", "export-select", "export-construct", "name")
+DISCLOSURE = ("full", "ecdsa-sd", "bbs", "zkrdf")
+
+
+def comparisons(methods, queries):
+    return [dict(method_name=m, query=q) for q in queries for m in methods]
+
+
+def payment(label):
+    return dict(method_name="exact-g16", query="payment-bag", api="draft", prover=label,
+                admitted=True, result={"head": {"vars": ["id"]}, "results": {"bindings": []}})
+
+
 class RoutingWrapper(unittest.TestCase):
     def invoke(self, backend, rows, *, swap="", status=0, failure=None, artifact="",
-               disclosure="full", queries="age"):
+               tee=None, disclosure=None, circuit=None, queries="age"):
+        requested = {q.strip() for q in queries.split(",")} if queries else set(LICENCE)
+        selected = [q for q in LICENCE if q in requested]
+        streams = {
+            "tee-native": comparisons(["tee-native"], LICENCE) if tee is None else tee,
+            "disclosure-zkrdf": comparisons(DISCLOSURE, selected) if disclosure is None else disclosure,
+            "exact-g16": rows,
+        }
+        if circuit is not None:
+            streams["circuit"] = circuit
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "cargo").write_text(CARGO)
-            (root / "cargo").chmod(0o755)
-            (root / "measure_routing_native").write_text("""#!/usr/bin/env bash
-[[ $SPARQ_ROUTING_FRAMED == 1 ]] || exit 1
-echo 'SPARQ-BENCH-RESULT @ID@ {"method_name":"tee-native"}'
+            for name, code in (("cargo", CARGO), ("nargo", "#!/bin/sh\nexit 0\n"),
+                               ("bb", "#!/bin/sh\nexit 0\n")):
+                (root / name).write_text(code)
+                (root / name).chmod(0o755)
+            (root / "measure_routing_native").write_text(r"""#!/usr/bin/env bash
+set -eu
+[[ $SPARQ_ROUTING_FRAMED == 1 ]]
+while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMPDIR/tee-native"
 """)
             (root / "measure_routing").write_text(ANSWERS)
             (root / "replacement").write_text(ANSWERS.replace("@ID@", "other"))
             (root / "replacement").chmod(0o755)
-            stream = [json.dumps(row) for row in rows]
-            (root / "rows").write_text("".join(line + "\n" for line in stream))
+            for step, records in streams.items():
+                (root / step).write_text("".join(json.dumps(r) + "\n" for r in records))
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
                        TMPDIR=tmp, CARGO_TARGET_DIR=str(root / "target"),
                        CARGO_BUILD_TARGET="x86_64-unknown-linux-gnu", ARTIFACT=artifact,
-                       DISCLOSURE=json.dumps({"method_name": disclosure}),
-                       SKIP_CIRCUIT="1", SWAP=swap, STATUS=str(status), ROUTING_QUERIES=queries)
+                       SKIP_CIRCUIT="1" if circuit is None else "0",
+                       SWAP=swap, STATUS=str(status), ROUTING_QUERIES=queries)
             env.pop("EXACT_PROVER", None)
             if backend is not None:
                 env["EXACT_PROVER"] = backend
@@ -107,9 +136,12 @@ echo 'SPARQ-BENCH-RESULT @ID@ {"method_name":"tee-native"}'
             done = json.loads(lines[-1].removeprefix(DONE))
             self.assertEqual(done["status"], "error" if failure else "ok")
             self.assertEqual(done.get("step"), failure)
+            if not failure:
+                self.assertIs(done["skip_circuit"], circuit is None)
+                self.assertEqual(done["routing_queries"], sorted(requested))
             self.assertEqual(list(root.rglob(".routing.*")), [])
             selection = root / "selection"
-            if swap or failure in ("build-answers", "disclosure-zkrdf") or artifact == "foreign":
+            if swap or failure in ("build-answers", "tee-native", "disclosure-zkrdf"):
                 self.assertFalse(selection.exists())
             else:
                 self.assertEqual(selection.read_text().strip(), backend or "portable")
@@ -119,16 +151,71 @@ echo 'SPARQ-BENCH-RESULT @ID@ {"method_name":"tee-native"}'
                 self.assertIn("driver changed", Path(done["log"]).read_text())
             if artifact in ("foreign", "mixed"):
                 self.assertIn("another build", Path(done["log"]).read_text())
-            # Never publish a partial or invalid step.
-            earlier = {"build-answers": 0, "disclosure-zkrdf": 1}.get(failure, 2)
-            forwarded = lines[earlier:-1]
-            self.assertEqual(forwarded, [] if failure else [RESULT + s for s in stream])
-            self.assertEqual(len(lines), 1 + earlier + len(forwarded))
+            # A failed step must publish none of its rows, even the valid prefix.
+            forwarded = []
+            for step, records in streams.items():
+                if failure in ("build-answers", step):
+                    break
+                forwarded.extend(RESULT + json.dumps(row) for row in records)
+            self.assertEqual(lines[:-1], forwarded)
 
     @staticmethod
     def answer(label):
         return dict(query="age", method_name="exact-g16", api="answers", admitted=True,
-                    prover=label, draft={"prover": label})
+                    prover=label, result={"Ask": True},
+                    draft=dict(api="draft", prover=label, result={"Ask": True}))
+
+    def test_age_requires_a_true_answer_and_matching_draft(self):
+        for label in ("portable", "arkworks"):
+            good = self.answer(label)
+            draft = good["draft"]
+            no_result = dict(good)
+            del no_result["result"]
+            no_draft_result = dict(draft)
+            del no_draft_result["result"]
+            false_draft = dict(draft, result={"Ask": False})
+            for bad in (no_result, dict(good, draft=no_draft_result),
+                        dict(no_result, draft=no_draft_result), dict(good, draft=false_draft),
+                        dict(good, result={"Ask": False}, draft=false_draft),
+                        dict(good, draft=dict(draft, result={"Ask": 1})),
+                        dict(good, draft=dict(draft, api="answers")),
+                        dict(good, draft=dict(draft, prover="other"))):
+                with self.subTest(label=label, bad=bad):
+                    self.invoke(label, [bad], failure="exact-g16")
+
+    def test_admission_result_and_refusal(self):
+        for label in ("portable", "arkworks"):
+            bag = payment(label)
+            missing = dict(bag)
+            del missing["admitted"]
+            no_result = dict(bag)
+            del no_result["result"]
+            refusal = dict(no_result, admitted=False)
+            for bad in (missing, no_result, dict(bag, result=None), dict(bag, reason="Refused"),
+                        refusal, dict(refusal, reason=" "), dict(bag, admitted=False, reason="Refused"),
+                        *(dict(bag, admitted=value) for value in (1, "true", None))):
+                with self.subTest(label=label, bad=bad):
+                    self.invoke(label, [bad], queries="payment-bag", failure="exact-g16")
+
+    def test_require_each_comparison_once(self):
+        native = comparisons(["tee-native"], LICENCE)
+        age = comparisons(DISCLOSURE, ["age"])
+        circuit = comparisons(["circuit"], ["age"])
+        for label in ("portable", "arkworks"):
+            exact = [self.answer(label)]
+            self.invoke(label, exact, circuit=circuit)
+            for bad in (native[:-1], [*native[:-1], native[0]], [*native, native[0]]):
+                self.invoke(label, exact, tee=bad, failure="tee-native")
+            for bad in ([r for r in age if r["method_name"] != "bbs"], [*age, age[0]],
+                        [*age, dict(age[0], query="flag")]):
+                self.invoke(label, exact, disclosure=bad, failure="disclosure-zkrdf")
+            for bad in ([], circuit * 2, comparisons(["circuit"], ["flag"])):
+                self.invoke(label, exact, circuit=bad, failure="circuit")
+
+    def test_draft_only_has_no_disclosure_or_circuit_queries(self):
+        for label in ("portable", "arkworks"):
+            self.invoke(label, [payment(label)], queries="payment-bag", disclosure=[], circuit=[])
+            self.invoke(label, [payment(label)], queries="payment-bag", tee=[], failure="tee-native")
 
     def test_default_is_explicit_in_driver_environment(self):
         self.invoke(None, [self.answer("portable")])
@@ -148,7 +235,7 @@ echo 'SPARQ-BENCH-RESULT @ID@ {"method_name":"tee-native"}'
 
     def test_check_build_identity_after_the_primary_result(self):
         extra = dict(method_name="exact-g16-linkable-ed25519", api="draft", query="age",
-                     admitted=True, prover="portable")
+                     admitted=True, prover="portable", result={"Ask": True})
         self.invoke(None, [self.answer("portable"), extra], artifact="mixed", failure="exact-g16")
 
     def test_reject_replacement_even_if_it_reports_the_requested_backend(self):
@@ -160,27 +247,28 @@ echo 'SPARQ-BENCH-RESULT @ID@ {"method_name":"tee-native"}'
 
     def test_methods_must_match_the_step(self):
         good = self.answer("portable")
-        self.invoke(None, [good], disclosure="exact-g16", failure="disclosure-zkrdf")
+        self.invoke(None, [good], disclosure=[good], failure="disclosure-zkrdf")
         for method in ("full", "exact-g16-old"):
-            extra = dict(method_name=method, query="age", api="draft", admitted=True, prover="portable")
+            extra = dict(method_name=method, query="age", api="draft", admitted=True, prover="portable", result={"Ask": True})
             self.invoke(None, [good, extra], failure="exact-g16")
 
     def test_one_primary_per_selected_query(self):
         for label in ("portable", "arkworks"):
             age = self.answer(label)
             linked = [dict(method_name="exact-g16-linkable-" + suite, api="draft",
-                           query="age", admitted=True, prover=label)
+                           query="age", admitted=True, prover=label, result={"Ask": True})
                       for suite in ("ed25519", "mldsa44")]
             self.invoke(label, linked, failure="exact-g16")
+            self.invoke(label, [age, *linked, linked[0]], failure="exact-g16")
+            self.invoke(label, [age, dict(linked[0], result=None)], failure="exact-g16")
             self.invoke(label, [age, age], failure="exact-g16")
             self.invoke(label, [dict(age, api="draft")], failure="exact-g16")
             self.invoke(label, [dict(age, admitted=False)], failure="exact-g16")
             self.invoke(label, [age], queries="age,flag", failure="exact-g16")
             self.invoke(label, [age], queries="", failure="exact-g16")
             refusal = dict(method_name="exact-g16", query="flag", api="answers",
-                           admitted=False, prover=label)
-            draft = dict(method_name="exact-g16", query="payment-bag", api="draft",
-                         admitted=True, prover=label)
+                           admitted=False, prover=label, reason="Refused")
+            draft = payment(label)
             self.invoke(label, [age, draft], failure="exact-g16")
             self.invoke(label, [draft], queries="payment-bag")
             self.invoke(label, [*linked, draft, age, refusal], queries="age, flag,payment-bag")
@@ -197,7 +285,7 @@ echo 'SPARQ-BENCH-RESULT @ID@ {"method_name":"tee-native"}'
                 with self.subTest(backend=backend, bad=bad):
                     self.invoke(backend, [bad], failure="exact-g16")
             bad = dict(query="age", method_name="exact-g16-linkable-mldsa44", api="draft",
-                       admitted=True, prover=other)
+                       admitted=True, prover=other, result={"Ask": True})
             self.invoke(backend, [good, bad], failure="exact-g16")
 
     def test_require_results_and_successful_exit(self):

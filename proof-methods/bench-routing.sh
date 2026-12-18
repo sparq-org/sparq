@@ -123,5 +123,6 @@ if [ "${SKIP_CIRCUIT:-0}" != 1 ]; then
   run circuit "$drivers/measure_routing" "$REPS" circuit "$CIRCUIT_REPS"
 fi
 
+summary=$(python3 "$CHECK" done 2>>"$LOG") || fail summary
 rm -f "$LOG"
-done_line "{\"status\":\"ok\",\"reps\":$REPS,\"circuit_reps\":$CIRCUIT_REPS}"
+done_line "$summary"

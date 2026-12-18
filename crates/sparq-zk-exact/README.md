@@ -79,9 +79,9 @@ The default cache limits retention to eight artifacts and one GiB of tables. Use
 Within one trust context, [`ReleaseSlot::receive_with_cache`](../../skills/zk-answers/references/exact-prover.md#holder-memory) permits reuse after fetching the full artifact. Allow time for a miss. Use `receive` to avoid retaining approvals.
 `evict(pin)` removes all approvals under that verifier pin. Existing clones remain live.
 
-Holder approval and verifier key registration check canonical encodings and subgroup membership for every point. G2 query points share field inversions and each must pass its own BN254 subgroup test. Inconsistent vector lengths give `Error::Key`. Consistent dimensions that differ from the local template give `Error::Plan`.
-Both paths check powers, quotient relations and query vectors using the local Libsnark reduction and independent random batches. The G2 decoder and variable-time signed-window sums run with either prover. The holder validates the key before wallet inspection.
-The holder compares the request's local matrix digest, checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
+Setup decoding recovers public query coordinates with BN254 field arithmetic and checks the curve equation, sign and subgroup membership of each point. G2 query points share field inversions and each must pass its own subgroup test. The full encoding must match arkworks reserialization. Inconsistent vector lengths give `Error::Key`. Consistent dimensions that differ from the local template give `Error::Plan`.
+Both provers use this decoder and variable-time validation on holder cache misses and verifier key registration. Checks of powers, quotient relations and query vectors use the local Libsnark reduction, independent random batches and signed windows of the coefficients and their field transforms.
+The holder validates the request and compares the local matrix digest before wallet selection. During presentation the holder checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
 
 The public input binds the request digest, domain, challenge, window, entry, key digest, policy, bounds, query constants, canonical answer, decoded rows and compressed commitment.
 Derive independent bases by SHA-256 of ASCII `sparq/exact-g16/commit/v1`, a byte index (blinder, high, low starting at zero) and big-endian u32 counter from zero.
