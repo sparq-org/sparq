@@ -649,19 +649,36 @@ fn try_indexed_probe(
     Some(rows)
 }
 
+#[cfg(feature = "parallel")]
+fn try_partitioned_build(build: &[Row], keys: &sjoin::JoinKeys) -> Option<Vec<sjoin::JoinTable>> {
+    use rayon::prelude::*;
+    if !parallel_rows_allowed(build.len()) {
+        return None;
+    }
+    // Route each row once. Each worker constructs a private map from its
+    // ordered indices, so posting order matches the serial build.
+    let partitions = partition::RowPartitions::new(build, |row| {
+        (key_hash(&keys.left_key(row)) % JOIN_PARTS as u64) as usize
+    });
+    Some(
+        (0..JOIN_PARTS)
+            .into_par_iter()
+            .map(|part| sjoin::build_table_from_indices(build, keys, partitions.indices(part)))
+            .collect(),
+    )
+}
+
 pub(super) fn hash_join(left: Bindings, right: Bindings) -> Bindings {
     hash_join_ref(&left, &right)
 }
 
 // Borrow rows so the capped caller can reuse its RHS without cloning it.
 pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
-    // Build the hash table on the smaller side.
     let (build, probe) = if left.rows.len() <= right.rows.len() {
         (left, right)
     } else {
         (right, left)
     };
-    // Shared vars relative to (build, probe).
     let shared: Vec<(usize, usize)> = build
         .vars
         .iter()
@@ -679,33 +696,16 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
             i
         })
         .collect();
-    // The join column layout for the shared substrate kernel: `key_cols` are the (build, probe)
-    // shared-variable index pairs (the equi-join key); the probe-only columns are appended after
-    // the build row. Both probe paths share the substrate lookup and row layout.
-    let keys = sjoin::JoinKeys { key_cols: shared, right_only: probe_only };
-    // Build phase. Above PAR_THRESHOLD the build is radix-partitioned (Tier-1 #5 of
-    // research/parallelism-scaling.md): rows are tagged with their key-hash partition in
-    // parallel, then each partition builds its private map lock-free. Within a partition rows
-    // are scanned in ascending index, so each posting list stays in ascending build-row order —
-    // exactly the serial build — and the probe output is byte-identical.
-    // JoinTable = hashbrown::HashMap<Key, Posting, FxBuildHasher>; the type inference here
-    // avoids a dependency on rustc_hash::FxHashMap in the type annotation. sq-7d3dj.19
-    #[cfg(feature = "parallel")]
-    let tables = if build.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
-        use rayon::prelude::*;
-        let parts: Vec<u8> = build
-            .rows
-            .par_iter()
-            .map(|row| (key_hash(&keys.left_key(row)) % JOIN_PARTS as u64) as u8)
-            .collect();
-        sjoin::build_partitioned(&build.rows, &keys, &parts)
-    } else {
-        vec![sjoin::build_table(&build.rows, &keys)]
+    let keys = sjoin::JoinKeys {
+        key_cols: shared,
+        right_only: probe_only,
     };
+    #[cfg(feature = "parallel")]
+    let tables = try_partitioned_build(&build.rows, &keys)
+        .unwrap_or_else(|| vec![sjoin::build_table(&build.rows, &keys)]);
     #[cfg(not(feature = "parallel"))]
     let tables = vec![sjoin::build_table(&build.rows, &keys)];
-    // The probe is read-only over the (partitioned) table, so for a large probe side build the
-    // output in parallel on native.
+
     #[cfg(feature = "parallel")]
     if probe.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
@@ -973,6 +973,100 @@ mod indexed_probe_tests {
             &mut rows,
         );
         rows
+    }
+
+    #[test]
+    fn partitioned_build_preserves_postings_and_serial_probe_order() {
+        let block = usize::from(u16::MAX) + 1;
+        pool(3).install(|| {
+            // All rows in one partition, uneven keys, and a spilled composite key.
+            // Repeat the first row's key across block boundaries and in the tail.
+            for (n, period, width) in [
+                (PAR_THRESHOLD, 1, 1),
+                (block + 1, 257, 1),
+                (2 * block + 7, 101, 2),
+                (block + 13, 37, 3),
+            ] {
+                let build: Vec<_> = (0..n)
+                    .map(|i| {
+                        let k = (i % block % period) as Id;
+                        Row::from_slice(&[k, Id::MAX - k / 2, i as Id % 3, i as Id])
+                    })
+                    .collect();
+                let keys = sjoin::JoinKeys {
+                    key_cols: (0..width).map(|c| (c, 2 - c)).collect(),
+                    right_only: vec![3],
+                };
+                let tables = try_partitioned_build(&build, &keys).expect("eligible build");
+                assert_eq!(tables.len(), JOIN_PARTS);
+                let reference = [sjoin::build_table(&build, &keys)];
+                let count: usize = tables.iter().map(|t| t.len()).sum();
+                assert_eq!(count, reference[0].len());
+                for (key, posting) in &reference[0] {
+                    let part = (key_hash(key) % JOIN_PARTS as u64) as usize;
+                    assert_eq!(tables[part].get(key), Some(posting));
+                }
+                let probes = [
+                    Row::from_slice(&[0, Id::MAX, 0, 11]),
+                    Row::from_slice(&[1, Id::MAX, 1, NO_ID]),
+                    Row::from_slice(&[0, Id::MAX, Id::MAX, 12]),
+                ];
+                let expected = serial(&build, &probes, &keys, &reference);
+                assert!(!expected.is_empty());
+                assert_eq!(serial(&build, &probes, &keys, &tables), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn partitioned_build_declines_to_serial_tables() {
+        let keys = sjoin::JoinKeys {
+            key_cols: vec![(0, 0)],
+            right_only: vec![1],
+        };
+        let free = QueryBudget::unlimited();
+        let rows = QueryBudget {
+            max_rows: Some(PAR_THRESHOLD),
+            ..free.clone()
+        };
+        let bytes = QueryBudget {
+            max_bytes: Some(1 << 24),
+            ..free.clone()
+        };
+        let strict = QueryBudget {
+            strict_numeric_capacity: true,
+            ..free.clone()
+        };
+        let vars = |name: &str| vec![Variable::new("k").unwrap(), Variable::new(name).unwrap()];
+        for (workers, n, budget) in [
+            (3, PAR_THRESHOLD - 1, &free),
+            (1, PAR_THRESHOLD, &free),
+            (3, PAR_THRESHOLD, &rows),
+            (3, PAR_THRESHOLD, &bytes),
+            (3, PAR_THRESHOLD, &strict),
+        ] {
+            let build = Bindings::unsorted(
+                vars("a"),
+                (0..n as Id).map(|i| Row::from_slice(&[i, i])).collect(),
+            );
+            let probe = Bindings::unsorted(
+                vars("b"),
+                (0..n as Id)
+                    .rev()
+                    .map(|i| Row::from_slice(&[i, i + 1]))
+                    .collect(),
+            );
+            pool(workers).install(|| {
+                budget::with_budget(budget, || {
+                    assert!(try_partitioned_build(&build.rows, &keys).is_none());
+                    let out = hash_join_ref(&build, &probe);
+                    assert_eq!(out.rows.len(), n);
+                    for (row, i) in out.rows.iter().zip((0..n as Id).rev()) {
+                        assert_eq!(row.as_slice(), &[i, i, i + 1]);
+                    }
+                });
+            });
+        }
     }
 
     #[test]

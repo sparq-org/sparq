@@ -23,7 +23,7 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
 }
 
 #[cfg(feature = "parallel")]
-fn parallel_modifier_allowed(len: usize) -> bool {
+pub(super) fn parallel_rows_allowed(len: usize) -> bool {
     len >= PAR_THRESHOLD
         && !budget::working_set_limited()
         && !budget::evaluation_capacity_active()
@@ -34,7 +34,7 @@ fn parallel_modifier_allowed(len: usize) -> bool {
 fn try_parallel_project(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) -> bool {
     use rayon::prelude::*;
 
-    if !parallel_modifier_allowed(rows.len()) {
+    if !parallel_rows_allowed(rows.len()) {
         return false;
     }
     // Each block owns its scratch row. Rewriting disjoint slots in place
@@ -113,52 +113,52 @@ fn narrow_key(row: &Row) -> (Id, Id) {
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 fn try_parallel_distinct(b: &mut Bindings) -> bool {
-    use rayon::prelude::*;
-    use std::hash::BuildHasher;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    if !(1..=2).contains(&b.vars.len()) || !parallel_modifier_allowed(b.rows.len()) {
+    if !(1..=2).contains(&b.vars.len()) || !parallel_rows_allowed(b.rows.len()) {
         return false;
     }
 
-    // Store just the offsets within each block. Indexed
-    // collection preserves block order regardless of how Rayon schedules them.
-    const BLOCK: usize = u16::MAX as usize + 1;
-    const PARTS: usize = 64;
-    let blocks: Vec<_> = b
-        .rows
-        .par_chunks(BLOCK)
-        .map(|rows| {
-            let mut parts: [Vec<u16>; PARTS] =
-                std::array::from_fn(|_| Vec::with_capacity(rows.len() / PARTS));
-            for (offset, row) in rows.iter().enumerate() {
-                // Leave the low hash bits free for the private set's buckets.
-                let hash = rustc_hash::FxBuildHasher.hash_one(narrow_key(row));
-                let part = (hash >> (usize::BITS / 2)) as usize % PARTS;
-                parts[part].push(offset as u16);
-            }
-            parts
-        })
-        .collect();
+    // Free the partition offsets before compaction. Retaining in input
+    // order also preserves the first occurrence's BNODE(str) identity.
+    let mut flags = duplicate_flags(&b.rows).into_iter();
+    b.retain_rows(|_| !flags.next().unwrap().into_inner());
+    true
+}
 
-    // Equal keys meet in one partition in input order. Each flag has one
-    // writer and the parallel loop joins before the caller reads any flags.
-    let duplicates: Vec<_> = (0..b.rows.len()).map(|_| AtomicBool::new(false)).collect();
-    (0..PARTS).into_par_iter().for_each(|part| {
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn distinct_partition(row: &Row) -> usize {
+    use std::hash::BuildHasher;
+
+    // DISTINCT has no external probe. Leave the low bits free for
+    // each private set's buckets when routing keys to partitions.
+    let hash = rustc_hash::FxBuildHasher.hash_one(narrow_key(row));
+    (hash >> (usize::BITS / 2)) as usize % JOIN_PARTS
+}
+
+/// Mark every occurrence after the first for one- and two-column rows.
+///
+/// Equal keys always reach the same set, even across block boundaries.
+/// Each set sees its rows in input order, so the choice of which row
+/// survives is independent of the order in which workers finish.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn duplicate_flags(rows: &[Row]) -> Vec<std::sync::atomic::AtomicBool> {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let partitions = partition::RowPartitions::new(rows, distinct_partition);
+
+    // Each offset belongs to exactly one partition. Relaxed stores suffice
+    // because each flag has one writer and the loop joins before any read.
+    let duplicates: Vec<_> = (0..rows.len()).map(|_| AtomicBool::new(false)).collect();
+
+    (0..JOIN_PARTS).into_par_iter().for_each(|part| {
         let mut seen = FxHashSet::default();
-        for (block, parts) in blocks.iter().enumerate() {
-            for &offset in &parts[part] {
-                let i = block * BLOCK + usize::from(offset);
-                if !seen.insert(narrow_key(&b.rows[i])) {
-                    duplicates[i].store(true, Ordering::Relaxed);
-                }
+        for i in partitions.indices(part) {
+            if !seen.insert(narrow_key(&rows[i])) {
+                duplicates[i].store(true, Ordering::Relaxed);
             }
         }
     });
-
-    let mut flags = duplicates.into_iter();
-    b.retain_rows(|_| !flags.next().unwrap().into_inner());
-    true
+    duplicates
 }
 
 pub(super) fn distinct_bindings(b: &mut Bindings) {
