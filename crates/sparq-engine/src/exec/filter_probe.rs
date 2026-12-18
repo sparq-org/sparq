@@ -403,8 +403,7 @@ pub(super) fn try_union(
     if ask && r.as_ref().is_some_and(|b| !b.rows.is_empty()) {
         return Ok(r);
     }
-    // For a mixed prefix only two exhaustive misses rule out this IRI.
-    // Leave any inconclusive arm to the original, unbound UNION.
+    // Only two exhaustive misses rule out a speculative IRI.
     if probes_only && (l.is_none() || r.is_none()) {
         return Ok(None);
     }
@@ -483,6 +482,7 @@ pub(super) fn try_root(
             }
             // The prefix binds just one column. ASK can try the IRI groups
             // first, while SELECT needs the full bag from every group.
+            let first = prefix.rows[0][0];
             let deferred: Vec<_> = if ask && prefix.rows.len() > 1 {
                 prefix
                     .rows
@@ -495,7 +495,7 @@ pub(super) fn try_root(
             };
             let join = SipJoin::FilteredRoot {
                 ask,
-                probes_only: !deferred.is_empty(),
+                mixed_first: (!deferred.is_empty()).then_some(first),
             };
             match try_sip_join(graph, local, &prefix, right, join)? {
                 Some(joined) if deferred.is_empty() || !joined.rows.is_empty() => joined,

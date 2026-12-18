@@ -2198,6 +2198,48 @@ mod tests {
     }
 
     #[test]
+    fn mixed_ask_decline_keeps_a_leading_iri_bound() {
+        let mut docs = String::new();
+        // Each bound range drives an ordered bind join, so neither arm
+        // uses a filtered probe. Only the topic arm can have a witness.
+        for i in 0..64 {
+            docs.push_str(&format!(
+                " ex:d{i} ex:topic ex:t{t} ; ex:tag ex:t{t} . ex:me ex:wrote ex:d{i} .",
+                t = i / 2
+            ));
+        }
+        let topic = "?d ex:topic ?t . ?a ex:wrote ?d FILTER(?a != ex:me)";
+        let tag = "?d ex:tag ?t . ?a ex:wrote ?d FILTER(?a != ex:me)";
+        for (keys, witness) in [
+            ("ex:t0, 10", "ex:t0"),
+            ("ex:t0, 10", "10"),
+            ("ex:t0, 10", "ex:t1"),
+            ("_:b, ex:t0", "ex:t0"),
+        ] {
+            let data = format!(
+                "{PFX} ex:me ex:category {keys} . {docs} ex:other ex:wrote ex:x . ex:x ex:topic {witness} ."
+            );
+            let g = Graph::load_str(&data, "turtle").unwrap();
+            for (l, r) in [(topic, tag), (tag, topic)] {
+                let q = format!("{PFX} ASK {{ ex:me ex:category ?t . {{ {l} }} UNION {{ {r} }} }}");
+                let (expected, ordinary) = with_scans(|| general_bag(&g, &q));
+                assert_eq!(expected.is_empty(), witness == "ex:t1");
+                let (actual, scans) = with_scans(|| assert_declines(&g, &q));
+                assert_eq!(actual, expected, "{q} {keys} {witness}");
+                let key = iri_id(&g, "http://ex/t0");
+                let bound = scans.iter().filter(|p| p[2] == Some(key)).count();
+                if keys == "_:b, ex:t0" {
+                    // Deferring the blank node must not promote a later IRI.
+                    assert_eq!(bound, 0);
+                } else if witness == "ex:t0" {
+                    assert_eq!(scans, ordinary, "{q}");
+                    assert_eq!(bound, 2);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mixed_ask_decline_keeps_the_shared_key_for_ordinary_joins() {
         const N: usize = 64;
         let mut ttl = format!(

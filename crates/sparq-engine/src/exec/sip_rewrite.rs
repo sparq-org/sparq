@@ -452,7 +452,7 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
 pub(super) enum SipJoin<'a> {
     Inner,
     #[cfg(feature = "value-join")]
-    FilteredRoot { ask: bool, probes_only: bool },
+    FilteredRoot { ask: bool, mixed_first: Option<Id> },
     CappedOptional {
         expression: Option<&'a Expression>,
         cap: usize,
@@ -597,16 +597,17 @@ pub(super) fn try_sip_join(
         // invalidate an apparent unmatched row.
         let capped = match (&join, &subst) {
             #[cfg(feature = "value-join")]
-            (SipJoin::FilteredRoot { ask, probes_only }, _) => {
+            (SipJoin::FilteredRoot { ask, mixed_first }, _) => {
                 // A partial right side is sound only when every solution
                 // matches the left group.
                 if *ask && in_scope_vars(&subst).iter().any(|v| left.col(v).is_some()) {
                     return Ok(None);
                 }
-                let probe = filter_probe::try_union(graph, local, &subst, *ask, *probes_only)?;
-                // Substitution can disconnect joins. For speculative IRI
-                // groups retry the original right side with the full prefix.
-                if *probes_only && probe.is_none() {
+                // Keep ordinary SIP for the key capped ASK would try first.
+                // Substituting later IRIs can disconnect joins.
+                let probes_only = mixed_first.is_some_and(|first| left.rows[ri0][0] != first);
+                let probe = filter_probe::try_union(graph, local, &subst, *ask, probes_only)?;
+                if probes_only && probe.is_none() {
                     return Ok(None);
                 }
                 probe
