@@ -250,6 +250,10 @@ impl<const COLUMN: usize> Postings<COLUMN> {
 
     fn append(&mut self, row: &SharedFact, pos: usize) {
         if let Some(index) = self.positions.get_mut() {
+            #[cfg(test)]
+            if COLUMN == 2 {
+                tests::OBJECT_UPDATES.set(tests::OBJECT_UPDATES.get() + 1);
+            }
             Self::record(index, row, pos);
         }
     }
@@ -2824,10 +2828,16 @@ fn run_closure_in(
     // With only transitivity rules the input already contains every
     // generator. Mixed programs must still mark all derivations of a row.
     let track_generators = !trans_states.is_empty() && trans_rules.len() < rules.len();
+    // A pure transitive program has no scoped reads. Only downstream
+    // readers and debug checks can request a full closing round there.
+    let need_gen_set = track_generators || read_further || cfg!(debug_assertions);
     // Seed the generators: every input P-edge.
     for st in trans_states.iter_mut() {
         for f in &facts.all {
-            if f[1] == st.pred && st.gen_set.insert(Rc::clone(f)) {
+            if f[1] == st.pred {
+                if need_gen_set {
+                    st.gen_set.insert(Rc::clone(f));
+                }
                 st.gen_out.entry(f[0].clone()).or_default().push(f[2].clone());
             }
         }
@@ -2987,7 +2997,15 @@ fn run_closure_in(
                         }
                         // backward: full ⋈ Δgen — a new GENERATOR edge extends every existing
                         // path ending at its start (the po index, incl. same-round delta paths).
-                        if st.gen_set.contains(f) {
+                        // With only transitivity rules every seed is a generator
+                        // and no later delta can contain one. A full closing scan
+                        // sees both kinds of rows, just like a mixed program.
+                        let generator = if track_generators || closing_check {
+                            st.gen_set.contains(f)
+                        } else {
+                            naive_round
+                        };
+                        if generator {
                             if let Some(pred) = facts.p.get(&st.pred) {
                                 let paths = pred.objects.matching(&pred.rows, &f[0]);
                                 if !bw.work.charge(paths.len(), truncated) {
@@ -3134,6 +3152,16 @@ fn run_closure_in(
                         .map(|l| (l.clone(), format!("{}{}_{}", sk_prefix, n, l)))
                         .collect();
                     emit(&b, Some(&sk));
+                }
+            }
+            // A transitivity-only program needs the reverse index again
+            // only for a full closing scan. Keep it for downstream readers.
+            // A debug-only closing check can rebuild it from the ordered rows.
+            if naive_round && !track_generators && !close_naively && !produced.is_empty() {
+                for st in &trans_states {
+                    if let Some(pred) = facts.p.get_mut(&st.pred) {
+                        pred.objects.positions.take();
+                    }
                 }
             }
             // Generator marking for the transitivity fast path: among this round's NEW facts on a
@@ -10962,6 +10990,66 @@ mod tests {
     }
 
     #[test]
+    fn transitive_deltas_do_not_extend_the_seed_object_index() {
+        let run = |src: &str| {
+            let before = OBJECT_UPDATES.get();
+            let closure = reason_n3_terms(src, None).unwrap();
+            (
+                OBJECT_UPDATES.get() - before,
+                closure.facts,
+                closure.derived,
+            )
+        };
+        let path = "@prefix : <urn:ex:> . :a :p :b . :b :p :c . :c :p :d .
+                    { ?x :p ?y . ?y :p ?z } => { ?x :p ?z } .";
+        for extra in [
+            "",
+            ":d :p :a .",
+            ":a :p :c . :b :p :d .",
+            "{ ?y :p ?z . ?x :p ?y } => { ?x :p ?z } .",
+            ":x :q :y . :y :q :z . { ?x :q ?y . ?y :q ?z } => { ?x :q ?z } .",
+        ] {
+            let src = format!("{path} {extra}");
+            let (updates, facts, derived) = run(&src);
+            let mixed = format!("{src} {{ ?x :absent ?y }} => {{ ?x :p ?y }} .");
+            let (maintained, reference, steps) = run(&mixed);
+            assert_eq!(facts, reference);
+            assert_eq!(derived, steps);
+            assert!(maintained > 0);
+            assert_eq!(updates, 0, "{src}");
+        }
+
+        // The initial round alone must charge both directions.
+        let limits = ClosureLimits {
+            max_join_rows: 3,
+            ..ClosureLimits::default()
+        };
+        assert!(
+            reason_n3_with_limits(&mut Dict::new(), path, NegationCycles::Reject, limits)
+                .unwrap_err()
+                .contains("max_join_rows")
+        );
+
+        // The query forces a full closing round. It charges three forward
+        // and three backward matches, extending only the original edges.
+        let query = |max_join_rows| {
+            let cuts = Truncation::top_level_with(ClosureLimits {
+                max_join_rows,
+                ..ClosureLimits::default()
+            });
+            query_terms_in(
+                path,
+                "@prefix : <urn:ex:> . { ?x :p :d } => { ?x :reaches :d } .",
+                cuts,
+            )
+        };
+        let before = OBJECT_UPDATES.get();
+        assert_eq!(query(6).unwrap().len(), 3);
+        assert!(OBJECT_UPDATES.get() > before);
+        assert!(query(5).unwrap_err().contains("max_join_rows"));
+    }
+
+    #[test]
     fn transitive_rounds_match_generator_tracking_with_ordered_proofs() {
         let run = |src: &str, mode| {
             let before = GENERATOR_MARKS.get();
@@ -11215,6 +11303,7 @@ mod tests {
         pub(super) static STREAMED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static CHAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DEFERRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static OBJECT_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static GENERATOR_MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PREDICATE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
