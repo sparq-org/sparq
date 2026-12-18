@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.9] - 2026-12-16
+## [0.1.9] - 2026-12-19
 
 A patch release that makes the published `@sparq-org/sparq` wasm and wasm-node bundles
 evaluate REGEX/REPLACE, the hash builtins, NOW/RAND/UUID/STRUUID and the `xsd:date` cast. It
