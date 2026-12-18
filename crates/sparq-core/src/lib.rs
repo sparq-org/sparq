@@ -2823,6 +2823,7 @@ impl Graph {
             let _ = sharded;
             false
         };
+        #[cfg(all(feature = "mmap", feature = "parallel"))]
         let mut sharded_remap: Option<(Vec<u64>, u32)> = None;
         // [sq-3l43] Serial dict-consolidation seconds (`into_merged`) on the sharded
         // default path, folded into the phase report so the FULL dict-consolidation bucket
@@ -9527,7 +9528,8 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     // referencing an unpopulated slot. `parse_block` produces well-formed partials (children
     // precede their parent triple in arena order), so an error here is an internal invariant
     // breach, not recoverable input. Surface it loudly.
-    sharded_extend(&mut sd, partials, &mut all).expect("sharded merge: well-formed partials must not error");
+    sharded_extend(&mut sd, partials, &mut all)
+        .expect("sharded merge: well-formed partials must not error");
     finish_sharded(sd, all)
 }
 
@@ -10187,8 +10189,10 @@ fn parse_turtle_chunked(
         Some(c) if c.len() > 1 => c,
         _ => return serial(),
     };
-    let partials: Result<ChunkPartials, String> =
-        (0..chunks.len()).into_par_iter().map(|i| chunks.parse(i)).collect();
+    let partials: Result<ChunkPartials, String> = (0..chunks.len())
+        .into_par_iter()
+        .map(|i| chunks.parse(i))
+        .collect();
     drop(chunks);
     let partials = match partials {
         Ok(p) => p,

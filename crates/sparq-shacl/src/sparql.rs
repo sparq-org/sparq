@@ -240,6 +240,7 @@ impl PreparedSparql {
             .iter()
             .filter(|f| is_ground(f))
             .collect();
+        grouped.reserve(ground.len());
         for f in &ground {
             grouped.entry((*f).clone()).or_default();
         }
@@ -261,16 +262,21 @@ impl PreparedSparql {
                 // The row's ?this routes it to its focus group. `?this` is always
                 // projected + bound (the injected VALUES binds it), so this is Some
                 // in practice; a row without it is skipped rather than mis-grouped.
-                let Some(this) = tpos.and_then(|i| row.get(i)).and_then(|c| c.clone()) else {
+                let Some(this) = tpos.and_then(|i| row.get(i)).and_then(Option::as_ref) else {
                     continue;
                 };
+                // Ground foci already have keys. Borrow the row's binding
+                // instead of cloning a key for every solution.
+                let batch = match grouped.get_mut(this) {
+                    Some(batch) => batch,
+                    None => grouped.entry(this.clone()).or_default(),
+                };
                 if solution_failure(&result.vars, row) {
-                    grouped.entry(this).or_default().failures += 1;
+                    batch.failures += 1;
                 } else {
                     let fields =
-                        row_to_fields(&this, row, vpos, ppos, mpos, &result_vars, constraint);
-                    let vr = make_result(&this, fields);
-                    grouped.entry(this).or_default().results.push(vr);
+                        row_to_fields(this, row, vpos, ppos, mpos, &result_vars, constraint);
+                    batch.results.push(make_result(this, fields));
                 }
             }
         }
