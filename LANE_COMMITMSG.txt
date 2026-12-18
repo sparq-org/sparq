@@ -1,5 +1,0 @@
-perf(shacl): preserve focus identity across indexed validation
-
-Keep the reviewed term checks for nested and indexed foci alongside
-deferred SELECT reports, reusable predicate ranges and uniqueness keys.
-Retain the regression tests for both grouped and individual validation.
