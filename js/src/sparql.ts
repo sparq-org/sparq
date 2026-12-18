@@ -47,6 +47,23 @@ export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
 
 type JsonRow = Record<string, SparqlJsonTerm>;
 
+function compactTerm(type: SparqlJsonTerm['type'], rawValue: string, datatype?: string): SparqlJsonTerm {
+  const value = detached(rawValue);
+  return datatype === undefined ? { type, value } : { type, value, datatype };
+}
+
+interface CompactField {
+  name: string;
+  // Null means captured per row. A fixed plain literal has undefined datatype.
+  type: SparqlJsonTerm['type'] | null;
+  datatype: string | undefined | null;
+  prefix: string;
+  suffix: string;
+  captures: number;
+  // Row zero establishes the layout, so it cannot be a kind mismatch.
+  lastKindChange: number;
+}
+
 // V8 can store captures and slices as views of the whole chunk. Slicing
 // a prefixed string flattens the concatenation into term-sized storage.
 function detached(value: string): string {
@@ -59,70 +76,28 @@ function isMultiDigitIndex(name: string): boolean {
   return name.length > 1 && /^[1-9]\d+$/.test(name);
 }
 
-type TermType = SparqlJsonTerm['type'];
-type LiteralAnnotation = string | { language: string; direction?: SparqlJsonTerm['its:dir'] };
-
-function compactTerm(escaped: boolean, type: TermType, rawValue: string, annotation?: LiteralAnnotation): SparqlJsonTerm {
-  const value = escaped && rawValue.includes('\\') ? JSON.parse(`"${rawValue}"`) as string : detached(rawValue);
-  if (annotation === undefined) return { type, value };
-  if (typeof annotation === 'string') return { type, value, datatype: annotation };
-  const { language, direction } = annotation;
-  return direction === undefined
-    ? { type, value, 'xml:lang': language }
-    : { type, value, 'xml:lang': language, 'its:dir': direction };
-}
-
-// Field names and metadata must be unescaped. In lexical values, consume
-// each backslash with the following character so escaped quotes can't end
-// the string. JSON.parse validates and decodes the escapes themselves.
-const STRING_RUN = /[^"\\\x00-\x1f]*/.source;
-const COMPACT_STRING = `"(${STRING_RUN})"`;
-const ESCAPABLE_VALUE = String.raw`"(${STRING_RUN}(?:\\.${STRING_RUN})*)"`;
-// The same suffix grammar captures datatype, language and direction in
-// both the initial field match and any column whose annotation varies.
-const LANGTAG_SOURCE = /[a-zA-Z]+(?:-[a-zA-Z0-9]+)*/.source;
-const COMPACT_SUFFIX = String.raw`(?:,"datatype":${COMPACT_STRING}|,"xml:lang":"(${LANGTAG_SOURCE})"(?:,"its:dir":"(ltr|rtl)")?)?\}`;
-// Capture the prefix, name, kind, lexical value and suffix before its three parts.
+// Only plain JSON strings can be copied directly. The same grammar applies
+// to field discovery, repeated values and columns with changing datatypes.
+const COMPACT_STRING = /"([^"\\\x00-\x1f]*)"/y;
+const COMPACT_SUFFIX = String.raw`(?:,"datatype":${COMPACT_STRING.source})?\}`;
 const COMPACT_FIELD = new RegExp(
-  String.raw`(${COMPACT_STRING}:\{"type":"(uri|bnode|literal)","value":)${ESCAPABLE_VALUE}(${COMPACT_SUFFIX})`, 'y',
+  String.raw`(${COMPACT_STRING.source}:\{"type":"(uri|bnode|literal)","value":)${COMPACT_STRING.source}(${COMPACT_SUFFIX})`, 'y',
 );
 
-const plainValue = new RegExp(COMPACT_STRING, 'y');
-const escapedValue = new RegExp(ESCAPABLE_VALUE, 'y');
-
-function annotationAt(match: RegExpExecArray, start: number): LiteralAnnotation | undefined {
-  const language = match[start + 1];
-  if (language === undefined) {
-    const datatype = match[start];
-    return datatype === undefined ? undefined : detached(datatype);
-  }
-  return { language: detached(language), direction: match[start + 2] as SparqlJsonTerm['its:dir'] };
-}
-
-interface CompactField {
-  name: string;
-  // Null means captured per row. A fixed plain literal has undefined annotation.
-  type: TermType | null;
-  annotation: LiteralAnnotation | undefined | null;
-  escaped: boolean;
-  prefix: string;
-  suffix: string;
-  captures: number;
-  // Row zero establishes the layout, so it cannot be a kind mismatch.
-  lastKindChange: number;
+function capturedDatatype(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : detached(value);
 }
 
 function capturedTerm(field: CompactField, match: RegExpExecArray, start: number): SparqlJsonTerm {
   if (field.type === null) {
     // The node branch captures kind and value. The literal branch follows
-    // with its own value and the three annotation captures.
+    // with its own value and optional datatype.
     const kind = match[start] as 'uri' | 'bnode' | undefined;
-    return kind === undefined
-      ? compactTerm(field.escaped, 'literal', match[start + 2]!, annotationAt(match, start + 3))
-      : compactTerm(field.escaped, kind, match[start + 1]!);
+    if (kind !== undefined) return compactTerm(kind, match[start + 1]!);
+    start += 2;
   }
-  const annotation = field.annotation === null ? annotationAt(match, start + 1) : field.annotation;
-  return compactTerm(field.escaped, field.type, match[start]!, annotation);
+  const datatype = field.datatype === null ? capturedDatatype(match[start + 1]) : field.datatype;
+  return compactTerm(field.type ?? 'literal', match[start]!, datatype);
 }
 
 // Keep the loop over verified captures separate from layout discovery.
@@ -142,20 +117,13 @@ function appendMatchedRows(values: RegExpExecArray, layout: CompactField[], rows
 
 /**
  * Read a prefix of complete rows in the serializer's compact layout. Each
- * field must match in full at the current position. Unsupported layouts
- * go through JSON.parse from the start of that row.
+ * field must match in full at the current position. Leave escapes, language
+ * tags and oversized values to JSON.parse from the first unconsumed row.
  */
 function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | undefined {
   // Wrapping a large chunk in array brackets can exceed the string length limit.
   const maxBatch = 128 * 1024;
   if (buf.length > maxBatch) return undefined;
-  const escaped = buf.includes('\\');
-  // Sparse bindings defeat grouping for escaped or language-tagged rows.
-  // Look for tags only when the layout changes or is too large to record.
-  let tagged: boolean | undefined;
-  const batchSparse = () => escaped || (tagged ??= buf.includes(',"xml:lang":'));
-  const value = escaped ? escapedValue : plainValue;
-  // Bound the grouped pattern and the work spent decoding escaped scalars.
   const maxLayout = 1024;
   const maxVaryingWidth = 4;
   const groupSize = 4;
@@ -169,54 +137,51 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
     let size = 0;
     if (repeated) repeated.lastIndex = i;
     const values = repeated?.exec(buf);
-    // Check before decoding any oversized escaped value. A group is one
-    // match, and i still points before the final closing brace.
     if (values) {
+      // The full match spans several rows. Only its captures are individual strings.
       i += values[0].length;
-      if (escaped && i - start >= maxLayout) break;
+      if (values[0].length > maxLayout && values.some((v, index) => index > 0 && v?.length > maxLayout)) break;
     } else for (;;) {
       const known = matching && size < layout.length ? layout[size] : undefined;
       const pos = known ? i + known.prefix.length : i;
-      value.lastIndex = pos;
+      COMPACT_STRING.lastIndex = pos;
       if (
-        known && known.type !== null && known.annotation !== null &&
-        buf.slice(i, pos) === known.prefix && value.test(buf) &&
-        buf.slice(value.lastIndex, value.lastIndex + known.suffix.length) === known.suffix
+        known && known.type !== null && known.datatype !== null &&
+        buf.slice(i, pos) === known.prefix && COMPACT_STRING.test(buf) &&
+        buf.slice(COMPACT_STRING.lastIndex, COMPACT_STRING.lastIndex + known.suffix.length) === known.suffix
       ) {
-        i = value.lastIndex + known.suffix.length;
-        if (escaped && i - start >= maxLayout) break batch;
-        row[known.name] = compactTerm(escaped, known.type, buf.slice(pos + 1, value.lastIndex - 1), known.annotation);
+        i = COMPACT_STRING.lastIndex + known.suffix.length;
+        if (i - start >= maxLayout) break batch;
+        row[known.name] = compactTerm(known.type, buf.slice(pos + 1, COMPACT_STRING.lastIndex - 1), known.datatype);
       } else {
         COMPACT_FIELD.lastIndex = i;
         const match = COMPACT_FIELD.exec(buf);
         // Leave duplicates and inherited names (including __proto__) to JSON.parse.
         if (!match || match[2]! in row || isMultiDigitIndex(match[2]!)) break batch;
         i = COMPACT_FIELD.lastIndex;
-        // An incomplete layout cannot detect missing columns on later rows.
-        if (i - start >= maxLayout && (size >= maxVaryingWidth || batchSparse())) break batch;
+        if (i - start >= maxLayout) break batch;
         const name = match[2]!;
-        if (rows.length && layout.length && layout[size]?.name !== name && batchSparse()) break batch;
-        const type = match[3] as TermType;
-        const annotation = annotationAt(match, 6);
-        if (annotation !== undefined && type !== 'literal') break batch;
+        const type = match[3] as SparqlJsonTerm['type'];
+        const datatype = capturedDatatype(match[6]);
+        if (datatype !== undefined && type !== 'literal') break batch;
         // Each newly varying column shifts later captures. Avoid rebuilding
         // a wide pattern for every such column in the chunk.
         const sameColumn = known && known.name === name;
-        const varying = sameColumn && known.type === type && type === 'literal' && known.annotation !== null;
+        const varying = sameColumn && known.type === type && type === 'literal' && known.datatype !== null;
         const changed = sameColumn && known.type !== null && known.type !== type;
         if ((changed || varying) && layout.length > maxVaryingWidth) break batch;
-        row[name] = compactTerm(escaped, type, match[4]!, annotation);
+        row[name] = compactTerm(type, match[4]!, datatype);
         if (changed && known.lastKindChange !== 0 && rows.length - known.lastKindChange <= groupSize) {
           layout[size] = {
-            name, type: null, annotation: null, escaped, prefix: `"${name}":{"type":`, suffix: '',
-            captures: 6, lastKindChange: 0,
+            name, type: null, datatype: null, prefix: `"${name}":{"type":`, suffix: '',
+            captures: 4, lastKindChange: 0,
           };
           repeated = undefined;
-        } else if (varying || (!rows.length && i + 1 < end && i - start <= maxLayout)) {
+        } else if (varying || (!rows.length && i + 1 < end)) {
           layout[size] = {
-            name, type, annotation: varying ? null : annotation, escaped,
+            name, type, datatype: varying ? null : datatype,
             prefix: match[1]!, suffix: varying ? '' : match[5]!,
-            captures: varying ? 4 : 1, lastKindChange: 0,
+            captures: varying ? 2 : 1, lastKindChange: 0,
           };
           repeated = undefined;
         } else if (!sameColumn || changed) {
@@ -237,26 +202,21 @@ function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | und
     if (values) {
       appendMatchedRows(values, layout, rows, row);
     } else {
-      if (size < layout.length && batchSparse()) break;
       rows.push(row);
     }
     if (i === end) return rows;
 
     // Combine checks only after two rows agree on the whole layout.
-    if (rows.length === 1 && size !== layout.length) layout.length = 0;
-    if (
-      !repeated && rows.length >= 2 && matching && size === layout.length &&
-      i - start <= maxLayout && end - i >= 4096
-    ) {
+    if (!repeated && rows.length >= 2 && matching && size === layout.length && end - i >= 4096) {
       const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const fields = layout.map(col => {
         if (col.type === null) {
-          const node = String.raw`"(uri|bnode)","value":${value.source}\}`;
-          const literal = `"literal","value":${value.source}${COMPACT_SUFFIX}`;
+          const node = String.raw`"(uri|bnode)","value":${COMPACT_STRING.source}\}`;
+          const literal = `"literal","value":${COMPACT_STRING.source}${COMPACT_SUFFIX}`;
           return escape(col.prefix) + `(?:${node}|${literal})`;
         }
-        const suffix = col.annotation === null ? COMPACT_SUFFIX : escape(col.suffix);
-        return escape(col.prefix) + value.source + suffix;
+        const suffix = col.datatype === null ? COMPACT_SUFFIX : escape(col.suffix);
+        return escape(col.prefix) + COMPACT_STRING.source + suffix;
       });
       // Share a match array across adjacent rows. A short tail or any
       // mismatch leaves the field parser at the start of the group.

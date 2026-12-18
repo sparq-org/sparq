@@ -561,8 +561,7 @@ test('SparqlJsonRowsParser decodes complete batches and falls back on split rows
   assert.deepEqual(parser.push(doc.slice(ends[3])), rows.slice(4));
   parse.mock.restore();
   assert.deepEqual(parse.mock.calls.map(c => c.arguments[0]), [
-    JSON.stringify(rows.slice(0, 2)), JSON.stringify(rows[2].o.value),
-    JSON.stringify([rows[3]]), JSON.stringify([rows[4]]),
+    JSON.stringify(rows.slice(0, 2)), JSON.stringify(rows.slice(2, 4)), JSON.stringify(rows.slice(4)),
   ]);
 
   // A syntactically valid JSON array can still contain non-row values.
@@ -576,39 +575,23 @@ test('SparqlJsonRowsParser decodes complete batches and falls back on split rows
 });
 
 for (const [kind, accessor] of [['getter', { get() {} }], ['setter', { set() {} }]]) {
-  function withAccessor(key, check) {
-    const original = Object.getOwnPropertyDescriptor(Object.prototype, key);
-    try {
-      Object.defineProperty(Object.prototype, key, { configurable: true, ...accessor });
-      check();
-    } finally {
-      if (original) Object.defineProperty(Object.prototype, key, original);
-      else delete Object.prototype[key];
-    }
-  }
-
   test(`SELECT preserves a typed literal with an inherited datatype ${kind}`, async (t) => {
     const store = await SparqStore.fromString('', 'turtle');
     t.after(() => store.free());
     const query = 'SELECT ?x WHERE { VALUES ?x { 42 } }';
     const json = store.queryJson(query);
     const expected = JSON.parse(json).results.bindings;
-    withAccessor('datatype', () => {
+    const original = Object.getOwnPropertyDescriptor(Object.prototype, 'datatype');
+    try {
+      Object.defineProperty(Object.prototype, 'datatype', { configurable: true, ...accessor });
       assert.equal(store.query(query)[0].get('x').datatype.value, 'http://www.w3.org/2001/XMLSchema#integer');
       assert.deepEqual(new SparqlJsonRowsParser().push(json), expected);
-    });
-  });
-
-  test(`grouped literals keep own annotations with inherited ${kind}s`, (t) => {
-    const rows = Array.from({ length: 100 }, (_, i) => ({
-      x: i % 2 ? { type: 'literal', value: 'a', datatype: 'urn:t' }
-        : { type: 'literal', value: 'نص', 'xml:lang': 'ar', 'its:dir': 'rtl' },
-    }));
-    for (const key of ['datatype', 'xml:lang', 'its:dir']) {
-      withAccessor(key, () => {
-        const { matches } = parseCompactBatch(t, rows);
-        assert.ok(matches < rows.length);
-      });
+      const rows = Array.from({ length: 100 }, (_, i) => i % 2 ? expected[0] : { x: { type: 'literal', value: 'a' } });
+      const { matches } = parseCompactBatch(t, rows);
+      assert.ok(matches < rows.length);
+    } finally {
+      if (original) Object.defineProperty(Object.prototype, 'datatype', original);
+      else delete Object.prototype.datatype;
     }
   });
 }
@@ -631,12 +614,10 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
   assert.notEqual(first[0].s, first[3].s);
   assert.equal(parse.mock.callCount(), 0);
   // Decline a complex row after a valid prefix, then resume at the next chunk.
-  const tagged = { type: 'literal', value: 'bonjour', 'xml:lang': 'fr', 'its:dir': 'ltr' };
-  const prefix = [rows[0], { s: iri, o: tagged }];
-  const compact = JSON.stringify(prefix).slice(1, -1);
   const general = [
     {},
     { s: { type: 'literal', value: 'escape " \\ \n', datatype: 'urn:t"u' }, o: iri },
+    { o: { type: 'literal', value: 'bonjour', 'xml:lang': 'fr', 'its:dir': 'ltr' } },
     { o: { ...iri, 'xml:lang': 'fr' } },
     { o: { ...iri, datatype: 'urn:t' } },
     { o: { ...plain, 'xml:lang': 'fr', 'its:dir': 'unknown' } },
@@ -650,13 +631,10 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
   ];
   for (const row of general) {
     const before = parse.mock.callCount();
-    assert.deepEqual(parser.push(`,${compact},${JSON.stringify(row)}`), [...prefix, row]);
+    assert.deepEqual(parser.push(`,${simple},${JSON.stringify(row)}`), [...rows, row]);
     assert.equal(parse.mock.callCount(), before + 1);
     assert.equal(parse.mock.calls[before].arguments[0], JSON.stringify([row]), 'skip the decoded prefix');
   }
-  const escaped = { s: { type: 'literal', value: 'escape " \\ \n' }, o: iri };
-  assert.deepEqual(parser.push(`,${JSON.stringify(escaped)}`), [escaped]);
-  assert.equal(parse.mock.calls.at(-1).arguments[0], JSON.stringify(escaped.s.value));
   const duplicate = `{"s":${JSON.stringify(iri)},"s":${JSON.stringify(plain)}}`;
   assert.deepEqual(parser.push(`,${duplicate}`), [{ s: plain }]);
   const large = { s: { type: 'literal', value: 'x'.repeat(256 * 1024) } };
@@ -744,6 +722,7 @@ function trackBatch(t, input) {
   parse.mock.restore();
   const parsed = parse.mock.calls.map(call => call.arguments[0]);
   const matches = exec.mock.calls.filter(call => call.this.sticky);
+  assert.ok(matches.every(call => !call.result?.[0].includes('\\')), 'stop matching at the first escape');
   const groups = matches.map(call => call.result).filter(match => match?.[0].includes('}},{'));
   return { result, parsed, matches: matches.length, groups };
 }
@@ -778,34 +757,8 @@ async function checkCursor(t, doc) {
   }
 }
 
-test('compact language literals reuse only the exact tag and direction of a repeated field', async (t) => {
-  const plain = { type: 'literal', value: 'نص' };
-  const tagged = { ...plain, 'xml:lang': 'ar-EG' };
-  const rtl = { ...tagged, 'its:dir': 'rtl' };
-  for (const term of [tagged, rtl]) {
-    const rows = Array.from({ length: 96 }, (_, i) => ({ x: { ...term, value: String(i) } }));
-    const { result, matches } = parseCompactBatch(t, rows);
-    assert.ok(matches < rows.length, 'match adjacent rows together');
-    assert.notEqual(result[0].x, result[1].x);
-    // Include the end of a group and the final partial group.
-    for (const [index, changed] of [
-      [2, { ...term, 'xml:lang': 'ar-SA' }], [4, tagged], [5, { ...tagged, 'its:dir': 'ltr' }],
-      [7, plain], [9, { ...plain, datatype: 'urn:t' }], [rows.length - 1, rtl],
-    ]) {
-      const varied = rows.slice();
-      varied[index] = { x: changed };
-      parseCompactBatch(t, varied);
-      await checkCursor(t, bindingsDoc(varied));
-    }
-  }
-});
-
-test('changing literal annotations still allow adjacent rows to be decoded together', async (t) => {
-  const variants = [
-    {}, { datatype: 'urn:t(a|b)' }, { 'xml:lang': 'de-AT' },
-    { 'xml:lang': 'ar', 'its:dir': 'rtl' }, { 'xml:lang': 'ar', 'its:dir': 'ltr' },
-    { datatype: 'urn:字' },
-  ];
+test('changing literal datatypes still allow adjacent rows to be decoded together', async (t) => {
+  const variants = [{}, { datatype: 'urn:t(a|b)' }, { datatype: 'urn:字' }];
   const literal = (value, i) => ({ type: 'literal', value, ...variants[i % variants.length] });
   for (const change of [1, 9]) {
     const rows = Array.from({ length: 107 }, (_, i) => ({
@@ -815,16 +768,16 @@ test('changing literal annotations still allow adjacent rows to be decoded toget
       end: literal('end ' + i, 2),
     }));
     const { matches } = parseCompactBatch(t, rows);
-    assert.ok(matches < rows.length, 'reuse the layout across annotation changes');
+    assert.ok(matches < rows.length, 'reuse the layout across datatype changes');
     await checkCursor(t, bindingsDoc(rows));
 
     // Repeat the changed row so the next match exposes any stale name or kind.
     const { 'x.': x, ...rest } = rows[22];
     for (const [different, fallback] of [
-      [{ xa: x, ...rest }, true],
+      [{ xa: x, ...rest }, false],
       [{ ...rows[22], middle: x }, false],
       [{ ...rows[22], 'x.': rest.middle }, false],
-      [{ ...rows[22], extra: x }, true],
+      [{ ...rows[22], extra: x }, false],
       [{ ...rows[22], y: { ...x, 'its:dir': 'other' } }, true],
       [{ ...rows[22], y: { ...x, 'xml:lang': 'a"b' } }, true],
       [{ ...rows[22], y: { ...x, 'xml:lang': 'en--GB' } }, true],
@@ -844,12 +797,11 @@ test('mixed term kinds share a row layout while preserving each term and fallbac
   const variants = [
     { type: 'uri', value: '' }, { type: 'bnode', value: 'b' },
     { type: 'literal', value: '字' }, { type: 'literal', value: '', datatype: 'urn:dt' },
-    { type: 'literal', value: 'نص', 'xml:lang': 'ar', 'its:dir': 'rtl' },
   ];
   for (const change of [1, 9]) {
     const rows = Array.from({ length: 107 }, (_, i) => ({
       'x.': variants[i < change ? 0 : i % variants.length],
-      y: variants[i < 17 ? 2 + i % 3 : (i + 2) % variants.length],
+      y: variants[i < 17 ? 2 + i % 2 : (i + 2) % variants.length],
       tail: { type: 'uri', value: 'urn:' + i },
     }));
     const { matches } = parseCompactBatch(t, rows);
@@ -861,11 +813,12 @@ test('mixed term kinds share a row layout while preserving each term and fallbac
     const secondMiss = rows.findIndex((row, i) => i > change && row['x.'].type !== 'uri');
     for (const [index, key, replacement] of [
       [change, '"x."', '"tail"'], [secondMiss, '"x."', '"tail"'], [23, '"x."', '"tail"'],
-      [23, '"x."', '"xa"'], [23, '"literal"', '"typed-literal"'], [23, '"urn:dt"', '"urn:\\u0064t"'],
-      [24, '"literal"', '"bnode"'],
+      [23, '"literal"', '"typed-literal"'], [23, '"urn:dt"', '"urn:\\u0064t"'],
+      [21, '"literal"', '"bnode"'], [23, '"datatype":"urn:dt"', '"xml:lang":"en"'],
     ]) {
       const original = JSON.stringify(rows[index]);
       const changed = original.replace(key, replacement);
+      assert.notEqual(changed, original);
       checkFallback(t, doc.replace(original, changed), JSON.stringify(rows.slice(index)).replace(original, changed));
     }
     const escaped = doc.replaceAll('"字"', '"a\\n"').replace('"urn:90"', '"urn:\\u00390"');
@@ -880,50 +833,18 @@ test('mixed term kinds share a row layout while preserving each term and fallbac
   for (const group of groups) assert.ok(group.slice(1).every(value => value === '字'));
 });
 
-test('sparse OPTIONAL bindings batch the remaining escaped or language-tagged rows', async (t) => {
-  const tagged = { type: 'literal', value: 'écran', 'xml:lang': 'fr' };
-  const escaped = { type: 'literal', value: '24"\nHD' };
-  const brand = { type: 'uri', value: 'urn:brand' };
-  for (const name of [tagged, escaped]) {
-    const full = { name, brand };
-    // Change the layout immediately or after a complete group.
-    for (const [index, changed] of [
-      [1, { name }], [6, { name, color: brand }], [1, { brand, name }], [6, { ...full, color: name }],
-    ]) {
-      const suffix = Array.from({ length: 80 }, (_, i) => i % 2 ? full : changed);
-      const doc = bindingsDoc([...Array(index).fill(full), ...suffix]);
-      const { result, parsed, matches } = trackBatch(t, doc);
-      assert.deepEqual(result, JSON.parse(doc).results.bindings);
-      assert.ok(matches < suffix.length, 'stop matching individual fields after the layout changes');
-      assert.deepEqual(parsed.filter(s => s.startsWith('[')), [JSON.stringify(suffix)]);
-      await checkCursor(t, doc);
-    }
-  }
-
-  // The first row can outgrow the layout before an OPTIONAL column disappears.
-  const row = value => ({ s: brand, name: tagged, brand, body: { type: 'literal', value } });
-  const limit = 'x'.repeat(1024 - JSON.stringify(row('')).length);
-  for (const [value, from] of [[limit.repeat(2), 0], [limit, 1], [limit + 'x', 0]]) {
-    const first = row(value);
-    const rows = [first, { s: brand, name: tagged, body: first.body }, first];
-    const doc = bindingsDoc(rows);
-    checkFallback(t, doc, JSON.stringify(rows.slice(from)));
-    await checkCursor(t, doc);
-  }
-});
-
 test('wide rows switch to batch decoding when columns start varying', async (t) => {
   const iri = { type: 'uri', value: 'urn:x' };
-  const tagged = { type: 'literal', value: 'salut', 'xml:lang': 'fr' };
+  const literal = { type: 'literal', value: 'salut' };
   const wide = (width, offset) => Object.fromEntries(Array.from({ length: width }, (_, j) =>
-    ['v' + j, (j + offset) % 2 ? iri : tagged]));
+    ['v' + j, (j + offset) % 2 ? iri : literal]));
   const stable = wide(16, 0);
   const rows = Array(48).fill(stable);
   parseCompactBatch(t, rows);
   for (const [index, changed] of [
     [1, wide(16, 1)],
-    [9, { ...stable, v15: tagged }],
-    [9, { ...stable, v14: { ...tagged, 'xml:lang': 'en' } }],
+    [9, { ...stable, v15: literal }],
+    [9, { ...stable, v14: { ...literal, datatype: 'urn:t' } }],
   ]) {
     const varied = rows.map((row, i) => i >= index && (i - index) % 2 === 0 ? changed : row);
     const doc = bindingsDoc(varied);
@@ -935,23 +856,38 @@ test('wide rows switch to batch decoding when columns start varying', async (t) 
   checkFallback(t, bindingsDoc(oversized), JSON.stringify(oversized));
 });
 
-test('long escaped rows use one batch parse from the first oversized match', async (t) => {
-  const row = value => ({ s: { type: 'uri', value: 'urn:s' }, text: { type: 'literal', value } });
-  const long = Array.from({ length: 12 }, (_, i) => row('line\n'.repeat(300) + i));
-  // Exercise layout discovery, a known field and a group after a compact prefix.
-  for (const prefix of [0, 1, 6]) {
-    const doc = bindingsDoc([...Array(prefix).fill(row('short')), ...long]);
-    checkFallback(t, doc, JSON.stringify(long));
-    await checkCursor(t, doc);
+test('escaped, language-tagged and oversized rows use the batch decoder', async (t) => {
+  const row = (value, extra) => ({
+    s: { type: 'uri', value: 'urn:s' },
+    text: { type: 'literal', value, ...extra },
+  });
+  const short = row('short');
+  const oversized = row('x'.repeat(1025));
+  for (const changed of [
+    row(JSON.stringify(Array(500).fill({ time: '12:00' })), { datatype: 'urn:json' }),
+    row('quote " and newline\n'), row('bonjour', { 'xml:lang': 'fr' }),
+    row('نص', { 'xml:lang': 'ar', 'its:dir': 'rtl' }),
+    oversized,
+  ]) {
+    // Exercise layout discovery, a known field and a group after a compact prefix.
+    for (const prefix of [0, 1, 6]) {
+      const suffix = [changed, ...Array(64).fill(short), { text: changed.text }];
+      const doc = bindingsDoc([...Array(prefix).fill(short), ...suffix]);
+      checkFallback(t, doc, JSON.stringify(suffix));
+      await checkCursor(t, doc);
+    }
   }
-  const limit = '\n' + 'x'.repeat(1024 - JSON.stringify(row('\n')).length);
-  const rows = [row(limit), row(limit + 'x')];
-  const { result, parsed } = trackBatch(t, bindingsDoc(rows));
-  assert.deepEqual(result, rows);
-  assert.deepEqual(parsed, [JSON.stringify(limit), JSON.stringify(rows.slice(1))]);
+
+  const limit = 'x'.repeat(1024 - JSON.stringify(row('')).length);
+  const boundary = [row(limit), row(limit + 'x')];
+  checkFallback(t, bindingsDoc(boundary), JSON.stringify(boundary.slice(1)));
+  // If the last capture is oversized, the entire unconsumed group goes to JSON.parse.
+  const rows = Array(72).fill(short);
+  rows[5] = oversized;
+  checkFallback(t, bindingsDoc(rows), JSON.stringify(rows.slice(2)));
 });
 
-test('escaped term values preserve grouped decoding and JSON fallback boundaries', async (t) => {
+test('batch decoding preserves escaped terms and rejects invalid escapes', async (t) => {
   const special = ['a"b', 'x\\y', 'line\n\r\t', '\b\f\0\x1f', '\\n', '🙂"},{', '字', '\ud800', ''];
   const term = (type, value) => ({ type, value });
   const rows = Array.from({ length: 103 }, (_, i) => ({
@@ -962,26 +898,9 @@ test('escaped term values preserve grouped decoding and JSON fallback boundaries
   // Include escapes JSON.stringify normally leaves as literal characters.
   const doc = bindingsDoc(rows).replace('"urn:0"', '"urn:\\u0030"')
     .replace('"字"', '"\\u5b57"').replace('🙂', '\\ud83d\\ude42').replace('"18"', '"a\\/b"');
-  const expected = JSON.parse(doc).results.bindings;
-  const { result, parsed, matches } = trackBatch(t, doc);
-  assert.deepEqual(result, expected);
-  assert.ok(parsed.every(s => s.startsWith('"') && s.includes('\\')), 'only parse escaped scalars');
-  assert.ok(matches < rows.length, 'match adjacent rows');
+  checkFallback(t, doc, doc.slice(doc.indexOf('['), -2));
   await checkCursor(t, doc);
 
-  // A backslash outside the value must not enable escapes in keys or metadata.
-  const row = JSON.stringify(rows[17]);
-  for (const changed of [
-    row.replace('"tail"', '"\\u0074ail"'),
-    row.replace('"fr"', '"f\\u0072"'),
-    row.replace('"tail"', '"s"'),
-  ]) {
-    const input = doc.replace(row, changed);
-    const { result, parsed } = trackBatch(t, input);
-    assert.deepEqual(result, JSON.parse(input).results.bindings);
-    assert.deepEqual(parsed.filter(s => s.startsWith('[')),
-      ['[' + input.slice(input.indexOf(changed), -2)]);
-  }
   for (const bad of ['\\q', '\\u0', '\\uD800\\uZZZZ', '\n']) {
     assert.throws(() => new SparqlJsonRowsParser().push(doc.replace('\\u5b57', bad)), SyntaxError);
   }
@@ -992,7 +911,7 @@ test('large fields never compile their text as a pattern', (t) => {
   const rows = ['a', 'b'].map(value => ({ [name]: { type: 'literal', value } }));
   const tagged = rows.map(row => ({ [name]: { ...row[name], 'xml:lang': 'fr' } }));
   const patterns = t.mock.method(globalThis, 'RegExp');
-  parseCompactBatch(t, rows);
+  checkFallback(t, bindingsDoc(rows), JSON.stringify(rows));
   checkFallback(t, bindingsDoc(tagged), JSON.stringify(tagged));
   patterns.mock.restore();
   assert.equal(patterns.mock.callCount(), 0);
@@ -1001,7 +920,7 @@ test('large fields never compile their text as a pattern', (t) => {
 test('short batches reuse field matchers without compiling a pattern per column', (t) => {
   const rows = ['a', 'b', 'c'].map(value => ({
     s: { type: 'uri', value },
-    o: { type: 'literal', value, 'xml:lang': value },
+    o: { type: 'literal', value, datatype: 'urn:' + value },
   }));
   const patterns = t.mock.method(globalThis, 'RegExp');
   parseCompactBatch(t, rows);
