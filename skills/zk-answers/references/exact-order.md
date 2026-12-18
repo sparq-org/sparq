@@ -41,6 +41,9 @@ both full releases and pages. If a cut can distinguish subjects with
 the same object, the scan uses the signed subject key too. For CONSTRUCT
 only variables used in the template can distinguish the emitted triples.
 A subject already compared as a primary key needs no second comparison.
+On a complete release of subject and quantity ordered by subject, the
+verifier can compare the visible quantity in either projection order.
+A cut still needs the signed object order.
 Direct copies through SELECT aliases and BIND retain the source order.
 A subquery may export such a copy through a projection that preserves
 occurrences. A hidden name rebound in an outer scope is a new binding.
@@ -52,13 +55,24 @@ resolve an earlier choice. An observable unordered LIMIT or OFFSET over
 a private scan or a mask that may select individual members refuses, even
 if the scan has authenticated keys. A constant key such as `ORDER BY (1)`
 or a key copied from a constant supplies no row operand and cannot
-authorize that cut. The check follows the effective operands through BIND.
-Dead IF arms and COALESCE arguments after a guaranteed value supply
-no operand. Multiplication by zero still distinguishes an unbound input
-from a number. It supplies no operand on a guaranteed quantity column.
-A correlated EXISTS may use an outer variable.
-The structural check does not require that every pair
-of rows have different keys. Within a tied rank the answer can still
+authorize that cut.
+
+The planner checks the lowered expressions, including BIND and SELECT
+copies, before applying row filters. It keeps complete VALUES rows
+together. For a direct signed scan it tries a bounded set of inputs
+allowed by the schema. Two different computed keys establish that a
+key can vary. If the planner cannot show this, it refuses the private
+cut. It can therefore refuse useful expressions such as a threshold
+outside the tested values, or a key computed across a join.
+A filter may still select only tied rows.
+
+Only reachable IF and COALESCE arms contribute. On a guaranteed
+quantity, `COALESCE(?x,1) * 0` always sorts as zero. With an unbound
+input a zero product can still distinguish an error from a number.
+Integer and decimal zero tie in numeric order but can differ inside
+`sameTerm`. An IRI compared to itself with `<` can raise a type error
+where the same comparison on an integer yields false.
+Within a tied rank the answer can still
 reveal encounter order. Public VALUES order remains available.
 A ground existence check may enable or disable a whole public table.
 A cut can affect a join, filter, group or DISTINCT even under a final ASK.
@@ -72,8 +86,10 @@ allows blank subjects on that predicate.
 A projection followed by a global non-distinct `COUNT(*)` can use
 just the number of occurrences in a page. The same applies to an ASK or
 EXISTS that only tests for a row. These pages compare the live count to
-the offset and limit. They can skip unused sort keys and ranks. A DISTINCT
-inside that projection still checks full tuple equality. Discarded keys
+the offset and limit. They can skip unused sort keys and ranks
+through nested ORDER BY clauses. A DISTINCT inside that projection
+still checks full tuple equality. A page below DISTINCT must retain
+the rows that determine which distinct tuples survive. Discarded keys
 still undergo syntax, scope and selection checks. A filter or join
 consuming the page still needs actual rows. LIMIT zero discards every row.
 Use `Request::explain()` to check admission before wallet access.

@@ -510,9 +510,10 @@ fn exchange_and_layout() {
         let local = StoredRequest::read(stored.bytes(), r.issuers.clone(), &key).unwrap();
         let store = Once(Default::default());
         let mut layouts = vec![];
-        for (i, mask) in masks.into_iter().enumerate() {
-            let credential = breadth_credential(q, i as u8 + 1, mask);
-            let wallet = [Imported::import(&credential).unwrap()];
+        let credentials = [0, 1].map(|i| breadth_credential(q, i as u8 + 1, masks[i]));
+        assert_ne!(credentials[0].document, credentials[1].document, "{q}");
+        for (i, credential) in credentials.iter().enumerate() {
+            let wallet = [Imported::import(credential).unwrap()];
             let wire = local
                 .present(
                     &key,
@@ -620,11 +621,16 @@ fn exchange_and_layout() {
                 assert_eq!(accepted.select, e.select);
                 assert_eq!(accepted.graph, e.graph);
                 assert_eq!(accepted.answer, e.answer);
-                assert_eq!(
-                    stored.verify(&owner, &wire, &r.domain, &store),
-                    Err(Error::Replay)
-                );
+            } else {
+                // The second wallet also verifies against the same challenge
+                // with isolated acceptance state.
+                let isolated = Once(Default::default());
+                stored.verify(&owner, &wire, &r.domain, &isolated).unwrap();
             }
+            assert_eq!(
+                stored.verify(&owner, &wire, &r.domain, &store),
+                Err(Error::Replay)
+            );
             layouts.push((wire.len(), doc));
         }
         let [(n, x), (m, y)] = layouts.as_slice() else {
@@ -634,11 +640,13 @@ fn exchange_and_layout() {
         assert_eq!(x["result"], y["result"]);
         assert_ne!(x["proof"]["proofValue"], y["proof"]["proofValue"]);
         assert_ne!(x["inputCommitment"], y["inputCommitment"]);
-        for (k, v) in x.as_object().unwrap() {
-            if k != "proof" && k != "inputCommitment" {
-                assert_eq!(&y[k], v);
-            }
-        }
+        let public = |value: &serde_json::Value| {
+            let mut visible = value.clone();
+            visible["inputCommitment"] = serde_json::Value::Null;
+            visible["proof"]["proofValue"] = serde_json::Value::Null;
+            visible
+        };
+        assert_eq!(public(x), public(y), "{q}");
     }
 }
 
@@ -736,7 +744,10 @@ fn breadth_credential(q: &str, i: u8, mask: u8) -> Credential {
         windows::issue_page(
             "amount",
             i,
-            &[("s0", "1250.00", "decimal"), ("s1", "1310.50", "decimal")],
+            &[
+                (&format!("wallet{i}a"), "1250.00", "decimal"),
+                (&format!("wallet{i}b"), "1310.50", "decimal"),
+            ],
         )
     } else {
         payments(i, mask)
@@ -946,7 +957,9 @@ fn closure_never_drops_excess_vertices() {
 fn breadth_constraints() {
     let c = Imported::import(&payments(1, 7)).unwrap();
     let d = Imported::import(&payments(2, 7)).unwrap();
-    let math = [1, 2].map(|i| Imported::import(&breadth_credential(MATH, i, 7)).unwrap());
+    let docs = [1, 2].map(|i| breadth_credential(MATH, i, 7));
+    assert_ne!(docs[0].document, docs[1].document);
+    let math = docs.each_ref().map(|doc| Imported::import(doc).unwrap());
     for q in MORE {
         let r = breadth_request(q);
         let (c, d) = if *q == MATH {

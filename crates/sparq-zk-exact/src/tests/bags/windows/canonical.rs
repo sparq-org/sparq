@@ -368,7 +368,12 @@ fn a_primary_subject_key_does_not_replace_the_object_tie_break() {
         let iri_words = columns::table::IRI_WORDS;
         assert_eq!(
             report.comparison_bits,
-            28 * ((1 + iri_words - words) * 247 + (columns::table::QUANTITY_WORDS + words) * 250)
+            28 * ((1 + iri_words - words) * 247
+                + if words == 0 {
+                    0
+                } else {
+                    (columns::table::QUANTITY_WORDS + words) * 250
+                })
         );
         let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
         compare(&r, &reference(&[&doc]), &p);
@@ -564,6 +569,22 @@ fn private_pages_check_the_effective_order_operand() {
         "IF(true,1,?x)",
         "IF(false,?x,1)",
         "COALESCE(1,?x)",
+        "COALESCE(?x * 0,?x)",
+        "COALESCE(?x,1) * 0",
+        "ROUND(?x) * 0",
+        "ABS(?x * 0)",
+        "IF(1,1,?x)",
+        "IF(0.0,?x,1)",
+        "IF('',?x,1)",
+        "IF(<urn:i>,?x,1)",
+        "IF(BOUND(?x),1,?x)",
+        "IF(isNumeric(?x),1,?x)",
+        "IF(?x * 0,?x,1)",
+        "IF(?x=?x,1,?x)",
+        "IF(?x=1,0,0)",
+        "IF(?x < ?x,?x,1)",
+        "ROUND(?x)-ROUND(?x)",
+        "(?x*0)=0",
         "?x*0",
         "0*?x",
         "?x-?x",
@@ -616,6 +637,61 @@ fn private_pages_check_the_effective_order_operand() {
 
 #[test]
 fn count_discards_ranks_but_keeps_distinct_membership() {
+    let nested = |inner: &str, outer: &str| {
+        numeric_request(
+        &format!(
+            "SELECT (COUNT(*) AS ?n) {{ {{ SELECT ?s {{ {{ SELECT ?s ?x {{ ?s :category ?x }} {inner} }} }} {outer} LIMIT 2 }} }}"
+        ), 4,
+    )
+    };
+    let plain = nested("", "").explain();
+    for key in ["ORDER BY ?x", "ORDER BY ABS(?x)"] {
+        for outer in ["", "ORDER BY ?s"] {
+            let r = nested(key, outer);
+            let plan = r.explain();
+            assert_eq!(plan.first_failure, None, "{}", r.query);
+            assert_eq!(plan.comparison_bits, 30);
+            assert_eq!(plan.work, plain.work);
+            assert_eq!(
+                plan.setup_bytes,
+                plain.setup_bytes + key.len() + outer.len()
+            );
+        }
+    }
+    assert!(nested("ORDER BY RAND()", "ORDER BY ?s")
+        .explain()
+        .first_failure
+        .is_some());
+    let doc = numeric_facts(concat!(
+        "<urn:a> <urn:payments:category> <urn:one> .\n",
+        "<urn:b> <urn:payments:category> <urn:two> .\n",
+    ));
+    let r = nested("ORDER BY ?x", "ORDER BY ?s");
+    let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+    compare(&r, &reference(&[&doc]), &p);
+    assert_eq!(
+        p.statement.release.select.as_ref().unwrap().rows,
+        [vec![Some(oxrdf::Literal::from(2).into())]]
+    );
+    assert!(valid(&local(r.shape().unwrap()), p));
+
+    // The nested page determines the membership of the DISTINCT set.
+    // Its direction changes the count even though the outer rank is dead.
+    let a = issue(1, &[("s", "1", "integer"), ("s", "2", "integer")]);
+    let b = issue(2, &[("t", "3", "integer")]);
+    let wallet = [&a, &b].map(|doc| Imported::import(doc).unwrap());
+    for (dir, count) in [("ASC", 1), ("DESC", 2)] {
+        let q = format!("SELECT (COUNT(*) AS ?n) {{ {{ SELECT DISTINCT ?s {{ {{ SELECT ?s ?x {{ ?s :p ?x }} ORDER BY {dir}(?x) LIMIT 2 }} }} ORDER BY ?s LIMIT 2 }} }}");
+        let r = numeric_request(&q, 2);
+        let p = evaluate(&r, &[&wallet[0], &wallet[1]]);
+        compare(&r, &reference(&[&a, &b]), &p);
+        let mut value = p.statement.release.select.clone().unwrap();
+        assert_eq!(value.rows, [vec![Some(oxrdf::Literal::from(count).into())]]);
+        let t = local(r.shape().unwrap());
+        assert!(valid(&t, p.clone()));
+        value.rows[0][0] = Some(oxrdf::Literal::from(3 - count).into());
+        assert!(!valid(&t, repack(&p, value)));
+    }
     for (select, bits) in [
         ("DISTINCT ?s { ?s :p ?x }", 86),
         ("?s ?x { ?s :category ?x }", 30),
@@ -680,6 +756,27 @@ fn object_copies_use_one_public_tie_or_one_signed_key() {
         plan.comparison_bits
     };
     let pairs = 8 * 7 / 2;
+    for projection in ["?s ?x", "?x ?s"] {
+        for (modifier, dedup) in [("", 0), ("DISTINCT ", 4)] {
+            let query = format!("SELECT {modifier}{projection} {{ ?s :p ?x }} ORDER BY ?s");
+            let full = pairs * (columns::table::IRI_WORDS * 247 + dedup);
+            for (suffix, comparisons) in [
+                ("", 0),
+                (" LIMIT 8", 0),
+                (" LIMIT 1", 8),
+                (" OFFSET 1", pairs),
+            ] {
+                let q = format!("{query}{suffix}");
+                let plan = numeric_request(&q, 4).explain();
+                assert_eq!(plan.first_failure, None, "{q}");
+                assert_eq!(
+                    plan.comparison_bits,
+                    full + comparisons * columns::table::QUANTITY_WORDS * 250,
+                    "{q}"
+                );
+            }
+        }
+    }
     for (projection, width) in [("?x", 1), ("?x (?x AS ?y)", 2)] {
         let full = pairs * (247 + 2 * width);
         assert_eq!(report(projection, ""), full);
@@ -693,6 +790,57 @@ fn object_copies_use_one_public_tie_or_one_signed_key() {
 
 #[test]
 fn error_and_zero_are_distinct_sort_keys() {
+    let doc = issue(1, &[("z", "1", "integer"), ("a", "2", "integer")]);
+    let wallet = Imported::import(&doc).unwrap();
+    let graph = reference(&[&doc]);
+    let iri = |s| Term::from(oxrdf::NamedNode::new(s).unwrap());
+    for (cell, key) in [
+        ("<urn:i>", "?v < ?v"),
+        ("1.0", "sameTerm(?v * 0,0)"),
+        ("UNDEF", "ROUND(?v) * 0"),
+        ("UNDEF", "COALESCE(?v * 0,-1)"),
+    ] {
+        let query = format!("SELECT ?k {{ VALUES (?v ?k) {{ (1 <urn:z>) ({cell} <urn:a>) }} FILTER EXISTS {{ ?k :p ?n }} }} ORDER BY ({key})");
+        for (suffix, start, end) in [("", 0, 2), (" LIMIT 1", 0, 1), (" OFFSET 1", 1, 2)] {
+            let r = numeric_request(&format!("{query}{suffix}"), 1);
+            let p = evaluate(&r, &[&wallet]);
+            compare(&r, &graph, &p);
+            let rows = [iri("urn:a"), iri("urn:z")].map(|v| vec![Some(v)]);
+            assert_eq!(
+                p.statement.release.select.as_ref().unwrap().rows,
+                rows[start..end],
+                "{}",
+                r.query
+            );
+            if suffix.is_empty() {
+                reject_swap(&r, p);
+            } else {
+                let t = local(r.shape().unwrap());
+                assert!(valid(&t, p.clone()));
+                let mut bad = p.statement.release.select.clone().unwrap();
+                bad.rows[0].clone_from(&rows[1 - start]);
+                assert!(!valid(&t, repack(&p, bad)));
+            }
+        }
+    }
+    // A private mask cannot make two equal numeric keys distinct. Preserve
+    // correlation across VALUES columns instead of mixing different rows.
+    for (cells, key) in [
+        ("(1 <urn:z>) (1.0 <urn:a>)", "?v"),
+        ("(1 <urn:z>) (1.0 <urn:a>)", "?v=1"),
+        ("(1 <urn:z>) (1.0 <urn:a>)", "?v*0"),
+        ("(1 <urn:z>) (<urn:i> <urn:a>)", "?v=?v"),
+        (
+            "(1 <urn:z>) (2 <urn:a>)",
+            "IF(sameTerm(?k,<urn:z>),?v,?v-1)",
+        ),
+    ] {
+        let query = format!("SELECT ?k {{ VALUES (?v ?k) {{ {cells} }} FILTER EXISTS {{ ?k :p ?n }} }} ORDER BY ({key}) LIMIT 1");
+        consumers::refuse(
+            &numeric_request(&query, 1),
+            "unordered slice may distinguish private members",
+        );
+    }
     let doc = issue(1, &[("s", "1", "integer")]);
     let graph = reference(&[&doc]);
     let wallet = Imported::import(&doc).unwrap();

@@ -852,10 +852,10 @@ impl Analysis<'_> {
                         matches!(
                             n.multiplicity,
                             Multiplicity::Window {
-                                public_or_ordered: true,
+                                public_input: true,
                                 ..
                             }
-                        ),
+                        ) || a.row_order(self.0, self.2),
                         "unordered slice may distinguish private members",
                     )?;
                 }

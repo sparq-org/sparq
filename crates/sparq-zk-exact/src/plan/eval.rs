@@ -2,6 +2,7 @@
 //! allocated wires for synthesis. Only shape data controls loop bounds.
 mod directory;
 mod expressions;
+mod operands;
 pub(super) mod order;
 mod paths;
 pub(super) mod product;

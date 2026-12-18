@@ -147,7 +147,7 @@ enum Template {
 enum Multiplicity {
     Support,
     Window {
-        public_or_ordered: bool,
+        public_input: bool,
         count_only: bool,
     },
     Reachable,
@@ -1187,7 +1187,9 @@ impl<'a> Compiler<'a> {
                 self.path(c, start, path, end)
             }
             G::OrderBy { inner, expression } => {
-                let a = self.node(inner, c)?;
+                // Dropping a rank does not revive a discarded inner sort.
+                // A slice below DISTINCT still restores Rows for its cut.
+                let a = self.lower_node(inner, c, None, demand)?;
 
                 let ctx = Context {
                     outer: &c.outer | &a.schema,
@@ -1285,15 +1287,13 @@ impl<'a> Compiler<'a> {
                     self.report.comparisons(comparisons, width * 250)?;
                     self.charge(pairs * (1 + width))?;
                 }
-                let public_or_ordered =
-                    public::window_input(inner) || a.row_order(&self.params, self.profile);
                 self.build(
                     c,
                     Op::Slice((*start).min(bound), end, quantity_page, Box::new(a)),
                     schema,
                     bound,
                     Window {
-                        public_or_ordered,
+                        public_input: public::window_input(inner),
                         count_only: cut && count_only,
                     },
                 )
