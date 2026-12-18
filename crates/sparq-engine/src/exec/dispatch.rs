@@ -1538,7 +1538,11 @@ fn try_capped(
             }
             // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
             // capped join chain.
-            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap)
+            if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
+                return Ok(None); // Cycles and triple-term decomposition need a different plan.
+            }
+            let prepared = prepare_bgp(graph, &patterns)?;
+            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap, prepared).map(Some)
         }
         GraphPattern::Union { left, right } => {
             // Left branch first; the right branch is only touched when the left did
@@ -1773,33 +1777,24 @@ pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 /// each block's actual cardinality and sort metadata. Pinning a cached hash build
 /// to the RHS can change row order, which the multiset contract allows.
 ///
-/// Returns `None` (caller falls back to full evaluation) for the shapes the binary
-/// chain does not cover: cyclic (WCOJ / LFTJ) BGPs and quoted-triple (RDF 1.2)
-/// constraint decompositions.
+/// The caller supplies a prepared binary group without triple-term constraints.
 pub(super) fn eval_bgp_binary_capped(
     graph: &Graph,
     local: &mut LocalVocab,
     patterns: &[TriplePattern],
     filters: &[Expression],
     cap: usize,
-) -> Result<Option<Bindings>, String> {
-    if !bgp_uses_binary(patterns) {
-        return Ok(None); // Only a root slice can try capped LFTJ.
-    }
-    let (_, constraints) = extract_quoted_constraints(patterns);
-    if !constraints.is_empty() {
-        return Ok(None); // triple-term decomposition: keep the full path
-    }
+    prepared: Vec<Prepared>,
+) -> Result<Bindings, String> {
     let (pat_filters, residual) = split_sargable(graph, patterns, filters);
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
-    let prepared = prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     if cap == 0 {
         // Zero rows requested: an empty partial answer is valid under the contract
         // (`|result| >= cap` — the caller's slice truncates to nothing either way).
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     let seed = goo_seed(&prepared);
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
@@ -1867,7 +1862,7 @@ pub(super) fn eval_bgp_binary_capped(
                 result.vars.iter().filter(|v| prepared[i].var_pos(v).is_some()).cloned().collect();
             if connecting.len() == 1
                 && distinct_pattern_vars(&prepared[i].pos_vars)
-                && result.rows.len().saturating_mul(8) < prepared[i].est
+                && prepared[i].prefer_bind(result.rows.len())
             {
                 let jv = &connecting[0];
                 let rk = result.col(jv).unwrap();
@@ -1933,10 +1928,7 @@ pub(super) fn eval_bgp_binary_capped(
         // block's `result` layout — the BGP variables) so the id fast path fires on capped fused
         // BGP+FILTER shapes too. Drain-safe as in `eval_flat_conjunctive`.
         #[cfg(feature = "id-filter-fastpath")]
-        let idfast_cols = {
-            let bgp = GraphPattern::Bgp { patterns: patterns.to_vec() };
-            nonliteral_filter_cols(graph, &bgp, &result)
-        };
+        let idfast_cols = residual_filter_cols(graph, patterns, &result, &residual);
         for f in &residual {
             if result.rows.is_empty() {
                 break;
@@ -1958,7 +1950,7 @@ pub(super) fn eval_bgp_binary_capped(
         }
         start = end;
     }
-    Ok(Some(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]))))
+    Ok(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
 }
 
 // Conservative private allowance for retained scan and index storage, not a
@@ -3080,10 +3072,7 @@ pub(super) fn eval_flat_conjunctive(
     // set). Drain-safe: `with_idfast_nonlit_cols` drains on the first consuming `apply_filter`, so
     // a nested EXISTS on a different layout sees the empty default. Built once (cheap) and reused.
     #[cfg(feature = "id-filter-fastpath")]
-    let idfast_cols = {
-        let bgp = GraphPattern::Bgp { patterns: patterns.to_vec() };
-        nonliteral_filter_cols(graph, &bgp, &b)
-    };
+    let idfast_cols = residual_filter_cols(graph, patterns, &b, &residual);
     for f in &residual {
         // Spatial pushdown (sq-mg9): if this residual FILTER is a pushable geof:
         // predicate and a SpatialProvider is installed, pre-restrict the rows to the
