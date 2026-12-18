@@ -31,7 +31,7 @@ fail() {
 }
 cleanup() {
   if [ -n "$drivers" ]; then
-    rm -f -- "$drivers/measure_routing_native" "$drivers/measure_routing" "$drivers/all"
+    rm -f -- "$drivers/measure_routing_native" "$drivers/measure_routing" "$drivers/step"
     rmdir -- "$drivers"
   fi
   [ -n "$finished" ] || fail unexpected-exit
@@ -82,48 +82,22 @@ pin() {
   local source=$1 name=$2 digest
   digest=$("${hash[@]}" <"$source") || return 1
   cp "$source" "$drivers/$name" || return 1
-  printf '%s' "$digest"
-}
-check_driver() {
-  local source=$1 name=$2 expected=$3 path actual
-  for path in "$drivers/$name" "$source"; do
-    actual=$("${hash[@]}" <"$path") || return 1
-    if [[ $actual != "$expected" ]]; then
-      echo "Routing driver changed during the run: $path" >&2
-      return 1
-    fi
-  done
+  printf '%s' "${digest%% *}"
 }
 
+fixture_hash=$("${hash[@]}" <"$ROOT/proof-methods/routing-fixtures.json") || fail fixture
 tee_path=$(build sparq-vcq-tee tee measure_routing_native 2>>"$LOG") || fail build-tee
 drivers=$(mktemp -d "$(dirname "$tee_path")/.routing.XXXXXX") || fail stage-drivers
 tee_hash=$(pin "$tee_path" measure_routing_native 2>>"$LOG") || fail stage-tee
 answers_path=$(build sparq-zk-answers answers measure_routing "${answers_flags[@]}" 2>>"$LOG") || fail build-answers
 answers_hash=$(pin "$answers_path" measure_routing 2>>"$LOG") || fail stage-answers
 
-run() {
-  local step=$1
-  shift
-  if [[ $step == tee-native ]]; then
-    check_driver "$tee_path" measure_routing_native "$tee_hash" 2>>"$LOG" || fail "$step"
-  else
-    check_driver "$answers_path" measure_routing "$answers_hash" 2>>"$LOG" || fail "$step"
-  fi
-  # Keep even the successful steps private until the entire run passes.
-  SPARQ_ROUTING_FRAMED=1 "$@" 2>>"$LOG" | \
-    SPARQ_ROUTING_BUILD_ID="$build_id" python3 "$CHECK" "$step" "$prover" \
-    >>"$drivers/all" 2>>"$LOG" || fail "$step"
-}
-
-run tee-native "$drivers/measure_routing_native" "$REPS"
-run disclosure-zkrdf "$drivers/measure_routing" "$REPS" full,ecdsa-sd,bbs,zkrdf
-run exact-g16 env EXACT_PROVER="$prover" "$drivers/measure_routing" "$REPS" exact-g16
-if [ "${SKIP_CIRCUIT:-0}" != 1 ]; then
-  { nargo --version && bb --version; } >>"$LOG" 2>&1 || fail circuit-tools
-  run circuit "$drivers/measure_routing" "$REPS" circuit "$CIRCUIT_REPS"
-fi
-
-summary=$(python3 "$CHECK" done <"$drivers/all" 2>>"$LOG") || fail summary
-cat "$drivers/all" 2>>"$LOG" || fail publish
+# The checker runs all the pinned drivers and publishes from its own memory.
+SPARQ_ROUTING_BUILD_ID="$build_id" python3 "$CHECK" "$prover" "$drivers" "${fixture_hash%% *}" \
+  "$tee_path" "$tee_hash" "$answers_path" "$answers_hash" 2>>"$LOG" || {
+    step=fixture
+    if [[ -s "$drivers/step" ]]; then step=$(<"$drivers/step"); fi
+    fail "$step"
+  }
+finished=1
 rm -f "$LOG"
-done_line "$summary"

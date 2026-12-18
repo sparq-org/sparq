@@ -17,7 +17,9 @@ The full routing script accepts `EXACT_PROVER=portable` (default) or `EXACT_PROV
 Give each checkout its own `CARGO_TARGET_DIR`. The wrapper uses Python 3 and `sha256sum` or `shasum`. It copies the executables reported by Cargo, including when targeting a specific triple, and checks both paths against each saved hash before use.
 Leave `SPARQ_ROUTING_BUILD_ID` and `SPARQ_ROUTING_FRAMED` unset. The wrapper supplies a fresh ID through the environment to Cargo and the row checker. It requests tagged output at run time, checks every tag and method, and removes the tags. The ID helps detect stale or mixed builds. Direct runs keep the usual result format.
 
-The wrapper buffers all rows until every requested step and the final summary succeed. A driver or validation failure produces only an error completion record on stdout.
+One checker loads the routing reference and holds the parsed rows in memory through the final summary. It rejects duplicate JSON keys, nonfinite numbers and unterminated result lines. A driver or validation failure produces only an error completion record on stdout. On success the checker serializes the validated objects and the completion record together. An interrupted write can still leave a partial stream. Discard it unless the wrapper exits successfully and ends with exactly one standalone `SPARQ-BENCH-DONE` record with `status="ok"`.
+
+Every published row and the successful completion record include `fixture_sha256`, the SHA-256 of the complete `proof-methods/routing-fixtures.json` file. Preserve this field when collecting a run. The reference binds the method IRI and suite, the question and variant, the policy checks, and the credential and issuer counts. Ordinary licence rows omit `checks`. Linkable age and payment rows carry an empty list.
 
 With `ROUTING_QUERIES` unset or empty the wrapper expects one ordinary `exact-g16` row for each of six licence and twelve draft queries. Set it to a comma-separated list such as `age,flag` to limit the answers driver. Every method must report a Boolean `admitted`, with a result on admission or a nonblank reason on refusal. All exact rows must identify the requested `prover`.
 
@@ -27,7 +29,9 @@ The checker compares SELECT answers as bags of typed bindings. Row and projectio
 
 TEE always runs all six licence queries. Each selected licence query needs one row each for `full`, `ecdsa-sd`, `bbs` and `zkrdf`, plus `circuit` unless `SKIP_CIRCUIT=1`. A draft-only selection such as `payment-bag` leaves the disclosure and circuit streams empty. Duplicate method and query pairs fail the step. Keep results only if the final `SPARQ-BENCH-DONE` reports `ok`. Its `routing_queries` and `skip_circuit` fields record the selection for offline checks.
 
-Admitted rows must declare `result_kind` as `contained` for `ecdsa-sd`, `bbs` and `zkrdf`, and `exact` for the other methods. Native TEE may omit it. Set `unit` to `milliseconds` for the timing quartiles. Nested drafts inherit these declarations. Fields ending in `_s` remain in seconds.
+Admitted rows must declare `result_kind` as `contained` for `ecdsa-sd`, `bbs` and `zkrdf`, and `exact` for the other methods. Native TEE may omit it. Set `unit` to `milliseconds` for the timing quartiles. Nested drafts inherit these declarations. Refusals omit these fields and all result measurements. Exact setup times and key size remain available because setup precedes admission.
+
+Fields ending in `_s` are seconds. The checker tests for finite nonnegative values. It cannot distinguish a slow setup from a driver that mislabeled milliseconds as seconds. Check the driver's clock conversion before comparing setup costs.
 
 Admitted measurements need finite, ordered timing quartiles and positive byte counts. Each admitted row must match `REPS` (default 21) or, for `circuit`, `CIRCUIT_REPS` (default 5). Positional arguments override those settings. The completion record uses the observed counts, retaining the configured count for a group with no admitted measurements.
 

@@ -7,6 +7,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "proof-methods/**"
+      - "crates/sparq-engine/**"
+      - "crates/sparq-core/**"
       - "crates/sparq-zk-query/**"
       - "zk/sparql-evaluator/model/**"
       - "vendor/spargebra-shim/**"
@@ -15,6 +17,8 @@ on:
     branches: [main]
     paths:
       - "proof-methods/**"
+      - "crates/sparq-engine/**"
+      - "crates/sparq-core/**"
       - "crates/sparq-zk-query/**"
       - "zk/sparql-evaluator/model/**"
       - "vendor/spargebra-shim/**"

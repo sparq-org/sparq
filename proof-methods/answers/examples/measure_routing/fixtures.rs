@@ -10,6 +10,58 @@ use sparq_zk_query::credential::Credential;
 
 pub const AUDIENCE: &str = "https://wineshop.example/";
 
+pub const SUBJECT_CUTOFF: &str = "2009-05-23";
+
+/// The policy checks and credential count requested for each draft workload.
+pub const DRAFTS: [(&str, &[&str], u8); 12] = [
+    ("join-absence", &[], 1),
+    ("payment-bag", &[], 1),
+    ("group-count", &[], 4),
+    (
+        "age-subject",
+        &["validityTime", "holderBinding", "statusPolicy"],
+        1,
+    ),
+    ("age-trust", &["trustList"], 1),
+    ("age-validity", &["validityTime"], 1),
+    ("age-freshness", &["earliestCreated"], 1),
+    ("age-holder", &["holderBinding"], 1),
+    ("age-status", &["statusPolicy"], 1),
+    ("age-agreed", &["inputCommitment"], 1),
+    (
+        "age-checked",
+        &[
+            "trustList",
+            "validityTime",
+            "earliestCreated",
+            "holderBinding",
+            "statusPolicy",
+        ],
+        1,
+    ),
+    (
+        "age-multiple",
+        &["validityTime", "earliestCreated", "holderBinding"],
+        4,
+    ),
+];
+
+/// The initial query and result limit. The subject policy rewrites the age query.
+pub fn draft_query(id: &str) -> (&'static str, u32) {
+    match id {
+        "join-absence" => (
+            "PREFIX : <urn:payments:> ASK { ?s :account ?a . ?s :amount ?v . FILTER NOT EXISTS { ?s :returned true } }",
+            1,
+        ),
+        "payment-bag" => ("PREFIX : <urn:payments:> SELECT ?v { ?s :amount ?v }", 8),
+        "group-count" => (
+            "PREFIX : <urn:payments:> SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g",
+            64,
+        ),
+        _ => (licence::QUERIES[0].query.text, 1),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Full,

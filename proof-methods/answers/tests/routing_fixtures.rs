@@ -101,6 +101,17 @@ fn routing_reference_matches_the_plain_licence_queries() {
         let id = q.query.id;
         let text = q.query.text;
         assert_eq!(reference["text"][id], text, "{id}");
+        let variant = match q.variant {
+            Variant::Base => "base",
+            Variant::AgeFlag => "age-flag",
+        };
+        assert_eq!(
+            reference["policies"][id],
+            serde_json::json!({
+                "variant": variant, "question": q.question, "credentials": 1, "issuers": 1,
+            }),
+            "{id}"
+        );
         let graph = sparq_core::Graph::load_str(&licence::document(q.variant), "ntriples").unwrap();
         match id {
             "age" | "flag" | "flag-open" => assert!(sparq_engine::ask(&graph, text).unwrap()),
@@ -111,6 +122,10 @@ fn routing_reference_matches_the_plain_licence_queries() {
                     .iter()
                     .map(|[o, p, s]| format!("{s} {p} {o} ."))
                     .collect();
+                // This check bypasses both the parser and the query engine.
+                let base = licence::document(Variant::Base);
+                assert_eq!(rows.len(), base.lines().count());
+                assert_eq!(expected, base.lines().map(str::to_owned).collect());
                 let triples = sparq_engine::construct_ntriples(&graph, text).unwrap();
                 assert_eq!(
                     triples.lines().map(str::to_owned).collect::<BTreeSet<_>>(),
@@ -146,6 +161,63 @@ fn routing_reference_matches_the_plain_licence_queries() {
             _ => panic!("missing routing reference for {id}"),
         }
     }
+}
+
+#[test]
+fn routing_reference_matches_draft_policies_and_queries() {
+    use sparq_merkle_suite::columns;
+    use sparq_zk_exact::{Issuer, Request};
+
+    let reference: serde_json::Value =
+        serde_json::from_str(include_str!("../../routing-fixtures.json")).unwrap();
+    for (id, checks, count) in fixtures::DRAFTS {
+        let question = if checks.is_empty() { id } else { "age" };
+        let issuers = if checks.contains(&"trustList") { 2 } else { 1 };
+        assert_eq!(
+            reference["policies"][id],
+            serde_json::json!({
+                "question": question, "variant": id, "checks": checks,
+                "credentials": count, "issuers": issuers,
+            }),
+            "{id}"
+        );
+        let (text, _) = fixtures::draft_query(id);
+        if id != "age-subject" {
+            assert_eq!(reference["text"][question], text, "{id}");
+        }
+    }
+
+    // Exercise the actual rewrite with a local issuer, without a proving setup.
+    let template = Request {
+        query: fixtures::draft_query("age-subject").0.into(),
+        digest: [0; 32],
+        domain: fixtures::AUDIENCE.into(),
+        challenge: [1; 32],
+        verification_key: [0; 32],
+        from: 1,
+        until: 2,
+        max_bytes: 65536,
+        max_results: 1,
+        min_credentials: 1,
+        max_credentials: 1,
+        allowed_types: vec![columns::LICENCE.into()],
+        checks: Default::default(),
+        trust_list: None,
+        input_commitment: None,
+        issuers: vec![Issuer {
+            schema: columns::SCHEMA,
+            iri: licence::ISSUER.into(),
+            method: fixtures::vm("columns"),
+            key: sparq_zk::sig::SecretKey::generate()
+                .unwrap()
+                .public_key()
+                .into(),
+        }],
+    };
+    let checked = template
+        .subject_age(fixtures::SUBJECT_CUTOFF, 1, vec![[0; 32]])
+        .unwrap();
+    assert_eq!(reference["text"]["age-subject"], checked.query);
 }
 
 #[test]

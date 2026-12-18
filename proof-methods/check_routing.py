@@ -1,10 +1,12 @@
 """Validate Cargo output and the private result streams of bench-routing.sh."""
 from collections import Counter
 from hashlib import sha256
+import io
 import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -41,14 +43,50 @@ def executable(package_dir, example):
     print(matches[0])
 
 
+if __name__ == "__main__" and sys.argv[1] == "artifact":
+    executable(*sys.argv[2:])
+    sys.exit(0)
+
+
+# Strict JSON is also used when collecting archived results.
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
+def finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("Nonfinite JSON number")
+    return value
+
+
+def strict_json(text):
+    # parse_float also catches valid JSON exponents that overflow a float.
+    return json.loads(text, object_pairs_hook=unique_object,
+                      parse_float=finite_float, parse_constant=finite_float)
+
+
 # Record validation is shared with the standalone routing collector.
 SELECT = {"payment-bag": ("v",), "group-count": ("g", "n"),
           "name": ("name",), "export-select": ("o", "p", "s")}
 XSD = "http://www.w3.org/2001/XMLSchema#"
-FIXTURE = json.loads(Path(__file__).with_name("routing-fixtures.json").read_text(encoding="utf-8"))
+FIXTURE_PATH = Path(__file__).with_name("routing-fixtures.json")
+FIXTURE_BYTES = FIXTURE_PATH.read_bytes()
+FIXTURE_HASH = sha256(FIXTURE_BYTES).hexdigest()
+FIXTURE = strict_json(FIXTURE_BYTES.decode("utf-8"))
+SETUP_SECONDS = ("setup_s", "key_generation_s", "key_validation_s",
+                 "key_check_cold_s", "key_check_cached_s", "prepare_s")
+if (set(FIXTURE["select"]) != {"name", "export-select"}
+        or len(FIXTURE["select"]["name"]) != 1 or len(FIXTURE["select"]["export-select"]) != 8):
+    sys.exit("Incomplete licence SELECT reference")
 QUERY_DIGESTS = {q: sha256(text.encode()).digest() for q, text in FIXTURE["text"].items()}
-LICENCE_BAGS = {q: Counter(map(tuple, rows)) for q, rows in FIXTURE["select"].items()}
+LICENCE_BAGS = {q: Counter(map(tuple, FIXTURE["select"][q])) for q in ("name", "export-select")}
 LICENCE_GRAPH = frozenset(f"{s} {p} {o} ." for o, p, s in FIXTURE["select"]["export-select"])
+if len(LICENCE_GRAPH) != 8:
+    sys.exit("Incomplete licence graph reference")
 
 
 def check_query(query, text):
@@ -56,6 +94,34 @@ def check_query(query, text):
     key = "age" if query.startswith("age-") and query != "age-subject" else query
     if not isinstance(text, str) or sha256(text.encode()).digest() != QUERY_DIGESTS[key]:
         sys.exit(f"Unexpected query text for {query}")
+
+
+def check_policy(row, method, query):
+    policy = FIXTURE["policies"][query]
+    signature = FIXTURE["methods"][method]
+    for key in ("credentials", "issuers"):
+        if not positive(row.get(key)) or row[key] != policy[key]:
+            sys.exit(f"Unexpected {key} for {method}, {query}")
+    if "bounds" in row:
+        bounds = row["bounds"]
+        if (not isinstance(bounds, dict) or not positive(bounds.get("credentials"))
+                or bounds["credentials"] != row["credentials"]):
+            sys.exit(f"Unexpected credential bound for {method}, {query}")
+    if (row.get("set") != "routing" or row.get("method") != signature["method"]
+            or row.get("suite") != signature["suite"]):
+        sys.exit(f"Unexpected method or suite for {method}, {query}")
+    if row.get("variant") != policy["variant"] or row.get("question") != policy["question"]:
+        sys.exit(f"Unexpected routing policy for {method}, {query}")
+    # Only draft rows carry checks. Linkable age explicitly records no checks.
+    checks = policy.get("checks")
+    if method.startswith("exact-g16-linkable-"):
+        if query not in ("age", "join-absence", "payment-bag", "group-count"):
+            sys.exit(f"Unexpected linkable query {query}")
+        checks = []
+    if ("checks" in row) != (checks is not None) or row.get("checks") != checks:
+        sys.exit(f"Unexpected policy checks for {method}, {query}")
+    if row.get("fixture_sha256", FIXTURE_HASH) != FIXTURE_HASH:
+        sys.exit("Unexpected routing fixture digest")
 
 
 def check_measurement(row, method, query, parent=None):
@@ -142,7 +208,7 @@ def select_bag(query, result, draft):
                 sys.exit(f"Invalid SELECT row for {query}")
             values = tuple(row[names.index(n)] for n in columns)
         bag[values] += 1
-    if query in LICENCE_BAGS and bag != LICENCE_BAGS[query]:
+    if query in ("name", "export-select") and bag != LICENCE_BAGS[query]:
         sys.exit(f"Unexpected {query} bindings")
     # Match checked.rs even when the optional linkable rows are absent.
     if query == "payment-bag":
@@ -186,18 +252,23 @@ def check_record(row, expected, reps):
         if row.get("prover") != expected or row.get("api") != ("answers" if answers else "draft"):
             sys.exit(f"Unexpected exact prover or API for {query}")
         check_sizes(row, "key_bytes")
-        for key in ("setup_s", "key_generation_s", "key_validation_s",
-                    "key_check_cold_s", "key_check_cached_s", "prepare_s"):
+        for key in SETUP_SECONDS:
             if not duration(row.get(key)):
                 sys.exit(f"Missing or invalid {key} for {query}")
     if not isinstance(row.get("admitted"), bool):
         sys.exit(f"Missing or invalid admission decision for {method}, {query}")
     check_query(query, row.get("query_text"))
+    check_policy(row, method, query)
     if not row["admitted"]:
         if query == "age" and answers:
             sys.exit("Missing admitted age answer")
         reason = row.get("reason")
-        if not isinstance(reason, str) or not reason.strip() or "result" in row or "draft" in row:
+        # Exact setup is measured before admission, including on refusals.
+        measured = {"result", "draft", "unit", "result_kind", "reps", "issuer", "holder",
+                    "verifier", "evaluation", "token_sign", "constraints"}
+        setup = {"key_bytes", *SETUP_SECONDS} if exact else set()
+        if (not isinstance(reason, str) or not reason.strip() or measured.intersection(row)
+                or any(k.endswith(("_s", "_ms", "_bytes")) and k not in setup for k in row)):
             sys.exit(f"Invalid refusal for {method}, {query}")
         return None
     if not positive(row.get("reps")) or row["reps"] != reps:
@@ -256,11 +327,7 @@ def queries():
     return requested
 
 
-def results(step, expected):
-    build_id = os.environ.get("SPARQ_ROUTING_BUILD_ID")
-    if not build_id:
-        sys.exit("Missing routing build ID")
-    requested = queries()
+def results(stream, step, expected, build_id, requested):
     selected = LICENCE if step == "tee-native" else requested & LICENCE
     if step == "exact-g16":
         selected = requested
@@ -269,40 +336,85 @@ def results(step, expected):
     required = {(method, query) for method in methods for query in selected}
     tag = build_id.encode("ascii") + b" "
     seen = {}
+    rows = []
     reps = int(os.environ["CIRCUIT_REPS" if step == "circuit" else "REPS"])
-    for line in sys.stdin.buffer:
+    for line in stream:
         if not line.startswith(MARKER):
             continue
+        if not line.endswith(b"\n"):
+            sys.exit("Unterminated routing result")
         payload = line[len(MARKER):]
         if not payload.startswith(tag):
             sys.exit("Routing result came from another build")
-        raw = payload[len(tag):]
-        row = json.loads(raw)
+        row = strict_json(payload[len(tag):].decode("utf-8"))
         method, query = row.get("method_name"), row.get("query")
         if method not in METHODS[step] or query not in selected:
             sys.exit(f"Unexpected method or query for {step}: {method}, {query}")
         if (method, query) in seen:
             sys.exit(f"Duplicate result for {method}, {query}")
         seen[method, query] = check_record(row, expected, reps)
-        # The wrapper holds all rows until every step and the summary pass.
-        sys.stdout.buffer.write(MARKER + raw)
+        row["fixture_sha256"] = FIXTURE_HASH
+        rows.append(row)
     if missing := required - seen.keys():
         sys.exit(f"Missing routing results for {sorted(missing)}")
     check_links(seen)
+    return rows
+
+
+def encode(record):
+    return json.dumps(record, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("ascii")
+
+
+def run(prover, directory, fixture_hash, tee_path, tee_hash, answers_path, answers_hash):
+    # One checker owns the reference and the parsed rows until publication.
+    # Only the step name is written to disk, for the shell's error record.
+    directory = Path(directory)
+    progress = directory / "step"
+    build_id = os.environ.pop("SPARQ_ROUTING_BUILD_ID", None)
+    if not build_id:
+        sys.exit("Missing routing build ID")
+    if fixture_hash != FIXTURE_HASH:
+        sys.exit("Routing fixture changed during build")
+    requested = queries()
+    reps, circuit_reps = os.environ["REPS"], os.environ["CIRCUIT_REPS"]
+    skip = os.environ.get("SKIP_CIRCUIT") == "1"
+    rows = []
+
+    def measure(step, name, source, digest, *args):
+        progress.write_text(step)
+        binary = directory / name
+        for path in (binary, Path(source)):
+            if sha256(path.read_bytes()).hexdigest() != digest:
+                sys.exit(f"Routing driver changed during the run: {path}")
+        env = dict(os.environ, SPARQ_ROUTING_FRAMED="1")
+        if step == "exact-g16":
+            env["EXACT_PROVER"] = prover
+        output = subprocess.check_output([binary, reps, *args], env=env)
+        rows.extend(results(io.BytesIO(output), step, prover, build_id, requested))
+
+    measure("tee-native", "measure_routing_native", tee_path, tee_hash)
+    measure("disclosure-zkrdf", "measure_routing", answers_path, answers_hash, "full,ecdsa-sd,bbs,zkrdf")
+    measure("exact-g16", "measure_routing", answers_path, answers_hash, "exact-g16")
+    if not skip:
+        progress.write_text("circuit-tools")
+        for tool in ("nargo", "bb"):
+            subprocess.run([tool, "--version"], stdout=sys.stderr, check=True)
+        measure("circuit", "measure_routing", answers_path, answers_hash, "circuit", circuit_reps)
+
+    progress.write_text("summary")
+    # A checkout change cannot mix references. Also refuse to label such a run
+    # successful, even if both versions would have accepted every answer.
+    if sha256(FIXTURE_PATH.read_bytes()).hexdigest() != FIXTURE_HASH:
+        sys.exit("Routing fixture changed during the run")
+    done = dict(status="ok", reps=repetitions(rows, False, int(reps)),
+                circuit_reps=repetitions(rows, True, int(circuit_reps)),
+                routing_queries=sorted(requested), skip_circuit=skip, fixture_sha256=FIXTURE_HASH)
+    output = b"".join(MARKER + encode(row) + b"\n" for row in rows)
+    output += b"SPARQ-BENCH-DONE " + encode(done) + b"\n"
+    progress.write_text("publish")
+    sys.stdout.buffer.write(output)
+    sys.stdout.buffer.flush()
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "artifact":
-        executable(*sys.argv[2:])
-    elif sys.argv[1] == "done":
-        rows = [json.loads(line[len(MARKER):]) for line in sys.stdin.buffer]
-        # All steps must have used the same reference, even across a fixture edit.
-        for row in rows:
-            check_query(row["query"], row.get("query_text"))
-        print(json.dumps(dict(status="ok", reps=repetitions(rows, False, int(os.environ["REPS"])),
-                              circuit_reps=repetitions(rows, True, int(os.environ["CIRCUIT_REPS"])),
-                              routing_queries=sorted(queries()),
-                              skip_circuit=os.environ.get("SKIP_CIRCUIT") == "1"),
-                         separators=(",", ":")))
-    else:
-        results(*sys.argv[1:])
+    run(*sys.argv[1:])

@@ -1,9 +1,11 @@
 """Exercise the routing wrapper with replaceable Cargo artifacts."""
 from copy import deepcopy
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,7 +13,9 @@ import unittest
 
 
 WRAPPER = Path(__file__).resolve().parents[2] / "proof-methods/bench-routing.sh"
-FIXTURE = json.loads(WRAPPER.with_name("routing-fixtures.json").read_text())
+REFERENCE = WRAPPER.with_name("routing-fixtures.json")
+FIXTURE = json.loads(REFERENCE.read_bytes())
+FIXTURE_HASH = sha256(REFERENCE.read_bytes()).hexdigest()
 RESULT = "SPARQ-BENCH-RESULT "
 DONE = "SPARQ-BENCH-DONE "
 
@@ -54,11 +58,14 @@ if mode == "duplicate":
     print(json.dumps(event))
 if mode == "failed":
     sys.exit(1)
+if mode == "fixture-build":
+    (root / "changed").replace(root / "proof-methods/routing-fixtures.json")
 '''
 
 ANSWERS = r'''#!/usr/bin/env bash
 set -eu
 [[ $SPARQ_ROUTING_FRAMED == 1 ]]
+[[ ! -v SPARQ_ROUTING_BUILD_ID ]]
 if [[ $2 == exact-g16 ]]; then
   echo "${EXACT_PROVER-unset}" > "$TMPDIR/selection"
   echo "$0" > "$TMPDIR/executable"
@@ -70,7 +77,12 @@ if [[ $2 == exact-g16 ]]; then
   exit "$STATUS"
 fi
 if [[ $2 == circuit ]]; then
+  if [[ $ARTIFACT == unterminated ]]; then
+    printf 'SPARQ-BENCH-RESULT @ID@ %s' "$(<"$TMPDIR/circuit")"
+    exit 0
+  fi
   while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMPDIR/circuit"
+  if [[ $ARTIFACT == fixture-end ]]; then mv "$TMPDIR/changed" "$TMPDIR/proof-methods/routing-fixtures.json"; fi
   exit 0
 fi
 while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMPDIR/disclosure-zkrdf"
@@ -115,6 +127,13 @@ def query_text(query):
     return FIXTURE["text"][query if query in FIXTURE["text"] else "age"]
 
 
+def metadata(method, query):
+    fields = dict(FIXTURE["policies"][query], **FIXTURE["methods"].get(method, {}))
+    if method.startswith("exact-g16-linkable-") and query == "age":
+        fields["checks"] = []
+    return dict(set="routing", method_name=method, query=query, query_text=query_text(query), **fields)
+
+
 def result(query):
     if query == "payment-bag":
         return select(["v"], [{"v": literal(v, "decimal")} for v in ("1250.00", "1250.00", "1310.50")])
@@ -139,11 +158,9 @@ def comparisons(methods, queries, reps=1):
             if ((method == "full" and q == "export-construct")
                     or (method in ("ecdsa-sd", "bbs", "zkrdf")
                         and q in ("export-select", "export-construct", "name"))):
-                rows.append(dict(method_name=method, query=q, query_text=query_text(q),
-                                 admitted=False, reason="Refused"))
+                rows.append(dict(metadata(method, q), admitted=False, reason="Refused"))
                 continue
-            row = dict(method_name=method, query=q, query_text=query_text(q),
-                       admitted=True, reps=reps, unit="milliseconds",
+            row = dict(metadata(method, q), admitted=True, reps=reps, unit="milliseconds",
                        result=result(q), **measurement())
             if method == "tee-native":
                 row.update(evaluation=summary(), token_sign=summary(), attestation_bytes=1)
@@ -157,8 +174,8 @@ def comparisons(methods, queries, reps=1):
 
 
 def draft(label, query, method="exact-g16", reps=1):
-    return dict(method_name=method, query=query, api="draft", prover=label, admitted=True,
-                query_text=query_text(query), unit="milliseconds", result_kind="exact",
+    return dict(metadata(method, query), api="draft", prover=label, admitted=True,
+                unit="milliseconds", result_kind="exact",
                 result=result(query), reps=reps, issuer=summary(), proof_bytes=1,
                 **setup(), **measurement())
 
@@ -168,8 +185,8 @@ def payment(label):
 
 
 def refusal(label, query):
-    return dict(method_name="exact-g16", query=query, api="answers", admitted=False,
-                query_text=query_text(query), prover=label, reason="Refused", **setup())
+    return dict(metadata("exact-g16", query), api="answers", admitted=False,
+                prover=label, reason="Refused", **setup())
 
 
 def complete(label, reps=1):
@@ -183,7 +200,7 @@ def complete(label, reps=1):
 class RoutingWrapper(unittest.TestCase):
     def invoke(self, backend, rows, *, swap="", status=0, failure=None, artifact="",
                tee=None, disclosure=None, circuit=None, queries="age",
-               reps=1, circuit_reps=1):
+               reps=1, circuit_reps=1, raw=None, diagnostic=None, sink=None):
         requested = {q.strip() for q in queries.split(",")} if queries else set(LICENCE + DRAFT)
         selected = [q for q in LICENCE if q in requested]
         streams = {
@@ -195,6 +212,20 @@ class RoutingWrapper(unittest.TestCase):
             streams["circuit"] = circuit
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            wrapper = WRAPPER
+            if artifact.startswith("fixture-"):
+                # Change a private copy only. The working fixture stays untouched.
+                wrapper = root / "proof-methods" / WRAPPER.name
+                wrapper.parent.mkdir()
+                shutil.copy(WRAPPER, wrapper)
+                shutil.copy(WRAPPER.with_name("check_routing.py"), wrapper.parent)
+                initial = deepcopy(FIXTURE)
+                if artifact == "fixture-missing":
+                    del initial["select"]["name"]
+                if artifact == "fixture-between":
+                    initial["select"]["name"] = [['"Alex Old"']]
+                (wrapper.parent / REFERENCE.name).write_text(json.dumps(initial))
+                (root / "changed").write_bytes(REFERENCE.read_bytes())
             for name, code in (("cargo", CARGO), ("nargo", "#!/bin/sh\nexit 0\n"),
                                ("bb", "#!/bin/sh\nexit 0\n")):
                 (root / name).write_text(code)
@@ -202,26 +233,29 @@ class RoutingWrapper(unittest.TestCase):
             (root / "measure_routing_native").write_text(r"""#!/usr/bin/env bash
 set -eu
 [[ $SPARQ_ROUTING_FRAMED == 1 ]]
+[[ ! -v SPARQ_ROUTING_BUILD_ID ]]
 while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMPDIR/tee-native"
+if [[ $ARTIFACT == fixture-between ]]; then mv "$TMPDIR/changed" "$TMPDIR/proof-methods/routing-fixtures.json"; fi
 """)
             (root / "measure_routing").write_text(ANSWERS)
             (root / "replacement").write_text(ANSWERS.replace("@ID@", "other"))
             (root / "replacement").chmod(0o755)
             for step, records in streams.items():
                 (root / step).write_text("".join(json.dumps(r) + "\n" for r in records))
+            if raw is not None:
+                (root / "exact-g16").write_text(raw + "\n")
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
                        TMPDIR=tmp, CARGO_TARGET_DIR=str(root / "target"),
                        CARGO_BUILD_TARGET="x86_64-unknown-linux-gnu", ARTIFACT=artifact,
                        SKIP_CIRCUIT="1" if circuit is None else "0",
                        SWAP=swap, STATUS=str(status))
             if failure == "summary":
-                # Observe the argument count without recording the build ID.
-                # Fail only the final summary, after every real row check.
+                # Observe the single checker without recording the build ID.
                 env["TEST_PYTHON"] = sys.executable
                 (root / "python3").write_text(r"""#!/usr/bin/env bash
 set -eu
 if [[ $1 == */check_routing.py && $2 != artifact ]]; then
-  if [[ $2 == done ]]; then exit 1; fi
+  [[ -n $SPARQ_ROUTING_BUILD_ID && $* != *"$SPARQ_ROUTING_BUILD_ID"* ]]
   echo "$2 $# ${SPARQ_ROUTING_BUILD_ID:+set}" >> "$TMPDIR/checks"
 fi
 exec "$TEST_PYTHON" "$@"
@@ -234,8 +268,13 @@ exec "$TEST_PYTHON" "$@"
             env.pop("EXACT_PROVER", None)
             if backend is not None:
                 env["EXACT_PROVER"] = backend
-            p = subprocess.run([WRAPPER, str(reps), str(circuit_reps)], env=env, capture_output=True,
-                               text=True, timeout=30)
+            p = subprocess.run([wrapper, str(reps), str(circuit_reps)], env=env,
+                               stdout=sink or subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+            if sink is not None:
+                self.assertNotEqual(p.returncode, 0)
+                self.assertTrue((root / "selection").exists())
+                self.assertEqual(list(root.rglob(".routing.*")), [])
+                return
             self.assertEqual(p.returncode, 1 if failure else 0, (p.stdout, p.stderr))
             builds = [json.loads(line) for line in (root / "builds").read_text().splitlines()]
             self.assertEqual("--no-default-features" in builds[1], backend == "arkworks")
@@ -250,7 +289,7 @@ exec "$TEST_PYTHON" "$@"
                 self.assertEqual((done["reps"], done["circuit_reps"]), (reps, circuit_reps))
             self.assertEqual(list(root.rglob(".routing.*")), [])
             selection = root / "selection"
-            if swap or failure in ("build-answers", "tee-native", "disclosure-zkrdf"):
+            if swap or failure in ("fixture", "build-answers", "tee-native", "disclosure-zkrdf"):
                 self.assertFalse(selection.exists())
             else:
                 self.assertEqual(selection.read_text().strip(), backend or "portable")
@@ -262,17 +301,24 @@ exec "$TEST_PYTHON" "$@"
                 self.assertIn("another build", Path(done["log"]).read_text())
             if failure == "summary":
                 self.assertEqual((root / "checks").read_text().splitlines(),
-                                 [f"{step} 3 set" for step in streams])
+                                 [f"{backend or 'portable'} 8 set"])
+            if diagnostic:
+                self.assertIn(diagnostic, Path(done["log"]).read_text())
             if failure:
                 self.assertEqual(lines[:-1], [])
             else:
-                self.assertEqual(lines[:-1], [RESULT + json.dumps(row)
-                                              for records in streams.values() for row in records])
+                self.assertEqual(done["fixture_sha256"], FIXTURE_HASH)
+                self.assertTrue(p.stdout.endswith("\n"))
+                self.assertEqual(lines[:-1], [
+                    RESULT + json.dumps(dict(row, fixture_sha256=FIXTURE_HASH),
+                                        sort_keys=True, separators=(",", ":"))
+                    for records in streams.values() for row in records
+                ])
 
     @staticmethod
     def answer(label, reps=1):
-        return dict(query="age", method_name="exact-g16", api="answers", admitted=True,
-                    query_text=query_text("age"), unit="milliseconds", result_kind="exact",
+        return dict(metadata("exact-g16", "age"), api="answers", admitted=True,
+                    unit="milliseconds", result_kind="exact",
                     prover=label, result={"Ask": True}, issuer=summary(), reps=reps,
                     proving_ms=summary(), **setup(), **measurement(),
                     draft=dict(api="draft", prover=label, result={"Ask": True}, proof_bytes=1,
@@ -314,7 +360,7 @@ exec "$TEST_PYTHON" "$@"
         for label in ("portable", "arkworks"):
             age = [self.answer(label)]
             disclosure = comparisons(DISCLOSURE, ["age"])
-            bbs = dict(method_name="bbs", query="age", query_text=query_text("age"))
+            bbs = metadata("bbs", "age")
             refused = dict(bbs, admitted=False, reason="Refused")
             disclosure[2] = refused
             self.invoke(label, age, disclosure=disclosure)
@@ -346,7 +392,7 @@ exec "$TEST_PYTHON" "$@"
 
     def test_adapter_and_draft_select_agree_as_typed_bags(self):
         row = self.answer("portable")
-        row.update(query="name", query_text=query_text("name"), result=result("name"))
+        row.update(metadata("exact-g16", "name"), result=result("name"))
         cells = [{"name": dict(type="literal", value="Alex Example")}]
         row["draft"]["result"] = select(["name"], cells)
         linked = draft("portable", "name", "exact-g16-linkable-ed25519")
@@ -418,16 +464,104 @@ exec "$TEST_PYTHON" "$@"
         row["draft"]["query_text"] = "ASK {}"
         self.invoke(None, [row], failure="exact-g16")
 
-    def test_summary_rechecks_query_text_across_staged_steps(self):
-        rows = [self.answer("portable"), *comparisons(["circuit"], ["age"])]
-        rows[1]["query_text"] = "ASK {}"
-        proc = subprocess.run([sys.executable, WRAPPER.with_name("check_routing.py"), "done"],
-                              env=dict(os.environ, REPS="1", CIRCUIT_REPS="1", ROUTING_QUERIES="age"),
-                              input="".join(RESULT + json.dumps(row) + "\n" for row in rows),
-                              text=True, capture_output=True, timeout=30)
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("query text", proc.stderr)
-        self.assertEqual(proc.stdout, "")
+    def test_one_complete_reference_across_build_and_steps(self):
+        self.invoke(None, [], artifact="fixture-build", failure="fixture",
+                    diagnostic="fixture changed during build")
+        self.invoke(None, [], artifact="fixture-missing", failure="fixture",
+                    diagnostic="Incomplete licence SELECT")
+        tee = comparisons(["tee-native"], LICENCE)
+        tee[-1]["result"]["Select"]["rows"] = [['"Alex Old"']]
+        self.invoke(None, [refusal("portable", "name")], queries="name", tee=tee,
+                    artifact="fixture-between", failure="disclosure-zkrdf",
+                    diagnostic="Unexpected name bindings")
+
+    def test_policy_and_suite_swaps_cannot_relabel_measurements(self):
+        for label in ("portable", "arkworks"):
+            rows = complete(label)
+            trust, multiple = (next(r for r in rows if r["query"] == q)
+                               for q in ("age-trust", "age-multiple"))
+            trust["query"], multiple["query"] = multiple["query"], trust["query"]
+            self.invoke(label, rows, queries=None, failure="exact-g16", diagnostic="credentials")
+            rows = complete(label)
+            ed, ml = rows[:2]
+            ed["method_name"], ml["method_name"] = ml["method_name"], ed["method_name"]
+            self.invoke(label, rows, queries=None, failure="exact-g16", diagnostic="suite")
+
+    def test_every_policy_field_is_checked(self):
+        check = runpy.run_path(str(WRAPPER.with_name("check_routing.py")))["check_record"]
+        rows = comparisons(["tee-native", *DISCLOSURE, "circuit"], LICENCE) + complete("portable")
+        for row in rows:
+            check(row, "portable", 1)
+            for key in ("set", "method", "suite", "variant", "question", "credentials", "issuers",
+                        "checks", "fixture_sha256"):
+                with self.subTest(query=row["query"], method=row["method_name"], key=key):
+                    if key in row:
+                        with self.assertRaises(SystemExit):
+                            check({k: v for k, v in row.items() if k != key}, "portable", 1)
+                    for invalid in (None, True, 1.0, ["wrong"]):
+                        with self.assertRaises(SystemExit):
+                            check(dict(row, **{key: invalid}), "portable", 1)
+        for bounds in (None, {}, {"credentials": True}, {"credentials": 4}):
+            with self.assertRaises(SystemExit):
+                check(dict(self.answer("portable"), bounds=bounds), "portable", 1)
+
+    def test_strict_json_and_line_framing(self):
+        row = self.answer("portable")
+        text = json.dumps(row)
+        self.invoke(None, [row], raw=json.dumps(row, separators=(",", ":")))
+        for prefix in ('"result_kind":"contained",', '"unit":"seconds",',
+                       '"other":{"x":1,"\\u0078":2},'):
+            self.invoke(None, [row], raw="{" + prefix + text[1:], failure="exact-g16",
+                        diagnostic="Duplicate JSON key")
+        for invalid in ("NaN", "Infinity", "-Infinity", "1e999", "-1e9999"):
+            self.invoke(None, [row], raw='{"other":[' + invalid + '],' + text[1:],
+                        failure="exact-g16", diagnostic="Nonfinite JSON")
+        self.invoke(None, [row], circuit=comparisons(["circuit"], ["age"]),
+                    artifact="unterminated", failure="circuit", diagnostic="Unterminated")
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "needs a failing output device")
+    def test_publish_failure_is_not_success(self):
+        with open("/dev/full", "wb") as sink:
+            self.invoke(None, [self.answer("portable")], sink=sink)
+
+    def test_unordered_select_graph_and_draft_term_shapes(self):
+        check = runpy.run_path(str(WRAPPER.with_name("check_routing.py")))["check_record"]
+        name, export = comparisons(["tee-native"], ["name", "export-construct"])
+        name["result"]["Select"]["order"] = "Bag"
+        check(name, "portable", 1)
+        for key, value in (("order", "Ordered"), ("extra", 1)):
+            wrong = deepcopy(name)
+            wrong["result"]["Select"][key] = value
+            with self.assertRaisesRegex(SystemExit, "unordered SELECT"):
+                check(wrong, "portable", 1)
+        export["result"]["Graph"]["nquads"] = ""
+        with self.assertRaisesRegex(SystemExit, "CONSTRUCT"):
+            check(export, "portable", 1)
+        row = self.answer("portable")
+        row.update(metadata("exact-g16", "name"), result=result("name"))
+        for term in ({"type": "literal", "value": "Alex Example", "xml:lang": "en"},
+                     {"type": "bnode", "value": "Alex Example"}):
+            row["draft"]["result"] = select(["name"], [{"name": term}])
+            with self.assertRaisesRegex(SystemExit, "Unexpected routing term"):
+                check(row, "portable", 1)
+
+    def test_refusals_carry_no_result_measurements(self):
+        check = runpy.run_path(str(WRAPPER.with_name("check_routing.py")))["check_record"]
+        bbs = comparisons(["bbs"], ["name"])[0]
+        for row in (bbs, refusal("portable", "flag")):
+            self.assertIsNone(check(row, "portable", 1))
+            for key in ("unit", "result_kind", "reps", "holder", "verifier", "issuer",
+                        "evaluation", "token_sign", "proving_ms", "presentation_bytes",
+                        "proof_bytes", "attestation_bytes", "constraints", "other_s", "elapsed_ms"):
+                with self.assertRaisesRegex(SystemExit, "Invalid refusal"):
+                    check(dict(row, **{key: None}), "portable", 1)
+        with self.assertRaisesRegex(SystemExit, "Invalid refusal"):
+            check(dict(bbs, prepare_s=1), "portable", 1)
+
+    def test_linkable_rows_have_no_policy_checks(self):
+        linked = draft("portable", "age-trust", "exact-g16-linkable-ed25519")
+        self.invoke(None, [draft("portable", "age-trust"), linked], queries="age-trust",
+                    failure="exact-g16", diagnostic="Unexpected linkable query")
 
     def test_guarantee_matches_each_method(self):
         disclosure = comparisons(DISCLOSURE, ["age"])
@@ -593,7 +727,7 @@ exec "$TEST_PYTHON" "$@"
 
     def test_checker_uses_environment_and_summary_failure_withholds_all_rows(self):
         self.invoke(None, [self.answer("portable")], circuit=comparisons(["circuit"], ["age"]),
-                    failure="summary")
+                    failure="summary", artifact="fixture-end", diagnostic="fixture changed during the run")
 
 
 if __name__ == "__main__":
