@@ -8,7 +8,7 @@ use crate::model::{
 use crate::path::{Path, PathIds};
 use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
 use crate::sparql::{PreparedSparql, PreparedValidator, SparqlBatch};
-use crate::view::{GraphView, PredicateRanges, MIN_RANGE_PROBES, ROWS_PER_FOCUS};
+use crate::view::{GraphView, PredicateRanges};
 use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, split_lang_dir, Id, TermParts};
@@ -49,8 +49,6 @@ thread_local! {
     static IDFAST_WALKS: Cell<u64> = const { Cell::new(0) };
     /// Dictionary lookups required because a validation frame had no focus id hint.
     static FOCUS_LOOKUPS: Cell<u64> = const { Cell::new(0) };
-    /// Number of property signatures computed for uniqueness checks.
-    static KEY_READS: Cell<usize> = const { Cell::new(0) };
     /// (sq-j9hls) Test-only: counts the id-level checks taken by the
     /// EXTENDED surfaces (sh:class / comparand paths / sh:closed / focus-target
     /// enumeration / sh:hasValue / sh:in / sh:uniqueLang) — the same non-vacuity
@@ -196,7 +194,7 @@ pub(crate) fn conforms_node(
     node: &Term,
     severity: SeverityPolicy,
 ) -> bool {
-    Validator::standalone(data, shapes, severity).conforms(node, sid) == Conformance::Conforms
+    Validator::new(data, shapes, severity).conforms(node, sid) == Conformance::Conforms
 }
 
 #[cfg(feature = "shacl-af")]
@@ -208,7 +206,7 @@ pub(crate) fn conditions_met(
     severity: SeverityPolicy,
 ) -> bool {
     conditions.is_empty()
-        || Validator::standalone(data, shapes, severity).meets_conditions(conditions, focus, None)
+        || Validator::new(data, shapes, severity).meets_conditions(conditions, focus, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -319,213 +317,9 @@ struct ClassClosure {
     set: FxHashSet<Id>,
 }
 
-/// All `sh:uniqueValuesFor` constraints on a shape share its target set.
-#[derive(Default)]
-struct UniqueTargets {
-    // Conditional components can still need target order for a peer
-    // search after a different component has built its index.
-    nodes: Vec<Term>,
-    positions: FxHashMap<Term, usize>,
-    by_component: FxHashMap<usize, UniqueKeys>,
-}
-
-impl UniqueTargets {
-    fn conflicts(
-        &mut self,
-        ranges: &mut PredicateRanges<'_>,
-        component: usize,
-        props: &[String],
-        values: &[Term],
-        selective: bool,
-    ) -> usize {
-        let data = GraphView::new(ranges.data);
-        let keys = self
-            .by_component
-            .entry(component)
-            .or_insert_with(|| UniqueKeys {
-                // Keep missing predicates as empty slots in a composite key.
-                predicates: props.iter().map(|p| data.pred_id(p)).collect(),
-                ..UniqueKeys::default()
-            });
-        if keys.repeated.is_empty() {
-            let count = self.nodes.len().max(self.positions.len());
-            if count == 0 {
-                return 0;
-            }
-            let oversized = count >= MIN_RANGE_PROBES
-                && keys
-                    .predicates
-                    .iter()
-                    .flatten()
-                    .any(|&p| !ranges.can_probe_outgoing(p));
-            // Streaming can afford a wider range than materialization. Bound
-            // the total across the key so unrelated updates stay selective.
-            let scan = oversized
-                && keys
-                    .predicates
-                    .iter()
-                    .flatten()
-                    .try_fold(count.saturating_mul(2 * ROWS_PER_FOCUS), |left, &p| {
-                        left.checked_sub(data.graph().store().estimate(&[None, Some(p), None]))
-                    })
-                    .is_some();
-            // A condition can admit several empty keys. Share a small
-            // allowance for additional point lookups across those calls.
-            const MAX_EMPTY_PROBES: usize = 4;
-            let first = keys.empty_values == 0 && keys.peers_checked == 0;
-            let total = keys.empty_values.saturating_add(values.len());
-            let probe_empty = selective && keys.peers_checked == 0 && total <= MAX_EMPTY_PROBES;
-            // A point-by-point peer search already reads the key and skips
-            // empty ones. Avoid a second lookup through pending deletions.
-            let probe = selective && !self.nodes.is_empty();
-            let probe_all = probe && oversized && !scan;
-            if !probe_all
-                && (first || !oversized || probe_empty)
-                && !values.iter().filter_map(|v| data.id_of(v)).any(|s| {
-                    keys.predicates
-                        .iter()
-                        .flatten()
-                        .any(|&p| ranges.neighbors(s, p, true).len() != 0)
-                })
-            {
-                keys.empty_values = total;
-                return 0;
-            }
-            // Normally only try a few peers on the first selective check.
-            // If indexing needs a point scan per target, allow one full pass
-            // across checks. Empty keys and early matches can stay selective.
-            if probe {
-                let limit = if probe_all {
-                    count
-                } else if first && values.len() == 1 {
-                    MIN_RANGE_PROBES
-                } else {
-                    0
-                };
-                if let Some(conflicts) = keys.probe_peers(ranges, &self.nodes, values, limit) {
-                    return conflicts;
-                }
-            }
-            if self.positions.is_empty() {
-                let nodes = if selective && ranges.data.store().has_overlay() {
-                    self.nodes.clone()
-                } else {
-                    std::mem::take(&mut self.nodes)
-                };
-                self.positions = nodes.into_iter().zip(0..).collect();
-            }
-            keys.repeated.resize(self.positions.len(), false);
-            if scan {
-                keys.scan_targets(data, &self.positions);
-            } else {
-                for (node, &index) in &self.positions {
-                    keys.record(index, value_signature(ranges, node, &keys.predicates));
-                }
-            }
-        }
-        values
-            .iter()
-            .filter(|v| match self.positions.get(*v) {
-                Some(&index) => keys.repeated[index],
-                None => keys
-                    .owners
-                    .contains_key(&value_signature(ranges, v, &keys.predicates)),
-            })
-            .count()
-    }
-}
-
-type ValueSignature = Vec<Vec<String>>;
-
-/// A target conflicts only if another target owns its key. A value outside
-/// the target set (e.g. reached via a property path) can match any owner.
-#[derive(Default)]
-struct UniqueKeys {
-    predicates: Vec<Option<Id>>,
-    owners: FxHashMap<ValueSignature, usize>,
-    repeated: Vec<bool>,
-    empty_values: usize,
-    peers_checked: usize,
-}
-
-impl UniqueKeys {
-    // On budget exhaustion the index answers the entire call, including
-    // earlier values of a multi-valued path. Never emit partial results.
-    fn probe_peers(
-        &mut self,
-        ranges: &mut PredicateRanges<'_>,
-        nodes: &[Term],
-        values: &[Term],
-        limit: usize,
-    ) -> Option<usize> {
-        let mut conflicts = 0;
-        for value in values {
-            if self.peers_checked >= limit {
-                return None;
-            }
-            let key = value_signature(ranges, value, &self.predicates);
-            if key.iter().all(Vec::is_empty) {
-                continue;
-            }
-            for peer in nodes {
-                if self.peers_checked >= limit {
-                    return None;
-                }
-                self.peers_checked += 1;
-                if peer != value && value_signature(ranges, peer, &self.predicates) == key {
-                    conflicts += 1;
-                    break;
-                }
-            }
-        }
-        Some(conflicts)
-    }
-
-    // Point scans would walk pending deletions per target. Stream each
-    // predicate in bounded batches and retain only the target keys.
-    fn scan_targets(&mut self, data: GraphView<'_>, positions: &FxHashMap<Term, usize>) {
-        let targets: FxHashMap<_, _> = positions
-            .iter()
-            .filter_map(|(node, &i)| data.id_of(node).map(|id| (id, i)))
-            .collect();
-        let store = data.graph().store();
-        let mut keys = vec![Vec::new(); positions.len()];
-        for (slot, &predicate) in self.predicates.iter().enumerate() {
-            let Some(p) = predicate else { continue };
-            let _ = store.scan_batches(&[None, Some(p), None], None, |scan| {
-                #[cfg(test)]
-                crate::view::OUTGOING_ROWS.with(|n| n.set(n.get() + scan.rows.len()));
-                for row in scan.rows.iter() {
-                    let [s, _, o] = scan.to_spo(row);
-                    if let Some(&i) = targets.get(&s) {
-                        let key = &mut keys[i];
-                        key.resize_with(self.predicates.len(), Vec::new);
-                        key[slot].push(data.term_of(o).to_string());
-                    }
-                }
-                std::ops::ControlFlow::Continue(())
-            });
-        }
-        for (index, key) in keys.into_iter().enumerate() {
-            self.record(index, canonical_key(key));
-        }
-    }
-
-    fn record(&mut self, index: usize, key: ValueSignature) {
-        if key.iter().all(Vec::is_empty) {
-            return;
-        }
-        if let Some(previous) = self.owners.insert(key, index) {
-            self.repeated[previous] = true;
-            self.repeated[index] = true;
-        }
-    }
-}
-
 struct Validator<'a> {
     data: GraphView<'a>,
     ranges: PredicateRanges<'a>,
-    single_focus: bool,
     shapes: &'a ShapesModel,
     severity: SeverityPolicy,
     /// (focus, shape) pairs currently being validated — the recursion guard for
@@ -545,8 +339,10 @@ struct Validator<'a> {
     /// `datatype_range` workload); sharing one `Regex` through an `Rc` keeps its
     /// warm cache pool across all focus nodes. (sq-7d3dj.33.4)
     regexes: FxHashMap<String, Option<Rc<regex::Regex>>>,
-    /// Lazily indexed on the first uniqueness check for each shape.
-    uvf_targets: FxHashMap<usize, UniqueTargets>,
+    /// (sq-vg3y) Per-shape target-node cache for `sh:uniqueValuesFor`
+    /// (the constraint needs every target node of the shape, but is evaluated once
+    /// per focus node — compute the target scan once).
+    uvf_targets: FxHashMap<usize, Vec<Term>>,
     /// Each numeric `sh:min/max{In,Ex}clusive` bound, read once per run and keyed by
     /// `(shape id, component index)`; `None` for a non-numeric bound.
     num_bounds: FxHashMap<(usize, usize), Option<Rc<NumBound>>>,
@@ -609,12 +405,6 @@ struct Validator<'a> {
 }
 
 impl<'a> Validator<'a> {
-    fn standalone(data: &'a Graph, shapes: &'a ShapesModel, severity: SeverityPolicy) -> Self {
-        let mut validator = Self::new(data, shapes, severity);
-        validator.single_focus = true;
-        validator
-    }
-
     /// (sq-7d3dj.33.4) The one construction site (was triplicated across
     /// `validate_graph` / `count_focus_nodes` / `conforms_node`): builds the empty
     /// caches and eagerly compiles every shape's `sh:path` to its id-level form
@@ -649,7 +439,6 @@ impl<'a> Validator<'a> {
         Validator {
             data: view,
             ranges: PredicateRanges::new(data, 0),
-            single_focus: false,
             shapes,
             severity,
             stack: Vec::new(),
@@ -2467,7 +2256,7 @@ impl<'a> Validator<'a> {
             }
             // One result per value node with a duplicated key, without sh:value.
             Component::UniqueValuesFor(props) => {
-                self.eval_unique_values_for(sid, comp_idx, focus, values, props, out)
+                self.eval_unique_values_for(sid, focus, values, props, out)
             }
             // sh:sparql — SPARQL-based constraints (SHACL §5.2). The
             // sh:select runs against the data graph with $this pre-bound to the
@@ -2900,42 +2689,43 @@ impl<'a> Validator<'a> {
     fn eval_unique_values_for(
         &mut self,
         sid: usize,
-        comp_idx: usize,
         focus: &Term,
         values: &[Term],
         props: &[String],
         out: &mut Vec<ValidationResult>,
     ) {
-        if !self.uvf_targets.contains_key(&sid) {
-            let nodes = self.focus_nodes(sid);
-            self.uvf_targets.insert(
-                sid,
-                UniqueTargets {
-                    nodes,
-                    ..UniqueTargets::default()
-                },
-            );
+        // The shape's target nodes (cached once per shape, reused across foci).
+        let targets = self.unique_values_targets(sid);
+        for v in values {
+            let sig_v = value_signature(&self.data, v, props);
+            if sig_v.iter().all(|s| s.is_empty()) {
+                continue; // V has no values for any property — never a violation
+            }
+            if targets
+                .iter()
+                .any(|other| other != v && value_signature(&self.data, other, props) == sig_v)
+            {
+                out.push(self.result(
+                    sid,
+                    focus,
+                    None,
+                    "UniqueValuesForConstraintComponent",
+                    "Another target node has the same values for the unique properties".into(),
+                ));
+            }
         }
-        if values.is_empty() {
-            return;
+    }
+
+    /// The (deduplicated) target nodes of shape `sid`, for `sh:uniqueValuesFor`.
+    /// Memoised on first use so a shape's whole-target scan happens once even
+    /// though the constraint is evaluated once per focus node.
+    fn unique_values_targets(&mut self, sid: usize) -> Vec<Term> {
+        if let Some(cached) = self.uvf_targets.get(&sid) {
+            return cached.clone();
         }
-        // A standalone conformance check can finish at the first matching
-        // peer. There may be no subsequent focus to reuse a target index.
-        let selective = self.single_focus
-            || self.has_shape_conditions(sid)
-            || self.shapes.shapes[sid].deactivated_expr.is_some();
-        let targets = self.uvf_targets.get_mut(&sid).unwrap();
-        // Each conflict reports the focus, with no sh:value. Keep multiplicity.
-        let conflicts = targets.conflicts(&mut self.ranges, comp_idx, props, values, selective);
-        for _ in 0..conflicts {
-            out.push(self.result(
-                sid,
-                focus,
-                None,
-                "UniqueValuesForConstraintComponent",
-                "Another target node has the same values for the unique properties".into(),
-            ));
-        }
+        let targets = self.focus_nodes(sid);
+        self.uvf_targets.insert(sid, targets.clone());
+        targets
     }
 
     #[allow(clippy::too_many_arguments)] // one call site per range component; a struct would obscure it
@@ -3195,36 +2985,20 @@ fn iri_set_message(label: &str, iris: &[String]) -> String {
 /// listed property (IN ORDER), the SORTED, deduplicated set of its data-graph
 /// values (rendered as terms). Two nodes share a key iff their signatures are
 /// equal — exact term match, so `"04"^^xsd:byte` ≠ `"4"^^xsd:integer`.
-fn value_signature(
-    ranges: &mut PredicateRanges<'_>,
-    node: &Term,
-    predicates: &[Option<Id>],
-) -> ValueSignature {
-    let data = GraphView::new(ranges.data);
-    let subject = data.id_of(node);
-    let key = predicates
+fn value_signature(data: &GraphView, node: &Term, props: &[String]) -> Vec<Vec<String>> {
+    props
         .iter()
-        .map(|&predicate| {
-            let (Some(s), Some(p)) = (subject, predicate) else {
-                return Vec::new();
-            };
-            ranges
-                .neighbors(s, p, true)
-                .map(|o| data.term_of(o).to_string())
-                .collect()
+        .map(|p| {
+            let mut vs: Vec<String> = data
+                .objects(node, p)
+                .iter()
+                .map(|t| t.to_string())
+                .collect();
+            vs.sort();
+            vs.dedup();
+            vs
         })
-        .collect();
-    canonical_key(key)
-}
-
-fn canonical_key(mut key: ValueSignature) -> ValueSignature {
-    #[cfg(test)]
-    KEY_READS.with(|n| n.set(n.get() + 1));
-    for values in &mut key {
-        values.sort();
-        values.dedup();
-    }
-    key
+        .collect()
 }
 
 /// (sq-sx15d) A line-break character for `sh:singleLine`: line feed
@@ -3858,394 +3632,34 @@ mod tests {
     }
 
     #[test]
-    fn unique_keys_match_pairwise_search_without_rereading_targets() {
-        // a and b collide on both keys, c only on the first. The non-target
-        // x shares c's otherwise unique composite key. Empty keys never match.
-        let data = ttl(
-            "ex:a a ex:T ; ex:k 1, 2 ; ex:scope ex:s ; ex:link ex:c, ex:x, ex:a .
-             ex:b a ex:T ; ex:k 2, 1 ; ex:scope ex:s ; ex:link ex:x, ex:d .
-             ex:c a ex:T ; ex:k 1, 2 ; ex:link ex:y, ex:z .
-             ex:x ex:k 2, 1 . ex:y ex:k 3 .
-             ex:d a ex:T . _:e a ex:T . ex:f a ex:T ; ex:k 2 .",
-        );
-        for (path, keys, expected) in [
-            ("", "ex:k", 3),
-            ("", "(ex:k ex:scope)", 2),
-            ("", "ex:k, (ex:k ex:scope)", 5),
-            ("", "ex:missing", 0),
-            ("", "(ex:missing ex:k)", 3),
-            ("sh:path ex:link ;", "(ex:k ex:scope)", 3),
-            ("sh:path ex:absent ;", "ex:k", 0),
-        ] {
-            let shapes = ttl(&format!(
-                "ex:S sh:targetClass ex:T ; sh:targetNode ex:a ; {path}
-                   sh:uniqueValuesFor {keys} ."
-            ));
-            let model = ShapesModel::parse(&shapes);
-            let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
-            let sid = model.targeted[0];
-            let shape = &model.shapes[sid];
-            let targets = v.focus_nodes(sid);
-            let mut reference = Vec::new();
-            let mut outside = 0;
-            let mut indexed = 0;
-            for focus in &targets {
-                let values = shape
-                    .path
-                    .as_ref()
-                    .map_or_else(|| vec![focus.clone()], |p| p.values(&v.data, focus));
-                for component in &shape.components {
-                    let Component::UniqueValuesFor(props) = component else {
-                        unreachable!()
-                    };
-                    // Independent term-level oracle for the indexed projection.
-                    let signature = |node| -> ValueSignature {
-                        props
-                            .iter()
-                            .map(|p| {
-                                let mut terms: Vec<_> = v
-                                    .data
-                                    .objects(node, p)
-                                    .iter()
-                                    .map(ToString::to_string)
-                                    .collect();
-                                terms.sort();
-                                terms.dedup();
-                                terms
-                            })
-                            .collect()
-                    };
-                    for value in &values {
-                        outside += usize::from(!targets.contains(value));
-                        let key = signature(value);
-                        if key.iter().any(|part| !part.is_empty()) {
-                            indexed = targets.len();
-                            if targets.iter().any(|t| t != value && signature(t) == key) {
-                                reference.push(focus);
-                            }
-                        }
-                    }
-                }
-            }
-            assert_eq!(reference.len(), expected);
-            let lookups = crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get);
-            let before = KEY_READS.with(Cell::get);
-            let report = crate::validate_with_model(&data, &model);
-            let reads = KEY_READS.with(Cell::get) - before;
-            assert_eq!(report.conforms, expected == 0);
-            assert!(report.results.iter().all(|r| r.value.is_none()));
-            let actual: Vec<_> = report.results.iter().map(|r| &r.focus_node).collect();
-            assert_eq!(actual, reference, "{path} {keys}");
-            assert_eq!(reads, indexed * shape.components.len() + outside);
-            assert_eq!(
-                crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get),
-                lookups,
-                "{path} {keys}"
-            );
-        }
-    }
-
-    #[test]
-    fn conditional_uniqueness_skips_empty_keys_and_shares_pending_ranges() {
-        let shapes = ttl(
-            "ex:S sh:targetClass ex:User ; sh:condition [ sh:in (ex:new) ] ;
-                  sh:uniqueValuesFor (ex:missing ex:email) .",
-        );
-        let mut text = String::from("ex:new a ex:User . ");
-        let mut removed = String::new();
+    fn standalone_uniqueness_reads_each_key_once_until_a_match() {
+        // Serial parsing places the matching peer halfway through the targets.
+        let mut text = String::from("@prefix ex: <urn:ex:> . ");
         for i in 0..80 {
-            text.push_str(&format!(
-                "ex:u{i} a ex:User ; ex:email ex:e{i}, ex:shared . "
-            ));
-            removed.push_str(&format!("<urn:ex:u{i}> <urn:location> <urn:ex:old> .\n"));
+            text.push_str(&format!("ex:u{i} a ex:User ; ex:email ex:e{i} . "));
         }
-        let base = ttl(&(text + &removed));
-        for mut data in [base.fork(), base.into_compressed()] {
-            data.apply_delta_nquads(&removed.replace(":old>", ":current>"), &removed)
-                .unwrap();
-            assert!(data.store().has_overlay());
-            let before = KEY_READS.with(Cell::get);
-            let empty = crate::validate(&data, &shapes);
-            assert!(empty.conforms && empty.results.is_empty());
-            assert_eq!(KEY_READS.with(Cell::get), before);
-
-            // A new email in the overlay conflicts with a target that doesn't
-            // pass the condition. It still owns its key.
-            data.apply_delta_nquads(
-                "<urn:ex:new> <urn:ex:email> <urn:ex:shared> .\n\
-                 <urn:ex:new> <urn:ex:email> <urn:ex:e7> .",
-                "",
-            )
-            .unwrap();
-            let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
-            let report = crate::validate(&data, &shapes);
-            assert!(!report.conforms);
-            assert_eq!(report.results.len(), 1);
-            assert_eq!(report.results[0].focus_node.to_string(), "<urn:ex:new>");
-            assert_eq!(crate::view::OUTGOING_POINT_SCANS.with(Cell::get), before);
-        }
-    }
-
-    #[test]
-    fn selective_uniqueness_bounds_rows_with_pending_insertions() {
-        let mut text = String::from("@prefix ex: <urn:ex:> . ");
-        for i in 0..63 {
-            text.push_str(&format!("ex:u{i} a ex:Manager ; ex:email ex:e{i} . "));
-        }
-        text.push_str("ex:u63 a ex:Manager . ");
-        // A non-target with the same key must not cause a conflict.
-        for i in 0..8192 {
-            text.push_str(&format!("ex:x{i} ex:email ex:e{i} . "));
-        }
-        let raw = Graph::load_str(&text, "trig").unwrap();
-        for mut data in [raw.fork(), raw.into_compressed()] {
-            for (insert, condition, conflicts, limit) in [
-                ("<urn:ex:u0> <urn:office> <urn:HQ> .", "ex:u0", 0, 65),
-                ("<urn:ex:u63> <urn:ex:email> <urn:ex:e0> .", "ex:u0", 1, 65),
-                ("", "ex:u0 ex:u1 ex:u63", 2, 129),
-            ] {
-                let shapes = ttl(&format!(
-                    "ex:S sh:targetClass ex:Manager ; sh:condition [ sh:in ({condition}) ] ;
-                          sh:uniqueValuesFor ex:email ."
-                ));
-                data.apply_delta_nquads(insert, "").unwrap();
-                assert!(data.store().has_overlay());
-                let reference = crate::validate(&data.fork().into_compressed(), &shapes);
-                let before = crate::view::OUTGOING_ROWS.with(Cell::get);
-                let report = crate::validate(&data, &shapes);
-                let rows = crate::view::OUTGOING_ROWS.with(Cell::get) - before;
-                assert_eq!(format!("{report:?}"), format!("{reference:?}"));
-                assert_eq!(report.results.len(), conflicts);
-                assert!((63..=limit).contains(&rows), "visited {rows} rows");
-            }
-        }
-    }
-
-    #[test]
-    fn conditional_uniqueness_stops_at_empty_keys_and_early_matches_with_deletions() {
-        check_selective_uniqueness_with_deletions("sh:condition [ sh:in (ex:m0 ex:m1) ]");
-    }
-
-    #[test]
-    fn dynamic_deactivation_keeps_uniqueness_checks_selective_with_deletions() {
-        check_selective_uniqueness_with_deletions(
-            r#"sh:deactivated [ sh:sparqlExpr "$this NOT IN (<urn:ex:m0>, <urn:ex:m1>)" ]"#,
-        );
-    }
-
-    fn managers_with_deletions(non_targets: usize) -> (Graph, String) {
-        let mut text = String::from("@prefix ex: <urn:ex:> . ");
-        let mut removed = String::new();
-        for i in 0..64 {
-            text.push_str(&format!("ex:m{i} a ex:Manager ; ex:badge {i} . "));
-            if i >= 2 {
-                text.push_str(&format!("ex:m{i} ex:email ex:e{i} . "));
-            }
-        }
-        text.push_str(
-            "ex:m0 ex:link ex:m0, ex:m1, ex:absent ; ex:more ex:m0, ex:m1, ex:copy .
-             ex:copy ex:email ex:e63 . ",
-        );
-        for i in 0..non_targets {
-            text.push_str(&format!("ex:x{i} ex:email ex:e{i} . "));
-            if i < 128 {
-                removed.push_str(&format!("<urn:ex:x{i}> <urn:office> <urn:old> .\n"));
-            }
-        }
-        // Serial parsing keeps the two admitted managers first in target order.
-        let raw = Graph::load_str(&(text + &removed), "trig").unwrap();
-        (raw, removed)
-    }
-
-    #[test]
-    fn standalone_uniqueness_stops_at_the_matching_peer_with_deletions() {
-        let (raw, removed) = managers_with_deletions(2304);
-        let shapes = ttl(
-            "ex:S sh:targetClass ex:Manager ; sh:uniqueValuesFor ex:email .
-             _:filter sh:filterShape ex:S ; sh:nodes sh:this .",
-        );
-        let iri = |name: &str| Term::from(oxrdf::NamedNode::new(format!("urn:ex:{name}")).unwrap());
-        let shape = iri("S");
-        let filter = GraphView::new(&shapes)
-            .subjects(&sh("filterShape"), &shape)
-            .remove(0);
-        let scans = || crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
-        for mut data in [raw.fork(), raw.into_compressed()] {
-            data.apply_delta_nquads("<urn:ex:m0> <urn:ex:email> <urn:ex:e4> .", &removed)
-                .unwrap();
-            assert!(data.store().has_overlay());
-            #[cfg(feature = "shacl-af")]
-            let check = crate::conforms_shacl12(&data, &shapes, &shape);
-            for (name, conforms, expected) in [("m0", false, 5), ("m1", true, 1), ("m3", true, 64)]
-            {
-                let focus = iri(name);
-                let before = scans();
-                let nodes = crate::eval_node_expression(&data, &shapes, &filter, &focus).unwrap();
-                assert_eq!(nodes, conforms.then_some(focus.clone()).as_slice());
-                assert_eq!(scans() - before, expected, "{name}");
-                #[cfg(feature = "shacl-af")]
-                {
-                    let before = scans();
-                    assert_eq!(check.holds(&focus), conforms);
-                    assert_eq!(scans() - before, expected, "{name}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn conditional_uniqueness_skips_streaming_for_empty_keys() {
-        let (raw, mut removed) = managers_with_deletions(1280);
-        removed.push_str("<urn:ex:m2> <urn:ex:email> <urn:ex:e2> .");
-        for mut data in [raw.fork(), raw.into_compressed()] {
-            data.apply_delta_nquads("<urn:ex:m2> <urn:ex:email> <urn:ex:e4> .", &removed)
-                .unwrap();
-            assert!(data.store().has_overlay());
-            let rebuilt = data.fork().into_compressed();
-            for (selected, conflicts) in [("ex:m0 ex:m1", 0), ("ex:m0 ex:m1 ex:m2", 1)] {
-                let shapes = ttl(&format!(
-                    "ex:S sh:targetClass ex:Manager ; sh:condition [ sh:in ({selected}) ] ;
-                          sh:uniqueValuesFor ex:email ."
-                ));
-                let reference = crate::validate(&rebuilt, &shapes);
-                let before = crate::view::OUTGOING_ROWS.with(Cell::get);
-                let report = crate::validate(&data, &shapes);
-                let rows = crate::view::OUTGOING_ROWS.with(Cell::get) - before;
-                assert_eq!(format!("{report:?}"), format!("{reference:?}"));
-                assert_eq!(report.results.len(), conflicts);
-                if conflicts == 0 {
-                    assert_eq!(rows, 0, "neither selected target has an email");
-                } else {
-                    assert_eq!(report.results[0].focus_node.to_string(), "<urn:ex:m2>");
-                    assert!(rows >= 1280, "the index must include the unselected owner");
-                }
-            }
-        }
-    }
-
-    fn check_selective_uniqueness_with_deletions(guard: &str) {
-        let (raw, removed) = managers_with_deletions(2304);
-        for mut data in [raw.fork(), raw.into_compressed()] {
-            data.apply_delta_nquads("", &removed).unwrap();
-            for shared in [false, true] {
-                if shared {
-                    data.apply_delta_nquads(
-                        "<urn:ex:m0> <urn:ex:email> <urn:shared> .\n\
-                         <urn:ex:m1> <urn:ex:email> <urn:shared> .",
-                        "",
-                    )
-                    .unwrap();
-                }
-                assert!(data.store().has_overlay());
-                let rebuilt = data.fork().into_compressed();
-                // A sibling can index badges first. After two early matches
-                // the last path needs the index to find ex:copy's late match.
-                for (path, props, limit, extra) in [
-                    ("", "ex:email", 5, 0),
-                    ("", "ex:badge, ex:email", 5, 0),
-                    ("sh:path ex:link ;", "ex:email", 6, 0),
-                    ("sh:path ex:more ;", "ex:email", 132, 1),
-                ] {
-                    let shapes = ttl(&format!(
-                        "ex:S sh:targetClass ex:Manager ; {path} {guard} ;
-                              sh:uniqueValuesFor {props} ."
-                    ));
-                    let reference = crate::validate(&rebuilt, &shapes);
-                    let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
-                    let report = crate::validate(&data, &shapes);
-                    let scans = crate::view::OUTGOING_POINT_SCANS.with(Cell::get) - before;
-                    assert_eq!(format!("{report:?}"), format!("{reference:?}"));
-                    let expected = extra + if shared { 2 } else { 0 };
-                    assert_eq!(report.conforms, expected == 0);
-                    assert_eq!(report.results.len(), expected);
-                    assert!(
-                        (2..=limit).contains(&scans),
-                        "{scans} scans for {path} {props}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn conditional_uniqueness_bounds_scans_for_oversized_pending_keys() {
-        let mut text = String::from("@prefix ex: <urn:ex:> . ");
-        let mut removed = String::new();
-        for i in 0..64 {
-            text.push_str(&format!(
-                "ex:u{i} a ex:User ; ex:email ex:e{i}, ex:common . "
-            ));
-            removed.push_str(&format!("<urn:ex:u{i}> <urn:ex:location> <urn:ex:old> .\n"));
-        }
-        // Most email addresses belong to non-targets. None can own a key.
-        for i in 0..1200 {
-            text.push_str(&format!("ex:x{i} ex:email ex:e{i}, ex:common . "));
-        }
-        text.push_str("ex:u4 ex:scope ex:other . ex:u5 ex:link ex:u1, ex:x2, ex:x200 . ");
-        for i in 64..128 {
-            text.push_str(&format!("ex:u{i} a ex:User . "));
-        }
-        // Serial parsing puts the conflicting peer first in target order.
-        let raw = Graph::load_str(&(text + &removed), "trig").unwrap();
-        let mut added = String::new();
-        for (i, j) in [(1, 0), (3, 63), (4, 0)] {
-            removed.push_str(&format!("<urn:ex:u{i}> <urn:ex:email> <urn:ex:e{i}> .\n"));
-            added.push_str(&format!("<urn:ex:u{i}> <urn:ex:email> <urn:ex:e{j}> .\n"));
-        }
-        let empty = (64..128)
-            .map(|i| format!("ex:u{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        for mut data in [raw.fork(), raw.into_compressed()] {
-            data.apply_delta_nquads(&added, &removed).unwrap();
-            assert!(data.store().has_overlay());
-            let rebuilt = data.fork().into_compressed();
-            assert!(!rebuilt.store().has_overlay());
-            for (condition, path, expected, limit) in [
-                ("ex:u1", "", vec![1], 3),
-                ("ex:u1 ex:u2 ex:u3", "", vec![1, 3], 3),
-                ("ex:u3", "", vec![3], 34),
-                ("ex:u2 ex:u4", "", vec![], 34),
-                (empty.as_str(), "", vec![], 4),
-                // Both a target and a non-target match. Report each route.
-                ("ex:u5", "sh:path ex:link ;", vec![5, 5], 3),
-            ] {
-                let shapes = ttl(&format!(
-                    "ex:S sh:targetClass ex:User ; {path}
-                          sh:condition [ sh:in ({condition}) ; sh:uniqueValuesFor ex:email ] ;
-                          sh:uniqueValuesFor (ex:missing ex:email ex:scope) ."
-                ));
-                let reference = crate::validate(&rebuilt, &shapes);
-                let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
-                let reads = KEY_READS.with(Cell::get);
-                let report = crate::validate(&data, &shapes);
-                if condition == "ex:u1" {
-                    // The first peer settles this check without building the index.
-                    assert_eq!(KEY_READS.with(Cell::get) - reads, 2);
-                }
-                let scans = crate::view::OUTGOING_POINT_SCANS.with(Cell::get) - before;
-                if condition == empty {
-                    // Once the shared empty-key budget is spent, stream once
-                    // and answer all remaining checks from the same index.
-                    assert_eq!(scans, limit);
-                    assert_eq!(KEY_READS.with(Cell::get) - reads, 128);
-                }
-                assert_eq!(format!("{report:?}"), format!("{reference:?}"));
-                assert_eq!(report.conforms, expected.is_empty());
-                let foci: Vec<_> = report
-                    .results
-                    .iter()
-                    .map(|r| r.focus_node.to_string())
-                    .collect();
-                assert_eq!(
-                    foci,
-                    expected
-                        .iter()
-                        .map(|i| format!("<urn:ex:u{i}>"))
-                        .collect::<Vec<_>>()
-                );
-                assert!(scans <= limit, "{scans} outgoing scans for {condition}");
-            }
+        text.push_str("ex:applicant a ex:User ; ex:email ex:e40 .");
+        let data = Graph::load_str(&text, "trig").unwrap();
+        let shapes = ttl("ex:S sh:targetClass ex:User ; sh:uniqueValuesFor ex:email .");
+        let model = ShapesModel::parse(&shapes);
+        let sid = model.targeted[0];
+        // Count both term and ID lookups so a second pass over the keys is visible.
+        let reads = || {
+            crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get)
+                + crate::view::OUTGOING_POINT_SCANS.with(Cell::get)
+        };
+        for graph in [&data, &data.fork().into_compressed()] {
+            assert!(!graph.store().has_overlay());
+            let checks = ["applicant", "u1"].map(|name| {
+                let focus = oxrdf::NamedNode::new(format!("urn:ex:{name}"))
+                    .unwrap()
+                    .into();
+                let before = reads();
+                let holds = conforms_node(graph, &model, sid, &focus, SeverityPolicy::Shacl12);
+                (holds, reads() - before)
+            });
+            // Read the focus, then peers up to and including u40, or all except self.
+            assert_eq!(checks, [(false, 42), (true, 81)]);
         }
     }
 

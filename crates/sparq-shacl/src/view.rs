@@ -21,7 +21,6 @@ pub(crate) const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#
 #[cfg(test)]
 thread_local! {
     pub(crate) static OUTGOING_POINT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static OUTGOING_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -408,10 +407,6 @@ impl<'g> PredicateRanges<'g> {
                     }
                     None => return None,
                 };
-                #[cfg(test)]
-                if forward {
-                    OUTGOING_ROWS.with(|n| n.set(n.get() + rows.len()));
-                }
                 // Charge decoded, merged or reordered rows to the batch.
                 if matches!(rows, Cow::Owned(_)) {
                     self.remaining -= rows.len();
@@ -446,18 +441,16 @@ impl<'g> PredicateRanges<'g> {
 // In a point scan both bound positions lead the chosen permutation.
 // The remaining column has the same order as in the predicate cursor.
 fn point_rows(data: &Graph, node: Id, predicate: Id, forward: bool) -> Cow<'_, [[Id; 3]]> {
+    #[cfg(test)]
+    if forward {
+        OUTGOING_POINT_SCANS.with(|n| n.set(n.get() + 1));
+    }
     let pattern = if forward {
         [Some(node), Some(predicate), None]
     } else {
         [None, Some(predicate), Some(node)]
     };
-    let rows = data.store().scan(&pattern).rows;
-    #[cfg(test)]
-    if forward {
-        OUTGOING_POINT_SCANS.with(|n| n.set(n.get() + 1));
-        OUTGOING_ROWS.with(|n| n.set(n.get() + rows.len()));
-    }
-    rows
+    data.store().scan(&pattern).rows
 }
 
 fn last_column(rows: Cow<'_, [[Id; 3]]>) -> impl ExactSizeIterator<Item = Id> + '_ {
