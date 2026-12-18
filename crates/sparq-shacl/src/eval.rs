@@ -130,6 +130,7 @@ pub(crate) fn validate_graph(
         }
         let (foci, ids) = targets.materialize(&v.data);
         let shape = &shapes.shapes[sid];
+        v.ranges = PredicateRanges::new(data, foci.len());
         if !v.has_shape_conditions(sid) {
             v.prime_sparql_batch(sid, &foci);
             // Batch SPARQL value expressions over the same unconditional focus set.
@@ -139,7 +140,6 @@ pub(crate) fn validate_graph(
                 v.node_expr_cache = Some((sid, map));
             }
         }
-        v.ranges = PredicateRanges::new(data, foci.len());
         for (i, focus) in foci.iter().enumerate() {
             let hint = ids.get(i).copied().map(Some);
             v.validate_shape_at(sid, focus, hint, &mut out);
@@ -2484,8 +2484,8 @@ impl<'a> Validator<'a> {
         let Some(prepared) = Self::batch_query(constraint, ids.len()) else {
             return false;
         };
-        let data = self.data.graph();
-        let Some(plan) = prepared.indexed_select(data, constraint, ids.len()) else {
+        let mut ranges = PredicateRanges::new(self.data.graph(), ids.len());
+        let Some(plan) = prepared.indexed_select(&mut ranges, constraint, ids.len()) else {
             return false;
         };
         if !ids
@@ -2494,7 +2494,6 @@ impl<'a> Validator<'a> {
         {
             return false;
         }
-        let mut ranges = PredicateRanges::new(data, ids.len());
         for &id in ids {
             plan.emit(
                 &mut ranges,
@@ -2523,7 +2522,7 @@ impl<'a> Validator<'a> {
             // A sole SPARQL component cannot recurse into this shape. The
             // targeted walk visits each focus once and owns its results.
             let batch = prepared.evaluate_batch(
-                self.data.graph(),
+                &mut self.ranges,
                 foci,
                 constraint,
                 self.shapes.shapes[sid].components.len() == 1,
@@ -4001,6 +4000,118 @@ mod tests {
                 assert_eq!(materialized, reads, "{target} {extra} {pattern}");
             }
         }
+    }
+
+    fn check_select_plan(data: &Graph, target: &str, pattern: &str, rows: usize, calls: u64) {
+        let shapes = ttl(&format!(
+            r#"ex:S {target} ; sh:sparql ex:Q .
+               ex:Q sh:message "{{$this}} -> {{?value}}" ;
+                    sh:select "PREFIX ex: <urn:ex:> SELECT $this ?value WHERE {{ {pattern} }}" ."#
+        ));
+        let model = ShapesModel::parse(&shapes);
+        let run = || crate::validate_with_model(data, &model);
+        let expected = with_sparql_batching_disabled(run);
+        let before = crate::sparql::exec_count();
+        let actual = run();
+        assert_eq!(actual.results.len(), rows, "{target} {pattern}");
+        assert_eq!(actual.conforms, rows == 0);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        assert_eq!(
+            crate::sparql::exec_count() - before,
+            calls,
+            "{target} {pattern}"
+        );
+    }
+
+    #[test]
+    fn indexed_select_follows_the_scoped_default_graph() {
+        use sparq_engine::{with_view, DatasetView, DefaultGraphMode};
+        let data = ttl("ex:x a ex:T ; ex:p ex:a . ex:y a ex:T ; ex:p ex:b . ex:a ex:q ex:yes .");
+        // Exercise both the ID walk and the materialized target list.
+        for target in ["sh:targetClass ex:T", "sh:targetNode ex:x, ex:y"] {
+            for (pattern, rows) in [
+                ("$this ex:p ?value", 2),
+                ("$this ex:p ?value . ?value ex:q ex:yes", 1),
+            ] {
+                for (default, expected, calls) in [
+                    (DefaultGraphMode::Empty, 0, 1),
+                    (DefaultGraphMode::StoreDefault, rows, 0),
+                ] {
+                    let view = DatasetView {
+                        base: &data,
+                        named: Default::default(),
+                        default,
+                    };
+                    with_view(&view, || {
+                        check_select_plan(&data, target, pattern, expected, calls)
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_select_leaves_selective_joins_to_the_engine() {
+        for (targets, degree, shared, calls) in [
+            (4, 128, false, 1),
+            (48, 128, false, 1),
+            (48, 128, true, 1),
+            (48, 2, false, 0), // A selective test alone need not displace a narrow scan.
+        ] {
+            let mut text = String::from("ex:o0 ex:q ex:yes . ex:o1 ex:q ex:yes . ");
+            for i in 0..targets {
+                text.push_str(&format!("ex:s{i} a ex:T . "));
+                let start = if shared { 0 } else { degree * i };
+                for j in 0..degree {
+                    text.push_str(&format!("ex:s{i} ex:p ex:o{} . ", start + j));
+                }
+            }
+            let data = ttl(&text);
+            let rows = if shared { 2 * targets } else { 2 };
+            for graph in [&data, &data.fork().into_compressed()] {
+                for pattern in [
+                    "$this ex:p ?value . ?value ex:q ex:yes",
+                    "?value ex:q ex:yes . $this ex:p ?value",
+                ] {
+                    check_select_plan(graph, "sh:targetClass ex:T", pattern, rows, calls);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_select_avoids_repeated_scans_with_pending_deletions() {
+        let mut text = String::new();
+        let mut removed = String::new();
+        for i in 0..1600 {
+            text.push_str(&format!("ex:s{i} ex:p ex:v . "));
+            if i < 64 {
+                text.push_str(&format!("ex:s{i} a ex:T ; ex:r ex:v . "));
+            }
+            if i < 1280 {
+                removed.push_str(&format!("<urn:ex:s{i}> <urn:ex:old> <urn:ex:y> .\n"));
+            }
+        }
+        let mut data = ttl(&(text + &removed));
+        let check = |g: &Graph, calls| {
+            check_select_plan(g, "sh:targetClass ex:T", "$this ex:p ?value", 64, calls)
+        };
+        check(&data, 0);
+        data.apply_delta_nquads("", &removed).unwrap();
+        assert_eq!(data.store().overlay_len(), 1280);
+        check(&data, 1);
+
+        // A smaller predicate still fits the shared range when PSO is available.
+        data.apply_delta_nquads("", "<urn:ex:s1> <urn:ex:r> <urn:ex:v> .")
+            .unwrap();
+        let has_pso = sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso);
+        check_select_plan(
+            &data,
+            "sh:targetClass ex:T",
+            "$this ex:r ?value",
+            63,
+            u64::from(!has_pso),
+        );
     }
 
     #[test]

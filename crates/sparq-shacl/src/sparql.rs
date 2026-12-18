@@ -132,18 +132,31 @@ enum Membership {
 }
 
 impl Membership {
-    fn plan(data: &Graph, edge: Id, p: Id, o: Id, foci: usize) -> Self {
+    fn plan(data: &Graph, edge: Id, p: Id, o: Id, foci: usize) -> Option<Self> {
         let pattern = [None, Some(p), Some(o)];
-        if foci < MIN_RANGE_FOCI {
-            return Self::Triple(p, o);
+        let store = data.store();
+        let count = store.estimate(&pattern);
+        // Let the engine join in reverse when the edge is wide and only
+        // a small fraction of its distinct objects can qualify. Count edges
+        // separately since many targets can share the same objects. Leave
+        // a margin for the cost of grouping the engine's results.
+        const MARGIN: usize = 16;
+        if store.pred_stat(edge).is_some_and(|stat| {
+            stat.count > foci.saturating_mul(MARGIN) && stat.ndv_obj > count.saturating_mul(MARGIN)
+        }) {
+            return None;
         }
         // Neither a small target set nor a rare outgoing edge can
         // justify building a large set of potential matches.
-        let count = data.store().estimate(&pattern);
-        if count > foci || count > data.store().estimate(&[None, Some(edge), None]) {
-            return Self::Triple(p, o);
+        if foci < MIN_RANGE_FOCI
+            || count > foci
+            || count > store.estimate(&[None, Some(edge), None])
+        {
+            return Some(Self::Triple(p, o));
         }
-        Self::Subjects(GraphView::new(data).subject_ids(p, o).collect())
+        Some(Self::Subjects(
+            GraphView::new(data).subject_ids(p, o).collect(),
+        ))
     }
 
     fn matches(&self, data: &Graph, subject: Id) -> bool {
@@ -168,11 +181,15 @@ impl PreparedSparql {
     /// Plan a projection shared by the ID-only and materialized focus walks.
     pub(crate) fn indexed_select(
         &self,
-        data: &Graph,
+        ranges: &mut PredicateRanges<'_>,
         constraint: &SparqlConstraint,
         foci: usize,
     ) -> Option<IndexedSelect> {
         use spargebra::term::{NamedNodePattern, TermPattern};
+        if sparq_engine::view_empties_default_graph() {
+            return None;
+        }
+        let data = ranges.data;
         let Query::Select {
             dataset: None,
             pattern: GraphPattern::Project { inner, variables },
@@ -223,10 +240,13 @@ impl PreparedSparql {
                 data.id_of(&p.clone().into())?,
                 data.id_of(&o.clone().into())?,
                 foci,
-            ))
+            )?)
         } else {
             None
         };
+        if !ranges.can_probe_outgoing(predicate) {
+            return None;
+        }
         // Pre-binding adds ?this even when omitted. Hidden object variables
         // must stay hidden from the message template and result mapping.
         let messages = crate::functions::messages(&constraint.node);
@@ -447,16 +467,17 @@ impl PreparedSparql {
     /// need explicit empty groups to distinguish nested non-targets from targets.
     pub(crate) fn evaluate_batch(
         &self,
-        data: &sparq_core::Graph,
+        ranges: &mut PredicateRanges<'_>,
         foci: &[Term],
         constraint: &SparqlConstraint,
         single_use: bool,
     ) -> SparqlBatch {
         if single_use && foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
-            if let Some(plan) = self.indexed_select(data, constraint, foci.len()) {
+            if let Some(plan) = self.indexed_select(ranges, constraint, foci.len()) {
                 return SparqlBatch::Indexed(plan);
             }
         }
+        let data = ranges.data;
         let mut grouped: FxHashMap<Term, BatchedSparqlResult> = FxHashMap::default();
         let ground: Vec<&Term> = foci.iter().filter(|f| is_ground(f)).collect();
         if !single_use {
@@ -3727,7 +3748,7 @@ mod tests {
             let shapes = graph(&format!(
                 r#"
                 @prefix sh: <http://www.w3.org/ns/shacl#> .
-                <urn:S> sh:targetNode <urn:s> ; sh:sparql <urn:Q> .
+                <urn:S> sh:targetNode <urn:s>, <urn:missing> ; sh:sparql <urn:Q> .
                 <urn:Q> sh:message "{template}" ;
                     sh:select "SELECT ?{variable} WHERE {{ $this <urn:p> ?{variable} }}" .
             "#
@@ -3740,8 +3761,10 @@ mod tests {
                 || {
                     let constraint = &model.sparql[0];
                     let query = constraint.prepared.as_ref().unwrap();
+                    let foci = [iri("urn:s"), iri("urn:missing")];
+                    let mut ranges = PredicateRanges::new(&data, foci.len());
                     let SparqlBatch::Indexed(plan) =
-                        query.evaluate_batch(&data, &[iri("urn:s")], constraint, true)
+                        query.evaluate_batch(&mut ranges, &foci, constraint, true)
                     else {
                         panic!("expected indexed projection");
                     };
@@ -3750,7 +3773,9 @@ mod tests {
             );
             let run = || crate::validate_with_model(&data, &model);
             let reference = crate::eval::with_sparql_batching_disabled(run);
+            let before = exec_count();
             let actual = run();
+            assert_eq!(exec_count(), before);
             assert_eq!(actual.results[0].default_message, expected);
             assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
         }
@@ -3795,7 +3820,9 @@ mod tests {
             }
             let data = graph(&text);
             let foci: Vec<_> = (0..targets).map(|i| iri(&format!("urn:n{i}"))).collect();
-            let SparqlBatch::Indexed(plan) = query.evaluate_batch(&data, &foci, constraint, true)
+            let mut ranges = PredicateRanges::new(&data, foci.len());
+            let SparqlBatch::Indexed(plan) =
+                query.evaluate_batch(&mut ranges, &foci, constraint, true)
             else {
                 panic!("expected an indexed projection");
             };
@@ -3845,7 +3872,8 @@ mod tests {
             iri("http://example.org/d"),
         ];
         let before = exec_count();
-        let batch = prepared.evaluate_batch(&data, &foci, &constraint, false);
+        let mut ranges = PredicateRanges::new(&data, foci.len());
+        let batch = prepared.evaluate_batch(&mut ranges, &foci, &constraint, false);
         let grouped = batch.groups();
         // Anti-vacuity: ONE execution for four focus nodes (not four).
         assert_eq!(
@@ -3909,8 +3937,13 @@ mod version_tests {
             let mut out = Vec::new();
             prepared.evaluate(&graph, &focus, &constraint, |_| record(&focus), &mut out);
             assert_eq!(out.len(), count);
-            let batched =
-                prepared.evaluate_batch(&graph, std::slice::from_ref(&focus), &constraint, false);
+            let mut ranges = PredicateRanges::new(&graph, 1);
+            let batched = prepared.evaluate_batch(
+                &mut ranges,
+                std::slice::from_ref(&focus),
+                &constraint,
+                false,
+            );
             assert_eq!(batched.groups()[&focus].results.len(), count);
             let PreparedValidator::Select(query) =
                 PreparedValidator::build(&select, false).unwrap()

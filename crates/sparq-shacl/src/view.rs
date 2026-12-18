@@ -394,6 +394,13 @@ impl<'g> PredicateRanges<'g> {
             .as_mut()
     }
 
+    /// Point scans can traverse every pending deletion per focus. For a
+    /// large overlay require a reusable range, including on stores without
+    /// PSO. Keep the cursor so planning and execution share the same scan.
+    pub(crate) fn can_probe_outgoing(&mut self, predicate: Id) -> bool {
+        self.data.store().overlay_len() <= 32 || self.cursor(predicate, true).is_some()
+    }
+
     pub(crate) fn neighbors(
         &mut self,
         node: Id,
