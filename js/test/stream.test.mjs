@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Bindings, SparqlJsonRowsParser, SparqStore } from '../dist/index.js';
+import { Bindings, SparqlJsonRowsParser, SparqStore, termFromSparqlJson } from '../dist/index.js';
 import { rdfRowsParser } from '../dist/sparql.js';
 import { QueryChunks } from '../wasm/sparq_wasm.js';
 
@@ -487,6 +487,7 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
     { s: { type: 'bnode', value: 'b0' } },
     { o: { type: 'literal', value: '' }, s: { type: 'literal', value: '7', datatype: 'urn:number' } },
     { s: iri, o: plain },
+    { o: { type: 'literal', value: 'bonjour', 'xml:lang': 'fr', 'its:dir': 'ltr' } },
   ];
   const simple = JSON.stringify(rows).slice(1, -1);
   const parse = t.mock.method(JSON, 'parse');
@@ -499,7 +500,12 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
   const general = [
     {},
     { s: { type: 'literal', value: 'escape " \\ \n' }, o: iri },
-    { o: { type: 'literal', value: 'bonjour', 'xml:lang': 'fr', 'its:dir': 'ltr' } },
+    { o: { ...iri, 'xml:lang': 'fr' } },
+    { o: { ...plain, 'xml:lang': 'fr', 'its:dir': 'unknown' } },
+    { o: { ...plain, 'its:dir': 'rtl' } },
+    { o: { ...plain, 'xml:lang': 'fr', datatype: 'urn:t' } },
+    { o: { ...plain, 'xml:lang': 'fr--FR' } },
+    { o: { ...plain, 'xml:lang': 'a"b' } },
     { ['__proto__']: iri, constructor: plain },
     { s: { type: 'triple', value: { subject: iri, predicate: iri, object: plain } } },
   ];
@@ -546,8 +552,12 @@ test('SparqlJsonRowsParser reuses verified fields without assuming a fixed row l
   exec.mock.restore();
   assert.deepEqual(parsed, rows);
   assert.notEqual(parsed[0].s, parsed[2].s);
-  const fullFields = exec.mock.calls.filter(({ result }) => result?.[0].includes('":{"type":'));
-  assert.equal(fullFields.length, 2, 'capture the repeated field layout only on the first row');
+  const fields = exec.mock.calls.filter(({ result }) => result?.[0].includes('":{"type":'));
+  assert.equal(fields.length, 6, 'match each whole field once');
+  assert.equal(fields.filter(({ result }) => result.length > 2).length, 2, 'discover only the first row');
+  assert.deepEqual(fields.slice(2).map(({ result }) => result.slice(1)), [
+    [second.s.value], [second.o.value], [first.s.value], [first.o.value],
+  ]);
 
   // After a common prefix, compare with the general decoder even if a field
   // changes shape, is omitted, or repeats an earlier name.
@@ -592,6 +602,38 @@ function parseCompactBatch(t, rows) {
   assert.deepEqual(result, rows);
   return { result, matches: exec.mock.calls.filter(call => call.this.sticky).length };
 }
+
+test('compact language literals reuse only the exact tag and direction of a repeated field', (t) => {
+  const plain = { type: 'literal', value: 'نص' };
+  const tagged = { ...plain, 'xml:lang': 'ar-EG' };
+  const rtl = { ...tagged, 'its:dir': 'rtl' };
+  for (const term of [tagged, rtl]) {
+    const rows = Array.from({ length: 96 }, (_, i) => ({ x: { ...term, value: String(i) } }));
+    const { result, matches } = parseCompactBatch(t, rows);
+    assert.ok(matches < rows.length, 'match adjacent rows together');
+    assert.notEqual(result[0].x, result[1].x);
+    // Include the end of a group and the final partial group.
+    for (const [index, changed] of [
+      [2, { ...term, 'xml:lang': 'ar-SA' }], [4, tagged], [5, { ...tagged, 'its:dir': 'ltr' }],
+      [7, plain], [9, { ...plain, datatype: 'urn:t' }], [rows.length - 1, rtl],
+    ]) {
+      const varied = rows.slice();
+      varied[index] = { x: changed };
+      parseCompactBatch(t, varied);
+      const terms = rdfRowsParser(row => row.x).push(bindingsDoc(varied));
+      assert.deepEqual(terms, varied.map(row => termFromSparqlJson(row.x)));
+    }
+  }
+});
+
+test('large fields stay on the compact parser without compiling their text as a pattern', (t) => {
+  const name = '(x|y)+'.repeat(4000);
+  const rows = ['a', 'b'].map(value => ({ [name]: { type: 'literal', value, 'xml:lang': 'fr' } }));
+  const patterns = t.mock.method(globalThis, 'RegExp');
+  parseCompactBatch(t, rows);
+  patterns.mock.restore();
+  assert.equal(patterns.mock.callCount(), 0);
+});
 
 test('a repeated compact layout matches whole rows and declines a different field', (t) => {
   const name = 'a.*[b](c)?^$+{|}🙂';
