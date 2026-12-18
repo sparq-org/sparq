@@ -98,8 +98,11 @@ pub(super) fn on_twist(bytes: &[u8]) -> crate::Result<G2Affine> {
 mod tests {
     use super::*;
     use crate::witness::encode;
-    use ark_ff::{BigInteger, UniformRand};
-    use rand::{rngs::StdRng, SeedableRng};
+    use ark_bn254::Fq2Config;
+    use ark_ec::CurveGroup;
+    use ark_ff::{BigInteger, Fp2Config, UniformRand};
+    use ark_serialize::CanonicalDeserialize;
+    use rand::{rngs::StdRng, RngCore, SeedableRng};
 
     fn check_root<F: Field>(a: F, actual: Option<F>) {
         let canonical = |v: F| v.min(-v);
@@ -112,6 +115,7 @@ mod tests {
     #[test]
     fn fixed_exponent_and_roots_match_arkworks() {
         let mut rng = StdRng::seed_from_u64(798);
+        assert_eq!(Fq2Config::NONRESIDUE, -Fq::ONE);
         let mut exponent = Fq::MODULUS;
         assert_eq!(exponent.0[0] & 3, 3);
         exponent >>= 2;
@@ -177,5 +181,68 @@ mod tests {
                 compare(&twist, super::super::g2(&twist).map(|v| v[0]));
             }
         }
+    }
+
+    #[test]
+    fn noncanonical_twist_coordinates_fail_before_subgroup_checks() {
+        // Each alternative encoding reduces to a valid subgroup point.
+        // Adding q to this component leaves room for both sign bits.
+        for (multiple, offset) in [(3u64, 0), (5, 32)] {
+            let p = G2Affine::generator().mul_bigint([multiple]).into_affine();
+            let x = if offset == 0 { p.x.c0 } else { p.x.c1 };
+            let mut over = x.into_bigint();
+            assert!(!over.add_with_carry(&Fq::MODULUS));
+            assert!(over.num_bits() <= 254);
+            for point in [p, -p] {
+                let mut bytes = encode(&point);
+                assert_eq!(on_twist(&bytes), Ok(point));
+                assert_eq!(super::super::g2(&bytes), Ok(vec![point]));
+                let flags = bytes[63] & 0xc0;
+                bytes[offset..offset + 32].copy_from_slice(&over.to_bytes_le());
+                bytes[63] |= flags;
+                assert_eq!(bytes[63] & 0xc0, flags);
+                assert_eq!(on_twist(&bytes), Err(Error::Key));
+                assert_eq!(super::super::g2(&bytes), Err(Error::Key));
+            }
+        }
+    }
+
+    #[test]
+    fn random_twist_signs_and_encodings_match_arkworks() {
+        let mut rng = StdRng::seed_from_u64(800);
+        let mut outsiders = 0;
+        let mut recovered = 0;
+        for _ in 0..128 {
+            // Vary both coordinates. Check recovery separately so that
+            // a later subgroup rejection cannot hide an incorrect sign.
+            let x = Fq2::rand(&mut rng);
+            if let Some(p) = G2Affine::get_point_from_x_unchecked(x, false) {
+                if !p.is_in_correct_subgroup_assuming_on_curve() {
+                    outsiders += 1;
+                }
+                for point in [p, -p, p.clear_cofactor(), -p.clear_cofactor()] {
+                    assert_ne!(point, -point);
+                    assert_eq!(on_twist(&encode(&point)).unwrap(), point);
+                }
+            }
+            let mut bytes = [0u8; 64];
+            rng.fill_bytes(&mut bytes);
+            for flags in [0, 0x40, 0x80, 0xc0] {
+                bytes[63] = (bytes[63] & 0x3f) | flags;
+                // The first oracle checks only coordinate recovery. The
+                // second additionally enforces subgroup membership.
+                let twist = G2Affine::deserialize_compressed_unchecked(&bytes[..])
+                    .ok()
+                    .filter(|p| encode(p) == bytes);
+                assert_eq!(on_twist(&bytes).ok(), twist);
+                recovered += usize::from(twist.is_some());
+                let expected = G2Affine::deserialize_compressed(&bytes[..])
+                    .ok()
+                    .filter(|p| encode(p) == bytes);
+                assert_eq!(super::super::g2(&bytes).ok().map(|v| v[0]), expected);
+            }
+        }
+        assert!(outsiders > 32);
+        assert!(recovered > 0);
     }
 }

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -79,25 +80,104 @@ esac
 
 LICENCE = ("age", "flag", "flag-open", "export-select", "export-construct", "name")
 DISCLOSURE = ("full", "ecdsa-sd", "bbs", "zkrdf")
+DRAFT = ("join-absence", "payment-bag", "group-count", "age-subject", "age-trust",
+         "age-validity", "age-freshness", "age-holder", "age-status", "age-agreed",
+         "age-checked", "age-multiple")
+XSD = "http://www.w3.org/2001/XMLSchema#"
 
 
-def comparisons(methods, queries):
-    return [dict(method_name=m, query=q) for q in queries for m in methods]
+# Synthetic timings and sizes. Repetitions follow the requested driver arguments.
+def summary():
+    return dict(q1=1, median=2, q3=3)
+
+
+def measurement():
+    return dict(holder=summary(), verifier=summary(), presentation_bytes=1)
+
+
+def setup():
+    return dict(key_bytes=1, setup_s=1, key_generation_s=1, key_validation_s=1,
+                key_check_cold_s=1, key_check_cached_s=1, prepare_s=2)
+
+
+def literal(value, datatype):
+    return dict(type="literal", value=value, datatype=XSD + datatype)
+
+
+def select(names, rows):
+    return dict(head=dict(vars=names), results=dict(bindings=rows))
+
+
+def result(query):
+    if query == "payment-bag":
+        return select(["v"], [{"v": literal(v, "decimal")} for v in ("1250.00", "1250.00", "1310.50")])
+    if query == "group-count":
+        return select(["g", "n"], [
+            dict(g=dict(type="uri", value=f"urn:g{i}"), n=literal("16", "integer"))
+            for i in range(4)
+        ])
+    if query == "name":
+        return {"Select": dict(variables=["name"], rows=[['"Alex Example"']])}
+    if query == "export-select":
+        return {"Select": dict(variables=["o", "p", "s"], rows=[['"Alex"', "<urn:p>", "<urn:s>"]])}
+    if query == "export-construct":
+        return {"Graph": dict(ntriples='<urn:s> <urn:p> "Alex" .\n')}
+    return {"Ask": query != "age-subject"}
+
+
+def comparisons(methods, queries, reps=1):
+    rows = []
+    for q in queries:
+        for method in methods:
+            if ((method == "full" and q == "export-construct")
+                    or (method in ("ecdsa-sd", "bbs", "zkrdf")
+                        and q in ("export-select", "export-construct", "name"))):
+                rows.append(dict(method_name=method, query=q, admitted=False, reason="Refused"))
+                continue
+            row = dict(method_name=method, query=q, admitted=True, reps=reps,
+                       result=result(q), **measurement())
+            if method == "tee-native":
+                row.update(evaluation=summary(), token_sign=summary(), attestation_bytes=1)
+            else:
+                row.update(issuer=summary())
+            if method == "circuit":
+                row["prepare_s"] = 1
+            rows.append(row)
+    return rows
+
+
+def draft(label, query, method="exact-g16", reps=1):
+    return dict(method_name=method, query=query, api="draft", prover=label, admitted=True,
+                result=result(query), reps=reps, issuer=summary(), proof_bytes=1,
+                **setup(), **measurement())
 
 
 def payment(label):
-    return dict(method_name="exact-g16", query="payment-bag", api="draft", prover=label,
-                admitted=True, result={"head": {"vars": ["id"]}, "results": {"bindings": []}})
+    return draft(label, "payment-bag")
+
+
+def refusal(label, query):
+    return dict(method_name="exact-g16", query=query, api="answers", admitted=False,
+                prover=label, reason="Refused", **setup())
+
+
+def complete(label, reps=1):
+    linked = [draft(label, q, "exact-g16-linkable-" + suite, reps)
+              for q in ("age", "join-absence", "payment-bag", "group-count")
+              for suite in ("ed25519", "mldsa44")]
+    return [*linked, RoutingWrapper.answer(label, reps), *(refusal(label, q) for q in LICENCE[1:]),
+            *(draft(label, q, reps=reps) for q in DRAFT)]
 
 
 class RoutingWrapper(unittest.TestCase):
     def invoke(self, backend, rows, *, swap="", status=0, failure=None, artifact="",
-               tee=None, disclosure=None, circuit=None, queries="age"):
-        requested = {q.strip() for q in queries.split(",")} if queries else set(LICENCE)
+               tee=None, disclosure=None, circuit=None, queries="age",
+               reps=1, circuit_reps=1):
+        requested = {q.strip() for q in queries.split(",")} if queries else set(LICENCE + DRAFT)
         selected = [q for q in LICENCE if q in requested]
         streams = {
-            "tee-native": comparisons(["tee-native"], LICENCE) if tee is None else tee,
-            "disclosure-zkrdf": comparisons(DISCLOSURE, selected) if disclosure is None else disclosure,
+            "tee-native": comparisons(["tee-native"], LICENCE, reps) if tee is None else tee,
+            "disclosure-zkrdf": comparisons(DISCLOSURE, selected, reps) if disclosure is None else disclosure,
             "exact-g16": rows,
         }
         if circuit is not None:
@@ -122,11 +202,15 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
                        TMPDIR=tmp, CARGO_TARGET_DIR=str(root / "target"),
                        CARGO_BUILD_TARGET="x86_64-unknown-linux-gnu", ARTIFACT=artifact,
                        SKIP_CIRCUIT="1" if circuit is None else "0",
-                       SWAP=swap, STATUS=str(status), ROUTING_QUERIES=queries)
+                       SWAP=swap, STATUS=str(status))
+            if queries is None:
+                env.pop("ROUTING_QUERIES", None)
+            else:
+                env["ROUTING_QUERIES"] = queries
             env.pop("EXACT_PROVER", None)
             if backend is not None:
                 env["EXACT_PROVER"] = backend
-            p = subprocess.run([WRAPPER, "1", "1"], env=env, capture_output=True,
+            p = subprocess.run([WRAPPER, str(reps), str(circuit_reps)], env=env, capture_output=True,
                                text=True, timeout=30)
             self.assertEqual(p.returncode, 1 if failure else 0, (p.stdout, p.stderr))
             builds = [json.loads(line) for line in (root / "builds").read_text().splitlines()]
@@ -139,6 +223,7 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
             if not failure:
                 self.assertIs(done["skip_circuit"], circuit is None)
                 self.assertEqual(done["routing_queries"], sorted(requested))
+                self.assertEqual((done["reps"], done["circuit_reps"]), (reps, circuit_reps))
             self.assertEqual(list(root.rglob(".routing.*")), [])
             selection = root / "selection"
             if swap or failure in ("build-answers", "tee-native", "disclosure-zkrdf"):
@@ -160,10 +245,12 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
             self.assertEqual(lines[:-1], forwarded)
 
     @staticmethod
-    def answer(label):
+    def answer(label, reps=1):
         return dict(query="age", method_name="exact-g16", api="answers", admitted=True,
-                    prover=label, result={"Ask": True},
-                    draft=dict(api="draft", prover=label, result={"Ask": True}))
+                    prover=label, result={"Ask": True}, issuer=summary(), reps=reps,
+                    proving_ms=summary(), **setup(), **measurement(),
+                    draft=dict(api="draft", prover=label, result={"Ask": True}, proof_bytes=1,
+                               **measurement()))
 
     def test_age_requires_a_true_answer_and_matching_draft(self):
         for label in ("portable", "arkworks"):
@@ -196,6 +283,112 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
                         *(dict(bag, admitted=value) for value in (1, "true", None))):
                 with self.subTest(label=label, bad=bad):
                     self.invoke(label, [bad], queries="payment-bag", failure="exact-g16")
+
+    def test_each_comparison_needs_a_decision_and_outcome(self):
+        for label in ("portable", "arkworks"):
+            age = [self.answer(label)]
+            disclosure = comparisons(DISCLOSURE, ["age"])
+            bbs = dict(method_name="bbs", query="age")
+            refused = dict(bbs, admitted=False, reason="Refused")
+            disclosure[2] = refused
+            self.invoke(label, age, disclosure=disclosure)
+            for bad in (bbs, dict(refused, reason=" "), dict(refused, admitted=0),
+                        dict(refused, result={"Ask": True})):
+                disclosure[2] = bad
+                self.invoke(label, age, disclosure=disclosure, failure="disclosure-zkrdf")
+            circuit = comparisons(["circuit"], ["age"])
+            del circuit[0]["result"]
+            self.invoke(label, age, circuit=circuit, failure="circuit")
+            tee = comparisons(["tee-native"], LICENCE)
+            tee[-1]["admitted"] = "yes"
+            self.invoke(label, age, tee=tee, failure="tee-native")
+
+    def test_typed_payment_bag_with_linkable_rows_first(self):
+        for label in ("portable", "arkworks"):
+            linked = [draft(label, "payment-bag", "exact-g16-linkable-" + suite)
+                      for suite in ("ed25519", "mldsa44")]
+            linked[0]["result"]["results"]["bindings"].reverse()
+            self.invoke(label, [*linked, payment(label)], queries="payment-bag")
+            lost = payment(label)
+            lost["result"]["results"]["bindings"].pop(0)
+            changed = payment(label)
+            changed["result"]["results"]["bindings"][1]["v"]["datatype"] = XSD + "double"
+            for bad in (lost, changed, dict(payment(label), result={"Ask": True}),
+                        dict(payment(label), result=select(["id"], []))):
+                self.invoke(label, [*linked, bad], queries="payment-bag", failure="exact-g16")
+            self.invoke(label, [lost], queries="payment-bag", failure="exact-g16")
+
+    def test_adapter_and_draft_select_agree_as_typed_bags(self):
+        row = self.answer("portable")
+        row.update(query="name", result=result("name"))
+        cells = [{"name": dict(type="literal", value="Alex Example")}]
+        row["draft"]["result"] = select(["name"], cells)
+        linked = draft("portable", "name", "exact-g16-linkable-ed25519")
+        linked["result"] = select(["name"], cells * 2)
+        self.invoke(None, [row], queries="name")
+        self.invoke(None, [linked, row], queries="name", failure="exact-g16")
+        row["result"]["Select"]["rows"] *= 2
+        self.invoke(None, [row], queries="name", failure="exact-g16")
+        cells *= 2
+        self.invoke(None, [linked, row], queries="name")
+        row["draft"]["result"]["results"]["bindings"][0] = {"name": literal("Alex Example", "decimal")}
+        self.invoke(None, [row], queries="name", failure="exact-g16")
+
+    def test_default_queries_and_repetition_counts(self):
+        for selection, label in ((None, "portable"), ("", "arkworks")):
+            exact = complete(label, 21)
+            tee = comparisons(["tee-native"], LICENCE, 21)
+            disclosure = comparisons(DISCLOSURE, LICENCE, 21)
+            circuit = comparisons(["circuit"], LICENCE, 5)
+            rows = tee + disclosure + exact + circuit
+            self.assertEqual((len(rows), sum(r["admitted"] for r in rows)), (62, 47))
+            options = dict(queries=selection, tee=tee, disclosure=disclosure, circuit=circuit)
+            self.invoke(label, exact, **options, reps=21, circuit_reps=5)
+            self.invoke(label, exact[:-1], **options, reps=21, circuit_reps=5, failure="exact-g16")
+            self.invoke(label, exact, **options, failure="tee-native")
+            self.invoke(label, exact, **options, reps=21, failure="circuit")
+            exact[-1]["reps"] = 1
+            self.invoke(label, exact, **options, reps=21, circuit_reps=5, failure="exact-g16")
+
+    def test_measurement_fields_for_every_admitted_fixture(self):
+        # Check each field independently without spawning a driver for every cell.
+        check = runpy.run_path(str(WRAPPER.with_name("check_routing.py")))["check_record"]
+        rows = comparisons(["tee-native", *DISCLOSURE, "circuit"], LICENCE) + complete("portable")
+        for row in rows:
+            check(row, "portable", 1)
+            if not row["admitted"]:
+                continue
+            for obj in (row, row.get("draft", {})):
+                for key, value in list(obj.items()):
+                    if key.endswith(("_bytes", "_s")) or isinstance(value, dict) and "median" in value:
+                        with self.subTest(method=row["method_name"], query=row["query"], key=key):
+                            del obj[key]
+                            with self.assertRaises(SystemExit):
+                                check(row, "portable", 1)
+                            obj[key] = value
+
+    def test_admitted_measurements_must_be_complete(self):
+        for label in ("portable", "arkworks"):
+            row = self.answer(label)
+            for record in (row, row["draft"]):
+                for field in ("holder", "verifier", "key_bytes", "presentation_bytes", "proof_bytes"):
+                    record.pop(field, None)
+            self.invoke(label, [row], failure="exact-g16")
+        for nested, keys in ((False, ("holder", "verifier", "presentation_bytes", "key_bytes", "reps")),
+                             (True, ("holder", "verifier", "presentation_bytes", "proof_bytes"))):
+            for key in keys:
+                row = self.answer("portable")
+                del (row["draft"] if nested else row)[key]
+                self.invoke(None, [row], failure="exact-g16")
+        for key, value in (("reps", True), ("presentation_bytes", 0), ("key_bytes", -1),
+                           ("holder", dict(summary(), q3=float("inf"))),
+                           ("verifier", dict(summary(), median=float("nan"))),
+                           ("proving_ms", dict(summary(), q1=4))):
+            row = dict(self.answer("portable"), **{key: value})
+            self.invoke(None, [row], failure="exact-g16")
+        disclosure = comparisons(DISCLOSURE, ["age"])
+        disclosure[-1]["reps"] = 3
+        self.invoke(None, [self.answer("portable")], disclosure=disclosure, failure="disclosure-zkrdf")
 
     def test_require_each_comparison_once(self):
         native = comparisons(["tee-native"], LICENCE)
@@ -234,8 +427,7 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
             self.invoke(label, [self.answer(label)], artifact="foreign", failure="disclosure-zkrdf")
 
     def test_check_build_identity_after_the_primary_result(self):
-        extra = dict(method_name="exact-g16-linkable-ed25519", api="draft", query="age",
-                     admitted=True, prover="portable", result={"Ask": True})
+        extra = draft("portable", "age", "exact-g16-linkable-ed25519")
         self.invoke(None, [self.answer("portable"), extra], artifact="mixed", failure="exact-g16")
 
     def test_reject_replacement_even_if_it_reports_the_requested_backend(self):
@@ -249,14 +441,13 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
         good = self.answer("portable")
         self.invoke(None, [good], disclosure=[good], failure="disclosure-zkrdf")
         for method in ("full", "exact-g16-old"):
-            extra = dict(method_name=method, query="age", api="draft", admitted=True, prover="portable", result={"Ask": True})
+            extra = comparisons([method], ["age"])[0]
             self.invoke(None, [good, extra], failure="exact-g16")
 
     def test_one_primary_per_selected_query(self):
         for label in ("portable", "arkworks"):
             age = self.answer(label)
-            linked = [dict(method_name="exact-g16-linkable-" + suite, api="draft",
-                           query="age", admitted=True, prover=label, result={"Ask": True})
+            linked = [draft(label, "age", "exact-g16-linkable-" + suite)
                       for suite in ("ed25519", "mldsa44")]
             self.invoke(label, linked, failure="exact-g16")
             self.invoke(label, [age, *linked, linked[0]], failure="exact-g16")
@@ -266,12 +457,10 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
             self.invoke(label, [dict(age, admitted=False)], failure="exact-g16")
             self.invoke(label, [age], queries="age,flag", failure="exact-g16")
             self.invoke(label, [age], queries="", failure="exact-g16")
-            refusal = dict(method_name="exact-g16", query="flag", api="answers",
-                           admitted=False, prover=label, reason="Refused")
-            draft = payment(label)
-            self.invoke(label, [age, draft], failure="exact-g16")
-            self.invoke(label, [draft], queries="payment-bag")
-            self.invoke(label, [*linked, draft, age, refusal], queries="age, flag,payment-bag")
+            bag = payment(label)
+            self.invoke(label, [age, bag], failure="exact-g16")
+            self.invoke(label, [bag], queries="payment-bag")
+            self.invoke(label, [*linked, bag, age, refusal(label, "flag")], queries="age, flag,payment-bag")
 
     def test_check_every_row_before_forwarding(self):
         for backend, other in (("portable", "arkworks"), ("arkworks", "portable")):
@@ -284,8 +473,7 @@ while read -r row; do printf 'SPARQ-BENCH-RESULT @ID@ %s\n' "$row"; done < "$TMP
                         dict(good, draft={"prover": other})):
                 with self.subTest(backend=backend, bad=bad):
                     self.invoke(backend, [bad], failure="exact-g16")
-            bad = dict(query="age", method_name="exact-g16-linkable-mldsa44", api="draft",
-                       admitted=True, prover=other, result={"Ask": True})
+            bad = draft(other, "age", "exact-g16-linkable-mldsa44")
             self.invoke(backend, [good, bad], failure="exact-g16")
 
     def test_require_results_and_successful_exit(self):

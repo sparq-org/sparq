@@ -250,6 +250,9 @@ pub(super) fn encode(p: &AnswerPresentation) -> Vec<u8> {
     wire["commitment"] = multibase(&p.commitment).into();
     wire["request_digest"] = multibase(&p.request_digest).into();
     wire["challenge"] = multibase(&p.challenge).into();
+    // Parsing compares the entire encoding. Keep the default key order
+    // even when another dependency enables serde_json/preserve_order.
+    wire.sort_all_objects();
     serde_json::to_vec(&wire).expect("presentation")
 }
 pub(super) fn parse(bytes: &[u8]) -> Outcome<AnswerPresentation> {
@@ -263,4 +266,60 @@ pub(super) fn parse(bytes: &[u8]) -> Outcome<AnswerPresentation> {
         return Err(Rejection::Malformed);
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_carrier_matches_sorted_json_bytes() {
+        // Preserve array order, duplicate solutions and unbound cells. Only
+        // object keys are sorted, including the fields inside Select.
+        let p = AnswerPresentation {
+            method: g16::METHOD.into(),
+            suite: columns::SUITE.into(),
+            request_digest: [1; 32],
+            challenge: [2; 32],
+            audience: "urn:audience".into(),
+            mode: Mode::Hidden,
+            commitment: [3; 32],
+            result_kind: ResultKind::Exact,
+            result: Answer::Select {
+                variables: vec!["z".into(), "a".into()],
+                rows: ["<urn:b>", "<urn:b>", "<urn:a>"]
+                    .into_iter()
+                    .map(|term| vec![Some(term.into()), None])
+                    .collect(),
+            },
+            proof: "uBA".into(),
+        };
+        let expected = concat!(
+            r#"{"audience":"urn:audience","challenge":"uAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI","#,
+            r#""commitment":"uAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM","#,
+            r#""method":"urn:sparq:vcq:method:exact-g16:v1","mode":"hidden","proof":"uBA","#,
+            r#""request_digest":"uAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","#,
+            r#""result":{"Select":{"rows":[["<urn:b>",null],["<urn:b>",null],["<urn:a>",null]],"#,
+            r#""variables":["z","a"]}},"result_kind":"exact","suite":"schnorr-poseidon2-columns-v3"}"#,
+        );
+        assert_eq!(p.encode(), expected.as_bytes());
+        assert_eq!(parse(expected.as_bytes()), Ok(p));
+        let value: serde_json::Value = serde_json::from_str(expected).unwrap();
+        for bad in [
+            expected.replace(r#""mode":"hidden","#, r#""mode":"hidden","mode":"hidden","#),
+            expected.replace(
+                r#""mode":"hidden","proof":"uBA""#,
+                r#""proof":"uBA","mode":"hidden""#,
+            ),
+            expected
+                .replace(r#""rows":"#, r#""variables":["z","a"],"rows":"#)
+                .replace(r#","variables":["z","a"]}"#, "}"),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&bad).unwrap(),
+                value
+            );
+            assert_eq!(parse(bad.as_bytes()), Err(Rejection::Malformed));
+        }
+    }
 }

@@ -17,9 +17,13 @@ The full routing script accepts `EXACT_PROVER=portable` (default) or `EXACT_PROV
 Give each checkout its own `CARGO_TARGET_DIR`. The wrapper uses Python 3 and `sha256sum` or `shasum`. It copies the executables reported by Cargo, including when targeting a specific triple, and checks both paths against each saved hash before use.
 Leave `SPARQ_ROUTING_BUILD_ID` and `SPARQ_ROUTING_FRAMED` unset. The wrapper supplies a fresh ID at compile time and requests tagged output at run time. It checks every tag and method, removes the tags and publishes a step only after it succeeds. Direct runs keep the usual result format.
 
-By default the wrapper expects one ordinary `exact-g16` row per fixture. Set `ROUTING_QUERIES` to a comma-separated list such as `age,flag` to limit the answers driver. Linkable rows are additional. Every exact row requires a Boolean `admitted` and the requested `prover`. Expect a result on admission and a reason on refusal. The age answer must be a true ASK with an identical result and prover in its nested `draft`.
+With `ROUTING_QUERIES` unset or empty the wrapper expects one ordinary `exact-g16` row for each of six licence and twelve draft queries. Set it to a comma-separated list such as `age,flag` to limit the answers driver. Every method must report a Boolean `admitted`, with a result on admission or a nonblank reason on refusal. All exact rows must identify the requested `prover`.
+
+The `age` fixture requires a true ASK and a matching nested draft. The `age-subject` fixture returns false. Linkable rows are additional and their admitted answers must agree with the ordinary result. Compare SELECT answers as bags of typed bindings. Row order can vary, but both occurrences of the repeated decimal in `payment-bag` must survive.
 
 TEE always runs all six licence queries. Each selected licence query needs one row each for `full`, `ecdsa-sd`, `bbs` and `zkrdf`, plus `circuit` unless `SKIP_CIRCUIT=1`. A draft-only selection such as `payment-bag` leaves the disclosure and circuit streams empty. Duplicate method and query pairs fail the step. Keep results only if the final `SPARQ-BENCH-DONE` reports `ok`. Its `routing_queries` and `skip_circuit` fields record the selection for offline checks.
+
+Admitted measurements need finite, ordered timing quartiles and positive byte counts. Each admitted row must match `REPS` (default 21) or, for `circuit`, `CIRCUIT_REPS` (default 5). Positional arguments override those settings. The completion record uses the observed counts, retaining the configured count for a group with no admitted measurements.
 
 Run both without the external circuit toolchain.
 
@@ -27,6 +31,20 @@ Run both without the external circuit toolchain.
 SKIP_CIRCUIT=1 proof-methods/bench-routing.sh
 EXACT_PROVER=arkworks SKIP_CIRCUIT=1 proof-methods/bench-routing.sh
 ```
+
+## Presentation and result bytes
+
+Use `AnswerPresentation::encode()` for the exact comparison presentation. Its compact JSON uses recursively sorted object keys with either serde_json map implementation. Verification requires the same bytes. Recreate older insertion-ordered presentations with a fresh challenge.
+
+`Select::json()` and `Construct::json()` return result values. Direct serialization can depend on Cargo's selection of `serde_json/preserve_order`. For a compact result with stable object order, sort the value first. The same steps work with `graph.json()`.
+
+```rust
+let mut value = select.json();
+value.sort_all_objects();
+let result_bytes = serde_json::to_vec(&value)?;
+```
+
+This preserves the order and multiplicity of array elements. Compare the result separately from the enclosing presentation.
 
 ## Holder memory
 

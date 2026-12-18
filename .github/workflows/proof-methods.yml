@@ -61,6 +61,11 @@ jobs:
       - name: Tests
         run: cargo test --locked --release --manifest-path proof-methods/Cargo.toml --all-features
 
+      - name: Test answer encoding with insertion-ordered JSON
+        run: |
+          cargo test --locked --release --manifest-path proof-methods/Cargo.toml \
+            -p sparq-zk-answers --features sparq-zk-query/ordered-json --lib
+
       - name: Clippy
         run: cargo clippy --locked --release --manifest-path proof-methods/Cargo.toml --all-features --all-targets -- -D warnings
 

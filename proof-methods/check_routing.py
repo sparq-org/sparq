@@ -1,5 +1,7 @@
 """Validate Cargo output and the private result streams of bench-routing.sh."""
+from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -38,34 +40,173 @@ def executable(package_dir, example):
     print(matches[0])
 
 
-def check_exact(row, expected):
-    query = row["query"]
-    answers = row["method_name"] == "exact-g16" and query in LICENCE
-    if row.get("prover") != expected or row.get("api") != ("answers" if answers else "draft"):
-        sys.exit(f"Unexpected exact prover or API for {query}")
+# Record validation is shared with the standalone routing collector.
+SELECT = {"payment-bag": ("v",), "group-count": ("g", "n"),
+          "name": ("name",), "export-select": ("o", "p", "s")}
+XSD = "http://www.w3.org/2001/XMLSchema#"
+
+
+def positive(value):
+    return type(value) is int and value > 0
+
+
+def duration(value):
+    return type(value) in (int, float) and 0 <= value < math.inf
+
+
+def timings(row, *names):
+    for name in names:
+        stats = row.get(name)
+        if not isinstance(stats, dict) or not all(duration(stats.get(k)) for k in ("q1", "median", "q3")):
+            sys.exit(f"Missing or invalid {name} timing")
+        if not stats["q1"] <= stats["median"] <= stats["q3"]:
+            sys.exit(f"Unordered {name} quartiles")
+
+
+def check_sizes(row, *names):
+    for name in names:
+        if not positive(row.get(name)):
+            sys.exit(f"Missing or invalid {name}")
+
+
+def term(cell):
+    """Render the routing fixtures' SPARQL JSON terms as answers API cells."""
+    if not isinstance(cell, dict) or not isinstance(cell.get("value"), str):
+        sys.exit("Invalid SELECT term")
+    value = cell["value"]
+    if cell.get("type") == "uri" and set(cell) == {"type", "value"}:
+        return f"<{value}>"
+    if cell.get("type") != "literal" or set(cell) - {"type", "value", "datatype"}:
+        sys.exit("Unexpected routing term")
+    quoted = json.dumps(value, ensure_ascii=False)
+    datatype = cell.get("datatype", XSD + "string")
+    if not isinstance(datatype, str) or not datatype:
+        sys.exit("Invalid literal datatype")
+    return quoted if datatype == XSD + "string" else f"{quoted}^^<{datatype}>"
+
+
+def select_bag(query, result, draft):
+    # The fixture projections are fully bound. Keep RDF types and duplicate
+    # solutions, independent of projection and row order across the two APIs.
+    columns = SELECT[query]
+    if draft:
+        if (set(result) != {"head", "results"} or not isinstance(result["head"], dict)
+                or not isinstance(result["results"], dict)):
+            sys.exit(f"Expected draft SELECT for {query}")
+        names = result["head"].get("vars")
+        rows = result["results"].get("bindings")
+    else:
+        if set(result) != {"Select"} or not isinstance(result["Select"], dict):
+            sys.exit(f"Expected SELECT for {query}")
+        names = result["Select"].get("variables")
+        rows = result["Select"].get("rows")
+    if (not isinstance(names, list) or not all(isinstance(n, str) for n in names)
+            or sorted(names) != list(columns) or not isinstance(rows, list)):
+        sys.exit(f"Invalid SELECT projection or rows for {query}")
+    bag = Counter()
+    for row in rows:
+        if draft:
+            if not isinstance(row, dict) or set(row) != set(columns):
+                sys.exit(f"Invalid SELECT binding for {query}")
+            values = tuple(term(row[n]) for n in columns)
+        else:
+            if (not isinstance(row, list) or len(row) != len(names)
+                    or not all(isinstance(v, str) and v for v in row)):
+                sys.exit(f"Invalid SELECT row for {query}")
+            values = tuple(row[names.index(n)] for n in columns)
+        bag[values] += 1
+    # Match checked.rs even when the optional linkable rows are absent.
+    if query == "payment-bag":
+        expected = Counter((f'"{v}"^^<{XSD}decimal>',) for v in ("1250.00", "1250.00", "1310.50"))
+        if bag != expected:
+            sys.exit("Unexpected payment-bag bindings")
+    if query == "group-count":
+        expected = Counter((f"<urn:g{i}>", f'"16"^^<{XSD}integer>') for i in range(4))
+        if bag != expected:
+            sys.exit("Unexpected group-count bindings")
+    return bag
+
+
+def answer(query, row, draft=False):
+    result = row.get("result")
+    if not isinstance(result, dict) or not result or "reason" in row:
+        sys.exit(f"Missing or invalid result for {query}")
+    if query in SELECT:
+        return select_bag(query, result, draft)
+    if query == "export-construct":
+        graph = result.get("Graph")
+        if set(result) != {"Graph"} or not isinstance(graph, dict) or not isinstance(graph.get("ntriples"), str):
+            sys.exit("Expected a CONSTRUCT graph")
+        return graph["ntriples"]
+    if set(result) != {"Ask"} or result["Ask"] is not (query != "age-subject"):
+        sys.exit(f"Unexpected ASK result for {query}")
+    return result["Ask"]
+
+
+def check_record(row, expected, reps):
+    method, query = row["method_name"], row["query"]
+    exact = method in METHODS["exact-g16"]
+    answers = method == "exact-g16" and query in LICENCE
+    if exact:
+        if row.get("prover") != expected or row.get("api") != ("answers" if answers else "draft"):
+            sys.exit(f"Unexpected exact prover or API for {query}")
+        check_sizes(row, "key_bytes")
+        for key in ("setup_s", "key_generation_s", "key_validation_s",
+                    "key_check_cold_s", "key_check_cached_s", "prepare_s"):
+            if not duration(row.get(key)):
+                sys.exit(f"Missing or invalid {key} for {query}")
     if not isinstance(row.get("admitted"), bool):
-        sys.exit(f"Missing or invalid admission decision for {query}")
+        sys.exit(f"Missing or invalid admission decision for {method}, {query}")
     if not row["admitted"]:
         if query == "age" and answers:
             sys.exit("Missing admitted age answer")
         reason = row.get("reason")
         if not isinstance(reason, str) or not reason.strip() or "result" in row or "draft" in row:
-            sys.exit(f"Invalid exact refusal for {query}")
-        return
-    result = row.get("result")
-    if not isinstance(result, dict) or not result or "reason" in row:
-        sys.exit(f"Missing or invalid exact result for {query}")
-    if query == "age" and (set(result) != {"Ask"} or result["Ask"] is not True):
-        sys.exit("Expected the true age ASK")
+            sys.exit(f"Invalid refusal for {method}, {query}")
+        return None
+    if not positive(row.get("reps")) or row["reps"] != reps:
+        sys.exit(f"Unexpected repetitions for {method}, {query}")
+    timings(row, "holder", "verifier")
+    check_sizes(row, "presentation_bytes")
+    if method == "tee-native":
+        timings(row, "evaluation", "token_sign")
+        check_sizes(row, "attestation_bytes")
+    else:
+        timings(row, "issuer")
+    if method == "circuit" and not duration(row.get("prepare_s")):
+        sys.exit("Missing or invalid circuit preparation time")
+    result = answer(query, row, draft=exact and not answers)
     if answers:
+        timings(row, "proving_ms")
         draft = row.get("draft")
         if not isinstance(draft, dict) or draft.get("api") != "draft" or draft.get("prover") != expected:
             sys.exit(f"Missing or unexpected exact draft for {query}")
-        # Python considers True equal to 1. Compare JSON values with their types.
-        if json.dumps(draft.get("result"), sort_keys=True) != json.dumps(result, sort_keys=True):
+        timings(draft, "holder", "verifier")
+        check_sizes(draft, "proof_bytes", "presentation_bytes")
+        if answer(query, draft, draft=True) != result:
             sys.exit(f"Exact result and draft disagree for {query}")
     elif "draft" in row:
-        sys.exit(f"Unexpected nested draft for {query}")
+        sys.exit(f"Unexpected nested draft for {method}, {query}")
+    elif exact:
+        check_sizes(row, "proof_bytes")
+    return result
+
+
+def check_links(results):
+    # Linkable rows can precede the ordinary proof in the driver output.
+    for (method, query), value in results.items():
+        if (method.startswith("exact-g16-linkable-") and value is not None
+                and results.get(("exact-g16", query)) != value):
+            sys.exit(f"Linkable and ordinary results disagree for {query}")
+
+
+def repetitions(rows, circuit, configured):
+    # A skipped, empty or entirely refused step has no observed sample count.
+    observed = {row["reps"] for row in rows
+                if row["admitted"] and (row["method_name"] == "circuit") == circuit}
+    if not positive(configured) or (observed and observed != {configured}):
+        sys.exit("Inconsistent routing repetitions")
+    return next(iter(observed), configured)
 
 
 def queries():
@@ -85,7 +226,8 @@ def results(step, expected, build_id):
     methods = {"exact-g16"} if step == "exact-g16" else METHODS[step]
     required = {(method, query) for method in methods for query in selected}
     tag = build_id.encode("ascii") + b" "
-    seen = set()
+    seen = {}
+    reps = int(os.environ["CIRCUIT_REPS" if step == "circuit" else "REPS"])
     for line in sys.stdin.buffer:
         if not line.startswith(MARKER):
             continue
@@ -99,22 +241,21 @@ def results(step, expected, build_id):
             sys.exit(f"Unexpected method or query for {step}: {method}, {query}")
         if (method, query) in seen:
             sys.exit(f"Duplicate result for {method}, {query}")
-        seen.add((method, query))
-        if step == "exact-g16":
-            check_exact(row, expected)
+        seen[method, query] = check_record(row, expected, reps)
         # The wrapper publishes this file only after the entire step succeeds.
         sys.stdout.buffer.write(MARKER + raw)
-    if missing := required - seen:
+    if missing := required - seen.keys():
         sys.exit(f"Missing routing results for {sorted(missing)}")
+    check_links(seen)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "artifact":
         executable(*sys.argv[2:])
     elif sys.argv[1] == "done":
-        # Let the offline summary check the intended selection independently.
-        print(json.dumps(dict(status="ok", reps=int(os.environ["REPS"]),
-                              circuit_reps=int(os.environ["CIRCUIT_REPS"]),
+        rows = [json.loads(line[len(MARKER):]) for line in sys.stdin.buffer]
+        print(json.dumps(dict(status="ok", reps=repetitions(rows, False, int(os.environ["REPS"])),
+                              circuit_reps=repetitions(rows, True, int(os.environ["CIRCUIT_REPS"])),
                               routing_queries=sorted(queries()),
                               skip_circuit=os.environ.get("SKIP_CIRCUIT") == "1"),
                          separators=(",", ":")))

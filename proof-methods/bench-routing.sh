@@ -31,7 +31,7 @@ fail() {
 }
 cleanup() {
   if [ -n "$drivers" ]; then
-    rm -f -- "$drivers/measure_routing_native" "$drivers/measure_routing" "$drivers/rows"
+    rm -f -- "$drivers/measure_routing_native" "$drivers/measure_routing" "$drivers/rows" "$drivers/all"
     rmdir -- "$drivers"
   fi
   [ -n "$finished" ] || fail unexpected-exit
@@ -112,7 +112,7 @@ run() {
   # Only publish complete steps, including when a driver fails after a result.
   SPARQ_ROUTING_FRAMED=1 "$@" 2>>"$LOG" | python3 "$CHECK" "$step" "$prover" "$build_id" \
     >"$drivers/rows" 2>>"$LOG" || fail "$step"
-  cat "$drivers/rows" || fail "$step"
+  tee -a "$drivers/all" <"$drivers/rows" || fail "$step"
 }
 
 run tee-native "$drivers/measure_routing_native" "$REPS"
@@ -123,6 +123,6 @@ if [ "${SKIP_CIRCUIT:-0}" != 1 ]; then
   run circuit "$drivers/measure_routing" "$REPS" circuit "$CIRCUIT_REPS"
 fi
 
-summary=$(python3 "$CHECK" done 2>>"$LOG") || fail summary
+summary=$(python3 "$CHECK" done <"$drivers/all" 2>>"$LOG") || fail summary
 rm -f "$LOG"
 done_line "$summary"

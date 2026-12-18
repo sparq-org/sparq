@@ -241,6 +241,11 @@ Use the scheduled draft carrier for exchanges.
 Keep the challenge tied to the originating session and credit only that session.
 Offer the method's own declaration and use `AnswerPresentation::encode`
 for its fixed-width multibase fields. The exact ASK can return false.
+The exact comparison adapter writes compact JSON with object keys sorted
+recursively, including when a dependency enables `serde_json/preserve_order`.
+SELECT columns, row order and duplicate rows stay intact. Recreate older
+insertion-ordered presentations with a fresh challenge. The decoder rejects
+duplicate keys and requires byte-for-byte agreement with the encoder.
 The comparison adapter supports listed keys and one bearer credential. It uses the local
 half-open window. The nested draft measurement uses a separate stored
 request with `allowed_types: vec![columns::LICENCE.into()]` and inclusive
