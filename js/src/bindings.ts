@@ -29,12 +29,6 @@ class QueryRow {
     this.#resolved = resolved;
   }
 
-  // Let observers that proxy plain objects skip this row, as they do a Map.
-  // Its methods need the original receiver to access private fields.
-  get [Symbol.toStringTag](): string {
-    return 'QueryRow';
-  }
-
   // Keep the same JSON representation as the Map used for iterable input.
   toJSON() {
     return {};
@@ -156,35 +150,59 @@ export function solutionProjector() {
     : bindingSolution;
 }
 
+type BindingIndex = Map<string, Entry> | QueryRow;
+const rawIndex = Symbol('entriesMap');
+
 export class Bindings implements RDF.Bindings {
   readonly type = 'bindings' as const;
-  private readonly entriesMap: Map<string, Entry> | QueryRow;
+  readonly #index: BindingIndex;
+
+  // Keep the enumerable entriesMap view for JSON and structural comparisons.
+  // A recursive observer can wrap an accessor's result even on a frozen binding,
+  // where wrapping an object-valued data property would violate Proxy invariants.
+  static readonly #entriesView = {
+    enumerable: true,
+    configurable: true,
+    get(this: Bindings) { return Bindings.#storage(this); },
+  };
 
   constructor(entries: Iterable<Entry> = []) {
     if (entries instanceof QueryRow) {
-      this.entriesMap = entries;
-      return;
+      this.#index = entries;
+    } else {
+      this.#index = new Map();
+      for (const [variable, term] of entries) {
+        this.#index.set(variable.value, [variable, term]);
+      }
     }
-    this.entriesMap = new Map();
-    for (const [variable, term] of entries) {
-      this.entriesMap.set(variable.value, [variable, term]);
-    }
+    // Proxies lack the target's private fields. Keep the same reference in
+    // a non-enumerable property so copying a binding only sees the view.
+    Object.defineProperty(this, rawIndex, { value: this.#index });
+    Object.defineProperty(this, 'entriesMap', Bindings.#entriesView);
+  }
+
+  static #storage(source: Bindings): BindingIndex {
+    if (#index in source) return source.#index;
+    // Follow the same property lookup without passing the QueryRow or Map
+    // through a recursive get trap. Both need their original receiver.
+    return Object.getOwnPropertyDescriptor(source, rawIndex)?.value
+      ?? Bindings.#storage(Object.getPrototypeOf(source));
   }
 
   has(key: RDF.Variable | string): boolean {
-    return this.entriesMap.has(keyName(key));
+    return Bindings.#storage(this).has(keyName(key));
   }
 
   get(key: RDF.Variable | string): RDF.Term | undefined {
     const name = keyName(key);
-    if (this.entriesMap instanceof QueryRow) return this.entriesMap.get(name);
-    return this.entriesMap.get(name)?.[1];
+    const row = Bindings.#storage(this);
+    return row instanceof QueryRow ? row.get(name) : row.get(name)?.[1];
   }
 
   static #copy(source: Bindings) {
     // The iterator always takes the general constructor, with an independent writable index.
-    const next = new Bindings(source.entriesMap.values());
-    return { next, map: next.entriesMap as Map<string, Entry> };
+    const next = new Bindings(Bindings.#storage(source).values());
+    return { next, map: next.#index as Map<string, Entry> };
   }
 
   set(key: RDF.Variable | string, value: RDF.Term): Bindings {
@@ -201,33 +219,33 @@ export class Bindings implements RDF.Bindings {
   }
 
   *keys(): IterableIterator<RDF.Variable> {
-    for (const [variable] of this.entriesMap.values()) yield variable;
+    for (const [variable] of Bindings.#storage(this).values()) yield variable;
   }
 
   *values(): IterableIterator<RDF.Term> {
-    for (const entry of this.entriesMap.values()) yield entry[1];
+    for (const entry of Bindings.#storage(this).values()) yield entry[1];
   }
 
   entries(): IterableIterator<Entry> {
-    return this.entriesMap.values();
+    return Bindings.#storage(this).values();
   }
 
   forEach(fn: (value: RDF.Term, key: RDF.Variable) => unknown): void {
-    for (const [variable, term] of this.entriesMap.values()) fn(term, variable);
+    for (const [variable, term] of Bindings.#storage(this).values()) fn(term, variable);
   }
 
   get size(): number {
-    return this.entriesMap.size;
+    return Bindings.#storage(this).size;
   }
 
   [Symbol.iterator](): Iterator<Entry> {
-    return this.entriesMap.values();
+    return Bindings.#storage(this).values();
   }
 
   equals(other: RDF.Bindings | null | undefined): boolean {
     if (!other) return false;
     if (other.size !== this.size) return false;
-    const row = this.entriesMap;
+    const row = Bindings.#storage(this);
     const entries = row instanceof QueryRow ? row.orderedEntries : row.values();
     for (const [variable, term] of entries) {
       const otherTerm = other.get(variable);
@@ -238,7 +256,7 @@ export class Bindings implements RDF.Bindings {
 
   filter(fn: (value: RDF.Term, key: RDF.Variable) => boolean): Bindings {
     const next: Entry[] = [];
-    for (const [variable, term] of this.entriesMap.values()) {
+    for (const [variable, term] of Bindings.#storage(this).values()) {
       if (fn(term, variable)) next.push([variable, term]);
     }
     return new Bindings(next);
@@ -246,7 +264,7 @@ export class Bindings implements RDF.Bindings {
 
   map(fn: (value: RDF.Term, key: RDF.Variable) => RDF.Term): Bindings {
     const next: Entry[] = [];
-    for (const [variable, term] of this.entriesMap.values()) {
+    for (const [variable, term] of Bindings.#storage(this).values()) {
       next.push([variable, fn(term, variable)]);
     }
     return new Bindings(next);
@@ -262,7 +280,7 @@ export class Bindings implements RDF.Bindings {
    * `Map<string, Term>`. The conversion is O(size) and allocates one `Map` — no wasm round-trip.
    */
   toMap(): Map<string, RDF.Term> {
-    const row = this.entriesMap;
+    const row = Bindings.#storage(this);
     if (row instanceof QueryRow && row.unpairedTerms) return row.toMap(true);
     const map = new Map<string, RDF.Term>();
     for (const [variable, term] of row.values()) map.set(variable.value, term);

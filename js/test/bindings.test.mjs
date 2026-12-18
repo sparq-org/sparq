@@ -15,6 +15,22 @@ function assertImmutableUpdates(source, x) {
   assert.deepEqual([...source], [x]);
 }
 
+function assertBindingReads(row, ref) {
+  assert.ok(row instanceof Bindings && row.equals(ref) && ref.equals(row));
+  assert.deepEqual([...row], [...ref]);
+  assert.equal(JSON.stringify(row), JSON.stringify(ref));
+  assert.deepEqual([...row.keys()], [...ref.keys()]);
+  assert.deepEqual([...row.values()], [...ref.values()]);
+  const visited = [];
+  row.forEach((value, key) => visited.push([key, value]));
+  assert.deepEqual(visited, [...ref]);
+  assert.deepEqual(row.toMap(), ref.toMap());
+  const isLiteral = term => term.termType === 'Literal';
+  const lexical = term => DF.literal(term.value);
+  assert.deepEqual(row.filter(isLiteral), ref.filter(isLiteral));
+  assert.deepEqual(row.map(lexical), ref.map(lexical));
+}
+
 test('immutable binding operations leave a subclass copy method alone', () => {
   class CustomBindings extends Bindings {
     copy() { return new CustomBindings(this); }
@@ -35,30 +51,51 @@ test('immutable updates work through a transparent proxy on cursor and iterable 
   }
 });
 
-test('SELECT bindings support recursive proxies for ordinary objects', async (t) => {
-  function observe(value) {
-    if (Object.prototype.toString.call(value) !== '[object Object]') return value;
-    return new Proxy(value, {
-      get(target, key, receiver) { return observe(Reflect.get(target, key, receiver)); },
-    });
-  }
+for (const [scope, shouldWrap] of [
+  ['ordinary objects', value => Object.prototype.toString.call(value) === '[object Object]'],
+  ['objects except maps and sets', value =>
+    value && typeof value === 'object' && !(value instanceof Map || value instanceof Set)],
+]) {
+  test(`SELECT bindings support recursive proxies for ${scope}`, async (t) => {
+    function observe(value) {
+      if (!shouldWrap(value)) return value;
+      return new Proxy(value, {
+        get(target, key, receiver) { return observe(Reflect.get(target, key, receiver)); },
+      });
+    }
 
-  const store = await SparqStore.empty();
-  t.after(() => store.free());
-  for (const [value, expected] of [
-    ['<urn:x>', DF.namedNode('urn:x')],
-    ['"salut"@fr', DF.literal('salut', 'fr')],
-  ]) {
-    const [row] = store.query(`SELECT ?x WHERE { VALUES ?x { ${value} } }`);
-    const observed = observe(row);
-    assert.notEqual(observed, row);
-    const term = observed.get('x');
-    assert.deepEqual(term, expected);
-    assert.equal(observed.toMap().get('x'), term);
-    assert.deepEqual([...observed], [[DF.variable('x'), expected]]);
-    assert.equal(observed.get('x'), term);
-  }
-});
+    const store = await SparqStore.empty();
+    t.after(() => store.free());
+    const query = 'SELECT ?x WHERE { VALUES ?x { <urn:x> "salut"@fr } }';
+    const expected = [DF.namedNode('urn:x'), DF.literal('salut', 'fr')];
+    for (const rows of [store.query(query), [...store.queryBindingsStream(query)]]) {
+      assert.equal(rows.length, expected.length);
+      for (const [i, row] of rows.entries()) {
+        const observed = observe(row);
+        assert.notEqual(observed, row);
+        assert.equal(observed.size, 1);
+        assert.ok(observed.has('x'));
+        const term = observed.get('x');
+        assert.deepEqual(term, expected[i]);
+        assert.equal(observed.toMap().get('x'), term);
+        assert.equal(row.get('x'), term);
+        assert.equal(observe(Object.create(row)).get('x'), term);
+        const pair = [DF.variable('x'), expected[i]];
+        const reference = new Bindings([pair]);
+        assertBindingReads(observed, reference);
+        assert.equal(observed.entries().next().value, row.entries().next().value);
+        assert.equal(observed.keys().next().value, row.keys().next().value);
+        assert.equal(observed.values().next().value, term);
+        assert.equal(observed.get('x'), term);
+        assertImmutableUpdates(observed, pair);
+        Object.freeze(row);
+        assert.equal(observed.get('x'), term);
+        assert.equal(JSON.stringify(observed), JSON.stringify(reference));
+        assert.deepEqual(Reflect.ownKeys({ ...observed }), ['type', 'entriesMap']);
+      }
+    }
+  });
+}
 
 test('sparse numeric names use map-backed bindings for compact and general rows', async (t) => {
   const store = await SparqStore.fromString('', 'turtle');
@@ -305,23 +342,11 @@ test('SELECT reuses each decoded row index and agrees with iterable Bindings', a
   const extra = new Bindings([[DF.variable('a'), DF.literal('other')]]);
   for (const [i, row] of rows.entries()) {
     const ref = expected[i];
-    assert.ok(row instanceof Bindings && row.equals(ref) && ref.equals(row));
-    assert.deepEqual([...row], [...ref]);
-    assert.equal(JSON.stringify(row), JSON.stringify(ref));
-    assert.deepEqual([...row.keys()], [...ref.keys()]);
-    assert.deepEqual([...row.values()], [...ref.values()]);
-    const visited = [];
-    row.forEach((value, key) => visited.push([key, value]));
-    assert.deepEqual(visited, [...ref]);
-    assert.deepEqual(row.toMap(), ref.toMap());
+    assertBindingReads(row, ref);
     for (const name of ['1', 'a', '__proto__', 'constructor', 'hasOwnProperty', 'toString']) {
       assert.equal(row.has(name), ref.has(name));
       assert.deepEqual(row.get(DF.variable(name)), ref.get(name));
     }
-    const isLiteral = term => term.termType === 'Literal';
-    const lexical = term => DF.literal(term.value);
-    assert.deepEqual(row.filter(isLiteral), ref.filter(isLiteral));
-    assert.deepEqual(row.map(lexical), ref.map(lexical));
     assert.deepEqual(row.set('a', DF.literal('new')), ref.set('a', DF.literal('new')));
     assert.deepEqual(row.delete('constructor'), ref.delete('constructor'));
     assert.deepEqual(row.merge(extra), ref.merge(extra));
