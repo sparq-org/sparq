@@ -70,7 +70,7 @@ fn subject_cut_uses_object_then_iri_across_slots() {
     unordered.query = unordered.query.replace("OFFSET", "ORDER BY (1) OFFSET");
     consumers::refuse(
         &unordered,
-        "unordered slice may distinguish private members",
+        "private slice ORDER BY key variation not established",
     );
     select(
         [&z, &a],
@@ -598,7 +598,7 @@ fn private_pages_check_the_effective_order_operand() {
         ] {
             consumers::refuse(
                 &numeric_request(&q, 1),
-                "unordered slice may distinguish private members",
+                "private slice ORDER BY key variation not established",
             );
         }
     }
@@ -613,7 +613,7 @@ fn private_pages_check_the_effective_order_operand() {
         );
         consumers::refuse(
             &numeric_request(&query, 1),
-            "unordered slice may distinguish private members",
+            "private slice ORDER BY key variation not established",
         );
     }
     let doc = issue(1, &[("z", "1", "integer"), ("a", "2", "integer")]);
@@ -631,7 +631,7 @@ fn private_pages_check_the_effective_order_operand() {
             "SELECT ?x { ?s :p ?x } ORDER BY (EXISTS { ?t :p 1 }) LIMIT 1",
             1,
         ),
-        "unordered slice may distinguish private members",
+        "private slice ORDER BY key variation not established",
     );
 }
 
@@ -667,13 +667,23 @@ fn count_discards_ranks_but_keeps_distinct_membership() {
         "<urn:b> <urn:payments:category> <urn:two> .\n",
     ));
     let r = nested("ORDER BY ?x", "ORDER BY ?s");
-    let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
-    compare(&r, &reference(&[&doc]), &p);
-    assert_eq!(
-        p.statement.release.select.as_ref().unwrap().rows,
-        [vec![Some(oxrdf::Literal::from(2).into())]]
-    );
-    assert!(valid(&local(r.shape().unwrap()), p));
+    let mut alias = r.clone();
+    alias.query = alias
+        .query
+        .replacen("SELECT ?s {", "SELECT (?s AS ?t) {", 1);
+    assert_ne!(r.query, alias.query);
+    for r in [r, alias] {
+        let plan = r.explain();
+        assert_eq!(plan.first_failure, None, "{}", r.query);
+        assert_eq!(plan.comparison_bits, 30);
+        let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+        compare(&r, &reference(&[&doc]), &p);
+        assert_eq!(
+            p.statement.release.select.as_ref().unwrap().rows,
+            [vec![Some(oxrdf::Literal::from(2).into())]]
+        );
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
 
     // The nested page determines the membership of the DISTINCT set.
     // Its direction changes the count even though the outer rank is dead.
@@ -838,7 +848,7 @@ fn error_and_zero_are_distinct_sort_keys() {
         let query = format!("SELECT ?k {{ VALUES (?v ?k) {{ {cells} }} FILTER EXISTS {{ ?k :p ?n }} }} ORDER BY ({key}) LIMIT 1");
         consumers::refuse(
             &numeric_request(&query, 1),
-            "unordered slice may distinguish private members",
+            "private slice ORDER BY key variation not established",
         );
     }
     let doc = issue(1, &[("s", "1", "integer")]);
@@ -873,6 +883,131 @@ fn error_and_zero_are_distinct_sort_keys() {
                     bad.rows[0].clone_from(&rows[1]);
                     assert!(!valid(&t, repack(&p, bad)));
                 }
+            }
+        }
+    }
+}
+#[test]
+fn order_ignores_unrelated_lookups() {
+    let doc = numeric_facts(concat!(
+        "<urn:a> <urn:payments:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "<urn:b> <urn:payments:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "<urn:b> <urn:payments:q> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+    ));
+    let graph = reference(&[&doc]);
+    let wallet = Imported::import(&doc).unwrap();
+    let lookup = "BIND(EXISTS { ?s :q ?y } AS ?ok)";
+    for (extra, key, expected) in [
+        ("FILTER EXISTS { ?s :q ?y }", "?x", 2),
+        ("BIND(EXISTS { ?s :q ?y } AS ?ok) FILTER(?ok)", "?x", 2),
+        (lookup, "?x", 1),
+        (lookup, "?ok ?x", 1),
+        ("", "(COALESCE(?x, EXISTS { ?s :q ?y }))", 1),
+        (lookup, "(COALESCE(?x,?ok))", 1),
+        (lookup, "(IF(BOUND(?x),?x,?ok))", 1),
+        ("BIND(EXISTS { ?s :q ?y } AS ?ok) BIND(?x AS ?k)", "?k", 1),
+    ] {
+        let q = format!("SELECT ?x {{ ?s :p ?x {extra} }} ORDER BY {key} LIMIT 1");
+        let r = numeric_request(&q, 1);
+        let p = evaluate(&r, &[&wallet]);
+        compare(&r, &graph, &p);
+        assert_eq!(
+            p.statement.release.select.as_ref().unwrap().rows,
+            [vec![Some(oxrdf::Literal::from(expected).into())]],
+            "{q}"
+        );
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
+    // A lookup we cannot model is unknown. Substituting UNDEF would
+    // incorrectly expose a varying fallback or an unreachable branch.
+    for key in [
+        "?ok",
+        "(COALESCE(?ok,?x))",
+        "(IF(BOUND(?ok),1,?x))",
+        "(COALESCE(EXISTS { ?s :q ?y },?x))",
+    ] {
+        let q = format!("SELECT ?x {{ ?s :p ?x {lookup} }} ORDER BY {key} LIMIT 1");
+        consumers::refuse(
+            &numeric_request(&q, 1),
+            "private slice ORDER BY key variation not established",
+        );
+    }
+}
+
+#[test]
+fn fractional_and_iri_branches_can_order_pages() {
+    let half = oxrdf::Literal::new_typed_literal("1.5", oxrdf::vocab::xsd::DECIMAL);
+    let two = oxrdf::Literal::from(2);
+    for (name, key, first) in [
+        ("a", "?x - FLOOR(?x)", &two),
+        ("a", "IF(?s=<urn:a>,?x,0)", &two),
+        ("a", "IF(?s=<urn:b>,?x,0)", &half),
+        ("customer", "IF(?s=<urn:customer>,?x,0)", &two),
+    ] {
+        let doc = issue(1, &[(name, "1.5", "decimal"), ("b", "2", "integer")]);
+        let wallet = Imported::import(&doc).unwrap();
+        let graph = reference(&[&doc]);
+        for order in [
+            format!("SELECT ?x {{ ?s :p ?x }} ORDER BY ({key})"),
+            format!("SELECT ?x ({key} AS ?k) {{ ?s :p ?x }} ORDER BY ?k"),
+        ] {
+            let full = sparq_engine::query(&graph, &format!("{PREFIX}{order}"))
+                .unwrap()
+                .rows;
+            assert_eq!(full.len(), 2);
+            assert_eq!(full[0][0], Some(first.clone().into()), "{order}");
+            for (cut, start, end) in [("", 0, 2), (" LIMIT 1", 0, 1), (" OFFSET 1", 1, 2)] {
+                let r = numeric_request(&format!("{order}{cut}"), 1);
+                let p = evaluate(&r, &[&wallet]);
+                compare(&r, &graph, &p);
+                assert_eq!(
+                    p.statement.release.select.as_ref().unwrap().rows,
+                    full[start..end]
+                );
+            }
+        }
+    }
+}
+#[test]
+fn distinct_subject_cuts() {
+    let a = issue(1, &[("s", "1", "integer"), ("s", "01", "integer")]);
+    let b = issue(2, &[("s", "1", "integer"), ("s", "1.0", "decimal")]);
+    let graph = reference(&[&a, &b]);
+    let x = Imported::import(&a).unwrap();
+    let y = Imported::import(&b).unwrap();
+    for columns in ["?s ?x", "?x ?s"] {
+        let q = format!("SELECT DISTINCT {columns} {{ ?s :p ?x }} ORDER BY ?s");
+        let full = sparq_engine::query(&graph, &format!("{PREFIX}{q}"))
+            .unwrap()
+            .rows;
+        assert_eq!(full.len(), 3);
+        for (end, start, stop) in [("", 0, 3), (" LIMIT 1", 0, 1), (" OFFSET 1", 1, 3)] {
+            let r = numeric_request(&format!("{q}{end}"), 2);
+            let p = evaluate(&r, &[&x, &y]);
+            compare(&r, &graph, &p);
+            let reversed = evaluate(&r, &[&y, &x]);
+            assert_eq!(p.statement.release.words, reversed.statement.release.words);
+            let mut changed = p.statement.release.select.clone().unwrap();
+            assert_eq!(changed.rows, full[start..stop]);
+            let t = local(r.shape().unwrap());
+            assert!(valid(&t, p.clone()));
+            assert!(valid(&t, reversed));
+            if end.is_empty() {
+                changed.rows.swap(0, 1);
+            } else {
+                changed.rows[0] = full[1 - start].clone();
+            }
+            match p
+                .statement
+                .shape
+                .program
+                .as_ref()
+                .unwrap()
+                .release(Some(changed.clone()))
+            {
+                Err(Error::Encoding) => (),
+                Ok(_) => assert!(!valid(&t, repack(&p, changed))),
+                Err(e) => panic!("unexpected error {e:?}"),
             }
         }
     }

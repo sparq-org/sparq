@@ -848,16 +848,17 @@ impl Analysis<'_> {
                     self.complete_order(a, &out, *scan_order, None, &n.projection)?;
                     // A deterministic private first member can still expose
                     // the absence of earlier members in an unordered bag.
-                    self.guard(
-                        matches!(
-                            n.multiplicity,
-                            Multiplicity::Window {
-                                public_input: true,
-                                ..
-                            }
-                        ) || a.row_order(self.0, self.2),
-                        "unordered slice may distinguish private members",
-                    )?;
+                    if !matches!(
+                        n.multiplicity,
+                        Multiplicity::Window {
+                            public_input: true,
+                            ..
+                        }
+                    ) {
+                        if let Err(reason) = a.row_order(self.0, self.2) {
+                            self.guard(false, reason)?;
+                        }
+                    }
                 }
             }
             Op::Distinct(_, a) => out = ranked(a)?,
@@ -875,7 +876,11 @@ impl Analysis<'_> {
                 }
             }
             Op::Extend(v, e, a) => {
-                out = ranked(a)?;
+                out = if matches!(e, Expr::Term(Atom::Var(_))) {
+                    self.node(a, outer, need)?
+                } else {
+                    ranked(a)?
+                };
                 out.insert(*v, self.expr(e, &merge(out.clone(), outer))?);
             }
             Op::Closure(s, o, x, y, zero, _, edge) => {

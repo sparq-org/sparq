@@ -57,14 +57,25 @@ if the scan has authenticated keys. A constant key such as `ORDER BY (1)`
 or a key copied from a constant supplies no row operand and cannot
 authorize that cut.
 
-The planner checks the lowered expressions, including BIND and SELECT
-copies, before applying row filters. It keeps complete VALUES rows
-together. For a direct signed scan it tries a bounded set of inputs
-allowed by the schema. Two different computed keys establish that a
-key can vary. If the planner cannot show this, it refuses the private
-cut. It can therefore refuse useful expressions such as a threshold
-outside the tested values, or a key computed across a join.
-A filter may still select only tied rows.
+The planner traces each key back through its own BIND and SELECT
+aliases before applying row filters. Unrelated bindings cannot establish
+or cancel a key difference. For example, adding
+`BIND(EXISTS { ?s :q ?y } AS ?ok) FILTER(?ok)` to a quantity scan
+does not change the operand in `ORDER BY ?x`. If evaluating a key
+requires an unavailable lookup, that example remains unknown. It cannot
+supply an unbound value that enables a COALESCE fallback.
+
+The check keeps complete VALUES rows together. For a direct signed
+scan it tries subjects and objects independently. Examples include
+nonintegral decimals and a bounded selection of terms from the key.
+Two schema-valid input rows with different final sort keys demonstrate
+variation. A filter may still select only tied rows.
+`Request::explain()` distinguishes a missing order
+(`unordered slice may distinguish private members`) from a key
+whose variation the planner could not establish
+(`private slice ORDER BY key variation not established`).
+The latter can include useful expressions such as thresholds beyond the
+tested values or a key computed across a join.
 
 Only reachable IF and COALESCE arms contribute. On a guaranteed
 quantity, `COALESCE(?x,1) * 0` always sorts as zero. With an unbound
@@ -87,7 +98,7 @@ A projection followed by a global non-distinct `COUNT(*)` can use
 just the number of occurrences in a page. The same applies to an ASK or
 EXISTS that only tests for a row. These pages compare the live count to
 the offset and limit. They can skip unused sort keys and ranks
-through nested ORDER BY clauses. A DISTINCT inside that projection
+through nested ORDER BY clauses and direct projection aliases. A DISTINCT inside that projection
 still checks full tuple equality. A page below DISTINCT must retain
 the rows that determine which distinct tuples survive. Discarded keys
 still undergo syntax, scope and selection checks. A filter or join

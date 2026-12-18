@@ -334,7 +334,7 @@ fn changing_hidden_subjects_preserves_canonical_choices() {
         let plan = r.explain();
         assert_eq!(
             plan.first_failure.as_deref(),
-            Some("unordered slice may distinguish private members")
+            Some("private slice ORDER BY key variation not established")
         );
         assert_eq!(plan.setup_bytes, 0);
         r.query = r.query.replace("ORDER BY (1)", "ORDER BY ?v");
@@ -587,7 +587,7 @@ fn projected_order_and_rebinding() {
         let plan = cut.explain();
         assert_eq!(
             plan.first_failure.as_deref(),
-            Some("unordered slice may distinguish private members")
+            Some("private slice ORDER BY key variation not established")
         );
         assert_eq!(plan.setup_bytes, 0);
         cut.query = cut.query.replace(":amount ?n", ":amount 3");

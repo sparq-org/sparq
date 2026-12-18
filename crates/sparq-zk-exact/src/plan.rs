@@ -1329,7 +1329,14 @@ impl<'a> Compiler<'a> {
                 expression,
                 variable,
             } => {
-                let a = self.node(inner, c)?;
+                // A direct copy preserves the consumer's cardinality or
+                // membership demand. Other expressions inspect actual rows.
+                let input = if matches!(expression, E::Variable(_)) {
+                    demand
+                } else {
+                    Demand::Rows
+                };
+                let a = self.lower_node(inner, c, None, input)?;
                 let mut schema = a.schema.clone();
                 let var = self.var(variable);
                 if !schema.insert(var) || c.outer.contains(&var) {

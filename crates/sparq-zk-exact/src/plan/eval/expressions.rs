@@ -227,7 +227,12 @@ impl Database {
     pub(in crate::plan) fn expr(&self, e: &Expr, row: &Row, graph: Option<usize>) -> Result<Cell> {
         let get = |x| self.expr(x, row, graph);
         match e {
-            Expr::Term(a) => Ok(self.atom(a, row)),
+            Expr::Term(a) => {
+                if let Atom::Var(v) = a {
+                    self.check_binding(*v, row)?;
+                }
+                Ok(self.atom(a, row))
+            }
             Expr::Plus(a) => {
                 let x = get(a)?;
                 Cell::choose(&x.numeric()?, &x, &Cell::empty())

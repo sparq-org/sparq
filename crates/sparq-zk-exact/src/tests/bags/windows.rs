@@ -211,7 +211,10 @@ fn every_quantity_boundary_matches_the_dictionary() {
     for index in 0..=8 {
         let constant = window(&format!("ORDER BY (1) OFFSET {index} LIMIT 1"), 4);
         if index < 8 {
-            consumers::refuse(&constant, "unordered slice may distinguish private members");
+            consumers::refuse(
+                &constant,
+                "private slice ORDER BY key variation not established",
+            );
         }
         // One subject makes each object a tie on a real row key.
         let r = window(&format!("ORDER BY ?s OFFSET {index} LIMIT 1"), 4);

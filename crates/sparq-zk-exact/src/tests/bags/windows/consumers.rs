@@ -144,7 +144,7 @@ fn private_masks_and_scans_cannot_act_as_public_input_order() {
             refuse(&r, "unordered slice may distinguish private members");
             for key in ["(1)", "DESC(1+2)", "?absent", "STR('a')", "(1) (2)"] {
                 r.query = format!("{PREFIX}SELECT ?x {{ {body} }} ORDER BY {key} {suffix}");
-                refuse(&r, "unordered slice may distinguish private members");
+                refuse(&r, "private slice ORDER BY key variation not established");
             }
             r.query = format!("{PREFIX}SELECT ?x {{ {body} }} ORDER BY ?x {suffix}");
             assert_eq!(r.explain().first_failure, None, "{}", r.query);
@@ -154,6 +154,12 @@ fn private_masks_and_scans_cannot_act_as_public_input_order() {
         "SELECT ?x { ?s :p ?x BIND(1 AS ?key) } ORDER BY ?key LIMIT 1",
         "SELECT ?x { ?s :p ?x BIND(1 AS ?k) BIND(?k AS ?key) } ORDER BY ?key LIMIT 1",
         "SELECT ?x { VALUES (?x ?key) { (1 2) (2 2) } FILTER EXISTS { ?s :p ?x } } ORDER BY ?key LIMIT 1",
+    ] {
+        let mut r = window("", 2);
+        r.query = format!("{PREFIX}{query}");
+        refuse(&r, "private slice ORDER BY key variation not established");
+    }
+    for query in [
         "CONSTRUCT { <urn:out> :copy ?x } WHERE { ?s :p ?x } LIMIT 1",
         "ASK { {SELECT ?x { ?s :p ?x } LIMIT 1} FILTER(?x = 1) }",
         "SELECT ?x { {SELECT ?x { ?s :p ?x } LIMIT 1} } ORDER BY ?x",

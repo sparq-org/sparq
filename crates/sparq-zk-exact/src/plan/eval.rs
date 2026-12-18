@@ -263,6 +263,9 @@ struct Triple {
 }
 #[derive(Default)]
 pub(crate) struct Database {
+    // Only present for public ORDER examples. A lookup outside the
+    // example is unknown, distinct from a SPARQL error or UNDEF.
+    unknown: Option<super::Scope>,
     pages: BTreeMap<usize, Vec<Triple>>,
     subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
@@ -501,9 +504,27 @@ impl Database {
         }
         Ok(())
     }
+    fn check_binding(&self, v: Var, row: &Row) -> Result<()> {
+        if self.unknown.as_ref().is_some_and(|vars| vars.contains(&v)) && row.live == Bit::TRUE {
+            return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
+        }
+        Ok(())
+    }
     fn test(&self, t: &Test, row: &Row, graph: Option<usize>) -> Result<Truth> {
         Ok(match t {
             Test::Exists(n) => {
+                if let Some(unknown) = &self.unknown {
+                    // Only public examples inspect the constant branch mask.
+                    // An inactive arm cannot require a private lookup.
+                    if row.live == Bit::FALSE {
+                        return Ok(Truth(Bit::FALSE, Bit::FALSE));
+                    }
+                    if !matches!(&n.op, Op::Scan(p, _) if self.pages.contains_key(p))
+                        || !n.correlation.is_disjoint(unknown)
+                    {
+                        return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
+                    }
+                }
                 let rows = self.eval(n, row, graph)?;
                 Truth(Bit::TRUE, any(&rows))
             }
@@ -542,7 +563,10 @@ impl Database {
                 }
                 Truth(all_defined | &hit, hit)
             }
-            Test::Bound(v) => Truth(Bit::TRUE, row.get(*v).bound()?),
+            Test::Bound(v) => {
+                self.check_binding(*v, row)?;
+                Truth(Bit::TRUE, row.get(*v).bound()?)
+            }
             Test::Ebv(a) => {
                 let x = self.expr(a, row, graph)?;
                 Truth(
