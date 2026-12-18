@@ -41,7 +41,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   one-based interval. Date accessors validate calendars/offsets and normalize next-day midnight; `MIN`/`MAX` retain input terms. Raw numeric/boolean lexical
   forms are checked verbatim; XML whitespace normalization applies to string casts only. [Bounded coverage and numeric limits](../../skills/sparql-query/SKILL.md)
   remain explicit; these corrections do not establish complete builtin conformance.
-- **Named graphs** — Read-query `FROM` standardizes source blank nodes apart. `GRAPH` preserves identity, including across nested patterns.
+- **Named graphs** — Read-query `FROM` standardizes source blank nodes apart. `GRAPH` preserves identity, including across nested patterns. `view_empties_default_graph()` reports whether the current scope applies a view's empty default graph.
   Nested `GRAPH` preserves the catalog, empty graphs, bindings and `FROM NAMED` restrictions. `DESCRIBE` traverses the active default graph. Repeated `BNODE(str)` calls with the same string share a blank node within a solution, including inside `GRAPH`.
   For updates with `BNODE()` or `BNODE(str)`, `update_graph_scope` returns `None`. Use a full fork so labels stay fresh across the store even with `USING` or a read view.
 - **Deterministic blank nodes** *(opt-in `deterministic-blank-nodes`)* — entropy-free

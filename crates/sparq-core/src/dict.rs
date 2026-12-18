@@ -2675,7 +2675,9 @@ pub(crate) struct RoutedPartial {
 /// at the destination, whether the shard interns them or writes spill records.
 pub(crate) fn route_partials(partials: &[(Dict, Vec<[Id; 3]>)], n: usize) -> Vec<RoutedPartial> {
     let route = |(pd, _): &(Dict, Vec<[Id; 3]>)| {
-        let mut leaves: Vec<_> = (0..n).map(|_| Vec::with_capacity(pd.len() / n + 1)).collect();
+        let mut leaves: Vec<_> = (0..n)
+            .map(|_| Vec::with_capacity(pd.len() / n + 1))
+            .collect();
         let mut triples = Vec::new();
         for (id, term) in pd.iter() {
             match term {
@@ -2935,10 +2937,17 @@ impl ShardedDict {
                     }
                     Ok(slot)
                 };
-                let temp_ids = [resolve(local_ids[0])?, resolve(local_ids[1])?, resolve(local_ids[2])?];
+                let temp_ids = [
+                    resolve(local_ids[0])?,
+                    resolve(local_ids[1])?,
+                    resolve(local_ids[2])?,
+                ];
                 let lid = self.shards[tshard_idx].intern_triple_ids(temp_ids);
                 // The triple shard, like every shard, must not overflow its STRIDE band.
-                assert!(lid < stride, "triple shard exceeded STRIDE ({stride}) — raise shard count / widen Id");
+                assert!(
+                    lid < stride,
+                    "triple shard exceeded STRIDE ({stride}) — raise shard count / widen Id"
+                );
                 remaps[pidx][i as usize] = (tshard_idx as u32) * stride + lid;
             }
         }
@@ -3689,7 +3698,10 @@ mod tests {
                         assert_eq!(merged.lookup(&term), dense);
                     }
                 }
-                assert_eq!(merged.len(), seen.iter().map(|bucket| bucket.len()).sum::<usize>());
+                assert_eq!(
+                    merged.len(),
+                    seen.iter().map(|bucket| bucket.len()).sum::<usize>()
+                );
             }
         }
     }
