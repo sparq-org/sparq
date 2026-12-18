@@ -11,11 +11,13 @@
 
 use crate::model::SparqlConstraint;
 use crate::report::ValidationResult;
+use crate::view::{GraphView, PredicateRanges, MIN_RANGE_PROBES, ROWS_PER_FOCUS};
 use oxrdf::{Term, Variable};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{Expression, Function, GraphPattern};
 use spargebra::term::GroundTerm;
 use spargebra::{Query, SparqlParser};
+use sparq_core::{dict::Id, Graph};
 use sparq_engine::PreparedQuery;
 use std::cell::Cell;
 
@@ -92,8 +94,7 @@ impl PreBindingViolation {
                 "SHACL-SPARQL pre-binding is not defined across a MINUS clause".to_string()
             }
             PreBindingViolation::Values => {
-                "a VALUES table mentions a potentially pre-bound variable"
-                    .to_string()
+                "a VALUES table mentions a potentially pre-bound variable".to_string()
             }
             PreBindingViolation::Service => {
                 "a SERVICE clause cannot be evaluated under SHACL pre-binding".to_string()
@@ -120,8 +121,260 @@ pub(crate) struct PreparedSparql {
 
 #[derive(Default)]
 pub(crate) struct BatchedSparqlResult {
-    pub(crate) results: Vec<ValidationResult>,
+    pub(crate) results: Vec<ResultFields>,
     pub(crate) failures: usize,
+}
+
+/// The fixed second edge is a test, never a source of additional rows.
+enum Membership {
+    Triple(Id, Id),
+    Subjects(FxHashSet<Id>),
+}
+
+impl Membership {
+    fn plan(data: &Graph, edge: Id, p: Id, o: Id, foci: usize) -> Option<Self> {
+        let pattern = [None, Some(p), Some(o)];
+        let store = data.store();
+        let count = store.estimate(&pattern);
+        let budget = foci.saturating_mul(ROWS_PER_FOCUS);
+        let edges = store.estimate(&[None, Some(edge), None]);
+        // A reverse join can start with the matching subjects. Even with
+        // cheap hash probes, shared objects cost a visit per incoming edge.
+        if edges > budget
+            && (edges > count.saturating_mul(64)
+                || store
+                    .pred_stat(edge)
+                    .is_some_and(|s| s.ndv_obj > count.saturating_mul(16)))
+        {
+            return None;
+        }
+        // Cap the estimated probes since the predicate also includes non-targets.
+        let probes = edges.min(budget);
+        if probes < MIN_RANGE_PROBES || count > probes {
+            // The predicate size bounds the number of store lookups.
+            // Counting individual degrees can decode the same compressed
+            // blocks again before the batched join.
+            return (edges <= foci.max(MIN_RANGE_PROBES)).then_some(Self::Triple(p, o));
+        }
+        Some(Self::Subjects(
+            GraphView::new(data).subject_ids(p, o).collect(),
+        ))
+    }
+
+    fn matches(&self, data: &Graph, subject: Id) -> bool {
+        match self {
+            Self::Triple(p, o) => data.store().contains([subject, *p, *o]),
+            Self::Subjects(ids) => ids.contains(&subject),
+        }
+    }
+}
+
+/// A SELECT over an outgoing edge and an optional ground test on its
+/// object. With the subject fixed, the only free column is the object.
+/// Both the scan and the join on that column visit it in dictionary order.
+pub(crate) struct IndexedSelect {
+    predicate: Id,
+    required: Option<Membership>,
+    columns: SolutionColumns,
+    bind_this: bool,
+}
+
+impl PreparedSparql {
+    /// Plan a projection shared by the ID-only and materialized focus walks.
+    pub(crate) fn indexed_select(
+        &self,
+        ranges: &mut PredicateRanges<'_>,
+        constraint: &SparqlConstraint,
+        foci: usize,
+    ) -> Option<IndexedSelect> {
+        use spargebra::term::{NamedNodePattern, TermPattern};
+        if sparq_engine::view_empties_default_graph() {
+            return None;
+        }
+        let data = ranges.data;
+        let Query::Select {
+            dataset: None,
+            pattern: GraphPattern::Project { inner, variables },
+            ..
+        } = self.query.query()
+        else {
+            return None;
+        };
+        let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+            return None;
+        };
+        let (edge, test) = match patterns.as_slice() {
+            [edge] => (edge, None),
+            [test, edge] if matches!(test.object, TermPattern::NamedNode(_)) => (edge, Some(test)),
+            [edge, test] => (edge, Some(test)),
+            _ => return None,
+        };
+        let (
+            TermPattern::Variable(subject),
+            NamedNodePattern::NamedNode(predicate),
+            TermPattern::Variable(object),
+        ) = (&edge.subject, &edge.predicate, &edge.object)
+        else {
+            return None;
+        };
+        if subject.as_str() != "this"
+            || object == subject
+            || variables.iter().any(|v| v != subject && v != object)
+        {
+            return None;
+        }
+        let predicate = data.id_of(&predicate.clone().into())?;
+        let required = if let Some(test) = test {
+            let (
+                TermPattern::Variable(v),
+                NamedNodePattern::NamedNode(p),
+                TermPattern::NamedNode(o),
+            ) = (&test.subject, &test.predicate, &test.object)
+            else {
+                return None;
+            };
+            if v != object {
+                return None;
+            }
+            Some(Membership::plan(
+                data,
+                predicate,
+                data.id_of(&p.clone().into())?,
+                data.id_of(&o.clone().into())?,
+                foci,
+            )?)
+        } else {
+            None
+        };
+        if !ranges.can_probe_outgoing(predicate) {
+            return None;
+        }
+        // Pre-binding adds ?this even when omitted. Hidden object variables
+        // must stay hidden from the message template and result mapping.
+        let messages = crate::functions::messages(&constraint.node);
+        let columns = if variables.contains(object) {
+            SolutionColumns::new(&[subject.clone(), object.clone()], messages)
+        } else {
+            SolutionColumns::new(std::slice::from_ref(subject), messages)
+        };
+        // The caller already has the focus for stamping and defaulting ?value.
+        // Only message substitution can need a second copy in the row.
+        let bind_this = columns.message.is_some()
+            || (columns.templates.is_empty() && constraint.message.is_some())
+            || columns
+                .templates
+                .iter()
+                .any(|m| m.slots.iter().any(|s| s.column == 0));
+        Some(IndexedSelect {
+            predicate,
+            required,
+            columns,
+            bind_this,
+        })
+    }
+}
+
+impl IndexedSelect {
+    pub(crate) fn emit(
+        &self,
+        ranges: &mut PredicateRanges<'_>,
+        focus: Option<&Term>,
+        fid: Id,
+        constraint: &SparqlConstraint,
+        mut stamp: impl FnMut(Term, ResultFields) -> ValidationResult,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        let mut row = [None, None];
+        let data = ranges.data;
+        let mut objects = ranges.neighbors(fid, self.predicate, true);
+        while let Some(object) = objects.next() {
+            if self
+                .required
+                .as_ref()
+                .is_some_and(|test| !test.matches(data, object))
+            {
+                continue;
+            }
+            // For ID-only targets, the ?this binding doubles as the focus.
+            // Resolve it on the first match, after testing the object.
+            if focus.is_none() || self.bind_this {
+                row[0].get_or_insert_with(|| {
+                    focus
+                        .cloned()
+                        .unwrap_or_else(|| GraphView::new(data).term_of(fid))
+                });
+            }
+            if self.columns.names.len() == 2 {
+                row[1] = Some(data.dict().term(object));
+            }
+            if let Some(fields) = self.columns.focus_fields(&mut row, focus, constraint) {
+                // The final edge can transfer the binding into the report.
+                let node = if objects.len() == 0 {
+                    row[0].take()
+                } else {
+                    row[0].clone()
+                };
+                let node = node
+                    .or_else(|| focus.cloned())
+                    .expect("indexed SELECT always binds the focus");
+                out.push(stamp(node, fields));
+            }
+        }
+    }
+}
+
+/// Keep the coverage rule with the plan used for this focus set.
+pub(crate) enum SparqlBatch {
+    Indexed(IndexedSelect),
+    Grouped {
+        groups: FxHashMap<Term, BatchedSparqlResult>,
+        single_use: bool,
+    },
+}
+
+impl SparqlBatch {
+    #[cfg(test)]
+    pub(crate) fn groups(&self) -> &FxHashMap<Term, BatchedSparqlResult> {
+        let Self::Grouped { groups, .. } = self else {
+            panic!("expected a grouped batch");
+        };
+        groups
+    }
+
+    /// Returns false for a focus that still needs per-focus evaluation.
+    pub(crate) fn emit(
+        &mut self,
+        ranges: &mut PredicateRanges<'_>,
+        focus: &Term,
+        fid: Option<Id>,
+        constraint: &SparqlConstraint,
+        mut stamp: impl FnMut(Term, ResultFields) -> ValidationResult,
+        out: &mut Vec<ValidationResult>,
+    ) -> bool {
+        let (groups, single_use) = match self {
+            Self::Indexed(plan) => {
+                if let Some(id) = fid.or_else(|| ranges.data.id_of(focus)) {
+                    plan.emit(ranges, Some(focus), id, constraint, stamp, out);
+                }
+                return true;
+            }
+            Self::Grouped { groups, single_use } => (groups, *single_use),
+        };
+        let Some(group) = groups.get_mut(focus) else {
+            return single_use && is_ground(focus);
+        };
+        // Record failures in the scope consuming the group, including revisits.
+        for _ in 0..group.failures {
+            crate::functions::record_failure(&constraint.node);
+        }
+        let stamp = |fields| stamp(focus.clone(), fields);
+        if single_use {
+            out.extend(group.results.drain(..).map(stamp));
+        } else {
+            out.extend(group.results.iter().cloned().map(stamp));
+        }
+        true
+    }
 }
 
 impl PreparedSparql {
@@ -155,9 +408,7 @@ impl PreparedSparql {
         }))
     }
 
-    /// (sq-7d3dj.33.1) Whether this constraint may be evaluated for all
-    /// focus nodes in ONE batched execution (see the `batchable` field). A `false`
-    /// keeps the per-focus [`Self::evaluate`] path (still correct, just not sped up).
+    /// Whether this constraint can share a plan across the whole focus set.
     pub(crate) fn is_batchable(&self) -> bool {
         self.batchable
     }
@@ -166,9 +417,7 @@ impl PreparedSparql {
     /// [`ValidationResult`] per solution. `make_result` lets the caller stamp the
     /// shape-owned fields (source shape/component, severity, shape messages).
     ///
-    /// This is the per-focus path. [`Self::evaluate_batch`] runs the identical
-    /// mapping for ALL focus nodes in ONE execution when [`Self::is_batchable`];
-    /// both share [`row_to_fields`] so their reports are byte-for-byte identical.
+    /// This and [`Self::evaluate_batch`] share [`SolutionColumns::fields`].
     pub(crate) fn evaluate(
         &self,
         data: &sparq_core::Graph,
@@ -203,47 +452,43 @@ impl PreparedSparql {
         let Ok(result) = crate::functions::query(data, &prepared, self.shapes_graph) else {
             return; // a runtime query error → no solutions (lenient; never panics validate())
         };
-        // Map QueryResult var positions to our cached projection indices: the
-        // injected query keeps the same projected variables (we add ?this to the
-        // projection if it was absent), so look variables up by name to be safe.
-        let pos = |name: &str| result.vars.iter().position(|v| v.as_str() == name);
-        let (vpos, ppos, mpos) = (pos("value"), pos("path"), pos("message"));
-        // Message {?var} substitution indexes the EXECUTED result's variables (the
-        // injected query appends ?this to the projection, so positions can differ
-        // from the source query's projected `self.vars`).
-        let result_vars: Vec<String> = result.vars.iter().map(|v| v.as_str().to_string()).collect();
-
-        for row in &result.rows {
-            if solution_failure(&result.vars, row) {
-                crate::functions::record_failure(&constraint.node);
-                continue;
+        if result.rows.is_empty() {
+            return;
+        }
+        let messages = crate::functions::messages(&constraint.node);
+        let columns = SolutionColumns::new(&result.vars, messages);
+        for mut row in result.rows {
+            if let Some(fields) = columns.focus_fields(&mut row, Some(focus), constraint) {
+                out.push(make_result(fields));
             }
-            let fields = row_to_fields(focus, row, vpos, ppos, mpos, &result_vars, constraint);
-            out.push(make_result(fields));
         }
     }
 
-    /// Evaluate ground foci in chunks and group the result rows by `this`.
-    /// Non-ground foci are omitted so the caller uses single-focus evaluation.
+    /// Plan direct focus lookups or group solutions for the report walk.
+    /// A single-use batch covers every ground target implicitly. Reusable batches
+    /// need explicit empty groups to distinguish nested non-targets from targets.
     pub(crate) fn evaluate_batch(
         &self,
-        data: &sparq_core::Graph,
+        ranges: &mut PredicateRanges<'_>,
         foci: &[Term],
         constraint: &SparqlConstraint,
-        mut make_result: impl FnMut(&Term, ResultFields) -> ValidationResult,
-    ) -> FxHashMap<Term, BatchedSparqlResult> {
-        // Every focus expressible as a VALUES ground term gets a (possibly empty)
-        // entry so the caller treats it as covered; a blank-node focus is excluded
-        // (no VALUES syntax) and left absent for per-focus evaluation.
-        let mut grouped: FxHashMap<Term, BatchedSparqlResult> = FxHashMap::default();
-        let ground: Vec<&Term> = foci
-            .iter()
-            .filter(|f| is_ground(f))
-            .collect();
-        grouped.reserve(ground.len());
-        for f in &ground {
-            grouped.entry((*f).clone()).or_default();
+        single_use: bool,
+    ) -> SparqlBatch {
+        if single_use && foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
+            if let Some(plan) = self.indexed_select(ranges, constraint, foci.len()) {
+                return SparqlBatch::Indexed(plan);
+            }
         }
+        let data = ranges.data;
+        let mut grouped: FxHashMap<Term, BatchedSparqlResult> = FxHashMap::default();
+        let ground: Vec<&Term> = foci.iter().filter(|f| is_ground(f)).collect();
+        if !single_use {
+            grouped.reserve(ground.len());
+            for f in &ground {
+                grouped.entry((*f).clone()).or_default();
+            }
+        }
+        let messages = crate::functions::messages(&constraint.node);
         for chunk in ground.chunks(FOCUS_BATCH_CHUNK) {
             let Some(bound) = pre_bind_select_multi(self.query.query(), "this", chunk) else {
                 continue; // inexpressible term in the chunk (unreachable — all ground)
@@ -253,95 +498,128 @@ impl PreparedSparql {
             let Ok(result) = crate::functions::query(data, &prepared, false) else {
                 continue; // runtime query error → no solutions for this chunk (lenient)
             };
-            let pos = |name: &str| result.vars.iter().position(|v| v.as_str() == name);
-            let (tpos, vpos, ppos, mpos) =
-                (pos("this"), pos("value"), pos("path"), pos("message"));
-            let result_vars: Vec<String> =
-                result.vars.iter().map(|v| v.as_str().to_string()).collect();
-            for row in &result.rows {
-                // The row's ?this routes it to its focus group. `?this` is always
-                // projected + bound (the injected VALUES binds it), so this is Some
-                // in practice; a row without it is skipped rather than mis-grouped.
-                let Some(this) = tpos.and_then(|i| row.get(i)).and_then(Option::as_ref) else {
+            if single_use {
+                grouped.reserve(result.rows.len().min(chunk.len()));
+            }
+            let columns = SolutionColumns::new(&result.vars, messages.iter().cloned());
+            let Some(tpos) = columns.this else { continue };
+            for mut row in result.rows {
+                // Templates can reference any binding. Move ?this into the map
+                // only after expanding them, and skip rows without a group key.
+                let fields = (!columns.failure(&row))
+                    .then(|| columns.fields(&mut row, None, constraint.message.as_deref()));
+                let Some(this) = row.get_mut(tpos).and_then(Option::take) else {
                     continue;
                 };
-                // Ground foci already have keys. Borrow the row's binding
-                // instead of cloning a key for every solution.
-                let batch = match grouped.get_mut(this) {
-                    Some(batch) => batch,
-                    None => grouped.entry(this.clone()).or_default(),
-                };
-                if solution_failure(&result.vars, row) {
-                    batch.failures += 1;
+                let batch = grouped.entry(this).or_default();
+                if let Some(fields) = fields {
+                    batch.results.push(fields);
                 } else {
-                    let fields =
-                        row_to_fields(this, row, vpos, ppos, mpos, &result_vars, constraint);
-                    batch.results.push(make_result(this, fields));
+                    batch.failures += 1;
                 }
             }
         }
-        grouped
+        SparqlBatch::Grouped {
+            groups: grouped,
+            single_use,
+        }
     }
 }
 
-/// (sq-7d3dj.33.1) Maps one executed solution `row` to the per-solution
-/// [`ResultFields`] (SHACL §5.2.2). Shared by [`PreparedSparql::evaluate`] (single
-/// focus) and [`PreparedSparql::evaluate_batch`] (grouped by `?this`) so both
-/// produce byte-for-byte identical reports; `focus` is the loop focus / the row's
-/// `?this` respectively.
-fn row_to_fields(
-    focus: &Term,
-    row: &[Option<Term>],
-    vpos: Option<usize>,
-    ppos: Option<usize>,
-    mpos: Option<usize>,
-    result_vars: &[String],
-    constraint: &SparqlConstraint,
-) -> ResultFields {
-    // sh:value (SHACL §5.2.2): the solution's ?value binding when the query
-    // projects ?value; otherwise the focus node itself. The focus-node default
-    // (when ?value is not projected at all) is what the W3C suite expects — e.g.
-    // sparql/node/sparql-003 projects only ?path and its expected sh:value is the
-    // focus node. A query that DOES project ?value but leaves it unbound on a row
-    // reports no sh:value (None).
-    let value = match vpos {
-        Some(i) => row.get(i).and_then(|c| c.clone()),
-        None => Some(focus.clone()),
-    };
-    let path = ppos
-        .and_then(|i| row.get(i))
-        .and_then(|c| c.clone())
-        .and_then(|t| match t {
-            Term::NamedNode(n) => Some(crate::path::Path::Predicate(n.as_str().to_string())),
-            _ => None,
-        });
-    let messages = if let Some(Some(Term::Literal(l))) = mpos.and_then(|i| row.get(i)) {
-        vec![substitute_literal(l, result_vars, row)]
-    } else {
-        crate::functions::messages(&constraint.node)
+/// Positions in the executed SELECT, which can project extra pre-bound names.
+struct SolutionColumns {
+    names: Vec<String>,
+    templates: Vec<MessageTemplate>,
+    this: Option<usize>,
+    value: Option<usize>,
+    path: Option<usize>,
+    message: Option<usize>,
+    failure: Option<usize>,
+}
+
+impl SolutionColumns {
+    fn new(vars: &[Variable], messages: impl IntoIterator<Item = Term>) -> Self {
+        let pos = |name: &str| vars.iter().position(|v| v.as_str() == name);
+        let names: Vec<_> = vars.iter().map(|v| v.as_str().to_owned()).collect();
+        let templates = messages
             .into_iter()
-            .filter_map(|m| match m {
-                Term::Literal(l) => Some(substitute_literal(&l, result_vars, row)),
-                _ => None,
+            .filter_map(|m| {
+                let Term::Literal(literal) = m else {
+                    return None;
+                };
+                let slots = message_slots(literal.value(), &names).collect();
+                Some(MessageTemplate { literal, slots })
             })
-            .collect()
-    };
-    let default_message = messages
-        .first()
-        .cloned()
-        .map(term_lexical)
-        .or_else(|| {
-            constraint
-                .message
-                .as_ref()
-                .map(|m| substitute(m, result_vars, row))
-        })
-        .unwrap_or_else(|| "Violates SPARQL-based constraint".into());
-    ResultFields {
-        value,
-        path,
-        default_message,
-        messages,
+            .collect();
+        Self {
+            names,
+            templates,
+            this: pos("this"),
+            value: pos("value"),
+            path: pos("path"),
+            message: pos("message"),
+            failure: pos("failure"),
+        }
+    }
+
+    fn failure(&self, row: &[Option<Term>]) -> bool {
+        matches!(self.failure.and_then(|i| row.get(i)), Some(Some(Term::Literal(value)))
+            if value.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
+                && matches!(value.value(), "true" | "1"))
+    }
+
+    /// Map a solution while validating its focus. Grouped solutions must
+    /// instead defer failures until the corresponding focus is visited.
+    fn focus_fields(
+        &self,
+        row: &mut [Option<Term>],
+        focus: Option<&Term>,
+        constraint: &SparqlConstraint,
+    ) -> Option<ResultFields> {
+        if self.failure(row) {
+            crate::functions::record_failure(&constraint.node);
+            return None;
+        }
+        Some(self.fields(row, focus, constraint.message.as_deref()))
+    }
+
+    /// SHACL §5.2.2 and §6.3 share the same solution mapping. A single-focus
+    /// evaluation supplies the focus explicitly. Batches read it from ?this.
+    fn fields(
+        &self,
+        row: &mut [Option<Term>],
+        focus: Option<&Term>,
+        fallback: Option<&str>,
+    ) -> ResultFields {
+        let messages = if let Some(Some(Term::Literal(l))) = self.message.and_then(|i| row.get(i)) {
+            vec![substitute_literal(l, &self.names, row)]
+        } else {
+            self.templates.iter().map(|m| m.expand(row)).collect()
+        };
+        let default_message = messages
+            .first()
+            .map(term_lexical)
+            .or_else(|| fallback.map(|m| substitute(m, &self.names, row)))
+            .unwrap_or_else(|| "Violates SPARQL-based constraint".into());
+
+        // Only an absent projection defaults to the focus. A projected but
+        // unbound ?value stays absent. Take bindings after all substitutions.
+        let value = match self.value {
+            Some(i) => row.get_mut(i).and_then(Option::take),
+            None => focus
+                .or_else(|| self.this.and_then(|i| row.get(i)?.as_ref()))
+                .cloned(),
+        };
+        let path = match self.path.and_then(|i| row.get_mut(i)?.take()) {
+            Some(Term::NamedNode(n)) => Some(crate::path::Path::Predicate(n.into_string())),
+            _ => None,
+        };
+        ResultFields {
+            value,
+            path,
+            default_message,
+            messages,
+        }
     }
 }
 
@@ -484,6 +762,7 @@ fn expression_mentions(e: &Expression, name: &str) -> bool {
 
 /// The per-solution fields the SPARQL evaluation contributes; the caller fills in
 /// the shape-owned fields (focus node, source shape/component, severity, messages).
+#[derive(Clone)]
 pub(crate) struct ResultFields {
     pub value: Option<Term>,
     pub path: Option<crate::path::Path>,
@@ -568,10 +847,7 @@ impl PreparedSelectExpr {
         foci: &[Term],
     ) -> FxHashMap<Term, Vec<Term>> {
         let mut grouped: FxHashMap<Term, Vec<Term>> = FxHashMap::default();
-        let ground: Vec<&Term> = foci
-            .iter()
-            .filter(|f| is_ground(f))
-            .collect();
+        let ground: Vec<&Term> = foci.iter().filter(|f| is_ground(f)).collect();
         for f in &ground {
             grouped.entry((*f).clone()).or_default();
         }
@@ -679,7 +955,13 @@ pub(crate) fn construct_bound(
     query: &Query,
     bindings: &[Binding],
 ) -> Result<Vec<oxrdf::Triple>, String> {
-    let Query::Construct { template, dataset, pattern, base_iri } = query else {
+    let Query::Construct {
+        template,
+        dataset,
+        pattern,
+        base_iri,
+    } = query
+    else {
         return Err("Expected CONSTRUCT".into());
     };
     let bound = Query::Construct {
@@ -1071,20 +1353,14 @@ fn term_expression(term: &Term) -> Expression {
     }
 }
 
-fn solution_failure(vars: &[Variable], row: &[Option<Term>]) -> bool {
-    let Some(Some(Term::Literal(value))) = vars
-        .iter()
-        .position(|v| v.as_str() == "failure")
-        .and_then(|i| row.get(i))
-    else {
-        return false;
-    };
-    value.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
-        && matches!(value.value(), "true" | "1")
+fn substitute_literal(l: &oxrdf::Literal, vars: &[String], row: &[Option<Term>]) -> Term {
+    if !l.value().contains('{') {
+        return l.clone().into();
+    }
+    message_literal(l, substitute(l.value(), vars, row))
 }
 
-fn substitute_literal(l: &oxrdf::Literal, vars: &[String], row: &[Option<Term>]) -> Term {
-    let text = substitute(l.value(), vars, row);
+fn message_literal(l: &oxrdf::Literal, text: String) -> Term {
     if let Some(lang) = l.language() {
         if let Some(dir) = l.direction() {
             oxrdf::Literal::new_directional_language_tagged_literal_unchecked(text, lang, dir)
@@ -1092,6 +1368,8 @@ fn substitute_literal(l: &oxrdf::Literal, vars: &[String], row: &[Option<Term>])
         } else {
             oxrdf::Literal::new_language_tagged_literal_unchecked(text, lang).into()
         }
+    } else if l.datatype() == oxrdf::vocab::xsd::STRING {
+        oxrdf::Literal::new_simple_literal(text).into()
     } else {
         oxrdf::Literal::new_typed_literal(text, l.datatype().into_owned()).into()
     }
@@ -1328,9 +1606,14 @@ fn push_values_down(pattern: &GraphPattern, values: &GraphPattern) -> GraphPatte
                 inner: Box::new(push_values_down(inner, values)),
             };
             if matches!(name, spargebra::term::NamedNodePattern::Variable(_)) {
-                GraphPattern::Join { left: Box::new(values.clone()), right: Box::new(graph) }
-            } else { graph }
-        },
+                GraphPattern::Join {
+                    left: Box::new(values.clone()),
+                    right: Box::new(graph),
+                }
+            } else {
+                graph
+            }
+        }
         // Both sides of OPTIONAL receive the same pre-binding table.
         GraphPattern::LeftJoin {
             left,
@@ -1456,53 +1739,114 @@ fn term_to_ground(t: &Term) -> Option<GroundTerm> {
     GroundTerm::try_from(t.clone()).ok()
 }
 
-/// The lexical string a bound term contributes to a `?message` / `{?var}` slot.
-fn term_lexical(t: Term) -> String {
+/// Borrow the prefix and lexical text when a slot needs no formatting.
+fn lexical_parts(t: &Term) -> Option<(&'static str, &str)> {
     match t {
-        Term::NamedNode(n) => n.into_string(),
-        Term::Literal(l) => l.value().to_string(),
-        Term::BlankNode(b) => format!("_:{}", b.as_str()),
+        Term::NamedNode(n) => Some(("", n.as_str())),
+        Term::Literal(l) => Some(("", l.value())),
+        Term::BlankNode(b) => Some(("_:", b.as_str())),
         #[allow(unreachable_patterns)]
-        other => other.to_string(),
+        _ => None,
     }
 }
 
-/// Substitutes `{?var}` / `{$var}` placeholders in a SHACL message template with
-/// the solution's bindings (SHACL §5.2.2 message templates). Unbound or unknown
-/// variables are left as the literal placeholder text.
-fn substitute(template: &str, vars: &[String], row: &[Option<Term>]) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find('}') {
-            let token = after[..close].trim();
-            let name = token.strip_prefix(['?', '$']);
-            let replaced = name.and_then(|n| {
-                vars.iter()
-                    .position(|v| v == n)
-                    .and_then(|i| row.get(i))
-                    .and_then(|c| c.clone())
-                    .map(term_lexical)
-            });
-            match replaced {
-                Some(s) => out.push_str(&s),
-                None => {
-                    // Not a known {?var}: keep it verbatim.
-                    out.push('{');
-                    out.push_str(&after[..close]);
-                    out.push('}');
-                }
-            }
-            rest = &after[close + 1..];
-        } else {
-            out.push('{');
-            rest = after;
-        }
+fn term_lexical(t: &Term) -> String {
+    match lexical_parts(t) {
+        Some(("", text)) => text.to_owned(),
+        Some((prefix, text)) => [prefix, text].concat(),
+        None => t.to_string(),
     }
-    out.push_str(rest);
+}
+
+/// A constraint or validator message has the same placeholders across a
+/// SELECT's rows. Resolve names against its projection once. A solution's own
+/// ?message is dynamic and uses the same parser directly.
+struct MessageTemplate {
+    literal: oxrdf::Literal,
+    slots: Vec<MessageSlot>,
+}
+
+#[derive(Clone, Copy)]
+struct MessageSlot {
+    start: usize,
+    end: usize,
+    column: usize,
+}
+
+fn message_slots<'a>(
+    template: &'a str,
+    vars: &'a [String],
+) -> impl Iterator<Item = MessageSlot> + 'a {
+    let mut next = 0;
+    std::iter::from_fn(move || loop {
+        let start = next + template[next..].find('{')?;
+        let after = start + 1;
+        let close = after + template[after..].find('}')?;
+        next = close + 1;
+        let Some(name) = template[after..close].trim().strip_prefix(['?', '$']) else {
+            continue;
+        };
+        if let Some(column) = vars.iter().position(|v| v == name) {
+            return Some(MessageSlot {
+                start,
+                end: next,
+                column,
+            });
+        }
+    })
+}
+
+impl MessageTemplate {
+    fn expand(&self, row: &[Option<Term>]) -> Term {
+        if self.slots.is_empty() {
+            return self.literal.clone().into();
+        }
+        let text = self.literal.value();
+        let mut capacity = text.len();
+        for slot in &self.slots {
+            // Leave unbound slots intact and avoid formatting triples twice.
+            if let Some((prefix, value)) = row
+                .get(slot.column)
+                .and_then(Option::as_ref)
+                .and_then(lexical_parts)
+            {
+                capacity = capacity - (slot.end - slot.start) + prefix.len() + value.len();
+            }
+        }
+        let expanded = expand_message(text, self.slots.iter().copied(), row, capacity);
+        message_literal(&self.literal, expanded)
+    }
+}
+
+/// SHACL §5.2.2 leaves unknown and unbound slots verbatim. Copy them with
+/// the surrounding text, only splitting at slots with a binding.
+fn expand_message(
+    template: &str,
+    slots: impl Iterator<Item = MessageSlot>,
+    row: &[Option<Term>],
+    capacity: usize,
+) -> String {
+    let mut out = String::with_capacity(capacity);
+    let mut next = 0;
+    for slot in slots {
+        let Some(term) = row.get(slot.column).and_then(Option::as_ref) else {
+            continue;
+        };
+        out.push_str(&template[next..slot.start]);
+        if let Some((prefix, value)) = lexical_parts(term) {
+            out.push_str(prefix);
+            out.push_str(value);
+        } else {
+            out.push_str(&term.to_string());
+        }
+        next = slot.end;
+    }
+    out.push_str(&template[next..]);
     out
+}
+
+fn substitute(template: &str, vars: &[String], row: &[Option<Term>]) -> String {
+    expand_message(template, message_slots(template, vars), row, template.len())
 }
 
 // =============================================================================
@@ -1601,15 +1945,6 @@ pub(crate) fn substitute_message_bindings(messages: &[Term], bindings: &[Binding
         .collect()
 }
 
-/// The shape-side fields a custom-component result inherits (filled by `eval.rs`).
-pub(crate) struct ComponentResultFields {
-    pub focus: Term,
-    pub value: Option<Term>,
-    pub path: Option<crate::path::Path>,
-    pub default_message: String,
-    pub messages: Vec<Term>,
-}
-
 /// Runs an ASK validator for one `value` node (SHACL §6.3): pre-binds `$this`,
 /// `$value`, the shape's parameter VALUES and (on a property shape) `$PATH`, and
 /// returns `true` when the value VIOLATES the constraint (ASK = false). A query
@@ -1642,7 +1977,7 @@ pub(crate) fn select_validate(
     focus: &Term,
     bindings: &[Binding],
     messages: &[Term],
-    mut make_result: impl FnMut(ComponentResultFields) -> ValidationResult,
+    mut make_result: impl FnMut(ResultFields) -> ValidationResult,
     out: &mut Vec<ValidationResult>,
 ) {
     let Some(bound) = pre_bind_select(query.query(), bindings) else {
@@ -1655,52 +1990,14 @@ pub(crate) fn select_validate(
     if result.rows.is_empty() {
         return;
     }
-    let pos = |name: &str| result.vars.iter().position(|v| v.as_str() == name);
-    let (vpos, ppos, mpos) = (pos("value"), pos("path"), pos("message"));
-    let result_vars: Vec<String> = if mpos.is_some() || !messages.is_empty() {
-        result.vars.iter().map(|v| v.as_str().to_string()).collect()
-    } else {
-        Vec::new()
-    };
-    for row in &result.rows {
-        if solution_failure(&result.vars, row) {
+    let columns = SolutionColumns::new(&result.vars, messages.iter().cloned());
+    for mut row in result.rows {
+        if columns.failure(&row) {
             crate::functions::record_failure(focus);
             continue;
         }
-        let value = match vpos {
-            Some(i) => row.get(i).and_then(|c| c.clone()),
-            None => Some(focus.clone()),
-        };
-        let path = ppos
-            .and_then(|i| row.get(i))
-            .and_then(|c| c.clone())
-            .and_then(|t| match t {
-                Term::NamedNode(n) => Some(crate::path::Path::Predicate(n.as_str().to_string())),
-                _ => None,
-            });
-        let messages = if let Some(Some(Term::Literal(l))) = mpos.and_then(|i| row.get(i)) {
-            vec![substitute_literal(l, &result_vars, row)]
-        } else {
-            messages
-                .iter()
-                .filter_map(|m| match m {
-                    Term::Literal(l) => Some(substitute_literal(l, &result_vars, row)),
-                    _ => None,
-                })
-                .collect()
-        };
-        let default_message = messages
-            .first()
-            .cloned()
-            .map(term_lexical)
-            .unwrap_or_else(|| "Violates SPARQL-based constraint".into());
-        out.push(make_result(ComponentResultFields {
-            focus: focus.clone(),
-            value,
-            path,
-            default_message,
-            messages,
-        }));
+        let fields = columns.fields(&mut row, Some(focus), None);
+        out.push(make_result(fields));
     }
 }
 
@@ -2276,8 +2573,8 @@ mod tests {
             &focus,
             bindings,
             &[],
-            |f: ComponentResultFields| ValidationResult {
-                focus_node: f.focus,
+            |f: ResultFields| ValidationResult {
+                focus_node: focus.clone(),
                 path: f.path,
                 value: f.value,
                 source_shape: Term::NamedNode(NamedNode::new("http://example.org/S").unwrap()),
@@ -2333,7 +2630,11 @@ mod tests {
         let data = graph(DATA);
         let query = SparqlParser::new().parse_query(ask).unwrap();
         let this = Term::NamedNode(NamedNode::new("http://example.org/alice").unwrap());
-        ask_violates(&query.clone().into(), &data, &[("this", &this), ("value", value)])
+        ask_violates(
+            &query.clone().into(),
+            &data,
+            &[("this", &this), ("value", value)],
+        )
     }
 
     #[test]
@@ -2470,10 +2771,108 @@ mod tests {
             &bnode,
             &[("this", &bnode)],
             &[],
-            |_f: ComponentResultFields| unreachable!("no solutions for an inexpressible focus"),
+            |_f: ResultFields| unreachable!("no solutions for an inexpressible focus"),
             &mut out,
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn solution_fields_take_bindings_after_message_substitution() {
+        let vars = ["path", "this", "message", "value"].map(Variable::new_unchecked);
+        let focus = iri("urn:f");
+        let template =
+            Literal::new_language_tagged_literal("{?this} {$path} {?value}", "fr").unwrap();
+        for (project, bound, message, expected) in [
+            (true, true, true, "urn:f urn:p urn:v"),
+            (true, false, false, "urn:f urn:p {?value}"),
+            (false, false, true, "urn:f urn:p {?value}"),
+        ] {
+            let mut row = vec![
+                Some(iri("urn:p")),
+                Some(focus.clone()),
+                message.then(|| template.clone().into()),
+            ];
+            if project {
+                row.push(bound.then(|| iri("urn:v")));
+            }
+            let fallback = if message {
+                Literal::new_simple_literal("unused")
+            } else {
+                template.clone()
+            };
+            let templates = [iri("urn:ignored"), fallback.into()];
+            let columns = SolutionColumns::new(&vars[..row.len()], templates);
+            let fields = columns.fields(&mut row, None, None);
+            assert_eq!(fields.default_message, expected);
+            assert_eq!(
+                fields.messages,
+                [Term::Literal(
+                    Literal::new_language_tagged_literal(expected, "fr").unwrap()
+                )]
+            );
+            let expected_value = if project {
+                bound.then(|| iri("urn:v"))
+            } else {
+                Some(focus.clone())
+            };
+            assert_eq!(fields.value, expected_value);
+            assert!(matches!(fields.path, Some(crate::path::Path::Predicate(p)) if p == "urn:p"));
+            assert!(row[0].is_none() && row.get(3).is_none_or(Option::is_none));
+            assert_eq!(row[1].as_ref(), Some(&focus));
+        }
+    }
+
+    #[test]
+    fn solution_templates_match_one_off_substitution_across_bindings() {
+        let vars = ["other", "this"].map(Variable::new_unchecked);
+        const SUFFIX: &str = "{x} {{?this} {?unknown} {";
+        let source = "é { $this } {?other}{$other} {x} {{?this} {?unknown} {";
+        let rtl = Literal::new_directional_language_tagged_literal_unchecked(
+            source,
+            "ar",
+            oxrdf::BaseDirection::Rtl,
+        );
+        let named = NamedNode::new("urn:type").unwrap();
+        let triple = Term::Triple(Box::new(oxrdf::Triple::new(
+            named.clone(),
+            named.clone(),
+            iri("urn:o"),
+        )));
+        let typed = Literal::new_typed_literal("{$other}", named);
+        let templates = [rtl.clone().into(), iri("urn:ignored"), typed.clone().into()];
+        let columns = SolutionColumns::new(&vars, templates);
+        for other in [
+            Some(iri("urn:long-identifier-for-this-value")),
+            Some(Term::BlankNode(oxrdf::BlankNode::new("b").unwrap())),
+            Some(Literal::new_simple_literal("日{?this}").into()),
+            Some(Literal::new_simple_literal("").into()),
+            Some(triple),
+            None,
+        ] {
+            let mut row = [other, Some(iri("urn:f"))];
+            let expected = [&rtl, &typed].map(|l| substitute_literal(l, &columns.names, &row));
+            let fields = columns.fields(&mut row, None, None);
+            assert_eq!(fields.messages, expected);
+            let repeated = match &row[0] {
+                Some(t) => term_lexical(t).repeat(2),
+                None => "{?other}{$other}".into(),
+            };
+            assert_eq!(
+                fields.default_message,
+                format!("é urn:f {repeated} {SUFFIX}")
+            );
+            // Triple formatting has no cheap length estimate.
+            if !matches!(row[0], Some(Term::Triple(_))) {
+                for message in fields.messages {
+                    let Term::Literal(l) = message else {
+                        unreachable!()
+                    };
+                    let value = l.destruct().0;
+                    assert_eq!(value.capacity(), value.len(), "{value}");
+                }
+            }
+        }
     }
 
     // --- term_lexical / substitute helper edges -------------------------------
@@ -2481,15 +2880,15 @@ mod tests {
     #[test]
     fn term_lexical_covers_each_term_kind() {
         assert_eq!(
-            term_lexical(Term::NamedNode(NamedNode::new("http://x/n").unwrap())),
+            term_lexical(&Term::NamedNode(NamedNode::new("http://x/n").unwrap())),
             "http://x/n"
         );
         assert_eq!(
-            term_lexical(Term::Literal(Literal::new_simple_literal("hi"))),
+            term_lexical(&Term::Literal(Literal::new_simple_literal("hi"))),
             "hi"
         );
         assert_eq!(
-            term_lexical(Term::BlankNode(oxrdf::BlankNode::new("b").unwrap())),
+            term_lexical(&Term::BlankNode(oxrdf::BlankNode::new("b").unwrap())),
             "_:b"
         );
     }
@@ -2549,7 +2948,7 @@ mod tests {
             &focus,
             &[("this", &focus)],
             &[],
-            |_f: ComponentResultFields| unreachable!("a runtime query error yields no solutions"),
+            |_f: ResultFields| unreachable!("a runtime query error yields no solutions"),
             &mut out,
         );
         // query_prepared returns Err -> no results pushed.
@@ -2735,8 +3134,8 @@ mod tests {
             &focus,
             &[("this", &focus)],
             &[],
-            |f: ComponentResultFields| ValidationResult {
-                focus_node: f.focus,
+            |f: ResultFields| ValidationResult {
+                focus_node: focus.clone(),
                 path: f.path,
                 value: f.value,
                 source_shape: focus.clone(),
@@ -2777,8 +3176,8 @@ mod tests {
             &focus,
             &[("this", &focus)],
             &[],
-            |f: ComponentResultFields| ValidationResult {
-                focus_node: f.focus,
+            |f: ResultFields| ValidationResult {
+                focus_node: focus.clone(),
                 path: f.path,
                 value: f.value,
                 source_shape: focus.clone(),
@@ -2899,7 +3298,11 @@ mod tests {
         let before = exec_count();
         let grouped = expr.eval_batch(&data, &foci);
         // Anti-vacuity: 4 foci → 1 execution, not 4.
-        assert_eq!(exec_count() - before, 1, "eval_batch must fire exactly once");
+        assert_eq!(
+            exec_count() - before,
+            1,
+            "eval_batch must fire exactly once"
+        );
         // Every expressible focus gets an entry; each has its color literal.
         assert_eq!(grouped.len(), 4);
         assert_eq!(
@@ -3004,9 +3407,7 @@ mod tests {
             Err(PreBindingViolation::Values)
         );
         assert_eq!(
-            check_select(
-                "SELECT $this WHERE { $this ?x ?any . SERVICE <http://e/> { ?a ?b ?c } }"
-            ),
+            check_select("SELECT $this WHERE { $this ?x ?any . SERVICE <http://e/> { ?a ?b ?c } }"),
             Err(PreBindingViolation::Service)
         );
     }
@@ -3060,7 +3461,8 @@ mod tests {
     #[test]
     fn pre_binding_accepts_subselect_dropping_this() {
         // SHACL 1.2 permits a sub-SELECT that hides the pre-bound variable.
-        let q = "SELECT $this WHERE { $this ?x ?any . { SELECT ?other ?b WHERE { ?other ?b ?c } } }";
+        let q =
+            "SELECT $this WHERE { $this ?x ?any . { SELECT ?other ?b WHERE { ?other ?b ?c } } }";
         assert_eq!(check_select(q), Ok(()));
         // The table reaches the inner BGP without expanding SELECT *'s projection.
         let star = "SELECT $this WHERE { { SELECT * WHERE { FILTER ($this = <http://e/x>) } } }";
@@ -3088,7 +3490,9 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            check_select("SELECT $this WHERE { BIND ($this AS ?that) FILTER (?that = <http://e/x>) }"),
+            check_select(
+                "SELECT $this WHERE { BIND ($this AS ?that) FILTER (?that = <http://e/x>) }"
+            ),
             Ok(())
         );
         assert_eq!(
@@ -3334,8 +3738,165 @@ mod tests {
         assert_eq!(max_values_rows(&pattern), 2, "multi-row VALUES injected");
     }
 
+    #[test]
+    fn indexed_messages_only_bind_the_focus_when_needed() {
+        let data = graph(r#"<urn:s> <urn:p> "From {?this}" ."#);
+        for (variable, template, bind, expected) in [
+            ("value", "Static", false, "Static"),
+            ("value", "Got {?value}", false, "Got From {?this}"),
+            ("value", "{$this} {?value}", true, "urn:s From {?this}"),
+            ("message", "Ignored", true, "From urn:s"),
+        ] {
+            let shapes = graph(&format!(
+                r#"
+                @prefix sh: <http://www.w3.org/ns/shacl#> .
+                <urn:S> sh:targetNode <urn:s>, <urn:missing> ; sh:sparql <urn:Q> .
+                <urn:Q> sh:message "{template}" ;
+                    sh:select "SELECT ?{variable} WHERE {{ $this <urn:p> ?{variable} }}" .
+            "#
+            ));
+            let model = crate::ShapesModel::parse(&shapes);
+            crate::functions::with_validation(
+                &data,
+                &shapes,
+                crate::report::SeverityPolicy::Shacl12,
+                || {
+                    let constraint = &model.sparql[0];
+                    let query = constraint.prepared.as_ref().unwrap();
+                    let foci = [iri("urn:s"), iri("urn:missing")];
+                    let mut ranges = PredicateRanges::new(&data, foci.len());
+                    let SparqlBatch::Indexed(plan) =
+                        query.evaluate_batch(&mut ranges, &foci, constraint, true)
+                    else {
+                        panic!("expected indexed projection");
+                    };
+                    assert_eq!(plan.bind_this, bind);
+                },
+            );
+            let run = || crate::validate_with_model(&data, &model);
+            let reference = crate::eval::with_sparql_batching_disabled(run);
+            let before = exec_count();
+            let actual = run();
+            assert_eq!(exec_count(), before);
+            assert_eq!(actual.results[0].default_message, expected);
+            assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
+        }
+    }
+
+    #[test]
+    fn indexed_membership_matches_individual_queries_and_core_paths() {
+        use crate::eval::{with_id_fastpath_disabled, with_sparql_batching_disabled};
+        let shapes = graph(
+            r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <urn:> .
+            ex:S sh:targetClass ex:T ; sh:sparql ex:Q .
+            ex:Q sh:message "Check {?this} and {?value}"@en ;
+                sh:select "SELECT ?value WHERE { $this <urn:p> ?value . ?value <urn:q> <urn:o> }" .
+            ex:C sh:targetClass ex:T ;
+                sh:property [ sh:path (ex:p [sh:inversePath ex:p]) ; sh:equals ex:p ] .
+        "#,
+        );
+        let model = crate::ShapesModel::parse(&shapes);
+        let constraint = &model.sparql[0];
+        let query = constraint.prepared.as_ref().unwrap();
+        // Tiny batch, balanced ranges, rare outgoing edge, oversized ranges.
+        for (targets, linked, extra, plan) in [
+            (3, 3, 0, "triple"),
+            (48, 48, 0, "subjects"),
+            (48, 2, 0, "triple"),
+            (96, 16, 0, "triple"),
+            (96, 20, 0, "triple"),
+            (48, 48, 900, "batch"),
+        ] {
+            let mut text = String::from("@prefix ex: <urn:> . ex:x ex:q ex:o . ");
+            for i in 0..targets {
+                text.push_str(&format!("ex:n{i} a ex:T . "));
+                if i < linked {
+                    text.push_str(&format!("ex:n{i} ex:p ex:x, ex:n{i} . "));
+                }
+                if i % 2 == 0 {
+                    text.push_str(&format!("ex:n{i} ex:q ex:o . "));
+                }
+            }
+            for i in 0..extra {
+                text.push_str(&format!("ex:m{i} ex:q ex:o ; ex:p ex:y . "));
+            }
+            let data = graph(&text);
+            let foci: Vec<_> = (0..targets).map(|i| iri(&format!("urn:n{i}"))).collect();
+            let mut ranges = PredicateRanges::new(&data, foci.len());
+            let actual_plan = match query.evaluate_batch(&mut ranges, &foci, constraint, true) {
+                SparqlBatch::Grouped { .. } => "batch",
+                SparqlBatch::Indexed(index) => match index.required.unwrap() {
+                    Membership::Triple(..) => "triple",
+                    Membership::Subjects(_) => "subjects",
+                },
+            };
+            assert_eq!(actual_plan, plan);
+            let run = || crate::validate_with_model(&data, &model);
+            let expected = with_id_fastpath_disabled(|| with_sparql_batching_disabled(run));
+            let before = exec_count();
+            let actual = run();
+            assert_eq!(exec_count() - before, u64::from(plan == "batch"));
+            assert!(!actual.conforms);
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+    }
+
+    #[test]
+    fn indexed_membership_reuses_matches_across_shared_objects() {
+        let shapes = graph(
+            r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+               <urn:S> sh:targetClass <urn:Course> ; sh:sparql <urn:Q> .
+               <urn:Q> sh:select """SELECT $this ?value WHERE {
+                   $this <urn:enrolled> ?value . ?value <urn:status> <urn:Overdue>
+               }""" ."#,
+        );
+        let model = crate::ShapesModel::parse(&shapes);
+        let constraint = &model.sparql[0];
+        let query = constraint.prepared.as_ref().unwrap();
+        // Each student occurs in five courses. More students qualify than
+        // there are foci, but far fewer than there are enrolments. With
+        // very few foci the matching set exceeds the materialization budget.
+        for (courses, calls) in [(50, 0), (10, 0), (5, 1)] {
+            let mut text = String::from("@prefix ex: <urn:> . ");
+            for course in 0..courses {
+                text.push_str(&format!("ex:c{course} a ex:Course . "));
+            }
+            for student in 0..1000 {
+                let status = if student % 10 == 0 {
+                    "Overdue"
+                } else {
+                    "Current"
+                };
+                text.push_str(&format!("ex:s{student} ex:status ex:{status} . "));
+                for offset in 0..5 {
+                    let course = (student + offset * 7) % courses;
+                    text.push_str(&format!("ex:c{course} ex:enrolled ex:s{student} . "));
+                }
+            }
+            let raw = graph(&text);
+            for data in [&raw, &raw.fork().into_compressed()] {
+                let run = || crate::validate_with_model(data, &model);
+                let expected = crate::eval::with_sparql_batching_disabled(run);
+                let before = exec_count();
+                let actual = run();
+                assert_eq!(exec_count() - before, calls, "{courses} courses");
+                assert_eq!(actual.results.len(), 500);
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+                if calls == 0 {
+                    let mut ranges = PredicateRanges::new(data, courses);
+                    let plan = query
+                        .indexed_select(&mut ranges, constraint, courses)
+                        .unwrap();
+                    assert!(matches!(plan.required, Some(Membership::Subjects(_))));
+                }
+            }
+        }
+    }
+
     /// End-to-end batched execution: one `evaluate_batch` groups solutions by focus
-    /// and stamps them, with the executed-query count amortised to ONE for many foci.
+    /// with the executed-query count amortised to ONE for many foci.
     #[test]
     fn evaluate_batch_groups_by_focus_and_fires_once() {
         use crate::model::SparqlConstraint;
@@ -3366,22 +3927,15 @@ mod tests {
             iri("http://example.org/d"),
         ];
         let before = exec_count();
-        let grouped = prepared.evaluate_batch(&data, &foci, &constraint, |focus, fields| {
-            crate::report::ValidationResult {
-                focus_node: focus.clone(),
-                path: fields.path,
-                value: fields.value,
-                source_shape: Term::NamedNode(NamedNode::new("http://example.org/S").unwrap()),
-                source_constraint: None,
-                source_component: crate::model::sh("SPARQLConstraintComponent"),
-                severity: crate::model::sh("Violation"),
-                messages: vec![],
-                default_message: fields.default_message,
-                details: vec![],
-            }
-        });
+        let mut ranges = PredicateRanges::new(&data, foci.len());
+        let batch = prepared.evaluate_batch(&mut ranges, &foci, &constraint, false);
+        let grouped = batch.groups();
         // Anti-vacuity: ONE execution for four focus nodes (not four).
-        assert_eq!(exec_count() - before, 1, "batched path must fire exactly once");
+        assert_eq!(
+            exec_count() - before,
+            1,
+            "batched path must fire exactly once"
+        );
         // Every focus has an entry; only the negative-age foci have a violation.
         assert_eq!(grouped.len(), 4);
         assert_eq!(grouped[&foci[0]].results.len(), 1); // ex:a age -1
@@ -3396,11 +3950,18 @@ mod tests {
 mod version_tests {
     use super::*;
     fn record(focus: &Term) -> ValidationResult {
-        ValidationResult { focus_node: focus.clone(), path: None, value: None,
-            source_shape: focus.clone(), source_constraint: None,
+        ValidationResult {
+            focus_node: focus.clone(),
+            path: None,
+            value: None,
+            source_shape: focus.clone(),
+            source_constraint: None,
             source_component: crate::model::sh("SPARQLConstraintComponent"),
-            severity: crate::model::sh("Violation"), messages: vec![],
-            default_message: String::new(), details: vec![] }
+            severity: crate::model::sh("Violation"),
+            messages: vec![],
+            default_message: String::new(),
+            details: vec![],
+        }
     }
     #[test]
     fn all_prebinding_paths_preserve_version_ebv() {
@@ -3412,17 +3973,38 @@ mod version_tests {
             let expr = PreparedSelectExpr::build_select("", &text).unwrap();
             assert_eq!(expr.eval(&graph, &focus).len(), count);
             assert_eq!(expr.eval_target(&graph).len(), count);
-            assert_eq!(expr.eval_batch(&graph, std::slice::from_ref(&focus))[&focus].len(), count);
+            assert_eq!(
+                expr.eval_batch(&graph, std::slice::from_ref(&focus))[&focus].len(),
+                count
+            );
             let select = format!("VERSION '{label}' SELECT ?this WHERE {{{body}}}");
-            let constraint = SparqlConstraint { current_shape: None, node: focus.clone(), select: select.clone(),
-                prefixes: String::new(), message: None, severity: None, deactivated: false, prepared: None };
+            let constraint = SparqlConstraint {
+                current_shape: None,
+                node: focus.clone(),
+                select: select.clone(),
+                prefixes: String::new(),
+                message: None,
+                severity: None,
+                deactivated: false,
+                prepared: None,
+            };
             let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
             let mut out = Vec::new();
             prepared.evaluate(&graph, &focus, &constraint, |_| record(&focus), &mut out);
             assert_eq!(out.len(), count);
-            let batched = prepared.evaluate_batch(&graph, std::slice::from_ref(&focus), &constraint, |f, _| record(f));
-            assert_eq!(batched[&focus].results.len(), count);
-            let PreparedValidator::Select(query) = PreparedValidator::build(&select, false).unwrap() else { panic!("SELECT validator") };
+            let mut ranges = PredicateRanges::new(&graph, 1);
+            let batched = prepared.evaluate_batch(
+                &mut ranges,
+                std::slice::from_ref(&focus),
+                &constraint,
+                false,
+            );
+            assert_eq!(batched.groups()[&focus].results.len(), count);
+            let PreparedValidator::Select(query) =
+                PreparedValidator::build(&select, false).unwrap()
+            else {
+                panic!("SELECT validator")
+            };
             out.clear();
             select_validate(
                 &query,
@@ -3435,11 +4017,21 @@ mod version_tests {
             );
             assert_eq!(out.len(), count);
             let ask = format!("VERSION '{label}' ASK {{{body}}}");
-            let PreparedValidator::Ask(query) = PreparedValidator::build(&ask, true).unwrap() else { panic!("ASK validator") };
-            assert_eq!(ask_violates(&query, &graph, &[("this", &focus)]), count == 0);
+            let PreparedValidator::Ask(query) = PreparedValidator::build(&ask, true).unwrap()
+            else {
+                panic!("ASK validator")
+            };
+            assert_eq!(
+                ask_violates(&query, &graph, &[("this", &focus)]),
+                count == 0
+            );
         }
         for prefix in ["VERSION 'bogus'", "VERSION '1.1' VERSION '1.2'"] {
-            assert!(PreparedSelectExpr::build_select("", &format!("{prefix} SELECT ?this WHERE {{}}")).is_none());
+            assert!(PreparedSelectExpr::build_select(
+                "",
+                &format!("{prefix} SELECT ?this WHERE {{}}")
+            )
+            .is_none());
             assert!(PreparedValidator::build(&format!("{prefix} ASK {{}}"), true).is_none());
         }
     }
