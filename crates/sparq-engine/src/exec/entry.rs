@@ -522,33 +522,61 @@ pub fn eval_select_json_emit(
         // Bound the number of rows encoded ahead of a streaming sink. Keep
         // enough independent fragments per batch to balance uneven row sizes.
         let chunk = bindings.rows.len().div_ceil(workers * 4).min(2048);
+        let mut helpers = None;
         for (batch, rows) in bindings.rows.chunks(workers * 2 * chunk).enumerate() {
-            // The sink may have cancelled while the pool became busy.
-            // Check on the caller before queuing more work.
             budget::check(bindings.rows.len())?;
-            let fragments = rows
-                .par_chunks(chunk)
-                .enumerate()
-                .map(|(part, rows)| {
-                    if let Some(cause) = limits.why(0) {
-                        return Err(cause);
+            // The shared pool can become busy while the sink is blocked. Once
+            // streaming, never wait to reacquire it. At most one stream can
+            // borrow extra threads, and only for the lifetime of that stream.
+            // Other streams and callers inside a Rayon pool continue inline.
+            if batch == 1
+                && flush.is_some()
+                && workers > 1
+                && rayon::current_thread_index().is_none()
+            {
+                static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                // A panicking sink cannot invalidate any state in this permit.
+                SLOT.clear_poison();
+                helpers = SLOT.try_lock().ok().and_then(|permit| {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(workers)
+                        .build()
+                        .ok()?;
+                    Some((pool, permit))
+                });
+            }
+            let encode = |(part, rows): (usize, &[Row])| {
+                if let Some(cause) = limits.why(0) {
+                    return Err(cause);
+                }
+                // Include the leading separator so the sink can take
+                // ownership of a fragment without copying its contents.
+                let mut f = String::new();
+                for (i, row) in rows.iter().enumerate() {
+                    if batch != 0 || part != 0 || i != 0 {
+                        f.push(',');
                     }
-                    // Include the leading separator so the sink can take
-                    // ownership of a fragment without copying its contents.
-                    let mut f = String::new();
-                    for (i, row) in rows.iter().enumerate() {
-                        if batch != 0 || part != 0 || i != 0 {
-                            f.push(',');
-                        }
-                        write_row(row, &mut f);
-                    }
-                    Ok(f)
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|cause| {
-                    budget::record_worker_failure(cause);
-                    format!("query budget exceeded ({cause})")
-                })?;
+                    write_row(row, &mut f);
+                }
+                Ok(f)
+            };
+            let parallel = || {
+                rows.par_chunks(chunk)
+                    .enumerate()
+                    .map(encode)
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let fragments = if batch == 0 || flush.is_none() {
+                parallel()
+            } else if let Some((pool, _)) = &helpers {
+                pool.install(parallel)
+            } else {
+                rows.chunks(chunk).enumerate().map(encode).collect()
+            }
+            .map_err(|cause| {
+                budget::record_worker_failure(cause);
+                format!("query budget exceeded ({cause})")
+            })?;
             for f in fragments {
                 if s.is_empty() {
                     s = f;

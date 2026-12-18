@@ -76,7 +76,8 @@ fn live_json_finishes_while_the_pool_is_busy_between_batches() {
     single_worker_pool();
     let graph = Graph::load_str("", "turtle").unwrap();
     let query = multi_batch_query();
-    let expected = query_json(&graph, &query).unwrap();
+    let expected =
+        sparq_engine::json::to_sparql_json(&sparq_engine::query(&graph, &query).unwrap());
     let budget = QueryBudget {
         deadline: Some(Instant::now() + Duration::from_secs(5)),
         ..QueryBudget::unlimited()
@@ -88,6 +89,7 @@ fn live_json_finishes_while_the_pool_is_busy_between_batches() {
         body.push_str(&chunk);
         emitted += 1;
         if emitted == 2 {
+            // Hold the worker until the entire document has been delivered.
             release = Some(occupy_worker());
         }
         ControlFlow::Continue(())
@@ -98,7 +100,10 @@ fn live_json_finishes_while_the_pool_is_busy_between_batches() {
         .expect("stream waited for the pool to resume");
     result.unwrap();
     assert!(emitted > 2);
-    assert!(body == expected, "stream changed the JSON bytes or row order");
+    assert!(
+        body == expected,
+        "stream changed the JSON bytes or row order"
+    );
 }
 
 #[test]
