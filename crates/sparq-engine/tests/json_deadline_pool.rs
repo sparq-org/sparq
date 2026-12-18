@@ -131,6 +131,51 @@ fn live_budget() -> QueryBudget {
     }
 }
 
+#[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+#[test]
+fn interruptible_indexed_star_finishes_while_the_pool_is_busy() {
+    let _pool = POOL.lock().unwrap();
+    let q = "PREFIX : <urn:> SELECT * WHERE { ?s :follows ?x ; :likes ?y ; :active true }";
+    // The inactive account expands the first join beyond the parallel
+    // threshold. In the sparse cases, enough active accounts keep the
+    // follows/likes bind first. The last case also has a parallel-sized
+    // scan and hash build.
+    for (active, follows) in [(25_000, 1000), (48_000, 100), (60_000, 100)] {
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for i in 0..active {
+            ttl.push_str(&format!(":s{i} :active true .\n"));
+            if i < 12_000 {
+                ttl.push_str(&format!(":s{i} :likes :post{i} .\n"));
+            }
+            if i < follows {
+                ttl.push_str(&format!(":s{i} :follows :other{i} .\n"));
+            }
+        }
+        for i in 0..256 {
+            ttl.push_str(&format!(
+                ":retired :likes :post{i} ; :follows :other{i} .\n"
+            ));
+        }
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        let bag = |budget: &QueryBudget| {
+            let mut rows = query_with_budget(&graph, q, budget).unwrap().rows;
+            rows.sort_by_cached_key(|row| format!("{row:?}"));
+            rows
+        };
+        let expected = bag(&QueryBudget {
+            max_rows: Some(100_000),
+            ..Default::default()
+        });
+        assert_eq!(expected.len(), follows);
+        for budget in [live_budget(), QueryBudget::cancelled_by(Arc::default())] {
+            let release = occupy_pool_after(0);
+            let got = bag(&budget);
+            release();
+            assert_eq!(got, expected);
+        }
+    }
+}
+
 #[test]
 fn buffered_json_finishes_with_one_rayon_submission() {
     let _pool = POOL.lock().unwrap();

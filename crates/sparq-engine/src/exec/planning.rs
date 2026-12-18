@@ -20,15 +20,23 @@ pub(crate) struct Prepared {
 /// crossover, including for working-set limited queries.
 pub(super) const BIND_PROBE_COST: usize = 8;
 
-/// A compressed seek decodes a block even for a single key. Discount the
-/// block cost because a full scan also projects and joins every decoded row.
+/// Charge both range boundaries at the depth of the full permutation.
+/// Batching is not guaranteed. Even if every driver row needs its own
+/// search, prefer_bind bounds their total work by the leaf scan size.
 #[cfg(feature = "dp-planner")]
 fn bind_probe_cost(graph: &Graph) -> usize {
-    if budget::active() && graph.store().is_compressed() {
-        sparq_core::compress::BLOCK / 2
+    let store = graph.store();
+    if store.has_overlay() {
+        // Live cardinality does not bound the base index or deletion checks.
+        return usize::MAX;
+    }
+    let depth = (usize::BITS - store.len().leading_zeros()) as usize;
+    let floor = if budget::active() && store.is_compressed() {
+        sparq_core::compress::BLOCK / 2 // a seek also decodes a block
     } else {
         BIND_PROBE_COST
-    }
+    };
+    floor.max(2 * depth)
 }
 
 impl Prepared {
@@ -584,6 +592,9 @@ fn eval_plain_tree(
         bind_join_run_grouping::observe_dp_work(rows.rows.len());
         Ok::<_, String>(rows)
     };
+    // The bounded scanner polls on the caller. Use its full range for
+    // interruptible plans so a busy worker pool cannot stall a scan.
+    let scan_limit = budget::active().then_some(usize::MAX);
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
             let (a, b) = (&prepared[*i], &prepared[*j]);
@@ -598,7 +609,7 @@ fn eval_plain_tree(
                 &p.pos_vars,
                 sort,
                 None,
-                None,
+                scan_limit,
                 #[cfg(feature = "semijoin-bitmap")]
                 None,
             );
@@ -607,7 +618,7 @@ fn eval_plain_tree(
         (Leaf(i), child) | (child, Leaf(i)) => (eval(child)?, &prepared[*i]),
         (left, right) => return join_dp_inputs(eval(left)?, eval(right)?),
     };
-    // A parallel scan or a completed subtree can outlive the deadline.
+    // A scan or a completed subtree can outlive the deadline.
     budget::check(driver.rows.len())?;
     let (col, pos) = driver
         .vars
@@ -636,7 +647,7 @@ fn eval_plain_tree(
         &p.pos_vars,
         ordered.then_some(pos),
         None,
-        None,
+        scan_limit,
         #[cfg(feature = "semijoin-bitmap")]
         keys.as_ref().map(|k| (pos, k)),
     );
@@ -649,7 +660,7 @@ fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String>
     // Compact indexes can decline a requested scan order.
     Ok(match driver.sorted_by.as_ref() {
         Some(key) if other.sorted_by.as_ref() == Some(key) => merge_join_ref(&driver, &other, key),
-        _ => hash_join(driver, other),
+        _ => hash_join_with_parallelism(&driver, &other, !budget::active()),
     })
 }
 

@@ -126,7 +126,7 @@ fn cancelled_merge_stops_before_projection() {
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let q = crate::PreparedQuery::parse(
-        "PREFIX : <http://ex/> SELECT ?x WHERE { ?x :p ?k . ?y :q ?k . :a :r ?k }",
+        "PREFIX : <http://ex/> SELECT ?x ?y ?k WHERE { ?x :p ?k . ?y :q ?k . :a :r ?k }",
     )
     .unwrap();
     let spargebra::Query::Select { pattern, .. } = q.query() else {
@@ -140,9 +140,12 @@ fn cancelled_merge_stops_before_projection() {
         result.err().as_deref(),
         Some("query budget exceeded (cancelled)")
     );
-    let projected = run().unwrap();
+    // The same plan with the flag left clear must preserve merge order.
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let projected = budget::with_budget(&live, run).unwrap();
+    assert_eq!(projected.sorted_by, Some(Variable::new("k").unwrap()));
     assert_eq!(projected.rows.len(), 32 * 32 + 128 * 128);
-    assert!(projected.rows.iter().all(|row| row.len() == 1));
+    assert!(projected.rows.iter().all(|row| row.len() == 3));
 }
 
 #[cfg(feature = "dp-planner")]

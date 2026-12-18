@@ -661,6 +661,14 @@ pub(super) fn hash_join(left: Bindings, right: Bindings) -> Bindings {
 
 // Borrow rows so the capped caller can reuse its RHS without cloning it.
 pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
+    hash_join_with_parallelism(left, right, true)
+}
+
+pub(super) fn hash_join_with_parallelism(
+    left: &Bindings,
+    right: &Bindings,
+    _parallel: bool,
+) -> Bindings {
     // Build the hash table on the smaller side.
     let (build, probe) = if left.rows.len() <= right.rows.len() {
         (left, right)
@@ -693,16 +701,20 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
         right_only: probe_only,
     };
     #[cfg(feature = "parallel")]
-    let tables = try_partitioned_build(&build.rows, &keys)
-        .unwrap_or_else(|| vec![sjoin::build_table(&build.rows, &keys)]);
+    let tables = if _parallel {
+        try_partitioned_build(&build.rows, &keys)
+    } else {
+        None
+    };
     #[cfg(not(feature = "parallel"))]
-    let tables = vec![sjoin::build_table(&build.rows, &keys)];
+    let tables = None;
+    let tables = tables.unwrap_or_else(|| vec![sjoin::build_table(&build.rows, &keys)]);
     #[cfg(all(test, feature = "parallel"))]
     indexed_probe_tests::BUILD_TABLES.set(tables.len());
     // The probe is read-only over the (partitioned) table, so for a large probe side build the
     // output in parallel on native.
     #[cfg(feature = "parallel")]
-    if probe.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+    if _parallel && probe.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
         let rows =
             try_indexed_probe(&build.rows, &probe.rows, &keys, &tables).unwrap_or_else(|| {

@@ -1229,7 +1229,11 @@ fn dp_selective_chain_preserves_the_plan_after_updates() {
                 "?item :sku 'sku0' . ?s :stocks ?item . ?s :name 'Big'",
             ] {
                 let q = format!("PREFIX : <urn:> SELECT ?s ?item WHERE {{ {body} }}");
+                take_observed();
                 assert_eq!(check_cout_plan(&g, &q, true).len(), rows);
+                if !add.is_empty() {
+                    assert_eq!(take_observed().1, 0, "pending updates require a scan");
+                }
             }
         }
     }
@@ -1268,6 +1272,47 @@ fn dp_variable_predicate_keeps_all_predicates() {
 
 #[cfg(feature = "dp-planner")]
 #[test]
+fn dp_subject_probes_decline_as_the_index_grows() {
+    let q = "PREFIX : <urn:> SELECT * WHERE { ?s :name ?n ; :age ?a ; :country :c0 }";
+    // A bound subject chooses SPO. Removing the key leaves no predicate
+    // prefix, so every distinct subject needs a separate range search.
+    for (people, countries, probes) in
+        [(240, 24, 20), (2400, 24, 0), (1000, 10, 0), (1000, 1000, 2)]
+    {
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for i in 0..people {
+            ttl.push_str(&format!(
+                ":s{i} :country :c{} ; :name :n{i} ; :age {} .\n",
+                i % countries,
+                i % 80
+            ));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let query = |budget| query_bag(crate::query_with_budget(&g, q, &budget).unwrap());
+        let expected = query(crate::QueryBudget {
+            max_rows: Some(people),
+            ..Default::default()
+        });
+        assert_eq!(expected.len(), people / countries);
+        for budget in [
+            crate::QueryBudget::unlimited(),
+            crate::QueryBudget::cancelled_by(Arc::default()),
+        ] {
+            take_observed();
+            DP_JOINS.take();
+            assert_eq!(query(budget), expected);
+            assert_eq!(DP_JOINS.take(), (2, 0));
+            assert_eq!(
+                take_observed().1,
+                probes,
+                "{people} people, {countries} countries"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
 fn dp_compressed_star_scans_moderate_arms_but_probes_sparse_keys() {
     let mut ttl = String::from("@prefix : <urn:> . :s0 :rare true .\n");
     for i in 0..3072 {
@@ -1276,10 +1321,13 @@ fn dp_compressed_star_scans_moderate_arms_but_probes_sparse_keys() {
         if i % 12 == 0 {
             ttl.push_str(&format!(":s{i} :common true .\n"));
         }
+        if i % 32 == 0 {
+            ttl.push_str(&format!(":s{i} :moderate true .\n"));
+        }
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let compressed = g.fork().into_compressed();
-    for (anchor, rows) in [("common", 256), ("rare", 1)] {
+    for (anchor, rows, raw_probes) in [("common", 256, 0), ("moderate", 96, 4), ("rare", 1, 2)] {
         let q = format!(
             "PREFIX : <urn:> SELECT ?s ?x ?y WHERE {{
                 ?s :{anchor} true . ?x :first ?s . ?y :last ?s }}"
@@ -1288,7 +1336,7 @@ fn dp_compressed_star_scans_moderate_arms_but_probes_sparse_keys() {
         assert_eq!(expected.len(), rows);
         // Raw object probes share one ordered range after the first key.
         for (store, probes) in [
-            (&g, if rows == 1 { 2 } else { 4 }),
+            (&g, raw_probes),
             (&compressed, if rows == 1 { 2 } else { 0 }),
         ] {
             take_observed();
