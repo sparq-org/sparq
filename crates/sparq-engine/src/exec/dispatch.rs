@@ -878,19 +878,26 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
         return None;
     }
     let k = order.iter().position(|&c| c == target_pos)?;
-    let rows = scan.rows.as_ref();
+    skipscan_rows(&scan.rows, |r| r[k])
+}
+
+fn skipscan_rows(
+    rows: &[[Id; 3]],
+    mut key: impl FnMut(&[Id; 3]) -> Id,
+) -> Option<(Vec<Id>, usize)> {
     let mut out: Vec<Id> = Vec::new();
-    let mut scanned = 0usize;
     let mut i = 0usize;
     while i < rows.len() {
         if budget::exhausted(out.len()) {
             return None;
         }
-        let v = rows[i][k];
+        let v = key(&rows[i]);
         out.push(v);
-        scanned += 1;
-        i += equal_run_len(&rows[i..], |r| r[k] <= v);
+        // A projected value can span most of the index. Search the suffix
+        // directly to avoid probing a long run twice.
+        i += rows[i..].partition_point(|r| key(r) <= v).max(1);
     }
+    let scanned = out.len();
     Some((out, scanned))
 }
 
@@ -3910,6 +3917,29 @@ fn equal_run_len(rows: &[[Id; 3]], same: impl FnMut(&[Id; 3]) -> bool) -> usize 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod distinct_scan_tests {
     use super::*;
+
+    #[test]
+    fn distinct_skipscan_bounds_key_reads_on_long_runs() {
+        for len in [1023, 1024, 1025] {
+            let rows: Vec<_> = (0..4)
+                .flat_map(|p| (0..len).map(move |s| [p, s, 0]))
+                .collect();
+            let mut reads = 0;
+            let (ids, scanned) = skipscan_rows(&rows, |r| {
+                reads += 1;
+                r[0]
+            })
+            .unwrap();
+            assert_eq!(ids, [0, 1, 2, 3]);
+            assert_eq!(scanned, ids.len());
+            // One run head and at most one binary search per distinct key.
+            let bound = ids.len() * (2 + rows.len().next_power_of_two().ilog2() as usize);
+            assert!(
+                reads <= bound,
+                "run length {len}: {reads} reads exceed {bound}"
+            );
+        }
+    }
 
     #[test]
     fn run_search_stays_local_and_stops_at_first_change() {
