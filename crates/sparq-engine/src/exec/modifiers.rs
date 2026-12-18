@@ -650,15 +650,20 @@ thread_local! {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn string_heap_checks_mixed_union_tail_and_unsampled_keys() {
+fn string_heap_checks_mixed_union_samples_and_unsampled_keys() {
     let mut ttl = String::from(r#"<urn:a> <urn:alias> "alias"@en ; <urn:last> "last" ."#);
     for i in 0..512 {
         ttl.push_str(&format!(r#" <urn:s{i}> <urn:name> "{i}" ."#));
+    }
+    for i in 0..16 {
+        ttl.push_str(&format!(r#" <urn:s{i}> <urn:tagged> "{i}"@en ."#));
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     for (left, right, suffix, starts) in [
         ("name", "alias", "", false),
         ("alias", "name", "", false),
+        // Both ends are plain strings, but the middle sample is tagged.
+        ("name", "tagged", "UNION { ?s <urn:name> ?v }", false),
         // A final plain string places the tagged key between samples.
         ("name", "alias", "UNION { ?s <urn:last> ?v }", true),
     ] {

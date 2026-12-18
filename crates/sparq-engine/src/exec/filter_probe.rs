@@ -19,6 +19,71 @@ struct Probe {
     identity_probe: bool,
 }
 
+/// For two patterns the ordinary bind join sees the seed range directly
+/// (the first block for ASK). Only a single shared variable can drive it.
+fn prefer_grouped_bind(graph: &Graph, seed: &Prepared, rhs: &Prepared, ask: bool) -> bool {
+    let rows = if ask {
+        seed.est.min(CAPPED_SEED_BLOCK)
+    } else {
+        seed.est
+    };
+    if rows < 2 || !rhs.prefer_bind(rows) {
+        return false;
+    }
+    let mut shared = seed
+        .pos_vars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| rhs.var_pos(v.as_ref()?).map(|j| (i, j)));
+    let (Some((key, pos)), None) = (shared.next(), shared.next()) else {
+        return false;
+    };
+    if repeated_bind_key(graph, seed, key) {
+        return true;
+    }
+
+    // The permutation depends only on bound positions. An empty lookup
+    // reveals whether bind_join can walk a borrowed range after the prefix.
+    let mut bound = rhs.id_pat;
+    bound[pos] = Some(NO_ID);
+    let scan = graph.store().scan(&bound);
+    matches!(scan.rows, std::borrow::Cow::Borrowed(_))
+        && scan.perm.order()[rhs.id_pat.iter().flatten().count()] == pos
+}
+
+fn repeated_bind_key(graph: &Graph, seed: &Prepared, key: usize) -> bool {
+    // A single variable is unique in a triple range. Otherwise a fixed
+    // predicate supplies exact distinct counts, except for subjects on
+    // compact indexes without PSO.
+    if seed.pos_vars.iter().flatten().count() == 1 {
+        return false;
+    }
+    let store = graph.store();
+    if let Some(stat) = seed.id_pat[1].and_then(|p| store.pred_stat(p)) {
+        if key == 2 {
+            return stat.ndv_obj < seed.est;
+        }
+        if store
+            .scan_perm(&[Some(NO_ID); 3], sparq_core::store::Perm::Pso)
+            .is_some()
+        {
+            return stat.ndv_subj < seed.est;
+        }
+    }
+
+    // No exact statistic. Check only a bounded seed, leaving larger
+    // equality searches to the ordinary join without materializing them.
+    if seed.est > CAPPED_SEED_BLOCK {
+        return true;
+    }
+    let seed_scan = store.scan(&seed.id_pat);
+    let mut seen = FxHashSet::default();
+    seed_scan
+        .rows
+        .iter()
+        .any(|row| !seen.insert(seed_scan.to_spo(row)[key]))
+}
+
 impl Probe {
     fn plan(
         graph: &Graph,
@@ -71,6 +136,8 @@ impl Probe {
         let seed_rows = prepared[seed].est;
         if prepared.iter().any(|p| p.unsatisfiable)
             || (alias.is_none() && seed_rows > CAPPED_SEED_BLOCK)
+            || (prepared.len() == 2
+                && prefer_grouped_bind(graph, &prepared[seed], &prepared[1 - seed], ask))
         {
             return Ok(None);
         }

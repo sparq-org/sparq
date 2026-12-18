@@ -1964,6 +1964,67 @@ mod tests {
         }
     }
 
+    fn assert_grouped_bind(g: &Graph, q: &str, rows: usize, scans: usize) {
+        let expected = general_bag(g, q);
+        assert_eq!(expected.len(), rows, "{q}");
+        bind_join_run_grouping::take_observed();
+        PROBE_SCANS.set(0);
+        assert_eq!(bag(g, q), expected, "{q}");
+        assert_eq!(PROBE_SCANS.get(), 0, "{q}");
+        assert_eq!(bind_join_run_grouping::take_observed().1, scans, "{q}");
+    }
+
+    #[test]
+    fn filtered_probe_keeps_ordered_bind_range_for_sparse_matches() {
+        let mut ttl = format!("{PFX} ex:k0 ex:ref ex:k0 .");
+        for i in 0..32 {
+            ttl.push_str(&format!(" ex:k{i} a ex:Item ."));
+        }
+        for i in 0..1024 {
+            ttl.push_str(&format!(" ex:x{i} ex:ref ex:u{i} ."));
+        }
+        for hits in [0, 1] {
+            if hits == 1 {
+                ttl.push_str(" ex:x0 ex:ref ex:k31 .");
+            }
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            for form in ["SELECT DISTINCT ?k", "ASK"] {
+                let q = format!(
+                    "{PFX} {form} WHERE {{ ?k a ex:Item . ?x ex:ref ?k FILTER(?k != ?x) }}"
+                );
+                // One bound lookup, then the predicate range in the same order.
+                assert_grouped_bind(&g, &q, hits, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_probe_keeps_repeated_bind_keys_grouped_on_compressed_indexes() {
+        let mut ttl = PFX.to_owned();
+        for i in 0..64 {
+            ttl.push_str(&format!(" ex:s{i} ex:parent ex:k{} .", i % 4));
+            ttl.push_str(&format!(" ex:k{} ex:p{i} ex:group .", i % 4));
+        }
+        for i in 0..1024 {
+            ttl.push_str(&format!(" ex:k{i} ex:name \"{i}\" ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap().into_compressed();
+        // The variable predicate has no distinct-key statistic.
+        for seed in ["?s ex:parent ?k", "?k ?p ex:group"] {
+            for (form, rows) in [
+                ("SELECT DISTINCT ?k", 3),
+                ("SELECT ?k ?name", 48),
+                ("ASK", 1),
+            ] {
+                let q = format!(
+                    "{PFX} {form} WHERE {{ {seed} . ?k ex:name ?name FILTER(?k != ex:k0) }}"
+                );
+                // Each distinct parent is decoded once, before the residual filter.
+                assert_grouped_bind(&g, &q, rows, 4);
+            }
+        }
+    }
+
     #[test]
     fn filtered_probe_keeps_groups_before_an_empty_union_arm() {
         let mut ttl = format!("{PFX} ex:boss ex:name \"0_0\" .");
@@ -2278,14 +2339,22 @@ mod tests {
         PROBE_SCANS.set(0);
         assert_eq!(assert_declines(&wide, &q).len(), 257 * 256);
         assert_eq!(PROBE_SCANS.get(), 0);
-        // A selective seed can still reach the entire other input. Only
-        // complete results may survive the switch to the ordinary plan.
+        // The two seed rows share a key. Group them before the wide lookup.
         let skew = format!("{PFX} SELECT ?a ?b WHERE {{ ?s ex:q ?a ; ex:p ?b FILTER(?a != ?b) }}");
         PROBE_ROWS.set(0);
         let rows = assert_declines(&wide, &skew);
-        assert!(PROBE_ROWS.get() > 1);
+        assert_eq!(PROBE_ROWS.get(), 0);
         assert_eq!(rows.len(), 2 * 257);
         assert_eq!(rows, general_bag(&wide, &skew));
+        // A single seed can still reach almost the entire other input. Only
+        // complete results may survive the switch to the ordinary plan.
+        let single =
+            format!("{PFX} SELECT ?b WHERE {{ ?s ex:q ex:a ; ex:p ?b FILTER(ex:a != ?b) }}");
+        PROBE_ROWS.set(0);
+        let rows = assert_declines(&wide, &single);
+        assert!(PROBE_ROWS.get() > 1);
+        assert_eq!(rows.len(), 257);
+        assert_eq!(rows, general_bag(&wide, &single));
         let b = QueryBudget { max_rows: Some(100), ..Default::default() };
         let before = fired();
         assert_eq!(query_with_budget(&g, &q, &b).unwrap().len(), 8);
