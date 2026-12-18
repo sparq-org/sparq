@@ -2409,31 +2409,6 @@ impl Dict {
         self.len() == 0
     }
 
-    /// (sq-hxgb) Whether this dict stores any RDF 1.2 triple term
-    /// (`Stored::Triple`).
-    //
-    // (sq-jvbr) The SOLE caller is the DICT-SPILL external builder's
-    // `SpillInterner::intern_batch` (`#[cfg(feature = "dict-spill")]`), which uses it to SKIP
-    // the serial triple-term arena pass on the common triple-term-free hot path. Gated to
-    // `dict-spill` so the method is not dead code on the default / wasm builds, which
-    // `clippy -D warnings` (`-D dead-code`) would otherwise reject. (`any_triple_terms`, the
-    // implementation, stays ungated — `intern_partials` uses it on every build.)
-    #[cfg(feature = "dict-spill")]
-    pub(crate) fn has_triple_terms(&self) -> bool {
-        self.any_triple_terms()
-    }
-
-    /// (sq-perf) Cheap enum-tag scan for any stored RDF 1.2 triple term, used by
-    /// `ShardedDict::intern_partials` to SKIP the serial triple-term second pass on the common
-    /// triple-term-free hot path. Unlike [`has_triple_terms`](Self::has_triple_terms) this is
-    /// NOT gated on `parallel` (the sharded interner runs in the non-parallel build too, and the
-    /// dict-spill builders call `intern_partials` directly), and it short-circuits on the first
-    /// `Stored::Triple`, so plain N-Triples/Turtle pay one bail-fast pass, not a `term_parts`
-    /// reconstruction over every term.
-    pub(crate) fn any_triple_terms(&self) -> bool {
-        self.terms.iter().any(|s| matches!(s, Stored::Triple(_)))
-    }
-
     /// Iterates every REAL dictionary term in id order as `(id, parts)` — the official
     /// form of the dense-id contract (real ids are exactly `1..=len()`, assigned in
     /// interning order) that downstream crates previously leaned on by hand via
@@ -2689,6 +2664,38 @@ pub struct ShardedDict {
     stride: u32,
 }
 
+/// One partial's local IDs in first-occurrence order within each shard.
+/// Triple components stay local until the leaf remaps are populated.
+pub(crate) struct RoutedPartial {
+    pub(crate) leaves: Vec<Vec<Id>>,
+    pub(crate) triples: Vec<(Id, [Id; 3])>,
+}
+
+/// The partial owns the strings. Route only leaf IDs and borrow the components
+/// at the destination, whether the shard interns them or writes spill records.
+pub(crate) fn route_partials(partials: &[(Dict, Vec<[Id; 3]>)], n: usize) -> Vec<RoutedPartial> {
+    let route = |(pd, _): &(Dict, Vec<[Id; 3]>)| {
+        let mut leaves: Vec<_> = (0..n)
+            .map(|_| Vec::with_capacity(pd.len() / n + 1))
+            .collect();
+        let mut triples = Vec::new();
+        for (id, term) in pd.iter() {
+            match term {
+                TermParts::Triple(ids) => triples.push((id, ids)),
+                _ => leaves[(hash_termparts(&term) % n as u64) as usize].push(id),
+            }
+        }
+        RoutedPartial { leaves, triples }
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        partials.par_iter().map(route).collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    partials.iter().map(route).collect()
+}
+
 impl ShardedDict {
     pub fn new(n: usize) -> ShardedDict {
         let n_leaf = n.max(1);
@@ -2799,28 +2806,7 @@ impl ShardedDict {
     pub fn intern_partials(&mut self, partials: &[(Dict, Vec<[Id; 3]>)]) -> Result<Vec<Vec<Id>>, String> {
         let n = self.n_leaf;
         let stride = self.stride;
-        // Route each partial's LEAF terms to per-leaf-shard sub-buckets (parallel over
-        // partials). Triple terms (`TermParts::Triple`) are skipped here — they take the
-        // serial second pass below.
-        fn route<'a>(pd: &'a Dict, n: usize) -> Vec<Vec<(Id, TermParts<'a>)>> {
-            let mut b: Vec<Vec<(Id, TermParts<'a>)>> = (0..n).map(|_| Vec::with_capacity(pd.len() / n + 1)).collect();
-            for i in 1..=pd.len() as Id {
-                let tp = pd.term_parts(i);
-                if matches!(tp, TermParts::Triple(_)) {
-                    continue; // a triple term — interned structurally in the serial pass
-                }
-                let s = (hash_termparts(&tp) % n as u64) as usize;
-                b[s].push((i, tp));
-            }
-            b
-        }
-        #[cfg(feature = "parallel")]
-        let routed: Vec<Vec<Vec<(Id, TermParts)>>> = {
-            use rayon::prelude::*;
-            partials.par_iter().map(|(pd, _)| route(pd, n)).collect()
-        };
-        #[cfg(not(feature = "parallel"))]
-        let routed: Vec<Vec<Vec<(Id, TermParts)>>> = partials.iter().map(|(pd, _)| route(pd, n)).collect();
+        let routed = route_partials(partials, n);
 
         // Pre-size the remap table; shards scatter into it with DISJOINT writes.
         let mut remaps: Vec<Vec<Id>> = partials.iter().map(|(pd, _)| vec![0 as Id; pd.len() + 1]).collect();
@@ -2847,8 +2833,9 @@ impl ShardedDict {
         let intern_shard = |s: usize, shard: &mut Dict| {
             for (pidx, per_partial) in routed.iter().enumerate() {
                 let SlotPtr(ptr, len) = scatter[pidx];
-                for (i, tp) in &per_partial[s] {
-                    let lid = shard.intern_parts(tp);
+                let pd = &partials[pidx].0;
+                for i in &per_partial.leaves[s] {
+                    let lid = shard.intern_parts(&pd.term_parts(*i));
                     // Always-on (not debug_assert): STRIDE overflow makes adjacent
                     // shards' temp-id ranges overlap and silently corrupts `remap_sharded`
                     // (the scatter below would also write a wrong final id). Fail hard.
@@ -2870,16 +2857,7 @@ impl ShardedDict {
         #[cfg(not(feature = "parallel"))]
         self.shards[..n].iter_mut().enumerate().for_each(|(s, shard)| intern_shard(s, shard));
 
-        // (sq-t3rt) Serial second pass — triple terms into the triple shard.
-        // (sq-perf) FAST PATH: triple terms are rare reification metadata, but the
-        // common N-Triples/Turtle hot path is triple-term-FREE. Skip the whole serial second
-        // pass (a per-term `term_parts` walk over every partial) unless some partial actually
-        // carries one — `any_triple_terms` short-circuits on a cheap enum-tag scan that bails
-        // on the first `Stored::Triple`, so plain input no longer pays the redundant O(terms)
-        // walk #91 added. (Measured: this restores the parse hot path to its pre-#91 cost.)
-        if partials.iter().any(|(pd, _)| pd.any_triple_terms()) {
-            self.intern_triple_terms(partials, &mut remaps)?;
-        }
+        self.intern_triple_terms(&routed, &mut remaps)?;
         Ok(remaps)
     }
 
@@ -2891,7 +2869,11 @@ impl ShardedDict {
     /// term↔id bijection the hash-routed path could not preserve). Serial: triple-shard id
     /// assignment must follow first-occurrence (partial, then arena) order deterministically,
     /// and triple terms are rare metadata.
-    fn intern_triple_terms(&mut self, partials: &[(Dict, Vec<[Id; 3]>)], remaps: &mut [Vec<Id>]) -> Result<(), String> {
+    fn intern_triple_terms(
+        &mut self,
+        routed: &[RoutedPartial],
+        remaps: &mut [Vec<Id>],
+    ) -> Result<(), String> {
         let tshard_idx = self.n_leaf; // the triple shard
         let stride = self.stride;
         // Resolve a component LOCAL id to its TEMP id via this partial's remap. Inline
@@ -2906,34 +2888,39 @@ impl ShardedDict {
         // we return a descriptive `Err` rather than panicking or producing a garbage id. The
         // leaf pass fills every routed slot with `base + local ≥ stride > 0`, so a remaining
         // `0` marks an unpopulated (hence un-resolvable) component slot.
-        for (pidx, (pd, _)) in partials.iter().enumerate() {
-            for i in 1..=pd.len() as Id {
-                if let TermParts::Triple(local_ids) = pd.term_parts(i) {
-                    let rm = &remaps[pidx];
-                    let resolve = |id: Id| -> Result<Id, String> {
-                        if is_inline(id) {
-                            return Ok(id);
-                        }
-                        let slot = *rm.get(id as usize).ok_or_else(|| {
-                            format!(
-                                "malformed triple term in partial {pidx}: component local id {id} out of range (remap len {})",
-                                rm.len()
-                            )
-                        })?;
-                        if slot == 0 {
-                            return Err(format!(
-                                "malformed triple term in partial {pidx}: component local id {id} references an unpopulated slot \
-                                 (not routed/interned, or violates children-first ordering)"
-                            ));
-                        }
-                        Ok(slot)
-                    };
-                    let temp_ids = [resolve(local_ids[0])?, resolve(local_ids[1])?, resolve(local_ids[2])?];
-                    let lid = self.shards[tshard_idx].intern_triple_ids(temp_ids);
-                    // The triple shard, like every shard, must not overflow its STRIDE band.
-                    assert!(lid < stride, "triple shard exceeded STRIDE ({stride}) — raise shard count / widen Id");
-                    remaps[pidx][i as usize] = (tshard_idx as u32) * stride + lid;
-                }
+        for (pidx, partial) in routed.iter().enumerate() {
+            for &(i, local_ids) in &partial.triples {
+                let rm = &remaps[pidx];
+                let resolve = |id: Id| -> Result<Id, String> {
+                    if is_inline(id) {
+                        return Ok(id);
+                    }
+                    let slot = *rm.get(id as usize).ok_or_else(|| {
+                        format!(
+                            "malformed triple term in partial {pidx}: component local id {id} out of range (remap len {})",
+                            rm.len()
+                        )
+                    })?;
+                    if slot == 0 {
+                        return Err(format!(
+                            "malformed triple term in partial {pidx}: component local id {id} references an unpopulated slot \
+                             (not routed/interned, or violates children-first ordering)"
+                        ));
+                    }
+                    Ok(slot)
+                };
+                let temp_ids = [
+                    resolve(local_ids[0])?,
+                    resolve(local_ids[1])?,
+                    resolve(local_ids[2])?,
+                ];
+                let lid = self.shards[tshard_idx].intern_triple_ids(temp_ids);
+                // The triple shard, like every shard, must not overflow its STRIDE band.
+                assert!(
+                    lid < stride,
+                    "triple shard exceeded STRIDE ({stride}) — raise shard count / widen Id"
+                );
+                remaps[pidx][i as usize] = (tshard_idx as u32) * stride + lid;
             }
         }
         Ok(())
@@ -3588,6 +3575,59 @@ mod tests {
         assert_eq!(d2.term(iid), inner);
         assert_eq!(d2.lookup(&outer), oid);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sharded_routes_cover_every_id_including_compacted_triple_terms() {
+        let inner = triple("urn:s", "urn:p", int("7"));
+        let outer = triple("urn:t", "urn:q", inner.clone());
+        let mut first = Dict::new();
+        first.intern_blank("a");
+        first.intern(&outer);
+        let mut second = Dict::new();
+        second.intern(&inner);
+        second.intern(&triple("urn:other", "urn:q", inner));
+        second.intern(&outer);
+        second.intern_blank("a");
+
+        for n in [1, 3, 16] {
+            for pair in [
+                [first.clone(), second.clone()],
+                [first.clone().into_blob(), second.fork()],
+                [first.fork(), second.clone().into_blob()],
+            ] {
+                let [a, mut b] = pair;
+                b.intern_lit("late", "urn:type", None);
+                let partials = [(a, vec![]), (Dict::new(), vec![]), (b, vec![])];
+                let mut shards = ShardedDict::new(n);
+                let maps = shards.intern_partials(&partials).unwrap();
+                let (mut merged, base, stride) = shards.into_merged();
+                merged.build_table();
+                // Independent serial assignment by first occurrence of each full term.
+                let mut seen = vec![FxHashMap::default(); n + 1];
+                assert_eq!(maps.len(), partials.len());
+                for ((source, _), map) in partials.iter().zip(&maps) {
+                    assert_eq!(map.len(), source.len() + 1);
+                    for (id, _) in source.iter() {
+                        let term = source.term(id);
+                        let shard = match term {
+                            Term::Triple(_) => n,
+                            _ => (hash_term(&term) % n as u64) as usize,
+                        };
+                        let next = shard as Id * stride + seen[shard].len() as Id + 1;
+                        let temp = *seen[shard].entry(term.clone()).or_insert(next);
+                        assert_eq!(map[id as usize], temp);
+                        let dense = remap_sharded(temp, &base, stride);
+                        assert_eq!(merged.term(dense), term);
+                        assert_eq!(merged.lookup(&term), dense);
+                    }
+                }
+                assert_eq!(
+                    merged.len(),
+                    seen.iter().map(|bucket| bucket.len()).sum::<usize>()
+                );
+            }
+        }
     }
 
     /// (sq-t3rt review) `intern_triple_terms` must REJECT a malformed partial whose

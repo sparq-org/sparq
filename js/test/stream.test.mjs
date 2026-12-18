@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { Session } from 'node:inspector';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { Bindings, SparqlJsonRowsParser, SparqStore, termFromSparqlJson } from '../dist/index.js';
-import { rdfRowsParser } from '../dist/sparql.js';
 import { QueryChunks } from '../wasm/sparq_wasm.js';
 
 /** N-Triples with `n` subjects × 3 predicates — big enough for several 64 KiB chunks. */
@@ -60,7 +61,118 @@ test('queryBindingsStream decodes repeatable cursor results in batches', async (
   store.free();
 });
 
-test('eager SELECT collects batches and agrees with the row stream', async (t) => {
+for (const method of ['queryBindingsStream', 'querySolutionsStream']) {
+  test(`${method} lets discarded columns be collected while lexical strings survive`, async (t) => {
+    const store = await load();
+    t.after(() => store.free());
+    const session = new Session();
+    session.connect();
+    t.after(() => session.disconnect());
+    const post = promisify(session.post.bind(session));
+    const liveBytes = async () => {
+      await post('HeapProfiler.collectGarbage');
+      return process.memoryUsage().heapUsed;
+    };
+
+    // Keep the IRIs from every row, including layout discovery, individual
+    // field reads and grouped captures. The literal bodies dominate the input.
+    const body = 'x'.repeat(768);
+    const type = 'urn:example:long-datatype';
+    const query = `SELECT ?s ("${body}"^^<${type}> AS ?body) WHERE { ?s <http://ex/name> ?n }`;
+    const before = await liveBytes();
+    const kept = [];
+    for (const row of store[method](query)) {
+      kept.push(row.get('s').value, row.get('body').datatype.value);
+    }
+    const retained = (await liveBytes()) - before;
+    assert.equal(kept.length, N * 2);
+    assert.ok(kept.every((iri, i) => i % 2 ? iri === type : iri.startsWith('http://ex/s')));
+    assert.ok(retained < N * body.length / 2, 'the strings still retain the discarded column');
+  });
+}
+
+test('eager SELECT uses the stream returned by a one-shot getter', async (t) => {
+  const store = await SparqStore.fromString('', 'turtle');
+  t.after(() => store.free());
+  const original = store.queryBindingsStream;
+  for (const method of ['query', 'querySolutions']) {
+    Object.defineProperty(store, 'queryBindingsStream', {
+      configurable: true,
+      get() {
+        delete this.queryBindingsStream;
+        return function* (query) {
+          for (const row of original.call(this, query)) if (row.get('x').value !== '2') yield row;
+        };
+      },
+    });
+    const rows = store[method]('SELECT ?x WHERE { VALUES ?x { 1 2 3 } }');
+    assert.deepEqual(rows.map(row => row.get('x').value), ['1', '3']);
+  }
+});
+
+for (const [method, Row] of [['query', Bindings], ['querySolutions', Map]]) {
+  test(`${method} uses a bound stream through a store proxy`, async (t) => {
+    const store = await SparqStore.empty();
+    t.after(() => store.free());
+    store.queryBindingsStream = store.queryBindingsStream.bind(store);
+    const view = new Proxy(store, {});
+    const rows = view[method]('SELECT ?x WHERE { VALUES ?x { 1 2 1 } }');
+    assert.deepEqual(rows.map(row => row.get('x').value), ['1', '2', '1']);
+    assert.ok(rows.every(row => row instanceof Row));
+  });
+}
+
+test('SELECT projections respect a callable proxy around the binding stream', async (t) => {
+  const store = await SparqStore.empty();
+  t.after(() => store.free());
+  store.queryBindingsStream = new Proxy(store.queryBindingsStream, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+    *apply(target, receiver, args) {
+      for (const row of Reflect.apply(target, receiver, args)) {
+        if (row.get('x').value !== '2') yield row;
+      }
+    },
+  });
+  const query = 'SELECT ?x WHERE { VALUES ?x { 1 2 1 3 } } ORDER BY ?x';
+  for (const method of ['query', 'querySolutions', 'querySolutionsStream']) {
+    assert.deepEqual([...store[method](query)].map(row => row.get('x').value), ['1', '1', '3'], method);
+  }
+});
+
+test('eager and streaming solutions read the binding supplied by a forwarding proxy', async (t) => {
+  const store = await SparqStore.empty();
+  t.after(() => store.free());
+  const original = store.queryBindingsStream.bind(store);
+  store.queryBindingsStream = function* (query) {
+    for (const row of original(query)) {
+      yield new Proxy(new Bindings(), { get: (_, key) => row[key] });
+    }
+  };
+  const query = 'SELECT ?x WHERE { VALUES ?x { <urn:a> <urn:b> } } ORDER BY ?x';
+  for (const rows of [store.querySolutions(query), [...store.querySolutionsStream(query)]]) {
+    assert.deepEqual(rows.map(row => row.get('x')?.value), ['urn:a', 'urn:b']);
+  }
+});
+
+test('SELECT projections consume the public binding iterator', async (t) => {
+  const store = await SparqStore.empty();
+  t.after(() => store.free());
+  const query = 'SELECT ?x WHERE { VALUES ?x { 1 2 3 } } ORDER BY ?x';
+  const iterator = store.queryBindingsStream.prototype;
+  const next = iterator.next;
+  t.mock.method(iterator, 'next', function () {
+    const result = next.call(this);
+    return result.value?.get('x').value === '2' ? next.call(this) : result;
+  });
+  for (const method of ['query', 'querySolutions', 'querySolutionsStream']) {
+    assert.deepEqual([...store[method](query)].map(row => row.get('x').value), ['1', '3'], method);
+  }
+});
+
+test('eager SELECT and solution maps agree with the row stream across batches', async (t) => {
   const store = await load();
   t.after(() => store.free());
   for (const query of [
@@ -69,11 +181,8 @@ test('eager SELECT collects batches and agrees with the row stream', async (t) =
     'SELECT * WHERE { ?s <urn:missing> ?o }',
   ]) {
     const expected = [...store.queryBindingsStream(query)];
-    const next = t.mock.method(Object.getPrototypeOf(store.queryBindingsStream(query)), 'next');
     const rows = store.query(query);
     const maps = store.querySolutions(query);
-    next.mock.restore();
-    assert.equal(next.mock.callCount(), 0, 'do not pull materialized rows through the per-row generator');
     assert.equal(rows.length, expected.length);
     assert.equal(maps.length, expected.length);
     for (const [i, binding] of expected.entries()) {
@@ -92,10 +201,9 @@ test('eager SELECT collects batches and agrees with the row stream', async (t) =
   }
 });
 
-test('solution maps consume compact rows without retaining an intermediate binding', async (t) => {
+test('solution maps preserve binding order and own independent entries', async (t) => {
   const store = await SparqStore.fromString('', 'turtle');
   t.after(() => store.free());
-  const parser = Object.getPrototypeOf(rdfRowsParser(() => {}));
   for (const query of [
     'SELECT * WHERE { VALUES (?s ?o) { (<urn:a> <urn:a>) (<urn:a> <urn:a>) } }',
     'SELECT * WHERE { VALUES (?s ?2 ?1) { (<urn:a> 2 1) (<urn:b> UNDEF "hi"@en) (UNDEF UNDEF UNDEF) } }',
@@ -105,19 +213,8 @@ test('solution maps consume compact rows without retaining an intermediate bindi
     const expected = [...store.queryBindingsStream(query)].map(b =>
       Array.from(b, ([variable, term]) => [variable.value, term]),
     );
-    const push = t.mock.method(parser, 'push');
-    const descriptors = t.mock.method(Object, 'getOwnPropertyDescriptor');
     const maps = store.querySolutions(query);
-    descriptors.mock.restore();
-    push.mock.restore();
-    const checks = descriptors.mock.calls.filter(({ arguments: [target, key] }) =>
-      target === Bindings.prototype && key === 'toMap',
-    );
-    assert.equal(checks.length, push.mock.callCount(), 'check for custom conversion once per batch');
     assert.deepEqual(maps.map(m => [...m]), expected);
-    const [first] = push.mock.calls[0].result;
-    assert.ok(!(first instanceof Bindings), 'leave the compact row unwrapped');
-    assert.notEqual(first.get('s'), maps[0].get('s'), 'the cursor row should not cache the projected node');
     assert.notEqual(maps[0].get('s'), maps[1].get('s'));
     maps[0].clear();
     assert.deepEqual([...maps[1]], expected[1]);
@@ -128,16 +225,13 @@ test('solution streams project on demand and respect conversion and stream overr
   const store = await SparqStore.fromString('', 'turtle');
   t.after(() => store.free());
   const query = 'SELECT * WHERE { VALUES ?s { <urn:a> <urn:b> <urn:c> } }';
-  const next = t.mock.method(Object.getPrototypeOf(store.queryBindingsStream(query)), 'next');
   const free = t.mock.method(QueryChunks.prototype, 'free');
   const stream = store.querySolutionsStream(query);
-  const maps = t.mock.method(globalThis, 'Map');
+  const project = t.mock.method(Bindings.prototype, 'toMap');
   const first = stream.next().value;
-  maps.mock.restore();
-  next.mock.restore();
+  project.mock.restore();
   assert.equal(first.get('s').value, 'urn:a');
-  assert.equal(maps.mock.callCount(), 1, 'do not project the rest of the batch');
-  assert.equal(next.mock.callCount(), 0, 'skip the intermediate bindings generator');
+  assert.equal(project.mock.callCount(), 1, 'project only the requested row');
 
   const convert = t.mock.method(Bindings.prototype, 'toMap', function () {
     return new Map([['renamed', this.get('s')]]);
@@ -179,18 +273,20 @@ test('solution streams project on demand and respect conversion and stream overr
   }
 });
 
-test('querySolutions converts the first batch before pulling another and frees on failure', async (t) => {
+test('querySolutions closes the cursor before calling toMap on the collected bindings', async (t) => {
   const store = await load();
   t.after(() => store.free());
   const query = 'SELECT ?s ?name WHERE { ?s <http://ex/name> ?name }';
   assert.ok([...store.queryJsonChunks(query)].length > 1);
-  const next = t.mock.method(QueryChunks.prototype, 'next');
   const free = t.mock.method(QueryChunks.prototype, 'free');
   const error = new Error('conversion stopped');
-  t.mock.method(Bindings.prototype, 'toMap', () => { throw error; });
+  let closed;
+  t.mock.method(Bindings.prototype, 'toMap', () => {
+    closed = free.mock.callCount();
+    throw error;
+  });
   assert.throws(() => store.querySolutions(query), error);
-  assert.equal(next.mock.callCount(), 1);
-  assert.equal(free.mock.callCount(), 1);
+  assert.equal(closed, 1);
 });
 
 test('queryBindings returns an RDF/JS ResultStream with the same bindings as the cursor', async () => {
@@ -479,6 +575,44 @@ test('SparqlJsonRowsParser decodes complete batches and falls back on split rows
   }
 });
 
+for (const [kind, accessor] of [['getter', { get() {} }], ['setter', { set() {} }]]) {
+  function withAccessor(key, check) {
+    const original = Object.getOwnPropertyDescriptor(Object.prototype, key);
+    try {
+      Object.defineProperty(Object.prototype, key, { configurable: true, ...accessor });
+      check();
+    } finally {
+      if (original) Object.defineProperty(Object.prototype, key, original);
+      else delete Object.prototype[key];
+    }
+  }
+
+  test(`SELECT preserves a typed literal with an inherited datatype ${kind}`, async (t) => {
+    const store = await SparqStore.fromString('', 'turtle');
+    t.after(() => store.free());
+    const query = 'SELECT ?x WHERE { VALUES ?x { 42 } }';
+    const json = store.queryJson(query);
+    const expected = JSON.parse(json).results.bindings;
+    withAccessor('datatype', () => {
+      assert.equal(store.query(query)[0].get('x').datatype.value, 'http://www.w3.org/2001/XMLSchema#integer');
+      assert.deepEqual(new SparqlJsonRowsParser().push(json), expected);
+    });
+  });
+
+  test(`grouped literals keep own annotations with inherited ${kind}s`, (t) => {
+    const rows = Array.from({ length: 100 }, (_, i) => ({
+      x: i % 2 ? { type: 'literal', value: 'a', datatype: 'urn:t' }
+        : { type: 'literal', value: 'نص', 'xml:lang': 'ar', 'its:dir': 'rtl' },
+    }));
+    for (const key of ['datatype', 'xml:lang', 'its:dir']) {
+      withAccessor(key, () => {
+        const { matches } = parseCompactBatch(t, rows);
+        assert.ok(matches < rows.length);
+      });
+    }
+  });
+}
+
 test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON shapes', (t) => {
   const head = '{"head":{"vars":["s","o"]},"results":{"bindings":[';
   const iri = { type: 'uri', value: 'urn:名前' };
@@ -502,12 +636,14 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
     {},
     { s: { type: 'literal', value: 'escape " \\ \n', datatype: 'urn:t"u' }, o: iri },
     { o: { ...iri, 'xml:lang': 'fr' } },
+    { o: { ...iri, datatype: 'urn:t' } },
     { o: { ...plain, 'xml:lang': 'fr', 'its:dir': 'unknown' } },
     { o: { ...plain, 'its:dir': 'rtl' } },
     { o: { ...plain, 'xml:lang': 'fr', datatype: 'urn:t' } },
     { o: { ...plain, 'xml:lang': 'fr--FR' } },
     { o: { ...plain, 'xml:lang': 'a"b' } },
     { ['__proto__']: iri, constructor: plain },
+    { 999: iri },
     { s: { type: 'triple', value: { subject: iri, predicate: iri, object: plain } } },
   ];
   for (const row of general) {
@@ -516,12 +652,17 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
     assert.equal(parse.mock.callCount(), before + 1);
     assert.equal(parse.mock.calls[before].arguments[0], JSON.stringify([row]), 'skip the decoded prefix');
   }
+  const escaped = { s: { type: 'literal', value: 'escape " \\ \n' }, o: iri };
+  assert.deepEqual(parser.push(`,${JSON.stringify(escaped)}`), [escaped]);
+  assert.equal(parse.mock.calls.at(-1).arguments[0], JSON.stringify(escaped.s.value));
   const duplicate = `{"s":${JSON.stringify(iri)},"s":${JSON.stringify(plain)}}`;
   assert.deepEqual(parser.push(`,${duplicate}`), [{ s: plain }]);
   const large = { s: { type: 'literal', value: 'x'.repeat(256 * 1024) } };
+  const largeJson = JSON.stringify(large);
   const prior = parse.mock.callCount();
-  assert.deepEqual(parser.push(`,${JSON.stringify(large)}`), [large]);
+  assert.deepEqual(parser.push(`,${largeJson}`), [large]);
   assert.equal(parse.mock.callCount(), prior + 1, 'avoid retaining oversized chunks in short captures');
+  assert.equal(parse.mock.calls[prior].arguments[0].length, largeJson.length, 'parse the row without adding array brackets');
 
   const before = parse.mock.callCount();
   assert.deepEqual(parser.push(`,${simple}]}}`), rows);
@@ -553,9 +694,10 @@ test('SparqlJsonRowsParser reuses verified fields without assuming a fixed row l
   exec.mock.restore();
   assert.deepEqual(parsed, rows);
   assert.notEqual(parsed[0].s, parsed[2].s);
-  const fields = exec.mock.calls.filter(({ result }) => result?.[0].includes('":{"type":'));
-  assert.equal(fields.length, 6, 'match each whole field once');
-  assert.equal(fields.filter(({ result }) => result.length > 2).length, 2, 'discover only the first row');
+  const fields = exec.mock.calls.filter(call => call.this.sticky && call.result);
+  assert.equal(fields.length, 6, 'match each field once');
+  assert.equal(fields.filter(({ result }) => result[0].includes('":{"type":')).length, 2,
+    'capture the repeated field layout only on the first row');
   assert.deepEqual(fields.slice(2).map(({ result }) => result.slice(1)), [
     [second.s.value], [second.o.value], [first.s.value], [first.o.value],
   ]);
@@ -617,7 +759,24 @@ function checkFallback(t, doc, suffix) {
   assert.deepEqual(parsed, suffix ? [suffix] : []);
 }
 
-test('compact language literals reuse only the exact tag and direction of a repeated field', (t) => {
+// Feed the same document through the public cursor so RDF conversion and
+// binding order are checked even for layouts the engine rarely emits.
+async function checkCursor(t, doc) {
+  const expected = JSON.parse(doc).results.bindings.map(row =>
+    Object.entries(row).map(([name, term]) => [name, termFromSparqlJson(term)]));
+  const store = await SparqStore.empty();
+  const next = t.mock.method(QueryChunks.prototype, 'next', () => undefined);
+  next.mock.mockImplementationOnce(() => doc);
+  try {
+    const rows = store.query('SELECT * WHERE {}');
+    assert.deepEqual(rows.map(row => [...row].map(([v, term]) => [v.value, term])), expected);
+  } finally {
+    next.mock.restore();
+    store.free();
+  }
+}
+
+test('compact language literals reuse only the exact tag and direction of a repeated field', async (t) => {
   const plain = { type: 'literal', value: 'نص' };
   const tagged = { ...plain, 'xml:lang': 'ar-EG' };
   const rtl = { ...tagged, 'its:dir': 'rtl' };
@@ -634,13 +793,12 @@ test('compact language literals reuse only the exact tag and direction of a repe
       const varied = rows.slice();
       varied[index] = { x: changed };
       parseCompactBatch(t, varied);
-      const terms = rdfRowsParser(row => row.x).push(bindingsDoc(varied));
-      assert.deepEqual(terms, varied.map(row => termFromSparqlJson(row.x)));
+      await checkCursor(t, bindingsDoc(varied));
     }
   }
 });
 
-test('changing literal annotations still allow adjacent rows to be decoded together', (t) => {
+test('changing literal annotations still allow adjacent rows to be decoded together', async (t) => {
   const variants = [
     {}, { datatype: 'urn:t(a|b)' }, { 'xml:lang': 'de-AT' },
     { 'xml:lang': 'ar', 'its:dir': 'rtl' }, { 'xml:lang': 'ar', 'its:dir': 'ltr' },
@@ -656,8 +814,7 @@ test('changing literal annotations still allow adjacent rows to be decoded toget
     }));
     const { matches } = parseCompactBatch(t, rows);
     assert.ok(matches < rows.length, 'reuse the layout across annotation changes');
-    const terms = rdfRowsParser(row => Object.values(row)).push(bindingsDoc(rows));
-    assert.deepEqual(terms, rows.map(row => Object.values(row).map(termFromSparqlJson)));
+    await checkCursor(t, bindingsDoc(rows));
 
     // Repeat the changed row so the next match exposes any stale name or kind.
     const { 'x.': x, ...rest } = rows[22];
@@ -681,7 +838,7 @@ test('changing literal annotations still allow adjacent rows to be decoded toget
   }
 });
 
-test('mixed term kinds share a row layout while preserving each term and fallback boundary', (t) => {
+test('mixed term kinds share a row layout while preserving each term and fallback boundary', async (t) => {
   const variants = [
     { type: 'uri', value: '' }, { type: 'bnode', value: 'b' },
     { type: 'literal', value: '字' }, { type: 'literal', value: '', datatype: 'urn:dt' },
@@ -696,9 +853,7 @@ test('mixed term kinds share a row layout while preserving each term and fallbac
     const { matches } = parseCompactBatch(t, rows);
     assert.ok(matches < rows.length, 'group rows even after the term kind changes');
     const doc = bindingsDoc(rows);
-    const terms = rdfRowsParser(row => Object.values(row)).push(doc);
-    assert.deepEqual(terms, rows.map(row => Object.values(row).map(term =>
-      term.type === 'uri' ? term.value : termFromSparqlJson(term))));
+    await checkCursor(t, doc);
 
     // Try a duplicate on the first miss, on widening, and after both columns have changed.
     const secondMiss = rows.findIndex((row, i) => i > change && row['x.'].type !== 'uri');
@@ -725,7 +880,7 @@ test('mixed term kinds share a row layout while preserving each term and fallbac
   for (const group of groups) assert.ok(group.slice(1).every(value => value === '字'));
 });
 
-test('escaped term values preserve grouped decoding and JSON fallback boundaries', (t) => {
+test('escaped term values preserve grouped decoding and JSON fallback boundaries', async (t) => {
   const special = ['a"b', 'x\\y', 'line\n\r\t', '\b\f\0\x1f', '\\n', '🙂"},{', '字', '\ud800', ''];
   const term = (type, value) => ({ type, value });
   const rows = Array.from({ length: 103 }, (_, i) => ({
@@ -741,9 +896,7 @@ test('escaped term values preserve grouped decoding and JSON fallback boundaries
   assert.deepEqual(result, expected);
   assert.ok(parsed.every(s => s.startsWith('"') && s.includes('\\')), 'only parse escaped scalars');
   assert.ok(matches < rows.length, 'match adjacent rows');
-  const terms = rdfRowsParser(row => [row.s, row.label, row.tail]).push(doc);
-  assert.deepEqual(terms, expected.map(({ s, label, tail }) =>
-    [s.value, termFromSparqlJson(label), termFromSparqlJson(tail)]));
+  await checkCursor(t, doc);
 
   // A backslash outside the value must not enable escapes in keys or metadata.
   const row = JSON.stringify(rows[17]);
@@ -766,6 +919,17 @@ test('escaped term values preserve grouped decoding and JSON fallback boundaries
 test('large fields stay on the compact parser without compiling their text as a pattern', (t) => {
   const name = '(x|y)+'.repeat(4000);
   const rows = ['a', 'b'].map(value => ({ [name]: { type: 'literal', value, 'xml:lang': 'fr' } }));
+  const patterns = t.mock.method(globalThis, 'RegExp');
+  parseCompactBatch(t, rows);
+  patterns.mock.restore();
+  assert.equal(patterns.mock.callCount(), 0);
+});
+
+test('short batches reuse field matchers without compiling a pattern per column', (t) => {
+  const rows = ['a', 'b', 'c'].map(value => ({
+    s: { type: 'uri', value },
+    o: { type: 'literal', value, 'xml:lang': value },
+  }));
   const patterns = t.mock.method(globalThis, 'RegExp');
   parseCompactBatch(t, rows);
   patterns.mock.restore();

@@ -27,42 +27,49 @@ export interface SparqlJsonResults {
   boolean?: boolean;
 }
 
-type JsonRow = Record<string, SparqlJsonTerm>;
-type TermType = SparqlJsonTerm['type'];
-
 export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
-  const type = term.type;
-  if (type === 'literal' || type === 'typed-literal') {
-    if (term['xml:lang'] !== undefined) {
-      return new Literal(term.value, { language: term['xml:lang'], direction: term['its:dir'] });
-    }
-    return rdfTerm(type, term.value, term.datatype);
-  }
-  return rdfTerm(type, term.value);
-}
-
-function rdfTerm(type: TermType, value: string, datatype?: string): RDF.Term {
-  switch (type) {
+  switch (term.type) {
     case 'uri':
-      return new NamedNode(value);
+      return new NamedNode(term.value);
     case 'bnode':
-      return new BlankNode(value);
+      return new BlankNode(term.value);
     case 'literal':
     case 'typed-literal': // legacy alias emitted by some endpoints
-      return datatype === undefined ? new Literal(value) : new Literal(value, new NamedNode(datatype));
+      if (term['xml:lang'] !== undefined) {
+        return new Literal(term.value, { language: term['xml:lang'], direction: term['its:dir'] });
+      }
+      if (term.datatype !== undefined) return new Literal(term.value, new NamedNode(term.datatype));
+      return new Literal(term.value);
     default:
-      throw new Error(`unsupported SPARQL JSON term type: ${type}`);
+      throw new Error(`unsupported SPARQL JSON term type: ${(term as { type: string }).type}`);
   }
 }
 
-// A datatype IRI or the language options accepted by Literal.
+type JsonRow = Record<string, SparqlJsonTerm>;
+
+// V8 can store captures and slices as views of the whole chunk. Slicing
+// a prefixed string flattens the concatenation into term-sized storage.
+function detached(value: string): string {
+  return (' ' + value).slice(1);
+}
+
+// An integer key can allocate indexed storage up to that key on every row.
+// Keep single digits bounded and leave larger decimal names to JSON.parse.
+function isMultiDigitIndex(name: string): boolean {
+  return name.length > 1 && /^[1-9]\d+$/.test(name);
+}
+
+type TermType = SparqlJsonTerm['type'];
 type LiteralAnnotation = string | { language: string; direction?: SparqlJsonTerm['its:dir'] };
 
-// Both consumers use the same validation and chunk handling. Only verified
-// compact fields can be converted before the consumer requests their row.
-interface CompactDecoder<T, Row> {
-  term(type: TermType, value: string, annotation?: LiteralAnnotation): T;
-  row(terms: Record<string, T>, size: number): Row;
+function compactTerm(escaped: boolean, type: TermType, rawValue: string, annotation?: LiteralAnnotation): SparqlJsonTerm {
+  const value = escaped && rawValue.includes('\\') ? JSON.parse(`"${rawValue}"`) as string : detached(rawValue);
+  if (annotation === undefined) return { type, value };
+  if (typeof annotation === 'string') return { type, value, datatype: annotation };
+  const { language, direction } = annotation;
+  return direction === undefined
+    ? { type, value, 'xml:lang': language }
+    : { type, value, 'xml:lang': language, 'its:dir': direction };
 }
 
 // Field names and metadata must be unescaped. In lexical values, consume
@@ -80,10 +87,16 @@ const COMPACT_FIELD = new RegExp(
   String.raw`(${COMPACT_STRING}:\{"type":"(uri|bnode|literal)","value":)${ESCAPABLE_VALUE}(${COMPACT_SUFFIX})`, 'y',
 );
 
+const plainValue = new RegExp(COMPACT_STRING, 'y');
+const escapedValue = new RegExp(ESCAPABLE_VALUE, 'y');
+
 function annotationAt(match: RegExpExecArray, start: number): LiteralAnnotation | undefined {
   const language = match[start + 1];
-  if (language === undefined) return match[start];
-  return { language, direction: match[start + 2] as SparqlJsonTerm['its:dir'] };
+  if (language === undefined) {
+    const datatype = match[start];
+    return datatype === undefined ? undefined : detached(datatype);
+  }
+  return { language: detached(language), direction: match[start + 2] as SparqlJsonTerm['its:dir'] };
 }
 
 interface CompactField {
@@ -91,42 +104,39 @@ interface CompactField {
   // Null means captured per row. A fixed plain literal has undefined annotation.
   type: TermType | null;
   annotation: LiteralAnnotation | undefined | null;
-  pattern: RegExp;
+  escaped: boolean;
+  prefix: string;
+  suffix: string;
   captures: number;
   // Row zero establishes the layout, so it cannot be a kind mismatch.
   lastKindChange: number;
 }
 
-function capturedTerm<T, Row>(
-  field: CompactField, match: RegExpExecArray, start: number, decode: CompactDecoder<T, Row>,
-): T {
+function capturedTerm(field: CompactField, match: RegExpExecArray, start: number): SparqlJsonTerm {
   if (field.type === null) {
     // The node branch captures kind and value. The literal branch follows
     // with its own value and the three annotation captures.
     const kind = match[start] as 'uri' | 'bnode' | undefined;
     return kind === undefined
-      ? decode.term('literal', match[start + 2]!, annotationAt(match, start + 3))
-      : decode.term(kind, match[start + 1]!);
+      ? compactTerm(field.escaped, 'literal', match[start + 2]!, annotationAt(match, start + 3))
+      : compactTerm(field.escaped, kind, match[start + 1]!);
   }
   const annotation = field.annotation === null ? annotationAt(match, start + 1) : field.annotation;
-  return decode.term(field.type, match[start]!, annotation);
+  return compactTerm(field.escaped, field.type, match[start]!, annotation);
 }
 
 // Keep the loop over verified captures separate from layout discovery.
 // The first row can reuse the object prepared for the field parser.
-function appendMatchedRows<T, Row>(
-  values: RegExpExecArray, layout: CompactField[], decode: CompactDecoder<T, Row>,
-  rows: (Row | JsonRow)[], row: Record<string, T>,
-): void {
+function appendMatchedRows(values: RegExpExecArray, layout: CompactField[], rows: JsonRow[], row: JsonRow): void {
   let capture = 1;
   while (capture < values.length) {
-    const terms: Record<string, T> = capture === 1 ? row : {};
+    const terms: JsonRow = capture === 1 ? row : {};
     for (let j = 0; j < layout.length; j++) {
       const column = layout[j]!;
-      terms[column.name] = capturedTerm(column, values, capture, decode);
+      terms[column.name] = capturedTerm(column, values, capture);
       capture += column.captures;
     }
-    rows.push(decode.row(terms, layout.length));
+    rows.push(terms);
   }
 }
 
@@ -135,29 +145,20 @@ function appendMatchedRows<T, Row>(
  * field must match in full at the current position. Unsupported layouts
  * go through JSON.parse from the start of that row.
  */
-function parseRowBatch<T, Row>(
-  buf: string, start: number, end: number, decoder: CompactDecoder<T, Row>,
-): (Row | JsonRow)[] | undefined {
-  // Captures can retain their input buffer. Use JSON.parse for oversized batches.
-  const compact = buf.length <= 128 * 1024;
-  const escaped = compact && buf.includes('\\');
-  const valuePattern = escaped ? ESCAPABLE_VALUE : COMPACT_STRING;
-  const decode: CompactDecoder<T, Row> = escaped ? {
-    term(type, value, annotation) {
-      if (value.includes('\\')) value = JSON.parse(`"${value}"`) as string;
-      return decoder.term(type, value, annotation);
-    },
-    row: decoder.row,
-  } : decoder;
-  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // Bound both individual patterns and the number of grouped captures.
+function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | undefined {
+  // Wrapping a large chunk in array brackets can exceed the string length limit.
+  const maxBatch = 128 * 1024;
+  if (buf.length > maxBatch) return undefined;
+  const escaped = buf.includes('\\');
+  const value = escaped ? escapedValue : plainValue;
+  // Bound the source text and capture count of the grouped pattern.
   const maxLayout = 1024;
   const groupSize = 4;
   const layout: CompactField[] = [];
   let repeated: RegExp | undefined;
-  const rows: (Row | JsonRow)[] = [];
-  batch: while (compact && buf[start] === '{') {
-    const row: Record<string, T> = {};
+  const rows: JsonRow[] = [];
+  batch: while (buf[start] === '{') {
+    const row: JsonRow = {};
     let i = start + 1;
     let matching = true;
     let size = 0;
@@ -167,42 +168,45 @@ function parseRowBatch<T, Row>(
       i += values[0].length;
     } else for (;;) {
       const known = matching && size < layout.length ? layout[size] : undefined;
-      if (known) known.pattern.lastIndex = i;
-      const captured = known?.pattern.exec(buf);
-      if (known && captured) {
-        row[known.name] = capturedTerm(known, captured, 1, decode);
-        i = known.pattern.lastIndex;
+      const pos = known ? i + known.prefix.length : i;
+      value.lastIndex = pos;
+      if (
+        known && known.type !== null && known.annotation !== null &&
+        buf.slice(i, pos) === known.prefix && value.test(buf) &&
+        buf.slice(value.lastIndex, value.lastIndex + known.suffix.length) === known.suffix
+      ) {
+        i = value.lastIndex + known.suffix.length;
+        row[known.name] = compactTerm(escaped, known.type, buf.slice(pos + 1, value.lastIndex - 1), known.annotation);
       } else {
         COMPACT_FIELD.lastIndex = i;
         const match = COMPACT_FIELD.exec(buf);
         // Leave duplicates and inherited names (including __proto__) to JSON.parse.
-        if (!match || match[2]! in row) break batch;
+        if (!match || match[2]! in row || isMultiDigitIndex(match[2]!)) break batch;
         i = COMPACT_FIELD.lastIndex;
         const name = match[2]!;
         const type = match[3] as TermType;
         const annotation = annotationAt(match, 6);
-        if (typeof annotation === 'object' && type !== 'literal') break batch;
-        row[name] = decode.term(type, match[4]!, annotation);
+        if (annotation !== undefined && type !== 'literal') break batch;
+        row[name] = compactTerm(escaped, type, match[4]!, annotation);
         // Widen only the changed column. Rebuild the group because the
         // capture positions of later columns and rows have moved.
         const sameColumn = known && known.name === name;
-        const varying = sameColumn && known.type === type && type === 'literal';
+        const varying = sameColumn && known.type === type && type === 'literal' && known.annotation !== null;
         const changed = sameColumn && known.type !== null && known.type !== type;
         if (changed && known.lastKindChange !== 0 && rows.length - known.lastKindChange <= groupSize) {
-          // Keep annotations exclusive to literals, even in a mixed column.
-          const node = String.raw`"(uri|bnode)","value":${valuePattern}\}`;
-          const literal = `"literal","value":${valuePattern}${COMPACT_SUFFIX}`;
-          const pattern = new RegExp(String.raw`"${escape(name)}":\{"type":(?:${node}|${literal})`, 'y');
-          layout[size] = { name, type: null, annotation: null, pattern, captures: 6, lastKindChange: 0 };
-          repeated = undefined;
-        } else if (varying || (!rows.length && i - start <= maxLayout)) {
-          const suffix = varying ? COMPACT_SUFFIX : escape(match[5]!);
-          const pattern = new RegExp(escape(match[1]!) + valuePattern + suffix, 'y');
           layout[size] = {
-            name, type, annotation: varying ? null : annotation, pattern, captures: varying ? 4 : 1, lastKindChange: 0,
+            name, type: null, annotation: null, escaped, prefix: `"${name}":{"type":`, suffix: '',
+            captures: 6, lastKindChange: 0,
           };
           repeated = undefined;
-        } else {
+        } else if (varying || (!rows.length && i + 1 < end && i - start <= maxLayout)) {
+          layout[size] = {
+            name, type, annotation: varying ? null : annotation, escaped,
+            prefix: match[1]!, suffix: varying ? '' : match[5]!,
+            captures: varying ? 4 : 1, lastKindChange: 0,
+          };
+          repeated = undefined;
+        } else if (!sameColumn || changed) {
           // An isolated exception costs less than capturing the kind for
           // every following row. Widen on a second miss within a group.
           if (changed) known.lastKindChange = rows.length;
@@ -218,9 +222,9 @@ function parseRowBatch<T, Row>(
     if (buf[i++] !== '}') break;
     if (i !== end && buf[i] !== ',') break;
     if (values) {
-      appendMatchedRows(values, layout, decode, rows, row);
+      appendMatchedRows(values, layout, rows, row);
     } else {
-      rows.push(decode.row(row, size));
+      rows.push(row);
     }
     if (i === end) return rows;
 
@@ -230,7 +234,16 @@ function parseRowBatch<T, Row>(
       !repeated && rows.length >= 2 && matching && size === layout.length &&
       i - start <= maxLayout && end - i >= 4096
     ) {
-      const fields = layout.map(col => col.pattern.source);
+      const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const fields = layout.map(col => {
+        if (col.type === null) {
+          const node = String.raw`"(uri|bnode)","value":${value.source}\}`;
+          const literal = `"literal","value":${value.source}${COMPACT_SUFFIX}`;
+          return escape(col.prefix) + `(?:${node}|${literal})`;
+        }
+        const suffix = col.annotation === null ? COMPACT_SUFFIX : escape(col.suffix);
+        return escape(col.prefix) + value.source + suffix;
+      });
       // Share a match array across adjacent rows. A short tail or any
       // mismatch leaves the field parser at the start of the group.
       const group = Array(groupSize).fill(fields.join(',')).join('\\},\\{');
@@ -253,53 +266,15 @@ function parseRowBatch<T, Row>(
  * scanner emits the completed rows and keeps the unfinished one.
  */
 export class SparqlJsonRowsParser {
-  #parser = new RowParser<SparqlJsonTerm, JsonRow>({
-    term(type, value, annotation) {
-      const term: SparqlJsonTerm = { type, value };
-      if (typeof annotation === 'string') term.datatype = annotation;
-      else if (annotation) {
-        term['xml:lang'] = annotation.language;
-        if (annotation.direction !== undefined) term['its:dir'] = annotation.direction;
-      }
-      return term;
-    },
-    row: terms => terms,
-  });
+  #buf = '';
+  #inBindings = false;
+  #done = false;
 
   /** Set when the document is the ASK boolean form (it then has no rows). */
   boolean: boolean | undefined;
 
   /** Feeds the next chunk; returns the rows it completed. */
   push(chunk: string): Record<string, SparqlJsonTerm>[] {
-    const result = this.#parser.push(chunk);
-    if (typeof result !== 'boolean') return result;
-    this.boolean = result;
-    return [];
-  }
-}
-
-// An IRI needs only its lexical string until a binding exposes the term.
-export type CursorTerm = RDF.Term | string;
-
-function cursorTerm(type: TermType, value: string, annotation?: LiteralAnnotation): CursorTerm {
-  if (type === 'uri') return value;
-  return typeof annotation === 'object' ? new Literal(value, annotation) : rdfTerm(type, value, annotation);
-}
-
-// Internal cursor adapter. Keep the general JSON suffix unconverted so
-// unsupported terms still fail only when the consumer reaches that row.
-export function rdfRowsParser<Row>(row: (terms: Record<string, CursorTerm>, size: number) => Row) {
-  return new RowParser({ term: cursorTerm, row });
-}
-
-class RowParser<T, Row> {
-  #buf = '';
-  #inBindings = false;
-  #done = false;
-
-  constructor(private readonly decode: CompactDecoder<T, Row>) {}
-
-  push(chunk: string): (Row | JsonRow)[] | boolean {
     if (this.#done) return [];
     this.#buf += chunk;
     if (!this.#inBindings) {
@@ -308,9 +283,9 @@ class RowParser<T, Row> {
         // The ASK boolean form has no bindings array at all.
         const bool = /"boolean"\s*:\s*(true|false)/.exec(this.#buf);
         if (bool) {
+          this.boolean = bool[1] === 'true';
           this.#done = true;
           this.#buf = '';
-          return bool[1] === 'true';
         }
         return []; // head not complete yet — keep buffering
       }
@@ -326,7 +301,7 @@ class RowParser<T, Row> {
     const end = final ? buf.length - 3 : buf.length;
     if (buf[start] === '{' && buf[end - 1] === '}') {
       try {
-        const rows = parseRowBatch(buf, start, end, this.decode);
+        const rows = parseRowBatch(buf, start, end);
         if (rows) {
           this.#buf = '';
           this.#done = final;
@@ -455,7 +430,7 @@ const PN_CHARS_BASE =
   + '\\u{10000}-\\u{EFFFF}';
 const PN_CHARS = `${PN_CHARS_BASE}_:\\-0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040`;
 const BLANK_NODE_LABEL = new RegExp(`^[${PN_CHARS_BASE}_:0-9](?:[${PN_CHARS}.]*[${PN_CHARS}])?$`, 'u');
-const LANGTAG = new RegExp(`^${LANGTAG_SOURCE}$`);
+const LANGTAG = /^[a-zA-Z]+(?:-[a-zA-Z0-9]+)*$/;
 
 function noLoneSurrogate(value: string, what: string): string {
   if (LONE_SURROGATE.test(value)) {
