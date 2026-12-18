@@ -254,9 +254,6 @@ fn pairs(
         original.add_component(graph, component, &prepared);
     }
     if let Some(i) = edge {
-        if arm_estimate(graph, std::slice::from_ref(&patterns[i]), &original)?.is_none() {
-            return Ok(None);
-        }
         let mut rest = patterns.clone();
         let edge = rest.remove(i);
         restrict_edge(graph, edge, rest, variables, &filters, &original)
@@ -271,30 +268,26 @@ fn pairs(
 fn arm_estimate(
     graph: &Graph,
     arm: &[TriplePattern],
+    prepared: &[Prepared],
     original: &PairPlan<'_>,
-) -> Result<Option<f64>, String> {
-    let prepared = prepare_bgp(graph, arm)?;
+) -> Option<f64> {
     // An isolated pattern always scans its entire range.
-    if let [p] = prepared.as_slice() {
+    if let [p] = prepared {
         let rows = p.est as f64;
-        return Ok(
-            (!original.probes.contains_key(&arm[0]) && rows <= original.peak).then_some(rows),
-        );
+        return (!original.probes.contains_key(&arm[0]) && rows <= original.peak).then_some(rows);
     }
     let mut candidate = PairPlan::default();
-    candidate.add_component(graph, arm, &prepared);
+    candidate.add_component(graph, arm, prepared);
     if candidate.peak > original.peak {
-        return Ok(None);
+        return None;
     }
     for p in arm {
         if let Some(required) = original.probes.get(p) {
-            let Some(probe) = candidate.probes.get(p) else {
-                return Ok(None);
-            };
+            let probe = candidate.probes.get(p)?;
             if probe.position != required.position
                 || !required.inputs.iter().all(|v| probe.inputs.contains(v))
             {
-                return Ok(None);
+                return None;
             }
         }
     }
@@ -313,7 +306,7 @@ fn arm_estimate(
             .fold(1usize, |n, (_, p)| n.saturating_mul(p.est))
             <= SMALL_PRODUCT
     {
-        return Ok(Some(candidate.rows));
+        return Some(candidate.rows);
     }
 
     // Any connected intermediate can be enumerated from its one
@@ -335,7 +328,7 @@ fn arm_estimate(
                 .enumerate()
                 .any(|(pos, var)| var.as_ref().is_some_and(&shared) && !unique_on(graph, p, pos))
     });
-    Ok(expanding.nth(1).is_none().then_some(candidate.rows))
+    expanding.nth(1).is_none().then_some(candidate.rows)
 }
 
 /// Check the live predicate range, including pending updates. A compact
@@ -388,6 +381,11 @@ fn restrict_edge(
         }
         _ => return Ok(None),
     };
+    let edge = std::slice::from_ref(&edge);
+    let edge_plan = prepare_bgp(graph, edge)?;
+    if arm_estimate(graph, edge, &edge_plan, original).is_none() {
+        return Ok(None);
+    }
     let (labels, n) = pattern_components(&rest, |v| vars.contains(v));
     let mut groups = vec![Vec::new(); n];
     for (tp, label) in rest.into_iter().zip(labels) {
@@ -411,38 +409,88 @@ fn restrict_edge(
             };
             (col, &vars[col])
         };
-        if arm_estimate(graph, &group, original)?.is_none() {
-            return Ok(None);
-        }
-        arms.push((group, col, key));
+        let plan = prepare_bgp(graph, &group)?;
+        let seed = plan[goo_seed(&plan)].est;
+        arms.push((seed, group, plan, col, key));
     }
     if alias.is_some() && !used_alias {
         return Ok(None);
     }
 
-    let mut pairs = project_bindings(arm_rows(graph, &[edge])?, vars);
-    for (group, col, key) in arms {
-        if pairs.rows.is_empty() {
-            break;
+    // Start with the smallest seed, even when its estimated fan-out is
+    // large. A rare key can yield far fewer rows than the predicate average.
+    // A disconnected equality cannot seed an index by term identity.
+    arms.sort_by_key(|(seed, _, _, _, key)| (!vars.contains(key), *seed));
+    let mut allowed: [Option<FxHashSet<Id>>; 2] = [None, None];
+    let mut equality = None;
+    let p = &edge_plan[0];
+    for (_, group, plan, col, key) in arms {
+        // Leave a chain of selective probes to the ordinary planner.
+        // Check before even scanning a range to establish uniqueness.
+        if vars.contains(key)
+            && (allowed.iter().flatten().any(|ids| p.prefer_bind(ids.len()))
+                || allowed[col].as_ref().is_some_and(|ids| {
+                    plan.iter()
+                        .any(|q| q.var_pos(key).is_some() && q.prefer_bind(ids.len()))
+                }))
+        {
+            return Ok(None);
+        }
+        if arm_estimate(graph, &group, &plan, original).is_none() {
+            return Ok(None);
         }
         let b = arm_rows(graph, &group)?;
         let Some(k) = b.col(key) else {
             return Ok(Some(Vec::new()));
         };
+        let mut ids: FxHashSet<Id> = b.rows.iter().map(|r| r[k]).collect();
         if !vars.contains(key) {
-            let keys = pairs
-                .rows
-                .iter()
-                .map(|r| r[col])
-                .chain(b.rows.iter().map(|r| r[k]));
-            if !eqjoin::string_semijoin(graph, keys) {
-                return Ok(None);
-            }
+            // Value equality cannot restrict the scan by ID until both
+            // columns have passed the string check.
+            equality = Some((col, ids));
+            continue;
         }
-        let ids: FxHashSet<Id> = b.rows.iter().map(|r| r[k]).collect();
-        pairs.rows.retain(|r| ids.contains(&r[col]));
-        budget::check(pairs.rows.len())?;
+        if let Some(previous) = &allowed[col] {
+            ids.retain(|id| previous.contains(id));
+        }
+        if ids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        allowed[col] = Some(ids);
+        budget::check(0)?;
     }
+
+    // Probe once per surviving key. The edge itself has unique pairs,
+    // so projecting the bound rows needs no additional DISTINCT pass.
+    let driver = allowed
+        .iter()
+        .enumerate()
+        .filter_map(|(col, set)| set.as_ref().map(|keys| (col, keys)))
+        .min_by_key(|(_, keys)| keys.len())
+        .filter(|(_, keys)| p.prefer_bind(keys.len()));
+    let rows = if let Some((col, keys)) = driver {
+        let rows = keys.iter().map(|&id| smallvec::smallvec![id]).collect();
+        let input = Bindings::unsorted(vec![vars[col].clone()], rows);
+        let pos = p.var_pos(&vars[col]).unwrap();
+        allowed[col] = None;
+        bind_join(graph, input, &p.id_pat, &p.pos_vars, 0, pos, None)?
+    } else {
+        arm_rows(graph, edge)?
+    };
+    let mut pairs = project_bindings(rows, vars);
+    for (col, ids) in allowed.into_iter().enumerate() {
+        if let Some(ids) = ids {
+            pairs.rows.retain(|r| ids.contains(&r[col]));
+        }
+    }
+    if let Some((col, ids)) = equality {
+        let keys = pairs.rows.iter().map(|r| r[col]).chain(ids.iter().copied());
+        if !eqjoin::string_semijoin(graph, keys) {
+            return Ok(None);
+        }
+        pairs.rows.retain(|r| ids.contains(&r[col]));
+    }
+    budget::check(pairs.rows.len())?;
     Ok(Some(pairs.rows))
 }
 
@@ -513,7 +561,7 @@ fn join_arms(
     // sorting its individual lists even if all rows share one key.
     let mut setup = 0.0;
     for arm in &arms {
-        let Some(rows) = arm_estimate(graph, arm, original)? else {
+        let Some(rows) = arm_estimate(graph, arm, &prepare_bgp(graph, arm)?, original) else {
             return Ok(None);
         };
         setup += rows * (1.0 + rows.max(1.0).log2());
@@ -533,6 +581,7 @@ fn ordered_pairs(
 ) -> Result<Option<Vec<Row>>, String> {
     let mut left = Vec::new();
     let mut right: FxHashMap<Id, Vec<(&str, Id)>> = FxHashMap::default();
+    let mut right_rows = 0usize;
     for (i, arm) in arms.iter().enumerate() {
         let rows = arm_rows(graph, arm)?;
         let (Some(k), Some(v)) = (rows.col(key), rows.col(&vars[i])) else {
@@ -542,16 +591,64 @@ fn ordered_pairs(
             if j & 4095 == 0 {
                 budget::check(0)?;
             }
-            let Some(s) = graph.dict().plain_string_value(r[v]) else {
-                return Ok(None);
-            };
             if i == 0 {
                 left.push((r[v], r[k]));
-            } else {
-                right.entry(r[k]).or_default().push((s, r[v]));
+                right.entry(r[k]).or_default();
+            } else if let Some(values) = right.get_mut(&r[k]) {
+                let Some(s) = graph.dict().plain_string_value(r[v]) else {
+                    return Ok(None);
+                };
+                values.push((s, r[v]));
+                right_rows += 1;
             }
         }
+        if left.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
     }
+    // Only keys present on both sides can contribute. Measure the actual
+    // product before sorting: distinct-key estimates assume uniform overlap.
+    right.retain(|_, values| !values.is_empty());
+    let mut product = 0usize;
+    left.retain(|&(_, key)| {
+        let Some(values) = right.get(&key) else {
+            return false;
+        };
+        product = product.saturating_add(values.len());
+        true
+    });
+    budget::check(0)?;
+    if product <= left.len().saturating_add(right_rows) {
+        // Comparing directly is linear here. Reuse the matched postings
+        // instead of restarting the whole query on the ordinary planner.
+        let order = if reversed {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+        let mut pairs = FxHashSet::default();
+        for (x, key) in left {
+            let Some(s) = graph.dict().plain_string_value(x) else {
+                return Ok(None);
+            };
+            for chunk in right[&key].chunks(4096) {
+                budget::check(pairs.len())?;
+                for &(t, y) in chunk {
+                    if s.cmp(t) == order {
+                        pairs.insert((x, y));
+                    }
+                }
+            }
+        }
+        return Ok(Some(
+            pairs
+                .into_iter()
+                .map(|(x, y)| smallvec::smallvec![x, y])
+                .collect(),
+        ));
+    }
+    #[cfg(test)]
+    SORTED.set(left.len() + right.values().map(Vec::len).sum::<usize>());
     left.sort_unstable();
     left.dedup();
     for values in right.values_mut() {
@@ -566,7 +663,9 @@ fn ordered_pairs(
     for group in left.chunk_by(|a, b| a.0 == b.0) {
         budget::check(out.len())?;
         let x = group[0].0;
-        let s = graph.dict().plain_string_value(x).unwrap();
+        let Some(s) = graph.dict().plain_string_value(x) else {
+            return Ok(None);
+        };
         // Clearing visits the allocated table. Charge that work to the
         // previous group's inserts, dropping excess capacity after skew.
         if seen.capacity() > seen.len().saturating_mul(4) {
@@ -577,9 +676,7 @@ fn ordered_pairs(
         #[cfg(test)]
         RETAINED.set(RETAINED.get() + seen.capacity());
         for &(_, key) in group {
-            let Some(values) = right.get(&key) else {
-                continue;
-            };
+            let values = &right[&key];
             let hits = if reversed {
                 &values[..values.partition_point(|&(t, _)| t < s)]
             } else {
@@ -605,6 +702,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RETAINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SORTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -661,6 +759,60 @@ mod tests {
         assert_eq!(actual, expected, "{q}");
         assert_eq!(FIRED.get(), fires, "{q}");
         (actual.1.len(), scans)
+    }
+
+    #[test]
+    fn ordered_pairs_sort_only_expanding_matches() {
+        use std::fmt::Write;
+        // Both sides fan out on a few keys, but most keys never meet.
+        let mut data = String::from("@prefix : <urn:test:> .");
+        // With a compact index the planner cannot prove subject uniqueness.
+        let pso = sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso);
+        for i in 0..512 {
+            let j = i % 4;
+            writeln!(
+                data,
+                r#":e{i} :site :l{j} ; :reading "L{i}" . :r{j} :alert "R{i}" ."#
+            )
+            .unwrap();
+        }
+        for shared in [0, 1, 48] {
+            let mut fixture = data.clone();
+            for i in 0..shared {
+                writeln!(
+                    fixture,
+                    r#":event{i} :site :both ; :reading "A{i}" . :both :alert "Z{i}" ."#
+                )
+                .unwrap();
+            }
+            if shared > 0 {
+                // Reach the same pair through a second key.
+                fixture.push_str(r#":event0 :site :other . :other :alert "Z0" ."#);
+            }
+            let graph = Graph::load_str(&fixture, "turtle").unwrap();
+            for (projection, cmp, expected) in [
+                ("?r ?a", "<", shared * shared),
+                ("?a ?r", "<", shared * shared),
+                ("?r ?a", ">", 0),
+            ] {
+                let q = format!(
+                    "SELECT DISTINCT {projection} WHERE {{
+                    ?s :alert ?a . ?e :site ?s ; :reading ?r . FILTER(?r {cmp} ?a)
+                }}"
+                );
+                SORTED.set(0);
+                let count = compare_graph(&graph, &q, pso, QueryBudget::unlimited());
+                assert_eq!(count, expected);
+                assert_eq!(
+                    SORTED.get(),
+                    if pso && shared > 1 {
+                        2 * (shared + 1)
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
     }
 
     #[test]
@@ -760,6 +912,47 @@ mod tests {
             "{scans:?}"
         );
         pattern
+    }
+
+    #[test]
+    fn skewed_membership_probes_the_projected_edge() {
+        use std::fmt::Write;
+        let mut data = String::from("@prefix : <urn:test:> . :trial :type :Trial .");
+        let mut extra = String::new();
+        for j in 0..10 {
+            write!(extra, "?u :attr{j} ?a{j} . ").unwrap();
+        }
+        for i in 0..1024 {
+            let plan = if i < 4 { "trial" } else { "standard" };
+            writeln!(
+                data,
+                r#":u{i} :plan :{plan} ; :name "N{i}" . :n{i} :labels :u{i} ."#
+            )
+            .unwrap();
+            for j in 0..10 {
+                writeln!(data, ":u{i} :attr{j} :v{i} .").unwrap();
+            }
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let check = |attrs: &str| {
+            for (predicate, pos, edge) in [
+                ("name", 0, "?u :name ?name"),
+                ("labels", 2, "?name :labels ?u"),
+            ] {
+                let q = format!(
+                    "SELECT DISTINCT ?name ?u WHERE {{
+                        {attrs} ?g :type :Trial . ?u :plan ?g . {edge} .
+                    }}"
+                );
+                let pattern = check_probe(&graph, &q, predicate, attrs.is_empty(), 4);
+                assert_eq!(LAST_PROBE.get(), Some((pattern, pos, 4)));
+            }
+        };
+        #[cfg(feature = "dp-planner")]
+        crate::without_dp_planner(|| check(""));
+        check("");
+        // The wide star exceeds the default DP enumeration budget.
+        check(&extra);
     }
 
     #[test]
@@ -1050,6 +1243,7 @@ mod tests {
         let mut data = String::from(
             r#"@prefix : <urn:test:> .
                :big :name "A" ; :tag :many, :shared .
+               :another :name "A" ; :tag :many .
                :first :for :shared, :small ; :alt "Z0" .
                :second :for :small ; :alt "Z1" ."#,
         );

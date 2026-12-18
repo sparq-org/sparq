@@ -1212,12 +1212,16 @@ SPARQL Update `USING` identity behavior.
   avoid materialising hidden join witnesses. When a triple binds both projected variables,
   independent groups constraining one endpoint act as membership tests. A single equality
   to a disconnected group can use this plan when both keys are plain strings.
+  The executor evaluates endpoint restrictions starting with the smallest index range.
+  It uses the surviving keys to choose between probing the projected triple and
+  scanning it. A chain of selective probes stays with the ordinary planner.
   If the projected triple is isolated and matches at most one pair, the
   ordinary value join handles the equality.
   For a strict comparison of two projected plain strings, a shared variable can split
   the group into independent joins. The executor keeps unique pairs across all shared keys.
-  It uses this split only when the estimated join output justifies sorting the
-  left input and building and sorting the right posting lists.
+  The estimated join output must justify the split. Only shared keys contribute
+  to sorting. When the actual number of candidate pairs is no greater than the
+  combined matching input sizes, the executor compares those pairs directly.
   Both pair plans fall back if a full input scan or an isolated group would exceed
   the greedy plan's estimated peak size. They also fall back if a split would
   replace an expected index probe with a full scan, change which end of
