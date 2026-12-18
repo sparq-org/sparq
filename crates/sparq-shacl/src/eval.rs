@@ -2622,20 +2622,32 @@ impl<'a> Validator<'a> {
             return false;
         };
         let data = self.data.graph();
-        let Some(plan) = prepared.indexed_select(data, constraint, ids.len()) else {
-            return false;
-        };
         if !self.iri_targets(ids) {
             return false;
         }
-        plan.emit_targets(
-            data,
-            self.shapes.targeted.len() > 1,
-            ids,
-            constraint,
-            |focus, fields| Self::stamp_sparql(self.shapes, sid, *idx, focus, fields),
-            out,
-        );
+        let stamp = |focus, fields| Self::stamp_sparql(self.shapes, sid, *idx, focus, fields);
+        if let Some(plan) = prepared.indexed_select(data, constraint, ids.len()) {
+            plan.emit_targets(
+                data,
+                self.shapes.targeted.len() > 1,
+                ids,
+                constraint,
+                stamp,
+                out,
+            );
+        } else if let Some(test) = prepared.indexed_exists(data, constraint) {
+            let mut ranges = PredicateRanges::new(data, ids.len());
+            for &id in ids {
+                let focus = || self.data.term_of(id);
+                if let Some((node, fields)) =
+                    test.solution(&mut ranges, Some(id), focus, constraint)
+                {
+                    out.push(stamp(node, fields));
+                }
+            }
+        } else {
+            return false;
+        }
         true
     }
 
@@ -4434,6 +4446,76 @@ mod tests {
         assert_eq!(report.results.len(), 4);
         let reference = with_sparql_batching_disabled(|| crate::validate(&data, &shapes));
         assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+    }
+
+    #[test]
+    fn indexed_exists_matches_individual_queries_in_both_directions() {
+        let data = ttl(r#"ex:a a ex:T ; ex:p ex:x, ex:y, ex:b, "hi"@en .
+               ex:b a ex:T ; ex:p ex:b . ex:c a ex:T . ex:x ex:p ex:b .
+               ex:a ex:child _:n, ex:c ; ex:mixed ex:a, "hello"@en, "hi"@ar--rtl, <<(ex:b ex:p ex:b)>> .
+               ex:root ex:link ex:a, _:n . _:n ex:p true ."#);
+        let class = "sh:targetClass ex:T";
+        let explicit = "sh:targetNode ex:c, ex:missing, ex:b, ex:a";
+        let edge = "FILTER EXISTS { $this ex:p ?value }";
+        let missing = "FILTER NOT EXISTS { $this ex:p ?value }";
+        let nested = "sh:path ex:child ; sh:property ex:S ;";
+        let no_incoming = "FILTER NOT EXISTS { ?s ex:p $this }";
+        let absent = "FILTER NOT EXISTS { $this ex:absent ?x }";
+        let outer = "$this ex:p ?v FILTER EXISTS { $this ex:p ?v }";
+        let check = |target: &str, extra: &str, projection: &str, body: &str, count, calls| {
+            let shapes = ttl(&format!(
+                r#"ex:S {target} ; {extra} sh:sparql ex:Q .
+                   ex:Q sh:message "Check {{$this}} and {{?value}}"@en ;
+                     sh:select """PREFIX ex: <urn:ex:> SELECT {projection} WHERE {{ {body} }}""" ."#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let before = crate::sparql::exec_count();
+            let reads = crate::view::TERM_READS.with(Cell::get);
+            let report = run();
+            let decoded = crate::view::TERM_READS.with(Cell::get) - reads;
+            let executions = crate::sparql::exec_count() - before;
+            let reference = with_sparql_batching_disabled(|| with_id_fastpath_disabled(run));
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{body}");
+            assert_eq!(report.results.len(), count, "{body}");
+            assert_eq!(executions, calls, "{target} {body}");
+            if calls == 0 && target == class && extra.is_empty() {
+                assert_eq!(decoded, count, "{body}");
+            }
+        };
+        for (target, extra, projection, body, count, calls) in [
+            (class, "", "$this", edge, 2, 0),
+            (class, "", "$this", missing, 1, 0),
+            (class, "", "$this", "FILTER EXISTS { ?s ex:p $this }", 1, 0),
+            (class, "", "$this", no_incoming, 2, 0),
+            (class, "", "$this", absent, 3, 0),
+            (explicit, "", "$this", edge, 2, 0),
+            (explicit, "", "$this", missing, 2, 0),
+            (class, "sh:nodeKind sh:IRI ;", "$this", missing, 1, 0),
+            // Revisit c and validate an untargeted blank child individually.
+            (class, nested, "$this", edge, 3, 1),
+            (class, nested, "$this", missing, 2, 1),
+            // Preserve scope, equality, projection and pre-binding semantics.
+            (class, "", "$this ?value", edge, 2, 1),
+            (class, "", "?value", edge, 2, 1),
+            (class, "", "$this FROM <urn:empty>", edge, 0, 1),
+            (class, "", "$this", outer, 5, 1),
+            ("sh:targetObjectsOf ex:link", "", "$this", edge, 2, 2),
+            ("sh:targetObjectsOf ex:mixed", "", "$this", edge, 1, 1),
+        ] {
+            check(target, extra, projection, body, count, calls);
+        }
+        for (pattern, count) in [
+            ("?x ex:p ?y", 3),
+            ("$this ex:p $this", 1),
+            ("$this ?p ?v", 3),
+            ("$this ex:p ex:x", 1),
+            ("$this ex:p ?v . ?v ex:p ?w", 2),
+            ("$this ex:p ?v FILTER(isIRI(?v))", 2),
+        ] {
+            let body = format!("FILTER EXISTS {{ {pattern} }}");
+            check(class, "", "$this", &body, count, 1);
+        }
     }
 
     #[test]

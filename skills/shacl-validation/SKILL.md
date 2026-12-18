@@ -384,7 +384,12 @@ and a sole `sh:sparql` constraint, a plain projection over `$this <p> ?object`
 can read the graph index directly. A second triple `?object <q> <constant>`
 can test membership with fixed IRIs. The same solution mapping handles
 messages, paths, failures and repeated results, even when the projection
-omits the object. This applies to the default graph without a dataset clause.
+omits the object. A batch of IRI targets can also check a single edge with
+`SELECT $this WHERE { FILTER NOT EXISTS { $this <p> ?object } }`. This works
+with either `EXISTS` or `NOT EXISTS` and with the focus at either end of the
+edge. The other endpoint must be a distinct variable. Each matching focus
+produces one result regardless of how many neighbors it has. Both plans
+apply to the default graph without a dataset clause.
 
 Other eligible queries use a multi-row `VALUES ?this` table and group solutions
 by focus. The validator uses individual queries for unbatchable cases such as

@@ -165,15 +165,57 @@ pub(crate) struct IndexedSelect {
     bind_this: bool,
 }
 
-impl PreparedSparql {
-    /// Plan a projection shared by the ID-only and materialized focus walks.
-    pub(crate) fn indexed_select(
+/// A correlated edge in an otherwise empty WHERE contributes at most one
+/// solution per focus. The other endpoint is local to EXISTS.
+pub(crate) struct IndexedExists {
+    predicate: Option<Id>,
+    forward: bool,
+    negated: bool,
+    columns: SolutionColumns,
+}
+
+impl IndexedExists {
+    pub(crate) fn solution(
         &self,
-        data: &Graph,
+        ranges: &mut PredicateRanges<'_>,
+        fid: Option<Id>,
+        focus: impl FnOnce() -> Term,
         constraint: &SparqlConstraint,
-        foci: usize,
-    ) -> Option<IndexedSelect> {
-        use spargebra::term::{NamedNodePattern, TermPattern};
+    ) -> Option<(Term, ResultFields)> {
+        // A missing IRI or predicate also satisfies NOT EXISTS.
+        let found = fid
+            .zip(self.predicate)
+            .is_some_and(|(id, p)| ranges.neighbors(id, p, self.forward).len() != 0);
+        if found == self.negated {
+            return None;
+        }
+        let mut row = [Some(focus())];
+        let fields = self
+            .columns
+            .fields(&mut row, None, constraint.message.as_deref());
+        Some((row[0].take().expect("bound ?this"), fields))
+    }
+}
+
+/// A fixed predicate joining distinct variables. Repeating a variable
+/// would require an equality test on the two endpoints.
+fn variable_edge(
+    edge: &spargebra::term::TriplePattern,
+) -> Option<(&Variable, &oxrdf::NamedNode, &Variable)> {
+    use spargebra::term::{NamedNodePattern, TermPattern};
+    let (
+        TermPattern::Variable(subject),
+        NamedNodePattern::NamedNode(predicate),
+        TermPattern::Variable(object),
+    ) = (&edge.subject, &edge.predicate, &edge.object)
+    else {
+        return None;
+    };
+    (subject != object).then_some((subject, predicate, object))
+}
+
+impl PreparedSparql {
+    fn projection(&self) -> Option<(&GraphPattern, &[Variable])> {
         let Query::Select {
             dataset: None,
             pattern: GraphPattern::Project { inner, variables },
@@ -182,7 +224,59 @@ impl PreparedSparql {
         else {
             return None;
         };
-        let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        Some((inner, variables))
+    }
+
+    pub(crate) fn indexed_exists(
+        &self,
+        data: &Graph,
+        constraint: &SparqlConstraint,
+    ) -> Option<IndexedExists> {
+        let (GraphPattern::Filter { expr, inner }, [this]) = self.projection()? else {
+            return None;
+        };
+        if this.as_str() != "this"
+            || !matches!(inner.as_ref(), GraphPattern::Bgp { patterns } if patterns.is_empty())
+        {
+            return None;
+        }
+        let (expr, negated) = match expr {
+            Expression::Not(e) => (e.as_ref(), true),
+            e => (e, false),
+        };
+        let Expression::Exists(pattern) = expr else {
+            return None;
+        };
+        let GraphPattern::Bgp { patterns } = pattern.as_ref() else {
+            return None;
+        };
+        let [edge] = patterns.as_slice() else {
+            return None;
+        };
+        let (subject, predicate, object) = variable_edge(edge)?;
+        if subject != this && object != this {
+            return None;
+        }
+        Some(IndexedExists {
+            predicate: data.id_of(&predicate.clone().into()),
+            forward: subject == this,
+            negated,
+            columns: SolutionColumns::new(
+                std::slice::from_ref(this),
+                crate::functions::messages(&constraint.node),
+            ),
+        })
+    }
+
+    /// Plan a projection shared by the ID-only and materialized focus walks.
+    pub(crate) fn indexed_select(
+        &self,
+        data: &Graph,
+        constraint: &SparqlConstraint,
+        foci: usize,
+    ) -> Option<IndexedSelect> {
+        use spargebra::term::{NamedNodePattern, TermPattern};
+        let (GraphPattern::Bgp { patterns }, variables) = self.projection()? else {
             return None;
         };
         let (edge, test) = match patterns.as_slice() {
@@ -191,18 +285,8 @@ impl PreparedSparql {
             [edge, test] => (edge, Some(test)),
             _ => return None,
         };
-        let (
-            TermPattern::Variable(subject),
-            NamedNodePattern::NamedNode(predicate),
-            TermPattern::Variable(object),
-        ) = (&edge.subject, &edge.predicate, &edge.object)
-        else {
-            return None;
-        };
-        if subject.as_str() != "this"
-            || object == subject
-            || variables.iter().any(|v| v != subject && v != object)
-        {
+        let (subject, predicate, object) = variable_edge(edge)?;
+        if subject.as_str() != "this" || variables.iter().any(|v| v != subject && v != object) {
             return None;
         }
         let predicate = data.id_of(&predicate.clone().into())?;
@@ -353,6 +437,7 @@ impl IndexedSelect {
 /// Keep the coverage rule with the plan used for this focus set.
 pub(crate) enum SparqlBatch {
     Indexed(IndexedSelect),
+    Exists(IndexedExists),
     Grouped {
         groups: FxHashMap<Term, BatchedSparqlResult>,
         single_use: bool,
@@ -379,6 +464,19 @@ impl SparqlBatch {
         out: &mut Vec<ValidationResult>,
     ) -> bool {
         let (groups, single_use) = match self {
+            Self::Exists(test) => {
+                // Nested visits can reach a non-IRI outside the primed set.
+                if !matches!(focus, Term::NamedNode(_)) {
+                    return false;
+                }
+                let id = fid.or_else(|| ranges.data.id_of(focus));
+                if let Some((node, fields)) =
+                    test.solution(ranges, id, || focus.clone(), constraint)
+                {
+                    out.push(stamp(node, fields));
+                }
+                return true;
+            }
             Self::Indexed(plan) => {
                 if let Some(id) = fid.or_else(|| ranges.data.id_of(focus)) {
                     let data = ranges.data;
@@ -503,9 +601,14 @@ impl PreparedSparql {
         constraint: &SparqlConstraint,
         single_use: bool,
     ) -> SparqlBatch {
-        if single_use && foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
-            if let Some(plan) = self.indexed_select(data, constraint, foci.len()) {
-                return SparqlBatch::Indexed(plan);
+        if foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
+            if single_use {
+                if let Some(plan) = self.indexed_select(data, constraint, foci.len()) {
+                    return SparqlBatch::Indexed(plan);
+                }
+            }
+            if let Some(test) = self.indexed_exists(data, constraint) {
+                return SparqlBatch::Exists(test);
             }
         }
         let mut grouped: FxHashMap<Term, BatchedSparqlResult> = FxHashMap::default();
