@@ -333,8 +333,8 @@ a key if the shape matches. Never select a plan from wallet contents.
 `HolderCache::with_capacity(n)` retains the `n` most recently used valid
 artifacts by full digest. The default is eight. Zero disables retention.
 `evict(pin)` removes all matching entries and leaves existing handles valid.
-The holder independently compiles the request, compares the matrix digest
-with the approval and checks every constraint before producing the proof.
+For identical template inputs the holder rehashes the locally compiled matrices.
+Otherwise it synthesizes them afresh. It checks the digest before selection and every constraint before proving.
 
 For a single licence with a linked birth date, call
 `request.subject_age("2009-05-23", validity_ms, accepted_digests)?`.

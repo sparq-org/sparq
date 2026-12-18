@@ -181,6 +181,19 @@ impl PartialEq for Program {
 }
 impl Eq for Program {}
 
+impl Program {
+    // Compare the parts deliberately omitted from structural equality.
+    // Even a different spelling must go through a fresh matrix check.
+    pub(crate) fn same_parameters(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.params == other.params
+            && self.names == other.names
+            && self.requires_selection == other.requires_selection
+            && self.projection == other.projection
+            && self.text == other.text
+    }
+}
+
 struct Compiler<'a> {
     report: &'a mut ResourceReport,
     profile: u64,

@@ -75,7 +75,7 @@ Isolate setup and destroy secrets including temporary copies and crash dumps. So
 
 For incoming artifacts use [ReleaseSlot::receive](../../skills/zk-answers/SKILL.md#exact-bounded-answers). It checks public eligibility before fetching and validating inside the agreed interval. Budget for cold validation.
 For local reuse `HolderCache::prefetch(vk_digest, &bytes)` keys approvals by the entire artifact digest. Each approval remembers the last complete public request and validated plan.
-A fresh challenge with unchanged source, capacities and shape reuses the local matrix comparison after request admission.
+After admission the holder can rehash the matrices compiled at approval for identical template inputs. Different program source or parameters require fresh synthesis. A fresh challenge alone can reuse the last matrix comparison.
 The default capacity is eight artifacts. `HolderCache::with_capacity(n)` sets a different bound with least recently used eviction. Zero disables retention.
 `evict(pin)` removes all approvals under that verifier pin. Existing clones remain live.
 

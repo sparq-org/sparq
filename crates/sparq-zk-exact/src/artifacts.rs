@@ -40,19 +40,27 @@ fn encoded_bytes(shape: &Shape, variables: usize, constraints: usize) -> crate::
     Ok(479 + source + 160 * variables + 64 * n)
 }
 
-// Only cache public dimensions. Query text matters because structural
-// shape equality alone intentionally ignores statement parameters.
+impl Shape {
+    // Compare all public inputs to Relation::template. Structural equality
+    // alone allows the request to supply different statement parameters.
+    fn same_template(&self, other: &Self) -> bool {
+        self == other
+            && match (&self.program, &other.program) {
+                (Some(a), Some(b)) => a.same_parameters(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+// Only cache public dimensions.
 pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
     thread_local! {
         static SIZES: std::cell::RefCell<Vec<(Shape, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     SIZES.with(|sizes| {
         let mut cache = sizes.borrow_mut();
-        if let Some((_, bytes)) = cache.iter().find(|(s, _)| {
-            *s == shape
-                && s.program.as_ref().map(|p| &p.source)
-                    == shape.program.as_ref().map(|p| &p.source)
-        }) {
+        if let Some((_, bytes)) = cache.iter().find(|(s, _)| s.same_template(&shape)) {
             return Ok(*bytes);
         }
         // Use setup synthesis. The assignment-only prover mode omits the
@@ -212,14 +220,22 @@ impl Approved {
                 entry.matrix == self.matrix_digest
                     && entry.request.query == req.query
                     && entry.request.max_results == req.max_results
-                    && entry.request.shape_for(&entry.plan) == shape
+                    && entry.request.shape_for(&entry.plan).same_template(&shape)
             });
         let matrix = self.matrix_digest;
         if !matched {
             #[cfg(test)]
             self.comparisons
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if local(shape).digest() != matrix {
+            // Prefetch compiled the approved shape locally and checked the
+            // artifact against those matrices. Rehash that same template
+            // only for identical synthesis inputs, including source text.
+            let template = if shape.same_template(&self.verifier.shape) {
+                self.template.clone()
+            } else {
+                local(shape)
+            };
+            if template.digest() != matrix {
                 return Err(Error::Refused);
             }
         }
@@ -663,6 +679,63 @@ mod tests {
     use super::*;
     use crate::witness::encode;
     use ark_relations::lc;
+
+    #[test]
+    fn template_identity_includes_source_and_parameters() {
+        let shape = |query: &str| {
+            let mut r = crate::tests::request([1; 32]);
+            r.query = format!("PREFIX : <urn:payments:> {query}");
+            r.max_results = 256;
+            r.max_bytes = 1 << 20;
+            r.shape_for_generation().unwrap()
+        };
+        let query = "SELECT ?v { ?s :amount ?v FILTER(?v > 5) }";
+        let a = shape(query);
+        assert!(a.same_template(&shape(query)));
+        let spelling = shape(&format!("{query} # comment"));
+        assert_eq!(a, spelling);
+        assert!(!a.same_template(&spelling));
+        for q in [
+            "SELECT ?v { ?s :amount ?v FILTER(?v > 6) }",
+            "SELECT ?w { ?s :amount ?w FILTER(?w > 5) }",
+        ] {
+            let mut b = shape(q);
+            assert_eq!(a, b);
+            // Even inconsistent metadata claiming the same source cannot
+            // hide a different compiled literal or output variable.
+            Arc::make_mut(b.program.as_mut().unwrap()).source =
+                a.program.as_ref().unwrap().source.clone();
+            assert!(!a.same_template(&b));
+        }
+        for changed in [
+            Shape {
+                slots: 2,
+                ..a.clone()
+            },
+            Shape {
+                holder: true,
+                ..a.clone()
+            },
+            Shape {
+                status: true,
+                ..a.clone()
+            },
+            Shape {
+                subject: true,
+                ..a.clone()
+            },
+            Shape {
+                linkable: true,
+                ..a.clone()
+            },
+            Shape {
+                schema: 0,
+                ..a.clone()
+            },
+        ] {
+            assert!(!a.same_template(&changed));
+        }
+    }
 
     #[test]
     fn setup_domain_rounding_crosses_the_budget() {

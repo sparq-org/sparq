@@ -439,6 +439,63 @@ fn scoped_merge() {
 }
 
 #[test]
+fn first_request_checks_local_matrices_before_selection() {
+    let mut r = req(B, 1);
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let key = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let refuse = |bad: &Approved, request: &Request| {
+        assert!(matches!(
+            bad.prove(
+                request,
+                &request.domain,
+                &[],
+                |_| panic!("selected before checking matrices"),
+                |_, _| panic!("unexpected release")
+            ),
+            Err(Error::Refused)
+        ));
+    };
+    // A fresh synthesis for identical inputs would silently mask this
+    // substitution of the local template after approval.
+    let mut swapped = key.clone();
+    swapped.template = TEMPLATE.clone();
+    refuse(&swapped, &r);
+    let mut bad_digest = key.clone();
+    bad_digest.matrix_digest[0] ^= 1;
+    refuse(&bad_digest, &r);
+
+    let mut other = r.clone();
+    other.query = other.query.replace("true", "false");
+    assert_eq!(r.shape().unwrap(), other.shape().unwrap());
+    let doc = payments(1, 1);
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let wallet = [Imported::import(&doc).unwrap()];
+    let prove = |req: &Request| {
+        let e = key
+            .prove(req, &req.domain, &wallet, |_| Some(0), |_, _| true)
+            .unwrap();
+        owner.verify(req, &e).unwrap();
+        assert_eq!(e.answer, sparq_engine::ask(&graph, &req.query).unwrap());
+        e
+    };
+    let first = prove(&r);
+    refuse(&bad_digest, &other);
+    // A different source must still be synthesized, even when the
+    // substituted template and its recorded digest agree with each other.
+    swapped.matrix_digest = swapped.template.digest();
+    refuse(&swapped, &other);
+    let second = prove(&other);
+    assert_ne!(first.answer, second.answer);
+    assert_eq!(first.proof.len(), second.proof.len());
+    assert!(owner.verify(&r, &second).is_err());
+    assert!(owner.verify(&other, &first).is_err());
+}
+
+#[test]
 fn exchange_and_layout() {
     use service::{AcceptOnce, StoredRequest};
     struct Once(std::sync::Mutex<bool>);
