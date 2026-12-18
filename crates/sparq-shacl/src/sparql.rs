@@ -162,7 +162,7 @@ pub(crate) struct IndexedSelect {
     predicate: Id,
     required: Option<Membership>,
     columns: SolutionColumns,
-    templates: Vec<Term>,
+    bind_this: bool,
 }
 
 impl IndexedSelect {
@@ -229,16 +229,25 @@ impl IndexedSelect {
         };
         // Pre-binding adds ?this even when omitted. Hidden object variables
         // must stay hidden from the message template and result mapping.
+        let messages = crate::functions::messages(&constraint.node);
         let columns = if variables.contains(object) {
-            SolutionColumns::new(&[subject.clone(), object.clone()])
+            SolutionColumns::new(&[subject.clone(), object.clone()], messages)
         } else {
-            SolutionColumns::new(std::slice::from_ref(subject))
+            SolutionColumns::new(std::slice::from_ref(subject), messages)
         };
+        // The caller already has the focus for stamping and defaulting ?value.
+        // Only message substitution can need a second copy in the row.
+        let bind_this = columns.message.is_some()
+            || (columns.templates.is_empty() && constraint.message.is_some())
+            || columns
+                .templates
+                .iter()
+                .any(|m| m.slots.iter().any(|s| s.column == 0));
         Some(Self {
             predicate,
             required,
             columns,
-            templates: crate::functions::messages(&constraint.node),
+            bind_this,
         })
     }
 
@@ -261,14 +270,13 @@ impl IndexedSelect {
             {
                 continue;
             }
-            row[0].get_or_insert_with(|| focus.clone());
+            if self.bind_this {
+                row[0].get_or_insert_with(|| focus.clone());
+            }
             if self.columns.names.len() == 2 {
                 row[1] = Some(data.dict().term(object));
             }
-            if let Some(fields) =
-                self.columns
-                    .focus_fields(&mut row, focus, constraint, &self.templates)
-            {
+            if let Some(fields) = self.columns.focus_fields(&mut row, focus, constraint) {
                 out.push(stamp(fields));
             }
         }
@@ -407,9 +415,9 @@ impl PreparedSparql {
             return;
         }
         let messages = crate::functions::messages(&constraint.node);
-        let columns = SolutionColumns::new(&result.vars);
+        let columns = SolutionColumns::new(&result.vars, messages);
         for mut row in result.rows {
-            if let Some(fields) = columns.focus_fields(&mut row, focus, constraint, &messages) {
+            if let Some(fields) = columns.focus_fields(&mut row, focus, constraint) {
                 out.push(make_result(fields));
             }
         }
@@ -453,14 +461,13 @@ impl PreparedSparql {
             if single_use {
                 grouped.reserve(result.rows.len().min(chunk.len()));
             }
-            let columns = SolutionColumns::new(&result.vars);
+            let columns = SolutionColumns::new(&result.vars, messages.iter().cloned());
             let Some(tpos) = columns.this else { continue };
             for mut row in result.rows {
                 // Templates can reference any binding. Move ?this into the map
                 // only after expanding them, and skip rows without a group key.
-                let fields = (!columns.failure(&row)).then(|| {
-                    columns.fields(&mut row, None, &messages, constraint.message.as_deref())
-                });
+                let fields = (!columns.failure(&row))
+                    .then(|| columns.fields(&mut row, None, constraint.message.as_deref()));
                 let Some(this) = row.get_mut(tpos).and_then(Option::take) else {
                     continue;
                 };
@@ -482,6 +489,7 @@ impl PreparedSparql {
 /// Positions in the executed SELECT, which can project extra pre-bound names.
 struct SolutionColumns {
     names: Vec<String>,
+    templates: Vec<MessageTemplate>,
     this: Option<usize>,
     value: Option<usize>,
     path: Option<usize>,
@@ -490,10 +498,22 @@ struct SolutionColumns {
 }
 
 impl SolutionColumns {
-    fn new(vars: &[Variable]) -> Self {
+    fn new(vars: &[Variable], messages: impl IntoIterator<Item = Term>) -> Self {
         let pos = |name: &str| vars.iter().position(|v| v.as_str() == name);
+        let names: Vec<_> = vars.iter().map(|v| v.as_str().to_owned()).collect();
+        let templates = messages
+            .into_iter()
+            .filter_map(|m| {
+                let Term::Literal(literal) = m else {
+                    return None;
+                };
+                let slots = message_slots(literal.value(), &names).collect();
+                Some(MessageTemplate { literal, slots })
+            })
+            .collect();
         Self {
-            names: vars.iter().map(|v| v.as_str().to_owned()).collect(),
+            names,
+            templates,
             this: pos("this"),
             value: pos("value"),
             path: pos("path"),
@@ -515,13 +535,12 @@ impl SolutionColumns {
         row: &mut [Option<Term>],
         focus: &Term,
         constraint: &SparqlConstraint,
-        templates: &[Term],
     ) -> Option<ResultFields> {
         if self.failure(row) {
             crate::functions::record_failure(&constraint.node);
             return None;
         }
-        Some(self.fields(row, Some(focus), templates, constraint.message.as_deref()))
+        Some(self.fields(row, Some(focus), constraint.message.as_deref()))
     }
 
     /// SHACL §5.2.2 and §6.3 share the same solution mapping. A single-focus
@@ -530,19 +549,12 @@ impl SolutionColumns {
         &self,
         row: &mut [Option<Term>],
         focus: Option<&Term>,
-        templates: &[Term],
         fallback: Option<&str>,
     ) -> ResultFields {
         let messages = if let Some(Some(Term::Literal(l))) = self.message.and_then(|i| row.get(i)) {
             vec![substitute_literal(l, &self.names, row)]
         } else {
-            templates
-                .iter()
-                .filter_map(|m| match m {
-                    Term::Literal(l) => Some(substitute_literal(l, &self.names, row)),
-                    _ => None,
-                })
-                .collect()
+            self.templates.iter().map(|m| m.expand(row)).collect()
         };
         let default_message = messages
             .first()
@@ -1302,7 +1314,10 @@ fn substitute_literal(l: &oxrdf::Literal, vars: &[String], row: &[Option<Term>])
     if !l.value().contains('{') {
         return l.clone().into();
     }
-    let text = substitute(l.value(), vars, row);
+    message_literal(l, substitute(l.value(), vars, row))
+}
+
+fn message_literal(l: &oxrdf::Literal, text: String) -> Term {
     if let Some(lang) = l.language() {
         if let Some(dir) = l.direction() {
             oxrdf::Literal::new_directional_language_tagged_literal_unchecked(text, lang, dir)
@@ -1310,6 +1325,8 @@ fn substitute_literal(l: &oxrdf::Literal, vars: &[String], row: &[Option<Term>])
         } else {
             oxrdf::Literal::new_language_tagged_literal_unchecked(text, lang).into()
         }
+    } else if l.datatype() == oxrdf::vocab::xsd::STRING {
+        oxrdf::Literal::new_simple_literal(text).into()
     } else {
         oxrdf::Literal::new_typed_literal(text, l.datatype().into_owned()).into()
     }
@@ -1674,53 +1691,114 @@ fn term_to_ground(t: &Term) -> Option<GroundTerm> {
     GroundTerm::try_from(t.clone()).ok()
 }
 
-/// The lexical string a bound term contributes to a `?message` / `{?var}` slot.
-fn term_lexical(t: &Term) -> String {
+/// Borrow the prefix and lexical text when a slot needs no formatting.
+fn lexical_parts(t: &Term) -> Option<(&'static str, &str)> {
     match t {
-        Term::NamedNode(n) => n.as_str().to_owned(),
-        Term::Literal(l) => l.value().to_string(),
-        Term::BlankNode(b) => format!("_:{}", b.as_str()),
+        Term::NamedNode(n) => Some(("", n.as_str())),
+        Term::Literal(l) => Some(("", l.value())),
+        Term::BlankNode(b) => Some(("_:", b.as_str())),
         #[allow(unreachable_patterns)]
-        other => other.to_string(),
+        _ => None,
     }
 }
 
-/// Substitutes `{?var}` / `{$var}` placeholders in a SHACL message template with
-/// the solution's bindings (SHACL §5.2.2 message templates). Unbound or unknown
-/// variables are left as the literal placeholder text.
-fn substitute(template: &str, vars: &[String], row: &[Option<Term>]) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find('}') {
-            let token = after[..close].trim();
-            let name = token.strip_prefix(['?', '$']);
-            let replaced = name.and_then(|n| {
-                vars.iter()
-                    .position(|v| v == n)
-                    .and_then(|i| row.get(i))
-                    .and_then(Option::as_ref)
-                    .map(term_lexical)
-            });
-            match replaced {
-                Some(s) => out.push_str(&s),
-                None => {
-                    // Not a known {?var}: keep it verbatim.
-                    out.push('{');
-                    out.push_str(&after[..close]);
-                    out.push('}');
-                }
-            }
-            rest = &after[close + 1..];
-        } else {
-            out.push('{');
-            rest = after;
-        }
+fn term_lexical(t: &Term) -> String {
+    match lexical_parts(t) {
+        Some(("", text)) => text.to_owned(),
+        Some((prefix, text)) => [prefix, text].concat(),
+        None => t.to_string(),
     }
-    out.push_str(rest);
+}
+
+/// A constraint or validator message has the same placeholders across a
+/// SELECT's rows. Resolve names against its projection once. A solution's own
+/// ?message is dynamic and uses the same parser directly.
+struct MessageTemplate {
+    literal: oxrdf::Literal,
+    slots: Vec<MessageSlot>,
+}
+
+#[derive(Clone, Copy)]
+struct MessageSlot {
+    start: usize,
+    end: usize,
+    column: usize,
+}
+
+fn message_slots<'a>(
+    template: &'a str,
+    vars: &'a [String],
+) -> impl Iterator<Item = MessageSlot> + 'a {
+    let mut next = 0;
+    std::iter::from_fn(move || loop {
+        let start = next + template[next..].find('{')?;
+        let after = start + 1;
+        let close = after + template[after..].find('}')?;
+        next = close + 1;
+        let Some(name) = template[after..close].trim().strip_prefix(['?', '$']) else {
+            continue;
+        };
+        if let Some(column) = vars.iter().position(|v| v == name) {
+            return Some(MessageSlot {
+                start,
+                end: next,
+                column,
+            });
+        }
+    })
+}
+
+impl MessageTemplate {
+    fn expand(&self, row: &[Option<Term>]) -> Term {
+        if self.slots.is_empty() {
+            return self.literal.clone().into();
+        }
+        let text = self.literal.value();
+        let mut capacity = text.len();
+        for slot in &self.slots {
+            // Leave unbound slots intact and avoid formatting triples twice.
+            if let Some((prefix, value)) = row
+                .get(slot.column)
+                .and_then(Option::as_ref)
+                .and_then(lexical_parts)
+            {
+                capacity = capacity - (slot.end - slot.start) + prefix.len() + value.len();
+            }
+        }
+        let expanded = expand_message(text, self.slots.iter().copied(), row, capacity);
+        message_literal(&self.literal, expanded)
+    }
+}
+
+/// SHACL §5.2.2 leaves unknown and unbound slots verbatim. Copy them with
+/// the surrounding text, only splitting at slots with a binding.
+fn expand_message(
+    template: &str,
+    slots: impl Iterator<Item = MessageSlot>,
+    row: &[Option<Term>],
+    capacity: usize,
+) -> String {
+    let mut out = String::with_capacity(capacity);
+    let mut next = 0;
+    for slot in slots {
+        let Some(term) = row.get(slot.column).and_then(Option::as_ref) else {
+            continue;
+        };
+        out.push_str(&template[next..slot.start]);
+        if let Some((prefix, value)) = lexical_parts(term) {
+            out.push_str(prefix);
+            out.push_str(value);
+        } else {
+            out.push_str(&term.to_string());
+        }
+        next = slot.end;
+    }
+    out.push_str(&template[next..]);
     out
+}
+
+fn substitute(template: &str, vars: &[String], row: &[Option<Term>]) -> String {
+    expand_message(template, message_slots(template, vars), row, template.len())
 }
 
 // =============================================================================
@@ -1864,13 +1942,13 @@ pub(crate) fn select_validate(
     if result.rows.is_empty() {
         return;
     }
-    let columns = SolutionColumns::new(&result.vars);
+    let columns = SolutionColumns::new(&result.vars, messages.iter().cloned());
     for mut row in result.rows {
         if columns.failure(&row) {
             crate::functions::record_failure(focus);
             continue;
         }
-        let fields = columns.fields(&mut row, Some(focus), messages, None);
+        let fields = columns.fields(&mut row, Some(focus), None);
         out.push(make_result(fields));
     }
 }
@@ -2666,14 +2744,14 @@ mod tests {
             if project {
                 row.push(bound.then(|| iri("urn:v")));
             }
-            let columns = SolutionColumns::new(&vars[..row.len()]);
             let fallback = if message {
                 Literal::new_simple_literal("unused")
             } else {
                 template.clone()
             };
             let templates = [iri("urn:ignored"), fallback.into()];
-            let fields = columns.fields(&mut row, None, &templates, None);
+            let columns = SolutionColumns::new(&vars[..row.len()], templates);
+            let fields = columns.fields(&mut row, None, None);
             assert_eq!(fields.default_message, expected);
             assert_eq!(
                 fields.messages,
@@ -2690,6 +2768,58 @@ mod tests {
             assert!(matches!(fields.path, Some(crate::path::Path::Predicate(p)) if p == "urn:p"));
             assert!(row[0].is_none() && row.get(3).is_none_or(Option::is_none));
             assert_eq!(row[1].as_ref(), Some(&focus));
+        }
+    }
+
+    #[test]
+    fn solution_templates_match_one_off_substitution_across_bindings() {
+        let vars = ["other", "this"].map(Variable::new_unchecked);
+        const SUFFIX: &str = "{x} {{?this} {?unknown} {";
+        let source = "é { $this } {?other}{$other} {x} {{?this} {?unknown} {";
+        let rtl = Literal::new_directional_language_tagged_literal_unchecked(
+            source,
+            "ar",
+            oxrdf::BaseDirection::Rtl,
+        );
+        let named = NamedNode::new("urn:type").unwrap();
+        let triple = Term::Triple(Box::new(oxrdf::Triple::new(
+            named.clone(),
+            named.clone(),
+            iri("urn:o"),
+        )));
+        let typed = Literal::new_typed_literal("{$other}", named);
+        let templates = [rtl.clone().into(), iri("urn:ignored"), typed.clone().into()];
+        let columns = SolutionColumns::new(&vars, templates);
+        for other in [
+            Some(iri("urn:long-identifier-for-this-value")),
+            Some(Term::BlankNode(oxrdf::BlankNode::new("b").unwrap())),
+            Some(Literal::new_simple_literal("日{?this}").into()),
+            Some(Literal::new_simple_literal("").into()),
+            Some(triple),
+            None,
+        ] {
+            let mut row = [other, Some(iri("urn:f"))];
+            let expected = [&rtl, &typed].map(|l| substitute_literal(l, &columns.names, &row));
+            let fields = columns.fields(&mut row, None, None);
+            assert_eq!(fields.messages, expected);
+            let repeated = match &row[0] {
+                Some(t) => term_lexical(t).repeat(2),
+                None => "{?other}{$other}".into(),
+            };
+            assert_eq!(
+                fields.default_message,
+                format!("é urn:f {repeated} {SUFFIX}")
+            );
+            // Triple formatting has no cheap length estimate.
+            if !matches!(row[0], Some(Term::Triple(_))) {
+                for message in fields.messages {
+                    let Term::Literal(l) = message else {
+                        unreachable!()
+                    };
+                    let value = l.destruct().0;
+                    assert_eq!(value.capacity(), value.len(), "{value}");
+                }
+            }
         }
     }
 
@@ -3549,6 +3679,47 @@ mod tests {
             }
         }
         assert_eq!(max_values_rows(&pattern), 2, "multi-row VALUES injected");
+    }
+
+    #[test]
+    fn indexed_messages_only_bind_the_focus_when_needed() {
+        let data = graph(r#"<urn:s> <urn:p> "From {?this}" ."#);
+        for (variable, template, bind, expected) in [
+            ("value", "Static", false, "Static"),
+            ("value", "Got {?value}", false, "Got From {?this}"),
+            ("value", "{$this} {?value}", true, "urn:s From {?this}"),
+            ("message", "Ignored", true, "From urn:s"),
+        ] {
+            let shapes = graph(&format!(
+                r#"
+                @prefix sh: <http://www.w3.org/ns/shacl#> .
+                <urn:S> sh:targetNode <urn:s> ; sh:sparql <urn:Q> .
+                <urn:Q> sh:message "{template}" ;
+                    sh:select "SELECT ?{variable} WHERE {{ $this <urn:p> ?{variable} }}" .
+            "#
+            ));
+            let model = crate::ShapesModel::parse(&shapes);
+            crate::functions::with_validation(
+                &data,
+                &shapes,
+                crate::report::SeverityPolicy::Shacl12,
+                || {
+                    let constraint = &model.sparql[0];
+                    let query = constraint.prepared.as_ref().unwrap();
+                    let SparqlBatch::Indexed(plan) =
+                        query.evaluate_batch(&data, &[iri("urn:s")], constraint, true)
+                    else {
+                        panic!("expected indexed projection");
+                    };
+                    assert_eq!(plan.bind_this, bind);
+                },
+            );
+            let run = || crate::validate_with_model(&data, &model);
+            let reference = crate::eval::with_sparql_batching_disabled(run);
+            let actual = run();
+            assert_eq!(actual.results[0].default_message, expected);
+            assert_eq!(format!("{actual:?}"), format!("{reference:?}"));
+        }
     }
 
     #[test]
