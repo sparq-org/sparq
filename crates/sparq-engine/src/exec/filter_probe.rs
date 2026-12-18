@@ -222,12 +222,11 @@ pub(super) fn try_root(
     }
     budget::check(0)?;
     let prepared = prepare_bgp(graph, patterns)?;
-    // Both arms require this prefix. A missing constant rules out the whole join.
-    if prepared.iter().any(|p| p.unsatisfiable) {
-        return Ok(Some(Bindings::unsorted(variables.clone(), vec![])));
-    }
-    if prepared[goo_seed(&prepared)].est != 1 {
-        return Ok(None);
+    // The smallest mandatory range is empty for both dictionary and index misses.
+    match prepared[goo_seed(&prepared)].est {
+        0 => return Ok(Some(Bindings::unsorted(variables.clone(), vec![]))),
+        1 => {}
+        _ => return Ok(None),
     }
     let prefix = if ask {
         let Some(b) = eval_bgp_binary_capped(graph, local, patterns, &[], 1)? else {

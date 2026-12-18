@@ -164,7 +164,7 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     }
     budget::check(0)?;
     let prepared = prepare_bgp(graph, patterns)?;
-    if prepared[seed].unsatisfiable {
+    if prepared[seed].est == 0 {
         return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
     }
     if goo_seed(&prepared) != seed || !prepared[i].prefer_bind(prepared[seed].est) {
@@ -1205,6 +1205,7 @@ fn missing_filter_anchors_prepare_the_bgp_once() {
     let g = Graph::load_str_compressed(
         r#"@prefix : <urn:> .
            :a a :Employee ; :id "A" ; :team :t ; :role :lead .
+           :idle a :Team .
            :b :role :staff . :project :member :a, :b ; :reviewer :a, :b ."#,
         "turtle",
     )
@@ -1225,11 +1226,14 @@ fn missing_filter_anchors_prepare_the_bgp_once() {
     };
     check(r#"SELECT ?v WHERE { ?s :id "absent" . ?s ?p ?v FILTER(?p = :role) }"#);
     check("SELECT ?v ?s WHERE { ?s ?p ?v . ?s :team :absent FILTER(?p = :role) }");
+    check("SELECT ?v ?s WHERE { ?s ?p ?v . ?s :team :idle FILTER(?p = :role) }");
     #[cfg(all(feature = "value-join", feature = "dp-planner"))]
     for (form, prefix) in [
         ("ASK", r#"?s a :Employee ; :id "absent""#),
         ("SELECT ?r ?s", r#"?s a :absent ; :id "A""#),
         ("SELECT DISTINCT ?r", r#"?s :unknown "A" ; a :Employee"#),
+        ("ASK", "?s a :Employee ; :team :idle"),
+        ("SELECT ?r ?s", "?s :team :idle ; a :Employee"),
     ] {
         check(&format!(
             r#"{form} WHERE {{
