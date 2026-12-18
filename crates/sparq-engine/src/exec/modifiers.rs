@@ -9,12 +9,48 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
     if cols.len() == b.vars.len() && cols.iter().enumerate().all(|(i, c)| *c == Some(i)) {
         return b;
     }
+    let recycle = cols.len() == b.vars.len() && cols.len() > Row::new().inline_size();
+    #[cfg(feature = "parallel")]
+    let projected = try_parallel_project(&mut b.rows, &cols, recycle);
+    #[cfg(not(feature = "parallel"))]
+    let projected = false;
+    if !projected {
+        project_block(&mut b.rows, &cols, recycle);
+    }
+    b.sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
+    b.vars = vars.to_vec();
+    b
+}
+
+#[cfg(feature = "parallel")]
+fn parallel_modifier_allowed(len: usize) -> bool {
+    len >= PAR_THRESHOLD
+        && !budget::working_set_limited()
+        && !budget::evaluation_capacity_active()
+        && rayon::current_num_threads() > 1
+}
+
+#[cfg(feature = "parallel")]
+fn try_parallel_project(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) -> bool {
+    use rayon::prelude::*;
+
+    if !parallel_modifier_allowed(rows.len()) {
+        return false;
+    }
+    // Each block owns its scratch row. Rewriting disjoint slots in place
+    // preserves solution order and the associated blank-node identities.
+    rows.par_chunks_mut(2048)
+        .for_each(|block| project_block(block, cols, recycle));
+    true
+}
+
+#[inline]
+fn project_block(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) {
     // Read every source cell before overwriting the row (permutations and
     // repeated columns). For wide permutations recycle the previous row's
     // allocation. A narrowing projection should release its excess storage.
     let mut scratch = Row::new();
-    let recycle = cols.len() == b.vars.len() && cols.len() > scratch.inline_size();
-    for row in &mut b.rows {
+    for row in rows {
         let cells = cols.iter().map(|c| c.map_or(NO_ID, |i| row[i]));
         if recycle {
             scratch.clear();
@@ -24,9 +60,6 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
             *row = cells.collect();
         }
     }
-    b.sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
-    b.vars = vars.to_vec();
-    b
 }
 
 /// Trim private columns before the final join replicates them across
@@ -84,12 +117,7 @@ fn try_parallel_distinct(b: &mut Bindings) -> bool {
     use std::hash::BuildHasher;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    if !(1..=2).contains(&b.vars.len())
-        || b.rows.len() < PAR_THRESHOLD
-        || budget::working_set_limited()
-        || budget::evaluation_capacity_active()
-        || rayon::current_num_threads() == 1
-    {
+    if !(1..=2).contains(&b.vars.len()) || !parallel_modifier_allowed(b.rows.len()) {
         return false;
     }
 
@@ -779,6 +807,96 @@ mod tests {
                 project_bindings(joined, selected).rows,
                 vec![Row::from_slice(&[4]); 2]
             );
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_projection_preserves_cells_and_solution_positions() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let n = PAR_THRESHOLD + 13;
+        let vars: Vec<_> = (0..7)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        pool.install(|| {
+            // Reorder, repeat and omit columns across block boundaries. Include
+            // absent variables, unbound values, and rows on both sides of a spill.
+            for (width, indices) in [
+                (3, &[1, 2][..]),
+                (4, &[2, 0, 2, 6]),
+                (3, &[]),
+                (3, &[2, 1, 0, 6, 0]),
+                (6, &[3, 5, 0]),
+                (6, &[5, 4, 3, 2, 1, 0]),
+            ] {
+                let rows: Vec<Row> = (0..n as Id)
+                    .map(|i| Row::from_slice(&[i, i % 5, NO_ID, 0, Id::MAX - i, i % 13][..width]))
+                    .collect();
+                let cols: Vec<_> = indices.iter().map(|&i| (i < width).then_some(i)).collect();
+                let projection: Vec<_> = indices.iter().map(|&i| vars[i].clone()).collect();
+                let mut serial = rows.clone();
+                let recycle = width == indices.len() && width > Row::new().inline_size();
+                project_block(&mut serial, &cols, recycle);
+                let mut parallel = rows.clone();
+                assert!(try_parallel_project(&mut parallel, &cols, recycle));
+                assert_eq!(parallel, serial);
+
+                let input_vars = vars[..width].to_vec();
+                let mut input = Bindings::new(input_vars, rows, Some(vars[0].clone()));
+                let scope = input.bnode_solution(0).0;
+                input.bnode_scope.get_mut().unwrap().remap((0..n).rev());
+                let buffer = input.rows.as_ptr();
+                let output = project_bindings(input, &projection);
+                assert_eq!(output.rows.as_ptr(), buffer);
+                assert_eq!(output.vars, projection);
+                assert_eq!(output.sorted_by.is_some(), indices.contains(&0));
+                assert_eq!(output.rows, serial);
+                for i in 0..n {
+                    assert_eq!(output.bnode_solution(i), (scope, (n - i - 1) as u64));
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_projection_declines_before_writing() {
+        use crate::QueryBudget;
+
+        let free = QueryBudget::unlimited();
+        let limited = QueryBudget {
+            max_bytes: Some(1 << 24),
+            ..free.clone()
+        };
+        let strict = QueryBudget {
+            strict_numeric_capacity: true,
+            ..free.clone()
+        };
+        let vars = [Variable::new("a").unwrap(), Variable::new("b").unwrap()];
+        for (workers, n, limits) in [
+            (2, PAR_THRESHOLD - 1, &free),
+            (1, PAR_THRESHOLD, &free),
+            (2, PAR_THRESHOLD, &limited),
+            (2, PAR_THRESHOLD, &strict),
+        ] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                budget::with_budget(limits, || {
+                    let mut b =
+                        Bindings::unsorted(vars.to_vec(), vec![Row::from_slice(&[1, 2]); n]);
+                    assert!(!try_parallel_project(&mut b.rows, &[Some(1)], false));
+                    assert!(b.rows.iter().all(|r| r.as_slice() == [1, 2]));
+                    let out = project_bindings(b, &vars[1..]);
+                    assert_eq!(out.rows.len(), n);
+                    assert!(out.rows.iter().all(|r| r.as_slice() == [2]));
+                })
+            });
         }
     }
 
