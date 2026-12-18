@@ -326,6 +326,12 @@
   features: "value-join"
   test: true
 
+# A DISTINCT arm may fit the DP budget even when the full query does not.
+- name: "sparq-engine (value-join + dp-planner)"
+  crate: "sparq-engine"
+  features: "value-join,dp-planner"
+  test: true
+
 # Exercise the structured plan estimates and probe labels against real scans.
 - name: "sparq-engine (value-join + explain-json)"
   crate: "sparq-engine"

@@ -1226,10 +1226,12 @@ SPARQL Update `USING` identity behavior.
   the greedy plan's estimated peak size. They also fall back if a split would
   replace an expected index probe with a full scan, change which end of
   the triple is bound, or remove a restriction on the keys feeding that probe.
-  For large potential products, they check shared keys in the live indexes
-  and fall back if more than one pattern in a group could
-  multiply matches. Probed inputs count as potential sources of multiple
-  matches without a full uniqueness scan.
+  The split groups keep the greedy join order even if a group alone fits
+  the dynamic planner's budget. For large potential products, the executor
+  checks shared keys in the live indexes and falls back if more than one
+  pattern in a group could multiply matches. It skips the uniqueness scan
+  for predicted probes and for ranges large enough to favor probing from
+  the group's smallest input. Both count as potential sources of multiple matches.
   Nested OPTIONALs with mandatory, right-only `!BOUND` witnesses and shared keys can use
   two anti-joins. An empty mandatory input skips both OPTIONALs. With
   `yannakakis`, eligible arms run the semijoin prepass with either join planner.

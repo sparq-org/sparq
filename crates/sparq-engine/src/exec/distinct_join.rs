@@ -28,7 +28,14 @@ pub(super) fn try_join(
     }
     let result = match variables.as_slice() {
         [v] => nested_anti(graph, inner, v)?,
-        [x, y] if x != y && is_conjunctive(inner) => pairs(graph, inner, variables)?,
+        [x, y] if x != y && is_conjunctive(inner) => {
+            // The split validates greedy probe order. An isolated arm can
+            // fit the DP budget even when the whole join exceeds it.
+            let run = || pairs(graph, inner, variables);
+            #[cfg(feature = "dp-planner")]
+            let run = || crate::without_dp_planner(run);
+            run()?
+        }
         _ => None,
     };
     #[cfg(test)]
@@ -319,10 +326,13 @@ fn arm_estimate(
             .count()
             > 1
     };
-    // A uniqueness scan would defeat an indexed probe. Charge that
-    // relation as potentially expanding without reading its range.
+    // A probe may return far fewer rows than its estimated fan-out.
+    // Bound each uniqueness scan by the bind crossover from the seed
+    // even when a later join is estimated to scan the whole relation.
+    let seed_rows = prepared[goo_seed(prepared)].est;
     let mut expanding = binary.clone().filter(|(i, p)| {
         candidate.probes.contains_key(&arm[*i])
+            || p.prefer_bind(seed_rows)
             || p.pos_vars
                 .iter()
                 .enumerate()
@@ -953,6 +963,73 @@ mod tests {
         check("");
         // The wide star exceeds the default DP enumeration budget.
         check(&extra);
+    }
+
+    #[cfg(feature = "dp-planner")]
+    #[test]
+    fn membership_keeps_probes_when_only_the_arm_fits_the_dp_budget() {
+        use std::fmt::Write;
+        let mut data = String::from("@prefix : <urn:test:> .");
+        let mut q = String::from(
+            "SELECT DISTINCT ?m ?email WHERE {
+                ?u :kind :Test ; :plan :standard ; :assigned ?m . ?m :mail ?email .",
+        );
+        for i in 0..1024 {
+            writeln!(data, ":u{i} :plan :standard ; :assigned :m{} .", i % 16).unwrap();
+            if i < 4 {
+                writeln!(data, ":u{i} :kind :Test .").unwrap();
+            }
+        }
+        for i in 0..16 {
+            writeln!(data, ":m{i} :mail :email{i} .").unwrap();
+            for j in 0..12 {
+                writeln!(data, ":m{i} :attr{j} :yes .").unwrap();
+            }
+        }
+        for j in 0..12 {
+            write!(q, " ?m :attr{j} ?f{j} .").unwrap();
+        }
+        q.push('}');
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        // The full star exceeds both budgets. Its three-pattern user arm
+        // has seven connected subsets and must still start with :kind.
+        let check = || check_probe(&graph, &q, "assigned", true, 4);
+        for limit in [6, 7] {
+            crate::with_dp_planner_budget(limit, check);
+        }
+        check();
+    }
+
+    #[test]
+    fn skewed_membership_keeps_probes_beyond_the_first_join() {
+        use std::fmt::Write;
+        let mut data = String::from("@prefix : <urn:test:> . :trial :kind :Test .");
+        for i in 0..1024 {
+            let plan = if i < 4 { "trial" } else { "standard" };
+            writeln!(data, ":u{i} :plan :{plan} ; :assigned :m{} .", i % 64).unwrap();
+        }
+        for i in 0..64 {
+            writeln!(data, ":m{i} :mail :email{i} .").unwrap();
+        }
+        let q = "SELECT DISTINCT ?m ?email WHERE {
+            ?g :kind :Test . ?u :plan ?g ; :assigned ?m . ?m :mail ?email .
+        }";
+        // The average plan covers half the users. Only four keys actually
+        // reach :assigned. An extra assignment outside the trial should
+        // make no difference to either the answer or the probe.
+        for load in [Graph::load_str, Graph::load_str_compressed] {
+            let mut graph = load(&data, "turtle").unwrap();
+            let check = |graph: &Graph| check_probe(graph, q, "assigned", false, 4);
+            #[cfg(feature = "dp-planner")]
+            let check = |graph: &Graph| crate::without_dp_planner(|| check(graph));
+            check(&graph);
+            crate::update_in_place(
+                &mut graph,
+                "PREFIX : <urn:test:> INSERT DATA { :u1023 :assigned :m1 }",
+            )
+            .unwrap();
+            check(&graph);
+        }
     }
 
     #[test]
