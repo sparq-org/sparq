@@ -137,7 +137,9 @@ The four id-tuple join kernels over `&[Row]` slices. Requires `rows`; pulls `rus
 | Function | Kind |
 |----------|------|
 | `merge_join` | sorted merge join — one shared key column |
-| `build_table` + `build_partitioned` | build `JoinTable` (serial) or `Vec<JoinTable>` (radix-partitioned for parallel workers) |
+| `build_table` + `build_partitioned` | Build one `JoinTable` over all rows or a `Vec<JoinTable>` from per-row partition tags. |
+| `build_table_from_indices(build, keys, indices)` | Build one table from indices into the original rows. Repeated indices produce repeated matches. Supply each partition’s indices in ascending order to match the serial build. |
+| `probe_matches` | Borrow the matching build-row indices in posting order. A miss returns an empty slice. |
 | `probe_emit` | per-row probe emit — single-hash (FxHash once for partition + `raw_entry().from_hash`), `reserve` before materialising (batch-emission contract) |
 | `probe_gather_indices` | M4 batch-emission primitive — collect build-row indices WITHOUT materialising `Row`s; morsel pipeline calls this, then materialises per output chunk (sq-pntvh.7) |
 | `hash_probe_serial` | probe loop: calls `probe_emit` per row with a `Budget` cooperative-cancel poll |
@@ -197,6 +199,8 @@ merge_join(&left, 0, &right, 0, &[], &[1], &NoBudget, &mut out);
 // Hash join: build left side, probe right side
 let keys = JoinKeys { key_cols: vec![(0, 0)], right_only: vec![1] };
 let table = build_table(&left, &keys);
+let matches = sparq_substrate::join::probe_matches(&right[0], &keys, std::slice::from_ref(&table));
+assert_eq!(matches, &[0]); // The indices borrow the table.
 let mut out2 = Vec::new();
 hash_probe_serial(&right, &keys, &left, std::slice::from_ref(&table), &[1], &NoBudget, &mut out2);
 ```

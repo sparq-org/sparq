@@ -205,16 +205,16 @@ pub fn key_hash(key: &Key) -> u64 {
     h.finish()
 }
 
-/// Number of radix partitions for the parallel hash-join build. 64 spreads well at
-/// high thread counts while keeping the per-partition tag-scan cheap.
+/// Number of radix partitions shared by the hash-join build and probe.
+/// Each table holds the keys with the same [`key_hash`] modulo this count.
 pub const JOIN_PARTS: usize = 64;
 
 /// The hash table type for hash-join build-side storage: a [`hashbrown::HashMap`] keyed on
-/// [`Key`] (the equi-join projection), mapping to the sorted posting list of matching
+/// [`Key`] (the equi-join projection), mapping to the ordered posting list of matching
 /// build-row indices, backed by [`FxBuildHasher`].
 ///
-/// Using `hashbrown::HashMap` (rather than `std::collections::HashMap`) lets [`probe_emit`]
-/// and [`probe_gather_indices`] call `raw_entry().from_hash` to skip the second internal
+/// Using `hashbrown::HashMap` lets [`probe_matches`] call
+/// `raw_entry().from_hash` to skip the second internal
 /// re-hash on the partitioned probe path — a single [`key_hash`] call derives the radix
 /// partition **and** performs the table lookup. The `FxBuildHasher` keeps the stored hash
 /// identical to the explicit [`key_hash`] computation so the precomputed hash hits the
@@ -298,53 +298,69 @@ pub fn merge_join<B: Budget>(
     }
 }
 
-/// Builds the serial hash table for a hash join: maps each build-side key to the
-/// ascending list of build-row indices sharing it. Returns a [`JoinTable`]
-/// (`hashbrown::HashMap<Key, Posting, FxBuildHasher>`) so that the probe path can
-/// call `raw_entry().from_hash` with the precomputed [`key_hash`] value.
+/// Build one [`JoinTable`] for all rows, mapping each key to its matching
+/// row indices in ascending order.
 #[inline]
 pub fn build_table(build: &[Row], keys: &JoinKeys) -> JoinTable {
-    let mut t = JoinTable::default();
-    for (ri, row) in build.iter().enumerate() {
-        t.entry(keys.left_key(row)).or_default().push(ri);
+    let mut table = JoinTable::default();
+    for (i, row) in build.iter().enumerate() {
+        add_posting(&mut table, keys, row, i);
     }
-    t
+    table
 }
 
-/// Builds the radix-partitioned hash tables for a parallel hash join: `JOIN_PARTS`
-/// private maps, each over the build rows whose key-hash falls in that partition.
-/// Within a partition rows are scanned in ascending index, so each posting list
-/// stays in ascending build-row order — exactly the serial build — and the probe
-/// output is byte-identical. Requires the `parallel` feature (the inner rayon
-/// import is the caller's; this returns the per-partition maps). Returns
-/// `Vec<`[`JoinTable`]`>` so the probe path can use `raw_entry().from_hash`.
+#[inline(always)]
+fn add_posting(table: &mut JoinTable, keys: &JoinKeys, row: &Row, i: usize) {
+    table.entry(keys.left_key(row)).or_default().push(i);
+}
+
+/// Index selected build rows in the supplied order, retaining original indices
+/// and duplicates. Use ascending indices to match [`build_table`] order.
+///
+/// # Panics
+/// Panics if an index is outside `build` or a key column is missing.
+#[inline]
+pub fn build_table_from_indices(
+    build: &[Row],
+    keys: &JoinKeys,
+    indices: impl IntoIterator<Item = usize>,
+) -> JoinTable {
+    let mut table = JoinTable::default();
+    for i in indices {
+        add_posting(&mut table, keys, &build[i], i);
+    }
+    table
+}
+
+/// Build [`JOIN_PARTS`] ordered tables from per-row tags, ignoring out-of-range
+/// tags. For pre-grouped indices use [`build_table_from_indices`] per partition.
 #[inline]
 pub fn build_partitioned(build: &[Row], keys: &JoinKeys, parts: &[u8]) -> Vec<JoinTable> {
-    (0..JOIN_PARTS)
-        .map(|p| {
-            let mut t = JoinTable::default();
-            for (ri, row) in build.iter().enumerate() {
-                if parts[ri] as usize == p {
-                    t.entry(keys.left_key(row)).or_default().push(ri);
-                }
-            }
-            t
-        })
-        .collect()
+    let mut tables: Vec<_> = (0..JOIN_PARTS).map(|_| JoinTable::default()).collect();
+    for (i, row) in build.iter().enumerate() {
+        if let Some(table) = tables.get_mut(usize::from(parts[i])) {
+            add_posting(table, keys, row, i);
+        }
+    }
+    tables
 }
 
-/// Emits, for one probe row, every combined output row (its build-side matches
-/// from `tables`, each extended with the probe-only columns). Shared by the serial
-/// and parallel probe paths so they are byte-identical. `tables` is either one
-/// serial [`JoinTable`] or `JOIN_PARTS` radix partitions; `probe_only` are the probe
-/// columns appended after the build row.
-///
-/// **Single-hash optimisation (sq-7d3dj.19):** the join key is hashed
-/// ONCE via [`key_hash`]; the hash bits select the radix partition and
-/// `raw_entry().from_hash` performs the table lookup without a second internal
-/// re-hash. `out.reserve(matches.len())` allocates for all matches in one call —
-/// the **batch-emission contract** the sq-pntvh M4 morsel pipeline inherits:
-/// reserve then materialise once per key group, not per match.
+/// Borrow matching indices in posting order, or an empty slice on a miss.
+/// Supply one serial table or all [`JOIN_PARTS`] partitions.
+#[inline]
+pub fn probe_matches<'a>(prow: &Row, keys: &JoinKeys, tables: &'a [JoinTable]) -> &'a [usize] {
+    let key = keys.right_key(prow);
+    let h = key_hash(&key);
+    probe_table(tables, h)
+        .raw_entry()
+        .from_hash(h, |k| probe_key_eq(k, &key))
+        .map_or(&[], |(_, matches)| matches.as_slice())
+}
+
+/// Append each matching build row extended by the `probe_only` columns.
+/// [`probe_matches`] shares one hash between routing and lookup (sq-7d3dj.19).
+/// Serial and parallel probes both reserve space for the entire posting
+/// before materializing its rows (sq-pntvh M4).
 #[inline]
 pub fn probe_emit(
     prow: &Row,
@@ -354,24 +370,13 @@ pub fn probe_emit(
     probe_only: &[usize],
     out: &mut Vec<Row>,
 ) {
-    let key: Key = keys.right_key(prow);
-    // sq-7d3dj.19: hash ONCE — partition selection and raw_entry lookup
-    // share this value; no second internal re-hash on the partitioned probe path.
-    let h = key_hash(&key);
-    let table = probe_table(tables, h);
-    let Some((_, matches)) = table.raw_entry().from_hash(h, |k| probe_key_eq(k, &key)) else {
+    let matches = probe_matches(prow, keys, tables);
+    if matches.is_empty() {
         return;
-    };
-    // Reserve exact match count — one allocation for the entire key group.
-    // Batch-emission contract (sq-pntvh M4): materialise after reserve, not per match.
-    // sq-7d3dj.19
+    }
     out.reserve(matches.len());
     for &bi in matches {
-        let mut combined = build[bi].clone();
-        for &pi in probe_only {
-            combined.push(prow[pi]);
-        }
-        out.push(combined);
+        out.push(merge_rows(&build[bi], prow, &[], probe_only));
     }
 }
 
@@ -379,8 +384,7 @@ pub fn probe_emit(
 /// without materialising any output rows. This is the **M4 batch-emission contract**
 /// (sq-pntvh.7): a morsel pipeline calls this to gather `(build_idx, probe_row)`
 /// index runs, then materialises the combined output once per chunk — no per-match
-/// `Row` clone. The scalar [`probe_emit`] is the row-materialising wrapper over
-/// this primitive.
+/// `Row` clone. Both this function and [`probe_emit`] use [`probe_matches`].
 ///
 /// The join key is hashed ONCE via [`key_hash`]; the hash selects the radix
 /// partition and drives `raw_entry().from_hash` — the partitioned probe path pays
@@ -394,12 +398,7 @@ pub fn probe_gather_indices(
     tables: &[JoinTable],
     build_indices: &mut Vec<usize>,
 ) {
-    let key: Key = keys.right_key(prow);
-    let h = key_hash(&key);
-    let table = probe_table(tables, h);
-    if let Some((_, matches)) = table.raw_entry().from_hash(h, |k| probe_key_eq(k, &key)) {
-        build_indices.extend(matches.iter().copied());
-    }
+    build_indices.extend_from_slice(probe_matches(prow, keys, tables));
 }
 
 /// Serial **hash join** probe: for every probe row, emit its build-side matches.
@@ -1602,6 +1601,26 @@ mod tests {
     }
 
     #[test]
+    fn indexed_table_keeps_original_indices_and_multiplicity() {
+        let keys = JoinKeys {
+            key_cols: vec![(1, 0)],
+            right_only: vec![],
+        };
+        let build = [row(&[10, 1]), row(&[20, 2]), row(&[30, 1]), row(&[40, 3])];
+        let table = build_table_from_indices(&build, &keys, [2, 1, 2, 0]);
+        let tables = [table];
+        assert_eq!(probe_matches(&row(&[1]), &keys, &tables), &[2, 2, 0]);
+        assert_eq!(probe_matches(&row(&[2]), &keys, &tables), &[1]);
+        assert!(probe_matches(&row(&[3]), &keys, &tables).is_empty());
+        assert!(build_table_from_indices(&build, &keys, []).is_empty());
+
+        let tagged = build_partitioned(&build, &keys, &[3, 1, 3, u8::MAX]);
+        assert_eq!(tagged[3], build_table_from_indices(&build, &keys, [0, 2]));
+        assert_eq!(tagged[1], build_table_from_indices(&build, &keys, [1]));
+        assert_eq!(tagged.iter().map(JoinTable::len).sum::<usize>(), 2);
+    }
+
+    #[test]
     fn build_partitioned_covers_all_rows_across_the_radix_maps() {
         let keys = JoinKeys { key_cols: vec![(0, 0)], right_only: vec![] };
         let build = vec![row(&[1, 10]), row(&[2, 20]), row(&[3, 30])];
@@ -1872,6 +1891,39 @@ mod tests {
 
     // sq-7d3dj.19 — DIRECT tests for `probe_gather_indices` (M4 batch-emission
     // contract) and the single-hash optimisation in `probe_emit`.
+
+    #[test]
+    fn probe_matches_borrows_ordered_indices_for_composite_keys() {
+        let build = vec![
+            row(&[1, 2]),
+            row(&[2, 1]),
+            row(&[1, 2]),
+            row(&[1, 3]),
+            row(&[1, 2]),
+        ];
+        let keys = JoinKeys {
+            key_cols: vec![(0, 1), (1, 0)],
+            right_only: vec![],
+        };
+        let parts: Vec<_> = build
+            .iter()
+            .map(|r| (key_hash(&keys.left_key(r)) % JOIN_PARTS as u64) as u8)
+            .collect();
+        for tables in [
+            vec![build_table(&build, &keys)],
+            build_partitioned(&build, &keys, &parts),
+        ] {
+            let matches = probe_matches(&row(&[2, 1]), &keys, &tables);
+            assert_eq!(matches, &[0, 2, 4]);
+            let stored = tables
+                .iter()
+                .find_map(|t| t.get(&keys.left_key(&build[0])))
+                .unwrap();
+            assert_eq!(matches.as_ptr(), stored.as_ptr());
+            assert_eq!(probe_matches(&row(&[1, 2]), &keys, &tables), &[1]);
+            assert!(probe_matches(&row(&[1, 1]), &keys, &tables).is_empty());
+        }
+    }
 
     #[test]
     fn probe_gather_indices_serial_table_finds_matching_build_indices() {

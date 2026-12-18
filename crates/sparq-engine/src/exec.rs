@@ -612,6 +612,9 @@ use self::yannakakis::*;
 mod planning;
 pub(crate) use self::planning::*;
 
+#[cfg(feature = "parallel")]
+mod partition;
+
 mod wcoj;
 pub(crate) use self::wcoj::*;
 // sq-hknqs (epic sq-qonbz, Phase 3): the id-tuple combine/compatibility helpers
@@ -620,8 +623,7 @@ pub(crate) use self::wcoj::*;
 // fallbacks and the hash-join build/probe call them under these private aliases, so every
 // existing `Bindings`-side call site is unchanged.
 use sjoin::{any_unbound, compatible, merge_rows};
-// The join hash (`key_hash` / `JOIN_PARTS`) is only reached by the radix-partitioned PARALLEL
-// hash-join build (native only); the wasm / serial build computes the table without them.
+// The parallel build routes rows to the same partitions as the probe.
 #[cfg(feature = "parallel")]
 use sjoin::{key_hash, JOIN_PARTS};
 /// Bag equivalence, physical scan counts, and real-query reachability for bind joins.

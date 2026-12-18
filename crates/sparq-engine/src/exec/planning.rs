@@ -391,7 +391,7 @@ pub(super) fn eval_bgp_dp(
     prepared: &[Prepared],
     pat_filters: &[Option<(usize, ScanCmp)>],
     cfg: crate::dp::DpConfig,
-    plain_select: Option<&[Variable]>,
+    output: BgpOutput,
 ) -> Option<Result<Bindings, String>> {
     let n = prepared.len();
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
@@ -425,7 +425,7 @@ pub(super) fn eval_bgp_dp(
     // A variable present in k leaves crosses exactly k - 1 splits of
     // any binary tree. A connected DP tree has n - 1 splits, each sharing
     // at least one variable. Equality rules out every multi-key split.
-    let single_key = plain_select.is_some()
+    let single_key = matches!(output, BgpOutput::PlainSelect(_))
         && var_pats.iter().map(|m| m.count_ones() as usize - 1).sum::<usize>() == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
@@ -439,8 +439,19 @@ pub(super) fn eval_bgp_dp(
             .find_map(|(key, &k)| (var_pats[k].count_ones() as usize == n).then_some((key, cost)))
     });
     let mut pricing = None;
-    let mut projection = None;
-    if let Some((key, cost)) = star {
+    let mut projection = match output {
+        BgpOutput::General(vars) => vars,
+        // Before indexed execution under deadlines, these groups went
+        // through eval_project_input. Preserve its generic join projection.
+        #[cfg(not(feature = "yannakakis"))]
+        BgpOutput::PlainSelect(vars)
+            if !single_key && budget::active() && vars.len() <= Row::new().inline_size() =>
+        {
+            Some(vars)
+        }
+        BgpOutput::PlainSelect(_) => None,
+    };
+    if let (Some((key, cost)), BgpOutput::PlainSelect(vars)) = (star, output) {
         let repeats = graph.store().has_overlay()
             || prepared
                 .iter()
@@ -449,22 +460,22 @@ pub(super) fn eval_bgp_dp(
                 > 1;
         if repeats {
             let inline = Row::new().inline_size();
-            projection = plain_select.filter(|vars| {
-                if var_idx.len() <= inline || vars.len() > inline {
-                    return false;
-                }
+            if var_idx.len() > inline && vars.len() <= inline {
                 // Keep indexed execution when even a probe per input row
                 // of all other arms looks cheaper than scanning one leaf.
                 let total = prepared
                     .iter()
                     .fold(0usize, |sum, p| sum.saturating_add(p.est));
-                !prepared.iter().any(|p| p.prefer_bind(total - p.est, cost))
+                if !prepared.iter().any(|p| p.prefer_bind(total - p.est, cost))
                     && var_idx
                         .keys()
                         .filter(|v| *v == key || vars.contains(v))
                         .count()
                         <= inline
-            });
+                {
+                    projection = Some(vars);
+                }
+            }
         } else if prepared
             .iter()
             .any(|p| p.pos_vars.iter().flatten().count() == 1)
