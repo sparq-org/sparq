@@ -10035,6 +10035,9 @@ fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
     Some(vec![scan_turtle_block(bytes, 0)?])
 }
 
+#[cfg(all(feature = "parallel", not(feature = "native-ttl")))]
+mod turtle_lines;
+
 #[cfg(feature = "parallel")]
 struct TurtleChunks<'a> {
     // Each snapshot is a prefix of the same ordered directive history.
@@ -10053,7 +10056,14 @@ impl TurtleChunks<'_> {
         // All partial dictionaries live through routing. Start smaller than the
         // serial dictionary and count only statements, excluding replayed directives.
         let body = self.bodies[index].1;
-        let mut dict = Dict::with_capacity(estimate_turtle_triples(body.len()) / 4);
+        let capacity = estimate_turtle_triples(body.len()) / 4;
+        #[cfg(not(feature = "native-ttl"))]
+        if let Some(partial) =
+            turtle_lines::parse(&self.directives[..self.bodies[index].0], body, capacity)
+        {
+            return Ok(partial);
+        }
+        let mut dict = Dict::with_capacity(capacity);
         parse_turtle_chunk(&self.input(index), &mut dict).map(|rows| (dict, rows))
     }
 

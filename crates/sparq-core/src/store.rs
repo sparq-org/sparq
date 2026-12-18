@@ -500,18 +500,40 @@ fn radix_sort_rows_by_col0(v: &mut Vec<[Id; 3]>) {
     }
 }
 
-// Bound Rayon's split depth for both radix passes and remaps, even when
-// work is stolen in a wide pool. Each chunk also needs its own bucket tables.
-#[cfg(feature = "parallel")]
-const PERM_CHUNKS: usize = 4;
-
 /// Keep small inputs and narrow pools on the existing wave-parallel build.
 #[cfg(feature = "parallel")]
 fn radix_chunk_len(rows: usize) -> Option<usize> {
-    if rows < 256 * 1024 || rayon::current_num_threads() < PERM_CHUNKS {
+    if rows < 256 * 1024 {
         return None;
     }
-    Some(rows.div_ceil(PERM_CHUNKS))
+    // Radix jobs are flat. Bound both the number of bucket tables and
+    // the scheduling cost on smaller inputs.
+    let chunks = rayon::current_num_threads().min(32);
+    (chunks >= 4).then(|| rows.div_ceil(chunks).max(32 * 1024))
+}
+
+/// Pair each input chunk with its own table or output slice. Queue jobs
+/// as siblings to bound stack depth. Run the last chunk here so the caller
+/// participates without allocating another job or waiting for a handoff.
+#[cfg(feature = "parallel")]
+fn radix_chunks<T: Send>(
+    rows: &[[Id; 3]],
+    chunk_len: usize,
+    outputs: impl ExactSizeIterator<Item = T>,
+    visit: impl Fn(usize, &[[Id; 3]], T) + Sync,
+) {
+    let n = outputs.len();
+    assert_eq!(rows.len().div_ceil(chunk_len), n);
+    rayon::in_place_scope(|scope| {
+        let visit = &visit;
+        for (i, (chunk, table)) in rows.chunks(chunk_len).zip(outputs).enumerate() {
+            if i + 1 == n {
+                visit(i, chunk, table);
+            } else {
+                scope.spawn(move |_| visit(i, chunk, table));
+            }
+        }
+    });
 }
 
 #[cfg(feature = "parallel")]
@@ -527,67 +549,79 @@ thread_local! {
     static PARALLEL_RADIX_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Stable LSD sort by the first `columns` columns. Each pass partitions the
+/// Discover which bytes can affect ordering. The same masks apply after
+/// deduplication and in every permutation, regardless of row order.
+#[cfg(feature = "parallel")]
+fn varying_bytes(rows: &[[Id; 3]], chunk_len: usize) -> Option<[Id; 3]> {
+    let worker = rayon::current_thread_index();
+    let n = rows.len().div_ceil(chunk_len);
+    let mut parts = vec![([0; 3], false); n];
+    #[cfg(test)]
+    let rendezvous = tests::radix_rendezvous(n);
+    let first = rows[0];
+    radix_chunks(
+        rows,
+        chunk_len,
+        parts.iter_mut(),
+        |_i, chunk, (diff, shared)| {
+            #[cfg(test)]
+            rendezvous(_i);
+            *shared = rayon::current_thread_index() != worker;
+            for row in chunk {
+                for i in 0..3 {
+                    diff[i] |= row[i] ^ first[i];
+                }
+            }
+        },
+    );
+    // If the caller ran every job, other builds may already occupy the
+    // pool. Avoid further handoffs and allow workers to steal whole indexes.
+    if !parts.iter().any(|&(_, shared)| shared) {
+        return None;
+    }
+    let mut mask = [0; 3];
+    for (diff, _) in parts {
+        for i in 0..3 {
+            mask[i] |= diff[i];
+        }
+    }
+    Some(mask)
+}
+
+/// Stable LSD sort on the leading columns described by `masks`. A zero
+/// byte means every row ties on that digit. Each pass partitions the
 /// *output* by digit, then by input chunk in source order. Workers can thus
 /// scatter independently without locks, even when every chunk has the same
 /// hot digit. Ties must keep their order across chunks for derived indexes.
-/// Returns false if the initial SPO sort fell back to the serial path.
 #[cfg(feature = "parallel")]
 fn parallel_radix_sort(
     rows: &mut Vec<[Id; 3]>,
     scratch: &mut Vec<[Id; 3]>,
-    columns: usize,
+    masks: &[Id],
     chunk_len: usize,
-) -> bool {
+) {
     if rows.len() < 2 {
-        return false;
+        return;
     }
     debug_assert!(scratch.is_empty() || scratch.len() == rows.len());
     // Borrow each chunk's tables in place. Passing whole arrays through
-    // Rayon's iterators would copy them onto the workers' stacks.
+    // the jobs would copy them onto the workers' stacks.
     const RADIX: usize = 256;
     let slots = rows.len().div_ceil(chunk_len) * RADIX;
     let mut counts = vec![0usize; slots];
     let (counts, _) = counts.as_chunks_mut::<RADIX>();
-    // Check sharing once per build, on the first histogram of the SPO sort.
-    let mut caller = if columns == 3 {
-        rayon::current_thread_index()
-    } else {
-        None
-    };
-    for col in (0..columns).rev() {
+    for (col, &mask) in masks.iter().enumerate().rev() {
         for shift in [0, 8, 16, 24] {
+            if (mask >> shift) & 255 == 0 {
+                continue;
+            }
             let digit = |row: &[Id; 3]| ((row[col] >> shift) & 255) as usize;
-            let chunks = rows.par_chunks(chunk_len).zip_eq(counts.par_iter_mut());
-            let count = |(chunk, hist): (&[[Id; 3]], &mut [usize; RADIX])| {
+            radix_chunks(rows, chunk_len, counts.iter_mut(), |_, chunk, hist| {
                 hist.fill(0);
                 for row in chunk {
                     hist[digit(row)] += 1;
                 }
-            };
-            if let Some(worker) = caller.take() {
-                // Independent builds may already occupy every worker. If this
-                // worker ran the whole first histogram alone, skip the remaining
-                // handoffs and let idle workers steal whole permutations later.
-                #[cfg(test)]
-                let chunks = tests::synchronize_radix_chunks(chunks);
-                let shared = chunks
-                    .map(|part| {
-                        count(part);
-                        rayon::current_thread_index() != Some(worker)
-                    })
-                    .reduce(|| false, |a, b| a || b);
-                if !shared {
-                    radix_sort_rows(rows);
-                    return false;
-                }
-            } else {
-                chunks.for_each(count);
-            }
-            let first = digit(&rows[0]);
-            if counts.iter().map(|hist| hist[first]).sum::<usize>() == rows.len() {
-                continue;
-            }
+            });
             if scratch.is_empty() {
                 *scratch = vec![[0; 3]; rows.len()];
             }
@@ -605,19 +639,16 @@ fn parallel_radix_sort(
                     rest = tail;
                 }
             }
-            rows.par_chunks(chunk_len)
-                .zip_eq(cursors.par_iter_mut())
-                .for_each(|(chunk, buckets)| {
-                    for row in chunk {
-                        *buckets[digit(row)].next().expect("counted slot") = *row;
-                    }
-                });
+            radix_chunks(rows, chunk_len, cursors.iter_mut(), |_, chunk, buckets| {
+                for row in chunk {
+                    *buckets[digit(row)].next().expect("counted slot") = *row;
+                }
+            });
             std::mem::swap(rows, scratch);
         }
     }
     #[cfg(test)]
     PARALLEL_RADIX_SORTS.set(PARALLEL_RADIX_SORTS.get() + 1);
-    true
 }
 
 /// The DERIVATION PLAN (sq-dzfzq): waves of `(source, destination)` permutation pairs.
@@ -787,12 +818,14 @@ impl TripleStore {
         parallel: bool,
     ) {
         let mut scratch = Vec::new();
-        let shared = if let Some(len) = chunk_len.filter(|_| parallel) {
-            parallel_radix_sort(&mut triples, &mut scratch, 3, len)
-        } else {
+        let shared = chunk_len.filter(|_| parallel).and_then(|len| {
+            let masks = varying_bytes(&triples, len)?;
+            parallel_radix_sort(&mut triples, &mut scratch, &masks, len);
+            Some(masks)
+        });
+        if shared.is_none() {
             radix_sort_rows(&mut triples);
-            false
-        };
+        }
         triples.dedup();
         // [sq-7d3dj.32.1] Eliminate dedup capacity slack: after dedup the Vec retains
         // its pre-dedup allocation. shrink_to_fit realigns len == capacity so heap_bytes() (which
@@ -806,18 +839,19 @@ impl TripleStore {
         // shared the sort, parallelize *within* each permutation. Walk the plan
         // in order so every sort reuses the same back-buffer. Either buffer
         // may become a final index, so trim both after deduplication.
-        if let Some(len) = radix_chunk_len(n).filter(|_| shared) {
+        if let Some((masks, len)) = shared.zip(radix_chunk_len(n)) {
             scratch.truncate(n);
             scratch.shrink_to_fit();
             for &(src, dst) in DERIVE_PLAN.iter().copied().flatten() {
-                let mut rows = perms[src as usize]
-                    .as_slice()
-                    .par_iter()
-                    // Rayon halves ranges, so round down to allow uneven quarters.
-                    .with_min_len(n / PERM_CHUNKS)
-                    .map(Self::derive_mapping(src, dst))
-                    .collect();
-                parallel_radix_sort(&mut rows, &mut scratch, 1, len);
+                let source = perms[src as usize].as_slice();
+                let project = Self::derive_mapping(src, dst);
+                let mut rows = vec![[0; 3]; n];
+                radix_chunks(source, len, rows.chunks_mut(len), |_, input, output| {
+                    for (row, slot) in input.iter().zip(output) {
+                        *slot = project(row);
+                    }
+                });
+                parallel_radix_sort(&mut rows, &mut scratch, &[masks[dst.order()[0]]], len);
                 perms[dst as usize] = PermData::Owned(rows);
             }
             return;
@@ -1681,11 +1715,11 @@ mod tests {
             let mut expected = rows.clone();
             let mut scratch = vec![[0; 3]; rows.len()];
             radix_sort_rows_by_col0(&mut expected);
-            parallel_radix_sort(&mut rows, &mut scratch, 1, 257);
+            parallel_radix_sort(&mut rows, &mut scratch, &[mask], 257);
             assert_eq!(rows, expected, "leading column, mask {mask:x}");
             rows.reverse();
             radix_sort_rows(&mut expected);
-            parallel_radix_sort(&mut rows, &mut scratch, 3, 513);
+            parallel_radix_sort(&mut rows, &mut scratch, &[Id::MAX; 3], 513);
             assert_eq!(rows, expected, "all columns, mask {mask:x}");
         }
     }
@@ -1698,19 +1732,15 @@ mod tests {
     // In the idle-pool tests, make two chunks rendezvous so a real worker
     // steals work even if the OS initially schedules only the caller.
     #[cfg(feature = "parallel")]
-    pub(super) fn synchronize_radix_chunks<T: Send>(
-        chunks: impl IndexedParallelIterator<Item = T>,
-    ) -> impl IndexedParallelIterator<Item = T> {
-        let n = chunks.len();
+    pub(super) fn radix_rendezvous(n: usize) -> impl Fn(usize) {
         let rendezvous = (REQUIRE_RADIX_HELPER.get() && n > 1).then(|| std::sync::Barrier::new(2));
-        chunks.enumerate().map(move |(i, part)| {
+        move |i| {
             if let Some(barrier) = &rendezvous {
                 if i == 0 || i + 1 == n {
                     barrier.wait();
                 }
             }
-            part
-        })
+        }
     }
 
     #[cfg(feature = "parallel")]
@@ -1720,6 +1750,55 @@ mod tests {
         expected.sort_unstable();
         expected.dedup();
         expected
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn radix_chunks_keep_one_job_on_the_caller() {
+        // Outside the pool only inline work can run on this thread.
+        let caller = std::thread::current().id();
+        for n in [0, 1, 12, 13] {
+            let rows: Vec<_> = (0..n).map(|i| [i, 0, 0]).collect();
+            let mut parts = vec![(0, false); rows.len().div_ceil(4)];
+            radix_chunks(&rows, 4, parts.iter_mut(), |i, chunk, part| {
+                assert_eq!(chunk[0][0] as usize, i * 4);
+                *part = (chunk.len(), std::thread::current().id() == caller);
+            });
+            assert_eq!(parts.iter().map(|p| p.0).sum::<usize>(), rows.len());
+            assert_eq!(parts.iter().filter(|p| p.1).count(), usize::from(n != 0));
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn shared_radix_skips_constant_bytes_and_keeps_tail_differences() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let n = 262_145usize;
+            let len = radix_chunk_len(n).unwrap();
+            assert_eq!(n.div_ceil(len), 8);
+            assert!(radix_chunk_len(262_143).is_none());
+
+            REQUIRE_RADIX_HELPER.set(true);
+            for diff in [[0; 3], [0x8000_0000, 0, 1], [0, 0x0100_0100, Id::MAX]] {
+                let mut rows = vec![[Id::MAX; 3]; 1025];
+                // The last chunk has one row. Comparing only to the first
+                // row of each local chunk would miss every differing byte.
+                rows[1024] = diff.map(|x| !x);
+                let masks = varying_bytes(&rows, 256).unwrap();
+                assert_eq!(masks, diff);
+                let mut expected = rows.clone();
+                expected.sort_unstable();
+                let mut scratch = Vec::new();
+                parallel_radix_sort(&mut rows, &mut scratch, &masks, 256);
+                assert_eq!(rows, expected);
+                assert_eq!(scratch.is_empty(), diff == [0; 3]);
+            }
+            REQUIRE_RADIX_HELPER.set(false);
+        });
     }
 
     #[cfg(feature = "parallel")]
@@ -1806,8 +1885,13 @@ mod tests {
                     store
                 })
             };
+            let outside = TripleStore::from_triples(triples.clone());
             let wave = build(&narrow, false, 0);
             let raw = build(&wide, false, sorts);
+            for &perm in BUILT {
+                let rows = raw.perms[perm as usize].as_slice();
+                assert!(rows.is_sorted(), "unsorted {perm:?}");
+            }
             let compressed = build(&wide, true, sorts);
             // Model a second build picked up while this worker is waiting.
             // Even with idle helpers, it must finish without splitting a pass.
@@ -1824,6 +1908,10 @@ mod tests {
                     "{perm:?} retained scratch capacity"
                 );
                 assert!(rows == &expected, "raw {perm:?} differs");
+                assert!(
+                    outside.perms[i].as_slice() == expected,
+                    "outside {perm:?} differs"
+                );
                 assert!(
                     wave.perms[i].as_slice() == expected,
                     "wave {perm:?} differs"
