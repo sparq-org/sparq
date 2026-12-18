@@ -66,6 +66,8 @@ Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numer
   single-hash probe + batch-reserve), `bind_combine` (indexed groups) / `bind_combine_rows`
   (contiguous row slices; appends rows, preserves duplicates and existing output),
   `lftj_recurse` over `Trie` / `TrieIter` (WCOJ), plus `compatible` / `merge_rows` / `any_unbound`.
+  `probe_matches` borrows matching build-row indices from the serial or partitioned
+  tables in build order and returns an empty slice on a miss.
   `probe_gather_indices` is the M4 batch-emission contract (gather indices, materialise once
   per chunk, sq-pntvh.7). Also `join::delta::DeltaTable` — persistent build-side table with
   insertion-order-deterministic enumeration for the OWL-RL Δ⋈full fixpoint (sq-qonbz.1). Each

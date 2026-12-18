@@ -213,8 +213,8 @@ pub const JOIN_PARTS: usize = 64;
 /// [`Key`] (the equi-join projection), mapping to the sorted posting list of matching
 /// build-row indices, backed by [`FxBuildHasher`].
 ///
-/// Using `hashbrown::HashMap` (rather than `std::collections::HashMap`) lets [`probe_emit`]
-/// and [`probe_gather_indices`] call `raw_entry().from_hash` to skip the second internal
+/// Using `hashbrown::HashMap` lets [`probe_matches`] call
+/// `raw_entry().from_hash` to skip the second internal
 /// re-hash on the partitioned probe path — a single [`key_hash`] call derives the radix
 /// partition **and** performs the table lookup. The `FxBuildHasher` keeps the stored hash
 /// identical to the explicit [`key_hash`] computation so the precomputed hash hits the
@@ -320,6 +320,19 @@ pub fn build_partitioned(build: &[Row], keys: &JoinKeys, parts: &[u8]) -> Vec<Jo
         .collect()
 }
 
+/// Borrow matching build-row indices in build order, or an empty slice on
+/// a miss. Supply either one serial table or all [`JOIN_PARTS`] partitions.
+/// The result borrows the tables independently of the probe row.
+#[inline]
+pub fn probe_matches<'a>(prow: &Row, keys: &JoinKeys, tables: &'a [JoinTable]) -> &'a [usize] {
+    let key = keys.right_key(prow);
+    let h = key_hash(&key);
+    probe_table(tables, h)
+        .raw_entry()
+        .from_hash(h, |k| probe_key_eq(k, &key))
+        .map_or(&[], |(_, matches)| matches.as_slice())
+}
+
 /// Emits, for one probe row, every combined output row (its build-side matches
 /// from `tables`, each extended with the probe-only columns). Shared by the serial
 /// and parallel probe paths so they are byte-identical. `tables` is either one
@@ -341,24 +354,16 @@ pub fn probe_emit(
     probe_only: &[usize],
     out: &mut Vec<Row>,
 ) {
-    let key: Key = keys.right_key(prow);
-    // sq-7d3dj.19: hash ONCE — partition selection and raw_entry lookup
-    // share this value; no second internal re-hash on the partitioned probe path.
-    let h = key_hash(&key);
-    let table = probe_table(tables, h);
-    let Some((_, matches)) = table.raw_entry().from_hash(h, |k| probe_key_eq(k, &key)) else {
+    let matches = probe_matches(prow, keys, tables);
+    if matches.is_empty() {
         return;
-    };
+    }
     // Reserve exact match count — one allocation for the entire key group.
     // Batch-emission contract (sq-pntvh M4): materialise after reserve, not per match.
     // sq-7d3dj.19
     out.reserve(matches.len());
     for &bi in matches {
-        let mut combined = build[bi].clone();
-        for &pi in probe_only {
-            combined.push(prow[pi]);
-        }
-        out.push(combined);
+        out.push(merge_rows(&build[bi], prow, &[], probe_only));
     }
 }
 
@@ -366,8 +371,7 @@ pub fn probe_emit(
 /// without materialising any output rows. This is the **M4 batch-emission contract**
 /// (sq-pntvh.7): a morsel pipeline calls this to gather `(build_idx, probe_row)`
 /// index runs, then materialises the combined output once per chunk — no per-match
-/// `Row` clone. The scalar [`probe_emit`] is the row-materialising wrapper over
-/// this primitive.
+/// `Row` clone. Both this function and [`probe_emit`] use [`probe_matches`].
 ///
 /// The join key is hashed ONCE via [`key_hash`]; the hash selects the radix
 /// partition and drives `raw_entry().from_hash` — the partitioned probe path pays
@@ -381,12 +385,7 @@ pub fn probe_gather_indices(
     tables: &[JoinTable],
     build_indices: &mut Vec<usize>,
 ) {
-    let key: Key = keys.right_key(prow);
-    let h = key_hash(&key);
-    let table = probe_table(tables, h);
-    if let Some((_, matches)) = table.raw_entry().from_hash(h, |k| probe_key_eq(k, &key)) {
-        build_indices.extend(matches.iter().copied());
-    }
+    build_indices.extend_from_slice(probe_matches(prow, keys, tables));
 }
 
 /// Serial **hash join** probe: for every probe row, emit its build-side matches.
@@ -1811,6 +1810,39 @@ mod tests {
 
     // sq-7d3dj.19 — DIRECT tests for `probe_gather_indices` (M4 batch-emission
     // contract) and the single-hash optimisation in `probe_emit`.
+
+    #[test]
+    fn probe_matches_borrows_ordered_indices_for_composite_keys() {
+        let build = vec![
+            row(&[1, 2]),
+            row(&[2, 1]),
+            row(&[1, 2]),
+            row(&[1, 3]),
+            row(&[1, 2]),
+        ];
+        let keys = JoinKeys {
+            key_cols: vec![(0, 1), (1, 0)],
+            right_only: vec![],
+        };
+        let parts: Vec<_> = build
+            .iter()
+            .map(|r| (key_hash(&keys.left_key(r)) % JOIN_PARTS as u64) as u8)
+            .collect();
+        for tables in [
+            vec![build_table(&build, &keys)],
+            build_partitioned(&build, &keys, &parts),
+        ] {
+            let matches = probe_matches(&row(&[2, 1]), &keys, &tables);
+            assert_eq!(matches, &[0, 2, 4]);
+            let stored = tables
+                .iter()
+                .find_map(|t| t.get(&keys.left_key(&build[0])))
+                .unwrap();
+            assert_eq!(matches.as_ptr(), stored.as_ptr());
+            assert_eq!(probe_matches(&row(&[1, 2]), &keys, &tables), &[1]);
+            assert!(probe_matches(&row(&[1, 1]), &keys, &tables).is_empty());
+        }
+    }
 
     #[test]
     fn probe_gather_indices_serial_table_finds_matching_build_indices() {
