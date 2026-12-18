@@ -136,6 +136,8 @@ fn materialise_budgeted<T>(rows: &[Row], materialise: impl Fn(&Row) -> T) -> Vec
 /// for the common (dictionary) case, which is the allocator-bound cost of materialising.
 #[inline]
 pub(super) fn write_id_json(graph: &Graph, local: &LocalVocab, id: Id, s: &mut String) {
+    #[cfg(all(test, feature = "parallel"))]
+    parallel_json_tests::CELLS.with(|n| n.set(n.get() + 1));
     if dict::is_inline(id) {
         crate::json::inline_int_json(s, id - dict::INLINE_BASE);
     } else if is_local(id) {
@@ -1006,5 +1008,82 @@ mod materialise_budget_tests {
         });
         assert!(gate.is_ok());
         assert_eq!(done, (0..5000u64).map(|i| i as Id).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod parallel_json_tests {
+    use super::*;
+    use crate::{query_json_stream_with_budget, QueryBudget};
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static CELLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn other_streams_finish_encoding_on_the_pool_while_a_sink_is_busy() {
+        let graph = Graph::load_str(
+            r#"<http://ex/s> <http://ex/p> "line\n\"quote\""@en ."#,
+            "turtle",
+        )
+        .unwrap();
+        // A non-divisible tail, unbound cells on either side of a bound
+        // variable, escaped data, local terms, and a UTF-8 variable name.
+        let values = (0..255).map(|n| format!(" {n}")).collect::<String>();
+        let q = format!(
+            "SELECT ?missing ?é ?x ?y ?last WHERE {{
+                ?s ?p ?é VALUES ?x {{ UNDEF {values} \"local\" }} VALUES ?y {{ 1 {values} UNDEF }}
+            }}"
+        );
+        let result = crate::query(&graph, &q).unwrap();
+        assert_eq!(result.len(), 257 * 257);
+        assert!(result.len() >= PAR_THRESHOLD);
+        let expected = crate::json::to_sparql_json(&result);
+        assert!(crate::query_json(&graph, &q).unwrap() == expected);
+        // An active evaluation capacity keeps serialization sequential.
+        let serial = QueryBudget {
+            strict_numeric_capacity: true,
+            ..QueryBudget::unlimited()
+        };
+        CELLS.set(0);
+        let chunks = crate::query_json_chunks_with_budget(&graph, &q, &serial).unwrap();
+        assert!(chunks.concat() == expected);
+        assert_eq!(CELLS.get(), result.rows.iter().flatten().flatten().count());
+
+        let budget = QueryBudget::unlimited();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let stream = || {
+            let mut body = String::new();
+            CELLS.set(0);
+            query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+                // A worker may help with the initial fan-out. After delivery
+                // starts, neither kind of caller should encode cells inline.
+                if body.is_empty() && rayon::current_thread_index().is_some() {
+                    CELLS.set(0);
+                }
+                body.push_str(&chunk);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            assert!(body == expected, "different solution order or bytes");
+            CELLS.get()
+        };
+
+        // Keep the outer sink on the stack while both kinds of caller run.
+        // Its final callback still holds any stream-lifetime resources.
+        let mut inline = None;
+        query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+            if chunk.ends_with("]}}") {
+                inline = Some((stream(), pool.install(stream)));
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(inline, Some((0, 0)), "inline cells (external, Rayon)");
     }
 }
