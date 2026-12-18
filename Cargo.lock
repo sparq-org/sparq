@@ -6539,6 +6539,7 @@ dependencies = [
  "elliptic-curve",
  "ff",
  "hex",
+ "hmac",
  "oxrdf 0.3.3",
  "oxsdatatypes",
  "oxttl 0.2.3",

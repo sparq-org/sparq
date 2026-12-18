@@ -1961,10 +1961,7 @@ pub(super) fn eval_function(
     })
 }
 
-// ── Compiled comparison / arithmetic helpers (sq-7d3dj.4) ───────────────────────────────
-// Mirrors of `cmp_expr` / `equal_expr` / `arith` for [`CompiledExpr`].
-// All `Var` accesses are pre-resolved column indices; no `b.col(v)` per row.
-// sq-7d3dj.4
+// Compiled comparisons and arithmetic use pre-resolved columns (sq-7d3dj.4).
 
 pub(super) fn cmp_compiled(
     graph: &Graph,
@@ -2028,6 +2025,10 @@ pub(super) fn cmp_compiled(
             None => Value::Error,
         });
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((left, right)) = borrowed_strings(graph, row, a, c) {
+        return Ok(Value::Bool(f(left.cmp(right))));
+    }
     let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
     Ok(relational_value(&x, &y, arith, f))
 }
@@ -2045,12 +2046,9 @@ pub(super) fn operand_single_id(graph: &Graph, row: &[Id], e: &CompiledExpr) -> 
     }
 }
 
-/// (sq-7d3dj.30.11) Evaluates `=` between two STATICALLY NON-LITERAL operands by raw-id
-/// (in)equality. Both operands are IRI/bnode (or absent-const → `NO_ID`); the canonicalising dict
-/// gives each such term one id, so `=` is id equality — result-identical to the general path (which
-/// decides IRI/bnode pairs by `p == q` term identity). An UNBOUND operand (`NO_ID` FROM A COLUMN)
-/// is a type error, exactly as the exact path treats an unbound variable. A constant-IRI operand is
-/// never unbound; its `NO_ID` (IRI absent from the dict) legitimately means "never equal".
+/// For proven non-literals, dictionary identity decides equality (sq-7d3dj.30.11).
+/// A missing column is unbound and causes a type error. An absent IRI constant
+/// is still bound and differs from every bound stored term.
 #[cfg(feature = "id-filter-fastpath")]
 #[inline]
 pub(super) fn equal_idfast(graph: &Graph, row: &[Id], a: &IdOperand, c: &IdOperand) -> Value {
@@ -2082,14 +2080,10 @@ pub(super) fn equal_compiled(
         let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
         return Ok(values_equal(&x, &y).map(Value::Bool).unwrap_or(Value::Error));
     }
-    // (sq-7d3dj.30.11) Fast path (b): EQUAL ids of ANY kind are the SAME term (the
-    // canonicalising dict gives each term one id), so `=` is `true` — mirroring the `p == q`
-    // sameTerm short-circuit `values_equal` takes today, which is safe even for ill-typed
-    // literals (sameTerm returns a boolean, never a type error). Requires both operands to be
-    // single-id terms and BOTH bound (an unbound `NO_ID` column would be a type error, not
-    // equal). UNEQUAL ids fall through to the exact path unchanged — crucially, unequal ids of
-    // value-equal literals (`"1"^^integer` = `"1.0"^^decimal`, sq-lr2ii) must NOT be decided here.
-    // An active temporal year range must still see both operands, so it takes the exact path.
+    // Equal bound IDs pass value equality unless the literal is NaN.
+    // Unequal IDs still need value comparison (e.g. integer vs decimal).
+    // Temporal bounds require checking both operands even for identical IDs.
+    // sq-7d3dj.30.11
     #[cfg(feature = "id-filter-fastpath")]
     if !budget::temporal_capacity_active() {
         if let (Some(ida), Some(idc)) = (operand_single_id(graph, row, a), operand_single_id(graph, row, c)) {
@@ -2140,6 +2134,10 @@ pub(super) fn equal_compiled(
             None => Value::Error,
         });
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(eq) = borrowed_equality(graph, row, a, c) {
+        return Ok(Value::Bool(eq));
+    }
     let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
     Ok(match values_equal(&x, &y) {
         Some(eq) => Value::Bool(eq),
@@ -2174,6 +2172,8 @@ pub(super) fn eval_compiled(
     e: &CompiledExpr,
 ) -> Result<Value, String> {
     use CompiledExpr::*;
+    #[cfg(test)]
+    compiled_expr_tests::record_operand(e);
     match e {
         Var(col) => match col {
             Some(c) if row[*c] != NO_ID => checked_term_value(term_of(graph, local, row[*c]).unwrap()),
@@ -3053,4 +3053,52 @@ pub(super) fn value_to_id_readonly(graph: &Graph, local: &LocalVocab, v: &Value)
         return Ok(id);
     }
     Err(term)
+}
+
+/// Only the dictionary range can be decoded as borrowed record parts.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored_operand(row: &[Id], expr: &CompiledExpr) -> Option<Id> {
+    let CompiledExpr::Var(Some(col)) = expr else {
+        return None;
+    };
+    let id = row[*col];
+    (id != NO_ID && !dict::is_inline(id) && !is_local(id)).then_some(id)
+}
+
+/// Plain strings have the same lexical comparison in equality and ordering.
+/// Other literal families need the typed evaluator, including language tags.
+#[cfg(not(target_arch = "wasm32"))]
+fn borrowed_strings<'a>(
+    graph: &'a Graph,
+    row: &[Id],
+    a: &'a CompiledExpr,
+    c: &'a CompiledExpr,
+) -> Option<(&'a str, &'a str)> {
+    let text = |expr: &'a CompiledExpr| match expr {
+        CompiledExpr::Literal(l, _) if l.datatype() == xsd::STRING => Some(l.value()),
+        _ => graph.dict().plain_string_value(stored_operand(row, expr)?),
+    };
+    Some((text(a)?, text(c)?))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn borrowed_equality(
+    graph: &Graph,
+    row: &[Id],
+    a: &CompiledExpr,
+    c: &CompiledExpr,
+) -> Option<bool> {
+    use CompiledExpr::NamedNode;
+
+    match (a, c) {
+        (NamedNode(iri), expr) | (expr, NamedNode(iri)) => {
+            // Compare both pieces without allocating a joined IRI.
+            let id = stored_operand(row, expr)?;
+            let dict::TermParts::Iri { prefix, suffix } = graph.dict().term_parts(id) else {
+                return None;
+            };
+            Some(iri.as_str().strip_prefix(prefix) == Some(suffix))
+        }
+        _ => borrowed_strings(graph, row, a, c).map(|(left, right)| left == right),
+    }
 }

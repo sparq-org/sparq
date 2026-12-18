@@ -2870,6 +2870,7 @@ dependencies = [
  "bls12_381_plus",
  "elliptic-curve",
  "ff",
+ "hmac",
  "oxrdf 0.3.3",
  "oxsdatatypes",
  "oxttl 0.2.3",

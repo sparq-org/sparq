@@ -61,12 +61,12 @@
 #spec-head()
 
 #intro-section("abstract", "Abstract")[
-  The method `urn:sparq:vcq:method:risc0-authenticated-rdf:v5` #cite("ZKSPARQL-ANSWERS") proves exact SELECT, ASK and CONSTRUCT answers. A fixed program in a zero-knowledge virtual machine (zkVM) recomputes issuer messages from the holder's credentials, builds the dataset and evaluates the verifier's query. The verifier receives the result, credential commitment and proof. Revealed mode adds each signed message and issuer signature for service verification. The entry selects the receipt kind, in-proof hash and credential suite (`eddsa-rdfc-2022`, `ecdsa-rdfc-2019` with P-256 or `eddsa-sha256-merkle-2026`).
+  The method `urn:sparq:vcq:method:risc0-authenticated-rdf:v5` #cite("ZKSPARQL-ANSWERS") proves exact SELECT, ASK and CONSTRUCT answers for its registered suites. A fixed program in a zero-knowledge virtual machine (zkVM) recomputes issuer messages from the holder's credentials, builds the dataset and evaluates the verifier's query. The verifier receives the result, credential commitment and proof. Revealed mode adds each signed message and issuer signature for service verification. The entry selects the receipt kind, in-proof hash and a suite from Table~4.
 ]
 
 #sotd()
 
-This research prototype has had no external security audit. It targets sparq `93c687c` and RISC Zero zkVM 3.0.6 #cite("RISC0-ZKVM"). Differences in guest behaviour preclude approval of any build from that revision. The repository lacks a proof object for its program. #cite("ZKSPARQL-IMPL") tracks tasks and publication of @sec-zkvm-vectors.
+This unaudited research prototype uses RISC Zero zkVM 3.0.6 #cite("RISC0-ZKVM"). Table~3 compares the draft with seven suites in sparq `4b18f3d58`. Guest differences still preclude approval. #cite("ZKSPARQL-IMPL") records implementation gaps and publication of @sec-zkvm-vectors.
 
 = Introduction <sec-zkvm-intro>
 
@@ -80,7 +80,7 @@ The main specification #hcite("ZKSPARQL-ANSWERS") #msec("sec-terminology") suppl
 `dcterms:` denotes `http://purl.org/dc/terms/` and `t:` denotes `urn:sparq:result-table:v3:`.
 #cite("ZK-MERKLE-CRYPTOSUITE") (MRK) defines leaf, Merkle root and tree salt.
 #cite("ZK-TERM-ENCODINGS") (ENC) defines comparison key and key profile.
-#cite("RDF-CANON") defines canonical N-Quads and the canonicalization algorithm RDFC-1.0. The RDFC suites are suites 0 and 2 in Table~4. Suite 1 is the Merkle suite.
+#cite("RDF-CANON") defines canonical N-Quads and the canonicalization algorithm RDFC-1.0. The registered RDFC suites are suites 0 and 2 in Table~4. Suite 1 is the Merkle suite.
 
 P, V and G denote the classes in @sec-zkvm-conformance. Verify denotes the method operation. The holder service and verifier service correspond to H and V respectively in the main specification.
 
@@ -207,7 +207,7 @@ Compute the #dfn[certainly bound variables] by pattern. Replace the set with ∅
 
 Integer and decimal division return exact `xsd:decimal` through 18 fractional digits, otherwise rounded half up to 18 #cite("XPATH-FUNCTIONS-31"). The #dfn[unscaled integer] of a decimal v is $v dot 10^s$ for the least nonnegative integer s that makes the product integral. For quotients use the rounded value. #rref("ZKVM-7") cases 3, 4 and 9 govern other finite overflow. XPath governs infinite operands.
 
-#rid("ZKVM-5") `ResultKind(request, entry, mode)` MUST return _exact answer_ if the product implements the entry configuration with the request’s policy form, query form and the supplied mode. Otherwise it MUST return an error. Check Result (#msec("sec-alg-result")) maps this error to `SIGNATURE_MODE_ERROR`.
+#rid("ZKVM-5") For a Table~4 suite, `ResultKind(request, entry, mode)` MUST return _exact answer_ if the product implements the entry configuration with the request’s policy form, query form and supplied mode. Otherwise it MUST return an error. Check Result (#msec("sec-alg-result")) maps this error to `SIGNATURE_MODE_ERROR`.
 
 #rid("ZKVM-6") The answer MUST follow #msec("sec-answers") on the input dataset. Among #mreq("VCQ-ANS-4") choices (including `SAMPLE` and `LIMIT` without `ORDER BY`), P MUST use the result of the entry’s approved guest on the input Evaluate forms from the request, entry, mode, ordered credentials C and salt. P MUST present the G12 canonical form (@sec-zkvm-relation). Ordered SELECT results MUST follow a canonical row order (#msec("sec-canonical-result")).
 
@@ -233,7 +233,13 @@ Numeric comparisons use #cite("SPARQL12-QUERY") § 17.3 promotion and XPath arit
 
 == Credential suites, issuer policy and signature modes <sec-zkvm-suites>
 
-Table~3 follows #mreq("VCQ-MTH-8"), #msec("sec-profile-registry") and MRK. Codes in Tables 3–4 combine policy (L for listed keys, O for open issuers) and mode (H for hidden, R for revealed). Low, Protocol and Adapter name the Table~14 entry points in sparq `93c687c`. Native tests run outside the zkVM. Executor tests run compiled guests through journal publication #cite("ZKSPARQL-IMPL"). The P-256 adapter test confirms that the zkVM and full-disclosure commitments match #cite("ZKSPARQL-DISCLOSURE") (#link("../zksparql-disclosure-methods/#sec-disc-vectors")[Test vectors]). No row had a published vector on 16 December 2026. Read policy and mode together, and entry point and sparq support together, line by line. Dashes mean none. Letters identify missing constructions.
+Table~3 follows #mreq("VCQ-MTH-8"), #msec("sec-profile-registry") and MRK. Tables 3–4 pair policy (L listed keys, O open issuers) with mode (H hidden, R revealed). The first four columns of Table~3 describe the draft. The other columns are informative at `4b18f3d58`. Low denotes the low-level host, Protocol the protocol host and Adapter the runner-backed Answers adapter (Table~14). Read paired entries and modes in order. Dashes mean none. The last column refers to the gap descriptions below.
+
+ECDSA means Elliptic Curve Digital Signature Algorithm #cite("VC-DI-ECDSA"). JCS means JSON Canonicalization Scheme. The envelope formats use JSON Web Signature (JWS) or CBOR Object Signing and Encryption (COSE), where CBOR means Concise Binary Object Representation. Under #msec("sec-key-conversion"), `EdDSA` uses Ed25519, `ES256` uses ECDSA with P-256 and SHA-256, and `ES384` uses ECDSA with P-384 and SHA-384.
+
+#note[Native tests run outside the zkVM. Executor tests run compiled guests through journal publication #cite("ZKSPARQL-IMPL"). The #link("../zksparql-disclosure-methods/#sec-disc-vectors")[P-256 commitment comparison] uses full disclosure and native development replay (`ZkVm::development()`) #cite("ZKSPARQL-DISCLOSURE").
+
+For `ecdsa-sd-2023` and baseline `bbs-2023`, private evaluation checks the issuer’s original proof (the base proof, #mreq("VCQ-ISS-1")). Native development replay uses disclosed mode and verifies derived views. Table~3 lists the private paths separately from the `vcq:DataIntegritySd` profile for derived views.]
 
 *Table 3. Compatibility and missing constructions*
 
@@ -242,14 +248,18 @@ Table~3 follows #mreq("VCQ-MTH-8"), #msec("sec-profile-registry") and MRK. Codes
 #table(columns:(2.7fr,auto,auto,auto,auto,auto,1.2fr,auto,auto),inset:2pt,
   table.header([Profile and identifier],[Specified],[Policy],[Mode],[Entry point],[In sparq],[Tests],[Vector],[Gap]),
   [`vcq:DataIntegrityRdfc` `eddsa-rdfc-2022`],[Yes],[L \ O],[H, R \ R],[Low \ Protocol \ Adapter],[LH LR OR \ LH \ LH],[Native, executor],[—],[—],
-  [`vcq:DataIntegrityRdfc` `ecdsa-rdfc-2019` P-256],[Yes],[L],[H],[Low \ Adapter],[LH \ LH],[Native, executor, adapter (Commit)],[—],[—],
+  [`vcq:DataIntegrityRdfc` `ecdsa-rdfc-2019` P-256],[Yes],[L],[H],[Low \ Adapter],[LH LR OR \ LH],[Native, executor, native development replay],[—],[—],
+  [Local RDFC `mldsa44-rdfc-2024`],[—],[—],[—],[Low \ Protocol \ Adapter],[LH LR OR \ LH \ LH],[Native, executor],[—],[L1],
   [`vcq:DataIntegrityRdfc` `ecdsa-rdfc-2019` P-384],[—],[—],[—],[—],[—],[—],[—],[A],
   [`vcq:DataIntegrityJcs` `eddsa-jcs-2022`],[—],[—],[—],[—],[—],[—],[—],[B],
-  [`vcq:DataIntegritySd` `ecdsa-sd-2023`],[—],[—],[—],[—],[—],[—],[—],[C],
-  [`vcq:DataIntegritySd` `bbs-2023`],[—],[—],[—],[—],[—],[—],[—],[C],
+  [`vcq:DataIntegritySd` derived `ecdsa-sd-2023`],[—],[—],[—],[—],[—],[—],[—],[C],
+  [`vcq:DataIntegritySd` derived `bbs-2023` baseline],[—],[—],[—],[—],[—],[—],[—],[C],
+  [Local `ecdsa-sd-2023` base proof],[—],[—],[—],[Low \ Adapter],[LH \ LH],[Native, executor],[—],[L2],
+  [Local `bbs-2023` baseline base proof],[—],[—],[—],[Low \ Adapter],[LH \ LH],[Native, executor],[—],[L3],
   [`vcq:JoseCose` `EdDSA`],[—],[—],[—],[—],[—],[—],[—],[D],
   [`vcq:JoseCose` `ES256`],[—],[—],[—],[—],[—],[—],[—],[D],
   [`vcq:JoseCose` `ES384`],[—],[—],[—],[—],[—],[—],[—],[D],
+  [Local `vc+jwt` `ES256`],[—],[—],[—],[Low \ Adapter],[LH \ LH],[Native, executor],[—],[L4],
   [`vcq:MerkleRoot` `eddsa-sha256-merkle-2026`],[Yes],[L \ O],[H, R \ R],[Low \ Adapter],[LH LR OR \ LH],[Native],[—],[—],
   [`vcq:MerkleRoot` `eddsa-sha256-merkle-salted-2026`],[—],[—],[—],[—],[—],[—],[—],[E],
   [`vcq:MerkleRoot` `schnorr-poseidon2-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[F],
@@ -262,14 +272,17 @@ Table~3 follows #mreq("VCQ-MTH-8"), #msec("sec-profile-registry") and MRK. Codes
 )
 ]
 
-ECDSA means Elliptic Curve Digital Signature Algorithm #cite("VC-DI-ECDSA"). JCS means JSON Canonicalization Scheme and JWS means JSON Web Signature. COSE means CBOR Object Signing and Encryption, where CBOR means Concise Binary Object Representation.
+The draft accepts whole credentials and returns exact answers (#rref("ZKVM-5")). The #context link(if target() == "html" { "#sec-zkvm-suite-registry" } else { <sec-zkvm-suite-registry> })[Table~4 registration rules] apply to each proposed suite. Extending the guest relation (#rref("ZKVM-24")) to new proof formats or contained results would require a new method IRI.
 
 #table(columns:(auto,1fr),
-  table.header([Gap],[Missing construction]),
+  table.header([Gap],[Draft coverage and local extensions]),
+  [L1],[Local ML-DSA-44 RDFC gives exact answers. It needs a whole-credential issuance profile, a Table~4 row and a Table~11 encoding for its 2420-byte hidden signature. The guest would check the proof length (G3) and verify the ML-DSA-44 signature (G6).],
+  [L2, L3],[Local ECDSA selective disclosure (ECDSA SD, L2) has evidence for contained positive ASK answered `true`. Baseline BBS (L3) gives exact answers. Each needs an issuance profile for its base proof, a Table~4 row defining coverage and identity, a bounded variable-length proof encoding in Table~11 and guest checks of that length and the suite’s base proof (G3 and G6). L2 also needs a contained-result rule.],
+  [L4],[The local compact `vc+jwt` path verifies the ES256 signature over the original JWS signing input and converts the JSON-LD payload with a fixed context. It gives exact answers. Gap D applies to registration.],
   [A],[P-384 needs a distinct suite name and guest verification of ECDSA P-384 with SHA-384.],
   [B],[The issuer signs two JCS hashes. The guest would parse the JSON and convert it to RDF with fixed contexts.],
-  [C],[Each derived proof authenticates a view. Both suites need a contained-result relation and guest verification of the derived proof.],
-  [D],[The guest would verify the JWS signing input or COSE signature structure over JSON, parse the payload and convert it to RDF with fixed contexts. `EdDSA` uses Ed25519. `ES256` and `ES384` use ECDSA with P-256 and SHA-256 or P-384 and SHA-384 respectively.],
+  [C],[Both suites need Table~4 rows for view inputs, derived-proof encodings and guest verification of each derived proof under #msec("sec-profile-sd"). The guest would evaluate the verified quads under a contained-result relation (#mreq("VCQ-ANS-2"), #mreq("VCQ-ANS-3")).],
+  [D],[The registered guest reads RDF quads. Each algorithm needs separate Table~4 registrations for `application/vc+jwt` and `application/vc+cose` defining the key, input encoding, signature and identity rules. The guest would verify the JWS signing input or COSE signature structure, parse the authenticated JSON payload and convert it to RDF under fixed contexts (#msec("sec-profile-jose")).],
   [E],[The guest would rebuild leaves with HMAC-SHA-256 salts derived from the tree salt (#mrk("MRK-16")).],
   [F],[The guest needs Poseidon2 hashing and Schnorr verification over Baby Jubjub (#sig("SIG-1"), #cite("ZK-SIGNATURE-ALGORITHMS")).],
   [G],[The guest needs Poseidon2 hashing and verification of stateful signatures over Poseidon2 (#ssec("sec-sig-hbs")).],
@@ -285,15 +298,15 @@ Every credential in a presentation uses the suite selected by the entry (#rref("
 
 *Table 4. Registered suites (#rref("ZKVM-8"), #rref("ZKVM-19"), #rref("ZKVM-24"))*
 
-Key bytes follow the two-byte Multikey header (#msec("sec-key-conversion")). In revealed mode, the service runs Check Revealed Signature Records (#msec("sec-alg-records")).
+Key bytes follow the two-byte Multikey header (#msec("sec-key-conversion")). In revealed mode, the service runs Check Revealed Signature Records (#msec("sec-alg-records")). The last column is informative and gives the low-level host modes.
 
 #[
 #set text(size:8pt)
-#table(columns:(auto,1.4fr,1.4fr,1fr,1fr,auto),inset:3pt,
-  table.header([No.],[Name],[Profile],[Key bytes],[Hidden-mode signature rule],[Modes]),
-  [0],[`eddsa-rdfc-2022`],[`vcq:DataIntegrityRdfc`],[Ed25519 32],[#rref("ZKVM-29")],[LH LR OR],
-  [1],[`eddsa-sha256-merkle-2026`],[`vcq:MerkleRoot`],[Ed25519 32],[#rref("ZKVM-29")],[LH LR OR],
-  [2],[`ecdsa-rdfc-2019`],[`vcq:DataIntegrityRdfc`],[Compressed P-256 point 33],[#enc("ENC-14")],[LH],
+#table(columns:(auto,1.4fr,1.4fr,1fr,1fr,auto,auto),inset:3pt,
+  table.header([No.],[Name],[Profile],[Key bytes],[Hidden signature rule],[Registered],[Low]),
+  [0],[`eddsa-rdfc-2022`],[`vcq:DataIntegrityRdfc`],[Ed25519 32],[#rref("ZKVM-29")],[LH LR OR],[LH LR OR],
+  [1],[`eddsa-sha256-merkle-2026`],[`vcq:MerkleRoot`],[Ed25519 32],[#rref("ZKVM-29")],[LH LR OR],[LH LR OR],
+  [2],[`ecdsa-rdfc-2019`],[`vcq:DataIntegrityRdfc`],[Compressed P-256 point 33],[#enc("ENC-14")],[LH],[LH LR OR],
 )
 ]
 
@@ -894,7 +907,7 @@ Table~13 uses SHA-256, the Table~4 suite numbers and the adversaries in #msec("s
 #table(columns:(auto,1fr,auto,1fr),
   [a,b],[SA6 for succinct receipts],[c],[No B2 argument covers succinct receipts.],
   [d],[EUF-CMA, SA2 for revealed suite 0],[e],[DL-Ed25519, DL-P256],
-  [f],[m contains the unsalted d.],[g, h],[SA4 governs g. Suite 2 lacks revealed mode.],
+  [f],[m contains the unsalted d.],[g, h],[SA4 governs g. The registered suite 2 assessment excludes the host’s revealed extension, which exposes d as in f.],
   [i,j],[SA1, B3, CR-SHA256],[k,l],[SA4, RF-SHA256],
   [m,u],[Every configuration is linkable under #mreq("VCQ-MTH-11").],[n],[SA5],
   [o],[SA1, SA6, SA8],[p],[Issuer authenticity fails.],
@@ -996,14 +1009,14 @@ This section is non-normative.
 
 This section is non-normative.
 
-#cite("ZKSPARQL-IMPL") records capabilities and code status for the Table~3 snapshot.
+#cite("ZKSPARQL-IMPL") details the Table~3 tests. Executor cases including P-256, ML-DSA-44, ES256 and the ECDSA SD and BBS base proofs end at the journal. Receipt generation and image approval remain separate.
 
-*Table 14. Entry points at `93c687c`*
+*Table 14. Entry points at `4b18f3d58`*
 
 #table(columns:(auto,1fr),
-  [Low-level host],[`zk/sparql-evaluator/host`],
-  [Protocol host],[`zk/sparql-evaluator/host/src/vcq_authenticated.rs`],
-  [Answers adapter],[`proof-methods/answers`],
+  [Low-level host],[`zk/sparql-evaluator/host` supports seven suites in hidden mode. In revealed mode it checks detached signatures against journal messages for Ed25519 RDFC and Merkle, P-256 RDFC and ML-DSA-44 RDFC.],
+  [Protocol host],[`host/src/vcq_authenticated.rs` admits only hidden `eddsa-rdfc-2022` and `mldsa44-rdfc-2024` with listed keys.],
+  [Answers adapter],[With a runner, `proof-methods/answers` offers all seven suites in hidden mode with listed keys. It accepts default-graph SELECT and ASK subject to the Table~3 result restriction. Disclosed development replay uses a separate IRI.],
 )
 
 = Appendix C: Requirement index <sec-zkvm-req-index>

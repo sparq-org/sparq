@@ -563,8 +563,8 @@ It MUST NOT substitute a boolean or an error for a case. Only evaluation cases e
 
 Table 5 follows #msec("sec-profile-registry") and #mreq("VCQ-MTH-8").
 E and V codes refer to Tables 13 and 11 respectively. Implementations and tests use repository formats at the commits
-in #cite("ZKSPARQL-IMPL"). Pending marks work under review that neither this
-specification nor the code yet establishes. A dash marks an unsupported combination.
+in #cite("ZKSPARQL-IMPL"). Pending identifies code outside main at the
+16 December 2026 snapshot. A dash marks an unsupported combination.
 
 *Table 5. Compatibility and repository coverage* (Table 1 row 8d lists the supported checks.)
 
@@ -574,7 +574,7 @@ specification nor the code yet establishes. A dash marks an unsupported combinat
     columns: (1.2fr, 1.65fr, 1fr, 0.8fr, 1fr, 0.9fr, 1.5fr, 0.95fr, auto),
     inset: 2pt,
     table.header([*Profile*], [*Identifier*], [*Specified*], [*Policy forms*], [*Modes*], [*Entry points*], [*Implemented*], [*Vector*], [*Note*]),
-    [#bid("vcq:MerkleRoot")], [#bid("schnorr-poseidon2-merkle-2026")], [Yes (K1, K2, K2P)], [T, L, O], [Hidden or revealed (O revealed only)], [E1, E3, E4, E5], [Yes], [V1, V4, V5], [—],
+    [#bid("vcq:MerkleRoot")], [#bid("schnorr-poseidon2-merkle-2026")], [Yes (K1, K2, K2P)], [T, L, O], [Hidden or revealed (O revealed only)], [E1, E3, E4, E5], [Suite in K1 and K2. For K2P see #link("../zksparql-implementation-report/#impl-circ-status")[E3 in the report].], [V1, V4, V5, V12], [—],
     [#bid("vcq:MerkleRoot")], [#bid("schnorr-poseidon2-merkle-pos-2026")], [No], [—], [—], [—], [Pending `966c30a83`], [None], [1],
     [#bid("vcq:MerkleRoot")], [#bid("eddsa-sha256-merkle-2026")], [No], [—], [—], [—], [No], [None], [2],
     [#bid("vcq:MerkleRoot")], [#bid("eddsa-sha256-merkle-salted-2026")], [No], [—], [—], [—], [No], [None], [2],
@@ -675,14 +675,28 @@ a canonical blank node label or a literal's lexical form. Every profile allows
 to its canonical plan bytes. For a fixed release, B and D, equal bytes MUST give
 the same circuit. The bytes MUST encode the following plan data.
 
-- The plan specifies node wiring, variables, row capacities and the release function (@sec-circ-post).
-- The bytes specify each parameter’s kind and each expression constant’s class
-  (IRI or blank node, numeric, date, date-time, boolean, string or other literal).
+- The bytes specify the format version, generation mode, query form, result
+  node and release function (@sec-circ-post). For each node in order they give
+  the operator, inputs, variables, row order and capacity.
+- The bytes give each parameter’s kind and positions but omit its value.
+  Only constants encoded as term expressions carry a class (IRI or blank node,
+  `xsd:integer` or `xsd:decimal`, `xsd:date`, `xsd:dateTime`, `xsd:boolean`,
+  `xsd:string` or other literal). Arithmetic operands and members of padded
+  membership lists (including constant `IN` lists) carry no class.
 - The capacities cover credentials, quads, rows, quads per slot and bytes per
-  profile position. K3 also includes `documentBytes` and `configBytes`.
-- The bytes include `envelopeFeatures` and the identifiers of S and H.
+  profile position. For uniform row capacities a flag marks any difference
+  from `bounds.rowsPerTable`.
+- The bytes include the maximum issuer tree depth, `envelopeFeatures` and,
+  for status checks, the number of status slots per credential.
+- K3 includes `ecdsa-rdfc-2019`, `documentBytes` and `configBytes`. K4 includes
+  the post-quantum suite name `lms-poseidon2-merkle-2026`. The bytes omit
+  the identifiers of Schnorr-Merkle, H and B.
+- For D the bytes include `poseidon2-commitment` for Poseidon2-BN254 and
+  no tag for SHA-256.
 
-The configuration selects B and D separately from the plan bytes.
+The configuration selects B and D and binds S and H to the circuit and
+verification key even when the bytes omit their identifiers (#rref("CIRC-8"),
+#rref("CIRC-28")).
 
 #rid("CIRC-20") For the same query, parameters and checks the release MUST
 produce the same plan interface (the output of @sec-circ-compile), canonical
@@ -1617,23 +1631,23 @@ is the sparq SPARQL engine.
 #table(
   columns: (auto, 1.3fr, 3fr),
   table.header([*Test*], [*Operation*], [*Cases*]),
-  [V1], [K1 Prove/Verify], [Hidden L, reconstructed inputs, changed commitment rejected],
+  [V1], [K1 Prove/Verify], [Hidden L, reconstructed inputs, expected rejection of a commitment mismatch],
   [V2], [Encode Statement host], [Issuer and snapshot roots, request times],
   [V3], [Canonical set root], [Set roots],
   [V4], [K1 Prove/Verify], [Revealed],
-  [V5], [K1 Prove/Verify], [T/O proofs, incomplete issuer sets refused],
+  [V5], [K1 Prove/Verify], [T/O proofs, expected refusal for incomplete issuer sets],
   [V6], [DecodeTrustList], [Bytes and digest],
   [V7], [Compile Plan], [Example pairs, hashes and programs],
-  [V8], [Encode Statement C1], [Host layout and fold before item 10, Noir fixed ASK prefix],
-  [V9], [K1 Prove/Verify], [Engine comparison except `slice`, altered result rejected],
+  [V8], [Encode Statement C1], [Host layout and binding fold, fixed ASK prefix in Noir],
+  [V9], [K1 Prove/Verify], [Engine comparison except `slice`, expected rejection of an incorrect result],
   [V10], [K1 C4,C6,C7,C9,C11], [Opening fixture, revealed C7 control, checks and admission gadgets],
   [V11], [K1 C10], [Fragment acceptance and refusal, differential operator execution],
   [V12], [K2,K2P,K1], [K2 C4,C5,C8–C11, K1 C5, K2P hidden C5 and C8–C10 components],
   [V13], [—], [Withdrawn],
   [V14], [EstablishKey catalogue], [SHA-256 program and key pins],
   [V15], [Solution order], [Implementation and engine sequences],
-  [V16], [K4 relation, Prove/Verify], [Tests cover one request each for K4 and unregistered ML-DSA-44 Poseidon2, reversed C7 paths only for ML-DSA and #sig("SIG-3") fixtures. Six programs also run a repository-only holder check outside K4 (#rref("CIRC-46")).],
-  [V17], [K3 `S.Open`, `S.SigVerify`, relation], [#cite("VC-DI-ECDSA") credential program, request with unzoned creation time],
+  [V16], [K4 relation, Prove/Verify], [#sig("SIG-3") fixtures and one request per suite for K4 and unregistered ML-DSA-44 Poseidon2. Six queries per suite include a local holder check outside #rref("CIRC-46"). The separate C7 control covers ML-DSA-44.],
+  [V17], [K3 `S.Open`, `S.SigVerify`, relation], [#cite("VC-DI-ECDSA") credential program. The opt-in test expects ASK `true` for two zoned times in both modes and prover refusal for an unzoned time or invalid leap day.],
 )
 
 *Table 12. Conformance vector plan*
@@ -1653,8 +1667,8 @@ is the sparq SPARQL engine.
 
 This section is non-normative.
 
-The code falls short of full draft conformance. The sparq project tracks gaps
-by requirement identifier. #cite("ZKSPARQL-IMPL") lists capabilities per entry point.
+The #link("../zksparql-implementation-report/#impl-circ-status")[implementation report]
+gives coverage and conformance evidence for each entry point in Table 13.
 
 *Table 13. Entry points*
 
@@ -1663,7 +1677,7 @@ by requirement identifier. #cite("ZKSPARQL-IMPL") lists capabilities per entry p
   table.header([*Code*], [*Implementation*], [*Path*]),
   [E1], [Rust K1], [`crates/sparq-zk-query`],
   [E2], [Rust K3], [`crates/sparq-zk-query`],
-  [E3], [Rust K2], [`crates/sparq-zk-acir`],
+  [E3], [Rust direct ACIR], [`crates/sparq-zk-acir`],
   [E4], [Answers adapter K1 and K3], [`proof-methods/answers`],
   [E5], [Node with plan catalogue], [`js/zk-query`],
   [E6], [Rust K4], [`crates/sparq-zk-query`],

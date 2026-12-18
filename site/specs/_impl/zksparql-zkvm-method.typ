@@ -29,21 +29,19 @@ operation.
 
 - *Direct calls of `Prove`.*
   - `SELECT ?x WHERE { ?x <urn:p> "v" }` over two blank-node subjects with
-    `canonHashCalls` 1, with its result supplied as `x.result`: refusal at step 2.
-  - The same query with `LIMIT 2` over two IRI subjects and two blank-node subjects with
-    `canonHashCalls` 1, whose approved guest keeps the IRIs, with the pair of blank nodes
-    supplied as `x.result`: failure at step 3, `PROOF_CREATION_ERROR`.
-  - `SELECT ?x ?y WHERE { ?x <urn:p> ?y } LIMIT 2` over two matches of IRIs alone and the
-    matches $(a, a)$ and $(a, b)$ for distinct blank nodes $a$ and $b$, with `canonQuads` 7
-    and ample other limits, whose approved guest keeps the IRIs, with the blank-node slice
-    supplied as `x.result`: failure at step 3, `PROOF_CREATION_ERROR`, in each of its two
-    row orders.
-  - `ASK { ?s ?p ?o }` over one credential with the canonical result of `false` supplied
-    as `x.result`: failure at step 3.
-  - `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> } }` with `limits.resultRows` 1 and two
-    copies of `<urn:ex:a>` supplied as `x.result`, which no evaluation gives: failure at
-    step 3.
-  - The following query, with ample limits.
+    `canonHashCalls` 1 covers refusal at step 2. The `LIMIT 2` case over two
+    IRI subjects and two blank-node subjects covers step 3 result checks at
+    the same limit.
+  - `SELECT ?x ?y WHERE { ?x <urn:p> ?y } LIMIT 2` covers both row orders
+    with `canonQuads` 7. The matches are two IRI pairs and $(a, a)$ and $(a, b)$
+    for distinct blank nodes $a$ and $b$. In both `LIMIT` cases the approved
+    guest selects the IRIs. Expect `PROOF_CREATION_ERROR` for inconsistent
+    results at step 3.
+  - `ASK { ?s ?p ?o }` over one credential and
+    `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> } }` with `limits.resultRows` 1
+    cover the Boolean and row multiplicity checks. Expect failure at step 3
+    for incorrect results.
+  - The following query covers date comparison with ample limits.
     ```sparql
     PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
     SELECT (IF(?d = "2025-01-01Z"^^xsd:date, <urn:ex:a>, <urn:ex:b>) AS ?x)
@@ -53,13 +51,12 @@ operation.
         } LIMIT 1 }
     }
     ```
-    Where the approved guest keeps January 2, it compares two dates with timezones and
-    returns `<urn:ex:b>` normally, so a supplied `<urn:ex:a>` fails at step 3,
-    `PROOF_CREATION_ERROR`. Where it keeps January 1, the comparison meets case 6 of
-    #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7] and the guest ends abnormally, so
-    with `<urn:ex:c>` supplied `Prove` refuses at step 2, `RESULT_NOT_PROVABLE_ERROR`,
-    before any comparison with the supplied result.
-  - The following query, with ample limits, over a credential graph whose only triples
+    Where the approved guest keeps January 2, it compares two zoned dates and
+    returns `<urn:ex:b>`. A result mismatch gives `PROOF_CREATION_ERROR` at
+    step 3. Where it keeps January 1, case 6 of
+    #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7] applies. Expect refusal
+    at step 2 with `RESULT_NOT_PROVABLE_ERROR` before result comparison.
+  - The next query runs with ample limits over a credential graph whose only triples
     with the predicate `<urn:ex:p>` are `_:a <urn:ex:p> _:a .` and `_:a <urn:ex:p> _:b .`
     for distinct blank nodes, where the approved guest keeps January 2.
     ```sparql
@@ -72,39 +69,23 @@ operation.
       FILTER (?d = "2025-01-01Z"^^xsd:date)
     }
     ```
-    The approved guest compares two dates with timezones, keeps no solution and ends
-    normally. The two solutions would follow from keeping January 1, which meets case 6 of
-    #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7]. Supplied as `x.result` with the
-    bindings of `?x` and `?y` in the order `(b0, b0), (b0, b1)`, whose round trip returns
-    other bytes: failure at step 3, at the normal-form test, `PROOF_CREATION_ERROR`.
-    Supplied in the order `(b0, b1), (b0, b0)`, whose result member differs from that of
-    the journal: failure at step 3, `PROOF_CREATION_ERROR`.
-- *`Verify`.*
-  - A direct call with the receipt of a revealed-mode presentation over one credential
-    whose record has `credentialIndex` 1 in place of 0: failure at step 3.
-  - A call with the statement of one request and a second request that differs from it in
-    the challenge alone: failure at step 3.
+    The approved guest compares two zoned dates and returns no solutions.
+    The January 1 choice falls under case 6. The negative cases cover both row
+    orders, normal form and journal agreement. Expect `PROOF_CREATION_ERROR`
+    at step 3 for either a normal-form failure or a journal mismatch.
+- *`Verify`.* Expect rejection at step 3 for invalid revealed record indices
+  and request mismatches.
 - *Build Input Dataset and `Order`.*
-  - A credential whose `created` value has a fraction of a second: `Order` fails at step 2.
-  - A credential whose issuer record has a `signedMessage` other than $m$: `Order` fails
-    at step 3.
-  - Two otherwise identical valid credentials whose source documents spell a language tag
-    `en-US` and `en-us`: `Order` rejects the repeat at step 3.
-  - A credential whose issuer signed N-Quads that keep the tag `@en-US`, whose signature
-    fails in the profile's Verify Proof: Obtain Credential Graph raises
-    `CREDENTIAL_NOT_ADMITTED_ERROR` at step 1 of Build Input Dataset.
-  - A credential that names a context other than the two protocol contexts, which the
-    context loader refuses, so that Obtain Credential Graph raises
-    `CREDENTIAL_NOT_ADMITTED_ERROR`: as a further element of its `@context` after
-    `https://www.w3.org/ns/credentials/v2`, refused at the profile's Verify Proof before
-    Convert Payload runs, and, separately, only in a scoped context.
-  - An `eddsa-sha256-merkle-2026` credential with a literal that contains U+0009: Obtain
-    Credential Graph raises `CREDENTIAL_NOT_ADMITTED_ERROR` at step 1 of Build Input
-    Dataset, because Verify Proof of the suite fails under MRK-62. Given directly to
-    `Order` with its graph and issuer record, it fails at step 2
-    (#link("../zksparql-zkvm-method/#req-zkvm-21")[ZKVM-21]). The same credential with
-    U+000A in place of U+0009, signed over its recomputed root with its issuer record
-    updated, passes both.
+  - Expect `Order` to reject fractional seconds in `created` at step 2 and
+    inconsistent signed messages or duplicate credentials at step 3.
+    The duplicate cases cover language-tag normalization.
+  - Expect `CREDENTIAL_NOT_ADMITTED_ERROR` at Build step 1 for failed signature
+    verification under the language-tag rules and for unsupported contexts.
+    Context cases cover document and scoped contexts.
+  - For `eddsa-sha256-merkle-2026`, expect admission and ordering of conforming
+    credentials. Negative cases expect `CREDENTIAL_NOT_ADMITTED_ERROR` at Build
+    step 1 (MRK-62) and refusal at direct `Order` step 2
+    (#link("../zksparql-zkvm-method/#req-zkvm-21")[ZKVM-21]).
   - An `eddsa-sha256-merkle-2026` credential under listed keys, with ample other limits,
     whose graph has the four triples of `<urn:ex:vc>` with the predicates `rdf:type` (object
     `VerifiableCredential` of the credentials vocabulary), `issuer` (object
@@ -112,28 +93,19 @@ operation.
     `<https://example.org/p>` (a string of $n$ characters `a`): with $n$ 7850 its document
     of #link("../zksparql-zkvm-method/#req-zkvm-18")[ZKVM-18] takes 8192 bytes and Build Input Dataset succeeds\; with $n$ 7851,
     `BOUND_EXCEEDED_ERROR` at step 3 of Build Input Dataset.
-- *The guest program.* Each of the following gives no journal: guest inputs that each fail
-  one of G4, G7 and G8 alone\; a hidden-mode guest input whose only defect is a signature
-  that fails the rule of the suite (G6)\; a guest input whose RDFC document has a language
-  tag in mixed case (G1)\; a guest input with an issuer IRI of 513 bytes and every
-  other value valid (G2)\; and guest inputs whose verification method is
-  `https://example.org:70000/key` or `https://user@example.org/key` (G7). With the guest
-  input of P7 changed so that a literal of the document contains U+0009, written `\t`, and
-  the leaf order, the root, the signed message and the signature recomputed for the changed
-  literal: no journal (G7, #link("../zksparql-zkvm-method/#req-zkvm-21")[ZKVM-21]). The
-  same change with U+000A, written `\n`, in place of U+0009, with the same recomputation: the
-  journal.
+- *The guest program.* The positive controls expect a journal. Negative cases
+  for document format (G1), issuer limits (G2), proof configuration (G4),
+  hidden signatures (G6), profile conditions (G7) and distinctness and order
+  (G8) expect no journal.
 - *`DecodeResult`.*
-  - A CONSTRUCT result member whose N-Quads write a language tag as `@en-US` fails. The
-    same member with `@en-us` succeeds.
+  - Expect acceptance of canonical language tags in CONSTRUCT results and
+    rejection of noncanonical tags.
   - For the unordered
     `SELECT ?v WHERE { VALUES ?v { <https://example.org/z> <https://example.org/é> } }`,
-    alternative 0 with the tuples `<https://example.org/z>` then `<https://example.org/é>`
-    succeeds. The same member with a cell that writes `é` as `\u00E9` fails.
-  - For `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> <urn:ex:b> } } ORDER BY ?x`, alternative
-    0 with `vars` `["x"]` and order word 1: with the tuples `<urn:ex:a>` then `<urn:ex:b>`,
-    in ascending order, `DecodeResult` succeeds. With the tuples reversed, it fails at the
-    row-order check.
+    expect alternative 0 to accept the tuple for `<https://example.org/z>`
+    before that for `<https://example.org/é>`. Noncanonical IRI spellings fail.
+  - For `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> <urn:ex:b> } } ORDER BY ?x`,
+    expect alternative 0 to accept ascending order and reject incorrect row order.
 - *The test of the result limits.* One canonical SELECT result that binds a blank node,
   whose result table counts $N$ bytes under Table 8: with `canonInputBytes` $N$ the test
   succeeds, and with $N - 1$ it gives a limit failure.
@@ -204,12 +176,11 @@ Guest approval cases include the following.
   `SELECT DISTINCT` returns both.
 - *Ties up to labels.* An unordered SELECT whose solutions tie up to blank-node labels: the
   accepted bytes (#link("../zksparql-zkvm-method/#req-zkvm-32")[ZKVM-32]).
-- *Dataset choice and row order, ordered.* `SELECT ?x ?y WHERE { ?x <urn:p> ?y } ORDER BY ?x`
-  over two solutions $(a, a)$ and $(a, b)$ for distinct blank nodes $a$ and $b$, run with
-  each dataset choice and with the rows of the authorization table in different orders:
-  result members equal byte for byte.
-- *Row order, slice.* A query with `LIMIT` and no `ORDER BY` that permits more than one
-  slice, run with the rows of the authorization table in different orders: one result.
+- *Dataset choice and row order.* For `SELECT ?x ?y WHERE { ?x <urn:p> ?y } ORDER BY ?x`
+  over two solutions $(a, a)$ and $(a, b)$ for distinct blank nodes $a$ and $b$,
+  expect byte-identical result members across dataset choices and authorization
+  table orders. For `LIMIT` without `ORDER BY`, expect the same slice across
+  authorization table orders even when several slices are possible.
 - *Agreed commitment.*
   `SELECT ?x WHERE { VALUES ?x { <https://a.example/> <https://a.example/long> } } LIMIT 1`
   with `canonOutputBytes` 22, run with each dataset choice and a matching agreed commitment:
@@ -223,45 +194,42 @@ Guest approval cases include the following.
   both end in `RESULT_NOT_PROVABLE_ERROR` at step 8 of Create Answer Presentation, before
   consent.
 
-*Implementation tests.* Relative to `zk/sparql-evaluator/`, native tests run
-guest, host and adapter code outside the zkVM (`model/tests/`,
-`host/tests/authenticated_rdf.rs`, `host/src/open_issuers.rs`,
-`../../proof-methods/answers/tests/answers.rs`). The adapter tests use its
-disclosed witness replay, which declares the IRI
-`urn:sparq:vcq:method:development-replay:v5`, serializes the witness and
-evaluates it again, and construct the runner-backed method alongside. The
-opt-in executor tests in `host/tests/actual_authenticated_rdf.rs` run the
-compiled guest in the zkVM up to journal production. Receipt generation and
-verification are outside the default run. The method register records a
-SELECT receipt for an earlier revision with a different image ID.
+*Implementation tests.* At `4b18f3d58`, paths are relative to `zk/sparql-evaluator/`.
+Native tests cover `model/tests/`, `host/tests/authenticated_rdf.rs` and
+`host/src/open_issuers.rs`. The adapter tests compare full disclosure commitments with
+those from `ZkVm::development()` under `urn:sparq:vcq:method:development-replay:v5`.
+`../../proof-methods/answers/tests/answers.rs` covers P-256 and expects
+`BackendUnavailable` in the separate runner case.
+`../../proof-methods/answers/tests/issuance.rs` covers all seven suites.
+The opt-in executor tests in `host/tests/actual_authenticated_rdf.rs` include P-256,
+ML-DSA-44, ES256, ECDSA SD (`ecdsa-sd-2023`) and baseline BBS (`bbs-2023`).
+They stop at journal production. The recorded SELECT receipt belongs to an earlier
+image. Guest approval remains pending.
 
 === From Appendix B of the zkVM method: implementation status <impl-zkvm-status>
 
-Table 14 describes the sparq entry points at revision `93c687c`. The normative text states
-the intended method.
+Table 14 covers sparq on 16 December 2026 (`4b18f3d58`). For ECDSA SD and baseline BBS,
+private evaluation verifies the issuer’s original proof, the base proof (#link("../zksparql-answers/#req-vcq-iss-1")[VCQ-ISS-1]).
+Disclosed development replay verifies derived views. For ECDSA SD, evidence covers
+contained positive ASK answered `true`. The other six suites give exact answers.
 
 #table(
   columns: (163pt, 1fr),
   table.header([*Entry point*], [*Capabilities*]),
   [Low-level host \ `zk/sparql-evaluator/host`],
-  [All three suites. Listed keys in both modes for Ed25519, hidden only for P-256. Open issuers with a key table and signatures alongside the receipt. Succinct receipts with development mode disabled. Its own request structure and nonce. Member-wise journal comparison.],
+  [Hidden mode supports `eddsa-rdfc-2022`, P-256 `ecdsa-rdfc-2019`, `mldsa44-rdfc-2024`,
+    `eddsa-sha256-merkle-2026`, `vc+jwt` ES256, `ecdsa-sd-2023` and baseline `bbs-2023`.
+    The first four also support revealed mode with detached signatures and listed or open issuers.
+    The host checks succinct receipts with development mode disabled, uses its own nonce
+    and compares journal members.],
   [Protocol host \ `host/src/vcq_authenticated.rs` under `zk/sparql-evaluator/`],
-  [`eddsa-rdfc-2022` with listed keys and hidden mode. Unordered SELECT, ASK and CONSTRUCT. The nonce hashes the stored-request digest and a descriptor digest.],
+  [Hidden `eddsa-rdfc-2022` and `mldsa44-rdfc-2024` with listed keys. Unordered SELECT, ASK and CONSTRUCT. The nonce hashes the stored-request digest and a descriptor digest.],
   [Answers adapter \ `proof-methods/answers`],
-  [`eddsa-rdfc-2022` and `ecdsa-rdfc-2019`, with `eddsa-sha256-merkle-2026` selectable. With a configured runner and an image ID: listed keys, hidden mode, SELECT and ASK. Without a runner it performs disclosed witness replay under another method IRI. Uses its own request digest and empty `parameters`.],
+  [All seven suites via `ZkVm::with_suite`. With a runner and image ID it uses listed keys, hidden mode and default-graph SELECT or ASK within the suite restriction. Without a runner it uses development replay. It has a local request digest and empty `parameters`.],
 )
-Table 14: implementation entry points. Their interfaces use local request
-types and operation names. Related methods run the evaluation code natively
-and in a trusted execution environment.
-
-The code implements the in-proof hash SHA-256, the one value of this method IRI. It does
-not yet meet every requirement of this draft. The project
-tracks differences from this specification as implementation tasks keyed by
-requirement identifier.
-
-The vector index of the vocabulary, `site/public/ns/vcq/vectors/index.json` in the sparq
-working tree after revision `941bc2de2`, lists P1 to P7 and the negative and guest approval
-cases of this method, each with the status "not yet published". The plan also covers the
+The entry points use local requests. The code implements SHA-256 as its in-proof hash.
+At that snapshot, `site/public/ns/vcq/vectors/index.json` lists P1 to P7 and the
+negative and guest approval cases as unpublished. The plan also covers the
 following cases by operation.
 
 - `Supports`: a failure at step 8 for each rule of
@@ -283,11 +251,8 @@ following cases by operation.
   #link("../zksparql-zkvm-method/#req-zkvm-37")[ZKVM-37]\; `SUM` over
   $[-2^62, 2^62, 2^62]$ and $[2^62, 2^62, -2^62]$\; and the direct `Prove` calls above,
   with the outcomes of the fixed-evaluation reading.
-- The guest program: negative vectors for each profile check of G7 of
-  #link("../zksparql-zkvm-method/#req-zkvm-24")[ZKVM-24], among them the verification
-  methods `https://example.org:70000/key`, on which the URL parser fails, and
-  `https://user@example.org/key`, on which it reports a validation error, and the Merkle
-  literal pair of the guest program cases.
+- Planned vectors cover Merkle credential admission and the G7 profile conditions
+  of #link("../zksparql-zkvm-method/#req-zkvm-24")[ZKVM-24].
 - `EncodeResult` and `DecodeResult`: both orders of tied solutions with blank nodes.
 - `Prove`: for one fixed Groth16 receipt, the bytes of its method proof under
   #link("../zksparql-zkvm-method/#req-zkvm-38")[ZKVM-38].
@@ -297,15 +262,13 @@ At sparq revision `941bc2de2`:
 - The guest evaluates with the general SPARQL engine `sparq-engine`, which compares
   datatypes outside the set of #link("../zksparql-zkvm-method/#req-zkvm-36")[ZKVM-36]
   (#link(<impl-answers-code-status>)[code status of the main specification]).
-- The guest does not perform the URL check of the verification method in G7 of
-  #link("../zksparql-zkvm-method/#req-zkvm-24")[ZKVM-24]: `zk/sparql-evaluator/model` parses no URL.
-  It does not refuse the code points of MRK-62 in literals of the Merkle suite
-  (#link("../zksparql-zkvm-method/#req-zkvm-21")[ZKVM-21]).
+- Guest conformance to #link("../zksparql-zkvm-method/#req-zkvm-24")[ZKVM-24],
+  #link("../zksparql-zkvm-method/#req-zkvm-21")[ZKVM-21] and MRK-62 remains unestablished.
 - The host fixes one bound on the session cycle count per credential suite, which is one
   choice of the bound of #link("../zksparql-zkvm-method/#req-zkvm-37")[ZKVM-37] for every
   configuration with that suite.
-- `EncodeResult` and the normal-form test have no tests.
-- There is no receipt for the guest program of revision `93c687c` and no audit of a
-  conforming guest. The challenge-store tests of the host run one concurrent race on stores
-  held in memory\; no test covers persistence across restarts (STORE,
-  #link("../zksparql-answers/#prem-store")[premises of the main specification]).
+- Test coverage of `EncodeResult` and the normal-form test remains unestablished.
+
+At `4b18f3d58`, the opt-in host control in `host/tests/vcq_authenticated_genuine.rs`
+covers concurrent use of one in-memory challenge store per case. Restart persistence
+lies outside that evidence (STORE, #link("../zksparql-answers/#prem-store")[premises of the main specification]).

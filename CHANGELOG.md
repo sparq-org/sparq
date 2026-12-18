@@ -45,6 +45,12 @@ crates.io publication still waits on the bootstrap.
 
 ### Fixed
 
+- **sparq-server / sparq-engine:** the server's default build enables the equality-FILTER
+  value join. `FILTER(?a = ?b)` across otherwise disconnected pattern groups (the SP2Bench
+  q05a/q12a shape) runs as a hash join under the query deadline instead of a cross product,
+  including for ASK and LIMIT. The join polls the deadline and cancellation flag; a row or
+  byte budget still selects the original plan.
+
 - **sparq-core / sparq-engine:** the numeric cache skips decimals that can lose
   precision or underflow, so FILTER agrees with BIND (#7322). Opening an older
   numeric cache rebuilds it in memory from the dictionary.
