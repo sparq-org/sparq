@@ -14,6 +14,7 @@ const G1_BYTES: usize = 32;
 const G2_BYTES: usize = 64;
 const BLOCK: usize = 1024;
 
+<<<<<<< HEAD
 // Compare arkworks' output with the unread suffix of the public input.
 // A large setup must not require a second body-sized buffer for this check.
 struct CheckBytes<'a>(&'a [u8]);
@@ -39,6 +40,8 @@ impl std::io::Write for CheckBytes<'_> {
     }
 }
 
+=======
+>>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 fn read<T: CanonicalDeserialize>(input: &mut &[u8]) -> crate::Result<T> {
     T::deserialize_compressed(input).map_err(|_| Error::Key)
 }
@@ -49,6 +52,7 @@ fn take<'a>(input: &mut &'a [u8], size: usize) -> crate::Result<&'a [u8]> {
     Ok(bytes)
 }
 
+<<<<<<< HEAD
 // The constant and the single statement input have one IC point each.
 // The prefix length is independent of the encoded vector length.
 pub(super) fn split_vk(bytes: &[u8]) -> crate::Result<(&[u8], &[u8])> {
@@ -56,6 +60,8 @@ pub(super) fn split_vk(bytes: &[u8]) -> crate::Result<(&[u8], &[u8])> {
     bytes.split_at_checked(size).ok_or(Error::Key)
 }
 
+=======
+>>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 fn vector<'a>(input: &mut &'a [u8], width: usize) -> crate::Result<&'a [u8]> {
     let len = usize::try_from(read::<u64>(input)?).map_err(|_| Error::Key)?;
     take(input, len.checked_mul(width).ok_or(Error::Key)?)
@@ -98,6 +104,7 @@ fn g2(bytes: &[u8]) -> crate::Result<Vec<G2Affine>> {
     Ok(points)
 }
 
+<<<<<<< HEAD
 #[cfg(test)]
 thread_local! {
     pub(super) static BODY_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -111,6 +118,17 @@ impl Artifact {
             return Err(Error::Capacity);
         }
         let (mut vk_bytes, mut input) = split_vk(bytes)?;
+=======
+impl Artifact {
+    pub(super) fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        if bytes.len() > MAX_ARTIFACT {
+            return Err(Error::Capacity);
+        }
+        let mut input = bytes;
+        // The constant and the single statement input have one IC point each.
+        let size = VerifyingKey::<Bn254>::default().compressed_size() + 2 * G1_BYTES;
+        let mut vk_bytes = take(&mut input, size)?;
+>>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         let vk = read(&mut vk_bytes)?;
         if !vk_bytes.is_empty() {
             return Err(Error::Key);
@@ -150,6 +168,7 @@ impl Artifact {
         };
         #[cfg(test)]
         let artifact = tests::inject_sign_error(artifact);
+<<<<<<< HEAD
         artifact.check_encoding(bytes)?;
         Ok(artifact)
     }
@@ -163,6 +182,17 @@ impl Artifact {
             return Err(Error::Key);
         }
         Ok(())
+=======
+        // Check the full canonical encoding independently with arkworks.
+        let mut canonical = Vec::with_capacity(bytes.len());
+        artifact
+            .serialize_compressed(&mut canonical)
+            .expect("vector");
+        if canonical != bytes {
+            return Err(Error::Key);
+        }
+        Ok(artifact)
+>>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
     }
 }
 
@@ -305,6 +335,7 @@ mod tests {
         Artifact::decode(&bytes).unwrap();
     }
 
+<<<<<<< HEAD
     #[test]
     fn canonical_writes_consume_only_matching_chunks() {
         use std::io::Write;
@@ -339,6 +370,8 @@ mod tests {
         assert_eq!(artifact.check_encoding(&bytes), Err(Error::Key));
     }
 
+=======
+>>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
     fn encoded(points: &[G2Affine]) -> Vec<u8> {
         let mut bytes = Vec::new();
         for p in points {

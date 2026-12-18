@@ -1,16 +1,23 @@
 use super::*;
 use crate::{Imported, Inputs, Request};
-use ark_ff::AdditiveGroup;
+use ark_ec::pairing::Pairing;
+use ark_ff::{AdditiveGroup, UniformRand};
 use ark_groth16::r1cs_to_qap::{LibsnarkReduction, R1CSToQAP};
 use ark_poly::GeneralEvaluationDomain;
 use ark_serialize::CanonicalSerialize;
+use rand::rngs::OsRng;
 
 // Exercise real, already approved setups from the family-specific exchange
 // tests. Both backends receive the same private statement, including its
 // blinder. Pin the complete assignment and the proof, not just verification.
-pub(crate) fn cross_verify(key: &Approved, req: &Request, c: &Imported, inputs: &Inputs<'_>) {
+pub(crate) fn cross_verify(
+    key: &Approved,
+    req: &Request,
+    selected: &[&Imported],
+    inputs: &Inputs<'_>,
+) {
     let plan = key.validated(req).unwrap();
-    let relation = Relation::select(req, &plan, &[c], inputs).unwrap();
+    let relation = Relation::select(req, &plan, selected, inputs).unwrap();
     let public = relation.statement.public();
     let t = &key.template;
     let ordinary = relation.clone().assign_with(t.variables, false).unwrap();
@@ -22,7 +29,7 @@ pub(crate) fn cross_verify(key: &Approved, req: &Request, c: &Imported, inputs: 
     }
     let fast = match &key.prover {
         Prover::Portable(_) => key.prover.clone(),
-        Prover::Arkworks => Prover::portable(t, &key.pk).unwrap(),
+        Prover::Arkworks => Prover::portable(t, &key.pk, None).unwrap(),
     };
     assert_eq!(
         matches!(key.prover, Prover::Portable(_)),
@@ -39,11 +46,11 @@ pub(crate) fn cross_verify(key: &Approved, req: &Request, c: &Imported, inputs: 
     >(&t.matrices, 2, t.matrices[0].len(), &ordinary)
     .unwrap();
     assert_eq!(reference.pop(), Some(Fr::ZERO));
-    assert_eq!(quotient, reference);
+    assert_eq!(*quotient, reference);
 
     let (r, s) = (Fr::rand(&mut OsRng), Fr::rand(&mut OsRng));
-    let expected = Prover::Arkworks.blinded(key, &ordinary, r, s).unwrap();
-    let actual = fast.blinded(key, &hinted, r, s).unwrap();
+    let expected = Prover::Arkworks.blinded(key, &ordinary, &[r, s]).unwrap();
+    let actual = fast.blinded(key, &hinted, &[r, s]).unwrap();
     for proof in [&expected, &actual] {
         assert_eq!(proof.compressed_size(), 128);
         assert!(Groth16::<Bn254>::verify_proof(&key.verifier.prepared, proof, &[public]).unwrap());
@@ -62,29 +69,68 @@ fn fresh_blinding_and_wrong_witness() {
     let setup = crate::Setup::generate().unwrap();
     let owner = setup.verifier().unwrap();
     let req = crate::tests::request(owner.digest());
+    let bytes = setup.encode();
     let key = crate::HolderCache::default()
-        .prefetch(owner.digest(), &setup.encode())
+        .prefetch(owner.digest(), &bytes)
         .unwrap();
     let c = crate::tests::imported(1, &["2009-05-23"], false);
     let relation = Relation::prepare(&req, &key.validated(&req).unwrap(), &c).unwrap();
     let public = relation.statement.public();
-    let fast = Prover::portable(&key.template, &key.pk).unwrap();
+    let mut fast = Prover::portable(&key.template, &key.pk, None).unwrap();
     let mut wrong = relation.clone();
     wrong.statement.answer = !wrong.statement.answer;
     let mut z = relation
         .clone()
         .assign_with(key.template.variables, true)
         .unwrap();
+    coins::check_key_binding(&z, &key, owner.digest(), &bytes);
+    // Change only one blinder at a time, including both field endpoints.
+    let compare = |r, s| {
+        let proof = fast.blinded(&key, &z, &[r, s]).unwrap();
+        assert_eq!(proof, Prover::Arkworks.blinded(&key, &z, &[r, s]).unwrap());
+        assert!(Groth16::<Bn254>::verify_proof(&owner.prepared, &proof, &[public]).unwrap());
+        proof
+    };
+    let base = compare(Fr::ZERO, Fr::ZERO);
+    let r_only = compare(-Fr::ONE, Fr::ZERO);
+    let s_only = compare(Fr::ZERO, -Fr::ONE);
+    assert_eq!(base.a, s_only.a);
+    assert_ne!(base.a, r_only.a);
+    assert_eq!(base.b, r_only.b);
+    assert_ne!(base.b, s_only.b);
+    let mut different_key = key.clone();
+    different_key.pk = Arc::new((*key.pk).clone());
+    assert_eq!(
+        fast.blinded(&different_key, &z, &[Fr::ONE, Fr::ONE]),
+        Err(Error::Plan)
+    );
     for prover in [&fast, &Prover::Arkworks] {
+        // Observe the actual synthesis selected by prove, not just an
+        // explicitly enabled assignment in the wire comparison above.
+        crate::witness::LAST_HINTS.set(None);
         let a = prover.prove(&key, relation.clone()).unwrap();
+        let hits = crate::witness::LAST_HINTS.take().unwrap();
+        match prover {
+            Prover::Portable(_) => assert!(
+                hits.sponge > 0 && hits.fixed > 0 && hits.variable > 0,
+                "{hits:?}"
+            ),
+            Prover::Arkworks => assert_eq!(hits, crate::r1cs::hints::Hits::default()),
+        }
         let b = prover.prove(&key, relation.clone()).unwrap();
         assert_ne!(a.a, b.a);
         assert_ne!(a.b, b.b);
+        // For a fixed assignment the two differences are scaled deltas.
+        // In particular, s = r (or a constant offset) fails this check.
+        assert_ne!(
+            Bn254::pairing(a.a - b.a, key.pk.vk.delta_g2),
+            Bn254::pairing(key.pk.delta_g1, a.b - b.b)
+        );
         for proof in [a, b] {
             assert!(Groth16::<Bn254>::verify_proof(&owner.prepared, &proof, &[public]).unwrap());
         }
         assert_eq!(prover.prove(&key, wrong.clone()), Err(Error::Proof));
-        let check = |z: &[Fr]| prover.blinded(&key, z, Fr::ONE, Fr::ONE);
+        let check = |z: &[Fr]| prover.blinded(&key, z, &[Fr::ONE, Fr::ONE]);
         assert_eq!(check(&z[1..]), Err(Error::Plan));
         for i in [0, 1, 2, z.len() - 1] {
             z[i] += Fr::ONE;
@@ -95,4 +141,10 @@ fn fresh_blinding_and_wrong_witness() {
             z[i] -= Fr::ONE;
         }
     }
+    // Even a locally inconsistent query plan must return an error.
+    let Prover::Portable(plan) = &mut fast else {
+        unreachable!()
+    };
+    Arc::get_mut(plan).unwrap().a = msm::Query::new(&key.pk.a_query[1..]);
+    assert_eq!(fast.blinded(&key, &z, &[Fr::ONE; 2]), Err(Error::Plan));
 }

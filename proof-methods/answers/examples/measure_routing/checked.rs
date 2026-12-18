@@ -28,53 +28,11 @@ pub(super) fn rows(
             &serde_json::json!({"Ask": true}),
         );
     }
-    for (id, checks, count) in [
-        ("join-absence", &[][..], 1),
-        ("payment-bag", &[], 1),
-        ("group-count", &[], 4),
-        (
-            "age-subject",
-            &["validityTime", "holderBinding", "statusPolicy"],
-            1,
-        ),
-        ("age-trust", &["trustList"][..], 1),
-        ("age-validity", &["validityTime"], 1),
-        ("age-freshness", &["earliestCreated"], 1),
-        ("age-holder", &["holderBinding"], 1),
-        ("age-status", &["statusPolicy"], 1),
-        ("age-agreed", &["inputCommitment"], 1),
-        (
-            "age-checked",
-            &[
-                "trustList",
-                "validityTime",
-                "earliestCreated",
-                "holderBinding",
-                "statusPolicy",
-            ],
-            1,
-        ),
-        (
-            "age-multiple",
-            &["validityTime", "earliestCreated", "holderBinding"],
-            4,
-        ),
-    ] {
+    for (id, checks, count) in fixtures::DRAFTS {
         if only.is_some_and(|v| !v.iter().any(|q| q == id)) {
             continue;
         }
-        let (query, limit) = match id {
-            "join-absence" => (
-                "PREFIX : <urn:payments:> ASK { ?s :account ?a . ?s :amount ?v . FILTER NOT EXISTS { ?s :returned true } }",
-                1,
-            ),
-            "payment-bag" => ("PREFIX : <urn:payments:> SELECT ?v { ?s :amount ?v }", 8),
-            "group-count" => (
-                "PREFIX : <urn:payments:> SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g",
-                64,
-            ),
-            _ => (licence::QUERIES[0].query.text, 1),
-        };
+        let (query, limit) = fixtures::draft_query(id);
         let req = request(query, &authority.keys(Method::ExactG16), base.declaration());
         let mut template = draft_request(base, &req);
         template.max_results = limit;
@@ -148,7 +106,7 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
         }
         if id == "age-subject" {
             template = template
-                .subject_age("2009-05-23", t, vec![snapshots[0].digest()])
+                .subject_age(fixtures::SUBJECT_CUTOFF, t, vec![snapshots[0].digest()])
                 .unwrap();
             doc = doc.replace(licence::BIRTH_DATE, "2015-12-31");
             doc += "\n<urn:other> <https://schema.org/birthDate> \"1980-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n";
@@ -254,7 +212,7 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
         if let Some(label) = label {
             result["label"] = label.into();
         }
-        println!("{RESULT_MARKER}{result}");
+        routing_output::emit(&result);
     }
 }
 
@@ -384,6 +342,6 @@ fn linkable_rows(
         if let Some(label) = label {
             result["label"] = label.into();
         }
-        println!("{RESULT_MARKER}{result}");
+        routing_output::emit(&result);
     }
 }

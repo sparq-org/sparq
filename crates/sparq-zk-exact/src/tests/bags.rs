@@ -668,6 +668,30 @@ fn exchange_and_layout() {
         r.verification_key = owner.digest();
         let mut cache = HolderCache::default();
         let bytes = setup.encode();
+<<<<<<< HEAD
+=======
+        let key = cache.prefetch(owner.digest(), &bytes).unwrap();
+        if q == C {
+            // Equivalent source text permits a second canonical artifact
+            // under the same verifier pin. Each hit must retain its own key.
+            let mut alternate = bytes.clone();
+            let start = bytes
+                .windows(r.query.len())
+                .position(|s| s == r.query.as_bytes())
+                .unwrap();
+            alternate[start] = b'p'; // PREFIX is case-insensitive.
+            let pin = owner.digest();
+            let second = cache.prefetch(pin, &alternate).unwrap();
+            assert_ne!(key.artifact_digest, second.artifact_digest);
+            assert!(!std::sync::Arc::ptr_eq(&key.pk, &second.pk));
+            for (blob, expected) in [(&bytes, &key), (&alternate, &second)] {
+                let hit = cache.prefetch(pin, blob).unwrap();
+                assert!(std::sync::Arc::ptr_eq(&expected.pk, &hit.pk));
+            }
+            assert!(cache.evict(pin));
+            assert_eq!(cache.retained_bytes(), 0);
+        }
+>>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
         let stored = StoredRequest::create(r.clone(), &owner, [9; 32]).unwrap();
         StoredRequest::check_profile(stored.bytes()).unwrap();
         let key = cache.prefetch(owner.digest(), &bytes).unwrap();
@@ -699,7 +723,7 @@ fn exchange_and_layout() {
             }
             if i == 0 {
                 if matches!(q, B | C | D | GRAPH) {
-                    crate::prover::cross_verify(&key, &r, &wallet[0], &Inputs::default());
+                    crate::prover::cross_verify(&key, &r, &[&wallet[0]], &Inputs::default());
                 }
                 let e = key
                     .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)

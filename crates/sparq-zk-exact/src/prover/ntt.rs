@@ -4,6 +4,7 @@ use crate::{Error, Result};
 use ark_bn254::Fr;
 use ark_ff::{AdditiveGroup, FftField, Field};
 use rayon::prelude::*;
+use zeroize::Zeroizing;
 
 pub(super) struct Plan {
     forward: Vec<Fr>,
@@ -11,6 +12,17 @@ pub(super) struct Plan {
     twist: Vec<Fr>,
     untwist: Vec<Fr>,
     scale: Fr,
+}
+
+#[test]
+fn rejects_wrong_root_and_nonzero_top_coefficient() {
+    let n = 8;
+    assert!(matches!(Plan::new(n, Fr::ONE), Err(Error::Plan)));
+    let plan = Plan::new(n, Fr::get_root_of_unity(n as u64).unwrap()).unwrap();
+    let mut rows = Checked(vec![Fr::ZERO; n], vec![Fr::ZERO; n], vec![Fr::ZERO; n]);
+    // Corrupt just one checked evaluation before the transform.
+    rows.2[0] = Fr::ONE;
+    assert_eq!(plan.quotient(rows), Err(Error::Proof));
 }
 fn rev(i: usize, n: usize) -> usize {
     i.reverse_bits() >> (usize::BITS - n.trailing_zeros())
@@ -87,6 +99,14 @@ fn butterfly<const INVERSE: bool>(x: &mut [Fr], w: &[Fr]) {
 }
 
 impl Plan {
+    pub(super) fn bytes(&self) -> usize {
+        (self.forward.capacity()
+            + self.inverse.capacity()
+            + self.twist.capacity()
+            + self.untwist.capacity())
+            * size_of::<Fr>()
+    }
+
     pub(super) fn new(n: usize, root: Fr) -> Result<Self> {
         let psi = Fr::get_root_of_unity((2 * n) as u64).ok_or(Error::Plan)?;
         let w = psi.square();
@@ -112,13 +132,11 @@ impl Plan {
     // The checked rows imply C = A*B mod (X^n - 1). Write A*B = L + X^n H,
     // with deg L < n. Cyclic convolution gives L+H, negacyclic convolution
     // on psi <omega> gives L-H. Half the difference is the monomial H.
-    pub(super) fn quotient(&self, Checked(mut a, mut b, mut c): Checked) -> Result<Vec<Fr>> {
+    pub(super) fn quotient(&self, mut rows: Checked) -> Result<Zeroizing<Vec<Fr>>> {
+        let Checked(a, b, c) = &mut rows;
         let n = a.len();
         let inv = |p: &mut [Fr]| butterfly::<true>(p, &self.inverse);
-        rayon::join(
-            || inv(&mut c),
-            || rayon::join(|| inv(&mut a), || inv(&mut b)),
-        );
+        rayon::join(|| inv(c), || rayon::join(|| inv(a), || inv(b)));
         let odd = |x: &mut [Fr]| {
             x.par_iter_mut()
                 .zip(&self.twist)
@@ -126,24 +144,27 @@ impl Plan {
                 .for_each(|(v, w)| *v *= w);
             butterfly::<false>(x, &self.forward);
         };
-        rayon::join(|| odd(&mut a), || odd(&mut b));
+        rayon::join(|| odd(a), || odd(b));
         a.par_iter_mut()
-            .zip(&b)
+            .zip(b.par_iter())
             .with_min_len(512)
             .for_each(|(x, y)| *x *= y);
-        inv(&mut a);
-        let mut h = (0..n)
+        inv(a);
+        let mut h = Zeroizing::new(Vec::new());
+        (0..n)
             .into_par_iter()
             .with_min_len(512)
             .map(|i| {
                 let j = rev(i, n);
                 c[j] * self.scale - a[j] * self.untwist[j]
             })
-            .collect::<Vec<_>>();
+            .collect_into_vec(&mut h);
         // deg H <= n-2, exactly the length of the approved H query.
-        if h.pop() != Some(Fr::ZERO) {
+        // Retain even the invalid coefficient for wiping on error.
+        if h.last() != Some(&Fr::ZERO) {
             return Err(Error::Proof);
         }
+        h.pop();
         Ok(h)
     }
 }

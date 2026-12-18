@@ -31,6 +31,7 @@ fn public_body() -> Artifact {
     }
 }
 
+<<<<<<< HEAD
 #[test]
 fn cold_pin_mismatch_stops_before_point_decoding() {
     let query = "ASK { ?s <urn:payments:amount> ?v }";
@@ -111,6 +112,8 @@ fn matching_pin_still_requires_the_complete_body_and_local_shape() {
     assert!(cache.0.is_empty());
 }
 
+=======
+>>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 fn edits(original: &[u8], changed: &[u8]) -> Vec<(usize, u8)> {
     original
         .iter()

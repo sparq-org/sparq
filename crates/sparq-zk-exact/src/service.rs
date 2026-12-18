@@ -326,6 +326,30 @@ impl ReleaseSlot<'_> {
         inputs: &Inputs<'_>,
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Vec<u8>> {
+        self.receive_with_cache(
+            &mut crate::HolderCache::with_capacity(0),
+            incoming,
+            fetch,
+            wallet,
+            inputs,
+            select,
+        )
+    }
+
+    /// Receive inside the release slot with a caller-owned approval cache.
+    /// Use a separate cache per trust context. Always fetch the complete
+    /// artifact, including on a hit, and budget for a cold validation.
+    /// Only a byte-identical previously validated artifact under the same
+    /// verifier pin can reuse its tables. Use [Self::receive] for isolation.
+    pub fn receive_with_cache(
+        self,
+        cache: &mut crate::HolderCache,
+        incoming: Incoming<'_>,
+        fetch: impl FnOnce() -> Result<Vec<u8>>,
+        wallet: &[Imported],
+        inputs: &Inputs<'_>,
+        select: impl FnOnce(&Request) -> Option<Vec<usize>>,
+    ) -> Result<Vec<u8>> {
         self.run(|| {
             // These checks depend only on the request and local public
             // policy. No wallet or artifact cache is consulted. The proof
@@ -342,7 +366,7 @@ impl ReleaseSlot<'_> {
             r.shape_for_generation()?.check()?;
             self.window(r)?;
             let artifact = fetch()?;
-            let holder = crate::HolderCache::with_capacity(0).prefetch(incoming.pin, &artifact)?;
+            let holder = cache.prefetch(incoming.pin, &artifact)?;
             drop(artifact);
             stored.candidate(&holder, incoming.origin, wallet, inputs, &self, select)
         })

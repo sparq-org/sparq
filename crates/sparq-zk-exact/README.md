@@ -70,6 +70,7 @@ The circuit folds the recomputed digests into the public input and retains the f
 The `algebra-bn254-v12` profile labels the ordered constraint convention in requests and proof statements. Local matrix validation checks the actual order for every setup. Upgrade both endpoints together. Regenerate setup, record the compiler revision alongside the artifact and verifier key pins in trusted configuration and recreate outstanding requests. The setup header carries no compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`. It rejects earlier profiles before download and validates the artifact, but `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.
 Use `Setup::generate_for(&request)` per shape and retain `setup.verifier()?`. The artifact contains the public template query. Vary constants only within the same access plan. Publish only `setup.encode()`.
 For `VerifierKey::register_own`, keep a separate SHA-256 pin of the entire artifact. Only use your own setup or an exclusively trusted registry. Never reuse another verifier's key.
+<<<<<<< HEAD
 Fixed-base setup uses variable-time table lookups indexed by secret scalars.
 Isolate setup and destroy secrets including temporary copies and crash dumps. Field and polynomial helpers can leave temporary values in allocator memory. Soundness assumes honest generation and destruction. The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
 
@@ -83,6 +84,21 @@ Setup decoding recovers public query coordinates with BN254 field arithmetic and
 Local approval and registration report inconsistent vector lengths within the encoded key as `Error::Key`. Consistent dimensions that differ from the locally compiled template give `Error::Plan`. For a fresh circuit, both paths compare the decoded A and H query lengths with the local variable count and evaluation domain before expanding symbolic expressions, unless instance outlining can change the counts. Equal serialized sizes alone can hide different dimensions. A match still requires full validation against local matrices.
 With or without `fast-prover`, holder cache misses and verifier key registration use the same setup decoder and variable-time validation. The checks of powers, quotient relations and query vectors use a local Libsnark reduction and independent random batches. They read signed windows of the coefficients and their field transforms. Large validation sums batch affine additions within each window after individual point checks. Each equation keeps its own original coefficients.
 During presentation the holder checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
+=======
+Fixed-base setup uses variable-time table lookups indexed by secret scalars. Isolate setup and destroy secrets including temporary copies and crash dumps.
+Soundness assumes honest generation and destruction. The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
+
+For incoming artifacts use [ReleaseSlot::receive](../../skills/zk-answers/SKILL.md#exact-bounded-answers). It checks public eligibility before fetching and validating inside the agreed interval. Budget for cold validation.
+For local reuse `HolderCache::prefetch(vk_digest, &bytes)` keys approvals by the entire artifact digest. Each approval remembers the last complete public request and validated plan.
+A fresh challenge with unchanged source, capacities and shape reuses the local matrix comparison after request admission.
+The default cache limits retention to eight artifacts and one GiB of tables. Use `HolderCache::with_limits(n, bytes)` for both bounds or `with_capacity(n)` for count only. Zero disables retention.
+Within one trust context, [`ReleaseSlot::receive_with_cache`](../../skills/zk-answers/references/exact-prover.md#holder-memory) permits reuse after fetching the full artifact. Allow time for a miss. Use `receive` to avoid retaining approvals.
+`evict(pin)` removes all approvals under that verifier pin. Existing clones remain live.
+
+Setup decoding recovers public query coordinates with BN254 field arithmetic and checks the curve equation, sign and subgroup membership of each point. G2 query points share field inversions and each must pass its own subgroup test. The full encoding must match arkworks reserialization. Inconsistent vector lengths give `Error::Key`. Consistent dimensions that differ from the local template give `Error::Plan`.
+Both provers use this decoder and variable-time validation on holder cache misses and verifier key registration. Checks of powers, quotient relations and query vectors use the local Libsnark reduction, independent random batches and signed windows of the coefficients and their field transforms.
+The holder validates the request and compares the local matrix digest before wallet selection. During presentation the holder checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
+>>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 
 The public input binds the request digest, domain, challenge, window, entry, key digest, policy, bounds, query constants, canonical answer, decoded rows and compressed commitment.
 Derive independent bases by SHA-256 of ASCII `sparq/exact-g16/commit/v1`, a byte index (blinder, high, low starting at zero) and big-endian u32 counter from zero.
@@ -91,14 +107,15 @@ BN254's classical strength limits active soundness. The passive hiding target fo
 
 ## Holder prover and timing
 
-The default `fast-prover` feature selects portable Rust. Set `default-features = false` on `sparq-zk-exact` for stock arkworks. Cargo unifies features across dependencies.
-Check `sparq_zk_exact::PROVER` or the routing benchmark's `prover` field (`portable` or `arkworks`). The setup, proof encoding and arkworks verifier are identical.
+The default `fast-prover` feature selects portable Rust. Disable defaults on `sparq-zk-exact` or its [answers adapter](../../skills/zk-answers/references/exact-prover.md) for the stock arkworks prover. Cargo unifies features across dependencies. Check `sparq_zk_exact::PROVER` or the routing benchmark's `prover` field (`portable` or `arkworks`). Both use the same setup, proof encoding and arkworks verifier.
 
-Only the portable holder prepares public tables after key approval. Native Poseidon2 and batched Edwards hints supply witness values only. Setup always uses the original gadgets.
-Both paths check every constraint before proving, use fresh independent OS randomness for blinding and self-verify before consent. Failed checks refuse the request.
+Portable tables are bound to the validated key and matching local matrices. Only transforms for identical public domains are shared across keys. MSMs reject length mismatches. Edwards hints check the key point. Setup uses the original gadgets.
+Both paths check every constraint before proving and self-verify before consent. SHAKE256 binds fresh OS entropy to the private assignment hash, public input, verifier pin and complete artifact digest.
+Each Groth16 blinder adds its own independent, rejection-sampled OS field mask to an offset reduced from 64 SHAKE256 bytes. Every hedge output is usable. With ideal OS draws the pair is exactly uniform even given the hedge.
+OS failures and exhausted mask retries abort proving. The hedge alone offers only computational protection under entropy reuse. Restoring all inputs including the OS draws can repeat the blinders.
 
 **Both provers are variable-time.** Scalar classes, signed window digits, bucket accesses and exceptional point additions affect timing and memory access. A local observer may learn private information.
-The portable prover skips zeros and groups signed units. It never uses private scalars as hash table keys. Use an isolated holder process. Temporary copies have no general erasure guarantee.
+The portable prover chooses window widths from public bases, batches doublings, skips zeros and groups signed units. It never hashes private scalars for lookup. Isolate the holder and disable core dumps. Clearing owned buffers cannot erase every temporary copy. With `panic = "abort"` a panic skips drop-based clearing.
 
 ## 📚 Exchange and disclosures
 

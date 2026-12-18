@@ -7,7 +7,7 @@ name: ci-fast
 #   * lint        — clippy -D warnings + path-filtered unsafe register/count checks
 #                   (fmt is informational: see below)
 #   * test        — nextest + doctests on the core crates, default features
-#   * test-exact — the native exact proof suite, including key validation
+#   * test-exact — native exact proofs, key validation and routing on both backends
 #   * test-reason — nextest + doctests on sparq-reason, default features
 #   * conformance — the W3C SPARQL conformance ratchet, the same command + floor as ci.yml
 #   * evaluator-docs — strict detached evaluator rustdoc and HTML links on relevant diffs
@@ -148,17 +148,34 @@ jobs:
       - name: Frozen SHA Merkle suite compatibility
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
 
-  # Keep the native proof suite independent of core feature resolution.
-  # The test profile retains overflow and debug checks. Optimize the
-  # arithmetic and bound concurrent proof work on the hosted runner.
+  # Split each backend into complementary native filters and a separate
+  # routing build so cold builds do not share one timeout with every proof.
+  # Retain debug checks on the default build. The parallel release run
+  # also exercises the portable prover via the same-key differential tests.
   test-exact:
-    name: test (sparq-zk-exact, default features)
+    name: test (sparq-zk-exact, ${{ matrix.backend }}, ${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [portable, arkworks]
+        group: [domains, bags, other, routing]
+        include:
+          - backend: portable
+            threads: 1
+            profile: ""
+            features: ""
+          - backend: arkworks
+            threads: 2
+            profile: --release
+            features: --no-default-features
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      RAYON_NUM_THREADS: "1"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RAYON_NUM_THREADS: ${{ matrix.threads }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -169,9 +186,52 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Native exact proofs and key validation
+<<<<<<< HEAD
         run: cargo test --locked -p sparq-zk-exact -- --test-threads=2
       - name: Exact JSON fixtures with insertion-ordered maps
         run: cargo test --locked -p sparq-zk-exact --lib --features serde_json/preserve_order -- canonical_json_ profile_screen_precedes_setup --test-threads=2
+=======
+        if: matrix.group != 'routing'
+        shell: bash
+        run: |
+          case ${{ matrix.group }} in
+            domains) filter=(tests::bags::domains::) ;;
+            bags) filter=(tests::bags:: --skip tests::bags::domains::) ;;
+            other) filter=(--skip tests::bags::) ;;
+            *) exit 1 ;;
+          esac
+          cargo test --locked -p sparq-zk-exact ${{ matrix.profile }} ${{ matrix.features }} \
+            -- --test-threads=2 "${filter[@]}" | tee exact-tests.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' exact-tests.log
+      - name: Recompute the exact blinding vector independently
+        if: matrix.group == 'routing'
+        run: python3 scripts/tests/test_exact_blinding.py
+      - name: Check routing wrapper selection and binary identity
+        if: matrix.group == 'routing'
+        run: python3 scripts/tests/test_bench_routing.py
+      - name: Verify the answers adapter and its nested exact draft
+        if: matrix.group == 'routing'
+        shell: bash
+        env:
+          ROUTING_QUERIES: age
+          EXPECTED: ${{ matrix.backend }}
+        run: |
+          driver=(cargo run --locked --release --manifest-path proof-methods/Cargo.toml
+            -p sparq-zk-answers ${{ matrix.features }} --example measure_routing -- 1 exact-g16)
+          SKIP_CIRCUIT=1 EXACT_PROVER="$EXPECTED" proof-methods/bench-routing.sh 1 \
+            | sed -n 's/^SPARQ-BENCH-RESULT //p' \
+            | jq -se 'map(select(.query == "age" and .method_name == "exact-g16"))
+                | length == 1 and (.[0] | .admitted and .prover == env.EXPECTED
+                    and .draft.prover == env.EXPECTED and .result.Ask == true and .draft.result == .result)'
+          other=portable
+          if [[ $EXPECTED == portable ]]; then other=arkworks; fi
+          if EXACT_PROVER="$other" "${driver[@]}" > mismatch.log 2>&1; then
+            echo "Accepted an executable with the wrong backend" >&2
+            exit 1
+          fi
+          grep -F "EXACT_PROVER does not match the running executable ($EXPECTED)" mismatch.log
+          if grep -q '^SPARQ-BENCH-RESULT ' mismatch.log; then exit 1; fi
+>>>>>>> 25aed9c70141649cf53b983aa3604c344481d464
 
   test-backing:
     name: storage backing (${{ matrix.backing }})

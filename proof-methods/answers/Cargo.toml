@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Research proof methods for request-bound SPARQL answers"
 
 [dependencies]
-sparq-zk-exact = { path = "../../crates/sparq-zk-exact" }
+sparq-zk-exact = { path = "../../crates/sparq-zk-exact", default-features = false }
 sparq-merkle-suite = { path = "../../crates/sparq-merkle-suite" }
 sparq-query-protocol = { path = "../../crates/sparq-query-protocol" }
 sparq-zk-query = { path = "../../crates/sparq-zk-query" }
@@ -30,13 +30,14 @@ ciborium = "0.2"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.129"
 sha2 = "0.10"
 # Confidential Space workload: HTTPS fetch of the issuer's signing keys.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"], optional = true }
 
 [features]
-default = []
+default = ["fast-prover"]
+fast-prover = ["sparq-zk-exact/fast-prover"]
 # The Confidential Space workload (`sparq-vcq-tee-cs`): answers Q1-Q5 through
 # the TeeAttestation method, fetching launcher tokens, and measures them.
 confidential-space = ["dep:rustls", "sparq-vcq-disclosed/fixtures"]

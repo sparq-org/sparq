@@ -6824,6 +6824,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "sha2 0.10.9",
+ "shake",
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
