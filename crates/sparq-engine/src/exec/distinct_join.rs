@@ -594,6 +594,25 @@ fn posting_cost(rows: f64) -> f64 {
     rows * (1.0 + rows.max(1.0).log2())
 }
 
+/// Sample one object per binding pattern before building either arm. A
+/// non-string can rule out the split even on an unrelated key. Mixed ranges
+/// still need the exact checks on matching keys in `ordered_pairs`.
+fn string_candidate(graph: &Graph, plan: &[Prepared], var: &Variable) -> bool {
+    plan.iter().all(|p| match p.var_pos(var) {
+        None => true,
+        Some(2) => {
+            let mut plain = false;
+            let _ = graph.store().scan_batches(&p.id_pat, None, |scan| {
+                let object = scan.to_spo(&scan.rows[0])[2];
+                plain = graph.dict().plain_string_value(object).is_some();
+                ControlFlow::Break(())
+            });
+            plain
+        }
+        _ => false, // Subjects and predicates cannot be strings.
+    })
+}
+
 /// Split a strict comparison of two projected strings when the estimated
 /// join would cost more than building and sorting both arms.
 fn join_arms(
@@ -622,6 +641,10 @@ fn join_arms(
         .iter()
         .zip(&plans)
         .any(|(arm, plan)| original.risks_losing_probe(arm, plan))
+        || plans
+            .iter()
+            .zip(vars)
+            .any(|(plan, v)| !string_candidate(graph, plan, v))
     {
         return Ok(None);
     }
@@ -900,6 +923,37 @@ mod tests {
     const SITE_PAIRS: &str = "SELECT DISTINCT ?x ?y WHERE {
         ?a :at ?s ; :alert ?y . ?e :site ?s ; :label ?x . FILTER(?x < ?y)
     }";
+
+    #[test]
+    fn ordered_pairs_decline_numeric_ranges_before_scanning_arms() {
+        use std::fmt::Write;
+        // High fan-out predicts a large join, but only one site overlaps.
+        for (x, y, fires, count) in [
+            ("2", "10", false, 1),
+            (r#""A""#, "10", false, 0),
+            ("2", r#""Z""#, false, 0),
+            (r#""A""#, r#""Z""#, true, 1),
+        ] {
+            let mut data = String::from("@prefix : <urn:test:> .");
+            for i in 0..128 {
+                let site = i % 4;
+                writeln!(
+                    data,
+                    ":e{i} :site :s{site} ; :label {x} . :a{i} :at :s{} ; :alert {y} .",
+                    site + 3
+                )
+                .unwrap();
+            }
+            for load in [Graph::load_str, Graph::load_str_compressed] {
+                let graph = load(&data, "turtle").unwrap();
+                let (rows, scans) =
+                    compare_with_scans(&graph, SITE_PAIRS, fires, QueryBudget::unlimited());
+                assert_eq!(rows, count);
+                // Either plan should materialize each input only once.
+                assert_eq!(scans.len(), 4, "{x} < {y}: {scans:?}");
+            }
+        }
+    }
 
     #[test]
     fn pending_deletions_decline_distinct_joins_until_compaction() {
