@@ -625,6 +625,9 @@ mod yannakakis;
 #[cfg(feature = "yannakakis")]
 use self::yannakakis::*;
 
+#[cfg(feature = "dp-planner")]
+mod star;
+
 mod planning;
 pub(crate) use self::planning::*;
 

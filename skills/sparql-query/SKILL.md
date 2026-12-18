@@ -1306,13 +1306,15 @@ SPARQL Update `USING` identity behavior.
   `unsafe`).
 - **DP join-order enumerator (DPccp)** is the `dp-planner` cargo feature (bead `sq-iywur`;
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
-  The library leaves the feature off by default. When compiled, DP is active on
-  eligible binary groups with at least three patterns. It chooses a bushy tree
-  minimizing estimated intermediate cardinalities (`Cout`) within the planning
-  budget. Use these helpers to change the planner for the calling thread.
+  The library leaves the feature off by default. When compiled, the planner
+  enumerates binary splits for eligible groups of at least three patterns.
+  It minimizes the sum
+  of estimated intermediate cardinalities (`Cout`) for generic plans. Indexed
+  plans also account for the cost of scanning or probing each leaf.
+  Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
-  // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
+  // When compiled, the planner is active without explicit installation.
   let rows = sparq_engine::query(&graph, sparql)?;
   // Explicit opt-out (restores greedy GOO for this scope):
   let greedy = sparq_engine::without_dp_planner(|| sparq_engine::query(&graph, sparql))?;
@@ -1326,10 +1328,20 @@ SPARQL Update `USING` identity behavior.
   the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
   merge join. Other connected inputs use a hash join.
 
-  Any active query limit or capacity check, FILTER, expression projection,
-  VALUES, LIMIT or OFFSET keeps the ordinary execution path. Nested groups
+  For a plain projection over a star of two or more patterns, the planner
+  can instead intersect index ranges in order of the shared variable.
+  That variable must be the only shared variable and occur once per pattern.
+  The executor builds only projected columns and keeps every combination
+  of matches, including duplicates from unprojected variables. Small inputs,
+  pending updates and indexes without a borrowed range in the required order
+  use the ordinary join paths.
+
+  A deadline or cancellation flag alone allows indexed joins and still
+  interrupts evaluation. Row or byte limits, evaluation-capacity checks,
+  FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
+  execution path so the same intermediates count against limits. Nested groups
   and tracing also keep their existing plans. A declined optimization leaves
-  the original generic DP executor available. DP falls back to greedy GOO
+  the ordinary binary executor available. Tree enumeration falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
   in the DP table remain unimplemented.

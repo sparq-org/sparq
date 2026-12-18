@@ -11,18 +11,18 @@
 //! One New Dynamic Programming Algorithm for the Generation of Optimal Bushy Join
 //! Trees without Cross Products"*, VLDB 2006). It enumerates every connected
 //! subgraph of the BGP join graph and, for each, its connected complements, filling
-//! a DP table `best[S]` with the minimum `Cout` and split for each pattern set `S`. It
-//! considers **bushy** trees and never introduces a cross product between two
-//! patterns that do not share a variable, so on shapes where greedy mis-orders it
-//! finds a provably `Cout`-optimal tree.
+//! a DP table `best[S]` with the minimum cost and split for each pattern set `S`.
+//! It considers **bushy** trees without cross products. Generic plans minimize
+//! the sum of intermediate cardinalities (`Cout`). Indexed plans also charge
+//! for reading each leaf, since its parent can avoid a full scan.
 //!
 //! ## Execution
 //!
-//! For an unbudgeted SELECT projection over a plain BGP with one key at
-//! each split and no repeated slots, the executor can use ordered scans,
-//! index bind joins and optional semijoin filters. Other DP plans retain
-//! full leaf scans and generic natural joins. Both execute the same winning
-//! splits and preserve the solution multiset.
+//! For a plain SELECT projection with one key at each split and no repeated
+//! slots, indexed plans can use ordered scans, bind joins and optional semijoin
+//! filters, including under a deadline or cancellation flag. Eligible stars
+//! can intersect sorted index ranges directly before tree enumeration. Working-set and
+//! evaluation-capacity limits keep the generic plan and its intermediate sizes.
 //!
 //! ## Bounded blow-up: greedy fallback above a budget
 //!
@@ -43,7 +43,7 @@
 //! The whole module compiles only under the non-default `dp-planner` cargo feature,
 //! keeping `sparq-core` / `sparq-engine` lean when the feature is off (zero DP code
 //! compiles; the default native + wasm builds are byte-identical to the greedy-only
-//! build). When the feature IS compiled, DPccp runs **by default** on every thread
+//! build). When the feature IS compiled, the planner runs **by default** on every thread
 //! for any BGP within the `4096`-connected-subgraph budget — no explicit install is
 //! required.
 //!
@@ -149,8 +149,8 @@ pub(crate) fn active() -> Option<DpConfig> {
 }
 
 /// Runs `f` with the DP join-order planner installed at the default subgraph budget:
-/// every BGP the closure evaluates on this thread is planned by the DPccp enumerator
-/// when it fits the budget and is connected, and by greedy GOO otherwise. The result
+/// eligible connected groups within budget can use a direct star intersection or
+/// the DPccp enumerator. Other binary groups use greedy GOO. The result
 /// multiset of a BGP is independent of the chosen join order.
 ///
 /// This is equivalent to the compiled-in default and is provided for backward
@@ -223,6 +223,7 @@ pub(crate) struct QueryGraph {
     neigh: Vec<u64>,
     /// Join variables (those in ≥2 patterns), for the cardinality model.
     vars: Vec<VarEntry>,
+    indexed: bool,
 }
 
 impl QueryGraph {
@@ -234,11 +235,16 @@ impl QueryGraph {
     ///
     /// `neigh` (pattern adjacency) is derived: two patterns are adjacent iff some
     /// variable appears in both.
-    pub(crate) fn build(est: Vec<f64>, var_pats: Vec<u64>, var_ndv: Vec<Vec<(usize, f64)>>) -> QueryGraph {
+    pub(crate) fn build(
+        est: Vec<f64>,
+        var_pats: Vec<u64>,
+        var_ndv: Vec<Vec<(usize, f64)>>,
+        indexed: bool,
+    ) -> QueryGraph {
         let n = est.len();
         let mut neigh = vec![0u64; n];
         let mut vars = Vec::new();
-        for (k, &pats) in var_pats.iter().enumerate() {
+        for (pats, mut ndv) in var_pats.into_iter().zip(var_ndv) {
             if pats.count_ones() >= 2 {
                 // Every pair of patterns sharing this variable is adjacent.
                 let mut m = pats;
@@ -247,10 +253,13 @@ impl QueryGraph {
                     m &= m - 1;
                     neigh[p] |= pats & !(1u64 << p);
                 }
-                vars.push(VarEntry { pats, ndv: var_ndv[k].clone() });
+                if indexed {
+                    ndv.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+                }
+                vars.push(VarEntry { pats, ndv });
             }
         }
-        QueryGraph { n, est, neigh, vars }
+        QueryGraph { n, est, neigh, vars, indexed }
     }
 
     /// The union of the neighbours of every node in `s`, excluding `s` itself.
@@ -295,13 +304,12 @@ impl QueryGraph {
         seen == mask
     }
 
-    /// Estimated output cardinality of joining every pattern in the set `s`, under
-    /// the per-variable independence model shared with greedy GOO: the product of
-    /// the single-pattern estimates, divided — for each join variable present in
-    /// `occ ≥ 2` of the patterns — by its distinct-value estimate `occ-1` times
-    /// (each extra pattern that shares the variable is one equi-join, cutting the
-    /// product by the variable's selectivity). The distinct-value estimate is the
-    /// smallest (most selective) over the patterns in `s`.
+    /// Estimated output cardinality of joining every pattern in the set `s`.
+    /// For indexed joins, assume the smallest key domain is contained in the
+    /// others. The output is its size times each input's rows per key. Thus
+    /// two inputs divide by max(ndv), as in GOO, and a star divides by every
+    /// ndv except the smallest. Dividing repeatedly by the smallest instead
+    /// makes a selective key look like a cross product with each broad input.
     fn card(&self, s: u64) -> f64 {
         let mut c = 1.0f64;
         let mut m = s;
@@ -313,6 +321,14 @@ impl QueryGraph {
         for v in &self.vars {
             let occ = (v.pats & s).count_ones();
             if occ >= 2 {
+                if self.indexed {
+                    // Sorted once at build time. Skip the minimum in THIS subset.
+                    for &(_, d) in v.ndv.iter().filter(|(p, _)| s & (1 << p) != 0).skip(1) {
+                        c /= d.max(1.0);
+                    }
+                    continue;
+                }
+                // Preserve generic plan order (including slices and budgeted intermediates).
                 let mut ndv = f64::INFINITY;
                 for &(p, d) in &v.ndv {
                     if (s >> p) & 1 == 1 {
@@ -484,9 +500,24 @@ impl QueryGraph {
 /// is final by the time we process the parent in increasing union-size order.
 struct Entry {
     cost: f64,
+    /// Depends only on the subset, so compute it once across all splits.
+    card: f64,
     /// Left child mask, or zero for a singleton. The disjoint right child is
     /// the rest of the parent mask.
     left: u64,
+}
+
+impl Entry {
+    fn input_cost(&self, sibling: &Entry, indexed: bool) -> f64 {
+        if indexed && self.left == 0 {
+            // A subtree drives its sibling leaf. Between two leaves this
+            // always prices the smaller as a scan and the larger as the
+            // cheaper of a scan and probes, just like eval_plain_tree.
+            self.card.min(sibling.card * crate::exec::BIND_PROBE_COST as f64)
+        } else {
+            self.cost
+        }
+    }
 }
 
 /// Follow the winning splits once, keeping boxed trees out of the DP table.
@@ -501,7 +532,7 @@ fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
     ))
 }
 
-/// Runs the DPccp enumerator over `qg`, returning the minimum-`Cout` bushy join tree
+/// Runs the DPccp enumerator over `qg`, returning the minimum-cost bushy join tree
 /// spanning **all** patterns, or `None` — meaning "fall back to greedy GOO" — when:
 ///
 /// * there are fewer than **3** patterns or more than `MAX_PATTERNS` — for n=1 there is
@@ -547,17 +578,23 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
 
     let mut best: FxHashMap<u64, Entry> = FxHashMap::default();
     for v in 0..n {
-        best.insert(1u64 << v, Entry { cost: 0.0, left: 0 });
+        best.insert(1u64 << v, Entry { cost: 0.0, card: qg.est[v], left: 0 });
     }
     for (s1, s2) in pairs {
         let s = s1 | s2;
-        let (cost1, cost2) = match (best.get(&s1), best.get(&s2)) {
-            (Some(a), Some(b)) => (a.cost, b.cost),
+        let inputs = match (best.get(&s1), best.get(&s2)) {
+            (Some(a), Some(b)) => a.input_cost(b, qg.indexed) + b.input_cost(a, qg.indexed),
             _ => continue,
         };
-        let cost = cost1 + cost2 + qg.card(s);
-        if best.get(&s).is_none_or(|e| cost < e.cost) {
-            best.insert(s, Entry { cost, left: s1 });
+        let entry = best.entry(s).or_insert_with(|| Entry {
+            card: qg.card(s),
+            cost: f64::INFINITY,
+            left: s1,
+        });
+        let cost = inputs + entry.card;
+        if cost < entry.cost {
+            entry.cost = cost;
+            entry.left = s1;
         }
     }
     materialize_tree(&best, full)
@@ -584,7 +621,7 @@ mod tests {
             }
             var_ndv.push(v);
         }
-        QueryGraph::build(est.to_vec(), var_pats, var_ndv)
+        QueryGraph::build(est.to_vec(), var_pats, var_ndv, false)
     }
 
     /// Independent, obviously-correct reference: the minimum `Cout` over all bushy
@@ -638,6 +675,21 @@ mod tests {
                 (cl + cr + qg.card(s), s)
             }
         }
+    }
+
+    #[test]
+    fn indexed_cardinality_keeps_the_smallest_domain_in_each_subset() {
+        // Each input has two rows per key. Vary the location of the
+        // minimum and exclude the global minimum in one subset.
+        let g = QueryGraph::build(
+            vec![40.0, 4.0, 10.0],
+            vec![0b111],
+            vec![vec![(0, 20.0), (1, 2.0), (2, 5.0)]],
+            true,
+        );
+        assert_eq!(g.card(0b011), 8.0);
+        assert_eq!(g.card(0b101), 20.0);
+        assert_eq!(g.card(0b111), 16.0);
     }
 
     #[test]
@@ -828,7 +880,7 @@ mod tests {
                 }
                 var_ndv.push(v);
             }
-            let g = QueryGraph::build(est, var_pats, var_ndv);
+            let g = QueryGraph::build(est, var_pats, var_ndv, false);
             match (plan(&g, 1 << 20), ref_opt_cost(&g, n)) {
                 (Some(tree), Some(opt)) => {
                     let (cost, span) = tree_cost(&g, &tree);
