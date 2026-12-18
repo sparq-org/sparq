@@ -150,6 +150,8 @@ fn materialise_budgeted<T>(rows: &[Row], materialise: impl Fn(&Row) -> T) -> Vec
 /// for the common (dictionary) case, which is the allocator-bound cost of materialising.
 #[inline]
 pub(super) fn write_id_json(graph: &Graph, local: &LocalVocab, id: Id, s: &mut String) {
+    #[cfg(all(test, feature = "parallel"))]
+    parallel_json_tests::ENCODED.set(parallel_json_tests::ENCODED.get() + 1);
     if dict::is_inline(id) {
         crate::json::inline_int_json(s, id - dict::INLINE_BASE);
     } else if is_local(id) {
@@ -180,6 +182,32 @@ pub(super) fn write_store_id_json(graph: &Graph, id: Id, s: &mut String) {
             }
             parts => crate::json::parts_to_json(s, parts),
         }
+    }
+}
+
+// Byte ranges refer only to the current output string. A repeated ID
+// within that fragment needs neither a dictionary lookup nor escaping.
+const RECENT_TERMS: usize = 64;
+type RecentTerm = Option<(Id, usize, usize)>;
+
+#[inline]
+fn write_recent_term(
+    out: &mut String,
+    id: Id,
+    recent: &mut [RecentTerm],
+    write: impl FnOnce(&mut String),
+) {
+    let slot = recent.get_mut(id as usize % RECENT_TERMS);
+    if let Some(&Some((cached, start, end))) = slot.as_deref() {
+        if cached == id {
+            out.extend_from_within(start..end);
+            return;
+        }
+    }
+    let start = out.len();
+    write(out);
+    if let Some(slot) = slot {
+        *slot = Some((id, start, out.len()));
     }
 }
 
@@ -281,32 +309,17 @@ pub(super) fn single_pattern_scan_json_emit(
         return Some(());
     }
 
-    // Sorted scans repeat subjects and predicates. Remember offsets into
-    // the current chunk so a repeated id needs no dictionary lookup or
-    // escaping. A slot collision just replaces the older id.
-    const SLOTS: usize = 64;
-    let write_row = |spo: [Id; 3], s: &mut String, recent: &mut [Option<(Id, usize, usize)>]| {
+    let write_row = |spo: [Id; 3], s: &mut String, recent: &mut [RecentTerm]| {
         s.push('{');
         for (key, c) in &cols {
             s.push_str(key);
             let id = spo[*c];
-            let slot = recent.get_mut(id as usize % SLOTS);
-            if let Some(&Some((cached, start, end))) = slot.as_deref() {
-                if cached == id {
-                    s.extend_from_within(start..end);
-                    continue;
-                }
-            }
-            let start = s.len();
-            write_store_id_json(graph, id, s);
-            if let Some(slot) = slot {
-                *slot = Some((id, start, s.len()));
-            }
+            write_recent_term(s, id, recent, |s| write_store_id_json(graph, id, s));
         }
         s.push('}');
     };
 
-    let mut recent = [None; SLOTS];
+    let mut recent = [None; RECENT_TERMS];
     let mut s = head;
     let mut written = 0;
     let mut write_batch = |scan: sparq_core::store::Scan<'_>| {
@@ -500,7 +513,7 @@ pub fn eval_select_json_emit(
     }
     head.push_str("]},\"results\":{\"bindings\":[");
 
-    let write_row = |row: &Row, s: &mut String| {
+    let write_row = |row: &Row, s: &mut String, recent: &mut [RecentTerm]| {
         s.push('{');
         let mut first = true;
         for (col, key) in &cols {
@@ -514,7 +527,7 @@ pub fn eval_select_json_emit(
             first = false;
             s.push_str(&head[key.clone()]);
             s.push(':');
-            write_id_json(graph, &local, id, s);
+            write_recent_term(s, id, recent, |s| write_id_json(graph, &local, id, s));
         }
         s.push('}');
     };
@@ -547,11 +560,13 @@ pub fn eval_select_json_emit(
                     // Include the leading separator so the sink can take
                     // ownership of a fragment without copying its contents.
                     let mut f = String::new();
+                    // Offsets cannot outlive their fragment or be shared across workers.
+                    let mut recent = [None; RECENT_TERMS];
                     for (i, row) in rows.iter().enumerate() {
                         if batch != 0 || part != 0 || i != 0 {
                             f.push(',');
                         }
-                        write_row(row, &mut f);
+                        write_row(row, &mut f, &mut recent);
                     }
                     Ok(f)
                 })
@@ -588,7 +603,7 @@ pub fn eval_select_json_emit(
         if i > 0 {
             s.push(',');
         }
-        write_row(row, &mut s);
+        write_row(row, &mut s, &mut []);
         if flush.is_some_and(|n| s.len() >= n) && emit(std::mem::take(&mut s)).is_break() {
             return Ok(());
         }
@@ -813,6 +828,42 @@ mod lazy_scan_tests {
     }
 
     #[test]
+    fn repeated_terms_require_an_exact_id_even_after_a_collision() {
+        let graph = Graph::load_str(r#"<http://ex/s> <http://ex/p> "stored" ."#, "turtle").unwrap();
+        let store = graph
+            .dict()
+            .lookup(&Term::Literal(Literal::new_simple_literal("stored")));
+        assert_ne!(store, NO_ID);
+        let mut local = LocalVocab::for_dataset(&graph);
+        let computed = local.intern(Term::Literal(Literal::new_simple_literal(
+            "Ω\n\"".repeat(100),
+        )));
+        let inline = dict::INLINE_BASE;
+        let ids = [
+            store, store, inline, computed, computed, inline, inline, store,
+        ];
+        let mut expected = String::new();
+        for id in ids {
+            write_id_json(&graph, &local, id, &mut expected);
+        }
+        // The local and inline IDs compete for one slot. The stored
+        // term survives in another, even as the string grows.
+        for (slots, misses) in [(0, ids.len()), (RECENT_TERMS, 4)] {
+            let mut recent = vec![None; slots];
+            let mut actual = String::new();
+            let mut writes = 0;
+            for id in ids {
+                write_recent_term(&mut actual, id, &mut recent, |s| {
+                    writes += 1;
+                    write_id_json(&graph, &local, id, s);
+                });
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(writes, misses);
+        }
+    }
+
+    #[test]
     fn first_flush_can_stop_a_compressed_dump_before_the_scan_finishes() {
         let nt: String = (0..4000)
             .map(|i| format!("<http://ex/s{i}> <http://ex/p> \"v{i}\" .\n"))
@@ -1026,6 +1077,10 @@ mod parallel_json_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    thread_local! {
+        pub(super) static ENCODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn parallel_batches_preserve_json_bytes_and_stop_at_cancel() {
         let graph = Graph::load_str(
@@ -1044,6 +1099,7 @@ mod parallel_json_tests {
         let result = query(&graph, &q).unwrap();
         assert_eq!(result.len(), 257 * 257);
         assert!(result.len() >= PAR_THRESHOLD);
+        let bound = result.rows.iter().flatten().flatten().count();
         let expected = crate::json::to_sparql_json(&result);
         assert!(crate::query_json(&graph, &q).unwrap() == expected);
         // An active evaluation capacity keeps serialization sequential.
@@ -1051,14 +1107,17 @@ mod parallel_json_tests {
             strict_numeric_capacity: true,
             ..QueryBudget::unlimited()
         };
+        ENCODED.set(0);
         let chunks = crate::query_json_chunks_with_budget(&graph, &q, &serial).unwrap();
         assert!(chunks.concat() == expected);
+        assert_eq!(ENCODED.get(), bound);
         for workers in [1, 3] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
                 .build()
                 .unwrap();
             pool.install(|| {
+                ENCODED.set(0);
                 let mut body = String::new();
                 let mut chunks = 0;
                 query_json_stream_with_budget(&graph, &q, &QueryBudget::unlimited(), |chunk| {
@@ -1069,6 +1128,11 @@ mod parallel_json_tests {
                 .unwrap();
                 assert!(chunks > 2);
                 assert!(body == expected, "different solution order or bytes");
+                if workers == 1 {
+                    // Every worker call was on this thread. Repetitions
+                    // must bypass the term writer inside each fragment.
+                    assert!((1..bound).contains(&ENCODED.get()));
+                }
 
                 // With one worker, cancelling on the second fragment
                 // exercises the worker check at the next batch boundary.
