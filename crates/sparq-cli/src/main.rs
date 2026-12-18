@@ -124,7 +124,6 @@ fn open_direct_output(path: &std::path::Path) -> std::io::Result<std::fs::File> 
 fn check_output_path(out: &str) -> std::io::Result<Target> {
     let path = std::path::Path::new(out);
     let target = output_target(path)?;
-    #[cfg(feature = "mmap")]
     if let Target::Staged(resolved) = &target {
         let reserved = sparq_core::dir_lock::is_reserved_store_path(path)?
             || (resolved != path && sparq_core::dir_lock::is_reserved_store_path(resolved)?);
@@ -1769,7 +1768,6 @@ fn open_reader(path: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
 
 #[cfg(test)]
 mod open_reader_tests {
-    #[cfg(feature = "mmap")]
     #[test]
     fn reserved_output_refusal_leaves_the_store_untouched() {
         const CHILD: &str = "SPARQ_TEST_RESERVED_OUTPUT";
