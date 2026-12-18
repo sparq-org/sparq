@@ -8,10 +8,10 @@
 </p>
 
 Opt-in **SHACL Core + SHACL-SPARQL** validation over [`sparq_core::Graph`]s.
-Core checks use dictionary IDs. For multiple IRI targets, `sh:sparql` can use default graph indexes
-for outgoing projections with an optional object test and single-edge `EXISTS` or `NOT EXISTS` filters.
-Only calls to `sparq-engine` count toward `sparql_constraint_executions()`. Reports include
-`conforms` and result details via `to_turtle()`, `to_ntriples()`, `to_json()` and `to_text()`.
+Core checks use dictionary IDs. For multiple IRI targets, a sole `sh:sparql` constraint can use default
+graph indexes for outgoing projections with an optional object test. Single-edge `EXISTS` and `NOT EXISTS`
+probes require a node shape, indexed targets and no pending updates. Only engine calls count toward
+`sparql_constraint_executions()`. Reports support `to_turtle()`, `to_ntriples()`, `to_json()` and `to_text()`.
 
 Like `sparq-reason`, this crate is **isolated**: `sparq-core` / `sparq-engine` never depend on
 it, so the core engine and the default wasm bundle carry zero SHACL code. The browser/JS

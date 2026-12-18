@@ -2567,12 +2567,9 @@ impl<'a> Validator<'a> {
             let sole_batch =
                 self.shapes.targeted.len() == 1 && self.data.pred_id(&sh("shape")).is_none();
             plan.emit_targets(&mut ranges, sole_batch, ids, constraint, stamp, out);
-        } else if let Some(test) = prepared.indexed_exists(&mut ranges, constraint) {
+        } else if let Some(test) = prepared.indexed_exists(ranges.data, constraint) {
             for &id in ids {
-                let focus = || self.data.term_of(id);
-                if let Some((node, fields)) =
-                    test.solution(&mut ranges, Some(id), focus, constraint)
-                {
+                if let Some((node, fields)) = test.solution(&mut ranges, id, constraint) {
                     out.push(stamp(node, fields));
                 }
             }
@@ -4629,12 +4626,14 @@ mod tests {
             (class, "", "$this", "FILTER EXISTS { ?s ex:p $this }", 1, 0),
             (class, "", "$this", no_incoming, 2, 0),
             (class, "", "$this", absent, 3, 0),
-            (explicit, "", "$this", edge, 2, 0),
-            (explicit, "", "$this", missing, 2, 0),
-            (class, "sh:nodeKind sh:IRI ;", "$this", missing, 1, 0),
+            // Materialized targets, sibling constraints and paths use VALUES.
+            (explicit, "", "$this", edge, 2, 1),
+            (explicit, "", "$this", missing, 2, 1),
+            (class, "sh:nodeKind sh:IRI ;", "$this", missing, 1, 1),
+            (class, "sh:path ex:child ;", "$this", missing, 1, 1),
             // Revisit c and validate an untargeted blank child individually.
-            (class, nested, "$this", edge, 3, 1),
-            (class, nested, "$this", missing, 2, 1),
+            (class, nested, "$this", edge, 3, 2),
+            (class, nested, "$this", missing, 2, 2),
             // Preserve scope, equality, projection and pre-binding semantics.
             (class, "", "$this ?value", edge, 2, 1),
             (class, "", "?value", edge, 2, 1),
@@ -4668,14 +4667,80 @@ mod tests {
             check(&data, explicit, "", "$this", no_incoming, 4, 1);
         });
 
-        // Too few targets for a reusable range while deletions are pending.
+        // Pending updates preclude the probe even for an absent predicate.
         let mut updated = data.fork();
         updated
             .apply_delta_nquads("", "<urn:ex:b> <urn:ex:p> <urn:ex:b> .")
             .unwrap();
         assert!(updated.store().has_overlay());
         check(&updated, class, "", "$this", edge, 1, 1);
+        check(&updated, class, "", "$this", absent, 3, 1);
         check(&updated, explicit, "", "$this", no_incoming, 3, 1);
+    }
+
+    #[test]
+    fn recursive_exists_groups_shared_ancestors() {
+        let mut text = String::from("ex:ancestor a ex:T . ");
+        for i in 0..64 {
+            // All levels are targets, so even nested visits can reuse the batch.
+            text.push_str(&format!(
+                "ex:n{i} a ex:T . ex:p{i} a ex:T ; ex:parent ex:ancestor .
+                 ex:item0 ex:tag ex:n{i}, ex:p{i} . "
+            ));
+            for j in 0..64 {
+                text.push_str(&format!("ex:n{i} ex:parent ex:p{j} . "));
+            }
+        }
+        for i in 0..5000 {
+            text.push_str(&format!("ex:item{i} ex:tag ex:ancestor . "));
+        }
+        let data = ttl(&text).into_compressed();
+        check_grouped_not_exists(
+            &data,
+            "sh:path ex:parent ; sh:property ex:S ;",
+            "?x <urn:ex:tag> $this",
+        );
+    }
+
+    #[test]
+    fn pending_updates_leave_the_range_budget_for_the_property_path() {
+        let mut text = String::new();
+        for i in 0..64 {
+            text.push_str(&format!("ex:n{i} a ex:T ; ex:parent ex:mid0 . "));
+            for j in 0..15 {
+                text.push_str(&format!("ex:n{i} ex:note ex:v{j} . "));
+            }
+        }
+        for i in 0..60 {
+            text.push_str(&format!("ex:mid{i} ex:parent ex:mid{} . ", i + 1));
+        }
+        let mut removed = String::new();
+        for i in 0..1000 {
+            removed.push_str(&format!("<urn:ex:old{i}> <urn:ex:unused> <urn:ex:old> .\n"));
+        }
+        let mut data = ttl(&(text + &removed));
+        data.apply_delta_nquads("<urn:ex:aux> <urn:ex:note> <urn:ex:v0> .", &removed)
+            .unwrap();
+        assert_eq!(data.store().overlay_len(), 1001);
+
+        // The note range alone fits, but opening it would crowd out the path.
+        let edge = "$this <urn:ex:note> ?v";
+        let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
+        check_grouped_not_exists(&data, "sh:path [ sh:oneOrMorePath ex:parent ] ;", edge);
+        assert_eq!(crate::view::OUTGOING_POINT_SCANS.with(Cell::get), before);
+        // Even a sole node constraint must decline while updates are pending.
+        check_grouped_not_exists(&data, "", edge);
+    }
+
+    fn check_grouped_not_exists(data: &Graph, extra: &str, edge: &str) {
+        let shapes = ttl(&format!(
+            r#"ex:S sh:targetClass ex:T ; {extra} sh:sparql [
+                 sh:select "SELECT $this WHERE {{ FILTER NOT EXISTS {{ {edge} }} }}" ] ."#
+        ));
+        let before = crate::sparql::exec_count();
+        let report = crate::validate(data, &shapes);
+        assert!(report.conforms && report.results.is_empty() && report.diagnostics.is_empty());
+        assert_eq!(crate::sparql::exec_count() - before, 1, "{extra} {edge}");
     }
 
     #[test]

@@ -428,8 +428,8 @@ impl<'g> PredicateRanges<'g> {
     /// Point scans can walk the deletion table per focus. Even a small
     /// overlay can retain a large table after reinsertion, so require a
     /// reusable range whenever updates are pending.
-    pub(crate) fn can_probe(&mut self, predicate: Id, forward: bool) -> bool {
-        !self.data.store().has_overlay() || self.cursor(predicate, forward).is_some()
+    pub(crate) fn can_probe_outgoing(&mut self, predicate: Id) -> bool {
+        !self.data.store().has_overlay() || self.cursor(predicate, true).is_some()
     }
 
     pub(crate) fn neighbors(

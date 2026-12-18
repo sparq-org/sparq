@@ -192,18 +192,17 @@ impl IndexedExists {
     pub(crate) fn solution(
         &self,
         ranges: &mut PredicateRanges<'_>,
-        fid: Option<Id>,
-        focus: impl FnOnce() -> Term,
+        fid: Id,
         constraint: &SparqlConstraint,
     ) -> Option<(Term, ResultFields)> {
-        // A missing IRI or predicate also satisfies NOT EXISTS.
-        let found = fid
-            .zip(self.predicate)
-            .is_some_and(|(id, p)| ranges.neighbors(id, p, self.forward).len() != 0);
+        // A missing predicate also satisfies NOT EXISTS.
+        let found = self
+            .predicate
+            .is_some_and(|p| ranges.neighbors(fid, p, self.forward).len() != 0);
         if found == self.negated {
             return None;
         }
-        let mut row = [Some(focus())];
+        let mut row = [Some(GraphView::new(ranges.data).term_of(fid))];
         let fields = self
             .columns
             .fields(&mut row, None, constraint.message.as_deref());
@@ -244,11 +243,16 @@ impl PreparedSparql {
         Some((inner, variables))
     }
 
+    /// Reserve this probe for the direct node-shape walk. Other walks can
+    /// revisit foci or share their scan budget with property paths.
     pub(crate) fn indexed_exists(
         &self,
-        ranges: &mut PredicateRanges<'_>,
+        data: &Graph,
         constraint: &SparqlConstraint,
     ) -> Option<IndexedExists> {
+        if data.store().has_overlay() {
+            return None;
+        }
         let (GraphPattern::Filter { expr, inner }, [this]) = self.projection()? else {
             return None;
         };
@@ -274,14 +278,9 @@ impl PreparedSparql {
         if subject != this && object != this {
             return None;
         }
-        let predicate = ranges.data.id_of(&predicate.clone().into());
-        let forward = subject == this;
-        if predicate.is_some_and(|p| !ranges.can_probe(p, forward)) {
-            return None;
-        }
         Some(IndexedExists {
-            predicate,
-            forward,
+            predicate: data.id_of(&predicate.clone().into()),
+            forward: subject == this,
             negated,
             columns: SolutionColumns::new(
                 std::slice::from_ref(this),
@@ -335,7 +334,7 @@ impl PreparedSparql {
         } else {
             None
         };
-        if !ranges.can_probe(predicate, true) {
+        if !ranges.can_probe_outgoing(predicate) {
             return None;
         }
         // Pre-binding adds ?this even when omitted. Hidden object variables
@@ -456,7 +455,6 @@ impl IndexedSelect {
 /// Keep the coverage rule with the plan used for this focus set.
 pub(crate) enum SparqlBatch {
     Indexed(IndexedSelect),
-    Exists(IndexedExists),
     Grouped {
         groups: FxHashMap<Term, BatchedSparqlResult>,
         single_use: bool,
@@ -483,19 +481,6 @@ impl SparqlBatch {
         out: &mut Vec<ValidationResult>,
     ) -> bool {
         let (groups, single_use) = match self {
-            Self::Exists(test) => {
-                // Nested visits can reach a non-IRI outside the primed set.
-                if !matches!(focus, Term::NamedNode(_)) {
-                    return false;
-                }
-                let id = fid.or_else(|| ranges.data.id_of(focus));
-                if let Some((node, fields)) =
-                    test.solution(ranges, id, || focus.clone(), constraint)
-                {
-                    out.push(stamp(node, fields));
-                }
-                return true;
-            }
             Self::Indexed(plan) => {
                 if let Some(id) = fid.or_else(|| ranges.data.id_of(focus)) {
                     let data = ranges.data;
@@ -620,14 +605,9 @@ impl PreparedSparql {
         constraint: &SparqlConstraint,
         single_use: bool,
     ) -> SparqlBatch {
-        if foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
-            if single_use {
-                if let Some(plan) = self.indexed_select(ranges, constraint, foci.len()) {
-                    return SparqlBatch::Indexed(plan);
-                }
-            }
-            if let Some(test) = self.indexed_exists(ranges, constraint) {
-                return SparqlBatch::Exists(test);
+        if single_use && foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
+            if let Some(plan) = self.indexed_select(ranges, constraint, foci.len()) {
+                return SparqlBatch::Indexed(plan);
             }
         }
         let data = ranges.data;
@@ -3977,7 +3957,6 @@ mod tests {
             let foci: Vec<_> = (0..targets).map(|i| iri(&format!("urn:n{i}"))).collect();
             let mut ranges = PredicateRanges::new(&data, foci.len());
             let actual_plan = match query.evaluate_batch(&mut ranges, &foci, constraint, true) {
-                SparqlBatch::Exists(_) => panic!("expected a projection"),
                 SparqlBatch::Grouped { .. } => "batch",
                 SparqlBatch::Indexed(index) => match index.required.unwrap() {
                     Membership::Triple(..) => "triple",
