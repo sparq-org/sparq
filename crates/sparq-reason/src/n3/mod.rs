@@ -415,6 +415,34 @@ impl RoundDelta {
     }
 }
 
+/// Deduplicate in firing order but keep the predicate indexes frozen
+/// until all seed directions have read the previous round.
+#[derive(Default)]
+struct ProjectedRows {
+    pending: Vec<SharedFact>,
+    probe: bool,
+}
+
+impl ProjectedRows {
+    fn insert(&mut self, row: [&Term; 3], all: &mut FactSet, next: &mut RoundDelta) {
+        if let Some(fact) = all.insert_projection(row, self.probe, next) {
+            self.pending.push(Rc::clone(fact.row()));
+            next.push(fact);
+        } else {
+            // After the first duplicate, probe before copying endpoints.
+            self.probe = true;
+        }
+    }
+
+    fn append_to(self, target: &mut PredicateFacts) {
+        #[cfg(test)]
+        tests::STREAMED_ROWS.set(tests::STREAMED_ROWS.get() + self.pending.len());
+        for row in self.pending {
+            target.append(row);
+        }
+    }
+}
+
 /// Index the term in the first matching row without copying it. Both the
 /// owned key and a borrowed probe compare and hash just the indexed column.
 struct PostingKey<const COLUMN: usize>(SharedFact);
@@ -2621,25 +2649,12 @@ impl<'a> Composition<'a> {
         delta: &RoundDelta,
         next: &mut RoundDelta,
     ) -> bool {
-        let mut pending = Vec::new();
-        // Apart from the growth check, insert directly until the first
-        // duplicate. Then probe before copying endpoints for this round.
-        let mut probe = false;
+        let mut projected = ProjectedRows::default();
         let handled = self.visit(&facts.p, Some(delta), |row, _| {
-            if let Some(fact) = facts.all.insert_projection(row, probe, next) {
-                pending.push(Rc::clone(fact.row()));
-                next.push(fact);
-            } else {
-                probe = true;
-            }
+            projected.insert(row, &mut facts.all, next);
         });
-        if !pending.is_empty() {
-            #[cfg(test)]
-            tests::STREAMED_ROWS.set(tests::STREAMED_ROWS.get() + pending.len());
-            let target = facts.p.entry(self.output.clone()).or_default();
-            for row in pending {
-                target.append(row);
-            }
+        if !projected.pending.is_empty() {
+            projected.append_to(facts.p.entry(self.output.clone()).or_default());
         }
         handled
     }
@@ -3028,6 +3043,45 @@ fn run_closure_in(
         gen_out: FxHashMap<Term, Vec<Term>>, // generator edges: subject -> objects
         gen_set: FxHashSet<SharedFact>,      // generator membership
     }
+
+    impl TransState {
+        /// Emit endpoints and the middle term in the original firing order,
+        /// charging each adjacency before visiting any of its paths.
+        fn visit<'a>(
+            &self,
+            seeds: impl Iterator<Item = &'a SharedFact>,
+            pred: &PredicateFacts,
+            generator: impl Fn(&SharedFact) -> bool,
+            bw: &BwCtx<'_>,
+            mut emit: impl FnMut([&Term; 3], &Term),
+        ) {
+            for f in seeds {
+                if f[1] != self.pred {
+                    continue;
+                }
+                // Forward: extend each new path through generator edges.
+                if let Some(zs) = self.gen_out.get(&f[2]) {
+                    if !bw.work.charge(zs.len(), &bw.truncated) {
+                        break;
+                    }
+                    for z in zs {
+                        emit([&f[0], &self.pred, z], &f[2]);
+                    }
+                }
+                // Backward: extend all paths ending at a new generator's start.
+                if generator(f) {
+                    let paths = pred.objects.matching(&pred.rows, &f[0]);
+                    if !bw.work.charge(paths.len(), &bw.truncated) {
+                        break;
+                    }
+                    for [x, _, _] in paths {
+                        emit([x, &self.pred, &f[2]], &f[0]);
+                    }
+                }
+            }
+        }
+    }
+
     let mut trans_states: Vec<TransState> = Vec::new();
     let mut trans_rules: FxHashMap<usize, usize> = FxHashMap::default(); // rule -> state index
     for (ri, rule) in rules.iter().enumerate() {
@@ -3067,16 +3121,23 @@ fn run_closure_in(
         [Some(DirectJoin::Chain(chain))] if mode == StepMode::None => Some(chain),
         _ => None,
     };
+    let stream_transitive = direct && mode == StepMode::None && !read_further && rules.len() == 1;
     // With only transitivity rules the input already contains every
     // generator. Mixed programs must still mark all derivations of a row.
     let track_generators = !trans_states.is_empty() && trans_rules.len() < rules.len();
     // A pure transitive program has no scoped reads. Only downstream
     // readers and debug checks can request a full closing round there.
     let need_gen_set = track_generators || read_further || cfg!(debug_assertions);
+    // A lone streaming rule will mutate the global set as it goes. Save
+    // its initial scan order here, which can differ from predicate order.
+    let mut initial = Vec::new();
     // Seed the generators: every input P-edge.
     for st in trans_states.iter_mut() {
         for f in facts.all.iter() {
             if f[1] == st.pred {
+                if stream_transitive {
+                    initial.push(Rc::clone(f));
+                }
                 if need_gen_set {
                     st.gen_set.insert(Rc::clone(f));
                 }
@@ -3194,86 +3255,67 @@ fn run_closure_in(
                             return true;
                         }
                     }
-                    !facts.contains(g)
+                    !facts.all.contains(g)
                 };
                 let mut queue = |g, prem| produced.push((Rc::new(g), ri, prem));
                 if let Some(&si) = trans_rules.get(&ri) {
-                    // Transitivity fast path (linearized; see `TransState` above). Bypasses the
-                    // generic binding machinery: the join is two adjacency lookups per delta fact.
                     let st = &trans_states[si];
-                    // Only transitivity reads a delta in a naive round. The whole
-                    // store is new then and stays immutable until every rule has run.
+                    let Some(pred) = facts.p.get_mut(&st.pred) else {
+                        continue;
+                    };
+                    if stream_transitive && !closing_check {
+                        // Only the initial round has generators. Later rounds
+                        // read the previous delta, disjoint from the set we grow.
+                        let seeds = std::mem::take(&mut initial);
+                        let mut projected = ProjectedRows::default();
+                        st.visit(
+                            seeds.iter().chain(delta.iter()),
+                            pred,
+                            |_| naive_round,
+                            &bw,
+                            |row, _| projected.insert(row, &mut facts.all, &mut new_delta),
+                        );
+                        if naive_round {
+                            // No later delta contains a generator. A debug closing
+                            // check can rebuild the index from the ordered rows.
+                            pred.objects.positions.take();
+                        }
+                        projected.append_to(pred);
+                        continue;
+                    }
                     let (single, rows) = if naive_round {
                         (None, &facts.all)
                     } else {
                         (delta.single.as_ref().map(HashedFact::row), &delta.many)
                     };
-                    for f in single.into_iter().chain(rows.iter()) {
-                        if f[1] != st.pred {
-                            continue;
-                        }
-                        // forward: Δ ⋈ GEN — extend the new path by generator edges at its end.
-                        if let Some(zs) = st.gen_out.get(&f[2]) {
-                            // One firing per generator edge, charged before any is built.
-                            if !bw.work.charge(zs.len(), truncated) {
-                                break;
-                            }
-                            for z in zs {
-                                let g = [f[0].clone(), st.pred.clone(), z.clone()];
-                                if should_queue(&g) {
-                                    let prem = if record_premises {
-                                        vec![
-                                            Evidence::Fact(f.as_ref().clone()),
-                                            Evidence::Fact([
-                                                f[2].clone(),
-                                                st.pred.clone(),
-                                                z.clone(),
-                                            ]),
-                                        ]
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    queue(g, prem);
-                                }
-                            }
-                        }
-                        // backward: full ⋈ Δgen — a new GENERATOR edge extends every existing
-                        // path ending at its start (the po index, incl. same-round delta paths).
-                        // With only transitivity rules every seed is a generator
-                        // and no later delta can contain one. A full closing scan
-                        // sees both kinds of rows, just like a mixed program.
-                        let generator = if track_generators || closing_check {
+                    let generator = |f: &SharedFact| {
+                        if track_generators || closing_check {
                             st.gen_set.contains(f)
                         } else {
                             naive_round
-                        };
-                        if generator {
-                            if let Some(pred) = facts.p.get(&st.pred) {
-                                let paths = pred.objects.matching(&pred.rows, &f[0]);
-                                if !bw.work.charge(paths.len(), truncated) {
-                                    break;
-                                }
-                                for [x, _, _] in paths {
-                                    let g = [x.clone(), st.pred.clone(), f[2].clone()];
-                                    if should_queue(&g) {
-                                        let prem = if record_premises {
-                                            vec![
-                                                Evidence::Fact([
-                                                    x.clone(),
-                                                    st.pred.clone(),
-                                                    f[0].clone(),
-                                                ]),
-                                                Evidence::Fact(f.as_ref().clone()),
-                                            ]
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        queue(g, prem);
-                                    }
-                                }
-                            }
                         }
-                    }
+                    };
+                    st.visit(
+                        single.into_iter().chain(rows.iter()),
+                        pred,
+                        generator,
+                        &bw,
+                        |row, mid| {
+                            let g = own_projection(row);
+                            if should_queue(&g) {
+                                let prem = if record_premises {
+                                    let [x, p, z] = row;
+                                    vec![
+                                        Evidence::Fact(own_projection([x, p, mid])),
+                                        Evidence::Fact(own_projection([mid, p, z])),
+                                    ]
+                                } else {
+                                    Vec::new()
+                                };
+                                queue(g, prem);
+                            }
+                        },
+                    );
                     continue;
                 }
                 if let Some(join) = &direct_joins[ri] {
@@ -11466,6 +11508,105 @@ mod tests {
             assert_eq!(delta.many.capacity() == 0, size <= 1);
             assert!(delta.iter().zip(&expected).all(|(a, b)| Rc::ptr_eq(a, b)));
         }
+    }
+
+    #[test]
+    fn streamed_transitivity_matches_queued_scans_and_predicate_order() {
+        let run = |src: &str, limits| {
+            let (facts, steps, _) = run_closure(
+                parser::parse(src).unwrap(),
+                None,
+                None,
+                &Truncation::top_level_with(limits),
+                StepMode::None,
+                NegationCycles::Reject,
+                None,
+            )
+            .unwrap()
+            .top_level();
+            let pred = &facts.p[&Term::Iri("urn:p".into())];
+            let indexed = pred.objects.positions.get().is_some();
+            let rows = pred.rows.clone();
+            ((facts.into_rows(), rows, steps), indexed)
+        };
+        let metered = ClosureLimits {
+            max_total_join_rows: 10_000,
+            ..ClosureLimits::default()
+        };
+        for body in ["?x :p ?y . ?y :p ?z", "?y :p ?z . ?x :p ?y"] {
+            for (edges, fresh) in [
+                (":a :p :b . :b :p :c .", 1),
+                (":a :p :b . :b :p :c . :c :p :a .", 6),
+                (":a :p :b, :c . :b :p :d . :c :p :d . :d :p :e .", 4),
+                ("_:x :p (:a) . (:a) :p :b . :b :p 1 .", 3),
+                (":a :p :a, :b . :b :p :a, :b .", 0),
+            ] {
+                // Vary the spare capacity when an old or same-round duplicate arrives.
+                let mut src =
+                    format!("@prefix : <urn:> . {edges} {{ {body} }} => {{ ?x :p ?z }} .");
+                for i in 0..14 {
+                    let streamed = STREAMED_ROWS.get();
+                    let probes = STREAM_PROBES.get();
+                    let (expected, _) = run(&src, metered);
+                    assert_eq!(STREAM_PROBES.get(), probes);
+                    assert_eq!(STREAMED_ROWS.get(), streamed);
+                    let (actual, indexed) = run(&src, ClosureLimits::default());
+                    assert_eq!(actual, expected, "{src}");
+                    assert_eq!(STREAMED_ROWS.get() - streamed, fresh, "{src}");
+                    // Only a full debug closing scan rebuilds the reverse index.
+                    assert_eq!(indexed, fresh > 0 && cfg!(debug_assertions));
+                    if fresh == 0 {
+                        assert!(STREAM_PROBES.get() > probes);
+                    }
+                    src.push_str(&format!(" :s :tag :n{i} ."));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_transitivity_borrows_shared_paths_only_without_other_readers() {
+        let mut src = String::from("@prefix : <urn:> . { ?x :p ?y . ?y :p ?z } => { ?x :p ?z } .");
+        for i in 0..30 {
+            src.push_str(&format!(" :a :p :b{i} . :b{i} :p :c ."));
+        }
+        let streamed = STREAMED_ROWS.get();
+        let copies = STREAM_COPIES.get();
+        let probes = STREAM_PROBES.get();
+        assert_eq!(reason_n3(&mut Dict::new(), &src).unwrap().len(), 61);
+        assert_eq!(STREAMED_ROWS.get() - streamed, 1);
+        assert!(STREAM_COPIES.get() - copies <= 2);
+        assert!((58..=60).contains(&(STREAM_PROBES.get() - probes)));
+
+        let before = STREAM_PROBES.get();
+        let limits = ClosureLimits {
+            max_join_rows: 59,
+            ..ClosureLimits::default()
+        };
+        assert!(
+            reason_n3_with_limits(&mut Dict::new(), &src, NegationCycles::Reject, limits)
+                .unwrap_err()
+                .contains("max_join_rows")
+        );
+        for extra in [
+            "{ ?x :absent ?y } => { ?x :p ?y } .",
+            "{ ?x :q ?y . ?y :q ?z } => { ?x :q ?z } .",
+            "{ ?x :q ?y } <= { ?x :missing ?y } .",
+        ] {
+            let doc = format!("{src} {extra}");
+            assert_eq!(reason_n3(&mut Dict::new(), &doc).unwrap().len(), 61);
+        }
+        let query = "@prefix : <urn:> . { :a :p :c } => { :a :reaches :c } .";
+        assert_eq!(reason_n3_query_terms(&src, query).unwrap().len(), 1);
+        assert_eq!(reason_n3_terms(&src, None).unwrap().derived.len(), 1);
+        assert_eq!(
+            reason_n3_proof_run(&mut Dict::new(), &src)
+                .unwrap()
+                .steps
+                .len(),
+            1
+        );
+        assert_eq!(STREAM_PROBES.get(), before);
     }
 
     #[test]
