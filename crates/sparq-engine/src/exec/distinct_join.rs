@@ -48,13 +48,14 @@ pub(super) fn try_join(
     Ok(result.map(|rows| Bindings::unsorted(variables.clone(), rows)))
 }
 
-/// These arms are plain, nonempty and acyclic. Their order is unobservable,
-/// so the same indexed plans as a plain SELECT are available with a deadline.
+/// These arms are unordered, nonempty and acyclic. As for a plain SELECT,
+/// keep the ordinary BGP plan and its polling points under a query budget.
 fn arm_rows(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
-    budget::check(0)?;
     #[cfg(feature = "dp-planner")]
-    let rows = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect)?;
-    #[cfg(not(feature = "dp-planner"))]
+    if !budget::active() {
+        return eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect);
+    }
+    budget::check(0)?;
     let rows = eval_bgp(graph, patterns)?;
     budget::check(0)?;
     Ok(rows)

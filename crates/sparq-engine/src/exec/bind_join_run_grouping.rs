@@ -872,6 +872,44 @@ fn dp_plain_select_only_reaches_indexed_joins_at_the_root() {
     );
 }
 
+#[cfg(all(feature = "dp-planner", feature = "value-join"))]
+#[test]
+fn budgeted_nested_optional_keeps_generic_dp_joins() {
+    use crate::QueryBudget;
+    let graph = query_graph();
+    let q = "PREFIX ex: <http://ex/> SELECT DISTINCT ?k WHERE {
+        ?k ex:seed ?rank ; ex:payload ?x, ?xx .
+        OPTIONAL {
+            ?k ex:seed ?s ; ex:payload ?y, ?yy .
+            OPTIONAL { ?other ex:seed ?y ; ex:payload ?z, ?zz }
+            FILTER(!BOUND(?z))
+        }
+        FILTER(!BOUND(?y))
+    }";
+    let prev = distinct_pushdown::set_enabled(false);
+    let expected = query_bag(crate::query(&graph, q).unwrap());
+    distinct_pushdown::set_enabled(prev);
+    // Only the first half of the seeded keys have both payloads among the ranks.
+    assert_eq!(expected.len(), 16);
+    let check = |budget: QueryBudget, joins| {
+        DP_JOINS.take();
+        let result = crate::query_with_budget(&graph, q, &budget).unwrap();
+        assert_eq!(query_bag(result), expected);
+        assert_eq!(DP_JOINS.take(), joins, "{budget:?}");
+    };
+    // Each arm executes two joins. Observe the plan while the budget is still live.
+    check(QueryBudget::unlimited(), (6, 0));
+    check(QueryBudget::cancelled_by(Default::default()), (0, 6));
+    #[cfg(not(target_arch = "wasm32"))]
+    check(
+        QueryBudget {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..QueryBudget::unlimited()
+        },
+        (0, 6),
+    );
+}
+
 #[cfg(all(feature = "dp-planner", feature = "semijoin-bitmap"))]
 #[test]
 fn dp_prefilters_repeated_keys_and_skips_balanced_ordered_merges() {
