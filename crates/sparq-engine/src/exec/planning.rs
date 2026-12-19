@@ -30,6 +30,11 @@ impl Prepared {
     }
 }
 
+#[cfg(all(test, feature = "algebra-rewrite"))]
+thread_local! {
+    pub(super) static BGP_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Prepares every pattern of a BGP for planning (constant resolution + estimates).
 pub(crate) fn prepare_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Vec<Prepared>, String> {
     prepare_bgp_seeded(graph, patterns, &[])
@@ -40,6 +45,8 @@ pub(crate) fn prepare_bgp_seeded(
     patterns: &[TriplePattern],
     seeds: &[(&Variable, Id)],
 ) -> Result<Vec<Prepared>, String> {
+    #[cfg(all(test, feature = "algebra-rewrite"))]
+    BGP_PREPARATIONS.set(BGP_PREPARATIONS.get() + 1);
     let mut prepared: Vec<Prepared> = Vec::with_capacity(patterns.len());
     for tp in patterns {
         let (mut id_pat, mut pos_vars, mut unsat) = prepare_pattern(graph, tp)?;
@@ -377,8 +384,34 @@ pub(super) fn eval_bgp_dp(
     prepared: &[Prepared],
     pat_filters: &[Option<(usize, ScanCmp)>],
     cfg: crate::dp::DpConfig,
-    plain_select: bool,
+    output: BgpOutput,
 ) -> Option<Result<Bindings, String>> {
+    let plain_select = matches!(output, BgpOutput::PlainSelect);
+    let (tree, single_key) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
+    if single_key {
+        Some(eval_plain_tree(graph, prepared, &tree))
+    } else {
+        let projection = match output {
+            BgpOutput::General(vars) => vars,
+            BgpOutput::PlainSelect => None,
+        };
+        Some(Ok(eval_join_tree(
+            graph,
+            prepared,
+            &tree,
+            pat_filters,
+            projection,
+        )))
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn plan_bgp_dp(
+    graph: &Graph,
+    prepared: &[Prepared],
+    cfg: crate::dp::DpConfig,
+    plain_select: bool,
+) -> Option<(crate::dp::JoinTree, bool)> {
     let n = prepared.len();
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
         return None;
@@ -412,16 +445,16 @@ pub(super) fn eval_bgp_dp(
     // any binary tree. A connected DP tree has n - 1 splits, each sharing
     // at least one variable. Equality rules out every multi-key split.
     let single_key = plain_select
-        && var_pats.iter().map(|m| m.count_ones() as usize - 1).sum::<usize>() == n - 1
+        && var_pats
+            .iter()
+            .map(|m| m.count_ones() as usize - 1)
+            .sum::<usize>()
+            == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    if single_key {
-        Some(eval_plain_tree(graph, prepared, &tree))
-    } else {
-        Some(Ok(eval_join_tree(graph, prepared, &tree, pat_filters)))
-    }
+    Some((tree, single_key))
 }
 
 // ---- (sq-7d3dj.30.14) membership-cluster pre-materialisation ---------
@@ -560,6 +593,7 @@ pub(super) fn eval_join_tree(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     pat_filters: &[Option<(usize, ScanCmp)>],
+    projection: Option<&[Variable]>,
 ) -> Bindings {
     match tree {
         crate::dp::JoinTree::Leaf(i) => {
@@ -578,8 +612,11 @@ pub(super) fn eval_join_tree(
         crate::dp::JoinTree::Join(l, r) => {
             #[cfg(test)]
             bind_join_run_grouping::observe_dp_join(false);
-            let left = eval_join_tree(graph, prepared, l, pat_filters);
-            let right = eval_join_tree(graph, prepared, r, pat_filters);
+            let left = eval_join_tree(graph, prepared, l, pat_filters, None);
+            let right = eval_join_tree(graph, prepared, r, pat_filters, None);
+            if let Some(vars) = projection {
+                return join_projected(left, right, vars);
+            }
             join_bindings(left, right)
         }
     }

@@ -12,8 +12,16 @@ pub(super) fn parse(
     body: &[u8],
     capacity: usize,
 ) -> Option<(Dict, Vec<[Id; 3]>)> {
+    // Bound the cost of replaying directives if a chunk falls back. Screen
+    // for possible language tags and escapes before interning any rows.
+    if directives.len() > body.len() / 4 || memchr::memchr2(b'@', b'\\', body).is_some() {
+        return None;
+    }
+
     // Let the regular parser handle declaration syntax and prefix redefinitions.
     // A base can also affect absolute references via dot-segment resolution.
+    #[cfg(test)]
+    tests::STARTED.set(true);
     let mut header = TurtleParser::new().for_slice(directives);
     if header.next().is_some() || header.base_iri().is_some() {
         return None;
@@ -61,7 +69,7 @@ pub(super) fn parse(
         let object = object.trim_matches([' ', '\t']);
         let o = if let Some(quoted) = object.strip_prefix('"') {
             let (value, suffix) = quoted.split_once('"')?;
-            if value.contains(['\\', '\r']) {
+            if value.contains('\r') {
                 return None;
             }
             let datatype = if suffix.is_empty() {
@@ -173,6 +181,10 @@ mod tests {
     use super::*;
     use crate::{dict::IRI_SPLITS, parse_turtle_chunk, TurtleChunks};
 
+    thread_local! {
+        pub(super) static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     fn compare(chunks: &TurtleChunks<'_>, fast: bool) {
         let (end, body) = chunks.bodies[0];
         let direct = parse(&chunks.directives[..end], body, 0);
@@ -199,6 +211,9 @@ mod tests {
     fn resource_namespaces_reuse_only_checked_boundaries() {
         let directives =
             b"PREFIX ex: <http://example.org/path/>\nPREFIX f: <urn:test#>\nPREFIX u: <urn:>\n";
+        // Keep even the first line above the directive replay threshold
+        // without interning extra terms in the split-count check.
+        let padding = " ".repeat(4 * directives.len());
         for (first, second, splits) in [
             ("ex:Name", "<http://example.org/path/Name>", 1),
             ("f:Name", "f:Name_1", 0),
@@ -215,7 +230,7 @@ mod tests {
             ("<urn:test#A>", "<urn:test#B.C>", 2),
             ("<urn:test#A>", "<urn:test#B/C>", 2),
         ] {
-            let body = format!("{first} a {second} .\n{second} a {first} .");
+            let body = format!("{first} a {second} .{padding}\n{second} a {first} .");
             let chunks = TurtleChunks {
                 directives: directives.to_vec(),
                 bodies: vec![(directives.len(), body.as_bytes())],
@@ -235,7 +250,7 @@ mod tests {
             ("<urn:test>", "<relative>"),
             ("port:80", "port:word"),
         ] {
-            let body = format!("{seed} a {seed} .\n{seed} a {tail} .");
+            let body = format!("{seed} a {seed} .{padding}\n{seed} a {tail} .");
             parse(header, body.lines().next().unwrap().as_bytes(), 0).unwrap();
             let chunks = TurtleChunks {
                 directives: header.to_vec(),
@@ -277,28 +292,67 @@ mod tests {
         compare(&chunks, true);
     }
 
-    #[test]
-    fn row_reservation_counts_lines_even_with_long_terms_and_directives() {
-        let directives = b"@prefix : <urn:test:> .\n".repeat(256);
-        let body = format!(":s :p :{} .\n:s :p :o .", "z".repeat(256));
+    fn check_row_reservation(directives: Vec<u8>, term_len: usize) {
+        let body = format!(":s :p :{} .\n:s :p :o .", "z".repeat(term_len));
         let chunks = TurtleChunks {
             bodies: vec![(directives.len(), body.as_bytes())],
             directives,
         };
+        STARTED.set(false);
         let (_, rows) = chunks.parse(0).unwrap();
+        assert!(STARTED.get());
         assert_eq!(rows, [[1, 2, 3], [1, 2, 4]]);
         assert_eq!(rows.capacity(), rows.len());
     }
 
     #[test]
+    fn row_reservation_counts_lines_even_with_long_terms() {
+        check_row_reservation(b"@prefix : <urn:test:> .\n".to_vec(), 256);
+    }
+
+    #[test]
+    fn row_reservation_counts_lines_even_with_long_terms_and_directives() {
+        let directives = b"@prefix : <urn:test:> .\n".repeat(256);
+        let term_len = 4 * directives.len();
+        check_row_reservation(directives, term_len);
+    }
+
+    fn check_early_decline(directives: Vec<u8>, body: &str) {
+        let chunks = TurtleChunks {
+            bodies: vec![(directives.len(), body.as_bytes())],
+            directives,
+        };
+        STARTED.set(false);
+        compare(&chunks, false);
+        assert!(!STARTED.get(), "unnecessary directive replay");
+    }
+
+    #[test]
+    fn large_snapshots_go_straight_to_the_general_parser() {
+        let prefixes = b"@prefix : <urn:test:> .\n".repeat(256);
+        check_early_decline(prefixes, &":s :p :o .\n".repeat(8));
+        let bases = b"@base <https://example.org/> .\n".repeat(256);
+        check_early_decline(bases, &"<s> <p> <o> .\n".repeat(8));
+    }
+
+    #[test]
+    fn late_language_tags_and_escapes_skip_the_entire_attempt() {
+        let body = ":s :p :o .\n".repeat(1024);
+        for tail in [
+            r#":s :p "bonjour"@fr ."#,
+            r#":s :p "escaped\nline" ."#,
+            r":s :p :a\#b .",
+        ] {
+            check_early_decline(b"PREFIX : <urn:test:>\n".to_vec(), &format!("{body}{tail}"));
+        }
+    }
+
+    #[test]
     fn decline_restarts_the_whole_chunk_even_after_valid_rows() {
         for tail in [
-            ":s :p \"escaped\\nline\" .",
-            ":s :p \"bonjour\"@fr .",
             ":s :p 42 ; :q true .",
             ":s :p 'x' .",
             ":s :p :has.dot .",
-            ":s :p :a\\#b .",
             ":s :p \"\"\"two\nlines\"\"\" .",
             ":s :p :o, :o .",
             ":s :p :o . :t :p :o .",
@@ -315,13 +369,14 @@ mod tests {
             ":s :p :o",
         ] {
             let directives = b"PREFIX : <urn:test:>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n".to_vec();
-            let body = format!(":s :p :o .\n{tail}");
+            let body = format!("{}{tail}", ":s :p :o .\n".repeat(32));
             let chunks = TurtleChunks {
                 bodies: vec![(directives.len(), body.as_bytes())],
                 directives,
             };
             compare(&chunks, false);
         }
+        let body = b"<urn:s> <urn:p> <urn:o> .\n".repeat(8);
         for header in [
             "@base <https://example.org/> .\n",
             "@prefix invalid: <relative> .\n",
@@ -329,7 +384,7 @@ mod tests {
         ] {
             let chunks = TurtleChunks {
                 directives: header.as_bytes().to_vec(),
-                bodies: vec![(header.len(), b"<urn:s> <urn:p> <urn:o> .")],
+                bodies: vec![(header.len(), &body)],
             };
             compare(&chunks, false);
         }
