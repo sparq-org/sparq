@@ -9518,17 +9518,42 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
         }
         return (global, all);
     }
-    // ≥2 threads: SHARDED parallel dict consolidation (the measured serial `merge_remap`
-    // ceiling — load plateaued at ~1.8× on 4 identical cores — was exactly this stage).
     let mut sd = dict::ShardedDict::new(default_shards());
-    let mut all: Vec<[Id; 3]> = Vec::with_capacity(total);
-    // (sq-87bq) `sharded_extend` (well-formed input, incl. RDF 1.2 triple terms)
-    // only `Err`s on a MALFORMED triple term — a component id out of the partial's range or
-    // referencing an unpopulated slot. `parse_block` produces well-formed partials (children
-    // precede their parent triple in arena order), so an error here is an internal invariant
-    // breach, not recoverable input. Surface it loudly.
-    sharded_extend(&mut sd, partials, &mut all).expect("sharded merge: well-formed partials must not error");
-    finish_sharded(sd, all)
+    // Parsed partials always intern the children of a triple term before its parent.
+    let remaps = sd
+        .intern_partials(&partials)
+        .expect("sharded merge: well-formed partials must not error");
+    let (mut dict, base, stride) = sd.into_merged();
+    // All shards are complete. Resolve each local ID once in its chunk's map and
+    // write final rows directly, independently of rebuilding the lookup table.
+    let ((), all) = rayon::join(
+        || dict.build_table(),
+        || {
+            use rayon::prelude::*;
+            let mut all = vec![[0; 3]; total];
+            let mut rest = all.as_mut_slice();
+            let outputs: Vec<_> = partials
+                .iter()
+                .map(|(_, rows)| rest.split_off_mut(..rows.len()).unwrap())
+                .collect();
+            partials
+                .into_par_iter()
+                .zip_eq(remaps)
+                .zip_eq(outputs)
+                .for_each(|(((pd, rows), mut remap), out)| {
+                    drop(pd);
+                    // Local IDs start at one. Inline integers bypass the map.
+                    for id in &mut remap[1..] {
+                        *id = dict::remap_sharded(*id, &base, stride);
+                    }
+                    for (slot, row) in out.iter_mut().zip(rows) {
+                        *slot = remap_row(row, &remap);
+                    }
+                });
+            all
+        },
+    );
+    (dict, all)
 }
 
 /// The shard count for the parallel in-memory/streaming dict consolidation (2 shards per
@@ -9608,11 +9633,14 @@ fn compress_perm_file_in_place(path: &std::path::Path) -> Result<(), String> {
     fsync_dir(path.parent().unwrap_or_else(|| std::path::Path::new("."))).map_err(|e| e.to_string())
 }
 
-/// Interns a parsed block's partial dicts into the sharded dict and appends the block's
-/// triples (remapped to TEMPORARY sharded ids, inline ids passing through) to `all` — the
-/// parallel-merge step shared by the in-memory N-Triples loaders.
-// Returns `Err` (propagated, not panicking) when a partial carries a malformed
-// triple term — see `ShardedDict::intern_partials`.
+#[cfg(all(test, feature = "parallel"))]
+thread_local! {
+    static STAGED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Streaming input can add terms to any shard in a later block. Stage rows
+/// with temporary IDs until the last block fixes the shard offsets. Propagate
+/// malformed triple terms from `ShardedDict::intern_partials`.
 #[cfg(feature = "parallel")]
 fn sharded_extend(
     sd: &mut dict::ShardedDict,
@@ -9621,9 +9649,18 @@ fn sharded_extend(
 ) -> Result<(), String> {
     let remaps = sd.intern_partials(&partials)?;
     for rows in remap_chunks(partials, remaps) {
+        #[cfg(test)]
+        STAGED_ROWS.set(STAGED_ROWS.get() + rows.len());
         all.extend_from_slice(&rows);
     }
     Ok(())
+}
+
+/// Sharded remaps are indexed by local ID, with slot zero unused.
+#[cfg(feature = "parallel")]
+#[inline]
+fn remap_row(row: [Id; 3], remap: &[Id]) -> [Id; 3] {
+    row.map(|id| if id >= dict::INLINE_BASE { id } else { remap[id as usize] })
 }
 
 /// Release the dictionaries on the remap workers and keep both the chunk list
@@ -9641,11 +9678,7 @@ fn remap_chunks(
         .for_each(|((dict, rows), remap)| {
             *dict = Dict::new();
             for row in rows {
-                for id in row {
-                    if *id < dict::INLINE_BASE {
-                        *id = remap[*id as usize];
-                    }
-                }
+                *row = remap_row(*row, remap);
             }
         });
     partials.into_iter().map(|(_, rows)| rows)
@@ -14391,6 +14424,52 @@ mod tests {
         assert_eq!(rows[2], [[4, 3, Id::MAX]]);
         assert_eq!(rows[0].as_ptr(), first);
         assert_eq!(rows[2].as_ptr(), last);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn merge_partials_writes_final_ids_without_staging_rows() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| {
+            for lengths in [&[][..], &[0], &[3], &[0, 5, 0, 1, 11, 0], &[2, 3, 4, 5, 6, 7, 8]] {
+                let mut partials = Vec::new();
+                for (i, &len) in lengths.iter().enumerate() {
+                    let mut d = Dict::new();
+                    if i % 2 == 0 {
+                        d.intern_iri("urn:unused");
+                    }
+                    let s = d.intern_iri(&format!("urn:s:{i}"));
+                    let p = d.intern_iri("urn:p");
+                    let blank = d.intern_blank("b");
+                    let n = d.intern(&lit_int("0"));
+                    assert_eq!(n, dict::INLINE_BASE);
+                    let inner = d.intern_triple_ids([blank, p, n]);
+                    let nested = d.intern_triple_ids([blank, p, inner]);
+                    let label = d.intern_lit("chat", oxrdf::vocab::rdf::LANG_STRING.as_str(), Some("fr"));
+                    let objects = [n, nested, label, blank, d.intern(&lit_int("-7"))];
+                    let rows = (0..len).map(|j| [s, p, objects[j % objects.len()]]).collect();
+                    partials.push((if i % 3 == 1 { d.fork() } else { d }, rows));
+                }
+
+                // Use the streaming path as an oracle for exact IDs and input order,
+                // including duplicates, unused terms and empty chunks between rows.
+                let mut shards = dict::ShardedDict::new(default_shards());
+                let mut staged = Vec::new();
+                STAGED_ROWS.set(0);
+                sharded_extend(&mut shards, partials.clone(), &mut staged).unwrap();
+                assert_eq!(STAGED_ROWS.replace(0), staged.len());
+                let (expected, rows) = finish_sharded(shards, staged);
+                let (actual, merged) = merge_partials(partials);
+                assert_eq!(STAGED_ROWS.get(), 0);
+                assert_eq!(merged, rows);
+                assert_eq!(actual.len(), expected.len());
+                for id in 1..=expected.len() as Id {
+                    let term = expected.term(id);
+                    assert_eq!(actual.term(id), term);
+                    assert_eq!(actual.lookup(&term), id);
+                }
+            }
+        });
     }
 
     /// (sq-87bq) The NON-streaming in-memory merge (`merge_partials`, behind
