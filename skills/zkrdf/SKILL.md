@@ -14,7 +14,7 @@ uses the BBS byte API with accelerated pairings in its guest build. Its
 Use the unpublished `crates/sparq-zkrdf` path dependency for positive answers over
 a disclosed view. The verifier sees the issuer indices, statement positions,
 predicates, credential types, issuer IRIs, constants, repeated placeholders and
-tested bounds. Pin `Profile::Ask` or `Profile::AskV2` for a contained true ASK.
+tested bounds. Pin `Profile::Ask` or `Profile::AskV3` for a contained true ASK.
 Pin `Profile::Matches`
 for authenticated SELECT or CONSTRUCT matches. The holder can omit other
 facts and credentials, so the overall answer can change as facts are added.
@@ -69,10 +69,10 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   including issuer IRIs selected by a wildcard comparison. Pin the suite
   yourself. Original native ASK admission checks the method and result kind.
   The detached adapter also checks the suite.
-- For one witness, set `profile` to `sparq_zkrdf::Profile::AskV2`, replace
-  `issue` with `sparq_zkrdf::Profile::AskV2.issue` and call
+- For one witness, set `profile` to `sparq_zkrdf::Profile::AskV3`, replace
+  `issue` with `sparq_zkrdf::Profile::AskV3.issue` and call
   `request.profile.declaration().admit(&request.query)?`. This pins
-  `ask_v2_iri()`, `urn:sparq:vcq:method:zkrdf:v2` and `zkrdf-bbs-sha256-v2`.
+  `ask_v3_iri()`, `urn:sparq:vcq:method:zkrdf:v3` and `zkrdf-bbs-sha256-v2`.
   Require a positive result limit. Both endpoints skip unsupported
   operands and require a complete witness. Directional literals in the
   query are refused. For this profile and matches, `encode_presentation`
@@ -94,7 +94,7 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - Present one to four contributing credentials, at most one per issuer IRI
   across all authorized keys. Unused wallet entries do not count. A fifth
   view returns `Error::Capacity` on proof generation, decoding and verification.
-- For ASK v2 and matches, the holder first checks the profile, signing key
+- For ASK v3 and matches, the holder first checks the profile, signing key
   and mandatory type and issuer statements on the same root. Other documents
   cannot supply a binding, satisfy a join or fill a LIMIT. Identical copies
   from the same signing key count once. Documents of one issuer covering
@@ -215,7 +215,7 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   Return a native byte limit for each candidate after accounting for your
   frame and encoding. Keep candidate answers local. The signed request
   limit still applies. `Selection::Available` and `Selection::SeparateMasks`
-  correspond to the two optional matches policies. ASK v2 and matches
+  correspond to the two optional matches policies. ASK v3 and matches
   size candidates before proving. All profiles check actual output bytes.
   Call `Presentation::decode` on the bytes as received. For original ASK
   proofs the typed verifier preserves the compact JSON budget. Re-encoding
@@ -230,7 +230,7 @@ projecting both starting points of two-edge paths reveals Alice’s edge to
 Bob. With separate masks the holder can return just Alice and hide Bob.
 An unrelated position holding
 the same term stays masked. Original ASK positions reveal lexical rank.
-New matches and ASK v2 issuance deduplicates lines and orders them by
+New matches and ASK v3 issuance deduplicates lines and orders them by
 HMAC-SHA-256 of each domain-tagged canonical line. A separate HMAC over
 a key derivation label and suite header derives the ordering key from the
 issuer secret. The verifier relies on the issuer to follow this procedure.
@@ -253,9 +253,9 @@ The adapter orders BBS keys by verification method IRI, uses the audience as
 the domain and binds the full request digest as the inner challenge. The common
 verifier checks expiry and consumes the original challenge through the shared
 store. Check `accepted.result_kind == ResultKind::Contained` for true ASK.
-For single-witness ASK, issue with `Profile::AskV2.issue`, authorize
-`Key::BbsAskV2(issuer.public_key())`, offer `ZkRdfAskV2.declaration()`
-and pass `&ZkRdfAskV2` to both endpoints.
+For single-witness ASK, issue with `Profile::AskV3.issue`, authorize
+`Key::BbsAskV3(issuer.public_key())`, offer `ZkRdfAskV3.declaration()`
+and pass `&ZkRdfAskV3` to both endpoints.
 For SELECT and CONSTRUCT authorize `Key::BbsMatches(issuer.public_key())`,
 offer `ZkRdfMatches.declaration()`, pass `&ZkRdfMatches` at both ends and
 check `ResultKind::AuthenticatedMatches`. A holder opting into omissions
@@ -270,7 +270,7 @@ messages. Reissue those ASK credentials with `issue` and `Key::Bbs`.
 Upgrade matches verifiers before holders. Earlier verifiers under the
 same ordered identifier may reject a view whose facts recombine into an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
-For ASK v2 and matches the adapter reserves envelope space and reports
+For ASK v3 and matches the adapter reserves envelope space and reports
 wallet-dependent failures as `Rejection::ZkRdf(Error::ResultNotProvable)`.
 Original ASK retains the adapter's generic query restrictions and detailed
 errors. For example, `-1` is admissible and `- 1` is refused. Keep details local.

@@ -71,7 +71,7 @@ fn exchange(
 The request digest binds each offer's `result_kind`. Regenerate earlier requests
 and presentations. Full disclosure, circuit and V5 methods return
 `ResultKind::Exact` for the chosen dataset except under ECDSA SD. All
-ECDSA SD methods, selective disclosure, `ZkRdf` and `ZkRdfAskV2` return
+ECDSA SD methods, selective disclosure, `ZkRdf` and `ZkRdfAskV3` return
 `ResultKind::Contained` for true ASK only. Use `ZkRdfMatches` for
 `ResultKind::AuthenticatedMatches` on nonempty SELECT or CONSTRUCT.
 
@@ -187,7 +187,7 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
   the inner challenge. Use distinct keys. Present one to four contributing
   credentials, at most one per issuer IRI. Unused wallet entries do not count.
-  For ASK v2 and matches the holder checks each credential's profile, key and
+  For ASK v3 and matches the holder checks each credential's profile, key and
   mandatory issuer statements against the offer. Each issuer choice
   must satisfy the requested holder policy. A failed search within
   `sparq_zkrdf::MAX_SELECTIONS` issuer choices returns
@@ -248,9 +248,9 @@ Original `ZkRdf` uses compact JSON, allows a zero result limit, presents
 all matching witnesses in its chosen credentials and refuses incomparable
 operands, including issuer IRIs in wildcard comparisons. Keep `Key::Bbs`
 for original credentials. For one witness issue with
-`sparq_zkrdf::Profile::AskV2.issue(&issuer, triples)?`, authorize
-`Key::BbsAskV2(issuer.public_key())`, offer `ZkRdfAskV2.declaration()`
-and pass `&ZkRdfAskV2` at both ends. It requires a positive limit, skips
+`sparq_zkrdf::Profile::AskV3.issue(&issuer, triples)?`, authorize
+`Key::BbsAskV3(issuer.public_key())`, offer `ZkRdfAskV3.declaration()`
+and pass `&ZkRdfAskV3` at both ends. It requires a positive limit, skips
 unsupported operands, refuses directional query literals and returns
 `ResultKind::Contained`. The signing domains are separate.
 
@@ -262,7 +262,7 @@ Strict selection checks proof support after the engine applies the original
 scoped FILTERs. The verifier applies visible comparisons in the same scope.
 Hidden operands still require range proofs.
 
-ASK v2 and matches group equivalent providers by the facts they cover.
+ASK v3 and matches group equivalent providers by the facts they cover.
 Strict retries check repeated variables in potential input triples.
 Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
 refuses excess choices before the search.
@@ -295,7 +295,7 @@ original request. Native `Presentation::decode` also needs that request
 to recover the correct encoding from cached JSON.
 
 Original ASK statement indices reveal lexical rank. New matches and
-ASK v2 issuance uses HMAC-SHA-256 order with a suite key derived from
+ASK v3 issuance uses HMAC-SHA-256 order with a suite key derived from
 the issuer secret. Verifiers rely on issuers to follow this order.
 Issuance order is fixed per issuer and suite, so known lines constrain
 which hidden lines can precede a disclosed line.
