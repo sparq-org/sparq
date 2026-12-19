@@ -239,12 +239,11 @@ impl QueryGraph {
         est: Vec<f64>,
         var_pats: Vec<u64>,
         var_ndv: Vec<Vec<(usize, f64)>>,
-        probe_cost: Option<usize>,
     ) -> QueryGraph {
         let n = est.len();
         let mut neigh = vec![0u64; n];
         let mut vars = Vec::new();
-        for (pats, mut ndv) in var_pats.into_iter().zip(var_ndv) {
+        for (pats, ndv) in var_pats.into_iter().zip(var_ndv) {
             if pats.count_ones() >= 2 {
                 // Every pair of patterns sharing this variable is adjacent.
                 let mut m = pats;
@@ -253,13 +252,24 @@ impl QueryGraph {
                     m &= m - 1;
                     neigh[p] |= pats & !(1u64 << p);
                 }
-                if probe_cost.is_some() {
-                    ndv.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-                }
                 vars.push(VarEntry { pats, ndv });
             }
         }
-        QueryGraph { n, est, neigh, vars, probe_cost }
+        QueryGraph {
+            n,
+            est,
+            neigh,
+            vars,
+            probe_cost: None,
+        }
+    }
+
+    /// Reuse the same graph if the Cout tree allows indexed repricing.
+    pub(crate) fn price_probes(&mut self, cost: usize) {
+        self.probe_cost = Some(cost);
+        for v in &mut self.vars {
+            v.ndv.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        }
     }
 
     /// The union of the neighbours of every node in `s`, excluding `s` itself.
@@ -322,7 +332,7 @@ impl QueryGraph {
             let occ = (v.pats & s).count_ones();
             if occ >= 2 {
                 if self.probe_cost.is_some() {
-                    // Sorted once at build time. Skip the minimum in THIS subset.
+                    // Sorted once when enabling probe costs. Skip the minimum in THIS subset.
                     for &(_, d) in v.ndv.iter().filter(|(p, _)| s & (1 << p) != 0).skip(1) {
                         c /= d.max(1.0);
                     }
@@ -622,7 +632,7 @@ mod tests {
             }
             var_ndv.push(v);
         }
-        QueryGraph::build(est.to_vec(), var_pats, var_ndv, None)
+        QueryGraph::build(est.to_vec(), var_pats, var_ndv)
     }
 
     /// Independent, obviously-correct reference: the minimum `Cout` over all bushy
@@ -682,12 +692,12 @@ mod tests {
     fn indexed_cardinality_keeps_the_smallest_domain_in_each_subset() {
         // Each input has two rows per key. Vary the location of the
         // minimum and exclude the global minimum in one subset.
-        let g = QueryGraph::build(
+        let mut g = QueryGraph::build(
             vec![40.0, 4.0, 10.0],
             vec![0b111],
             vec![vec![(0, 20.0), (1, 2.0), (2, 5.0)]],
-            Some(8),
         );
+        g.price_probes(8);
         assert_eq!(g.card(0b011), 8.0);
         assert_eq!(g.card(0b101), 20.0);
         assert_eq!(g.card(0b111), 16.0);
@@ -881,7 +891,7 @@ mod tests {
                 }
                 var_ndv.push(v);
             }
-            let g = QueryGraph::build(est, var_pats, var_ndv, None);
+            let g = QueryGraph::build(est, var_pats, var_ndv);
             match (plan(&g, 1 << 20), ref_opt_cost(&g, n)) {
                 (Some(tree), Some(opt)) => {
                     let (cost, span) = tree_cost(&g, &tree);

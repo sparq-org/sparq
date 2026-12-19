@@ -1349,6 +1349,24 @@ mod indexed_probe_tests {
     }
 }
 
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn needs_pso(p: &Prepared) -> bool {
+    matches!(p.id_pat, [None, Some(_), None])
+}
+
+/// Check the layout without opening or decoding either range during planning.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) fn ordered_scan_pair(graph: &Graph, left: &Prepared, right: &Prepared) -> bool {
+    // Keep left-to-right scan order. If only the right leaf needs PSO,
+    // decline before decoding a left range we might have to discard.
+    let index = if needs_pso(left) {
+        graph.store().has_perm(sparq_core::store::Perm::Pso)
+    } else {
+        !needs_pso(right)
+    };
+    index && left.pos_vars.iter().flatten().next() == right.pos_vars.iter().flatten().next()
+}
+
 /// Project directly from the stored suffix when it is already in binding
 /// order. Adjacent leaves can also omit both intermediate row vectors when
 /// the same merge key comes first on each side.
@@ -1371,7 +1389,6 @@ pub(super) fn try_project_scans(
     let filtered = |i| filters.get(i).is_some_and(Option::is_some);
     // With only the predicate bound, projection needs PSO. A full-index
     // reader can open a compact image where scan() would decode POS.
-    let needs_pso = |p: &Prepared| matches!(p.id_pat, [None, Some(_), None]);
     let ordered = |p: &Prepared| {
         let col = p.id_pat.iter().flatten().count();
         if col == 3 {
@@ -1428,19 +1445,13 @@ pub(super) fn try_project_scans(
         return None;
     }
     let (left, right) = (&prepared[*i], &prepared[*j]);
-    // Keep left-to-right scan order. If only the right leaf needs PSO,
-    // decline before decoding a left range we might have to discard.
-    if needs_pso(right) && !needs_pso(left) {
+    if !ordered_scan_pair(graph, left, right) {
         return None;
     }
     let mut lv = left.pos_vars.iter().flatten();
-    let mut rv = right.pos_vars.iter().flatten();
     let key = lv.next()?;
-    if rv.next()? != key {
-        return None;
-    }
     let mut vars = vec![key.clone()];
-    for v in lv.chain(rv) {
+    for v in lv.chain(right.pos_vars.iter().flatten().skip(1)) {
         // Repeats need equality checks. A wide result may need early projection.
         if vars.contains(v) || vars.len() == Row::new().inline_size() {
             return None;

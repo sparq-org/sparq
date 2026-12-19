@@ -553,31 +553,54 @@ pub(super) fn plan_bgp_dp(
             }
         }
     }
-    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
-    let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    // Interruptible indexed scans run on the caller. Outside a star the
-    // first merge order need not help later joins. If a leaf pair needs
-    // two scans, keep parallelism for large ranges anywhere in the plan.
+    let mut qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
+    let mut tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    // Inspect Cout before repricing can discard independent intersections.
+    // Chains already keep its splits, but indexed scans run on the caller.
     #[cfg(feature = "parallel")]
-    if !star
-        && parallel_scan
-        && probe_cost.is_some_and(|cost| has_unprobeable_pair(&tree, prepared, cost))
+    let parallel_chain = !star && parallel_scan;
+    #[cfg(not(feature = "parallel"))]
+    let parallel_chain = false;
+    if (pricing.is_some() || parallel_chain)
+        && probe_cost
+            .is_some_and(|cost| preserve_cout(graph, prepared, &tree, parallel_chain, cost))
     {
         probe_cost = None;
+    } else if let Some(cost) = pricing {
+        qg.price_probes(cost);
+        tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     }
     Some((tree, single_key, probe_cost))
 }
 
-#[cfg(all(feature = "dp-planner", feature = "parallel"))]
-fn has_unprobeable_pair(tree: &crate::dp::JoinTree, prepared: &[Prepared], cost: usize) -> bool {
+#[cfg(feature = "dp-planner")]
+fn preserve_cout(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    parallel_chain: bool,
+    cost: usize,
+) -> bool {
     use crate::dp::JoinTree::{Join, Leaf};
     let Join(l, r) = tree else { return false };
+    let keep = |child| preserve_cout(graph, prepared, child, parallel_chain, cost);
     match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
-            let (seed, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
-            !rhs.prefer_bind_at_cost(seed.est, cost)
+            let (left, right) = (&prepared[*i], &prepared[*j]);
+            #[cfg(not(target_arch = "wasm32"))]
+            if ordered_scan_pair(graph, left, right) {
+                return true;
+            }
+            let (seed, rhs) = leaf_pair(left, right);
+            parallel_chain && !rhs.prefer_bind_at_cost(seed.est, cost)
         }
-        _ => has_unprobeable_pair(l, prepared, cost) || has_unprobeable_pair(r, prepared, cost),
+        // The first pair can fan out before the join key changes. Its
+        // smaller input does not bound the cost of probing a later leaf.
+        #[cfg(feature = "parallel")]
+        (Leaf(i), child) | (child, Leaf(i)) => {
+            (parallel_chain && prepared[*i].est >= PAR_THRESHOLD) || keep(child)
+        }
+        (left, right) => keep(left) || keep(right),
     }
 }
 

@@ -1392,14 +1392,46 @@ fn dp_chain_keeps_parallel_scans_when_the_first_pair_cannot_probe() {
         );
         assert_eq!(check_cout_plan(&g, &q, indexed).len(), 1);
     }
-    // Here both first leaves are small. Only the later item scan is
-    // parallel-sized, and only the rare kind warrants probing both indexes.
-    for (kind, indexed, rows) in [("common", false, PAR_THRESHOLD / 16), ("rare", true, 1)] {
+    // Only the later item scan is parallel-sized. Keep the generic plan
+    // even when the first pair has a selective key.
+    for (kind, rows) in [("common", PAR_THRESHOLD / 16), ("rare", 1)] {
         let q = format!(
             "PREFIX : <urn:> SELECT ?s ?item WHERE {{
                 ?item :label ?label . ?label :kind :{kind} . ?s :item ?item }}"
         );
-        assert_eq!(check_cout_plan(&g, &q, indexed).len(), rows);
+        assert_eq!(check_cout_plan(&g, &q, false).len(), rows);
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_preserves_parallel_chain_join_after_fanout() {
+    let mut ttl = String::from("@prefix : <urn:> . :u :active true .\n");
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!(":v{i} :name 'name' .\n"));
+        if i < 2048 {
+            ttl.push_str(&format!(":u :follows :v{i} .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // The first pair can probe in either order. Only one orientation can
+    // merge directly. Both switch keys before scanning the name range.
+    let pso = BUILT.contains(&Perm::Pso);
+    for (body, direct) in [
+        ("?u :follows ?v . ?v :name ?name . ?u :active true", pso),
+        ("?u :active true . ?v :name ?name . ?u :follows ?v", false),
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT ?u WHERE {{ {body} }}");
+        wcoj_tests::MERGED_SCANS.take();
+        wcoj_tests::PROJECTED_SCANS.take();
+        assert_eq!(check_cout_plan(&g, &q, false).len(), 2048);
+        assert_eq!(wcoj_tests::MERGED_SCANS.take(), usize::from(direct));
+        assert_eq!(wcoj_tests::PROJECTED_SCANS.take(), usize::from(pso));
     }
 }
 
@@ -1453,17 +1485,16 @@ fn check_star_probes(g: &Graph, q: &str, expected: &[String], probes: [usize; 2]
 #[cfg(feature = "dp-planner")]
 #[test]
 fn dp_index_depth_only_limits_interruptible_subject_probes() {
-    let q = "PREFIX : <urn:> SELECT * WHERE { ?s :name ?n ; :age ?a ; :country :c0 }";
-    // A bound subject chooses SPO. Removing the key leaves no predicate
-    // prefix, so every distinct subject needs a separate range search.
-    // With PSO the interruptible plan can merge the first pair directly.
-    let probes_per_key = if BUILT.contains(&Perm::Pso) { 1 } else { 2 };
+    // Put the key-only range before :age so the Cout pair needs PSO
+    // only on the right and declines the direct merge. Each subject
+    // then requires a separate SPO range search on both arms.
+    let q = "PREFIX : <urn:> SELECT * WHERE { ?s :name ?n ; :country :c0 ; :age ?a }";
     for (people, countries, probes) in [
-        (240, 24, [20, 10 * probes_per_key]),
+        (240, 24, [20, 20]),
         (2400, 24, [200, 0]),
         (1000, 10, [200, 0]),
         (1000, 8, [0, 0]),
-        (1000, 1000, [2, probes_per_key]),
+        (1000, 1000, [2, 2]),
     ] {
         let mut ttl = String::from("@prefix : <urn:> .\n");
         for i in 0..people {
@@ -1744,17 +1775,17 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
     };
     // Cout joins the two key-only ranges first. Repricing can instead
     // pair :active with :value, which cannot merge in that order.
-    for (first, filter, rows, probes) in [
-        (":kind :odd", "active", 0, 0),
-        (":kind :even", "active", subjects.div_ceil(16), 0),
+    for (first, second, rows, probes) in [
+        (":kind :odd", ":active true", 0, 0),
+        (":kind :even", ":active true", subjects.div_ceil(16), 0),
         // :member can probe :value, but :kind :even still needs a parallel scan.
-        (":kind :even", "member", subjects.div_ceil(128), 0),
-        (":kind :even", "rare", 1, 2),
-        (":rank 0", "rare", 1, 1), // only :value is worth probing
+        (":kind :even", ":member true", subjects.div_ceil(128), 0),
+        (":kind :even", ":rare true", 1, 0),
+        (":rank 0", ":rare true", 1, 0),
+        // A key-only leaf on the left cannot merge directly with :rank.
+        (":rare true", ":rank ?r", 1, 2),
     ] {
-        let q = format!(
-            "PREFIX : <urn:> SELECT ?s ?v WHERE {{ ?s {first} ; :{filter} true ; :value ?v }}"
-        );
+        let q = format!("PREFIX : <urn:> SELECT * WHERE {{ ?s {first} ; {second} ; :value ?v }}");
         let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
         assert_eq!(expected.len(), rows);
         let cout = DP_PLAN.take().expect("generic plan");
@@ -1828,6 +1859,32 @@ fn dp_interruptible_chain_intersects_sparse_ordered_keys_before_probing() {
             check_ordered_pair(&g, &body, rows, direct, if direct { 0 } else { probes });
         }
     }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_preserves_independent_ordered_star_intersections() {
+    let mut ttl =
+        String::from("@prefix : <urn:> . :hit :isbn 1 ; :pages 2 ; :duration 3 ; :studio :X .\n");
+    for i in 0..1200 {
+        ttl.push_str(&format!(":book{i} :pages 2 .\n"));
+        if i < 400 {
+            ttl.push_str(&format!(":book{i} :isbn 1 .\n"));
+        }
+    }
+    for i in 0..800 {
+        ttl.push_str(&format!(":film{i} :duration 3 .\n"));
+        if i < 20 {
+            ttl.push_str(&format!(":film{i} :studio :X .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q =
+        "PREFIX : <urn:> SELECT * WHERE { ?s :isbn ?i ; :pages ?p ; :duration ?d ; :studio :X }";
+    let pso = BUILT.contains(&Perm::Pso);
+    wcoj_tests::MERGED_SCANS.take();
+    assert_eq!(check_cout_plan(&g, q, !pso).len(), 1);
+    assert_eq!(wcoj_tests::MERGED_SCANS.take(), if pso { 2 } else { 0 });
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
