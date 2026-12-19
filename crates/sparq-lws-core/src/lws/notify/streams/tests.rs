@@ -227,6 +227,24 @@ async fn close_code(socket: &mut ClientSocket) -> u16 {
 }
 
 #[tokio::test(start_paused = true)]
+async fn native_shutdown_ends_the_event_stream_without_revocation() {
+    let mut h = Harness::new().await;
+    let topic = h.create("handover").await;
+    h.grant(&[&topic]).await;
+    let doc = h.subscribe(SSE, READER, &[&topic]).await;
+    let drain = crate::drain::Drain::new(None).unwrap();
+    h.app = drain.wrap(h.app, Default::default(), None);
+    drain.ready(|| None);
+    let response = h.stream(&doc, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    assert!(futures_util::poll!(body.frame()).is_pending());
+    drain.begin(false);
+    assert!(frame(&mut body).await.is_none());
+    assert_kept(&h, &doc).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_set_aside_topic_does_not_withdraw_a_stream_subscription() {
     let h = Harness::new().await;
     let topic = h.create("aside").await;
