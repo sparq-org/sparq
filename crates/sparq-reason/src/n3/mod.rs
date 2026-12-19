@@ -511,17 +511,18 @@ impl<'a> DeltaSeeds<'a> {
     fn visit(
         &self,
         predicate: &Term,
-        allow_index: bool,
+        allow_index: impl FnOnce() -> bool,
         mut visit: impl FnMut(&SharedFact) -> bool,
     ) -> bool {
         let Term::Iri(iri) = predicate else {
             return self.rows.iter().all(visit);
         };
         // Count actual seed scans, since a rule can decline before either probe.
-        // Budget one hash word per delta row for the probe, even with a ready index.
-        // A scan can reject different lengths without reading the IRI bytes.
+        // Budget one hash word per delta row for each key. Skip longer IRIs
+        // when building the index too, since only scans can probe them.
         let rows = self.rows.len();
-        if !allow_index || rows < 32 || self.scans.get() < 4 || iri.len() > rows.saturating_mul(8) {
+        let fits_index = |iri: &str| iri.len() <= rows.saturating_mul(8);
+        if rows < 32 || self.scans.get() < 4 || !fits_index(iri) || !allow_index() {
             self.scans.set(self.scans.get() + 1);
             return self.rows.iter().all(|row| {
                 #[cfg(test)]
@@ -532,7 +533,8 @@ impl<'a> DeltaSeeds<'a> {
         let index = self.by_predicate.get_or_init(|| {
             let mut groups = HashMap::<&str, Vec<_>>::new();
             for row in self.rows.iter() {
-                if let Term::Iri(iri) = &row[1] {
+                let Term::Iri(iri) = &row[1] else { continue };
+                if fits_index(iri) {
                     groups.entry(iri).or_default().push(row);
                 }
             }
@@ -2988,10 +2990,14 @@ impl<'a> Composition<'a> {
                 }
             };
             if let Some(delta) = delta {
-                delta.visit(self.predicates[i], true, |row| {
-                    extend(row);
-                    true
-                });
+                delta.visit(
+                    self.predicates[i],
+                    || true,
+                    |row| {
+                        extend(row);
+                        true
+                    },
+                );
             } else {
                 a.rows.iter().for_each(extend);
                 break;
@@ -4473,7 +4479,14 @@ fn match_premise_admitted(
     if let JoinMode::Delta(delta, k) = join {
         let mut seeds = Vec::new();
         let keys = atom_keys(&premise[k]);
-        if !delta.visit(&premise[k][1], bw.work.is_unbounded(), |fact| {
+        let predicate = &premise[k][1];
+        // A predicate absent from the whole store cannot justify building
+        // the delta index. Check only after the IRI passes the byte limit.
+        let allow_index = || {
+            bw.work.is_unbounded()
+                && (delta.by_predicate.get().is_some() || facts.p.contains_key(predicate))
+        };
+        if !delta.visit(predicate, allow_index, |fact| {
             #[cfg(test)]
             tests::DELTA_CANDIDATES.with(|count| count.set(count.get() + 1));
             join_fact(k, &premise[k], &keys, fact, seed, bw, &mut seeds)
@@ -13896,37 +13909,41 @@ mod tests {
         for (width, index_long) in [(32, false), (33, true)] {
             let mut delta = RoundDelta::default();
             for i in 0..width {
-                let p = if i % 2 == 0 { &short } else { &long };
+                let p = if i % 2 == 0 { &limit } else { &long };
                 let s = Term::Iri(format!("urn:s{i}"));
                 delta.push(SharedFact::new([s.clone(), p.clone(), s]).into());
             }
             let seeds = DeltaSeeds::new(&delta);
             for _ in 0..4 {
-                assert!(seeds.visit(&short, true, |_| true));
+                assert!(seeds.visit(&short, || true, |_| true));
             }
             // A long miss on the first eligible probe should leave the index lazy.
-            assert!(seeds.visit(&absent, true, |_| false));
+            assert!(seeds.visit(&absent, || unreachable!(), |_| false));
             assert!(seeds.by_predicate.get().is_none());
 
             for (predicate, indexed) in [(&limit, true), (&absent, false), (&long, index_long)] {
                 let mut scan = delta.iter().filter(|row| &row[1] == predicate);
                 let before = DELTA_LOOKUPS.get();
-                assert!(seeds.visit(predicate, true, |row| scan.next() == Some(row)));
+                assert!(seeds.visit(predicate, || true, |row| scan.next() == Some(row)));
                 assert!(scan.next().is_none());
                 assert_eq!(DELTA_LOOKUPS.get() > before, indexed, "width {width}");
             }
+            // Only predicates eligible for lookup belong in the index.
+            let groups = seeds.by_predicate.get().unwrap();
+            assert_eq!(groups.len(), if index_long { 2 } else { 1 });
         }
     }
 
     #[test]
     fn delta_seeds_index_preserves_firing_order_and_proofs() {
         for n in [1, 2, 4, 13, 16, 19] {
-            for tail in [
-                "?x :p ?y . ?y :q ?z",
-                "?y :q ?z . ?x :p ?y",
-                "?x :p ?y . ?y :p ?z",
-                "?x :q ?y . ?y :p ?z . ?z :tag :end",
-                ":n0 ?rel ?x . ?x :tag ?z",
+            for (tail, can_build) in [
+                ("?x :missing ?z", false),
+                ("?x :p ?y . ?y :q ?z", true),
+                ("?y :q ?z . ?x :p ?y", true),
+                ("?x :p ?y . ?y :p ?z", true),
+                ("?x :q ?y . ?y :p ?z . ?z :tag :end", true),
+                (":n0 ?rel ?x . ?x :tag ?z", true),
             ] {
                 let mut src = String::from(
                     "@prefix : <urn:> .
@@ -13944,7 +13961,8 @@ mod tests {
                 src.push_str(&format!(" {{ {tail} }} => {{ ?x :out ?z }} ."));
                 let start = DELTA_LOOKUPS.get();
                 compare_join_with_metered(&src);
-                assert_eq!(DELTA_LOOKUPS.get() > start, 2 * n >= 32, "{src}");
+                let indexed = can_build && 2 * n >= 32;
+                assert_eq!(DELTA_LOOKUPS.get() > start, indexed, "{src}");
             }
         }
     }
