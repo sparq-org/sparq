@@ -13,6 +13,7 @@ use oxrdf::vocab::xsd;
 use oxrdf::{Literal, NamedNode, Term};
 use rustc_hash::FxHashMap;
 use std::hash::Hasher;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// A dense term id. `u32` (≤ 4.29 B distinct terms) keeps index entries small
 /// and cache-friendly; the id space is widened to `u64` only if a dataset needs
@@ -2695,23 +2696,103 @@ pub struct ShardedDict {
     stride: u32,
 }
 
+/// A repeated namespace and local stem followed by a canonical decimal.
+/// The spelling must be injective because a hit skips string comparison.
+#[cfg(feature = "parallel")]
+struct NumberedIris<'a> {
+    prefix: &'a str,
+    stem: &'a str,
+    slots: Vec<AtomicU32>,
+}
+
+#[cfg(feature = "parallel")]
+impl<'a> NumberedIris<'a> {
+    fn sample(partials: &'a [(Dict, Vec<[Id; 3]>)]) -> Option<Self> {
+        // Budget one slot per eight input terms, with a fixed ceiling. Avoid
+        // growing the routing records for small batches or repeated shared bases.
+        if partials.len() < 4 || partials.iter().any(|(d, _)| d.base != 0) {
+            return None;
+        }
+        let limit = (partials.iter().map(|(d, _)| d.len()).sum::<usize>() / 8).min(1 << 20);
+        if limit < 4096 {
+            return None;
+        }
+        // Probe the middle term of each dictionary against its neighbor. A
+        // shared stem alone does not imply overlap between chunks.
+        let mut counts = FxHashMap::default();
+        for pair in partials.windows(2) {
+            let d = &pair[0].0;
+            if d.is_empty() {
+                continue;
+            }
+            let TermParts::Iri { prefix, suffix } = d.term_parts((d.len() / 2 + 1) as Id) else {
+                continue;
+            };
+            let stem = suffix.trim_end_matches(|c: char| c.is_ascii_digit());
+            if Self::number(&suffix[stem.len()..]) as usize >= limit {
+                continue;
+            }
+            let hash = hash_iri_parts(prefix, suffix);
+            if pair[1].0.find_iri_parts(hash, prefix, suffix).is_some() {
+                *counts.entry((prefix, stem)).or_insert(0usize) += 1;
+            }
+        }
+        let ((prefix, stem), count) = counts.into_iter().max_by_key(|&(_, n)| n)?;
+        (count >= partials.len().div_ceil(4)).then(|| Self {
+            prefix,
+            stem,
+            slots: (0..limit).map(|_| AtomicU32::new(NO_ID)).collect(),
+        })
+    }
+
+    // Accept only positive decimal digits without a sign or padding. The sentinel
+    // and out-of-range numbers always miss the bounded slot array.
+    fn number(digits: &str) -> u32 {
+        if !matches!(digits.as_bytes(), [b'1'..=b'9', ..]) {
+            return u32::MAX;
+        }
+        digits.parse().unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    fn key(&self, term: &TermParts<'_>) -> u32 {
+        match term {
+            TermParts::Iri { prefix, suffix } if *prefix == self.prefix => suffix
+                .strip_prefix(self.stem)
+                .map_or(u32::MAX, Self::number),
+            _ => u32::MAX,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+thread_local! {
+    static NUMBERED_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One partial's local IDs in first-occurrence order within each shard.
 /// Triple components stay local until the leaf remaps are populated.
-pub(crate) struct RoutedPartial {
-    pub(crate) leaves: Vec<Vec<Id>>,
+pub(crate) struct RoutedPartial<K> {
+    pub(crate) leaves: Vec<Vec<(Id, K)>>,
     pub(crate) triples: Vec<(Id, [Id; 3])>,
 }
 
-/// The partial owns the strings. Route only leaf IDs and borrow the components
-/// at the destination, whether the shard interns them or writes spill records.
-pub(crate) fn route_partials(partials: &[(Dict, Vec<[Id; 3]>)], n: usize) -> Vec<RoutedPartial> {
+/// Route local IDs in encounter order. Derive an optional lookup key while
+/// the strings are already in hand. The ordinary and spill paths use unit.
+pub(crate) fn route_partials<K: Send>(
+    partials: &[(Dict, Vec<[Id; 3]>)],
+    n: usize,
+    key: impl Fn(&TermParts<'_>) -> K + Sync,
+) -> Vec<RoutedPartial<K>> {
     let route = |(pd, _): &(Dict, Vec<[Id; 3]>)| {
-        let mut leaves: Vec<_> = (0..n).map(|_| Vec::with_capacity(pd.len() / n + 1)).collect();
+        let mut leaves: Vec<_> = (0..n)
+            .map(|_| Vec::with_capacity(pd.len() / n + 1))
+            .collect();
         let mut triples = Vec::new();
         for (id, term) in pd.iter() {
             match term {
                 TermParts::Triple(ids) => triples.push((id, ids)),
-                _ => leaves[(hash_termparts(&term) % n as u64) as usize].push(id),
+                _ => leaves[(hash_termparts(&term) % n as u64) as usize].push((id, key(&term))),
             }
         }
         RoutedPartial { leaves, triples }
@@ -2833,9 +2914,26 @@ impl ShardedDict {
     /// routed/interned (e.g. children-first arena ordering was violated). Such input is
     /// rejected with a descriptive message rather than silently mis-indexing the remap.
     pub fn intern_partials(&mut self, partials: &[(Dict, Vec<[Id; 3]>)]) -> Result<Vec<Vec<Id>>, String> {
+        #[cfg(feature = "parallel")]
+        if let Some(iris) = NumberedIris::sample(partials) {
+            return self.intern_keyed(
+                partials,
+                |term| iris.key(term),
+                |i| iris.slots.get(i as usize),
+            );
+        }
+        self.intern_keyed(partials, |_| (), |_| None)
+    }
+
+    fn intern_keyed<'a, K: Copy + Send + Sync>(
+        &mut self,
+        partials: &[(Dict, Vec<[Id; 3]>)],
+        key: impl Fn(&TermParts<'_>) -> K + Sync,
+        slot: impl Fn(K) -> Option<&'a AtomicU32> + Sync,
+    ) -> Result<Vec<Vec<Id>>, String> {
         let n = self.n_leaf;
         let stride = self.stride;
-        let routed = route_partials(partials, n);
+        let routed = route_partials(partials, n, key);
 
         // Pre-size the remap table; shards scatter into it with DISJOINT writes.
         let mut remaps: Vec<Vec<Id>> = partials.iter().map(|(pd, _)| vec![0 as Id; pd.len() + 1]).collect();
@@ -2870,7 +2968,7 @@ impl ShardedDict {
             let sample = routed.len().div_ceil(GROUPS);
             let fresh = owned && shard.is_empty();
             let count =
-                |parts: &[RoutedPartial]| parts.iter().map(|p| p.leaves[s].len()).sum::<usize>();
+                |parts: &[RoutedPartial<K>]| parts.iter().map(|p| p.leaves[s].len()).sum::<usize>();
             let reserve = |shard: &mut Dict, extra| {
                 shard.terms.reserve_exact(extra);
                 shard.table.reserve(extra, |&id| {
@@ -2891,8 +2989,23 @@ impl ShardedDict {
                 }
                 let SlotPtr(ptr, len) = scatter[pidx];
                 let pd = &partials[pidx].0;
-                for i in &per_partial.leaves[s] {
-                    let lid = shard.intern_parts(&pd.term_parts(*i));
+                for (i, k) in &per_partial.leaves[s] {
+                    // Identical IRIs always route to the same worker. Each
+                    // slot is accessed by only that shard, so sharing the
+                    // array needs no ordering between different slots.
+                    let cell = slot(*k);
+                    let cached = cell.map_or(NO_ID, |c| c.load(Relaxed));
+                    let lid = if cached == NO_ID {
+                        let lid = shard.intern_parts(&pd.term_parts(*i));
+                        if let Some(c) = cell {
+                            c.store(lid, Relaxed);
+                        }
+                        lid
+                    } else {
+                        #[cfg(all(test, feature = "parallel"))]
+                        NUMBERED_HITS.set(NUMBERED_HITS.get() + 1);
+                        cached
+                    };
                     // Always-on (not debug_assert): STRIDE overflow makes adjacent
                     // shards' temp-id ranges overlap and silently corrupts `remap_sharded`
                     // (the scatter below would also write a wrong final id). Fail hard.
@@ -2926,9 +3039,9 @@ impl ShardedDict {
     /// term↔id bijection the hash-routed path could not preserve). Serial: triple-shard id
     /// assignment must follow first-occurrence (partial, then arena) order deterministically,
     /// and triple terms are rare metadata.
-    fn intern_triple_terms(
+    fn intern_triple_terms<K>(
         &mut self,
-        routed: &[RoutedPartial],
+        routed: &[RoutedPartial<K>],
         remaps: &mut [Vec<Id>],
     ) -> Result<(), String> {
         let tshard_idx = self.n_leaf; // the triple shard
@@ -3699,6 +3812,75 @@ mod tests {
         assert_eq!(d2.term(iid), inner);
         assert_eq!(d2.lookup(&outer), oid);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn numbered_iris_preserve_shard_ids_and_decline_disjoint_chunks() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for (count, step, reuse) in [(32, 1, false), (4096, 2, false), (4096, 1, true)] {
+            let mut partials = Vec::new();
+            for chunk in 0..8 {
+                let mut d = Dict::new();
+                // Rotate encounter order. A step of two alternates odd and even
+                // suffixes in adjacent chunks, with the same namespace and stem.
+                for i in 0..count {
+                    let num = step * ((i + chunk * 829) % count) + chunk % step + 1;
+                    d.intern_iri(&format!("urn:catalog/item{num}"));
+                }
+                for name in [
+                    "item",
+                    "item0",
+                    "item01",
+                    "item+1",
+                    "item-1",
+                    "item1a",
+                    "item4294967297",
+                    "item999999",
+                    "other1",
+                ] {
+                    d.intern_iri(&format!("urn:catalog/{name}"));
+                }
+                d.intern_iri("urn:elsewhere/item1");
+                d.intern_blank("item1");
+                let inner = triple("urn:catalog/item1", "urn:p", int("7"));
+                d.intern(&triple("urn:catalog/item01", "urn:q", inner));
+                partials.push((d, vec![]));
+            }
+            assert_eq!(NumberedIris::sample(&partials).is_some(), reuse);
+            for shards in [1, 7] {
+                let mut actual = ShardedDict::new(shards);
+                let mut reference = ShardedDict::new(shards);
+                let expected = reference.intern_keyed(&partials, |_| (), |_| None).unwrap();
+                // Count actual hits in a single worker, then repeat against
+                // the populated shards on the normal pool with fresh slots.
+                let (maps, hits) = pool.install(|| {
+                    NUMBERED_HITS.set(0);
+                    let maps = actual.intern_partials(&partials).unwrap();
+                    (maps, NUMBERED_HITS.get())
+                });
+                assert_eq!(hits, if reuse { 7 * count } else { 0 });
+                assert_eq!(maps, expected);
+                assert_eq!(actual.intern_partials(&partials).unwrap(), expected);
+                let (mut merged, base, stride) = actual.into_merged();
+                merged.build_table();
+                for ((source, _), map) in partials.iter().zip(maps) {
+                    for (id, _) in source.iter() {
+                        let dense = remap_sharded(map[id as usize], &base, stride);
+                        let term = source.term(id);
+                        assert_eq!(merged.term(dense), term);
+                        assert_eq!(merged.lookup(&term), dense);
+                    }
+                }
+            }
+            if reuse {
+                partials[0].0 = partials[0].0.fork();
+                assert!(NumberedIris::sample(&partials).is_none());
+            }
+        }
     }
 
     #[test]

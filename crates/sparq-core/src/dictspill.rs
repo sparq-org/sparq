@@ -717,7 +717,7 @@ impl SpillInterner {
         use rayon::prelude::*;
         let n = self.shards.len();
 
-        let routed = dict::route_partials(partials, n);
+        let routed = dict::route_partials(partials, n, |_| ());
 
         // Per-partial remap (local id -> staged u64 id), scattered by the shards with
         // DISJOINT writes — same SlotPtr pattern (and safety argument) as
@@ -743,7 +743,7 @@ impl SpillInterner {
                 for (pidx, per_partial) in routed.iter().enumerate() {
                     let SlotPtr(ptr, len) = scatter[pidx];
                     let pd = &partials[pidx].0;
-                    for i in &per_partial.leaves[s] {
+                    for (i, ()) in &per_partial.leaves[s] {
                         serialize_termparts(&pd.term_parts(*i), &mut scratch);
                         let seq = shard.resolve(&scratch)?;
                         debug_assert!((*i as usize) < len);
