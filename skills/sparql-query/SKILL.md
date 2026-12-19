@@ -318,7 +318,9 @@ Extension functions (SPARQL 17.6) and dataset views:
   "Local SERVICE handlers" below.
 - `DatasetView { base: &Graph, named: Arc<FxHashSet<Term>>, default: DefaultGraphMode }`;
   `query_view` / `ask_view` / `count_view` / `query_json_view` (+ `_with_budget`), or
-  `with_view(&v, || …)`.
+  `with_view(&v, || …)`. Call `sparq_engine::view_empties_default_graph()` to check
+  whether the current scope applies `DefaultGraphMode::Empty`. It returns false
+  without a view, under `StoreDefault` and inside a named `GRAPH` pattern.
 - *(opt-in `window-functions`)* `CustomAggregateRegistry::new()` + `.register(iri, |members:
   &[Option<Term>]| -> Result<Option<Term>, String>)`; `query_with_aggregates(&Graph, &str, &reg)`
   (+ `_and_budget`) parses+installs, `with_aggregates(&reg, || …)` scopes it. Window functions:
@@ -1140,44 +1142,21 @@ SPARQL Update `USING` identity behavior.
   (`tests/antijoin_static_decline_differential.rs`, both feature states + the W3C ratchet); off,
   byte-identical, no new deps.
 - **Id-level term-identity FILTER fast path** is the non-default `id-filter-fastpath` cargo feature
-  (bead `sq-7d3dj.30.11`). It removes the per-row term MATERIALIZATION the compiled FILTER evaluator
-  otherwise performs for `=`/`!=`, by two id-level short-circuits: **(a)** a static term-kind analysis
-  (`nonliteral_vars`) proves a variable is bound ONLY in BGP subject/predicate slots — never a BGP
-  object, a property-PATH endpoint (a path object can be a literal; a `Reverse`/zero-length subject
-  end too), a quoted-triple inner slot, a `BIND`/`VALUES` binding, or any variable of an un-analysed
-  construct (`SERVICE`/`Lateral`/sub-`SELECT` inner vars are all poisoned to literal-risk) — and so
-  can never be a literal — for two such operands (or a constant IRI)
-  SPARQL `=` is exactly dictionary-id equality and `!=` id inequality (the canonicalising dict gives
-  each IRI/bnode one id); **(b)** EQUAL ids of ANY kind are the same term, so `=` short-circuits `true`
-  and `!=` `false` (mirroring the `sameTerm` decision the exact path already takes — safe even for
-  ill-typed literals, which return a boolean not a type error). UNEQUAL ids of possibly-LITERAL
-  operands (numeric promotion `"1"^^integer` = `"1.0"^^decimal`, valid integer spellings `"+01"` vs `"1"` — the
-  `sq-lr2ii` class) and `=` cases that can be a TYPE ERROR fall through to the exact value path
-  unchanged. Result-identical whether on or off — a differential test pairs every id kind (IRIs,
-  bnodes, numeric-promotion pairs, language-tagged, ill-typed literals) and asserts the fast verdict
-  equals the exact `term_of` + `values_equal` oracle row-for-row. When off, the fast-path column-set
-  machinery does not compile and the feature-OFF path is BEHAVIOUR-identical to the prior default build
-  (no new dependencies; no `unsafe`) — the bytes are NOT identical, because the always-compiled
-  EXISTS-re-entry refactor (splitting `eval_exists` into a thin wrapper + an always-compiled
-  `eval_exists_inner`) MOVED bytes and shifted panic locations; this byte-move is declared in
-  `bench/feature-off-declarations/1785.json` per the feature-OFF-declaration mechanism.
-  **Predicate-range widening (`sq-1ivw7`)** closes #1785's honest null result on the q08/q12b shape,
-  whose FILTER variables (`?author`, `?erdoes`) appear only as `dc:creator` OBJECT positions (which
-  the position-only analysis declined). The widened analysis credits an OBJECT-position variable as
-  non-literal when its predicate is a CONSTANT IRI whose object column has NO literal in the CURRENT
-  store snapshot — computed at query-execution time by `Graph::predicate_has_literal_object` (an
-  overlay-aware, early-exit scan of the predicate's objects; `dict::is_literal_id` classifies each
-  object id, with inline integers always literal). The requirement is NO LITERALS, not IRI-only:
-  bnode ids are identity-comparable exactly like IRIs for `=`/`!=` (distinct non-literals compare
-  FALSE per §17.4.1.7), so a bnode-object predicate still fires. Any literal object for the predicate,
-  or a VARIABLE predicate, or MIXED use of the variable (also an object of a literal-having predicate)
-  → decline. **Graph scoping (soundness):** the credit is scoped to ONE graph's object column, so an
-  object variable bound under a `GRAPH <g>`/`GRAPH ?g` block stays literal-risk at an OUTER dispatch —
-  a FILTER sitting outside the GRAPH block classifies against the default graph, but the object is
-  bound from a self-contained named sub-graph with its own store/dict, so crediting it off the default
-  column would be unsound (a named-graph literal would be id-compared). The inside-GRAPH dispatch is
-  correct and unaffected (it evaluates against the named sub-graph, so its own classifier scans the
-  right store). `Graph::predicate_has_literal_object` answers for the receiver graph only.
+  (bead `sq-7d3dj.30.11`). Compiled `=` and `!=` filters can compare non-literal columns
+  and IRI constants by ID. Subject and predicate positions qualify. A possible literal
+  binding in any branch rules out this shortcut. Equal bound IDs can also short-circuit
+  equality for literals, with exceptions such as NaN. Distinct IDs of possible literals
+  still go through value comparison, including numeric promotion.
+  **Predicate-range widening (`sq-1ivw7`)** also admits object variables of constant predicates
+  when `Graph::predicate_has_literal_object` finds no literal in the current snapshot.
+  A basic graph pattern without residual filters skips classification, including under ASK.
+  A FILTER outside a GRAPH block cannot use the outer graph's predicate ranges to classify
+  objects bound inside the block. A FILTER inside the block uses that graph's own ranges.
+  **Opt-in comparison limits.** The ID comparison resolves IRI constants in the graph dictionary.
+  An IRI bound only in the query-local vocabulary, such as a graph name, can therefore
+  fail to match the same IRI in a filter. Distinct RDF 1.2 triple terms in literal-free
+  columns compare by ID even when their objects have equal numeric values. Leave the
+  feature off when these comparisons need value semantics.
   **Snapshot soundness:** a prepared query in sparq is parse-only (`PreparedQuery` carries
   algebra, no plan); each evaluation borrows an immutable `&Graph` snapshot (a server request pins a
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a
@@ -1283,9 +1262,9 @@ SPARQL Update `USING` identity behavior.
   RESULT is byte-identical to the feature-off path — `query`/`query_json`/etc. return the SAME answers
   whether it is on or off (proven by the on-vs-off equivalence suite `tests/differentials/semijoin_differential.rs`);
   only fewer rows are scanned. Its payoff on star/snowflake workloads is a measurable hypothesis for
-  the canonical perf host, not a baked-in number. When off, zero of this code compiles and the default
-  native + wasm builds are byte-identical (no new dependencies — sparq-core + rustc-hash are already
-  direct deps; no `unsafe`).
+  the canonical perf host. With the feature off, the binary join prefilter is absent. Native
+  DISTINCT scans also use the same exact membership structure for sorted anchor IDs,
+  independently of this feature.
 - **Yannakakis full-semijoin prepass** is the non-default `yannakakis` cargo feature (survey §A4, bead
   `sq-5zf8i`; arxiv 2504.03279 + research/optimization-techniques.md §1.1/§2(a2)) — the complementary
   bottom-up reducer to `semijoin-bitmap` (which it IMPLIES, reusing the same exact `KeyFilter`). Where
@@ -1307,9 +1286,20 @@ SPARQL Update `USING` identity behavior.
 - **DP join-order enumerator (DPccp)** is the `dp-planner` cargo feature (bead `sq-iywur`;
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
   The library leaves the feature off by default. When compiled, DP is active on
-  eligible binary groups with at least three patterns. It chooses a bushy tree
-  minimizing estimated intermediate cardinalities (`Cout`) within the planning
-  budget. Use these helpers to change the planner for the calling thread.
+  eligible binary groups with at least three patterns. It minimizes the sum
+  of estimated intermediate cardinalities (`Cout`). Chains and independent
+  subtrees use this order with or without a deadline. For a star with a
+  deadline or cancellation flag, the planner can also price leaf scans
+  and index lookups. This requires a common key, a pattern whose only
+  variable is that key, and no pending updates. At most one arm may lack
+  evidence of uniqueness on the key. The planner treats distinct subject
+  counts as evidence only if the store has the PSO index. In parallel
+  builds, an interruptible star with a leaf large enough for a parallel
+  scan keeps `Cout` and the generic executor unless the smallest key-only
+  range has at least one other parallel-sized leaf to probe and probing
+  each such leaf costs less than scanning it.
+  The planner compares range estimates before executing any joins.
+  Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
   // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
@@ -1323,13 +1313,29 @@ SPARQL Update `USING` identity behavior.
   winning splits with ordered scans and index bind joins. Each split must
   share exactly one variable, and each pattern must have distinct variable
   slots. A selective subtree can drive a leaf lookup. Other scans can use
-  the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
-  merge join. Other connected inputs use a hash join.
+  the optional `semijoin-bitmap` prefilter. Under a deadline or cancellation
+  flag, the executor accounts for block decoding when choosing between
+  compressed lookups and an ordered scan. In parallel builds, an interruptible
+  non-star plan keeps the generic executor if an initial join needs to scan
+  both inputs and any leaf is large enough for a parallel scan. This includes
+  leaves joined later in the plan. An interruptible join tries to merge
+  compatible ordered ranges directly, skipping gaps in the keys. On compressed
+  indexes it does so only when both leaves need scans.
+  Other connected inputs use a merge or hash join. Each subtree evaluates
+  its own leaves, with no lookups into pending subtrees.
 
-  Any active query limit or capacity check, FILTER, expression projection,
-  VALUES, LIMIT or OFFSET keeps the ordinary execution path. Nested groups
-  and tracing also keep their existing plans. A declined optimization leaves
-  the original generic DP executor available. DP falls back to greedy GOO
+  A deadline or cancellation flag alone allows indexed joins. The executor
+  checks the budget before choosing a fallback and before projection.
+  Bind joins and merges of materialized rows can also poll during large
+  groups. A worker that observes cancellation during
+  parallel hash probing or JSON serialization reports it even if the flag is
+  later cleared. Row or byte limits, evaluation-capacity checks,
+  FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
+  execution path. With row or byte limits, merge and bind joins keep their
+  group boundary checks. At each check a row or byte failure takes priority
+  over a concurrent interruption. Nested groups and tracing also keep their
+  existing plans. A declined optimization leaves the original generic DP
+  executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
   in the DP table remain unimplemented.
@@ -1373,8 +1379,11 @@ SPARQL Update `USING` identity behavior.
   `tests/rewrite_pass.rs` plus the W3C conformance ratchet, which CI runs with the feature ON — the
   `sparq-conformance` harness lights it, and the nightly sparq-vs-oxigraph differential fuzzer covers
   the `FILTER(?v = <iri>)` trigger shape ON too since sq-7d3dj.30.13), and a shape that does
-  not exactly meet a rewrite's conditions is left **verbatim** (conservative). Note `From<Query>` does
-  NOT rewrite (it takes an already-built algebra as-is). Prepared execution under
+  not exactly meet a rewrite's conditions is left **verbatim** (conservative). `From<Query>` and
+  `from_query_with_versions` retain the supplied algebra. For a plain projection over
+  `?s <urn:kind> <urn:T> . ?s ?p ?o FILTER(?p = <urn:property>)`, the executor can
+  test the predicate ID during the original grouped lookups. All variables remain available
+  for projection and the executor keeps the original join key and index. Prepared execution under
   `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
   bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
   Prepared parameter binding retains both plans; `with_query` evaluates its replacement algebra
@@ -1411,9 +1420,18 @@ SPARQL Update `USING` identity behavior.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
   EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
   temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
-  join, and the join polls it. ASK and LIMIT over such a group use the join instead of the
-  capped seed-block path. Literal seeding also
-  declines correlated evaluation and constants without a safe key, including floats and dates.
+  join, and the join polls it. Literal seeding declines correlated evaluation and constants
+  without a safe key, including floats and dates. ASK can check for equal IDs among the bound endpoints
+  of two anchored paths. The equality must hold under SPARQL value comparison. A miss
+  uses the same component results for the value join, since distinct RDF terms can
+  denote equal values. LIMIT retains the value join.
+  With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
+  in filtered UNION arms. Two constant tests on one subject must supply a single key.
+  Ordinary sideways information passing binds the IRI before the arm checks a mandatory
+  inequality against it. Right-nested conjunctions use the ordinary plan.
+  With `id-filter-fastpath`, each inequality must also involve the key or a subject
+  so object-only comparisons retain the ordinary plan. Each eligible arm keeps its
+  planned join tree and index ranges and evaluates the complete FILTER on surviving rows.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
