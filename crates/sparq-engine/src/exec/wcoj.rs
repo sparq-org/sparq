@@ -1106,12 +1106,23 @@ fn try_retain_merge(left: &mut Bindings, right: &mut Bindings) -> Option<Vec<Row
         return None;
     }
 
+    let mut keys = keys.rows.as_slice();
+    // A small input ending before the middle key lets the ordinary merge
+    // stop early. Don't scan the whole key side for uniqueness first.
+    let mid = keys.len() / 2;
+    if data.rows.len() < mid && data.rows.last()?[0] < keys[mid][0] {
+        return None;
+    }
+
     // Verify the order before mutating anything. NO_ID sorts first
     // and requires the compatibility join.
-    let mut keys = keys.rows.as_slice();
     if keys.first()?[0] == NO_ID
         || data.rows.first()?[0] == NO_ID
-        || !keys.is_sorted_by(|a, b| a[0] < b[0])
+        || !keys.is_sorted_by(|a, b| {
+            #[cfg(test)]
+            wcoj_tests::CHECKED_UNIQUENESS.set(true);
+            a[0] < b[0]
+        })
         || !data.rows.is_sorted_by_key(|r| r[0])
     {
         return None;
