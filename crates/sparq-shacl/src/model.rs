@@ -14,7 +14,7 @@ const RDFS_CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 
 pub(crate) fn sh(local: &str) -> String {
-    format!("{SH}{local}")
+    [SH, local].concat()
 }
 
 /// How a shape selects its focus nodes.
