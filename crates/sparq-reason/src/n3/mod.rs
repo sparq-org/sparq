@@ -2018,11 +2018,17 @@ impl<'a> PathPlan<'a> {
         if chain.predicates[0] != chain.output {
             return None;
         }
+        // With more than one seed, growing the input map can repeatedly
+        // hash a long predicate even when no fact matches it.
+        let multiple_seeds = parsed.rules.len() > 2;
         let mut seeds = Vec::new();
         for (i, other) in parsed.rules.iter().enumerate() {
             if i != before {
                 let seed = ProjectionRule::detect(other)?;
-                if seed.input == chain.output || seed.output != chain.output {
+                if seed.input == chain.output
+                    || seed.output != chain.output
+                    || (multiple_seeds && !BoundTerm::fits_inline(seed.input))
+                {
                     return None;
                 }
                 seeds.push(seed);
@@ -13299,12 +13305,25 @@ mod tests {
         let chain = format!("{src} {{ ?x :{long} ?y }} => {{ ?y :r ?x }} .");
         check_paths(&chain, ClosureLimits::default(), false);
 
-        // A path seed compares its predicate only during the initial scan.
-        let path = format!(
-            "@prefix : <urn:> . :a :{long} :b . :b :q :c .
-             {{ ?x :{long} ?y }} => {{ ?x :p ?y }} . {CHAIN_RULE}"
-        );
-        check_paths(&path, ClosureLimits::default(), true);
+        // A single path seed needs no map growth.
+        let seed = format!("{{ ?x :{long} ?y }} => {{ ?x :p ?y }} .");
+        for (join, edge) in [(CHAIN_RULE, ":q"), (PATH_RULE, ":p")] {
+            let facts = format!("@prefix : <urn:> . :a :{long} :b . :b {edge} :c .");
+            let path = format!("{facts} {seed} {join}");
+            check_paths(&path, ClosureLimits::default(), true);
+            for multi in [
+                format!("{path} {START_RULE}"),
+                format!("{facts} {START_RULE} {join} {seed}"),
+            ] {
+                check_paths(&multi, ClosureLimits::default(), false);
+            }
+        }
+
+        let mut sparse = format!("@prefix : <urn:> . :a :p :b . {PATH_RULE} {seed}");
+        for i in 1..128 {
+            sparse.push_str(&format!(" {{ ?x :seed{i} ?y }} => {{ ?x :p ?y }} ."));
+        }
+        check_paths(&sparse, ClosureLimits::default(), false);
     }
 
     #[test]
