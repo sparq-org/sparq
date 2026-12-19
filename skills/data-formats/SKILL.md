@@ -203,6 +203,15 @@ cargo build -p sparq-cli --features hdt
 
 ## Key APIs
 
+`graph.store().is_compressed()` reports whether any base permutation uses block compression.
+Pending updates leave this property unchanged. After `graph.decompress_indexes()`, check it
+again because shared indexes can stay compressed.
+
+Use `graph.store().has_perm(sparq_core::store::Perm::Pso)` to check whether the store
+can scan in predicate, subject, object order without issuing a scan. A full build can
+open a compact store that lacks this order. The pattern supplied to `scan_perm` must
+also bind a leading prefix of the requested order.
+
 To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
 Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
 Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.
@@ -222,6 +231,11 @@ inserts in the store's cached permutation order.
 // loop is kept only on a single thread). Output is identical to the serial parse.
 pub fn load_str(text: &str, format: &str) -> Result<Graph, String>
 pub fn load_str_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String>
+
+// With mmap, read a whole UTF-8 file. Same format aliases and folding of named
+// graphs as load_str. Invalid UTF-8 and RDF return std::io::ErrorKind::InvalidData.
+// On Unix with parallel enabled, large regular files can be read in parallel.
+pub fn load_file(path: impl AsRef<std::path::Path>, format: &str) -> std::io::Result<Graph>
 
 // Dataset load (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs
 // (so `GRAPH ?g {…}` works). Other formats defer to load_str. In-memory only.

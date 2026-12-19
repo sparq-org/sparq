@@ -308,6 +308,31 @@ async fn result_row_cap_is_permanent_413_honest_refusal() {
     );
 }
 
+#[tokio::test]
+async fn sse_reports_the_row_cap_when_one_bind_run_exceeds_both_limits() {
+    let mut ttl = String::from("@prefix : <urn:> . :s :active true .\n");
+    for i in 0..3000 {
+        ttl.push_str(&format!(":s :has {i} .\n"));
+    }
+    let config = ServerConfig {
+        max_results: Some(2000),
+        max_query_bytes: Some(7500),
+        ..ServerConfig::default()
+    };
+    let base = spawn_with(&ttl, config).await;
+    let query = "PREFIX : <urn:> SELECT ?s ?x WHERE { ?s :active true ; :has ?x }";
+    let resp = client()
+        .get(format!("{base}/subscriptions/sse"))
+        .query(&[("query", query)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 413);
+    let body = resp.text().await.unwrap();
+    assert_structured_error(&body);
+    assert!(body.contains("max-results"), "{body}");
+}
+
 /// (sq-s5is) The byte-accounted working-set cap (`--max-query-bytes`) is the
 /// same PERMANENT honest `413` class as the row cap — a 413 (not a 5xx / not a truncation),
 /// and its body carries the documented `byte limit` sentinel naming the byte knob.

@@ -111,25 +111,34 @@ impl Limits {
             return Some(BudgetExceeded::Deadline);
         }
         if let Some(cancel) = self.cancel {
+            #[cfg(test)]
+            let pulse = worker_pulse();
+            #[cfg(test)]
+            if let Some(flag) = &pulse {
+                flag.store(true, Ordering::Relaxed);
+            }
             // SAFETY: `CancelPtr`'s nested-frame invariant keeps the owning
             // QueryBudget alive until this scoped snapshot load finishes.
             if unsafe { cancel.0.as_ref() }.load(Ordering::Relaxed) {
+                #[cfg(test)]
+                if let Some(flag) = pulse {
+                    flag.store(false, Ordering::Relaxed);
+                }
                 return Some(BudgetExceeded::Cancelled);
             }
         }
         None
     }
 
-    /// Pure (no thread-local) exhaustion test for rayon closures, where the
-    /// installing thread's sticky flag is out of reach: a worker that sees
-    /// `hit` stops producing, and the caller's next on-thread check fires
-    /// (the deadline is global time; a hit row/byte cap leaves the snapshot's
-    /// estimate over the limit). Only the rayon-parallel branches call this
-    /// (and `snapshot`); the non-parallel (wasm) build compiles them out.
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    /// A worker must return its observed cause to the installing thread.
+    /// A cancellation flag can be cleared before that thread polls again.
+    #[cfg(any(test, feature = "parallel"))]
     #[inline]
-    pub(in crate::exec) fn hit(&self, rows: usize) -> bool {
-        self.why(rows).is_some()
+    pub(super) fn worker_check(&self, rows: usize) -> Result<(), BudgetExceeded> {
+        match self.why(rows) {
+            Some(cause) => Err(cause),
+            None => Ok(()),
+        }
     }
 }
 
@@ -297,12 +306,9 @@ pub(in crate::exec) fn snapshot() -> Limits {
 /// byte count, so it cannot enforce a ROW / BYTE cap mid-serialize:
 ///
 /// * `Some(limits)` — fan out. Either NO budget is installed (`limits.on == false`,
-///   making the per-chunk `hit` re-check a no-op) OR the budget is DEADLINE-ONLY
-///   (both row and byte caps at their `usize::MAX` sentinel). Under a deadline-only
-///   budget the per-chunk `limits.hit(0)` re-check stops launching new chunks once
-///   the wall-clock deadline has passed, so the worst-case CPU overrun is bounded to
-///   the chunks already in flight — approximately one per worker, a bounded constant
-///   — not the unbounded burn an uncheckable fan-out under a row/byte cap would allow.
+///   making each worker check a no-op) or only deadline/cancellation checks
+///   are needed. Workers return the cause if a poll interrupts a chunk,
+///   so even a transient cancellation reaches the installing thread.
 /// * `None` — a row and/or byte cap is installed; the caller must take the
 ///   cooperative SERIAL loop, which cannot over-produce (it checks the sticky flag
 ///   every 1024 rows and stops early). A blanket "fan out whenever a budget is
@@ -401,6 +407,8 @@ pub(crate) fn exhausted(rows: usize) -> bool {
     if !a.on {
         return false;
     }
+    #[cfg(test)]
+    super::bind_join_run_grouping::observe_poll(rows);
     if CAPACITY_EXCEEDED.with(|e| e.get()).is_some() || EXCEEDED.with(|e| e.get()).is_some() {
         return true;
     }
@@ -474,6 +482,129 @@ pub(in crate::exec) fn record_worker_failure(cause: BudgetExceeded) {
     EXCEEDED.with(|slot| {
         if slot.get().is_none() { slot.set(Some(cause)); }
     });
+}
+
+/// Discard the entire parallel output on error. The calling operator's
+/// budget gate propagates the recorded cause even if the flag changes.
+#[cfg(feature = "parallel")]
+pub(super) fn failed_worker_rows<T>(cause: BudgetExceeded) -> Vec<T> {
+    record_worker_failure(cause);
+    Vec::new()
+}
+
+// Raise and clear the real cancellation flag within one worker poll.
+// A single-thread Rayon pool keeps the trigger local to each test.
+#[cfg(test)]
+thread_local! {
+    static WORKER_PULSE: Cell<Option<(usize, std::sync::Arc<AtomicBool>)>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn worker_pulse() -> Option<std::sync::Arc<AtomicBool>> {
+    let (skip, flag) = WORKER_PULSE.take()?;
+    if skip == 0 {
+        Some(flag)
+    } else {
+        WORKER_PULSE.set(Some((skip - 1, flag)));
+        None
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod worker_cancel_tests {
+    use super::*;
+    use crate::exec::{hash_join, Bindings, Row, Variable, PAR_THRESHOLD};
+    use std::sync::Arc;
+
+    fn pulse(after: usize, run: impl FnOnce(&mut QueryBudget) + Send) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let flag = Arc::new(AtomicBool::new(false));
+            WORKER_PULSE.set(Some((after, flag.clone())));
+            run(&mut QueryBudget::cancelled_by(flag.clone()));
+            assert!(WORKER_PULSE.take().is_none(), "no worker polled");
+            assert!(!flag.load(Ordering::Relaxed));
+            assert_eq!(failure(), None);
+        });
+    }
+
+    fn rows(n: usize) -> Bindings {
+        Bindings::unsorted(
+            vec![Variable::new("x").unwrap()],
+            vec![Row::from_slice(&[1]); n],
+        )
+    }
+
+    #[test]
+    fn hash_probe_preserves_worker_cancellation() {
+        pulse(0, |budget| {
+            with_budget(budget, || {
+                let joined = hash_join(rows(1), rows(PAR_THRESHOLD));
+                assert_eq!(
+                    failure(),
+                    Some(QueryFailure::Budget(BudgetExceeded::Cancelled))
+                );
+                assert_eq!(check(0).unwrap_err(), "query budget exceeded (cancelled)");
+                assert!(joined.rows.is_empty(), "discard partial worker output");
+            });
+            assert_eq!(
+                hash_join(rows(1), rows(PAR_THRESHOLD)).rows.len(),
+                PAR_THRESHOLD
+            );
+        });
+    }
+
+    #[test]
+    fn hash_probe_checks_all_emitted_rows_before_a_later_interrupt() {
+        use BudgetExceeded::{Bytes, Cancelled, Rows};
+
+        // One worker splits this probe in two. Each match emits one row.
+        // Capped folds stop polling the flag, so the next poll is in fold two.
+        let half = PAR_THRESHOLD / 2;
+        for (max_rows, cells, after, want) in [
+            (64, PAR_THRESHOLD, 65, Rows),
+            (PAR_THRESHOLD, 64, 65, Bytes),
+            (half + 1, half, half + 2, Rows),
+            (half + 2, half + 2, half + 2, Cancelled),
+        ] {
+            pulse(after, |budget| {
+                budget.max_rows = Some(max_rows);
+                budget.max_bytes = Some(cells * BYTES_PER_ID);
+                with_budget(budget, || {
+                    let joined = hash_join(rows(1), rows(PAR_THRESHOLD));
+                    assert_eq!(failure(), Some(QueryFailure::Budget(want)));
+                    assert!(joined.rows.is_empty());
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn json_preserves_worker_cancellation() {
+        use std::fmt::Write;
+        let mut data = String::new();
+        for i in 0..PAR_THRESHOLD {
+            writeln!(data, "<urn:s> <urn:p> {i} .").unwrap();
+        }
+        let g = sparq_core::Graph::load_str(&data, "turtle").unwrap();
+        for q in [
+            "SELECT ?x WHERE { <urn:s> <urn:p> ?x }",
+            "SELECT ?x WHERE { <urn:s> <urn:p> ?x } ORDER BY ?x",
+        ] {
+            pulse(0, |budget| {
+                assert_eq!(
+                    crate::query_json_with_budget(&g, q, budget)
+                        .err()
+                        .as_deref(),
+                    Some("query budget exceeded (cancelled)"),
+                    "{q}"
+                );
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -908,7 +1039,7 @@ mod nested_budget_tests {
 
 /// (sq-qk6ac) Direct tests for `Limits::why` — the pure gate the
 /// rayon-parallel loops poll. Its contract has two load-bearing halves: it agrees
-/// with `Limits::hit`, and its reason string is EXACTLY the one `check` would raise,
+/// with `Limits::worker_check`, and its reason string is EXACTLY the one `check` would raise,
 /// so a worker that abandons its share of the work reports the same error the
 /// installing thread would (never a fabricated one, and never a guessed result).
 #[cfg(test)]
@@ -916,13 +1047,13 @@ mod snapshot_reason_tests {
     use super::*;
     use std::sync::Arc;
 
-    /// Asserts that under `budget` the snapshot reports `want` at `rows`, that `hit`
+    /// Asserts that under `budget` the snapshot reports `want` at `rows`, that `worker_check`
     /// agrees, and that the reason is the very string `check` puts in its error.
     fn assert_reason(budget: &QueryBudget, rows: usize, want: &'static str) {
         with_budget(budget, || {
             let snap = snapshot();
             assert_eq!(snap.why(rows).map(BudgetExceeded::label), Some(want), "wrong snapshot reason for {}", want);
-            assert!(snap.hit(rows), "hit must agree with why for {}", want);
+            assert_eq!(snap.worker_check(rows).unwrap_err().label(), want);
             assert_eq!(
                 check(rows),
                 Err(format!("query budget exceeded ({})", want)),
@@ -932,7 +1063,7 @@ mod snapshot_reason_tests {
         })
     }
 
-    /// `why` and `hit` are one decision, and an unbudgeted snapshot never trips.
+    /// `why` and `worker_check` are one decision, and an unbudgeted snapshot never trips.
     #[test]
     fn unbudgeted_snapshot_has_no_reason() {
         let budget = QueryBudget::unlimited();
@@ -940,7 +1071,7 @@ mod snapshot_reason_tests {
             let snap = snapshot();
             assert_eq!(snap.why(0), None, "an unlimited budget must report no reason");
             assert_eq!(snap.why(usize::MAX), None, "no row cap ⇒ no reason at any row count");
-            assert!(!snap.hit(usize::MAX), "hit must agree with why");
+            assert_eq!(snap.worker_check(usize::MAX), Ok(()));
         })
     }
 
@@ -1016,7 +1147,7 @@ mod cancel_tests {
         let budget = QueryBudget::unlimited().with_cancel(Arc::clone(&flag));
         with_budget(&budget, || {
             assert!(
-                !snapshot().hit(0),
+                snapshot().worker_check(0).is_ok(),
                 "false control must not trip the rayon snapshot"
             );
             assert_eq!(
@@ -1026,7 +1157,7 @@ mod cancel_tests {
             );
 
             flag.store(true, Ordering::Relaxed);
-            assert!(snapshot().hit(0), "true flag must trip the rayon snapshot");
+            assert_eq!(snapshot().worker_check(0), Err(BudgetExceeded::Cancelled));
             assert_eq!(
                 check(0),
                 Err("query budget exceeded (cancelled)".to_owned())
