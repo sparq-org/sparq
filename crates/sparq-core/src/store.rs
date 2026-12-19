@@ -840,6 +840,26 @@ fn radix_pass(
     std::mem::swap(rows, scratch);
 }
 
+/// Skip the subject sort if one subject looks large enough to span two
+/// of the intervals in `balanced_runs`. Vary the offset within each window
+/// so a fixed stride doesn't keep hitting the same field in repeated records.
+#[cfg(feature = "parallel")]
+fn sampled_subject_skew(rows: &[[Id; 3]], chunk_len: usize) -> bool {
+    const SAMPLES_PER_CHUNK: usize = 128;
+    let mut counts = FxHashMap::default();
+    let windows = rows.chunks(chunk_len.div_ceil(SAMPLES_PER_CHUNK));
+    for (i, window) in windows.enumerate() {
+        let offset = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        let subject = window[offset as usize % window.len()][0];
+        let count = counts.entry(subject).or_insert(0);
+        *count += 1;
+        if *count >= SAMPLES_PER_CHUNK / 4 {
+            return true;
+        }
+    }
+    false
+}
+
 /// A long run cannot be split between workers. Probe the sorted leading
 /// column at regular intervals to bound the extra work at each cut.
 #[cfg(feature = "parallel")]
@@ -895,7 +915,7 @@ fn sort_subject_groups<'a>(
         return None;
     };
     let wide = |mask: &Id| mask.to_ne_bytes().iter().filter(|&&b| b != 0).count() >= 3;
-    if !BUILT.contains(&Perm::Sop) || !wide(s) || !wide(o) {
+    if !BUILT.contains(&Perm::Sop) || !wide(s) || !wide(o) || sampled_subject_skew(rows, len) {
         return None;
     }
     parallel_radix_sort(rows, scratch, &keys[..1], len);
@@ -2225,17 +2245,22 @@ mod tests {
     #[test]
     fn grouped_permutations_match_waves_and_decline_skew() {
         let (narrow, wide) = radix_test_pools();
-        let n = 275_003;
+        let n = 275_103; // A fixed sampling stride would miss the interleaved subject.
         let id = |i: Id| i.wrapping_mul(0x9e37_79b9);
         let full = BUILT.contains(&Perm::Sop);
-        for (subjects, objects, predicates, expected_sorts) in [
-            // Both pairs, skewed objects, skewed subjects, rank overflow.
-            (2501, 2053, 256, 4),
-            (400_009, 2, 37, 5),
-            (2, 400_009, 37, 7),
-            (2501, 2053, 257, 6),
+        for (subjects, objects, predicates, hot_every, expected_sorts) in [
+            // Both pairs, skewed objects, rank overflow.
+            (2501, 2053, 256, None, 4),
+            (400_009, 2, 37, None, 5),
+            (2501, 2053, 257, None, 6),
+            // Obvious subject skew skips the preliminary sort, including
+            // a catalog membership interleaved with per-item metadata.
+            (400_009, 400_009, 37, Some(4), 6),
+            (2, 400_009, 37, None, 6),
+            // A smaller run at the start still trips the sorted check.
+            (400_009, 400_009, 37, Some(26), 7),
             // Deduplication drops this build below the parallel threshold.
-            (257, 3, 7, 1),
+            (257, 3, 7, None, 1),
         ] {
             let mut state = 47_u32;
             let mut next = |bound| {
@@ -2245,6 +2270,11 @@ mod tests {
             let mut rows: Vec<_> = (0..n)
                 .map(|_| [id(next(subjects)), id(next(predicates)), id(next(objects))])
                 .collect();
+            if let Some(stride) = hot_every {
+                for row in rows.iter_mut().skip(1).step_by(stride) {
+                    row[0] = 0;
+                }
+            }
             rows.extend_from_within(..5003);
             let reference = narrow.install(|| TripleStore::from_triples(rows.clone()));
             let store = wide.install(|| {
@@ -2255,7 +2285,11 @@ mod tests {
                 } else {
                     BUILT.len()
                 };
-                assert_eq!(PARALLEL_RADIX_SORTS.get(), sorts, "{subjects} subjects");
+                assert_eq!(
+                    PARALLEL_RADIX_SORTS.get(),
+                    sorts,
+                    "{subjects} subjects, {hot_every:?}"
+                );
                 store
             });
             for &perm in BUILT {
