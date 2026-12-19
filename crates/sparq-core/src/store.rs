@@ -512,9 +512,7 @@ fn radix_chunk_len(rows: usize) -> Option<usize> {
     (chunks >= 4).then(|| rows.div_ceil(chunks).max(32 * 1024))
 }
 
-/// Pair each input chunk with its own table or output slice. Queue jobs
-/// as siblings to bound stack depth. Run the last chunk here so the caller
-/// participates without allocating another job or waiting for a handoff.
+/// Pair each input chunk with its own table or output slice.
 #[cfg(feature = "parallel")]
 fn radix_chunks<T: Send>(
     rows: &[[Id; 3]],
@@ -522,15 +520,23 @@ fn radix_chunks<T: Send>(
     outputs: impl ExactSizeIterator<Item = T>,
     visit: impl Fn(usize, &[[Id; 3]], T) + Sync,
 ) {
-    let n = outputs.len();
-    assert_eq!(rows.len().div_ceil(chunk_len), n);
+    assert_eq!(rows.len().div_ceil(chunk_len), outputs.len());
+    let jobs = rows.chunks(chunk_len).zip(outputs).enumerate();
+    index_jobs(jobs, |(i, (chunk, table))| visit(i, chunk, table));
+}
+
+/// Queue jobs as siblings to bound stack depth. Run the last chunk here so
+/// the caller participates without allocating another job or waiting for a handoff.
+#[cfg(feature = "parallel")]
+fn index_jobs<T: Send>(jobs: impl ExactSizeIterator<Item = T>, visit: impl Fn(T) + Sync) {
+    let n = jobs.len();
     rayon::in_place_scope(|scope| {
         let visit = &visit;
-        for (i, (chunk, table)) in rows.chunks(chunk_len).zip(outputs).enumerate() {
+        for (i, job) in jobs.enumerate() {
             if i + 1 == n {
-                visit(i, chunk, table);
+                visit(job);
             } else {
-                scope.spawn(move |_| visit(i, chunk, table));
+                scope.spawn(move |_| visit(job));
             }
         }
     });
@@ -832,10 +838,123 @@ fn radix_pass(
     std::mem::swap(rows, scratch);
 }
 
+/// A long run cannot be split between workers. Probe the sorted leading
+/// column at regular intervals to bound the extra work at each cut.
+#[cfg(feature = "parallel")]
+fn balanced_runs(rows: &[[Id; 3]], chunk_len: usize) -> bool {
+    // A run spanning two probe intervals must contain two probes.
+    let step = chunk_len.div_ceil(8);
+    (step..rows.len())
+        .step_by(step)
+        .all(|i| rows[i - step][0] != rows[i][0])
+}
+
+/// Advance nominal cuts to the end of each run. Compute all cuts before
+/// handing out disjoint mutable ranges, including for an in-place sort.
+#[cfg(feature = "parallel")]
+fn run_ends(rows: &[[Id; 3]], chunk_len: usize) -> Vec<usize> {
+    (chunk_len..rows.len())
+        .step_by(chunk_len)
+        .map(|i| i + rows[i..].partition_point(|row| row[0] == rows[i][0]))
+        .chain([rows.len()])
+        .collect()
+}
+
+#[cfg(feature = "parallel")]
+fn run_jobs(
+    mut rows: &mut [[Id; 3]],
+    ends: Vec<usize>,
+    visit: impl Fn(usize, &mut [[Id; 3]]) + Sync,
+) {
+    let mut start = 0;
+    let jobs = ends.into_iter().map(move |end| {
+        let part = rows.split_off_mut(..end - start).expect("ordered cuts");
+        (std::mem::replace(&mut start, end), part)
+    });
+    index_jobs(jobs, |(start, part)| visit(start, part));
+}
+
+#[cfg(feature = "parallel")]
+fn sort_suffix(rows: &mut [[Id; 3]]) {
+    rows.sort_unstable_by_key(|r| (u64::from(r[1]) << 32) | u64::from(r[2]));
+}
+
+/// Sort into SOP when both leading keys would need several global passes.
+/// Return the predicate ranks needed to derive SPO. A decline leaves the
+/// columns in SPO layout, even if the subject pass already ran.
+#[cfg(feature = "parallel")]
+fn sort_subject_groups<'a>(
+    rows: &mut Vec<[Id; 3]>,
+    scratch: &mut Vec<[Id; 3]>,
+    keys: &'a [RadixKey; 3],
+    len: usize,
+) -> Option<&'a [u8]> {
+    let [RadixKey::Bytes(s), RadixKey::Ranks(ranks), RadixKey::Bytes(o)] = keys else {
+        return None;
+    };
+    let wide = |mask: &Id| mask.to_ne_bytes().iter().filter(|&&b| b != 0).count() >= 3;
+    if !BUILT.contains(&Perm::Sop) || !wide(s) || !wide(o) {
+        return None;
+    }
+    parallel_radix_sort(rows, scratch, &keys[..1], len);
+    if !balanced_runs(rows, len) {
+        return None;
+    }
+    let ends = run_ends(rows, len);
+    run_jobs(rows, ends, |_, chunk| {
+        for run in chunk.chunk_by_mut(|a, b| a[0] == b[0]) {
+            for row in run.iter_mut() {
+                row.swap(1, 2);
+            }
+            sort_suffix(run);
+        }
+    });
+    Some(ranks)
+}
+
+/// SOP -> SPO and OSP -> OPS. Within one leading key the remaining
+/// non-predicate column is already sorted. Stable partition by predicate
+/// preserves that order, including when multiple rows share a rank.
+#[cfg(feature = "parallel")]
+fn predicate_second(source: &[[Id; 3]], output: &mut [[Id; 3]], len: usize, ranks: &[u8]) {
+    let width = usize::from(*ranks.iter().max().unwrap()) + 1;
+    let rank = |r: &[Id; 3]| ranks[predicate_slot(r[2])] as usize;
+    run_jobs(output, run_ends(source, len), |start, mut part| {
+        let input = &source[start..start + part.len()];
+        let mut counts = vec![0usize; width];
+        for run in input.chunk_by(|a, b| a[0] == b[0]) {
+            let dest = part.split_off_mut(..run.len()).expect("matching runs");
+            // For short runs avoid clearing a whole predicate histogram.
+            if run.len() <= 24 {
+                for (slot, &[x, y, p]) in dest.iter_mut().zip(run) {
+                    *slot = [x, p, y];
+                }
+                sort_suffix(dest);
+                continue;
+            }
+            counts.fill(0);
+            for row in run {
+                counts[rank(row)] += 1;
+            }
+            let mut offset = 0;
+            for count in &mut counts {
+                let n = *count;
+                *count = offset;
+                offset += n;
+            }
+            for row in run {
+                let pos = &mut counts[rank(row)];
+                dest[*pos] = [row[0], row[2], row[1]];
+                *pos += 1;
+            }
+        }
+    });
+}
+
 /// The DERIVATION PLAN (sq-dzfzq): waves of `(source, destination)` permutation pairs.
-/// SPO is built once by a full radix sort and one dedup. Each other [`BUILT`]
-/// permutation derives from an earlier one by a column remap and a stable
-/// radix sort on its new leading column alone.
+/// The general plan deduplicates SPO once and derives each remaining order
+/// by remapping columns and stably sorting the new leading column. Grouped
+/// builds can supply SOP up front and derive OPS directly from OSP.
 ///
 /// Pairs within a wave can run concurrently because their sources are already
 /// materialised. The large parallel build instead walks the pairs in order,
@@ -866,9 +985,9 @@ const SERIAL_PERM_ROWS: usize = 3072;
 
 impl TripleStore {
     /// Builds the [`BUILT`] permutation indexes from canonical s,p,o triples (all
-    /// six by default; just SPO/POS/OSP under `compact-index`). SPO is sorted and
-    /// deduplicated first; the rest derive in ordered waves. With the `parallel` feature,
-    /// work can run in parallel across permutations or within a single sort.
+    /// six by default, just SPO/POS/OSP under `compact-index`). Sort and
+    /// deduplicate one subject-first order before deriving the others.
+    /// With the `parallel` feature, work can run across permutations or within a sort.
     pub fn from_triples(triples: Vec<[Id; 3]>) -> Self {
         let perms = Self::build_raw_perms(triples);
         let pred_stats = Self::build_pred_stats(&perms);
@@ -918,7 +1037,11 @@ impl TripleStore {
     /// and narrow or busy pools, and splits large sorts across wider pools. A separate
     /// serial implementation keeps Rayon out of the wasm build.
     ///
-    /// [sq-dzfzq] DERIVED build. One full radix sort + ONE dedup
+    /// Large builds with balanced subject groups and ranked predicates can
+    /// sort SOP first, deduplicate it, then derive SPO within each subject.
+    /// The same partition by predicate turns OSP into OPS for balanced objects.
+    ///
+    /// [sq-dzfzq] General DERIVED build. One full radix sort + ONE dedup
     /// produces SPO; every other permutation is then [derived](Self::derive_perm) from an
     /// already-sorted run by a column re-map plus a stable sort on its NEW LEADING COLUMN
     /// alone — at most four byte passes over one column, usually fewer (a predicate column
@@ -955,7 +1078,7 @@ impl TripleStore {
     /// in-tree A/B against the replaced body, `measure_derived_vs_radix_all_build`, sweeping
     /// `RAYON_NUM_THREADS` and the feature axis as documented on that test.
     ///
-    /// Correctness: a column permutation is a BIJECTION on rows, so deduplicating SPO alone
+    /// A column permutation is a bijection on rows, so deduplicating SPO or SOP alone
     /// deduplicates every derived permutation, and "the deduped triple set, permuted, fully
     /// sorted" is unique — so each perm stays BYTE-IDENTICAL to the reference
     /// `sort_unstable`+dedup+permute. Gated by the `from_triples_perms_match_reference_sort`
@@ -1002,9 +1125,18 @@ impl TripleStore {
         let shared = chunk_len.filter(|_| parallel).and_then(|len| {
             let masks = varying_bytes(&triples, len)?;
             let keys = radix_keys(&triples, len, masks);
-            parallel_radix_sort(&mut triples, &mut scratch, &keys, len);
+            let paired = sort_subject_groups(&mut triples, &mut scratch, &keys, len);
+            if paired.is_none() {
+                parallel_radix_sort(&mut triples, &mut scratch, &keys, len);
+            }
             parallel_dedup(&mut triples, &mut scratch, len);
-            Some(keys)
+            if let Some(ranks) = paired {
+                scratch.truncate(triples.len());
+                predicate_second(&triples, &mut scratch, len, ranks);
+                std::mem::swap(&mut triples, &mut scratch);
+            }
+            let have_sop = paired.is_some();
+            Some((keys, have_sop))
         });
         if shared.is_none() {
             radix_sort_rows(&mut triples);
@@ -1018,17 +1150,30 @@ impl TripleStore {
 
         let n = triples.len();
         perms[Perm::Spo as usize] = PermData::Owned(triples);
-        // Keep the SPO scheduling decision after deduplication. When workers
-        // shared the sort, parallelize *within* each permutation. Walk the plan
-        // in order so every sort reuses the same back-buffer. Either buffer
-        // may become a final index, so trim both after deduplication.
-        if let Some((keys, len)) = shared.zip(radix_chunk_len(n)) {
+        // When workers shared the sort, parallelize within each permutation.
+        // The scratch buffer may already hold the final SOP index. Trim both
+        // buffers after deduplication before walking the derivation plan.
+        if let Some(((keys, paired), len)) = shared.zip(radix_chunk_len(n)) {
             scratch.truncate(n);
             scratch.shrink_to_fit();
+            if paired {
+                perms[Perm::Sop as usize] = PermData::Owned(std::mem::take(&mut scratch));
+            }
             for &(src, dst) in DERIVE_PLAN.iter().copied().flatten() {
+                if paired && dst == Perm::Sop {
+                    continue;
+                }
+                let mut rows = vec![[0; 3]; n];
+                if let (true, Perm::Ops, RadixKey::Ranks(ranks)) = (paired, dst, &keys[1]) {
+                    let osp = perms[Perm::Osp as usize].as_slice();
+                    if balanced_runs(osp, len) {
+                        predicate_second(osp, &mut rows, len, ranks);
+                        perms[dst as usize] = PermData::Owned(rows);
+                        continue;
+                    }
+                }
                 let source = perms[src as usize].as_slice();
                 let project = Self::derive_mapping(src, dst);
-                let mut rows = vec![[0; 3]; n];
                 radix_chunks(source, len, rows.chunks_mut(len), |_, input, output| {
                     for (row, slot) in input.iter().zip(output) {
                         *slot = project(row);
@@ -2068,6 +2213,56 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
+    fn grouped_permutations_match_waves_and_decline_skew() {
+        let (narrow, wide) = radix_test_pools();
+        let n = 275_003;
+        let id = |i: Id| i.wrapping_mul(0x9e37_79b9);
+        let full = BUILT.contains(&Perm::Sop);
+        for (subjects, objects, predicates, expected_sorts) in [
+            // Both pairs, skewed objects, skewed subjects, rank overflow.
+            (2501, 2053, 256, 4),
+            (400_009, 2, 37, 5),
+            (2, 400_009, 37, 7),
+            (2501, 2053, 257, 6),
+            // Deduplication drops this build below the parallel threshold.
+            (257, 3, 7, 1),
+        ] {
+            let mut state = 47_u32;
+            let mut next = |bound| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 8) % bound
+            };
+            let mut rows: Vec<_> = (0..n)
+                .map(|_| [id(next(subjects)), id(next(predicates)), id(next(objects))])
+                .collect();
+            rows.extend_from_within(..5003);
+            let reference = narrow.install(|| TripleStore::from_triples(rows.clone()));
+            let store = wide.install(|| {
+                PARALLEL_RADIX_SORTS.set(0);
+                let store = TripleStore::from_triples(rows);
+                let sorts = if full || expected_sorts == 1 {
+                    expected_sorts
+                } else {
+                    BUILT.len()
+                };
+                assert_eq!(PARALLEL_RADIX_SORTS.get(), sorts, "{subjects} subjects");
+                store
+            });
+            for &perm in BUILT {
+                let PermData::Owned(rows) = &store.perms[perm as usize] else {
+                    panic!("missing {perm:?}");
+                };
+                assert_eq!(rows.capacity(), reference.len());
+                assert!(
+                    rows == reference.perms[perm as usize].as_slice(),
+                    "{perm:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
     fn chunked_predicate_stats_match_serial_runs() {
         let triples: Vec<_> = (0..517)
             .map(|i| [i % 3, if i < 401 { 0 } else { i % 11 }, i / 7])
@@ -2103,8 +2298,7 @@ mod tests {
     }
 
     #[cfg(feature = "parallel")]
-    #[test]
-    fn large_build_uses_parallel_radix_and_matches_comparison_sort() {
+    fn radix_test_pools() -> (rayon::ThreadPool, rayon::ThreadPool) {
         let pool = |threads| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -2112,8 +2306,13 @@ mod tests {
                 .build()
                 .unwrap()
         };
-        let narrow = pool(2);
-        let wide = pool(4);
+        (pool(2), pool(4))
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn large_build_uses_parallel_radix_and_matches_comparison_sort() {
+        let (narrow, wide) = radix_test_pools();
         // Exercise both dispatches: the SPO sort sees the full input,
         // while the derived sorts see only the distinct rows.
         for (n, distinct, sorts, predicates) in [
