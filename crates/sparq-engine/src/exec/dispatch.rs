@@ -3877,7 +3877,7 @@ impl AnchorSet {
 /// the next row first, then double the search window to bracket the end
 /// and binary search just the remaining gap.
 #[inline]
-fn equal_run_len(rows: &[[Id; 3]], same: impl FnMut(&[Id; 3]) -> bool) -> usize {
+pub(super) fn equal_run_len(rows: &[[Id; 3]], same: impl FnMut(&[Id; 3]) -> bool) -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut same = same;

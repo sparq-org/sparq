@@ -174,3 +174,165 @@ fn yannakakis_cost_gate_falls_back_below_threshold() {
     assert_eq!(rowset(&prepass), rowset(&binary), "fallback below the gate is result-identical");
     assert_eq!(prepass.rows.len(), 1); // only s1 has both a and b
 }
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+std::thread_local! {
+    pub(super) static MERGED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn merged_scans_match_materialised_leaves_in_order() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use crate::QueryBudget;
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :a :p 1, 2, 3, :a ; :q 4, 5 . :b :q 6 . :z :p 7, 8 ; :q 8 .",
+    );
+    for i in 0..257 {
+        let pred = if i % 31 == 0 { "q" } else { "p" };
+        ttl.push_str(&format!("\n:n{i} :{pred} {i} ."));
+    }
+    let pso = BUILT.contains(&Perm::Pso);
+    let mut updated = Graph::load_str(&ttl, "turtle").unwrap();
+    let a = oxrdf::NamedNode::new("urn:a").unwrap();
+    let p = oxrdf::NamedNode::new("urn:p").unwrap();
+    updated
+        .remove_triple(a.clone(), p.clone(), Literal::from(3))
+        .unwrap();
+    updated.insert_triple(a, p, Literal::from(9)).unwrap();
+    for g in [
+        updated,
+        Graph::load_str(&ttl, "turtle").unwrap(),
+        Graph::load_str_compressed(&ttl, "turtle").unwrap(),
+    ] {
+        let prepare = |body: &str| {
+            let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
+            prepare_bgp(&g, &patterns).unwrap()
+        };
+        let compare = |body: &str, filters: &[Option<(usize, ScanCmp)>], expected: bool| {
+            let prepared = prepare(body);
+            assert!(prepared.iter().all(|p| !p.unsatisfiable));
+            for (i, j) in [(0, 1), (1, 0)] {
+                let leaf = |k| eval_join_tree(&g, &prepared, &Leaf(k), filters, None);
+                let reference = join_bindings(leaf(i), leaf(j));
+                let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
+                MERGED_SCANS.take();
+                let actual = eval_join_tree(&g, &prepared, &tree, filters, None);
+                assert_eq!(MERGED_SCANS.take(), usize::from(expected), "{body}");
+                assert_eq!(actual.vars, reference.vars, "{body}");
+                assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
+                assert_eq!(actual.rows, reference.rows, "{body}");
+            }
+        };
+        for (body, expected) in [
+            ("?k :p ?a . ?k :q ?b", pso),
+            ("?k :p 1 . ?k :q ?b", pso),
+            ("?k :p 1 . ?k :q 4", true),
+            ("?k :p 1 . ?k :q 6", true),
+            ("?k :p 6 . ?k :q 4", true),
+            ("?k :p 1 . ?k :q 1", true),
+            (":a :p ?k . :z :p ?k", true),
+            (":a ?k ?a . :z ?k ?b", true),
+            ("?k ?p 1 . ?k ?q 4", true),
+            ("?k ?p ?o . ?k :q 4", true),
+            ("?k :p ?k . ?k :q ?b", false),
+            ("?k :p ?v . ?k :q ?v", false),
+            ("?k :p ?a . ?x :q ?k", false),
+            ("?k ?p ?o . ?k ?q ?v", false),
+        ] {
+            compare(body, &[], expected);
+        }
+        let body = ":a ?k ?a . :z ?k ?b";
+        compare(body, &[Some((2, ScanCmp::Num(NumCmp::Gt(2.0))))], false);
+        for budget in [
+            QueryBudget {
+                max_rows: Some(2048),
+                ..Default::default()
+            },
+            QueryBudget {
+                max_bytes: Some(65536),
+                ..Default::default()
+            },
+            QueryBudget {
+                strict_numeric_capacity: true,
+                ..Default::default()
+            },
+        ] {
+            budget::with_budget(&budget, || compare(body, &[], false));
+        }
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        budget::with_budget(&QueryBudget::cancelled_by(flag.clone()), || {
+            compare(body, &[], true);
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            let prepared = prepare(body);
+            let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+            assert!(eval_join_tree(&g, &prepared, &tree, &[], None)
+                .rows
+                .is_empty());
+            flag.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                budget::check(0).unwrap_err(),
+                "query budget exceeded (cancelled)"
+            );
+        });
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+std::thread_local! {
+    pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn projected_scans_match_filtered_and_unfiltered_leaves() {
+    use crate::dp::JoinTree::Leaf;
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::new();
+    for i in 0..PAR_THRESHOLD + 3 {
+        ttl.push_str(&format!("<urn:s> <urn:p> {i} .\n"));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let pso = BUILT.contains(&Perm::Pso);
+    let filter = Some((2, ScanCmp::Num(NumCmp::Gt(10.0))));
+    for (body, cmp, projected) in [
+        ("<urn:s> <urn:p> ?o", None, true),
+        ("<urn:s> ?p ?o", None, true),
+        ("?s <urn:p> ?o", None, pso),
+        ("?s ?p ?o", None, true),
+        ("?s ?p ?s", None, false),
+        ("<urn:s> ?p ?o", filter, false),
+        ("?s ?p 1", None, false),
+    ] {
+        let patterns = bgp(&format!("SELECT * WHERE {{ {body} }}"));
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let p = &prepared[0];
+        let reference = scan_to_bindings(
+            &graph,
+            &p.id_pat,
+            &p.pos_vars,
+            None,
+            cmp,
+            None,
+            #[cfg(feature = "semijoin-bitmap")]
+            None,
+        );
+        PROJECTED_SCANS.take();
+        let actual = eval_join_tree(&graph, &prepared, &Leaf(0), &[cmp], None);
+        assert_eq!(PROJECTED_SCANS.take(), usize::from(projected), "{body}");
+        assert_eq!(actual.vars, reference.vars, "{body}");
+        assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
+        assert!(actual.rows == reference.rows, "{body}");
+    }
+}
