@@ -545,8 +545,108 @@ thread_local! {
 
 #[cfg(all(test, feature = "parallel"))]
 thread_local! {
-    // The caller drives each sort synchronously, even as workers steal chunks.
+    // The caller drives each scan and sort synchronously, even as workers steal chunks.
     static PARALLEL_RADIX_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RANKED_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARALLEL_STATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts of runs sharing the first N columns, within a nonempty range.
+/// Include the predecessor so each adjacent pair belongs to the range
+/// containing its second row. Only the first row needs no comparison.
+#[cfg(feature = "parallel")]
+fn run_starts<const N: usize>(
+    rows: &[[Id; 3]],
+    start: usize,
+    end: usize,
+) -> impl Iterator<Item = &[Id; 3]> {
+    let first = rows.first().filter(|_| start == 0);
+    let changes = rows[start.saturating_sub(1)..end]
+        .windows(2)
+        .filter(|pair| pair[0][..N] != pair[1][..N])
+        .map(|pair| &pair[1]);
+    first.into_iter().chain(changes)
+}
+
+/// Count distinct rows in each sorted chunk. When there are repeats,
+/// compact directly into disjoint slices of the idle radix buffer.
+#[cfg(feature = "parallel")]
+fn parallel_dedup(rows: &mut Vec<[Id; 3]>, scratch: &mut Vec<[Id; 3]>, chunk_len: usize) {
+    let mut counts = vec![0; rows.len().div_ceil(chunk_len)];
+    let distinct = |i, n| run_starts::<3>(rows, i * chunk_len, i * chunk_len + n);
+    radix_chunks(rows, chunk_len, counts.iter_mut(), |i, chunk, count| {
+        *count = distinct(i, chunk.len()).count();
+    });
+    let n = counts.iter().sum();
+    if n == rows.len() {
+        return;
+    }
+    if n == 1 {
+        // No byte varied so the sort never needed a scratch buffer.
+        rows.truncate(1);
+        return;
+    }
+
+    scratch.truncate(n);
+    let mut rest = scratch.as_mut_slice();
+    let parts = counts
+        .into_iter()
+        .map(|count| rest.split_off_mut(..count).expect("counted run starts"));
+    radix_chunks(rows, chunk_len, parts, |i, chunk, output| {
+        for (dest, row) in output.iter_mut().zip(distinct(i, chunk.len())) {
+            *dest = *row;
+        }
+    });
+    std::mem::swap(rows, scratch);
+}
+
+/// Fresh POS and PSO have identical predicate boundaries. Within each
+/// predicate, distinct values are exactly the starts of two-column runs.
+/// Split even a single large predicate across workers, combining only
+/// counts, in predicate order. Bound temporary summaries when predicates
+/// are numerous and let the serial scan handle that case.
+#[cfg(feature = "parallel")]
+fn parallel_pred_stats(perms: &[PermData; 6], chunk_len: usize) -> Option<FxHashMap<Id, PredStat>> {
+    let pos = perms[Perm::Pos as usize].as_slice();
+    let pso = perms[Perm::Pso as usize].as_slice();
+    let mut parts = vec![Vec::new(); pos.len().div_ceil(chunk_len)];
+    radix_chunks(pos, chunk_len, parts.iter_mut(), |i, chunk, runs| {
+        let mut start = i * chunk_len;
+        let mut rest = chunk;
+        while let Some(&[p, ..]) = rest.first() {
+            let count = rest.partition_point(|r| r[0] == p);
+            // Include the predicate even if consecutive predicates
+            // happen to share a subject or object at their boundary.
+            let ndv = |rows| run_starts::<2>(rows, start, start + count).count();
+            let ndv_subj = if pso.is_empty() { count } else { ndv(pso) };
+            runs.push((
+                p,
+                PredStat {
+                    count,
+                    ndv_subj,
+                    ndv_obj: ndv(pos),
+                },
+            ));
+            if runs.len() > RADIX {
+                break;
+            }
+            start += count;
+            rest = &rest[count..];
+        }
+    });
+    if parts.iter().any(|runs| runs.len() > RADIX) {
+        return None;
+    }
+    let mut stats: FxHashMap<Id, PredStat> = FxHashMap::default();
+    for (p, run) in parts.into_iter().flatten() {
+        let stat = stats.entry(p).or_default();
+        stat.count += run.count;
+        stat.ndv_obj += run.ndv_obj;
+        stat.ndv_subj += run.ndv_subj;
+    }
+    #[cfg(test)]
+    PARALLEL_STATS.set(true);
+    Some(stats)
 }
 
 /// Discover which bytes can affect ordering. The same masks apply after
@@ -588,7 +688,66 @@ fn varying_bytes(rows: &[[Id; 3]], chunk_len: usize) -> Option<[Id; 3]> {
     Some(mask)
 }
 
-/// Stable LSD sort on the leading columns described by `masks`. A zero
+#[cfg(feature = "parallel")]
+const RADIX: usize = 256;
+
+#[cfg(feature = "parallel")]
+fn predicate_slot(id: Id) -> usize {
+    usize::from(id as u16)
+}
+
+#[cfg(feature = "parallel")]
+enum RadixKey {
+    Bytes(Id),
+    Ranks(Vec<u8>),
+}
+
+/// For small predicate vocabularies the full IDs can vary in several
+/// bytes but their sorted ranks fit in a single digit. Use the low bits
+/// only for addressing, after proving the mapping for every full ID.
+/// Sorting and deduplication cannot introduce any new predicates.
+#[cfg(feature = "parallel")]
+fn predicate_ranks(rows: &[[Id; 3]], chunk_len: usize, mask: Id) -> Option<Vec<u8>> {
+    if mask.to_ne_bytes().iter().filter(|&&b| b != 0).count() < 2 {
+        return None;
+    }
+    let mut parts = vec![FxHashSet::default(); rows.len().div_ceil(chunk_len)];
+    radix_chunks(rows, chunk_len, parts.iter_mut(), |_, chunk, ids| {
+        for row in chunk {
+            if ids.insert(row[1]) && ids.len() > RADIX {
+                break;
+            }
+        }
+    });
+    let mut ids: Vec<_> = parts.into_iter().flatten().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    // A chunk that stopped early already contributes too many distinct IDs.
+    if ids.len() > RADIX {
+        return None;
+    }
+
+    let mut ranks = vec![0; usize::from(u16::MAX) + 1];
+    for (rank, &id) in ids.iter().enumerate() {
+        ranks[predicate_slot(id)] = rank as u8;
+    }
+    // A collision even between different chunks invalidates the table.
+    ids.iter()
+        .enumerate()
+        .all(|(rank, &id)| ranks[predicate_slot(id)] as usize == rank)
+        .then_some(ranks)
+}
+
+#[cfg(feature = "parallel")]
+fn radix_keys(rows: &[[Id; 3]], chunk_len: usize, masks: [Id; 3]) -> [RadixKey; 3] {
+    let mut keys = masks.map(RadixKey::Bytes);
+    if let Some(ranks) = predicate_ranks(rows, chunk_len, masks[1]) {
+        keys[1] = RadixKey::Ranks(ranks);
+    }
+    keys
+}
+
+/// Stable LSD sort on the leading columns described by `keys`. A zero
 /// byte means every row ties on that digit. Each pass partitions the
 /// *output* by digit, then by input chunk in source order. Workers can thus
 /// scatter independently without locks, even when every chunk has the same
@@ -597,7 +756,7 @@ fn varying_bytes(rows: &[[Id; 3]], chunk_len: usize) -> Option<[Id; 3]> {
 fn parallel_radix_sort(
     rows: &mut Vec<[Id; 3]>,
     scratch: &mut Vec<[Id; 3]>,
-    masks: &[Id],
+    keys: &[RadixKey],
     chunk_len: usize,
 ) {
     if rows.len() < 2 {
@@ -606,49 +765,71 @@ fn parallel_radix_sort(
     debug_assert!(scratch.is_empty() || scratch.len() == rows.len());
     // Borrow each chunk's tables in place. Passing whole arrays through
     // the jobs would copy them onto the workers' stacks.
-    const RADIX: usize = 256;
     let slots = rows.len().div_ceil(chunk_len) * RADIX;
     let mut counts = vec![0usize; slots];
     let (counts, _) = counts.as_chunks_mut::<RADIX>();
-    for (col, &mask) in masks.iter().enumerate().rev() {
-        for shift in [0, 8, 16, 24] {
-            if (mask >> shift) & 255 == 0 {
-                continue;
-            }
-            let digit = |row: &[Id; 3]| ((row[col] >> shift) & 255) as usize;
-            radix_chunks(rows, chunk_len, counts.iter_mut(), |_, chunk, hist| {
-                hist.fill(0);
-                for row in chunk {
-                    hist[digit(row)] += 1;
-                }
-            });
-            if scratch.is_empty() {
-                *scratch = vec![[0; 3]; rows.len()];
-            }
-
-            // Split once per (digit, chunk). Each cursor owns exactly the
-            // slots counted above, consumed left to right by one worker.
-            let mut cursors = Vec::with_capacity(slots);
-            cursors.resize_with(slots, std::slice::IterMut::default);
-            let (cursors, _) = cursors.as_chunks_mut::<RADIX>();
-            let mut rest = scratch.as_mut_slice();
-            for d in 0..RADIX {
-                for (hist, chunk) in counts.iter().zip(cursors.iter_mut()) {
-                    let (bucket, tail) = rest.split_at_mut(hist[d]);
-                    chunk[d] = bucket.iter_mut();
-                    rest = tail;
+    for (col, key) in keys.iter().enumerate().rev() {
+        match key {
+            RadixKey::Bytes(mask) => {
+                for shift in [0, 8, 16, 24] {
+                    if (mask >> shift) & 255 != 0 {
+                        radix_pass(rows, scratch, chunk_len, counts, |row| {
+                            ((row[col] >> shift) & 255) as usize
+                        });
+                    }
                 }
             }
-            radix_chunks(rows, chunk_len, cursors.iter_mut(), |_, chunk, buckets| {
-                for row in chunk {
-                    *buckets[digit(row)].next().expect("counted slot") = *row;
-                }
-            });
-            std::mem::swap(rows, scratch);
+            RadixKey::Ranks(ranks) => {
+                radix_pass(rows, scratch, chunk_len, counts, |row| {
+                    ranks[predicate_slot(row[col])] as usize
+                });
+                #[cfg(test)]
+                RANKED_PASSES.set(RANKED_PASSES.get() + 1);
+            }
         }
     }
     #[cfg(test)]
     PARALLEL_RADIX_SORTS.set(PARALLEL_RADIX_SORTS.get() + 1);
+}
+
+#[cfg(feature = "parallel")]
+fn radix_pass(
+    rows: &mut Vec<[Id; 3]>,
+    scratch: &mut Vec<[Id; 3]>,
+    chunk_len: usize,
+    counts: &mut [[usize; RADIX]],
+    digit: impl Fn(&[Id; 3]) -> usize + Sync,
+) {
+    let slots = counts.len() * RADIX;
+    radix_chunks(rows, chunk_len, counts.iter_mut(), |_, chunk, hist| {
+        hist.fill(0);
+        for row in chunk {
+            hist[digit(row)] += 1;
+        }
+    });
+    if scratch.is_empty() {
+        *scratch = vec![[0; 3]; rows.len()];
+    }
+
+    // Split once per (digit, chunk). Each cursor owns exactly the
+    // slots counted above, consumed left to right by one worker.
+    let mut cursors = Vec::with_capacity(slots);
+    cursors.resize_with(slots, std::slice::IterMut::default);
+    let (cursors, _) = cursors.as_chunks_mut::<RADIX>();
+    let mut rest = scratch.as_mut_slice();
+    for d in 0..RADIX {
+        for (hist, chunk) in counts.iter().zip(cursors.iter_mut()) {
+            let (bucket, tail) = rest.split_at_mut(hist[d]);
+            chunk[d] = bucket.iter_mut();
+            rest = tail;
+        }
+    }
+    radix_chunks(rows, chunk_len, cursors.iter_mut(), |_, chunk, buckets| {
+        for row in chunk {
+            *buckets[digit(row)].next().expect("counted slot") = *row;
+        }
+    });
+    std::mem::swap(rows, scratch);
 }
 
 /// The DERIVATION PLAN (sq-dzfzq): waves of `(source, destination)` permutation pairs.
@@ -690,7 +871,7 @@ impl TripleStore {
     /// work can run in parallel across permutations or within a single sort.
     pub fn from_triples(triples: Vec<[Id; 3]>) -> Self {
         let perms = Self::build_raw_perms(triples);
-        let pred_stats = Self::compute_pred_stats(&perms);
+        let pred_stats = Self::build_pred_stats(&perms);
         TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
@@ -713,7 +894,7 @@ impl TripleStore {
     /// build has the gate compiled out, so the in-RAM stream stays byte-identical to V1.
     pub fn from_triples_compressed(triples: Vec<[Id; 3]>) -> Self {
         let raw = Self::build_raw_perms(triples);
-        let pred_stats = Self::compute_pred_stats(&raw);
+        let pred_stats = Self::build_pred_stats(&raw);
         let mut perms: [PermData; 6] = std::array::from_fn(|_| PermData::default());
         for (i, pd) in raw.into_iter().enumerate() {
             if let PermData::Owned(v) = pd {
@@ -820,13 +1001,15 @@ impl TripleStore {
         let mut scratch = Vec::new();
         let shared = chunk_len.filter(|_| parallel).and_then(|len| {
             let masks = varying_bytes(&triples, len)?;
-            parallel_radix_sort(&mut triples, &mut scratch, &masks, len);
-            Some(masks)
+            let keys = radix_keys(&triples, len, masks);
+            parallel_radix_sort(&mut triples, &mut scratch, &keys, len);
+            parallel_dedup(&mut triples, &mut scratch, len);
+            Some(keys)
         });
         if shared.is_none() {
             radix_sort_rows(&mut triples);
+            triples.dedup();
         }
-        triples.dedup();
         // [sq-7d3dj.32.1] Eliminate dedup capacity slack: after dedup the Vec retains
         // its pre-dedup allocation. shrink_to_fit realigns len == capacity so heap_bytes() (which
         // counts capacity()) returns zero slack. The DERIVED perms are exact-sized by
@@ -839,7 +1022,7 @@ impl TripleStore {
         // shared the sort, parallelize *within* each permutation. Walk the plan
         // in order so every sort reuses the same back-buffer. Either buffer
         // may become a final index, so trim both after deduplication.
-        if let Some((masks, len)) = shared.zip(radix_chunk_len(n)) {
+        if let Some((keys, len)) = shared.zip(radix_chunk_len(n)) {
             scratch.truncate(n);
             scratch.shrink_to_fit();
             for &(src, dst) in DERIVE_PLAN.iter().copied().flatten() {
@@ -851,7 +1034,8 @@ impl TripleStore {
                         *slot = project(row);
                     }
                 });
-                parallel_radix_sort(&mut rows, &mut scratch, &[masks[dst.order()[0]]], len);
+                let key = &keys[dst.order()[0]];
+                parallel_radix_sort(&mut rows, &mut scratch, std::slice::from_ref(key), len);
                 perms[dst as usize] = PermData::Owned(rows);
             }
             return;
@@ -1146,6 +1330,22 @@ impl TripleStore {
             overlay: None,
             pin,
         })
+    }
+
+    /// Use matching POS and PSO ranges while both are fresh and raw.
+    /// Reopened stores keep the independent scans below.
+    fn build_pred_stats(perms: &[PermData; 6]) -> FxHashMap<Id, PredStat> {
+        #[cfg(feature = "parallel")]
+        if let Some(len) = radix_chunk_len(perms[Perm::Pos as usize].len()) {
+            let stats = PERM_BUILD.with(|active| {
+                let _guard = active.try_borrow_mut().ok()?;
+                parallel_pred_stats(perms, len)
+            });
+            if let Some(stats) = stats {
+                return stats;
+            }
+        }
+        Self::compute_pred_stats(perms)
     }
 
     /// Per-predicate stats: count + distinct objects from POS (always built), and
@@ -1715,11 +1915,12 @@ mod tests {
             let mut expected = rows.clone();
             let mut scratch = vec![[0; 3]; rows.len()];
             radix_sort_rows_by_col0(&mut expected);
-            parallel_radix_sort(&mut rows, &mut scratch, &[mask], 257);
+            parallel_radix_sort(&mut rows, &mut scratch, &[RadixKey::Bytes(mask)], 257);
             assert_eq!(rows, expected, "leading column, mask {mask:x}");
             rows.reverse();
             radix_sort_rows(&mut expected);
-            parallel_radix_sort(&mut rows, &mut scratch, &[Id::MAX; 3], 513);
+            let keys = [Id::MAX; 3].map(RadixKey::Bytes);
+            parallel_radix_sort(&mut rows, &mut scratch, &keys, 513);
             assert_eq!(rows, expected, "all columns, mask {mask:x}");
         }
     }
@@ -1793,12 +1994,112 @@ mod tests {
                 let mut expected = rows.clone();
                 expected.sort_unstable();
                 let mut scratch = Vec::new();
-                parallel_radix_sort(&mut rows, &mut scratch, &masks, 256);
+                parallel_radix_sort(&mut rows, &mut scratch, &masks.map(RadixKey::Bytes), 256);
                 assert_eq!(rows, expected);
                 assert_eq!(scratch.is_empty(), diff == [0; 3]);
             }
             REQUIRE_RADIX_HELPER.set(false);
         });
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn predicate_ranks_require_a_lossless_digit_across_all_chunks() {
+        let check = |ids: Vec<Id>, len, ranked| {
+            let mask = ids.iter().fold(0, |m, id| m | (id ^ ids[0]));
+            let mut rows: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| [i as Id % 5, id, i as Id % 11])
+                .collect();
+            let mut expected = rows.clone();
+            expected.sort_unstable();
+            let keys = radix_keys(&rows, len, [Id::MAX, mask, Id::MAX]);
+            assert_eq!(matches!(keys[1], RadixKey::Ranks(_)), ranked);
+            parallel_radix_sort(&mut rows, &mut Vec::new(), &keys, len);
+            assert_eq!(rows, expected);
+        };
+        // Full IDs order differently from their low bits. Exercise every
+        // rank, including zero, and repeat keys across uneven chunks.
+        let id = |i: Id| i.wrapping_mul(0x9e37_79b9);
+        check((0..4099).map(|i| id(i % 256)).collect(), 513, true);
+        check(vec![Id::MAX, 0, 1, Id::MAX, 0], 2, true);
+        check(vec![1, 3, 7], 2, false);
+        check(vec![9; 5], 2, false);
+        check(vec![1, 2, 1, 2, 0x10001], 2, false);
+        // Overflow within a chunk and across individually eligible chunks.
+        for len in [513, 129] {
+            check((0..300).map(id).collect(), len, false);
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn sorted_runs_compact_into_radix_scratch_in_input_order() {
+        let rows: Vec<_> = (0..37).map(|i| [i / 8, i / 4, i % 4]).collect();
+        let check = |mut input: Vec<[Id; 3]>, len| {
+            let mut expected = input.clone();
+            expected.dedup();
+            let mut scratch = if expected.len() == 1 {
+                Vec::new()
+            } else {
+                vec![[Id::MAX; 3]; input.len()]
+            };
+            let original = input.as_ptr();
+            let target = scratch.as_ptr();
+            let copy = expected.len() > 1 && expected.len() < input.len();
+            parallel_dedup(&mut input, &mut scratch, len);
+            assert_eq!(input, expected);
+            assert_eq!(input.as_ptr(), if copy { target } else { original });
+        };
+        for len in [1, 2, 7, 12, 37, 38] {
+            check(rows.clone(), len);
+            check(vec![rows[0]; rows.len()], len);
+            let mut long_run = rows.clone();
+            long_run[1..36].fill(rows[1]);
+            check(long_run, len);
+            for i in 1..rows.len() {
+                let mut repeated = rows.clone();
+                repeated[i] = repeated[i - 1];
+                check(repeated, len);
+            }
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn chunked_predicate_stats_match_serial_runs() {
+        let triples: Vec<_> = (0..517)
+            .map(|i| [i % 3, if i < 401 { 0 } else { i % 11 }, i / 7])
+            .chain([[0, Id::MAX - 1, 0], [0, Id::MAX, 0], [Id::MAX; 3]])
+            .collect();
+        let mut perms = std::array::from_fn(|_| PermData::default());
+        perms[Perm::Pos as usize] = PermData::Owned(reference_permutation(&triples, Perm::Pos));
+        for compact in [true, false] {
+            if !compact {
+                perms[Perm::Pso as usize] =
+                    PermData::Owned(reference_permutation(&triples, Perm::Pso));
+            }
+            let expected = TripleStore::compute_pred_stats(&perms);
+            for len in [1, 2, 5, 11, 53, 257, 512] {
+                let got = parallel_pred_stats(&perms, len).expect("few predicates");
+                assert_eq!(got, expected, "chunk {len}, compact={compact}");
+                assert_eq!(got.capacity(), expected.capacity());
+            }
+        }
+
+        // The first chunk fits. A dense tail must discard all partial counts.
+        let many: Vec<_> = (0u32..262_144)
+            .map(|i| [i, i.saturating_sub(261_120), i])
+            .collect();
+        for perm in [Perm::Pos, Perm::Pso] {
+            perms[perm as usize] = PermData::Owned(reference_permutation(&many, perm));
+        }
+        assert!(parallel_pred_stats(&perms, 32_768).is_none());
+        assert_eq!(
+            TripleStore::build_pred_stats(&perms),
+            TripleStore::compute_pred_stats(&perms)
+        );
     }
 
     #[cfg(feature = "parallel")]
@@ -1815,20 +2116,26 @@ mod tests {
         let wide = pool(4);
         // Exercise both dispatches: the SPO sort sees the full input,
         // while the derived sorts see only the distinct rows.
-        for (n, distinct, sorts) in [
-            (262_144, 262_144, BUILT.len()),
-            (262_147, 4099, 1),
-            (3072, 3072, 0),
+        for (n, distinct, sorts, predicates) in [
+            (262_144, 262_144, BUILT.len(), 7),
+            (262_144, 262_144, BUILT.len(), 256),
+            (262_147, 4099, 1, 257),
+            (262_147, 4099, 1, 7),
+            (3072, 3072, 0, 7),
         ] {
             let mut triples = Vec::with_capacity(2 * n);
+            let stride = if predicates == 7 { 1 } else { 0x1100_00ff };
             for i in (0..n).rev() {
                 let id = (i % distinct) as Id;
-                triples.push([id % 257, id % 7, id.wrapping_mul(0x9e37_79b9)]);
+                let p = (id % predicates).wrapping_mul(stride);
+                triples.push([id % 257, p, id.wrapping_mul(0x9e37_79b9)]);
             }
             triples.extend_from_within(..101);
             let build = |pool: &rayon::ThreadPool, compressed: bool, expected_sorts| {
                 pool.install(|| {
                     PARALLEL_RADIX_SORTS.set(0);
+                    PARALLEL_STATS.set(false);
+                    RANKED_PASSES.set(0);
                     let store = if compressed {
                         TripleStore::from_triples_compressed(triples.clone())
                     } else {
@@ -1840,6 +2147,15 @@ mod tests {
                         "{distinct} distinct rows, compressed={compressed}"
                     );
                     assert_eq!(store.len(), distinct);
+                    let full = expected_sorts == BUILT.len();
+                    assert_eq!(PARALLEL_STATS.get(), full);
+                    // SPO, POS and also PSO on the full index.
+                    let ranked = if full && predicates == 256 {
+                        2 + usize::from(BUILT.contains(&Perm::Pso))
+                    } else {
+                        0
+                    };
+                    assert_eq!(RANKED_PASSES.get(), ranked);
                     store
                 })
             };
@@ -1851,6 +2167,8 @@ mod tests {
                 assert!(rows.is_sorted(), "unsorted {perm:?}");
             }
             let compressed = build(&wide, true, sorts);
+            assert_eq!(*raw.pred_stats, TripleStore::compute_pred_stats(&raw.perms));
+            assert_eq!(compressed.pred_stats, raw.pred_stats);
             // Model a second build picked up while this worker is waiting.
             // Even with idle helpers, it must finish without splitting a pass.
             let nested = wide.install(|| PERM_BUILD.with_borrow_mut(|_| build(&wide, false, 0)));
