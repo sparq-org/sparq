@@ -1058,6 +1058,15 @@ fn dp_single_driver_preserves_all_projected_duplicates() {
 // speculative visits), and the complete projected bag with both budget modes.
 #[cfg(feature = "dp-planner")]
 fn check_cout_plan(g: &Graph, q: &str, interruptible_indexed: bool) -> Vec<String> {
+    check_cout_plan_and_probes(g, q, interruptible_indexed).0
+}
+
+#[cfg(feature = "dp-planner")]
+fn check_cout_plan_and_probes(
+    g: &Graph,
+    q: &str,
+    interruptible_indexed: bool,
+) -> (Vec<String>, [usize; 2]) {
     let run = |budget: &crate::QueryBudget| {
         DP_WORK.take();
         DP_JOINS.take();
@@ -1072,13 +1081,15 @@ fn check_cout_plan(g: &Graph, q: &str, interruptible_indexed: bool) -> Vec<Strin
     });
     assert_eq!(indexed, 0);
     assert!(joins > 0);
-    for (b, indexed) in [
+    let probes = [
         (crate::QueryBudget::unlimited(), true),
         (
             crate::QueryBudget::cancelled_by(Arc::default()),
             interruptible_indexed,
         ),
-    ] {
+    ]
+    .map(|(b, indexed)| {
+        take_observed();
         let (got, tree, actual, dispatch) = run(&b);
         assert_eq!(got, expected);
         assert_eq!(
@@ -1088,8 +1099,9 @@ fn check_cout_plan(g: &Graph, q: &str, interruptible_indexed: bool) -> Vec<Strin
         );
         assert_eq!(tree, plan, "{q}");
         assert_eq!(actual, work, "{q}");
-    }
-    expected
+        take_observed().1
+    });
+    (expected, probes)
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1222,17 +1234,23 @@ fn dp_selective_chain_preserves_the_plan_after_updates() {
         let new = "<urn:i1> <urn:sku> \"sku0\" .";
         // Replacing the only key changes the match. Restoring the old one
         // alongside it must preserve both rows.
-        for (add, del, rows) in [("", "", 1), (new, old, 1), (old, "", 2)] {
+        for (add, del, rows) in [
+            ("", "", 1),
+            ("<urn:x> <urn:other> <urn:y> .", "", 1),
+            (new, old, 1),
+            (old, "", 2),
+        ] {
             g.apply_delta_nquads(add, del).unwrap();
             for body in [
                 "?s :name 'Big' . ?s :stocks ?item . ?item :sku 'sku0'",
                 "?item :sku 'sku0' . ?s :stocks ?item . ?s :name 'Big'",
             ] {
                 let q = format!("PREFIX : <urn:> SELECT ?s ?item WHERE {{ {body} }}");
-                take_observed();
-                assert_eq!(check_cout_plan(&g, &q, true).len(), rows);
+                let (bag, [unlimited, interruptible]) = check_cout_plan_and_probes(&g, &q, true);
+                assert_eq!(bag.len(), rows);
                 if !add.is_empty() {
-                    assert_eq!(take_observed().1, 0, "pending updates require a scan");
+                    assert!(unlimited > 0, "selective lookups survive updates");
+                    assert_eq!(interruptible, 0, "pending updates require a scan");
                 }
             }
         }
@@ -1271,14 +1289,34 @@ fn dp_variable_predicate_keeps_all_predicates() {
 }
 
 #[cfg(feature = "dp-planner")]
+fn check_star_probes(g: &Graph, q: &str, expected: &[String], probes: [usize; 2]) {
+    let budgets = [
+        crate::QueryBudget::unlimited(),
+        crate::QueryBudget::cancelled_by(Arc::default()),
+    ];
+    for (budget, count) in budgets.into_iter().zip(probes) {
+        take_observed();
+        DP_JOINS.take();
+        let got = crate::query_with_budget(g, q, &budget).unwrap();
+        assert_eq!(query_bag(got), expected);
+        assert_eq!(DP_JOINS.take(), (2, 0));
+        assert_eq!(take_observed().1, count, "{q} {budget:?}");
+    }
+}
+
+#[cfg(feature = "dp-planner")]
 #[test]
-fn dp_subject_probes_decline_as_the_index_grows() {
+fn dp_index_depth_only_limits_interruptible_subject_probes() {
     let q = "PREFIX : <urn:> SELECT * WHERE { ?s :name ?n ; :age ?a ; :country :c0 }";
     // A bound subject chooses SPO. Removing the key leaves no predicate
     // prefix, so every distinct subject needs a separate range search.
-    for (people, countries, probes) in
-        [(240, 24, 20), (2400, 24, 0), (1000, 10, 0), (1000, 1000, 2)]
-    {
+    for (people, countries, probes) in [
+        (240, 24, [20, 20]),
+        (2400, 24, [200, 0]),
+        (1000, 10, [200, 0]),
+        (1000, 8, [0, 0]),
+        (1000, 1000, [2, 2]),
+    ] {
         let mut ttl = String::from("@prefix : <urn:> .\n");
         for i in 0..people {
             ttl.push_str(&format!(
@@ -1288,26 +1326,13 @@ fn dp_subject_probes_decline_as_the_index_grows() {
             ));
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
-        let query = |budget| query_bag(crate::query_with_budget(&g, q, &budget).unwrap());
-        let expected = query(crate::QueryBudget {
+        let capped = crate::QueryBudget {
             max_rows: Some(people),
             ..Default::default()
-        });
+        };
+        let expected = query_bag(crate::query_with_budget(&g, q, &capped).unwrap());
         assert_eq!(expected.len(), people / countries);
-        for budget in [
-            crate::QueryBudget::unlimited(),
-            crate::QueryBudget::cancelled_by(Arc::default()),
-        ] {
-            take_observed();
-            DP_JOINS.take();
-            assert_eq!(query(budget), expected);
-            assert_eq!(DP_JOINS.take(), (2, 0));
-            assert_eq!(
-                take_observed().1,
-                probes,
-                "{people} people, {countries} countries"
-            );
-        }
+        check_star_probes(&g, q, &expected, probes);
     }
 }
 
@@ -1315,6 +1340,8 @@ fn dp_subject_probes_decline_as_the_index_grows() {
 #[test]
 fn dp_compressed_star_scans_moderate_arms_but_probes_sparse_keys() {
     let mut ttl = String::from("@prefix : <urn:> . :s0 :rare true .\n");
+    // Make joining the two broad arms first strictly more expensive under Cout.
+    ttl.push_str(":extra :first :outside .\n");
     for i in 0..3072 {
         // Both index layouts track distinct objects.
         ttl.push_str(&format!(":v{i} :first :s{i} ; :last :s{i} .\n"));
@@ -1327,26 +1354,20 @@ fn dp_compressed_star_scans_moderate_arms_but_probes_sparse_keys() {
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let compressed = g.fork().into_compressed();
-    for (anchor, rows, raw_probes) in [("common", 256, 0), ("moderate", 96, 4), ("rare", 1, 2)] {
+    // Raw object probes share one ordered range after the first key.
+    for (anchor, rows, raw_probes, compressed_probes) in [
+        ("common", 256, [4, 0], [512, 0]),
+        ("moderate", 96, [4, 4], [192, 0]),
+        ("rare", 1, [2, 2], [2, 2]),
+    ] {
         let q = format!(
             "PREFIX : <urn:> SELECT ?s ?x ?y WHERE {{
                 ?s :{anchor} true . ?x :first ?s . ?y :last ?s }}"
         );
         let expected = crate::without_dp_planner(|| query_bag(crate::query(&g, &q).unwrap()));
         assert_eq!(expected.len(), rows);
-        // Raw object probes share one ordered range after the first key.
-        for (store, probes) in [
-            (&g, raw_probes),
-            (&compressed, if rows == 1 { 2 } else { 0 }),
-        ] {
-            take_observed();
-            DP_JOINS.take();
-            let budget = crate::QueryBudget::cancelled_by(Arc::default());
-            let got = crate::query_with_budget(store, &q, &budget).unwrap();
-            assert_eq!(query_bag(got), expected);
-            assert_eq!(DP_JOINS.take(), (2, 0));
-            assert_eq!(take_observed().1, probes);
-        }
+        check_star_probes(&g, &q, &expected, raw_probes);
+        check_star_probes(&compressed, &q, &expected, compressed_probes);
     }
 }
 
@@ -1493,10 +1514,10 @@ fn dp_projected_product_declines_even_with_a_dominant_leaf() {
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let q = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?p ; :q ?q ; :r ?r ; :t ?t }";
-    take_observed();
-    assert_eq!(check_cout_plan(&g, q, false).len(), 4);
+    let (bag, probes) = check_cout_plan_and_probes(&g, q, false);
+    assert_eq!(bag.len(), 4);
     // Only the unrestricted execution probes the surviving key.
-    assert_eq!(take_observed().1, 1);
+    assert_eq!(probes, [1, 0]);
 }
 
 #[cfg(feature = "dp-planner")]

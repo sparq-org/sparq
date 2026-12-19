@@ -16,22 +16,24 @@ pub(crate) struct Prepared {
     pub(crate) unsatisfiable: bool,
 }
 
-/// Raw index lookup cost in scan rows. Greedy plans keep their original
-/// crossover, including for working-set limited queries.
+/// Index lookup cost in scan rows for greedy plans and unlimited DP joins.
 pub(super) const BIND_PROBE_COST: usize = 8;
 
-/// Charge both range boundaries at the depth of the full permutation.
-/// Batching is not guaranteed. Even if every driver row needs its own
-/// search, prefer_bind bounds their total work by the leaf scan size.
+/// Interruptible joins budget for both range boundaries per driver row.
+/// Unlimited joins keep the fixed crossover even when updates are pending
+/// or multiple keys can share an ordered range.
 #[cfg(feature = "dp-planner")]
 fn bind_probe_cost(graph: &Graph) -> usize {
+    if !budget::active() {
+        return BIND_PROBE_COST;
+    }
     let store = graph.store();
     if store.has_overlay() {
         // Live cardinality does not bound the base index or deletion checks.
         return usize::MAX;
     }
     let depth = (usize::BITS - store.len().leading_zeros()) as usize;
-    let floor = if budget::active() && store.is_compressed() {
+    let floor = if store.is_compressed() {
         sparq_core::compress::BLOCK / 2 // a seek also decodes a block
     } else {
         BIND_PROBE_COST
