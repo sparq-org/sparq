@@ -52,6 +52,8 @@ thread_local! {
     static FOCUS_LOOKUPS: Cell<u64> = const { Cell::new(0) };
     /// Property visits that enter the recursion guard.
     static PROPERTY_FRAMES: Cell<usize> = const { Cell::new(0) };
+    /// Predicate sets retained across focus nodes by the last validation.
+    static CLOSED_CACHE_ENTRIES: Cell<usize> = const { Cell::new(0) };
     /// (sq-j9hls) Test-only: counts the id-level checks taken by the
     /// EXTENDED surfaces (sh:class / comparand paths / sh:closed / focus-target
     /// enumeration / sh:hasValue / sh:in / sh:uniqueLang) — the same non-vacuity
@@ -143,10 +145,12 @@ pub(crate) fn validate_graph(
                 v.node_expr_cache = Some((sid, map));
             }
         }
+        v.single_focus = foci.len() == 1;
         for (i, focus) in foci.iter().enumerate() {
             let hint = ids.get(i).copied().map(Some);
             v.validate_shape_at(sid, focus, hint, &mut out);
         }
+        v.single_focus = false;
         v.ranges = PredicateRanges::new(data, 0);
         v.sparql_batch.clear();
         v.node_expr_cache = None;
@@ -156,6 +160,8 @@ pub(crate) fn validate_graph(
     // Unlike the shapes-graph targets above this is discovered per-data-graph, so
     // it is handled here rather than as a per-shape `Target`.
     v.validate_data_shape_targets(shapes, &mut out);
+    #[cfg(test)]
+    CLOSED_CACHE_ENTRIES.with(|n| n.set(v.closed.len()));
     (out, v.diagnostics)
 }
 
@@ -495,6 +501,8 @@ struct Validator<'a> {
     /// (`sh:hasValue` / `sh:in` members), memoised per term (`None` = absent
     /// from the data dictionary — such a constant can exactly-equal no data id).
     term_ids: FxHashMap<Term, Option<Id>>,
+    /// The current top-level shape selected just one distinct focus.
+    single_focus: bool,
     /// Predicate IDs belong to the current data dictionary. Cache fixed
     /// properties by constraint occurrence and type closures by type ID.
     closed: FxHashMap<(usize, usize), FxHashSet<Id>>,
@@ -555,6 +563,7 @@ impl<'a> Validator<'a> {
             class_closures: FxHashMap::default(),
             compiled_comparands,
             term_ids: FxHashMap::default(),
+            single_focus: false,
             closed: FxHashMap::default(),
             type_properties: FxHashMap::default(),
         }
@@ -931,11 +940,11 @@ impl<'a> Validator<'a> {
     /// assertion may follow the properties it permits in index order.
     fn closed_scan_id(
         &mut self,
-        sid: usize,
-        comp_idx: usize,
+        (sid, comp_idx): (usize, usize),
         focus: &Term,
         v: Id,
         by_types: bool,
+        local: Option<&FxHashSet<Id>>,
         out: &mut Vec<ValidationResult>,
     ) {
         let scan = self.data.graph().store().scan(&[Some(v), None, None]);
@@ -955,7 +964,7 @@ impl<'a> Validator<'a> {
                 }
             }
         }
-        let allowed = &self.closed[&(sid, comp_idx)];
+        let allowed = local.unwrap_or_else(|| &self.closed[&(sid, comp_idx)]);
         for [_, pid, oid] in triples() {
             if allowed.contains(&pid) || extra.as_ref().is_some_and(|set| set.contains(&pid)) {
                 continue;
@@ -2183,15 +2192,23 @@ impl<'a> Validator<'a> {
                 // every value by term, so keep that route for sensitive foci.
                 if let Some(f) = fid.filter(|_| !*by_types || !needs_focus_id_check(focus)) {
                     tick_idfast_ext();
-                    self.closed.entry((sid, comp_idx)).or_insert_with(|| {
+                    let resolve = || {
                         names()
                             .into_iter()
                             .filter_map(|p| closed_predicate_id(g, p, *by_types))
                             .collect()
-                    });
+                    };
+                    // A nested shape can still be reached repeatedly from one focus.
+                    let key = (sid, comp_idx);
+                    let local = if self.single_focus && self.stack.is_empty() && !*by_types {
+                        Some(resolve())
+                    } else {
+                        self.closed.entry(key).or_insert_with(resolve);
+                        None
+                    };
                     for v in values {
                         if let Some(vid) = self.value_id(focus, f, v) {
-                            self.closed_scan_id(sid, comp_idx, focus, vid, *by_types, out);
+                            self.closed_scan_id(key, focus, vid, *by_types, local.as_ref(), out);
                         }
                     }
                     return;
@@ -3780,6 +3797,45 @@ mod tests {
     }
 
     #[test]
+    fn closed_keeps_single_focus_predicates_local() {
+        let data = ttl("ex:root ex:link ex:a, ex:b .
+                        ex:a ex:owner ex:user ; ex:extra 1 . ex:b ex:owner ex:user .");
+        for (target, mode, cached) in [
+            ("sh:targetNode ex:a", "true", 0),
+            ("sh:targetSubjectsOf ex:extra", "true", 0),
+            ("sh:targetNode ex:root ; sh:path ex:link", "true", 0),
+            ("sh:targetSubjectsOf ex:owner", "true", 1),
+            ("sh:targetNode ex:a", "sh:ByTypes", 1),
+        ] {
+            let shapes = ttl(&format!(
+                "ex:S {target} ; sh:closed {mode} ;
+                      sh:property [ sh:path ex:owner ; sh:hasValue ex:user ] ."
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(&data, &model);
+            let report = run();
+            assert_eq!(
+                CLOSED_CACHE_ENTRIES.with(Cell::get),
+                cached,
+                "{target} {mode}"
+            );
+            let reference = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.len(), 1);
+            assert_eq!(
+                report.results[0].path,
+                Some(Path::Predicate("urn:ex:extra".into()))
+            );
+        }
+
+        // Both values of a single focus visit the same nested shape.
+        let nested = ttl("ex:S sh:targetNode ex:root ; sh:path ex:link ;
+                              sh:node [ sh:closed true ; sh:ignoredProperties (ex:owner ex:extra) ] .");
+        assert!(crate::validate(&data, &nested).conforms);
+        assert_eq!(CLOSED_CACHE_ENTRIES.with(Cell::get), 1);
+    }
+
+    #[test]
     fn closed_predicates_are_resolved_once_per_constraint_and_graph() {
         let shapes = ttl(r#"ex:S sh:targetSubjectsOf ex:p ; sh:closed true ;
                     sh:ignoredProperties (ex:q ex:missing "ignored") ;
@@ -3820,7 +3876,7 @@ mod tests {
                ex:c ex:q 6 ; ex:p 7 .
                ex:d a ex:A ; ex:p 8 ; ex:q "no"@en .
                ex:e a ex:Unknown ; ex:skip 1 ; ex:own 2 .
-               ex:root ex:focus "hello"@en, "hi"@ar--rtl, <<(ex:a ex:p ex:b)>> ."#);
+               ex:root ex:lang "hello"@en ; ex:dir "hi"@ar--rtl ; ex:triple <<(ex:a ex:p ex:b)>> ."#);
         // Graphs supplied as RDF terms can contain unchecked named nodes.
         let iri = oxrdf::NamedNode::new_unchecked;
         data.insert_triple(iri("urn:ex:a"), iri("urn:raw p"), iri("urn:o"))
@@ -3830,7 +3886,9 @@ mod tests {
             ("sh:targetNode ex:f ; sh:path ex:link", 5, true),
             // An unknown focus can still contribute a value via sh:values.
             ("sh:targetNode ex:missing ; sh:values ex:b", 2, false),
-            ("sh:targetObjectsOf ex:focus ; sh:values ex:b", 6, false),
+            ("sh:targetObjectsOf ex:lang ; sh:values ex:b", 2, false),
+            ("sh:targetObjectsOf ex:dir ; sh:values ex:b", 2, false),
+            ("sh:targetObjectsOf ex:triple ; sh:values ex:b", 2, false),
         ] {
             let mut shapes = ttl(&format!(
                 r#"ex:S {target} ; sh:closed sh:ByTypes ; sh:severity sh:Warning ;
