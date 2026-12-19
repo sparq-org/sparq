@@ -16,7 +16,7 @@ impl Profile {
     fn api(self) -> &'static [u8] {
         match self {
             Self::Ask => RDF,
-            Self::AskV2 => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V2_",
+            Self::AskV3 => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V2_",
             Self::Matches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_ORDERED_V1_",
         }
     }
@@ -24,7 +24,7 @@ impl Profile {
     fn header(self) -> &'static [u8] {
         match self {
             Self::Ask => b"urn:sparq:vcq:zkrdf:ground-statements:v1",
-            Self::AskV2 => b"urn:sparq:vcq:zkrdf:ground-statements:v2",
+            Self::AskV3 => b"urn:sparq:vcq:zkrdf:ground-statements:v3",
             Self::Matches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:ordered-v1",
         }
     }

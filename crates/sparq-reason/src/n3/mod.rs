@@ -214,18 +214,22 @@ impl std::fmt::Debug for SharedFact {
     }
 }
 
+fn own_projection([s, p, o]: [&Term; 3]) -> [Term; 3] {
+    [s.clone(), p.clone(), o.clone()]
+}
+
 // Preserve the exact Fx hash and insertion history of the global set and
 // round deltas. Both determine scan order. Growth can reuse the digest
 // without walking the stored terms again.
 mod fact_set {
-    use super::{SharedFact, Term};
+    use super::{own_projection, SharedFact, Term};
     use std::collections::HashSet;
     use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 
     #[derive(Clone, PartialEq, Eq)]
-    pub(super) struct HashedFact {
+    pub(super) struct HashedFact<R = SharedFact> {
         hash: u64,
-        row: SharedFact,
+        row: R,
     }
 
     impl HashedFact {
@@ -234,22 +238,22 @@ mod fact_set {
         }
     }
 
-    impl From<SharedFact> for HashedFact {
-        fn from(row: SharedFact) -> Self {
+    impl<R: std::borrow::Borrow<[Term; 3]>> From<R> for HashedFact<R> {
+        fn from(row: R) -> Self {
             Self {
-                hash: digest(&row),
+                hash: digest(row.borrow()),
                 row,
             }
         }
     }
 
-    fn digest(row: &[Term; 3]) -> u64 {
+    fn digest(row: &[impl Hash; 3]) -> u64 {
         #[cfg(test)]
         super::tests::FACT_HASHES.set(super::tests::FACT_HASHES.get() + 1);
         rustc_hash::FxBuildHasher.hash_one(row)
     }
 
-    impl Hash for HashedFact {
+    impl<R> Hash for HashedFact<R> {
         fn hash<H: Hasher>(&self, state: &mut H) {
             state.write(&self.hash.to_ne_bytes());
         }
@@ -258,35 +262,57 @@ mod fact_set {
     // A plain array's Hash would feed its terms to Digest. This borrowed
     // view instead supplies the same complete hash as the stored key,
     // without allocating a shared row or tagging every bucket.
-    trait Terms: 'static {
-        fn terms(&self) -> &[Term; 3];
+    trait Terms {
+        fn terms(&self) -> [&Term; 3];
+        fn digest(&self) -> u64;
     }
 
     impl Terms for [Term; 3] {
-        fn terms(&self) -> &[Term; 3] {
-            self
+        fn terms(&self) -> [&Term; 3] {
+            self.each_ref()
+        }
+
+        fn digest(&self) -> u64 {
+            digest(self)
         }
     }
 
-    impl std::borrow::Borrow<dyn Terms> for HashedFact {
-        fn borrow(&self) -> &dyn Terms {
+    // Reference and value arrays hash identically. A miss can pass this
+    // digest straight to the owned row without hashing its terms again.
+    struct ProjectedFact<'a> {
+        row: [&'a Term; 3],
+        hash: u64,
+    }
+
+    impl Terms for ProjectedFact<'_> {
+        fn terms(&self) -> [&Term; 3] {
+            self.row
+        }
+
+        fn digest(&self) -> u64 {
+            self.hash
+        }
+    }
+
+    impl<'a> std::borrow::Borrow<dyn Terms + 'a> for HashedFact {
+        fn borrow(&self) -> &(dyn Terms + 'a) {
             &*self.row
         }
     }
 
-    impl Hash for dyn Terms {
+    impl Hash for dyn Terms + '_ {
         fn hash<H: Hasher>(&self, state: &mut H) {
-            state.write(&digest(self.terms()).to_ne_bytes());
+            state.write(&self.digest().to_ne_bytes());
         }
     }
 
-    impl PartialEq for dyn Terms {
+    impl PartialEq for dyn Terms + '_ {
         fn eq(&self, other: &Self) -> bool {
             self.terms() == other.terms()
         }
     }
 
-    impl Eq for dyn Terms {}
+    impl Eq for dyn Terms + '_ {}
 
     // The key and its borrowed view supply the finished digest in a single write.
     #[derive(Default)]
@@ -302,12 +328,35 @@ mod fact_set {
         }
     }
 
-    #[derive(Default)]
-    pub(crate) struct FactSet(HashSet<HashedFact, BuildHasherDefault<Digest>>);
+    pub(crate) struct FactSet<R = SharedFact>(HashSet<HashedFact<R>, BuildHasherDefault<Digest>>);
 
-    impl FactSet {
+    impl<R> Default for FactSet<R> {
+        fn default() -> Self {
+            Self(HashSet::default())
+        }
+    }
+
+    impl<'a> FactSet<&'a [Term; 3]> {
+        pub(super) fn unique_assertions(rows: &'a [[Term; 3]]) -> Option<(Self, bool)> {
+            let mut unique = Self::default();
+            let mut atomic = true;
+            for row in rows {
+                if !unique.insert(row.into()) {
+                    return None;
+                }
+                atomic = atomic && row.iter().all(super::is_atomic);
+            }
+            Some((unique, atomic))
+        }
+    }
+
+    impl<R: Eq> FactSet<R> {
         pub(super) fn len(&self) -> usize {
             self.0.len()
+        }
+
+        pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &R> + Clone {
+            self.0.iter().map(|f| &f.row)
         }
 
         pub(super) fn is_empty(&self) -> bool {
@@ -318,16 +367,43 @@ mod fact_set {
             self.0.capacity()
         }
 
-        pub(super) fn insert(&mut self, fact: HashedFact) -> bool {
+        pub(super) fn insert(&mut self, fact: HashedFact<R>) -> bool {
             self.0.insert(fact)
+        }
+    }
+
+    impl FactSet {
+        pub(super) fn insert_projection(
+            &mut self,
+            row: [&Term; 3],
+            probe: bool,
+        ) -> Option<HashedFact> {
+            let hash = digest(&row);
+            if probe {
+                #[cfg(test)]
+                super::tests::STREAM_PROBES.set(super::tests::STREAM_PROBES.get() + 1);
+                let key = ProjectedFact { row, hash };
+                if let Some(existing) = self.0.get(&key as &dyn Terms) {
+                    // The output predicate was empty, so every duplicate is
+                    // from this round. At capacity even a duplicate insertion
+                    // can grow the set and reorder subsequent scans.
+                    if self.len() == self.capacity() {
+                        self.insert(existing.clone());
+                    }
+                    return None;
+                }
+            }
+            #[cfg(test)]
+            super::tests::STREAM_COPIES.set(super::tests::STREAM_COPIES.get() + 1);
+            let fact = HashedFact {
+                hash,
+                row: SharedFact::new(own_projection(row)),
+            };
+            self.insert(fact.clone()).then_some(fact)
         }
 
         pub(crate) fn contains(&self, row: &[Term; 3]) -> bool {
             self.0.contains(row as &dyn Terms)
-        }
-
-        pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &SharedFact> {
-            self.0.iter().map(|f| &f.row)
         }
 
         pub(super) fn into_rows(self) -> Vec<[Term; 3]> {
@@ -343,11 +419,17 @@ mod fact_set {
         let mut set = FactSet::default();
         // Force the first insertion into the probe sequence for b.
         let hash = digest(&b);
-        assert!(set.insert(HashedFact {
+        let collision = HashedFact {
             hash,
             row: a.clone(),
-        }));
+        };
+        assert!(set.insert(collision.clone()));
         assert!(!set.contains(&b));
+        let mut projected = FactSet::default();
+        assert!(projected.insert(collision));
+        let fresh = projected.insert_projection(b.each_ref(), true).unwrap();
+        assert_eq!(fresh.row(), &b);
+        assert!(projected.insert_projection(b.each_ref(), true).is_none());
         assert!(set.insert(HashedFact::from(b.clone())));
         assert!(set.contains(&b));
         assert!(!set.insert(HashedFact { hash, row: a }));
@@ -684,7 +766,16 @@ fn is_atomic(t: &Term) -> bool {
 }
 
 impl FactIndex {
+    // The index flag covers only the endpoints. Check the predicate too.
+    fn all_atomic(&self) -> bool {
+        self.p
+            .iter()
+            .all(|(p, rows)| is_atomic(p) && !rows.has_non_atomic_terms)
+    }
+
     fn from_iter(facts: impl IntoIterator<Item = [Term; 3]>) -> FactIndex {
+        #[cfg(test)]
+        tests::INDEX_BUILDS.set(tests::INDEX_BUILDS.get() + 1);
         let mut ix = FactIndex::default();
         for f in facts {
             ix.insert(SharedFact::new(f));
@@ -694,7 +785,7 @@ impl FactIndex {
     fn contains(&self, t: &[Term; 3]) -> bool {
         self.all.contains(t)
     }
-    fn iter(&self) -> impl ExactSizeIterator<Item = &[Term; 3]> {
+    fn iter(&self) -> impl ExactSizeIterator<Item = &[Term; 3]> + Clone {
         self.all.iter().map(|row| &**row)
     }
     fn into_rows(self) -> Vec<[Term; 3]> {
@@ -1625,31 +1716,43 @@ fn reason_n3_in(
     cycles: NegationCycles,
     truncated: &Truncation,
 ) -> Result<Vec<[Id; 3]>, String> {
-    // No derivation tracking ([`StepMode::None`]): skips per-firing premise materialization
-    // in the hot loop and the proof-step interning pass entirely.
+    // No derivation tracking or proof-step interning for plain materialization.
+    Ok(materialize_n3::<NoKeys>(dict, src, cycles, truncated, StepMode::None)?.closure)
+}
+
+fn materialize_n3<K: KeyMode>(
+    dict: &mut Dict,
+    src: &str,
+    cycles: NegationCycles,
+    truncated: &Truncation,
+    mode: StepMode,
+) -> Result<N3ProofRun, String> {
     let parsed = bounded::parse_n3(src, "", truncated)?;
+    // Borrow only distinct assertions. On a repeat, let the index consume the
+    // original sequence and drop duplicates before list expansion and interning.
+    if parsed.rules.is_empty() && parsed.backward_rules.is_empty() {
+        if let Some((unique, atomic)) = FactSet::unique_assertions(&parsed.facts) {
+            // Even an empty document runs one closing round. Check the distinct
+            // fact count and deadline before writing anything to the dictionary.
+            bounded::ClosureRounds::forward(truncated).round(unique.len(), truncated)?;
+            return intern_rows::<K>(dict, unique.iter().copied(), || atomic, &[]);
+        }
+    }
     let (facts, steps, _) =
-        run_closure(parsed, None, None, truncated, StepMode::None, cycles, None)?.top_level();
-    Ok(intern_closure::<NoKeys>(dict, &facts, &steps)?.closure)
+        run_closure(parsed, None, None, truncated, mode, cycles, None)?.top_level();
+    intern_closure::<K>(dict, &facts, &steps)
 }
 
 /// As [`reason_n3`], but also return the derivation (a [`ProofStep`] for each NEWLY-derived
 /// triple, in derivation order) — the EYE `--proof` analogue.
 pub fn reason_n3_proof(dict: &mut Dict, src: &str) -> Result<(Vec<[Id; 3]>, Vec<ProofStep>), String> {
-    let cuts = Truncation::top_level();
-    let parsed = bounded::parse_n3(src, "", &cuts)?;
-    let (facts, steps, _) = run_closure(
-        parsed,
-        None,
-        None,
-        &cuts,
-        StepMode::Full,
+    let run = materialize_n3::<NoKeys>(
+        dict,
+        src,
         NegationCycles::Reject,
-        None,
-    )?
-    .top_level();
-    // The steps carry their facts' keys; the closure's own keys are not returned, so not built.
-    let run = intern_closure::<NoKeys>(dict, &facts, &steps)?;
+        &Truncation::top_level(),
+        StepMode::Full,
+    )?;
     Ok((run.closure, run.steps))
 }
 
@@ -1670,19 +1773,13 @@ pub struct N3ProofRun {
 
 /// As [`reason_n3_proof`], keeping every closure fact's N3 identity key ([`N3ProofRun`]).
 pub fn reason_n3_proof_run(dict: &mut Dict, src: &str) -> Result<N3ProofRun, String> {
-    let cuts = Truncation::top_level();
-    let parsed = bounded::parse_n3(src, "", &cuts)?;
-    let (facts, steps, _) = run_closure(
-        parsed,
-        None,
-        None,
-        &cuts,
-        StepMode::Full,
+    materialize_n3::<CollectKeys>(
+        dict,
+        src,
         NegationCycles::Reject,
-        None,
-    )?
-    .top_level();
-    intern_closure::<CollectKeys>(dict, &facts, &steps)
+        &Truncation::top_level(),
+        StepMode::Full,
+    )
 }
 
 /// The EYE **`--pass-all`** / **`--pass-all-ground`** output document: the deductive
@@ -2677,8 +2774,8 @@ impl<'a> Composition<'a> {
         self.reversed ^ (position == 1)
     }
 
-    fn project(&self, left: &[Term; 3], right: &[Term; 3]) -> [Term; 3] {
-        [left[0].clone(), self.output.clone(), right[2].clone()]
+    fn project<'t>(&'t self, left: &'t [Term; 3], right: &'t [Term; 3]) -> [&'t Term; 3] {
+        [&left[0], self.output, &right[2]]
     }
 
     /// Follow a lone delta while it has exactly one continuation. The caller
@@ -2725,7 +2822,7 @@ impl<'a> Composition<'a> {
             let Some(row) = row else {
                 break;
             };
-            let next = HashedFact::from(SharedFact::new(row));
+            let next = HashedFact::from(SharedFact::new(own_projection(row)));
             if !facts.all.insert(next.clone()) {
                 break;
             }
@@ -2752,13 +2849,15 @@ impl<'a> Composition<'a> {
             return false;
         }
         let mut target = PredicateFacts::default();
+        // Insert directly until the first duplicate. Then probe before
+        // copying endpoints for the rest of this delta.
+        let mut probe = false;
         let handled = self.visit(&facts.p, Some(delta), |row, _| {
-            // Every duplicate is from this round, so insert even at capacity
-            // to preserve the queued evaluator's growth and scan order.
-            let fact = HashedFact::from(SharedFact::new(row));
-            if facts.all.insert(fact.clone()) {
+            if let Some(fact) = facts.all.insert_projection(row, probe) {
                 target.append(fact.row().clone());
                 next.push(fact);
+            } else {
+                probe = true;
             }
         });
         if !target.rows.is_empty() {
@@ -2777,7 +2876,7 @@ impl<'a> Composition<'a> {
         &self,
         predicates: &FxHashMap<Term, PredicateFacts>,
         delta: Option<&RoundDelta>,
-        mut emit: impl FnMut([Term; 3], [&[Term; 3]; 2]),
+        mut emit: impl FnMut([&Term; 3], [&[Term; 3]; 2]),
     ) -> bool {
         let [Some(a), Some(b)] = self.predicates.map(|p| predicates.get(p)) else {
             return true;
@@ -3390,7 +3489,7 @@ fn run_closure_in(
                 }
                 if let Some(join) = &direct_joins[ri] {
                     let changes = (!naive_round).then_some(&delta);
-                    let emit = |g, pair: [&[Term; 3]; 2]| {
+                    let mut emit = |g, pair: [&[Term; 3]; 2]| {
                         if !should_queue(&g) {
                             return;
                         }
@@ -3402,7 +3501,9 @@ fn run_closure_in(
                         queue(g, prem);
                     };
                     let handled = match join {
-                        DirectJoin::Chain(chain) => chain.visit(&facts.p, changes, emit),
+                        DirectJoin::Chain(chain) => chain.visit(&facts.p, changes, |row, pair| {
+                            emit(own_projection(row), pair)
+                        }),
                         DirectJoin::Predicate(plan) => plan.visit(&facts, emit),
                     };
                     if handled {
@@ -3666,6 +3767,13 @@ enum StagedTerm<'a> {
 const IRI_SLOTS: usize = 4096;
 
 impl<'a> StagedTerm<'a> {
+    fn borrow(t: &'a Term) -> Self {
+        match t {
+            Term::Iri(i) => Self::Iri(i),
+            _ => Self::Other(t),
+        }
+    }
+
     fn cached_endpoint(
         self,
         dict: &mut Dict,
@@ -3699,17 +3807,12 @@ impl<'a> StagedTerm<'a> {
     }
 }
 
-/// Atomic facts need no list or blank-label discovery. Check the predicate
-/// itself too, since the index flag covers only the endpoints.
-fn intern_atomic(dict: &mut Dict, facts: &FactIndex) -> Result<Option<Vec<[Id; 3]>>, String> {
-    if facts
-        .p
-        .iter()
-        .any(|(p, rows)| !is_atomic(p) || rows.has_non_atomic_terms)
-    {
-        return Ok(None);
-    }
-
+/// Stage dictionary-ready terms without changing the order of the input.
+fn intern_staged<'a>(
+    dict: &mut Dict,
+    mut rows: impl ExactSizeIterator<Item = [StagedTerm<'a>; 3]>,
+    structure_len: usize,
+) -> Result<Vec<[Id; 3]>, String> {
     // Choose the endpoint lookup once per batch. When the vocabulary
     // keeps growing, the inner loop only needs ordinary dictionary calls.
     fn emit<'a>(
@@ -3740,8 +3843,7 @@ fn intern_atomic(dict: &mut Dict, facts: &FactIndex) -> Result<Option<Vec<[Id; 3
     const SAMPLE: usize = 1024;
     let mut slots = Vec::new();
     let mut predicates = [None; 2];
-    let mut out = Vec::with_capacity(facts.all.len());
-    let mut rows = facts.iter();
+    let mut out = Vec::with_capacity(rows.len() + structure_len);
     let mut batch = [[StagedTerm::Iri(""); 3]; 32];
     while rows.len() > 0 {
         // A small vocabulary after the initial rows suggests repeated
@@ -3751,10 +3853,7 @@ fn intern_atomic(dict: &mut Dict, facts: &FactIndex) -> Result<Option<Vec<[Id; 3
         }
         let n = rows.len().min(batch.len());
         for (slot, row) in batch[..n].iter_mut().zip(&mut rows) {
-            *slot = row.each_ref().map(|t| match t {
-                Term::Iri(i) => StagedTerm::Iri(i),
-                _ => StagedTerm::Other(t),
-            });
+            *slot = row;
         }
         let batch = &batch[..n];
         if slots.is_empty() {
@@ -3765,7 +3864,7 @@ fn intern_atomic(dict: &mut Dict, facts: &FactIndex) -> Result<Option<Vec<[Id; 3
             })?;
         }
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// Intern a term-level closure + derivation into the dictionary ([`reason_n3`] /
@@ -3778,15 +3877,23 @@ fn intern_closure<K: KeyMode>(
     facts: &FactIndex,
     steps: &[DerivationStep],
 ) -> Result<N3ProofRun, String> {
+    intern_rows::<K>(dict, facts.iter(), || facts.all_atomic(), steps)
+}
+
+fn intern_rows<'a, K: KeyMode>(
+    dict: &mut Dict,
+    rows: impl ExactSizeIterator<Item = &'a [Term; 3]> + Clone,
+    all_atomic: impl FnOnce() -> bool,
+    steps: &'a [DerivationStep],
+) -> Result<N3ProofRun, String> {
     // Proof premises can contain lists even when the facts are all atomic.
-    if !K::COLLECT && steps.is_empty() {
-        if let Some(closure) = intern_atomic(dict, facts)? {
-            return Ok(N3ProofRun {
-                closure,
-                closure_keys: Vec::new(),
-                steps: Vec::new(),
-            });
-        }
+    let can_stage = !K::COLLECT && steps.is_empty();
+    if can_stage && all_atomic() {
+        return Ok(N3ProofRun {
+            closure: intern_staged(dict, rows.map(|r| r.each_ref().map(StagedTerm::borrow)), 0)?,
+            closure_keys: Vec::new(),
+            steps: Vec::new(),
+        });
     }
     // First-class list values have no dictionary representation — expand them
     // into rdf:first/rest blank-node chains (one chain per list VALUE, shared
@@ -3796,18 +3903,26 @@ fn intern_closure<K: KeyMode>(
     let step_rows = steps
         .iter()
         .flat_map(|(g, _, prem)| std::iter::once(g).chain(prem.iter().map(Evidence::statement)));
-    let mut exp = ListExpander::new(facts.iter().chain(step_rows));
+    let mut exp = ListExpander::new(rows.clone().chain(step_rows));
     // Keys describe the original N3 values, followed by the generated list cells.
     let closure_keys = if K::COLLECT {
-        facts
-            .iter()
-            .chain(&exp.structure)
+        rows.clone()
             .map(serialize::statement_keys)
+            .chain(exp.structure.iter().map(serialize::statement_keys))
             .collect()
     } else {
         Vec::new()
     };
-    let out = exp.intern_rows(dict, facts.iter())?;
+    let out = if can_stage && !exp.lists_in_triples {
+        // Discovery already assigned every list a canonical head. Substitute
+        // just those heads and keep ordinary terms on the batched path.
+        let staged = rows.map(|r| r.each_ref().map(|t| exp.stage(t)));
+        let mut out = intern_staged(dict, staged, exp.structure.len())?;
+        exp.append_structure(dict, &mut out)?;
+        out
+    } else {
+        exp.intern_rows(dict, rows)?
+    };
     // Intern the proof steps (list terms expanded to their chain heads; the
     // chain structure itself is already in the closure rows above).
     let mut proof = Vec::with_capacity(steps.len());
@@ -3845,6 +3960,8 @@ fn intern_closure<K: KeyMode>(
 /// `serialize::term_cmp` order), so a cell label never depends on the order a fact hash set
 /// yields the rows (GH #6844).
 struct ListExpander {
+    // A list inside a triple term requires rebuilding the enclosing term.
+    lists_in_triples: bool,
     heads: FxHashMap<Term, Term>,
     structure: Vec<[Term; 3]>,
     counter: usize,
@@ -3858,15 +3975,23 @@ impl ListExpander {
     fn new<'a>(rows: impl IntoIterator<Item = &'a [Term; 3]>) -> Self {
         let mut seen = FxHashSet::default();
         let mut lists: Vec<&Term> = Vec::new();
+        let mut lists_in_triples = false;
         for r in rows {
             r.iter().for_each(|t| {
                 term_blank_labels(t, &mut seen);
+                let before = lists.len();
                 reachable_lists(t, &mut lists);
+                lists_in_triples |= matches!(t, Term::Triple(_)) && lists.len() != before;
             });
         }
         let prefix = fresh_blank_prefix(&seen, "_l");
-        let mut exp =
-            Self { heads: FxHashMap::default(), structure: Vec::new(), counter: 0, prefix };
+        let mut exp = Self {
+            heads: FxHashMap::default(),
+            structure: Vec::new(),
+            counter: 0,
+            prefix,
+            lists_in_triples,
+        };
         // Number the cells in the canonical order of the list VALUES, not in the order the
         // rows happen to arrive: `rows` is usually drained from a fact hash SET, so the
         // arrival order depends on insertion history and on the hasher's word size (native
@@ -3883,6 +4008,15 @@ impl ListExpander {
         exp
     }
 
+    // Nonempty lists have heads from discovery. The empty list has no cells.
+    fn stage<'a>(&'a self, t: &'a Term) -> StagedTerm<'a> {
+        match t {
+            Term::List(ms) if ms.is_empty() => StagedTerm::Iri(parser::RDF_NIL),
+            Term::List(_) => StagedTerm::Other(&self.heads[t]),
+            _ => StagedTerm::borrow(t),
+        }
+    }
+
     /// All chains were built by `new`, including lists nested in triple terms.
     /// Intern the original rows first, then their structure in canonical order.
     fn intern_rows<'a>(
@@ -3894,6 +4028,11 @@ impl ListExpander {
         for row in rows {
             out.push(self.intern_row(dict, row)?);
         }
+        self.append_structure(dict, &mut out)?;
+        Ok(out)
+    }
+
+    fn append_structure(&mut self, dict: &mut Dict, out: &mut Vec<[Id; 3]>) -> Result<(), String> {
         for row in std::mem::take(&mut self.structure) {
             out.push([
                 intern(dict, &row[0])?,
@@ -3901,7 +4040,7 @@ impl ListExpander {
                 intern(dict, &row[2])?,
             ]);
         }
-        Ok(out)
+        Ok(())
     }
 
     fn intern_row(&mut self, dict: &mut Dict, row: &[Term; 3]) -> Result<[Id; 3], String> {
@@ -12012,6 +12151,7 @@ mod tests {
     #[test]
     fn duplicate_facts_preserve_set_scan_order_at_capacity_boundaries() {
         let mut facts = FactIndex::default();
+        let mut projected = FactSet::default();
         let mut reference = FxHashSet::default();
         let v = Term::Var("v".into());
         for i in 0..128 {
@@ -12022,10 +12162,13 @@ mod tests {
             ];
             // Insert individually, as the original fact set did, without preallocation.
             for fact in [row.clone(), row] {
-                assert_eq!(
-                    facts.insert(SharedFact::new(fact.clone())),
-                    reference.insert(fact)
-                );
+                let hashes = FACT_HASHES.get();
+                let fresh = projected.insert_projection(fact.each_ref(), true);
+                assert_eq!(FACT_HASHES.get() - hashes, 1);
+                let expected = reference.insert(fact.clone());
+                assert_eq!(fresh.is_some(), expected);
+                assert!(projected.iter().map(|r| &**r).eq(reference.iter()));
+                assert_eq!(facts.insert(SharedFact::new(fact)), expected);
                 assert_eq!(
                     candidate_rows(&facts, (&v, &v, &v)),
                     reference.iter().cloned().collect::<Vec<_>>()
@@ -12113,6 +12256,143 @@ mod tests {
             };
             assert_eq!(candidate_rows(&facts, (s, p, o)), expected);
         }
+    }
+
+    #[test]
+    fn assertion_only_materialization_matches_indexed_scans_and_proofs() {
+        let literal = "x".repeat(4096);
+        let mut docs = vec![
+            String::new(),
+            "@prefix : <urn:> . _:a :p :a, 7, \"é\"@fr . :a :q _:a .".into(),
+            "@prefix : <urn:> . _:_l1 :p (:x (:y)), () . :a :q << :s :p (:z) >> .".into(),
+            "@prefix : <urn:> . (:x) :p :q .".into(),
+            "@prefix : <urn:> . :a (:p) :q .".into(),
+            "@prefix : <urn:> . :s :p (:x :y), (:x :y), (:z) .".into(),
+            format!(r#"@prefix : <urn:> . :s :p "{literal}", "{literal}" ."#),
+        ];
+        // Include duplicate insertions just as the set fills.
+        for n in [3, 7, 14, 33, 2051] {
+            let mut doc = String::from("@prefix : <urn:> .");
+            for i in 0..n {
+                doc.push_str(&format!(" :s{i} :p :o ."));
+            }
+            docs.push(doc.clone());
+            doc.push_str(" :s0 :p :o .");
+            docs.push(doc);
+        }
+        let dict = || {
+            let mut dict = Dict::new();
+            dict.intern_iri("urn:o");
+            dict.intern_blank("a");
+            dict
+        };
+        for doc in docs {
+            // The ordinary closure owns rows and indexes every predicate.
+            let parsed = parser::parse(&doc).unwrap();
+            let assertions = parsed.facts.len();
+            let (index, steps, _) = run_closure(
+                parsed,
+                None,
+                None,
+                &Truncation::top_level(),
+                StepMode::Full,
+                NegationCycles::Reject,
+                None,
+            )
+            .unwrap()
+            .top_level();
+            let mut expected = dict();
+            let full = intern_closure::<CollectKeys>(&mut expected, &index, &steps).unwrap();
+            // Both routes share the key emitter. Check it independently too.
+            let exp = ListExpander::new(index.iter());
+            let keys: Vec<_> = index
+                .iter()
+                .chain(&exp.structure)
+                .map(serialize::statement_keys)
+                .collect();
+            let before = INDEX_BUILDS.get();
+            let mut actual = dict();
+            let hashes = FACT_HASHES.get();
+            let allocations = FACT_ALLOCATIONS.get();
+            let ids = reason_n3(&mut actual, &doc).unwrap();
+            let hashed = FACT_HASHES.get() - hashes;
+            let (proof_ids, proof) = reason_n3_proof(&mut dict(), &doc).unwrap();
+            let keyed = reason_n3_proof_run(&mut dict(), &doc).unwrap();
+            if assertions == index.all.len() {
+                assert_eq!(INDEX_BUILDS.get(), before);
+                assert_eq!(FACT_ALLOCATIONS.get(), allocations);
+                assert_eq!(hashed, assertions);
+            } else {
+                assert_eq!(INDEX_BUILDS.get() - before, 3);
+            }
+            assert_eq!(ids, full.closure);
+            assert_eq!(proof_ids, ids);
+            assert_eq!(keyed.closure, ids);
+            assert_eq!(keyed.closure_keys, keys);
+            assert!(proof.is_empty() && keyed.steps.is_empty());
+            for id in ids.into_iter().flatten() {
+                assert_eq!(actual.term(id), expected.term(id));
+            }
+        }
+    }
+
+    #[test]
+    fn assertion_only_materialization_checks_limits_and_declines_rules() {
+        let facts = "@prefix : <urn:> . :s :p :o, :q .";
+        let before = INDEX_BUILDS.get();
+        for (max_rounds, max_facts, allowed) in [(0, 2, false), (1, 1, false), (1, 2, true)] {
+            let limits = ClosureLimits {
+                max_rounds,
+                max_facts,
+                ..ClosureLimits::default()
+            };
+            let mut dict = Dict::new();
+            let result = reason_n3_with_limits(&mut dict, facts, NegationCycles::Reject, limits);
+            if allowed {
+                assert_eq!(result.unwrap().len(), 2);
+            } else {
+                assert!(result.unwrap_err().contains("before reaching a fixpoint"));
+                assert!(dict.is_empty());
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let limits = ClosureLimits {
+                deadline: Some(std::time::Instant::now()),
+                ..ClosureLimits::default()
+            };
+            let mut dict = Dict::new();
+            let err =
+                reason_n3_with_limits(&mut dict, "", NegationCycles::Reject, limits).unwrap_err();
+            assert!(err.contains("deadline elapsed"));
+            assert!(dict.is_empty());
+        }
+        assert_eq!(INDEX_BUILDS.get(), before);
+        for (arrow, count) in [("=>", 4), ("<=", 2)] {
+            let doc = format!("{facts} {{ ?x :p ?y }} {arrow} {{ ?x :r ?y }} .");
+            let before = INDEX_BUILDS.get();
+            assert_eq!(reason_n3(&mut Dict::new(), &doc).unwrap().len(), count);
+            assert!(INDEX_BUILDS.get() > before);
+        }
+    }
+
+    #[test]
+    fn duplicate_assertions_decline_at_first_repeat_and_count_distinct_facts() {
+        let doc = "@prefix : <urn:> . :s :p :o, :o . :s :p :q .";
+        let parsed = parser::parse(doc).unwrap();
+        let hashes = FACT_HASHES.get();
+        assert!(FactSet::unique_assertions(&parsed.facts).is_none());
+        assert_eq!(FACT_HASHES.get() - hashes, 2);
+
+        let limits = ClosureLimits {
+            max_facts: 2,
+            ..ClosureLimits::default()
+        };
+        let before = INDEX_BUILDS.get();
+        let ids =
+            reason_n3_with_limits(&mut Dict::new(), doc, NegationCycles::Reject, limits).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(INDEX_BUILDS.get(), before + 1);
     }
 
     #[test]
@@ -12496,10 +12776,13 @@ mod tests {
     }
 
     thread_local! {
+        pub(super) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static FACT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static STAGED_IRIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static FACT_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static STREAM_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static STREAM_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static STREAMED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static CHAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DEFERRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -12629,14 +12912,15 @@ mod tests {
         let triple = Term::Triple(Box::new([iri("s"), iri("p"), list.clone()]));
         for column in 0..3 {
             let mut facts = FactIndex::from_iter([row.clone()]);
-            assert!(intern_atomic(&mut Dict::new(), &facts).unwrap().is_some());
+            assert!(facts.all_atomic());
             let mut added = row.clone();
             added[column] = triple.clone();
             facts.insert(SharedFact::new(added));
             let mut dict = Dict::new();
-            assert!(intern_atomic(&mut dict, &facts).unwrap().is_none());
-            assert!(dict.is_empty());
+            assert!(!facts.all_atomic());
+            let before = STAGED_IRIS.get();
             let result = intern_closure::<NoKeys>(&mut dict, &facts, &[]).unwrap();
+            assert_eq!(STAGED_IRIS.get(), before);
             assert_eq!(result.closure.len(), 4);
         }
 
@@ -12648,6 +12932,101 @@ mod tests {
         assert_eq!(run.steps[0].conclusion, run.closure[0]);
         assert_eq!(run.steps[0].premises[0][2], run.closure[1][0]);
         assert_ne!(run.closure[0][0], run.closure[1][0]);
+    }
+
+    // Keep the input order explicit so a late error also checks the exact
+    // prefix of the dictionary written before that error.
+    fn check_mixed_interning(rows: &[[Term; 3]], staged: bool, valid: bool) {
+        let mut expected = Dict::new();
+        let mut actual = Dict::new();
+        for dict in [&mut actual, &mut expected] {
+            dict.intern_blank("_l0_1");
+            dict.intern_iri("urn:p");
+        }
+        let before = STAGED_IRIS.get();
+        let reference = intern_rows::<CollectKeys>(&mut expected, rows.iter(), || false, &[]);
+        assert_eq!(STAGED_IRIS.get(), before);
+        let result = intern_rows::<NoKeys>(&mut actual, rows.iter(), || false, &[]);
+        assert_eq!(STAGED_IRIS.get() > before, staged);
+        assert_eq!(result.is_ok(), valid);
+        assert_eq!(result.map(|r| r.closure), reference.map(|r| r.closure));
+        assert_eq!(actual.len(), expected.len());
+        for (id, _) in expected.iter() {
+            assert_eq!(actual.term(id), expected.term(id));
+        }
+    }
+
+    #[test]
+    fn mixed_interning_preserves_lists_and_declines_nested_expansion() {
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        let nil = Term::List(Vec::new());
+        let list = Term::List(vec![nil.clone(), Term::List(vec![iri("m")])]);
+        let triple = |o| Term::Triple(Box::new([iri("s"), iri("p"), o]));
+        for n in [1, 31, 32, 33, 2051] {
+            let mut rows: Vec<_> = (0..n)
+                .map(|i| {
+                    [
+                        iri(&format!("s{}", i / 64)),
+                        iri("p"),
+                        iri(&format!("o{}", i % 64)),
+                    ]
+                })
+                .collect();
+            rows[0][0] = Term::Blank("_l0_1".into());
+            for col in 0..3 {
+                for value in [nil.clone(), list.clone(), triple(iri("x"))] {
+                    let mut row = [iri("s"), iri("p"), iri("o")];
+                    row[col] = value;
+                    rows.push(row);
+                    check_mixed_interning(&rows, true, true);
+                    rows.pop();
+                }
+            }
+            rows.push([list.clone(), nil.clone(), list.clone()]);
+            rows.push([iri("s"), iri("p"), Term::List(vec![triple(list.clone())])]);
+            check_mixed_interning(&rows, true, true);
+            rows.push([iri("s"), iri("p"), triple(triple(nil.clone()))]);
+            check_mixed_interning(&rows, false, true);
+        }
+    }
+
+    #[test]
+    fn mixed_interning_stops_at_the_first_invalid_term() {
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        for invalid in [
+            Term::Formula(Vec::new()),
+            Term::Var("x".into()),
+            Term::Triple(Box::new([iri("s"), Term::Blank("b".into()), iri("o")])),
+            Term::List(vec![Term::Formula(Vec::new())]),
+        ] {
+            let rows = [
+                [iri("s"), iri("p"), Term::List(Vec::new())],
+                [iri("a"), invalid, iri("b")],
+                [iri("tail"), iri("p"), iri("c")],
+            ];
+            check_mixed_interning(&rows, true, false);
+        }
+    }
+
+    #[test]
+    fn mixed_interning_batches_the_closure_but_preserves_recursive_proofs() {
+        let src = "@prefix : <urn:> .
+            :a :edge :b . :b :edge :c . :c :edge :d .
+            :meta :fields ( :edge :path ) .
+            { ?x :edge ?y } => { ?x :path ?y } .
+            { ?x :path ?y . ?y :edge ?z } => { ?x :path ?z } .";
+        let mut expected = Dict::new();
+        let mut actual = Dict::new();
+        let before = STAGED_IRIS.get();
+        let (reference, proof) = reason_n3_proof(&mut expected, src).unwrap();
+        assert_eq!(proof.len(), 6);
+        assert_eq!(STAGED_IRIS.get(), before);
+        let ids = reason_n3(&mut actual, src).unwrap();
+        assert!(STAGED_IRIS.get() > before);
+        assert_eq!(ids, reference);
+        for id in ids.into_iter().flatten() {
+            assert_eq!(actual.term(id), expected.term(id));
+        }
     }
 
     #[test]
@@ -13277,6 +13656,45 @@ mod tests {
     }
 
     #[test]
+    fn final_chain_borrows_repeated_projections_and_skips_probes_for_fresh_paths() {
+        let check = |doc: &str, expected| {
+            let counts = || {
+                [
+                    STREAMED_ROWS.get(),
+                    STREAM_COPIES.get(),
+                    STREAM_PROBES.get(),
+                ]
+            };
+            let [rows, copies, probes] = counts();
+            compare_join_with_metered(doc);
+            let [r, c, p] = counts();
+            assert_eq!([r - rows, c - copies, p - probes], expected, "{doc}");
+        };
+        for body in ["?x :p ?y . ?y :q ?z", "?y :q ?z . ?x :p ?y"] {
+            // The first rule seeds a whole delta. Only a new predicate may
+            // stream. Recursive and already populated outputs stay queued.
+            for (target, expected) in [
+                (":end", [1, 2, 4]),
+                (r#":end, "urn:end", _:end"#, [3, 4, 14]),
+                (":out%", [6, 6, 0]),
+            ] {
+                let mut doc = String::from("@prefix : <urn:> . { ?x :src ?y } => { ?x :p ?y } .");
+                for i in 0..6 {
+                    let end = target.replace('%', &i.to_string());
+                    doc.push_str(&format!(" :s :src :m{i} . :m{i} :q {end} ."));
+                }
+                for (output, counts) in [(":out", expected), (":p", [0; 3])] {
+                    let rule = format!("{{ {body} }} => {{ ?x {output} ?z }} .");
+                    check(&format!("{doc} {rule}"), counts);
+                    if target == ":end" {
+                        check(&format!("{doc} :s {output} :end . {rule}"), [0; 3]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn final_chain_deduplicates_wide_deltas_in_firing_order() {
         let check = |doc: &str, expected| {
             let before = STREAMED_ROWS.get();
@@ -13388,7 +13806,7 @@ mod tests {
         let chain = Composition::detect(rule).unwrap();
         let mut facts = FactIndex::from_iter(parsed.facts);
         let mut joined = Vec::new();
-        assert!(chain.visit(&facts.p, None, |g, _| joined.push(g)));
+        assert!(chain.visit(&facts.p, None, |g, _| joined.push(own_projection(g))));
         let iri = |name: &str| Term::Iri(format!("http://ex/{name}"));
         assert_eq!(joined, [[iri("a"), iri("r"), iri("c")]]);
 

@@ -367,10 +367,17 @@ fn hash_stored(s: &Stored, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> u6
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static IRI_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Splits an IRI into (namespace prefix, local suffix) at the last `#` or `/`, the
 /// boundary that captures the shared namespace. IRIs with neither get an empty prefix.
 #[inline]
-fn split_iri(iri: &str) -> (&str, &str) {
+pub(super) fn split_iri(iri: &str) -> (&str, &str) {
+    #[cfg(test)]
+    IRI_SPLITS.set(IRI_SPLITS.get() + 1);
     let cut = iri.rfind(['#', '/']).map_or(0, |i| i + 1);
     iri.split_at(cut)
 }
@@ -692,17 +699,6 @@ fn hash_stored_ref(s: &StoredRef, prefixes: &[Box<str>], datatypes: &[NamedNode]
 
 // `StoredRef` counterparts of the stored-vs-query-component comparisons, for the
 // blob/mmap'd base records consulted by the append-capable intern paths.
-
-#[inline]
-fn stored_ref_is_iri(s: &StoredRef, iri: &str, prefixes: &[Box<str>]) -> bool {
-    match s {
-        StoredRef::Iri { prefix, suffix } => {
-            let p = &prefixes[*prefix as usize];
-            iri.len() == p.len() + suffix.len() && iri.as_bytes().starts_with(p.as_bytes()) && iri[p.len()..] == **suffix
-        }
-        _ => false,
-    }
-}
 
 #[inline]
 fn stored_ref_is_iri_parts(s: &StoredRef, prefix: &str, suffix: &str, prefixes: &[Box<str>]) -> bool {
@@ -1320,16 +1316,6 @@ impl Dict {
     }
 
     #[inline]
-    fn tabled_is_iri(&self, id: Id, iri: &str) -> bool {
-        let i = (id - 1) as usize;
-        if i >= self.base {
-            stored_is_iri(&self.terms[i - self.base], iri, &self.prefixes)
-        } else {
-            stored_ref_is_iri(&self.tabled_base_ref(id), iri, &self.prefixes)
-        }
-    }
-
-    #[inline]
     fn tabled_is_iri_parts(&self, id: Id, prefix: &str, suffix: &str) -> bool {
         let i = (id - 1) as usize;
         if i >= self.base {
@@ -1410,20 +1396,6 @@ impl Dict {
     // the mmap guarantee as covering every dedup path.
 
     #[inline]
-    fn find_iri(&self, hash: u64, iri: &str) -> Option<Id> {
-        #[cfg(feature = "mmap")]
-        if let Some(id) = self.mapped_find(hash, |s| stored_ref_is_iri(s, iri, &self.prefixes)) {
-            return Some(id);
-        }
-        if let Some(f) = &self.frozen {
-            if let Some(id) = f.find_iri(hash, iri) {
-                return Some(id);
-            }
-        }
-        self.table.find(hash, |&id| self.tabled_is_iri(id, iri)).copied()
-    }
-
-    #[inline]
     fn find_iri_parts(&self, hash: u64, prefix: &str, suffix: &str) -> Option<Id> {
         #[cfg(feature = "mmap")]
         if let Some(id) = self.mapped_find(hash, |s| stored_ref_is_iri_parts(s, prefix, suffix, &self.prefixes)) {
@@ -1496,19 +1468,14 @@ impl Dict {
     /// Interns an IRI term from its string, returning its id.
     #[inline]
     pub fn intern_iri(&mut self, iri: &str) -> Id {
-        let hash = hash_iri(iri);
-        if let Some(id) = self.find_iri(hash, iri) {
-            return id;
-        }
-        let (p, suffix) = split_iri(iri);
-        let prefix = self.intern_prefix(p);
-        self.push(hash, Stored::Iri { prefix, suffix: suffix.into() })
+        let (prefix, suffix) = split_iri(iri);
+        self.intern_iri_parts(prefix, suffix)
     }
 
-    /// Interns an IRI already split into (prefix, suffix) — used by the parallel-load
-    /// merge, where the canonical split is already known (no re-split, no concat).
+    /// Interns an IRI whose parts already match the boundary from `split_iri`.
+    /// Both hashing and equality require that same split across all callers.
     #[inline]
-    fn intern_iri_parts(&mut self, prefix: &str, suffix: &str) -> Id {
+    pub(super) fn intern_iri_parts(&mut self, prefix: &str, suffix: &str) -> Id {
         let hash = hash_iri_parts(prefix, suffix);
         if let Some(id) = self.find_iri_parts(hash, prefix, suffix) {
             return id;
@@ -3393,6 +3360,30 @@ mod tests {
     }
 
     #[test]
+    fn intern_iri_splits_once_and_agrees_with_borrowed_parts() {
+        for (prefix, suffix) in [
+            ("", "urn:item"),
+            ("http://ex/", ""),
+            ("http://ex/δ#", "term"),
+            ("http://ex/a#b/", "term"),
+        ] {
+            let iri = format!("{prefix}{suffix}");
+            let mut dict = Dict::new();
+            IRI_SPLITS.set(0);
+            let id = dict.intern_iri(&iri);
+            assert_eq!(IRI_SPLITS.get(), 1);
+            let term = Term::NamedNode(NamedNode::new_unchecked(iri.clone()));
+            for mut base in [dict.fork(), dict.compacted(), dict] {
+                assert_eq!(base.intern_iri_parts(prefix, suffix), id);
+                assert_eq!(base.intern_iri(&iri), id);
+                assert_eq!(base.term(id), term);
+                assert_eq!(base.lookup(&term), id);
+                assert_eq!(base.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn iri_prefix_factoring_roundtrips() {
         // IRIs sharing a namespace dedupe the prefix; every term round-trips exactly,
         // and lookup agrees with intern (the content hash matches across paths).
@@ -3789,7 +3780,7 @@ mod tests {
         let calls = Cell::new(0usize);
         let found = m.mapped_find(present, |s| {
             calls.set(calls.get() + 1);
-            stored_ref_is_iri(s, "http://ex/t7", &m.prefixes)
+            stored_ref_is_iri_parts(s, "http://ex/", "t7", &m.prefixes)
         });
         assert!(found.is_some(), "the term must be found through the mapped index");
         assert_eq!(calls.get(), 1, "eq must run once — only for the entry whose 64-bit hash matched");
@@ -3808,7 +3799,7 @@ mod tests {
     }
 
     /// sq-7d3dj.21b — the OTHER half of the HASH-BEFORE-MEMCMP scope note on
-    /// `find_iri` & co., pinned so the mmap guarantee is never read as covering every dedup
+    /// `find_iri_parts` & co., pinned so the mmap guarantee is never read as covering every dedup
     /// path. The in-memory `self.table` stores bare ids and so has NO full-64-bit hash gate:
     /// hashbrown matches only the top-7-bit `h2` tag, which means
     ///   (a) `eq` DOES run for a probed entry whose remaining 57 hash bits differ, and
@@ -3845,7 +3836,7 @@ mod tests {
         assert_ne!(ha, hb, "the pair must differ in the FULL 64-bit hash: {} / {}", a, b);
 
         // (a) The in-memory prefilter is tag-only. Probing a `HashTable<Id>` exactly as
-        //     `find_iri` does (`table.find(hash, eq)`) invokes `eq` for the tag-colliding entry
+        //     `find_iri_parts` does (`table.find(hash, eq)`) invokes `eq` for the tag-colliding entry
         //     even though the full hashes differ — a stored-full-hash gate would call it zero
         //     times. This is the claim the source comment makes, asserted rather than asserted-
         //     by-prose.

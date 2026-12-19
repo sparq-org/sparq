@@ -48,7 +48,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
-| `zkrdf:v2` | `ZkRdfAskV2` | `zkrdf-bbs-sha256-v2` | Disclosed, single-witness ASK |
+| `zkrdf:v3` | `ZkRdfAskV3` | `zkrdf-bbs-sha256-v2` | Disclosed, single-witness ASK |
 | `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Disclosed, individually authenticated matches |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
 | `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
@@ -107,7 +107,7 @@ several suites. The local JSON presentation identifies the selected pair with
 the result kind to each offer. Regenerate earlier requests and presentations.
 Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
 disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
-dataset except that every ECDSA SD adapter, selective disclosure, `ZkRdf` and `ZkRdfAskV2`
+dataset except that every ECDSA SD adapter, selective disclosure, `ZkRdf` and `ZkRdfAskV3`
 return `ResultKind::Contained`. The `ZkRdfMatches` extension returns
 `ResultKind::AuthenticatedMatches`, encoded as `authenticatedMatches`.
 
@@ -225,7 +225,7 @@ use `sparq_zkrdf::Profile::Matches.issue(&issuer, triples)` and authorize
 The adapter orders issuer IRI, verification method IRI and key
 entries by verification method IRI. Keys must be unique. Each presentation
 contains one to four contributing credentials, at most one per issuer IRI.
-For ASK v2 and matches the holder first checks each credential against the
+For ASK v3 and matches the holder first checks each credential against the
 offered suite, signing key and mandatory issuer statements. For alternative
 credentials of an issuer, each choice must satisfy the selected holder policy.
 Each view shows its credential type and the listed issuer on the same root. The
@@ -271,9 +271,9 @@ Original `ZkRdf` uses compact JSON, allows a zero result limit, presents
 all matching witnesses in its chosen credentials and refuses incomparable
 operands, including issuer IRIs in wildcard comparisons. Keep `Key::Bbs`
 for original credentials. For one witness issue with
-`sparq_zkrdf::Profile::AskV2.issue(&issuer, triples)?`, authorize
-`Key::BbsAskV2(issuer.public_key())`, offer `ZkRdfAskV2.declaration()`
-and pass `&ZkRdfAskV2` at both ends. It requires a positive limit, skips
+`sparq_zkrdf::Profile::AskV3.issue(&issuer, triples)?`, authorize
+`Key::BbsAskV3(issuer.public_key())`, offer `ZkRdfAskV3.declaration()`
+and pass `&ZkRdfAskV3` at both ends. It requires a positive limit, skips
 unsupported operands, refuses directional query literals and returns
 `ResultKind::Contained`. The signing domains are separate.
 
@@ -285,7 +285,7 @@ Strict selection checks proof support after the engine applies the original
 scoped FILTERs. The verifier applies visible comparisons in the same scope.
 Hidden operands still require range proofs.
 
-ASK v2 and matches group equivalent providers by the facts they cover.
+ASK v3 and matches group equivalent providers by the facts they cover.
 Strict retries check repeated variables in potential input triples.
 Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
 refuses excess choices before the search.
@@ -318,7 +318,7 @@ original request. Native `Presentation::decode` also needs that request
 to recover the correct encoding from cached JSON.
 
 Original ASK statement indices reveal lexical rank. New matches and
-ASK v2 issuance uses HMAC-SHA-256 order with a suite key derived from
+ASK v3 issuance uses HMAC-SHA-256 order with a suite key derived from
 the issuer secret. Verifiers rely on issuers to follow this order.
 Issuance order is fixed per issuer and suite, so known lines constrain
 which hidden lines can precede a disclosed line.

@@ -864,10 +864,10 @@ fn signing_domains_are_checked_even_if_a_credential_is_relabelled() {
         <urn:a> <urn:p> <urn:b> .";
     for (profile, other, form) in [
         (Profile::Ask, Profile::Matches, "ASK"),
-        (Profile::AskV2, Profile::Matches, "ASK"),
-        (Profile::AskV2, Profile::Ask, "ASK"),
-        (Profile::Ask, Profile::AskV2, "ASK"),
-        (Profile::Matches, Profile::AskV2, "SELECT ?s"),
+        (Profile::AskV3, Profile::Matches, "ASK"),
+        (Profile::AskV3, Profile::Ask, "ASK"),
+        (Profile::Ask, Profile::AskV3, "ASK"),
+        (Profile::Matches, Profile::AskV3, "SELECT ?s"),
         (Profile::Matches, Profile::Ask, "SELECT ?s"),
     ] {
         let req = QueryRequest {
@@ -1254,7 +1254,7 @@ fn tied_projected_groups_keep_their_local_order_under_limit() {
 fn exact_candidate_size_precedes_initialization_for_every_range_witness() {
     let key = SecretKey::generate();
     let mut req = QueryRequest {
-        profile: Profile::AskV2,
+        profile: Profile::AskV3,
         query: "ASK { ?s <urn:p> ?n FILTER(?n > 0) }".into(),
         domain: "urn:v".into(),
         challenge: [20; 32],
@@ -1274,7 +1274,7 @@ fn exact_candidate_size_precedes_initialization_for_every_range_witness() {
                 "<urn:s{i}> <urn:p> \"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
             ));
         }
-        let wallet = [Profile::AskV2.issue(&key, &doc).unwrap()];
+        let wallet = [Profile::AskV3.issue(&key, &doc).unwrap()];
         req.max_presentation_bytes = size.unwrap_or(100_000);
         PROOF_STARTS.with(|count| count.set(0));
         let p = prove(&req, &wallet).unwrap();
@@ -1346,7 +1346,7 @@ fn signed_order_is_keyed_by_profile_and_independent_of_input_order() {
     );
     for (profile, one, two) in [
         (Profile::Ask, "01234567", "01234567"),
-        (Profile::AskV2, "76250134", "15603724"),
+        (Profile::AskV3, "20547631", "14357602"),
         (Profile::Matches, "04351726", "46527310"),
     ] {
         for (key, expected) in [(&first, one), (&second, two)] {
@@ -1404,7 +1404,7 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
     let second = Profile::Matches.issue(&b, &doc(1)).unwrap();
     for (profile, query, policy) in [
         (
-            Profile::AskV2,
+            Profile::AskV3,
             "ASK { ?s <urn:p> ?n FILTER(?n>5) }",
             Selection::Strict,
         ),
@@ -1781,7 +1781,7 @@ fn alternative_masks_compete_only_when_their_answer_and_size_fit() {
 #[test]
 fn competing_documents_prefer_the_wallet_answer_then_the_shortest_frame() {
     let key = SecretKey::from_bytes(&[1; 32]).unwrap();
-    for profile in [Profile::Matches, Profile::AskV2] {
+    for profile in [Profile::Matches, Profile::AskV3] {
         let mut req = QueryRequest {
             profile,
             query: if profile == Profile::Matches {
