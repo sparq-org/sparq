@@ -1,9 +1,11 @@
 //! Borrow terms in Turtle chunks made entirely of simple triple lines.
+//! Both the line planner and the statement scanner separate the directive snapshot.
 //! Declining drops the entire partial dictionary, including any earlier rows.
 
 use super::{
-    parse_turtle_body, scan_turtle_block, skip_ws_comments, turtle_chunk_capacity,
-    turtle_group_size, turtle_unit_end, ChunkPartials, Dict, Id, TurtleParser, TurtleUnit,
+    is_sparql_directive_start, parse_turtle_body, scan_turtle_block, skip_ws_comments,
+    turtle_chunk_capacity, turtle_group_size, turtle_unit_end, ChunkPartials, Dict, Id,
+    TurtleParser, TurtleUnit,
 };
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::NamedNodeRef;
@@ -36,10 +38,59 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
     // Count in fixed byte blocks. Only revisit blocks containing a cut,
     // retaining one count per block instead of a range per statement.
     const BLOCK: usize = 64 * 1024;
-    let counts: Vec<_> = body
+    let counts = body
         .par_chunks(BLOCK)
-        .map(|block| memchr::memchr_iter(b'\n', block).count())
-        .collect();
+        .enumerate()
+        .map(|(i, block)| {
+            let start = i * BLOCK;
+            // A comment ending in a dot can hide a continuation inside a
+            // triple term. Include one byte of overlap for a split opener.
+            let window = &body[start.saturating_sub(1)..start + block.len()];
+            if memchr::memmem::find(window, b"<<").is_some() {
+                return None;
+            }
+            let significant = |&b: &u8| !matches!(b, b' ' | b'\t' | b'\r');
+            // A line cut inside a long string has no lexical context. Look
+            // past the block edge for delimiters and extra units after a dot.
+            for at in memchr::memchr3_iter(b'"', b'\'', b'.', block) {
+                let next = &body[start + at + 1..];
+                let marker = block[at];
+                if marker == b'.' {
+                    if matches!(next.first(), Some(b' ' | b'\t' | b'\r'))
+                        && !matches!(
+                            next.iter().copied().find(significant),
+                            None | Some(b'\n' | b'#')
+                        )
+                    {
+                        return None;
+                    }
+                } else if next.starts_with(&[marker, marker]) {
+                    return None;
+                }
+            }
+            let mut count = 0;
+            for lf in memchr::memchr_iter(b'\n', block) {
+                count += 1;
+                // Reject continuations before any group builds a dictionary.
+                let lf = start + lf;
+                let dot = body[..lf].iter().rposition(significant)?;
+                if body[dot] != b'.' || body[..dot].ends_with(b"\\") {
+                    return None;
+                }
+                let next = &body[lf + 1..];
+                if next.is_empty() {
+                    break; // A final LF just terminates the preceding line.
+                }
+                let first = next.iter().position(significant)?;
+                if matches!(next[first], b'\n' | b'#' | b'@')
+                    || is_sparql_directive_start(next, first)
+                {
+                    return None;
+                }
+            }
+            Some(count)
+        })
+        .collect::<Option<Vec<_>>>()?;
     let lines = counts.iter().sum::<usize>() + usize::from(!body.ends_with(b"\n"));
     let per = turtle_group_size(lines, target)?;
     let mut cuts = vec![0];
@@ -93,8 +144,16 @@ pub(super) fn parse(
     body: &[u8],
     expected_lines: Option<usize>,
 ) -> Option<(Dict, Vec<[Id; 3]>)> {
+    // Bound the cost of replaying directives if a chunk falls back. Screen
+    // for possible language tags and escapes before interning any rows.
+    if directives.len() > body.len() / 4 || memchr::memchr2(b'@', b'\\', body).is_some() {
+        return None;
+    }
+
     // Let the regular parser handle declaration syntax and prefix redefinitions.
     // A base can also affect absolute references via dot-segment resolution.
+    #[cfg(test)]
+    tests::STARTED.set(true);
     let mut header = TurtleParser::new().for_slice(directives);
     if header.next().is_some() || header.base_iri().is_some() {
         return None;
@@ -116,12 +175,25 @@ pub(super) fn parse(
     let mut datatypes = FxHashMap::<&str, String>::default();
     let mut previous = None;
     let mut run: Option<IriRun<'_>> = None;
+    let mut declined = None;
     // A hit has already matched the checked head and tail byte for byte.
     // Validate just the changing local name there and the full line on a miss.
     for bytes in triple_lines(body) {
-        if let Some(row) = run.as_ref().and_then(|r| r.parse(bytes, &mut dict)) {
-            rows.push(row);
-            continue;
+        if let Some(r) = &run {
+            if let Some(local) = bytes
+                .strip_prefix(r.head)
+                .and_then(|b| b.strip_suffix(r.tail))
+            {
+                let local = std::str::from_utf8(local).ok()?;
+                if simple_name(local) {
+                    rows.push([r.s, r.p, dict.intern_iri_parts(r.namespace, local)]);
+                    continue;
+                }
+                // Rechecking every filename here and again in resource is costly.
+                // Let resource handle this pair until a different run starts.
+                declined = Some((r.s, r.p));
+                run = None;
+            }
         }
         let raw = std::str::from_utf8(bytes).ok()?;
         let line = raw
@@ -155,7 +227,7 @@ pub(super) fn parse(
         let object = object.trim_start_matches([' ', '\t']);
         let o = if let Some(quoted) = object.strip_prefix('"') {
             let (value, suffix) = quoted.split_once('"')?;
-            if value.contains(['\\', '\r']) {
+            if value.contains('\r') {
                 return None;
             }
             let datatype = if suffix.is_empty() {
@@ -175,7 +247,11 @@ pub(super) fn parse(
             dict.intern_lit(value, datatype, None)
         } else {
             let id = names.resource(object, &mut dict)?;
-            if let Some(namespace) = names.last_namespace.filter(|_| object.starts_with('<')) {
+            if let Some(namespace) = names
+                .last_namespace
+                .filter(|_| object.starts_with('<') && declined != Some((s, p)))
+            {
+                declined = None;
                 // resource checked this IRI and recorded its appendable namespace.
                 // Keep the opening '<' in the head and the closing '>' in the tail.
                 run = Some(IriRun {
@@ -219,14 +295,6 @@ struct IriRun<'a> {
     namespace: &'a str,
     s: Id,
     p: Id,
-}
-
-impl IriRun<'_> {
-    fn parse(&self, line: &[u8], dict: &mut Dict) -> Option<[Id; 3]> {
-        let local = line.strip_prefix(self.head)?.strip_suffix(self.tail)?;
-        let local = std::str::from_utf8(local).ok()?;
-        simple_name(local).then(|| [self.s, self.p, dict.intern_iri_parts(self.namespace, local)])
-    }
 }
 
 #[cfg(test)]
@@ -325,6 +393,10 @@ mod tests {
         TurtleChunks, TURTLE_SCANS,
     };
 
+    thread_local! {
+        pub(super) static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn line_groups_match_scanned_chunks_in_id_order() {
         let rows = [
@@ -344,8 +416,8 @@ mod tests {
                         // Cross several count blocks, including one with no newline.
                         format!("<urn:s> a \"{}\" .", "x".repeat(140_000))
                     } else if i == 8 {
-                        // Only this group needs the general parser.
-                        r#"<urn:s> <urn:p> "text"@en . # tail"#.to_owned()
+                        // This group needs the general parser even with a short header.
+                        r#"<urn:s> <urn:p> "text"@en ."#.to_owned()
                     } else if !header.is_empty() && i % 3 == 0 {
                         "x:s x:pred _:same .".to_owned()
                     } else {
@@ -378,6 +450,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn late_changes_to_line_structure_do_not_reparse_earlier_groups() {
+        // Keep the thread-local split counter on one worker while forcing
+        // multiple groups. The language tag sends each group to the full parser.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            // The LF before the tail is the last byte of a count block.
+            let rows = "<urn:s> <urn:p> \"language\"@en .\n".repeat(2048);
+            // Split long-string delimiters and a triple term opener across blocks.
+            let prefix = "<urn:t> <urn:p> ";
+            let padding = " ".repeat(65_535 - prefix.len());
+            let value = "a".repeat(65_532);
+            for tail in [
+                "\n",
+                " \t\r\n",
+                " \t",
+                "# note\n<urn:t> a <urn:o> .",
+                "\t # note",
+                "<urn:s> <urn:p> \"text\"@en . # tail\n<urn:t> a <urn:o> .",
+                "<urn:t> <urn:p>\r\n  <urn:o> .",
+                "<urn:t> a <urn:o> ; \t\n <urn:p> <urn:v> .\n",
+                ":s2 :p <<( :s :p # note.\n  :a\\~\\~\\~ )>> .",
+                &format!("{prefix}{padding}<<( :s :p # note.\r\n  :a\\~ )>> ."),
+                "  @prefix x: <urn:> .\nx:t x:p x:o .",
+                "\t@base <https://example.org/> .\n<t> a <o> .",
+                "PrEfIx x: <urn:>\nx:t x:p x:o .",
+                "BASE <https://example.org/>\n<t> a <o> .",
+                "<urn:t> a <urn:o> . @prefix x: <urn:> .\nx:t x:p x:o .",
+                "<urn:t> a <urn:o> . PREFIX x: <urn:> x:t x:p x:o .",
+                "pReFiX x: <urn:> x:t x:p x:o .",
+                "<urn:t> <urn:p> \"\"\"first .\n\\n\\nlast\"\"\" .",
+                "<urn:t> <urn:p> '''first .\n\\n\\nlast''' .",
+                &format!("{prefix}{padding}\"\"\"{value}\"\"\"@en ."),
+                &format!("{prefix}{padding}'''{value}'''@en ."),
+            ] {
+                let doc = format!("@prefix : <https://example.org/> .\n{rows}{tail}");
+                let mut serial = Dict::new();
+                IRI_SPLITS.set(0);
+                let expected = parse_turtle_chunk(doc.as_bytes(), &mut serial).unwrap();
+                let once = IRI_SPLITS.replace(0);
+                assert!(once > 0);
+                TURTLE_SCANS.set(0);
+                let (dict, actual) = parse_turtle_chunked(doc.as_bytes(), 8).unwrap();
+                assert_eq!(TURTLE_SCANS.get(), 1, "{tail:?}");
+                assert_eq!(IRI_SPLITS.get(), once, "{tail:?}");
+                assert_eq!(actual, expected, "{tail:?}");
+                assert_same_terms(&dict, &serial);
+            }
+        });
     }
 
     #[test]
@@ -485,6 +611,33 @@ mod tests {
     }
 
     #[test]
+    fn filename_objects_stop_reuse_until_the_next_run() {
+        let start = "<urn:album> <urn:photo> <https://example.org/images/";
+        for (first, next) in [
+            ("cover", "<urn:album> <urn:tag>"),
+            ("cover.jpg", "<urn:other> <urn:photo>"),
+        ] {
+            for count in [1, 2, 128] {
+                let mut body = format!("{start}{first}> .\n");
+                for i in 0..count {
+                    body.push_str(&format!("{start}12345678-1234-4321-8123-{i:012}.jpg> .\n"));
+                }
+                body.push_str(&format!(
+                    "{start}front> .\n{start}back> .\n\
+                     {next} <urn:x#one> .\n{next} <urn:x#two> .\n\
+                     {start}front> .\n{start}back> ."
+                ));
+                let chunks = TurtleChunks {
+                    directives: vec![],
+                    bodies: vec![(0, body.as_bytes())],
+                };
+                // Only `two` and the final `back` can reuse fields after the change of pair.
+                assert_eq!(compare(&chunks, true), 2 * (body.lines().count() - 2));
+            }
+        }
+    }
+
+    #[test]
     fn invalid_utf8_in_any_part_of_a_repeated_line_declines() {
         let row = "<urn:s> a <urn:test#name> .\n";
         let mut body = row.repeat(2).into_bytes();
@@ -533,6 +686,9 @@ mod tests {
     fn resource_namespaces_reuse_only_checked_boundaries() {
         let directives =
             b"PREFIX ex: <http://example.org/path/>\nPREFIX f: <urn:test#>\nPREFIX u: <urn:>\n";
+        // Keep even the first line above the directive replay threshold
+        // without interning extra terms in the split-count check.
+        let padding = " ".repeat(4 * directives.len());
         for (first, second, splits) in [
             ("ex:Name", "<http://example.org/path/Name>", 1),
             ("f:Name", "f:Name_1", 0),
@@ -549,7 +705,7 @@ mod tests {
             ("<urn:test#A>", "<urn:test#B.C>", 2),
             ("<urn:test#A>", "<urn:test#B/C>", 2),
         ] {
-            let body = format!("{first} a {second} .\n{second} a {first} .");
+            let body = format!("{first} a {second} .{padding}\n{second} a {first} .");
             let chunks = TurtleChunks {
                 directives: directives.to_vec(),
                 bodies: vec![(directives.len(), body.as_bytes())],
@@ -569,7 +725,7 @@ mod tests {
             ("<urn:test>", "<relative>"),
             ("port:80", "port:word"),
         ] {
-            let body = format!("{seed} a {seed} .\n{seed} a {tail} .");
+            let body = format!("{seed} a {seed} .{padding}\n{seed} a {tail} .");
             parse(header, body.lines().next().unwrap().as_bytes(), None).unwrap();
             let chunks = TurtleChunks {
                 directives: header.to_vec(),
@@ -611,28 +767,70 @@ mod tests {
         compare(&chunks, true);
     }
 
-    #[test]
-    fn row_reservation_counts_lines_even_with_long_terms_and_directives() {
-        let directives = b"@prefix : <urn:test:> .\n".repeat(256);
-        let body = format!(":s :p :{} .\n:s :p :o .", "z".repeat(256));
+    fn check_row_reservation(directives: Vec<u8>, term_len: usize) {
+        let body = format!(":s :p :{} .\n:s :p :o .", "z".repeat(term_len));
         let chunks = TurtleChunks {
             bodies: vec![(directives.len(), body.as_bytes())],
             directives,
         };
+        STARTED.set(false);
         let (_, rows) = chunks.parse(0).unwrap();
+        assert!(STARTED.get());
         assert_eq!(rows, [[1, 2, 3], [1, 2, 4]]);
         assert_eq!(rows.capacity(), rows.len());
     }
 
     #[test]
+    fn row_reservation_counts_lines_even_with_long_terms() {
+        check_row_reservation(b"@prefix : <urn:test:> .\n".to_vec(), 256);
+    }
+
+    #[test]
+    fn row_reservation_counts_lines_even_with_long_terms_and_directives() {
+        let directives = b"@prefix : <urn:test:> .\n".repeat(256);
+        let term_len = 4 * directives.len();
+        check_row_reservation(directives, term_len);
+    }
+
+    fn check_early_decline(directives: Vec<u8>, body: &str) {
+        let chunks = TurtleChunks {
+            bodies: vec![(directives.len(), body.as_bytes())],
+            directives,
+        };
+        STARTED.set(false);
+        compare(&chunks, false);
+        // The line planner supplies the count, unlike the statement scanner.
+        let lines = body.lines().count();
+        assert!(parse(&chunks.directives, body.as_bytes(), Some(lines)).is_none());
+        assert!(!STARTED.get(), "unnecessary directive replay");
+    }
+
+    #[test]
+    fn large_snapshots_go_straight_to_the_general_parser() {
+        let prefixes = b"@prefix : <urn:test:> .\n".repeat(256);
+        check_early_decline(prefixes, &":s :p :o .\n".repeat(8));
+        let bases = b"@base <https://example.org/> .\n".repeat(256);
+        check_early_decline(bases, &"<s> <p> <o> .\n".repeat(8));
+    }
+
+    #[test]
+    fn late_language_tags_and_escapes_skip_the_entire_attempt() {
+        let body = ":s :p :o .\n".repeat(1024);
+        for tail in [
+            r#":s :p "bonjour"@fr ."#,
+            r#":s :p "escaped\nline" ."#,
+            r":s :p :a\#b .",
+        ] {
+            check_early_decline(b"PREFIX : <urn:test:>\n".to_vec(), &format!("{body}{tail}"));
+        }
+    }
+
+    #[test]
     fn decline_restarts_the_whole_chunk_even_after_valid_rows() {
         for tail in [
-            ":s :p \"escaped\\nline\" .",
-            ":s :p \"bonjour\"@fr .",
             ":s :p 42 ; :q true .",
             ":s :p 'x' .",
             ":s :p :has.dot .",
-            ":s :p :a\\#b .",
             ":s :p \"\"\"two\nlines\"\"\" .",
             ":s :p :o, :o .",
             ":s :p :o . :t :p :o .",
@@ -649,13 +847,14 @@ mod tests {
             ":s :p :o",
         ] {
             let directives = b"PREFIX : <urn:test:>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n".to_vec();
-            let body = format!(":s :p :o .\n{tail}");
+            let body = format!("{}{tail}", ":s :p :o .\n".repeat(32));
             let chunks = TurtleChunks {
                 bodies: vec![(directives.len(), body.as_bytes())],
                 directives,
             };
             compare(&chunks, false);
         }
+        let body = b"<urn:s> <urn:p> <urn:o> .\n".repeat(8);
         for header in [
             "@base <https://example.org/> .\n",
             "@prefix invalid: <relative> .\n",
@@ -663,7 +862,7 @@ mod tests {
         ] {
             let chunks = TurtleChunks {
                 directives: header.as_bytes().to_vec(),
-                bodies: vec![(header.len(), b"<urn:s> <urn:p> <urn:o> .")],
+                bodies: vec![(header.len(), &body)],
             };
             compare(&chunks, false);
         }
