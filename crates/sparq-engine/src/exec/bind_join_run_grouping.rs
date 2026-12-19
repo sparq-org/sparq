@@ -761,6 +761,7 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 
 #[cfg(feature = "dp-planner")]
 thread_local! {
+    pub(super) static DP_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -870,6 +871,88 @@ fn dp_plain_select_only_reaches_indexed_joins_at_the_root() {
         3040,
         (0, 0),
     );
+}
+
+#[cfg(all(feature = "dp-planner", feature = "value-join"))]
+fn distinct_execution(graph: &Graph, q: &str, enabled: bool) -> (Vec<String>, usize, usize) {
+    take_observed();
+    DP_PLANS.take();
+    let prev = distinct_pushdown::set_enabled(enabled);
+    let result = crate::query(graph, q);
+    distinct_pushdown::set_enabled(prev);
+    (
+        query_bag(result.unwrap()),
+        take_observed().1,
+        DP_PLANS.take(),
+    )
+}
+
+#[cfg(all(feature = "dp-planner", feature = "value-join"))]
+#[test]
+fn distinct_hidden_restrictions_keep_the_ordinary_probe_count() {
+    use std::fmt::Write;
+    let mut data = String::from("@prefix : <urn:t:> . :west :selected true .");
+    for i in 0..512 {
+        writeln!(data, ":u{i} :id {i} .").unwrap();
+        if i < 128 {
+            let country = if i < 32 { "west" } else { "east" };
+            writeln!(data, ":u{i} :country :{country} .").unwrap();
+        }
+        if (96..352).contains(&i) {
+            writeln!(data, ":u{i} :age {i} .").unwrap();
+        }
+    }
+    // Neither restriction alone warrants binding :id. Their intersection does.
+    let raw = Graph::load_str(&data, "turtle").unwrap();
+    let compressed = Graph::load_str_compressed(&data, "turtle").unwrap();
+    for (graph, restriction) in [
+        (&compressed, "?u :age ?age"),
+        (&raw, "?u :age ?age"),
+        // Skew can also shrink a single arm on a compressed store.
+        (&compressed, "?country :selected true"),
+    ] {
+        for projection in ["?u ?id", "?id ?u"] {
+            let q = format!(
+                "PREFIX : <urn:t:> SELECT DISTINCT {projection} WHERE {{
+                    ?u :country ?country . {restriction} . ?u :id ?id .
+                }}"
+            );
+            let (expected, probes, _) = distinct_execution(graph, &q, false);
+            assert_eq!(expected.len(), 32);
+            assert_eq!(probes, 0);
+            let (actual, observed, _) = distinct_execution(graph, &q, true);
+            assert_eq!(actual, expected);
+            assert_eq!(observed, probes, "{q}");
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", feature = "value-join"))]
+#[test]
+fn distinct_fallback_plans_each_component_once() {
+    let graph = query_graph();
+    // A star declines on shape. The chain has only one restriction on
+    // ?key and declines on the estimated probe into :payload.
+    for (body, count) in [
+        ("?key ex:seed 0 ; ex:payload 62", 2),
+        ("?key ex:seed ?rank . ?other ex:seed ?rank", 64),
+    ] {
+        let q = format!(
+            "PREFIX ex: <http://ex/> SELECT DISTINCT ?key ?v WHERE {{
+                {body} . ?key ex:payload ?v .
+            }}"
+        );
+        let (expected, _, plans) = distinct_execution(&graph, &q, false);
+        assert_eq!(expected.len(), count);
+        assert_eq!(plans, 1);
+        let check = || {
+            let (actual, _, observed) = distinct_execution(&graph, &q, true);
+            assert_eq!(actual, expected);
+            assert_eq!(observed, plans, "{q}");
+        };
+        check();
+        crate::with_dp_planner_budget(1, check);
+    }
 }
 
 #[cfg(all(feature = "dp-planner", feature = "value-join"))]

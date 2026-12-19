@@ -185,10 +185,9 @@ struct PairPlan<'a> {
 }
 
 impl<'a> PairPlan<'a> {
-    // Compressed scans cannot batch repeated probes. A singleton seed
-    // makes the first probe cheap, but later joins can expand it. Also
-    // allow for two restrictions on the same key intersecting in far
-    // fewer rows than estimated, turning later scans into probes.
+    // A singleton seed makes the first probe cheap, but later joins can
+    // expand it. Intersecting filters on a hidden key can also turn a
+    // later scan into repeated probes.
     #[cfg(feature = "dp-planner")]
     fn risks_repeated_probes(&self, patterns: &[TriplePattern], plan: &[Prepared]) -> bool {
         // Repeated probes require at least two driver keys.
@@ -245,6 +244,11 @@ fn pairs(
     inner: &GraphPattern,
     variables: &[Variable],
 ) -> Result<Option<Vec<Row>>, String> {
+    // Compressed probes cannot share a borrowed range. Even a single
+    // restriction can yield far fewer keys than its estimate.
+    if graph.store().has_compressed_indexes() {
+        return Ok(None);
+    }
     let (x, y) = (&variables[0], &variables[1]);
     let mut patterns = Vec::new();
     let mut filters = Vec::new();
@@ -264,14 +268,17 @@ fn pairs(
         term_pattern_has_var(&p.subject, v) || term_pattern_has_var(&p.object, v)
     };
     let edge = patterns.iter().position(|p| binds(p, x) && binds(p, y));
+    // Count every restriction outside the projected edge, including
+    // patterns with a hidden subject or object. Their intersection can
+    // turn a planned scan into a separate probe for every surviving key.
+    let counts = [x, y].map(|v| patterns.iter().filter(|p| binds(p, v)).count());
+    if counts.iter().any(|&n| n > 1 + usize::from(edge.is_some())) {
+        return Ok(None);
+    }
     // For a single isolated pair, let the ordinary value join handle
     // the equality without planning separate membership sets.
     if let Some(i) = edge {
-        if patterns
-            .iter()
-            .enumerate()
-            .all(|(j, p)| i == j || !(binds(p, x) || binds(p, y)))
-        {
+        if counts == [1, 1] {
             let (pat, _, unsat) = prepare_pattern(graph, &patterns[i])?;
             if unsat || graph.store().estimate(&pat) <= 1 {
                 return Ok(None);
@@ -301,12 +308,13 @@ fn pairs(
             original.seed_rows = prepared[goo_seed(&prepared)].est;
         }
         original.add_component(graph, component, &prepared);
-        // Check the original component before disabling its ordinary DP plan.
+        // DP starts at three patterns. Leave enumeration and any budget
+        // fallback to the ordinary executor.
         #[cfg(feature = "dp-planner")]
-        if crate::dp::active().is_some_and(|cfg| {
-            original.risks_repeated_probes(component, &prepared)
-                && plan_bgp_dp(graph, &prepared, cfg, false).is_some()
-        }) {
+        if component.len() >= 3
+            && crate::dp::active().is_some()
+            && original.risks_repeated_probes(component, &prepared)
+        {
             return Ok(None);
         }
     }
@@ -460,6 +468,7 @@ fn restrict_edge(
             if !term_pattern_has_var(&edge.object, target)
                 || rest.iter().any(|p| {
                     term_pattern_has_var(&p.subject, target)
+                        || term_pattern_has_var(&p.object, target)
                         || term_pattern_has_var(&p.subject, hidden)
                 })
                 || !rest.iter().any(|p| {
@@ -512,25 +521,9 @@ fn restrict_edge(
     // range checks or row sorts. A disconnected equality cannot seed a
     // probe by term identity, so it comes last.
     arms.sort_by_key(|(arm, _, _, _, key)| (!vars.contains(key), arm.seed_rows));
-    let prefers_probe =
-        |sizes: [Option<usize>; 2], plan: &[Prepared], col: usize, key: &Variable| {
-            sizes.into_iter().flatten().any(|n| p.prefer_bind(n))
-                || (vars.contains(key)
-                    && sizes[col].is_some_and(|n| {
-                        plan.iter()
-                            .any(|q| q.var_pos(key).is_some() && q.prefer_bind(n))
-                    }))
-        };
-    // Many witnesses may collapse to just a few keys. Bound each endpoint
-    // by the arm output and every range that contributes that key.
-    let mut estimated = [None; 2];
-    for (candidate, _, plan, col, key) in &arms {
-        if prefers_probe(estimated, plan, *col, key) {
-            return Ok(None);
-        }
-        if !vars.contains(key) {
-            continue;
-        }
+    // At most one arm restricts each endpoint. Before building a second
+    // arm, check whether the first alone could drive an edge probe.
+    if let [(candidate, _, plan, _, key), _] = arms.as_slice() {
         let keys = plan
             .iter()
             .filter_map(|q| {
@@ -539,7 +532,9 @@ fn restrict_edge(
             })
             .fold(candidate.rows, f64::min)
             .ceil() as usize;
-        estimated[*col] = Some(estimated[*col].unwrap_or(keys).min(keys));
+        if p.prefer_bind(keys) {
+            return Ok(None);
+        }
     }
     // Rule out non-string ranges before materialising any arm. Never
     // scan a whole column just to qualify a potential indexed probe.
@@ -553,27 +548,21 @@ fn restrict_edge(
 
     let mut allowed: [Option<FxHashSet<Id>>; 2] = [None, None];
     let mut equality = None;
-    for (_, group, plan, col, key) in arms {
+    for (_, group, _, col, key) in arms {
         // Skew can make the actual set smaller than the estimate.
-        let sizes = allowed
-            .each_ref()
-            .map(|set| set.as_ref().map(|ids| ids.len()));
-        if vars.contains(key) && prefers_probe(sizes, &plan, col, key) {
+        if vars.contains(key) && allowed.iter().flatten().any(|ids| p.prefer_bind(ids.len())) {
             return Ok(None);
         }
         let b = arm_rows(graph, group)?;
         let Some(k) = b.col(key) else {
             return Ok(Some(Vec::new()));
         };
-        let mut ids: FxHashSet<Id> = b.rows.iter().map(|r| r[k]).collect();
+        let ids: FxHashSet<Id> = b.rows.iter().map(|r| r[k]).collect();
         if !vars.contains(key) {
             // Value equality cannot restrict the scan by ID until both
             // columns have passed the string check.
             equality = Some((col, ids));
             continue;
-        }
-        if let Some(previous) = &allowed[col] {
-            ids.retain(|id| previous.contains(id));
         }
         if ids.is_empty() {
             return Ok(Some(Vec::new()));
@@ -878,6 +867,13 @@ mod tests {
         compare_on(DATA, q, fires, budget)
     }
 
+    fn raw_and_compressed(data: &str, format: &str) -> [(Graph, bool); 2] {
+        [
+            (Graph::load_str(data, format).unwrap(), true),
+            (Graph::load_str_compressed(data, format).unwrap(), false),
+        ]
+    }
+
     fn compare_on(data: &str, q: &str, fires: bool, budget: QueryBudget) -> usize {
         let graph = Graph::load_str(data, "turtle").unwrap();
         compare_graph(&graph, q, fires, budget)
@@ -1010,12 +1006,15 @@ mod tests {
                 )
                 .unwrap();
             }
-            for load in [Graph::load_str, Graph::load_str_compressed] {
-                let graph = load(&data, "trig").unwrap();
+            for (graph, raw) in raw_and_compressed(&data, "trig") {
                 let (rows, scans) = compare_with_scans(&graph, q, false, QueryBudget::unlimited());
                 assert_eq!(rows, 2);
-                // One shared range check followed by the ordinary plan's four scans.
-                assert_eq!(scans.len(), 5, "first={first}: {scans:?}");
+                // Only raw indexes need the shared range check before fallback.
+                assert_eq!(
+                    scans.len(),
+                    4 + usize::from(raw),
+                    "first={first}: {scans:?}"
+                );
             }
         }
     }
@@ -1040,13 +1039,16 @@ mod tests {
                 )
                 .unwrap();
             }
-            for load in [Graph::load_str, Graph::load_str_compressed] {
-                let graph = load(&data, "turtle").unwrap();
+            for (graph, raw) in raw_and_compressed(&data, "turtle") {
                 let (rows, scans) =
-                    compare_with_scans(&graph, SITE_PAIRS, fires, QueryBudget::unlimited());
+                    compare_with_scans(&graph, SITE_PAIRS, raw && fires, QueryBudget::unlimited());
                 assert_eq!(rows, count);
                 // The range checks stop at the first non-string column.
-                assert_eq!(scans.len(), 4 + checks, "{x} < {y}: {scans:?}");
+                assert_eq!(
+                    scans.len(),
+                    4 + if raw { checks } else { 0 },
+                    "{x} < {y}: {scans:?}"
+                );
             }
         }
     }
@@ -1383,7 +1385,7 @@ mod tests {
         let graph = Graph::load_str(&data, "turtle").unwrap();
         // The full star exceeds both budgets. Its three-pattern user arm
         // has seven connected subsets and must still start with :kind.
-        let check = || check_probe(&graph, &q, "assigned", true, 4);
+        let check = || check_probe(&graph, &q, "assigned", false, 4);
         for limit in [6, 7] {
             crate::with_dp_planner_budget(limit, check);
         }
@@ -1586,12 +1588,11 @@ mod tests {
             (r#":org1 :name "C" ."#, false, 3),
         ] {
             data.push_str(extra);
-            for load in [Graph::load_str, Graph::load_str_compressed] {
-                let graph = load(&data, "turtle").unwrap();
+            for (graph, raw) in raw_and_compressed(&data, "turtle") {
                 // Both the different-predicate fallback and the eligible
                 // same-predicate split must preserve the membership probe.
                 check_probe(&graph, q, "member", false, 1);
-                check_probe(&graph, &same, "member", fires, names);
+                check_probe(&graph, &same, "member", raw && fires, names);
             }
         }
     }
@@ -1803,10 +1804,14 @@ mod tests {
             )
             .unwrap();
         }
-        let mut graph = Graph::load_str_compressed(&data, "turtle").unwrap();
+        let [(mut graph, _), (compressed, _)] = raw_and_compressed(&data, "turtle");
         let q = "SELECT DISTINCT ?x ?name WHERE {
             ?x :name ?name ; :memberOf ?team . ?zip :zipOf ?team .
         }";
+        assert_eq!(
+            compare_graph(&compressed, q, false, QueryBudget::unlimited()),
+            0
+        );
         // The object key is unique in the ZIP relation until the update.
         assert_eq!(compare_graph(&graph, q, true, QueryBudget::unlimited()), 0);
         crate::update_in_place(
@@ -1924,20 +1929,27 @@ mod tests {
 
     #[test]
     fn projected_edge_has_independent_witnesses() {
-        for (join, count) in [
-            ("?r :p ?who", 2),
-            ("?r :p ?v . ?v :name ?other FILTER(?other = ?name)", 3),
-            ("?r :p ?v . ?v :name ?other FILTER(?name = ?other)", 3),
+        for (join, count, fires) in [
+            ("?r :p ?who", 2, false),
+            ("?r :p ?v . ?v :name ?name", 3, true),
+            ("?r :p ?v . ?v :name ?other FILTER(?other = ?name)", 3, true),
+            ("?r :p ?v . ?v :name ?other FILTER(?name = ?other)", 3, true),
+            (
+                "?r :p ?v . ?v :name ?other . ?z :name ?name FILTER(?other = ?name)",
+                3,
+                false,
+            ),
             (
                 "?r :p ?v . ?v :name ?other FILTER(?name = ?other) FILTER(false)",
                 0,
+                false,
             ),
         ] {
             let q = format!(
                 "SELECT DISTINCT ?name ?who WHERE {{
                 ?l :type :one ; :p ?who . ?who :name ?name . ?r :type :two . {join} }}"
             );
-            assert_eq!(compare(&q, count != 0, QueryBudget::unlimited()), count);
+            assert_eq!(compare(&q, fires, QueryBudget::unlimited()), count);
         }
     }
 
@@ -1975,9 +1987,8 @@ mod tests {
         let q = "SELECT DISTINCT ?s ?v WHERE {
             ?s :name ?v ; :tag :on . ?r :name ?id FILTER(?id = ?v)
         }";
-        for load in [Graph::load_str, Graph::load_str_compressed] {
-            let mut graph = load(DATA, "turtle").unwrap();
-            assert_eq!(compare_graph(&graph, q, true, QueryBudget::unlimited()), 5);
+        for (mut graph, raw) in raw_and_compressed(DATA, "turtle") {
+            assert_eq!(compare_graph(&graph, q, raw, QueryBudget::unlimited()), 5);
             crate::update_in_place(
                 &mut graph,
                 "PREFIX : <urn:test:> INSERT DATA { :other :name 42 }",

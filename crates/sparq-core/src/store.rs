@@ -1213,6 +1213,14 @@ impl TripleStore {
         self.overlay.is_some()
     }
 
+    /// Whether any base permutation uses block compression. Checks only
+    /// the index metadata, without decoding a range.
+    pub fn has_compressed_indexes(&self) -> bool {
+        self.perms
+            .iter()
+            .any(|p| matches!(p, PermData::Compressed(_)))
+    }
+
     /// (sq-5lf) Strong-reference count of the `Arc`-shared base permutation
     /// indexes — i.e. how many stores currently SHARE this exact base storage. 1 for a
     /// freshly built / just-compacted store; bumps by one for each live
@@ -2612,6 +2620,8 @@ mod tests {
         }
         let raw = TripleStore::from_triples(triples.clone());
         let cmp = TripleStore::from_triples_compressed(triples);
+        assert!(!raw.has_compressed_indexes());
+        assert!(cmp.has_compressed_indexes());
         assert_eq!(raw.len(), cmp.len());
 
         let dump = |s: &Scan| {
@@ -2760,6 +2770,9 @@ mod tests {
         let lazy = TripleStore::open(&cmp_dir, None).unwrap(); // auto-detected compressed
         let mut eager = TripleStore::open(&cmp_dir, None).unwrap();
         eager.decompress_to_ram(); // load-time decompression mode
+        assert!(!raw.has_compressed_indexes());
+        assert!(lazy.has_compressed_indexes());
+        assert!(!eager.has_compressed_indexes());
         assert!(matches!(lazy.perms[Perm::Spo as usize], PermData::Compressed(_)), "compressed file not auto-detected");
         assert!(matches!(raw.perms[Perm::Spo as usize], PermData::Mapped(_)), "raw file must stay mmap'd");
         assert!(matches!(eager.perms[Perm::Spo as usize], PermData::Owned(_)), "decompress_to_ram must own the rows");

@@ -474,6 +474,8 @@ On open, small persisted dictionary, cache and permutation files use owned memor
 larger files remain mapped. This read choice leaves the stored format unchanged.
 
 A six-index build can open raw or compressed images written with `compact-index`.
+Use `g.store().has_compressed_indexes()` to check whether any base permutation
+currently uses block compression. It reads metadata without decoding any rows.
 For a nonempty compact base, `g.store().scan_perm` returns `None` for SOP, PSO
 and OPS, even on a fork with pending updates. Use `scan` for any matching order
 or check `scan_sorted`'s returned `perm` before relying on a particular sort order.

@@ -1190,8 +1190,10 @@ SPARQL Update `USING` identity behavior.
   is unavailable, a variable repeats within a triple or a pattern includes a quoted triple term.
   See the on/off differentials in `tests/distinct_pushdown.rs`.
 - With **`value-join`** enabled, an unordered, unsliced `SELECT DISTINCT` can also
-  avoid materialising hidden join witnesses. When a triple binds both projected variables,
-  independent groups constraining one endpoint act as membership tests. A single equality
+  avoid materialising hidden join witnesses. Two-column splits require uncompressed
+  indexes. When a triple binds both projected variables, each endpoint can have
+  one additional restriction, including a pattern with a hidden variable. Multiple
+  restrictions on one endpoint keep the ordinary plan. A single equality
   to a disconnected group can use this plan when both keys occur as objects of the
   same predicate and neither occurs as a subject. Before evaluating the groups,
   the executor checks that every object of that predicate is a plain string
@@ -1214,8 +1216,8 @@ SPARQL Update `USING` identity behavior.
   the greedy plan's estimated peak size. They also fall back if a split would
   replace an expected index probe with a full scan, change which end of
   the triple is bound, or remove a restriction on the keys feeding that probe.
-  The split groups keep the greedy join order even if a group alone fits
-  the dynamic planner's budget. For large potential products, the executor
+  Split groups keep the greedy join order. The ordinary executor alone invokes
+  the dynamic planner on fallback. For large potential products, the executor
   checks shared keys in the live indexes and falls back if more than one
   pattern in a group could multiply matches. It skips the uniqueness scan
   for predicted probes and for ranges large enough to favor probing from

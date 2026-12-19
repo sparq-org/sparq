@@ -435,6 +435,8 @@ pub(super) fn plan_bgp_dp(
     cfg: crate::dp::DpConfig,
     plain_select: bool,
 ) -> Option<(crate::dp::JoinTree, bool)> {
+    #[cfg(test)]
+    bind_join_run_grouping::DP_PLANS.with(|n| n.set(n.get() + 1));
     let n = prepared.len();
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
         return None;
