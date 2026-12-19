@@ -1262,9 +1262,9 @@ SPARQL Update `USING` identity behavior.
   RESULT is byte-identical to the feature-off path — `query`/`query_json`/etc. return the SAME answers
   whether it is on or off (proven by the on-vs-off equivalence suite `tests/differentials/semijoin_differential.rs`);
   only fewer rows are scanned. Its payoff on star/snowflake workloads is a measurable hypothesis for
-  the canonical perf host, not a baked-in number. When off, zero of this code compiles and the default
-  native + wasm builds are byte-identical (no new dependencies — sparq-core + rustc-hash are already
-  direct deps; no `unsafe`).
+  the canonical perf host. With the feature off, the binary join prefilter is absent. Native
+  DISTINCT scans also use the same exact membership structure for sorted anchor IDs,
+  independently of this feature.
 - **Yannakakis full-semijoin prepass** is the non-default `yannakakis` cargo feature (survey §A4, bead
   `sq-5zf8i`; arxiv 2504.03279 + research/optimization-techniques.md §1.1/§2(a2)) — the complementary
   bottom-up reducer to `semijoin-bitmap` (which it IMPLIES, reusing the same exact `KeyFilter`). Where
