@@ -24,7 +24,7 @@
 //! query's program and key (`prepare_s`) is outside the holder region, and
 //! the row bucket is the smallest one in `CIRCUIT_ROWS` the query fits.
 //!
-//! The answer envelope has no graph result, so [`Circuit`] refuses CONSTRUCT.
+//! The [`Circuit`] adapter refuses CONSTRUCT. The masked method supports it.
 //! For a CONSTRUCT query the circuit row instead uses the native method API
 //! (`sparq_zk_query::method::Compiler::prove` and `verify` over the same
 //! credential, bounds, key and hidden mode) and is marked `"api": "native"`;

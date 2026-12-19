@@ -1,7 +1,7 @@
 //! SHACL property paths: the parsed form, evaluation by direct graph walks, and
 //! serialisation back to a Turtle path expression for validation reports.
 
-use crate::view::{dedup, dedup_ids, GraphView, RDF_FIRST};
+use crate::view::{dedup, dedup_ids, GraphView, PredicateRanges, RDF_FIRST};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparq_core::dict::Id;
@@ -234,22 +234,16 @@ pub(crate) enum PathIds {
 impl PathIds {
     /// The value-node ids reachable from `start` along this path (a set, in
     /// discovery order) — the id twin of [`Path::values`].
-    pub(crate) fn values_ids(&self, g: &GraphView, start: Id) -> Vec<Id> {
+    pub(crate) fn values_ids(&self, g: &mut PredicateRanges, start: Id) -> Vec<Id> {
         self.step_ids(g, start, true)
     }
 
     /// One application of the path from `node` — the id twin of [`Path::step`].
-    fn step_ids(&self, g: &GraphView, node: Id, forward: bool) -> Vec<Id> {
+    fn step_ids(&self, g: &mut PredicateRanges, node: Id, forward: bool) -> Vec<Id> {
         match self {
             PathIds::Predicate(p) => match p {
                 None => Vec::new(),
-                Some(p) => {
-                    if forward {
-                        g.objects_ids(node, *p)
-                    } else {
-                        g.subjects_ids(*p, node)
-                    }
-                }
+                Some(p) => g.neighbors(node, *p, forward).collect(),
             },
             PathIds::Inverse(inner) => inner.step_ids(g, node, !forward),
             PathIds::Sequence(parts) => {
@@ -280,7 +274,13 @@ impl PathIds {
 }
 
 /// Breadth-first reachability closure over ids — the id twin of [`closure`].
-fn closure_ids(g: &GraphView, start: Id, inner: &PathIds, forward: bool, reflexive: bool) -> Vec<Id> {
+fn closure_ids(
+    g: &mut PredicateRanges,
+    start: Id,
+    inner: &PathIds,
+    forward: bool,
+    reflexive: bool,
+) -> Vec<Id> {
     let mut seen: FxHashSet<Id> = FxHashSet::default();
     let mut out: Vec<Id> = Vec::new();
     let mut queue: Vec<Id> = vec![start];
@@ -821,7 +821,7 @@ mod tests {
                 let by_terms = path.values(&view, &start_term);
                 let start_id = view.id_of(&start_term).expect("start interned");
                 let by_ids: Vec<Term> = compiled
-                    .values_ids(&view, start_id)
+                    .values_ids(&mut PredicateRanges::new(&g, 0), start_id)
                     .into_iter()
                     .map(|id| view.term_of(id))
                     .collect();
