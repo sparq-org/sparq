@@ -216,9 +216,15 @@ mod fact_set {
 
     // Reference and value arrays hash identically. A miss can pass this
     // digest straight to the owned row without hashing its terms again.
-    struct ProjectedFact<'a> {
-        row: [&'a Term; 3],
-        hash: u64,
+    type ProjectedFact<'a> = HashedFact<[&'a Term; 3]>;
+
+    impl<'a> ProjectedFact<'a> {
+        pub(super) fn projected(row: [&'a Term; 3]) -> Self {
+            Self {
+                hash: digest(&row),
+                row,
+            }
+        }
     }
 
     impl Terms for ProjectedFact<'_> {
@@ -307,6 +313,40 @@ mod fact_set {
         }
     }
 
+    impl<R: Eq + Clone> FactSet<R> {
+        // A duplicate already in the store was filtered before queueing.
+        // A duplicate from this round reached insertion, which can grow a
+        // full table and change scan order even when no row is added.
+        fn duplicate<Q: ?Sized + Hash + Eq>(
+            &mut self,
+            key: &Q,
+            queued: impl FnOnce(&HashedFact<R>) -> bool,
+        ) -> bool
+        where
+            HashedFact<R>: std::borrow::Borrow<Q>,
+        {
+            let Some(existing) = self.0.get(key) else {
+                return false;
+            };
+            if self.len() == self.capacity() && queued(existing) {
+                self.insert(existing.clone());
+            }
+            true
+        }
+    }
+
+    impl<'a> FactSet<[&'a Term; 3]> {
+        pub(super) fn project(&mut self, row: [&'a Term; 3], next: &mut Self) {
+            let fact = HashedFact::projected(row);
+            if self.len() == self.capacity() && self.duplicate(&fact, |f| next.0.contains(f)) {
+                return;
+            }
+            if self.insert(fact.clone()) {
+                next.insert(fact);
+            }
+        }
+    }
+
     impl FactSet {
         pub(super) fn insert_projection(
             &mut self,
@@ -314,25 +354,18 @@ mod fact_set {
             probe: bool,
             next: &super::RoundDelta,
         ) -> Option<HashedFact> {
-            let hash = digest(&row);
-            let full = self.len() == self.capacity();
-            if full || probe {
+            let key = ProjectedFact::projected(row);
+            if self.len() == self.capacity() || probe {
                 #[cfg(test)]
                 super::tests::STREAM_PROBES.set(super::tests::STREAM_PROBES.get() + 1);
-                let key = ProjectedFact { row, hash };
-                if let Some(existing) = self.0.get(&key as &dyn Terms) {
-                    // Earlier rounds' duplicates are filtered before insertion.
-                    // Same-round duplicates can trigger growth and reorder scans.
-                    if full && next.contains(existing.row()) {
-                        self.insert(existing.clone());
-                    }
+                if self.duplicate(&key as &dyn Terms, |f| next.contains(f.row())) {
                     return None;
                 }
             }
             #[cfg(test)]
             super::tests::STREAM_COPIES.set(super::tests::STREAM_COPIES.get() + 1);
             let fact = HashedFact {
-                hash,
+                hash: key.hash,
                 row: SharedFact::new(own_projection(row)),
             };
             self.insert(fact.clone()).then_some(fact)
@@ -1595,9 +1628,92 @@ fn materialize_n3<K: KeyMode>(
         bounded::ClosureRounds::forward(truncated).round(unique.len(), truncated)?;
         return intern_rows::<K>(dict, unique.iter().copied(), || atomic, &[]);
     }
+    if !K::COLLECT && mode == StepMode::None {
+        if let Some(pred) = transitive_predicate(&parsed, truncated) {
+            let all = borrowed_paths(&parsed.facts, pred, truncated)?;
+            return intern_atomic(dict, all.iter().copied());
+        }
+    }
     let (facts, steps, _) =
         run_closure(parsed, None, None, truncated, mode, cycles, None)?.top_level();
     intern_closure::<K>(dict, &facts, &steps)
+}
+
+/// A single stored transitive relation can only project existing terms.
+/// Keep proof tracking, virtual relations and metered joins on the scheduler.
+fn transitive_predicate<'a>(parsed: &'a parser::Parsed, run: &Truncation) -> Option<&'a Term> {
+    let [rule] = parsed.rules.as_slice() else {
+        return None;
+    };
+    let chain = Composition::detect(rule)?;
+    (chain.predicates == [chain.output; 2]
+        && parsed.backward_rules.is_empty()
+        && matches!(relation(chain.output), Relation::Stored)
+        && premise_universals(&rule.premise).is_none()
+        && bounded::JoinWork::forward(run).is_unbounded()
+        && parsed.facts.iter().flatten().all(is_atomic))
+    .then_some(chain.output)
+}
+
+/// For a terminal ID result the parsed document outlives every path. Keep
+/// references to its endpoints in both sets, avoiding owned intermediate
+/// triples and predicate postings for the derived paths.
+fn borrowed_paths<'a>(
+    facts: &'a [[Term; 3]],
+    pred: &'a Term,
+    run: &Truncation,
+) -> Result<FactSet<[&'a Term; 3]>, String> {
+    let mut all = FactSet::default();
+    let mut incoming = HashMap::<_, Vec<_>>::new();
+    for row in facts {
+        // Replay duplicate assertions too. Only successful insertions
+        // appear in the original reverse index, in source order.
+        if all.insert(HashedFact::projected(row.each_ref())) && &row[1] == pred {
+            incoming.entry(&row[2]).or_default().push(&row[0]);
+        }
+    }
+    // The generator adjacency and the initial seeds follow global scan
+    // order. Snapshot the latter before inserting any conclusions.
+    let mut outgoing = HashMap::<_, Vec<_>>::new();
+    let mut initial = Vec::new();
+    for &row in all.iter().filter(|row| row[1] == pred) {
+        outgoing.entry(row[0]).or_default().push(row[2]);
+        initial.push(row);
+    }
+    let mut allowance = bounded::ClosureRounds::forward(run);
+    let mut delta = FactSet::default();
+    loop {
+        allowance.round(all.len(), run)?;
+        let mut next = FactSet::default();
+        for &[s, _, o] in initial.iter().chain(delta.iter()) {
+            if let Some(ends) = outgoing.get(o) {
+                for &end in ends {
+                    all.project([s, pred, end], &mut next);
+                }
+            }
+            // Only the initial seeds are generators. As in TransState,
+            // visit their reverse matches after their forward matches.
+            if delta.is_empty() {
+                if let Some(starts) = incoming.get(s) {
+                    for &start in starts {
+                        all.project([start, pred, o], &mut next);
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            // The scheduler charges a final debug check after a delta round.
+            if cfg!(debug_assertions) && !delta.is_empty() {
+                allowance.round(all.len(), run)?;
+            }
+            return Ok(all);
+        }
+        if delta.is_empty() {
+            initial = Vec::new();
+            incoming = HashMap::new();
+        }
+        delta = next;
+    }
 }
 
 /// As [`reason_n3`], but also return the derivation (a [`ProofStep`] for each NEWLY-derived
@@ -3752,6 +3868,17 @@ fn intern_closure<K: KeyMode>(
     intern_rows::<K>(dict, facts.iter(), || facts.all_atomic(), steps)
 }
 
+fn intern_atomic<'a>(
+    dict: &mut Dict,
+    rows: impl ExactSizeIterator<Item = [&'a Term; 3]>,
+) -> Result<N3ProofRun, String> {
+    Ok(N3ProofRun {
+        closure: intern_staged(dict, rows.map(|r| r.map(StagedTerm::borrow)), 0)?,
+        closure_keys: Vec::new(),
+        steps: Vec::new(),
+    })
+}
+
 fn intern_rows<'a, K: KeyMode>(
     dict: &mut Dict,
     rows: impl ExactSizeIterator<Item = &'a [Term; 3]> + Clone,
@@ -3761,11 +3888,7 @@ fn intern_rows<'a, K: KeyMode>(
     // Proof premises can contain lists even when the facts are all atomic.
     let can_stage = !K::COLLECT && steps.is_empty();
     if can_stage && all_atomic() {
-        return Ok(N3ProofRun {
-            closure: intern_staged(dict, rows.map(|r| r.each_ref().map(StagedTerm::borrow)), 0)?,
-            closure_keys: Vec::new(),
-            steps: Vec::new(),
-        });
+        return intern_atomic(dict, rows.map(|r| r.each_ref()));
     }
     // First-class list values have no dictionary representation — expand them
     // into rdf:first/rest blank-node chains (one chain per list VALUE, shared
@@ -11605,6 +11728,132 @@ mod tests {
         }
     }
 
+    const PATH_RULE: &str = "{ ?x :p ?y . ?y :p ?z } => { ?x :p ?z } .";
+
+    // A finite join allowance forces the regular queued evaluator. Compare
+    // IDs and their terms, since both allocation and scan order are observable.
+    fn check_paths(src: &str, limits: ClosureLimits, borrowed: bool) {
+        let run = |dict: &mut Dict, limits| {
+            dict.intern_iri("urn:b");
+            dict.intern_blank("x");
+            reason_n3_with_limits(dict, src, NegationCycles::Reject, limits)
+        };
+        let mut actual = Dict::new();
+        let mut expected = Dict::new();
+        let before = INDEX_BUILDS.get();
+        let ids = run(&mut actual, limits);
+        assert_eq!(INDEX_BUILDS.get() == before, borrowed, "{src}");
+        let before = INDEX_BUILDS.get();
+        let reference = run(
+            &mut expected,
+            ClosureLimits {
+                max_total_join_rows: 1_000_000,
+                ..limits
+            },
+        );
+        assert!(INDEX_BUILDS.get() > before, "{src}");
+        assert_eq!(ids, reference, "{src}");
+        assert_eq!(actual.len(), expected.len());
+        match ids {
+            Ok(rows) => {
+                for id in rows.into_iter().flatten() {
+                    assert_eq!(actual.term(id), expected.term(id), "{src}");
+                }
+            }
+            Err(e) if !borrowed => assert_eq!(e, "non-ground term in closure"),
+            Err(e) => {
+                assert_ne!(limits, ClosureLimits::default(), "{e}");
+                assert_eq!(actual.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_paths_preserve_order_across_growth_and_duplicate_paths() {
+        for rule in [PATH_RULE, "{ ?y :p ?z . ?x :p ?y } => { ?x :p ?z } ."] {
+            for facts in [
+                "",
+                ":a :p :a, :a, :b . :b :p :a, :b .",
+                ":a :p :b . :b :p :c . :c :p :d . :d :p :a .",
+                "_:x :p :b, :c . :b :p :d . :c :p :d . :d :p 1, 'x'@en .",
+                ":a :p :b, :b, :c . :b :p :d, :e . :c :p :d, :f . :d :p :e .",
+            ] {
+                let mut src = format!("@prefix : <urn:> . {facts} {rule}");
+                for i in 0..16 {
+                    check_paths(&src, ClosureLimits::default(), true);
+                    src.push_str(&format!(" :s :tag :n{i}, :n{i} ."));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_paths_respect_closing_round_and_fact_limits() {
+        let duplicates = format!("@prefix : <urn:> . :a :p :a, :a . {PATH_RULE}");
+        check_paths(
+            &duplicates,
+            ClosureLimits {
+                max_rounds: 1,
+                max_facts: 1,
+                ..ClosureLimits::default()
+            },
+            true,
+        );
+        let src = format!("@prefix : <urn:> . :a :p :b . :b :p :c . :c :p :d . {PATH_RULE}");
+        for max_rounds in 0..=5 {
+            for max_facts in 2..=6 {
+                let limits = ClosureLimits {
+                    max_rounds,
+                    max_facts,
+                    ..ClosureLimits::default()
+                };
+                check_paths(&src, limits, true);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        check_paths(
+            &src,
+            ClosureLimits {
+                deadline: Some(std::time::Instant::now()),
+                ..ClosureLimits::default()
+            },
+            true,
+        );
+    }
+
+    #[test]
+    fn borrowed_paths_decline_other_readers_and_non_stored_joins() {
+        let facts = "@prefix : <urn:> . :a :p :b . :b :p :c .";
+        let src = format!("{facts} {PATH_RULE}");
+        check_paths(&src, ClosureLimits::default(), true);
+        for extra in [
+            ":c :p (:d) .",
+            ":c :p << :a :p :b >> .",
+            ":c :p { :a :p :b } .",
+            "{ ?x :p ?y } => { ?x :q ?y } .",
+            "{ ?x :q ?y } <= { ?x :p ?y } .",
+        ] {
+            check_paths(&format!("{src} {extra}"), ClosureLimits::default(), false);
+        }
+        for rule in [
+            "{ ?x :p ?y . ?y :q ?z } => { ?x :p ?z } .",
+            "{ ?x :p ?y . ?y :p ?x } => { ?x :p ?x } .",
+            "{ @forAll :mid . ?x :p :mid . :mid :p ?z } => { ?x :p ?z } .",
+            "{ ?x :p ?y . ?y :p ?z } => { ?x :q ?z } .",
+        ] {
+            check_paths(&format!("{facts} {rule}"), ClosureLimits::default(), false);
+        }
+        let virtual_rel = src.replace(":p ", "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ");
+        check_paths(&virtual_rel, ClosureLimits::default(), false);
+        let before = INDEX_BUILDS.get();
+        let proof = reason_n3_proof_run(&mut Dict::new(), &src).unwrap();
+        assert_eq!(proof.steps.len(), 1);
+        assert_eq!(proof.closure_keys.len(), proof.closure.len());
+        let plain = reason_n3_proof(&mut Dict::new(), &src).unwrap();
+        assert_eq!(plain, (proof.closure, proof.steps));
+        assert_eq!(INDEX_BUILDS.get() - before, 2);
+    }
+
     #[test]
     fn streamed_transitivity_matches_queued_scans_and_predicate_order() {
         let run = |src: &str, limits| {
@@ -11661,7 +11910,7 @@ mod tests {
 
     #[test]
     fn streamed_transitivity_borrows_shared_paths_only_without_other_readers() {
-        let mut src = String::from("@prefix : <urn:> . { ?x :p ?y . ?y :p ?z } => { ?x :p ?z } .");
+        let mut src = format!("@prefix : <urn:> . {PATH_RULE}");
         for i in 0..30 {
             src.push_str(&format!(" :a :p :b{i} . :b{i} :p :c ."));
         }
@@ -11669,6 +11918,10 @@ mod tests {
         let copies = STREAM_COPIES.get();
         let probes = STREAM_PROBES.get();
         assert_eq!(reason_n3(&mut Dict::new(), &src).unwrap().len(), 61);
+        assert_eq!(STREAM_COPIES.get(), copies);
+        // An unrelated list keeps the closure on the owned streaming path.
+        let mixed = format!("{src} :a :meta () .");
+        assert_eq!(reason_n3(&mut Dict::new(), &mixed).unwrap().len(), 62);
         assert_eq!(STREAMED_ROWS.get() - streamed, 1);
         assert!(STREAM_COPIES.get() - copies <= 2);
         assert!((58..=60).contains(&(STREAM_PROBES.get() - probes)));
