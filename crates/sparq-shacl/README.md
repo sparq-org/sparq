@@ -9,7 +9,7 @@
 
 Opt-in **SHACL Core + SHACL-SPARQL** validation over [`sparq_core::Graph`]s.
 Core checks use dictionary IDs. For multiple IRI targets, `sh:sparql` can use indexes for
-outgoing projections and `EXISTS` or `NOT EXISTS` filters with an optional test on the neighbor.
+outgoing projections and `EXISTS` or `NOT EXISTS` filters over one or two connected edges.
 Only calls to `sparq-engine` count toward `sparql_constraint_executions()`. Reports include
 `conforms` and result details via `to_turtle()`, `to_ntriples()`, `to_json()` and `to_text()`.
 

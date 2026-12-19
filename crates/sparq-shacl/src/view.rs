@@ -8,7 +8,7 @@
 use oxrdf::{NamedNode, Term};
 use rustc_hash::FxHashMap;
 use sparq_core::dict::Id;
-use sparq_core::store::Perm;
+use sparq_core::store::{Pattern, Perm};
 use sparq_core::Graph;
 use std::borrow::Cow;
 
@@ -107,6 +107,17 @@ impl<'g> GraphView<'g> {
     /// Subject ids of `(?, p, o)` — id twin of [`Self::subjects`], same row order.
     pub(crate) fn subject_ids(&self, p: Id, o: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
         last_column(point_rows(self.g, o, p, false))
+    }
+
+    /// Stop at the first live batch even for compressed or updated graphs.
+    // Keep the batch visitor out of the small membership checks for fixed objects.
+    #[inline(never)]
+    pub(crate) fn has_neighbor(&self, node: Id, predicate: Id, forward: bool) -> bool {
+        let pattern = point_pattern(node, predicate, forward);
+        self.g
+            .store()
+            .scan_batches(&pattern, None, |_| std::ops::ControlFlow::Break(()))
+            .is_break()
     }
 
     /// True iff the fully-ground triple is present.
@@ -408,15 +419,20 @@ impl<'g> PredicateRanges<'g> {
     }
 }
 
-// In a point scan both bound positions lead the chosen permutation.
-// The remaining column has the same order as in the predicate cursor.
-fn point_rows(data: &Graph, node: Id, predicate: Id, forward: bool) -> Cow<'_, [[Id; 3]]> {
-    let pattern = if forward {
+fn point_pattern(node: Id, predicate: Id, forward: bool) -> Pattern {
+    if forward {
         [Some(node), Some(predicate), None]
     } else {
         [None, Some(predicate), Some(node)]
-    };
-    data.store().scan(&pattern).rows
+    }
+}
+
+// In a point scan both bound positions lead the chosen permutation.
+// The remaining column has the same order as in the predicate cursor.
+fn point_rows(data: &Graph, node: Id, predicate: Id, forward: bool) -> Cow<'_, [[Id; 3]]> {
+    data.store()
+        .scan(&point_pattern(node, predicate, forward))
+        .rows
 }
 
 fn last_column(rows: Cow<'_, [[Id; 3]]>) -> impl ExactSizeIterator<Item = Id> + '_ {
@@ -534,9 +550,12 @@ mod tests {
             .collect();
         let mut data = Graph::load_str(&triples, "turtle").unwrap();
         let compressed = data.fork().into_compressed();
+        // n2 remains an object but loses its last outgoing edge.
         data.apply_delta_nquads(
             "<urn:n1> <urn:p> <urn:added> .",
-            "<urn:n1> <urn:p> <urn:hub> .",
+            "<urn:n1> <urn:p> <urn:hub> .
+             <urn:n2> <urn:p> <urn:hub> .
+             <urn:n2> <urn:p> <urn:n2> .",
         )
         .unwrap();
         for graph in [&data, &compressed] {
@@ -562,6 +581,7 @@ mod tests {
                         };
                         let expected: Vec<_> =
                             terms.iter().map(|t| view.id_of(t).unwrap()).collect();
+                        assert_eq!(view.has_neighbor(*id, p, forward), !expected.is_empty());
                         for _ in 0..2 {
                             let actual = ranges.neighbors(*id, p, forward);
                             assert_eq!(actual.len(), expected.len());

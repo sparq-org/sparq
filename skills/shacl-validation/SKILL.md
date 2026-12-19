@@ -387,9 +387,10 @@ or `FILTER NOT EXISTS`. Each qualifying row keeps its own result mapping,
 including messages, paths and failures, even when the object is hidden.
 To check the focus once, put the edge inside the filter, as in
 `SELECT $this WHERE { FILTER NOT EXISTS { $this <p> ?v . ?v <q> <constant> } }`.
-This works with either polarity, in either direction, with or without the
-second triple. The other endpoint must be a distinct variable. Both plans
-apply to the default graph without a dataset clause.
+Here the focus edge can point either way. In both forms of `EXISTS` the
+optional second edge can also be `?v <q> ?w` or `?w <q> ?v` with a fresh
+local variable. Multiple witnesses count once per filter evaluation.
+Both plans require distinct endpoints, fixed predicates and no dataset clause.
 
 Other eligible queries use a multi-row `VALUES ?this` table and group solutions
 by focus. The validator uses individual queries for unbatchable cases such as

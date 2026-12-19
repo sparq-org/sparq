@@ -4404,6 +4404,15 @@ mod tests {
                 4,
                 7,
             ),
+            (
+                class,
+                "$this",
+                "$this ex:p ?v FILTER NOT EXISTS { ?v ex:q ?kind }",
+                "",
+                1,
+                1,
+                4,
+            ),
             (class, "?value", "$this ex:q ?value", "", 0, 0, 0),
             (class, "?value", "$this ex:p ?value", second, 16, 9, 16),
             (class, "?failure", "$this ex:flag ?failure", "", 2, 4, 4),
@@ -4490,6 +4499,7 @@ mod tests {
         let data = ttl(r#"ex:a ex:p ex:y, ex:x, ex:z ; ex:b true, false .
                ex:b ex:p ex:x ; ex:b "value"@fr . ex:c ex:p ex:z .
                ex:x ex:q ex:yes . ex:y ex:q ex:yes . ex:z ex:q ex:no .
+               ex:x ex:tag 1, 2 . ex:y ex:tag 2 .
                ex:outside ex:p ex:y . ex:a ex:link ex:a ; ex:term _:n, 3, "3" .
                _:n ex:p ex:y . ex:b ex:link _:n ."#);
         for (select, indexed, count) in [
@@ -4531,6 +4541,33 @@ mod tests {
             ),
             (
                 "SELECT $this WHERE { $this ex:p ?v FILTER EXISTS { ?v ex:q ex:yes . ?v ex:q ex:no } }",
+                false,
+                0,
+            ),
+            // A second edge can have many witnesses. Only EXISTS suppresses them.
+            ("SELECT $this WHERE { $this ex:p ?v . ?v ex:tag ?n }", false, 5),
+            (
+                "SELECT $this WHERE { $this ex:p ?v FILTER EXISTS { ?v ex:tag ?n } }",
+                true,
+                3,
+            ),
+            (
+                "SELECT ?value WHERE { $this ex:p ?value FILTER NOT EXISTS { ?value ex:tag ?n } }",
+                true,
+                2,
+            ),
+            (
+                "SELECT ?value WHERE { $this ex:p ?value FILTER EXISTS { ?s ex:p ?value } }",
+                true,
+                5,
+            ),
+            (
+                "SELECT ?value WHERE { $this ex:p ?value FILTER EXISTS { ?value ex:p $this } }",
+                false,
+                0,
+            ),
+            (
+                "SELECT $this WHERE { $this ex:p ?v FILTER EXISTS { ?v ex:tag ?v } }",
                 false,
                 0,
             ),
@@ -4641,6 +4678,10 @@ mod tests {
         for (pattern, expected) in [
             (". ?value <urn:q> <urn:yes>", ["<urn:b>", "<urn:c>"]),
             (
+                "FILTER EXISTS { ?value <urn:q> ?w }",
+                ["<urn:a>", "<urn:b>"],
+            ),
+            (
                 "FILTER EXISTS { ?value <urn:q> <urn:yes> }",
                 ["<urn:a>", "<urn:b>"],
             ),
@@ -4735,7 +4776,20 @@ mod tests {
         check(explicit, "", "$this", incoming, 3, 0);
         check(class, nested, "$this", outgoing, 1, 1);
         check("sh:targetObjectsOf ex:mixed", "", "$this", outgoing, 1, 1);
+        let chain = "FILTER EXISTS { $this ex:p ?v . ?v ex:p ?w }";
+        check(class, nested, "$this", chain, 2, 1);
+        check(class, "", "$this ?w", chain, 2, 1);
+        check("sh:targetObjectsOf ex:mixed", "", "$this", chain, 1, 1);
         for (pattern, count, calls) in [
+            ("$this ex:p ?v . ?v ex:p ?w", 2, 0),
+            ("?v ex:q ?w . $this ex:p ?v", 1, 0),
+            ("$this ex:p ?v . ?w ex:p ?v", 2, 0),
+            ("?v ex:p $this . ?v ex:q ?w", 1, 0),
+            ("?w ex:p ?v . ?v ex:p $this", 1, 0),
+            ("?v ex:absent ?w . $this ex:p ?v", 0, 0),
+            ("$this ex:p ?v . ?v ex:p $this", 1, 1),
+            ("$this ex:p ?v . ?v ex:p ?v", 2, 1),
+            ("$this ex:p ?v . ?w ex:p ?other", 2, 1),
             ("?v ex:p $this . ?v ex:q ex:yes", 1, 0),
             ("?v ex:q ex:yes . $this ex:p ?v", 1, 0),
             ("$this ex:p ?v . ?v ex:missing ex:yes", 0, 0),
@@ -4767,7 +4821,6 @@ mod tests {
             ("$this ex:p $this", 1),
             ("$this ?p ?v", 3),
             ("$this ex:p ex:x", 1),
-            ("$this ex:p ?v . ?v ex:p ?w", 2),
             ("$this ex:p ?v FILTER(isIRI(?v))", 2),
         ] {
             let body = format!("FILTER EXISTS {{ {pattern} }}");

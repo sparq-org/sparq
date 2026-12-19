@@ -126,9 +126,10 @@ pub(crate) struct BatchedSparqlResult {
     pub(crate) failures: usize,
 }
 
-/// The fixed second edge is a test, never a source of additional rows.
+/// The second edge is a test, never a source of additional rows.
 enum Membership {
     Any,
+    HasEdge { predicate: Id, forward: bool },
     Triple(Id, Id),
     Subjects(FxHashSet<Id>),
 }
@@ -139,11 +140,23 @@ impl Membership {
         edge: Option<Id>,
         neighbor: &Variable,
         test: Option<&TriplePattern>,
+        in_exists: bool,
         foci: usize,
     ) -> Option<Self> {
         let Some(test) = test else {
             return Some(Self::Any);
         };
+        // Only EXISTS discards the multiplicity of a free endpoint.
+        // Its free variable must differ from the focus and the neighbor.
+        if let Some((local, p, forward)) = edge_from(test, neighbor) {
+            if !in_exists || local.as_str() == "this" {
+                return None;
+            }
+            return Some(match data.id_of(&p.clone().into()) {
+                Some(predicate) => Self::HasEdge { predicate, forward },
+                None => Self::Subjects(FxHashSet::default()),
+            });
+        }
         let (TermPattern::Variable(v), NamedNodePattern::NamedNode(p), TermPattern::NamedNode(o)) =
             (&test.subject, &test.predicate, &test.object)
         else {
@@ -175,11 +188,14 @@ impl Membership {
         ))
     }
 
-    fn matches(&self, data: &Graph, subject: Id) -> bool {
+    fn matches(&self, data: &Graph, node: Id) -> bool {
         match self {
             Self::Any => true,
-            Self::Triple(p, o) => data.store().contains([subject, *p, *o]),
-            Self::Subjects(ids) => ids.contains(&subject),
+            Self::HasEdge { predicate, forward } => {
+                GraphView::new(data).has_neighbor(node, *predicate, *forward)
+            }
+            Self::Triple(p, o) => data.store().contains([node, *p, *o]),
+            Self::Subjects(ids) => ids.contains(&node),
         }
     }
 
@@ -265,11 +281,13 @@ fn exists_filter(expr: &Expression) -> Option<(&[TriplePattern], bool)> {
     Some((patterns, negated))
 }
 
-/// The membership triple may occur on either side of the variable edge.
+/// Either triple can come first. Only the focus edge may mention $this.
 fn edge_with_test(patterns: &[TriplePattern]) -> Option<(&TriplePattern, Option<&TriplePattern>)> {
+    let is_focus =
+        |term: &TermPattern| matches!(term, TermPattern::Variable(v) if v.as_str() == "this");
     match patterns {
         [edge] => Some((edge, None)),
-        [test, edge] if matches!(test.object, TermPattern::NamedNode(_)) => {
+        [test, edge] if !is_focus(&test.subject) && !is_focus(&test.object) => {
             Some((edge, Some(test)))
         }
         [edge, test] => Some((edge, Some(test))),
@@ -289,6 +307,21 @@ fn variable_edge(edge: &TriplePattern) -> Option<(&Variable, &oxrdf::NamedNode, 
         return None;
     };
     (subject != object).then_some((subject, predicate, object))
+}
+
+/// Return the other endpoint, predicate and direction from a bound variable.
+fn edge_from<'a>(
+    edge: &'a TriplePattern,
+    bound: &Variable,
+) -> Option<(&'a Variable, &'a oxrdf::NamedNode, bool)> {
+    let (subject, predicate, object) = variable_edge(edge)?;
+    if subject == bound {
+        Some((object, predicate, true))
+    } else if object == bound {
+        Some((subject, predicate, false))
+    } else {
+        None
+    }
 }
 
 impl PreparedSparql {
@@ -320,19 +353,12 @@ impl PreparedSparql {
         }
         let (patterns, negated) = exists_filter(expr)?;
         let (edge, test) = edge_with_test(patterns)?;
-        let (subject, predicate, object) = variable_edge(edge)?;
-        let (neighbor, forward) = if subject == this {
-            (object, true)
-        } else if object == this {
-            (subject, false)
-        } else {
-            return None;
-        };
+        let (neighbor, predicate, forward) = edge_from(edge, this)?;
         let predicate = data.id_of(&predicate.clone().into());
         Some(IndexedExists {
             predicate,
             forward,
-            required: Membership::plan(data, predicate, neighbor, test, foci)?,
+            required: Membership::plan(data, predicate, neighbor, test, true, foci)?,
             negated,
             columns: SolutionColumns::new(
                 std::slice::from_ref(this),
@@ -373,7 +399,14 @@ impl PreparedSparql {
             return None;
         }
         let predicate = data.id_of(&predicate.clone().into())?;
-        let required = Membership::plan(data, Some(predicate), object, test, foci)?;
+        let required = Membership::plan(
+            data,
+            Some(predicate),
+            object,
+            test,
+            filter_negated.is_some(),
+            foci,
+        )?;
         // Pre-binding adds ?this even when omitted. Hidden object variables
         // must stay hidden from the message template and result mapping.
         let messages = crate::functions::messages(&constraint.node);
