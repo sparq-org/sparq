@@ -164,6 +164,65 @@ pub struct Dict {
     frozen: Option<std::sync::Arc<Dict>>,
 }
 
+// On 64-bit targets the literal variant already reserves space for two fat
+// pointers. Use that space for a short IRI suffix and its discriminant.
+#[derive(Clone)]
+enum IriSuffix {
+    #[cfg(target_pointer_width = "64")]
+    Inline(inline_suffix::Record),
+    Heap(Box<str>),
+}
+
+#[cfg(target_pointer_width = "64")]
+mod inline_suffix {
+    // Keep the bytes private. Only write_str can construct a record for rd_str.
+    #[derive(Clone)]
+    pub(super) struct Record([u8; RECORD_LEN]);
+
+    const RECORD_LEN: usize = 31;
+
+    impl Record {
+        #[inline]
+        pub(super) fn new(s: &str) -> Option<Self> {
+            let mut bytes = [0; RECORD_LEN];
+            if s.len() > bytes.len() - size_of::<u32>() {
+                return None;
+            }
+            super::write_str(&mut bytes.as_mut_slice(), s).expect("checked record length");
+            Some(Self(bytes))
+        }
+
+        #[inline]
+        pub(super) fn as_str(&self) -> &str {
+            super::rd_str(&self.0, &mut 0)
+        }
+    }
+}
+
+impl From<&str> for IriSuffix {
+    #[inline]
+    fn from(s: &str) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        if let Some(record) = inline_suffix::Record::new(s) {
+            return Self::Inline(record);
+        }
+        Self::Heap(s.into())
+    }
+}
+
+impl std::ops::Deref for IriSuffix {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        match self {
+            #[cfg(target_pointer_width = "64")]
+            Self::Inline(record) => record.as_str(),
+            Self::Heap(s) => s,
+        }
+    }
+}
+
 /// The compact per-term storage. An IRI is `(prefix id, suffix)`; a literal is
 /// `(value, datatype id, optional language)`; a blank node is its label. An RDF 1.2
 /// TRIPLE TERM (`<<( s p o )>>`) is stored STRUCTURALLY as the ids of its three
@@ -171,8 +230,15 @@ pub struct Dict {
 /// inline id distinct from — the triple's own id; nesting recurses through the object).
 #[derive(Clone)]
 enum Stored {
-    Iri { prefix: u32, suffix: Box<str> },
-    Lit { value: Box<str>, datatype: u32, lang: Option<Box<str>> },
+    Iri {
+        prefix: u32,
+        suffix: IriSuffix,
+    },
+    Lit {
+        value: Box<str>,
+        datatype: u32,
+        lang: Option<Box<str>>,
+    },
     Blank(Box<str>),
     Triple([Id; 3]),
 }
@@ -506,10 +572,10 @@ fn rd_str<'a>(b: &'a [u8], p: &mut usize) -> &'a str {
     let n = rd_u32(b, p) as usize;
     let s = &b[*p..*p + n];
     *p += n;
-    // SAFETY: written from a `&str` in `save_mmap`; the blob is immutable. This is the
-    // TRUSTED fast path: it parses an in-process-built blob (the in-memory compacted dict
-    // / forked base), whose records are GUARANTEED valid UTF-8 by construction. The
-    // untrusted mmap path (a hostile/corrupt `.spq` file) MUST NOT reach here — it uses
+    // SAFETY: write_str copied a &str into an immutable record in the compacted
+    // dictionary, forked base or inline suffix. All three are built in process
+    // and contain valid UTF-8 by construction. The untrusted mmap path
+    // (a hostile/corrupt `.spq` file) MUST NOT reach here — it uses
     // the bounds-/UTF-8-checked `rd_str_checked` below and is fully validated at open
     // (`Dict::open_mmap` → `MappedDict::validate`). See bead sq-znld.
     unsafe { std::str::from_utf8_unchecked(s) }
@@ -2060,7 +2126,10 @@ impl Dict {
         let mut terms = Vec::with_capacity(nt.min(file_len));
         for i in 0..nt {
             let term = match read_u8(r)? {
-                0 => Stored::Iri { prefix: read_u32(r)?, suffix: read_str_bounded_io(r, file_len)? },
+                0 => Stored::Iri {
+                    prefix: read_u32(r)?,
+                    suffix: IriSuffix::Heap(read_str_bounded_io(r, file_len)?),
+                },
                 1 => {
                     let value = read_str_bounded_io(r, file_len)?;
                     let datatype = read_u32(r)?;
@@ -2589,7 +2658,15 @@ fn read_str_bounded(r: &mut impl std::io::Read, max: usize) -> std::io::Result<B
 /// and datatype live once in the shared tables, not here.
 fn stored_owned_bytes(s: &Stored) -> usize {
     match s {
-        Stored::Iri { suffix, .. } => suffix.len(),
+        Stored::Iri {
+            suffix: IriSuffix::Heap(s),
+            ..
+        } => s.len(),
+        #[cfg(target_pointer_width = "64")]
+        Stored::Iri {
+            suffix: IriSuffix::Inline(_),
+            ..
+        } => 0,
         Stored::Lit { value, lang, .. } => value.len() + lang.as_ref().map_or(0, |l| l.len()),
         Stored::Blank(b) => b.len(),
         Stored::Triple(_) => 0, // the three ids live inline in the slot
@@ -3383,6 +3460,53 @@ mod tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn short_iri_suffixes_share_the_term_slot_and_match_boxed_records() {
+        assert_eq!(std::mem::size_of::<Stored>(), 40);
+        let mut d = Dict::with_capacity(128);
+        for prefix in ["http://ex/", "http://other/#"] {
+            d.intern_prefix(prefix);
+            for suffix in (0..=40)
+                .map(|n| "x".repeat(n))
+                .chain(["猫".repeat(9), format!("{}é", "x".repeat(26))])
+            {
+                let iri = format!("{prefix}{suffix}");
+                let before = d.heap_bytes();
+                let id = d.intern_iri(&iri);
+                let slot = &d.terms[(id - 1) as usize];
+                let start = std::ptr::from_ref(slot).addr();
+                let range = start..start + std::mem::size_of_val(slot);
+                let StoredRef::Iri { suffix: stored, .. } = d.record(id) else {
+                    panic!()
+                };
+                assert_eq!(stored, suffix);
+                let inline = suffix.len() <= 27;
+                assert_eq!(range.contains(&stored.as_ptr().addr()), inline, "{iri}");
+                assert_eq!(
+                    d.heap_bytes() - before,
+                    if inline { 0 } else { suffix.len() }
+                );
+                assert_eq!(d.intern_iri(&iri), id);
+            }
+        }
+
+        // The legacy reader retains the checked, boxed strings from the file.
+        let mut bytes = Vec::new();
+        d.write_compact(&mut bytes).unwrap();
+        let boxed = Dict::read_compact(&mut bytes.as_slice(), bytes.len()).unwrap();
+        for dict in [&boxed, &d.fork().compacted(), &d.into_blob()] {
+            let mut actual = Vec::new();
+            dict.write_compact(&mut actual).unwrap();
+            assert_eq!(actual, bytes);
+            for id in 1..=boxed.len() as Id {
+                let term = boxed.term(id);
+                assert_eq!(dict.term(id), term);
+                assert_eq!(dict.lookup(&term), id);
+            }
+        }
+    }
+
     #[test]
     fn iri_prefix_factoring_roundtrips() {
         // IRIs sharing a namespace dedupe the prefix; every term round-trips exactly,
@@ -3417,7 +3541,10 @@ mod tests {
     #[test]
     fn filtered_rebuild_moves_arena_records_and_filters_metadata() {
         let mut d = Dict::new();
-        let kept_iri = Term::NamedNode(NamedNode::new_unchecked("http://keep.example/a"));
+        // Use a boxed suffix so its allocation can be tracked across the move.
+        let kept_iri = Term::NamedNode(NamedNode::new_unchecked(
+            "http://keep.example/a-long-suffix-with-its-own-allocation",
+        ));
         let dead_iri = Term::NamedNode(NamedNode::new_unchecked("http://dead.example/b"));
         let kept_lit = Term::Literal(Literal::new_typed_literal("1.5", xsd::DECIMAL));
         let dead_lit = Term::Literal(Literal::new_typed_literal(
