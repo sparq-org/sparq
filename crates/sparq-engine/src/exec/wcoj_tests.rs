@@ -150,6 +150,136 @@ fn key_only_merge_moves_wide_rows_and_releases_spare_capacity() {
     assert!(out.rows.capacity() < 32);
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+thread_local! {
+    pub(super) static DIRECT_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn direct_join_matches_ordered_hash_rows_and_declines_sparse_or_capped_inputs() {
+    use crate::QueryBudget;
+
+    let free = QueryBudget::unlimited();
+    let rows = QueryBudget {
+        max_rows: Some(4 * PAR_THRESHOLD),
+        ..free.clone()
+    };
+    let bytes = QueryBudget {
+        max_bytes: Some(1 << 26),
+        ..free.clone()
+    };
+    let strict = QueryBudget {
+        strict_numeric_capacity: true,
+        ..free.clone()
+    };
+    let timed = QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..free.clone()
+    };
+    let n = PAR_THRESHOLD;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    // Non-adjacent duplicate build keys, holes, misses on both sides
+    // of the interval and rows wider than the inline representation.
+    for (len, span, reverse, second, limits, slots) in [
+        (n, n, false, "c", &free, n),
+        (n, 8 * n, true, "c", &timed, 8 * n),
+        (n, 8 * n + 1, false, "c", &free, 0),
+        (n, n, false, "a", &free, 0), // composite key
+        (n - 1, n, false, "c", &free, 0),
+        (n, n, true, "c", &rows, 0),
+        (n, n, true, "c", &bytes, 0),
+        (n, n, false, "c", &strict, 0),
+    ] {
+        let lo = if reverse {
+            Id::MAX - (span - 1) as Id
+        } else {
+            10
+        };
+        let hi = lo + (span - 1) as Id;
+        let vars = |names: [&str; 3]| names.map(|name| Variable::new(name).unwrap()).to_vec();
+        let build = Bindings::unsorted(
+            vars(["a", "k", "b"]),
+            (0..len)
+                .map(|i| {
+                    let k = if i == 1 {
+                        hi
+                    } else {
+                        lo + (i % (len / 2)) as Id
+                    };
+                    Row::from_slice(&[i as Id + 1, k, 9])
+                })
+                .collect(),
+        );
+        let probe = Bindings::unsorted(
+            vars(["k", second, "d"]),
+            (0..len + usize::from(reverse))
+                .rev()
+                .map(|i| {
+                    let k = match i % 7 {
+                        0 => lo - 1,
+                        1 => hi,
+                        2 => hi - 1,
+                        3 if hi < Id::MAX => hi + 1,
+                        _ => lo + (i % (len / 2)) as Id,
+                    };
+                    Row::from_slice(&[k, i as Id + 1, 4])
+                })
+                .collect(),
+        );
+        let (l, r) = if reverse {
+            (probe, build)
+        } else {
+            (build, probe)
+        };
+        let expected = hash_join_ref(&l, &r);
+        assert!(!expected.rows.is_empty());
+        let out = pool.install(|| {
+            budget::with_budget(limits, || {
+                DIRECT_SLOTS.set(0);
+                let out = join_bindings(l, r);
+                budget::check(out.rows.len()).unwrap();
+                assert_eq!(DIRECT_SLOTS.get(), slots);
+                out
+            })
+        });
+        assert_eq!(out.vars, expected.vars);
+        assert_eq!(out.sorted_by, expected.sorted_by);
+        assert_eq!(out.rows, expected.rows);
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn direct_join_propagates_worker_cancellation_after_flag_clears() {
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let input = || {
+        Bindings::unsorted(
+            vec![Variable::new("k").unwrap()],
+            (1..=PAR_THRESHOLD as Id)
+                .map(|i| Row::from_slice(&[i]))
+                .collect(),
+        )
+    };
+    let flag = Arc::new(AtomicBool::new(true));
+    let limits = crate::QueryBudget::cancelled_by(flag.clone());
+    budget::with_budget(&limits, || {
+        DIRECT_SLOTS.set(0);
+        let out = join_bindings(input(), input());
+        assert_eq!(DIRECT_SLOTS.get(), PAR_THRESHOLD);
+        assert!(out.rows.is_empty());
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            budget::check(0).unwrap_err(),
+            "query budget exceeded (cancelled)"
+        );
+    });
+}
+
 #[test]
 fn cyclicity_classification() {
     assert!(!bgp_is_cyclic(&bgp("PREFIX ex: <http://ex/> SELECT * WHERE { ?a ex:e ?b . ?b ex:e ?c }")));

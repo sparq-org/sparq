@@ -935,6 +935,10 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
                 return merge_join(left, right, &jv);
             }
         }
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if let Some(out) = try_direct_join(&left, &right, &shared) {
+            return out;
+        }
         return hash_join(left, right);
     }
     let mut rows = Vec::new();
@@ -950,6 +954,93 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
         }
     }
     Bindings::unsorted(out_vars, rows)
+}
+
+/// Direct addressing avoids hashing and allocating posting lists for a
+/// single bound key in a compact ID range. Match the hash join's choice
+/// of build side, output columns and probe-major order.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn try_direct_join(
+    left: &Bindings,
+    right: &Bindings,
+    shared: &[(usize, usize)],
+) -> Option<Bindings> {
+    use rayon::prelude::*;
+
+    let [(lc, rc)] = *shared else { return None };
+    let (build, probe, bk, pk) = if left.rows.len() <= right.rows.len() {
+        (left, right, lc, rc)
+    } else {
+        (right, left, rc, lc)
+    };
+    let n = build.rows.len();
+    if n < PAR_THRESHOLD
+        || n > u32::MAX as usize
+        || budget::working_set_limited()
+        || budget::evaluation_capacity_active()
+    {
+        return None;
+    }
+
+    // Limit the heads to eight u32 slots per build row, regardless of
+    // the absolute ID values. Leave sparse ranges to the hash join.
+    let (mut lo, mut hi) = (Id::MAX, 0);
+    for row in &build.rows {
+        lo = lo.min(row[bk]);
+        hi = hi.max(row[bk]);
+    }
+    let span = ((hi - lo) as usize).checked_add(1)?;
+    if span > n.saturating_mul(8) {
+        return None;
+    }
+    let len = n.checked_add(span)?;
+    let mut index = Vec::new();
+    index.try_reserve_exact(len).ok()?;
+    index.resize(len, u32::MAX);
+    let (next, heads) = index.split_at_mut(n);
+    // Prepend in reverse so even non-adjacent duplicates are visited
+    // in build order. Every valid row offset is below the sentinel.
+    for (i, row) in build.rows.iter().enumerate().rev() {
+        let head = &mut heads[(row[bk] - lo) as usize];
+        next[i] = std::mem::replace(head, i as u32);
+    }
+
+    #[cfg(test)]
+    wcoj_tests::DIRECT_SLOTS.set(heads.len());
+    let (vars, _, cols) = join_layout(build, probe);
+    let limits = budget::snapshot();
+    let rows = probe
+        .rows
+        .par_iter()
+        .with_min_len(2048)
+        .try_fold(Vec::new, |mut rows, row| {
+            if let Some(cause) = limits.why(0) {
+                return Err(cause);
+            }
+            if (lo..=hi).contains(&row[pk]) {
+                let mut i = heads[(row[pk] - lo) as usize];
+                while i != u32::MAX {
+                    rows.push(merge_rows(&build.rows[i as usize], row, &[], &cols));
+                    i = next[i as usize];
+                }
+            }
+            Ok(rows)
+        })
+        .try_reduce(Vec::new, |mut a, mut b| {
+            a.append(&mut b);
+            Ok(a)
+        });
+    let rows = match rows {
+        Ok(rows) => {
+            budget::exhausted(rows.len());
+            rows
+        }
+        Err(cause) => {
+            budget::record_worker_failure(cause);
+            Vec::new()
+        }
+    };
+    Some(Bindings::unsorted(vars, rows))
 }
 
 /// With just one shared column, first on each side, a unique key-only
