@@ -1915,6 +1915,14 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     // the last column must preserve the duplicate for :s0.
     check(":small ?x ; :class ?c ; :seed :yes", 13, (2, 0), 1, 12);
     check(":small ?x ; :class ?c ; :seed :miss", 0, (2, 0), 1, 0);
+    // Cout merges :feature with :seed. Keeping that pair would multiply
+    // the driver before the probes. Projecting out ?f keeps all ten rows.
+    let multi = ":feature ?f ; :seed :yes ; :label ?x ; :left ?l ; :right ?r ;
+                 :member ?m ; :active ?a ; :far ?z ; :one ?o";
+    check(multi, 10, (0, 8), 4, 0);
+    // The ordered :right / :member pair cannot start a chain from :seed.
+    let separate = ":seed :yes ; :left ?l ; :label ?x ; :right ?r ; :member true ; :medium ?m";
+    check(separate, 3, (0, 5), 1, 0);
     // Cout pairs :medium with :seed. A second search would discard that
     // intersection, then fall back to the very same tree.
     let wide = ":label ?x ; :medium :yes ; :class ?c ; :left ?l ; :right ?r ;

@@ -594,7 +594,11 @@ pub(super) fn plan_bgp_dp(
                 .est
                 .saturating_mul(cost)
                 .saturating_mul(n - 2);
-            if scans <= probes {
+            // A required merge must itself be a valid start for the probe chain.
+            if scans <= probes
+                || required
+                    .is_some_and(|pair| unique_star_partner(graph, prepared, seed, pair).is_none())
+            {
                 return Some((tree, single_key, None));
             }
             Some((scans - probes, required))
@@ -618,6 +622,22 @@ pub(super) fn plan_bgp_dp(
         probe_cost = None;
     }
     Some((tree, single_key, probe_cost))
+}
+
+/// The initial pair must include the seed and cannot multiply its rows.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn unique_star_partner<'a>(
+    graph: &Graph,
+    prepared: &'a [Prepared],
+    seed: usize,
+    pair: (usize, usize),
+) -> Option<&'a Prepared> {
+    let other = match pair {
+        (i, j) | (j, i) if i == seed => &prepared[j],
+        _ => return None,
+    };
+    let key = prepared[seed].pos_vars.iter().flatten().next()?;
+    unique_on(graph, other, key).then_some(other)
 }
 
 /// Bound the work of replacing ordered scans with a single probe chain.
@@ -654,19 +674,17 @@ fn cheaper_ordered_star(
     let (Leaf(i), Leaf(j)) = (l.as_ref(), r.as_ref()) else {
         return false;
     };
-    if *i != seed && *j != seed {
-        return false;
-    }
-    let other = &prepared[if *i == seed { *j } else { *i }];
-    let merged = ordered_scan_pair(graph, &prepared[*i], &prepared[*j]);
-    if !unique_on(graph, other, key) || (!merged && !other.prefer_bind_at_cost(driver.est, cost)) {
-        return false;
-    }
-
-    // A retained merge costs the same in both plans. A new initial
-    // pair must pay for both inputs from the remaining scan savings.
+    // A retained merge was checked before repricing and costs the same
+    // in both plans. A new pair must pay for both inputs from the savings.
     if let Some(required) = required {
         return (*i, *j) == required;
+    }
+    let Some(other) = unique_star_partner(graph, prepared, seed, (*i, *j)) else {
+        return false;
+    };
+    let merged = ordered_scan_pair(graph, &prepared[*i], &prepared[*j]);
+    if !merged && !other.prefer_bind_at_cost(driver.est, cost) {
+        return false;
     }
     let rhs = if merged {
         other.est
