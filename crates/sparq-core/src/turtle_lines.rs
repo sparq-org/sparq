@@ -3,8 +3,9 @@
 //! Declining drops the entire partial dictionary, including any earlier rows.
 
 use super::{
-    parse_turtle_body, scan_turtle_block, skip_ws_comments, turtle_chunk_capacity,
-    turtle_group_size, turtle_unit_end, ChunkPartials, Dict, Id, TurtleParser, TurtleUnit,
+    is_sparql_directive_start, parse_turtle_body, scan_turtle_block, skip_ws_comments,
+    turtle_chunk_capacity, turtle_group_size, turtle_unit_end, ChunkPartials, Dict, Id,
+    TurtleParser, TurtleUnit,
 };
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::NamedNodeRef;
@@ -41,17 +42,43 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
         .par_chunks(BLOCK)
         .enumerate()
         .map(|(i, block)| {
+            let start = i * BLOCK;
+            let significant = |&b: &u8| !matches!(b, b' ' | b'\t' | b'\r');
+            // A line cut inside a long string has no lexical context. Look
+            // past the block edge for delimiters and extra units after a dot.
+            for at in memchr::memchr3_iter(b'"', b'\'', b'.', block) {
+                let next = &body[start + at + 1..];
+                let marker = block[at];
+                if marker == b'.' {
+                    if matches!(next.first(), Some(b' ' | b'\t' | b'\r'))
+                        && !matches!(
+                            next.iter().copied().find(significant),
+                            None | Some(b'\n' | b'#')
+                        )
+                    {
+                        return None;
+                    }
+                } else if next.starts_with(&[marker, marker]) {
+                    return None;
+                }
+            }
             let mut count = 0;
             for lf in memchr::memchr_iter(b'\n', block) {
                 count += 1;
-                // A blank or comment-only line invalidates the count. Look
-                // across block boundaries before any group builds a dictionary.
-                let next = &body[i * BLOCK + lf + 1..];
+                // Reject continuations before any group builds a dictionary.
+                let lf = start + lf;
+                let dot = body[..lf].iter().rposition(significant)?;
+                if body[dot] != b'.' || body[..dot].ends_with(b"\\") {
+                    return None;
+                }
+                let next = &body[lf + 1..];
                 if next.is_empty() {
                     break; // A final LF just terminates the preceding line.
                 }
-                let first = next.iter().find(|&&b| !matches!(b, b' ' | b'\t' | b'\r'));
-                if matches!(first, None | Some(b'\n' | b'#')) {
+                let first = next.iter().position(significant)?;
+                if matches!(next[first], b'\n' | b'#' | b'@')
+                    || is_sparql_directive_start(next, first)
+                {
                     return None;
                 }
             }
@@ -309,7 +336,7 @@ mod tests {
                         format!("<urn:s> a \"{}\" .", "x".repeat(140_000))
                     } else if i == 8 {
                         // This group needs the general parser even with a short header.
-                        r#"<urn:s> <urn:p> "text"@en . # tail"#.to_owned()
+                        r#"<urn:s> <urn:p> "text"@en ."#.to_owned()
                     } else if !header.is_empty() && i % 3 == 0 {
                         "x:s x:pred _:same .".to_owned()
                     } else {
@@ -345,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn late_blank_or_comment_lines_do_not_reparse_earlier_groups() {
+    fn late_changes_to_line_structure_do_not_reparse_earlier_groups() {
         // Keep the thread-local split counter on one worker while forcing
         // multiple groups. The language tag sends each group to the full parser.
         let pool = rayon::ThreadPoolBuilder::new()
@@ -355,12 +382,30 @@ mod tests {
         pool.install(|| {
             // The LF before the tail is the last byte of a count block.
             let rows = "<urn:s> <urn:p> \"language\"@en .\n".repeat(2048);
+            // Split both long-string delimiters across count blocks.
+            let prefix = "<urn:t> <urn:p> ";
+            let padding = " ".repeat(65_535 - prefix.len());
+            let value = "a".repeat(65_532);
             for tail in [
                 "\n",
                 " \t\r\n",
                 " \t",
                 "# note\n<urn:t> a <urn:o> .",
                 "\t # note",
+                "<urn:s> <urn:p> \"text\"@en . # tail\n<urn:t> a <urn:o> .",
+                "<urn:t> <urn:p>\r\n  <urn:o> .",
+                "<urn:t> a <urn:o> ; \t\n <urn:p> <urn:v> .\n",
+                "  @prefix x: <urn:> .\nx:t x:p x:o .",
+                "\t@base <https://example.org/> .\n<t> a <o> .",
+                "PrEfIx x: <urn:>\nx:t x:p x:o .",
+                "BASE <https://example.org/>\n<t> a <o> .",
+                "<urn:t> a <urn:o> . @prefix x: <urn:> .\nx:t x:p x:o .",
+                "<urn:t> a <urn:o> . PREFIX x: <urn:> x:t x:p x:o .",
+                "pReFiX x: <urn:> x:t x:p x:o .",
+                "<urn:t> <urn:p> \"\"\"first .\n\\n\\nlast\"\"\" .",
+                "<urn:t> <urn:p> '''first .\n\\n\\nlast''' .",
+                &format!("{prefix}{padding}\"\"\"{value}\"\"\"@en ."),
+                &format!("{prefix}{padding}'''{value}'''@en ."),
             ] {
                 let doc = format!("{rows}{tail}");
                 let mut serial = Dict::new();
