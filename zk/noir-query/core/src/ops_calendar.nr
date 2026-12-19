@@ -37,6 +37,7 @@ pub(crate) fn is_stamp<let D: u32>(dt: BoundedVec<u8, D>) -> bool {
 pub(crate) struct Moment {
     pub valid: bool,
     pub second: u64,
+    pub millis: u32,
     pub fraction: u32,
     pub end: u32,
     pub zoned: bool,
@@ -48,7 +49,7 @@ pub(crate) fn moment<let L: u32>(text: BoundedVec<u8, L>, date: bool, stamp: boo
     Moment {
         valid: (parts.class != 0) & fits & (!stamp | parts.zoned),
         second: (seconds as u64) ^ 0x8000000000000000,
-        fraction: parts.fraction, end: parts.zone, zoned: parts.zoned,
+        millis: parts.millis, fraction: parts.fraction, end: parts.zone, zoned: parts.zoned,
     }
 }
 

@@ -182,7 +182,8 @@ fn join_values_membership_and_ask_are_gadget_calls() {
     for op in ["join", "values", "ask"] {
         assert!(source.contains(&format!("ops_core::{op}(")));
     }
-    assert!(source.contains("ops_core_expr::evaluate_indexed("));
+    assert!(source.contains("ops_core_expr::evaluate_opened("));
+    assert!(source.contains("ops_core_reads::check_identity_profiled("));
     assert_eq!(p.files.len(), 3);
 }
 
@@ -432,6 +433,34 @@ fn status_slot_count_matches_the_noir_consumer() {
     assert!(source.contains(&expected), "{expected}");
 }
 
+#[test]
+fn only_opened_constants_can_change_read_dimensions() {
+    use sparq_zk_query::codegen::{generate_operator_fixture, generate_suite_fixture};
+    for compile in [generate, generate_operator_fixture, generate_suite_fixture] {
+        let program = |query: String| {
+            let plan = lower(&query, B).unwrap();
+            compile(&plan).unwrap()
+        };
+        let read = |n| {
+            program(format!(
+                r#"ASK {{ VALUES ?x {{ "{}" }} FILTER(?x < "z") }}"#,
+                "a".repeat(n)
+            ))
+        };
+        assert_ne!(read(1).name, read(66).name);
+        for pattern in [
+            r#"ASK { ?s <urn:ID> ?x FILTER(?x < "z") }"#,
+            r#"ASK { VALUES (?x ?unused) { ("a" "ID") } FILTER(?x < "z") }"#,
+            r#"ASK { VALUES ?unused { "ID" } BIND("z" AS ?x) FILTER(?x < "a") }"#,
+        ] {
+            let short = program(pattern.replace("ID", "b"));
+            let long = program(pattern.replace("ID", &"b".repeat(80)));
+            assert_eq!(short.name, long.name, "{pattern}");
+            assert_eq!(short.files, long.files, "{pattern}");
+        }
+    }
+}
+
 /// Admitted corpus plans with the same hash generate identical source in every mode.
 #[test]
 fn equal_plan_hashes_generate_identical_programs() {
@@ -446,13 +475,6 @@ fn equal_plan_hashes_generate_identical_programs() {
         .iter()
         .map(|c| c["query"].as_str().unwrap().to_owned())
         .collect();
-    // A VALUES term can enlarge the private read used by ordering.
-    for n in [1, 66] {
-        queries.push(format!(
-            r#"ASK {{ VALUES ?x {{ "{}" }} FILTER(?x < "z") }}"#,
-            "a".repeat(n)
-        ));
-    }
     // One shape with a constant of every class, plus same-class variants.
     for (constant, _) in CONSTANTS {
         queries.push(compared(constant));

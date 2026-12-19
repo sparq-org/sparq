@@ -327,7 +327,22 @@
         "expr-signed-limits-noncompact",
         "expr-signed-stamp-ordering",
         "expr-signed-stamp-reverse",
-        "expr-signed-optional-bucket"
+        "expr-signed-optional-bucket",
+        "expr-signed-slots-filtered-4",
+        "expr-signed-slots-filtered-8",
+        "expr-signed-slots-alias",
+        "expr-signed-instants-equal",
+        "expr-signed-instants-unequal",
+        "expr-signed-instants-columns",
+        "expr-signed-instants-member",
+        "expr-signed-instants-missing",
+        "expr-signed-instants-precision",
+        "expr-signed-instants-offset",
+        "expr-signed-instants-later",
+        "expr-signed-instants-fraction",
+        "expr-signed-pairs-ordering",
+        "expr-signed-pairs-public",
+        "expr-signed-pairs-reverse"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -733,7 +748,9 @@
         "expr-signed-widths-replace",
         "expr-signed-search-end",
         "expr-signed-search-line",
-        "expr-signed-limits-dimension"
+        "expr-signed-limits-dimension",
+        "expr-signed-slots-pattern",
+        "expr-signed-slots-aliased-width"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1485,7 +1502,8 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "expr-calendar",
-        "expr-signed-date"
+        "expr-signed-date",
+        "expr-signed-pairs-ordering"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1624,7 +1642,19 @@
       "positive_cases": [
         "expr-timestamp",
         "expr-signed-date-cast",
-        "expr-signed-truth-date"
+        "expr-signed-truth-date",
+        "expr-signed-instants-equal",
+        "expr-signed-instants-unequal",
+        "expr-signed-instants-columns",
+        "expr-signed-instants-member",
+        "expr-signed-instants-missing",
+        "expr-signed-instants-precision",
+        "expr-signed-instants-offset",
+        "expr-signed-instants-later",
+        "expr-signed-instants-fraction",
+        "expr-signed-pairs-ordering",
+        "expr-signed-pairs-public",
+        "expr-signed-pairs-reverse"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -3147,6 +3177,74 @@
     },
     {
       "id": "expr-signed-optional-bucket",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-filtered-4",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-filtered-8",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-alias",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-pattern",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-aliased-width",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-equal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-unequal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-columns",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-member",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-missing",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-precision",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-offset",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-later",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-fraction",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pairs-ordering",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pairs-public",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pairs-reverse",
       "status": "passing"
     }
   ],

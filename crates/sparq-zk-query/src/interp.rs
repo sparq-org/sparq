@@ -639,7 +639,12 @@ fn string_cell(cell: Cell) -> bool {
     cell.kind == 3 && matches!(cell.key_class, 6 | 7)
 }
 
-fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
+fn compare<const RELEASED: bool>(
+    op: Compare,
+    a: Value,
+    b: Value,
+    terms: Option<&crate::lexical::Terms>,
+) -> Result<Value, Error> {
     let (mut a, mut b) = match (a, b) {
         (Value::Term(a), Value::Term(b)) => (a, b),
         (Value::Boolean(a, ae), Value::Boolean(b, be)) => {
@@ -660,11 +665,24 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
         return Ok(Value::Boolean(false, true));
     }
     if op == Compare::Equal
-        && [a, b]
-            .iter()
-            .all(|c| c.kind != 3 || c.dt == *STRING_DATATYPE)
+        && (a.kind != 3 || b.kind != 3 || (a.dt == *STRING_DATATYPE && b.dt == *STRING_DATATYPE))
     {
         return Ok(Value::Boolean(a.same_term(b), false));
+    }
+    // An IN member uses exactly the same value relation as a binary
+    // comparison. A public-domain trial has no dictionary and must use
+    // specialization if this pair needs more than the checked keys.
+    if [a, b]
+        .iter()
+        .any(|c| (c.key_class == 0x7f && !c.ieee()) || c.dt == *STAMP_DATATYPE)
+    {
+        if op == Compare::Equal && a.dt == *STAMP_DATATYPE && a.same_term(b) {
+            return Ok(Value::Boolean(true, false));
+        }
+        let terms = terms.ok_or_else(|| Error::Unsupported("lexical comparison".into()))?;
+        let result =
+            crate::numeric::direct(op, terms.required_source(a)?, terms.required_source(b)?);
+        return Ok(Value::Boolean(result.unwrap_or(false), result.is_none()));
     }
     if op == Compare::Equal {
         for c in [&mut a, &mut b] {
@@ -682,9 +700,6 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
             || matches!(other.key_class, 1 | 2)
             || (op == Compare::Equal && other.identity_only());
         return Ok(Value::Boolean(false, !valid));
-    }
-    if a.key_class == 0x7f || b.key_class == 0x7f {
-        return Err(Error::Capacity("literal comparison range".into()));
     }
     if matches!((a.key_class, b.key_class), (1, 2) | (2, 1)) {
         let single = (if a.key_class == 2 { a } else { b }).dt == FLOAT_BOOLEAN_DATATYPES[1];
@@ -772,7 +787,7 @@ fn eval_opened<const RELEASED: bool>(
     terms: Option<&crate::lexical::Terms>,
 ) -> Result<Value, Error> {
     let operand = |e| eval_opened::<RELEASED>(e, schema, row, params, public, terms);
-    let compare = compare::<RELEASED>;
+    let compare = |op, a, b| compare::<RELEASED>(op, a, b, terms);
     Ok(match e {
         Expr::Term(slot) => Value::Term(match slot {
             Slot::Variable(v) => lookup(schema, row, *v),
@@ -816,26 +831,7 @@ fn eval_opened<const RELEASED: bool>(
                 }
             }
         }
-        Expr::Compare(op, a, b) => {
-            let pair = (operand(a)?, operand(b)?);
-            if let (Some(terms), Value::Term(x), Value::Term(y)) = (terms, pair.0, pair.1) {
-                if *op != Compare::Equal
-                    && x.bound
-                    && y.bound
-                    && [x, y]
-                        .iter()
-                        .any(|c| (c.key_class == 0x7f && !c.ieee()) || c.dt == *STAMP_DATATYPE)
-                {
-                    let result = crate::numeric::direct(
-                        *op,
-                        terms.required_source(x)?,
-                        terms.required_source(y)?,
-                    );
-                    return Ok(Value::Boolean(result.unwrap_or(false), result.is_none()));
-                }
-            }
-            compare(*op, pair.0, pair.1)?
-        }
+        Expr::Compare(op, a, b) => compare(*op, operand(a)?, operand(b)?)?,
         Expr::Not(a) => {
             let (v, e) = operand(a)?.ebv()?;
             Value::Boolean(!v, e)

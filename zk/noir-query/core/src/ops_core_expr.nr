@@ -1,5 +1,5 @@
 //! Adapts authenticated suite keys to the shared expression gadgets.
-//! The adapter uses only checked keys; it accepts no private scalar payload.
+//! Value comparisons use checked keys and authenticated lexical openings.
 
 use crate::table::{TermCell, Table, unbound};
 use crate::ops_core::Boolean;
@@ -205,6 +205,14 @@ fn call(op: u8, a: Value, b: Value, other: Value) -> Value {
     }
 }
 
+// Stamps have no suite key. Other temporal values can lie outside
+// the compact year or fractional precision of their key.
+fn keyless_time(cell: TermCell) -> bool {
+    (cell.dt == crate::suite_constants::DT_DATETIMESTAMP)
+        | ((cell.key_class == 0x7f) & ((cell.dt == crate::suite_constants::DT_DATE)
+            | (cell.dt == crate::suite_constants::DT_DATETIME)))
+}
+
 fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
     assert(op <= 4, "comparison instruction");
     assert(!membership | (op == 0), "membership comparison instruction");
@@ -227,7 +235,8 @@ fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
         let a = if op==0 {equality_view(a.term)}else{a.term};
         let b = if op==0 {equality_view(b.term)}else{b.term};
         if !a.bound | !b.bound { truth(false, true) } else {
-        let identity_pair=(op==0)&((a.kind!=3)|(a.dt==DT_STRING))&((b.kind!=3)|(b.dt==DT_STRING));
+        let identity_pair = (op == 0) & ((a.kind != 3) | (b.kind != 3)
+            | ((a.dt == DT_STRING) & (b.dt == DT_STRING)));
         if identity_pair {
             expr_compare::same_term((Lane {value:term_contract(a),capacity:false},false),
                 (Lane {value:term_contract(b),capacity:false},false))
@@ -249,6 +258,11 @@ fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
             let eq = (x == y) & (a.key_class == b.key_class);
             let lt = x.lt(y) | ((x == y) & (a.key_class < b.key_class));
             truth(expr_compare::relation(eq, lt, !eq & !lt, op), false)
+        } else if (op == 0) & (keyless_time(a) | keyless_time(b)) {
+            // Only mismatched literal families remain here. An ordinary
+            // numeric, Boolean or string parameter needs no time parser.
+            let same = crate::table::same_term(a, b);
+            truth(same, !same)
         } else if (op == 0) & same_string_type {
             expr_compare::same_term((Lane {value:term_contract(a),capacity:false},false),
                 (Lane {value:term_contract(b),capacity:false},false))
@@ -435,11 +449,20 @@ fn opened_rows<
                 values[s] = boolean(truth(false, false));
             } else if step.op == 8 {
                 let count = indices[step.b];
-                let mut result = truth(false,false);
+                let needle = values[step.a];
+                let (opened, column, _) = reads[s];
+                let temporal = (opened != 0) & keyless_time(needle.term);
+                let time = if temporal {
+                    assert(column < K);
+                    crate::ops_value::read_time(needle.term, raw[r][column])
+                } else { std::mem::zeroed() };
+                let mut result = truth(false, false);
                 for i in 0..16 {
                     if i < count {
-                        result = expr_core::logical_or(result,
-                            compare(0,values[step.a],term(parameters[step.parameter+i]),true));
+                        let item = parameters[step.parameter + i];
+                        let equal = if temporal { crate::ops_value::time_parameter(time, item, 0) }
+                            else { compare(0, needle, term(item), true) };
+                        result = expr_core::logical_or(result, equal);
                     }
                 }
                 values[s] = boolean(result);
@@ -451,9 +474,24 @@ fn opened_rows<
                 } else if (step.op == 2) | (step.op == 6) {
                     let (family, column, reverse) = reads[s];
                     let cell = if reverse { b.term } else { a.term };
-                    let stamp = (family == 4) & (cell.dt == crate::suite_constants::DT_DATETIMESTAMP);
+                    let temporal = ((family == 3) | (family == 4) | (step.comparison == 0))
+                        & keyless_time(cell);
                     let unavailable = (cell.key_class == 0x7f) & !crate::ops_key_number::nan(cell);
-                    if (family != 0) & (unavailable | stamp) {
+                    let (left, i, _) = reads[step.a];
+                    let (right, j, _) = reads[step.b];
+                    let x = keyless_time(a.term);
+                    let y = keyless_time(b.term);
+                    if (steps[step.a].op == 0) & (steps[step.b].op == 0)
+                        & (left != 0) & (right != 0) & (x | y) {
+                        assert(i < K);
+                        assert(j < K);
+                        let u = crate::ops_value::read_time(a.term, raw[r][i]);
+                        let v = crate::ops_value::read_time(b.term, raw[r][j]);
+                        let equal = if x & y { crate::ops_value::time_equality(u, v) }
+                            else if x { crate::ops_value::time_parameter(u, b.term, 0) }
+                            else { crate::ops_value::time_parameter(v, a.term, 0) };
+                        values[s] = boolean(equal);
+                    } else if (family != 0) & (temporal | (unavailable & (step.comparison != 0))) {
                         let parameter = if reverse { a.term } else { b.term };
                         let op = if !reverse | (step.comparison == 0) { step.comparison }
                             else if step.comparison <= 2 { step.comparison + 2 }
@@ -496,4 +534,54 @@ fn scalar_boolean_terms_at_row_capacity() {
         assert(crate::table::equal_cell(cells[i], if i == 63 { yes } else { no }));
     }
     assert(crate::table::equal_cell(as_cell(error()), unbound()));
+}
+
+#[test]
+fn opened_stamp_compares_by_instant_in_both_directions_and_lists() {
+    let mut stamp = unbound();
+    stamp.bound = true;
+    stamp.kind = 3;
+    stamp.dt = crate::suite_constants::DT_DATETIMESTAMP;
+    stamp.enc = 1;
+    let mut raw = crate::ops_core_profile::empty::<29>();
+    raw.lexical = "2024-01-01T05:45:00.123+05:45".as_bytes();
+    raw.lexical_len = 29;
+    let text = std::collections::bounded_vec::BoundedVec::<u8, 24>::from_array(
+        "2024-01-01T00:00:00.123Z".as_bytes(),
+    );
+    let calendar = crate::term_key::calendar(text, false);
+    let mut target = stamp;
+    target.enc = 2;
+    target.dt = crate::suite_constants::DT_DATETIME;
+    target.key = calendar.key;
+    target.key_class = calendar.class;
+    let input = Table { len: 1, rows: [[stamp]] };
+    let load = Step { op: 0, a: 0, b: 0, parameter: 0, comparison: 0 };
+    let parameter = Step { op: 1, a: 0, b: 0, parameter: 0, comparison: 0 };
+    let none = (0, 0, false);
+    for direction in 0..2 {
+        let equal = Step { op: 2, a: direction, b: 1 - direction, parameter: 0, comparison: 0 };
+        let hit = evaluate_opened(
+            input, [target], [0], [load, parameter, equal], [[raw]],
+            [none, none, (4, 0, direction == 1)],
+        )[0];
+        assert(hit.value & !hit.is_error);
+    }
+    let member = Step { op: 8, a: 0, b: 0, parameter: 0, comparison: 0 };
+    let mut parameters = [target; 16];
+    parameters[0] = boolean_cell(true);
+    let steps = [load, member];
+    let reads = [none, (1, 0, false)];
+    // An earlier type error is masked only by an active matching member.
+    let miss = evaluate_opened(input, parameters, [1], steps, [[raw]], reads)[0];
+    assert(!miss.value & miss.is_error);
+    let hit = evaluate_opened(input, parameters, [2], steps, [[raw]], reads)[0];
+    assert(hit.value & !hit.is_error);
+    raw.lexical_len = 23;
+    let invalid = evaluate_opened(input, parameters, [2], steps, [[raw]], reads)[0];
+    assert(!invalid.value & invalid.is_error);
+    // Identity is reflexive for the same ill-typed RDF literal.
+    parameters[0] = stamp;
+    let same = evaluate_opened(input, parameters, [1], steps, [[raw]], reads)[0];
+    assert(same.value & !same.is_error);
 }

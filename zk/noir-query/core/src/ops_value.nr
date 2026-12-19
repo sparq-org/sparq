@@ -2,13 +2,14 @@
 //! openings feed arithmetic, EBV and the direct members of an IN list.
 use crate::expr_core::{Lane, truth, FLOAT};
 use crate::expr_compare::{relation, EQ};
-use crate::ops_calendar::{fraction_order, is_stamp, moment};
+use crate::ops_calendar::{fraction_order, is_stamp, moment, Moment};
 use crate::ops_lexical::Opened;
 use crate::ops_number::{amount, plain, truth_value, Parsed};
 use crate::suite_constants::{
     DT_BOOLEAN, DT_DATE, DT_DATETIME, DT_DOUBLE, DT_FLOAT, DT_LANGSTRING,
 };
 use crate::table::{same_term, TermCell};
+use std::collections::bounded_vec::BoundedVec;
 
 pub struct Value<let L: u32> {
     cell: TermCell,
@@ -63,6 +64,15 @@ fn temporal<let L: u32>(x: Value<L>) -> bool {
     (x.cell.dt == DT_DATE) | (x.cell.dt == DT_DATETIME) | x.stamp
 }
 
+fn compare_instants<let L: u32, let M: u32>(
+    x: BoundedVec<u8, L>, a: Moment, y: BoundedVec<u8, M>, b: Moment, op: u8,
+) -> (Lane<bool>, bool) {
+    let (equal, before) = fraction_order(x, a.fraction, a.end, y, b.fraction, b.end);
+    crate::expr_compare::time_relation(
+        a.second, b.second, equal, before, a.zoned != b.zoned, 50400, op,
+    )
+}
+
 fn compare_time<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (Lane<bool>, bool) {
     let a = moment(x.number.text, x.cell.dt == DT_DATE, x.stamp);
     let b = moment(y.number.text, y.cell.dt == DT_DATE, y.stamp);
@@ -70,14 +80,7 @@ fn compare_time<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (La
     if (temporal(x) & !a.valid) | (temporal(y) & !b.valid) { truth(false, true) }
     else if !temporal(x) | !temporal(y) { truth(false, !tagged | (op != EQ)) }
     else if (x.cell.dt == DT_DATE) != (y.cell.dt == DT_DATE) { truth(false, op != EQ) }
-    else {
-        let (equal, before) = fraction_order(
-            x.number.text, a.fraction, a.end, y.number.text, b.fraction, b.end,
-        );
-        crate::expr_compare::time_relation(
-            a.second, b.second, equal, before, a.zoned != b.zoned, 50400, op,
-        )
-    }
+    else { compare_instants(x.number.text, a, y.number.text, b, op) }
 }
 
 pub fn compare<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (Lane<bool>, bool) {
@@ -108,6 +111,75 @@ pub fn compare<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (Lan
     } else { truth(false, true) }
 }
 
+// Parse a keyless needle once for the entire public list. Moment
+// retains the biased UTC second. A compact parameter has at most
+// millisecond precision, so only nonzero trailing digits affect order.
+pub(crate) struct TimeOperand<let L: u32> {
+    cell: TermCell,
+    text: BoundedVec<u8, L>,
+    at: Moment,
+    tail: bool,
+}
+
+pub(crate) fn read_time<let L: u32, let D: u32, let G: u32>(
+    cell: TermCell, raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
+) -> TimeOperand<L> {
+    assert(raw.lexical_len <= L);
+    let text = BoundedVec::from_parts_unchecked(
+        raw.lexical, raw.lexical_len,
+    );
+    let date = cell.dt == DT_DATE;
+    let stamp = cell.dt == crate::suite_constants::DT_DATETIMESTAMP;
+    let mut at = moment(text, date, stamp);
+    at.valid = at.valid & (date | stamp | (cell.dt == DT_DATETIME));
+    let mut tail = false;
+    for i in 0..L {
+        tail = tail | (!date & (i >= at.fraction + 3) & (i < at.end)
+            & (text.get_unchecked(i) != 48));
+    }
+    TimeOperand { cell, text, at, tail }
+}
+
+pub(crate) fn time_equality<let L: u32>(x: TimeOperand<L>, y: TimeOperand<L>) -> (Lane<bool>, bool) {
+    if same_term(x.cell, y.cell) { truth(true, false) }
+    else if !x.at.valid | !y.at.valid { truth(false, true) }
+    else if (x.cell.dt == DT_DATE) != (y.cell.dt == DT_DATE) { truth(false, false) }
+    else { compare_instants(x.text, x.at, y.text, y.at, EQ) }
+}
+
+pub(crate) fn time_parameter<let L: u32>(
+    x: TimeOperand<L>, parameter: TermCell, op: u8,
+) -> (Lane<bool>, bool) {
+    let date = parameter.key_class == 8;
+    let datetime = (parameter.key_class == 3) | (parameter.key_class == 4);
+    if parameter.kind != 3 {
+        truth(false, (op != EQ) | !parameter.bound)
+    } else if (op == EQ) & same_term(x.cell, parameter) { truth(true, false) }
+    else if !x.at.valid { truth(false, true) }
+    else if !date & !datetime {
+        truth(false, (op != EQ) | (parameter.dt != DT_LANGSTRING))
+    } else if date != (x.cell.dt == DT_DATE) { truth(false, op != EQ) }
+    else {
+        let target = crate::ops_core_expr::temporal_payload_for_class(
+            parameter.key, parameter.key_class,
+        ) as u64;
+        let time = (target ^ 0x8000000000000000) as i64;
+        // The public key is a civil day or a signed millisecond count.
+        let days = if date { time } else { 0 };
+        assert((days >= -4000000) & (days <= 4000000));
+        let rem = time % 1000;
+        let before_epoch = rem < 0;
+        let ms = if date { 0 } else { (rem + if before_epoch { 1000 } else { 0 }) as u32 };
+        let whole = if date { days * 86400 }
+            else { time / 1000 - before_epoch as i64 };
+        crate::expr_compare::time_relation(
+            x.at.second, (whole as u64) ^ 0x8000000000000000,
+            (x.at.millis == ms) & !x.tail, x.at.millis < ms,
+            x.at.zoned != (parameter.key_class == 3), 50400, op,
+        )
+    }
+}
+
 // Public numeric and calendar parameters with a compact key retain
 // their reusable circuit. The read checker authenticates every private
 // spelling. A non-keyable parameter uses the full pair comparison above.
@@ -115,11 +187,11 @@ pub(crate) fn compare_parameter<let L: u32, let D: u32, let G: u32>(
     cell: TermCell, raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
     parameter: TermCell, family: u8, op: u8,
 ) -> (Lane<bool>, bool) {
-    assert(raw.lexical_len <= L);
-    let text = std::collections::bounded_vec::BoundedVec::from_parts_unchecked(
-        raw.lexical, raw.lexical_len,
-    );
-    if family == 1 {
+    if (op == EQ) | (family == 2) | (family == 3) {
+        time_parameter(read_time(cell, raw), parameter, op)
+    } else if family == 1 {
+        assert(raw.lexical_len <= L);
+        let text = BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len);
         let integer = crate::term_key::integer_datatype(cell.dt);
         let (_, rank, negative) = crate::term_key::decimal_order(text, cell.dt, integer);
         let target = parameter.key - crate::ops_closed_numeric::PREFIX;
@@ -128,37 +200,6 @@ pub(crate) fn compare_parameter<let L: u32, let D: u32, let G: u32>(
         truth(relation(false, less, !less, op),
             !(integer | (cell.dt == crate::suite_constants::DT_DECIMAL))
             | (parameter.key_class != 1))
-    } else if (family == 2) | (family == 3) {
-        let date = family == 2;
-        let parts = crate::term_key::calendar(text, date);
-        let (second, fits) = crate::ops_calendar::instant(parts);
-        let target = crate::ops_core_expr::temporal_payload_for_class(
-            parameter.key, parameter.key_class,
-        ) as u64;
-        let time = (target ^ 0x8000000000000000) as i64;
-        // The public key is a civil day or a signed millisecond count.
-        let days = if date & (parameter.key_class == 8) { time } else { 0 };
-        assert((days >= -4000000) & (days <= 4000000));
-        let rem = time % 1000;
-        let before_epoch = rem < 0;
-        let ms = if date { 0 } else { (rem + if before_epoch { 1000 } else { 0 }) as u32 };
-        let whole = if date { days * 86400 }
-            else { time / 1000 - before_epoch as i64 };
-        let mut tail = false;
-        for i in 0..L {
-            tail = tail | (!date & (i >= parts.fraction + 3) & (i < parts.zone)
-                & (text.get_unchecked(i) != 48));
-        }
-        let (value, ambiguous) = crate::expr_compare::time_relation(
-            (second as u64) ^ 0x8000000000000000, (whole as u64) ^ 0x8000000000000000,
-            (parts.millis == ms) & !tail, parts.millis < ms,
-            parts.zoned != (parameter.key_class == 3), 50400, op,
-        );
-        let stamp = cell.dt == crate::suite_constants::DT_DATETIMESTAMP;
-        let valid = if date { (cell.dt == DT_DATE) & (parameter.key_class == 8) }
-            else { ((cell.dt == DT_DATETIME) | (stamp & parts.zoned))
-                & ((parameter.key_class == 3) | (parameter.key_class == 4)) };
-        (value, ambiguous | !fits | !valid | (parts.class == 0))
     } else { truth(false, true) }
 }
 

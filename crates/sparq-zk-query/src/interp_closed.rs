@@ -202,8 +202,15 @@ pub(super) fn evaluate(
                         let (pass, error) = condition
                             .as_ref()
                             .map(|e| {
-                                eval::<false>(e, &eval_vars, &eval_row, params, &plan.parameters)
-                                    .and_then(Value::ebv)
+                                eval_opened::<false>(
+                                    e,
+                                    &eval_vars,
+                                    &eval_row,
+                                    params,
+                                    &plan.parameters,
+                                    Some(lexical),
+                                )
+                                .and_then(Value::ebv)
                             })
                             .transpose()?
                             .unwrap_or((true, false));
@@ -235,7 +242,15 @@ pub(super) fn evaluate(
                             |v| lookup(source, row, v),
                         )?
                     } else {
-                        eval::<false>(expr, source, row, params, &plan.parameters)?.cell()?
+                        eval_opened::<false>(
+                            expr,
+                            source,
+                            row,
+                            params,
+                            &plan.parameters,
+                            Some(lexical),
+                        )?
+                        .cell()?
                     };
                 }
                 output.push(result);

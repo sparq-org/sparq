@@ -491,6 +491,9 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
             name if name.starts_with("signed-limits-") => "private_limits",
             name if name.starts_with("signed-stamp-") => "private_stamp",
             name if name.starts_with("signed-optional-") => "private_optional",
+            name if name.starts_with("signed-slots-") => "private_slots",
+            name if name.starts_with("signed-instants-") => "private_instants",
+            name if name.starts_with("signed-pairs-") => "private_pairs",
             "signed-lexical" => "private_text",
             "signed-chain" | "signed-iri" | "signed-relative" => "private_iri",
             "signed-date" | "signed-date-cast" => "private_calendar",
@@ -870,6 +873,36 @@ fn expression_corpus_private_optional() {
         return;
     };
     execute_expression_family("private_optional");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_slots() {
+    let Some(gate) = support::gate("expression_corpus_private_slots", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_slots");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_instants() {
+    let Some(gate) = support::gate("expression_corpus_private_instants", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_instants");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_pairs() {
+    let Some(gate) = support::gate("expression_corpus_private_pairs", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_pairs");
     support::complete(gate);
 }
 
@@ -1258,6 +1291,26 @@ fn host_fixture(
     }
     fixture_support::assert_engine(query, &rdf, &trace.result);
     (cells, trace, signed)
+}
+
+#[test]
+fn every_corpus_capture_addresses_an_input_slot() {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let mut checked = 0;
+    for fixture in corpus()["cases"].as_array().unwrap() {
+        let Ok((plan, mode)) = corpus_plan(fixture) else {
+            continue;
+        };
+        for node in plan.nodes() {
+            if let Operator::Closed(ClosedOperator::Capture { input, row, .. }) = node.operator {
+                let capacity = plan.nodes()[input as usize].output.capacity;
+                assert!(row < capacity, "{}: {row} >= {capacity}", fixture["id"]);
+                checked += 1;
+            }
+        }
+        corpus_package(&plan, mode);
+    }
+    assert!(checked > 0);
 }
 
 #[test]

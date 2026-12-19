@@ -322,6 +322,92 @@ fn date_time_stamp_compares_with_date_time_using_the_signed_lexical() {
     }
 }
 
+fn check_stamp_queries(rdf: &str, queries: &[&str]) {
+    use sparq_zk_query::{capacity::OpeningProfile, interp::evaluate_with_vocabulary};
+    let data = [authenticated::sign(rdf, 0)];
+    let cells = [data[0].cells_with_profile(0, OpeningProfile::Wide).unwrap()];
+    for pattern in queries {
+        let query = format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {pattern}");
+        let plan = lower(&query, B)
+            .unwrap()
+            .with_opening_profile(OpeningProfile::Wide);
+        let trace = evaluate_with_vocabulary(
+            &plan,
+            &cells,
+            &SuiteEncoder,
+            fixture_support::dataset(rdf).1,
+        )
+        .unwrap();
+        fixture_support::assert_engine(&query, rdf, &trace.result);
+        prover_toml_authenticated(
+            &plan,
+            &data,
+            &trace,
+            [7; 32],
+            [3; 32],
+            authenticated::issuer_root(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn stamps_compare_by_instant_in_filters_lists_and_captures() {
+    let rdf = r#"<urn:a> <urn:ts> "2024-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .
+<urn:a> <urn:ts2> "2024-01-01T01:00:00+01:00"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .
+<urn:a> <urn:q> <urn:b> .
+<urn:c> <urn:q> <urn:b> ."#;
+    check_stamp_queries(
+        rdf,
+        &[
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x = "2024-01-01T00:00:00Z"^^xsd:dateTime) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x != "2030-01-01T00:00:00Z"^^xsd:dateTime) }"#,
+            "SELECT ?s { ?s <urn:ts> ?x . ?s <urn:ts2> ?y FILTER(?x = ?y) }",
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x IN ("2024-01-01T00:00:00Z"^^xsd:dateTime)) }"#,
+            r#"SELECT ?s { ?s <urn:q> ?o FILTER NOT EXISTS {
+            ?s <urn:ts> ?x FILTER(?x = "2024-01-01T00:00:00Z"^^xsd:dateTime) } }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER EXISTS {
+            ?s <urn:q> ?o FILTER(?x IN ("bad","2024-01-01T01:00:00+01:00"^^xsd:dateTime)) } }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER("2024-01-01T01:00:00+01:00"^^xsd:dateTimeStamp = ?x) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER("2024-01-01T00:00:00.000Z"^^xsd:dateTime = ?x) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x IN ("2024-01-01T01:00:00+01:00"^^xsd:dateTimeStamp)) }"#,
+        ],
+    );
+}
+
+#[test]
+fn stamps_require_a_timezone_and_preserve_fractional_order() {
+    let rdf = r#"<urn:a> <urn:ts> "2024-01-01T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .
+<urn:b> <urn:ts> "2024-01-01T00:00:00.0001Z"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .
+<urn:c> <urn:ts> "invalid"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> ."#;
+    check_stamp_queries(
+        rdf,
+        &[
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x != "2024-01-01T00:00:00Z"^^xsd:dateTime) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x NOT IN ("2024-01-01T00:00:00Z"^^xsd:dateTime)) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x = "2024-01-01T00:00:00.00010Z"^^xsd:dateTime) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x <= "2024-01-01T00:00:00.0001Z"^^xsd:dateTimeStamp) }"#,
+        ],
+    );
+}
+
+#[test]
+fn public_stamp_comparisons_open_the_correct_lexicals() {
+    check_stamp_queries(
+        "<urn:a> <urn:q> <urn:b> .",
+        &[
+            r#"SELECT ?x { VALUES ?x { "2024-01-01T00:00:00Z"^^xsd:dateTimeStamp }
+            FILTER(?x = "2024-01-01T00:00:00Z"^^xsd:dateTimeStamp) }"#,
+            r#"SELECT ?x { VALUES (?x ?y) { ("2024-01-01T00:00:00Z"^^xsd:dateTimeStamp
+            "2025-01-01T00:00:00Z"^^xsd:dateTime) } FILTER(?x < ?y) }"#,
+            r#"SELECT ?x { VALUES (?x ?y) { ("2024-01-01T00:00:00Z"^^xsd:dateTimeStamp
+            "2024-01-01T01:00:00+01:00"^^xsd:dateTime) } FILTER(?y = ?x) }"#,
+            r#"SELECT ?x { VALUES ?x { "2024-01-01T00:00:00Z"^^xsd:dateTimeStamp }
+            FILTER(?x IN ("2024-01-01T05:45:00+05:45"^^xsd:dateTime)) }"#,
+        ],
+    );
+}
+
 #[test]
 fn per_credential_limits_are_checked_before_the_result_and_bind_the_statement() {
     let bounds = Bounds {

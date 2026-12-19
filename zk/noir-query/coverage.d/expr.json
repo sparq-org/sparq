@@ -6725,6 +6725,537 @@
       "signed_profile": "solid",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
       "rows_per_table": 64
+    },
+    {
+      "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ]
+            ],
+            "variables": [
+              "x",
+              "y"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-slots-filtered-4",
+      "probes": [
+        "optional-capture"
+      ],
+      "query": "SELECT * WHERE { { VALUES ?x { 1 2 } FILTER EXISTS { VALUES ?z { 1 } FILTER(?z = ?x) } } OPTIONAL { VALUES ?y { 3 } FILTER(?x < ?y) } }",
+      "signed_profile": "solid",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 4
+    },
+    {
+      "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ]
+            ],
+            "variables": [
+              "x",
+              "y"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-slots-filtered-8",
+      "probes": [
+        "optional-capture"
+      ],
+      "query": "SELECT * WHERE { { VALUES ?x { 1 2 } FILTER EXISTS { VALUES ?z { 1 } FILTER(?z = ?x) } } OPTIONAL { VALUES ?y { 3 } FILTER(?x < ?y) } }",
+      "signed_profile": "solid",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 8
+    },
+    {
+      "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ],
+              [
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                null
+              ]
+            ],
+            "variables": [
+              "x",
+              "y"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-slots-alias",
+      "probes": [
+        "optional-alias"
+      ],
+      "query": "SELECT ?x ?y { VALUES ?x { 1 2 } BIND(?x AS ?z) OPTIONAL { VALUES ?y { 2 } FILTER(?z < ?y) } ?s <urn:p> ?x }",
+      "signed_profile": "solid",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 64
+    },
+    {
+      "dataset": "<urn:a> <urn:rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr> \"a\" .\n<urn:b> <urn:rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "string_functions"
+      ],
+      "id": "expr-signed-slots-pattern",
+      "probes": [
+        "public-read-width"
+      ],
+      "query": "SELECT ?s { ?s <urn:rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr> ?x FILTER(?x < \"z\") }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "string_functions"
+      ],
+      "id": "expr-signed-slots-aliased-width",
+      "probes": [
+        "public-read-width"
+      ],
+      "query": "SELECT ?s { VALUES (?s ?v) { (<urn:a> \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\") (<urn:b> \"zz\") } BIND(?v AS ?x) FILTER(?x < \"z\") ?s <urn:p> ?n }",
+      "signed_profile": "solid",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:b> <urn:ts> \"2024-01-01T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-instants-equal",
+      "probes": [
+        "xsd:dateTime",
+        "filter-error"
+      ],
+      "query": "SELECT ?s { ?s <urn:ts> ?x FILTER(?x = \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:b> <urn:ts> \"bad\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-instants-unequal",
+      "probes": [
+        "xsd:dateTime",
+        "filter-error"
+      ],
+      "query": "SELECT ?s { ?s <urn:ts> ?x FILTER(?x != \"2030-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:a> <urn:ts2> \"2024-01-01T01:00:00+01:00\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:a> <urn:q> <urn:b> .\n<urn:c> <urn:q> <urn:b> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-instants-columns",
+      "probes": [
+        "xsd:dateTime",
+        "filter-error"
+      ],
+      "query": "SELECT ?s { ?s <urn:ts> ?x . ?s <urn:ts2> ?y FILTER(?x = ?y) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:b> <urn:ts> \"2024-01-01T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-instants-member",
+      "probes": [
+        "xsd:dateTime",
+        "in-error"
+      ],
+      "query": "SELECT ?s { ?s <urn:ts> ?x FILTER(?x IN (\"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>)) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:a> <urn:ts2> \"2024-01-01T01:00:00+01:00\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:a> <urn:q> <urn:b> .\n<urn:c> <urn:q> <urn:b> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:c>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-instants-missing",
+      "probes": [
+        "xsd:dateTime",
+        "filter-error"
+      ],
+      "query": "SELECT ?s { ?s <urn:q> ?o FILTER NOT EXISTS { ?s <urn:ts> ?x FILTER(?x = \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) } }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00.0001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:b> <urn:ts> \"2024-01-01T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-instants-precision",
+      "probes": [
+        "xsd:dateTime",
+        "in-error"
+      ],
+      "query": "SELECT ?s { ?s <urn:ts> ?x FILTER(?x NOT IN (\"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>)) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:b> <urn:ts> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-instants-offset",
+      "probes": [
+        "xsd:dateTime",
+        "filter-error"
+      ],
+      "query": "SELECT ?s { ?s <urn:ts> ?x FILTER(\"2024-01-01T01:00:00+01:00\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> = ?x) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:b> <urn:ts> \"2024-01-01T00:00:00.0001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-instants-later",
+      "probes": [
+        "xsd:dateTime",
+        "in-error"
+      ],
+      "query": "SELECT ?s { ?s <urn:ts> ?x FILTER(?x IN (\"bad\", \"2024-01-01T05:45:00+05:45\"^^<http://www.w3.org/2001/XMLSchema#dateTime>)) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00.0001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:b> <urn:ts> \"2024-01-01T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:a>"
+              ]
+            ],
+            "variables": [
+              "s"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-instants-fraction",
+      "probes": [
+        "xsd:dateTime",
+        "in-error"
+      ],
+      "query": "SELECT ?s { ?s <urn:ts> ?x FILTER(?x IN (\"2024-01-01T00:00:00.00010Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>)) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "\"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>"
+              ]
+            ],
+            "variables": [
+              "x"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-pairs-ordering",
+      "probes": [
+        "TZ",
+        "xsd:dateTime"
+      ],
+      "query": "SELECT ?x { VALUES (?x ?y) { (\"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> \"2025-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) } FILTER(?x < ?y) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "\"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>"
+              ]
+            ],
+            "variables": [
+              "x"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-pairs-public",
+      "probes": [
+        "xsd:dateTime",
+        "literal-cast"
+      ],
+      "query": "SELECT ?x { VALUES ?x { \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> } FILTER(?x = \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
+    },
+    {
+      "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "\"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>"
+              ]
+            ],
+            "variables": [
+              "x"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors"
+      ],
+      "id": "expr-signed-pairs-reverse",
+      "probes": [
+        "xsd:dateTime"
+      ],
+      "query": "SELECT ?x { VALUES (?x ?y) { (\"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> \"2024-01-01T05:45:00+05:45\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) (\"2024-01-01T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>) } FILTER(?y = ?x) }",
+      "signed_profile": "wide",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "rows_per_table": 2
     }
   ]
 }

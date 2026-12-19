@@ -35,6 +35,9 @@ live tests/coverage.rs::expression_corpus_private_outer
 live tests/coverage.rs::expression_corpus_private_limits
 live tests/coverage.rs::expression_corpus_private_stamp
 live tests/coverage.rs::expression_corpus_private_optional
+live tests/coverage.rs::expression_corpus_private_slots
+live tests/coverage.rs::expression_corpus_private_instants
+live tests/coverage.rs::expression_corpus_private_pairs
 live tests/coverage.rs::expression_corpus_private_math
 live tests/coverage.rs::expression_corpus_private_numeric
 live tests/coverage.rs::expression_corpus_private_casts

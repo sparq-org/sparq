@@ -39,36 +39,121 @@ fn constant_column(plan: &Plan, id: u32, mut base: OpeningLimits) -> OpeningLimi
     base
 }
 
-// A public term from VALUES or another branch can reach a private read.
-// Pin any parameter whose shape can enlarge the smallest opening profile.
-pub(crate) fn pin_dimensions(plan: &mut Plan) {
-    if !plan.needs_vocabulary() {
-        return;
+// Only follow inputs which can supply output bindings. In particular,
+// a correlated body, an exclusion or a scan constraint cannot widen a
+// variable of the same name in the result.
+fn binding_inputs(op: &Operator) -> Vec<u32> {
+    use ClosedOperator as C;
+    match *op {
+        Operator::Closed(
+            C::Filter { input, .. }
+            | C::BindBoolean { input, .. }
+            | C::Substitute { input, .. }
+            | C::Extend { input, .. }
+            | C::Graph { input, .. }
+            | C::Minus { left: input, .. },
+        ) => vec![input],
+        Operator::Closed(C::LeftJoin { left, right, .. }) => vec![left, right],
+        Operator::Closed(
+            C::Scan { .. }
+            | C::GraphScan { .. }
+            | C::GraphSeed { .. }
+            | C::Unit { .. }
+            | C::PathNegated { .. },
+        ) => vec![],
+        _ => op.inputs(),
     }
-    let mut columns = std::collections::BTreeSet::new();
-    for node in &plan.nodes {
-        if let Operator::Closed(ClosedOperator::Compute { bindings, .. }) = &node.operator {
-            for (_, expr) in bindings {
-                if let Expr::Term(Slot::Parameter(id)) = expr {
-                    columns.insert(*id);
+}
+
+// Trace the columns consumed by real opening arrays back to the public
+// terms which can reach them. A pattern constant never supplies a binding.
+pub(crate) fn pin_dimensions(plan: &mut Plan) {
+    use crate::plan_closed::ClosedOperator as C;
+    use std::collections::BTreeSet;
+
+    let mut live = vec![BTreeSet::new(); plan.nodes.len()];
+    let mut candidates = BTreeMap::new();
+    for (i, node) in plan.nodes.iter().enumerate().rev() {
+        let schema = |id: u32| &plan.nodes[id as usize].output.variables;
+        let mut read = |id: u32, columns: Vec<usize>| {
+            live[id as usize].extend(columns.into_iter().map(|c| schema(id)[c]));
+        };
+        match &node.operator {
+            Operator::Filter(input, e) => {
+                read(*input, crate::codegen::read_columns(e, schema(*input)));
+            }
+            Operator::Closed(op) => {
+                for site in crate::reads_closed::sites(plan, i) {
+                    read(site.input, site.columns);
+                }
+                if let C::Compute { input, .. } | C::Group { input, .. } = op {
+                    read(*input, columns(op, schema(*input)).into_values().collect());
                 }
             }
+            _ => (),
+        }
+
+        let mut required = std::mem::take(&mut live[i]);
+        if required.is_empty() {
+            continue;
+        }
+        let mut source = |id: u32, slot: &Slot, standalone: bool| match *slot {
+            Slot::Variable(v) => {
+                live[id as usize].insert(v);
+            }
+            Slot::Parameter(p) => {
+                candidates.insert(p, standalone);
+            }
+        };
+        match &node.operator {
+            Operator::Values(rows) => {
+                for row in rows {
+                    for (v, id) in node.output.variables.iter().zip(row) {
+                        if let Some(p) = id.filter(|_| required.contains(v)) {
+                            candidates.insert(p, false);
+                        }
+                    }
+                }
+            }
+            Operator::Closed(C::Compute { input, bindings }) => {
+                for (v, e) in bindings {
+                    if required.remove(v) {
+                        visit_result_slots(e, &mut |slot| {
+                            source(*input, slot, matches!(e, Expr::Term(_)));
+                        });
+                    }
+                }
+            }
+            Operator::Closed(C::Extend {
+                input,
+                variable,
+                value,
+                context,
+            }) if required.remove(variable) => {
+                source(*input, value, false);
+                if let Some(outer) = context {
+                    source(*outer, value, false);
+                }
+            }
+            _ => (),
+        }
+        for input in binding_inputs(&node.operator) {
+            live[input as usize].extend(schema(input).iter().filter(|v| required.contains(v)));
         }
     }
-    for (id, parameter) in plan.parameters.iter().enumerate() {
-        if let Parameter::Term(term) = parameter {
-            let mut base = OpeningProfile::Solid.limits();
-            if columns.contains(&(id as u32)) {
-                base = constant_column(plan, id as u32, base);
-            }
-            let [l, d, g] = dimensions(term);
-            if (l > base.object as usize
-                || d > base.datatype as usize
-                || g > base.language as usize)
-                && !plan.folded_terms.contains(&(id as u32))
-            {
-                plan.folded_terms.push(id as u32);
-            }
+    for (id, standalone) in candidates {
+        let Parameter::Term(term) = &plan.parameters[id as usize] else {
+            continue;
+        };
+        let mut base = OpeningProfile::Solid.limits();
+        if standalone {
+            base = constant_column(plan, id, base);
+        }
+        let [l, d, g] = dimensions(term);
+        if (l > base.object as usize || d > base.datatype as usize || g > base.language as usize)
+            && !plan.folded_terms.contains(&id)
+        {
+            plan.folded_terms.push(id);
         }
     }
     // Only the extended encoding commits the terms that size a read.
@@ -116,15 +201,15 @@ fn slot_width(slot: &Slot, plan: &Plan, source: &Widths) -> OpeningLimits {
 
 // Only branches which can supply the returned term contribute to its
 // width. A test or lookup key cannot enlarge the selected binding.
-fn result_width(e: &Expr, plan: &Plan, source: &Widths) -> OpeningLimits {
+fn visit_result_slots(e: &Expr, visit: &mut impl FnMut(&Slot)) {
     match e {
-        Expr::Term(slot) => slot_width(slot, plan, source),
-        Expr::Call(op @ (TermOp::If | TermOp::Coalesce), args) => args
-            .iter()
-            .skip(usize::from(*op == TermOp::If))
-            .map(|arg| result_width(arg, plan, source))
-            .fold(plan.opening_profile().limits(), wider),
-        _ => plan.opening_profile().limits(),
+        Expr::Term(slot) => visit(slot),
+        Expr::Call(op @ (TermOp::If | TermOp::Coalesce), args) => {
+            for arg in &args[usize::from(*op == TermOp::If)..] {
+                visit_result_slots(arg, visit);
+            }
+        }
+        _ => (),
     }
 }
 
@@ -136,7 +221,10 @@ fn derived(
 ) -> Result<OpeningLimits, Error> {
     let overflow = || Error::Capacity("derived term width".into());
     let Some((op, variable)) = e.lexical() else {
-        let width = result_width(e, plan, source);
+        let mut width = base;
+        visit_result_slots(e, &mut |slot| {
+            width = wider(width, slot_width(slot, plan, source));
+        });
         return Ok(match e {
             Expr::Term(Slot::Parameter(id)) => constant_column(plan, *id, width),
             _ => width,
@@ -220,7 +308,7 @@ pub(crate) fn widths(plan: &Plan) -> Result<Vec<Widths>, Error> {
     let mut tables: Vec<Widths> = Vec::new();
     for node in &plan.nodes {
         let mut source = Widths::new();
-        for input in node.operator.inputs() {
+        for input in binding_inputs(&node.operator) {
             for (&v, &size) in &tables[input as usize] {
                 let entry = source.entry(v).or_insert(base);
                 *entry = wider(*entry, size);
@@ -245,9 +333,18 @@ pub(crate) fn widths(plan: &Plan) -> Result<Vec<Widths>, Error> {
                     }
                 }
                 C::Extend {
-                    variable, value, ..
+                    variable,
+                    value,
+                    context,
+                    ..
                 } => {
-                    out.insert(*variable, slot_width(value, plan, &source));
+                    let mut size = slot_width(value, plan, &source);
+                    if let (Some(outer), Slot::Variable(v)) = (context, value) {
+                        if let Some(width) = tables[*outer as usize].get(v) {
+                            size = wider(size, *width);
+                        }
+                    }
+                    out.insert(*variable, size);
                 }
                 C::Group { aggregates, .. } => {
                     for a in aggregates {

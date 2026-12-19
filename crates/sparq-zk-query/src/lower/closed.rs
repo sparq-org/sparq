@@ -163,23 +163,33 @@ impl Builder {
         row: u32,
         parent: Option<NodeId>,
     ) -> Result<NodeId, Error> {
+        if row >= self.plan.nodes[input as usize].output.capacity {
+            return Err(Error::Capacity("capture row".into()));
+        }
         let vars = parent.map_or_else(|| self.schema(input), |p| self.merged_schema(input, p));
         self.closed_push(C::Capture { input, row, parent }, vars)
     }
 
-    // Substitution can remove occurrences but never adds them. Count every
-    // public VALUES row, including duplicates and UNDEF, before rounding.
+    // Follow row-preserving or reducing operators without resizing an
+    // earlier table that may already have its own capture skeleton.
     fn bound_public_rows(&mut self, id: NodeId) -> Result<u32, Error> {
-        let input = match self.plan.nodes[id as usize].operator {
-            Operator::Closed(C::Substitute { input, .. }) => input,
-            _ => id,
-        };
-        let rows = match &self.plan.nodes[input as usize].operator {
-            Operator::Values(rows) => rows.len().max(1) as u32,
-            Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
-            _ => return Ok(self.plan.nodes[id as usize].output.capacity),
-        };
-        let capacity = crate::capacity::row_bucket(rows)?;
+        let mut node = &self.plan.nodes[id as usize];
+        let mut capacity = node.output.capacity;
+        loop {
+            if let Some(input) = super::row_bound_input(&node.operator) {
+                node = &self.plan.nodes[input as usize];
+                capacity = capacity.min(node.output.capacity);
+            } else {
+                // Duplicates and UNDEF each contribute one occurrence.
+                let rows = match &node.operator {
+                    Operator::Values(rows) => rows.len().max(1) as u32,
+                    Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
+                    _ => break,
+                };
+                capacity = capacity.min(crate::capacity::row_bucket(rows)?);
+                break;
+            }
+        }
         self.plan.nodes[id as usize].output.capacity = capacity;
         Ok(capacity)
     }
@@ -391,7 +401,7 @@ impl Builder {
         let mut slots = match &self.plan.nodes[left as usize].operator {
             Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
             Operator::Values(rows) if rows.len() <= 1 => 1,
-            _ => self.plan.capacity.rows_per_table,
+            _ => self.plan.nodes[left as usize].output.capacity,
         };
         // Each candidate merge can need its own capture, in either graph.
         // Size the left table before unrolling when a full square cannot fit.
@@ -472,12 +482,27 @@ impl Builder {
                 // Both operands read the same outer solution before joining.
                 let a = self.closed_in(left, context, graph)?;
                 let b = self.closed_in(right, context, graph)?;
-                if let Some(e) = expression.as_ref().filter(|e| {
-                    has_exists(e)
+                if let Some(e) = expression {
+                    // An empty group adds no bindings. Evaluate the lifted
+                    // condition on the captured right table once, retaining
+                    // the left join for the empty fallback.
+                    if !has_exists(e)
+                        && matches!(
+                            self.plan.nodes[a as usize].operator,
+                            Operator::Closed(C::Unit { .. })
+                        )
+                    {
+                        self.bound_public_rows(a)?;
+                        self.bound_public_rows(b)?;
+                        let passing = self.closed_filter(b, e, context, graph)?;
+                        return self.left_join(a, passing, None, context);
+                    }
+                    if has_exists(e)
                         || super::scalar::needs_merge(e)
                         || super::closed_arith::has_arithmetic(e)
-                }) {
-                    return self.optional_filter(a, b, e, context, graph);
+                    {
+                        return self.optional_filter(a, b, e, context, graph);
+                    }
                 }
                 // The OPTIONAL condition is evaluated for each pair of slots.
                 self.bound_public_rows(a)?;
@@ -486,25 +511,6 @@ impl Builder {
                     .as_ref()
                     .map(|e| self.expression(e))
                     .transpose()?;
-                // An empty group contributes no bindings. Evaluate the lifted
-                // condition over the right table with the same capture, once
-                // outside the pair loop. Keep the left join for empty fallback.
-                if matches!(
-                    self.plan.nodes[a as usize].operator,
-                    Operator::Closed(C::Unit { .. })
-                ) {
-                    if let Some(expr) = condition {
-                        let passing = self.closed_push(
-                            C::Filter {
-                                input: b,
-                                predicate: Predicate::Expression(expr),
-                                context,
-                            },
-                            self.schema(b),
-                        )?;
-                        return self.left_join(a, passing, None, context);
-                    }
-                }
                 self.left_join(a, b, condition, context)
             }
             G::Minus { left, right } | G::Union { left, right } => {

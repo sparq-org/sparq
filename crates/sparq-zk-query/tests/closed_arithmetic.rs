@@ -278,6 +278,32 @@ fn different_scales_compare_exactly_when_mantissa_alignment_overflows() {
 }
 
 #[test]
+fn optional_captures_respect_a_filtered_exists_bucket() {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let query = "SELECT * WHERE {
+        { VALUES ?x { 1 2 } FILTER EXISTS { VALUES ?z { 1 } FILTER(?z = ?x) } }
+        OPTIONAL { VALUES ?y { 3 } FILTER(?x < ?y) } }";
+    for rows_per_table in [4, 8] {
+        let plan = lower(
+            query,
+            Bounds {
+                rows_per_table,
+                ..B
+            },
+        )
+        .unwrap();
+        let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
+        fixtures::assert_engine(query, "", &trace.result);
+        generate_operator_fixture(&plan).unwrap();
+        for node in plan.nodes() {
+            if let Operator::Closed(ClosedOperator::Capture { input, row, .. }) = node.operator {
+                assert!(row < plan.nodes()[input as usize].output.capacity);
+            }
+        }
+    }
+}
+
+#[test]
 fn optional_filter_uses_the_public_left_cardinality_before_unrolling() {
     let bounds = Bounds {
         rows_per_table: 64,
@@ -285,6 +311,8 @@ fn optional_filter_uses_the_public_left_cardinality_before_unrolling() {
     };
     for query in [
         "SELECT ?x ?y { VALUES ?x { 1 2 } OPTIONAL { VALUES ?y { 3 } FILTER(?x < ?y) } }",
+        "SELECT ?x ?y { VALUES ?x { 1 2 } BIND(?x AS ?z)
+            OPTIONAL { VALUES ?y { 3 } FILTER(?z < ?y) } }",
         "SELECT ?x ?y { VALUES ?x { 1 1 3 UNDEF } OPTIONAL { VALUES ?y { 2 2 } FILTER(?x < ?y) } }",
     ] {
         let plan = lower(query, bounds).unwrap();

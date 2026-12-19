@@ -43,15 +43,39 @@ fn comparison(e: &E) -> Option<(Compare, &E, &E)> {
     }
 }
 
-// Closed predicates can read a merged or captured row with no standalone
-// FILTER read site. Materialize their parameter ordering on the same typed
-// operands as variable pairs.
-fn parameter_order(e: &E) -> bool {
+fn temporal(e: &E) -> bool {
+    use oxrdf::vocab::xsd;
+    matches!(e, E::Literal(l) if [xsd::DATE, xsd::DATE_TIME, xsd::DATE_TIME_STAMP].contains(&l.datatype()))
+}
+
+// An unkeyed public instant needs its full spelling. Keyed parameters
+// can stay in the reusable program, even for a private dateTimeStamp.
+fn unkeyed_time(e: &E) -> bool {
+    matches!(e, E::Literal(l) if temporal(e)
+        && !matches!(sparq_merkle_suite::comparison_key(l)[0], 3 | 4 | 8))
+}
+
+// A captured or merged predicate has no standalone FILTER read site.
+// Use the typed operands for temporal equality and membership as well.
+fn parameter_comparison(e: &E) -> bool {
+    if let E::In(value, list) = e {
+        return matches!(**value, E::Variable(_))
+            && list.iter().any(temporal)
+            && list
+                .iter()
+                .all(|v| matches!(v, E::Literal(_) | E::NamedNode(_)));
+    }
+    if matches!(
+        comparison(e),
+        Some((Compare::Equal, E::Variable(_), E::Variable(_)))
+    ) {
+        return true;
+    }
     matches!(
         comparison(e),
-        Some((op, E::Variable(_), E::Literal(_) | E::NamedNode(_)))
-            | Some((op, E::Literal(_) | E::NamedNode(_), E::Variable(_)))
-            if op != Compare::Equal
+        Some((op, E::Variable(_), constant @ (E::Literal(_) | E::NamedNode(_))))
+            | Some((op, constant @ (E::Literal(_) | E::NamedNode(_)), E::Variable(_)))
+            if op != Compare::Equal || temporal(constant)
     )
 }
 
@@ -59,7 +83,7 @@ pub(super) fn needs_merge(e: &E) -> bool {
     match e {
         E::And(a, b) | E::Or(a, b) => needs_merge(a) || needs_merge(b),
         E::Not(a) => needs_merge(a),
-        _ => parameter_order(e) || numeric_predicate(e),
+        _ => parameter_comparison(e) || numeric_predicate(e),
     }
 }
 
@@ -93,16 +117,19 @@ fn numeric_predicate(e: &E) -> bool {
         | E::GreaterOrEqual(a, b) => {
             let pair = !matches!(e, E::Equal(..))
                 && matches!((&**a, &**b), (E::Variable(_), E::Variable(_)));
-            (pair || arithmetic(a) || arithmetic(b)) && number(a) && number(b)
+            (pair || unkeyed_time(a) || unkeyed_time(b) || arithmetic(a) || arithmetic(b))
+                && number(a)
+                && number(b)
         }
         E::In(a, list) => {
             list.len() <= crate::plan::IN_CAPACITY
                 && number(a)
                 && list.iter().all(number)
                 && (arithmetic(a)
+                    || unkeyed_time(a)
                     || list
                         .iter()
-                        .any(|v| arithmetic(v) || matches!(v, E::Variable(_))))
+                        .any(|v| arithmetic(v) || unkeyed_time(v) || matches!(v, E::Variable(_))))
         }
         _ => false,
     }
@@ -517,13 +544,60 @@ impl Builder {
         Ok(())
     }
 
+    // An overlay can still use compact equality if both columns are
+    // public and keyable, or one can only supply a resource or UNDEF.
+    // A local and an outer binding with the same name are both possible.
+    fn compact_overlay(&mut self, input: NodeId, context: NodeId, expr: &E) -> bool {
+        let Some((Compare::Equal, E::Variable(a), E::Variable(b))) = comparison(expr) else {
+            return false;
+        };
+        let vars = [self.variable(a.as_str()), self.variable(b.as_str())];
+        let mut compact = true;
+        for v in vars {
+            let mut resource = true;
+            for id in [input, context] {
+                let source = match self.plan.nodes[id as usize].operator {
+                    Operator::Closed(
+                        C::Substitute { input, .. }
+                        | C::Capture {
+                            input,
+                            parent: None,
+                            ..
+                        },
+                    ) => input,
+                    _ => id,
+                };
+                let Some(domain) = self.domain(source, &[v]) else {
+                    resource = false;
+                    compact = false;
+                    continue;
+                };
+                for id in domain.iter().flatten().flatten() {
+                    if let Parameter::Term(oxrdf::Term::Literal(l)) =
+                        &self.plan.parameters[*id as usize]
+                    {
+                        resource = false;
+                        compact &= l.datatype() != oxrdf::vocab::xsd::DATE_TIME_STAMP
+                            && sparq_merkle_suite::comparison_key(l)[0] != 0x7f;
+                    }
+                }
+            }
+            if resource {
+                return true;
+            }
+        }
+        compact
+    }
+
     fn captured_predicate(
         &mut self,
         mut input: NodeId,
         context: NodeId,
         expr: &E,
     ) -> Result<Option<(NodeId, Expr)>, Error> {
-        if !numeric_predicate(expr) && !parameter_order(expr) {
+        if (!numeric_predicate(expr) && !parameter_comparison(expr))
+            || self.compact_overlay(input, context, expr)
+        {
             return Ok(None);
         }
         let mut reads = Vec::new();
@@ -539,6 +613,14 @@ impl Builder {
             aliases.insert(v, self.capture_operand(&mut input, context, v)?);
         }
         let tree = self.numeric_tree(expr, &|v| aliases[&v]);
+        // These operands are now columns on the same row. A Boolean
+        // binding can use their checked keys and retain string identity.
+        if matches!(
+            comparison(expr),
+            Some((Compare::Equal, E::Variable(_), E::Variable(_)))
+        ) {
+            return Ok(Some((input, tree)));
+        }
         let first = *aliases.values().next().expect("captured variable");
         let value = self.call(
             TermOp::NumericPredicate,
@@ -579,7 +661,7 @@ impl Builder {
         };
         let numeric = match context {
             Some(outer) => self.captured_predicate(input, outer, e)?,
-            None if merged && parameter_order(e) => {
+            None if merged && parameter_comparison(e) => {
                 self.value_predicate(e, input).map(|v| (input, v))
             }
             None => self.filter_leaf(&mut input, e)?.map(|expr| (input, expr)),
@@ -589,7 +671,22 @@ impl Builder {
             // to look up this column in the internal expression tree.
             let name = format!("#numeric-{table}-{}", self.schema(table).len());
             let flag = self.variable(&name);
-            input = self.bind_column(table, flag, expr)?;
+            input = if matches!(expr, Expr::Compare(..)) {
+                let mut vars = self.schema(table);
+                vars.push(flag);
+                vars.sort_unstable();
+                self.push(
+                    Operator::Closed(C::BindBoolean {
+                        input: table,
+                        variable: flag,
+                        predicate: Predicate::Expression(expr),
+                        context: None,
+                    }),
+                    vars,
+                )?
+            } else {
+                self.bind_column(table, flag, expr)?
+            };
             return Ok((input, E::Variable(Variable::new_unchecked(name))));
         }
         let mut child = |arg: &E| -> Result<Box<E>, Error> {

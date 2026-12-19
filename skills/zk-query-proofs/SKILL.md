@@ -403,8 +403,9 @@ For supplied-cell fixtures use
 `interp::evaluate_with_vocabulary(&plan, &cells, &encoder, terms)` or
 `dataset.with_vocabulary(terms)` with a `Vec<oxrdf::Term>` of the input
 terms. The proof driver gathers them from the signed documents.
-An ordering comparison can need a spelling even when the public operand
-has a compact key. If a required preimage is absent, `interp::evaluate`
+Equality, ordering and `IN` can need the spelling of a private instant
+even when the public operand has a compact key. The evaluator collects
+public spellings from the request, including `VALUES` and aliases. If a required preimage is absent, `interp::evaluate`
 returns `Error::Invalid("missing RDF vocabulary".into())`.
 For expressions over constants or a finite public `VALUES` domain,
 lowering can compute the alternatives in advance. For predicates it checks whether

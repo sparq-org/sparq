@@ -677,38 +677,20 @@ impl Plan {
             .any(|node| matches!(&node.operator, Operator::Closed(op) if op.numeric_group()))
     }
 
-    // Ordering can need a spelling even when the public comparison
-    // parameter fits a reusable key. This does not change table widths.
+    // A keyless public term can be an operand at an ordinary value-read
+    // site, even when it also appears in the verifier's parameter table.
     pub(crate) fn needs_vocabulary(&self) -> bool {
-        fn ordered(e: &Expr) -> bool {
-            match e {
-                Expr::Compare(op, ..) => *op != Compare::Equal,
-                Expr::And(a, b) | Expr::Or(a, b) => ordered(a) || ordered(b),
-                Expr::Not(a) => ordered(a),
-                Expr::Call(_, args) => args.iter().any(ordered),
-                _ => false,
-            }
-        }
-        use crate::plan_closed::{ClosedOperator as C, Predicate};
-        fn comparison(p: &Predicate) -> bool {
-            match p {
-                Predicate::Expression(e) => ordered(e),
-                Predicate::And(a, b) | Predicate::Or(a, b) => comparison(a) || comparison(b),
-                Predicate::Not(a) => comparison(a),
-                _ => false,
-            }
-        }
-        let reads = |op: &C| match op {
-            C::Filter { predicate, .. } | C::BindBoolean { predicate, .. } => comparison(predicate),
-            _ => false,
-        };
         self.lexical_reads()
-            || self.disclosure.bindings.iter().any(reads)
-            || self.nodes.iter().any(|node| match &node.operator {
-                Operator::Filter(_, expr) => ordered(expr),
-                Operator::Closed(op) => reads(op),
-                _ => false,
-            })
+            || !self.disclosure.bindings.is_empty()
+            || self
+                .nodes
+                .iter()
+                .enumerate()
+                .any(|(i, node)| match &node.operator {
+                    Operator::Filter(_, _) => true,
+                    Operator::Closed(_) => !crate::reads_closed::sites(self, i).is_empty(),
+                    _ => false,
+                })
     }
 
     pub(crate) fn lexical_reads(&self) -> bool {

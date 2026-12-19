@@ -113,10 +113,16 @@ value. Computed strings compare on the complete lexical bytes, with
 matching language tags required for ordering. If just one dateTime has
 a timezone, a gap of at most 14 hours gives an indeterminate comparison.
 A larger gap gives the UTC order, including the fractional seconds.
-Use the Wide opening profile for an `xsd:dateTimeStamp`. Its timezone
-is required when comparing its instant with an `xsd:dateTime`.
-When a public `VALUES` term widens a lexical read, the planner binds the
-term in the version 15 encoding, including for a plain ordering filter.
+Use the Wide opening profile for a signed `xsd:dateTimeStamp`. Equality,
+ordering and `IN` compare instants across offsets and with `xsd:dateTime`.
+For example, midnight UTC equals 01:00 at +01:00 on the same day.
+A stamp requires a timezone. A failed value comparison remains an error
+under negation. `sameTerm` still compares RDF identity.
+When a public `VALUES` term widens a lexical read, even through an alias,
+the planner binds the term in the version 15 encoding. Unrelated scan
+constants can vary without changing the opening widths. Filtered
+`OPTIONAL` uses the left table's public row bound through filters and
+`BIND` aliases.
 
 ## Aggregates
 

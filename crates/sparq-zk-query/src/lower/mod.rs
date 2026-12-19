@@ -133,6 +133,27 @@ struct Builder {
     scalar_query: spargebra::Query,
     plan: Plan,
 }
+
+// Each output occurrence comes from a distinct occurrence of this input.
+fn row_bound_input(operator: &Operator) -> Option<NodeId> {
+    use crate::plan_closed::ClosedOperator as C;
+    match *operator {
+        Operator::Filter(input, _)
+        | Operator::Project(input)
+        | Operator::Distinct(input)
+        | Operator::Slice { input, .. }
+        | Operator::Closed(
+            C::Compute { input, .. }
+            | C::Extend { input, .. }
+            | C::BindBoolean { input, .. }
+            | C::Filter { input, .. }
+            | C::Substitute { input, .. }
+            | C::Minus { left: input, .. },
+        ) => Some(input),
+        _ => None,
+    }
+}
+
 impl Builder {
     fn variable(&mut self, name: &str) -> Var {
         if let Some(i) = self.plan.variable_names.iter().position(|v| v == name) {
@@ -170,13 +191,10 @@ impl Builder {
         // so both input buckets contribute to its maximum cardinality.
         let ceiling = self.plan.capacity.rows_per_table;
         let rows = |input: NodeId| self.plan.nodes[input as usize].output.capacity;
-        let capacity = match &operator {
-            Operator::Filter(input, _)
-            | Operator::Closed(C::Compute { input, .. } | C::Filter { input, .. }) => rows(*input),
-            Operator::Closed(C::Union { left, right }) => {
-                crate::capacity::row_bucket((rows(*left) + rows(*right)).min(ceiling))?
-            }
-            _ => ceiling,
+        let capacity = if let Operator::Closed(C::Union { left, right }) = &operator {
+            crate::capacity::row_bucket((rows(*left) + rows(*right)).min(ceiling))?
+        } else {
+            row_bound_input(&operator).map_or(ceiling, rows)
         };
         self.plan.nodes.push(Node {
             operator,

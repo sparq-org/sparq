@@ -843,31 +843,55 @@ impl Step {
     }
 }
 
-// Direct ordering against an ordinary typed parameter keeps the parameter
-// public and reusable. The plan fixes the class, read column and operand
-// order. Other comparisons already consume complete lexical operands.
+// Reusable parameters carry a class and operand order. Lists carry no
+// element classes, so every direct membership test supplies the needle's
+// read column. An unavailable temporal key needs the checked spelling.
 fn parameter_reads(
     steps: &[Step],
     columns: &[usize],
     terms: &[u32],
     plan: &Plan,
 ) -> Option<String> {
-    let read = |s: &Step| {
-        if s.op != 2 || s.comparison == 0 {
-            return None;
+    let mut reads = vec![None; steps.len()];
+    let column = |v: &Step| columns.iter().position(|c| *c == v.parameter);
+    let opened = |v: &Step| column(v).map(|k| format!("(1, {k}, false)"));
+    for (i, s) in steps.iter().enumerate() {
+        if s.op == 8 && steps[s.a].op == 0 {
+            reads[i] = opened(&steps[s.a]);
+        }
+        if s.op != 2 {
+            continue;
         }
         let (a, b) = (&steps[s.a], &steps[s.b]);
         let (variable, constant, reverse) = match (a.op, b.op) {
+            (0, 0) if s.comparison == 0 => {
+                // Each variable load belongs to just one subtree. Mark
+                // both columns when either may need a lexical comparison.
+                reads[s.a] = opened(a);
+                reads[s.b] = opened(b);
+                continue;
+            }
             (0, 1) => (a, b, false),
             (1, 0) => (b, a, true),
-            _ => return None,
+            _ => continue,
         };
-        let k = columns.iter().position(|c| *c == variable.parameter)?;
+        let Some(k) = column(variable) else { continue };
+        let Parameter::Term(term) = &plan.parameters()[terms[constant.parameter] as usize] else {
+            unreachable!("term constant")
+        };
+        let class = ConstantClass::of(term);
+        if s.comparison == 0
+            && !matches!(
+                class,
+                ConstantClass::Date | ConstantClass::DateTime | ConstantClass::OtherLiteral
+            )
+        {
+            continue;
+        }
         // Zero denotes an instruction without a lexical read.
-        let family = class_byte(plan.parameters(), terms[constant.parameter]) + 1;
-        Some(format!("({family}, {k}, {reverse})"))
-    };
-    let reads: Vec<_> = steps.iter().map(read).collect();
+        let family = class as u8 + 1;
+        reads[i] = Some(format!("({family}, {k}, {reverse})"));
+    }
     reads.iter().any(Option::is_some).then(|| {
         array(
             reads
