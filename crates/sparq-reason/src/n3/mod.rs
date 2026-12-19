@@ -12544,6 +12544,10 @@ mod tests {
         for body in ["?x :p ?y . ?y :p ?z", "?y :p ?z . ?x :p ?y"] {
             for (edges, fresh) in [
                 (":a :p :b . :b :p :c .", 1),
+                // A repeated path belongs to this round's multi-row delta.
+                (":a :p :b . :b :p :c, :d .", 2),
+                // The next round reaches :d and :e but :a :p :f was asserted.
+                (":a :p :b, :f . :b :p :c . :c :p :d, :e, :f .", 6),
                 (":a :p :b . :b :p :c . :c :p :a .", 6),
                 (":a :p :b, :c . :b :p :d . :c :p :d . :d :p :e .", 4),
                 ("_:x :p (:a) . (:a) :p :b . :b :p 1 .", 3),
