@@ -1902,12 +1902,6 @@ impl<'a> PathPlan<'a> {
         if chain.predicates[0] != chain.output
             || !parsed.backward_rules.is_empty()
             || !bounded::JoinWork::forward(run).is_unbounded()
-            || parsed.rules.iter().any(|r| {
-                premise_universals(&r.premise).is_some()
-                    || r.premise
-                        .iter()
-                        .any(|atom| !matches!(relation(&atom[1]), Relation::Stored))
-            })
         {
             return None;
         }
@@ -1936,12 +1930,35 @@ impl<'a> PathPlan<'a> {
         } else {
             None
         };
-        // Without an asserted path or a seed to copy, no edge can fire.
+        // The chain and optional copy are flat. Check for premise binders
+        // without collecting and deduplicating their names.
+        if parsed.rules.iter().flat_map(|r| &r.premise).any(|atom| {
+            !matches!(relation(&atom[1]), Relation::Stored)
+                || atom.iter().any(|t| mentions_var(t, &premise_universal))
+        }) {
+            return None;
+        }
+        // Growing a borrowed map rehashes its keys. Let the scheduler cache
+        // long keys instead. Transitive paths index both ends of each edge.
+        let [path, edge] = chain.predicates;
+        let can_borrow = |row @ [s, p, o]: &[Term; 3]| {
+            let keys_fit = if p != edge {
+                true
+            } else if path == edge {
+                BoundTerm::fits_inline(s) && BoundTerm::fits_inline(o)
+            } else {
+                BoundTerm::fits_inline(if chain.reversed { o } else { s })
+            };
+            keys_fit && row.iter().all(is_atomic)
+        };
+        // Avoid an extra full scan when there is no start. Leave paths
+        // whose first assertion or copy input comes later to the scheduler.
         let has_start = parsed
             .facts
             .iter()
-            .any(|[_, p, _]| p == chain.output || seed.is_some_and(|(input, _)| input == p));
-        (has_start && parsed.facts.iter().flatten().all(is_atomic)).then_some(Self { chain, seed })
+            .take(16)
+            .any(|[_, p, _]| p == path || seed.is_some_and(|(input, _)| input == p));
+        (has_start && parsed.facts.iter().all(can_borrow)).then_some(Self { chain, seed })
     }
 }
 
@@ -6553,6 +6570,8 @@ pub(crate) fn premise_universals(premise: &[[Term; 3]]) -> Option<Box<[String]>>
     }
     let mut out = Vec::new();
     premise.iter().flatten().for_each(|t| go(t, &mut out));
+    #[cfg(test)]
+    tests::COLLECTED_UNIVERSALS.set(tests::COLLECTED_UNIVERSALS.get() + out.len());
     (!out.is_empty()).then(|| out.into_boxed_slice())
 }
 
@@ -12993,6 +13012,37 @@ mod tests {
     const START_RULE: &str = "{ ?s :start ?o } => { ?s :p ?o } .";
 
     #[test]
+    fn borrowed_chains_reject_non_copy_seeds_before_collecting_universals() {
+        let seed = "{ @forAll :u, :v . (:u :v) <http://www.w3.org/2000/10/swap/math#sum> ?n }
+                    => { :s :value ?n } .";
+        for (a, b) in [(CHAIN_RULE, seed), (seed, CHAIN_RULE)] {
+            let src = format!("@prefix : <urn:> . :a :p :b . :b :q :c . {a} {b}");
+            let before = COLLECTED_UNIVERSALS.get();
+            let err = reason_n3(&mut Dict::new(), &src).unwrap_err();
+            assert_eq!(err, QUANTIFIED_ANTECEDENT);
+            assert_eq!(COLLECTED_UNIVERSALS.get(), before);
+        }
+    }
+
+    #[test]
+    fn borrowed_paths_leave_long_index_keys_to_cached_postings() {
+        let reverse = "{ ?y :p ?z . ?x :q ?y } => { ?x :p ?z } .";
+        let long = "v".repeat(256);
+        for (rule, edge, borrowed) in [
+            (CHAIN_RULE, format!(":{long} :q :b"), false),
+            (reverse, format!(":a :q :{long}"), false),
+            (reverse, format!(":a :q 'x'^^:{long}"), false),
+            (PATH_RULE, format!(":{long} :p :b"), false),
+            (PATH_RULE, format!(":a :p '{long}'"), false),
+            (CHAIN_RULE, format!(":b :q :{long}"), true),
+            (reverse, format!(":{long} :q :a"), true),
+        ] {
+            let src = format!("@prefix : <urn:> . {edge} . :a :p :b . :b :q :c . {rule}");
+            check_paths(&src, ClosureLimits::default(), borrowed);
+        }
+    }
+
+    #[test]
     fn borrowed_chains_decline_fixed_edges_first_or_missing_starts() {
         let edges = "@prefix : <urn:> . :b :q :a . :c :q :a .";
         let fixed_first = "{ ?y :q ?z . ?x :p ?y } => { ?x :p ?z } .";
@@ -13003,6 +13053,20 @@ mod tests {
             format!("{edges} {START_RULE} {CHAIN_RULE} :p :other :start ."),
         ] {
             check_paths(&doc, ClosureLimits::default(), false);
+        }
+    }
+
+    #[test]
+    fn borrowed_chains_leave_late_starts_to_the_scheduler() {
+        let edges = ":b :q :c . ".repeat(64);
+        for start in [
+            ":i :p :b .".to_owned(),
+            format!("{START_RULE} :i :start :b ."),
+        ] {
+            for (first, last, borrowed) in [(&start, &edges, true), (&edges, &start, false)] {
+                let src = format!("@prefix : <urn:> . {CHAIN_RULE} {first} {last}");
+                check_paths(&src, ClosureLimits::default(), borrowed);
+            }
         }
     }
 
@@ -13577,6 +13641,7 @@ mod tests {
     }
 
     thread_local! {
+        pub(super) static COLLECTED_UNIVERSALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static FACT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static STAGED_IRIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
