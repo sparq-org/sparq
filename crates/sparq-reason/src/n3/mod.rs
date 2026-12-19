@@ -1646,15 +1646,110 @@ fn materialize_n3<K: KeyMode>(
         bounded::ClosureRounds::forward(truncated).round(unique.len(), truncated)?;
         return intern_rows::<K>(dict, unique.iter().copied(), || atomic, &[]);
     }
-    if !K::COLLECT && mode == StepMode::None {
-        if let Some(plan) = PathPlan::detect(&parsed, truncated) {
-            let all = borrowed_paths(&parsed.facts, plan, truncated)?;
+    if !K::COLLECT
+        && mode == StepMode::None
+        && parsed.backward_rules.is_empty()
+        && bounded::JoinWork::forward(truncated).is_unbounded()
+    {
+        let all = if let Some(plan) = PathPlan::detect(&parsed) {
+            Some(borrowed_paths(&parsed.facts, plan, truncated)?)
+        } else if let Some(rules) = ProjectionRule::program(&parsed) {
+            Some(borrowed_projections(&parsed.facts, &rules, truncated)?)
+        } else {
+            None
+        };
+        if let Some(all) = all {
             return intern_atomic(dict, all.iter().copied());
         }
     }
     let (facts, steps, _) =
         run_closure(parsed, None, None, truncated, mode, cycles, None)?.top_level();
     intern_closure::<K>(dict, &facts, &steps)
+}
+
+type BorrowedFact<'a> = [&'a Term; 3];
+
+/// A single stored atom binds two distinct variables. Its conclusion
+/// selects endpoints or atomic constants without constructing a binding.
+struct ProjectionRule<'a> {
+    input: &'a Term,
+    output: &'a Term,
+    endpoints: [Projection<'a>; 2],
+}
+
+impl<'a> ProjectionRule<'a> {
+    fn detect(rule: &'a Rule) -> Option<Self> {
+        let [[s @ Term::Var(x), input @ Term::Iri(_), o @ Term::Var(y)]] = rule.premise.as_slice()
+        else {
+            return None;
+        };
+        let [[a, output @ Term::Iri(_), b]] = rule.conclusion.as_slice() else {
+            return None;
+        };
+        if x == y
+            || unbindable_var(x)
+            || unbindable_var(y)
+            || premise_universals(&rule.premise).is_some()
+            || !matches!(relation(input), Relation::Stored)
+        {
+            return None;
+        }
+        let vars = [s, o];
+        Some(Self {
+            input,
+            output,
+            endpoints: [Projection::of(a, &vars)?, Projection::of(b, &vars)?],
+        })
+    }
+
+    fn program(parsed: &'a parser::Parsed) -> Option<Vec<Self>> {
+        let rules = parsed
+            .rules
+            .iter()
+            .map(Self::detect)
+            .collect::<Option<_>>()?;
+        parsed
+            .facts
+            .iter()
+            .flatten()
+            .all(is_atomic)
+            .then_some(rules)
+    }
+}
+
+fn borrowed_projections<'a>(
+    facts: &'a [[Term; 3]],
+    rules: &[ProjectionRule<'a>],
+    run: &Truncation,
+) -> Result<FactSet<BorrowedFact<'a>>, String> {
+    // Only the input predicates have readers. Group the first scan in
+    // assertion order, then each delta in its own hash iteration order.
+    let mut inputs = HashMap::new();
+    for rule in rules {
+        inputs.entry(rule.input).or_insert_with(Vec::new);
+    }
+    let group = |inputs: &mut HashMap<_, Vec<_>>, [s, p, o]: BorrowedFact<'a>| {
+        if let Some(rows) = inputs.get_mut(p) {
+            rows.push([s, o]);
+        }
+    };
+    let all = index_borrowed(facts, |row| group(&mut inputs, row));
+    close_borrowed(all, run, |all, delta, next| {
+        if delta.len() != 0 {
+            inputs.values_mut().for_each(Vec::clear);
+            for &row in delta.iter() {
+                group(&mut inputs, row);
+            }
+        }
+        // Freeze the input groups until every rule has fired. A later
+        // rule can only use these conclusions in the next round.
+        for rule in rules {
+            for row in &inputs[rule.input] {
+                let [s, o] = rule.endpoints.map(|col| col.get(row));
+                all.project([s, rule.output, o], next);
+            }
+        }
+    })
 }
 
 /// A stored path relation grows through fixed edges. A second rule may
@@ -1666,7 +1761,7 @@ struct PathPlan<'a> {
 }
 
 impl<'a> PathPlan<'a> {
-    fn detect(parsed: &'a parser::Parsed, run: &Truncation) -> Option<Self> {
+    fn detect(parsed: &'a parser::Parsed) -> Option<Self> {
         let (rule, seed) = match parsed.rules.as_slice() {
             [chain] => (chain, None),
             [seed, chain] if seed.premise.len() == 1 => (chain, Some((seed, true))),
@@ -1675,35 +1770,27 @@ impl<'a> PathPlan<'a> {
         };
         let chain = Composition::detect(rule)?;
         if !chain.predicates.contains(&chain.output)
-            || !parsed.backward_rules.is_empty()
-            || !bounded::JoinWork::forward(run).is_unbounded()
-            || parsed.rules.iter().any(|r| {
-                premise_universals(&r.premise).is_some()
-                    || r.premise
-                        .iter()
-                        .any(|atom| !matches!(relation(&atom[1]), Relation::Stored))
-            })
+            || premise_universals(&rule.premise).is_some()
+            || chain
+                .predicates
+                .iter()
+                .any(|p| !matches!(relation(p), Relation::Stored))
         {
             return None;
         }
         let seed = if let Some((seed, first)) = seed {
-            let [[s @ Term::Var(x), input @ Term::Iri(_), o @ Term::Var(y)]] =
-                seed.premise.as_slice()
+            let ProjectionRule {
+                input,
+                output,
+                endpoints: [Projection::Column(0), Projection::Column(1)],
+            } = ProjectionRule::detect(seed)?
             else {
-                return None;
-            };
-            let [[a, pred, b]] = seed.conclusion.as_slice() else {
                 return None;
             };
             // A transitive join would need to promote new generators.
             if chain.predicates[0] == chain.predicates[1]
                 || input == chain.output
-                || pred != chain.output
-                || s != a
-                || o != b
-                || x == y
-                || unbindable_var(x)
-                || unbindable_var(y)
+                || output != chain.output
             {
                 return None;
             }
@@ -1727,7 +1814,7 @@ fn borrowed_paths<'a>(
     facts: &'a [[Term; 3]],
     plan: PathPlan<'a>,
     run: &Truncation,
-) -> Result<FactSet<[&'a Term; 3]>, String> {
+) -> Result<FactSet<BorrowedFact<'a>>, String> {
     let PathPlan { chain, seed } = plan;
     let pred = chain.output;
     let [first, second] = chain.predicates;
@@ -1737,18 +1824,11 @@ fn borrowed_paths<'a>(
         [first, second]
     };
     let transitive = left == right;
-    let mut all = FactSet::default();
     let mut incoming = HashMap::new();
     let mut outgoing = HashMap::new();
     let mut initial = Vec::new();
     let mut copies = Vec::new();
-    for row in facts {
-        // Replay duplicate assertions too. Only successful insertions
-        // appear in the original predicate scans, in source order.
-        let triple @ [s, p, o] = row.each_ref();
-        if !all.insert(HashedFact::projected(triple)) {
-            continue;
-        }
+    let all = index_borrowed(facts, |triple @ [s, p, o]| {
         // Index a side if the opposite side seeds the first round
         // (first premise) or later rounds (the output predicate).
         if p == left && (chain.reversed || right == pred) {
@@ -1765,7 +1845,7 @@ fn borrowed_paths<'a>(
                 copies.push([s, pred, o]);
             }
         }
-    }
+    });
     if transitive {
         // TransState visits both directions, with generators in global order.
         for &row in all.iter().filter(|row| row[1] == pred) {
@@ -1773,11 +1853,7 @@ fn borrowed_paths<'a>(
             initial.push(row);
         }
     }
-    let mut allowance = bounded::ClosureRounds::forward(run);
-    let mut delta = RoundDelta::default();
-    loop {
-        allowance.round(all.len(), run)?;
-        let mut next = RoundDelta::default();
+    close_borrowed(all, run, |all, delta, next| {
         let naive = delta.len() == 0;
         // The first round scans the first atom. Later rounds seed only
         // the growing side. Transitivity extends through original edges.
@@ -1794,26 +1870,26 @@ fn borrowed_paths<'a>(
             }
         };
         if naive && matches!(seed, Some((_, true))) {
-            copy_seeds(&mut all, &mut next);
+            copy_seeds(all, next);
         }
         for &[s, _, o] in initial.iter().chain(delta.iter()) {
             if forward {
                 if let Some(ends) = outgoing.get(o) {
                     for &end in ends.as_slice() {
-                        all.project([s, pred, end], &mut next);
+                        all.project([s, pred, end], next);
                     }
                 }
             }
             if backward {
                 if let Some(starts) = incoming.get(s) {
                     for &start in starts.as_slice() {
-                        all.project([start, pred, o], &mut next);
+                        all.project([start, pred, o], next);
                     }
                 }
             }
         }
         if naive {
-            copy_seeds(&mut all, &mut next);
+            copy_seeds(all, next);
             initial = Vec::new();
             if left == pred {
                 incoming = HashMap::new();
@@ -1821,9 +1897,43 @@ fn borrowed_paths<'a>(
                 outgoing = HashMap::new();
             }
         }
+    })
+}
+
+/// Replay duplicate assertions too, since they can trigger table growth.
+/// Only successful insertions appear in the predicate scans.
+fn index_borrowed<'a>(
+    facts: &'a [[Term; 3]],
+    mut record: impl FnMut(BorrowedFact<'a>),
+) -> FactSet<BorrowedFact<'a>> {
+    let mut all = FactSet::default();
+    for row in facts {
+        let row = row.each_ref();
+        if all.insert(HashedFact::projected(row)) {
+            record(row);
+        }
+    }
+    all
+}
+
+fn close_borrowed<'a>(
+    mut all: FactSet<BorrowedFact<'a>>,
+    run: &Truncation,
+    mut fire: impl FnMut(
+        &mut FactSet<BorrowedFact<'a>>,
+        &RoundDelta<BorrowedFact<'a>>,
+        &mut RoundDelta<BorrowedFact<'a>>,
+    ),
+) -> Result<FactSet<BorrowedFact<'a>>, String> {
+    let mut allowance = bounded::ClosureRounds::forward(run);
+    let mut delta = RoundDelta::default();
+    loop {
+        allowance.round(all.len(), run)?;
+        let mut next = RoundDelta::default();
+        fire(&mut all, &delta, &mut next);
         if next.len() == 0 {
             // The scheduler charges a final debug check after a delta round.
-            if cfg!(debug_assertions) && !naive {
+            if cfg!(debug_assertions) && delta.len() != 0 {
                 allowance.round(all.len(), run)?;
             }
             return Ok(all);
@@ -3006,9 +3116,24 @@ struct PredicateJoin<'a> {
 
 #[derive(Clone, Copy)]
 enum Projection<'a> {
-    Fact(usize),
-    Mapped,
+    Column(usize),
     Constant(&'a Term),
+}
+
+impl<'a> Projection<'a> {
+    fn of(t: &'a Term, vars: &[&Term]) -> Option<Self> {
+        match t {
+            Term::Iri(_) | Term::Lit(..) => Some(Self::Constant(t)),
+            _ => vars.iter().position(|&v| v == t).map(Self::Column),
+        }
+    }
+
+    fn get(self, row: &[&'a Term]) -> &'a Term {
+        match self {
+            Self::Column(i) => row[i],
+            Self::Constant(t) => t,
+        }
+    }
 }
 
 impl<'a> PredicateJoin<'a> {
@@ -3034,11 +3159,7 @@ impl<'a> PredicateJoin<'a> {
                 return None;
             }
         }
-        let project = |t: &'a Term| match t {
-            Term::Iri(_) | Term::Lit(..) => Some(Projection::Constant(t)),
-            _ if t == value => Some(Projection::Mapped),
-            _ => fact.iter().position(|v| v == t).map(Projection::Fact),
-        };
+        let project = |t| Projection::of(t, &vars);
         Some(Self {
             mapping,
             mapping_first,
@@ -3071,11 +3192,8 @@ impl<'a> PredicateJoin<'a> {
         let mut pair = |map: &[Term; 3], fact: &[Term; 3]| {
             #[cfg(test)]
             tests::PREDICATE_JOINS.set(tests::PREDICATE_JOINS.get() + 1);
-            let g = self.head.map(|source| match source {
-                Projection::Fact(i) => fact[i].clone(),
-                Projection::Mapped => map[2].clone(),
-                Projection::Constant(t) => t.clone(),
-            });
+            let row = [&fact[0], &fact[1], &fact[2], &map[2]];
+            let g = self.head.map(|col| col.get(&row).clone());
             let premises = if self.mapping_first { [map, fact] } else { [fact, map] };
             emit(g, premises);
         };
@@ -11782,7 +11900,7 @@ mod tests {
         }
         assert_eq!(INDEX_BUILDS.get(), before);
         for (arrow, count) in [("=>", 4), ("<=", 2)] {
-            let doc = format!("{facts} {{ ?x :p ?y }} {arrow} {{ ?x :r ?y }} .");
+            let doc = format!("{facts} {{ :s :p ?y }} {arrow} {{ :s :r ?y }} .");
             let before = INDEX_BUILDS.get();
             assert_eq!(reason_n3(&mut Dict::new(), &doc).unwrap().len(), count);
             assert!(INDEX_BUILDS.get() > before);
@@ -11968,6 +12086,91 @@ mod tests {
         let plain = reason_n3_proof(&mut Dict::new(), &src).unwrap();
         assert_eq!(plain, (proof.closure, proof.steps));
         assert_eq!(INDEX_BUILDS.get() - before, 2);
+    }
+
+    #[test]
+    fn borrowed_projections_keep_rule_and_delta_order() {
+        let mut random = rng(270);
+        for n in 0..96 {
+            let mut src = String::from(
+                "@prefix : <urn:> . _:x :p 7, 'abc'@en .
+                 { ?x :p ?y } => { ?x :q ?y } .
+                 { ?x :q ?y } => { ?y :r ?x } .
+                 { ?x :r ?y } => { ?x :p ?y } .",
+            );
+            for _ in 0..n % 9 {
+                let mut pred = || ["p", "q", "r", "s"][random(4) as usize];
+                let (input, output) = (pred(), pred());
+                let mut term = || ["?x", "?y", ":tag", "'ok'"][random(4) as usize];
+                src.push_str(&format!(
+                    " {{ ?x :{input} ?y }} => {{ {} :{output} {} }} .",
+                    term(),
+                    term()
+                ));
+            }
+            for _ in 0..n % 23 {
+                let p = ["p", "q", "r", "other"][random(4) as usize];
+                let (s, o) = (random(7), random(7));
+                src.push_str(&format!(" :n{s} :{p} :n{o}, :n{o} ."));
+            }
+            check_paths(&src, ClosureLimits::default(), true);
+        }
+    }
+
+    #[test]
+    fn borrowed_projections_charge_rounds_and_keep_proofs_on_the_scheduler() {
+        let src = "@prefix : <urn:> . :a :p :b, :b .
+            { ?x :p ?y } => { ?x :q ?y } .
+            { ?x :p ?y } => { ?x :q :b } .
+            { ?x :q ?y } => { ?y :r ?x } .";
+        // Both assertions reach insertion. Only the first seeds the two
+        // producers of q, and their shared conclusion fires just once.
+        let hashes = FACT_HASHES.get();
+        assert_eq!(reason_n3(&mut Dict::new(), src).unwrap().len(), 3);
+        assert_eq!(FACT_HASHES.get() - hashes, 5);
+        for max_rounds in 0..=5 {
+            for max_facts in 0..=4 {
+                check_paths(
+                    src,
+                    ClosureLimits {
+                        max_rounds,
+                        max_facts,
+                        ..ClosureLimits::default()
+                    },
+                    true,
+                );
+            }
+        }
+        let before = INDEX_BUILDS.get();
+        let proof = reason_n3_proof_run(&mut Dict::new(), src).unwrap();
+        assert_eq!(proof.steps.len(), 2);
+        assert_eq!(proof.closure_keys.len(), 3);
+        let plain = reason_n3_proof(&mut Dict::new(), src).unwrap();
+        assert_eq!(plain, (proof.closure, proof.steps));
+        assert_eq!(INDEX_BUILDS.get() - before, 2);
+    }
+
+    #[test]
+    fn borrowed_projections_require_only_simple_stored_atoms() {
+        let src = "@prefix : <urn:> . :a :p :b . { ?x :p ?y } => { ?x :q ?y } .";
+        check_paths(src, ClosureLimits::default(), true);
+        for extra in [
+            "{ ?x :q ?x } => { ?x :r ?x } .",
+            "{ :a :q ?y } => { :a :r ?y } .",
+            "{ ?x ?p ?y } => { ?x :r ?y } .",
+            "{ ?x :q ?y } => { ?x ?y ?x } .",
+            "{ ?x :q ?y } => { ?x :r ?z } .",
+            "{ ?x :q ?y } => { ?x :r _:fresh } .",
+            "{ ?x :q ?y } => { ?x :r ?y . ?x :s ?y } .",
+            "{ ?x :r ?y } <= { ?x :q ?y } .",
+            "{ @forAll :u . :u :q ?y } => { :a :r ?y } .",
+            "{ ?x <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?y } => { ?x :r ?y } .",
+            ":c :p (:a :b) .",
+            ":c :p << :a :q :b >> .",
+            ":c :p { :d :p :e } .",
+        ] {
+            check_paths(&format!("{src} {extra}"), ClosureLimits::default(), false);
+        }
     }
 
     const CHAIN_RULE: &str = "{ ?x :p ?y . ?y :q ?z } => { ?x :p ?z } .";
