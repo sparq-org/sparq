@@ -36,9 +36,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 # single-sourced. sq-ylbrq.
 [dependencies]
 # RDFC-1.0 canonical N-Quads — the canonical unit eddsa-rdfc-2022 hashes and signs.
-sparq-canon = { path = "../sparq-canon", version = "0.1.8" }
+sparq-canon = { path = "../sparq-canon", version = "0.1.9" }
 # sparq term model (oxrdf 0.3 re-export) + store Graph (sign a named graph / store).
-sparq-core = { path = "../sparq-core", version = "0.1.8", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.1.9", default-features = false }
 oxrdf.workspace = true
 
 # VETTED Ed25519 (dalek). This is the WHOLE point of this crate vs the ZK estate's
@@ -62,7 +62,7 @@ p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 # The default build (did:key + verify/sign over RDF) needs NO JSON parser.
 serde_json = { version = "1", optional = true }
 # Native VC-API adapter; all dependencies remain default-off.
-sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.8", optional = true }
+sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.9", optional = true }
 oxjsonld = { workspace = true, optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net"], optional = true }
