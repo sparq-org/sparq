@@ -918,6 +918,14 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
     if shared.is_empty() {
         return cross_product(left, right);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut left, mut right) = (left, right);
+    #[cfg(not(target_arch = "wasm32"))]
+    if shared.as_slice() == [(0, 0)] {
+        if let Some(rows) = try_retain_merge(&mut left, &mut right) {
+            return Bindings::new(out_vars, rows, left.sorted_by);
+        }
+    }
     let lcols: Vec<usize> = shared.iter().map(|&(lc, _)| lc).collect();
     let rcols: Vec<usize> = shared.iter().map(|&(_, rc)| rc).collect();
     if !any_unbound(&left.rows, &lcols) && !any_unbound(&right.rows, &rcols) {
@@ -942,6 +950,61 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
         }
     }
     Bindings::unsorted(out_vars, rows)
+}
+
+/// With just one shared column, first on each side, a unique key-only
+/// input can only remove rows from its partner. Keep matching rows in
+/// place, including duplicates, in their original merge order.
+#[cfg(not(target_arch = "wasm32"))]
+fn try_retain_merge(left: &mut Bindings, right: &mut Bindings) -> Option<Vec<Row>> {
+    let (keys, data) = if left.vars.len() == 1 {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if keys.vars.len() != 1
+        || keys.sorted_by.as_ref() != keys.vars.first()
+        || data.sorted_by != keys.sorted_by
+        || budget::working_set_limited()
+    {
+        return None;
+    }
+
+    // Verify the order before mutating anything. NO_ID sorts first
+    // and requires the compatibility join.
+    let mut keys = keys.rows.as_slice();
+    if keys.first()?[0] == NO_ID
+        || data.rows.first()?[0] == NO_ID
+        || !keys.is_sorted_by(|a, b| a[0] < b[0])
+        || !data.rows.is_sorted_by_key(|r| r[0])
+    {
+        return None;
+    }
+
+    // Both cursors count towards the next poll, even across long gaps.
+    // Row and byte caps retain the ordinary per-group checks.
+    let mut steps = 0usize;
+    let mut rows = std::mem::take(&mut data.rows);
+    rows.retain(|row| {
+        while let Some(key) = keys.first() {
+            if steps.is_multiple_of(4096) && budget::exhausted(0) {
+                keys = &[];
+                break;
+            }
+            steps += 1;
+            match key[0].cmp(&row[0]) {
+                Ordering::Less => keys = &keys[1..],
+                Ordering::Equal => return true,
+                Ordering::Greater => return false,
+            }
+        }
+        false
+    });
+    // Avoid retaining a large allocation behind a selective result.
+    if rows.len() < rows.capacity() / 2 {
+        rows.shrink_to_fit();
+    }
+    Some(rows)
 }
 
 #[cfg(all(test, feature = "parallel"))]
