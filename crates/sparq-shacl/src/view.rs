@@ -354,6 +354,10 @@ pub(crate) const ROWS_PER_FOCUS: usize = 16;
 pub(crate) struct PredicateRanges<'g> {
     pub(crate) data: &'g Graph,
     remaining: usize,
+    // Single-edge checks revisit the same predicate and direction for
+    // every focus. Keep that first lookup (including a declined scan)
+    // inline and allocate the map only when another key is used.
+    first: Option<((Id, bool), Option<PredicateCursor<'g>>)>,
     cursors: FxHashMap<(Id, bool), Option<PredicateCursor<'g>>>,
 }
 
@@ -369,51 +373,56 @@ impl<'g> PredicateRanges<'g> {
         Self {
             data,
             remaining,
+            first: None,
             cursors: FxHashMap::default(),
         }
     }
 
     fn cursor(&mut self, predicate: Id, forward: bool) -> Option<&mut PredicateCursor<'g>> {
-        if self.remaining == 0 && self.cursors.is_empty() {
+        if self.remaining == 0 && self.first.is_none() {
             return None;
         }
-        self.cursors
-            .entry((predicate, forward))
-            .or_insert_with(|| {
-                if self.remaining == 0 {
-                    return None;
-                }
-                let pattern = [None, Some(predicate), None];
-                let store = self.data.store();
-                let count = store.estimate(&pattern);
-                if count > self.remaining {
-                    return None;
-                }
-                let perm = if forward { Perm::Pso } else { Perm::Pos };
-                let rows = match store.scan_perm(&pattern, perm) {
-                    Some(scan) => scan.rows,
-                    // Compact indexes have POS but no PSO. Restore subject
-                    // order once for sparse predicates or when point scans
-                    // would repeatedly walk the deletion table.
-                    None if forward
-                        && (store.has_overlay() || count <= self.remaining / ROWS_PER_FOCUS) =>
-                    {
-                        let mut rows = store.scan_perm(&pattern, Perm::Pos)?.rows.into_owned();
-                        for row in &mut rows {
-                            row.swap(1, 2);
-                        }
-                        rows.sort_unstable();
-                        Cow::Owned(rows)
+        let key = (predicate, forward);
+        let mut open = || {
+            if self.remaining == 0 {
+                return None;
+            }
+            let pattern = [None, Some(predicate), None];
+            let store = self.data.store();
+            let count = store.estimate(&pattern);
+            if count > self.remaining {
+                return None;
+            }
+            let perm = if forward { Perm::Pso } else { Perm::Pos };
+            let rows = match store.scan_perm(&pattern, perm) {
+                Some(scan) => scan.rows,
+                // Compact indexes have POS but no PSO. Restore subject
+                // order once for sparse predicates or when point scans
+                // would repeatedly walk the deletion table.
+                None if forward
+                    && (store.has_overlay() || count <= self.remaining / ROWS_PER_FOCUS) =>
+                {
+                    let mut rows = store.scan_perm(&pattern, Perm::Pos)?.rows.into_owned();
+                    for row in &mut rows {
+                        row.swap(1, 2);
                     }
-                    None => return None,
-                };
-                // Charge decoded, merged or reordered rows to the batch.
-                if matches!(rows, Cow::Owned(_)) {
-                    self.remaining -= rows.len();
+                    rows.sort_unstable();
+                    Cow::Owned(rows)
                 }
-                Some(PredicateCursor { rows, next: 0 })
-            })
-            .as_mut()
+                None => return None,
+            };
+            // Charge decoded, merged or reordered rows to the batch.
+            if matches!(rows, Cow::Owned(_)) {
+                self.remaining -= rows.len();
+            }
+            Some(PredicateCursor { rows, next: 0 })
+        };
+        let (first, cursor) = self.first.get_or_insert_with(|| (key, open()));
+        if *first == key {
+            cursor.as_mut()
+        } else {
+            self.cursors.entry(key).or_insert_with(open).as_mut()
+        }
     }
 
     /// Point scans can walk the deletion table per focus. Even a small
@@ -532,6 +541,36 @@ mod tests {
     }
 
     #[test]
+    fn one_edge_needs_no_cursor_map_even_when_the_range_is_declined() {
+        let graph = Graph::load_str(
+            "<urn:a> <urn:p> <urn:b>, <urn:c> . <urn:b> <urn:q> <urn:c> .",
+            "turtle",
+        )
+        .unwrap();
+        let view = GraphView::new(&graph);
+        let a = view.pred_id("urn:a").unwrap();
+        let b = view.pred_id("urn:b").unwrap();
+        let p = view.pred_id("urn:p").unwrap();
+        let q = view.pred_id("urn:q").unwrap();
+        for forward in [false, true] {
+            let (key, count) = if forward { (a, 2) } else { (b, 1) };
+            for budget in [1, 2] {
+                let mut ranges = PredicateRanges::new(&graph, MIN_RANGE_PROBES);
+                ranges.remaining = budget;
+                for _ in 0..2 {
+                    assert_eq!(ranges.neighbors(key, p, forward).len(), count);
+                }
+                assert_eq!(ranges.cursors.capacity(), 0);
+                // Neither another predicate nor the opposite direction
+                // can use the first range, even for the same lookup key.
+                assert_eq!(ranges.neighbors(key, q, forward).len(), 0);
+                assert_eq!(ranges.neighbors(key, p, !forward).len(), 0);
+                assert_eq!(ranges.neighbors(key, p, forward).len(), count);
+            }
+        }
+    }
+
+    #[test]
     fn predicate_ranges_match_point_scans_across_jumps_and_revisits() {
         let triples: String = (0..320)
             .map(|i| format!("<urn:n{i}> <urn:p> <urn:n{}>, <urn:hub> .\n", i % 7))
@@ -574,11 +613,15 @@ mod tests {
                     }
                 }
                 for forward in [true, false] {
+                    let key = (p, forward);
+                    let cached = ranges
+                        .first
+                        .as_ref()
+                        .filter(|(first, _)| *first == key)
+                        .map(|(_, cursor)| cursor)
+                        .or_else(|| ranges.cursors.get(&key));
                     assert_eq!(
-                        ranges
-                            .cursors
-                            .get(&(p, forward))
-                            .is_some_and(Option::is_some),
+                        cached.is_some_and(Option::is_some),
                         enabled && (!forward || has_pso || graph.store().has_overlay())
                     );
                 }

@@ -21,13 +21,30 @@ fn method(m: Method) -> &'static dyn ProofMethod {
 
 /// The verified answer, or the holder's refusal.
 fn outcome(authority: &Authority, m: Method, id: &str) -> Result<Answer, Rejection> {
+    outcome_with(authority, m, method(m), id)
+}
+
+fn outcome_with(
+    authority: &Authority,
+    m: Method,
+    pm: &dyn ProofMethod,
+    id: &str,
+) -> Result<Answer, Rejection> {
     let q = licence::QUERIES
         .iter()
         .find(|q| q.query.id == id)
         .expect("query id");
-    let pm = method(m);
-    let wallet = authority.issue(m, q.variant);
-    let req = fixtures::request(q.query.text, &authority.keys(m), pm.declaration());
+    let profile = if pm.declaration() == ZkRdfMatches.declaration() {
+        sparq_zkrdf::Profile::Matches
+    } else {
+        sparq_zkrdf::Profile::Ask
+    };
+    let wallet = authority.issue_for(m, q.variant, profile);
+    let req = fixtures::request(
+        q.query.text,
+        &authority.keys_for(m, profile),
+        pm.declaration(),
+    );
     let p = prove(pm, &req, &wallet, &fixtures::options())?;
     let checked = verify(
         pm,
@@ -54,12 +71,27 @@ fn licence_has_a_fixed_layout_and_one_extra_claim_in_the_flag_variant() {
 }
 
 #[test]
-fn disclosure_methods_and_zkrdf_admit_only_the_true_asks() {
+fn selective_asks_and_authenticated_projections() {
     let authority = Authority::generate();
     let ask = Ok(Answer::Ask(true));
     for m in [Method::EcdsaSd, Method::Bbs, Method::ZkRdf] {
         for id in ["age", "flag", "flag-open"] {
             assert_eq!(outcome(&authority, m, id), ask, "{} {id}", m.name());
+        }
+        if m == Method::ZkRdf {
+            for id in ["export-select", "name"] {
+                assert_eq!(
+                    outcome_with(&authority, m, &ZkRdfMatches, id),
+                    outcome(&authority, Method::Full, id),
+                    "{id}"
+                );
+            }
+            assert_eq!(
+                outcome_with(&authority, m, &ZkRdfMatches, "export-construct"),
+                Ok(Answer::Construct {
+                    nquads: licence::document(Variant::Base)
+                })
+            );
         }
         for (id, refusal) in [
             ("export-select", Rejection::RequiresCompleteDataset),

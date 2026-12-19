@@ -706,9 +706,10 @@ pub(super) fn hash_join_with_parallelism(
     } else {
         None
     };
-    #[cfg(not(feature = "parallel"))]
-    let tables = None;
+    #[cfg(feature = "parallel")]
     let tables = tables.unwrap_or_else(|| vec![sjoin::build_table(&build.rows, &keys)]);
+    #[cfg(not(feature = "parallel"))]
+    let tables = vec![sjoin::build_table(&build.rows, &keys)];
     #[cfg(all(test, feature = "parallel"))]
     indexed_probe_tests::BUILD_TABLES.set(tables.len());
     // The probe is read-only over the (partitioned) table, so for a large probe side build the

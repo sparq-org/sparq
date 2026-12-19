@@ -17,7 +17,7 @@ pub(crate) struct Prepared {
 }
 
 /// Index lookup cost in scan rows for greedy plans and unlimited DP joins.
-pub(super) const BIND_PROBE_COST: usize = 8;
+const BIND_PROBE_COST: usize = 8;
 
 /// Interruptible joins budget for both range boundaries per driver row.
 /// Unlimited joins keep the fixed crossover even when updates are pending
@@ -44,7 +44,12 @@ fn bind_probe_cost(graph: &Graph) -> usize {
 impl Prepared {
     /// The bind crossover for a pattern with one shared variable.
     #[inline]
-    pub(super) fn prefer_bind(&self, rows: usize, probe_cost: usize) -> bool {
+    pub(super) fn prefer_bind(&self, rows: usize) -> bool {
+        self.prefer_bind_at_cost(rows, BIND_PROBE_COST)
+    }
+
+    #[inline]
+    fn prefer_bind_at_cost(&self, rows: usize, probe_cost: usize) -> bool {
         rows.saturating_mul(probe_cost) < self.est
     }
 
@@ -53,6 +58,11 @@ impl Prepared {
     pub(crate) fn var_pos(&self, v: &Variable) -> Option<usize> {
         self.pos_vars.iter().position(|pv| pv.as_ref() == Some(v))
     }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
+thread_local! {
+    pub(super) static BGP_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Prepares every pattern of a BGP for planning (constant resolution + estimates).
@@ -65,6 +75,8 @@ pub(crate) fn prepare_bgp_seeded(
     patterns: &[TriplePattern],
     seeds: &[(&Variable, Id)],
 ) -> Result<Vec<Prepared>, String> {
+    #[cfg(all(test, feature = "algebra-rewrite"))]
+    BGP_PREPARATIONS.set(BGP_PREPARATIONS.get() + 1);
     let mut prepared: Vec<Prepared> = Vec::with_capacity(patterns.len());
     for tp in patterns {
         let (mut id_pat, mut pos_vars, mut unsat) = prepare_pattern(graph, tp)?;
@@ -403,74 +415,11 @@ pub(super) fn eval_bgp_dp(
     cfg: crate::dp::DpConfig,
     output: BgpOutput,
 ) -> Option<Result<Bindings, String>> {
-    let n = prepared.len();
-    if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
-        return None;
-    }
-    // Dense-index every variable; record its pattern bitmask and per-pattern
-    // distinct-value estimate (the join-selectivity input the greedy planner uses).
-    let mut var_idx: FxHashMap<Variable, usize> = FxHashMap::default();
-    let mut var_pats: Vec<u64> = Vec::new();
-    let mut var_ndv: Vec<Vec<(usize, f64)>> = Vec::new();
-    for (p, prep) in prepared.iter().enumerate() {
-        for (pos, ov) in prep.pos_vars.iter().enumerate() {
-            if let Some(v) = ov {
-                let ndv = pattern_var_ndv(graph, &prep.id_pat, pos, prep.est);
-                let k = *var_idx.entry(v.clone()).or_insert_with(|| {
-                    var_pats.push(0);
-                    var_ndv.push(Vec::new());
-                    var_pats.len() - 1
-                });
-                var_pats[k] |= 1u64 << p;
-                // A variable can appear at several positions of one pattern — keep its
-                // most selective (smallest) per-pattern estimate.
-                if let Some(e) = var_ndv[k].iter_mut().find(|(pp, _)| *pp == p) {
-                    e.1 = e.1.min(ndv);
-                } else {
-                    var_ndv[k].push((p, ndv));
-                }
-            }
-        }
-    }
-    // A variable present in k leaves crosses exactly k - 1 splits of
-    // any binary tree. A connected DP tree has n - 1 splits, each sharing
-    // at least one variable. Equality rules out every multi-key split.
-    let single_key = matches!(output, BgpOutput::PlainSelect(_))
-        && var_pats.iter().map(|m| m.count_ones() as usize - 1).sum::<usize>() == n - 1
-        && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
-    let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let mut probe_cost = single_key.then(|| bind_probe_cost(graph));
-    let mut pricing = None;
-    if let (true, BgpOutput::PlainSelect(vars)) = (single_key && budget::active(), &output) {
-        // A subtree is unique on its boundary key if every leaf is unique
-        // on all its join keys. With at most one exception, each split has
-        // a functional side, even when successive joins use different keys.
-        let may_multiply = graph.store().has_overlay()
-            || prepared
-                .iter()
-                .filter(|p| {
-                    p.pos_vars
-                        .iter()
-                        .flatten()
-                        .any(|v| var_pats[var_idx[v]].count_ones() > 1 && !unique_on(graph, p, v))
-                })
-                .nth(1)
-                .is_some();
-        if may_multiply && var_idx.keys().any(|v| !vars.contains(v)) {
-            // Keep the generic planner's projection before a product.
-            probe_cost = None;
-        } else if !may_multiply
-            && var_pats.iter().any(|m| m.count_ones() as usize == n)
-            && prepared
-                .iter()
-                .any(|p| p.pos_vars.iter().flatten().count() == 1)
-        {
-            // Only a star has the same key at every split.
-            pricing = probe_cost;
-        }
-    }
-    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
-    let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    let plain_select = match output {
+        BgpOutput::PlainSelect(vars) => Some(vars),
+        BgpOutput::General(_) => None,
+    };
+    let (tree, single_key, probe_cost) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
     let result = if let Some(cost) = probe_cost {
         let result = eval_plain_tree(graph, prepared, &tree, cost);
         #[cfg(test)]
@@ -507,6 +456,90 @@ pub(super) fn eval_bgp_dp(
         }
     }
     Some(result)
+}
+
+/// Filtered UNION arms pass no plain projection and retain the ordinary DP tree.
+/// A single-key plan can still decline probes to preserve projection pruning.
+#[cfg(feature = "dp-planner")]
+pub(super) fn plan_bgp_dp(
+    graph: &Graph,
+    prepared: &[Prepared],
+    cfg: crate::dp::DpConfig,
+    plain_select: Option<&[Variable]>,
+) -> Option<(crate::dp::JoinTree, bool, Option<usize>)> {
+    let n = prepared.len();
+    if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
+        return None;
+    }
+    // Dense-index every variable; record its pattern bitmask and per-pattern
+    // distinct-value estimate (the join-selectivity input the greedy planner uses).
+    let mut var_idx: FxHashMap<Variable, usize> = FxHashMap::default();
+    let mut var_pats: Vec<u64> = Vec::new();
+    let mut var_ndv: Vec<Vec<(usize, f64)>> = Vec::new();
+    for (p, prep) in prepared.iter().enumerate() {
+        for (pos, ov) in prep.pos_vars.iter().enumerate() {
+            if let Some(v) = ov {
+                let ndv = pattern_var_ndv(graph, &prep.id_pat, pos, prep.est);
+                let k = *var_idx.entry(v.clone()).or_insert_with(|| {
+                    var_pats.push(0);
+                    var_ndv.push(Vec::new());
+                    var_pats.len() - 1
+                });
+                var_pats[k] |= 1u64 << p;
+                // A variable can appear at several positions of one pattern — keep its
+                // most selective (smallest) per-pattern estimate.
+                if let Some(e) = var_ndv[k].iter_mut().find(|(pp, _)| *pp == p) {
+                    e.1 = e.1.min(ndv);
+                } else {
+                    var_ndv[k].push((p, ndv));
+                }
+            }
+        }
+    }
+    // A variable present in k leaves crosses exactly k - 1 splits of
+    // any binary tree. A connected DP tree has n - 1 splits, each sharing
+    // at least one variable. Equality rules out every multi-key split.
+    let single_key = plain_select.is_some()
+        && var_pats
+            .iter()
+            .map(|m| m.count_ones() as usize - 1)
+            .sum::<usize>()
+            == n - 1
+        && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
+    let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
+    let mut probe_cost = single_key.then(|| bind_probe_cost(graph));
+    let mut pricing = None;
+    if let (true, Some(vars)) = (single_key && budget::active(), plain_select) {
+        // A subtree is unique on its boundary key if every leaf is unique
+        // on all its join keys. With at most one exception, each split has
+        // a functional side, even when successive joins use different keys.
+        let may_multiply = graph.store().has_overlay()
+            || prepared
+                .iter()
+                .filter(|p| {
+                    p.pos_vars
+                        .iter()
+                        .flatten()
+                        .any(|v| var_pats[var_idx[v]].count_ones() > 1 && !unique_on(graph, p, v))
+                })
+                .nth(1)
+                .is_some();
+        if may_multiply && var_idx.keys().any(|v| !vars.contains(v)) {
+            // Keep the generic planner's projection before a product.
+            probe_cost = None;
+        } else if !may_multiply
+            && var_pats.iter().any(|m| m.count_ones() as usize == n)
+            && prepared
+                .iter()
+                .any(|p| p.pos_vars.iter().flatten().count() == 1)
+        {
+            // Only a star has the same key at every split.
+            pricing = probe_cost;
+        }
+    }
+    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
+    let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    Some((tree, single_key, probe_cost))
 }
 
 /// A key-only pattern is unique by triple identity. For open predicate
@@ -628,7 +661,7 @@ fn eval_plain_tree(
         .enumerate()
         .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
         .expect("connected split");
-    if p.prefer_bind(driver.rows.len(), probe_cost) {
+    if p.prefer_bind_at_cost(driver.rows.len(), probe_cost) {
         return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
     }
     let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);

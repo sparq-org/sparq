@@ -218,6 +218,15 @@ impl Issuers {
 
     /// The verifier's key table for `method`: one entry per issuer.
     pub fn keys(&self, method: Method) -> Vec<IssuerKey> {
+        self.keys_for(method, sparq_zkrdf::Profile::Ask)
+    }
+
+    pub fn keys_for(&self, method: Method, profile: sparq_zkrdf::Profile) -> Vec<IssuerKey> {
+        let key = match profile {
+            sparq_zkrdf::Profile::Ask => Key::Bbs,
+            sparq_zkrdf::Profile::AskV2 => Key::BbsAskV2,
+            sparq_zkrdf::Profile::Matches => Key::BbsMatches,
+        };
         let entry = |i: usize, suffix: &str, key: Key| IssuerKey {
             issuer: self.iris[i].clone(),
             verification_method: self.vm(i, suffix),
@@ -250,13 +259,22 @@ impl Issuers {
                 .zkrdf
                 .iter()
                 .enumerate()
-                .map(|(i, k)| entry(i, "zkrdf", Key::Bbs(k.public_key())))
+                .map(|(i, k)| entry(i, "zkrdf", key(k.public_key())))
                 .collect(),
         }
     }
 
     /// Issuer step: every issuer signs its one credential under `method`'s suite.
     pub fn issue(&self, method: Method, data: &Dataset) -> Wallet {
+        self.issue_for(method, data, sparq_zkrdf::Profile::Ask)
+    }
+
+    pub fn issue_for(
+        &self,
+        method: Method,
+        data: &Dataset,
+        profile: sparq_zkrdf::Profile,
+    ) -> Wallet {
         let mut wallet = Wallet::default();
         for i in 0..data.texts.len() {
             let doc = &data.triples[i];
@@ -271,9 +289,11 @@ impl Issuers {
                     sd::issue_bbs(doc, &self.vm(i, "bbs-2023"), None, &self.bbs2023[i])
                         .expect("issues"),
                 ),
-                Method::ZkRdf => wallet
-                    .zkrdf
-                    .push(sparq_zkrdf::issue(&self.zkrdf[i], &data.texts[i]).expect("issues")),
+                Method::ZkRdf => wallet.zkrdf.push(
+                    profile
+                        .issue(&self.zkrdf[i], &data.texts[i])
+                        .expect("issues"),
+                ),
             }
         }
         wallet

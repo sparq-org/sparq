@@ -90,6 +90,18 @@ fn select_bindings(
     local: &mut LocalVocab,
     pattern: &GraphPattern,
 ) -> Result<Bindings, String> {
+    #[cfg(feature = "algebra-rewrite")]
+    if let GraphPattern::Project { inner, variables } = pattern {
+        if let Some(b) = predicate_bind_filter(graph, inner)? {
+            #[cfg(test)]
+            IRI_FILTER_USED.set(true);
+            return Ok(project_bindings(b, variables));
+        }
+    }
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    if let Some(b) = filter_probe::try_root(graph, local, pattern)? {
+        return Ok(b);
+    }
     #[cfg(feature = "dp-planner")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
@@ -146,6 +158,64 @@ fn cancelled_merge_stops_before_projection() {
     assert_eq!(projected.sorted_by, Some(Variable::new("k").unwrap()));
     assert_eq!(projected.rows.len(), 32 * 32 + 128 * 128);
     assert!(projected.rows.iter().all(|row| row.len() == 3));
+}
+
+/// A one-column subject range drives grouped lookups in an all-variable
+/// pattern. Test the predicate inside those lookups without replacing a
+/// variable or changing the planner's cardinalities.
+#[cfg(feature = "algebra-rewrite")]
+fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<Bindings>, String> {
+    let GraphPattern::Filter { expr, inner } = inner else {
+        return Ok(None);
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        return Ok(None);
+    };
+    let Some((var, iri)) = crate::rewrite::as_iri_equality(expr) else {
+        return Ok(None);
+    };
+    if patterns.len() != 2
+        || cfg!(feature = "yannakakis")
+        || trace::enabled()
+        || view::default_is_empty()
+        || !filter_reordering_allowed()
+        || graph.store().has_overlay()
+    {
+        return Ok(None);
+    }
+    // Decline other shapes before resolving constants or estimating index ranges.
+    let Some(i) = patterns
+        .iter()
+        .position(|p| pattern_var_pos(p, var) == Some(1))
+    else {
+        return Ok(None);
+    };
+    let seed = 1 - i;
+    let (anchor, lookup) = (&patterns[seed], &patterns[i]);
+    if !matches!(lookup.subject, TermPattern::Variable(_))
+        || !matches!(lookup.object, TermPattern::Variable(_))
+        || has_intra_triple_repeated_var(lookup)
+        || anchor.subject != lookup.subject
+        || !matches!(anchor.predicate, NamedNodePattern::NamedNode(_))
+        || !matches!(
+            anchor.object,
+            TermPattern::NamedNode(_) | TermPattern::Literal(_)
+        )
+    {
+        return Ok(None);
+    }
+    budget::check(0)?;
+    let prepared = prepare_bgp(graph, patterns)?;
+    if prepared[seed].est == 0 {
+        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+    }
+    if goo_seed(&prepared) != seed || !prepared[i].prefer_bind(prepared[seed].est) {
+        return Ok(None);
+    }
+    let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
+    let mut filters = [None; 2];
+    filters[i] = Some((1, ScanCmp::Predicate(id)));
+    eval_bgp_binary(graph, patterns, &filters).map(Some)
 }
 
 #[cfg(feature = "dp-planner")]
@@ -673,8 +743,22 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
         budget::check(0)?;
         return Ok(n > 0);
     }
-    let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
     let mut local = LocalVocab::for_dataset(graph);
+    #[cfg(feature = "value-join")]
+    if let Some(answer) = eqjoin::try_ask(graph, &mut local, &simplified)? {
+        budget::check(0)?;
+        return Ok(answer);
+    }
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified)? {
+        budget::check(b.rows.len())?;
+        return Ok(!b.rows.is_empty());
+    }
+    let sliced = GraphPattern::Slice {
+        inner: Box::new(simplified),
+        start: 0,
+        length: Some(1),
+    };
     let b = eval_query_root(graph, &mut local, &sliced)?;
     budget::check(b.rows.len())?;
     Ok(!b.rows.is_empty())
@@ -1101,6 +1185,158 @@ mod materialise_budget_tests {
         });
         assert!(gate.is_ok());
         assert_eq!(done, (0..5000u64).map(|i| i as Id).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
+thread_local! {
+    static IRI_FILTER_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
+fn prepare_without_rewrite(q: &str) -> crate::PreparedQuery {
+    let (raw, versions) = crate::parse_versioned_query(spargebra::SparqlParser::new(), q).unwrap();
+    crate::PreparedQuery::from_query_with_versions(raw, versions).unwrap()
+}
+
+#[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
+#[test]
+fn declined_iri_filters_prepare_the_bgp_once() {
+    let g = Graph::load_str_compressed(
+        r#"<urn:d> <urn:title> "T" ; <urn:by> <urn:a>, <urn:b> ; a <urn:Article> ;
+                   <urn:self> <urn:self> ."#,
+        "turtle",
+    )
+    .unwrap();
+    for (lookup, filter) in [
+        ("?d <urn:by> ?a", "?a = <urn:a>"),
+        ("?d a ?a", "<urn:Article> = ?a"),
+        ("?d ?p ?a", "?a = <urn:a>"),
+        ("?d ?p <urn:a>", "?p = <urn:by>"),
+        ("?d ?p ?p", "sameTerm(?p, <urn:self>)"),
+    ] {
+        let q = format!(r#"SELECT ?d WHERE {{ ?d <urn:title> "T" . {lookup} FILTER({filter}) }}"#);
+        let prepared = prepare_without_rewrite(&q);
+        BGP_PREPARATIONS.set(0);
+        let result = crate::query_prepared(&g, &prepared).unwrap();
+        let subject = Term::NamedNode(oxrdf::NamedNode::new("urn:d").unwrap());
+        assert_eq!(result.rows, [[Some(subject)]], "{q}");
+        assert_eq!(BGP_PREPARATIONS.get(), 1, "{q}");
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
+#[test]
+fn missing_filter_anchors_prepare_the_bgp_once() {
+    let g = Graph::load_str_compressed(
+        r#"@prefix : <urn:> .
+           :a a :Employee ; :id "A" ; :team :t ; :role :lead .
+           :idle a :Team .
+           :b :role :staff ; :team :other . :project :member :a, :b ; :reviewer :a, :b ."#,
+        "turtle",
+    )
+    .unwrap();
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    let check = |q: &str| {
+        let prepared = prepare_without_rewrite(&format!("PREFIX : <urn:> {q}"));
+        let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+        assert!(expected.is_empty(), "{q}");
+        BGP_PREPARATIONS.set(0);
+        let actual = crate::query_prepared(&g, &prepared).unwrap();
+        assert_eq!(actual.vars, expected.vars, "{q}");
+        assert_eq!(actual.rows, expected.rows, "{q}");
+        assert_eq!(BGP_PREPARATIONS.get(), 1, "{q}");
+    };
+    check(r#"SELECT ?v WHERE { ?s :id "absent" . ?s ?p ?v FILTER(?p = :role) }"#);
+    check("SELECT ?v ?s WHERE { ?s ?p ?v . ?s :team :absent FILTER(?p = :role) }");
+    check("SELECT ?v ?s WHERE { ?s ?p ?v . ?s :team :idle FILTER(?p = :role) }");
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    for (form, prefix) in [
+        ("ASK", r#"?s a :Employee ; :id "absent""#),
+        ("SELECT ?r ?s", r#"?s a :absent ; :id "A""#),
+        ("SELECT DISTINCT ?r", r#"?s :unknown "A" ; a :Employee"#),
+        ("ASK", "?s a :Employee ; :team :idle"),
+        ("ASK", r#"?s :id "A" ; :team :other"#),
+        ("SELECT ?r ?s", r#"?s :team :other ; :id "A""#),
+        ("SELECT ?r ?s", "?s :team :idle ; a :Employee"),
+    ] {
+        check(&format!(
+            r#"{form} WHERE {{
+                {prefix} .
+                {{ ?p :member ?s, ?o . ?o :role ?r FILTER(?o != ?s) }}
+                UNION
+                {{ ?p :reviewer ?s, ?o . ?o :role ?r FILTER(?o != ?s) }}
+            }}"#
+        ));
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
+#[test]
+fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
+    let g = Graph::load_str(
+        r#"<urn:a> a <urn:T> ; <urn:p> 1, 2 ; <urn:q> 3 .
+           <urn:b> a <urn:T> ; <urn:q> 1 .
+           <urn:x> <urn:extra> <urn:y> ; <urn:q> 1,2,3,4,5,6,7,8,9,10 ."#,
+        "turtle",
+    )
+    .unwrap();
+    let mut updated = g.fork();
+    updated
+        .apply_delta_nquads("", "<urn:x> <urn:extra> <urn:y> .")
+        .unwrap();
+    assert!(updated.store().has_overlay());
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    for (filter, fires, n) in [
+        ("?p = <urn:p>", true, 2),
+        ("?v = <urn:T>", false, 2),
+        ("<urn:q> = ?p", true, 2),
+        ("sameTerm(?p, <urn:missing>)", true, 0),
+        ("?v = 1.0", false, 2),
+        ("?p = <urn:p> || ?p = <urn:q>", false, 4),
+    ] {
+        for projection in ["?s", "?s ?p ?v"] {
+            let q = format!(
+                "SELECT {projection} WHERE {{
+                ?s a <urn:T> . ?s ?p ?v FILTER({filter}) }}"
+            );
+            let prepared = prepare_without_rewrite(&q);
+            IRI_FILTER_USED.set(false);
+            bind_join_run_grouping::take_observed();
+            let actual = crate::query_prepared(&g, &prepared).unwrap();
+            let lookups = bind_join_run_grouping::take_observed();
+            assert_eq!(
+                IRI_FILTER_USED.take(),
+                fires && !cfg!(feature = "yannakakis"),
+                "{q}"
+            );
+            let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+            assert_eq!(lookups, bind_join_run_grouping::take_observed(), "{q}");
+            assert!(!IRI_FILTER_USED.take());
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.len(), n, "{q}");
+            let bag = |r: crate::QueryResult| {
+                let mut rows: Vec<_> = r.rows.iter().map(|row| format!("{row:?}")).collect();
+                rows.sort();
+                rows
+            };
+            let expected = bag(expected);
+            assert_eq!(bag(actual), expected, "{q}");
+            // An unrelated deletion leaves the answers unchanged, but the
+            // same prepared query must keep the original join on this graph.
+            let pending = crate::query_prepared(&updated, &prepared).unwrap();
+            assert!(!IRI_FILTER_USED.take(), "{q}");
+            let lookups = bind_join_run_grouping::take_observed();
+            crate::query_prepared_with_budget(&updated, &prepared, &general).unwrap();
+            assert_eq!(lookups, bind_join_run_grouping::take_observed(), "{q}");
+            assert_eq!(bag(pending), expected, "{q}");
+        }
     }
 }
 
