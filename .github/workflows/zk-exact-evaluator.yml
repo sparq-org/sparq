@@ -17,6 +17,7 @@ on:
       - 'crates/sparq-substrate/**'
       - 'crates/sparq-query-protocol/**'
       - 'crates/sparq-vc/**'
+      - 'crates/sparq-zkrdf/**'
       - 'vendor/spargebra/**'
       - 'vendor/spargebra-shim/**'
       - 'vendor/zk-sdk/**'
