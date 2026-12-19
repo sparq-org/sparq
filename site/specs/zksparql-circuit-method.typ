@@ -675,14 +675,28 @@ a canonical blank node label or a literal's lexical form. Every profile allows
 to its canonical plan bytes. For a fixed release, B and D, equal bytes MUST give
 the same circuit. The bytes MUST encode the following plan data.
 
-- The plan specifies node wiring, variables, row capacities and the release function (@sec-circ-post).
-- The bytes specify each parameter’s kind and each expression constant’s class
-  (IRI or blank node, numeric, date, date-time, boolean, string or other literal).
+- The bytes specify the format version, generation mode, query form, result
+  node and release function (@sec-circ-post). For each node in order they give
+  the operator, inputs, variables, row order and capacity.
+- The bytes give each parameter’s kind and positions but omit its value.
+  Only constants encoded as term expressions carry a class (IRI or blank node,
+  `xsd:integer` or `xsd:decimal`, `xsd:date`, `xsd:dateTime`, `xsd:boolean`,
+  `xsd:string` or other literal). Arithmetic operands and members of padded
+  membership lists (including constant `IN` lists) carry no class.
 - The capacities cover credentials, quads, rows, quads per slot and bytes per
-  profile position. K3 also includes `documentBytes` and `configBytes`.
-- The bytes include `envelopeFeatures` and the identifiers of S and H.
+  profile position. For uniform row capacities a flag marks any difference
+  from `bounds.rowsPerTable`.
+- The bytes include the maximum issuer tree depth, `envelopeFeatures` and,
+  for status checks, the number of status slots per credential.
+- K3 includes `ecdsa-rdfc-2019`, `documentBytes` and `configBytes`. K4 includes
+  the post-quantum suite name `lms-poseidon2-merkle-2026`. The bytes omit
+  the identifiers of Schnorr-Merkle, H and B.
+- For D the bytes include `poseidon2-commitment` for Poseidon2-BN254 and
+  no tag for SHA-256.
 
-The configuration selects B and D separately from the plan bytes.
+The configuration selects B and D and binds S and H to the circuit and
+verification key even when the bytes omit their identifiers (#rref("CIRC-8"),
+#rref("CIRC-28")).
 
 #rid("CIRC-20") For the same query, parameters and checks the release MUST
 produce the same plan interface (the output of @sec-circ-compile), canonical

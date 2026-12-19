@@ -25,6 +25,27 @@ pub(super) fn apply_filter(graph: &Graph, local: &LocalVocab, b: &mut Bindings, 
     apply_filter_scalar(graph, local, b, expr)
 }
 
+/// Both capped and full BGP evaluation can consume every filter in
+/// the scan. Without a residual comparison no column needs classifying.
+#[cfg(feature = "id-filter-fastpath")]
+pub(super) fn residual_filter_cols(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    b: &Bindings,
+    residual: &[Expression],
+) -> FxHashSet<usize> {
+    if residual.is_empty() || b.rows.is_empty() {
+        return FxHashSet::default();
+    }
+    nonliteral_filter_cols(
+        graph,
+        &GraphPattern::Bgp {
+            patterns: patterns.to_vec(),
+        },
+        b,
+    )
+}
+
 /// (sq-7d3dj.30.11) The set of `b` column indices proven NON-LITERAL by the static
 /// term-kind analysis over the FILTER's inner pattern (the id-level fast-path enabler). Empty
 /// when the feature is off. Called once at the FILTER dispatch, before the row loop.
@@ -48,7 +69,11 @@ pub(super) fn nonliteral_filter_cols(graph: &Graph, inner: &GraphPattern, b: &Bi
         // triple, so the object variable is unbound — treating it as literal-risk simply declines
         // the fast path (safe, and correct: an unbound operand is a type error, not id equality).
         let has_lit = match graph.id_of(&oxrdf::Term::NamedNode(pred.clone())) {
-            Some(pid) => graph.predicate_has_literal_object(pid),
+            Some(pid) => {
+                #[cfg(all(test, feature = "value-join"))]
+                eqjoin::CLASSIFICATIONS.set(eqjoin::CLASSIFICATIONS.get() + 1);
+                graph.predicate_has_literal_object(pid)
+            }
             None => true,
         };
         memo.borrow_mut().insert(pred.clone(), has_lit);
@@ -141,7 +166,7 @@ pub(super) fn columnar_filter(
             return Ok(None);
         }
         Some((v, ScanCmp::Num(c))) => (v, c),
-        Some((_, ScanCmp::Temp(..))) => {
+        Some(_) => {
             vec_dispatch::record_decline();
             return Ok(None);
         }

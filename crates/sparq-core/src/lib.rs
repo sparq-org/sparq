@@ -2823,6 +2823,7 @@ impl Graph {
             let _ = sharded;
             false
         };
+        #[cfg(all(feature = "mmap", feature = "parallel"))]
         let mut sharded_remap: Option<(Vec<u64>, u32)> = None;
         // [sq-3l43] Serial dict-consolidation seconds (`into_merged`) on the sharded
         // default path, folded into the phase report so the FULL dict-consolidation bucket
@@ -9527,7 +9528,8 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     // referencing an unpopulated slot. `parse_block` produces well-formed partials (children
     // precede their parent triple in arena order), so an error here is an internal invariant
     // breach, not recoverable input. Surface it loudly.
-    sharded_extend(&mut sd, partials, &mut all).expect("sharded merge: well-formed partials must not error");
+    sharded_extend(&mut sd, partials, &mut all)
+        .expect("sharded merge: well-formed partials must not error");
     finish_sharded(sd, all)
 }
 
@@ -10219,8 +10221,10 @@ fn turtle_partials(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
     if chunks.len() < 2 {
         return None;
     }
-    let partials: Result<ChunkPartials, String> =
-        (0..chunks.len()).into_par_iter().map(|i| chunks.parse(i)).collect();
+    let partials: Result<ChunkPartials, String> = (0..chunks.len())
+        .into_par_iter()
+        .map(|i| chunks.parse(i))
+        .collect();
     partials.ok()
 }
 
@@ -10847,12 +10851,15 @@ fn read_line_blocks<R: std::io::Read>(
     }
 }
 
-/// Keep the full row estimate for small chunks to avoid repeated growth.
-/// For larger chunks, discount repeated terms and long lines. The partial
-/// tables all stay live until the merge, and can grow if the estimate is low.
+/// Keep the full row estimate for small chunks and small pools, where
+/// growing a large partial can delay the entire merge. With more workers,
+/// discount repeated terms and long lines in the many live partials.
 #[cfg(feature = "parallel")]
 fn nt_partial_capacity(bytes: usize) -> usize {
     let rows = bytes / nt::AVG_NT_LINE_BYTES;
+    if rayon::current_num_threads() <= 2 {
+        return rows;
+    }
     rows.min((rows / 2).max(32 * 1024))
 }
 
@@ -14478,21 +14485,30 @@ mod tests {
     fn partial_dictionary_limits_large_nt_reservations() {
         // A single long line stays in one chunk. Its byte length is a poor
         // predictor of the number of distinct terms it will produce.
-        for estimate in [1024, 128 * 1024] {
+        for (workers, estimate, reduced) in [
+            (1, 128 * 1024, false),
+            (2, 128 * 1024, false),
+            (3, 128 * 1024, true),
+            (4, 1024, false),
+        ] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
             let input = format!(
                 "<urn:s> <urn:p> <urn:o> . #{}\n",
                 "x".repeat(estimate * nt::AVG_NT_LINE_BYTES)
             );
-            let partials = parse_block(input.as_bytes()).unwrap();
+            let partials = pool.install(|| parse_block(input.as_bytes()).unwrap());
             let (dict, rows) = partials.iter().find(|(_, rows)| !rows.is_empty()).unwrap();
             assert_eq!(rows, &[[1, 2, 3]]);
             let mut full = Dict::with_capacity(estimate);
             assert_eq!(nt::parse_chunk(input.as_bytes(), &mut full).unwrap(), *rows);
             assert_eq!(dict.term(3), full.term(3));
-            if estimate == 1024 {
-                assert_eq!(dict.heap_bytes(), full.heap_bytes());
-            } else {
+            if reduced {
                 assert!(dict.heap_bytes() < full.heap_bytes());
+            } else {
+                assert_eq!(dict.heap_bytes(), full.heap_bytes());
             }
         }
     }
