@@ -38,6 +38,11 @@ fn bind_probe_cost(graph: &Graph) -> usize {
 }
 
 impl Prepared {
+    #[cfg(feature = "dp-planner")]
+    fn key_only(&self) -> bool {
+        self.pos_vars.iter().flatten().count() == 1
+    }
+
     /// The bind crossover for a pattern with one shared variable.
     #[inline]
     pub(super) fn prefer_bind(&self, rows: usize) -> bool {
@@ -509,6 +514,8 @@ pub(super) fn plan_bgp_dp(
     let interruptible = single_key && budget::active();
     #[cfg(feature = "parallel")]
     let parallel_scan = interruptible && prepared.iter().any(|p| p.est >= PAR_THRESHOLD);
+    #[cfg(not(feature = "parallel"))]
+    let parallel_scan = false;
     if let (true, Some(vars)) = (interruptible, plain_select) {
         // A subtree is unique on its boundary key if every leaf is unique
         // on all its join keys. With at most one exception, each split has
@@ -530,7 +537,7 @@ pub(super) fn plan_bgp_dp(
             let seed = prepared
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.pos_vars.iter().flatten().count() == 1)
+                .filter(|(_, p)| p.key_only())
                 .min_by_key(|(_, p)| p.est);
             // Keep Cout and parallel scans unless the smallest key-only range
             // can probe every other large leaf. The cheapest scan decides,
@@ -549,7 +556,7 @@ pub(super) fn plan_bgp_dp(
                 probe_cost = None;
             }
             if !may_multiply {
-                pricing = seed.and(probe_cost);
+                pricing = probe_cost.zip(seed.map(|(i, _)| i));
             }
         }
     }
@@ -557,20 +564,146 @@ pub(super) fn plan_bgp_dp(
     let mut tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     // Inspect Cout before repricing can discard independent intersections.
     // Chains already keep its splits, but indexed scans run on the caller.
-    #[cfg(feature = "parallel")]
     let parallel_chain = !star && parallel_scan;
-    #[cfg(not(feature = "parallel"))]
-    let parallel_chain = false;
-    if (pricing.is_some() || parallel_chain)
-        && probe_cost
-            .is_some_and(|cost| preserve_cout(graph, prepared, &tree, parallel_chain, cost))
+    if let Some((cost, _seed)) = pricing {
+        let ordered = preserve_cout(graph, prepared, &tree, false, cost);
+        if ordered
+            && (!parallel_scan
+                || graph.store().is_compressed()
+                || graph.store().has_overlay()
+                || prepared.iter().any(|p| p.id_pat[1].is_none()))
+        {
+            return Some((tree, single_key, None));
+        }
+        qg.price_probes(cost);
+        let candidate = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if ordered && !cheaper_ordered_star(graph, prepared, &tree, &candidate, _seed, cost) {
+            return Some((tree, single_key, None));
+        }
+        tree = candidate;
+    } else if parallel_chain
+        && probe_cost.is_some_and(|cost| preserve_cout(graph, prepared, &tree, true, cost))
     {
         probe_cost = None;
-    } else if let Some(cost) = pricing {
-        qg.price_probes(cost);
-        tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     }
     Some((tree, single_key, probe_cost))
+}
+
+/// Bound the work of replacing ordered scans with a single probe chain.
+/// Keep the seed's ordered intersection, if any. Until the final arm, every
+/// join must be functional so actual driver rows cannot exceed the bound.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn cheaper_ordered_star(
+    graph: &Graph,
+    prepared: &[Prepared],
+    cout: &crate::dp::JoinTree,
+    candidate: &crate::dp::JoinTree,
+    seed: usize,
+    cost: usize,
+) -> bool {
+    use crate::dp::JoinTree::{Join, Leaf};
+    let driver = &prepared[seed];
+    let key = driver.pos_vars.iter().flatten().next().unwrap();
+    let mut pair = candidate;
+    // Peel off the probe leaves from the root down to the initial pair.
+    for step in 0..prepared.len() - 2 {
+        let Join(l, r) = pair else { return false };
+        let (i, child) = match (l.as_ref(), r.as_ref()) {
+            (Leaf(i), child) | (child, Leaf(i)) => (*i, child),
+            _ => return false,
+        };
+        let p = &prepared[i];
+        if !p.prefer_bind_at_cost(driver.est, cost) || (step != 0 && !unique_on(graph, p, key)) {
+            return false;
+        }
+        pair = child;
+    }
+    let Join(l, r) = pair else { return false };
+    let (Leaf(i), Leaf(j)) = (l.as_ref(), r.as_ref()) else {
+        return false;
+    };
+    if *i != seed && *j != seed {
+        return false;
+    }
+    let other = &prepared[if *i == seed { *j } else { *i }];
+    let merged = ordered_scan_pair(graph, &prepared[*i], &prepared[*j]);
+    if !unique_on(graph, other, key) || (!merged && !other.prefer_bind_at_cost(driver.est, cost)) {
+        return false;
+    }
+
+    // Overlapping ID ranges can still describe unrelated populations.
+    // Credit an independent merge only for keys the two constants can
+    // exclude from their predicates' domains, at most their combined loss.
+    let excluded = |p: &Prepared| {
+        predicate_keys(graph, p, key).map_or(0, |(keys, _)| keys.saturating_sub(p.est))
+    };
+    let savings = if merged && other.key_only() {
+        excluded(driver).saturating_add(excluded(other))
+    } else {
+        0
+    };
+    // Charge both ranges for the initial merge on both sides of the
+    // comparison. If it is new, the candidate must pay for it in full.
+    let lookups = driver.est.saturating_mul(cost);
+    let work = driver
+        .est
+        .saturating_add(if merged { other.est } else { lookups })
+        .saturating_add(lookups.saturating_mul(prepared.len() - 2));
+    star_scan_rows(graph, prepared, cout, pair, savings).is_some_and(|rows| work < rows)
+}
+
+/// A standalone scan reads its full range. Preserve ordered intersections
+/// involving a key filter. Independent payload merges can skip large gaps,
+/// so give them no credit unless two filters intersect first. In that case
+/// cap the savings at the smaller overlapping range.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn star_scan_rows(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    pair: &crate::dp::JoinTree,
+    savings: usize,
+) -> Option<usize> {
+    use crate::dp::JoinTree::{Join, Leaf};
+    match tree {
+        Leaf(i) => Some(prepared[*i].est),
+        Join(l, r) => {
+            if let (Leaf(i), Leaf(j)) = (l.as_ref(), r.as_ref()) {
+                let (a, b) = (&prepared[*i], &prepared[*j]);
+                if ordered_scan_pair(graph, a, b) {
+                    if a.key_only() || b.key_only() {
+                        return (tree == pair).then(|| a.est.saturating_add(b.est));
+                    }
+                    if savings == 0 {
+                        return Some(0);
+                    }
+                    return Some(savings.min(payload_overlap(graph, a, b)?));
+                }
+            }
+            let rows = |child| star_scan_rows(graph, prepared, child, pair, savings);
+            Some(rows(l)?.saturating_add(rows(r)?))
+        }
+    }
+}
+
+/// Ordered payloads with fixed predicates share their subject column.
+/// On raw indexes without overlays both PSO ranges are borrowed. Count
+/// rows inside the common key bounds by binary search, without joining
+/// or materializing either input. A single shared outlier can otherwise
+/// make an almost disjoint merge look as expensive as a full scan.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn payload_overlap(graph: &Graph, a: &Prepared, b: &Prepared) -> Option<usize> {
+    use sparq_core::store::Perm;
+    let a = graph.store().scan_perm(&a.id_pat, Perm::Pso)?.rows;
+    let b = graph.store().scan_perm(&b.id_pat, Perm::Pso)?.rows;
+    let lo = a.first()?[1].max(b.first()?[1]);
+    let hi = a.last()?[1].min(b.last()?[1]);
+    let count = |rows: &[[Id; 3]]| {
+        rows.partition_point(|r| r[1] <= hi)
+            .saturating_sub(rows.partition_point(|r| r[1] < lo))
+    };
+    Some(count(&a).min(count(&b)))
 }
 
 #[cfg(feature = "dp-planner")]
@@ -609,22 +742,24 @@ fn leaf_pair<'a>(a: &'a Prepared, b: &'a Prepared) -> (&'a Prepared, &'a Prepare
     if a.est <= b.est { (a, b) } else { (b, a) }
 }
 
-/// A key-only pattern is unique by triple identity. For open predicate
-/// ranges use base statistics only when the index counts that column.
+/// A key-only pattern is unique by triple identity.
 #[cfg(feature = "dp-planner")]
 fn unique_on(graph: &Graph, p: &Prepared, key: &Variable) -> bool {
+    p.key_only() || predicate_keys(graph, p, key).is_some_and(|(keys, rows)| keys == rows)
+}
+
+/// Distinct keys and total rows for the predicate before applying the
+/// other constant. Use statistics only when the index counts that column.
+#[cfg(feature = "dp-planner")]
+fn predicate_keys(graph: &Graph, p: &Prepared, key: &Variable) -> Option<(usize, usize)> {
     use sparq_core::store::Perm;
-    if p.pos_vars.iter().flatten().count() == 1 {
-        return true;
-    }
-    let Some(stats) = p.id_pat[1].and_then(|id| graph.store().pred_stat(id)) else {
-        return false;
+    let stats = graph.store().pred_stat(p.id_pat[1]?)?;
+    let keys = match p.var_pos(key) {
+        Some(0) if graph.store().has_perm(Perm::Pso) => stats.ndv_subj,
+        Some(2) => stats.ndv_obj,
+        _ => return None,
     };
-    match p.var_pos(key) {
-        Some(0) if graph.store().has_perm(Perm::Pso) => stats.ndv_subj == stats.count,
-        Some(2) => stats.ndv_obj == stats.count,
-        _ => false,
-    }
+    Some((keys, stats.count))
 }
 
 // ---- (sq-7d3dj.30.14) membership-cluster pre-materialisation ---------

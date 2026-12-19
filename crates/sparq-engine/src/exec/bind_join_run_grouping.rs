@@ -1810,6 +1810,131 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
     }
 }
 
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
+    use std::fmt::Write;
+    use std::time::{Duration, Instant};
+
+    if !BUILT.contains(&Perm::Pso) {
+        return;
+    }
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :class :extra . :outside :seed :miss .\n");
+    for i in 0..PAR_THRESHOLD {
+        writeln!(ttl, ":s{i} :label {i} ; :class :common .").unwrap();
+        for (p, n) in [
+            ("small", 80),
+            ("left", 40_000),
+            ("right", 10_000),
+            ("seed", 12),
+            ("medium", 700),
+        ] {
+            if i < n {
+                writeln!(ttl, ":s{i} :{p} :yes .").unwrap();
+            }
+        }
+        if i % 4 == 0 {
+            writeln!(ttl, ":s{i} :active true ; :member true .").unwrap();
+        } else {
+            writeln!(ttl, ":s{i} :active false .").unwrap();
+        }
+    }
+    // Give :far the same cardinality as :left but only one key in
+    // :label's range. Parse serially to keep the ID ranges contiguous.
+    ttl.push_str(":s0 :far :yes .\n");
+    for i in 1..40_000 {
+        writeln!(ttl, ":f{i} :far :yes .").unwrap();
+    }
+    let (dict, ids) = Graph::parse_to_triples(&ttl, "trig").unwrap();
+    let g = Graph::from_parts(dict, ids);
+    let capped = crate::QueryBudget {
+        max_rows: Some(g.len()),
+        ..Default::default()
+    };
+    let deadline = crate::QueryBudget {
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        ..Default::default()
+    };
+    for (body, rows, dispatch, merges, probes) in [
+        // Keep the ordered pair and only probe the surviving keys. Hiding
+        // the last column must preserve the duplicate for :s0.
+        (":small ?x ; :class ?c ; :seed :yes", 13, (2, 0), 1, 12),
+        (":small ?x ; :class ?c ; :seed :miss", 0, (2, 0), 1, 0),
+        // Intersect both filters before fetching either payload.
+        (
+            ":left ?x ; :seed :yes ; :label ?y ; :active true",
+            3,
+            (3, 0),
+            1,
+            6,
+        ),
+        (
+            ":far ?x ; :seed :yes ; :label ?y ; :active true",
+            1,
+            (0, 3),
+            2,
+            0,
+        ),
+        // Same keys as :active true, but the constant on :member
+        // eliminates no subjects from that predicate's domain.
+        (
+            ":left ?x ; :seed :yes ; :label ?y ; :member true",
+            3,
+            (0, 3),
+            2,
+            0,
+        ),
+        // Each payload is individually probeable, but together they cost
+        // more than the smaller input of the independent ordered merge.
+        (
+            ":left ?x ; :medium :yes ; :label ?y ; :active true",
+            175,
+            (0, 3),
+            2,
+            0,
+        ),
+        // A single key filter paired with a payload cannot justify
+        // breaking up a second independent ordered intersection.
+        (
+            ":left ?x ; :label ?y ; :right ?z ; :seed :yes",
+            12,
+            (0, 3),
+            2,
+            0,
+        ),
+        // The original tree has a standalone scan and an independent
+        // payload intersection. Expand the multivalued arm last.
+        (
+            ":left ?x ; :seed :yes ; :label ?y ; :class ?c ; :right ?z",
+            13,
+            (4, 0),
+            0,
+            48,
+        ),
+    ] {
+        for vars in ["*", "?s ?x"] {
+            let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ ?s {body} }}");
+            let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
+            assert_eq!(expected.len(), rows);
+            for budget in [&deadline, &crate::QueryBudget::cancelled_by(Arc::default())] {
+                DP_JOINS.take();
+                wcoj_tests::MERGED_SCANS.take();
+                take_observed();
+                let got = query_bag(crate::query_with_budget(&g, &q, budget).unwrap());
+                assert_eq!(got, expected, "{body}");
+                assert_eq!(DP_JOINS.take(), dispatch, "{body}");
+                assert_eq!(wcoj_tests::MERGED_SCANS.take(), merges, "{body}");
+                assert_eq!(take_observed().1, probes, "{body}");
+            }
+        }
+    }
+}
+
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 fn check_ordered_pair(g: &Graph, body: &str, rows: usize, direct: bool, probes: usize) {
     let deadline = crate::QueryBudget {
