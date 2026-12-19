@@ -2058,7 +2058,10 @@ impl<'a> PathPlan<'a> {
         }
         let can_borrow = |row @ [s, p, o]: &[Term; 3]| {
             let keys_fit = if transitive {
-                (BoundTerm::fits_inline(s) && BoundTerm::fits_inline(o)) || !starts(p)
+                // With multiple seeds, decline on the first long endpoint
+                // instead of scanning all seed predicates for each such fact.
+                (BoundTerm::fits_inline(s) && BoundTerm::fits_inline(o))
+                    || (seeds.len() <= 1 && !starts(p))
             } else {
                 p != edge || BoundTerm::fits_inline(if chain.reversed { o } else { s })
             };
@@ -13532,6 +13535,20 @@ mod tests {
                 ClosureLimits::default(),
                 true,
             );
+        }
+    }
+
+    #[test]
+    fn seeded_transitive_bounds_seed_checks_for_unrelated_long_literals() {
+        let description = format!(" :item :label '{}'@en .", "v".repeat(256));
+        for (seeds, borrow_with_label) in [(1, true), (2, false), (512, false)] {
+            let mut src = format!("@prefix : <urn:> . :a :seed0 :b . :b :p :c . {PATH_RULE}");
+            for i in 0..seeds {
+                src.push_str(&format!(" {{ ?s :seed{i} ?o }} => {{ ?s :p ?o }} ."));
+            }
+            check_paths(&src, ClosureLimits::default(), true);
+            src.push_str(&description);
+            check_paths(&src, ClosureLimits::default(), borrow_with_label);
         }
     }
 
