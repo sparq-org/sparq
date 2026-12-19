@@ -14,3 +14,10 @@ opt-level = "z"
 opt-level = "z"
 [profile.release-wasm.package.regex-syntax]
 opt-level = "z"
+
+# Only the form bridge uses serde_json here. The SPARQL result writer lives
+# in the engine and shares its string escaping with sparq-core.
+[profile.release-wasm.package.sparq-forms]
+opt-level = "z"
+[profile.release-wasm.package.serde_json]
+opt-level = "z"
