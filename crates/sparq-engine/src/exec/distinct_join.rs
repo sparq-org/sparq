@@ -31,14 +31,7 @@ pub(super) fn try_join(
     }
     let result = match variables.as_slice() {
         [v] => nested_anti(graph, inner, v)?,
-        [x, y] if x != y && is_conjunctive(inner) => {
-            // The split validates greedy probe order. An isolated arm can
-            // fit the DP budget even when the whole join exceeds it.
-            let run = || pairs(graph, inner, variables);
-            #[cfg(feature = "dp-planner")]
-            let run = || crate::without_dp_planner(run);
-            run()?
-        }
+        [x, y] if x != y && is_conjunctive(inner) => pairs(graph, inner, variables)?,
         _ => None,
     };
     #[cfg(test)]
@@ -192,6 +185,31 @@ struct PairPlan<'a> {
 }
 
 impl<'a> PairPlan<'a> {
+    // Compressed scans cannot batch repeated probes. A singleton seed
+    // makes the first probe cheap, but later joins can expand it. Also
+    // allow for two restrictions on the same key intersecting in far
+    // fewer rows than estimated, turning later scans into probes.
+    #[cfg(feature = "dp-planner")]
+    fn risks_repeated_probes(&self, patterns: &[TriplePattern], plan: &[Prepared]) -> bool {
+        // Repeated probes require at least two driver keys.
+        if !plan.iter().any(|p| p.prefer_bind(2)) {
+            return false;
+        }
+        let seed_rows = plan[goo_seed(plan)].est;
+        let mut restricted = FxHashSet::default();
+        patterns.iter().zip(plan).any(|(pattern, p)| {
+            let mut vars = p.pos_vars.iter().flatten();
+            if let (Some(v), None) = (vars.next(), vars.next()) {
+                if !restricted.insert(v) {
+                    return true;
+                }
+            }
+            self.probes
+                .get(pattern)
+                .is_some_and(|probe| seed_rows > 1 || probe.inputs.len() > 1)
+        })
+    }
+
     // Under skew the original join can still have only the seed rows
     // after several joins. A large arm seed would force a full scan.
     // For later inputs we need a predicted probe so arm_estimate can
@@ -283,14 +301,29 @@ fn pairs(
             original.seed_rows = prepared[goo_seed(&prepared)].est;
         }
         original.add_component(graph, component, &prepared);
+        // Check the original component before disabling its ordinary DP plan.
+        #[cfg(feature = "dp-planner")]
+        if crate::dp::active().is_some_and(|cfg| {
+            original.risks_repeated_probes(component, &prepared)
+                && plan_bgp_dp(graph, &prepared, cfg, false).is_some()
+        }) {
+            return Ok(None);
+        }
     }
-    if let Some(i) = edge {
-        let mut rest = patterns.clone();
-        let edge = rest.remove(i);
-        restrict_edge(graph, edge, rest, variables, &filters, &original)
-    } else {
-        join_arms(graph, &patterns, variables, &filters, &original)
-    }
+    // Keep the validated greedy order even if an isolated arm fits
+    // the DP budget and its original component does not.
+    let run = || {
+        if let Some(i) = edge {
+            let mut rest = patterns.clone();
+            let edge = rest.remove(i);
+            restrict_edge(graph, edge, rest, variables, &filters, &original)
+        } else {
+            join_arms(graph, &patterns, variables, &filters, &original)
+        }
+    };
+    #[cfg(feature = "dp-planner")]
+    let run = || crate::without_dp_planner(run);
+    run()
 }
 
 /// Plan every arm from statistics before checking any live index range.

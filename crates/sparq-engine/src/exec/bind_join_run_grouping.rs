@@ -874,6 +874,61 @@ fn dp_plain_select_only_reaches_indexed_joins_at_the_root() {
 
 #[cfg(all(feature = "dp-planner", feature = "value-join"))]
 #[test]
+fn compressed_distinct_pairs_keep_generic_dp_joins() {
+    use crate::QueryBudget;
+    use std::fmt::Write;
+    let mut data = String::from("@prefix : <urn:t:> .");
+    for i in 0..512 {
+        let year = if i < 128 { 2020 } else { 2021 };
+        let lang = if (96..384).contains(&i) { "en" } else { "fr" };
+        if i < 32 {
+            writeln!(data, ":p{i} :featured true .").unwrap();
+        }
+        writeln!(
+            data,
+            ":p{i} a :Article ; :year {year} ; :language :{lang} ; :reviewed true ; :contact :a{} .",
+            i % 16
+        )
+        .unwrap();
+    }
+    for i in 0..128 {
+        writeln!(data, ":a{i} :email :mail{i} .").unwrap();
+    }
+    let graph = Graph::load_str_compressed(&data, "turtle").unwrap();
+    // Only the first query predicts a probe. In the second, the overlap
+    // of year and language is small enough to trigger probes at runtime.
+    for (constraints, joins) in [
+        (":featured true", 2),
+        (
+            "a :Article ; :year 2020 ; :language :en ; :reviewed true",
+            5,
+        ),
+    ] {
+        let q = format!(
+            "PREFIX : <urn:t:> SELECT DISTINCT ?a ?email WHERE {{
+                ?p {constraints} ; :contact ?a . ?a :email ?email .
+            }}"
+        );
+        let prev = distinct_pushdown::set_enabled(false);
+        let expected = query_bag(crate::query(&graph, &q).unwrap());
+        distinct_pushdown::set_enabled(prev);
+        assert_eq!(expected.len(), 16);
+        for budget in [
+            QueryBudget::unlimited(),
+            QueryBudget::cancelled_by(Default::default()),
+        ] {
+            DP_JOINS.take();
+            take_observed();
+            let result = crate::query_with_budget(&graph, &q, &budget).unwrap();
+            assert_eq!(query_bag(result), expected);
+            assert_eq!(take_observed().1, 0, "{q} {budget:?}");
+            assert_eq!(DP_JOINS.take(), (0, joins), "{q} {budget:?}");
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", feature = "value-join"))]
+#[test]
 fn budgeted_nested_optional_keeps_generic_dp_joins() {
     use crate::QueryBudget;
     let graph = query_graph();
