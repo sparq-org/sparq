@@ -783,7 +783,7 @@ pub(super) fn hash_join_with_parallelism(
 
 /// Skip a gap between successive bind keys. Exponential search keeps adjacent
 /// probes cheap and avoids walking the intervening rows of a sparse index.
-fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
+pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
     let mut start = 0;
     let mut step = 1;
     while start + step <= rows.len() && rows[start + step - 1][col] < key {

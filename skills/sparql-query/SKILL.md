@@ -1311,6 +1311,11 @@ SPARQL Update `USING` identity behavior.
   their predicate domains and by the smaller input within the common
   subject bounds. Binary searches on the borrowed PSO ranges give the
   latter count without materializing rows.
+  If probing from the full key range is too expensive and both filters
+  exclude keys, the planner can narrow the bound on the borrowed index
+  ranges. It counts matches and misses until it can decide whether the
+  remaining probes and the extra search work together beat the scans.
+  This allows for correlated filters without assuming independence.
   Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }

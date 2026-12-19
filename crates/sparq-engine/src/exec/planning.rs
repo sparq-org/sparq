@@ -606,6 +606,7 @@ fn cheaper_ordered_star(
     let driver = &prepared[seed];
     let key = driver.pos_vars.iter().flatten().next().unwrap();
     let mut pair = candidate;
+    let mut cheapest = usize::MAX;
     // Peel off the probe leaves from the root down to the initial pair.
     for step in 0..prepared.len() - 2 {
         let Join(l, r) = pair else { return false };
@@ -614,7 +615,8 @@ fn cheaper_ordered_star(
             _ => return false,
         };
         let p = &prepared[i];
-        if !p.prefer_bind_at_cost(driver.est, cost) || (step != 0 && !unique_on(graph, p, key)) {
+        cheapest = cheapest.min(p.est);
+        if step != 0 && !unique_on(graph, p, key) {
             return false;
         }
         pair = child;
@@ -638,19 +640,77 @@ fn cheaper_ordered_star(
     let excluded = |p: &Prepared| {
         predicate_keys(graph, p, key).map_or(0, |(keys, _)| keys.saturating_sub(p.est))
     };
-    let savings = if merged && other.key_only() {
-        excluded(driver).saturating_add(excluded(other))
+    let (left, right) = if merged && other.key_only() {
+        (excluded(driver), excluded(other))
     } else {
-        0
+        (0, 0)
+    };
+    let Some(rows) = star_scan_rows(graph, prepared, cout, pair, left.saturating_add(right)) else {
+        return false;
     };
     // Charge both ranges for the initial merge on both sides of the
     // comparison. If it is new, the candidate must pay for it in full.
-    let lookups = driver.est.saturating_mul(cost);
-    let work = driver
-        .est
-        .saturating_add(if merged { other.est } else { lookups })
-        .saturating_add(lookups.saturating_mul(prepared.len() - 2));
-    star_scan_rows(graph, prepared, cout, pair, savings).is_some_and(|rows| work < rows)
+    let initial = driver.est.saturating_add(if merged {
+        other.est
+    } else {
+        driver.est.saturating_mul(cost)
+    });
+    let fits = |keys: usize, planning: usize| {
+        let probes = keys.saturating_mul(cost);
+        probes < cheapest
+            && probes.saturating_mul(prepared.len() - 2)
+                < rows.saturating_sub(initial).saturating_sub(planning)
+    };
+    if fits(driver.est, 0) {
+        return true;
+    }
+
+    // Only refine a pair of restrictive key filters. Charge the extra
+    // galloping seeks at twice the search depth of the mean gap.
+    if left == 0 || right == 0 || driver.est == 0 {
+        return false;
+    }
+    let gap = other.est / driver.est;
+    let depth = (usize::BITS - gap.leading_zeros()) as usize;
+    let planning = driver.est.saturating_mul(2 * depth);
+    if !fits(0, planning) {
+        return false;
+    }
+    filter_overlap_fits(graph, driver, other, |keys| fits(keys, planning))
+}
+
+/// Two fixed terms put the sole variable last in each borrowed range.
+/// Bound their intersection without assuming independent filters or
+/// producing bindings. Stop once either bound decides the plan.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn filter_overlap_fits(
+    graph: &Graph,
+    driver: &Prepared,
+    other: &Prepared,
+    fits: impl Fn(usize) -> bool,
+) -> bool {
+    let a = graph.store().scan(&driver.id_pat);
+    let b = graph.store().scan(&other.id_pat);
+    let mut rest = &b.rows[..];
+    let mut matches = 0;
+    for (i, row) in a.rows.iter().enumerate() {
+        if budget::exhausted(0) {
+            return false;
+        }
+        rest = &rest[bind_seek(rest, 2, row[2])..];
+        let Some(next) = rest.first() else {
+            return true;
+        };
+        if next[2] == row[2] {
+            matches += 1;
+            if !fits(matches) {
+                return false;
+            }
+        } else if fits(matches + (a.rows.len() - i - 1)) {
+            return true;
+        }
+    }
+    true
 }
 
 /// A standalone scan reads its full range. Preserve ordered intersections

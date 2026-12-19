@@ -1838,6 +1838,19 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
                 writeln!(ttl, ":s{i} :{p} :yes .").unwrap();
             }
         }
+        // Equal-size filters with different correlations to :active.
+        if i < 1_200 {
+            writeln!(ttl, ":s{i} :choice :spread .").unwrap();
+        }
+        if i < 4_800 && i % 4 < 2 {
+            let value = if i % 4 == 0 { "subset" } else { "disjoint" };
+            writeln!(ttl, ":s{i} :choice :{value} .").unwrap();
+        }
+        // Put all hits at the end. The probes alone fit, but paying
+        // for the extra key searches would erase the saving.
+        if (i < 2_880 && i % 4 == 1) || ((2_880..4_800).contains(&i) && i % 4 == 0) {
+            writeln!(ttl, ":s{i} :choice :late .").unwrap();
+        }
         if i % 4 == 0 {
             writeln!(ttl, ":s{i} :active true ; :member true .").unwrap();
         } else {
@@ -1876,6 +1889,36 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
         (
             ":far ?x ; :seed :yes ; :label ?y ; :active true",
             1,
+            (0, 3),
+            2,
+            0,
+        ),
+        // The unfiltered probe bill exceeds the payload merge. Only
+        // replace it when the intersection proves enough keys drop out.
+        (
+            ":left ?x ; :choice :spread ; :label ?y ; :active true",
+            300,
+            (3, 0),
+            1,
+            600,
+        ),
+        (
+            ":left ?x ; :choice :subset ; :label ?y ; :active true",
+            1_200,
+            (0, 3),
+            2,
+            0,
+        ),
+        (
+            ":left ?x ; :choice :disjoint ; :label ?y ; :active true",
+            0,
+            (3, 0),
+            1,
+            0,
+        ),
+        (
+            ":left ?x ; :choice :late ; :label ?y ; :active true",
+            480,
             (0, 3),
             2,
             0,
