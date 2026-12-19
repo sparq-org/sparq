@@ -33,7 +33,7 @@ pub use sparq_query_protocol::{
 };
 pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
-pub use zkrdf::ZkRdf;
+pub use zkrdf::{ZkRdf, ZkRdfAskV2, ZkRdfMatches};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
@@ -150,6 +150,10 @@ pub struct Wallet {
 #[serde(deny_unknown_fields)]
 pub enum Answer {
     Ask(bool),
+    /// Default-graph N-Triples from authenticated CONSTRUCT matches.
+    Construct {
+        nquads: String,
+    },
     Select {
         variables: Vec<String>,
         rows: Vec<Vec<Option<String>>>,
@@ -174,7 +178,13 @@ pub struct AnswerPresentation {
 
 impl AnswerPresentation {
     pub fn encode(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("serializable answer")
+        // The outer commitment is randomized along with the masked view.
+        if self.method == sparq_zkrdf::ask_v2_iri() || self.method == sparq_zkrdf::matches_iri() {
+            sparq_zkrdf::encode_presentation(self)
+        } else {
+            serde_json::to_vec(self)
+        }
+        .expect("serializable answer")
     }
 
     fn check_result(&self, commitment: Digest, result: Answer) -> Outcome<()> {
@@ -266,6 +276,26 @@ fn check_statement(
     Ok(())
 }
 
+fn envelope(
+    request: &Request,
+    digest: Digest,
+    declaration: &Declaration,
+    evidence: Evidence,
+) -> AnswerPresentation {
+    AnswerPresentation {
+        method: declaration.iri.into(),
+        suite: declaration.suite.into(),
+        request_digest: digest,
+        challenge: request.challenge,
+        audience: request.audience.clone(),
+        mode: declaration.mode,
+        commitment: evidence.commitment,
+        result_kind: declaration.result_kind,
+        result: evidence.result,
+        proof: multibase(&evidence.proof),
+    }
+}
+
 /// Prepare a presentation using the same admission rules as the relying party.
 pub fn prove(
     method: &dyn ProofMethod,
@@ -287,21 +317,21 @@ pub fn prove(
         salt
     });
     let evidence = method.make_evidence(request, digest, wallet, salt, options.now)?;
-    let answer = AnswerPresentation {
-        method: declaration.iri.into(),
-        suite: declaration.suite.into(),
-        request_digest: digest,
-        challenge: request.challenge,
-        audience: request.audience.clone(),
-        mode: declaration.mode,
-        commitment: evidence.commitment,
-        result_kind: declaration.result_kind,
-        result: evidence.result,
-        proof: multibase(&evidence.proof),
+    let answer = envelope(request, digest, &declaration, evidence);
+    // The original ASK adapter exposes its precise local errors.
+    // New masked methods coalesce all wallet-dependent failures.
+    let public_error = |error| {
+        if declaration.disclosure == Disclosure::MaskedStatements
+            && declaration != ZkRdf.declaration()
+        {
+            zkrdf::HOLDER_REFUSAL
+        } else {
+            error
+        }
     };
-    check_statement(request, &declaration, &answer)?;
+    check_statement(request, &declaration, &answer).map_err(public_error)?;
     if answer.encode().len() > request.max_presentation_bytes as usize {
-        return Err(Rejection::PresentationSize);
+        return Err(public_error(Rejection::PresentationSize));
     }
     Ok(answer)
 }
@@ -318,6 +348,16 @@ pub fn verify(
         return Err(Rejection::PresentationSize);
     }
     let p: AnswerPresentation = serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)?;
+    // The original carriers could not decode either matches variant.
+    // Select this rule locally, before inspecting the untrusted digest.
+    let declaration = method.declaration();
+    if (p.result_kind == ResultKind::AuthenticatedMatches
+        || matches!(p.result, Answer::Construct { .. }))
+        && declaration != ZkRdfMatches.declaration()
+        && declaration != ZkRdfAskV2.declaration()
+    {
+        return Err(Rejection::Malformed);
+    }
     if p.request_digest != request.digest()? {
         return Err(Rejection::RequestDigest);
     }
@@ -328,7 +368,6 @@ pub fn verify(
     if p.audience != request.audience || p.audience != verifier.audience {
         return Err(Rejection::Audience);
     }
-    let declaration = method.declaration();
     admit(request, &declaration, &p.method, &p.suite)?;
     check_statement(request, &declaration, &p)?;
     let proof = decode(&p.proof)?;
