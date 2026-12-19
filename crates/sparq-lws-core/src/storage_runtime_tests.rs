@@ -592,7 +592,7 @@ mod embedded {
         let mut shutdown = StorageShutdown::default();
         shutdown.retain(&dir.config(), &client);
         drop(client);
-        shutdown.run(async { Ok(()) }, None).await.unwrap();
+        shutdown.compact().await.unwrap();
         let after = logs(&dir.0.join("index"));
         assert!(!after.is_empty());
         assert!(after
@@ -631,7 +631,7 @@ mod embedded {
         shutdown.retain(&dir.config(), &client);
         drop(client);
         let failure = shutdown
-            .run(async { Ok(()) }, None)
+            .compact()
             .await
             .expect_err("foreign staging must refuse shutdown compaction");
         let message = failure.to_string();
@@ -898,7 +898,11 @@ mod embedded {
             assert_eq!(request.await.unwrap().status(), StatusCode::NO_CONTENT);
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(shutdown.run(serving, None), traffic)
+            let drain = sparq_lws_core::drain::Drain::new(None).unwrap();
+            tokio::join!(
+                drain.run(serving, std::future::pending(), shutdown.compact()),
+                traffic
+            )
         })
         .await
         .unwrap();

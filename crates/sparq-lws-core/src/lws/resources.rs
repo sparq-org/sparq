@@ -9780,10 +9780,15 @@ mod tests {
         let app = super::super::router(store.clone(), cfg)
             .await
             .expect("router");
-        let app = with_overload_layers(
-            app,
-            OverloadConfig::new(1, Some(Duration::from_millis(100))),
+        let overload = OverloadConfig::new(1, Some(Duration::from_millis(100)));
+        let admission = overload.admission.clone();
+        let drain = crate::drain::Drain::new(None).unwrap();
+        let app = drain.wrap(
+            with_overload_layers(app, overload),
+            Default::default(),
+            None,
         );
+        drain.ready(|| None);
         let send = |method: &str, body: &'static str| {
             let req = axum::http::Request::builder()
                 .method(method)
@@ -9802,6 +9807,14 @@ mod tests {
             .unwrap();
         let r = app.clone().oneshot(post).await.unwrap();
         assert_eq!(r.status(), StatusCode::CREATED);
+        // Notification selection can still hold the setup POST's only slot after its 201.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while admission.try_admit_for_test().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the setup POST must release its admission slot");
         // The PUT's write stalls on the store; the request times out.
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let uri = "http://localhost:3000/doc.txt".to_string();
@@ -9811,8 +9824,26 @@ mod tests {
         // The write still holds the only slot: the next request is shed.
         let r = send("GET", "").await.unwrap();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        // Once the write is over the slot is free again.
+        // Handover must also wait for the PUT, even though its HTTP response is gone.
+        let serve = async {
+            drain.clone().stopped().await;
+            Ok::<_, ()>(())
+        };
+        let (checkpoint, mut started) = tokio::sync::oneshot::channel();
+        let run = drain.run(serve, async { true }, async { checkpoint.send(()) });
+        tokio::pin!(run);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert_eq!(
+            started.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
         gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("drain must finish after the detached PUT")
+            .unwrap();
+        started.await.unwrap();
+        // Once the write is over the slot is free again.
         let mut status = StatusCode::SERVICE_UNAVAILABLE;
         for _ in 0..200 {
             status = send("GET", "").await.unwrap().status();

@@ -225,7 +225,7 @@ pub(crate) async fn cors_response_middleware(
 /// The CORS headers common to a preflight and a simple/actual response: reflected ACAO, credentials,
 /// the exposed-headers enumeration, and `Vary: Origin`. When there is no `Origin`, only `Vary:
 /// Origin` is added (so a cache keys correctly) — no ACAO is emitted for a non-CORS request.
-fn decorate_common(
+pub(crate) fn decorate_common(
     headers: &mut HeaderMap,
     origin: Option<&HeaderValue>,
     policy: &CorsPolicy,

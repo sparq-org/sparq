@@ -380,7 +380,7 @@ impl StorageConfig {
             use sparq_lws_core::store::EmbeddedSparqClient;
             if let Some(data) = data_dir {
                 prepare_format(&data, encrypted, blob_url.as_deref())?;
-                let client = open_with_retry(
+                let client = crate::lock_wait::open_with_retry(
                     &data.join("index"),
                     wait,
                     EmbeddedSparqClient::open_or_create,
@@ -534,37 +534,6 @@ pub(super) fn make_blobs(path: Option<&std::path::Path>) -> io::Result<NativeBlo
         ));
     }
     Ok(NativeBlobs::InMemory(InMemoryBlobStore::new()))
-}
-
-#[cfg(feature = "embedded-sparq")]
-fn open_with_retry<T>(
-    dir: &std::path::Path,
-    wait: Duration,
-    mut open: impl FnMut(&std::path::Path) -> io::Result<T>,
-) -> io::Result<T> {
-    let started = std::time::Instant::now();
-    let mut backoff = Duration::from_millis(10);
-    loop {
-        match open(dir) {
-            Ok(value) => return Ok(value),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let remaining = wait.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!(
-                            "cannot acquire data-directory index lock {} (inside {}/sparq.lock): {error}",
-                            dir.with_extension("lock").display(),
-                            dir.display()
-                        ),
-                    ));
-                }
-                std::thread::sleep(backoff.min(remaining));
-                backoff = (backoff * 2).min(Duration::from_millis(250));
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 #[cfg(feature = "embedded-sparq")]
@@ -759,22 +728,11 @@ impl StorageShutdown {
         }
     }
 
-    pub async fn run<F>(
-        self,
-        serving: F,
-        reconcile_task: Option<tokio::task::JoinHandle<()>>,
-    ) -> Result<(), Box<dyn std::error::Error>>
-    where
-        F: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
-    {
-        let served = serving.await;
-        if let Some(task) = reconcile_task {
-            task.abort();
-            let _ = task.await;
-        }
+    pub async fn compact(self) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "embedded-sparq")]
         if let Some(client) = self.client {
-            // No timeout: the actor must finish its job and join before the lock is released.
+            // Graph::compact checkpoints and fsyncs the image and parent directory under
+            // the index lock. The last handle (including any serving reads) joins the actor.
             let result = client.compact().await;
             if let Err(error) = &result {
                 eprintln!("  SHUTDOWN: embedded index compaction failed: {error}");
@@ -782,7 +740,7 @@ impl StorageShutdown {
             drop(client);
             result?;
         }
-        served
+        Ok(())
     }
 }
 
