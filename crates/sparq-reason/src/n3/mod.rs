@@ -3767,6 +3767,13 @@ enum StagedTerm<'a> {
 const IRI_SLOTS: usize = 4096;
 
 impl<'a> StagedTerm<'a> {
+    fn borrow(t: &'a Term) -> Self {
+        match t {
+            Term::Iri(i) => Self::Iri(i),
+            _ => Self::Other(t),
+        }
+    }
+
     fn cached_endpoint(
         self,
         dict: &mut Dict,
@@ -3800,10 +3807,11 @@ impl<'a> StagedTerm<'a> {
     }
 }
 
-/// Atomic facts need no list or blank-label discovery.
-fn intern_atomic<'a>(
+/// Stage dictionary-ready terms without changing the order of the input.
+fn intern_staged<'a>(
     dict: &mut Dict,
-    mut rows: impl ExactSizeIterator<Item = &'a [Term; 3]>,
+    mut rows: impl ExactSizeIterator<Item = [StagedTerm<'a>; 3]>,
+    structure_len: usize,
 ) -> Result<Vec<[Id; 3]>, String> {
     // Choose the endpoint lookup once per batch. When the vocabulary
     // keeps growing, the inner loop only needs ordinary dictionary calls.
@@ -3835,7 +3843,7 @@ fn intern_atomic<'a>(
     const SAMPLE: usize = 1024;
     let mut slots = Vec::new();
     let mut predicates = [None; 2];
-    let mut out = Vec::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(rows.len() + structure_len);
     let mut batch = [[StagedTerm::Iri(""); 3]; 32];
     while rows.len() > 0 {
         // A small vocabulary after the initial rows suggests repeated
@@ -3845,10 +3853,7 @@ fn intern_atomic<'a>(
         }
         let n = rows.len().min(batch.len());
         for (slot, row) in batch[..n].iter_mut().zip(&mut rows) {
-            *slot = row.each_ref().map(|t| match t {
-                Term::Iri(i) => StagedTerm::Iri(i),
-                _ => StagedTerm::Other(t),
-            });
+            *slot = row;
         }
         let batch = &batch[..n];
         if slots.is_empty() {
@@ -3882,9 +3887,10 @@ fn intern_rows<'a, K: KeyMode>(
     steps: &'a [DerivationStep],
 ) -> Result<N3ProofRun, String> {
     // Proof premises can contain lists even when the facts are all atomic.
-    if !K::COLLECT && steps.is_empty() && all_atomic() {
+    let can_stage = !K::COLLECT && steps.is_empty();
+    if can_stage && all_atomic() {
         return Ok(N3ProofRun {
-            closure: intern_atomic(dict, rows)?,
+            closure: intern_staged(dict, rows.map(|r| r.each_ref().map(StagedTerm::borrow)), 0)?,
             closure_keys: Vec::new(),
             steps: Vec::new(),
         });
@@ -3907,7 +3913,16 @@ fn intern_rows<'a, K: KeyMode>(
     } else {
         Vec::new()
     };
-    let out = exp.intern_rows(dict, rows)?;
+    let out = if can_stage && !exp.lists_in_triples {
+        // Discovery already assigned every list a canonical head. Substitute
+        // just those heads and keep ordinary terms on the batched path.
+        let staged = rows.map(|r| r.each_ref().map(|t| exp.stage(t)));
+        let mut out = intern_staged(dict, staged, exp.structure.len())?;
+        exp.append_structure(dict, &mut out)?;
+        out
+    } else {
+        exp.intern_rows(dict, rows)?
+    };
     // Intern the proof steps (list terms expanded to their chain heads; the
     // chain structure itself is already in the closure rows above).
     let mut proof = Vec::with_capacity(steps.len());
@@ -3945,6 +3960,8 @@ fn intern_rows<'a, K: KeyMode>(
 /// `serialize::term_cmp` order), so a cell label never depends on the order a fact hash set
 /// yields the rows (GH #6844).
 struct ListExpander {
+    // A list inside a triple term requires rebuilding the enclosing term.
+    lists_in_triples: bool,
     heads: FxHashMap<Term, Term>,
     structure: Vec<[Term; 3]>,
     counter: usize,
@@ -3958,15 +3975,23 @@ impl ListExpander {
     fn new<'a>(rows: impl IntoIterator<Item = &'a [Term; 3]>) -> Self {
         let mut seen = FxHashSet::default();
         let mut lists: Vec<&Term> = Vec::new();
+        let mut lists_in_triples = false;
         for r in rows {
             r.iter().for_each(|t| {
                 term_blank_labels(t, &mut seen);
+                let before = lists.len();
                 reachable_lists(t, &mut lists);
+                lists_in_triples |= matches!(t, Term::Triple(_)) && lists.len() != before;
             });
         }
         let prefix = fresh_blank_prefix(&seen, "_l");
-        let mut exp =
-            Self { heads: FxHashMap::default(), structure: Vec::new(), counter: 0, prefix };
+        let mut exp = Self {
+            heads: FxHashMap::default(),
+            structure: Vec::new(),
+            counter: 0,
+            prefix,
+            lists_in_triples,
+        };
         // Number the cells in the canonical order of the list VALUES, not in the order the
         // rows happen to arrive: `rows` is usually drained from a fact hash SET, so the
         // arrival order depends on insertion history and on the hasher's word size (native
@@ -3983,6 +4008,15 @@ impl ListExpander {
         exp
     }
 
+    // Nonempty lists have heads from discovery. The empty list has no cells.
+    fn stage<'a>(&'a self, t: &'a Term) -> StagedTerm<'a> {
+        match t {
+            Term::List(ms) if ms.is_empty() => StagedTerm::Iri(parser::RDF_NIL),
+            Term::List(_) => StagedTerm::Other(&self.heads[t]),
+            _ => StagedTerm::borrow(t),
+        }
+    }
+
     /// All chains were built by `new`, including lists nested in triple terms.
     /// Intern the original rows first, then their structure in canonical order.
     fn intern_rows<'a>(
@@ -3994,6 +4028,11 @@ impl ListExpander {
         for row in rows {
             out.push(self.intern_row(dict, row)?);
         }
+        self.append_structure(dict, &mut out)?;
+        Ok(out)
+    }
+
+    fn append_structure(&mut self, dict: &mut Dict, out: &mut Vec<[Id; 3]>) -> Result<(), String> {
         for row in std::mem::take(&mut self.structure) {
             out.push([
                 intern(dict, &row[0])?,
@@ -4001,7 +4040,7 @@ impl ListExpander {
                 intern(dict, &row[2])?,
             ]);
         }
-        Ok(out)
+        Ok(())
     }
 
     fn intern_row(&mut self, dict: &mut Dict, row: &[Term; 3]) -> Result<[Id; 3], String> {
@@ -12893,6 +12932,101 @@ mod tests {
         assert_eq!(run.steps[0].conclusion, run.closure[0]);
         assert_eq!(run.steps[0].premises[0][2], run.closure[1][0]);
         assert_ne!(run.closure[0][0], run.closure[1][0]);
+    }
+
+    // Keep the input order explicit so a late error also checks the exact
+    // prefix of the dictionary written before that error.
+    fn check_mixed_interning(rows: &[[Term; 3]], staged: bool, valid: bool) {
+        let mut expected = Dict::new();
+        let mut actual = Dict::new();
+        for dict in [&mut actual, &mut expected] {
+            dict.intern_blank("_l0_1");
+            dict.intern_iri("urn:p");
+        }
+        let before = STAGED_IRIS.get();
+        let reference = intern_rows::<CollectKeys>(&mut expected, rows.iter(), || false, &[]);
+        assert_eq!(STAGED_IRIS.get(), before);
+        let result = intern_rows::<NoKeys>(&mut actual, rows.iter(), || false, &[]);
+        assert_eq!(STAGED_IRIS.get() > before, staged);
+        assert_eq!(result.is_ok(), valid);
+        assert_eq!(result.map(|r| r.closure), reference.map(|r| r.closure));
+        assert_eq!(actual.len(), expected.len());
+        for (id, _) in expected.iter() {
+            assert_eq!(actual.term(id), expected.term(id));
+        }
+    }
+
+    #[test]
+    fn mixed_interning_preserves_lists_and_declines_nested_expansion() {
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        let nil = Term::List(Vec::new());
+        let list = Term::List(vec![nil.clone(), Term::List(vec![iri("m")])]);
+        let triple = |o| Term::Triple(Box::new([iri("s"), iri("p"), o]));
+        for n in [1, 31, 32, 33, 2051] {
+            let mut rows: Vec<_> = (0..n)
+                .map(|i| {
+                    [
+                        iri(&format!("s{}", i / 64)),
+                        iri("p"),
+                        iri(&format!("o{}", i % 64)),
+                    ]
+                })
+                .collect();
+            rows[0][0] = Term::Blank("_l0_1".into());
+            for col in 0..3 {
+                for value in [nil.clone(), list.clone(), triple(iri("x"))] {
+                    let mut row = [iri("s"), iri("p"), iri("o")];
+                    row[col] = value;
+                    rows.push(row);
+                    check_mixed_interning(&rows, true, true);
+                    rows.pop();
+                }
+            }
+            rows.push([list.clone(), nil.clone(), list.clone()]);
+            rows.push([iri("s"), iri("p"), Term::List(vec![triple(list.clone())])]);
+            check_mixed_interning(&rows, true, true);
+            rows.push([iri("s"), iri("p"), triple(triple(nil.clone()))]);
+            check_mixed_interning(&rows, false, true);
+        }
+    }
+
+    #[test]
+    fn mixed_interning_stops_at_the_first_invalid_term() {
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        for invalid in [
+            Term::Formula(Vec::new()),
+            Term::Var("x".into()),
+            Term::Triple(Box::new([iri("s"), Term::Blank("b".into()), iri("o")])),
+            Term::List(vec![Term::Formula(Vec::new())]),
+        ] {
+            let rows = [
+                [iri("s"), iri("p"), Term::List(Vec::new())],
+                [iri("a"), invalid, iri("b")],
+                [iri("tail"), iri("p"), iri("c")],
+            ];
+            check_mixed_interning(&rows, true, false);
+        }
+    }
+
+    #[test]
+    fn mixed_interning_batches_the_closure_but_preserves_recursive_proofs() {
+        let src = "@prefix : <urn:> .
+            :a :edge :b . :b :edge :c . :c :edge :d .
+            :meta :fields ( :edge :path ) .
+            { ?x :edge ?y } => { ?x :path ?y } .
+            { ?x :path ?y . ?y :edge ?z } => { ?x :path ?z } .";
+        let mut expected = Dict::new();
+        let mut actual = Dict::new();
+        let before = STAGED_IRIS.get();
+        let (reference, proof) = reason_n3_proof(&mut expected, src).unwrap();
+        assert_eq!(proof.len(), 6);
+        assert_eq!(STAGED_IRIS.get(), before);
+        let ids = reason_n3(&mut actual, src).unwrap();
+        assert!(STAGED_IRIS.get() > before);
+        assert_eq!(ids, reference);
+        for id in ids.into_iter().flatten() {
+            assert_eq!(actual.term(id), expected.term(id));
+        }
     }
 
     #[test]
