@@ -15,8 +15,7 @@ The [adapter](../../proof-methods/answers/README.md#zkrdf) checks offers, audien
 
 ## ✨ Features
 
-- Supply ground N-Triples without source blanks, named graphs or triple terms.
-  Each profile has a dedicated BBS signing domain and proof transcript.
+- Ground N-Triples only (no source blanks, named graphs, triple terms); per-profile BBS domain and proof transcript.
 - `prove` reveals issuer and type objects, predicates, constants and projected
   terms. A projection can reveal its join partners in other rows.
 - `verify` checks signatures, equalities and ranges. It recomputes the
@@ -32,11 +31,10 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
   every matching witness, uses the first owner of each fact and reveals
   public terms everywhere. Incomparable operands abort evaluation. Compact
   JSON lengths vary. This profile permits a zero result limit.
-- `Profile::AskV3` uses `ask_v3_iri()` and `zkrdf-bbs-sha256-v2`. Issue with
+- `Profile::AskV3` uses `ask_v3_iri()`, `zkrdf-bbs-sha256-v2` and
   `Profile::AskV3.issue`. It skips unsupported operands, proves one witness,
-  requires a positive result limit and refuses directional query literals.
-  The specification reserves `urn:sparq:vcq:method:zkrdf:v2` for a different
-  successor that binds listed issuer keys; this crate does not implement it.
+  needs a positive result limit and refuses directional query literals. The
+  spec's `zkrdf:v2` (listed issuer keys) is not implemented here.
 - `Profile::Matches` uses `matches_iri()` and its own declaration for nonempty
   SELECT and CONSTRUCT. Its suite is `zkrdf-matches-bbs-sha256-ordered-v1`.
   `ResultKind::AuthenticatedMatches` authenticates individual matches.
