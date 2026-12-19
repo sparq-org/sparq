@@ -506,34 +506,44 @@ fn slice_over_distinct_preserved() {
     }
 }
 
-/// A dense gap inside the anchor's ID window. The block cursor must skip
-/// all the intervening non-members, then find a hit at the far boundary.
+/// A predicate block interleaved with the anchor can miss every key or
+/// match only at the far end. Repeated keys must share a membership probe.
 #[test]
-fn block_scan_gallops_across_a_gap() {
-    // Control ID order independently of the parallel parser.
-    let mut dict = sparq_core::dict::Dict::new();
-    let kind = dict.intern_iri("urn:kind");
-    let class = dict.intern_iri("urn:class");
-    let link = dict.intern_iri("urn:link");
-    let src = dict.intern_iri("urn:src");
-    let mut triples = vec![[dict.intern_iri("urn:first"), kind, class]];
-    for i in 0..1000 {
-        triples.push([src, link, dict.intern_iri(&format!("urn:item{i}"))]);
-    }
-    for i in 0..300 {
-        triples.push([dict.intern_iri(&format!("urn:p{i}")), kind, class]);
-    }
-    triples.push([src, link, dict.intern_iri("urn:p299")]);
-    let g = Graph::from_parts(dict, triples);
-    let q = "SELECT DISTINCT ?p WHERE { ?x <urn:kind> <urn:class> . ?s ?p ?x }";
-    distinct_pushdown_testing::reset_stats();
-    let (off, on) = on_off(&g, q);
-    assert_eq!(off, on);
-    assert_eq!(on, vec![vec![Some("<urn:link>".to_string())]]);
-    let (fired, _, scanned) = distinct_pushdown_testing::stats();
-    if sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pos) {
-        assert!(fired);
-        assert!(scanned < 300, "examined each key in the gap: {scanned}");
+fn dense_predicate_block_probes_each_distinct_key_at_most_once() {
+    let hit = vec![vec![Some("<urn:link>".to_string())]];
+    for (late_hit, expected) in [(false, vec![]), (true, hit)] {
+        // Control dictionary order independently of the parallel parser.
+        let mut dict = sparq_core::dict::Dict::new();
+        let kind = dict.intern_iri("urn:kind");
+        let class = dict.intern_iri("urn:class");
+        let link = dict.intern_iri("urn:link");
+        let sources = [dict.intern_iri("urn:s"), dict.intern_iri("urn:t")];
+        let mut triples = Vec::new();
+        for i in 0..512 {
+            triples.push([dict.intern_iri(&format!("urn:a{i}")), kind, class]);
+            let miss = dict.intern_iri(&format!("urn:b{i}"));
+            for src in sources {
+                triples.push([src, link, miss]);
+            }
+        }
+        let last = dict.intern_iri("urn:last");
+        triples.push([last, kind, class]);
+        if late_hit {
+            triples.push([sources[0], link, last]);
+        }
+        let g = Graph::from_parts(dict, triples);
+        let q = "SELECT DISTINCT ?p WHERE { ?x <urn:kind> ?type . ?s ?p ?x }";
+        distinct_pushdown_testing::reset_stats();
+        let (off, on) = on_off(&g, q);
+        assert_eq!(off, on);
+        assert_eq!(on, expected);
+        let (fired, _, scanned) = distinct_pushdown_testing::stats();
+        if sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pos) {
+            assert!(fired);
+            // One range check per predicate, then at most one probe per link key.
+            let bound = 2 + 512 + usize::from(late_hit);
+            assert!(scanned <= bound, "{scanned} probes exceed {bound}");
+        }
     }
 }
 

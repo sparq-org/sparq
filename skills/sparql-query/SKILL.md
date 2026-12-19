@@ -1181,9 +1181,10 @@ SPARQL Update `USING` identity behavior.
   join column to each anchor member, skip-enumerate its few `?p`, stopping once the `?p` universe is
   covered); a **large** anchor uses a per-`?p`-block existence scan whose `[P, J]`-ordered block is first
   **clipped to the anchor's id window**. Disjoint ranges are rejected immediately.
-  The intersection skips gaps with exponential search. Repeated short blocks can switch
-  to an exact membership index while large blocks keep using sorted ranges. Native builds
-  use a bitmap for dense IDs and a hash set for sparse IDs. The **anchor set is cached across
+  The scan checks each distinct join key against the anchor, stopping at the first match.
+  Native builds use a bitmap for dense IDs and a hash set for sparse IDs. When the anchor
+  is much smaller than the clipped block, the scan instead searches the block for each
+  sorted anchor key. The **anchor set is cached across
   UNION branches** (q09's two branches share one anchor, built once). A **global already-seen `?p` set**
   skips blocks for previously emitted values. The skip scan declines if a required permutation
   is unavailable, a variable repeats within a triple or a pattern includes a quoted triple term.
