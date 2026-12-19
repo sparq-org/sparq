@@ -517,9 +517,11 @@ impl<'a> DeltaSeeds<'a> {
         let Term::Iri(iri) = predicate else {
             return self.rows.iter().all(visit);
         };
-        // Avoid building a table for a short delta or a few probes. Count
-        // actual seed scans, since a rule can decline before either probe.
-        if !allow_index || self.rows.len() < 32 || self.scans.get() < 4 {
+        // Count actual seed scans, since a rule can decline before either probe.
+        // Budget one hash word per delta row for the probe, even with a ready index.
+        // A scan can reject different lengths without reading the IRI bytes.
+        let rows = self.rows.len();
+        if !allow_index || rows < 32 || self.scans.get() < 4 || iri.len() > rows.saturating_mul(8) {
             self.scans.set(self.scans.get() + 1);
             return self.rows.iter().all(|row| {
                 #[cfg(test)]
@@ -13881,6 +13883,37 @@ mod tests {
             assert_eq!(DELTA_LOOKUPS.get() > start, indexed, "width {width}");
             for i in 0..width {
                 assert!(has(&dict, &facts, "urn:s", &format!("urn:p{i}"), "urn:d"));
+            }
+        }
+    }
+
+    #[test]
+    fn delta_seeds_scan_long_predicates_before_and_after_indexing() {
+        let short = Term::Iri("urn:p".into());
+        let limit = Term::Iri(format!("urn:{}", "é".repeat(126))); // 256 bytes
+        let long = Term::Iri(format!("urn:p{}", "é".repeat(126))); // 257 bytes
+        let absent = Term::Iri(format!("urn:{}", "m".repeat(65_536)));
+        for (width, index_long) in [(32, false), (33, true)] {
+            let mut delta = RoundDelta::default();
+            for i in 0..width {
+                let p = if i % 2 == 0 { &short } else { &long };
+                let s = Term::Iri(format!("urn:s{i}"));
+                delta.push(SharedFact::new([s.clone(), p.clone(), s]).into());
+            }
+            let seeds = DeltaSeeds::new(&delta);
+            for _ in 0..4 {
+                assert!(seeds.visit(&short, true, |_| true));
+            }
+            // A long miss on the first eligible probe should leave the index lazy.
+            assert!(seeds.visit(&absent, true, |_| false));
+            assert!(seeds.by_predicate.get().is_none());
+
+            for (predicate, indexed) in [(&limit, true), (&absent, false), (&long, index_long)] {
+                let mut scan = delta.iter().filter(|row| &row[1] == predicate);
+                let before = DELTA_LOOKUPS.get();
+                assert!(seeds.visit(predicate, true, |row| scan.next() == Some(row)));
+                assert!(scan.next().is_none());
+                assert_eq!(DELTA_LOOKUPS.get() > before, indexed, "width {width}");
             }
         }
     }
