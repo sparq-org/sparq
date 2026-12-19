@@ -1667,6 +1667,10 @@ fn materialize_n3<K: KeyMode>(
     intern_closure::<K>(dict, &facts, &steps)
 }
 
+// The scheduler scans this map to append new generators. Borrowed
+// triples hash like the owned rows, preserving that traversal order.
+type GeneratorMarks<R> = FxHashMap<R, bool>;
+
 type BorrowedFact<'a> = [&'a Term; 3];
 
 /// A single stored atom binds two distinct variables. Its conclusion
@@ -1717,57 +1721,68 @@ impl<'a> ProjectionRule<'a> {
     }
 }
 
+// Only the input predicates have readers. Group the first scan in
+// assertion order, then each delta in its own hash iteration order.
+struct ProjectionInputs<'a> {
+    groups: HashMap<&'a Term, Vec<[&'a Term; 2]>>,
+}
+
+impl<'a> ProjectionInputs<'a> {
+    fn new(rules: &[ProjectionRule<'a>]) -> Self {
+        Self {
+            groups: rules.iter().map(|rule| (rule.input, Vec::new())).collect(),
+        }
+    }
+
+    fn record(&mut self, [s, p, o]: BorrowedFact<'a>) {
+        if let Some(rows) = self.groups.get_mut(p) {
+            rows.push([s, o]);
+        }
+    }
+
+    fn visit(&self, rules: &[ProjectionRule<'a>], mut emit: impl FnMut(BorrowedFact<'a>)) {
+        for rule in rules {
+            for row in &self.groups[rule.input] {
+                let [s, o] = rule.endpoints.map(|col| col.get(row));
+                emit([s, rule.output, o]);
+            }
+        }
+    }
+}
+
 fn borrowed_projections<'a>(
     facts: &'a [[Term; 3]],
     rules: &[ProjectionRule<'a>],
     run: &Truncation,
 ) -> Result<FactSet<BorrowedFact<'a>>, String> {
-    // Only the input predicates have readers. Group the first scan in
-    // assertion order, then each delta in its own hash iteration order.
-    let mut inputs = HashMap::new();
-    for rule in rules {
-        inputs.entry(rule.input).or_insert_with(Vec::new);
-    }
-    let group = |inputs: &mut HashMap<_, Vec<_>>, [s, p, o]: BorrowedFact<'a>| {
-        if let Some(rows) = inputs.get_mut(p) {
-            rows.push([s, o]);
-        }
-    };
-    let all = index_borrowed(facts, |row| group(&mut inputs, row));
+    let mut inputs = ProjectionInputs::new(rules);
+    let all = index_borrowed(facts, |row| inputs.record(row));
     close_borrowed(all, run, |all, delta, next| {
         if delta.len() != 0 {
-            inputs.values_mut().for_each(Vec::clear);
+            inputs.groups.values_mut().for_each(Vec::clear);
             for &row in delta.iter() {
-                group(&mut inputs, row);
+                inputs.record(row);
             }
         }
         // Freeze the input groups until every rule has fired. A later
         // rule can only use these conclusions in the next round.
-        for rule in rules {
-            for row in &inputs[rule.input] {
-                let [s, o] = rule.endpoints.map(|col| col.get(row));
-                all.project([s, rule.output, o], next);
-            }
-        }
+        inputs.visit(rules, |row| all.project(row, next));
     })
 }
 
-/// A stored path relation grows through fixed edges. A second rule may
-/// supply starting paths by copying the endpoints of a fixed predicate.
+/// A single recursive join, optionally fed by projections of fixed
+/// predicates. Only its output predicate can grow.
 struct PathPlan<'a> {
     chain: Composition<'a>,
-    // Input predicate and whether its rule precedes the chain.
-    seed: Option<(&'a Term, bool)>,
+    seeds: Vec<ProjectionRule<'a>>,
+    // Fire these seeds before the join, then the remaining seeds.
+    before: usize,
 }
 
 impl<'a> PathPlan<'a> {
     fn detect(parsed: &'a parser::Parsed) -> Option<Self> {
-        let (rule, seed) = match parsed.rules.as_slice() {
-            [chain] => (chain, None),
-            [seed, chain] if seed.premise.len() == 1 => (chain, Some((seed, true))),
-            [chain, seed] => (chain, Some((seed, false))),
-            _ => return None,
-        };
+        let before = parsed.rules.iter().position(|r| r.premise.len() == 2)?;
+        let rule = &parsed.rules[before];
         let chain = Composition::detect(rule)?;
         if !chain.predicates.contains(&chain.output)
             || premise_universals(&rule.premise).is_some()
@@ -1778,32 +1793,75 @@ impl<'a> PathPlan<'a> {
         {
             return None;
         }
-        let seed = if let Some((seed, first)) = seed {
-            let ProjectionRule {
-                input,
-                output,
-                endpoints: [Projection::Column(0), Projection::Column(1)],
-            } = ProjectionRule::detect(seed)?
-            else {
-                return None;
-            };
-            // A transitive join would need to promote new generators.
-            if chain.predicates[0] == chain.predicates[1]
-                || input == chain.output
-                || output != chain.output
-            {
-                return None;
+        let mut seeds = Vec::new();
+        for (i, other) in parsed.rules.iter().enumerate() {
+            if i != before {
+                let seed = ProjectionRule::detect(other)?;
+                if seed.input == chain.output || seed.output != chain.output {
+                    return None;
+                }
+                seeds.push(seed);
             }
-            Some((input, first))
-        } else {
-            None
-        };
+        }
         parsed
             .facts
             .iter()
             .flatten()
             .all(is_atomic)
-            .then_some(Self { chain, seed })
+            .then_some(Self {
+                chain,
+                seeds,
+                before,
+            })
+    }
+
+    fn fire_initial(
+        &self,
+        initial: &[BorrowedFact<'a>],
+        inputs: &ProjectionInputs<'a>,
+        edges: &PathEdges<'a>,
+        mut emit: impl FnMut(BorrowedFact<'a>, bool),
+    ) {
+        // Freeze both directions until every rule has read the assertions.
+        let transitive = self.chain.predicates[0] == self.chain.predicates[1];
+        let forward = transitive || !self.chain.reversed;
+        let backward = transitive || self.chain.reversed;
+        inputs.visit(&self.seeds[..self.before], |row| emit(row, true));
+        for &row in initial {
+            edges.extend(row, forward, backward, |g| emit(g, false));
+        }
+        inputs.visit(&self.seeds[self.before..], |row| emit(row, true));
+    }
+}
+
+struct PathEdges<'a> {
+    pred: &'a Term,
+    outgoing: HashMap<&'a Term, Matches<&'a Term>>,
+    incoming: HashMap<&'a Term, Matches<&'a Term>>,
+}
+
+impl<'a> PathEdges<'a> {
+    fn extend(
+        &self,
+        [s, _, o]: BorrowedFact<'a>,
+        forward: bool,
+        backward: bool,
+        mut emit: impl FnMut(BorrowedFact<'a>),
+    ) {
+        if forward {
+            if let Some(ends) = self.outgoing.get(o) {
+                for &end in ends.as_slice() {
+                    emit([s, self.pred, end]);
+                }
+            }
+        }
+        if backward {
+            if let Some(starts) = self.incoming.get(s) {
+                for &start in starts.as_slice() {
+                    emit([start, self.pred, o]);
+                }
+            }
+        }
     }
 }
 
@@ -1815,7 +1873,7 @@ fn borrowed_paths<'a>(
     plan: PathPlan<'a>,
     run: &Truncation,
 ) -> Result<FactSet<BorrowedFact<'a>>, String> {
-    let PathPlan { chain, seed } = plan;
+    let chain = plan.chain;
     let pred = chain.output;
     let [first, second] = chain.predicates;
     let [left, right] = if chain.reversed {
@@ -1824,25 +1882,28 @@ fn borrowed_paths<'a>(
         [first, second]
     };
     let transitive = left == right;
+    let grow_left = left == pred;
+    let index_left = chain.reversed || right == pred;
+    let index_right = !chain.reversed || grow_left;
     let mut incoming = HashMap::new();
     let mut outgoing = HashMap::new();
     let mut initial = Vec::new();
-    let mut copies = Vec::new();
+    let mut inputs = ProjectionInputs::new(&plan.seeds);
     let all = index_borrowed(facts, |triple @ [s, p, o]| {
+        if !plan.seeds.is_empty() {
+            inputs.record(triple);
+        }
         // Index a side if the opposite side seeds the first round
         // (first premise) or later rounds (the output predicate).
-        if p == left && (chain.reversed || right == pred) {
+        if index_left && p == left {
             Matches::record(&mut incoming, o, s);
         }
         if !transitive {
-            if p == right && (!chain.reversed || left == pred) {
+            if index_right && p == right {
                 Matches::record(&mut outgoing, s, o);
             }
             if p == first {
                 initial.push(triple);
-            }
-            if seed.is_some_and(|(input, _)| input == p) {
-                copies.push([s, pred, o]);
             }
         }
     });
@@ -1853,48 +1914,66 @@ fn borrowed_paths<'a>(
             initial.push(row);
         }
     }
+    let mut edges = PathEdges {
+        pred,
+        incoming,
+        outgoing,
+    };
+    let mut start = Some((initial, inputs));
+    let mut generators = GeneratorMarks::default();
     close_borrowed(all, run, |all, delta, next| {
-        let naive = delta.len() == 0;
-        // The first round scans the first atom. Later rounds seed only
-        // the growing side. Transitivity extends through original edges.
-        let (forward, backward) = if naive {
-            (transitive || !chain.reversed, transitive || chain.reversed)
-        } else {
-            (left == pred, left != pred)
-        };
-        // A seed rule reads only assertions. Emit in rule order but
-        // never let these paths extend until the next round.
-        let mut copy_seeds = |all: &mut FactSet<_>, next: &mut RoundDelta<_>| {
-            for row in std::mem::take(&mut copies) {
-                all.project(row, next);
-            }
-        };
-        if naive && matches!(seed, Some((_, true))) {
-            copy_seeds(all, next);
-        }
-        for &[s, _, o] in initial.iter().chain(delta.iter()) {
-            if forward {
-                if let Some(ends) = outgoing.get(o) {
-                    for &end in ends.as_slice() {
-                        all.project([s, pred, end], next);
-                    }
+        let Some((initial, inputs)) = start.take() else {
+            if generators.is_empty() {
+                for &row in delta.iter() {
+                    edges.extend(row, grow_left, !grow_left, |g| all.project(g, next));
                 }
-            }
-            if backward {
-                if let Some(starts) = incoming.get(s) {
-                    for &start in starts.as_slice() {
-                        all.project([start, pred, o], next);
-                    }
-                }
-            }
-        }
-        if naive {
-            copy_seeds(all, next);
-            initial = Vec::new();
-            if left == pred {
-                incoming = HashMap::new();
             } else {
-                outgoing = HashMap::new();
+                // A new generator also extends all paths ending at its
+                // start. Only the first delta can contain such edges.
+                for &row in delta.iter() {
+                    let backward = generators.get(&row) == Some(&true);
+                    edges.extend(row, true, backward, |g| all.project(g, next));
+                }
+                edges.incoming = HashMap::new();
+                generators = GeneratorMarks::default();
+            }
+            return;
+        };
+
+        // Without transitive seeds, keep tracking out of the join loop.
+        if !transitive || inputs.groups.values().all(Vec::is_empty) {
+            plan.fire_initial(&initial, &inputs, &edges, |row, _| all.project(row, next));
+            if grow_left {
+                edges.incoming = HashMap::new();
+            } else {
+                edges.outgoing = HashMap::new();
+            }
+            return;
+        }
+
+        let mut added = Vec::new();
+        plan.fire_initial(&initial, &inputs, &edges, |row, seed| {
+            let len = next.len();
+            all.project(row, next);
+            let new = len != next.len();
+            if new {
+                added.push([row[0], row[2]]);
+            }
+            // Replay all derivations of new rows, including ties between
+            // seeds and paths. The scheduler never queues older facts.
+            if new || generators.contains_key(&row) {
+                *generators.entry(row).or_default() |= seed;
+            }
+        });
+
+        // The reverse index follows insertion order, but generators
+        // extend the forward index in the scheduler's mark scan order.
+        for [s, o] in added {
+            Matches::record(&mut edges.incoming, o, s);
+        }
+        for (&[s, _, o], &seed) in &generators {
+            if seed {
+                Matches::record(&mut edges.outgoing, s, o);
             }
         }
     })
@@ -3852,7 +3931,7 @@ fn run_closure_in(
             // Generator marking for the transitivity fast path: among this round's NEW facts on a
             // transitive predicate, those with at least one NON-transitive-rule derivation are
             // generators (a fact may be produced by several rules in one round — OR the flags).
-            let mut trans_new: FxHashMap<SharedFact, bool> = FxHashMap::default();
+            let mut trans_new = GeneratorMarks::default();
             // The proof step a fact records is the derivation at its FIRST entry in
             // `produced` — `facts.insert` below is the dedup — and `produced` is built in the
             // order the delta and fact hash sets yield their contents. THREE independent
@@ -12253,20 +12332,20 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_chains_require_fixed_edges_and_simple_seed_copies() {
+    fn borrowed_chains_require_fixed_edges_and_simple_projections() {
         let facts = "@prefix : <urn:> . :a :start :b . :b :q :c . :c :q :d .";
         let src = format!("{facts} {CHAIN_RULE}");
         check_paths(&src, ClosureLimits::default(), true);
-        check_paths(
-            &format!("{src} {START_RULE}"),
-            ClosureLimits::default(),
-            true,
-        );
+        for seed in [
+            START_RULE,
+            "{ ?s :start ?o } => { ?o :p ?s } .",
+            "{ ?s :start ?o } => { ?s :p :constant } .",
+        ] {
+            check_paths(&format!("{src} {seed}"), ClosureLimits::default(), true);
+        }
         for extra in [
             "{ ?s :start ?o } => { ?s :q ?o } .",
-            "{ ?s :start ?o } => { ?o :p ?s } .",
             "{ ?s :start ?s } => { ?s :p ?s } .",
-            "{ ?s :start ?o } => { ?s :p :constant } .",
             "{ ?s :p ?o } => { ?s :p ?o } .",
             "{ ?s :start ?o } => { ?s :p ?o . ?s :r ?o } .",
             "{ ?s :start :b } => { ?s :p :b } .",
@@ -12276,9 +12355,87 @@ mod tests {
             check_paths(&format!("{src} {extra}"), ClosureLimits::default(), false);
         }
         let transitive = format!("{facts} {START_RULE} {PATH_RULE}");
-        check_paths(&transitive, ClosureLimits::default(), false);
+        check_paths(&transitive, ClosureLimits::default(), true);
         let virtual_edge = src.replace(":q ", "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> ");
         check_paths(&virtual_edge, ClosureLimits::default(), false);
+    }
+
+    #[test]
+    fn seeded_transitive_keeps_generator_and_reverse_index_order() {
+        let mut random = rng(280);
+        for i in 0..144 {
+            let mut src = String::from(
+                "@prefix : <urn:> . _:a :p :n0 . :n0 :p :n1 .
+                 :n1 :p :n2 . :n2 :start :n3 . :n3 :p 2, 'ok'@en .",
+            );
+            // One edge can be asserted, projected by several rules and
+            // derived through a path. Vary which derivation arrives first.
+            for _ in 0..i % 31 {
+                let p = ["p", "start", "reverse", "other"][random(4) as usize];
+                let (s, o) = (random(7), random(7));
+                src.push_str(&format!(" :n{s} :{p} :n{o}, :n{o} ."));
+            }
+            let join = match i % 6 {
+                0 => CHAIN_RULE,
+                1 => "{ ?y :p ?z . ?x :q ?y } => { ?x :p ?z } .",
+                2 => "{ ?y :p ?z . ?x :p ?y } => { ?x :p ?z } .",
+                _ => PATH_RULE,
+            };
+            let mut rules = vec![
+                START_RULE,
+                "{ ?s :reverse ?o } => { ?o :p ?s } .",
+                "{ ?s :other ?o } => { ?s :p :n2 } .",
+            ];
+            rules.insert(random(4) as usize, join);
+            src.push_str(" :n0 :start :n2 . :n2 :reverse :n0 . :n2 :q :n4 . ");
+            src.push_str(&rules.join(" "));
+            check_paths(&src, ClosureLimits::default(), true);
+        }
+    }
+
+    #[test]
+    fn seeded_transitive_charges_rounds_before_publishing() {
+        // The bridge must extend both the asserted and newly derived
+        // incoming paths. It cannot do so until the second round.
+        let src = format!(
+            "@prefix : <urn:> . :a :p :b . :b :p :c . :c :start :d, :d .
+             :d :p :e . {PATH_RULE} {START_RULE}"
+        );
+        for max_rounds in 0..=6 {
+            for max_facts in 4..=12 {
+                check_paths(
+                    &src,
+                    ClosureLimits {
+                        max_rounds,
+                        max_facts,
+                        ..ClosureLimits::default()
+                    },
+                    true,
+                );
+            }
+        }
+        let before = INDEX_BUILDS.get();
+        let proof = reason_n3_proof_run(&mut Dict::new(), &src).unwrap();
+        assert_eq!(proof.steps.len(), 7);
+        assert_eq!(proof.closure_keys.len(), 11);
+        assert_eq!(INDEX_BUILDS.get() - before, 1);
+    }
+
+    #[test]
+    fn seeded_transitive_only_reads_fixed_projections() {
+        let src = format!("@prefix : <urn:> . :a :start :b . :b :p :c . {START_RULE} {PATH_RULE}");
+        check_paths(&src, ClosureLimits::default(), true);
+        for extra in [
+            "{ ?x :p ?y } => { ?y :p ?x } .",
+            "{ ?x :r ?y } => { ?x :start ?y } .",
+            "{ ?x :p ?y . ?y :q ?z } => { ?x :p ?z } .",
+            "{ ?x :start ?x } => { ?x :p ?x } .",
+            "{ ?x :start ?y } => { _:b :p ?x } .",
+            "{ ?x :start ?y } <= { ?x :r ?y } .",
+            ":s :q (:one :two) .",
+        ] {
+            check_paths(&format!("{src} {extra}"), ClosureLimits::default(), false);
+        }
     }
 
     #[test]
