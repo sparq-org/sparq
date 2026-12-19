@@ -435,12 +435,12 @@ pub(super) fn scan_to_bindings_from(
             }
         }
     }
-    #[cfg(all(test, feature = "value-join"))]
-    eqjoin::observe_scan(*id_pat);
     let scan = match sort_col {
         Some(c) => store.scan_sorted(id_pat, c),
         None => store.scan(id_pat),
     };
+    #[cfg(test)]
+    wcoj_tests::observe_scan(*id_pat);
     let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
 
@@ -1272,6 +1272,7 @@ pub(super) fn try_project_scans(
     filters: &[Option<(usize, ScanCmp)>],
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::Perm;
     if budget::working_set_limited() || budget::evaluation_capacity_active() || trace::enabled() {
         return None;
     }
@@ -1280,22 +1281,29 @@ pub(super) fn try_project_scans(
         return None;
     }
     let filtered = |i| filters.get(i).is_some_and(Option::is_some);
+    // With only the predicate bound, projection needs PSO. A full-index
+    // reader can open a compact image where scan() would decode POS.
+    let needs_pso = |p: &Prepared| matches!(p.id_pat, [None, Some(_), None]);
     let ordered = |p: &Prepared| {
-        let scan = graph.store().scan(&p.id_pat);
         let col = p.id_pat.iter().flatten().count();
-        // Compact indexes may return a different first variable. Compare
-        // the actual stored columns against canonical projection order.
+        if col == 3 {
+            return None;
+        }
+        let scan = if needs_pso(p) {
+            graph.store().scan_perm(&p.id_pat, Perm::Pso)?
+        } else {
+            graph.store().scan(&p.id_pat)
+        };
+        #[cfg(test)]
+        wcoj_tests::observe_scan(p.id_pat);
         let positions = (0..3).filter(|&i| p.pos_vars[i].is_some());
         // An unbound shared key needs the compatibility join. In a sorted
         // suffix the sentinel would come first.
-        if col == 3
-            || !positions.eq(scan.perm.order()[col..].iter().copied())
+        if !positions.eq(scan.perm.order()[col..].iter().copied())
             || scan.rows.first().is_some_and(|row| row[col] == NO_ID)
         {
             return None;
         }
-        #[cfg(all(test, feature = "value-join"))]
-        eqjoin::observe_scan(p.id_pat);
         Some((scan, col))
     };
 
@@ -1332,6 +1340,11 @@ pub(super) fn try_project_scans(
         return None;
     }
     let (left, right) = (&prepared[*i], &prepared[*j]);
+    // Keep left-to-right scan order. If only the right leaf needs PSO,
+    // decline before decoding a left range we might have to discard.
+    if needs_pso(right) && !needs_pso(left) {
+        return None;
+    }
     let mut lv = left.pos_vars.iter().flatten();
     let mut rv = right.pos_vars.iter().flatten();
     let key = lv.next()?;
