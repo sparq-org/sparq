@@ -292,20 +292,15 @@ fn pairs(
     }
 }
 
-/// Return the estimated arm size only if it preserves the original plan's
-/// scan bounds. A probe on the same endpoint can still reach new keys if
-/// the split removes an earlier restriction, even several joins upstream.
-fn arm_estimate(
+/// Plan every arm from statistics before checking any live index range.
+/// A probe on the same endpoint can still reach new keys if the split
+/// removes an earlier restriction, even several joins upstream.
+fn arm_estimate<'a>(
     graph: &Graph,
-    arm: &[TriplePattern],
+    arm: &'a [TriplePattern],
     prepared: &[Prepared],
     original: &PairPlan<'_>,
-) -> Option<f64> {
-    // An isolated pattern always scans its entire range.
-    if let [p] = prepared {
-        let rows = p.est as f64;
-        return (!original.probes.contains_key(&arm[0]) && rows <= original.peak).then_some(rows);
-    }
+) -> Option<PairPlan<'a>> {
     let mut candidate = PairPlan::default();
     candidate.add_component(graph, arm, prepared);
     if candidate.peak > original.peak {
@@ -321,7 +316,16 @@ fn arm_estimate(
             }
         }
     }
+    candidate.seed_rows = prepared[goo_seed(prepared)].est;
+    Some(candidate)
+}
 
+fn bounded_arm(
+    graph: &Graph,
+    arm: &[TriplePattern],
+    prepared: &[Prepared],
+    candidate: &PairPlan<'_>,
+) -> bool {
     // Average fan-out can hide a single hot key. Unary patterns only
     // restrict a connected join. Skip the key checks when even the full
     // product of the binary relations is small.
@@ -336,7 +340,7 @@ fn arm_estimate(
             .fold(1usize, |n, (_, p)| n.saturating_mul(p.est))
             <= SMALL_PRODUCT
     {
-        return Some(candidate.rows);
+        return true;
     }
 
     // Any connected intermediate can be enumerated from its one
@@ -352,16 +356,15 @@ fn arm_estimate(
     // A probe may return far fewer rows than its estimated fan-out.
     // Bound each uniqueness scan by the bind crossover from the seed
     // even when a later join is estimated to scan the whole relation.
-    let seed_rows = prepared[goo_seed(prepared)].est;
     let mut expanding = binary.clone().filter(|(i, p)| {
         candidate.probes.contains_key(&arm[*i])
-            || p.prefer_bind(seed_rows)
+            || p.prefer_bind(candidate.seed_rows)
             || p.pos_vars
                 .iter()
                 .enumerate()
                 .any(|(pos, var)| var.as_ref().is_some_and(&shared) && !unique_on(graph, p, pos))
     });
-    expanding.nth(1).is_none().then_some(candidate.rows)
+    expanding.nth(1).is_none()
 }
 
 fn unique_on(graph: &Graph, p: &Prepared, pos: usize) -> bool {
@@ -445,9 +448,10 @@ fn restrict_edge(
     for (tp, label) in rest.into_iter().zip(labels) {
         groups[label].push(tp);
     }
+    let p = &edge_plan[0];
     let mut arms = Vec::new();
-    for group in groups {
-        let bound = collect_vars(&group);
+    for group in &groups {
+        let bound = collect_vars(group);
         let (col, key) = if let Some((target, hidden)) = alias.filter(|(_, v)| bound.contains(v)) {
             if vars.iter().any(|v| bound.contains(v)) {
                 return Ok(None);
@@ -461,41 +465,69 @@ fn restrict_edge(
             };
             (col, &vars[col])
         };
-        let plan = prepare_bgp(graph, &group)?;
-        if vars.contains(key) && original.risks_losing_probe(&group, &plan) {
+        let plan = prepare_bgp(graph, group)?;
+        if vars.contains(key) && original.risks_losing_probe(group, &plan) {
             return Ok(None);
         }
-        arms.push((plan[goo_seed(&plan)].est, group, plan, col, key));
+        let Some(candidate) = arm_estimate(graph, group, &plan, original) else {
+            return Ok(None);
+        };
+        arms.push((candidate, group, plan, col, key));
+    }
+    // Plan in seed order. Only the descriptors move here, before any
+    // range checks or row sorts. A disconnected equality cannot seed a
+    // probe by term identity, so it comes last.
+    arms.sort_by_key(|(arm, _, _, _, key)| (!vars.contains(key), arm.seed_rows));
+    let prefers_probe =
+        |sizes: [Option<usize>; 2], plan: &[Prepared], col: usize, key: &Variable| {
+            sizes.into_iter().flatten().any(|n| p.prefer_bind(n))
+                || (vars.contains(key)
+                    && sizes[col].is_some_and(|n| {
+                        plan.iter()
+                            .any(|q| q.var_pos(key).is_some() && q.prefer_bind(n))
+                    }))
+        };
+    // Many witnesses may collapse to just a few keys. Bound each endpoint
+    // by the arm output and every range that contributes that key.
+    let mut estimated = [None; 2];
+    for (candidate, _, plan, col, key) in &arms {
+        if prefers_probe(estimated, plan, *col, key) {
+            return Ok(None);
+        }
+        if !vars.contains(key) {
+            continue;
+        }
+        let keys = plan
+            .iter()
+            .filter_map(|q| {
+                let pos = q.var_pos(key)?;
+                Some(pattern_var_ndv(graph, &q.id_pat, pos, q.est))
+            })
+            .fold(candidate.rows, f64::min)
+            .ceil() as usize;
+        estimated[*col] = Some(estimated[*col].unwrap_or(keys).min(keys));
     }
     // Rule out non-string ranges before materialising any arm. Never
     // scan a whole column just to qualify a potential indexed probe.
-    let p = &edge_plan[0];
-    if alias.is_some() && (p.prefer_bind(original.seed_rows) || !plain_strings(graph, p)) {
+    if (alias.is_some() && (p.prefer_bind(original.seed_rows) || !plain_strings(graph, p)))
+        || arms
+            .iter()
+            .any(|(candidate, group, plan, _, _)| !bounded_arm(graph, group, plan, candidate))
+    {
         return Ok(None);
     }
 
-    // Start with the smallest seed, even when its estimated fan-out is
-    // large. A rare key can yield far fewer rows than the predicate average.
-    // A disconnected equality cannot seed an index by term identity.
-    arms.sort_by_key(|(seed, _, _, _, key)| (!vars.contains(key), *seed));
     let mut allowed: [Option<FxHashSet<Id>>; 2] = [None, None];
     let mut equality = None;
     for (_, group, plan, col, key) in arms {
-        // Leave a chain of selective probes to the ordinary planner.
-        // Check before even scanning a range to establish uniqueness.
-        if vars.contains(key)
-            && (allowed.iter().flatten().any(|ids| p.prefer_bind(ids.len()))
-                || allowed[col].as_ref().is_some_and(|ids| {
-                    plan.iter()
-                        .any(|q| q.var_pos(key).is_some() && q.prefer_bind(ids.len()))
-                }))
-        {
+        // Skew can make the actual set smaller than the estimate.
+        let sizes = allowed
+            .each_ref()
+            .map(|set| set.as_ref().map(|ids| ids.len()));
+        if vars.contains(key) && prefers_probe(sizes, &plan, col, key) {
             return Ok(None);
         }
-        if arm_estimate(graph, &group, &plan, original).is_none() {
-            return Ok(None);
-        }
-        let b = arm_rows(graph, &group)?;
+        let b = arm_rows(graph, group)?;
         let Some(k) = b.col(key) else {
             return Ok(Some(Vec::new()));
         };
@@ -621,6 +653,8 @@ fn join_arms(
     // Check a range shared by both arms only once.
     let plans = [prepare_bgp(graph, &arms[0])?, prepare_bgp(graph, &arms[1])?];
     let mut ranges = SmallVec::<[&Prepared; 2]>::new();
+    let mut candidates = SmallVec::<[_; 2]>::new();
+    let mut setup = 0.0;
     for ((arm, plan), var) in arms.iter().zip(&plans).zip(vars) {
         if original.risks_losing_probe(arm, plan) {
             return Ok(None);
@@ -637,19 +671,19 @@ fn join_arms(
                 ranges.push(p);
             }
         }
-    }
-    // Reject mixed ranges before arm_estimate scans for unique keys.
-    if !ranges.into_iter().all(|p| plain_strings(graph, p)) {
-        return Ok(None);
-    }
-    let mut setup = 0.0;
-    for (arm, plan) in arms.iter().zip(plans) {
-        let Some(rows) = arm_estimate(graph, arm, &plan, original) else {
+        let Some(candidate) = arm_estimate(graph, arm, plan, original) else {
             return Ok(None);
         };
-        setup += posting_cost(rows);
+        setup += posting_cost(candidate.rows);
+        candidates.push((arm, plan, candidate));
     }
-    if original.rows <= setup {
+    // Only a profitable split warrants scanning for strings and unique keys.
+    if original.rows <= setup
+        || !ranges.into_iter().all(|p| plain_strings(graph, p))
+        || candidates
+            .iter()
+            .any(|(arm, plan, candidate)| !bounded_arm(graph, arm, plan, candidate))
+    {
         return Ok(None);
     }
     ordered_pairs(graph, vars, &key, &arms, a == &vars[1])
@@ -1048,10 +1082,10 @@ mod tests {
                         ?a :label ?title ; :in ?g . ?g :label ?name . FILTER(?title {cmp} ?name)
                     }}"
                 );
-                assert_eq!(
-                    compare_graph(&graph, &q, false, QueryBudget::unlimited()),
-                    count
-                );
+                let (rows, scans) = compare_with_scans(&graph, &q, false, QueryBudget::unlimited());
+                assert_eq!(rows, count);
+                // Only the ordinary join reads the shared label range.
+                assert_eq!(scans.len(), 3, "{q}: {scans:?}");
             }
         }
     }
@@ -1121,6 +1155,45 @@ mod tests {
             "{scans:?}"
         );
         pattern
+    }
+
+    #[test]
+    fn membership_declines_before_building_a_selective_key_set() {
+        use std::fmt::Write;
+        // Many witnesses collapse to ten keys. Vary which remaining
+        // range favours probing so neither cost check masks the other.
+        let mut data = String::from("@prefix : <urn:test:> .");
+        for i in 0..64 {
+            writeln!(
+                data,
+                r#":a{i} :journal :j{} ; :creator :c{i} . :c{i} a :Person ; :name "C{i}" .
+                   :j{i} :title "J{i}" ; :issued {i} ."#,
+                i % 10
+            )
+            .unwrap();
+        }
+        for extra in [":title \"T\"", ":issued 0", ":title \"T\" ; :issued 0"] {
+            let mut fixture = data.clone();
+            for i in 0..32 {
+                writeln!(fixture, ":other{i} {extra} .").unwrap();
+            }
+            for load in [Graph::load_str, Graph::load_str_compressed] {
+                let graph = load(&fixture, "turtle").unwrap();
+                for projection in ["?j ?t", "?t ?j"] {
+                    let q = format!(
+                        "SELECT DISTINCT {projection} WHERE {{
+                            ?a :journal ?j ; :creator ?c . ?c a :Person ; :name ?n .
+                            ?j :title ?t ; :issued ?year .
+                        }}"
+                    );
+                    let (rows, scans) =
+                        compare_with_scans(&graph, &q, false, QueryBudget::unlimited());
+                    assert_eq!(rows, 10);
+                    // No speculative uniqueness scans or materialised first arm.
+                    assert_eq!(scans.len(), 6, "{extra}: {scans:?}");
+                }
+            }
+        }
     }
 
     #[test]
