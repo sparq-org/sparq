@@ -135,12 +135,17 @@ fn live_budget() -> QueryBudget {
 #[test]
 fn interruptible_indexed_star_finishes_while_the_pool_is_busy() {
     let _pool = POOL.lock().unwrap();
-    let q = "PREFIX : <urn:> SELECT * WHERE { ?s :follows ?x ; :likes ?y ; :active true }";
+    let star = "PREFIX : <urn:> SELECT * WHERE { ?s :follows ?x ; :likes ?y ; :active true";
     // The inactive account expands the first join beyond the parallel
     // threshold. In the sparse cases, enough active accounts keep the
-    // follows/likes bind first. The last case also has a parallel-sized
-    // scan and hash build.
-    for (active, follows) in [(25_000, 1000), (48_000, 100), (60_000, 100)] {
+    // follows/likes bind first. The parallel-sized case needs a selective
+    // key to qualify for indexed execution. Include the inactive account
+    // among the candidates so the large product still has to be filtered.
+    for (active, follows, filter) in [
+        (25_000, 1000, ""),
+        (48_000, 100, ""),
+        (60_000, 100, "; :candidate true"),
+    ] {
         let mut ttl = String::from("@prefix : <urn:> .\n");
         for i in 0..active {
             ttl.push_str(&format!(":s{i} :active true .\n"));
@@ -148,7 +153,7 @@ fn interruptible_indexed_star_finishes_while_the_pool_is_busy() {
                 ttl.push_str(&format!(":s{i} :likes :post{i} .\n"));
             }
             if i < follows {
-                ttl.push_str(&format!(":s{i} :follows :other{i} .\n"));
+                ttl.push_str(&format!(":s{i} :follows :other{i} ; :candidate true .\n"));
             }
         }
         for i in 0..256 {
@@ -156,20 +161,30 @@ fn interruptible_indexed_star_finishes_while_the_pool_is_busy() {
                 ":retired :likes :post{i} ; :follows :other{i} .\n"
             ));
         }
+        ttl.push_str(":retired :candidate true .\n");
         let graph = Graph::load_str(&ttl, "turtle").unwrap();
-        let bag = |budget: &QueryBudget| {
+        let bag = |q: &str, budget: &QueryBudget| {
             let mut rows = query_with_budget(&graph, q, budget).unwrap().rows;
             rows.sort_by_cached_key(|row| format!("{row:?}"));
             rows
         };
-        let expected = bag(&QueryBudget {
-            max_rows: Some(100_000),
-            ..Default::default()
-        });
+        let broad = format!("{star} }}");
+        let indexed = format!("{star} {filter} }}");
+        let expected = bag(
+            &broad,
+            &QueryBudget {
+                max_rows: Some(100_000),
+                ..Default::default()
+            },
+        );
         assert_eq!(expected.len(), follows);
         for budget in [live_budget(), QueryBudget::cancelled_by(Arc::default())] {
+            if !filter.is_empty() {
+                // The broad star uses the generic executor and its parallel scan.
+                assert_eq!(bag(&broad, &budget), expected);
+            }
             let release = occupy_pool_after(0);
-            let got = bag(&budget);
+            let got = bag(&indexed, &budget);
             release();
             assert_eq!(got, expected);
         }

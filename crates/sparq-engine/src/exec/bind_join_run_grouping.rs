@@ -1706,11 +1706,26 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
     for i in 0..PAR_THRESHOLD {
         let kind = if i % 2 == 0 { "even" } else { "odd" };
         ttl.push_str(&format!(":s{i} :kind :{kind} ; :value {i} .\n"));
+        if i % 2 == 0 {
+            ttl.push_str(&format!(":s{i} :rank {i} .\n"));
+        }
         if i % 16 == 0 {
             ttl.push_str(&format!(":s{i} :active true .\n"));
         }
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // In the first two cases Cout intersects :rank with the sole key-only
+    // range first. Neither functional arm is worth probing from that range.
+    for (middle, rows) in [
+        (":kind :odd", 0),
+        (":active true", PAR_THRESHOLD.div_ceil(16)),
+        (":kind :odd ; :active true ; :kind :even", 0),
+        (":rare ?a ; :kind :even", 1), // the smallest leaf also binds ?a
+        (":rare ?a", 1),               // no key-only range
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT * WHERE {{ ?s :rank ?r ; {middle} ; :value ?v }}");
+        assert_eq!(check_cout_plan(&g, &q, false).len(), rows);
+    }
     let deadline = crate::QueryBudget {
         deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
         ..Default::default()
@@ -1721,13 +1736,14 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
     };
     // Cout joins the two key-only ranges first. Repricing can instead
     // pair :active with :value, which cannot merge in that order.
-    for (kind, filter, rows) in [
-        ("odd", "active", 0),
-        ("even", "active", PAR_THRESHOLD.div_ceil(16)),
-        ("even", "rare", 1),
+    for (first, filter, rows, probes) in [
+        (":kind :odd", "active", 0, 0),
+        (":kind :even", "active", PAR_THRESHOLD.div_ceil(16), 0),
+        (":kind :even", "rare", 1, 2),
+        (":rank 0", "rare", 1, 1), // only :value is worth probing
     ] {
         let q = format!(
-            "PREFIX : <urn:> SELECT ?s ?v WHERE {{ ?s :kind :{kind} ; :{filter} true ; :value ?v }}"
+            "PREFIX : <urn:> SELECT ?s ?v WHERE {{ ?s {first} ; :{filter} true ; :value ?v }}"
         );
         let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
         assert_eq!(expected.len(), rows);
@@ -1738,9 +1754,9 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
         take_observed();
         let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
         assert_eq!(got, expected);
-        if filter == "rare" {
+        if probes > 0 {
             assert_eq!(DP_JOINS.take(), (2, 0));
-            assert_eq!(take_observed().1, 2);
+            assert_eq!(take_observed().1, probes);
         } else {
             assert_eq!(DP_PLAN.take(), Some(cout));
             assert_eq!(DP_JOINS.take(), (0, 2));

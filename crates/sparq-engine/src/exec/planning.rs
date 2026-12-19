@@ -526,22 +526,25 @@ pub(super) fn plan_bgp_dp(
         if may_multiply && var_idx.keys().any(|v| !vars.contains(v)) {
             // Keep the generic planner's projection before a product.
             probe_cost = None;
-        } else if !may_multiply && star {
-            let key_only = prepared
+        } else if star {
+            let seed = prepared
                 .iter()
-                .filter(|p| p.pos_vars.iter().flatten().count() == 1);
-            let seed = key_only.clone().map(|p| p.est).min();
-            // Count the seed itself as a scan. If it cannot probe another
-            // key-only range, keep Cout so those ranges can merge directly
-            // and the generic executor can project large leaves in parallel.
+                .filter(|p| p.pos_vars.iter().flatten().count() == 1)
+                .map(|p| p.est)
+                .min();
+            // Keep Cout and parallel scans unless the smallest key-only
+            // range can drive a cheaper lookup into at least one other leaf.
             #[cfg(feature = "parallel")]
-            if let (true, Some(rows), Some(cost)) = (parallel_scan, seed, probe_cost) {
-                let mut scans = key_only.filter(|p| !p.prefer_bind_at_cost(rows, cost));
-                if scans.nth(1).is_some() {
-                    probe_cost = None;
-                }
+            if parallel_scan
+                && !seed.zip(probe_cost).is_some_and(|(rows, cost)| {
+                    prepared.iter().any(|p| p.prefer_bind_at_cost(rows, cost))
+                })
+            {
+                probe_cost = None;
             }
-            pricing = seed.and(probe_cost);
+            if !may_multiply {
+                pricing = seed.and(probe_cost);
+            }
         }
     }
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
