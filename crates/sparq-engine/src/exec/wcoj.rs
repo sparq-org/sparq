@@ -891,14 +891,29 @@ pub(super) fn bind_join(
 }
 
 pub(super) fn bind_join_from(
-    (graph, store): (&Graph, &sparq_core::store::TripleStore),
-    mut result: Bindings,
+    source: (&Graph, &sparq_core::store::TripleStore),
+    result: Bindings,
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     rk: usize,
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
+    bind_join_bounded::<false>(source, result, id_pat, pos_vars, (rk, pp), filt, usize::MAX)
+        .map(|result| result.expect("unbounded join cannot decline"))
+}
+
+/// A speculative plan may discard the whole join before a skewed key
+/// expands. This is separate from the caller's sticky budget failures.
+pub(super) fn bind_join_bounded<const TRIAL: bool>(
+    (graph, store): (&Graph, &sparq_core::store::TripleStore),
+    mut result: Bindings,
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    (rk, pp): (usize, usize),
+    filt: Option<(usize, ScanCmp)>,
+    limit: usize,
+) -> Result<Option<Bindings>, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
     let new_positions: SmallVec<[usize; 2]> = (0..3)
@@ -969,15 +984,21 @@ pub(super) fn bind_join_from(
                     bind_join_run_grouping::observe_scan(source.perm);
                 }
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                if let Some(rows) =
-                    project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
-                {
-                    out_rows = rows;
-                    break;
+                if !TRIAL {
+                    if let Some(rows) =
+                        project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
+                    {
+                        out_rows = rows;
+                        break;
+                    }
                 }
             }
             probe
         };
+        // Check the entire product without multiplying the two lengths.
+        if TRIAL && scan.rows.len() > (limit - run_start) / run.len() {
+            return Ok(None);
+        }
         // Bound both dimensions of the product, even for a single key.
         let mut until_poll = 1024;
         for prow in scan.rows.iter() {
@@ -1018,7 +1039,7 @@ pub(super) fn bind_join_from(
     if crate::zk::enabled() {
         crate::zk::record_scan_ids(graph, id_pat, pos_vars, &zk_matched, true);
     }
-    Ok(Bindings::unsorted(out_vars, out_rows))
+    Ok(Some(Bindings::unsorted(out_vars, out_rows)))
 }
 
 
