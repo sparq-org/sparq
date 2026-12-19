@@ -3726,12 +3726,12 @@ fn intern_rows<'a, K: KeyMode>(
     let step_rows = steps
         .iter()
         .flat_map(|(g, _, prem)| std::iter::once(g).chain(prem.iter().map(Evidence::statement)));
-    let mut exp = ListExpander::new(rows.clone().chain(step_rows));
+    let exp = ListExpander::new(rows.clone().chain(step_rows));
     // Keys describe the original N3 values, followed by the generated list cells.
     let closure_keys = if K::COLLECT {
         rows.clone()
             .map(serialize::statement_keys)
-            .chain(exp.structure.iter().map(serialize::statement_keys))
+            .chain(exp.structure().map(|row| serialize::statement_keys(&row)))
             .collect()
     } else {
         Vec::new()
@@ -3740,7 +3740,7 @@ fn intern_rows<'a, K: KeyMode>(
         // Discovery already assigned every list a canonical head. Substitute
         // just those heads and keep ordinary terms on the batched path.
         let staged = rows.map(|r| r.each_ref().map(|t| exp.stage(t)));
-        let mut out = intern_staged(dict, staged, exp.structure.len())?;
+        let mut out = intern_staged(dict, staged, exp.cell_count * 2)?;
         exp.append_structure(dict, &mut out)?;
         out
     } else {
@@ -3779,23 +3779,25 @@ fn intern_rows<'a, K: KeyMode>(
 /// emit a semantically wrong graph).
 ///
 /// Within that prefix the cells are numbered in the canonical order of the list VALUES
-/// reachable in those rows ([`ListExpander::new`] interns them all up front, in
+/// reachable in those rows ([`ListExpander::new`] assigns their heads up front, in
 /// `serialize::term_cmp` order), so a cell label never depends on the order a fact hash set
 /// yields the rows (GH #6844).
-struct ListExpander {
+struct ListExpander<'a> {
     // A list inside a triple term requires rebuilding the enclosing term.
     lists_in_triples: bool,
-    heads: FxHashMap<Term, Term>,
-    structure: Vec<[Term; 3]>,
-    counter: usize,
+    heads: FxHashMap<&'a Term, Term>,
+    // Nonempty lists in cell numbering order. Borrow their members until
+    // the original rows have been interned and the chains can be emitted.
+    chains: Vec<&'a [Term]>,
+    cell_count: usize,
     prefix: String,
 }
 
-impl ListExpander {
+impl<'a> ListExpander<'a> {
     /// An expander whose cell labels are fresh against every blank reachable in
     /// `rows` — which must cover EVERY row this expander will be asked to
     /// expand, since the prefix is fixed at construction.
-    fn new<'a>(rows: impl IntoIterator<Item = &'a [Term; 3]>) -> Self {
+    fn new(rows: impl IntoIterator<Item = &'a [Term; 3]>) -> Self {
         let mut seen = FxHashSet::default();
         let mut lists: Vec<&Term> = Vec::new();
         let mut lists_in_triples = false;
@@ -3808,31 +3810,31 @@ impl ListExpander {
             });
         }
         let prefix = fresh_blank_prefix(&seen, "_l");
-        let mut exp = Self {
-            heads: FxHashMap::default(),
-            structure: Vec::new(),
-            counter: 0,
-            prefix,
-            lists_in_triples,
-        };
         // Number the cells in the canonical order of the list VALUES, not in the order the
         // rows happen to arrive: `rows` is usually drained from a fact hash SET, so the
         // arrival order depends on insertion history and on the hasher's word size (native
         // vs `wasm32`), and a cell label is a blank-node identity that shows up in `why()`
-        // strings, `term_key`s and `sparq-prov` IRIs. Interning every reachable list up
-        // front in one canonical term order, makes each cell label a function of the SET of
+        // strings, `term_key`s and `sparq-prov` IRIs. Registering every reachable list up
+        // front in one canonical term order makes each cell label a function of the SET of
         // rows (GH #6844). Expanding a row later is then a pure cache hit for its lists, so
         // nothing in `expand` can renumber them.
         lists.sort_by(|a, b| serialize::term_cmp(a, b));
         lists.dedup();
+        let mut exp = Self {
+            heads: FxHashMap::with_capacity_and_hasher(lists.len(), Default::default()),
+            chains: Vec::with_capacity(lists.len()),
+            cell_count: 0,
+            prefix,
+            lists_in_triples,
+        };
         for t in lists {
-            exp.expand(t);
+            exp.register(t);
         }
         exp
     }
 
     // Nonempty lists have heads from discovery. The empty list has no cells.
-    fn stage<'a>(&'a self, t: &'a Term) -> StagedTerm<'a> {
+    fn stage<'t>(&'t self, t: &'t Term) -> StagedTerm<'t> {
         match t {
             Term::List(ms) if ms.is_empty() => StagedTerm::Iri(parser::RDF_NIL),
             Term::List(_) => StagedTerm::Other(&self.heads[t]),
@@ -3840,14 +3842,62 @@ impl ListExpander {
         }
     }
 
-    /// All chains were built by `new`, including lists nested in triple terms.
-    /// Intern the original rows first, then their structure in canonical order.
-    fn intern_rows<'a>(
-        &mut self,
+    // A parent may sort before its nested lists. Visit members left to
+    // right before assigning the parent's contiguous range of cell labels.
+    fn register(&mut self, t: &'a Term) {
+        match t {
+            Term::Triple(tr) => tr.iter().for_each(|m| self.register(m)),
+            Term::List(ms) if !ms.is_empty() && !self.heads.contains_key(t) => {
+                ms.iter().for_each(|m| self.register(m));
+                self.cell_count += ms.len();
+                self.chains.push(ms);
+                self.heads
+                    .insert(t, Term::Blank(self.label(self.cell_count)));
+            }
+            _ => {}
+        }
+    }
+
+    fn label(&self, n: usize) -> String {
+        format!("{}{}", self.prefix, n)
+    }
+
+    /// Emit each chain tail first. The previous cell is the rest of
+    /// the current cell unless this is the start of a new chain.
+    fn cells(&self) -> impl Iterator<Item = (usize, bool, &Term)> {
+        self.chains
+            .iter()
+            .flat_map(|ms| ms.iter().rev().enumerate())
+            .enumerate()
+            .map(|(i, (j, member))| (i + 1, j == 0, member))
+    }
+
+    /// Only proof keys need the generated triples as N3 terms.
+    fn structure(&self) -> impl Iterator<Item = [Term; 3]> + '_ {
+        self.cells().flat_map(|(i, start, member)| {
+            let node = Term::Blank(self.label(i));
+            let tail = if start {
+                Term::Iri(parser::RDF_NIL.into())
+            } else {
+                Term::Blank(self.label(i - 1))
+            };
+            [
+                [
+                    node.clone(),
+                    Term::Iri(parser::RDF_FIRST.into()),
+                    self.expand(member),
+                ],
+                [node, Term::Iri(parser::RDF_REST.into()), tail],
+            ]
+        })
+    }
+
+    fn intern_rows(
+        &self,
         dict: &mut Dict,
         rows: impl ExactSizeIterator<Item = &'a [Term; 3]>,
     ) -> Result<Vec<[Id; 3]>, String> {
-        let mut out = Vec::with_capacity(rows.len() + self.structure.len());
+        let mut out = Vec::with_capacity(rows.len() + self.cell_count * 2);
         for row in rows {
             out.push(self.intern_row(dict, row)?);
         }
@@ -3855,58 +3905,51 @@ impl ListExpander {
         Ok(out)
     }
 
-    fn append_structure(&mut self, dict: &mut Dict, out: &mut Vec<[Id; 3]>) -> Result<(), String> {
-        for row in std::mem::take(&mut self.structure) {
-            out.push([
-                intern(dict, &row[0])?,
-                intern(dict, &row[1])?,
-                intern(dict, &row[2])?,
-            ]);
+    fn append_structure(&self, dict: &mut Dict, out: &mut Vec<[Id; 3]>) -> Result<(), String> {
+        let (mut first, mut rest, mut nil) = (None, None, None);
+        let mut tail = 0;
+        for (i, start, member) in self.cells() {
+            // Preserve dictionary insertion order, including the prefix
+            // committed before an unrepresentable member fails.
+            let node = dict.intern_blank(&self.label(i));
+            let first = *first.get_or_insert_with(|| dict.intern_iri(parser::RDF_FIRST));
+            out.push([node, first, self.intern_term(dict, member)?]);
+            let rest = *rest.get_or_insert_with(|| dict.intern_iri(parser::RDF_REST));
+            if start {
+                tail = *nil.get_or_insert_with(|| dict.intern_iri(parser::RDF_NIL));
+            }
+            out.push([node, rest, tail]);
+            tail = node;
         }
         Ok(())
     }
 
-    fn intern_row(&mut self, dict: &mut Dict, row: &[Term; 3]) -> Result<[Id; 3], String> {
-        let mut id = |t: &Term| match t {
-            Term::List(_) | Term::Triple(_) => intern(dict, &self.expand(t)),
-            _ => intern(dict, t),
-        };
+    fn intern_row(&self, dict: &mut Dict, row: &[Term; 3]) -> Result<[Id; 3], String> {
+        let mut id = |t| self.intern_term(dict, t);
         Ok([id(&row[0])?, id(&row[1])?, id(&row[2])?])
     }
 
-    fn expand(&mut self, t: &Term) -> Term {
-        // A quoted triple may carry list values in its components; expand them
-        // in place (the chain structure is asserted in the OUTER graph) so the
-        // triple term itself stays dictionary-representable. [FABLE-5]
+    fn intern_term(&self, dict: &mut Dict, t: &Term) -> Result<Id, String> {
+        match t {
+            Term::List(_) | Term::Triple(_) => intern(dict, &self.expand(t)),
+            _ => intern(dict, t),
+        }
+    }
+
+    fn expand(&self, t: &Term) -> Term {
+        // A quoted triple can contain lists in any component. Its chains
+        // still belong to the outer graph.
         if let Term::Triple(tr) = t {
-            return Term::Triple(Box::new([
-                self.expand(&tr[0]),
-                self.expand(&tr[1]),
-                self.expand(&tr[2]),
-            ]));
+            return Term::Triple(Box::new(tr.each_ref().map(|m| self.expand(m))));
         }
-        let Term::List(ms) = t else { return t.clone() };
-        if ms.is_empty() {
-            return Term::Iri(parser::RDF_NIL.into());
+        match self.stage(t) {
+            StagedTerm::Iri(i) => Term::Iri(i.into()),
+            StagedTerm::Other(t) => t.clone(),
         }
-        if let Some(head) = self.heads.get(t) {
-            return head.clone();
-        }
-        let members: Vec<Term> = ms.iter().map(|m| self.expand(m)).collect();
-        let mut tail = Term::Iri(parser::RDF_NIL.into());
-        for m in members.into_iter().rev() {
-            self.counter += 1;
-            let node = Term::Blank(format!("{}{}", self.prefix, self.counter));
-            self.structure.push([node.clone(), Term::Iri(parser::RDF_FIRST.into()), m]);
-            self.structure.push([node.clone(), Term::Iri(parser::RDF_REST.into()), tail]);
-            tail = node;
-        }
-        self.heads.insert(t.clone(), tail.clone());
-        tail
     }
 }
 
-/// Every list value [`ListExpander::expand`] would intern a chain for while expanding `t`,
+/// Every list value [`ListExpander::register`] must resolve while expanding `t`,
 /// appended to `out`: `t` itself when it is a list, plus the lists reachable through list
 /// members and triple-term components. Mirrors `expand`'s own recursion exactly — a list
 /// inside a quoted `{ … }` FORMULA is not expanded, so it is not collected either.
@@ -11393,8 +11436,8 @@ mod tests {
             let exp = ListExpander::new(index.iter());
             let keys: Vec<_> = index
                 .iter()
-                .chain(&exp.structure)
                 .map(serialize::statement_keys)
+                .chain(exp.structure().map(|r| serialize::statement_keys(&r)))
                 .collect();
             let before = INDEX_BUILDS.get();
             let mut actual = dict();
@@ -12170,6 +12213,115 @@ mod tests {
     }
 
     #[test]
+    fn list_cells_preserve_nested_numbering_keys_and_dictionary_order() {
+        let iri = |name: &str| Term::Iri(format!("urn:{name}"));
+        let node = |n| Term::Blank(format!("_l1_{n}"));
+        let triple = |o| Term::Triple(Box::new([iri("s"), iri("p"), o]));
+        for width in [1, 2, 11, 101] {
+            // The parent sorts first. Its two children must be numbered
+            // in encounter order, opposite to their own sort order.
+            let members: Vec<_> = (0..width).map(|i| iri(&format!("z{i}"))).collect();
+            let child = Term::List(members.clone());
+            let outer = Term::List(vec![
+                iri("a"),
+                triple(child.clone()),
+                Term::List(vec![iri("y")]),
+            ]);
+            let rows = [
+                [
+                    Term::Blank("_l0_1".into()),
+                    iri("p"),
+                    Term::List(vec![iri("b")]),
+                ],
+                [iri("x"), iri("p"), outer.clone()],
+                [child, iri("q"), outer],
+            ];
+            let mut expanded = vec![
+                [rows[0][0].clone(), iri("p"), node(width + 5)],
+                [iri("x"), iri("p"), node(width + 4)],
+                [node(width), iri("q"), node(width + 4)],
+            ];
+            let mut n = 0;
+            for chain in [
+                members,
+                vec![iri("y")],
+                vec![iri("a"), triple(node(width)), node(width + 1)],
+                vec![iri("b")],
+            ] {
+                let mut tail = Term::Iri(parser::RDF_NIL.into());
+                for member in chain.into_iter().rev() {
+                    n += 1;
+                    expanded.push([node(n), Term::Iri(parser::RDF_FIRST.into()), member]);
+                    expanded.push([node(n), Term::Iri(parser::RDF_REST.into()), tail]);
+                    tail = node(n);
+                }
+            }
+            let mut reference = Dict::new();
+            reference.intern_blank("_l1_1");
+            let expected: Vec<_> = expanded
+                .iter()
+                .map(|r| r.each_ref().map(|t| intern(&mut reference, t).unwrap()))
+                .collect();
+            let keys: Vec<_> = rows
+                .iter()
+                .chain(&expanded[rows.len()..])
+                .map(serialize::statement_keys)
+                .collect();
+            let mut actual = Dict::new();
+            actual.intern_blank("_l1_1");
+            let before = INTERN_CALLS.get();
+            let plain = intern_rows::<NoKeys>(&mut actual, rows.iter(), || false, &[]).unwrap();
+            assert_eq!(plain.closure, expected);
+            assert!(INTERN_CALLS.get() - before <= rows.len() * 3 + n);
+            let mut keyed = Dict::new();
+            keyed.intern_blank("_l1_1");
+            let proof = intern_rows::<CollectKeys>(&mut keyed, rows.iter(), || false, &[]).unwrap();
+            assert_eq!(proof.closure_keys, keys);
+            assert_eq!(proof.closure, expected);
+            for (id, _) in reference.iter() {
+                assert_eq!(actual.term(id), reference.term(id));
+                assert_eq!(keyed.term(id), reference.term(id));
+            }
+        }
+    }
+
+    #[test]
+    fn list_cells_stop_before_interning_rest_on_a_bad_member() {
+        for suffix in [0, 1, 4] {
+            let mut members = vec![Term::Iri("urn:later".into()), Term::Formula(Vec::new())];
+            members.extend((0..suffix).map(|_| Term::Iri("urn:ok".into())));
+            let row = [
+                Term::Iri("urn:s".into()),
+                Term::Iri("urn:p".into()),
+                Term::List(members),
+            ];
+            let mut expected = Dict::new();
+            expected.intern_iri("urn:s");
+            expected.intern_iri("urn:p");
+            expected.intern_blank(&format!("_l0_{}", suffix + 2));
+            for i in 1..=suffix + 1 {
+                expected.intern_blank(&format!("_l0_{i}"));
+                expected.intern_iri(parser::RDF_FIRST);
+                if i <= suffix {
+                    expected.intern_iri("urn:ok");
+                    expected.intern_iri(parser::RDF_REST);
+                    expected.intern_iri(parser::RDF_NIL);
+                }
+            }
+            let before = INTERN_CALLS.get();
+            let mut actual = Dict::new();
+            let err =
+                intern_rows::<NoKeys>(&mut actual, [&row].into_iter(), || false, &[]).unwrap_err();
+            assert_eq!(err, "non-ground term in closure");
+            assert_eq!(actual.len(), expected.len());
+            for (id, _) in expected.iter() {
+                assert_eq!(actual.term(id), expected.term(id));
+            }
+            assert!(INTERN_CALLS.get() - before <= suffix + 2);
+        }
+    }
+
+    #[test]
     fn streaming_interning_matches_materialized_expansion() {
         let iri = |s: &str| Term::Iri(format!("urn:{s}"));
         let list = Term::List(vec![
@@ -12185,12 +12337,12 @@ mod tests {
         ];
         for len in 1..=rows.len() {
             let input = &rows[..len];
-            let mut exp = ListExpander::new(input);
+            let exp = ListExpander::new(input);
             let mut expanded: Vec<_> = input
                 .iter()
                 .map(|r| r.each_ref().map(|t| exp.expand(t)))
                 .collect();
-            expanded.append(&mut exp.structure);
+            expanded.extend(exp.structure());
             let mut expected = Dict::new();
             let ids: Vec<_> = expanded
                 .iter()
@@ -12212,7 +12364,7 @@ mod tests {
         let invalid = [iri("s"), iri("p"), Term::Formula(Vec::new())];
         let input = [invalid, rows[1].clone()];
         let mut visited = 0;
-        let mut exp = ListExpander::new(&input);
+        let exp = ListExpander::new(&input);
         let result = exp.intern_rows(&mut Dict::new(), input.iter().inspect(|_| visited += 1));
         assert_eq!(result.unwrap_err(), "non-ground term in closure");
         assert_eq!(visited, 1);
