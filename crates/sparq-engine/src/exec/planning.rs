@@ -677,11 +677,13 @@ fn eval_plain_tree(
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
             let (p, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
-            // If both ranges need scans, let the ordinary ordered merge
-            // skip gaps before materialising either input. Keep the tree's
-            // original left/right order for its projection checks.
+            // A raw ordered merge can skip gaps without reading either
+            // range in full. Compressed scans decode the ranges up front,
+            // so keep selective probes there.
             #[cfg(not(target_arch = "wasm32"))]
-            if budget::active() && !rhs.prefer_bind_at_cost(p.est, probe_cost) {
+            if budget::active()
+                && (!rhs.prefer_bind_at_cost(p.est, probe_cost) || !graph.store().is_compressed())
+            {
                 if let Some(out) = try_project_scans(graph, prepared, tree, &[]) {
                     return Ok(out);
                 }

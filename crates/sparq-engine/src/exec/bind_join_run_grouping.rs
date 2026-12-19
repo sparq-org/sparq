@@ -1456,12 +1456,14 @@ fn dp_index_depth_only_limits_interruptible_subject_probes() {
     let q = "PREFIX : <urn:> SELECT * WHERE { ?s :name ?n ; :age ?a ; :country :c0 }";
     // A bound subject chooses SPO. Removing the key leaves no predicate
     // prefix, so every distinct subject needs a separate range search.
+    // With PSO the interruptible plan can merge the first pair directly.
+    let probes_per_key = if BUILT.contains(&Perm::Pso) { 1 } else { 2 };
     for (people, countries, probes) in [
-        (240, 24, [20, 20]),
+        (240, 24, [20, 10 * probes_per_key]),
         (2400, 24, [200, 0]),
         (1000, 10, [200, 0]),
         (1000, 8, [0, 0]),
-        (1000, 1000, [2, 2]),
+        (1000, 1000, [2, probes_per_key]),
     ] {
         let mut ttl = String::from("@prefix : <urn:> .\n");
         for i in 0..people {
@@ -1778,6 +1780,57 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn check_ordered_pair(g: &Graph, body: &str, rows: usize, direct: bool, probes: usize) {
+    let deadline = crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let capped = crate::QueryBudget {
+        max_rows: Some(g.len()),
+        ..deadline.clone()
+    };
+    let q = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}");
+    let expected = query_bag(crate::query_with_budget(g, &q, &capped).unwrap());
+    assert_eq!(expected.len(), rows);
+    wcoj_tests::MERGED_SCANS.take();
+    take_observed();
+    let got = query_bag(crate::query_with_budget(g, &q, &deadline).unwrap());
+    assert_eq!(got, expected);
+    assert_eq!(
+        wcoj_tests::MERGED_SCANS.take(),
+        usize::from(direct),
+        "{body}"
+    );
+    assert_eq!(take_observed().1, probes, "{body}");
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_interruptible_chain_intersects_sparse_ordered_keys_before_probing() {
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :a :region :north . :b :region :north . :c :region :north .
+         :u0 :city :b ; :status :active .\n",
+    );
+    for i in 0..1024 {
+        ttl.push_str(&format!(":u{i} :city :a .\n"));
+    }
+    for i in 0..8 {
+        ttl.push_str(&format!(":other{i} :status :active, :idle .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // Both status ranges are small enough to drive individual subject
+    // lookups. Only raw PSO can skip the gap without decoding the city range.
+    let pso = BUILT.contains(&Perm::Pso);
+    for (g, direct) in [(g.fork(), pso), (g.into_compressed(), false)] {
+        for (status, rows, probes) in [("idle", 0, 8), ("active", 2, 9)] {
+            let body =
+                format!("?city :region :north . ?user :city ?city . ?user :status :{status}");
+            check_ordered_pair(&g, &body, rows, direct, if direct { 0 } else { probes });
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 #[test]
 fn dp_interruptible_star_merges_disjoint_ordered_ranges_directly() {
     let mut ttl = String::from("@prefix : <urn:> . :hit :editor :e ; :title 1 ; :name 2 .\n");
@@ -1788,30 +1841,17 @@ fn dp_interruptible_star_merges_disjoint_ordered_ranges_directly() {
     }
     let (dict, ids) = Graph::parse_to_triples(&ttl, "trig").unwrap();
     let g = Graph::from_parts(dict, ids);
-    let deadline = crate::QueryBudget {
-        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
-        ..Default::default()
-    };
-    let capped = crate::QueryBudget {
-        max_rows: Some(g.len()),
-        ..deadline.clone()
-    };
-    // Reversing the pattern order breaks a cost tie. A selective
-    // editor scan can then drive probes into both broad ranges.
+    // Reversing the pattern order breaks a cost tie. PSO can merge the
+    // editor range with one broad range and probe the remaining one.
     let pso = BUILT.contains(&Perm::Pso);
-    for (body, direct, probes) in [
-        ("?s :editor ?e ; :title ?t ; :name ?n", pso, 0),
-        ("?s :title ?t ; :name ?n ; :editor ?e", false, 2),
+    for (body, probes) in [
+        ("?s :editor ?e ; :title ?t ; :name ?n", 0),
+        (
+            "?s :title ?t ; :name ?n ; :editor ?e",
+            if pso { 1 } else { 2 },
+        ),
     ] {
-        let q = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}");
-        let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
-        assert_eq!(expected.len(), 1);
-        wcoj_tests::MERGED_SCANS.take();
-        take_observed();
-        let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
-        assert_eq!(got, expected);
-        assert_eq!(wcoj_tests::MERGED_SCANS.take(), usize::from(direct), "{body}");
-        assert_eq!(take_observed().1, probes, "{body}");
+        check_ordered_pair(&g, body, 1, pso, probes);
     }
 }
 

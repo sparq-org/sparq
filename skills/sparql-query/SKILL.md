@@ -1296,7 +1296,8 @@ SPARQL Update `USING` identity behavior.
   counts as evidence only if the store has the PSO index. In parallel
   builds, an interruptible star with a leaf large enough for a parallel
   scan keeps `Cout` and the generic executor unless the smallest key-only
-  range can probe at least one other leaf more cheaply than scanning it.
+  range has at least one other parallel-sized leaf to probe and probing
+  each such leaf costs less than scanning it.
   The planner compares range estimates before executing any joins.
   Use these helpers to change the planner for the calling thread.
   ```rust
@@ -1317,8 +1318,9 @@ SPARQL Update `USING` identity behavior.
   compressed lookups and an ordered scan. In parallel builds, an interruptible
   non-star plan keeps the generic executor if an initial join needs to scan
   both inputs and any leaf is large enough for a parallel scan. This includes
-  leaves joined later in the plan. When both leaves need scans, an interruptible
-  join can merge compatible ordered ranges directly and skip gaps in the keys.
+  leaves joined later in the plan. An interruptible join tries to merge
+  compatible ordered ranges directly, skipping gaps in the keys. On compressed
+  indexes it does so only when both leaves need scans.
   Other connected inputs use a merge or hash join. Each subtree evaluates
   its own leaves, with no lookups into pending subtrees.
 

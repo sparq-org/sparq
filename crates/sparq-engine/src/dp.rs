@@ -512,7 +512,8 @@ impl Entry {
         if let Some(cost) = probe_cost.filter(|_| self.left == 0) {
             // A subtree drives its sibling leaf. Between two leaves this
             // always prices the smaller as a scan and the larger as the
-            // cheaper of a scan and probes, just like eval_plain_tree.
+            // cheaper of a scan and probes. Execution can also skip gaps
+            // by merging compatible raw ranges directly.
             self.card.min(sibling.card * cost as f64)
         } else {
             self.cost
