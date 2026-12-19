@@ -565,6 +565,82 @@ mod embedded {
     }
 
     #[tokio::test]
+    async fn wal_threshold_compacts_named_graphs_while_the_server_is_running() {
+        assert_eq!(config(&[]).unwrap().wal_bytes, 268_435_456);
+        for invalid in ["0", "", "1.5", "-1", "18446744073709551616"] {
+            assert!(config(&[(ENV_WAL_BYTES, invalid)])
+                .unwrap_err()
+                .to_string()
+                .contains(ENV_WAL_BYTES));
+        }
+        let dir = Directory::new();
+        let index = dir.0.join("index");
+        let (client, blobs) = boot(&dir.config()).await.unwrap();
+        let store = CompositeStore::new(client.clone(), blobs);
+        for iri in [BASE, CHILD] {
+            store
+                .write(iri, Bytes::from_static(b"before"), "text/plain")
+                .await
+                .unwrap();
+        }
+        let total = logs(&index)
+            .into_iter()
+            .filter(|p| p.ends_with("wal.log"))
+            .map(|p| fs::metadata(p).unwrap().len())
+            .sum::<u64>();
+        assert!(total > 0);
+        assert!(!wal_due(index.clone(), total + 1).unwrap());
+        assert!(wal_due(index.clone(), total).unwrap());
+        let cfg = config(&[
+            (ENV_DATA_DIR, dir.0.to_str().unwrap()),
+            (ENV_WAL_BYTES, &total.to_string()),
+        ])
+        .unwrap();
+        let mut shutdown = StorageShutdown::default();
+        shutdown.retain(&cfg, &client);
+        tokio::time::pause();
+        shutdown
+            .run(
+                async {
+                    tokio::task::yield_now().await;
+                    tokio::time::advance(Duration::from_secs(61)).await;
+                    tokio::time::resume();
+                    tokio::time::timeout(Duration::from_secs(20), async {
+                        loop {
+                            // Read via the actor to cross the compaction barrier.
+                            assert_eq!(store.read(CHILD).await.unwrap().body, "before");
+                            if matches!(wal_due(index.clone(), 1), Ok(false)) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    store
+                        .write(CHILD, Bytes::from_static(b"after"), "text/plain")
+                        .await
+                        .unwrap();
+                    assert!(wal_due(index, 1).unwrap());
+                    Ok(())
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        drop((store, client));
+        let (client, blobs) = boot(&cfg).await.unwrap();
+        assert_eq!(
+            CompositeStore::new(client, blobs)
+                .read(CHILD)
+                .await
+                .unwrap()
+                .body,
+            "after"
+        );
+    }
+
+    #[tokio::test]
     async fn shutdown_compaction_empties_journals_and_releases_the_actor_lock() {
         let dir = Directory::new();
         let (client, blobs) = boot(&dir.config()).await.unwrap();

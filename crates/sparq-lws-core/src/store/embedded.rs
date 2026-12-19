@@ -777,23 +777,62 @@ fn meta_from_result(result: &sparq_engine::QueryResult) -> Result<ResourceMeta, 
     })
 }
 
+fn meta_update(member: &str, meta: &ResourceMeta) -> Result<String, SparqError> {
+    sparql::update_put_meta_with_append_seq(
+        member,
+        &meta.content_type,
+        &meta.blob_key,
+        &meta.etag,
+        meta.last_modified
+            .and_then(timestamp::to_xsd_datetime)
+            .as_deref(),
+        meta.append_seq,
+    )
+    .map_err(Into::into)
+}
+
 impl EmbeddedSparqClient {
     async fn put_meta_unchecked(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
         // The SAME `update_put_meta` builder — a single `;`-joined update (3 targeted deletes + one
         // insert). Capture the whole request before committing: the whole request commits
         // all-or-nothing, so a re-write never leaves a half-deleted record (the safe public default
         // for a direct library consumer, per the sparq-engine docs).
-        let modified = meta.last_modified.and_then(timestamp::to_xsd_datetime);
-        let u = sparql::update_put_meta_with_append_seq(
-            iri,
-            &meta.content_type,
-            &meta.blob_key,
-            &meta.etag,
-            modified.as_deref(),
-            meta.append_seq,
-        )?;
+        let u = meta_update(iri, &meta)?;
         self.dispatch(move |graph| {
             commit(graph, &u, "put_meta")
+        })
+        .await
+    }
+
+    // A maintenance replacement also checks the entire previous snapshot and
+    // records its predecessor for in-flight appends, in the same actor job.
+    async fn replace_meta_checked(
+        &self,
+        iri: &str,
+        meta: ResourceMeta,
+        expected: Option<&ResourceMeta>,
+    ) -> Result<Option<ResourceMeta>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let q = sparql::select_meta(iri)?;
+        let mut update = meta_update(iri, &meta)?;
+        if let Some(old) = expected {
+            update.push_str("; ");
+            update.push_str(&sparql::insert_fold_predecessor(iri, &old.blob_key)?);
+        }
+        let expected = expected.cloned();
+        self.dispatch(move |graph| {
+            let result =
+                sparq_engine::query(graph, &q).map_err(|e| engine_err("select_meta", e))?;
+            let previous = match meta_from_result(&result) {
+                Ok(m) => Some(m),
+                Err(SparqError::NotFound) => None,
+                Err(e) => return Err(e),
+            };
+            if expected.is_some() && previous != expected {
+                return Ok(None);
+            }
+            commit(graph, &update, "put_meta")?;
+            Ok(previous)
         })
         .await
     }
@@ -845,6 +884,24 @@ impl EmbeddedSparqClient {
 
 #[async_trait]
 impl SparqClient for EmbeddedSparqClient {
+    /// Snapshot of record IRIs with nonempty blob pointers, including retained bodies.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    async fn blob_resources(&self) -> Result<Vec<String>, SparqError> {
+        self.dispatch(|graph| {
+            let result = sparq_engine::query(graph, &sparql::select_blob_resources())
+                .map_err(|e| engine_err("blob_resources", e))?;
+            result
+                .rows
+                .into_iter()
+                .map(|row| match row.into_iter().next().flatten() {
+                    Some(oxrdf::Term::NamedNode(iri)) => Ok(iri.into_string()),
+                    _ => Err(SparqError::Backend("invalid blob resource".into())),
+                })
+                .collect()
+        })
+        .await
+    }
+
     fn lifecycle(&self) -> Arc<super::Lifecycle> {
         self.lifecycle.clone()
     }
@@ -891,31 +948,7 @@ impl SparqClient for EmbeddedSparqClient {
         iri: &str,
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
-        super::limits::refuse_marker_operands(&[Some(iri)])?;
-        // The read of the previous record and the upsert run in ONE actor job, so no other index
-        // operation can interleave: the returned record is exactly the one this update replaced.
-        let q = sparql::select_meta(iri)?;
-        let modified = meta.last_modified.and_then(timestamp::to_xsd_datetime);
-        let u = sparql::update_put_meta_with_append_seq(
-            iri,
-            &meta.content_type,
-            &meta.blob_key,
-            &meta.etag,
-            modified.as_deref(),
-            meta.append_seq,
-        )?;
-        self.dispatch(move |graph| {
-            let result =
-                sparq_engine::query(graph, &q).map_err(|e| engine_err("select_meta", e))?;
-            let previous = match meta_from_result(&result) {
-                Ok(m) => Some(m),
-                Err(SparqError::NotFound) => None,
-                Err(e) => return Err(e),
-            };
-            commit(graph, &u, "put_meta")?;
-            Ok(previous)
-        })
-        .await
+        self.replace_meta_checked(iri, meta, None).await
     }
 
     async fn replace_meta_retaining(
@@ -1015,31 +1048,15 @@ impl SparqClient for EmbeddedSparqClient {
         expected: &ResourceMeta,
         blob_key: &str,
     ) -> Result<bool, SparqError> {
-        super::limits::refuse_marker_operands(&[Some(iri)])?;
-        let q = sparql::select_meta(iri)?;
-        let modified = expected.last_modified.and_then(timestamp::to_xsd_datetime);
-        let update = sparql::update_put_meta_with_append_seq(
-            iri,
-            &expected.content_type,
-            blob_key,
-            &expected.etag,
-            modified.as_deref(),
-            0,
-        )?;
-        let lineage = sparql::insert_fold_predecessor(iri, &expected.blob_key)?;
-        let update = format!("{update}; {lineage}");
-        let expected = expected.clone();
-        self.dispatch(move |graph| {
-            let result = sparq_engine::query(graph, &q).map_err(|e| engine_err("fold/read", e))?;
-            match meta_from_result(&result) {
-                Ok(current) if current == expected => {}
-                Ok(_) | Err(SparqError::NotFound) => return Ok(false),
-                Err(e) => return Err(e),
-            }
-            commit(graph, &update, "fold_appends")?;
-            Ok(true)
-        })
-        .await
+        let meta = ResourceMeta {
+            blob_key: blob_key.to_owned(),
+            append_seq: 0,
+            ..expected.clone()
+        };
+        Ok(self
+            .replace_meta_checked(iri, meta, Some(expected))
+            .await?
+            .is_some())
     }
 
     async fn fold_successor(

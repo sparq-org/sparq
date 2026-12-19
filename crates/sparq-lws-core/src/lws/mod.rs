@@ -2744,6 +2744,23 @@ async fn route<S: Store + 'static>(state: &LwsState<S>, req: LwsRequest) -> Resp
     if crate::crdt::is_ticket(path) {
         return crate::crdt::lws_ticket(state, &req, &agent).await;
     }
+    #[cfg(feature = "crypt")]
+    if crate::crypt_http::PATHS.contains(&path) {
+        if req.method != Method::POST {
+            return method_not_allowed("POST");
+        }
+        let root = state.cfg.storage();
+        if !agent.is_authenticated() || !state.allowed(access::Action::Modify, &root, &agent).await
+        {
+            return state.deny(&agent);
+        }
+        if let Some(refused) = resources::set_aside(state, &root, &req.method) {
+            return refused;
+        }
+        return crate::crypt_http::serve(&state.store, &root, path, req.query.as_deref())
+            .await
+            .into_response();
+    }
     if crate::history_http::recognizes(path, true, &state.store.history_config()) {
         return crate::history_http::lws_handler(state, &req, &agent).await;
     }

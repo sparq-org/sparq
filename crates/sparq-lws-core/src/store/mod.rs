@@ -60,6 +60,8 @@ use oxrdf::NamedNode;
 /// its own beside the first. Within one process only.
 #[derive(Debug, Default)]
 pub struct Lifecycle {
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    pub(crate) crypt_job: Arc<tokio::sync::Mutex<()>>,
     held: std::sync::atomic::AtomicBool,
     /// Last reclaim attempted by the history worker, shared by all handles
     /// to this backend. Only the pending markers need to survive a restart.
@@ -70,6 +72,12 @@ pub struct Lifecycle {
 }
 
 impl Lifecycle {
+    /// After draining listeners, wait for any accepted re-encryption job to finish.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    pub async fn wait_for_crypt(&self) {
+        drop(self.crypt_job.lock().await);
+    }
+
     /// Take the lease, unless it is held: the guard gives it back when dropped.
     #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> Option<LifecycleGuard> {
@@ -256,6 +264,15 @@ impl ValidatedChildIri {
 /// used for an LWS server.
 #[async_trait]
 pub trait Store: Send + Sync {
+    /// Shared encrypted-store administration, absent on plaintext backends.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn crypt_admin(&self) -> Option<std::sync::Arc<dyn crate::store::blob_crypt::CryptAdmin>>
+    where
+        Self: 'static,
+    {
+        None
+    }
+
     /// Read a resource by IRI: its authoritative metadata (SPARQ) + its bytes (blob store).
     async fn read(&self, iri: &str) -> ServerResult<Resource>;
 
@@ -792,9 +809,11 @@ pub const HELD_CONTAINER: &str = "urn:x-sparq-lws:held/";
 /// The media type a hold's records are stored with.
 const HELD_TYPE: &str = "application/x-sparq-lws-held";
 
+const APPEND_ROOT: &str = "urn:x-sparq-lws:appends/";
+
 /// The internal directory of insert records belonging to one immutable blob key.
 pub fn append_dir(blob_key: &str) -> String {
-    format!("urn:x-sparq-lws:appends/{}/", sha_hex(blob_key))
+    format!("{APPEND_ROOT}{}/", sha_hex(blob_key))
 }
 
 async fn reclaim_append_records<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
@@ -996,21 +1015,13 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         {
             return;
         }
-        let error = match self.sparq.fold_appends(iri, meta, &blob_key).await {
-            Ok(true) => {
-                let pod = if self.blob.requires_envelope() {
-                    scope.0.as_str()
-                } else {
-                    ""
-                };
-                self.body_cache
-                    .insert_for_pod(pod, &blob_key, &meta.etag, body);
-                self.reclaim_blob(&meta.blob_key).await;
-                return;
-            }
-            Ok(false) => SparqError::NotFound,
-            Err(e) => e,
-        };
+        if self
+            .replace_snapshot(iri, &scope, meta, &blob_key, body)
+            .await
+            .is_ok()
+        {
+            return;
+        }
         {
             let mut failures = self.failed_folds.lock().unwrap_or_else(|e| e.into_inner());
             failures.retain(|failure| failure.iri != iri || failure.meta != *meta);
@@ -1023,7 +1034,35 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                 at: crate::clock::now(),
             });
         }
-        self.reclaim_failed_write(&blob_key, &error).await;
+    }
+
+    // The conditional replace_meta path. A concurrent append, write or delete must
+    // win over maintenance, even if it preserves the same content-derived ETag.
+    async fn replace_snapshot(
+        &self,
+        iri: &str,
+        scope: &BlobScope,
+        meta: &ResourceMeta,
+        blob_key: &str,
+        body: &Bytes,
+    ) -> Result<(), SparqError> {
+        let error = match self.sparq.fold_appends(iri, meta, blob_key).await {
+            Ok(true) => {
+                let pod = if self.blob.requires_envelope() {
+                    scope.0.as_str()
+                } else {
+                    ""
+                };
+                self.body_cache
+                    .insert_for_pod(pod, blob_key, &meta.etag, body);
+                self.reclaim_blob(&meta.blob_key).await;
+                return Ok(());
+            }
+            Ok(false) => SparqError::NotFound,
+            Err(e) => e,
+        };
+        self.reclaim_failed_write(blob_key, &error).await;
+        Err(error)
     }
 
     /// Resolve `iri`'s bytes starting from a just-read metadata row, tolerating the reclaim race.
@@ -1550,6 +1589,16 @@ fn refuse_marker(iris: &[Option<&str>]) -> ServerResult<()> {
 
 #[async_trait]
 impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
+    /// Shared encrypted-store administration, absent on plaintext backends.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn crypt_admin(&self) -> Option<std::sync::Arc<dyn crate::store::blob_crypt::CryptAdmin>>
+    where
+        Self: 'static,
+    {
+        self.blob.key_admin()?;
+        Some(Arc::new(self.clone()))
+    }
+
     async fn begin_epoch(&self, lease: &LifecycleGuard) -> ServerResult<u64> {
         self.sparq.begin_epoch(lease).await.map_err(map_sparq)
     }

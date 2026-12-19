@@ -21,19 +21,6 @@ fn field_update(member: &str, fields: &[(&str, String)]) -> Result<String, Sparq
         sparql::iri(member)?
     ))
 }
-fn meta_update(member: &str, meta: &ResourceMeta) -> Result<String, SparqError> {
-    sparql::update_put_meta_with_append_seq(
-        member,
-        &meta.content_type,
-        &meta.blob_key,
-        &meta.etag,
-        meta.last_modified
-            .and_then(timestamp::to_xsd_datetime)
-            .as_deref(),
-        meta.append_seq,
-    )
-    .map_err(Into::into)
-}
 fn copy_body(from: &str, to: &str) -> Result<String, SparqError> {
     Ok(format!("INSERT {{ GRAPH {} {{ ?s ?p ?o }} }} WHERE {{ GRAPH {} {{ ?s ?p ?o }} FILTER (?s != <{}> && !STRSTARTS(STR(?p), {})) }}",sparql::iri(to)?,sparql::iri(from)?,sparql::s_record(),sparql::literal(sparql::PSS_NS)))
 }

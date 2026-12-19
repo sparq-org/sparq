@@ -432,8 +432,12 @@ where
 
     let history = ldp.store.history_config();
     crate::history_http::catalog(&mut catalog, base, false, &history);
-    if history.enabled() {
+    if history.enabled() || cfg!(feature = "crypt") {
         let mut routes = Router::new();
+        #[cfg(feature = "crypt")]
+        for path in crate::crypt_http::PATHS {
+            routes = routes.route(path, post(crate::crypt_http::solid::<S>));
+        }
         for (enabled, path) in [
             (history.versions, "/.versions/"),
             (history.trash, "/.trash/"),

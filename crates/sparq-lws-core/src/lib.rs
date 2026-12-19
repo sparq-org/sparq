@@ -95,6 +95,8 @@ mod clock;
 pub mod describe;
 #[cfg(all(feature = "crdt-sync", not(target_arch = "wasm32")))]
 pub mod crdt;
+#[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+mod crypt_http;
 pub(crate) mod entity_tag;
 pub mod error;
 #[cfg(not(target_arch = "wasm32"))]

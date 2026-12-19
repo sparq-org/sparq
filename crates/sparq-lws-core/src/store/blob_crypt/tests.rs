@@ -29,6 +29,7 @@ struct Provider {
     generations: Arc<AtomicU64>,
     refuse: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
+    pause_at: Arc<AtomicU64>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 }
@@ -56,6 +57,7 @@ fn provider(byte: u8) -> Provider {
         generations: Arc::new(AtomicU64::new(0)),
         refuse: Arc::new(AtomicBool::new(false)),
         pause: Arc::new(AtomicBool::new(false)),
+        pause_at: Arc::default(),
         entered: Arc::default(),
         release: Arc::default(),
     }
@@ -63,8 +65,9 @@ fn provider(byte: u8) -> Provider {
 
 impl Provider {
     async fn before_call(&self) -> sparq_lws_crypt::Result<()> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.pause.swap(false, Ordering::SeqCst) {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.pause.swap(false, Ordering::SeqCst) || call == self.pause_at.load(Ordering::SeqCst)
+        {
             self.entered.notify_one();
             self.release.notified().await;
         }
@@ -80,6 +83,17 @@ impl Provider {
 impl KeyProvider for Provider {
     fn id(&self) -> &str {
         self.inner.id()
+    }
+    fn check_kek(&self, wrapped: &WrappedKey) -> sparq_lws_crypt::Result<()> {
+        self.inner.check_kek(wrapped)
+    }
+    async fn rewrap(
+        &self,
+        wrapped: &WrappedKey,
+        ctx: &KeyContext,
+    ) -> sparq_lws_crypt::Result<WrappedKey> {
+        self.before_call().await?;
+        self.inner.rewrap(wrapped, ctx).await
     }
     async fn generate_data_key(
         &self,
@@ -2605,6 +2619,18 @@ async fn retained_bodies_keep_their_original_pod_after_encryption_and_cloning() 
         cloned.read_at(&member, &trash.meta).await.unwrap(),
         "second"
     );
+
+    let pod = store.body_scope(ALICE).await.unwrap();
+    store.rotate_dek(&pod).await.unwrap();
+    cloned.reencrypt(&pod).await.unwrap();
+    // Trash moves the version directory under its new member.
+    let versions = store.versions(Some(&member)).await.unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_ne!(versions[0].meta.blob_key, version.meta.blob_key);
+    assert_eq!(store.read(&versions[0].member).await.unwrap().body, BODY);
+    let migrated = store.trash_entry(&member).await.unwrap().unwrap();
+    assert_ne!(migrated.meta.blob_key, trash.meta.blob_key);
+    assert_eq!(store.read(&member).await.unwrap().body, "second");
 }
 
 #[tokio::test]
@@ -2696,3 +2722,5 @@ async fn encrypted_subtree_records_keep_the_original_pod() {
         .unwrap();
     assert_eq!(store.read(&file).await.unwrap().body, "new");
 }
+
+mod rotation;

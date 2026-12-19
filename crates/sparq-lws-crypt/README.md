@@ -75,8 +75,9 @@ Local `provider_id` is `local`; its payload is `nonce(12) || encrypted DEK(32) |
 Wrapping uses AES-256-GCM, a fresh random nonce and canonical context AAD.
 Local `kek_id` is lowercase hex of the first 16 bytes of
 `SHA-256("sparq-lws-crypt/local-kek-id/v1\0" || KEK)` (`\0` is one zero byte).
-The provider rejects a different KEK id before any unwrap attempt. A matching id
-with an invalid tag/context returns `AuthenticationFailed`.
+The provider rejects unconfigured KEK ids before unwrap. An invalid tag or context returns `AuthenticationFailed`.
+`LocalKeyProvider::with_previous_file(path)` adds an unwrap-only KEK with the same file checks.
+`KeyProvider::check_kek` checks availability for lazy reads. `rewrap` authenticates the context and wraps the same DEK with the active KEK, leaving active wraps unchanged.
 
 ### Key lifecycle
 
@@ -87,14 +88,14 @@ persist reservations before use or rotate on restart. Independently imported cop
 have separate counters. Exhausted keys remain readable. KEK wrapping uses a separate random
 nonce space; operators must also rotate a heavily used KEK.
 
-### How P1-2 uses this
+### Server integration and KEK rotation
 
 The native `sparq-lws-core/crypt` decorator stores wrapped DEKs in reserved index records
 outside HTTP and blob GC: `WrappedKey::to_bytes()`, random `dek_id`, pod, scheme (`lws`/`solid`),
 creation time, current flag and `reserved_seals`. It durably reserves `2^16` attempts before use;
 restart/expiry skips unused attempts, and rotation starts a fresh key at `2^31`.
 Per-pod reservations and per-id unwraps share one TTL policy. Back up index, blobs and KEK together.
-The native server activates this with `--features crypt`, `SOLID_SERVER_CRYPT_PROVIDER=local` and `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE`; boot validates keys and upgrades blobs to major 2, which provider `none` cannot reopen.
+The server uses `--features crypt`, `SOLID_SERVER_CRYPT_PROVIDER=local` and `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE`. Boot validates keys and upgrades blobs to major 2, which provider `none` cannot reopen. For [rotation](../../skills/solid-lws-server/references/blob-encryption.md#rotation-and-recovery), set `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` (default unset) to the previous file until rewrap succeeds.
 
 ### Threat model
 
@@ -105,14 +106,13 @@ memory or reading the mmap'd index on the running host (P3 scope). **The sparq i
 directory holds the RDF graph in plaintext on disk; P1 requires it to sit on a
 CMK-encrypted block volume (EBS/Azure Disk/dm-crypt).** Application-level index
 encryption is research tracked in [#2567](https://github.com/sparq-org/sparq/issues/2567).
-ETags derive from plaintext, so equal bodies get equal ETags across pods.
+Equal plaintext bodies and media types can yield equal ETags across pods. Stored inserts use opaque tags.
 
 ## 📚 Learn more
 
 [Solid/LWS server skill](../../skills/solid-lws-server/SKILL.md): server integration status.
 Run `cargo test -p sparq-lws-crypt` for vectors, tampering, parser properties,
-nonce uniqueness and key-file permissions. `tests/vectors/e1.json` holds public test-only keys
-and deterministic vectors checked through private nonce hooks and cross-checked with an
+nonce uniqueness and key-file permissions. `tests/vectors/e1.json` holds public test-only keys and deterministic vectors checked through private nonce hooks and cross-checked with an
 independent AES-GCM implementation. Deterministic nonces are absent from the public API.
 
 ## License

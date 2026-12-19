@@ -13,6 +13,7 @@ The envelope uses the `e1` format from
 | --- | --- | --- |
 | `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` preserves plaintext writes; `local` enables envelopes; `aws-kms` and `azure-kv` refuse startup as “not built”. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required by `local`: exactly 32 raw bytes in a regular file with no group/other permissions, such as `0600`. |
+| `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` | unset | Optional previous local KEK for unwrap during rotation, with the same file requirements. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds (`0` expires immediately) for all unwrapped keys, including the current write key; expiry unwraps the existing key and skips its unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity; otherwise Solid uses the first path segment. LWS uses the storage root. |
 
@@ -21,9 +22,9 @@ KEK file aborts startup. Boot checks every record's provider and local KEK ident
 then unwraps one existing DEK plus every current DEK,
 without repeating the probe if it is current. Pod pointers are built from records
 without unwrapping other keys; those keys unwrap on first read through the shared
-TTL cache and single-flight. A different local KEK returns `WrongKek` (reported as
-`wrong KEK`), including when only retired records remain. Back up the KEK before
-enabling encryption.
+TTL cache and single-flight. A record outside the configured set of KEKs returns
+`WrongKek` (reported as `wrong KEK`), including when only retired records remain.
+Back up the KEK before enabling encryption.
 
 The library assembler is `CompositeStore::encrypt_blobs(provider, scheme, options)`.
 Assembly starts with an empty body cache, preserving its capacity, so existing
@@ -84,11 +85,67 @@ publication never replaces an existing marker; waiting boots revalidate after
 acquiring the index lock. Reopening major 2 preserves the marker. Do not edit
 the marker back to major 1 or remove it to bypass these guards.
 
-Back up the KEK independently and keep it available with the index and blobs.
-Losing it makes the encrypted data unrecoverable. The index stays plaintext on
-disk and requires a CMK-encrypted block volume (EBS, Azure Disk, or dm-crypt).
-The protection does not cover a root admin reading process memory or the running
-host's mmap'd index. See the server skill for the complete P1 threat model.
+## Rotation and recovery
+
+The native `crypt` build reserves the following paths relative to the storage root.
+All require authenticated storage-root Write in Solid or storage-root Modify in
+LWS. Keep these permissions restricted to operators. Use the normal protocol
+credentials. An admin response never includes resource bytes or index rows.
+An authorized request without an encrypted store returns 404. Concurrent
+maintenance requests return 409 while one job is in progress.
+
+| POST path | Effect |
+| --- | --- |
+| `/admin/crypt/rotate-dek?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 204 means subsequent seals use a new DEK. Old snapshots stay readable. Repeating rotation creates another key. |
+| `/admin/crypt/rewrap` | A 204 means every current and retired DEK is wrapped under the active KEK. No resource blob is read or rewritten by the key operation. |
+| `/admin/crypt/reencrypt?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 202 accepts a background pass. Inspect server logs for incomplete passes. Repeat after an interruption or concurrent changes. |
+
+Supply exactly one `pod` field for the two per-pod operations. Use the first
+segment URL including its trailing slash for Solid, the exact configured identity
+for a fixed scope, or the full storage root for LWS and subscription records.
+Missing or incompatible scopes return 400. Rewrap takes no parameters.
+
+1. Back up both KEKs separately from the data. Set
+   `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` to the new file and
+   `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` to the old one, then restart.
+   Newly generated DEKs use the active KEK immediately.
+2. POST `/admin/crypt/rewrap`. Each index record commits separately, preserving
+   its DEK id, context, current flag and seal reservation. On error or interruption,
+   keep both KEKs configured and repeat. Already current wraps are authenticated
+   and left unchanged. Work scales with the number of stored DEKs, including
+   retired keys.
+3. After 204, unset the previous file and restart. Retain the necessary KEKs
+   for each backup, including both for a snapshot taken midway through rotation.
+
+Re-encryption scans the index and reads each selected body through the
+authenticated decoder, including retained versions and trash under the original
+pod. It merges stored inserts in memory, seals to a fresh immutable key and
+replaces only the still-matching snapshot. Validators and content type survive.
+No plaintext staging file is created. A changed snapshot wins the race. Holds
+keep the old pointer and bytes until released. Re-run after a reinstatement,
+restore or concurrent mutation. After a crash the index names either the old
+or the new object. The reconciler can collect unpublished objects. A retry
+skips authenticated current envelopes with no inserts. A failed body leaves
+its pointer intact and the job reports incomplete migration.
+
+Rust adapters forward `Store::crypt_admin` and `BlobStore::key_admin`.
+`CryptAdmin` provides `accepts_pod`, `rotate_dek`, `rewrap` and `reencrypt` over the
+shared store. `KeyAdmin` manages keys and provides `read_for_reseal`.
+The exclusive index implements `SparqClient::blob_resources` and the atomic
+snapshot replacement in `fold_appends`. The HTTP job guard is per lifecycle.
+After draining requests, `Lifecycle::wait_for_crypt` waits for the background job.
+
+## Protection boundary
+
+Keep the KEK available with the index and blobs. Losing it makes encrypted data
+unrecoverable. Encrypted bodies are protected on lost or stolen volumes and
+snapshots and from storage admins and cloud or backup operators with byte-plane
+access and no key grant. P1 does not protect against root reading process memory
+or the running host's mmap'd index. The sparq index directory stores the RDF graph
+in plaintext on disk and requires a CMK-encrypted block volume (EBS, Azure Disk
+or dm-crypt). Application-level index encryption is research (#2567). Equal
+plaintext bodies with the same media type can share ETags across pods.
+Stored inserts use opaque validators.
 
 The `SQLB` prefix is reserved even in truncated or unsupported envelopes. Matching
 bytes always take the envelope path, and authentication/framing errors propagate;
@@ -97,6 +154,6 @@ a warning containing only the blob key. The configured encrypted native runtime
 installs warning logging when no subscriber is already installed; library callers
 can supply their own subscriber.
 A legacy plaintext body that begins with `SQLB`
-therefore fails closed; P1-4 re-encryption will report those blobs. A truncated or
+therefore fails closed and contributes to the migration failure count. A truncated or
 unsupported header is a framing error; a valid header naming an absent key returns
 `UnknownDataKey`.

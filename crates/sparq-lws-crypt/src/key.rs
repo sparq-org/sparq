@@ -120,4 +120,16 @@ pub trait KeyProvider: Send + Sync {
 
     /// Unwrap a data key only under the same pod and scheme.
     async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey>;
+
+    /// Check that a lazily opened record names an available KEK, without unwrapping.
+    /// Providers with server-side key version resolution may defer this to unwrap.
+    fn check_kek(&self, _wrapped: &WrappedKey) -> Result<()> {
+        Ok(())
+    }
+
+    /// Authenticate and wrap the same data key under the active KEK version.
+    /// Providers without rotation support refuse the operation.
+    async fn rewrap(&self, _wrapped: &WrappedKey, _context: &KeyContext) -> Result<WrappedKey> {
+        Err(crate::Error::ProviderUnavailable)
+    }
 }

@@ -17,11 +17,14 @@ const ENV_BLOB_OPTIONS: &str = "SOLID_SERVER_BLOB_OPTIONS";
 const ENV_DATA_DIR: &str = "SOLID_SERVER_DATA_DIR";
 const ENV_SPARQ_DIR: &str = "SOLID_SERVER_SPARQ_DIR";
 const ENV_BACKEND: &str = "PSS_SPARQ_BACKEND";
+const ENV_WAL_BYTES: &str = "SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES";
 const ENV_WAIT: &str = "SOLID_SERVER_WAIT_FOR_LOCK_SECS";
 const ENV_ALLOW_INCONSISTENT: &str = "SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY";
 const ENV_CRYPT_PROVIDER: &str = "SOLID_SERVER_CRYPT_PROVIDER";
 #[cfg(feature = "crypt")]
 const ENV_CRYPT_KEK: &str = "SOLID_SERVER_CRYPT_LOCAL_KEK_FILE";
+#[cfg(feature = "crypt")]
+const ENV_PREVIOUS_KEK: &str = "SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE";
 #[cfg(feature = "crypt")]
 const ENV_CRYPT_TTL: &str = "SOLID_SERVER_CRYPT_DEK_TTL_SECS";
 #[cfg(feature = "crypt")]
@@ -31,6 +34,7 @@ const ENV_CRYPT_SCOPE: &str = "SOLID_SERVER_CRYPT_POD_SCOPE";
 #[derive(Debug)]
 struct CryptConfig {
     kek_file: PathBuf,
+    previous_kek_file: Option<PathBuf>,
     ttl: Duration,
     lws: bool,
     pod: Option<String>,
@@ -46,6 +50,8 @@ pub(super) struct StorageConfig {
     blob_options: std::collections::BTreeMap<String, String>,
     #[cfg(feature = "embedded-sparq")]
     wait: Duration,
+    #[cfg(feature = "embedded-sparq")]
+    wal_bytes: u64,
     allow_inconsistent: bool,
     #[cfg(feature = "crypt")]
     crypt: Option<CryptConfig>,
@@ -71,7 +77,7 @@ impl StorageConfig {
             Ok(value) => Some(value),
             Err(std::env::VarError::NotUnicode(_))
                 if key.starts_with("SOLID_SERVER_CRYPT_")
-                    || matches!(key, ENV_BLOB_URL | ENV_BLOB_OPTIONS) =>
+                    || matches!(key, ENV_BLOB_URL | ENV_BLOB_OPTIONS | ENV_WAL_BYTES) =>
             {
                 // Invalid provider bytes must never silently select the plaintext default.
                 invalid_key = Some(key.to_owned());
@@ -158,8 +164,17 @@ impl StorageConfig {
                 ))
             })?),
         };
+        let wal_bytes = match var(ENV_WAL_BYTES) {
+            None => 256 * 1024 * 1024,
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| invalid(format!("{ENV_WAL_BYTES} must be a positive byte count")))?,
+        };
         #[cfg(not(feature = "embedded-sparq"))]
-        let _ = wait;
+        let _ = (wait, wal_bytes);
         let allow_inconsistent = var(ENV_ALLOW_INCONSISTENT).as_deref() == Some("1");
         let provider = var(ENV_CRYPT_PROVIDER).unwrap_or_else(|| "none".into());
         let encrypted = match provider.trim().to_ascii_lowercase().as_str() {
@@ -192,6 +207,12 @@ impl StorageConfig {
             let kek_file = path(var(ENV_CRYPT_KEK)).ok_or_else(|| {
                 invalid(format!("{ENV_CRYPT_KEK} is required for provider=local"))
             })?;
+            let previous_kek_file = var(ENV_PREVIOUS_KEK)
+                .map(|raw| {
+                    path(Some(raw))
+                        .ok_or_else(|| invalid(format!("{ENV_PREVIOUS_KEK} must be a path")))
+                })
+                .transpose()?;
             let ttl = match var(ENV_CRYPT_TTL) {
                 None => sparq_lws_core::store::blob_crypt::DEFAULT_DEK_TTL,
                 Some(raw) => Duration::from_secs(raw.trim().parse::<u64>().map_err(|_| {
@@ -208,6 +229,7 @@ impl StorageConfig {
             }
             Some(CryptConfig {
                 kek_file,
+                previous_kek_file,
                 ttl,
                 pod,
                 lws: var("SOLID_SERVER_PROTOCOL")
@@ -233,6 +255,8 @@ impl StorageConfig {
             blob_options,
             #[cfg(feature = "embedded-sparq")]
             wait,
+            #[cfg(feature = "embedded-sparq")]
+            wal_bytes,
             allow_inconsistent,
             #[cfg(feature = "crypt")]
             crypt,
@@ -291,6 +315,12 @@ impl StorageConfig {
             .ok_or_else(|| invalid("encryption is not configured"))?;
         let provider = sparq_lws_crypt::LocalKeyProvider::from_file(&crypt.kek_file)
             .map_err(|error| invalid(format!("{ENV_CRYPT_KEK}: {error}")))?;
+        let provider = match &crypt.previous_kek_file {
+            Some(path) => provider
+                .with_previous_file(path)
+                .map_err(|error| invalid(format!("{ENV_PREVIOUS_KEK}: {error}")))?,
+            None => provider,
+        };
         let mut options = CryptOptions::default();
         options.ttl = crypt.ttl;
         let scheme = if crypt.lws {
@@ -740,11 +770,33 @@ fn validate_format(bytes: &[u8], encrypted: bool, blob_url: Option<&str>) -> io:
     Ok(major)
 }
 
+// A resource update can grow only a named graph's WAL. Walk the index off
+// the actor and stop as soon as the aggregate reaches the configured limit.
+#[cfg(feature = "embedded-sparq")]
+fn wal_due(index: PathBuf, mut remaining: u64) -> io::Result<bool> {
+    let mut pending = vec![index];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() && entry.file_name() == "wal.log" {
+                remaining = remaining.saturating_sub(entry.metadata()?.len());
+                if remaining == 0 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Own the final embedded handle across listener drain, background-task stop and compaction.
 #[derive(Default)]
 pub(super) struct StorageShutdown {
     #[cfg(feature = "embedded-sparq")]
-    client: Option<sparq_lws_core::store::EmbeddedSparqClient>,
+    durable: Option<(sparq_lws_core::store::EmbeddedSparqClient, PathBuf, u64)>,
 }
 
 impl StorageShutdown {
@@ -754,8 +806,35 @@ impl StorageShutdown {
         config: &StorageConfig,
         client: &sparq_lws_core::store::EmbeddedSparqClient,
     ) {
-        if config.index_is_durable() {
-            self.client = Some(client.clone());
+        if let Some(index) = config
+            .data_dir
+            .as_ref()
+            .map(|d| d.join("index"))
+            .or_else(|| config.sparq_dir.clone())
+        {
+            self.durable = Some((client.clone(), index, config.wal_bytes));
+        }
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    async fn monitor_wal(&self) {
+        let Some((client, index, threshold)) = &self.durable else {
+            return std::future::pending().await;
+        };
+        let threshold = *threshold;
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let dir = index.clone();
+            let due = tokio::task::spawn_blocking(move || wal_due(dir, threshold)).await;
+            match due {
+                Ok(Ok(false)) => continue,
+                Ok(Ok(true)) => {
+                    if let Err(error) = client.compact().await {
+                        eprintln!("  STORAGE: WAL compaction failed: {error}");
+                    }
+                }
+                _ => eprintln!("  STORAGE: WAL size check failed"),
+            }
         }
     }
 
@@ -767,13 +846,23 @@ impl StorageShutdown {
     where
         F: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
     {
+        #[cfg(feature = "embedded-sparq")]
+        let served = tokio::select! {
+            result = serving => result,
+            () = self.monitor_wal() => unreachable!("monitor runs until listener drain"),
+        };
+        #[cfg(not(feature = "embedded-sparq"))]
         let served = serving.await;
         if let Some(task) = reconcile_task {
             task.abort();
             let _ = task.await;
         }
         #[cfg(feature = "embedded-sparq")]
-        if let Some(client) = self.client {
+        if let Some((client, _, _)) = self.durable {
+            #[cfg(feature = "crypt")]
+            sparq_lws_core::store::SparqClient::lifecycle(&client)
+                .wait_for_crypt()
+                .await;
             // No timeout: the actor must finish its job and join before the lock is released.
             let result = client.compact().await;
             if let Err(error) = &result {
