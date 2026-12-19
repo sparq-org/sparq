@@ -4007,22 +4007,25 @@ mod distinct_scan_tests {
         use std::fmt::Write;
         use std::time::{Duration, Instant};
 
-        let mut data = String::new();
-        for i in 0..=DISTINCT_POLL_MASK + 1 {
-            writeln!(data, "<urn:s{i}> <urn:p> {i} .").unwrap();
-            writeln!(data, "<urn:t> <urn:q> {i} .").unwrap();
-        }
-        let graph = Graph::load_str(&data, "turtle").unwrap();
         let limits = crate::QueryBudget {
             deadline: Some(Instant::now() + Duration::from_secs(60)),
             ..Default::default()
         };
-        for query in [
-            "SELECT DISTINCT ?v WHERE { ?s ?p ?v }",
-            "SELECT DISTINCT ?p WHERE { ?s <urn:p> ?v . ?t ?p ?v }",
-        ] {
-            assert_same_rows(&graph, query, true, &limits);
-            assert_eq!(POLLS.get(), 2);
+        // Pin the polling boundary independently of the implementation's mask.
+        for (distinct, polls) in [(4096, 1), (4097, 2)] {
+            let mut data = String::new();
+            for i in 0..distinct {
+                writeln!(data, "<urn:s{i}> <urn:p> {i} .").unwrap();
+                writeln!(data, "<urn:t> <urn:q> {i} .").unwrap();
+            }
+            let graph = Graph::load_str(&data, "turtle").unwrap();
+            for query in [
+                "SELECT DISTINCT ?v WHERE { ?s ?p ?v }",
+                "SELECT DISTINCT ?p WHERE { ?s <urn:p> ?v . ?t ?p ?v }",
+            ] {
+                assert_same_rows(&graph, query, true, &limits);
+                assert_eq!(POLLS.get(), polls, "{distinct} distinct keys in {query}");
+            }
         }
     }
 
