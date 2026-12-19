@@ -466,7 +466,7 @@ pub(super) fn eval_bgp_dp(
             let trial = match &access {
                 DpAccess::Sparse(candidate) => {
                     let mut remaining = PAR_THRESHOLD;
-                    try_sparse_chain(graph, prepared, candidate, &mut remaining)
+                    try_sparse_chain(graph, prepared, candidate, &mut remaining, PAR_THRESHOLD)
                 }
                 _ => try_root_leaf(graph, prepared, &tree, projection),
             };
@@ -632,7 +632,7 @@ pub(super) fn plan_bgp_dp(
         let seed = prepared[goo_seed(prepared)].est;
         let cost = bind_probe_cost(graph);
         if prepared.iter().all(|p| p.id_pat[1].is_some())
-            && prepared.iter().any(|p| p.saves_parallel_scan(seed, cost))
+            && saves_scan(graph, prepared, &tree, seed, cost)
         {
             qg.price_probes(cost);
             if let Some(priced) = crate::dp::plan_chain(&qg, cfg.max_subgraphs) {
@@ -645,6 +645,31 @@ pub(super) fn plan_bgp_dp(
         single_key,
         probe_cost.map_or(DpAccess::Generic, DpAccess::Indexed),
     ))
+}
+
+/// An ordered leaf pair skips gaps directly. Neither range in that
+/// pair represents a full scan that sparse execution could save.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn saves_scan(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    seed: usize,
+    cost: usize,
+) -> bool {
+    use crate::dp::JoinTree::{Join, Leaf};
+    match tree {
+        Leaf(i) => prepared[*i].saves_parallel_scan(seed, cost),
+        Join(l, r) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Leaf(i), Leaf(j)) = (l.as_ref(), r.as_ref()) {
+                if ordered_scan_pair(graph, &prepared[*i], &prepared[*j]) {
+                    return false;
+                }
+            }
+            saves_scan(graph, prepared, l, seed, cost) || saves_scan(graph, prepared, r, seed, cost)
+        }
+    }
 }
 
 #[cfg(feature = "dp-planner")]
@@ -719,7 +744,17 @@ fn try_root_leaf(
     // Reconsider the leaf's access only when the actual intersection
     // is more selective than any input the planner could start from.
     if n < prepared[goo_seed(prepared)].est && p.saves_parallel_scan(n, bind_probe_cost(graph)) {
-        return probe_leaf(graph, p, driver, PAR_THRESHOLD - n);
+        // Probing can sort its input. Keep the completed sibling in its
+        // original order for the projected join if a key fans out.
+        let trial = Bindings::new(
+            driver.vars.clone(),
+            driver.rows.clone(),
+            driver.sorted_by.clone(),
+        );
+        if let Some(rows) = probe_leaf(graph, p, trial, PAR_THRESHOLD - n)? {
+            return Ok(Some(rows));
+        }
+        budget::check(0)?;
     }
     let other = eval_join_tree(graph, prepared, leaf, &[], None);
     let out = if matches!(l.as_ref(), Leaf(_)) {
@@ -742,10 +777,20 @@ fn try_sparse_chain(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     remaining: &mut usize,
+    output_limit: usize,
 ) -> Result<Option<Bindings>, String> {
     use crate::dp::JoinTree::{Join, Leaf};
     let Join(l, r) = tree else { unreachable!() };
     budget::check(0)?;
+    // Push the strict bind crossover into the join producing the driver.
+    // A single run can exceed it before we materialize any of its rows.
+    let driver_limit = |p: &Prepared| {
+        if p.est >= PAR_THRESHOLD {
+            (p.est - 1) / bind_probe_cost(graph)
+        } else {
+            usize::MAX
+        }
+    };
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
             let (seed, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
@@ -762,14 +807,19 @@ fn try_sparse_chain(
                 #[cfg(feature = "semijoin-bitmap")]
                 None,
             );
+            if rows.rows.len() > driver_limit(rhs) {
+                return Ok(None);
+            }
             *remaining -= rows.rows.len();
             (rows, rhs)
         }
         (Leaf(i), child) | (child, Leaf(i)) => {
-            let Some(rows) = try_sparse_chain(graph, prepared, child, remaining)? else {
+            let p = &prepared[*i];
+            let Some(rows) = try_sparse_chain(graph, prepared, child, remaining, driver_limit(p))?
+            else {
                 return Ok(None);
             };
-            (rows, &prepared[*i])
+            (rows, p)
         }
         _ => return Ok(None),
     };
@@ -777,7 +827,7 @@ fn try_sparse_chain(
     if driver.rows.is_empty() {
         return Ok(Some(driver));
     }
-    let Some(out) = probe_leaf(graph, p, driver, *remaining)? else {
+    let Some(out) = probe_leaf(graph, p, driver, output_limit.min(*remaining))? else {
         return Ok(None);
     };
     *remaining -= out.rows.len();

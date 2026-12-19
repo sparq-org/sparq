@@ -1397,24 +1397,35 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         max_rows: Some(1 << 20),
         ..live.clone()
     };
-    for (body, rows, used) in [
+    // With the edge leaf first in its pair, PSO already allows a direct
+    // intersection. Compact indexes still need a scan or sparse probes.
+    let pso = BUILT.contains(&Perm::Pso);
+    for (body, rows, used, merges) in [
         (
             "?s :active true ; :edge ?i . ?i :name ?n ; :tag ?t",
             9,
             true,
+            0,
         ),
         (
             "?i :tag ?t ; :name ?n . ?s :edge ?i ; :active true",
             9,
-            true,
+            !pso,
+            2 * usize::from(pso),
         ),
         (
             ":root :pick ?i . ?s :edge ?i . ?s :active true . ?i :name ?n",
             5,
-            true,
+            !pso,
+            usize::from(pso),
         ),
-        ("?s :active true ; :edge ?i . ?i :name ?n ; :tag 0", 0, true),
-        ("?s :active false ; :edge ?i . ?i :name ?n", 2, false),
+        (
+            "?s :active true ; :edge ?i . ?i :name ?n ; :tag 0",
+            0,
+            true,
+            0,
+        ),
+        ("?s :active false ; :edge ?i . ?i :name ?n", 2, false, 0),
     ] {
         let q = format!("PREFIX : <urn:> SELECT ?n ?s ?absent WHERE {{ {body} }}");
         SPARSE_USED.take();
@@ -1422,11 +1433,13 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         assert!(!SPARSE_USED.take());
         assert_eq!(expected.rows.len(), rows, "{body}");
         take_observed();
+        wcoj_tests::MERGED_SCANS.take();
         let actual = crate::query_with_budget(&g, &q, &live).unwrap();
         assert_eq!(actual.vars, expected.vars);
         assert_eq!(query_bag(actual), query_bag(expected), "{body}");
         assert_eq!(SPARSE_USED.take(), used, "{body}");
-        assert!(take_observed().1 > 0, "must attempt the probes for {body}");
+        assert_eq!(wcoj_tests::MERGED_SCANS.take(), merges, "{body}");
+        assert_eq!(take_observed().1 > 0, merges == 0, "{body}");
     }
 }
 
@@ -1440,10 +1453,11 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
 fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
     let mut ttl = String::from(
         "@prefix : <urn:> . :a :tag 1, 3 . :b :tag 2, 3 .
-         :root :pick :a, :c . :a :name 'A' . :c :tag 4 . :b :tag 4 .",
+         :root :pick :a, :c, :d . :a :name 'A' . :b :tag 4 . :c :tag 4 . :d :tag 4 .",
     );
     for i in 0..60_000 {
-        ttl.push_str(&format!(" :s{i} :name {i} . :c :name :s{i} ."));
+        let key = if i % 2 == 0 { "c" } else { "d" };
+        ttl.push_str(&format!(" :s{i} :name {i} . :{key} :name :s{i} ."));
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let live = crate::QueryBudget::cancelled_by(Arc::default());
@@ -1453,18 +1467,21 @@ fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
         ("?s :name ?n . ?s :tag 1 . :root :pick ?s", 1, 0, 1),
         ("?s :name ?n . ?s :tag 3 . :root :pick ?s", 1, 1, 0),
         ("?s :tag 3 . :root :pick ?s . ?s :name ?n", 1, 1, 0),
-        // One surviving key exceeds the allowance. The full scan must
-        // supply every row after the unsuccessful probe.
-        ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000, 1, 1),
+        // Either key fits alone. The second overflows, so the full scan
+        // must join the original sibling once and drop the partial rows.
+        ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000, 2, 1),
+        ("?s :name ?n . ?s :tag 4 . :root :pick ?s", 60_000, 2, 1),
     ] {
         let q = format!("PREFIX : <urn:> SELECT ?n ?s WHERE {{ {body} }}");
         let expected = crate::without_dp_planner(|| crate::query(&g, &q).unwrap());
         assert_eq!(expected.rows.len(), rows);
+        DP_JOINS.take();
         wcoj_tests::PROJECTED_SCANS.take();
         take_observed();
         let actual = crate::query_with_budget(&g, &q, &live).unwrap();
         assert_eq!(actual.vars, expected.vars);
         assert_eq!(query_bag(actual), query_bag(expected));
+        assert_eq!(DP_JOINS.take(), (0, 2), "visit each join once for {body}");
         assert_eq!(take_observed().1, probes, "{body}");
         assert_eq!(
             wcoj_tests::PROJECTED_SCANS.take(),
@@ -1522,7 +1539,7 @@ fn dp_chain_keeps_parallel_scans_when_the_first_pair_cannot_probe() {
 #[test]
 fn dp_preserves_parallel_chain_join_after_fanout() {
     let mut ttl = String::from("@prefix : <urn:> . :u :active true .\n");
-    for i in 0..PAR_THRESHOLD {
+    for i in 0..52_000 {
         ttl.push_str(&format!(":v{i} :name 'name' .\n"));
         if i < 2048 {
             ttl.push_str(&format!(":u :follows :v{i} .\n"));
@@ -1539,7 +1556,11 @@ fn dp_preserves_parallel_chain_join_after_fanout() {
         let q = format!("PREFIX : <urn:> SELECT ?u WHERE {{ {body} }}");
         wcoj_tests::MERGED_SCANS.take();
         wcoj_tests::PROJECTED_SCANS.take();
-        assert_eq!(check_cout_plan(&g, &q, false).len(), 2048);
+        // One key can probe :follows, but the resulting driver is too
+        // large to probe :name even though the result fits the allowance.
+        let (bag, probes) = check_cout_plan_and_probes(&g, &q, false);
+        assert_eq!(bag.len(), 2048);
+        assert_eq!(probes[1], 1, "{body}");
         assert_eq!(wcoj_tests::MERGED_SCANS.take(), usize::from(direct));
         assert_eq!(wcoj_tests::PROJECTED_SCANS.take(), usize::from(pso));
     }
