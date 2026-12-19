@@ -506,7 +506,10 @@ pub(super) fn plan_bgp_dp(
     let mut probe_cost = single_key.then(|| bind_probe_cost(graph));
     let mut pricing = None;
     let star = var_pats.iter().any(|m| m.count_ones() as usize == n);
-    if let (true, Some(vars)) = (single_key && budget::active(), plain_select) {
+    let interruptible = single_key && budget::active();
+    #[cfg(feature = "parallel")]
+    let parallel_scan = interruptible && prepared.iter().any(|p| p.est >= PAR_THRESHOLD);
+    if let (true, Some(vars)) = (interruptible, plain_select) {
         // A subtree is unique on its boundary key if every leaf is unique
         // on all its join keys. With at most one exception, each split has
         // a functional side, even when successive joins use different keys.
@@ -523,14 +526,22 @@ pub(super) fn plan_bgp_dp(
         if may_multiply && var_idx.keys().any(|v| !vars.contains(v)) {
             // Keep the generic planner's projection before a product.
             probe_cost = None;
-        } else if !may_multiply
-            && star
-            && prepared
+        } else if !may_multiply && star {
+            let key_only = prepared
                 .iter()
-                .any(|p| p.pos_vars.iter().flatten().count() == 1)
-        {
-            // Only a star has the same key at every split.
-            pricing = probe_cost;
+                .filter(|p| p.pos_vars.iter().flatten().count() == 1);
+            let seed = key_only.clone().map(|p| p.est).min();
+            // Count the seed itself as a scan. If it cannot probe another
+            // key-only range, keep Cout so those ranges can merge directly
+            // and the generic executor can project large leaves in parallel.
+            #[cfg(feature = "parallel")]
+            if let (true, Some(rows), Some(cost)) = (parallel_scan, seed, probe_cost) {
+                let mut scans = key_only.filter(|p| !p.prefer_bind_at_cost(rows, cost));
+                if scans.nth(1).is_some() {
+                    probe_cost = None;
+                }
+            }
+            pricing = seed.and(probe_cost);
         }
     }
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
@@ -540,8 +551,7 @@ pub(super) fn plan_bgp_dp(
     // two scans, keep parallelism for large ranges anywhere in the plan.
     #[cfg(feature = "parallel")]
     if !star
-        && budget::active()
-        && prepared.iter().any(|p| p.est >= PAR_THRESHOLD)
+        && parallel_scan
         && probe_cost.is_some_and(|cost| has_unprobeable_pair(&tree, prepared, cost))
     {
         probe_cost = None;

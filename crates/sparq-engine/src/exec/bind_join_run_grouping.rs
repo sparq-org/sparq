@@ -1694,6 +1694,65 @@ fn dp_drives_a_wide_star_from_the_selective_key() {
     }
 }
 
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_large_star_preserves_the_ordered_key_intersection() {
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :rare true .\n");
+    for i in 0..PAR_THRESHOLD {
+        let kind = if i % 2 == 0 { "even" } else { "odd" };
+        ttl.push_str(&format!(":s{i} :kind :{kind} ; :value {i} .\n"));
+        if i % 16 == 0 {
+            ttl.push_str(&format!(":s{i} :active true .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let deadline = crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let capped = crate::QueryBudget {
+        max_rows: Some(g.len()),
+        ..deadline.clone()
+    };
+    // Cout joins the two key-only ranges first. Repricing can instead
+    // pair :active with :value, which cannot merge in that order.
+    for (kind, filter, rows) in [
+        ("odd", "active", 0),
+        ("even", "active", PAR_THRESHOLD.div_ceil(16)),
+        ("even", "rare", 1),
+    ] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?s ?v WHERE {{ ?s :kind :{kind} ; :{filter} true ; :value ?v }}"
+        );
+        let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
+        assert_eq!(expected.len(), rows);
+        let cout = DP_PLAN.take().expect("generic plan");
+        DP_JOINS.take();
+        wcoj_tests::MERGED_SCANS.take();
+        wcoj_tests::PROJECTED_SCANS.take();
+        take_observed();
+        let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
+        assert_eq!(got, expected);
+        if filter == "rare" {
+            assert_eq!(DP_JOINS.take(), (2, 0));
+            assert_eq!(take_observed().1, 2);
+        } else {
+            assert_eq!(DP_PLAN.take(), Some(cout));
+            assert_eq!(DP_JOINS.take(), (0, 2));
+            assert_eq!(wcoj_tests::MERGED_SCANS.take(), 1);
+            assert_eq!(
+                wcoj_tests::PROJECTED_SCANS.take(),
+                usize::from(BUILT.contains(&Perm::Pso))
+            );
+        }
+    }
+}
+
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 #[test]
 fn dp_interruptible_star_merges_disjoint_ordered_ranges_directly() {

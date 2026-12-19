@@ -1293,7 +1293,11 @@ SPARQL Update `USING` identity behavior.
   and index lookups. This requires a common key, a pattern whose only
   variable is that key, and no pending updates. At most one arm may lack
   evidence of uniqueness on the key. The planner treats distinct subject
-  counts as evidence only if the store has the PSO index.
+  counts as evidence only if the store has the PSO index. In parallel
+  builds, a star with a leaf large enough for a parallel scan keeps
+  `Cout` and the generic executor if the smallest key-only range would
+  need to scan another key-only range. This preserves ordered merges
+  of those ranges when the original plan joins them first.
   Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
