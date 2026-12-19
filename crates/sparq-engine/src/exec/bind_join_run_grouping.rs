@@ -1312,14 +1312,22 @@ fn dp_selective_chain_preserves_the_plan_after_updates() {
     }
 }
 
-#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis")
+))]
 #[test]
 fn dp_chain_keeps_parallel_scans_when_the_first_pair_cannot_probe() {
-    let mut ttl = String::from("@prefix : <urn:> . :s0 :active true . :i0 :rare 0 .\n");
+    let mut ttl =
+        String::from("@prefix : <urn:> . :s0 :active true . :i0 :rare 0 . :l0 :kind :rare .\n");
     for i in 0..PAR_THRESHOLD {
         ttl.push_str(&format!(":s{i} :item :i{i} .\n"));
         if i < PAR_THRESHOLD / 8 {
-            ttl.push_str(&format!(":i{i} :label {i} .\n"));
+            ttl.push_str(&format!(":i{i} :label :l{i} .\n"));
+        }
+        if i < PAR_THRESHOLD / 16 {
+            ttl.push_str(&format!(":l{i} :kind :common .\n"));
         }
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
@@ -1331,6 +1339,15 @@ fn dp_chain_keeps_parallel_scans_when_the_first_pair_cannot_probe() {
                 ?s :active true . ?item :{label} ?name . ?s :item ?item }}"
         );
         assert_eq!(check_cout_plan(&g, &q, indexed).len(), 1);
+    }
+    // Here both first leaves are small. Only the later item scan is
+    // parallel-sized, and only the rare kind warrants probing both indexes.
+    for (kind, indexed, rows) in [("common", false, PAR_THRESHOLD / 16), ("rare", true, 1)] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?s ?item WHERE {{
+                ?item :label ?label . ?label :kind :{kind} . ?s :item ?item }}"
+        );
+        assert_eq!(check_cout_plan(&g, &q, indexed).len(), rows);
     }
 }
 

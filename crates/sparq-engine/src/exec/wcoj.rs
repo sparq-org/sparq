@@ -725,7 +725,14 @@ pub(super) fn hash_join_with_parallelism(
                     .rows
                     .par_iter()
                     .try_fold(Vec::new, |mut acc, prow| {
-                        limits.worker_check(acc.len())?;
+                        // Stop growing a capped fold, but keep its rows so the
+                        // combined check below can apply row-before-byte priority.
+                        use crate::BudgetExceeded::{Bytes, Rows};
+                        match limits.worker_check(acc.len()) {
+                            Err(Rows | Bytes) => return Ok(acc),
+                            Err(interrupt) => return Err(interrupt),
+                            Ok(()) => {}
+                        }
                         sjoin::probe_emit(
                             prow,
                             &keys,
@@ -993,6 +1000,41 @@ mod indexed_probe_tests {
         pub(super) static INDEXED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INDEXED_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static BUILD_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn repeated_key(n: usize) -> Bindings {
+        Bindings::unsorted(
+            vec![Variable::new("k").unwrap()],
+            vec![Row::from_slice(&[1]); n],
+        )
+    }
+
+    #[test]
+    fn parallel_hash_probe_checks_limits_on_combined_rows() {
+        use crate::{BudgetExceeded, QueryFailure};
+
+        let build = repeated_key(1);
+        let probe = repeated_key(PAR_THRESHOLD);
+        // Even a single worker splits the probe into folds. A fold can
+        // reach the byte cap first while the combined rows exceed both caps.
+        pool(1).install(|| {
+            for (max_rows, cells, cause) in [
+                (96, 64, BudgetExceeded::Rows),
+                (PAR_THRESHOLD, 64, BudgetExceeded::Bytes),
+                (64, PAR_THRESHOLD, BudgetExceeded::Rows),
+            ] {
+                let limits = QueryBudget {
+                    max_rows: Some(max_rows),
+                    max_bytes: Some(cells * budget::BYTES_PER_ID),
+                    ..Default::default()
+                };
+                budget::with_budget(&limits, || {
+                    let joined = hash_join_ref(&build, &probe);
+                    assert_eq!(budget::failure(), Some(QueryFailure::Budget(cause)));
+                    assert!(joined.rows.len() > 64 && joined.rows.len() < PAR_THRESHOLD);
+                });
+            }
+        });
     }
 
     #[test]
@@ -1271,14 +1313,8 @@ mod indexed_probe_tests {
     fn cancelled_probe_reports_cancellation_even_after_flag_clears() {
         let flag = Arc::new(AtomicBool::new(true));
         let limits = QueryBudget::cancelled_by(flag.clone());
-        let input = |n| {
-            Bindings::unsorted(
-                vec![Variable::new("k").unwrap()],
-                vec![Row::from_slice(&[1]); n],
-            )
-        };
-        let build = input(4);
-        let probe = input(PAR_THRESHOLD);
+        let build = repeated_key(4);
+        let probe = repeated_key(PAR_THRESHOLD);
         pool(2).install(|| {
             budget::with_budget(&limits, || {
                 INDEXED_PROBES.set(0);

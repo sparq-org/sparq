@@ -1311,8 +1311,9 @@ SPARQL Update `USING` identity behavior.
   the optional `semijoin-bitmap` prefilter. Under a deadline or cancellation
   flag, the executor accounts for block decoding when choosing between
   compressed lookups and an ordered scan. In parallel builds, an interruptible
-  non-star plan keeps the generic executor if joining two leaves would require
-  a full parallel-sized scan instead of a probe. Matching orders allow a merge
+  non-star plan keeps the generic executor if an initial join needs to scan
+  both inputs and any leaf is large enough for a parallel scan. This includes
+  leaves joined later in the plan. Matching orders allow a merge
   join. Other connected inputs use a hash join. Each subtree evaluates
   its own leaves, with no lookups into pending subtrees.
 
