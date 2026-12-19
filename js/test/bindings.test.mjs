@@ -155,6 +155,38 @@ test('cursor lookups use the term directly and iteration reuses each variable an
   }
 });
 
+test('cursor entry iteration reuses the ordered pairs of empty and singleton rows', (t) => {
+  for (const names of [[], ['x'], ['0'], ['length'], ['__proto__'], ['constructor'], ['2', '1'], ['x', 'length', 'y']]) {
+    const input = Object.fromEntries(names.map(name => [name, { type: 'uri', value: 'urn:' + name }]));
+    const entries = Object.entries(input).map(([name, term]) => [DF.variable(name), termFromSparqlJson(term)]);
+    const ref = new Bindings(entries);
+    const compact = Object.fromEntries(entries.map(([v, term]) => [v.value, term.value]));
+    Object.setPrototypeOf(compact, { inherited: 'urn:ignored' });
+    for (const row of [bindingsFromRow({ ...input }), asBinding(compactRow(compact, entries.length))]) {
+      const copies = t.mock.method(Object, 'values');
+      const pending = row.entries();
+      const pairs = [...row];
+      copies.mock.restore();
+      if (names.length <= 1) assert.equal(copies.mock.callCount(), 0, 'avoid copying the entry list');
+      const keys = [...row.keys()];
+      assert.deepEqual(pairs, [...ref]);
+      assert.deepEqual(keys, [...ref.keys()]);
+      for (const [i, pair] of pairs.entries()) {
+        const name = entries[i][0].value;
+        assert.equal(keys[i], pair[0]);
+        assert.equal(row.get(name), pair[1]);
+        pair[0] = DF.variable('edited');
+        pair[1] = DF.literal(name);
+        assert.equal(pending.next().value, pair);
+        assert.equal(row.get(name), pair[1], 'the original name still selects this pair');
+        assert.equal(row.get('edited'), undefined);
+      }
+      assert.ok(pending.next().done);
+      assert.deepEqual([...row.values()], pairs.map(([, term]) => term));
+    }
+  }
+});
+
 test('cursor values visit terms on demand and preserve identity across pairing', (t) => {
   const uri = value => ({ type: 'uri', value });
   for (const [row, expected] of [

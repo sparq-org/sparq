@@ -23,7 +23,7 @@ function resolvedTerm(terms: Record<string, CursorTerm>, name: string): RDF.Term
 /** The cursor owns these freshly parsed objects. Their own keys already
  * give us unique names in the same order as the general constructor. */
 class QueryRow {
-  #entries?: Record<string, Entry>;
+  #entries?: Entry[] | Record<string, Entry>;
   #resolved?: Record<string, CursorTerm>;
 
   constructor(
@@ -45,7 +45,10 @@ class QueryRow {
 
   get(name: string): RDF.Term | undefined {
     if (!this.has(name)) return undefined;
-    return this.#entries ? this.#entries[name]![1] : this.term(name);
+    const pairs = this.#entries;
+    if (!pairs) return this.term(name);
+    // The original name still selects the pair if its variable was edited.
+    return Array.isArray(pairs) ? pairs[0]![1] : pairs[name]![1];
   }
 
   // A suspended values iterator holds this cache even if entries are later
@@ -73,18 +76,35 @@ class QueryRow {
     return this.#entries ? undefined : this.terms;
   }
 
+  #pair(name: string): Entry {
+    return [new Variable(name), this.term(name, false)];
+  }
+
+  #narrowEntries(): Entry[] {
+    // With at most one binding, has() already identifies its position.
+    for (const name in this.terms) {
+      if (this.has(name)) return [this.#pair(name)];
+    }
+    return [];
+  }
+
   values(): IterableIterator<Entry> {
     // Create stable variable/term pairs only when the caller needs variable keys.
     // A private cache keeps structural equality independent of iteration history.
     if (!this.#entries) {
-      const pairs: Record<string, CursorTerm | Entry> = { ...this.terms };
-      for (const name in pairs) {
-        if (Object.hasOwn(pairs, name)) pairs[name] = [new Variable(name), this.term(name, false)];
+      if (this.size <= 1) {
+        this.#entries = this.#narrowEntries();
+      } else {
+        // Wider rows need the name index for get().
+        const pairs: Record<string, CursorTerm | Entry> = { ...this.terms };
+        for (const name in pairs) {
+          if (Object.hasOwn(pairs, name)) pairs[name] = this.#pair(name);
+        }
+        this.#entries = pairs as Record<string, Entry>;
       }
-      this.#entries = pairs as Record<string, Entry>;
       this.#resolved = undefined;
     }
-    return Object.values(this.#entries).values();
+    return (Array.isArray(this.#entries) ? this.#entries : Object.values(this.#entries)).values();
   }
 
   [Symbol.iterator](): Iterator<Entry> {
