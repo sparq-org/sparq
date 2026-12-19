@@ -1897,7 +1897,9 @@ impl<'a> PathPlan<'a> {
             _ => return None,
         };
         let chain = Composition::detect(rule)?;
-        if !chain.predicates.contains(&chain.output)
+        // With fixed edges first, the scheduler can scan them without
+        // indexing them unless a later round actually needs that index.
+        if chain.predicates[0] != chain.output
             || !parsed.backward_rules.is_empty()
             || !bounded::JoinWork::forward(run).is_unbounded()
             || parsed.rules.iter().any(|r| {
@@ -1934,12 +1936,12 @@ impl<'a> PathPlan<'a> {
         } else {
             None
         };
-        parsed
+        // Without an asserted path or a seed to copy, no edge can fire.
+        let has_start = parsed
             .facts
             .iter()
-            .flatten()
-            .all(is_atomic)
-            .then_some(Self { chain, seed })
+            .any(|[_, p, _]| p == chain.output || seed.is_some_and(|(input, _)| input == p));
+        (has_start && parsed.facts.iter().flatten().all(is_atomic)).then_some(Self { chain, seed })
     }
 }
 
@@ -1952,14 +1954,9 @@ fn borrowed_paths<'a>(
     run: &Truncation,
 ) -> Result<FactSet<[&'a Term; 3]>, String> {
     let PathPlan { chain, seed } = plan;
-    let pred = chain.output;
-    let [first, second] = chain.predicates;
-    let [left, right] = if chain.reversed {
-        [second, first]
-    } else {
-        [first, second]
-    };
-    let transitive = left == right;
+    let [pred, edge] = chain.predicates;
+    let transitive = pred == edge;
+    let forward = transitive || !chain.reversed;
     let mut all = FactSet::default();
     let mut incoming = HashMap::new();
     let mut outgoing = HashMap::new();
@@ -1972,21 +1969,17 @@ fn borrowed_paths<'a>(
         if !all.insert(HashedFact::projected(triple)) {
             continue;
         }
-        // Index a side if the opposite side seeds the first round
-        // (first premise) or later rounds (the output predicate).
-        if p == left && (chain.reversed || right == pred) {
-            Matches::record(&mut incoming, o, s);
-        }
-        if !transitive {
-            if p == right && (!chain.reversed || left == pred) {
+        if p == edge {
+            if transitive || chain.reversed {
+                Matches::record(&mut incoming, o, s);
+            } else {
                 Matches::record(&mut outgoing, s, o);
             }
-            if p == first {
-                initial.push(triple);
-            }
-            if seed.is_some_and(|(input, _)| input == p) {
-                copies.push([s, pred, o]);
-            }
+        } else if p == pred {
+            initial.push(triple);
+        }
+        if seed.is_some_and(|(input, _)| input == p) {
+            copies.push([s, pred, o]);
         }
     }
     if transitive {
@@ -2002,13 +1995,8 @@ fn borrowed_paths<'a>(
         allowance.round(all.len(), run)?;
         let mut next = RoundDelta::default();
         let naive = delta.len() == 0;
-        // The first round scans the first atom. Later rounds seed only
-        // the growing side. Transitivity extends through original edges.
-        let (forward, backward) = if naive {
-            (transitive || !chain.reversed, transitive || chain.reversed)
-        } else {
-            (left == pred, left != pred)
-        };
+        // Transitivity visits incoming paths only for original generators.
+        let backward = if transitive { naive } else { chain.reversed };
         // A seed rule reads only assertions. Emit in rule order but
         // never let these paths extend until the next round.
         let mut copy_seeds = |all: &mut FactSet<_>, next: &mut RoundDelta<_>| {
@@ -2038,10 +2026,8 @@ fn borrowed_paths<'a>(
         if naive {
             copy_seeds(&mut all, &mut next);
             initial = Vec::new();
-            if left == pred {
+            if transitive {
                 incoming = HashMap::new();
-            } else {
-                outgoing = HashMap::new();
             }
         }
         if next.len() == 0 {
@@ -12929,7 +12915,7 @@ mod tests {
             ] {
                 let mut src = format!("@prefix : <urn:> . {facts} {rule}");
                 for i in 0..16 {
-                    check_paths(&src, ClosureLimits::default(), true);
+                    check_paths(&src, ClosureLimits::default(), !facts.is_empty());
                     src.push_str(&format!(" :s :tag :n{i}, :n{i} ."));
                 }
             }
@@ -13007,6 +12993,20 @@ mod tests {
     const START_RULE: &str = "{ ?s :start ?o } => { ?s :p ?o } .";
 
     #[test]
+    fn borrowed_chains_decline_fixed_edges_first_or_missing_starts() {
+        let edges = "@prefix : <urn:> . :b :q :a . :c :q :a .";
+        let fixed_first = "{ ?y :q ?z . ?x :p ?y } => { ?x :p ?z } .";
+        for doc in [
+            format!("{edges} {fixed_first} :i :p :c, :a ."),
+            format!("{edges} {fixed_first}"),
+            format!("{edges} {CHAIN_RULE}"),
+            format!("{edges} {START_RULE} {CHAIN_RULE} :p :other :start ."),
+        ] {
+            check_paths(&doc, ClosureLimits::default(), false);
+        }
+    }
+
+    #[test]
     fn borrowed_chains_preserve_firing_order_in_both_directions() {
         // Fill the global set just before the last duplicate arrives.
         // The new conclusion can be inline or in a multi-row delta.
@@ -13024,13 +13024,13 @@ mod tests {
         }
 
         let mut random = rng(265);
-        for (left, right) in [("?x :p ?y", "?y :q ?z"), ("?x :q ?y", "?y :p ?z")] {
-            for (a, b) in [(left, right), (right, left)] {
+        for (path, edge) in [("?x :p ?y", "?y :q ?z"), ("?y :p ?z", "?x :q ?y")] {
+            for (a, b, borrowed) in [(path, edge, true), (edge, path, false)] {
                 let chain = format!("{{ {a} . {b} }} => {{ ?x :p ?z }} .");
                 for i in 0..48 {
                     let mut src = String::from("@prefix : <urn:> . _:x :start :b . :b :q 7 .");
                     let seed = match i % 3 {
-                        0 => String::new(),
+                        0 => ":a :p :b .".to_owned(),
                         1 => START_RULE.to_owned(),
                         _ => START_RULE.replace(":start", ":q"),
                     };
@@ -13046,7 +13046,7 @@ mod tests {
                         let (s, o) = (random(8), random(8));
                         src.push_str(&format!(" :n{s} :{p} :n{o}, :n{o} ."));
                     }
-                    check_paths(&src, ClosureLimits::default(), true);
+                    check_paths(&src, ClosureLimits::default(), borrowed);
                 }
             }
         }
@@ -13084,7 +13084,7 @@ mod tests {
 
     #[test]
     fn borrowed_chains_require_fixed_edges_and_simple_seed_copies() {
-        let facts = "@prefix : <urn:> . :a :start :b . :b :q :c . :c :q :d .";
+        let facts = "@prefix : <urn:> . :a :start :b . :b :q :c . :c :q :d . :s :p :b .";
         let src = format!("{facts} {CHAIN_RULE}");
         check_paths(&src, ClosureLimits::default(), true);
         check_paths(
