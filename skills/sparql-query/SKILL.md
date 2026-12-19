@@ -1298,19 +1298,17 @@ SPARQL Update `USING` identity behavior.
   scan keeps `Cout` and the generic executor unless the smallest key-only
   range has at least one other parallel-sized leaf to probe and probing
   each such leaf costs less than scanning it.
-  If the original tree can merge ordered ranges directly, the planner
-  also checks the proposed probe order before executing any joins.
-  Only a parallel-sized star on raw indexes with fixed predicates can
-  replace that plan. It must retain each ordered intersection involving
-  a key-only pattern, start with the smallest key-only range and use
-  economical lookups after the initial pair. Only the last arm may
-  expand the number of rows. The planner prices standalone scans at
-  their range sizes. It counts savings from an independent ordered
-  payload merge only when two key filters intersect first. The estimate
-  is limited by the number of distinct keys those filters exclude from
-  their predicate domains and by the smaller input within the common
-  subject bounds. Binary searches on the borrowed PSO ranges give the
-  latter count without materializing rows.
+  If the original tree can merge ordered ranges directly, only a
+  parallel-sized star on raw indexes with fixed predicates can replace
+  that plan. The smallest key-only range starts the join. At most one
+  other arm can join it before lookups begin, so the planner skips a
+  second enumeration if two or more other arms are cheaper or equally
+  cheap to scan. It also skips repricing when the standalone scans
+  cannot cover the estimated cost of the remaining lookups. Independent
+  ordered merges contribute no savings because they can skip large gaps
+  even when subject ranges overlap. The new plan must retain every ordered
+  intersection involving a key-only pattern. Only the last arm may
+  expand the number of rows.
   Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
