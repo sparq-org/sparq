@@ -74,6 +74,14 @@ class QueryRow {
 
   toMap(cache: boolean): Map<string, RDF.Term> {
     const map = new Map<string, RDF.Term>();
+    const names = this.matchedNames();
+    if (names) {
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i]!;
+        map.set(name, this.term(name, cache));
+      }
+      return map;
+    }
     for (const name in this.terms) {
       if (this.has(name)) map.set(name, this.term(name, cache));
     }
@@ -97,7 +105,9 @@ class QueryRow {
     return [];
   }
 
-  #orderedEntries(columns: CursorColumns): Entry[] {
+  matchedNames(): readonly string[] | undefined {
+    const columns = this.#columns;
+    if (!columns) return undefined;
     if (!columns.order) {
       // Integer keys enumerate before other names, even in a different wire order.
       const names = Object.keys(this.terms);
@@ -105,7 +115,7 @@ class QueryRow {
       for (let i = 0; i < names.length; i++) positions[names[i]!] = i;
       columns.order = { names, positions };
     }
-    return columns.order.names.map(name => this.#pair(name));
+    return columns.order.names;
   }
 
   values(): IterableIterator<Entry> {
@@ -115,7 +125,7 @@ class QueryRow {
       if (this.size <= 1) {
         this.#entries = this.#narrowEntries();
       } else if (this.#columns) {
-        this.#entries = this.#orderedEntries(this.#columns);
+        this.#entries = this.matchedNames()!.map(name => this.#pair(name));
       } else {
         // Individually decoded rows need their own name index.
         const pairs: Record<string, CursorTerm | Entry> = { ...this.terms };
@@ -232,6 +242,11 @@ export class Bindings implements RDF.Bindings {
     if (row instanceof QueryRow && row.unpairedTerms) {
       if (!row.size) return;
       const terms = row.snapshot();
+      const names = row.matchedNames();
+      if (names) {
+        for (let i = 0; i < names.length; i++) yield resolvedTerm(terms, names[i]!);
+        return;
+      }
       for (const name in terms) if (Object.hasOwn(terms, name)) yield resolvedTerm(terms, name);
     } else {
       for (const [, term] of row.values()) yield term;

@@ -191,7 +191,7 @@ test('cursor entry iteration reuses the ordered pairs of empty and singleton row
   }
 });
 
-test('matched cursor rows share column positions and keep their entries independent', (t) => {
+function* matchedCursorRows() {
   for (const names of [['s'], ['x', 'y'], ['s', 'p', 'o'], ['length', '10', '2', 'x.y']]) {
     // Preserve the wire order here. Integer names enumerate first in parsed JSON.
     const count = 130;
@@ -205,23 +205,37 @@ test('matched cursor rows share column positions and keep their entries independ
     const decoded = rdfRowsParser(compactRow).push(doc).map(asBinding);
     const expected = JSON.parse(doc).results.bindings;
     assert.equal(decoded.length, expected.length);
-    // The first two rows establish the pattern. Read a term before pairing the next row.
-    const grouped = decoded.slice(2, count);
-    const first = grouped[0].get(names[0]);
-    const copies = t.mock.method(Object, 'values');
-    const keys = t.mock.method(Object, 'keys');
-    const checks = t.mock.method(Object, 'hasOwn');
-    for (const row of grouped) {
-      row.entries();
-      row.entries();
-      row.get(names[0]);
-    }
+    // The first two rows establish the pattern.
+    yield { names, decoded, expected, grouped: decoded.slice(2, count) };
+  }
+}
+
+function checkColumnReuse(t, read) {
+  const keys = t.mock.method(Object, 'keys');
+  const checks = t.mock.method(Object, 'hasOwn');
+  try {
+    read();
+  } finally {
     checks.mock.restore();
     keys.mock.restore();
+  }
+  assert.equal(checks.mock.callCount(), 0, 'reuse the verified names');
+  assert.ok(keys.mock.callCount() <= 1, 'discover enumeration order once for the group');
+}
+
+test('matched cursor rows share column positions and keep their entries independent', (t) => {
+  for (const { names, decoded, expected, grouped } of matchedCursorRows()) {
+    const first = grouped[0].get(names[0]);
+    const copies = t.mock.method(Object, 'values');
+    checkColumnReuse(t, () => {
+      for (const row of grouped) {
+        row.entries();
+        row.entries();
+        row.get(names[0]);
+      }
+    });
     copies.mock.restore();
-    assert.equal(checks.mock.callCount(), 0, 'reuse the verified names');
     assert.equal(copies.mock.callCount(), 0, 'iterate the ordered pairs directly');
-    assert.ok(keys.mock.callCount() <= 1, 'discover enumeration order once for the group');
     assert.equal(grouped[0].get(names[0]), first);
     assert.equal(grouped[0].get('constructor'), undefined);
 
@@ -229,6 +243,33 @@ test('matched cursor rows share column positions and keep their entries independ
       const ref = new Bindings(Object.entries(expected[i]).map(([name, term]) =>
         [DF.variable(name), termFromSparqlJson(term)]));
       checkEntryReads(row, ref);
+    }
+  }
+});
+
+test('matched cursor values and maps reuse the projection before pairing', (t) => {
+  for (const { decoded, expected, grouped } of matchedCursorRows()) {
+    const initial = new Map();
+    checkColumnReuse(t, () => {
+      for (const [i, row] of grouped.entries()) {
+        initial.set(row, i % 2 ? [...row.toMap().values()] : [...row.values()]);
+      }
+    });
+    for (const [i, row] of decoded.entries()) {
+      const ref = Object.entries(expected[i]).map(([name, term]) => [name, termFromSparqlJson(term)]);
+      const map = row.toMap();
+      assert.deepEqual([...map], ref);
+      const original = [...map.values()];
+      if (initial.has(row)) assert.deepEqual(initial.get(row), original);
+      const values = row.values();
+      assert.equal(values.next().value, original[0]);
+      const pairs = [...row];
+      for (const [j, pair] of pairs.entries()) {
+        assert.equal(pair[1], original[j]);
+        pair[1] = DF.literal('edited');
+      }
+      assert.deepEqual([...values], original.slice(1), 'the suspended reader keeps its snapshot');
+      assert.deepEqual([...row.values()], pairs.map(([, term]) => term));
     }
   }
 });
