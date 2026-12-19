@@ -519,7 +519,7 @@ impl<'a> DeltaSeeds<'a> {
         };
         // Avoid building a table for a short delta or a few probes. Count
         // actual seed scans, since a rule can decline before either probe.
-        if !allow_index || self.rows.len() < 8 || self.scans.get() < 4 {
+        if !allow_index || self.rows.len() < 32 || self.scans.get() < 4 {
             self.scans.set(self.scans.get() + 1);
             return self.rows.iter().all(|row| {
                 #[cfg(test)]
@@ -13866,8 +13866,28 @@ mod tests {
     }
 
     #[test]
+    fn delta_seeds_scan_narrow_recursive_rounds() {
+        // Each rule adds one row per round, all with different predicates.
+        for (width, indexed) in [(8, false), (31, false), (32, true)] {
+            let mut src =
+                String::from("@prefix : <urn:> . :a :child :b . :b :child :c . :c :child :d .");
+            for i in 0..width {
+                src.push_str(&format!(
+                    " :s :p{i} :a . {{ ?x :p{i} ?y . ?y :child ?z }} => {{ ?x :p{i} ?z }} ."
+                ));
+            }
+            let start = DELTA_LOOKUPS.get();
+            let (dict, facts) = closure(&src);
+            assert_eq!(DELTA_LOOKUPS.get() > start, indexed, "width {width}");
+            for i in 0..width {
+                assert!(has(&dict, &facts, "urn:s", &format!("urn:p{i}"), "urn:d"));
+            }
+        }
+    }
+
+    #[test]
     fn delta_seeds_index_preserves_firing_order_and_proofs() {
-        for n in [1, 2, 4, 13] {
+        for n in [1, 2, 4, 13, 16, 19] {
             for tail in [
                 "?x :p ?y . ?y :q ?z",
                 "?y :q ?z . ?x :p ?y",
@@ -13891,7 +13911,7 @@ mod tests {
                 src.push_str(&format!(" {{ {tail} }} => {{ ?x :out ?z }} ."));
                 let start = DELTA_LOOKUPS.get();
                 compare_join_with_metered(&src);
-                assert_eq!(DELTA_LOOKUPS.get() > start, 2 * n >= 8, "{src}");
+                assert_eq!(DELTA_LOOKUPS.get() > start, 2 * n >= 32, "{src}");
             }
         }
     }
