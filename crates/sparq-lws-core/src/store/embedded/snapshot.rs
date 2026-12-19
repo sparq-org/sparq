@@ -1,0 +1,219 @@
+//! Native data-directory snapshots. The graph actor is the serialization point
+//! for publishing a new image and the pins that protect its immutable bytes.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::super::{sha_hex, Lifecycle};
+use super::{engine_err, graph_blob_keys, refuse_frozen, EmbeddedSparqClient, Graph, SparqError};
+
+#[derive(Debug)]
+pub(in crate::store) struct Snapshots {
+    data: PathBuf,
+    pins: RwLock<HashSet<String>>,
+}
+
+impl EmbeddedSparqClient {
+    /// Open the native `index/` and load all retained snapshot pins under its
+    /// writer lock. Call after validating the data directory's format marker.
+    pub fn open_data_dir(data: &Path) -> io::Result<Self> {
+        let graph = Graph::open_or_create(&data.join("index"), &Graph::new())?;
+        let snapshots = Snapshots::load(data)?;
+        Self::with_lifecycle(
+            graph,
+            Lifecycle {
+                snapshots: Some(snapshots),
+                ..Lifecycle::default()
+            },
+        )
+        .map_err(io::Error::other)
+    }
+
+    /// Compact and publish a snapshot of a store opened by [Self::open_data_dir].
+    /// Returns the decimal timestamp naming the retained snapshot directory.
+    pub async fn snapshot(&self) -> Result<String, SparqError> {
+        let lifecycle = self.lifecycle.clone();
+        self.actor
+            .call_barrier(move |graph| {
+                refuse_frozen(graph)?;
+                let snapshots = lifecycle.snapshots.as_ref().ok_or_else(|| {
+                    SparqError::Backend("snapshot requires a native data directory".into())
+                })?;
+                graph.compact().map_err(|e| engine_err("compact", e))?;
+                let keys = graph_blob_keys(graph)?;
+                snapshots
+                    .publish(keys)
+                    .map_err(|e| engine_err("snapshot", e.to_string()))
+            })
+            .await
+    }
+
+    /// Read a retained image without replaying logs into the snapshot directory.
+    /// The offline caller must hold the live index lock, validate its format and
+    /// check the returned keys against its blob backend before restoring the graph.
+    pub fn open_snapshot(data: &Path, id: &str) -> io::Result<(Graph, HashSet<String>)> {
+        if !timestamp(id) {
+            return Err(invalid("expected a decimal snapshot timestamp"));
+        }
+        let root = data.join("snapshots");
+        check_dir(&root)?;
+        let dir = root.join(id);
+        check_dir(&dir)?;
+        if fs::read(dir.join("format.json"))? != fs::read(data.join("format.json"))? {
+            return Err(invalid(
+                "snapshot format.json differs from the data directory",
+            ));
+        }
+        let keys = read_keys(&dir)?;
+        check_dir(&dir.join("index"))?;
+        let graph = Graph::open_read_only(&dir.join("index"))?;
+        if graph_blob_keys(&graph).map_err(io::Error::other)? != keys {
+            return Err(invalid("snapshot blob keys do not match its index"));
+        }
+        Ok((graph, keys))
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn timestamp(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn check_dir(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(invalid("expected a snapshot directory"));
+    }
+    Ok(())
+}
+
+fn read_keys(dir: &Path) -> io::Result<HashSet<String>> {
+    let manifest = fs::read_to_string(dir.join("blob-keys.txt"))?;
+    // Detect even a clean truncation between lines without opening every
+    // historical index on each boot.
+    if sha_hex(&manifest) != fs::read_to_string(dir.join("blob-keys.sha256"))? {
+        return Err(invalid("snapshot blob key checksum mismatch"));
+    }
+    Ok(manifest.lines().map(str::to_owned).collect())
+}
+
+impl Snapshots {
+    fn load(data: &Path) -> io::Result<Self> {
+        let root = data.join("snapshots");
+        let mut pins = HashSet::new();
+        match check_dir(&root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(()) => {
+                for entry in fs::read_dir(root)? {
+                    let entry = entry?;
+                    // Only a rename to a timestamp commits a snapshot. Ignore staging.
+                    if entry.file_name().to_str().is_some_and(timestamp) {
+                        check_dir(&entry.path())?;
+                        pins.extend(read_keys(&entry.path())?);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            data: data.to_owned(),
+            pins: RwLock::new(pins),
+        })
+    }
+
+    pub(in crate::store) fn contains(&self, key: &str) -> bool {
+        self.pins.read().expect("snapshot pins").contains(key)
+    }
+
+    pub(super) fn include_pins(&self, keys: &mut HashSet<String>) {
+        keys.extend(self.pins.read().expect("snapshot pins").iter().cloned());
+    }
+
+    fn publish(&self, keys: HashSet<String>) -> io::Result<String> {
+        let root = self.data.join("snapshots");
+        match fs::create_dir(&root) {
+            Ok(()) => File::open(&self.data)?.sync_all()?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => check_dir(&root)?,
+            Err(e) => return Err(e),
+        }
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos()
+            .to_string();
+        let target = root.join(&id);
+        if target.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "snapshot already exists",
+            ));
+        }
+        let stage = root.join(format!(".pending-{id}"));
+        fs::create_dir(&stage)?;
+        let result = (|| {
+            // The compacted tree includes mutable journals. A hard link would
+            // allow later commits to change the retained image.
+            check_dir(&self.data.join("index"))?;
+            copy_index(&self.data.join("index"), &stage.join("index"))?;
+            write_synced(
+                &stage.join("format.json"),
+                &fs::read(self.data.join("format.json"))?,
+            )?;
+            let mut sorted: Vec<_> = keys.iter().collect();
+            sorted.sort_unstable();
+            let mut manifest = String::new();
+            for key in sorted {
+                if sparq_lws_blob_key::parse(key).is_none() {
+                    return Err(invalid("invalid snapshot blob key"));
+                }
+                manifest.push_str(key);
+                manifest.push('\n');
+            }
+            write_synced(&stage.join("blob-keys.txt"), manifest.as_bytes())?;
+            write_synced(
+                &stage.join("blob-keys.sha256"),
+                sha_hex(&manifest).as_bytes(),
+            )?;
+            File::open(&stage)?.sync_all()?;
+            fs::rename(&stage, target)?;
+            // Pin before the actor processes another detach, even when the
+            // parent sync fails or the HTTP caller has already disconnected.
+            self.pins.write().expect("snapshot pins").extend(keys);
+            File::open(&root)?.sync_all()
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(stage);
+        }
+        result.map(|()| id)
+    }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create_new(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn copy_index(source: &Path, dest: &Path) -> io::Result<()> {
+    fs::create_dir(dest)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let out = dest.join(entry.file_name());
+        if kind.is_dir() {
+            copy_index(&entry.path(), &out)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &out)?;
+            File::open(out)?.sync_all()?;
+        } else {
+            return Err(invalid("unexpected entry in snapshot index"));
+        }
+    }
+    File::open(dest)?.sync_all()
+}

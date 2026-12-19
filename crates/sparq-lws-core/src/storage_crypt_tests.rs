@@ -244,6 +244,35 @@ mod durable {
     }
 
     #[tokio::test]
+    async fn encrypted_snapshot_checks_the_saved_keys_before_restore() {
+        let dir = Directory::new();
+        let cfg = local(&dir, &kek(&dir, "kek", 19), &[]);
+        let iri = "https://pod.example/alice/document";
+        let (index, store) = encrypted_store(&cfg).await;
+        let old = store
+            .write(iri, Bytes::from_static(BODY), "application/octet-stream")
+            .await
+            .unwrap();
+        let id = index.snapshot().await.unwrap();
+        let ciphertext = raw(&dir, &old.blob_key);
+        store
+            .write(iri, Bytes::from_static(b"new"), "text/plain")
+            .await
+            .unwrap();
+        drop((store, index));
+        let wrong = local(&dir, &kek(&dir, "wrong", 2), &[]);
+        assert!(wrong.restore_snapshot(&id).await.is_err());
+        {
+            let (_, store) = encrypted_store(&cfg).await;
+            assert_eq!(store.read(iri).await.unwrap().body, b"new"[..]);
+        }
+        cfg.restore_snapshot(&id).await.unwrap();
+        let (_, store) = encrypted_store(&cfg).await;
+        assert_eq!(raw(&dir, &old.blob_key), ciphertext);
+        assert_eq!(store.read(iri).await.unwrap().body, BODY);
+    }
+
+    #[tokio::test]
     async fn native_http_boot_encrypts_and_restarts_with_plaintext_etags_and_pod_checks() {
         let dir = Directory::new();
         let key_file = kek(&dir, "kek", 19);

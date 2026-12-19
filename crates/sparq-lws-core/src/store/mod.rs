@@ -61,6 +61,8 @@ use oxrdf::NamedNode;
 #[derive(Debug, Default)]
 pub struct Lifecycle {
     held: std::sync::atomic::AtomicBool,
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    snapshots: Option<embedded::Snapshots>,
     /// Last reclaim attempted by the history worker, shared by all handles
     /// to this backend. Only the pending markers need to survive a restart.
     #[cfg(not(target_arch = "wasm32"))]
@@ -70,6 +72,22 @@ pub struct Lifecycle {
 }
 
 impl Lifecycle {
+    /// A retained snapshot keeps the bytes even after the live reclaim completes.
+    async fn reclaim_bytes<B: BlobStore + ?Sized>(
+        &self,
+        blob: &B,
+        key: &str,
+    ) -> Result<(), BlobError> {
+        #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+        if self.snapshots.as_ref().is_some_and(|s| s.contains(key)) {
+            return Ok(());
+        }
+        match blob.delete(key).await {
+            Ok(()) | Err(BlobError::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Take the lease, unless it is held: the guard gives it back when dropped.
     #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> Option<LifecycleGuard> {
@@ -803,22 +821,23 @@ async fn reclaim_append_records<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
     key: &str,
 ) -> ServerResult<()> {
     let dir = append_dir(key);
+    let lifecycle = sparq.lifecycle();
     for name in sparq.list_children(&dir).await.map_err(map_sparq)? {
-        let record = match sparq.get_meta(&name).await {
-            Ok(record) => record,
-            Err(SparqError::NotFound) => continue,
-            Err(e) => return Err(map_sparq(e)),
-        };
-        // Remove bytes first here: the parent is already unreferenced and its
-        // reclaim marker makes the directory unreachable to a put-back.
-        match blob.delete(&record.blob_key).await {
-            Ok(()) | Err(BlobError::NotFound) => {}
-            Err(e) => return Err(ServerError::Storage(e.to_string())),
-        }
-        sparq
+        // Detach first, as for a base body. An actor snapshot before the detach
+        // pins this insert, and one after it cannot name the bytes we remove.
+        let Some(insert) = sparq
             .delete_resource(&name, Some(&dir))
             .await
-            .map_err(map_sparq)?;
+            .map_err(map_sparq)?
+        else {
+            continue;
+        };
+        if let Err(error) = lifecycle.reclaim_bytes(blob, &insert).await {
+            // The directory no longer records this key. Let interrupted
+            // reclaim cleanup retry it independently of the parent.
+            sparq.begin_reclaim(&insert).await.map_err(map_sparq)?;
+            return Err(ServerError::Storage(error.to_string()));
+        }
     }
     sparq
         .delete_meta_if_empty(&dir, None)
@@ -1180,8 +1199,9 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     /// and only a holder, while its own hold's record names them, puts a record back on them; a
     /// hold is taken by committing its record, then checking that the resource still names the
     /// bytes. So once named, no record ever names them again: no hold can then find them current,
-    /// and none is left to put them back. Only then are they deleted, and the name withdrawn; a
-    /// reclaim cut short in between is finished at start ([`Store::finish_reclaims`]). A count of
+    /// and none is left to put them back. Cleanup then deletes the bytes unless a snapshot pins
+    /// them, and withdraws the marker. A reclaim cut short in between is finished at start
+    /// ([`Store::finish_reclaims`]). A count of
     /// the holds taken through this instance may say they are held without asking (never that
     /// they are not).
     async fn reclaim_blob(&self, key: &str) {
@@ -1192,13 +1212,10 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
             Ok((true, has_appends)) => has_appends,
             _ => return,
         };
-        match self.blob.delete(key).await {
-            Ok(()) | Err(BlobError::NotFound) => {
-                if !has_appends || self.reclaim_appends(key).await.is_ok() {
-                    let _ = self.sparq.end_reclaim(key).await;
-                }
-            }
-            Err(_) => {}
+        if self.lifecycle.reclaim_bytes(&*self.blob, key).await.is_ok()
+            && (!has_appends || self.reclaim_appends(key).await.is_ok())
+        {
+            let _ = self.sparq.end_reclaim(key).await;
         }
     }
 
@@ -2062,13 +2079,12 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
 
     async fn finish_reclaims(&self) -> ServerResult<()> {
         for key in self.sparq.reclaiming().await.map_err(map_sparq)? {
-            match self.blob.delete(&key).await {
-                Ok(()) | Err(BlobError::NotFound) => {
-                    self.reclaim_appends(&key).await?;
-                    self.sparq.end_reclaim(&key).await.map_err(map_sparq)?
-                }
-                Err(e) => return Err(ServerError::Storage(format!("{e}"))),
-            }
+            self.lifecycle
+                .reclaim_bytes(&*self.blob, &key)
+                .await
+                .map_err(|e| ServerError::Storage(e.to_string()))?;
+            self.reclaim_appends(&key).await?;
+            self.sparq.end_reclaim(&key).await.map_err(map_sparq)?;
         }
         Ok(())
     }

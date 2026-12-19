@@ -599,8 +599,8 @@ pub trait SparqClient: Send + Sync {
         ))
     }
 
-    /// The set of blob-store keys that ANY index record currently references (the `pss:blobKey`
-    /// pointers across every resource graph).
+    /// All referenced blob keys, including the `pss:blobKey` pointers across every resource
+    /// graph. Native data directories also include keys pinned by retained snapshots.
     ///
     /// This is the authoritative answer to "which bytes are still referenced?", the half of the orphan
     /// sweep that only SPARQ can give: the reconciler enumerates the physically-stored blobs (via
