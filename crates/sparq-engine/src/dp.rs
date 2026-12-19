@@ -15,6 +15,8 @@
 //! It considers **bushy** trees without cross products. Generic plans minimize
 //! the sum of intermediate cardinalities (`Cout`). Indexed plans can also
 //! charge for reading each leaf, since its parent can avoid a full scan.
+//! When all patterns share a variable and the subsets fit the default table
+//! budget, the planner visits the same splits directly in a dense table.
 //!
 //! ## Execution
 //!
@@ -416,6 +418,8 @@ impl QueryGraph {
     /// `F: FnMut` (rather than `&mut dyn FnMut`) so the hot per-emission call inlines
     /// and carries no vtable indirection.
     fn enumerate_csg_cmp_pairs<F: FnMut(u64, u64)>(&self, cap: usize, emit: &mut F) -> bool {
+        #[cfg(test)]
+        tests::PAIR_WALKS.set(tests::PAIR_WALKS.get() + 1);
         let mut count = 0usize;
         for i in (0..self.n).rev() {
             let s1 = 1u64 << i;
@@ -507,7 +511,7 @@ impl QueryGraph {
 }
 
 /// The cheapest split of a subset. Each child is a smaller subset whose entry
-/// is final by the time we process the parent in increasing union-size order.
+/// is final by the time we process the parent.
 struct Entry {
     cost: f64,
     /// Depends only on the subset, so compute it once across all splits.
@@ -518,6 +522,34 @@ struct Entry {
 }
 
 impl Entry {
+    fn leaf(card: f64) -> Self {
+        Self {
+            cost: 0.0,
+            card,
+            left: 0,
+        }
+    }
+
+    fn join(card: f64, left: u64) -> Self {
+        Self {
+            cost: f64::INFINITY,
+            card,
+            left,
+        }
+    }
+
+    fn consider(&mut self, left: u64, inputs: f64) {
+        let cost = inputs + self.card;
+        if cost < self.cost {
+            self.cost = cost;
+            self.left = left;
+        }
+    }
+
+    fn inputs(&self, other: &Entry, probe_cost: Option<usize>) -> f64 {
+        self.input_cost(other, probe_cost) + other.input_cost(self, probe_cost)
+    }
+
     fn input_cost(&self, sibling: &Entry, probe_cost: Option<usize>) -> f64 {
         if let Some(cost) = probe_cost.filter(|_| self.left == 0) {
             // A subtree drives its sibling leaf. Between two leaves this
@@ -532,14 +564,14 @@ impl Entry {
 }
 
 /// Follow the winning splits once, keeping boxed trees out of the DP table.
-fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
-    let left = best.get(&s)?.left;
+fn materialize_tree(s: u64, split: &impl Fn(u64) -> Option<u64>) -> Option<JoinTree> {
+    let left = split(s)?;
     if left == 0 {
         return Some(JoinTree::Leaf(s.trailing_zeros() as usize));
     }
     Some(JoinTree::Join(
-        Box::new(materialize_tree(best, left)?),
-        Box::new(materialize_tree(best, s ^ left)?),
+        Box::new(materialize_tree(left, split)?),
+        Box::new(materialize_tree(s ^ left, split)?),
     ))
 }
 
@@ -564,6 +596,59 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     // `n <= MAX_PATTERNS` (63) after the guard above, so the shift never overflows and
     // the full set is always `(1 << n) - 1` — no `n == 64` special case is reachable.
     let full: u64 = (1u64 << n) - 1;
+    // A shared variable makes every nonempty subset connected. Keep the
+    // dense allocation bounded even when the caller raises the DP budget.
+    if full <= DEFAULT_MAX_SUBGRAPHS as u64 && qg.vars.iter().any(|v| v.pats == full) {
+        if full > max_subgraphs as u64 {
+            return None;
+        }
+        return plan_star(qg, full, max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR));
+    }
+    plan_general(qg, full, max_subgraphs)
+}
+
+/// Visit each star split directly, without collecting or sorting pairs.
+/// Every proper subset has a smaller mask, so its entry is already final.
+fn plan_star(qg: &QueryGraph, full: u64, pair_cap: usize) -> Option<JoinTree> {
+    // Assign each pattern to left, right or neither. Exclude empty
+    // sides, then count each unordered split once.
+    let pairs = (3usize.pow(qg.n as u32) - 1) / 2 - full as usize;
+    if pairs > pair_cap {
+        return None;
+    }
+
+    let mut best = Vec::with_capacity(full as usize + 1);
+    best.push(Entry::leaf(0.0)); // unused empty set
+    for s in 1..=full {
+        let rest = s & (s - 1);
+        if rest == 0 {
+            best.push(Entry::leaf(qg.est[s.trailing_zeros() as usize]));
+            continue;
+        }
+
+        // DPccp puts the lowest bit on the left. For a clique it visits
+        // that singleton first, then its extensions in descending mask
+        // order. Preserve this order because ties keep the first split.
+        let first = s ^ rest;
+        let mut winner = Entry::join(qg.card(s), first);
+        let mut consider = |left: u64| {
+            let a = &best[left as usize];
+            let b = &best[(s ^ left) as usize];
+            winner.consider(left, a.inputs(b, qg.probe_cost));
+        };
+        consider(first);
+        let mut extra = (rest - 1) & rest;
+        while extra != 0 {
+            consider(first | extra);
+            extra = (extra - 1) & rest;
+        }
+        best.push(winner);
+    }
+    materialize_tree(full, &|s| Some(best[s as usize].left))
+}
+
+fn plan_general(qg: &QueryGraph, full: u64, max_subgraphs: usize) -> Option<JoinTree> {
+    let n = qg.n;
     if !qg.is_connected(full) {
         return None;
     }
@@ -589,26 +674,18 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
 
     let mut best: FxHashMap<u64, Entry> = FxHashMap::default();
     for v in 0..n {
-        best.insert(1u64 << v, Entry { cost: 0.0, card: qg.est[v], left: 0 });
+        best.insert(1u64 << v, Entry::leaf(qg.est[v]));
     }
     for (s1, s2) in pairs {
         let s = s1 | s2;
         let inputs = match (best.get(&s1), best.get(&s2)) {
-            (Some(a), Some(b)) => a.input_cost(b, qg.probe_cost) + b.input_cost(a, qg.probe_cost),
+            (Some(a), Some(b)) => a.inputs(b, qg.probe_cost),
             _ => continue,
         };
-        let entry = best.entry(s).or_insert_with(|| Entry {
-            card: qg.card(s),
-            cost: f64::INFINITY,
-            left: s1,
-        });
-        let cost = inputs + entry.card;
-        if cost < entry.cost {
-            entry.cost = cost;
-            entry.left = s1;
-        }
+        let entry = best.entry(s).or_insert_with(|| Entry::join(qg.card(s), s1));
+        entry.consider(s1, inputs);
     }
-    materialize_tree(&best, full)
+    materialize_tree(full, &|s| best.get(&s).map(|entry| entry.left))
 }
 
 #[cfg(test)]
@@ -715,6 +792,53 @@ mod tests {
         let (cost, span) = tree_cost(&g, &tree);
         assert_eq!(span, 0b111, "tree must span all patterns");
         assert_eq!(Some(cost), ref_opt_cost(&g, 3), "DP must match brute-force optimum");
+    }
+
+    thread_local! {
+        pub(super) static PAIR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn stars_skip_pair_collection_and_match_general_join_order() {
+        // Compare child order as well as cost. Ties, including overflow
+        // to infinity, must preserve the first split visited by DPccp.
+        for n in 3..=9 {
+            let full = (1u64 << n) - 1;
+            let budget = full as usize;
+            for est in [
+                vec![1.0; n],
+                vec![f64::MAX; n],
+                (0..n).map(|i| [12.0, 1.0, 60.0, 5.0][i % 4]).collect(),
+                (0..n).map(|i| (i % 3) as f64).collect(),
+            ] {
+                let mut masks = vec![full];
+                let mut ndv = vec![(0..n).map(|i| (i, (i % 3 + 1) as f64)).collect()];
+                // Extra shared variables change the cost, but every
+                // subset is still connected through the common key.
+                if n % 2 == 0 {
+                    masks.push(full ^ 1);
+                    ndv.push((1..n).map(|i| (i, 2.0)).collect());
+                }
+                let mut g = QueryGraph::build(est, masks, ndv);
+                for price in [None, Some(8), Some(48)] {
+                    if let Some(cost) = price {
+                        g.price_probes(cost);
+                    }
+                    let expected = plan_general(&g, full, budget).unwrap();
+                    PAIR_WALKS.set(0);
+                    assert_eq!(plan(&g, budget), Some(expected), "n={n}, price={price:?}");
+                    assert_eq!(PAIR_WALKS.get(), 0, "star collected split pairs");
+                    assert!(plan(&g, budget - 1).is_none());
+                }
+            }
+        }
+
+        // Missing a single adjacency makes some subsets disconnected.
+        let path = qg(&[1.0; 3], &[(0b011, 1.0), (0b110, 1.0)]);
+        let expected = plan_general(&path, 0b111, 6).unwrap();
+        PAIR_WALKS.set(0);
+        assert_eq!(plan(&path, 6), Some(expected));
+        assert_eq!(PAIR_WALKS.get(), 1);
     }
 
     #[test]
@@ -852,6 +976,8 @@ mod tests {
         let completed = g.enumerate_csg_cmp_pairs(usize::MAX, &mut |s1, s2| all.push((s1, s2)));
         assert!(completed, "a generous cap must let the full enumeration complete");
         assert_eq!(all.len(), 301, "6-clique has (3⁶−2⁷+1)/2 = 301 unordered csg/cmp pairs");
+        assert!(plan_star(&g, 0x3f, all.len() - 1).is_none());
+        assert_eq!(plan_star(&g, 0x3f, all.len()), plan_general(&g, 0x3f, 63));
     }
 
     #[test]
