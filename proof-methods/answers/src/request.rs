@@ -24,7 +24,7 @@ pub enum Key {
     /// Legacy true-ASK credential suite.
     Bbs(sparq_zkrdf::bbs::PublicKey),
     /// Dedicated authority for single-witness ASK.
-    BbsAskV2(sparq_zkrdf::bbs::PublicKey),
+    BbsAskV3(sparq_zkrdf::bbs::PublicKey),
     /// Ordered term slots for the authenticated matches suite only.
     BbsMatches(sparq_zkrdf::bbs::PublicKey),
 }
@@ -41,7 +41,7 @@ impl Key {
             Self::Bbs2023(_) => sd::BBS_SUITE,
             Self::Schnorr(_) => "schnorr-poseidon2-merkle-2026",
             Self::Bbs(_) => sparq_zkrdf::declaration().cryptosuite,
-            Self::BbsAskV2(_) => sparq_zkrdf::Profile::AskV2.declaration().cryptosuite,
+            Self::BbsAskV3(_) => sparq_zkrdf::Profile::AskV3.declaration().cryptosuite,
             Self::BbsMatches(_) => sparq_zkrdf::Profile::Matches.declaration().cryptosuite,
         }
     }
@@ -54,7 +54,7 @@ impl Key {
                 sparq_vc::ecdsa::compressed_p256_key(pk).map_err(|_| Rejection::Issuer)?;
                 ([0x80, 0x24], pk)
             }
-            Self::Bbs(pk) | Self::BbsAskV2(pk) | Self::BbsMatches(pk) | Self::Bbs2023(pk) => {
+            Self::Bbs(pk) | Self::BbsAskV3(pk) | Self::BbsMatches(pk) | Self::Bbs2023(pk) => {
                 ([0xeb, 1], &pk.to_bytes())
             } // bls12_381-g2-pub
             Self::Schnorr(pk) => {

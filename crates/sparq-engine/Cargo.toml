@@ -306,8 +306,8 @@ explain-json = []
 # scan, which DROPS a row whose join key is absent before it enters the join. The filter
 # is membership-EXACT (no false positives), so it removes ONLY rows that would fail the
 # downstream join: the RESULT is identical to the feature-off path, just fewer rows
-# scanned. OPT-IN and OFF by default: when off, the `semijoin` module and its single call
-# site compile EMPTY, so the default native + wasm builds are byte-identical. Pulls in
+# scanned. The binary join prefilter is opt-in. Native DISTINCT scans also use
+# the internal membership structure independently of this feature. Pulls in
 # ZERO new dependencies (sparq-core + rustc-hash are already direct deps) and contains no
 # `unsafe`. The payoff (intermediate-row-count and end-to-end-latency reduction on
 # star/snowflake workloads) is a measurable HYPOTHESIS to confirm on the canonical perf

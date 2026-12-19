@@ -24,7 +24,7 @@ pub(crate) fn check(
 ) -> Outcome<Vec<TriplePattern>> {
     // Original ASK also passed the carrier's positive algebra checks at
     // both endpoints. In particular, they exclude unary sign expressions.
-    let extended = method == &ZkRdfAskV2.declaration() || method == &ZkRdfMatches.declaration();
+    let extended = method == &ZkRdfAskV3.declaration() || method == &ZkRdfMatches.declaration();
     if extended && req.max_result_size == 0 {
         return Err(Rejection::ResultSize);
     }

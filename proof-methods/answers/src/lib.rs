@@ -33,7 +33,7 @@ pub use sparq_query_protocol::{
 };
 pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
-pub use zkrdf::{ZkRdf, ZkRdfAskV2, ZkRdfMatches};
+pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfMatches};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
@@ -179,7 +179,7 @@ pub struct AnswerPresentation {
 impl AnswerPresentation {
     pub fn encode(&self) -> Vec<u8> {
         // The outer commitment is randomized along with the masked view.
-        if self.method == sparq_zkrdf::ask_v2_iri() || self.method == sparq_zkrdf::matches_iri() {
+        if self.method == sparq_zkrdf::ask_v3_iri() || self.method == sparq_zkrdf::matches_iri() {
             sparq_zkrdf::encode_presentation(self)
         } else {
             serde_json::to_vec(self)
@@ -354,7 +354,7 @@ pub fn verify(
     if (p.result_kind == ResultKind::AuthenticatedMatches
         || matches!(p.result, Answer::Construct { .. }))
         && declaration != ZkRdfMatches.declaration()
-        && declaration != ZkRdfAskV2.declaration()
+        && declaration != ZkRdfAskV3.declaration()
     {
         return Err(Rejection::Malformed);
     }

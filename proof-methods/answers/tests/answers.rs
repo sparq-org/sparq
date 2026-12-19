@@ -1760,11 +1760,11 @@ fn bank_with_matches() -> (Wallet, Vec<IssuerKey>) {
     let ask = sparq_zkrdf::bbs::SecretKey::generate();
     wallet
         .zkrdf
-        .push(sparq_zkrdf::Profile::AskV2.issue(&ask, DOCUMENT).unwrap());
+        .push(sparq_zkrdf::Profile::AskV3.issue(&ask, DOCUMENT).unwrap());
     keys.push(IssuerKey {
         issuer: "https://bank.example/".into(),
         verification_method: "urn:bank:ask-v2".into(),
-        key: Key::BbsAskV2(ask.public_key()),
+        key: Key::BbsAskV3(ask.public_key()),
     });
     (wallet, keys)
 }
@@ -1969,7 +1969,7 @@ fn zk_ask_checks_the_original_algebra_at_both_endpoints() {
 #[test]
 fn zk_original_ask_keeps_the_carrier_allowlist_and_local_errors() {
     let (wallet, keys) = bank_with_matches();
-    let (old, new) = (&ZkRdf as &dyn ProofMethod, &ZkRdfAskV2 as &dyn ProofMethod);
+    let (old, new) = (&ZkRdf as &dyn ProofMethod, &ZkRdfAskV3 as &dyn ProofMethod);
     for (compact, spaced) in [("-1", "- 1"), ("7", "+ 7")] {
         let q = format!(
             "ASK {{ ?s <https://bank.example/vocab#amount> ?n FILTER(?n >= {compact} && ?n <= 1310) }}"
@@ -2336,7 +2336,7 @@ fn zk_extended_wallet_failures_share_a_public_refusal_after_admission() {
     let separate = ZkRdfMatches.separate_masks();
     for (method, query) in [
         (
-            &ZkRdfAskV2 as &dyn ProofMethod,
+            &ZkRdfAskV3 as &dyn ProofMethod,
             "ASK { ?s <https://bank.example/vocab#amount> ?v }",
         ),
         (
@@ -2445,13 +2445,13 @@ fn zk_unavailable_issuer_cannot_change_a_fixed_offer() {
 fn zk_ask_versions_pin_their_credentials_keys_and_envelopes() {
     let (wallet, keys) = bank_with_matches();
     let query = "ASK { ?s <https://bank.example/vocab#amount> ?v }";
-    let methods: [&dyn ProofMethod; 3] = [&ZkRdf, &ZkRdfAskV2, &ZkRdfMatches];
+    let methods: [&dyn ProofMethod; 3] = [&ZkRdf, &ZkRdfAskV3, &ZkRdfMatches];
     let req = request(query, &keys, &methods);
     assert_eq!(
-        ZkRdfAskV2.declaration().iri,
-        "urn:sparq:vcq:method:zkrdf:v2"
+        ZkRdfAskV3.declaration().iri,
+        "urn:sparq:vcq:method:zkrdf:v3"
     );
-    assert_eq!(ZkRdfAskV2.declaration().suite, "zkrdf-bbs-sha256-v2");
+    assert_eq!(ZkRdfAskV3.declaration().suite, "zkrdf-bbs-sha256-v2");
     for method in &methods[..2] {
         let method = *method;
         let p = prove(method, &req, &wallet, &options()).unwrap();
@@ -2490,7 +2490,7 @@ fn zk_ask_versions_pin_their_credentials_keys_and_envelopes() {
         Ok(p)
     );
     assert_eq!(
-        prove(&ZkRdfAskV2, &zero, &wallet, &options()),
+        prove(&ZkRdfAskV3, &zero, &wallet, &options()),
         Err(Rejection::ResultSize)
     );
     let (original, mut keys) = bank();
@@ -2507,11 +2507,11 @@ fn zk_ask_versions_pin_their_credentials_keys_and_envelopes() {
     keys.push(IssuerKey {
         issuer: "https://bank.example/".into(),
         verification_method: "urn:bank:other".into(),
-        key: Key::BbsAskV2(pk),
+        key: Key::BbsAskV3(pk),
     });
     let offer = request(query, &keys, &methods);
     assert_eq!(
-        prove(&ZkRdfAskV2, &offer, &original, &options()),
+        prove(&ZkRdfAskV3, &offer, &original, &options()),
         Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
     );
 }
