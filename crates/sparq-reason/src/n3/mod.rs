@@ -415,6 +415,53 @@ impl RoundDelta {
     }
 }
 
+/// A delta is scanned in hash-set order, which can differ from the insertion
+/// order in the fact index. Group borrowed seeds in that same scan order when
+/// several rules would otherwise walk the entire set repeatedly.
+struct DeltaSeeds<'a> {
+    rows: &'a RoundDelta,
+    scans: std::cell::Cell<usize>,
+    by_predicate: OnceCell<HashMap<&'a str, Vec<&'a SharedFact>>>,
+}
+
+impl<'a> DeltaSeeds<'a> {
+    fn new(rows: &'a RoundDelta) -> Self {
+        Self {
+            rows,
+            scans: Default::default(),
+            by_predicate: OnceCell::new(),
+        }
+    }
+
+    /// An IRI pattern needs an exact predicate match. Keep the full scan
+    /// for other patterns and when the caller needs metered unification.
+    fn visit(&self, predicate: Option<&Term>, mut visit: impl FnMut(&SharedFact) -> bool) -> bool {
+        let Some(pred @ Term::Iri(iri)) = predicate else {
+            return self.rows.iter().all(visit);
+        };
+        // Avoid building a table for a short delta or a few probes. Count
+        // actual seed scans, since a rule can decline before either probe.
+        if self.rows.len() < 8 || self.scans.get() < 4 {
+            self.scans.set(self.scans.get() + 1);
+            return self.rows.iter().all(|row| &row[1] != pred || visit(row));
+        }
+        let index = self.by_predicate.get_or_init(|| {
+            let mut groups = HashMap::<&str, Vec<_>>::new();
+            for row in self.rows.iter() {
+                if let Term::Iri(iri) = &row[1] {
+                    groups.entry(iri).or_default().push(row);
+                }
+            }
+            groups
+        });
+        #[cfg(test)]
+        tests::DELTA_LOOKUPS.set(tests::DELTA_LOOKUPS.get() + 1);
+        index
+            .get(iri.as_str())
+            .is_none_or(|rows| rows.iter().copied().all(visit))
+    }
+}
+
 /// Deduplicate in firing order but keep the predicate indexes frozen
 /// until all seed directions have read the previous round.
 #[derive(Default)]
@@ -2646,7 +2693,7 @@ impl<'a> Composition<'a> {
     fn insert_delta(
         &self,
         facts: &mut FactIndex,
-        delta: &RoundDelta,
+        delta: &DeltaSeeds<'_>,
         next: &mut RoundDelta,
     ) -> bool {
         let mut projected = ProjectedRows::default();
@@ -2666,7 +2713,7 @@ impl<'a> Composition<'a> {
     fn visit(
         &self,
         predicates: &FxHashMap<Term, PredicateFacts>,
-        delta: Option<&RoundDelta>,
+        delta: Option<&DeltaSeeds<'_>>,
         mut emit: impl FnMut([&Term; 3], [&[Term; 3]; 2]),
     ) -> bool {
         let [Some(a), Some(b)] = self.predicates.map(|p| predicates.get(p)) else {
@@ -2696,11 +2743,10 @@ impl<'a> Composition<'a> {
                 }
             };
             if let Some(delta) = delta {
-                for row in delta.iter() {
-                    if &row[1] == self.predicates[i] {
-                        extend(row);
-                    }
-                }
+                delta.visit(Some(self.predicates[i]), |row| {
+                    extend(row);
+                    true
+                });
             } else {
                 a.rows.iter().map(Rc::as_ref).for_each(extend);
                 break;
@@ -3213,6 +3259,7 @@ fn run_closure_in(
             } else {
                 delta.len().min(facts.all.capacity() - facts.all.len())
             };
+            let delta_seeds = DeltaSeeds::new(&delta);
             let mut new_delta = RoundDelta::default();
             for (ri, rule) in rules.iter().enumerate() {
                 if strata
@@ -3232,7 +3279,7 @@ fn run_closure_in(
                         && produced.is_empty()
                         && mode == StepMode::None
                         && !track_generators
-                        && chain.insert_delta(&mut facts, &delta, &mut new_delta)
+                        && chain.insert_delta(&mut facts, &delta_seeds, &mut new_delta)
                     {
                         continue;
                     }
@@ -3319,7 +3366,7 @@ fn run_closure_in(
                     continue;
                 }
                 if let Some(join) = &direct_joins[ri] {
-                    let changes = (!naive_round).then_some(&delta);
+                    let changes = (!naive_round).then_some(&delta_seeds);
                     let mut emit = |g, pair: [&[Term; 3]; 2]| {
                         if !should_queue(&g) {
                             return;
@@ -3335,7 +3382,9 @@ fn run_closure_in(
                         DirectJoin::Chain(chain) => chain.visit(&facts.p, changes, |row, pair| {
                             emit(own_projection(row), pair)
                         }),
-                        DirectJoin::Predicate(plan) => plan.visit(&facts, changes, emit),
+                        DirectJoin::Predicate(plan) => {
+                            plan.visit(&facts, changes.map(|d| d.rows), emit)
+                        }
                     };
                     if handled {
                         continue;
@@ -3362,7 +3411,7 @@ fn run_closure_in(
                             &rule.premise,
                             &facts,
                             &Binding::new(),
-                            JoinMode::Delta(&delta, k),
+                            JoinMode::Delta(&delta_seeds, k),
                             &bw,
                             bounded::backward_depth(),
                             root,
@@ -4089,7 +4138,7 @@ enum JoinMode<'d> {
     /// Semi-naive: the join atom at premise index `k` matches only this DELTA set (the
     /// newly-derived facts), so the driver, by running once per join-atom index, considers
     /// only bindings that involve ≥1 new fact.
-    Delta(&'d RoundDelta, usize),
+    Delta(&'d DeltaSeeds<'d>, usize),
     /// The rest of a semi-naive round: premise atom `k` is bound into the seed already and
     /// is skipped, every other atom matches all of `facts`.
     Without(usize),
@@ -4152,10 +4201,13 @@ fn match_premise_admitted(
     if let JoinMode::Delta(delta, k) = join {
         let mut seeds = Vec::new();
         let keys = atom_keys(&premise[k]);
-        for fact in delta.iter() {
-            if !join_fact(k, &premise[k], &keys, fact, seed, bw, &mut seeds) {
-                return Vec::new();
-            }
+        let pred = bw.work.is_unbounded().then_some(&premise[k][1]);
+        if !delta.visit(pred, |fact| {
+            #[cfg(test)]
+            tests::DELTA_CANDIDATES.set(tests::DELTA_CANDIDATES.get() + 1);
+            join_fact(k, &premise[k], &keys, fact, seed, bw, &mut seeds)
+        }) {
+            return Vec::new();
         }
         if seeds.is_empty() {
             return Vec::new();
@@ -11961,6 +12013,8 @@ mod tests {
     }
 
     thread_local! {
+        pub(super) static DELTA_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static DELTA_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static FACT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static STAGED_IRIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -12674,7 +12728,9 @@ mod tests {
             let deferred = DEFERRED_PROBES.get();
             let streamed = STREAMED_ROWS.get();
             let steps = CHAIN_STEPS.get();
+            let lookups = DELTA_LOOKUPS.get();
             let general = run(src, mode, metered);
+            assert_eq!(DELTA_LOOKUPS.get(), lookups);
             assert_eq!(CHAIN_STEPS.get(), steps);
             assert_eq!(STREAMED_ROWS.get(), streamed);
             assert_eq!(PREDICATE_JOINS.get(), before);
@@ -12686,6 +12742,74 @@ mod tests {
             }
             if mode == StepMode::Full {
                 assert_eq!(DEFERRED_PROBES.get(), deferred);
+            }
+        }
+    }
+
+    #[test]
+    fn delta_seeds_filter_before_binding_and_keep_metered_scans() {
+        for n in [1, 7, 8, 17] {
+            let mut src = String::from(
+                "@prefix : <urn:> .
+                 { ?x :src ?y } => { ?x :p ?y . ?x :q ?y } .
+                 { ?x :p ?y } => { ?x :out ?y } .",
+            );
+            for i in 0..n {
+                src.push_str(&format!(" :s{i} :src :v{i} ."));
+            }
+            let run = |max_total_join_rows| {
+                let before = DELTA_CANDIDATES.get();
+                let limits = ClosureLimits {
+                    max_total_join_rows,
+                    ..ClosureLimits::default()
+                };
+                let ids =
+                    reason_n3_with_limits(&mut Dict::new(), &src, NegationCycles::Reject, limits);
+                (ids, DELTA_CANDIDATES.get() - before)
+            };
+            let (general, scanned) = run(10_000);
+            // Both rules scan the new p and q facts, then the output facts.
+            assert_eq!(scanned, 2 * (2 * n + n));
+            assert_eq!(general.as_ref().unwrap().len(), 4 * n);
+            let start = DELTA_LOOKUPS.get();
+            assert_eq!(run(usize::MAX), (general, n));
+            assert_eq!(DELTA_LOOKUPS.get(), start);
+
+            // Spend the whole allowance producing p and q. The next
+            // round scans both for src, then stops at the first p.
+            let (cut, scanned) = run(3 * n);
+            assert!(cut.unwrap_err().contains("max_total_join_rows"));
+            assert!((2 * n + 1..=3 * n + 1).contains(&scanned));
+        }
+    }
+
+    #[test]
+    fn delta_seeds_index_preserves_firing_order_and_proofs() {
+        for n in [1, 2, 4, 13] {
+            for tail in [
+                "?x :p ?y . ?y :q ?z",
+                "?y :q ?z . ?x :p ?y",
+                "?x :p ?y . ?y :p ?z",
+                "?x :q ?y . ?y :p ?z . ?z :tag :end",
+                ":n0 ?rel ?x . ?x :tag ?z",
+            ] {
+                let mut src = String::from(
+                    "@prefix : <urn:> .
+                     { ?x :src ?y } => { ?x :p ?y . ?y :q ?x } .
+                     { ?x :p ?x } => { ?x :loop :yes } .
+                     { ?x :absent ?y } => { ?x :unused ?y } .
+                     { ?x :p ?y } => { ?x :seen ?y } .",
+                );
+                for i in 0..n {
+                    src.push_str(&format!(
+                        " :n{i} :src :n{} . :n{i} :tag :end .",
+                        (i + 1) % n
+                    ));
+                }
+                src.push_str(&format!(" {{ {tail} }} => {{ ?x :out ?z }} ."));
+                let start = DELTA_LOOKUPS.get();
+                compare_join_with_metered(&src);
+                assert_eq!(DELTA_LOOKUPS.get() > start, 2 * n >= 8, "{src}");
             }
         }
     }
@@ -13032,7 +13156,7 @@ mod tests {
         assert!(facts.insert(Rc::clone(&row)));
         let mut delta = RoundDelta::default();
         delta.push(row.into());
-        for changes in [None, Some(&delta)] {
+        for changes in [None, Some(&DeltaSeeds::new(&delta))] {
             assert!(!chain.visit(&facts.p, changes, |_, _| panic!("partial firing")));
         }
         let mixed = format!("{src} :b :seed :d . {{ :b :seed ?v }} => {{ :b :q ( ?v ) }} .");
