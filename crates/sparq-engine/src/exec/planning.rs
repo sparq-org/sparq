@@ -38,6 +38,11 @@ fn bind_probe_cost(graph: &Graph) -> usize {
 }
 
 impl Prepared {
+    #[cfg(feature = "dp-planner")]
+    fn key_only(&self) -> bool {
+        self.pos_vars.iter().flatten().count() == 1
+    }
+
     /// The bind crossover for a pattern with one shared variable.
     #[inline]
     pub(super) fn prefer_bind(&self, rows: usize) -> bool {
@@ -509,6 +514,8 @@ pub(super) fn plan_bgp_dp(
     let interruptible = single_key && budget::active();
     #[cfg(feature = "parallel")]
     let parallel_scan = interruptible && prepared.iter().any(|p| p.est >= PAR_THRESHOLD);
+    #[cfg(not(feature = "parallel"))]
+    let parallel_scan = false;
     if let (true, Some(vars)) = (interruptible, plain_select) {
         // A subtree is unique on its boundary key if every leaf is unique
         // on all its join keys. With at most one exception, each split has
@@ -530,7 +537,7 @@ pub(super) fn plan_bgp_dp(
             let seed = prepared
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.pos_vars.iter().flatten().count() == 1)
+                .filter(|(_, p)| p.key_only())
                 .min_by_key(|(_, p)| p.est);
             // Keep Cout and parallel scans unless the smallest key-only range
             // can probe every other large leaf. The cheapest scan decides,
@@ -549,7 +556,7 @@ pub(super) fn plan_bgp_dp(
                 probe_cost = None;
             }
             if !may_multiply {
-                pricing = seed.and(probe_cost);
+                pricing = probe_cost.zip(seed.map(|(i, _)| i));
             }
         }
     }
@@ -557,20 +564,164 @@ pub(super) fn plan_bgp_dp(
     let mut tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     // Inspect Cout before repricing can discard independent intersections.
     // Chains already keep its splits, but indexed scans run on the caller.
-    #[cfg(feature = "parallel")]
     let parallel_chain = !star && parallel_scan;
-    #[cfg(not(feature = "parallel"))]
-    let parallel_chain = false;
-    if (pricing.is_some() || parallel_chain)
-        && probe_cost
-            .is_some_and(|cost| preserve_cout(graph, prepared, &tree, parallel_chain, cost))
+    if let Some((cost, seed)) = pricing {
+        let ordered = preserve_cout(graph, prepared, &tree, false, cost);
+        // A star forms a clique. Bound the exponential second search even
+        // when the scans look expensive enough to justify probing.
+        const MAX_REPRICED_ORDERED_STAR_PATTERNS: usize = 9;
+        if ordered
+            && (n > MAX_REPRICED_ORDERED_STAR_PATTERNS
+                || !parallel_scan
+                || graph.store().is_compressed()
+                || graph.store().has_overlay()
+                || prepared.iter().any(|p| p.id_pat[1].is_none())
+                // Only one arm can join the seed before the probes begin.
+                || prepared
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, p)| *i != seed && !p.prefer_bind_at_cost(prepared[seed].est, cost))
+                    .nth(1)
+                    .is_some())
+        {
+            return Some((tree, single_key, None));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let savings = if ordered {
+            let mut required = None;
+            let scans = star_scan_rows(graph, prepared, &tree, &mut required).unwrap_or(0);
+            let probes = prepared[seed]
+                .est
+                .saturating_mul(cost)
+                .saturating_mul(n - 2);
+            // A required merge must itself be a valid start for the probe chain.
+            if scans <= probes
+                || required
+                    .is_some_and(|pair| unique_star_partner(graph, prepared, seed, pair).is_none())
+            {
+                return Some((tree, single_key, None));
+            }
+            Some((scans - probes, required))
+        } else {
+            None
+        };
+        qg.price_probes(cost);
+        #[cfg(test)]
+        bind_join_run_grouping::DP_REPRICED.set(true);
+        let candidate = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if savings.is_some_and(|(remaining, required)| {
+            !cheaper_ordered_star(graph, prepared, &candidate, seed, cost, remaining, required)
+        }) {
+            return Some((tree, single_key, None));
+        }
+        tree = candidate;
+    } else if parallel_chain
+        && probe_cost.is_some_and(|cost| preserve_cout(graph, prepared, &tree, true, cost))
     {
         probe_cost = None;
-    } else if let Some(cost) = pricing {
-        qg.price_probes(cost);
-        tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     }
     Some((tree, single_key, probe_cost))
+}
+
+/// The initial pair must include the seed and cannot multiply its rows.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn unique_star_partner<'a>(
+    graph: &Graph,
+    prepared: &'a [Prepared],
+    seed: usize,
+    pair: (usize, usize),
+) -> Option<&'a Prepared> {
+    let other = match pair {
+        (i, j) | (j, i) if i == seed => &prepared[j],
+        _ => return None,
+    };
+    let key = prepared[seed].pos_vars.iter().flatten().next()?;
+    unique_on(graph, other, key).then_some(other)
+}
+
+/// Bound the work of replacing ordered scans with a single probe chain.
+/// Keep the seed's ordered intersection, if any. Until the final arm, every
+/// join must be functional so actual driver rows cannot exceed the bound.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn cheaper_ordered_star(
+    graph: &Graph,
+    prepared: &[Prepared],
+    candidate: &crate::dp::JoinTree,
+    seed: usize,
+    cost: usize,
+    remaining: usize,
+    required: Option<(usize, usize)>,
+) -> bool {
+    use crate::dp::JoinTree::{Join, Leaf};
+    let driver = &prepared[seed];
+    let key = driver.pos_vars.iter().flatten().next().unwrap();
+    let mut pair = candidate;
+    // Peel off the probe leaves from the root down to the initial pair.
+    for step in 0..prepared.len() - 2 {
+        let Join(l, r) = pair else { return false };
+        let (i, child) = match (l.as_ref(), r.as_ref()) {
+            (Leaf(i), child) | (child, Leaf(i)) => (*i, child),
+            _ => return false,
+        };
+        let p = &prepared[i];
+        if !p.prefer_bind_at_cost(driver.est, cost) || (step != 0 && !unique_on(graph, p, key)) {
+            return false;
+        }
+        pair = child;
+    }
+    let Join(l, r) = pair else { return false };
+    let (Leaf(i), Leaf(j)) = (l.as_ref(), r.as_ref()) else {
+        return false;
+    };
+    // A retained merge was checked before repricing and costs the same
+    // in both plans. A new pair must pay for both inputs from the savings.
+    if let Some(required) = required {
+        return (*i, *j) == required;
+    }
+    let Some(other) = unique_star_partner(graph, prepared, seed, (*i, *j)) else {
+        return false;
+    };
+    let merged = ordered_scan_pair(graph, &prepared[*i], &prepared[*j]);
+    if !merged && !other.prefer_bind_at_cost(driver.est, cost) {
+        return false;
+    }
+    let rhs = if merged {
+        other.est
+    } else {
+        driver.est.saturating_mul(cost)
+    };
+    driver.est.saturating_add(rhs) < remaining
+}
+
+/// A standalone scan reads its full range. Preserve ordered intersections
+/// involving a key filter. An independent payload merge can skip whole
+/// clusters even when the key ranges overlap, so count no savings for it.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn star_scan_rows(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    required: &mut Option<(usize, usize)>,
+) -> Option<usize> {
+    use crate::dp::JoinTree::{Join, Leaf};
+    match tree {
+        Leaf(i) => Some(prepared[*i].est),
+        Join(l, r) => {
+            if let (Leaf(i), Leaf(j)) = (l.as_ref(), r.as_ref()) {
+                let (a, b) = (&prepared[*i], &prepared[*j]);
+                if ordered_scan_pair(graph, a, b) {
+                    if (a.key_only() || b.key_only()) && required.replace((*i, *j)).is_some() {
+                        // A single probe chain cannot retain two key intersections.
+                        return None;
+                    }
+                    return Some(0);
+                }
+            }
+            let mut rows = |child| star_scan_rows(graph, prepared, child, required);
+            Some(rows(l)?.saturating_add(rows(r)?))
+        }
+    }
 }
 
 #[cfg(feature = "dp-planner")]
@@ -614,7 +765,7 @@ fn leaf_pair<'a>(a: &'a Prepared, b: &'a Prepared) -> (&'a Prepared, &'a Prepare
 #[cfg(feature = "dp-planner")]
 fn unique_on(graph: &Graph, p: &Prepared, key: &Variable) -> bool {
     use sparq_core::store::Perm;
-    if p.pos_vars.iter().flatten().count() == 1 {
+    if p.key_only() {
         return true;
     }
     let Some(stats) = p.id_pat[1].and_then(|id| graph.store().pred_stat(id)) else {

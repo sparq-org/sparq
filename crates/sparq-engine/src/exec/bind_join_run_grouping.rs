@@ -906,6 +906,7 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 #[cfg(feature = "dp-planner")]
 thread_local! {
     pub(super) static DP_PLAN: std::cell::Cell<Option<crate::dp::JoinTree>> = const { std::cell::Cell::new(None) };
+    pub(super) static DP_REPRICED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DP_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -1810,6 +1811,146 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
             );
         }
     }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
+    use std::fmt::Write;
+    use std::time::{Duration, Instant};
+
+    if !BUILT.contains(&Perm::Pso) {
+        return;
+    }
+    let mut ttl = String::from("@prefix : <urn:> . :outside :seed :miss .\n");
+    // Insert separate clusters before and within the label range. Both
+    // payloads span many labels, but only :one shares a subject with them.
+    for i in 0..PAR_THRESHOLD {
+        if i == 0 || i == PAR_THRESHOLD / 2 {
+            for j in 0..20_000 {
+                writeln!(ttl, ":g{i}_{j} :gap :yes ; :one :yes .").unwrap();
+            }
+        }
+        writeln!(ttl, ":s{i} :label {i} ; :class :common .").unwrap();
+        if i < 80 {
+            for j in 0..10 {
+                writeln!(ttl, ":s{i} :feature :f{j} .").unwrap();
+            }
+        }
+        for (p, n) in [
+            ("small", 80),
+            ("left", 40_000),
+            ("right", 10_000),
+            ("seed", 12),
+            ("medium", 700),
+        ] {
+            if i < n {
+                writeln!(ttl, ":s{i} :{p} :yes .").unwrap();
+            }
+        }
+        if i % 4 == 0 {
+            writeln!(ttl, ":s{i} :active true ; :member true .").unwrap();
+        } else {
+            writeln!(ttl, ":s{i} :active false .").unwrap();
+        }
+    }
+    // Give :far the same cardinality as :left but only one key in
+    // :label's range. Parse serially to keep the ID ranges contiguous.
+    ttl.push_str(":s0 :far :yes ; :one :yes ; :class :extra .\n");
+    for i in 1..40_000 {
+        writeln!(ttl, ":f{i} :far :yes .").unwrap();
+    }
+    let (dict, ids) = Graph::parse_to_triples(&ttl, "trig").unwrap();
+    let g = Graph::from_parts(dict, ids);
+    let capped = crate::QueryBudget {
+        max_rows: Some(g.len()),
+        ..Default::default()
+    };
+    let deadline = crate::QueryBudget {
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        ..Default::default()
+    };
+    // Only one short feature range can share the initial pair with :seed.
+    // The final tree alone cannot distinguish a rejected second enumeration.
+    for (features, repriced) in [
+        (":f0", true),
+        (":f0, :f1", false),
+        (":f0, :f1, :f2, :f3, :f4, :f5, :f6, :f7, :f8, :f9", false),
+    ] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?s ?x WHERE {{ ?s :label ?x ; :seed :yes ; :feature {features} }}"
+        );
+        let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
+        assert_eq!(expected.len(), 12);
+        DP_REPRICED.take();
+        let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
+        assert_eq!(got, expected);
+        assert_eq!(DP_REPRICED.take(), repriced, "{features}");
+    }
+    let check = |body: &str, rows, dispatch, merges, probes| {
+        for vars in ["*", "?s ?x"] {
+            let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ ?s {body} }}");
+            let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
+            assert_eq!(expected.len(), rows);
+            for budget in [&deadline, &crate::QueryBudget::cancelled_by(Arc::default())] {
+                DP_REPRICED.take();
+                DP_JOINS.take();
+                wcoj_tests::MERGED_SCANS.take();
+                take_observed();
+                let got = query_bag(crate::query_with_budget(&g, &q, budget).unwrap());
+                assert_eq!(got, expected, "{body}");
+                assert_eq!(DP_JOINS.take(), dispatch, "{body}");
+                assert_eq!(DP_REPRICED.take(), dispatch.0 > 0, "{body}");
+                assert_eq!(wcoj_tests::MERGED_SCANS.take(), merges, "{body}");
+                assert_eq!(take_observed().1, probes, "{body}");
+            }
+        }
+    };
+    // Keep the ordered pair and only probe the surviving keys. Hiding
+    // the last column must preserve the duplicate for :s0.
+    check(":small ?x ; :class ?c ; :seed :yes", 13, (2, 0), 1, 12);
+    check(":small ?x ; :class ?c ; :seed :miss", 0, (2, 0), 1, 0);
+    // Cout merges :feature with :seed. Keeping that pair would multiply
+    // the driver before the probes. Projecting out ?f keeps all ten rows.
+    let multi = ":feature ?f ; :seed :yes ; :label ?x ; :left ?l ; :right ?r ;
+                 :member ?m ; :active ?a ; :far ?z ; :one ?o";
+    check(multi, 10, (0, 8), 4, 0);
+    // The ordered :right / :member pair cannot start a chain from :seed.
+    let separate = ":seed :yes ; :left ?l ; :label ?x ; :right ?r ; :member true ; :medium ?m";
+    check(separate, 3, (0, 5), 1, 0);
+    // Cout pairs :medium with :seed. A second search would discard that
+    // intersection, then fall back to the very same tree.
+    let wide = ":label ?x ; :medium :yes ; :class ?c ; :left ?l ; :right ?r ;
+                :active ?a ; :member ?m ; :far ?f";
+    for (extra, joins, merges) in [("", 9, 4), (":one ?o ; :left ?u ;", 11, 5)] {
+        let body = format!("{wide} ; {extra} :seed :yes ; :label ?v");
+        check(&body, 2, (0, joins), merges, 0);
+    }
+    // A payload merge can skip whole clusters even when the ranges
+    // overlap. Keep both merges for sparse and dense intersections.
+    for (body, rows) in [
+        (":gap ?x ; :seed :yes ; :label ?y ; :active true", 0),
+        (":one ?x ; :seed :yes ; :label ?y ; :active true", 1),
+        (":left ?x ; :seed :yes ; :label ?y ; :active true", 3),
+        (":far ?x ; :seed :yes ; :label ?y ; :active true", 1),
+        (":left ?x ; :seed :yes ; :label ?y ; :member true", 3),
+        (":left ?x ; :medium :yes ; :label ?y ; :active true", 175),
+        (":left ?x ; :label ?y ; :right ?z ; :seed :yes", 12),
+    ] {
+        check(body, rows, (0, 3), 2, 0);
+    }
+    // The original tree has a standalone scan and an independent
+    // payload intersection. Expand the multivalued arm last.
+    let star = ":left ?x ; :seed :yes ; :label ?y ; :class ?c ; :right ?z";
+    check(star, 13, (4, 0), 0, 48);
+    // Probes still win at the width limit. Only :s0 survives :far.
+    let boundary = format!("{star} ; :member ?m ; :active ?a ; :medium ?u ; :far ?f");
+    check(&boundary, 2, (8, 0), 0, 19);
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
