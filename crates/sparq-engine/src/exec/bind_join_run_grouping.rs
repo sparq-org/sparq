@@ -18,7 +18,7 @@ pub(super) fn observe_scan(perm: Perm) {
     OBSERVED.with_borrow_mut(|state| state.1.push(perm));
 }
 
-fn take_observed() -> (usize, usize) {
+pub(super) fn take_observed() -> (usize, usize) {
     let (sorts, scans) = OBSERVED.take();
     (sorts, scans.len())
 }

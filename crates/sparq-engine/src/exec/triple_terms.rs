@@ -312,7 +312,10 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     }
 
     #[cfg(all(feature = "dp-planner", feature = "yannakakis"))]
-    if !MIXED && matches!(output, BgpOutput::PlainSelect) && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
+    if !MIXED
+        && matches!(output, BgpOutput::PlainSelect)
+        && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL)
+    {
         return eval_bgp_yannakakis(graph, patterns, pat_filters).map(Some);
     }
 
