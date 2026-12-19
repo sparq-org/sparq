@@ -1,16 +1,97 @@
 //! Borrow terms in Turtle chunks made entirely of simple triple lines.
-//! The statement scanner has already separated the directive snapshot.
 //! Declining drops the entire partial dictionary, including any earlier rows.
 
-use super::{Dict, Id, TurtleParser};
+use super::{
+    parse_turtle_body, scan_turtle_block, skip_ws_comments, turtle_chunk_capacity,
+    turtle_group_size, turtle_unit_end, ChunkPartials, Dict, Id, TurtleParser, TurtleUnit,
+};
 use oxrdf::vocab::{rdf, xsd};
 use oxrdf::NamedNodeRef;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+
+/// Group by physical lines after the initial directive snapshot. As in
+/// turtle_blocks, each cut includes its LF. Each group must prove it
+/// ends at a statement boundary with unchanged scope and the predicted
+/// statement count. Otherwise discard all groups and scan the document.
+pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
+    if target < 2 {
+        return None;
+    }
+    let mut directives = Vec::new();
+    let mut start = skip_ws_comments(bytes, 0);
+    while start < bytes.len() {
+        let (end, directive) = turtle_unit_end(bytes, start)?;
+        if !directive {
+            if memchr::memchr(b'\n', &bytes[start..end]).is_some() {
+                return None;
+            }
+            break;
+        }
+        directives.extend_from_slice(&bytes[start..end]);
+        directives.push(b'\n');
+        start = skip_ws_comments(bytes, end);
+    }
+    let body = &bytes[start..];
+    // Count in fixed byte blocks. Only revisit blocks containing a cut,
+    // retaining one count per block instead of a range per statement.
+    const BLOCK: usize = 64 * 1024;
+    let counts: Vec<_> = body
+        .par_chunks(BLOCK)
+        .map(|block| memchr::memchr_iter(b'\n', block).count())
+        .collect();
+    let lines = counts.iter().sum::<usize>() + usize::from(!body.ends_with(b"\n"));
+    let per = turtle_group_size(lines, target)?;
+    let mut cuts = vec![0];
+    let mut before = 0;
+    for (i, count) in counts.into_iter().enumerate() {
+        // The first cut in this block completes the preceding partial group.
+        let skip = per - 1 - before % per;
+        if skip < count {
+            let start = i * BLOCK;
+            let block = &body[start..body.len().min(start + BLOCK)];
+            cuts.extend(
+                memchr::memchr_iter(b'\n', block)
+                    .skip(skip)
+                    .step_by(per)
+                    .map(|j| start + j + 1),
+            );
+        }
+        before += count;
+    }
+    if cuts.last() != Some(&body.len()) {
+        cuts.push(body.len());
+    }
+    cuts.par_windows(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            let group = &body[pair[0]..pair[1]];
+            let expected = per.min(lines - i * per);
+            // Successful simple parsing consumes one complete triple per line.
+            if let Some(partial) = parse(&directives, group, Some(expected)) {
+                return Some(partial);
+            }
+            // A language tag or escape can require the full parser in just
+            // this group. Check the proposed cut before giving it that input.
+            let block = scan_turtle_block(group, 0)?;
+            let (TurtleUnit::Statement(first), TurtleUnit::Statement(last)) =
+                (block.units.first()?, block.units.last()?)
+            else {
+                return None;
+            };
+            // Any intervening directive would add a unit without a statement.
+            if block.statements != expected || block.units.len() != expected {
+                return None;
+            }
+            parse_turtle_body(&directives, &group[first.start..last.end]).ok()
+        })
+        .collect()
+}
 
 pub(super) fn parse(
     directives: &[u8],
     body: &[u8],
-    capacity: usize,
+    expected_lines: Option<usize>,
 ) -> Option<(Dict, Vec<[Id; 3]>)> {
     // Let the regular parser handle declaration syntax and prefix redefinitions.
     // A base can also affect absolute references via dot-segment resolution.
@@ -23,9 +104,11 @@ pub(super) fn parse(
         expanded: String::new(),
         last_namespace: None,
     };
-    let mut dict = Dict::with_capacity(capacity);
+    let mut dict = Dict::with_capacity(turtle_chunk_capacity(body));
     // One row per line. Cap the reservation for non-matching input full of blank lines.
-    let lines = memchr::memchr_iter(b'\n', body).count() + usize::from(!body.ends_with(b"\n"));
+    let lines = expected_lines.unwrap_or_else(|| {
+        memchr::memchr_iter(b'\n', body).count() + usize::from(!body.ends_with(b"\n"))
+    });
     let mut rows = Vec::with_capacity(lines.min(body.len() / 8));
     // The directive snapshot and dictionary are fixed for this chunk. Keep
     // common predicates and datatypes, bounding storage for open vocabularies.
@@ -171,11 +254,124 @@ fn simple_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dict::IRI_SPLITS, parse_turtle_chunk, TurtleChunks};
+    use crate::{
+        dict::IRI_SPLITS, parse_turtle_chunk, parse_turtle_chunked, turtle_chunks, turtle_partials,
+        TurtleChunks, TURTLE_SCANS,
+    };
+
+    #[test]
+    fn line_groups_match_scanned_chunks_in_id_order() {
+        let rows = [
+            "_:same a <urn:o> .",
+            "<urn:s> <urn:p> \"a . # ' é\" .",
+            "<urn:s> <urn:p> _:same .",
+            "<urn:s> <urn:p> \"1\"^^<urn:dt> .",
+        ];
+        for header in [
+            "",
+            "# prelude\nPREFIX x: <urn:old:>\n@prefix x: <urn:new:> .\r\n",
+        ] {
+            for (n, ending) in [(2, ""), (9, "\n"), (17, "\r\n"), (32, " \t")] {
+                let mut doc = header.to_owned();
+                for i in 0..n {
+                    let row = if i == 1 {
+                        // Cross several count blocks, including one with no newline.
+                        format!("<urn:s> a \"{}\" .", "x".repeat(140_000))
+                    } else if i == 8 {
+                        // Only this group needs the general parser.
+                        r#"<urn:s> <urn:p> "text"@en . # tail"#.to_owned()
+                    } else if !header.is_empty() && i % 3 == 0 {
+                        "x:s x:pred _:same .".to_owned()
+                    } else {
+                        rows[i % rows.len()].to_owned()
+                    };
+                    doc.push_str("\t ");
+                    doc.push_str(&row);
+                    doc.push_str(if i + 1 == n {
+                        ending
+                    } else if i % 2 == 0 {
+                        " \r\n"
+                    } else {
+                        "\n"
+                    });
+                }
+                let bytes = doc.as_bytes();
+                for target in [2, 3, 8, 19] {
+                    let scanned = turtle_chunks(bytes, target).unwrap();
+                    TURTLE_SCANS.set(0);
+                    let partials = turtle_partials(bytes, target).unwrap();
+                    assert_eq!(TURTLE_SCANS.get(), 0);
+                    assert_eq!(partials.len(), scanned.len());
+                    for (i, (dict, triples)) in partials.into_iter().enumerate() {
+                        let mut reference = Dict::new();
+                        let expected =
+                            parse_turtle_chunk(&scanned.input(i), &mut reference).unwrap();
+                        assert_eq!(triples, expected);
+                        assert_same_terms(&dict, &reference);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_lines_restart_with_document_scope() {
+        let header = "@prefix : <urn:before:> .\n";
+        let rows = ":s :p _:same .\n".repeat(7);
+        assert!(parse_document(b"", 2).is_none());
+        assert!(parse_document(b"<urn:a> a\n<urn:b> .\n<urn:a> a <urn:c> .", 2).is_none());
+        assert!(parse_document(rows.as_bytes(), 1).is_none());
+        assert!(parse_document(b"<urn:a> a <urn:b> .", 2).is_none());
+        for tail in [
+            "PREFIX : <urn:after:>\n:s :p _:same .",
+            "@prefix : <urn:after:> .\n:s :p _:same .",
+            ":s :p \"\"\"first .\n:s :p :hidden .\nlast\"\"\" .",
+            ":s :p :o ;\n :p :p .",
+            ":s :p :o . :t :p :u .",
+            ":s :p :o . @prefix : <urn:other:> .\n:s :p :o .",
+            "@prefix : <urn:after:> .\n:s :p :o .\n:s :p :o .",
+            "@prefix : <urn:after:> . :s :p :o .\n:s :p :o .\n:s :p :o .",
+            ":s :p :o . # comment\n# comment only\n",
+            ":s :p :o .\n:s :p :o .\n:s :p :o .\n\n",
+            "\n",
+            ":s :p :o",
+            ":s :p \"unfinished",
+            ":s :p <relative> .",
+        ] {
+            let doc = format!("{header}{rows}{tail}");
+            let bytes = doc.as_bytes();
+            let mut serial = Dict::new();
+            let expected = parse_turtle_chunk(bytes, &mut serial);
+            for target in [2, 4, 12] {
+                TURTLE_SCANS.set(0);
+                let actual = parse_turtle_chunked(bytes, target);
+                assert_eq!(TURTLE_SCANS.get(), 1, "{tail:?}");
+                match (&expected, actual) {
+                    (Ok(rows), Ok((dict, triples))) => {
+                        let decode = |d: &Dict, rows: &[[Id; 3]]| {
+                            rows.iter()
+                                .map(|row| row.map(|id| d.term(id)))
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(decode(&dict, &triples), decode(&serial, rows));
+                    }
+                    (Err(expected), Err(actual)) => assert_eq!(&actual, expected),
+                    _ => panic!("changed acceptance of {tail:?}"),
+                }
+            }
+        }
+    }
+
+    fn assert_same_terms(dict: &Dict, reference: &Dict) {
+        assert_eq!(dict.len(), reference.len());
+        for id in 1..=dict.len() as Id {
+            assert_eq!(dict.term(id), reference.term(id));
+        }
+    }
 
     fn compare(chunks: &TurtleChunks<'_>, fast: bool) {
         let (end, body) = chunks.bodies[0];
-        let direct = parse(&chunks.directives[..end], body, 0);
+        let direct = parse(&chunks.directives[..end], body, None);
         assert_eq!(direct.is_some(), fast, "{}", String::from_utf8_lossy(body));
         let mut reference = Dict::new();
         let expected = parse_turtle_chunk(&chunks.input(0), &mut reference);
@@ -184,10 +380,7 @@ mod tests {
             (Ok(rows), Ok(chunk)) => {
                 for (dict, triples) in [Some(chunk), direct].into_iter().flatten() {
                     assert_eq!(triples, rows);
-                    assert_eq!(dict.len(), reference.len());
-                    for id in 1..=dict.len() as Id {
-                        assert_eq!(dict.term(id), reference.term(id));
-                    }
+                    assert_same_terms(&dict, &reference);
                 }
             }
             (Err(expected), Err(actual)) => assert_eq!(actual, expected),
@@ -223,7 +416,7 @@ mod tests {
             compare(&chunks, true);
             IRI_SPLITS.set(0);
             let line = body.lines().next().unwrap();
-            parse(directives, line.as_bytes(), 0).unwrap();
+            parse(directives, line.as_bytes(), None).unwrap();
             // The predicate shorthand also interns the type IRI once.
             assert_eq!(IRI_SPLITS.get(), splits + 1, "{line}");
         }
@@ -236,7 +429,7 @@ mod tests {
             ("port:80", "port:word"),
         ] {
             let body = format!("{seed} a {seed} .\n{seed} a {tail} .");
-            parse(header, body.lines().next().unwrap().as_bytes(), 0).unwrap();
+            parse(header, body.lines().next().unwrap().as_bytes(), None).unwrap();
             let chunks = TurtleChunks {
                 directives: header.to_vec(),
                 bodies: vec![(header.len(), body.as_bytes())],
