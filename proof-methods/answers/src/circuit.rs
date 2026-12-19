@@ -362,6 +362,7 @@ impl ProofMethod for Circuit<'_> {
         let frame: Frame = serde_json::from_slice(proof).map_err(|_| Rejection::Malformed)?;
         let result = match &p.result {
             Answer::Ask(v) => NativeAnswer::Ask(*v),
+            Answer::Construct { .. } => return Err(Rejection::ResultForm),
             Answer::Select { variables, rows } => NativeAnswer::Select {
                 variables: variables.clone(),
                 rows: rows

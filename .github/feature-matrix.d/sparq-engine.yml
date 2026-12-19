@@ -338,6 +338,12 @@
   features: "value-join,explain-json"
   test: true
 
+# Check filtered plans with the server planner and ID comparisons enabled.
+- name: "sparq-engine (value-join + id-filter-fastpath)"
+  crate: "sparq-engine"
+  features: "value-join,id-filter-fastpath,algebra-rewrite,dp-planner"
+  test: true
+
 # Exercise DISTINCT arms with the semijoin prepass and the greedy planner.
 - name: "sparq-engine (value-join + yannakakis)"
   crate: "sparq-engine"

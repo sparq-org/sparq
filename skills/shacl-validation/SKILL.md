@@ -384,7 +384,14 @@ and a sole `sh:sparql` constraint, a plain projection over `$this <p> ?object`
 can read the graph index directly. A second triple `?object <q> <constant>`
 can test membership with fixed IRIs. The same solution mapping handles
 messages, paths, failures and repeated results, even when the projection
-omits the object. Direct scans require the store's default graph and no
+omits the object. On a node shape with no pending data updates, the validator
+can also probe a single edge for IRI targets read directly from the index
+using `SELECT $this WHERE { FILTER NOT EXISTS { $this <p> ?object } }`. This works
+with either `EXISTS` or `NOT EXISTS` and with the focus at either end of the
+edge. The other endpoint must be a distinct variable. Each matching focus
+produces one result regardless of how many neighbors it has.
+
+Direct scans require the store's default graph and no
 dataset clause. The validator can choose a batched engine query for selective
 joins or when pending updates make repeated point scans expensive.
 
