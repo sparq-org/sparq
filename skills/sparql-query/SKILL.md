@@ -1313,20 +1313,23 @@ SPARQL Update `USING` identity behavior.
   compressed lookups and an ordered scan. In parallel builds, an interruptible
   non-star plan keeps the generic executor if an initial join needs to scan
   both inputs and any leaf is large enough for a parallel scan. This includes
-  leaves joined later in the plan. Matching orders allow a merge
-  join. Other connected inputs use a hash join. Each subtree evaluates
+  leaves joined later in the plan. When both leaves need scans, an interruptible
+  join can merge compatible ordered ranges directly and skip gaps in the keys.
+  Other connected inputs use a merge or hash join. Each subtree evaluates
   its own leaves, with no lookups into pending subtrees.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
-  checks the budget before choosing a fallback, during large merge and bind
-  expansions, and before projection. A worker that observes cancellation during
+  checks the budget before choosing a fallback and before projection.
+  Bind joins and merges of materialized rows can also poll during large
+  groups. A worker that observes cancellation during
   parallel hash probing or JSON serialization reports it even if the flag is
   later cleared. Row or byte limits, evaluation-capacity checks,
   FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
-  execution path. Merge and bind joins check row and byte limits at group
-  boundaries and poll for cancellation and deadlines within a group. Nested groups
-  and tracing also keep their existing plans. A declined optimization leaves
-  the original generic DP executor available. DP falls back to greedy GOO
+  execution path. With row or byte limits, merge and bind joins keep their
+  group boundary checks. At each check a row or byte failure takes priority
+  over a concurrent interruption. Nested groups and tracing also keep their
+  existing plans. A declined optimization leaves the original generic DP
+  executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
   in the DP table remain unimplemented.

@@ -435,12 +435,12 @@ pub(super) fn scan_to_bindings_from(
             }
         }
     }
-    #[cfg(all(test, feature = "value-join"))]
-    eqjoin::observe_scan(*id_pat);
     let scan = match sort_col {
         Some(c) => store.scan_sorted(id_pat, c),
         None => store.scan(id_pat),
     };
+    #[cfg(test)]
+    wcoj_tests::observe_scan(*id_pat);
     let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
 
@@ -918,9 +918,11 @@ pub(super) fn bind_join_from(
                 sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
                 until_poll -= chunk.len();
                 if until_poll == 0 {
-                    // Poll for interrupts at the entry size and width. Charge
-                    // this run at the next key or the final width-aware check.
-                    budget::check(run_start)?;
+                    // A completed run's row or byte failure takes priority
+                    // over an interrupt first seen during its expansion.
+                    if sjoin::Budget::poll_within_group(&EngineBudget) {
+                        budget::check(run_start)?;
+                    }
                     until_poll = 1024;
                 }
                 rest = tail;
@@ -1345,4 +1347,135 @@ mod indexed_probe_tests {
             })
         });
     }
+}
+
+/// Project directly from the stored suffix when it is already in binding
+/// order. Adjacent leaves can also omit both intermediate row vectors when
+/// the same merge key comes first on each side.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) fn try_project_scans(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    filters: &[Option<(usize, ScanCmp)>],
+) -> Option<Bindings> {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::Perm;
+    if budget::working_set_limited() || budget::evaluation_capacity_active() || trace::enabled() {
+        return None;
+    }
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return None;
+    }
+    let filtered = |i| filters.get(i).is_some_and(Option::is_some);
+    // With only the predicate bound, projection needs PSO. A full-index
+    // reader can open a compact image where scan() would decode POS.
+    let needs_pso = |p: &Prepared| matches!(p.id_pat, [None, Some(_), None]);
+    let ordered = |p: &Prepared| {
+        let col = p.id_pat.iter().flatten().count();
+        if col == 3 {
+            return None;
+        }
+        let scan = if needs_pso(p) {
+            graph.store().scan_perm(&p.id_pat, Perm::Pso)?
+        } else {
+            graph.store().scan(&p.id_pat)
+        };
+        #[cfg(test)]
+        wcoj_tests::observe_scan(p.id_pat);
+        let positions = (0..3).filter(|&i| p.pos_vars[i].is_some());
+        // An unbound shared key needs the compatibility join. In a sorted
+        // suffix the sentinel would come first.
+        if !positions.eq(scan.perm.order()[col..].iter().copied())
+            || scan.rows.first().is_some_and(|row| row[col] == NO_ID)
+        {
+            return None;
+        }
+        Some((scan, col))
+    };
+
+    let (l, r) = match tree {
+        Join(l, r) => (l.as_ref(), r.as_ref()),
+        #[cfg(not(feature = "parallel"))]
+        Leaf(_) => return None,
+        #[cfg(feature = "parallel")]
+        Leaf(i) => {
+            use rayon::prelude::*;
+            let p = &prepared[*i];
+            if p.est < PAR_THRESHOLD || filtered(*i) || !distinct_pattern_vars(&p.pos_vars) {
+                return None;
+            }
+            let (scan, col) = ordered(p)?;
+            #[cfg(test)]
+            wcoj_tests::PROJECTED_SCANS.set(wcoj_tests::PROJECTED_SCANS.get() + 1);
+            // Every row survives. An indexed map writes in scan order
+            // directly into the final vector, without block-local buffers.
+            let rows = scan
+                .rows
+                .par_iter()
+                .map(|row| Row::from_slice(&row[col..]))
+                .collect();
+            let vars: Vec<_> = p.pos_vars.iter().flatten().cloned().collect();
+            let sorted_by = vars.first().cloned();
+            return Some(Bindings::new(vars, rows, sorted_by));
+        }
+    };
+    let (Leaf(i), Leaf(j)) = (l, r) else {
+        return None;
+    };
+    if filtered(*i) || filtered(*j) {
+        return None;
+    }
+    let (left, right) = (&prepared[*i], &prepared[*j]);
+    // Keep left-to-right scan order. If only the right leaf needs PSO,
+    // decline before decoding a left range we might have to discard.
+    if needs_pso(right) && !needs_pso(left) {
+        return None;
+    }
+    let mut lv = left.pos_vars.iter().flatten();
+    let mut rv = right.pos_vars.iter().flatten();
+    let key = lv.next()?;
+    if rv.next()? != key {
+        return None;
+    }
+    let mut vars = vec![key.clone()];
+    for v in lv.chain(rv) {
+        // Repeats need equality checks. A wide result may need early projection.
+        if vars.contains(v) || vars.len() == Row::new().inline_size() {
+            return None;
+        }
+        vars.push(v.clone());
+    }
+
+    let (lhs, lk) = ordered(left)?;
+    let (rhs, rk) = ordered(right)?;
+    #[cfg(test)]
+    wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
+    let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
+    let mut rows = Vec::new();
+    while let (Some(a), Some(b)) = (l.first(), r.first()) {
+        if budget::exhausted(rows.len()) {
+            break;
+        }
+        match a[lk].cmp(&b[rk]) {
+            Ordering::Less => l = &l[bind_seek(l, lk, b[rk])..],
+            Ordering::Greater => r = &r[bind_seek(r, rk, a[lk])..],
+            Ordering::Equal => {
+                let nl = equal_run_len(l, |x| x[lk] == a[lk]);
+                let nr = equal_run_len(r, |x| x[rk] == b[rk]);
+                // Preserve left-major order and every pair of duplicate keys.
+                for x in &l[..nl] {
+                    for y in &r[..nr] {
+                        let mut row = Row::from_slice(&x[lk..]);
+                        row.extend_from_slice(&y[rk + 1..]);
+                        rows.push(row);
+                    }
+                }
+                l = &l[nl..];
+                r = &r[nr..];
+            }
+        }
+    }
+    Some(Bindings::new(vars, rows, Some(key.clone())))
 }

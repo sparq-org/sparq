@@ -332,6 +332,11 @@ impl sjoin::Budget for EngineBudget {
     fn exhausted(&self, rows: usize) -> bool {
         budget::exhausted(rows)
     }
+
+    #[inline]
+    fn poll_within_group(&self) -> bool {
+        !budget::working_set_limited()
+    }
 }
 
 /// Ids at or above this base index into the per-query [`LocalVocab`] instead of the graph

@@ -36,7 +36,7 @@ use smallvec::SmallVec;
 use std::cmp::Ordering;
 
 /// A cooperative-cancellation poll the join kernels call between key groups,
-/// probe rows or distinct values and during large merge groups, without the kernel
+/// probe rows or distinct values and optionally during large merge groups, without the kernel
 /// knowing *how* the caller bounds it.
 ///
 /// This is a **generic type parameter** on each kernel, NOT a trait object: the
@@ -51,6 +51,13 @@ pub trait Budget {
     /// the last completed group. Returning `true` cleanly truncates the
     /// result at a key-group boundary.
     fn exhausted(&self, rows: usize) -> bool;
+
+    /// Allow extra `exhausted` calls during a merge group using the row count
+    /// at group entry. Leave this off when the completed group must be charged
+    /// before a concurrent interruption can take effect.
+    fn poll_within_group(&self) -> bool {
+        false
+    }
 }
 
 /// An unbounded [`Budget`]: never stops the join. Zero-sized; its `exhausted`
@@ -230,7 +237,7 @@ pub type JoinTable = HashMap<Key, Posting, FxBuildHasher>;
 /// row plus the `right_only` columns — per matching pair into `out`.
 ///
 /// The inputs are plain row slices; the caller owns the output buffer and the
-/// `out_vars` layout. Polls between groups and within large products. If a poll
+/// `out_vars` layout. Polls between groups and optionally within large products. If a poll
 /// stops the join mid-group, only previously completed groups are retained.
 // The column-layout arguments are the price of operating on plain row slices instead of the
 // engine's private `Bindings` struct — the whole point of the move (zero-overhead, shareable).
@@ -273,9 +280,7 @@ pub fn merge_join<B: Budget>(
                         // Count candidate pairs even if another shared column
                         // rejects most of them. Keep the group boundary contract.
                         if until_poll == 0 {
-                            // Poll for interrupts with the same working set as
-                            // at group entry. Only the next group charges it.
-                            if budget.exhausted(start) {
+                            if budget.poll_within_group() && budget.exhausted(start) {
                                 out.truncate(start);
                                 return;
                             }
@@ -1374,24 +1379,31 @@ mod tests {
 
     #[test]
     fn budget_truncates_at_group_boundary() {
-        struct Cap(usize);
+        struct Cap(std::cell::Cell<usize>);
         impl Budget for Cap {
             fn exhausted(&self, rows: usize) -> bool {
-                rows >= self.0
+                self.0.set(self.0.get() + 1);
+                rows >= 1
             }
         }
-        let left = vec![row(&[1, 1]), row(&[2, 2]), row(&[3, 3])];
-        let right = vec![row(&[1, 1]), row(&[2, 2]), row(&[3, 3])];
+        let mut input = vec![row(&[1, 1]); 64];
+        input.push(row(&[2, 2]));
+        let cap = Cap(Default::default());
         let mut out = Vec::new();
-        // Cap at 1 row: the second key group's pre-check trips and stops.
-        merge_join(&left, 0, &right, 0, &[], &[], &Cap(1), &mut out);
-        assert_eq!(out.len(), 1);
+        // Even a large product gets just one poll at each group boundary by default.
+        merge_join(&input, 0, &input, 0, &[], &[], &cap, &mut out);
+        assert_eq!(out.len(), 64 * 64);
+        assert_eq!(cap.0.get(), 2);
     }
 
     #[test]
     fn merge_cancels_inside_one_group_and_keeps_completed_groups() {
         struct Cancel(std::cell::RefCell<Vec<usize>>);
         impl Budget for Cancel {
+            fn poll_within_group(&self) -> bool {
+                true
+            }
+
             fn exhausted(&self, rows: usize) -> bool {
                 let mut polls = self.0.borrow_mut();
                 polls.push(rows);

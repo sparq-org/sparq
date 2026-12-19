@@ -154,9 +154,11 @@ Pass `&rows[start..end]`, one match's `new_vals`, and `&mut out` to
 `JoinTable` is a public type alias for `hashbrown::HashMap<Key, Posting, FxBuildHasher>`.
 All kernels are generic over a `JoinKeys` column descriptor and a `Budget` cooperative-cancel
 hook — both monomorphised, never a trait object. Use `NoBudget` for an unbounded join.
-`merge_join` also polls while expanding large groups of equal keys. These polls report
-the output length at group entry so row and byte checks keep their boundary semantics.
-If the budget stops a group in progress, the output retains the preceding complete groups.
+`merge_join` checks the budget between key groups. For interruption alone, implement
+`Budget::poll_within_group` to return `true` to also check during large products.
+These checks report the output length at group entry. An interruption discards the
+unfinished group. Keep the default `false` when row or byte limits take priority
+over an interruption during the group.
 
 **Single-hash optimisation (sq-7d3dj.19):** `probe_emit` and `probe_gather_indices`
 compute `key_hash` ONCE — it selects the radix partition AND drives `raw_entry().from_hash` on

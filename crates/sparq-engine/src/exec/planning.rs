@@ -658,6 +658,15 @@ fn eval_plain_tree(
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
             let (p, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
+            // If both ranges need scans, let the ordinary ordered merge
+            // skip gaps before materialising either input. Keep the tree's
+            // original left/right order for its projection checks.
+            #[cfg(not(target_arch = "wasm32"))]
+            if budget::active() && !rhs.prefer_bind_at_cost(p.est, probe_cost) {
+                if let Some(out) = try_project_scans(graph, prepared, tree, &[]) {
+                    return Ok(out);
+                }
+            }
             let sort = p
                 .pos_vars
                 .iter()
@@ -723,10 +732,8 @@ fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String>
     })
 }
 
-/// Evaluates a DP `JoinTree`: a `Leaf` scans its pattern (applying any pushed-down
-/// sargable filter, exactly like the greedy seed scan), a `Join` natural-joins the
-/// two sub-results with the shared `join_bindings` (merge / hash / compatibility
-/// nested-loop). The tree is bushy; `join_bindings` builds on the smaller side.
+/// Evaluate the chosen join tree. Adjacent scans in merge order can project
+/// matches directly. Other inputs use the ordinary materialised natural join.
 #[cfg(feature = "dp-planner")]
 pub(super) fn eval_join_tree(
     graph: &Graph,
@@ -735,6 +742,15 @@ pub(super) fn eval_join_tree(
     pat_filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
 ) -> Bindings {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(out) = try_project_scans(graph, prepared, tree, pat_filters) {
+        #[cfg(test)]
+        if matches!(tree, crate::dp::JoinTree::Join(..)) {
+            bind_join_run_grouping::observe_dp_join(false);
+            bind_join_run_grouping::observe_dp_work(out.rows.len());
+        }
+        return out;
+    }
     match tree {
         crate::dp::JoinTree::Leaf(i) => {
             let p = &prepared[*i];
@@ -777,10 +793,8 @@ pub(crate) fn collect_vars(patterns: &[TriplePattern]) -> Vec<Variable> {
     vars
 }
 
-/// Connected components of the pattern set under the "shares a variable" relation:
-/// returns (component index per pattern, component count). Component indices are
-/// dense and ordered by first appearance. Seeded variables become constants
-/// and no longer connect patterns.
+/// Group patterns connected by unseeded variables. Return the dense component
+/// index of each pattern in first-appearance order and the component count.
 pub(super) fn pattern_components(
     patterns: &[TriplePattern],
     seeded: impl Fn(&Variable) -> bool,

@@ -123,6 +123,58 @@ fn bind_cancels_within_a_single_key_in_either_dimension() {
 }
 
 #[test]
+fn join_limits_take_priority_over_cancellation_during_a_group() {
+    use crate::{BudgetExceeded, QueryBudget, QueryFailure};
+
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..256 {
+        ttl.push_str(&format!(":s :has {i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let key = Variable::new("s").unwrap();
+    let pat = [None, Some(id(&g, "urn:has")), None];
+    let vars = [Some(key.clone()), None, Some(Variable::new("y").unwrap())];
+    let subject = id(&g, "urn:s");
+    let side = |v| {
+        Bindings::new(
+            vec![key.clone(), Variable::new(v).unwrap()],
+            (0..256).map(|i| Row::from_slice(&[subject, i])).collect(),
+            Some(key.clone()),
+        )
+    };
+    for bind in [false, true] {
+        for (max_rows, max_bytes, cause) in [
+            (Some(10_000), None, BudgetExceeded::Rows),
+            (None, Some(40_000), BudgetExceeded::Bytes),
+            (Some(10_000), Some(40_000), BudgetExceeded::Rows),
+            (Some(65_536), None, BudgetExceeded::Cancelled),
+        ] {
+            // Let the group start, then signal cancellation at the next
+            // poll, whether inside the product or at its final check.
+            let failure = cancel_at(0..usize::MAX, 1, |b| {
+                let limits = QueryBudget {
+                    max_rows,
+                    max_bytes,
+                    ..b.clone()
+                };
+                budget::with_budget(&limits, || {
+                    if bind {
+                        assert!(bind_join(&g, side("x"), &pat, &vars, 0, 0, None).is_err());
+                    } else {
+                        let out = merge_join(side("x"), side("y"), &key);
+                        assert!(budget::check_with_width(out.rows.len(), out.vars.len()).is_err());
+                    }
+                    let flag = limits.cancel.as_ref().unwrap();
+                    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+                    budget::failure()
+                })
+            });
+            assert_eq!(failure, Some(QueryFailure::Budget(cause)), "bind={bind}");
+        }
+    }
+}
+
+#[test]
 fn bind_charges_working_set_limits_at_run_boundaries() {
     use crate::{BudgetExceeded, PreparedQuery, QueryBudget, QueryFailure};
 
@@ -1639,6 +1691,44 @@ fn dp_drives_a_wide_star_from_the_selective_key() {
         assert_eq!(take_observed().1, 3, "{body}");
         assert_eq!(got, expected);
         assert_eq!(check_cout_plan(&repeated, &q, false).len(), 4);
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_interruptible_star_merges_disjoint_ordered_ranges_directly() {
+    let mut ttl = String::from("@prefix : <urn:> . :hit :editor :e ; :title 1 ; :name 2 .\n");
+    for pred in ["title", "name"] {
+        for i in 0..1024 {
+            ttl.push_str(&format!(":{pred}{i} :{pred} {i} .\n"));
+        }
+    }
+    let (dict, ids) = Graph::parse_to_triples(&ttl, "trig").unwrap();
+    let g = Graph::from_parts(dict, ids);
+    let deadline = crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let capped = crate::QueryBudget {
+        max_rows: Some(g.len()),
+        ..deadline.clone()
+    };
+    // Reversing the pattern order breaks a cost tie. A selective
+    // editor scan can then drive probes into both broad ranges.
+    let pso = BUILT.contains(&Perm::Pso);
+    for (body, direct, probes) in [
+        ("?s :editor ?e ; :title ?t ; :name ?n", pso, 0),
+        ("?s :title ?t ; :name ?n ; :editor ?e", false, 2),
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}");
+        let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
+        assert_eq!(expected.len(), 1);
+        wcoj_tests::MERGED_SCANS.take();
+        take_observed();
+        let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
+        assert_eq!(got, expected);
+        assert_eq!(wcoj_tests::MERGED_SCANS.take(), usize::from(direct), "{body}");
+        assert_eq!(take_observed().1, probes, "{body}");
     }
 }
 
