@@ -3,7 +3,7 @@
  * the RDF/JS Query specification), keyed on variable name.
  */
 import type * as RDF from '@rdfjs/types';
-import { termFromSparqlJson, type CursorTerm, type SparqlJsonTerm } from './sparql.js';
+import { termFromSparqlJson, type CursorColumns, type CursorTerm, type SparqlJsonTerm } from './sparql.js';
 import { NamedNode, Variable } from './terms.js';
 
 type Entry = [RDF.Variable, RDF.Term];
@@ -25,13 +25,16 @@ function resolvedTerm(terms: Record<string, CursorTerm>, name: string): RDF.Term
 class QueryRow {
   #entries?: Entry[] | Record<string, Entry>;
   #resolved?: Record<string, CursorTerm>;
+  readonly #columns?: CursorColumns;
 
   constructor(
     private readonly terms: Record<string, CursorTerm>,
     readonly size: number,
     resolved?: Record<string, RDF.Term>,
+    columns?: CursorColumns,
   ) {
     this.#resolved = resolved;
+    this.#columns = columns;
   }
 
   // Keep the same JSON representation as the Map used for iterable input.
@@ -44,8 +47,13 @@ class QueryRow {
   }
 
   get(name: string): RDF.Term | undefined {
-    if (!this.has(name)) return undefined;
     const pairs = this.#entries;
+    if (this.#columns && Array.isArray(pairs)) {
+      if (this.size === 1) return this.#columns.first === name ? pairs[0]![1] : undefined;
+      const position = this.#columns.order!.positions[name];
+      return position === undefined ? undefined : pairs[position]![1];
+    }
+    if (!this.has(name)) return undefined;
     if (!pairs) return this.term(name);
     // The original name still selects the pair if its variable was edited.
     return Array.isArray(pairs) ? pairs[0]![1] : pairs[name]![1];
@@ -81,11 +89,23 @@ class QueryRow {
   }
 
   #narrowEntries(): Entry[] {
-    // With at most one binding, has() already identifies its position.
+    // A complete singleton match already supplies the only key.
+    if (this.#columns) return [this.#pair(this.#columns.first)];
     for (const name in this.terms) {
       if (this.has(name)) return [this.#pair(name)];
     }
     return [];
+  }
+
+  #orderedEntries(columns: CursorColumns): Entry[] {
+    if (!columns.order) {
+      // Integer keys enumerate before other names, even in a different wire order.
+      const names = Object.keys(this.terms);
+      const positions: Record<string, number> = Object.create(null);
+      for (let i = 0; i < names.length; i++) positions[names[i]!] = i;
+      columns.order = { names, positions };
+    }
+    return columns.order.names.map(name => this.#pair(name));
   }
 
   values(): IterableIterator<Entry> {
@@ -94,8 +114,10 @@ class QueryRow {
     if (!this.#entries) {
       if (this.size <= 1) {
         this.#entries = this.#narrowEntries();
+      } else if (this.#columns) {
+        this.#entries = this.#orderedEntries(this.#columns);
       } else {
-        // Wider rows need the name index for get().
+        // Individually decoded rows need their own name index.
         const pairs: Record<string, CursorTerm | Entry> = { ...this.terms };
         for (const name in pairs) {
           if (Object.hasOwn(pairs, name)) pairs[name] = this.#pair(name);
@@ -132,8 +154,8 @@ export function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
 
 export type CursorRow = QueryRow | Record<string, SparqlJsonTerm>;
 
-export function compactRow(terms: Record<string, CursorTerm>, size: number) {
-  return new QueryRow(terms, size);
+export function compactRow(terms: Record<string, CursorTerm>, size: number, columns?: CursorColumns) {
+  return new QueryRow(terms, size, undefined, columns);
 }
 
 export function asBinding(row: CursorRow): Bindings {

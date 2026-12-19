@@ -155,6 +155,24 @@ test('cursor lookups use the term directly and iteration reuses each variable an
   }
 });
 
+function checkEntryReads(row, ref, pending = row.entries(), pairs = [...row]) {
+  const keys = [...row.keys()];
+  assert.deepEqual(pairs, [...ref]);
+  assert.deepEqual(keys, [...ref.keys()]);
+  for (const [i, pair] of pairs.entries()) {
+    const name = pair[0].value;
+    assert.equal(keys[i], pair[0]);
+    assert.equal(row.get(name), pair[1]);
+    pair[0] = DF.variable('edited');
+    pair[1] = DF.literal(name);
+    assert.equal(pending.next().value, pair);
+    assert.equal(row.get(name), pair[1], 'the original name still selects this pair');
+    assert.equal(row.get('edited'), undefined);
+  }
+  assert.ok(pending.next().done);
+  assert.deepEqual([...row.values()], pairs.map(([, term]) => term));
+}
+
 test('cursor entry iteration reuses the ordered pairs of empty and singleton rows', (t) => {
   for (const names of [[], ['x'], ['0'], ['length'], ['__proto__'], ['constructor'], ['2', '1'], ['x', 'length', 'y']]) {
     const input = Object.fromEntries(names.map(name => [name, { type: 'uri', value: 'urn:' + name }]));
@@ -168,21 +186,49 @@ test('cursor entry iteration reuses the ordered pairs of empty and singleton row
       const pairs = [...row];
       copies.mock.restore();
       if (names.length <= 1) assert.equal(copies.mock.callCount(), 0, 'avoid copying the entry list');
-      const keys = [...row.keys()];
-      assert.deepEqual(pairs, [...ref]);
-      assert.deepEqual(keys, [...ref.keys()]);
-      for (const [i, pair] of pairs.entries()) {
-        const name = entries[i][0].value;
-        assert.equal(keys[i], pair[0]);
-        assert.equal(row.get(name), pair[1]);
-        pair[0] = DF.variable('edited');
-        pair[1] = DF.literal(name);
-        assert.equal(pending.next().value, pair);
-        assert.equal(row.get(name), pair[1], 'the original name still selects this pair');
-        assert.equal(row.get('edited'), undefined);
-      }
-      assert.ok(pending.next().done);
-      assert.deepEqual([...row.values()], pairs.map(([, term]) => term));
+      checkEntryReads(row, ref, pending, pairs);
+    }
+  }
+});
+
+test('matched cursor rows share column positions and keep their entries independent', (t) => {
+  for (const names of [['s'], ['x', 'y'], ['s', 'p', 'o'], ['length', '10', '2', 'x.y']]) {
+    // Preserve the wire order here. Integer names enumerate first in parsed JSON.
+    const count = 130;
+    const rows = Array.from({ length: count }, (_, i) => '{' + names.map(name =>
+      `"${name}":${JSON.stringify({ type: 'uri', value: `urn:${i}:${name}` })}`).join(',') + '}');
+    // Change the projection, return to the original, then force a general JSON suffix.
+    const other = '{"b":{"type":"bnode","value":"b"},"a":{"type":"literal","value":"a"}}';
+    rows.push(...Array(80).fill(other), ...rows.slice(0, 8),
+      '{"constructor":{"type":"uri","value":"urn:end"},"s":{"type":"literal","value":"end"}}');
+    const doc = `{"results":{"bindings":[${rows.join(',')}]}}`;
+    const decoded = rdfRowsParser(compactRow).push(doc).map(asBinding);
+    const expected = JSON.parse(doc).results.bindings;
+    assert.equal(decoded.length, expected.length);
+    // The first two rows establish the pattern. Read a term before pairing the next row.
+    const grouped = decoded.slice(2, count);
+    const first = grouped[0].get(names[0]);
+    const copies = t.mock.method(Object, 'values');
+    const keys = t.mock.method(Object, 'keys');
+    const checks = t.mock.method(Object, 'hasOwn');
+    for (const row of grouped) {
+      row.entries();
+      row.entries();
+      row.get(names[0]);
+    }
+    checks.mock.restore();
+    keys.mock.restore();
+    copies.mock.restore();
+    assert.equal(checks.mock.callCount(), 0, 'reuse the verified names');
+    assert.equal(copies.mock.callCount(), 0, 'iterate the ordered pairs directly');
+    assert.ok(keys.mock.callCount() <= 1, 'discover enumeration order once for the group');
+    assert.equal(grouped[0].get(names[0]), first);
+    assert.equal(grouped[0].get('constructor'), undefined);
+
+    for (const [i, row] of decoded.entries()) {
+      const ref = new Bindings(Object.entries(expected[i]).map(([name, term]) =>
+        [DF.variable(name), termFromSparqlJson(term)]));
+      checkEntryReads(row, ref);
     }
   }
 });

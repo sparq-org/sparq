@@ -58,11 +58,18 @@ function rdfTerm(type: TermType, value: string, datatype?: string): RDF.Term {
 // A datatype IRI or the language options accepted by Literal.
 type LiteralAnnotation = string | { language: string; direction?: SparqlJsonTerm['its:dir'] };
 
+// Only rows matched by the same complete pattern can share an entry order.
+// Keep this separate so a retained binding needn't keep the matcher alive.
+export interface CursorColumns {
+  readonly first: string;
+  order: { names: string[]; positions: Record<string, number> } | undefined;
+}
+
 // Both consumers use the same validation and chunk handling. Only verified
 // compact fields can be converted before the consumer requests their row.
 interface CompactDecoder<T, Row> {
   term(type: TermType, value: string, annotation?: LiteralAnnotation): T;
-  row(terms: Record<string, T>, size: number): Row;
+  row(terms: Record<string, T>, size: number, columns?: CursorColumns): Row;
 }
 
 // Field names and metadata must be unescaped. In lexical values, consume
@@ -98,10 +105,14 @@ interface CompactField {
 }
 
 // A short tail or mismatch leaves the parser at the start of the row.
-function rowPattern(layout: CompactField[], count: number): RegExp {
+function rowPattern(layout: CompactField[], count: number) {
   const fields = layout.map(col => col.pattern.source).join(',');
-  return new RegExp(Array(count).fill(fields).join('\\},\\{') + '(?=\\})', 'y');
+  const pattern = new RegExp(Array(count).fill(fields).join('\\},\\{') + '(?=\\})', 'y');
+  const columns: CursorColumns = { first: layout[0]!.name, order: undefined };
+  return { pattern, layout, columns };
 }
+
+type RowPattern = ReturnType<typeof rowPattern>;
 
 function capturedTerm<T, Row>(
   field: CompactField, match: RegExpExecArray, start: number, decode: CompactDecoder<T, Row>,
@@ -121,7 +132,7 @@ function capturedTerm<T, Row>(
 // Keep the loop over verified captures separate from layout discovery.
 // The first row can reuse the object prepared for the field parser.
 function appendMatchedRows<T, Row>(
-  values: RegExpExecArray, layout: CompactField[], decode: CompactDecoder<T, Row>,
+  values: RegExpExecArray, { layout, columns }: RowPattern, decode: CompactDecoder<T, Row>,
   rows: (Row | JsonRow)[], row: Record<string, T>,
 ): void {
   let capture = 1;
@@ -132,7 +143,7 @@ function appendMatchedRows<T, Row>(
       terms[column.name] = capturedTerm(column, values, capture, decode);
       capture += column.captures;
     }
-    rows.push(decode.row(terms, layout.length));
+    rows.push(decode.row(terms, layout.length, columns));
   }
 }
 
@@ -161,11 +172,11 @@ function parseRowBatch<T, Row>(
   const groupSize = 4;
   let layout: CompactField[] = [];
   let discoveringLayout = true;
-  let repeated: RegExp | undefined;
+  let repeated: RowPattern | undefined;
   let previousSize = 0;
   let widthChanges = 0;
   let rowsPerMatch = groupSize;
-  let alternate: { pattern: RegExp; layout: CompactField[] } | undefined;
+  let alternate: RowPattern | undefined;
   const rows: (Row | JsonRow)[] = [];
   batch: while (compact && buf[start] === '{') {
     const row: Record<string, T> = {};
@@ -175,13 +186,13 @@ function parseRowBatch<T, Row>(
     // An all-unbound solution still contributes one row. Keep the layout
     // of the surrounding rows and validate its delimiter as usual.
     const empty = buf[i] === '}';
-    if (repeated) repeated.lastIndex = i;
-    let values = empty ? undefined : repeated?.exec(buf);
-    let columns = layout;
+    let group = repeated;
+    if (group) group.pattern.lastIndex = i;
+    let values = empty ? undefined : group?.pattern.exec(buf);
     if (!values && alternate && !empty) {
       alternate.pattern.lastIndex = i;
       values = alternate.pattern.exec(buf);
-      columns = alternate.layout;
+      group = alternate;
     }
     if (values) {
       i += values[0].length;
@@ -237,8 +248,8 @@ function parseRowBatch<T, Row>(
     // Validate the final delimiter before emitting any part of a match.
     if (buf[i++] !== '}') break;
     if (i !== end && buf[i] !== ',') break;
-    if (values) {
-      appendMatchedRows(values, columns, decode, rows, row);
+    if (values && group) {
+      appendMatchedRows(values, group, decode, rows, row);
     } else {
       rows.push(decode.row(row, size));
     }
@@ -257,7 +268,7 @@ function parseRowBatch<T, Row>(
         rowsPerMatch = 1;
         repeated = rowPattern(layout, rowsPerMatch);
       }
-      alternate = { pattern: repeated, layout };
+      alternate = repeated;
       layout = [];
       discoveringLayout = true;
       repeated = undefined;
@@ -323,7 +334,7 @@ function cursorTerm(type: TermType, value: string, annotation?: LiteralAnnotatio
 
 // Internal cursor adapter. Keep the general JSON suffix unconverted so
 // unsupported terms still fail only when the consumer reaches that row.
-export function rdfRowsParser<Row>(row: (terms: Record<string, CursorTerm>, size: number) => Row) {
+export function rdfRowsParser<Row>(row: CompactDecoder<CursorTerm, Row>['row']) {
   return new RowParser({ term: cursorTerm, row });
 }
 
