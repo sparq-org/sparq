@@ -1,0 +1,572 @@
+//! Offline contract tests. The fake endpoint performs the REAL KMS semantics the
+//! provider depends on — AES-256-GCM over the canonical encryption context — so a
+//! wrong context or a tampered blob fails because the ciphertext does not
+//! authenticate, not because the double chose to refuse.
+
+use std::sync::Mutex;
+
+use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+
+use super::*;
+use crate::http::HttpResponse;
+
+const KEY_ARN: &str = "arn:aws:kms:eu-west-2:123456789012:key/2b8f1d2e-4a2c-4d9f-9d2b-7c1a0f5e6d30";
+const FIXED_TIME: u64 = 1_765_843_200; // 2025-12-16T00:00:00Z
+const KEK: [u8; 32] = [0x5a; 32];
+
+/// Test-only stand-in for the KMS key: the fake wraps the data key with
+/// AES-256-GCM, authenticating the canonical encryption context.
+struct FakeKms {
+    requests: Mutex<Vec<HttpRequest>>,
+    key_arn: String,
+}
+
+impl FakeKms {
+    fn new() -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+            key_arn: KEY_ARN.to_owned(),
+        }
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn aead() -> LessSafeKey {
+        LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, &KEK).unwrap())
+    }
+
+    /// The exact bytes KMS treats as additional authenticated data: the
+    /// encryption context's entries sorted by key.
+    fn aad(context: &serde_json::Value) -> Vec<u8> {
+        let mut entries: Vec<_> = context
+            .as_object()
+            .expect("EncryptionContext must be an object")
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
+            .collect();
+        entries.sort();
+        entries
+            .into_iter()
+            .flat_map(|(key, value)| format!("{}\u{1}{}\u{1}", key, value).into_bytes())
+            .collect()
+    }
+
+    fn error(code: &str) -> HttpResponse {
+        HttpResponse {
+            status: 400,
+            body: serde_json::to_vec(&serde_json::json!({
+                "__type": format!("com.amazonaws.kms#{}", code)
+            }))
+            .unwrap(),
+        }
+    }
+}
+
+#[async_trait]
+impl HttpTransport for FakeKms {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+        let target = request.header("x-amz-target").unwrap_or_default().to_owned();
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        self.requests.lock().unwrap().push(request);
+        if body["KeyId"].as_str() != Some(self.key_arn.as_str()) {
+            return Ok(Self::error("NotFoundException"));
+        }
+        let aad = Self::aad(&body["EncryptionContext"]);
+        match target.as_str() {
+            "TrentService.GenerateDataKey" => {
+                assert_eq!(body["KeySpec"], "AES_256");
+                let plaintext = [0x11_u8; 32];
+                let mut sealed = plaintext.to_vec();
+                Self::aead()
+                    .seal_in_place_append_tag(
+                        Nonce::assume_unique_for_key([7; 12]),
+                        Aad::from(&aad),
+                        &mut sealed,
+                    )
+                    .unwrap();
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "KeyId": self.key_arn,
+                        "CiphertextBlob": BASE64.encode(&sealed),
+                        "Plaintext": BASE64.encode(plaintext),
+                    }))
+                    .unwrap(),
+                })
+            }
+            "TrentService.Decrypt" => {
+                let mut sealed = BASE64
+                    .decode(body["CiphertextBlob"].as_str().unwrap())
+                    .unwrap();
+                match Self::aead().open_in_place(
+                    Nonce::assume_unique_for_key([7; 12]),
+                    Aad::from(&aad),
+                    &mut sealed,
+                ) {
+                    Ok(plaintext) => Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "KeyId": self.key_arn,
+                            "Plaintext": BASE64.encode(plaintext),
+                        }))
+                        .unwrap(),
+                    }),
+                    Err(_) => Ok(Self::error("InvalidCiphertextException")),
+                }
+            }
+            other => panic!("unexpected KMS target {}", other),
+        }
+    }
+}
+
+/// A transport that must never be reached.
+struct Unreachable;
+
+#[async_trait]
+impl HttpTransport for Unreachable {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+        panic!("unexpected request to {}", request.url);
+    }
+}
+
+fn context(pod: &str) -> KeyContext {
+    KeyContext {
+        pod: pod.to_owned(),
+        scheme: "solid".to_owned(),
+    }
+}
+
+fn static_credentials() -> AwsCredentials {
+    AwsCredentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+        secret_access_key: Zeroizing::new(
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+        ),
+        session_token: None,
+    }
+}
+
+fn provider(kms: std::sync::Arc<FakeKms>) -> AwsKmsKeyProvider {
+    AwsKmsKeyProvider::with_transports(
+        AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
+        AwsCredentialSource::Container {
+            url: "http://169.254.170.2/v2/credentials/token".to_owned(),
+            token: None,
+        },
+        Box::new(kms),
+        Box::new(StaticCredentialEndpoint),
+    )
+    .with_fixed_time(FIXED_TIME)
+}
+
+/// The container credential endpoint, answering the documented JSON shape.
+struct StaticCredentialEndpoint;
+
+#[async_trait]
+impl HttpTransport for StaticCredentialEndpoint {
+    async fn send(&self, _request: HttpRequest) -> Result<HttpResponse> {
+        Ok(HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&serde_json::json!({
+                "AccessKeyId": "AKIAIOSFODNN7EXAMPLE",
+                "SecretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "Token": "session-token",
+                "Expiration": "2099-01-01T00:00:00Z",
+            }))
+            .unwrap(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn generate_and_unwrap_round_trip() {
+    let kms = std::sync::Arc::new(FakeKms::new());
+    let provider = provider(kms.clone());
+    let context = context("https://pods.example/alice/");
+    let (secret, wrapped) = provider.generate_data_key(&context).await.unwrap();
+    assert_eq!(wrapped.provider_id, "aws-kms");
+    assert_eq!(wrapped.kek_id, KEY_ARN);
+    let restored = WrappedKey::from_bytes(&wrapped.to_bytes().unwrap()).unwrap();
+    let unwrapped = provider.unwrap(&restored, &context).await.unwrap();
+    assert_eq!(unwrapped.as_bytes(), secret.as_bytes());
+}
+
+#[tokio::test]
+async fn generate_data_key_request_shape() {
+    let kms = std::sync::Arc::new(FakeKms::new());
+    provider(kms.clone())
+        .generate_data_key(&context("https://pods.example/alice/"))
+        .await
+        .unwrap();
+    let requests = kms.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.url, "https://kms.eu-west-2.amazonaws.com");
+    assert_eq!(
+        request.header("x-amz-target"),
+        Some("TrentService.GenerateDataKey")
+    );
+    assert_eq!(
+        request.header("content-type"),
+        Some("application/x-amz-json-1.1")
+    );
+    assert_eq!(request.header("host"), Some("kms.eu-west-2.amazonaws.com"));
+    assert_eq!(request.header("x-amz-date"), Some("20251216T000000Z"));
+    assert_eq!(request.header("x-amz-security-token"), Some("session-token"));
+    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "KeyId": KEY_ARN,
+            "KeySpec": "AES_256",
+            "EncryptionContext": {
+                "pod": "https://pods.example/alice/",
+                "scheme": "solid",
+            },
+        })
+    );
+    let authorization = request.header("authorization").unwrap();
+    assert!(
+        authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20251216/eu-west-2/kms/aws4_request, \
+             SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;\
+             x-amz-security-token;x-amz-target, Signature="
+        ),
+        "{}",
+        authorization
+    );
+}
+
+#[tokio::test]
+async fn decrypt_request_names_the_key_and_context() {
+    let kms = std::sync::Arc::new(FakeKms::new());
+    let provider = provider(kms.clone());
+    let context = context("https://pods.example/alice/");
+    let (_, wrapped) = provider.generate_data_key(&context).await.unwrap();
+    provider.unwrap(&wrapped, &context).await.unwrap();
+    let requests = kms.requests();
+    let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(requests[1].header("x-amz-target"), Some("TrentService.Decrypt"));
+    assert_eq!(body["KeyId"], KEY_ARN);
+    assert_eq!(body["EncryptionAlgorithm"], "SYMMETRIC_DEFAULT");
+    assert_eq!(body["EncryptionContext"]["pod"], "https://pods.example/alice/");
+    assert_eq!(body["EncryptionContext"]["scheme"], "solid");
+}
+
+/// A signature is reproducible from the same credentials, clock and payload.
+/// The expected value was produced by an independent SigV4 implementation written
+/// from the specification, which reproduces the signature AWS publishes for its
+/// own worked example, so this vector pins interoperability and not merely
+/// self-consistency.
+#[tokio::test]
+async fn signature_is_a_known_answer() {
+    let request = sign(
+        &AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
+        &static_credentials(),
+        "TrentService.Decrypt",
+        b"{}".to_vec(),
+        FIXED_TIME,
+    )
+    .unwrap();
+    assert_eq!(
+        request.header("x-amz-content-sha256"),
+        Some("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")
+    );
+    assert_eq!(
+        request.header("authorization"),
+        Some(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20251216/eu-west-2/kms/aws4_request, \
+             SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-target, \
+             Signature=6ae395dca277f55ae88fc670e3ac1b79ca8c38169b436316d312563b8af66b94"
+        )
+    );
+}
+
+#[tokio::test]
+async fn another_pods_context_fails_closed() {
+    let kms = std::sync::Arc::new(FakeKms::new());
+    let provider = provider(kms.clone());
+    let (_, wrapped) = provider
+        .generate_data_key(&context("https://pods.example/alice/"))
+        .await
+        .unwrap();
+    assert_eq!(
+        provider
+            .unwrap(&wrapped, &context("https://pods.example/bob/"))
+            .await
+            .unwrap_err(),
+        Error::AuthenticationFailed
+    );
+}
+
+#[tokio::test]
+async fn another_scheme_fails_closed() {
+    let kms = std::sync::Arc::new(FakeKms::new());
+    let provider = provider(kms.clone());
+    let (_, wrapped) = provider
+        .generate_data_key(&context("https://pods.example/alice/"))
+        .await
+        .unwrap();
+    let other = KeyContext {
+        pod: "https://pods.example/alice/".to_owned(),
+        scheme: "lws".to_owned(),
+    };
+    assert_eq!(
+        provider.unwrap(&wrapped, &other).await.unwrap_err(),
+        Error::AuthenticationFailed
+    );
+}
+
+#[tokio::test]
+async fn tampered_wrapped_key_fails_closed() {
+    let kms = std::sync::Arc::new(FakeKms::new());
+    let provider = provider(kms.clone());
+    let context = context("https://pods.example/alice/");
+    let (_, mut wrapped) = provider.generate_data_key(&context).await.unwrap();
+    for index in [0, 31, 47] {
+        let mut tampered = wrapped.clone();
+        tampered.bytes[index] ^= 1;
+        assert_eq!(
+            provider.unwrap(&tampered, &context).await.unwrap_err(),
+            Error::AuthenticationFailed
+        );
+    }
+    wrapped.bytes.clear();
+    assert_eq!(
+        provider.unwrap(&wrapped, &context).await.unwrap_err(),
+        Error::MalformedInput
+    );
+}
+
+#[tokio::test]
+async fn another_key_id_is_refused_before_any_call() {
+    let provider = AwsKmsKeyProvider::with_transports(
+        AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
+        AwsCredentialSource::Environment,
+        Box::new(Unreachable),
+        Box::new(Unreachable),
+    );
+    let wrapped = WrappedKey {
+        provider_id: "aws-kms".to_owned(),
+        kek_id: "arn:aws:kms:eu-west-2:123456789012:key/other".to_owned(),
+        bytes: vec![1, 2, 3],
+    };
+    assert_eq!(
+        provider
+            .unwrap(&wrapped, &context("https://pods.example/alice/"))
+            .await
+            .unwrap_err(),
+        Error::WrongKek
+    );
+    let other = WrappedKey {
+        provider_id: "local".to_owned(),
+        kek_id: KEY_ARN.to_owned(),
+        bytes: vec![1, 2, 3],
+    };
+    assert_eq!(
+        provider
+            .unwrap(&other, &context("https://pods.example/alice/"))
+            .await
+            .unwrap_err(),
+        Error::WrongProvider
+    );
+}
+
+#[test]
+fn credential_source_prefers_static_then_container() {
+    let env = |pairs: &[(&str, &str)]| {
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key: &str| {
+            owned
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        }
+    };
+    assert_eq!(
+        credential_source_from_env(env(&[
+            ("AWS_ACCESS_KEY_ID", "id"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/creds"),
+        ]))
+        .unwrap(),
+        AwsCredentialSource::Environment
+    );
+    assert_eq!(
+        credential_source_from_env(env(&[(
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "/v2/credentials/abc"
+        )]))
+        .unwrap(),
+        AwsCredentialSource::Container {
+            url: "http://169.254.170.2/v2/credentials/abc".to_owned(),
+            token: None,
+        }
+    );
+    assert_eq!(
+        credential_source_from_env(env(&[
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:80/creds"),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "token"),
+        ]))
+        .unwrap(),
+        AwsCredentialSource::Container {
+            url: "http://127.0.0.1:80/creds".to_owned(),
+            token: Some("token".to_owned()),
+        }
+    );
+    // A full URI carries the authorization token, so only loopback or link-local
+    // plaintext, and otherwise HTTPS, may receive it.
+    for trusted in [
+        "http://127.0.0.1:80/creds",
+        "http://169.254.170.2/v2/credentials/abc",
+        "http://169.254.170.23/v1/credentials",
+        "http://localhost:8080/creds",
+        "http://[::1]:8080/creds",
+        "https://credentials.example/creds",
+    ] {
+        assert_eq!(
+            credential_source_from_env(env(&[("AWS_CONTAINER_CREDENTIALS_FULL_URI", trusted)]))
+                .unwrap(),
+            AwsCredentialSource::Container {
+                url: trusted.to_owned(),
+                token: None,
+            },
+            "{}",
+            trusted
+        );
+    }
+    for refused in [
+        "http://credentials.example/creds",
+        "http://10.0.0.1/creds",
+        "http://169.253.170.2/creds",
+        "http://[2001:db8::1]/creds",
+        "http://user@127.0.0.1/creds",
+        "ftp://127.0.0.1/creds",
+        "127.0.0.1/creds",
+    ] {
+        assert_eq!(
+            credential_source_from_env(env(&[("AWS_CONTAINER_CREDENTIALS_FULL_URI", refused)]))
+                .unwrap_err(),
+            Error::ProviderUnavailable,
+            "{}",
+            refused
+        );
+    }
+    // A half-set static pair must not be used as credentials.
+    assert_eq!(
+        credential_source_from_env(env(&[("AWS_ACCESS_KEY_ID", "id")])).unwrap_err(),
+        Error::ProviderUnavailable
+    );
+    assert_eq!(
+        credential_source_from_env(env(&[])).unwrap_err(),
+        Error::ProviderUnavailable
+    );
+}
+
+#[test]
+fn region_is_read_from_a_key_arn() {
+    assert_eq!(
+        AwsKmsOptions::region_from_key_arn(KEY_ARN),
+        Some("eu-west-2")
+    );
+    assert_eq!(
+        AwsKmsOptions::region_from_key_arn("arn:aws-us-gov:kms:us-gov-west-1:1:key/k"),
+        Some("us-gov-west-1")
+    );
+    assert_eq!(AwsKmsOptions::region_from_key_arn("alias/sparq-lws"), None);
+    assert_eq!(
+        AwsKmsOptions::region_from_key_arn("arn:aws:s3:::bucket"),
+        None
+    );
+}
+
+#[test]
+fn timestamps_and_expiries_round_trip() {
+    assert_eq!(
+        amz_date(0).unwrap(),
+        ("19700101".to_owned(), "19700101T000000Z".to_owned())
+    );
+    assert_eq!(
+        amz_date(FIXED_TIME).unwrap(),
+        ("20251216".to_owned(), "20251216T000000Z".to_owned())
+    );
+    assert_eq!(
+        amz_date(1_709_164_799).unwrap().1,
+        "20240228T235959Z".to_owned()
+    );
+    assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(parse_rfc3339("2025-12-16T00:00:00Z"), Some(FIXED_TIME));
+    assert_eq!(parse_rfc3339("2025-12-16T00:00:00.123Z"), Some(FIXED_TIME));
+    assert_eq!(parse_rfc3339("not-a-timestamp-at-all"), None);
+    assert_eq!(parse_rfc3339("2025-13-16T00:00:00Z"), None);
+}
+
+#[test]
+fn diagnostics_redact_credentials() {
+    assert_eq!(
+        format!("{:?}", static_credentials()),
+        "AwsCredentials([REDACTED])"
+    );
+    let provider = AwsKmsKeyProvider::with_transports(
+        AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
+        AwsCredentialSource::Environment,
+        Box::new(Unreachable),
+        Box::new(Unreachable),
+    );
+    assert_eq!(format!("{:?}", provider), "AwsKmsKeyProvider([REDACTED])");
+    let signed = sign(
+        &AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
+        &static_credentials(),
+        "TrentService.Decrypt",
+        b"{}".to_vec(),
+        FIXED_TIME,
+    )
+    .unwrap();
+    let rendered = format!("{:?}", signed);
+    assert!(!rendered.contains("AWS4-HMAC-SHA256"), "{}", rendered);
+    assert!(!rendered.contains("AKIAIOSFODNN7EXAMPLE"), "{}", rendered);
+}
+
+/// Live round trip against a LocalStack KMS endpoint. It cannot run in the
+/// repository's sandboxes (no outbound listener), so it is `#[ignore]`d and
+/// additionally refuses to run unless the endpoint is named:
+///
+/// ```text
+/// SPARQ_LWS_CRYPT_KMS_ENDPOINT=http://127.0.0.1:4566 \
+/// SPARQ_LWS_CRYPT_KMS_KEY_ID=<key id from awslocal kms create-key> \
+/// AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+/// cargo test -p sparq-lws-crypt --features aws-kms -- --ignored localstack
+/// ```
+#[tokio::test]
+#[ignore = "requires a reachable LocalStack KMS endpoint"]
+async fn localstack_round_trip() {
+    let Ok(endpoint) = std::env::var("SPARQ_LWS_CRYPT_KMS_ENDPOINT") else {
+        eprintln!("SPARQ_LWS_CRYPT_KMS_ENDPOINT is unset; skipping");
+        return;
+    };
+    let key_id = std::env::var("SPARQ_LWS_CRYPT_KMS_KEY_ID")
+        .expect("SPARQ_LWS_CRYPT_KMS_KEY_ID names the key created in LocalStack");
+    let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_owned());
+    let mut options = AwsKmsOptions::new(key_id, region);
+    options.endpoint = endpoint;
+    let provider = AwsKmsKeyProvider::from_env(options).unwrap();
+    let alice = context("https://pods.example/alice/");
+    let (secret, wrapped) = provider.generate_data_key(&alice).await.unwrap();
+    assert_eq!(
+        provider.unwrap(&wrapped, &alice).await.unwrap().as_bytes(),
+        secret.as_bytes()
+    );
+    assert_eq!(
+        provider
+            .unwrap(&wrapped, &context("https://pods.example/bob/"))
+            .await
+            .unwrap_err(),
+        Error::AuthenticationFailed
+    );
+}

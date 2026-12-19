@@ -1,0 +1,60 @@
+{
+  "Version": "2012-10-17",
+  "Id": "sparq-lws-blob-kek",
+  "Statement": [
+    {
+      "Sid": "KeyAdministrationOnly",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::<ACCOUNT>:role/<KEY_ADMIN_ROLE>" },
+      "Action": [
+        "kms:Create*",
+        "kms:Describe*",
+        "kms:Enable*",
+        "kms:List*",
+        "kms:Put*",
+        "kms:Update*",
+        "kms:Revoke*",
+        "kms:Disable*",
+        "kms:Get*",
+        "kms:Delete*",
+        "kms:TagResource",
+        "kms:UntagResource",
+        "kms:ScheduleKeyDeletion",
+        "kms:CancelKeyDeletion",
+        "kms:RotateKeyOnDemand"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "WorkloadIdentityMayWrapAndUnwrapDataKeys",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::<ACCOUNT>:role/<TASK_ROLE>" },
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt", "kms:DescribeKey"],
+      "Resource": "*",
+      "Condition": {
+        "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": ["pod", "scheme"] },
+        "StringEquals": { "kms:EncryptionAlgorithm": "SYMMETRIC_DEFAULT" }
+      }
+    },
+    {
+      "Sid": "NoOtherPrincipalMayUseTheKey",
+      "Effect": "Deny",
+      "Principal": { "AWS": "*" },
+      "Action": [
+        "kms:Decrypt",
+        "kms:Encrypt",
+        "kms:GenerateDataKey",
+        "kms:GenerateDataKeyWithoutPlaintext",
+        "kms:ReEncryptFrom",
+        "kms:ReEncryptTo",
+        "kms:CreateGrant"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringNotEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::<ACCOUNT>:role/<TASK_ROLE>"
+        }
+      }
+    }
+  ]
+}

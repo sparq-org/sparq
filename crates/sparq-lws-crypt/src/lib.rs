@@ -7,12 +7,26 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(feature = "aws-kms")]
+pub mod aws_kms;
+#[cfg(feature = "azure-kv")]
+pub mod azure_kv;
 mod envelope;
+#[cfg(feature = "cloud")]
+pub mod http;
 mod key;
 mod local;
 mod wire;
 
+#[cfg(feature = "aws-kms")]
+pub use aws_kms::{AwsCredentialSource, AwsCredentials, AwsKmsKeyProvider, AwsKmsOptions};
+#[cfg(feature = "azure-kv")]
+pub use azure_kv::{
+    AzureIdentitySource, AzureKeyVaultKeyProvider, AzureKeyVaultOptions, WrapAlgorithm,
+};
 pub use envelope::{is_envelope, open, parse_header, seal, Dek, Header, MAX_SEALS_PER_DEK};
+#[cfg(feature = "cloud")]
+pub use http::{HttpRequest, HttpResponse, HttpTransport, ReqwestTransport};
 pub use key::{KeyContext, KeyProvider, SecretKey, WrappedKey};
 pub use local::LocalKeyProvider;
 

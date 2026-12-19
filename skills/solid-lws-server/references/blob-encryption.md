@@ -11,13 +11,24 @@ The envelope uses the `e1` format from
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` preserves plaintext writes; `local` enables envelopes; `aws-kms` and `azure-kv` refuse startup as “not built”. |
+| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` preserves plaintext writes; `local`, `aws-kms` and `azure-kv` enable envelopes, each needing its own build feature (`crypt`, `crypt-aws-kms`, `crypt-azure-kv`). A provider the binary lacks refuses startup as “not built”. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required by `local`: exactly 32 raw bytes in a regular file with no group/other permissions, such as `0600`. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds (`0` expires immediately) for all unwrapped keys, including the current write key; expiry unwraps the existing key and skips its unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity; otherwise Solid uses the first path segment. LWS uses the storage root. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required by `aws-kms`: key ARN, key id or alias, recorded in every wrapped key. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_REGION` | from the key ARN | Signing region; required when the key id is not an ARN. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | Endpoint override for a VPC interface endpoint or a local test endpoint. |
+| `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required by `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. |
+| `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW`; any other value aborts startup. |
 
-Only provider `local` reads the KEK, TTL and scope settings. A missing or invalid
-KEK file aborts startup. Boot checks every record's provider and local KEK identity,
+Each provider reads only its own key settings; the TTL and scope settings apply to all
+three. A missing or invalid KEK file, an absent cloud key reference, or a key id whose
+region cannot be resolved aborts startup. The `aws-kms` provider binds `{pod, scheme}` as
+the KMS encryption context; the `azure-kv` provider, whose wrap operations take no
+additional authenticated data, seals a domain-separated commitment to the same canonical
+context inside the wrapped block and compares it in constant time after unwrapping. Both
+record the configured key reference and refuse a wrapped-key record naming another key
+before any service call. Neither enters the wasm graph or the default build. Boot checks every record's provider and local KEK identity,
 then unwraps one existing DEK plus every current DEK,
 without repeating the probe if it is current. Pod pointers are built from records
 without unwrapping other keys; those keys unwrap on first read through the shared

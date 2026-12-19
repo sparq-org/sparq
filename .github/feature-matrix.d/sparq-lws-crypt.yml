@@ -1,0 +1,19 @@
+# Feature-matrix fragment for `sparq-lws-crypt` (issue #7189, task P1-3).
+#
+# SCOPE: adding/removing/renaming a leg changes the emitted leg-name set, and THAT is a
+# TWO-FILE change — this fragment AND scripts/tests/feature-matrix-legnames.golden.txt.
+# Every other edit here leaves the name set alone. See README.md in this directory.
+#
+# Both cloud key providers are default-OFF, so the default `cargo test` compiles their
+# modules and their offline contract suites OUT. Without these legs the KMS request shape,
+# the SigV4 known-answer vector, the Key Vault wrap algorithm and the fail-closed cases for
+# a wrong pod context or a tampered wrapped key would never execute in CI.
+- name: "sparq-lws-crypt (aws-kms)"
+  crate: "sparq-lws-crypt"
+  features: "aws-kms"
+  test: true
+
+- name: "sparq-lws-crypt (azure-kv)"
+  crate: "sparq-lws-crypt"
+  features: "azure-kv"
+  test: true
