@@ -2187,6 +2187,9 @@ impl<'a> Validator<'a> {
                 }
             }
             Component::Closed { ignored, by_types } => {
+                if values.is_empty() {
+                    return;
+                }
                 let names = || closed_base(self.shapes, sid, ignored, *by_types);
                 // Keep the existing fixed-ID route. ByTypes used to resolve
                 // every value by term, so keep that route for sensitive foci.
@@ -3794,6 +3797,31 @@ mod tests {
     fn ttl(body: &str) -> Graph {
         let prefixes = "@prefix ex: <urn:ex:> . @prefix sh: <http://www.w3.org/ns/shacl#> .";
         Graph::load_str(&format!("{prefixes} {body}"), "turtle").unwrap()
+    }
+
+    #[test]
+    fn closed_by_types_skips_empty_property_paths() {
+        let shapes = ttl("ex:S sh:targetNode ex:doc ;
+                          sh:property [ sh:path ex:author ; sh:node ex:Agent ; sh:closed sh:ByTypes ],
+                                      [ sh:path ex:editor ; sh:node ex:Agent ; sh:closed sh:ByTypes ] .
+                          ex:Agent sh:property [ sh:path ex:name ], [ sh:path ex:email ] .");
+        let model = ShapesModel::parse(&shapes);
+        for (links, cached, violations) in [
+            ("", 0, 0),
+            ("ex:doc ex:author ex:a .", 1, 0),
+            ("ex:doc ex:editor ex:b .", 1, 1),
+        ] {
+            let data = ttl(&format!(
+                "ex:doc ex:title 'Report' . ex:a ex:name 'A' . ex:b ex:extra 1 . {links}"
+            ));
+            let run = || crate::validate_with_model(&data, &model);
+            let report = run();
+            assert_eq!(CLOSED_CACHE_ENTRIES.with(Cell::get), cached, "{links}");
+            let reference = with_id_fastpath_disabled(run);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            assert_eq!(report.results.len(), violations);
+            assert_eq!(report.conforms, violations == 0);
+        }
     }
 
     #[test]
