@@ -1043,6 +1043,156 @@ fn try_direct_join(
     Some(Bindings::unsorted(vars, rows))
 }
 
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn can_project_scans() -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    !budget::working_set_limited() && !budget::evaluation_capacity_active() && !trace::enabled()
+}
+
+/// Preserve early projection at the root of a wide join. Only subtrees
+/// keeping all their columns may substitute a sparse probe for a hash join.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) fn try_project_tree(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    filters: &[Option<(usize, ScanCmp)>],
+    projection: Option<&[Variable]>,
+) -> Option<Bindings> {
+    let out = try_project_scans(graph, prepared, tree, filters);
+    if out.is_some() || projection.is_some() {
+        return out;
+    }
+    #[cfg(feature = "parallel")]
+    if let crate::dp::JoinTree::Join(l, r) = tree {
+        return try_sparse_scan_join(graph, prepared, l, r, filters);
+    }
+    None
+}
+
+/// A large ordered leaf would be the probe side of a hash join. Defer
+/// projecting it until we know the other input's keys. If they are sparse,
+/// seek to just their runs and emit in the original scan order.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn try_sparse_scan_join(
+    graph: &Graph,
+    prepared: &[Prepared],
+    left: &crate::dp::JoinTree,
+    right: &crate::dp::JoinTree,
+    filters: &[Option<(usize, ScanCmp)>],
+) -> Option<Bindings> {
+    use crate::dp::JoinTree::Leaf;
+
+    let (i, other, scan_first) = match (left, right) {
+        (Leaf(i), Leaf(j)) if prepared[*i].est > prepared[*j].est => (*i, right, true),
+        (_, Leaf(i)) => (*i, left, false),
+        (Leaf(i), _) => (*i, right, true),
+        _ => return None,
+    };
+    let p = &prepared[i];
+    if p.est < PAR_THRESHOLD
+        || p.pos_vars.iter().flatten().count() < 2
+        || filters.get(i).is_some_and(Option::is_some)
+        || !distinct_pattern_vars(&p.pos_vars)
+        || !can_project_scans()
+    {
+        return None;
+    }
+    let input = eval_join_tree(graph, prepared, other, filters, None);
+    if let Some(out) = project_sparse_matches(graph, p, &input) {
+        return Some(out);
+    }
+
+    // Keep the evaluated subtree, even if the runtime shape declines.
+    let leaf = eval_join_tree(graph, prepared, &Leaf(i), filters, None);
+    Some(if scan_first {
+        join_bindings(leaf, input)
+    } else {
+        join_bindings(input, leaf)
+    })
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Option<Bindings> {
+    use sparq_core::store::Perm;
+
+    // Bound the sort and leave denser inputs to the parallel join.
+    if input.rows.len() >= PAR_THRESHOLD || !p.prefer_bind(input.rows.len()) {
+        return None;
+    }
+    let mut vars = p.pos_vars.iter().flatten();
+    let key = vars.next()?;
+    let k = input.col(key)?;
+    if input.sorted_by.as_ref() == Some(key)
+        || vars.clone().any(|v| input.col(v).is_some())
+        || input.rows.iter().any(|row| row[k] == NO_ID)
+    {
+        return None;
+    }
+    // These are the natural scan orders with the variable suffix
+    // already in projection order. Compact stores may lack PSO.
+    let (perm, col) = match p.id_pat {
+        [None, None, None] => (Perm::Spo, 0),
+        [Some(_), None, None] => (Perm::Spo, 1),
+        [None, Some(_), None] => (Perm::Pso, 1),
+        [None, None, Some(_)] => (Perm::Osp, 1),
+        _ => return None,
+    };
+    let scan = graph.store().scan_perm(&p.id_pat, perm)?;
+    if scan.rows.len() <= input.rows.len() || scan.rows[0][col] == NO_ID {
+        return None;
+    }
+    #[cfg(test)]
+    wcoj_tests::SPARSE_SCANS.set(wcoj_tests::SPARSE_SCANS.get() + 1);
+    #[cfg(all(test, feature = "value-join"))]
+    eqjoin::observe_scan(p.id_pat);
+
+    // Stable sort preserves the build order within each posting. Iterate
+    // the matching triples first, just as the hash probe would do.
+    let mut postings: Vec<_> = input.rows.iter().collect();
+    postings.sort_by_key(|row| row[k]);
+    let mut data = scan.rows.as_ref();
+    let mut rows = Vec::new();
+    'groups: for group in postings.chunk_by(|a, b| a[k] == b[k]) {
+        if budget::exhausted(rows.len()) {
+            break;
+        }
+        let id = group[0][k];
+        data = &data[bind_seek(data, col, id)..];
+        while let Some((triple, rest)) = data.split_first() {
+            if triple[col] != id {
+                break;
+            }
+            data = rest;
+            for row in group {
+                if rows.len().is_multiple_of(1024) && budget::exhausted(rows.len()) {
+                    break 'groups;
+                }
+                let suffix = &triple[col + 1..];
+                let mut out = Row::with_capacity(row.len() + suffix.len());
+                out.extend_from_slice(row);
+                out.extend_from_slice(suffix);
+                rows.push(out);
+            }
+        }
+    }
+    let _ = budget::exhausted(rows.len());
+    let mut output = input.vars.clone();
+    output.extend(vars.cloned());
+    Some(Bindings::unsorted(output, rows))
+}
+
 /// With just one shared column, first on each side, a unique key-only
 /// input can only remove rows from its partner. Keep matching rows in
 /// place, including duplicates, in their original merge order.
@@ -1365,11 +1515,7 @@ pub(super) fn try_project_scans(
     filters: &[Option<(usize, ScanCmp)>],
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::{Join, Leaf};
-    if budget::working_set_limited() || budget::evaluation_capacity_active() || trace::enabled() {
-        return None;
-    }
-    #[cfg(feature = "zk")]
-    if crate::zk::enabled() {
+    if !can_project_scans() {
         return None;
     }
     let filtered = |i| filters.get(i).is_some_and(Option::is_some);
@@ -1443,10 +1589,7 @@ pub(super) fn try_project_scans(
     let (lhs, lk) = ordered(left)?;
     let (rhs, rk) = ordered(right)?;
     #[cfg(test)]
-    {
-        bind_join_run_grouping::observe_dp_join(false);
-        wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
-    }
+    wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
     let mut rows = Vec::new();
     while let (Some(a), Some(b)) = (l.first(), r.first()) {

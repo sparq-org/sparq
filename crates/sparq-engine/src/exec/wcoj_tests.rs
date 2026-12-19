@@ -502,6 +502,107 @@ fn merged_scans_match_materialised_leaves_in_order() {
 ))]
 std::thread_local! {
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SPARSE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn sparse_scan_matches_materialised_join_in_probe_order() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use crate::QueryBudget;
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :seed :x :s0, :s7, :absent ; :y :s0 .
+         :ref :x :s0 . :x :label 1, 2 . :y :label 3 . :s0 :detail 1, 2 ; :x :s0 .",
+    );
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!("\n:s{i} :pad :obj . :hub :s{i} :obj ."));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let compare = |body: &str, filter: Option<(usize, ScanCmp)>, project: bool, expected: bool| {
+        let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        assert!(prepared.iter().all(|p| !p.unsatisfiable));
+        let filters = [filter];
+        let projection = [Variable::new("s").unwrap()];
+        let projection = project.then_some(projection.as_slice());
+        for reverse in [false, true] {
+            let mut l = Leaf(0);
+            let mut r = if prepared.len() == 3 {
+                Join(Box::new(Leaf(1)), Box::new(Leaf(2)))
+            } else {
+                Leaf(1)
+            };
+            if reverse {
+                std::mem::swap(&mut l, &mut r);
+            }
+            let eval = |tree| eval_join_tree(&graph, &prepared, tree, &filters, None);
+            let reference = match projection {
+                Some(vars) => join_projected(eval(&l), eval(&r), vars),
+                None => join_bindings(eval(&l), eval(&r)),
+            };
+            SPARSE_SCANS.take();
+            PROJECTED_SCANS.take();
+            let tree = Join(Box::new(l), Box::new(r));
+            let actual = eval_join_tree(&graph, &prepared, &tree, &filters, projection);
+            assert_eq!(SPARSE_SCANS.take(), usize::from(expected), "{body}");
+            if expected {
+                assert!(!reference.rows.is_empty());
+                assert_eq!(PROJECTED_SCANS.take(), 0, "{body}");
+            }
+            assert_eq!(actual.vars, reference.vars, "{body}");
+            assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
+            assert!(actual.rows == reference.rows, "{body}");
+        }
+    };
+    let simple = "?s ?p ?o . :seed ?x ?s";
+    let wide = "?s ?p ?o . :seed ?x ?s . ?x :label ?v";
+    for (body, expected) in [
+        (simple, true),
+        (wide, true),
+        ("?s :pad ?o . :seed ?x ?s", BUILT.contains(&Perm::Pso)),
+        ("?s ?p :obj . :seed ?x ?s", true),
+        (":hub ?s ?o . :seed ?x ?s", true),
+        ("?s ?p ?s . :seed ?x ?s", false),
+        ("?s ?p ?o . :seed ?p ?s", false),
+        ("?s ?p ?o . :seed ?s ?x . :ref ?s ?v", false),
+        ("?s ?p ?o . :seed ?x ?o", false),
+        ("?s ?p ?o . :hub ?x ?s", false),
+    ] {
+        compare(body, None, false, expected);
+    }
+    compare(
+        simple,
+        Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))),
+        false,
+        false,
+    );
+    compare(wide, None, true, false);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    budget::with_budget(&QueryBudget::cancelled_by(flag), || {
+        compare(simple, None, false, true)
+    });
+    for b in [
+        QueryBudget {
+            max_rows: Some(3 * PAR_THRESHOLD),
+            ..Default::default()
+        },
+        QueryBudget {
+            max_bytes: Some(64 << 20),
+            ..Default::default()
+        },
+        QueryBudget {
+            strict_numeric_capacity: true,
+            ..Default::default()
+        },
+    ] {
+        budget::with_budget(&b, || compare(simple, None, false, false));
+    }
 }
 
 #[cfg(all(
