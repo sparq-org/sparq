@@ -15,7 +15,7 @@ use crate::view::{GraphView, PredicateRanges, MIN_RANGE_FOCI};
 use oxrdf::{Term, Variable};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{Expression, Function, GraphPattern};
-use spargebra::term::GroundTerm;
+use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
 use spargebra::{Query, SparqlParser};
 use sparq_core::{dict::Id, Graph};
 use sparq_engine::PreparedQuery;
@@ -128,30 +128,76 @@ pub(crate) struct BatchedSparqlResult {
 
 /// The fixed second edge is a test, never a source of additional rows.
 enum Membership {
+    Any,
     Triple(Id, Id),
     Subjects(FxHashSet<Id>),
 }
 
 impl Membership {
-    fn plan(data: &Graph, edge: Id, p: Id, o: Id, foci: usize) -> Self {
+    fn plan(
+        data: &Graph,
+        edge: Option<Id>,
+        neighbor: &Variable,
+        test: Option<&TriplePattern>,
+        foci: usize,
+    ) -> Option<Self> {
+        let Some(test) = test else {
+            return Some(Self::Any);
+        };
+        let (TermPattern::Variable(v), NamedNodePattern::NamedNode(p), TermPattern::NamedNode(o)) =
+            (&test.subject, &test.predicate, &test.object)
+        else {
+            return None;
+        };
+        if v != neighbor {
+            return None;
+        }
+        let (Some(edge), Some(p), Some(o)) = (
+            edge,
+            data.id_of(&p.clone().into()),
+            data.id_of(&o.clone().into()),
+        ) else {
+            // An unknown constant gives an empty set before applying NOT EXISTS.
+            return Some(Self::Subjects(FxHashSet::default()));
+        };
         let pattern = [None, Some(p), Some(o)];
         if foci < MIN_RANGE_FOCI {
-            return Self::Triple(p, o);
+            return Some(Self::Triple(p, o));
         }
         // Neither a small target set nor a rare outgoing edge can
         // justify building a large set of potential matches.
         let count = data.store().estimate(&pattern);
         if count > foci || count > data.store().estimate(&[None, Some(edge), None]) {
-            return Self::Triple(p, o);
+            return Some(Self::Triple(p, o));
         }
-        Self::Subjects(GraphView::new(data).subject_ids(p, o).collect())
+        Some(Self::Subjects(
+            GraphView::new(data).subject_ids(p, o).collect(),
+        ))
     }
 
     fn matches(&self, data: &Graph, subject: Id) -> bool {
         match self {
+            Self::Any => true,
             Self::Triple(p, o) => data.store().contains([subject, *p, *o]),
             Self::Subjects(ids) => ids.contains(&subject),
         }
+    }
+
+    // EXISTS captures an outer binding as a term, whereas a BGP joins
+    // on the original ID. Only these kinds can change ID on a round trip.
+    fn matches_capture(&self, data: &Graph, id: Id) -> bool {
+        use sparq_core::dict::{is_inline, TermParts};
+        if !is_inline(id)
+            && matches!(
+                data.dict().term_parts(id),
+                TermParts::Triple(_) | TermParts::Lit { lang: Some(_), .. }
+            )
+        {
+            return data
+                .id_of(&data.dict().term(id))
+                .is_some_and(|id| self.matches(data, id));
+        }
+        self.matches(data, id)
     }
 }
 
@@ -160,7 +206,9 @@ impl Membership {
 /// Both the scan and the join on that column visit it in dictionary order.
 pub(crate) struct IndexedSelect {
     predicate: Id,
-    required: Option<Membership>,
+    required: Membership,
+    /// Absent for a plain BGP, otherwise the polarity of the EXISTS filter.
+    filter_negated: Option<bool>,
     columns: SolutionColumns,
     bind_this: bool,
 }
@@ -170,6 +218,7 @@ pub(crate) struct IndexedSelect {
 pub(crate) struct IndexedExists {
     predicate: Option<Id>,
     forward: bool,
+    required: Membership,
     negated: bool,
     columns: SolutionColumns,
 }
@@ -183,9 +232,14 @@ impl IndexedExists {
         constraint: &SparqlConstraint,
     ) -> Option<(Term, ResultFields)> {
         // A missing IRI or predicate also satisfies NOT EXISTS.
-        let found = fid
-            .zip(self.predicate)
-            .is_some_and(|(id, p)| ranges.neighbors(id, p, self.forward).len() != 0);
+        let found = fid.zip(self.predicate).is_some_and(|(id, p)| {
+            let data = ranges.data;
+            let mut neighbors = ranges.neighbors(id, p, self.forward);
+            match &self.required {
+                Membership::Any => neighbors.len() != 0,
+                test => neighbors.any(|id| test.matches(data, id)),
+            }
+        });
         if found == self.negated {
             return None;
         }
@@ -197,12 +251,35 @@ impl IndexedExists {
     }
 }
 
+fn exists_filter(expr: &Expression) -> Option<(&[TriplePattern], bool)> {
+    let (expr, negated) = match expr {
+        Expression::Not(e) => (e.as_ref(), true),
+        e => (e, false),
+    };
+    let Expression::Exists(pattern) = expr else {
+        return None;
+    };
+    let GraphPattern::Bgp { patterns } = pattern.as_ref() else {
+        return None;
+    };
+    Some((patterns, negated))
+}
+
+/// The membership triple may occur on either side of the variable edge.
+fn edge_with_test(patterns: &[TriplePattern]) -> Option<(&TriplePattern, Option<&TriplePattern>)> {
+    match patterns {
+        [edge] => Some((edge, None)),
+        [test, edge] if matches!(test.object, TermPattern::NamedNode(_)) => {
+            Some((edge, Some(test)))
+        }
+        [edge, test] => Some((edge, Some(test))),
+        _ => None,
+    }
+}
+
 /// A fixed predicate joining distinct variables. Repeating a variable
 /// would require an equality test on the two endpoints.
-fn variable_edge(
-    edge: &spargebra::term::TriplePattern,
-) -> Option<(&Variable, &oxrdf::NamedNode, &Variable)> {
-    use spargebra::term::{NamedNodePattern, TermPattern};
+fn variable_edge(edge: &TriplePattern) -> Option<(&Variable, &oxrdf::NamedNode, &Variable)> {
     let (
         TermPattern::Variable(subject),
         NamedNodePattern::NamedNode(predicate),
@@ -231,6 +308,7 @@ impl PreparedSparql {
         &self,
         data: &Graph,
         constraint: &SparqlConstraint,
+        foci: usize,
     ) -> Option<IndexedExists> {
         let (GraphPattern::Filter { expr, inner }, [this]) = self.projection()? else {
             return None;
@@ -240,26 +318,21 @@ impl PreparedSparql {
         {
             return None;
         }
-        let (expr, negated) = match expr {
-            Expression::Not(e) => (e.as_ref(), true),
-            e => (e, false),
-        };
-        let Expression::Exists(pattern) = expr else {
-            return None;
-        };
-        let GraphPattern::Bgp { patterns } = pattern.as_ref() else {
-            return None;
-        };
-        let [edge] = patterns.as_slice() else {
-            return None;
-        };
+        let (patterns, negated) = exists_filter(expr)?;
+        let (edge, test) = edge_with_test(patterns)?;
         let (subject, predicate, object) = variable_edge(edge)?;
-        if subject != this && object != this {
+        let (neighbor, forward) = if subject == this {
+            (object, true)
+        } else if object == this {
+            (subject, false)
+        } else {
             return None;
-        }
+        };
+        let predicate = data.id_of(&predicate.clone().into());
         Some(IndexedExists {
-            predicate: data.id_of(&predicate.clone().into()),
-            forward: subject == this,
+            predicate,
+            forward,
+            required: Membership::plan(data, predicate, neighbor, test, foci)?,
             negated,
             columns: SolutionColumns::new(
                 std::slice::from_ref(this),
@@ -275,14 +348,24 @@ impl PreparedSparql {
         constraint: &SparqlConstraint,
         foci: usize,
     ) -> Option<IndexedSelect> {
-        use spargebra::term::{NamedNodePattern, TermPattern};
-        let (GraphPattern::Bgp { patterns }, variables) = self.projection()? else {
-            return None;
-        };
-        let (edge, test) = match patterns.as_slice() {
-            [edge] => (edge, None),
-            [test, edge] if matches!(test.object, TermPattern::NamedNode(_)) => (edge, Some(test)),
-            [edge, test] => (edge, Some(test)),
+        let (body, variables) = self.projection()?;
+        let (edge, test, filter_negated) = match body {
+            GraphPattern::Bgp { patterns } => {
+                let (edge, test) = edge_with_test(patterns)?;
+                (edge, test, None)
+            }
+            GraphPattern::Filter { expr, inner } => {
+                let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+                    return None;
+                };
+                let [edge] = patterns.as_slice() else {
+                    return None;
+                };
+                let ([test], negated) = exists_filter(expr)? else {
+                    return None;
+                };
+                (edge, Some(test), Some(negated))
+            }
             _ => return None,
         };
         let (subject, predicate, object) = variable_edge(edge)?;
@@ -290,28 +373,7 @@ impl PreparedSparql {
             return None;
         }
         let predicate = data.id_of(&predicate.clone().into())?;
-        let required = if let Some(test) = test {
-            let (
-                TermPattern::Variable(v),
-                NamedNodePattern::NamedNode(p),
-                TermPattern::NamedNode(o),
-            ) = (&test.subject, &test.predicate, &test.object)
-            else {
-                return None;
-            };
-            if v != object {
-                return None;
-            }
-            Some(Membership::plan(
-                data,
-                predicate,
-                data.id_of(&p.clone().into())?,
-                data.id_of(&o.clone().into())?,
-                foci,
-            ))
-        } else {
-            None
-        };
+        let required = Membership::plan(data, Some(predicate), object, test, foci)?;
         // Pre-binding adds ?this even when omitted. Hidden object variables
         // must stay hidden from the message template and result mapping.
         let messages = crate::functions::messages(&constraint.node);
@@ -331,6 +393,7 @@ impl PreparedSparql {
         Some(IndexedSelect {
             predicate,
             required,
+            filter_negated,
             columns,
             bind_this,
         })
@@ -346,10 +409,9 @@ impl IndexedSelect {
         let data = ranges.data;
         ranges
             .neighbors(fid, self.predicate, true)
-            .filter(move |&id| {
-                self.required
-                    .as_ref()
-                    .is_none_or(|test| test.matches(data, id))
+            .filter(move |&id| match self.filter_negated {
+                Some(negated) => self.required.matches_capture(data, id) != negated,
+                None => self.required.matches(data, id),
             })
             .map(move |id| (fid, id))
     }
@@ -607,7 +669,7 @@ impl PreparedSparql {
                     return SparqlBatch::Indexed(plan);
                 }
             }
-            if let Some(test) = self.indexed_exists(data, constraint) {
+            if let Some(test) = self.indexed_exists(data, constraint, foci.len()) {
                 return SparqlBatch::Exists(test);
             }
         }
@@ -3936,10 +3998,7 @@ mod tests {
             else {
                 panic!("expected an indexed projection");
             };
-            assert_eq!(
-                matches!(plan.required, Some(Membership::Subjects(_))),
-                indexed
-            );
+            assert_eq!(matches!(plan.required, Membership::Subjects(_)), indexed);
             let run = || crate::validate_with_model(&data, &model);
             let expected = with_id_fastpath_disabled(|| with_sparql_batching_disabled(run));
             let before = exec_count();

@@ -2698,7 +2698,7 @@ impl<'a> Validator<'a> {
                 stamp,
                 out,
             );
-        } else if let Some(test) = prepared.indexed_exists(data, constraint) {
+        } else if let Some(test) = prepared.indexed_exists(data, constraint, ids.len()) {
             let mut ranges = PredicateRanges::new(data, ids.len());
             for &id in ids {
                 let focus = || self.data.term_of(id);
@@ -4395,6 +4395,15 @@ mod tests {
             (class, "?path", "$this ex:p ?path", "", 11, 5, 11),
             (class, "?message", "$this ex:p ?message", "", 11, 5, 11),
             (class, "$this", join, "", 7, 4, 7),
+            (
+                class,
+                "$this",
+                "$this ex:p ?v FILTER EXISTS { ?v ex:q ex:yes }",
+                "",
+                7,
+                4,
+                7,
+            ),
             (class, "?value", "$this ex:q ?value", "", 0, 0, 0),
             (class, "?value", "$this ex:p ?value", second, 16, 9, 16),
             (class, "?failure", "$this ex:flag ?failure", "", 2, 4, 4),
@@ -4495,6 +4504,36 @@ mod tests {
                 true,
                 3,
             ),
+            (
+                "SELECT ?value WHERE { $this ex:p ?value FILTER EXISTS { ?value ex:q ex:yes } }",
+                true,
+                3,
+            ),
+            (
+                "SELECT $this WHERE { $this ex:p ?v FILTER NOT EXISTS { ?v ex:q ex:no } }",
+                true,
+                3,
+            ),
+            (
+                "SELECT ?failure WHERE { $this ex:b ?failure FILTER NOT EXISTS { ?failure ex:q ex:missing } }",
+                true,
+                2,
+            ),
+            (
+                "SELECT ?value WHERE { $this ex:p ?value FILTER EXISTS { $this ex:q ex:yes } }",
+                false,
+                0,
+            ),
+            (
+                "SELECT $this WHERE { BIND($this AS ?v) FILTER EXISTS { ?v ex:p ex:x } }",
+                false,
+                2,
+            ),
+            (
+                "SELECT $this WHERE { $this ex:p ?v FILTER EXISTS { ?v ex:q ex:yes . ?v ex:q ex:no } }",
+                false,
+                0,
+            ),
             ("SELECT $this WHERE { $this ex:p ?value }", true, 5),
             ("SELECT ?value WHERE { $this ex:term ?value }", true, 3),
             ("SELECT ?path $this WHERE { $this ex:p ?path }", true, 5),
@@ -4577,9 +4616,64 @@ mod tests {
     }
 
     #[test]
+    fn indexed_exists_correlates_projected_values_by_term() {
+        // The inferred and parsed directional literals materialize as
+        // the same term. A BGP shares the stored ID, but a FILTER captures
+        // the outer term and looks it up again in the inner pattern.
+        // The deeply nested triple has no ID after reconstruction.
+        let text = format!(
+            r#"<urn:b> <urn:p> "Hello"@ar--rtl .
+               <urn:c> <urn:p> {}<urn:o>{} .
+               <urn:d> <urn:p> "3"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+            "<<( <urn:s> <urn:q> ".repeat(65),
+            " )>>".repeat(65),
+        );
+        let (mut dict, mut rows) = Graph::parse_to_triples(&text, "nt").unwrap();
+        let [_, p, parsed] = rows[0];
+        let deep = rows[1][2];
+        let inferred = dict.intern_lit("Hello", RDF_LANG_STRING, Some("ar--rtl"));
+        assert_ne!(parsed, inferred);
+        rows.push([dict.intern_iri("urn:a"), p, inferred]);
+        let q = dict.intern_iri("urn:q");
+        let yes = dict.intern_iri("urn:yes");
+        rows.extend([[parsed, q, yes], [deep, q, yes]]);
+        let data = Graph::from_parts(dict, rows);
+        for (pattern, expected) in [
+            (". ?value <urn:q> <urn:yes>", ["<urn:b>", "<urn:c>"]),
+            (
+                "FILTER EXISTS { ?value <urn:q> <urn:yes> }",
+                ["<urn:a>", "<urn:b>"],
+            ),
+            (
+                "FILTER NOT EXISTS { ?value <urn:q> <urn:yes> }",
+                ["<urn:c>", "<urn:d>"],
+            ),
+        ] {
+            let shapes = ttl(&format!(
+                r#"ex:S sh:targetSubjectsOf <urn:p> ; sh:sparql ex:Q .
+                ex:Q sh:select """SELECT ?value WHERE {{ $this <urn:p> ?value {pattern} }}""" ."#
+            ));
+            let run = || crate::validate(&data, &shapes);
+            let reference = with_sparql_batching_disabled(|| with_id_fastpath_disabled(run));
+            let before = crate::sparql::exec_count();
+            let actual = run();
+            assert_eq!(crate::sparql::exec_count(), before);
+            assert_eq!(format!("{actual:?}"), format!("{reference:?}"), "{pattern}");
+            let mut foci: Vec<_> = actual
+                .results
+                .iter()
+                .map(|r| r.focus_node.to_string())
+                .collect();
+            foci.sort();
+            assert_eq!(foci, expected, "{pattern}");
+        }
+    }
+
+    #[test]
     fn indexed_exists_matches_individual_queries_in_both_directions() {
         let data = ttl(r#"ex:a a ex:T ; ex:p ex:x, ex:y, ex:b, "hi"@en .
                ex:b a ex:T ; ex:p ex:b . ex:c a ex:T . ex:x ex:p ex:b .
+               ex:a ex:q ex:yes . ex:x ex:q ex:yes . ex:y ex:q ex:yes .
                ex:a ex:child _:n, ex:c ; ex:mixed ex:a, "hello"@en, "hi"@ar--rtl, <<(ex:b ex:p ex:b)>> .
                ex:root ex:link ex:a, _:n . _:n ex:p true ."#);
         let class = "sh:targetClass ex:T";
@@ -4632,6 +4726,41 @@ mod tests {
             ("sh:targetObjectsOf ex:mixed", "", "$this", edge, 1, 1),
         ] {
             check(target, extra, projection, body, count, calls);
+        }
+        // Multiple qualifying neighbors still yield one result. Negation
+        // applies to the whole match, even with a nonmember on the same edge.
+        let outgoing = "FILTER EXISTS { $this ex:p ?value . ?value ex:q ex:yes }";
+        let incoming = "FILTER NOT EXISTS { ?v ex:q ex:yes . ?v ex:p $this }";
+        check(class, "", "$this", outgoing, 1, 0);
+        check(explicit, "", "$this", incoming, 3, 0);
+        check(class, nested, "$this", outgoing, 1, 1);
+        check("sh:targetObjectsOf ex:mixed", "", "$this", outgoing, 1, 1);
+        for (pattern, count, calls) in [
+            ("?v ex:p $this . ?v ex:q ex:yes", 1, 0),
+            ("?v ex:q ex:yes . $this ex:p ?v", 1, 0),
+            ("$this ex:p ?v . ?v ex:missing ex:yes", 0, 0),
+            ("$this ex:missing ?v . ?v ex:q ex:yes", 0, 0),
+            ("$this ex:p ?v . $this ex:q ex:yes", 1, 1),
+            ("$this ex:p ?v . ?w ex:q ex:yes", 2, 1),
+            ("$this ex:p ?v . ?v ?p ex:yes", 1, 1),
+            ("$this ex:p ?v . ?v ex:q ex:yes . ?v ex:p ex:b", 1, 1),
+        ] {
+            check(
+                class,
+                "",
+                "$this",
+                &format!("FILTER EXISTS {{ {pattern} }}"),
+                count,
+                calls,
+            );
+            check(
+                class,
+                "",
+                "$this",
+                &format!("FILTER NOT EXISTS {{ {pattern} }}"),
+                3 - count,
+                calls,
+            );
         }
         for (pattern, count) in [
             ("?x ex:p ?y", 3),

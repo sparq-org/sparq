@@ -382,13 +382,13 @@ let report = sparq_shacl::validate(&data, &shapes);   // source_component ends w
 *Focus-node batching (sq-7d3dj.33.1).* For a shape with multiple IRI targets
 and a sole `sh:sparql` constraint, a plain projection over `$this <p> ?object`
 can read the graph index directly. A second triple `?object <q> <constant>`
-can test membership with fixed IRIs. The same solution mapping handles
-messages, paths, failures and repeated results, even when the projection
-omits the object. A batch of IRI targets can also check a single edge with
-`SELECT $this WHERE { FILTER NOT EXISTS { $this <p> ?object } }`. This works
-with either `EXISTS` or `NOT EXISTS` and with the focus at either end of the
-edge. The other endpoint must be a distinct variable. Each matching focus
-produces one result regardless of how many neighbors it has. Both plans
+can test each object with fixed IRIs, directly or inside `FILTER EXISTS`
+or `FILTER NOT EXISTS`. Each qualifying row keeps its own result mapping,
+including messages, paths and failures, even when the object is hidden.
+To check the focus once, put the edge inside the filter, as in
+`SELECT $this WHERE { FILTER NOT EXISTS { $this <p> ?v . ?v <q> <constant> } }`.
+This works with either polarity, in either direction, with or without the
+second triple. The other endpoint must be a distinct variable. Both plans
 apply to the default graph without a dataset clause.
 
 Other eligible queries use a multi-row `VALUES ?this` table and group solutions
