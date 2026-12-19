@@ -22,7 +22,7 @@ pub(crate) const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#
 thread_local! {
     pub(crate) static OUTGOING_POINT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static PREDICATE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ID_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TERM_OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -80,6 +80,8 @@ impl<'g> GraphView<'g> {
 
     /// The dictionary id of `t`, or `None` when absent (matches nothing).
     pub(crate) fn id_of(&self, t: &Term) -> Option<Id> {
+        #[cfg(test)]
+        ID_LOOKUPS.with(|n| n.set(n.get() + 1));
         self.g.id_of(t)
     }
 
@@ -87,10 +89,8 @@ impl<'g> GraphView<'g> {
     /// dictionary — either way the predicate matches nothing, exactly like the
     /// Term-level `triples` guard).
     pub(crate) fn pred_id(&self, iri: &str) -> Option<Id> {
-        #[cfg(test)]
-        PREDICATE_LOOKUPS.with(|n| n.set(n.get() + 1));
         let n = NamedNode::new(iri).ok()?;
-        self.g.id_of(&Term::NamedNode(n))
+        self.id_of(&Term::NamedNode(n))
     }
 
     /// Materialises the term for `id` (the report boundary).
