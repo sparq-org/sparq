@@ -175,12 +175,25 @@ pub(super) fn parse(
     let mut datatypes = FxHashMap::<&str, String>::default();
     let mut previous = None;
     let mut run: Option<IriRun<'_>> = None;
+    let mut declined = None;
     // A hit has already matched the checked head and tail byte for byte.
     // Validate just the changing local name there and the full line on a miss.
     for bytes in triple_lines(body) {
-        if let Some(row) = run.as_ref().and_then(|r| r.parse(bytes, &mut dict)) {
-            rows.push(row);
-            continue;
+        if let Some(r) = &run {
+            if let Some(local) = bytes
+                .strip_prefix(r.head)
+                .and_then(|b| b.strip_suffix(r.tail))
+            {
+                let local = std::str::from_utf8(local).ok()?;
+                if simple_name(local) {
+                    rows.push([r.s, r.p, dict.intern_iri_parts(r.namespace, local)]);
+                    continue;
+                }
+                // Rechecking every filename here and again in resource is costly.
+                // Let resource handle this pair until a different run starts.
+                declined = Some((r.s, r.p));
+                run = None;
+            }
         }
         let raw = std::str::from_utf8(bytes).ok()?;
         let line = raw
@@ -234,7 +247,11 @@ pub(super) fn parse(
             dict.intern_lit(value, datatype, None)
         } else {
             let id = names.resource(object, &mut dict)?;
-            if let Some(namespace) = names.last_namespace.filter(|_| object.starts_with('<')) {
+            if let Some(namespace) = names
+                .last_namespace
+                .filter(|_| object.starts_with('<') && declined != Some((s, p)))
+            {
+                declined = None;
                 // resource checked this IRI and recorded its appendable namespace.
                 // Keep the opening '<' in the head and the closing '>' in the tail.
                 run = Some(IriRun {
@@ -278,14 +295,6 @@ struct IriRun<'a> {
     namespace: &'a str,
     s: Id,
     p: Id,
-}
-
-impl IriRun<'_> {
-    fn parse(&self, line: &[u8], dict: &mut Dict) -> Option<[Id; 3]> {
-        let local = line.strip_prefix(self.head)?.strip_suffix(self.tail)?;
-        let local = std::str::from_utf8(local).ok()?;
-        simple_name(local).then(|| [self.s, self.p, dict.intern_iri_parts(self.namespace, local)])
-    }
 }
 
 #[cfg(test)]
@@ -597,6 +606,33 @@ mod tests {
                     bodies: vec![(header.len(), body.as_bytes())],
                 };
                 assert_eq!(compare(&chunks, true), 2, "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn filename_objects_stop_reuse_until_the_next_run() {
+        let start = "<urn:album> <urn:photo> <https://example.org/images/";
+        for (first, next) in [
+            ("cover", "<urn:album> <urn:tag>"),
+            ("cover.jpg", "<urn:other> <urn:photo>"),
+        ] {
+            for count in [1, 2, 128] {
+                let mut body = format!("{start}{first}> .\n");
+                for i in 0..count {
+                    body.push_str(&format!("{start}12345678-1234-4321-8123-{i:012}.jpg> .\n"));
+                }
+                body.push_str(&format!(
+                    "{start}front> .\n{start}back> .\n\
+                     {next} <urn:x#one> .\n{next} <urn:x#two> .\n\
+                     {start}front> .\n{start}back> ."
+                ));
+                let chunks = TurtleChunks {
+                    directives: vec![],
+                    bodies: vec![(0, body.as_bytes())],
+                };
+                // Only `two` and the final `back` can reuse fields after the change of pair.
+                assert_eq!(compare(&chunks, true), 2 * (body.lines().count() - 2));
             }
         }
     }
