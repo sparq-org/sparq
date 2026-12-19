@@ -240,33 +240,6 @@ impl Overlay {
         }
     }
 
-    // Iteration visits the table's retained capacity, even after reinserts.
-    // Reserve random hash lookups for ranges well below that scan cost.
-    // Sorted deletion projections already index ranges.
-    fn probe_deletions(&self, range_len: usize) -> bool {
-        const PROBE_COST: usize = 8;
-        !cfg!(feature = "overlay-deleted-projections")
-            && !self.deleted.is_empty()
-            && range_len <= self.deleted.capacity() / PROBE_COST
-    }
-
-    fn is_deleted(&self, order: [usize; 3], row: &[Id; 3]) -> bool {
-        let mut spo = [0; 3];
-        spo[order[0]] = row[0];
-        spo[order[1]] = row[1];
-        spo[order[2]] = row[2];
-        self.deleted.contains(&spo)
-    }
-
-    fn has_deletion(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3], rows: &[[Id; 3]]) -> bool {
-        if self.probe_deletions(rows.len()) {
-            let order = perm.order();
-            rows.iter().any(|row| self.is_deleted(order, row))
-        } else {
-            self.deleted_count(perm, lo, hi) != 0
-        }
-    }
-
     /// Count in-range deletions directly unless sorted projections are enabled.
     #[cfg(not(feature = "overlay-deleted-projections"))]
     fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
@@ -349,8 +322,14 @@ impl Overlay {
                 push(add[0])?;
                 *add = &add[1..];
             }
-            if check_deleted && self.is_deleted(order, &row) {
-                continue;
+            if check_deleted {
+                let mut spo = [0; 3];
+                spo[order[0]] = row[0];
+                spo[order[1]] = row[1];
+                spo[order[2]] = row[2];
+                if self.deleted.contains(&spo) {
+                    continue;
+                }
             }
             push(row)?;
         }
@@ -1481,20 +1460,8 @@ impl TripleStore {
         }
         // An unbound scan intersects every nonempty overlay. Skip the deletion
         // count there and whenever we already know we must merge insertions.
-        if lead > 0 && add.is_empty() {
-            if let PermData::Compressed(index) = base {
-                // Use the whole directory span, without decoding ahead of the visitor.
-                // Count deletions once for broad ranges so untouched blocks pass through.
-                let upper = index.block_span(lo, hi).len().saturating_mul(BLOCK);
-                if !overlay.probe_deletions(upper) && overlay.deleted_count(perm, lo, hi) == 0 {
-                    return base.visit_range(lo, hi, emit);
-                }
-            } else {
-                let rows = base.rows_in(lo, hi);
-                if !overlay.has_deletion(perm, lo, hi, &rows) {
-                    return emit(&rows);
-                }
-            }
+        if lead > 0 && add.is_empty() && overlay.deleted_count(perm, lo, hi) == 0 {
+            return base.visit_range(lo, hi, emit);
         }
         // Every permutation visits each live triple at most once. Once all
         // have been delivered, even a full drain can skip a deleted tail.
@@ -1582,41 +1549,35 @@ impl TripleStore {
         // deleted triples are filtered out and the inserted ones merge-interleaved, so
         // the rows keep the permutation's sort order (merge joins stay valid).
         //
-        // Preserve the borrowed base for untouched ranges (sq-7d3dj.3).
+        // ZERO-COPY FAST PATH (sq-7d3dj.3): even WITH an overlay, most ranges a small
+        // overlay does not touch. `count_correction` tells us exactly how many
+        // `added`/`deleted` triples fall in this range; when it is `(0, 0)` the
+        // overlay contributes nothing here — no `added` row projects into `[lo, hi]` (so
+        // nothing is interleaved) and no in-range base row is deleted (so nothing is
+        // dropped) — hence `merge` would reproduce `base` verbatim, rows AND sort order.
+        // We therefore return the BORROWED base slice directly, restoring allocation-free
+        // scans for every untouched range (the read-mostly mutated-server common case)
+        // instead of paying the owned merge path — which copies the whole base range into a
+        // fresh `Vec` and merge-interleaves the (separately, already perm-sorted) in-range
+        // `added` rows. It never re-sorts the range; the cost is the copy plus the interleave.
         let rows = match &self.overlay {
             None => base,
-            Some(ov) if ov.added_rows(perm, lo, hi).is_empty()
-                && !ov.has_deletion(perm, lo, hi, &base) =>
-            {
-                base
-            }
+            Some(ov) if ov.count_correction(perm, lo, hi) == (0, 0) => base,
             Some(ov) => std::borrow::Cow::Owned(ov.merge(&base, perm, lo, hi)),
         };
         Scan { rows, perm }
     }
 
     /// Estimated number of matches for a pattern (the range length) — the cardinality
-    /// estimate used by the greedy planner. Compressed base counts decode only
-    /// boundary blocks. With pending deletions, correcting a narrow range can
-    /// also visit its interior blocks, using bounded scratch space.
+    /// estimate used by the greedy planner. Cheap for every storage mode: raw modes
+    /// subtract binary-search bounds; the compressed mode counts via the block directory
+    /// decoding at most two boundary blocks (never the whole range).
     pub fn estimate(&self, pattern: &Pattern) -> usize {
         let (perm, lead) = self.choose(pattern);
         let (lo, hi) = Self::bounds(pattern, perm, lead);
-        let index = &self.perms[perm as usize];
-        let base = index.count_in(lo, hi);
+        let base = self.perms[perm as usize].count_in(lo, hi);
         match &self.overlay {
             None => base,
-            Some(ov) if ov.probe_deletions(base) => {
-                let order = perm.order();
-                let mut live = ov.added_rows(perm, lo, hi).len();
-                if base != 0 {
-                    let _ = index.visit_range(lo, hi, |rows| {
-                        live += rows.iter().filter(|r| !ov.is_deleted(order, r)).count();
-                        ControlFlow::Continue(())
-                    });
-                }
-                live
-            }
             Some(ov) => {
                 let (add, del) = ov.count_correction(perm, lo, hi);
                 base + add - del

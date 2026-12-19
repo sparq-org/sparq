@@ -3,35 +3,45 @@ use oxrdf::NamedNode;
 use sparq_core::store::{Perm, BUILT};
 use std::sync::{atomic::AtomicBool, Arc};
 
+struct CancelAt {
+    range: std::ops::Range<usize>,
+    skip: usize,
+    flag: Arc<AtomicBool>,
+}
+
 // Thread-local observation keeps parallel tests independent and compiles out of
 // production. Small reachability fixtures execute on the calling thread.
 std::thread_local! {
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
-    static CANCEL_AT: std::cell::RefCell<Option<(std::ops::Range<usize>, Arc<AtomicBool>)>> =
+    static CANCEL_AT: std::cell::RefCell<Option<CancelAt>> =
         const { std::cell::RefCell::new(None) };
 }
 
-// Flip a real cancellation flag only if a poll occurs in the specified
-// output range. This distinguishes mid-run polls from a final budget gate.
+// Skip matching polls at group entry to distinguish intra-group checks.
 pub(super) fn observe_poll(rows: usize) {
-    CANCEL_AT.with_borrow(|trigger| {
-        if let Some((range, flag)) = trigger {
-            if range.contains(&rows) {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+    CANCEL_AT.with_borrow_mut(|trigger| {
+        let Some(at) = trigger.as_mut().filter(|at| at.range.contains(&rows)) else {
+            return;
+        };
+        if at.skip > 0 {
+            at.skip -= 1;
+        } else {
+            at.flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     });
 }
 
 pub(super) fn cancel_at<T>(
     range: std::ops::Range<usize>,
+    skip: usize,
     run: impl FnOnce(&crate::QueryBudget) -> T,
 ) -> T {
     let flag = Arc::default();
-    CANCEL_AT.replace(Some((range, Arc::clone(&flag))));
-    let result = run(&crate::QueryBudget::cancelled_by(flag));
+    let budget = crate::QueryBudget::cancelled_by(Arc::clone(&flag));
+    CANCEL_AT.replace(Some(CancelAt { range, skip, flag }));
+    let result = run(&budget);
     CANCEL_AT.take();
     result
 }
@@ -105,34 +115,40 @@ fn bind_cancels_within_a_single_key_in_either_dimension() {
             let seed = Bindings::unsorted(vec![k.clone()], vec![row.clone(); drivers]);
             bind_join(&g, seed, &pat, &vals, 0, 0, None)
         };
-        let err = cancel_at(1..1025, |b| budget::with_budget(b, join)).err();
+        // Skip the initial zero. Only a poll inside the run can see zero again.
+        let err = cancel_at(0..1, 1, |b| budget::with_budget(b, join)).err();
         assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
         assert_eq!(join().unwrap().rows.len(), drivers * matches);
     }
 }
 
 #[test]
-fn bind_reports_the_first_limit_observed_within_a_run() {
+fn bind_charges_working_set_limits_at_run_boundaries() {
     use crate::{BudgetExceeded, PreparedQuery, QueryBudget, QueryFailure};
 
-    let mut ttl = String::from("@prefix : <urn:> . :s :active true .\n");
-    for i in 0..3000 {
-        ttl.push_str(&format!(":s :has {i} .\n"));
-    }
-    let g = Graph::load_str(&ttl, "turtle").unwrap();
     let q =
         PreparedQuery::parse("PREFIX : <urn:> SELECT ?s ?x WHERE { ?s :active true ; :has ?x }")
             .unwrap();
-    // The first poll sees only the byte cap in the first case. If both
-    // limits are first observed at the same poll, rows take precedence.
-    for (bytes, cause) in [(7500, BudgetExceeded::Bytes), (16000, BudgetExceeded::Rows)] {
-        let budget = QueryBudget {
-            max_rows: Some(2000),
-            max_bytes: Some(bytes),
-            ..Default::default()
-        };
-        let err = crate::query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err();
-        assert_eq!(err, QueryFailure::Budget(cause));
+    // A partial run crosses the byte cap first. With two keys, even the
+    // completed first run would cross it if charged at the final join width.
+    for runs in [&[3000][..], &[1000, 2000]] {
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for (key, &len) in runs.iter().enumerate() {
+            ttl.push_str(&format!(":s{key} :active true .\n"));
+            for i in 0..len {
+                ttl.push_str(&format!(":s{key} :has {i} .\n"));
+            }
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for (rows, cause) in [(2000, BudgetExceeded::Rows), (3000, BudgetExceeded::Bytes)] {
+            let budget = QueryBudget {
+                max_rows: Some(rows),
+                max_bytes: Some(7500),
+                ..Default::default()
+            };
+            let err = crate::query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err();
+            assert_eq!(err, QueryFailure::Budget(cause), "runs {runs:?}");
+        }
     }
 }
 
@@ -969,7 +985,7 @@ fn dp_checks_the_completed_driver_before_starting_probes() {
     let g = query_graph();
     let q = "PREFIX ex: <http://ex/> SELECT * WHERE { ?k ex:seed 31 . ?k ex:payload ?x, ?y }";
     take_observed();
-    let err = cancel_at(1..2, |b| crate::query_with_budget(&g, q, b)).unwrap_err();
+    let err = cancel_at(1..2, 0, |b| crate::query_with_budget(&g, q, b)).unwrap_err();
     assert_eq!(err, "query budget exceeded (cancelled)");
     assert_eq!(take_observed().1, 0);
 }
@@ -1293,6 +1309,28 @@ fn dp_selective_chain_preserves_the_plan_after_updates() {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+#[test]
+fn dp_chain_keeps_parallel_scans_when_the_first_pair_cannot_probe() {
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :active true . :i0 :rare 0 .\n");
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!(":s{i} :item :i{i} .\n"));
+        if i < PAR_THRESHOLD / 8 {
+            ttl.push_str(&format!(":i{i} :label {i} .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // Both possible first joins tie under Cout. With the active filter
+    // last, only the sparse label range warrants probing the item index.
+    for (label, indexed) in [("label", false), ("rare", true)] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT * WHERE {{
+                ?s :active true . ?item :{label} ?name . ?s :item ?item }}"
+        );
+        assert_eq!(check_cout_plan(&g, &q, indexed).len(), 1);
     }
 }
 

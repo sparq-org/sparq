@@ -1310,7 +1310,9 @@ SPARQL Update `USING` identity behavior.
   slots. A selective subtree can drive a leaf lookup. Other scans can use
   the optional `semijoin-bitmap` prefilter. Under a deadline or cancellation
   flag, the executor accounts for block decoding when choosing between
-  compressed lookups and an ordered scan. Matching orders allow a merge
+  compressed lookups and an ordered scan. In parallel builds, an interruptible
+  non-star plan keeps the generic executor if joining two leaves would require
+  a full parallel-sized scan instead of a probe. Matching orders allow a merge
   join. Other connected inputs use a hash join. Each subtree evaluates
   its own leaves, with no lookups into pending subtrees.
 
@@ -1320,8 +1322,8 @@ SPARQL Update `USING` identity behavior.
   parallel hash probing or JSON serialization reports it even if the flag is
   later cleared. Row or byte limits, evaluation-capacity checks,
   FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
-  execution path. Merge joins check row and byte limits at group boundaries.
-  Within a group they continue polling for cancellation and deadlines. Nested groups
+  execution path. Merge and bind joins check row and byte limits at group
+  boundaries and poll for cancellation and deadlines within a group. Nested groups
   and tracing also keep their existing plans. A declined optimization leaves
   the original generic DP executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
@@ -1457,8 +1459,7 @@ SPARQL Update `USING` identity behavior.
 
   Cargo unifies this feature for engine queries using that same core package.
   No engine, CLI or runtime flag is required or added. It is off in default builds,
-  which probe the existing deletion hash set for narrow ranges and can scan
-  the deletions directly for wider ranges. The experiment
+  which keep linear deletion counting and no deletion-cache state. The experiment
   sorts all tombstones on first use of each permutation; actual tombstone changes
   invalidate projections, and concurrent first readers share a blocking initializer.
   Each requested vector retains twelve bytes per tombstone plus capacity slack,

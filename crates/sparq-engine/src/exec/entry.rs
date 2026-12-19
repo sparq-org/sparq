@@ -150,7 +150,7 @@ fn cancelled_merge_stops_before_projection() {
     let run = || select_bindings(&g, &mut LocalVocab::for_dataset(&g), pattern);
     // Only the final merge can reach this range. Exercise the binding
     // boundary directly so the materialiser's final check cannot mask it.
-    let result = bind_join_run_grouping::cancel_at(1024..2048, |b| budget::with_budget(b, run));
+    let result = bind_join_run_grouping::cancel_at(1024..2048, 0, |b| budget::with_budget(b, run));
     assert_eq!(
         result.err().as_deref(),
         Some("query budget exceeded (cancelled)")

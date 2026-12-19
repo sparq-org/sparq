@@ -505,6 +505,7 @@ pub(super) fn plan_bgp_dp(
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
     let mut probe_cost = single_key.then(|| bind_probe_cost(graph));
     let mut pricing = None;
+    let star = var_pats.iter().any(|m| m.count_ones() as usize == n);
     if let (true, Some(vars)) = (single_key && budget::active(), plain_select) {
         // A subtree is unique on its boundary key if every leaf is unique
         // on all its join keys. With at most one exception, each split has
@@ -523,7 +524,7 @@ pub(super) fn plan_bgp_dp(
             // Keep the generic planner's projection before a product.
             probe_cost = None;
         } else if !may_multiply
-            && var_pats.iter().any(|m| m.count_ones() as usize == n)
+            && star
             && prepared
                 .iter()
                 .any(|p| p.pos_vars.iter().flatten().count() == 1)
@@ -534,7 +535,35 @@ pub(super) fn plan_bgp_dp(
     }
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, pricing);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    // Interruptible indexed scans run on the caller. Outside a star the
+    // first merge order need not help later joins. Keep the generic parallel
+    // plan if a leaf pair would have to scan a large range in full.
+    #[cfg(feature = "parallel")]
+    if !star
+        && budget::active()
+        && probe_cost.is_some_and(|cost| needs_parallel_scan(&tree, prepared, cost))
+    {
+        probe_cost = None;
+    }
     Some((tree, single_key, probe_cost))
+}
+
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn needs_parallel_scan(tree: &crate::dp::JoinTree, prepared: &[Prepared], cost: usize) -> bool {
+    use crate::dp::JoinTree::{Join, Leaf};
+    let Join(l, r) = tree else { return false };
+    match (l.as_ref(), r.as_ref()) {
+        (Leaf(i), Leaf(j)) => {
+            let (seed, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
+            rhs.est >= PAR_THRESHOLD && !rhs.prefer_bind_at_cost(seed.est, cost)
+        }
+        _ => needs_parallel_scan(l, prepared, cost) || needs_parallel_scan(r, prepared, cost),
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+fn leaf_pair<'a>(a: &'a Prepared, b: &'a Prepared) -> (&'a Prepared, &'a Prepared) {
+    if a.est <= b.est { (a, b) } else { (b, a) }
 }
 
 /// A key-only pattern is unique by triple identity. For open predicate
@@ -627,8 +656,7 @@ fn eval_plain_tree(
     let scan_limit = budget::active().then_some(usize::MAX);
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
-            let (a, b) = (&prepared[*i], &prepared[*j]);
-            let (p, rhs) = if a.est <= b.est { (a, b) } else { (b, a) };
+            let (p, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
             let sort = p
                 .pos_vars
                 .iter()

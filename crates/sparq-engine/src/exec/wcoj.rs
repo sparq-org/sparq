@@ -834,7 +834,8 @@ pub(super) fn bind_join_from(
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
     for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
-        if budget::exhausted(out_rows.len()) {
+        let run_start = out_rows.len();
+        if budget::exhausted(run_start) {
             break;
         }
         let val = run[0][rk];
@@ -894,7 +895,9 @@ pub(super) fn bind_join_from(
                 sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
                 until_poll -= chunk.len();
                 if until_poll == 0 {
-                    budget::check_with_width(out_rows.len(), out_vars.len())?;
+                    // Poll for interrupts at the entry size and width. Charge
+                    // this run at the next key or the final width-aware check.
+                    budget::check(run_start)?;
                     until_poll = 1024;
                 }
                 rest = tail;

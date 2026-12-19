@@ -358,21 +358,45 @@ thread_local! {
 
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
-fn point_probes_skip_a_sparse_deletion_table_after_reinserts() {
+fn range_reads_after_bulk_reinserts_count_the_remaining_deletions() {
+    use crate::compress::DECODED_BLOCKS;
     use std::ops::ControlFlow;
 
-    let base: Vec<_> = (1..=4096).map(|s| [s, 1, s]).collect();
+    let refreshed: Vec<_> = (1..=8192).map(|s| [s, 1, s]).collect();
+    let live: Vec<_> = (1..=512).map(|s| [s, 2, s]).collect();
+    let base = [refreshed.as_slice(), &live].concat();
     for mut store in [
         TripleStore::from_triples(base.clone()),
-        TripleStore::from_triples_compressed(base.clone()),
+        TripleStore::from_triples_compressed(base),
     ] {
-        store.apply_delta(&[], &base);
-        store.apply_delta(&base[1..], &[]);
-        assert_eq!(store.overlay_len(), 1);
+        // The deletion table keeps its large allocation after the refresh.
+        store.apply_delta(&refreshed[80..], &refreshed);
+        assert_eq!(store.overlay_len(), 80);
+        let pat = [None, Some(2), None];
         DELETIONS_SCANNED.take();
-        for s in [1, 2, 4096] {
+        DECODED_BLOCKS.take();
+        assert_eq!(store.estimate(&pat), live.len());
+        assert_eq!(DELETIONS_SCANNED.take(), 80);
+        assert!(DECODED_BLOCKS.take() <= 2, "only boundary blocks are needed");
+
+        let scan = store.scan(&pat);
+        assert!(scan
+            .rows
+            .iter()
+            .map(|row| scan.to_spo(row))
+            .eq(live.iter().copied()));
+        assert_eq!(DELETIONS_SCANNED.take(), 80);
+        let flow = store.scan_batches(&pat, None, |batch| {
+            assert_eq!(batch.to_spo(&batch.rows[0]), live[0]);
+            ControlFlow::Break(())
+        });
+        assert!(flow.is_break());
+        assert_eq!(DELETIONS_SCANNED.take(), 80);
+
+        // Point reads must distinguish a remaining deletion from a reinsertion.
+        for s in [1, 81, 8192] {
             let pat = [Some(s), Some(1), None];
-            let expected: Vec<_> = (s != 1).then_some([s, 1, s]).into_iter().collect();
+            let expected: Vec<_> = (s > 80).then_some([s, 1, s]).into_iter().collect();
             assert_eq!(store.estimate(&pat), expected.len());
             assert_eq!(store.scan(&pat).rows, expected);
             let mut rows = Vec::new();
@@ -383,13 +407,12 @@ fn point_probes_skip_a_sparse_deletion_table_after_reinserts() {
             assert!(flow.is_continue());
             assert_eq!(rows, expected);
         }
-        assert_eq!(DELETIONS_SCANNED.take(), 0);
     }
 }
 
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
-fn compressed_multiblock_estimates_skip_unrelated_deletions() {
+fn compressed_multiblock_estimates_include_overlay_changes() {
     let width = (crate::compress::BLOCK * 2 + 1) as Id;
     let mut deleted: Vec<_> = (1..=width * 16).map(|s| [s, 1, s]).collect();
     let mut base = deleted.clone();
@@ -404,11 +427,9 @@ fn compressed_multiblock_estimates_skip_unrelated_deletions() {
     }
     let mut store = TripleStore::from_triples_compressed(base);
     store.apply_delta(&[[3, 2, width + 1]], &deleted);
-    DELETIONS_SCANNED.take();
     for (s, expected) in [(1, width - width / 3), (2, 0), (3, width + 1), (4, width)] {
         assert_eq!(store.estimate(&[Some(s), Some(2), None]), expected as usize);
     }
-    assert_eq!(DELETIONS_SCANNED.take(), 0);
 }
 
 #[cfg(not(feature = "overlay-deleted-projections"))]
@@ -456,7 +477,7 @@ fn broad_compressed_batches_count_unrelated_deletions_once() {
 
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
-fn bound_lookups_do_not_walk_unrelated_deletions() {
+fn bound_lookups_after_deletions_match_a_rebuild() {
     use std::ops::ControlFlow;
 
     let deleted: Vec<_> = (1..=4096).map(|s| [s, 1, s + 10000]).collect();
@@ -468,7 +489,6 @@ fn bound_lookups_do_not_walk_unrelated_deletions() {
         TripleStore::from_triples_compressed(base),
     ] {
         store.apply_delta(&[], &deleted);
-        DELETIONS_SCANNED.take();
         for s in [1, 16, 4096, 4097, 8192, 8193] {
             for pat in [
                 [Some(s), Some(1), None],
@@ -488,10 +508,7 @@ fn bound_lookups_do_not_walk_unrelated_deletions() {
                 assert_eq!(store.estimate(&pat), expected.rows.len());
             }
         }
-        assert_eq!(DELETIONS_SCANNED.take(), 0);
-        // Exercise the counter and the opposite choice on a wide range.
         assert_eq!(store.estimate(&[None, Some(1), None]), reference.len());
-        assert_eq!(DELETIONS_SCANNED.take(), deleted.len());
     }
 }
 
