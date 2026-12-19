@@ -929,6 +929,40 @@ fn distinct_hidden_restrictions_keep_the_ordinary_probe_count() {
 
 #[cfg(all(feature = "dp-planner", feature = "value-join"))]
 #[test]
+fn distinct_singleton_seed_does_not_drive_repeated_subject_probes() {
+    use std::fmt::Write;
+    for (n, matching) in [(100, 1), (100, 2), (100, 10), (1000, 100)] {
+        let mut data = String::from("@prefix : <urn:t:> . :trial :paid false .");
+        for i in 0..n {
+            let plan = if i < matching { "trial" } else { "standard" };
+            writeln!(data, ":u{i} :plan :{plan} ; :id {i} .").unwrap();
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        for projection in ["?u ?id", "?id ?u"] {
+            let q = format!(
+                "PREFIX : <urn:t:> SELECT DISTINCT {projection} WHERE {{
+                    ?u :plan ?plan . ?plan :paid false . ?u :id ?id .
+                }}"
+            );
+            let (expected, probes, plans) = distinct_execution(&graph, &q, false);
+            assert_eq!(expected.len(), matching);
+            assert_eq!((probes, plans), (0, 1));
+            let (actual, observed, planned) = distinct_execution(&graph, &q, true);
+            assert_eq!(actual, expected);
+            // One probe discovers the users. Only a single surviving
+            // subject should drive another probe into :id.
+            if matching == 1 {
+                assert_eq!((observed, planned), (2, 0));
+            } else {
+                assert!(observed <= 1, "{observed} probes for {n} users");
+                assert_eq!(planned, plans);
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", feature = "value-join"))]
+#[test]
 fn distinct_fallback_plans_each_component_once() {
     let graph = query_graph();
     // A star declines on shape. The chain has only one restriction on
@@ -1008,6 +1042,29 @@ fn compressed_distinct_pairs_keep_generic_dp_joins() {
             assert_eq!(DP_JOINS.take(), (0, joins), "{q} {budget:?}");
         }
     }
+}
+
+#[cfg(all(feature = "dp-planner", feature = "value-join"))]
+#[test]
+fn compressed_nested_optional_keeps_generic_dp_joins() {
+    let graph = query_graph().into_compressed();
+    let q = "PREFIX ex: <http://ex/> SELECT DISTINCT ?k WHERE {
+        ?k ex:payload ?x .
+        OPTIONAL {
+            ?k ex:seed ?s ; ex:payload ?y, ?yy .
+            OPTIONAL { ?other ex:seed ?y }
+            FILTER(!BOUND(?other))
+        }
+        FILTER(!BOUND(?y))
+    }";
+    let (expected, probes, _) = distinct_execution(&graph, q, false);
+    assert_eq!(expected.len(), 1024 - 16);
+    assert_eq!(probes, 0);
+    DP_JOINS.take();
+    let (actual, observed, _) = distinct_execution(&graph, q, true);
+    assert_eq!(actual, expected);
+    assert_eq!(observed, probes);
+    assert_eq!(DP_JOINS.take(), (0, 2));
 }
 
 #[cfg(all(feature = "dp-planner", feature = "value-join"))]

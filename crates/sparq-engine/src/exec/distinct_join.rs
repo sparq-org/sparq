@@ -41,11 +41,11 @@ pub(super) fn try_join(
     Ok(result.map(|rows| Bindings::unsorted(variables.clone(), rows)))
 }
 
-/// These arms are unordered, nonempty and acyclic. As for a plain SELECT,
-/// keep the ordinary BGP plan and its polling points under a query budget.
+/// Keep the ordinary BGP plan for budget polling and for compressed indexes,
+/// where indexed joins can decode a block separately for each key.
 fn arm_rows(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
     #[cfg(feature = "dp-planner")]
-    if !budget::active() {
+    if !budget::active() && !graph.store().has_compressed_indexes() {
         return eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect);
     }
     budget::check(0)?;
@@ -179,6 +179,8 @@ struct Probe<'a> {
 #[derive(Default)]
 struct PairPlan<'a> {
     seed_rows: usize,
+    #[cfg(feature = "dp-planner")]
+    dp_active: bool,
     peak: f64,
     rows: f64,
     probes: FxHashMap<&'a TriplePattern, Probe<'a>>,
@@ -302,19 +304,22 @@ fn pairs(
         if prepared.iter().any(|p| p.est == 0) {
             return Ok(None);
         }
+        // DP starts at three patterns. Leave enumeration and any budget
+        // fallback to the ordinary executor.
+        #[cfg(feature = "dp-planner")]
+        let dp = crate::dp::active().filter(|_| component.len() >= 3);
         // Only the component containing the projected pair can be split.
         // A disconnected equality has its own independent seed.
         if component.iter().any(|p| binds(p, x)) {
             original.seed_rows = prepared[goo_seed(&prepared)].est;
+            #[cfg(feature = "dp-planner")]
+            {
+                original.dp_active = dp.is_some_and(|cfg| cfg.max_subgraphs > 0);
+            }
         }
         original.add_component(graph, component, &prepared);
-        // DP starts at three patterns. Leave enumeration and any budget
-        // fallback to the ordinary executor.
         #[cfg(feature = "dp-planner")]
-        if component.len() >= 3
-            && crate::dp::active().is_some()
-            && original.risks_repeated_probes(component, &prepared)
-        {
+        if dp.is_some() && original.risks_repeated_probes(component, &prepared) {
             return Ok(None);
         }
     }
@@ -580,9 +585,15 @@ fn restrict_edge(
         .min_by_key(|(_, keys)| keys.len())
         .filter(|(_, keys)| p.prefer_bind(keys.len()));
     let rows = if let Some((col, keys)) = driver {
+        let pos = p.var_pos(&vars[col]).unwrap();
+        // A singleton seed can expand before reaching this edge. POS can
+        // batch object keys, but SPO needs a separate seek per subject.
+        #[cfg(feature = "dp-planner")]
+        if original.dp_active && pos == 0 && keys.len() > 1 {
+            return Ok(None);
+        }
         let rows = keys.iter().map(|&id| smallvec::smallvec![id]).collect();
         let input = Bindings::unsorted(vec![vars[col].clone()], rows);
-        let pos = p.var_pos(&vars[col]).unwrap();
         allowed[col] = None;
         bind_join(graph, input, &p.id_pat, &p.pos_vars, 0, pos, None)?
     } else {
@@ -1336,7 +1347,7 @@ mod tests {
             }
         }
         let graph = Graph::load_str(&data, "turtle").unwrap();
-        let check = |attrs: &str| {
+        let check = |attrs: &str, probe_subject: bool| {
             for (predicate, pos, edge) in [
                 ("name", 0, "?u :name ?name"),
                 ("labels", 2, "?name :labels ?u"),
@@ -1346,15 +1357,20 @@ mod tests {
                         {attrs} ?g :type :Trial . ?u :plan ?g . {edge} .
                     }}"
                 );
+                if pos == 0 && !probe_subject {
+                    let rows = compare_graph(&graph, &q, false, QueryBudget::unlimited());
+                    assert_eq!(rows, 4);
+                    continue;
+                }
                 let pattern = check_probe(&graph, &q, predicate, attrs.is_empty(), 4);
                 assert_eq!(LAST_PROBE.get(), Some((pattern, pos, 4)));
             }
         };
         #[cfg(feature = "dp-planner")]
-        crate::without_dp_planner(|| check(""));
-        check("");
+        crate::without_dp_planner(|| check("", true));
+        check("", !cfg!(feature = "dp-planner"));
         // The wide star exceeds the default DP enumeration budget.
-        check(&extra);
+        check(&extra, true);
     }
 
     #[cfg(feature = "dp-planner")]
