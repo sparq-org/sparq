@@ -212,38 +212,29 @@ positive ASK hides the amount.
 
 ## Exact bounded answers
 
-**Answers cover only the credentials the holder presents.** The holder can
-omit other eligible credentials, changing counts, rankings and absence.
-Set `min_credentials` to at least one for non-monotone plans. Admission
-conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates,
-slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean values. For completeness use
-an issuer-certified collection or an agreed dataset. Include a credential
-count in the query if the verifier needs to see it.
+**Answers cover only the credentials the holder presents.** The holder can omit other eligible credentials, changing counts, rankings and absence. Set `min_credentials` to at least one for non-monotone plans. Admission conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates, slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean values. For completeness use an issuer-certified collection or an agreed dataset. Include a credential count in the query if the verifier needs to see it.
 
-For the experimental `exact-g16` row, generate the verifier's own
-`sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call
-`HolderCache::prefetch` with the requested VK digest and encoded setup before
-accessing the wallet. Fetch unconditionally, including on cache hits.
-Use `ExactG16::new(owner, approved, origin, select, consent)?` with an independently
-authenticated peer origin. At wallet import push the result of
-`sparq_zk_exact::Imported::import(&credential)?` into `Wallet::columns`.
-Use only the method declaration and `Key::Columns` issuers sharing the driving
-licence schema. The declaration pins the singleton allowed type list.
-Selection receives `&sparq_zk_exact::Request` before wallet access.
-Return `Some(index)` for local processing or `None` to decline. Consent
-receives `(&Request, &Evidence)` from `sparq_zk_exact` after self-verification.
-Return true only to authorize the actual disclosure. The comparison
-adapter returns `Rejection::Refused` on failure and has no send scheduler.
-Use the scheduled draft carrier for exchanges.
-Keep the challenge tied to the originating session and credit only that session.
-Offer the method's own declaration and use `AnswerPresentation::encode`
-for its fixed-width multibase fields. The exact ASK can return false.
-The comparison adapter supports listed keys and one bearer credential. It uses the local
-half-open window. The nested draft measurement uses a separate stored
-request with `allowed_types: vec![columns::LICENCE.into()]` and inclusive
-clock checks. Call `stored.present(&approved, origin, &wallet.columns, slot, select)`.
-See the
-[exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
+Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v12` for ordered constraint factors on all exact shapes, including age and linkable answers. Regenerate setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
+The setup header omits the compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`, which rejects earlier profiles before download and validates the key. `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.
+Local matrix validation checks the actual order. For stored requests call `StoredRequest::check_profile(bytes)?` before setup retrieval or `HolderCache::prefetch`. It checks the size limit, exact compact JSON round trip, `QueryRequest` type and a single exact proof method with the current profile. Duplicate members fail this check.
+Use compact JSON with object keys recursively sorted in Rust string order, including inside arrays. In other languages compare Unicode code points. UTF-16 code unit sorting as used in JCS can give a different order for supplementary characters. The profile screen follows the active JSON number backend. Only the full reader checks the typed request. Keep array order and duplicates in result rows. This rule also covers RDF JSON parameters, SELECT statement inputs and presentations, even with `serde_json/preserve_order`.
+Recreate any insertion-ordered requests with `StoredRequest::create` and produce fresh presentations. Reordering an old request by hand can leave a stale digest. After approval, always use `read` or `read_pinned` on the same bytes. `ReleaseSlot::receive` already screens incoming requests. Direct `prove_many` timing can reveal cache reuse.
+On a cache miss, `HolderCache::prefetch` checks the supplied verifier pin against the compressed verifier key after parsing the setup header and before decoding points. A mismatch returns `Error::Key`. A match still requires full decoding, a pin check on the decoded key and local validation. The cache lookup and `VerifierKey::register_own` use the digest of the entire setup.
+
+For the experimental `exact-g16` row, generate the verifier's own `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call `HolderCache::prefetch` with the requested VK digest and encoded setup before accessing the wallet. Fetch unconditionally, including on cache hits.
+The adapter forwards its default `fast-prover` feature to `sparq-zk-exact`. [Run either backend](references/exact-prover.md) with defaults for portable Rust or `--no-default-features` for stock arkworks.
+Check `sparq_zk_exact::PROVER` and the routing row's `prover` field (`portable` or `arkworks`). Both are [variable-time](../../crates/sparq-zk-exact/README.md#holder-prover-and-timing).
+Both use the same setup decoder and key checks. Local approval and registration report inconsistent key vector lengths as `Error::Key` and consistent dimensions that disagree with the local template as `Error::Plan`.
+Use `ExactG16::new(owner, approved, origin, select, consent)?` with an independently authenticated peer origin. At wallet import push the result of `sparq_zk_exact::Imported::import(&credential)?` into `Wallet::columns`. Use only the method declaration and `Key::Columns` issuers sharing the driving licence schema. The declaration pins the singleton allowed type list.
+Selection receives `&sparq_zk_exact::Request` before wallet access. Return `Some(index)` for local processing or `None` to decline. Consent receives `(&Request, &Evidence)` from `sparq_zk_exact` after self-verification. Return true only to authorize the actual disclosure.
+The comparison adapter returns `Rejection::Refused` on failure and has no send scheduler. Use the scheduled draft carrier for exchanges. Keep the challenge tied to the originating session and credit only that session. Offer the method's own declaration and use `AnswerPresentation::encode` for its fixed-width multibase fields. The exact ASK can return false.
+The exact comparison adapter writes compact JSON with object keys sorted
+recursively, including when a dependency enables `serde_json/preserve_order`.
+SELECT columns, row order and duplicate rows stay intact. Recreate older
+insertion-ordered presentations with a fresh challenge. The decoder rejects
+duplicate keys and requires byte-for-byte agreement with the encoder.
+The comparison adapter supports listed keys and one bearer credential. It uses the local half-open window. The nested draft measurement uses a separate stored request with `allowed_types: vec![columns::LICENCE.into()]` and inclusive clock checks. Call `stored.present(&approved, origin, &wallet.columns, slot, select)`.
+See the [exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
 issuer assertions and the unaudited disclosure target.
 
 For checked exact ASK, SELECT or CONSTRUCT use the draft carrier directly. Set the credential
@@ -268,9 +259,9 @@ For previously approved local keys use `StoredRequest::read_pinned(bytes, list_b
 `StoredRequest::read(bytes, issuers, &approved)?`. Call
 `present_many(&approved, origin, &wallet.columns, &inputs, slot, select)`
 with local `Inputs { keys, snapshots, agreement, allow_linkable: false }`.
-Each approval retains at most the last complete public request, validated plan
-and matrix digest. A fresh challenge can reuse the matrix comparison for the same
-query, bounds and shape. Each proof checks the assignment and verifies locally.
+Each approval keeps the last public request, its admitted plan and the local matrix digest together.
+Only the same complete request and digest reuse that plan. Otherwise the holder admits the new request and uses its own plan.
+Each proof checks the assignment and verifies locally.
 Selection returns `Some(vec![0, 1])` for two entries or `None` to decline.
 Before fetching the artifact choose `at`, an absolute UTC second inside
 the window. Allow time for cold validation, proof creation, approval and delivery.
@@ -314,27 +305,23 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v11`.
-Recreate requests for every schema, including closed IRI projections. Mixed
-profiles fail before wallet selection. Refresh setup and pins for affected templates.
-The [signed schemas](../merkle-credentials/SKILL.md#signed-tables) include
-`IRIPATH2` for relative IRIs with `columns::REFERENCE_SCHEMA`. Reissue provisional
-`IRIPATH1` credentials and regenerate their setup and pins. Use fresh issuance for
-[name views](references/exact-order.md#signed-name-views) with `columns::TEXT_SCHEMA`. Read `Width::encoding` before
+The [v12 upgrade](#exact-bounded-answers) applies to every schema, including closed
+IRI projections. Mixed profiles fail before wallet selection. The upgrade itself
+preserves [signed credential encodings](../merkle-credentials/SKILL.md#signed-tables).
+Use fresh issuance for [name views](references/exact-order.md#signed-name-views)
+with `columns::TEXT_SCHEMA` or [relative IRIs](references/exact-order.md#relative-iris)
+with `columns::REFERENCE_SCHEMA` (`IRIPATH2`). Reissue provisional `IRIPATH1`
+credentials and regenerate their setup and pins. Read `Width::encoding` before
 using numeric bounds for [terminal products](references/exact-order.md#terminal-products) or signed views.
 `Setup::generate()` still selects the age and issuer template.
-Use `Setup::generate_for(&request)?` for general queries and set the maximum
-credential count, check flags and `max_results` before setup. The public
-template query travels in the artifact. Use public example constants.
-The holder recompiles this query and compares the actual request's algebra,
-page selection, variable wiring and bounds with the validated template.
-A new challenge, policy values or different scalar constants can reuse
-a key if the shape matches. Never select a plan from wallet contents.
-`HolderCache::with_capacity(n)` retains the `n` most recently used valid
-artifacts by full digest. The default is eight. Zero disables retention.
+Use `Setup::generate_for(&request)?` for general queries and set the maximum credential count, check flags and `max_results` before setup. The public template query travels in the artifact. Use public example constants.
+The holder recompiles this query and compares the actual request's algebra, page selection, variable wiring and bounds with the validated template. A new challenge, policy values or different scalar constants can reuse a key if the shape matches. Never select a plan from wallet contents.
+Use [`HolderCache::with_limits(n, bytes)`](references/exact-prover.md#holder-memory) for a count and byte budget. The defaults are eight artifacts and one GiB of tables.
+`ReleaseSlot::receive_with_cache` permits reuse in one trust context after fetching the complete artifact. Use `receive` for isolated requests.
 `evict(pin)` removes all matching entries and leaves existing handles valid.
-The holder independently compiles the request, compares the matrix digest
-with the approval and checks every constraint before producing the proof.
+After admission, matching the last query text, result limit, full template inputs and digest reuses only the matrix comparison. This includes a fresh challenge on a query different from the artifact.
+On a miss, budget for rehashing the approved matrices if the synthesis inputs match the artifact or compiling the incoming program afresh otherwise. The digest check precedes wallet selection.
+The holder checks every constraint before producing the proof.
 
 For a single licence with a linked birth date, call
 `request.subject_age("2009-05-23", validity_ms, accepted_digests)?`.
@@ -358,7 +345,7 @@ SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g HAVING (COUNT(*) > 1)
 
 `Evidence::select` and `service::Acceptance::select` contain `Some(Select { variables, rows })`
 for SELECT, including the empty bag. The Boolean `answer` indicates nonemptiness.
-Each cell is an optional RDF term. `Select::json()` omits unbound variables.
+Each cell is an optional RDF term. `Select::json()` omits unbound variables. To reproduce the presentation's `result`, use `let mut value = select.json(); value.sort_all_objects(); let bytes = serde_json::to_vec(&value)?;` and preserve array order. Starting with `graph.json()` gives the presentation's `resultGraph`. The CONSTRUCT statement hashes canonical N-Quads. See [exact result bytes in Python and JavaScript](references/exact-order.md#exact-result-bytes) for numeric variable names and UTF-8.
 Use `Plan::bounded(query, slots, max_results)` before setup to check the public
 query and capacity. `Plan::lower` previews one slot and up to 64 results.
 `Plan::with_schema` takes a fourth argument, the signed schema. Set the
@@ -379,8 +366,17 @@ early failure. Set `max_bytes` for the presentation. Admission charges 160 bytes
 per key bit in `comparison_bits`, including repeated orders, cuts and aggregate comparisons. This
 early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source
-bytes. The holder still checks the independently compiled request matrix.
-Ordered rows use query keys then the projected tie keys below.
+bytes. The holder applies the local matrix checks or reuses the validated comparison as described above.
+Budget for temporary memory beyond the serialized cap. For dynamic templates,
+holder approval and owner registration synthesize the full symbolic circuit
+under the plan limits even for a small key. They check dimensions before
+expanding symbolic rows. Only synthetic tests enable instance outlining.
+Production synthesis rejects it with `Error::Plan`.
+The fixed age template builds its matrix once per process on first use,
+before the dimension check. The A query length must equal the variable count
+and the H query length plus one must equal the evaluation domain size.
+Matching dimensions still require full validation against local matrices.
+Ordered rows use query keys followed by the [tie rules](references/exact-order.md#ordering-and-aggregates), including hidden scan keys where needed.
 Unordered bags use RDF spelling and result-local blank labels.
 The circuit checks multiplicity and, when ordered, the mapping to sorted positions.
 Use `Answer::Select` with N-Triples cells in the comparison adapter.
@@ -431,12 +427,14 @@ fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 A direct VALUES column keeps input order for SAMPLE and GROUP_CONCAT. SAMPLE takes the first eligible term.
 For `NUMERIC4` use the canonical compact build as the parity reference. Other index sets may visit tied terms in a different order.
 Use [complete ranks for ordered answers](references/exact-order.md#ordering-and-aggregates). Direct copies retain scan order through transparent projections. On a complete release the verifier can order a visible quantity if the primary rank fixes every other projected value. Otherwise break quantity ties by signed object then subject if needed. DISTINCT retains the best complete rank even for hidden keys. Unresolved ties refuse before setup.
-For an observable private cut the planner must establish that an ORDER BY key can vary across the public input rows or within the signed schema. It traces each key through its own bindings and parameters. A signed scan can use examples from the key, including strings and IRIs, within the column schema. A predicate outside the signed page table cannot supply this evidence for an observable cut. A filter can fix a source column through a constant binding, matching inclusive bounds or a restriction shared by all alternatives. The planner checks numeric spellings against the issuer limits and uses all signed words for a direct subject order. Both example rows must pass the original filters and computed bindings against the same set of pages. For a filter lookup use one fixed-predicate triple in the default graph, optionally guarded by BOUND. The examples contain only listed predicates, so a fixed unlisted predicate on the full document page can satisfy NOT EXISTS. Other active lookup forms can prevent admission. A lookup outside the source can affect filter membership but cannot establish that an order key varies. A bounded search can miss legal examples. Empty `COALESCE()` gives an expression error if evaluated. A Boolean test bound with BIND passes its restrictions through an equality or IN test for the same outcome. A different sort key can still vary. Once complete tie order is established, `Request::explain()` distinguishes a missing order from inconclusive variation. See the [example limits and filter rules](references/exact-order.md#ordering-and-aggregates). Restrict SAMPLE to public choices, one possible occurrence or a fixed identity. An independent SELECT inside EXISTS starts a fresh scope and can sample public VALUES. A private mask that distinguishes individual members rules out that choice.
+For an observable private cut the planner must establish that an ORDER BY key can vary across the public input rows or within the signed schema. It traces each key through its own bindings and parameters. A signed scan can use examples from the key, including strings and IRIs, within the column schema. A predicate outside the signed page table cannot supply this evidence for an observable cut. A filter can fix a source column through a constant binding, matching inclusive bounds or a restriction shared by all alternatives. The planner checks numeric spellings against the issuer limits and uses all signed words for a direct subject order.
+Both example rows must pass the original filters and computed bindings against the same set of pages. For a filter lookup use one fixed-predicate triple in the default graph, optionally guarded by BOUND. The examples contain only listed predicates, so a fixed unlisted predicate on the full document page can satisfy NOT EXISTS. Other active lookup forms can prevent admission. A lookup outside the source can affect filter membership but cannot establish that an order key varies. A bounded search can miss legal examples. Empty `COALESCE()` gives an expression error if evaluated. A Boolean test bound with BIND passes its restrictions through an equality or IN test for the same outcome. A different sort key can still vary. Once complete tie order is established, `Request::explain()` distinguishes a missing order from inconclusive variation. See the [example limits and filter rules](references/exact-order.md#ordering-and-aggregates).
+Restrict SAMPLE to public choices, one possible occurrence or a fixed identity. An independent SELECT inside EXISTS starts a fresh scope and can sample public VALUES. A private mask that distinguishes individual members rules out that choice.
 Omit repeated GROUP BY alias keys. Rebuild setup, pins and requests for affected aggregates, copies, ordered releases and windows.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
-Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The v11 planner separately checks bounded VALUES tables and requires the default or VERSION 1.1 on every form. Use codepoint escapes only in strings and IRI references. The production parser reads the original bytes.
+Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The exact planner separately checks bounded VALUES tables and requires the default or VERSION 1.1 on every form. Use codepoint escapes only in strings and IRI references. The production parser reads the original bytes.
 For [closed SELECTs on wide schemas](references/exact-order.md#closed-public-patterns), check `public_projection` for folding and
 `Request::explain().ordinary_failure` for a failed attempt to retain the ordinary setup layout.
 With `min_credentials = 0` a folded SELECT gives no evidence of credential possession.

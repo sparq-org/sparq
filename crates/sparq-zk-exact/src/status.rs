@@ -166,22 +166,22 @@ pub(crate) fn check(
         for j in (0..32).rev() {
             used[j] = &used[j + 1] | &bits[j];
         }
-        let mut root = sponge(&[constant(LEAF), constant(0)]);
+        let mut root = sponge(&[constant(LEAF), constant(0)])?;
         let mut depth = constant(0);
         for j in 0..32 {
             let sibling = private(path.siblings[j])?;
             sibling.conditional_enforce_equal(&constant(0), &!&used[j])?;
             let l = directions[j].select(&sibling, &root)?;
             let r = &root + &sibling - &l;
-            root = used[j].select(&sponge(&[constant(NODE), l, r]), &root)?;
+            root = used[j].select(&sponge(&[constant(NODE), l, r])?, &root)?;
             depth += Wire::from(used[j].clone());
         }
-        let digest = sponge(&[constant(HEADER), a, b, mask, len, depth, root]);
+        let digest = sponge(&[constant(HEADER), a, b, mask, len, depth, root])?;
         let mut found = Bit::FALSE;
         for (d, enabled) in accepted {
             found |= enabled & digest.is_eq(d)?;
         }
         found.conditional_enforce_equal(&Bit::TRUE, &active)?;
     }
-    Ok(sponge(&words))
+    sponge(&words)
 }

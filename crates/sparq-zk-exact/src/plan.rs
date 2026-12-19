@@ -227,6 +227,92 @@ impl PartialEq for Program {
 }
 impl Eq for Program {}
 
+impl Program {
+    // Compare the parts deliberately omitted from structural equality.
+    // Even a different spelling must go through a fresh matrix check.
+    pub(crate) fn same_parameters(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.params == other.params
+            && self.names == other.names
+            && self.requires_selection == other.requires_selection
+            && self.projection == other.projection
+            && self.text == other.text
+    }
+}
+
+#[test]
+fn structurally_equal_programs_can_have_different_parameters() {
+    fn check(a: &Program, b: &Program) {
+        // Keep this exhaustive. A new field must be classified as
+        // structural or covered by the additional parameter comparison.
+        let Program {
+            profile: _,
+            private: _,
+            root: _,
+            ordered: _,
+            release_scan: _,
+            object_tie: _,
+            public_order: _,
+            product: _,
+            resolver: _,
+            limit: _,
+            label_capacity: _,
+            output: _,
+            slots: _,
+            params,
+            names,
+            source,
+            requires_selection,
+            projection,
+            text,
+        } = a;
+        assert_eq!(a, b);
+        assert_eq!(params, &b.params);
+        assert_eq!(names, &b.names);
+        assert_eq!(source, &b.source);
+        assert_eq!(
+            usize::from(*requires_selection != b.requires_selection)
+                + usize::from(*projection != b.projection)
+                + usize::from(*text != b.text),
+            1
+        );
+        assert!(!a.same_parameters(b));
+    }
+
+    let a = Program::compile(
+        "SELECT ?v { ?s <urn:payments:amount> ?v }",
+        1,
+        256,
+        sparq_merkle_suite::columns::SCHEMA,
+        &mut ResourceReport::default(),
+    )
+    .unwrap();
+    // A different tie rule changes the shape even with identical parameters.
+    let mut scan = a.clone();
+    scan.release_scan = Some(ScanOrder {
+        page: 0,
+        subject: true,
+        refine: false,
+    });
+    let mut visible = a.clone();
+    visible.object_tie = Some(0);
+    for changed in [scan, visible] {
+        assert!(a.same_parameters(&changed));
+        assert_ne!(a, changed);
+    }
+    let mut b = a.clone();
+    b.requires_selection = !a.requires_selection;
+    check(&a, &b);
+    let (mut x, mut y) = (a.clone(), a.clone());
+    x.projection = Some(projection::Projection::Language("en".into()));
+    y.projection = Some(projection::Projection::Language("de".into()));
+    check(&x, &y);
+    let (mut x, mut y) = (a.clone(), a);
+    x.text = Some(text::Transform::Starts("ab".into()));
+    y.text = Some(text::Transform::Starts("ac".into()));
+    check(&x, &y);
+}
+
 struct Compiler<'a> {
     report: &'a mut ResourceReport,
     profile: u64,

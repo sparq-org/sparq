@@ -190,6 +190,7 @@ fn e2e() {
             |_, _| true,
         )
     };
+    crate::prover::cross_verify(&approved, &req, &[&c], &Inputs::default());
     let e = prove(&req, &c).unwrap();
     assert!(e.answer);
     verifier.verify(&req, &e).unwrap();
@@ -303,7 +304,9 @@ fn e2e() {
         .unwrap();
     changed.proof = encode(&p);
     assert_eq!(verifier.verify(&req, &changed), Err(Error::Encoding));
-    let other = Setup::generate().unwrap().verifier().unwrap();
+    let stale = Setup::generate().unwrap();
+    let other = stale.verifier().unwrap();
+    assert_ne!(other.digest(), verifier.digest());
     assert_eq!(other.verify(&req, &e), Err(Error::Key));
     req.verification_key = other.digest();
     assert_eq!(other.verify(&req, &e), Err(Error::Proof));
@@ -313,11 +316,34 @@ fn e2e() {
     assert!(!prove(&req, &c).unwrap().answer);
     req.issuers[0] = issuer(3);
     assert!(matches!(prove(&req, &c), Err(Error::Refused)));
-    incoming(&verifier, &bytes, &c);
+    incoming(&verifier, &bytes, &stale, &c);
     draft(&approved, &verifier, &c);
 }
 
-fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
+#[test]
+fn ordered_profile_statement_context() {
+    let req = request([1; 32]);
+    let statement = statement::Statement::new(
+        &req,
+        &req.admit([1; 32]).unwrap(),
+        true,
+        Default::default(),
+        Default::default(),
+    );
+    // Independent Python hashlib calculation over EXACTX02, the seven
+    // length-prefixed v12 ASK strings and the fixed big-endian fields.
+    // Split the SHA-256 digest into two big-endian limbs.
+    // Both endpoints share the encoder, so a round trip cannot pin this.
+    assert_eq!(
+        statement.context,
+        [
+            Fr::from(0x456d394579af49ef076aa049b947e214_u128),
+            Fr::from(0x19d466a79d002c45faaae46b687b0f66_u128),
+        ]
+    );
+}
+
+fn incoming(v: &VerifierKey, artifact: &[u8], stale: &Setup, c: &Imported) {
     use service::{Incoming, IssuerSource, ReleaseSlot, StoredRequest};
     struct Once(std::cell::Cell<bool>);
     impl service::AcceptOnce for Once {
@@ -328,23 +354,111 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
     }
     let req = request(v.digest());
     let stored = StoredRequest::create(req.clone(), v, [23; 32]).unwrap();
+    // Reuse the approved key only after an unconditional in-slot fetch and
+    // full artifact digest comparison. A corrupted artifact under the same
+    // pin must fail before selection, even after a successful presentation.
+    let mut cache = HolderCache::default();
+    let first = cache.prefetch(v.digest(), artifact).unwrap();
+    let mut corrupt = artifact.to_vec();
+    corrupt.push(0);
+    let stale_bytes = stale.encode();
+    assert_ne!(stale.verifier().unwrap().digest(), v.digest());
+    for download in [artifact, &corrupt, &stale_bytes, artifact] {
+        let changed = download != artifact;
+        let clock = Clock::new(2);
+        let fetches = std::cell::Cell::new(0);
+        let selected = std::cell::Cell::new(false);
+        let msg = StoredRequest::create(req.clone(), v, [42; 32]).unwrap();
+        let consented = std::cell::Cell::new(false);
+        let slot = ReleaseSlot {
+            consent: &|_, _| {
+                consented.set(true);
+                true
+            },
+            ..clock.slot()
+        };
+        let before = artifacts::body_decodes();
+        let outcome = slot.receive_with_cache(
+            &mut cache,
+            Incoming {
+                request: msg.bytes(),
+                origin: &req.domain,
+                pin: v.digest(),
+                issuers: IssuerSource::Resolved(req.issuers.clone()),
+            },
+            || {
+                fetches.set(fetches.get() + 1);
+                Ok(download.to_vec())
+            },
+            std::slice::from_ref(c),
+            &Inputs::default(),
+            |_| {
+                selected.set(true);
+                Some(vec![0])
+            },
+        );
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(clock.0.get(), 3);
+        assert_eq!(selected.get(), !changed);
+        assert_eq!(consented.get(), !changed);
+        // A stale but otherwise valid setup must fail on its verifier pin
+        // before decoding the full key, even with the correct key cached.
+        if download == stale_bytes {
+            assert_eq!(artifacts::body_decodes(), before);
+        }
+        if changed {
+            assert_eq!(outcome, Err(Error::Refused));
+        } else {
+            assert!(
+                msg.verify(
+                    v,
+                    &outcome.unwrap(),
+                    &req.domain,
+                    &Once(std::cell::Cell::new(false))
+                )
+                .unwrap()
+                .answer
+            );
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &first.pk,
+            &cache.prefetch(v.digest(), artifact).unwrap().pk
+        ));
+    }
+    assert_eq!(
+        first.comparisons.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     let mut expired = req.clone();
     expired.until = 10;
     let expired = StoredRequest::create(expired, v, [23; 32]).unwrap();
     let mut malformed: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
+    assert_eq!(
+        malformed["proofMethod"][0]["parameters"]["profile"],
+        "algebra-bn254-v12"
+    );
     malformed["query"] = "invalid query".into();
     let malformed = serde_json::to_vec(&malformed).unwrap();
+    // Reject an earlier profile before downloading a key, even if all
+    // other request fields and the verifier pin match.
+    let current = std::str::from_utf8(stored.bytes()).unwrap();
+    let legacy = current.replace(PROFILE, "algebra-bn254-v10");
+    let other = current.replace(PROFILE, "algebra-bn254-v11");
+    assert_ne!(current, legacy);
+    assert_ne!(current, other);
     for case in [
-        "late", "fetch", "artifact", "pin", "request", "expired", "origin", "syntax", "decline",
-        "ok",
+        "late", "fetch", "artifact", "pin", "stale", "request", "expired", "origin", "syntax",
+        "decline", "legacy", "other", "ok",
     ] {
         let fetched = std::cell::Cell::new(false);
         let clock = Clock::new(if case == "late" { 66 } else { 2 });
         let called = std::cell::Cell::new(false);
+        let consent = std::cell::Cell::new(false);
         let slot = ReleaseSlot {
             at: 66,
             clock: &clock,
             consent: &|_, e| {
+                assert!(!consent.replace(true));
                 assert!(e.answer);
                 assert!(called.get());
                 assert_eq!(clock.0.get(), 4);
@@ -356,6 +470,8 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
                 "request" => b"{}",
                 "expired" => expired.bytes(),
                 "syntax" => &malformed,
+                "legacy" => legacy.as_bytes(),
+                "other" => other.as_bytes(),
                 _ => stored.bytes(),
             },
             origin: if case == "origin" {
@@ -366,6 +482,7 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
             pin: if case == "pin" { [0; 32] } else { v.digest() },
             issuers: IssuerSource::Resolved(req.issuers.clone()),
         };
+        let before = artifacts::body_decodes();
         let result = slot.receive(
             incoming,
             || {
@@ -374,6 +491,8 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
                 match case {
                     "fetch" => Err(Error::Store),
                     "artifact" => Ok(artifact[..8].to_vec()),
+                    // The request and pin match. Only the download is stale.
+                    "stale" => Ok(stale.encode()),
                     _ => Ok(artifact.to_vec()),
                 }
             },
@@ -388,10 +507,17 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
         assert_eq!(clock.0.get(), 66);
         assert_eq!(
             fetched.get(),
-            matches!(case, "ok" | "decline" | "artifact" | "fetch"),
+            matches!(case, "ok" | "decline" | "artifact" | "fetch" | "stale"),
             "{case}"
         );
-        assert_eq!(called.get(), matches!(case, "ok" | "decline"));
+        let prepared = matches!(case, "ok" | "decline");
+        assert_eq!(
+            artifacts::body_decodes() - before,
+            usize::from(prepared),
+            "{case}"
+        );
+        assert_eq!(called.get(), prepared, "{case}");
+        assert_eq!(consent.get(), prepared, "{case}");
         if case == "ok" {
             assert!(
                 stored

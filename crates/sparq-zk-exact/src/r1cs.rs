@@ -6,6 +6,8 @@ use ark_ff::{BigInteger, PrimeField};
 use ark_r1cs_std::{fields::fp::FpVar, groups::curves::twisted_edwards::AffineVar, prelude::*};
 use ark_relations::gr1cs::{ConstraintSystemRef, Result};
 
+pub(crate) mod hints;
+
 pub type Cs = ConstraintSystemRef<Fr>;
 pub type Wire = FpVar<Fr>;
 pub type Bit = Boolean<Fr>;
@@ -30,7 +32,11 @@ fn fifth(x: Wire) -> Wire {
     &square * &square * x
 }
 
-pub fn sponge(words: &[Wire]) -> Wire {
+pub fn sponge(words: &[Wire]) -> Result<Wire> {
+    let cs = words.cs();
+    if hints::enabled(&cs) {
+        return hints::sponge(&cs, words);
+    }
     let (diag, rounds) = sparq_zk::poseidon2::parameters();
     let mut x = [
         constant(0),
@@ -53,7 +59,7 @@ pub fn sponge(words: &[Wire]) -> Wire {
             }
         }
     }
-    x[0].clone()
+    Ok(x[0].clone())
 }
 
 pub fn scalar(cs: Cs, value: Scalar) -> Result<Vec<Bit>> {
@@ -73,6 +79,9 @@ pub fn enforce_scalar(bits: &[Bit]) -> Result<()> {
 }
 
 pub fn fixed(base: EdwardsProjective, bits: &[Bit]) -> Result<Point> {
+    if hints::enabled(&bits.cs()) && bits.iter().all(|b| !b.is_constant()) {
+        return hints::fixed(base, bits);
+    }
     let multiples = std::iter::successors(Some(base), |p| Some(p.double()))
         .take(bits.len())
         .collect::<Vec<_>>();

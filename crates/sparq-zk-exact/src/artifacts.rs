@@ -1,9 +1,13 @@
 //! Verifier setup, independent holder compilation and CRS validation.
+mod decode;
+mod fixed;
+mod matrix;
+mod orient;
+mod sum;
+
 use crate::{admission::Shape, relation::Relation, Digest, Error, Request};
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective as G1, G2Affine, G2Projective as G2};
-use ark_ec::{
-    pairing::Pairing, scalar_mul::BatchMulPreprocessing, AffineRepr, PrimeGroup, VariableBaseMSM,
-};
+use ark_ec::{pairing::Pairing, AffineRepr, PrimeGroup};
 use ark_ff::{Field, UniformRand, Zero};
 use ark_groth16::{
     prepare_verifying_key,
@@ -11,17 +15,25 @@ use ark_groth16::{
     PreparedVerifyingKey, ProvingKey, VerifyingKey,
 };
 use ark_poly::{EvaluationDomain, GeneralEvaluationDomain as Domain};
+#[cfg(test)]
+use ark_relations::gr1cs::R1CS_PREDICATE_LABEL;
 use ark_relations::gr1cs::{
     ConstraintSynthesizer, ConstraintSystem, ConstraintSystemRef, Matrix, SynthesisMode,
-    R1CS_PREDICATE_LABEL,
 };
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+#[cfg(test)]
+use ark_serialize::CanonicalDeserialize;
+use ark_serialize::CanonicalSerialize;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use std::sync::{Arc, LazyLock, Mutex};
 use zeroize::Zeroizing;
 
 pub(crate) const MAX_ARTIFACT: usize = 128 * 1024 * 1024;
+
+#[cfg(test)]
+pub(crate) fn body_decodes() -> usize {
+    decode::BODY_DECODES.get()
+}
 
 // Compressed BN254: A, B in G1 and G2 and L use 160 bytes per
 // variable, H and the powers use 64 per domain element. The fixed
@@ -35,28 +47,30 @@ fn encoded_bytes(shape: &Shape, variables: usize, constraints: usize) -> crate::
     Ok(479 + source + 160 * variables + 64 * n)
 }
 
-// Only cache public dimensions. Query text matters because structural
-// shape equality alone intentionally ignores statement parameters.
+impl Shape {
+    // Compare all public inputs to Relation::template. Structural equality
+    // alone allows the request to supply different statement parameters.
+    fn same_template(&self, other: &Self) -> bool {
+        self == other
+            && match (&self.program, &other.program) {
+                (Some(a), Some(b)) => a.same_parameters(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+// Only cache public dimensions.
 pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
     thread_local! {
         static SIZES: std::cell::RefCell<Vec<(Shape, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     SIZES.with(|sizes| {
         let mut cache = sizes.borrow_mut();
-        if let Some((_, bytes)) = cache.iter().find(|(s, _)| {
-            *s == shape
-                && s.program.as_ref().map(|p| &p.source)
-                    == shape.program.as_ref().map(|p| &p.source)
-        }) {
+        if let Some((_, bytes)) = cache.iter().find(|(s, _)| s.same_template(&shape)) {
             return Ok(*bytes);
         }
-        // Use setup synthesis. The assignment-only prover mode omits the
-        // constraint rows and would undercount the evaluation domain.
-        let cs = ConstraintSystem::new_ref();
-        cs.set_mode(SynthesisMode::Setup);
-        Relation::template(shape.clone()).generate_constraints(cs.clone())?;
-        cs.finalize();
-        let bytes = encoded_bytes(&shape, cs.num_witness_variables() + 2, cs.num_constraints())?;
+        let bytes = preview_bytes(&shape, &synthesize(shape.clone())?)?;
         if cache.len() == 8 {
             cache.remove(0);
         }
@@ -107,17 +121,109 @@ impl Template {
     }
 }
 
-fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
+fn synthesize(shape: Shape) -> crate::Result<ConstraintSystemRef<Fr>> {
+    // Assignment-only mode omits the rows needed to size the domain.
     let cs = ConstraintSystem::new_ref();
     cs.set_mode(SynthesisMode::Setup);
-    Relation::template(shape)
-        .generate_constraints(cs.clone())
-        .expect("static relation");
+    Relation::template(shape).generate_constraints(cs.clone())?;
+    // The early dimension checks rely on ordinary inlining. Only the
+    // synthetic tests of the finalization helpers install an outliner.
+    require_inline(&cs)?;
+    Ok(cs)
+}
+
+fn require_inline(cs: &ConstraintSystemRef<Fr>) -> crate::Result<()> {
+    if cs.should_outline_instances() {
+        return Err(Error::Plan);
+    }
+    Ok(())
+}
+
+fn system_bytes(shape: &Shape, cs: &ConstraintSystemRef<Fr>) -> crate::Result<usize> {
+    encoded_bytes(shape, cs.num_witness_variables() + 2, cs.num_constraints())
+}
+
+fn preview_bytes(shape: &Shape, cs: &ConstraintSystemRef<Fr>) -> crate::Result<usize> {
+    // Inlining expands coefficients without changing either count.
+    // Instance outlining can add both witnesses and constraints.
+    if cs.should_outline_instances() {
+        cs.finalize();
+    }
+    system_bytes(shape, cs)
+}
+
+// Check before expanding ordinary symbolic rows and again against the
+// extracted dimensions. An outliner changes the counts, so let arkworks
+// finalize such systems before taking either measurement.
+fn finalize_checked<T>(
+    cs: ConstraintSystemRef<Fr>,
+    check: impl Fn(usize, usize) -> crate::Result<T>,
+) -> crate::Result<(T, Template)> {
+    if cs.should_outline_instances() {
+        cs.finalize();
+    }
+    let variables = cs.num_witness_variables() + 2;
+    let rows = cs.num_constraints();
+    check(variables, rows)?;
+    let t = template(cs);
+    debug_assert_eq!((variables, rows), (t.variables, t.matrices[0].len()));
+    Ok((check(t.variables, t.matrices[0].len())?, t))
+}
+
+fn finalize_for_generation(
+    shape: &Shape,
+    cs: ConstraintSystemRef<Fr>,
+    limit: usize,
+) -> crate::Result<(usize, Template)> {
+    finalize_checked(cs, |variables, rows| {
+        let bytes = encoded_bytes(shape, variables, rows)?;
+        if bytes > limit {
+            return Err(Error::Capacity);
+        }
+        Ok(bytes)
+    })
+}
+
+fn finalize_for_approval(
+    cs: ConstraintSystemRef<Fr>,
+    variables: usize,
+    domain: usize,
+) -> crate::Result<Template> {
+    let (_, t) = finalize_checked(cs, |local_variables, rows| {
+        // Different pairs can have the same compressed length. Check both
+        // lengths independently against the locally synthesized circuit.
+        if local_variables != variables
+            || Domain::<Fr>::new(rows + 2).map(|d| d.size()) != Some(domain)
+        {
+            return Err(Error::Plan);
+        }
+        Ok(())
+    })?;
+    Ok(t)
+}
+
+#[cfg(test)]
+fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
+    let cs = synthesize(shape).expect("static relation");
     cs.finalize();
     cs
 }
 
 fn template(cs: ConstraintSystemRef<Fr>) -> Template {
+    assert_eq!(cs.num_instance_variables(), 2);
+    let mut t = Template {
+        variables: cs.num_witness_variables() + 2,
+        domain: Domain::new(cs.num_constraints() + 2).expect("bounded domain"),
+        matrices: matrix::matrices(&cs),
+    };
+    drop(cs);
+    orient::orient(&mut t);
+    t
+}
+
+// Independent reference for the raw rows before factor ordering.
+#[cfg(test)]
+fn extract(cs: ConstraintSystemRef<Fr>) -> Template {
     assert_eq!(cs.num_instance_variables(), 2);
     let domain = Domain::new(cs.num_constraints() + 2).expect("bounded domain");
     let mut all = cs.to_matrices().expect("R1CS");
@@ -133,17 +239,58 @@ fn template(cs: ConstraintSystemRef<Fr>) -> Template {
 }
 
 // Only locally compiled matrices and the local reduction determine this template.
+static BASE_TEMPLATE: LazyLock<crate::Result<Arc<Template>>> =
+    LazyLock::new(|| synthesize(Shape::BASE).map(|cs| Arc::new(template(cs))));
+
+#[cfg(test)]
 pub(crate) static TEMPLATE: LazyLock<Arc<Template>> =
-    LazyLock::new(|| Arc::new(template(compile(Shape::BASE))));
-pub(crate) fn local(shape: Shape) -> Arc<Template> {
-    if shape == Shape::BASE {
-        TEMPLATE.clone()
-    } else {
-        Arc::new(template(compile(shape)))
-    }
+    LazyLock::new(|| BASE_TEMPLATE.clone().expect("fixed test template"));
+
+#[cfg(test)]
+thread_local! {
+    static LOCAL_SOURCES: std::cell::RefCell<Option<Vec<Option<String>>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[derive(Clone, CanonicalSerialize, CanonicalDeserialize)]
+#[cfg(test)]
+pub(crate) fn observe_local<T>(run: impl FnOnce() -> T) -> (T, Vec<Option<String>>) {
+    assert!(LOCAL_SOURCES.replace(Some(Vec::new())).is_none());
+    (run(), LOCAL_SOURCES.take().unwrap())
+}
+
+#[cfg(test)]
+pub(crate) fn local(shape: Shape) -> Arc<Template> {
+    local_template(&shape, None).expect("static relation")
+}
+
+// Check historical planner layouts with arkworks' original factor order.
+#[cfg(test)]
+pub(crate) fn raw_matrix_digest(shape: Shape) -> Digest {
+    extract(compile(shape)).digest()
+}
+
+fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Result<Arc<Template>> {
+    // BASE is one fixed process-wide matrix, independent of peer input.
+    // For any other shape reuse the checked synthesis for extraction.
+    let local = if *shape == Shape::BASE {
+        BASE_TEMPLATE.clone()?
+    } else {
+        let cs = synthesize(shape.clone())?;
+        Arc::new(match key {
+            Some(pk) => finalize_for_approval(cs, pk.a_query.len(), pk.h_query.len() + 1)?,
+            None => template(cs),
+        })
+    };
+    #[cfg(test)]
+    LOCAL_SOURCES.with_borrow_mut(|trace| {
+        if let Some(sources) = trace {
+            sources.push(shape.program.as_ref().map(|p| p.source.clone()));
+        }
+    });
+    Ok(local)
+}
+
+#[derive(Clone, CanonicalSerialize)]
+#[cfg_attr(test, derive(CanonicalDeserialize))]
 struct Artifact {
     pk: ProvingKey<Bn254>,
     powers: Vec<G1Affine>,
@@ -154,9 +301,10 @@ struct Artifact {
 /// Generated locally. Only the public artifact has a wire encoding.
 pub struct Setup(Artifact, Shape);
 
-// Per validated artifact. Only public inputs and the result of local
-// compilation are reusable. A request digest supplied by the caller alone
-// cannot identify an admitted plan.
+// One entry per approval. Only a complete request and matrix digest match
+// can reuse this plan. Every other request gets its own admitted plan, even
+// when the previous comparison applies. Replace all three fields together
+// so concurrent callers never read another request's plan with this key.
 struct Validated {
     request: Request,
     matrix: Digest,
@@ -166,12 +314,15 @@ struct Validated {
 /// Checked holder material cannot be used as a verifier's trust anchor.
 #[derive(Clone)]
 pub struct Approved {
+    // Distinct validated prover artifacts may share a verifier pin.
+    pub(crate) artifact_digest: Digest,
     last: Arc<Mutex<Option<Validated>>>,
     #[cfg(test)]
     pub(crate) comparisons: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) template: Arc<Template>,
     pub(crate) matrix_digest: Digest,
     pub(crate) pk: Arc<ProvingKey<Bn254>>,
+    pub(crate) prover: crate::prover::Prover,
     pub(crate) verifier: VerifierKey,
 }
 
@@ -199,14 +350,23 @@ impl Approved {
                 entry.matrix == self.matrix_digest
                     && entry.request.query == req.query
                     && entry.request.max_results == req.max_results
-                    && entry.request.shape_for(&entry.plan) == shape
+                    && entry.request.shape_for(&entry.plan).same_template(&shape)
             });
         let matrix = self.matrix_digest;
         if !matched {
             #[cfg(test)]
             self.comparisons
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if local(shape).digest() != matrix {
+            // Prefetch compiled the approved shape locally and checked the
+            // artifact against those matrices. Identical synthesis inputs,
+            // including source text, justify reuse. Rehash defensively to
+            // detect any divergence from the approved digest.
+            let template = if shape.same_template(&self.verifier.shape) {
+                self.template.clone()
+            } else {
+                local_template(&shape, None).map_err(|_| Error::Refused)?
+            };
+            if template.digest() != matrix {
                 return Err(Error::Refused);
             }
         }
@@ -216,6 +376,12 @@ impl Approved {
             plan: plan.clone(),
         });
         Ok(plan)
+    }
+
+    /// Allocated bytes of portable prover tables for this approval,
+    /// including its shareable domain transform. Stock arkworks returns zero.
+    pub fn prover_table_bytes(&self) -> usize {
+        self.prover.bytes(true)
     }
 
     /// Number of constraints in the independently compiled matrix.
@@ -228,58 +394,158 @@ impl Approved {
     }
 }
 
+// Charge allocations by capacity, including spare elements and the row
+// headers of sparse matrices. No input from the peer sets these weights.
+fn vector_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * size_of::<T>()
+}
+
+struct Entry {
+    approved: Approved,
+    key_bytes: usize,
+    matrix_bytes: usize,
+}
+
+impl Entry {
+    fn new(approved: Approved) -> Self {
+        let p = &approved.pk;
+        let prepared = &approved.verifier.prepared;
+        let key_bytes = vector_bytes(&p.vk.gamma_abc_g1)
+            + vector_bytes(&prepared.vk.gamma_abc_g1)
+            + vector_bytes(&prepared.gamma_g2_neg_pc.ell_coeffs)
+            + vector_bytes(&prepared.delta_g2_neg_pc.ell_coeffs)
+            + vector_bytes(&p.a_query)
+            + vector_bytes(&p.b_g1_query)
+            + vector_bytes(&p.b_g2_query)
+            + vector_bytes(&p.h_query)
+            + vector_bytes(&p.l_query);
+        let m = &approved.template.matrices;
+        let matrix_bytes = vector_bytes(m)
+            + m.iter()
+                .map(|matrix| vector_bytes(matrix) + matrix.iter().map(vector_bytes).sum::<usize>())
+                .sum::<usize>();
+        Self {
+            approved,
+            key_bytes,
+            matrix_bytes,
+        }
+    }
+
+    fn bytes(&self, previous: &[Self]) -> usize {
+        let a = &self.approved;
+        let same_matrix = previous
+            .iter()
+            .any(|e| Arc::ptr_eq(&a.template, &e.approved.template));
+        let same_transform = previous
+            .iter()
+            .any(|e| a.prover.shares_transform(&e.approved.prover));
+        let matrix = if same_matrix { 0 } else { self.matrix_bytes };
+        self.key_bytes + matrix + a.prover.bytes(!same_transform)
+    }
+}
+
 /// Least recently used eviction. Key on the entire artifact, including
 /// the prover queries and auxiliary material, even when the VK is unchanged.
-pub struct HolderCache(Vec<(Digest, Approved)>, usize);
+pub struct HolderCache {
+    entries: Vec<Entry>,
+    capacity: usize,
+    byte_limit: usize,
+}
+
 impl Default for HolderCache {
     fn default() -> Self {
-        Self::with_capacity(8)
+        Self::with_limits(8, 8 * MAX_ARTIFACT)
     }
 }
 
 impl HolderCache {
-    /// Retain approvals for at most this many artifacts. Zero disables retention.
+    /// Limit the number of artifacts only. Zero disables retention.
     pub fn with_capacity(artifacts: usize) -> Self {
-        Self(Vec::new(), artifacts)
+        Self::with_limits(artifacts, usize::MAX)
     }
+
+    /// Limit both entry count and retained table bytes. The default cache
+    /// retains at most eight entries and one GiB of tables. An approval
+    /// larger than the budget is returned without evicting other entries.
+    pub fn with_limits(artifacts: usize, bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity: artifacts,
+            byte_limit: bytes,
+        }
+    }
+
+    /// Allocated bytes of key queries, prepared verifier vectors, local matrices
+    /// and prover tables. Shared tables count once. Excludes metadata, requests,
+    /// working memory and approvals held only by callers.
+    pub fn retained_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| e.bytes(&self.entries[..i]))
+            .sum()
+    }
+
     /// Remove a local approval by verifier pin. Outstanding clones remain valid.
     pub fn evict(&mut self, pin: Digest) -> bool {
-        let n = self.0.len();
-        self.0.retain(|(_, a)| a.digest() != pin);
-        self.0.len() != n
+        let n = self.entries.len();
+        self.entries.retain(|e| e.approved.digest() != pin);
+        self.entries.len() != n
     }
-    /// Call on arrival, before wallet inspection. Supply the VK digest in X.
+
+    /// Approve local bytes before wallet inspection. Supply the VK digest
+    /// in X. Call [`crate::service::StoredRequest::check_profile`] first
+    /// for a stored request. Use [`crate::service::ReleaseSlot::receive`]
+    /// when the peer can choose the artifact or observe retrieval.
     pub fn prefetch(&mut self, pin: Digest, bytes: &[u8]) -> crate::Result<Approved> {
         let digest = artifact_digest(bytes)?;
-        if let Some(i) = self.0.iter().position(|(cached, _)| *cached == digest) {
-            if self.0[i].1.digest() != pin {
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.approved.artifact_digest == digest)
+        {
+            if self.entries[i].approved.digest() != pin {
                 return Err(Error::Key);
             }
-            let entry = self.0.remove(i);
-            let approved = entry.1.clone();
-            self.0.push(entry);
+            let entry = self.entries.remove(i);
+            let approved = entry.approved.clone();
+            self.entries.push(entry);
             return Ok(approved);
         }
-        let Setup(artifact, shape) = Setup::decode(bytes)?;
+        let Setup(artifact, shape) = Setup::decode_with_pin(bytes, Some(pin))?;
+        // Check the independently decoded key even after the prefix match.
         if vk_digest(&artifact.pk.vk) != pin {
             return Err(Error::Key);
         }
-        let template = local(shape.clone());
+        let template = local_template(&shape, Some(&artifact.pk))?;
         artifact.validate_queries(&template)?;
+        let verifier = VerifierKey::new(&artifact, shape)?;
+        let pk = Arc::new(artifact.pk);
+        let cached = self
+            .entries
+            .iter()
+            .find(|e| e.approved.template.domain == template.domain)
+            .map(|e| &e.approved.prover);
         let approved = Approved {
+            artifact_digest: digest,
             last: Arc::default(),
             #[cfg(test)]
             comparisons: Arc::default(),
+            prover: crate::prover::Prover::prepare(&template, &pk, cached)?,
             matrix_digest: template.digest(),
             template,
-            verifier: VerifierKey::new(&artifact, shape)?,
-            pk: Arc::new(artifact.pk),
+            verifier,
+            pk,
         };
-        if self.1 != 0 {
-            if self.0.len() == self.1 {
-                self.0.remove(0);
+        if self.capacity != 0 && self.byte_limit != 0 {
+            let entry = Entry::new(approved.clone());
+            if entry.bytes(&[]) <= self.byte_limit {
+                self.entries.push(entry);
+                while self.entries.len() > self.capacity || self.retained_bytes() > self.byte_limit
+                {
+                    self.entries.remove(0);
+                }
             }
-            self.0.push((digest, approved.clone()));
         }
         Ok(approved)
     }
@@ -328,7 +594,7 @@ impl VerifierKey {
             return Err(Error::Key);
         }
         let Setup(artifact, shape) = Setup::decode(bytes)?;
-        let template = local(shape.clone());
+        let template = local_template(&shape, Some(&artifact.pk))?;
         artifact.validate_queries(&template)?;
         Self::new(&artifact, shape)
     }
@@ -339,7 +605,7 @@ impl VerifierKey {
 }
 
 impl Setup {
-    pub fn encode(&self) -> Vec<u8> {
+    fn header(&self) -> Vec<u8> {
         let mut bytes = vec![
             self.1.slots,
             self.1.holder as u8,
@@ -363,10 +629,18 @@ impl Setup {
         bytes.extend((query.len() as u16).to_be_bytes());
         bytes.extend((limit as u16).to_be_bytes());
         bytes.extend(query.as_bytes());
-        bytes.extend(crate::witness::encode(&self.0));
+        bytes
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = self.header();
+        bytes.reserve_exact(self.0.compressed_size());
+        self.0.serialize_compressed(&mut bytes).expect("vector");
         bytes
     }
     fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        Self::decode_with_pin(bytes, None)
+    }
+    fn decode_with_pin(bytes: &[u8], pin: Option<Digest>) -> crate::Result<Self> {
         let &[slots, holder @ 0..=1, flags @ 0..=127, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
@@ -406,8 +680,17 @@ impl Setup {
             linkable: flags & 2 != 0,
         }
         .check()?;
+        // Every accepted body round-trips to its canonical bytes, starting
+        // with the compressed verifier key. A mismatch can therefore reject
+        // a cache miss before any point recovery. A match grants no trust.
+        if let Some(expected) = pin {
+            let (vk, _) = decode::split_vk(rest)?;
+            if Digest::from(Sha256::digest(vk)) != expected {
+                return Err(Error::Key);
+            }
+        }
         let setup = Self(Artifact::decode(rest)?, shape);
-        if setup.encode() != bytes {
+        if setup.header() != bytes[..bytes.len() - rest.len()] {
             return Err(Error::Key);
         }
         Ok(setup)
@@ -424,13 +707,10 @@ impl Setup {
         Self::generate_shape(req.shape_for_generation()?)
     }
     fn generate_shape(shape: Shape) -> crate::Result<Self> {
-        let cs = compile(shape.clone());
-        let bytes = encoded_bytes(&shape, cs.num_witness_variables() + 2, cs.num_constraints())?;
-        if bytes > MAX_ARTIFACT {
-            return Err(Error::Capacity);
-        }
-        let artifact = Artifact::generate(cs.clone())?;
-        artifact.check_shape(&template(cs))?;
+        let cs = synthesize(shape.clone())?;
+        let (bytes, t) = finalize_for_generation(&shape, cs, MAX_ARTIFACT)?;
+        let artifact = Artifact::generate(&t)?;
+        artifact.check_shape(&t)?;
         if artifact.compressed_size() + 7 + shape.program.as_ref().map_or(0, |p| p.source.len())
             != bytes
         {
@@ -450,28 +730,37 @@ fn random(n: usize) -> Vec<Fr> {
         .collect()
 }
 
-impl Artifact {
-    fn decode(bytes: &[u8]) -> crate::Result<Self> {
-        let mut reader = bytes;
-        // Checked decoding covers every G1 and G2 point, including the vectors.
-        let artifact = Self::deserialize_compressed(&mut reader).map_err(|_| Error::Key)?;
-        if !reader.is_empty() || crate::witness::encode(&artifact) != bytes {
-            return Err(Error::Key);
+impl Template {
+    // LibsnarkReduction::instance_map_with_evaluation on the same ordered
+    // matrices that the holder checks and the prover uses. The constant
+    // and public input get their own A rows immediately before padding.
+    fn evaluate(&self, tau: &Fr) -> [Zeroizing<Vec<Fr>>; 3] {
+        let basis = Zeroizing::new(self.domain.evaluate_all_lagrange_coefficients(*tau));
+        let rows = self.matrices[0].len();
+        let mut values = std::array::from_fn(|_| Zeroizing::new(vec![Fr::zero(); self.variables]));
+        values[0][..2].copy_from_slice(&basis[rows..rows + 2]);
+        for (matrix, out) in self.matrices.iter().zip(&mut values) {
+            for (row, weight) in matrix.iter().zip(&basis[..rows]) {
+                for &(coeff, j) in row {
+                    out[j] += *weight * coeff;
+                }
+            }
         }
-        Ok(artifact)
+        values
     }
+}
 
-    fn generate(cs: ConstraintSystemRef<Fr>) -> crate::Result<Self> {
-        let d = Domain::<Fr>::new(cs.num_constraints() + 2).ok_or(Error::Plan)?;
+impl Artifact {
+    fn generate(t: &Template) -> crate::Result<Self> {
+        let d = &t.domain;
+        let n = d.size();
         let tau = Zeroizing::new(d.sample_element_outside_domain(&mut OsRng));
         let secrets = Zeroizing::new(std::array::from_fn::<_, 4, _>(|_| Fr::rand(&mut OsRng)));
         let [alpha, beta, gamma, delta] = &*secrets;
         let gi = Zeroizing::new(gamma.inverse().ok_or(Error::Key)?);
         let di = Zeroizing::new(delta.inverse().ok_or(Error::Key)?);
-        let (a, b, c, z, _, n) =
-            LibsnarkReduction::instance_map_with_evaluation::<Fr, Domain<Fr>>(cs, &tau)?;
-        let [a, b, c] = [a, b, c].map(Zeroizing::new);
-        let z = Zeroizing::new(z);
+        let [a, b, c] = t.evaluate(&tau);
+        let z = Zeroizing::new(d.evaluate_vanishing_polynomial(*tau));
         let abc = Zeroizing::new(
             (0..a.len())
                 .map(|j| (*beta * a[j] + *alpha * b[j] + c[j]) * if j < 2 { *gi } else { *di })
@@ -490,7 +779,7 @@ impl Artifact {
         )?);
         let g = G1::generator();
         let q = G2::generator();
-        let table = BatchMulPreprocessing::new(g, n);
+        let table = fixed::FixedBase::new(g, n);
         let vk = VerifyingKey {
             alpha_g1: (g * alpha).into(),
             beta_g2: (q * beta).into(),
@@ -504,7 +793,7 @@ impl Artifact {
             delta_g1: (g * delta).into(),
             a_query: table.batch_mul(&a),
             b_g1_query: table.batch_mul(&b),
-            b_g2_query: BatchMulPreprocessing::new(q, n).batch_mul(&b),
+            b_g2_query: fixed::FixedBase::new(q, n).batch_mul(&b),
             h_query: table.batch_mul(&h),
             l_query: table.batch_mul(&abc[2..]),
         };
@@ -575,7 +864,7 @@ impl Artifact {
         }
 
         // Interpolate the local row sums, including LibsnarkReduction's
-        // input-consistency rows. The prover uses that reduction's coset FFT.
+        // input-consistency rows. Both provers use this monomial basis.
         let eval = |i: usize, r: &[Fr]| {
             let m = &t.matrices[i];
             let mut values = vec![Fr::zero(); n];
@@ -595,7 +884,7 @@ impl Artifact {
             }
         }
         let r = random(t.variables);
-        let b2 = |r: &[Fr]| G2::msm(&p.b_g2_query, r).map_err(|_| Error::Plan);
+        let b2 = |r: &[Fr]| sum::checked(&p.b_g2_query, r);
         if Bn254::pairing(msm(&p.b_g1_query, &r)?, q) != Bn254::pairing(g, b2(&r)?) {
             return Err(Error::Key);
         }
@@ -605,7 +894,15 @@ impl Artifact {
         ] {
             let mut r = vec![Fr::zero(); t.variables];
             r[range.clone()].copy_from_slice(&random(range.len()));
-            if Bn254::pairing(msm(query, &r[range])?, divisor)
+            #[cfg(test)]
+            sum::LAST_BATCH_TERMS.set(0);
+            let left = msm(query, &r[range])?;
+            // Capture this sum before any of the right-hand sums run.
+            #[cfg(test)]
+            if std::ptr::eq(query, &p.l_query) {
+                sum::L_BATCH_TERMS.set(sum::LAST_BATCH_TERMS.get());
+            }
+            if Bn254::pairing(left, divisor)
                 != Bn254::pairing(msm(&p.a_query, &r)?, v.beta_g2)
                     + Bn254::pairing(v.alpha_g1, b2(&r)?)
                     + Bn254::pairing(eval(2, &r)?, q)
@@ -624,14 +921,228 @@ impl Artifact {
 }
 
 fn msm(points: &[G1Affine], r: &[Fr]) -> crate::Result<G1> {
-    G1::msm(points, r).map_err(|_| Error::Plan)
+    sum::checked(points, r)
 }
 
 #[cfg(test)]
 mod tests {
+    mod mutations;
+
     use super::*;
     use crate::witness::encode;
     use ark_relations::lc;
+
+    #[test]
+    fn template_identity_includes_source_and_parameters() {
+        let shape = |query: &str| {
+            let mut r = crate::tests::request([1; 32]);
+            r.query = format!("PREFIX : <urn:payments:> {query}");
+            r.max_results = 256;
+            r.max_bytes = 1 << 20;
+            r.shape_for_generation().unwrap()
+        };
+        let query = "SELECT ?v { ?s :amount ?v FILTER(?v > 5) }";
+        let a = shape(query);
+        assert!(a.same_template(&shape(query)));
+        let spelling = shape(&format!("{query} # comment"));
+        assert_eq!(a, spelling);
+        assert!(!a.same_template(&spelling));
+        for q in [
+            "SELECT ?v { ?s :amount ?v FILTER(?v > 6) }",
+            "SELECT ?w { ?s :amount ?w FILTER(?w > 5) }",
+        ] {
+            let mut b = shape(q);
+            assert_eq!(a, b);
+            // Even inconsistent metadata claiming the same source cannot
+            // hide a different compiled literal or output variable.
+            Arc::make_mut(b.program.as_mut().unwrap()).source =
+                a.program.as_ref().unwrap().source.clone();
+            assert!(!a.same_template(&b));
+        }
+        for changed in [
+            Shape {
+                slots: 2,
+                ..a.clone()
+            },
+            Shape {
+                holder: true,
+                ..a.clone()
+            },
+            Shape {
+                status: true,
+                ..a.clone()
+            },
+            Shape {
+                subject: true,
+                ..a.clone()
+            },
+            Shape {
+                linkable: true,
+                ..a.clone()
+            },
+            Shape {
+                schema: 0,
+                ..a.clone()
+            },
+        ] {
+            assert!(!a.same_template(&changed));
+        }
+    }
+
+    // A nested linear combination makes the cost of premature inlining
+    // observable without depending on allocator statistics or wall time.
+    fn sizing_system(rows: usize) -> (ConstraintSystemRef<Fr>, ark_relations::gr1cs::Variable) {
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Setup);
+        let y = cs.new_input_variable(|| Ok(Fr::from(4))).unwrap();
+        let x = cs.new_witness_variable(|| Ok(Fr::from(2))).unwrap();
+        let inner = cs.new_lc(|| lc!() + x + y).unwrap();
+        let outer = cs.new_lc(|| lc!() + inner + x).unwrap();
+        for _ in 0..rows {
+            cs.enforce_r1cs_constraint(|| lc!() + outer, || lc!() + x, || lc!() + y)
+                .unwrap();
+        }
+        (cs, outer)
+    }
+
+    #[test]
+    fn preview_keeps_symbolic_rows_and_matches_final_domains() {
+        for rows in [5, 6, 7, 13, 14, 15] {
+            let (cs, outer) = sizing_system(rows);
+            let nested = || cs.get_lc(outer).unwrap().iter().any(|(_, v)| v.is_lc());
+            assert!(nested());
+            let preview = preview_bytes(&Shape::BASE, &cs).unwrap();
+            assert!(nested());
+            cs.finalize();
+            assert!(!nested());
+            let t = extract(cs);
+            assert_eq!(t.matrices[0].len(), rows);
+            assert_eq!(t.variables, 3);
+            assert_eq!(t.domain.size(), (rows + 2).next_power_of_two());
+            assert_eq!(preview, 479 + 160 * t.variables + 64 * t.domain.size());
+        }
+    }
+
+    fn reference_template(cs: ConstraintSystemRef<Fr>) -> Template {
+        cs.finalize();
+        let mut t = extract(cs);
+        orient::orient(&mut t);
+        t
+    }
+
+    fn outlined_system() -> ConstraintSystemRef<Fr> {
+        use ark_relations::gr1cs::instance_outliner::{outline_r1cs, InstanceOutliner};
+        let (cs, _) = sizing_system(6);
+        cs.set_instance_outliner(InstanceOutliner {
+            pred_label: R1CS_PREDICATE_LABEL.into(),
+            func: std::rc::Rc::new(outline_r1cs),
+        });
+        assert!(cs.should_outline_instances());
+        cs
+    }
+
+    #[test]
+    fn preview_includes_outlined_witnesses_and_rows() {
+        let cs = outlined_system();
+        assert_eq!(require_inline(&cs), Err(Error::Plan));
+        let preview = preview_bytes(&Shape::BASE, &cs).unwrap();
+        let t = extract(cs.clone());
+        // Six constraints plus the two input rows exactly fill the smaller
+        // domain. Outlining adds two rows and two witness columns.
+        assert_eq!(
+            (t.variables, t.matrices[0].len(), t.domain.size()),
+            (5, 8, 16)
+        );
+        assert_eq!(preview, 479 + 160 * 5 + 64 * 16);
+        let check = |limit| {
+            finalize_for_generation(&Shape::BASE, outlined_system(), limit).map(|(bytes, t)| {
+                assert_eq!(t.matrices, reference_template(cs.clone()).matrices);
+                bytes
+            })
+        };
+        assert_eq!(check(preview - 1), Err(Error::Capacity));
+        assert_eq!(check(preview), Ok(preview));
+    }
+
+    #[test]
+    fn generation_refuses_before_inlining_but_finalizes_at_the_limit() {
+        let (cs, outer) = sizing_system(7);
+        let bytes = 479 + 160 * 3 + 64 * 16;
+        let check = |limit| finalize_for_generation(&Shape::BASE, cs.clone(), limit);
+        let before = matrix::EXTRACTIONS.get();
+        assert_eq!(check(bytes - 1).err(), Some(Error::Capacity));
+        assert_eq!(matrix::EXTRACTIONS.get(), before);
+        assert!(cs.get_lc(outer).unwrap().iter().any(|(_, v)| v.is_lc()));
+        let (actual, t) = check(bytes).unwrap();
+        assert_eq!(matrix::EXTRACTIONS.get(), before + 1);
+        assert_eq!(actual, bytes);
+        assert_eq!(t.matrices, reference_template(cs).matrices);
+        assert_eq!(t.variables, 3);
+        assert_eq!(t.matrices[0].len(), 7);
+    }
+
+    #[test]
+    fn approval_checks_both_dimensions_before_inlining() {
+        let (cs, outer) = sizing_system(31);
+        let nested = || cs.get_lc(outer).unwrap().iter().any(|(_, v)| v.is_lc());
+        // Both systems have at least one row. The second exchanges
+        // 60 domain elements for 24 variables at the same byte cost.
+        assert_eq!(
+            system_bytes(&Shape::BASE, &cs).unwrap(),
+            encoded_bytes(&Shape::BASE, 27, 1).unwrap()
+        );
+        let before = matrix::EXTRACTIONS.get();
+        for (variables, domain) in [(4, 64), (3, 32), (27, 4)] {
+            assert_eq!(
+                finalize_for_approval(cs.clone(), variables, domain).err(),
+                Some(Error::Plan)
+            );
+            assert!(nested());
+        }
+        assert_eq!(matrix::EXTRACTIONS.get(), before);
+        let t = finalize_for_approval(cs.clone(), 3, 64).unwrap();
+        assert_eq!(matrix::EXTRACTIONS.get(), before + 1);
+        assert_eq!(t.matrices, reference_template(cs).matrices);
+        assert_eq!(
+            finalize_for_approval(outlined_system(), 3, 8).err(),
+            Some(Error::Plan)
+        );
+        let outlined = finalize_for_approval(outlined_system(), 5, 16).unwrap();
+        assert_eq!((outlined.variables, outlined.matrices[0].len()), (5, 8));
+    }
+
+    #[test]
+    fn small_artifact_with_a_different_program_stops_before_extraction() {
+        let query = "ASK { ?s <urn:payments:amount> ?v }";
+        let program =
+            crate::plan::Program::compile(query, 1, 1, Shape::BASE.schema, &mut Default::default())
+                .unwrap();
+        let (key, _) = fixture();
+        let pin = vk_digest(&key.pk.vk);
+        let setup = Setup(
+            key,
+            Shape {
+                program: Some(Arc::new(program)),
+                ..Shape::BASE
+            },
+        );
+        let bytes = setup.encode();
+        let digest = artifact_digest(&bytes).unwrap();
+        let mut cache = HolderCache::default();
+        let before = body_decodes();
+        let extractions = matrix::EXTRACTIONS.get();
+        let (_, compiled) = observe_local(|| {
+            assert_eq!(cache.prefetch(pin, &bytes).err(), Some(Error::Plan));
+            assert_eq!(
+                VerifierKey::register_own(&bytes, digest).err(),
+                Some(Error::Plan)
+            );
+        });
+        assert_eq!(body_decodes() - before, 2);
+        assert!(compiled.is_empty());
+        assert_eq!(matrix::EXTRACTIONS.get(), extractions);
+        assert!(!cache.evict(pin));
+    }
 
     #[test]
     fn setup_domain_rounding_crosses_the_budget() {
@@ -643,7 +1154,7 @@ mod tests {
 
     // Use the production generator and checker on a small matrix so every
     // index of every vector can be checked independently.
-    fn fixture() -> (Artifact, Template) {
+    pub(super) fn fixture() -> (Artifact, Template) {
         let cs = ConstraintSystem::new_ref();
         cs.set_mode(SynthesisMode::Setup);
         let x = cs.new_witness_variable(|| Ok(Fr::from(2))).unwrap();
@@ -652,8 +1163,9 @@ mod tests {
         cs.enforce_r1cs_constraint(|| lc!() + x, || lc!() + y, || lc!() + out)
             .unwrap();
         cs.finalize();
-        let key = Artifact::generate(cs.clone()).unwrap();
-        (key, template(cs))
+        let t = template(cs);
+        let key = Artifact::generate(&t).unwrap();
+        (key, t)
     }
 
     #[test]
@@ -681,15 +1193,42 @@ mod tests {
     fn every_extended_key_element() {
         let (key, mut t) = fixture();
         key.validate_queries(&t).unwrap();
+        let local_error = |a: &Artifact, expected| {
+            let bytes = Setup(a.clone(), Shape::BASE).encode();
+            let owner = artifact_digest(&bytes).unwrap();
+            let pin = vk_digest(&a.pk.vk);
+            assert_eq!(
+                VerifierKey::register_own(&bytes, owner).err(),
+                Some(expected)
+            );
+            assert_eq!(
+                HolderCache::default().prefetch(pin, &bytes).err(),
+                Some(expected)
+            );
+        };
+        // The fixture has consistent dimensions but a smaller matrix
+        // than the full template for the same header.
+        local_error(&key, Error::Plan);
         let reject = |changed: Artifact| {
-            let decoded = Artifact::decode(&encode(&changed)).unwrap();
+            let bytes = encode(&changed);
+            let decoded = Artifact::decode(&bytes).unwrap();
+            let stock = Artifact::deserialize_compressed(&bytes[..]).unwrap();
+            assert_eq!(encode(&decoded), encode(&stock));
             assert!(decoded.validate_queries(&t).is_err());
         };
         macro_rules! perturb {
-            ($group:ty, $($field:ident).+ ) => {{
-                let mut changed = key.clone();
-                changed.$($field).+ = (changed.$($field).+ + <$group>::generator()).into();
-                reject(changed);
+            ($group:ty, $($field:ident).+ $([$index:expr])?) => {{
+                let p = key.$($field).+$([$index])?;
+                let replace = |point| {
+                    let mut changed = key.clone();
+                    changed.$($field).+$([$index])? = point;
+                    reject(changed);
+                };
+                replace((p + <$group>::generator()).into());
+                if !p.is_zero() {
+                    replace(-p);
+                    replace(<$group>::zero());
+                }
             }};
         }
         perturb!(G1Affine, pk.vk.alpha_g1);
@@ -703,14 +1242,19 @@ mod tests {
         macro_rules! vector {
             ($group:ty, $($field:ident).+ ) => {{
                 for i in 0..key.$($field).+.len() {
-                    let mut changed = key.clone();
-                    let point = &mut changed.$($field).+[i];
-                    *point = (*point + <$group>::generator()).into();
-                    reject(changed);
+                    perturb!($group, $($field).+[i]);
                 }
                 let mut short = key.clone();
                 short.$($field).+.pop();
-                assert_eq!(short.validate_queries(&t),Err(Error::Plan));
+                let mut long = key.clone();
+                long.$($field).+.push(<$group>::zero());
+                for changed in [short, long] {
+                    let bytes = encode(&changed);
+                    assert!(Artifact::deserialize_compressed(&bytes[..]).is_ok());
+                    assert!(matches!(Artifact::decode(&bytes), Err(Error::Key)));
+                    local_error(&changed, Error::Key);
+                    assert_eq!(changed.validate_queries(&t), Err(Error::Plan));
+                }
             }};
         }
         vector!(G1Affine, powers);
@@ -775,7 +1319,37 @@ mod tests {
         use ark_bn254::Fq2;
         let (key, t) = fixture();
         let mut bytes = encode(&key);
-        Artifact::decode(&bytes).unwrap();
+        let decoded = Artifact::decode(&bytes).unwrap();
+        let stock = Artifact::deserialize_compressed(&bytes[..]).unwrap();
+        assert_eq!(encode(&decoded), encode(&stock));
+        let setup = Setup(key.clone(), Shape::BASE);
+        let mut framed = vec![1, 0, 0, 0, 0, 0, 0];
+        framed.extend_from_slice(&bytes);
+        assert_eq!(setup.encode(), framed);
+        assert_eq!(Setup::decode(&framed).unwrap().encode(), framed);
+        framed[6] = 1;
+        assert!(Setup::decode(&framed).is_err());
+        let mut offset = key.pk.vk.compressed_size() + 2 * G1Affine::generator().compressed_size();
+        for len in [
+            key.pk.a_query.compressed_size(),
+            key.pk.b_g1_query.compressed_size(),
+            key.pk.b_g2_query.compressed_size(),
+            key.pk.h_query.compressed_size(),
+            key.pk.l_query.compressed_size(),
+            key.powers.compressed_size(),
+        ] {
+            let mut invalid = bytes.clone();
+            invalid[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(Artifact::decode(&invalid).is_err());
+            assert!(Artifact::decode(&bytes[..offset + len - 1]).is_err());
+            offset += len;
+        }
+        let mut padded = key.clone();
+        padded.pk.a_query[0] = G1Affine::zero();
+        let mut bad = encode(&padded);
+        let start = key.pk.vk.compressed_size() + 2 * G1Affine::generator().compressed_size() + 8;
+        bad[start] = 1;
+        assert!(Artifact::decode(&bad).is_err());
         bytes.push(0);
         assert!(Artifact::decode(&bytes).is_err());
         let mut bad = encode(&key);
@@ -843,6 +1417,7 @@ mod tests {
         assert!(cache.evict(pin));
         assert!(!cache.evict(pin));
         assert_eq!(key.digest(), pin);
+        assert_eq!(key.artifact_digest, <Digest>::from(Sha256::digest(&bytes)));
         let replacement = cache.prefetch(pin, &bytes).unwrap();
         assert_eq!(replacement.digest(), pin);
         assert!(!Arc::ptr_eq(&key.pk, &replacement.pk));
@@ -852,22 +1427,97 @@ mod tests {
         let other_pin = other.verifier().unwrap().digest();
         let mut lru = HolderCache::with_capacity(2);
         let first = lru.prefetch(pin, &bytes).unwrap();
-        lru.prefetch(other_pin, &other.encode()).unwrap();
+        // Compute the boundary independently using the retained clone.
+        // Prepared G2 lines each own three quadratic extension elements.
+        let stored = &lru.entries[0].approved;
+        let pk = &stored.pk;
+        let v = &stored.verifier.prepared;
+        let g1 = pk.a_query.capacity()
+            + pk.b_g1_query.capacity()
+            + pk.h_query.capacity()
+            + pk.l_query.capacity()
+            + pk.vk.gamma_abc_g1.capacity()
+            + v.vk.gamma_abc_g1.capacity();
+        let lines =
+            v.gamma_g2_neg_pc.ell_coeffs.capacity() + v.delta_g2_neg_pc.ell_coeffs.capacity();
+        assert!(lines > 0);
+        let m = &stored.template.matrices;
+        let one = g1 * size_of::<G1Affine>()
+            + pk.b_g2_query.capacity() * size_of::<G2Affine>()
+            + lines * size_of::<[ark_bn254::Fq2; 3]>()
+            + m.capacity() * size_of::<Matrix<Fr>>()
+            + m.iter().map(Vec::capacity).sum::<usize>() * size_of::<Vec<(Fr, usize)>>()
+            + m.iter().flatten().map(Vec::capacity).sum::<usize>() * size_of::<(Fr, usize)>()
+            + first.prover_table_bytes();
+        assert_eq!(lru.retained_bytes(), one);
+        assert_eq!(
+            first.prover_table_bytes() != 0,
+            cfg!(feature = "fast-prover")
+        );
+        let second = lru.prefetch(other_pin, &other.encode()).unwrap();
+        assert_eq!(
+            first.prover.shares_transform(&second.prover),
+            cfg!(feature = "fast-prover")
+        );
+        assert!(!Arc::ptr_eq(&first.pk, &second.pk));
+        assert_eq!(
+            lru.retained_bytes(),
+            one + lru.entries[1].key_bytes + second.prover.bytes(false)
+        );
+        let two = lru.retained_bytes();
+        let second_alone = lru.entries[1].bytes(&[]);
         assert!(Arc::ptr_eq(
             &first.pk,
             &lru.prefetch(pin, &bytes).unwrap().pk
         ));
-        assert!(lru.prefetch(pin, &other.encode()).is_err());
+        assert_eq!(lru.retained_bytes(), two);
+        assert_eq!(lru.prefetch(pin, &other.encode()).err(), Some(Error::Key));
         let third = Setup::generate().unwrap();
         let third_pin = third.verifier().unwrap().digest();
-        lru.prefetch(third_pin, &third.encode()).unwrap();
+        let third_bytes = third.encode();
+        let digests = |cache: &HolderCache| {
+            cache
+                .entries
+                .iter()
+                .map(|e| e.approved.artifact_digest)
+                .collect::<Vec<_>>()
+        };
+        let before = digests(&lru);
+        decode::BODY_DECODES.set(0);
+        assert!(matches!(lru.prefetch(pin, &third_bytes), Err(Error::Key)));
+        assert_eq!(decode::BODY_DECODES.get(), 0);
+        assert_eq!(digests(&lru), before);
+        assert_eq!(lru.retained_bytes(), two);
+        lru.prefetch(third_pin, &third_bytes).unwrap();
+        assert_eq!(decode::BODY_DECODES.get(), 1);
         assert!(!lru.evict(other_pin));
         assert!(lru.evict(third_pin));
         assert!(lru.evict(pin));
+        assert_eq!(lru.retained_bytes(), 0);
+        // Count alone permits both. The byte budget evicts the older key
+        // and still charges shared buffers retained by the new approval.
+        let mut limited = HolderCache::with_limits(2, two - 1);
+        let previous = limited.prefetch(pin, &bytes).unwrap();
+        let next = limited.prefetch(other_pin, &other.encode()).unwrap();
+        assert!(!limited.evict(pin));
+        assert_eq!(limited.retained_bytes(), second_alone);
+        assert!(limited.evict(other_pin));
+        assert_eq!(limited.retained_bytes(), 0);
+        assert_eq!(previous.digest(), pin);
+        assert_eq!(next.digest(), other_pin);
+        for limit in [0, one - 1, one] {
+            let mut c = HolderCache::with_limits(1, limit);
+            assert_eq!(c.prefetch(pin, &bytes).unwrap().digest(), pin);
+            assert_eq!(c.retained_bytes(), if limit < one { 0 } else { one });
+            assert_eq!(c.evict(pin), limit == one);
+        }
         let mut once = HolderCache::with_capacity(0);
         assert_eq!(once.prefetch(pin, &bytes).unwrap().digest(), pin);
         assert!(!once.evict(pin));
         let req = request(pin);
+        assert_eq!(req.check_fields(pin), Ok(()));
+        assert_eq!(req.check_fields(other_pin), Err(Error::Key));
+        assert!(matches!(req.admit(other_pin), Err(Error::Key)));
         let plan = req.admit(pin).unwrap();
         let assignment = |dates: &[&str]| {
             Relation::prepare(&req, &plan, &imported(1, dates, false))
@@ -884,9 +1534,14 @@ mod tests {
             .unwrap();
         let point = &mut setup.0.pk.l_query[i];
         *point = (*point + G1Affine::generator()).into();
+        // Ensure this canonical but inconsistent query reaches the
+        // batched validation path with the same verifier pin.
+        assert!(setup.0.pk.l_query.iter().filter(|p| !p.is_zero()).count() >= 1 << 13);
         let changed = setup.encode();
         assert_eq!(setup.verifier().unwrap().digest(), pin);
+        sum::L_BATCH_TERMS.set(0);
         assert!(matches!(cache.prefetch(pin, &changed), Err(Error::Key)));
+        assert!(sum::L_BATCH_TERMS.get() >= 1 << 13);
         assert!(Arc::ptr_eq(
             &replacement.pk,
             &cache.prefetch(pin, &bytes).unwrap().pk

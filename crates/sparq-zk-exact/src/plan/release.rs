@@ -165,7 +165,7 @@ impl Select {
                     }
                 }
             }
-            let key = candidate.json().to_string();
+            let key = crate::compact_json(&mut candidate.json());
             if best.as_ref().is_none_or(|(k, _, _, _)| &key < k) {
                 best = Some((key, candidate, labels, indices));
             }
@@ -724,4 +724,43 @@ fn computed(k: Fr, value: Fr) -> Result<Term> {
             .into());
     }
     Err(Error::Encoding)
+}
+
+#[test]
+fn canonical_json_blank_node_ties_use_sorted_object_keys() {
+    // Only the preserve_order CI run exposes a missing sort here.
+    // Projection order differs from object key order. In each candidate
+    // the first row is (b0, b1), so the second row's a cell breaks the tie.
+    let pair = |x: &str, y: &str| {
+        [x, y]
+            .map(|b| Some(BlankNode::new(b).unwrap().into()))
+            .to_vec()
+    };
+    let select = |rows| Select {
+        variables: vec!["z".into(), "a".into()],
+        rows,
+    };
+    let expected = select(vec![pair("b0", "b1"), pair("b2", "b0")]);
+    for [x, y, w] in [["x", "y", "w"], ["last", "first", "middle"]] {
+        let mut input = select(vec![pair(x, y), pair(y, w)]);
+        for _ in 0..2 {
+            let (output, _, _) = input.canonical(&[Fr::from(0); 2], Tie::Spelling).unwrap();
+            assert_eq!(output, expected);
+            input.rows.reverse();
+        }
+    }
+
+    // Only exercise the public label check on a two-row projection here.
+    // These synthetic labels are independent of the signed input.
+    let program = Program::compile(
+        "SELECT ?z ?a { ?z <urn:payments:account> ?a }",
+        1,
+        2,
+        sparq_merkle_suite::columns::NUMERIC_SCHEMA,
+        &mut Default::default(),
+    )
+    .unwrap();
+    program.release(Some(expected)).unwrap();
+    let other = select(vec![pair("b0", "b1"), pair("b1", "b2")]);
+    assert!(matches!(program.release(Some(other)), Err(Error::Encoding)));
 }

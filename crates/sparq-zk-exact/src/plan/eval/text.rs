@@ -35,7 +35,7 @@ pub(super) fn open(
         images.push(words[start..].to_vec());
     }
     if !cs.is_none() {
-        sponge(&words).conditional_enforce_equal(&roots[PAGES.len() + index], live)?;
+        sponge(&words)?.conditional_enforce_equal(&roots[PAGES.len() + index], live)?;
     }
     Ok(images)
 }
@@ -200,5 +200,5 @@ fn apply(op: &Transform, input: &[Wire], params: &[Wire]) -> Result<Wire> {
     }
     let mut result = vec![constant(RESULT)];
     result.extend(bytes.chunks(CHUNK).map(packed));
-    Ok(sponge(&result))
+    sponge(&result)
 }

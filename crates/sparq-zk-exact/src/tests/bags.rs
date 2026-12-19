@@ -473,19 +473,217 @@ fn scoped_merge() {
     }
 }
 
+// Pin both single-credential projection and multi-credential aggregation.
+// A change in either digest calls for an explicit setup migration decision.
 #[test]
-fn exchange_and_layout() {
-    use service::{AcceptOnce, StoredRequest};
-    struct Once(std::sync::Mutex<bool>);
-    impl AcceptOnce for Once {
-        fn accept_once(&self, _: Digest, _: u64, _: u64) -> Result<()> {
-            if std::mem::replace(&mut *self.0.lock().unwrap(), true) {
-                Err(Error::Replay)
-            } else {
-                Ok(())
-            }
+fn ordered_program_matrices_match_the_profile() {
+    for (query, slots, limit, digest) in [
+        (
+            C,
+            1,
+            8,
+            [
+                170, 99, 240, 56, 230, 240, 27, 200, 162, 162, 102, 148, 217, 180, 130, 41, 177,
+                19, 20, 187, 235, 218, 123, 27, 183, 143, 131, 78, 124, 33, 144, 244,
+            ],
+        ),
+        (
+            D,
+            4,
+            64,
+            [
+                118, 27, 236, 237, 149, 125, 119, 31, 30, 157, 202, 178, 24, 223, 183, 0, 65, 10,
+                86, 82, 41, 150, 236, 2, 27, 81, 95, 220, 40, 64, 58, 158,
+            ],
+        ),
+    ] {
+        let mut r = req(query, slots);
+        r.min_credentials = slots;
+        r.max_results = limit;
+        r.max_bytes = 1 << 18;
+        r.issuers.truncate(1);
+        assert_eq!(local(r.shape().unwrap()).digest(), digest, "{query}");
+    }
+}
+
+#[test]
+fn first_request_checks_local_matrices_before_selection() {
+    let mut r = req(B, 1);
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let key = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let refuse = |bad: &Approved, request: &Request| {
+        assert!(matches!(
+            bad.prove(
+                request,
+                &request.domain,
+                &[],
+                |_| panic!("selected before checking matrices"),
+                |_, _| panic!("unexpected release")
+            ),
+            Err(Error::Refused)
+        ));
+    };
+    // A fresh synthesis for identical inputs would silently mask this
+    // substitution of the local template after approval.
+    let mut swapped = key.clone();
+    swapped.template = TEMPLATE.clone();
+    refuse(&swapped, &r);
+    let mut bad_digest = key.clone();
+    bad_digest.matrix_digest[0] ^= 1;
+    refuse(&bad_digest, &r);
+
+    let mut other = r.clone();
+    other.query = other.query.replace("true", "false");
+    assert_eq!(r.shape().unwrap(), other.shape().unwrap());
+    // A different source on an empty cache must synthesize that
+    // source, even with a self-consistent substituted template.
+    swapped.matrix_digest = swapped.template.digest();
+    let (_, sources) = crate::artifacts::observe_local(|| refuse(&swapped, &other));
+    assert_eq!(sources, [Some(other.query.clone())]);
+    let doc = payments(1, 1);
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let wallet = [Imported::import(&doc).unwrap()];
+    let prove = |req: &Request| {
+        let e = key
+            .prove(req, &req.domain, &wallet, |_| Some(0), |_, _| true)
+            .unwrap();
+        owner.verify(req, &e).unwrap();
+        assert_eq!(e.answer, sparq_engine::ask(&graph, &req.query).unwrap());
+        e
+    };
+    // These queries have the same matrix digest. Check the actual input
+    // to synthesis, including a return to the original after a cache miss.
+    let comparisons = || key.comparisons.load(std::sync::atomic::Ordering::Relaxed);
+    let before = comparisons();
+    let ((first, second), sources) = crate::artifacts::observe_local(|| {
+        let first = prove(&r);
+        assert_eq!(comparisons(), before + 1);
+        let second = prove(&other);
+        assert_eq!(comparisons(), before + 2);
+        let previous = key.validated(&other).unwrap();
+        let mut next = other.clone();
+        next.challenge[0] ^= 1;
+        let fresh = key.validated(&next).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&previous, &fresh));
+        assert_eq!(fresh.program.as_ref().unwrap().source, other.query);
+        assert_eq!(comparisons(), before + 2);
+        let back = key.validated(&r).unwrap();
+        assert_eq!(back.program.as_ref().unwrap().source, r.query);
+        assert_eq!(comparisons(), before + 3);
+        (first, second)
+    });
+    assert_eq!(sources, [Some(other.query.clone())]);
+    // The clones now share a populated cache for r. A different source
+    // must check its fresh synthesis against this approval's digest,
+    // even when the cached digest would match the new synthesis.
+    let populated = comparisons();
+    refuse(&bad_digest, &other);
+    assert_eq!(comparisons(), populated + 1);
+    refuse(&swapped, &other);
+    assert_eq!(comparisons(), populated + 2);
+    assert_ne!(first.answer, second.answer);
+    assert_eq!(first.proof.len(), second.proof.len());
+    assert!(owner.verify(&r, &second).is_err());
+    assert!(owner.verify(&other, &first).is_err());
+}
+
+struct Once(std::sync::Mutex<bool>);
+impl service::AcceptOnce for Once {
+    fn accept_once(&self, _: Digest, _: u64, _: u64) -> Result<()> {
+        if std::mem::replace(&mut *self.0.lock().unwrap(), true) {
+            Err(Error::Replay)
+        } else {
+            Ok(())
         }
     }
+}
+
+#[test]
+fn canonical_json_construct_round_trip() {
+    check_result_encoding(
+        r#"CONSTRUCT { <urn:item> :cost ?v . <urn:item> :title "pay"@en }
+           WHERE { ?s :amount ?v }"#,
+        &[
+            (
+                r#"{"@type":"http://www.w3.org/2001/XMLSchema#decimal","@value":"1250.00"}"#,
+                r#"{"@value":"1250.00","@type":"http://www.w3.org/2001/XMLSchema#decimal"}"#,
+            ),
+            (
+                r#"{"@language":"en","@value":"pay"}"#,
+                r#"{"@value":"pay","@language":"en"}"#,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn canonical_json_numeric_variable_names_and_utf8() {
+    let expected = include_str!("select-numeric-vars.json")
+        .strip_suffix('\n')
+        .unwrap();
+    // Rebuilding a JavaScript object can restore numeric key order.
+    let numeric = r#"{"head":{"vars":["2","10"]},"results":{"bindings":[{"2":{"type":"literal","value":"two"},"10":{"type":"literal","value":"é"}}]}}"#;
+    let escaped = expected.replace('é', r"\u00e9");
+    check_result_encoding(
+        r#"SELECT ?2 ?10 WHERE { VALUES (?2 ?10) { ("two" "é") } }"#,
+        &[(expected, numeric), (expected, &escaped)],
+    );
+}
+
+fn check_result_encoding(query: &str, edits: &[(&str, &str)]) {
+    use service::StoredRequest;
+    let mut r = req(query, 1);
+    let credential = payments(1, 1);
+    let wallet = [Imported::import(&credential).unwrap()];
+    let graph = sparq_core::Graph::load_str(&credential.document, "ntriples").unwrap();
+    let relation = evaluate(&r, &[&wallet[0]]);
+    compare(&r, &graph, &relation);
+
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let stored = StoredRequest::create(r.clone(), &owner, [9; 32]).unwrap();
+    StoredRequest::check_profile(stored.bytes()).unwrap();
+    let key = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let local = StoredRequest::read(stored.bytes(), r.issuers.clone(), &key).unwrap();
+    let wire = local
+        .present(&key, &r.domain, &wallet, Clock::new(4).slot(), |_| Some(0))
+        .unwrap();
+    let text = std::str::from_utf8(&wire).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    let once = Once(Default::default());
+    // Only the encoding changes. Refusal must leave the session usable.
+    for &(canonical, alternate) in edits {
+        assert_eq!(text.matches(canonical).count(), 1);
+        let bad = text.replacen(canonical, alternate, 1);
+        assert_ne!(bad, text);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&bad).unwrap(),
+            parsed
+        );
+        assert_eq!(
+            stored.verify(&owner, bad.as_bytes(), &r.domain, &once),
+            Err(Error::Encoding)
+        );
+    }
+    let accepted = stored.verify(&owner, &wire, &r.domain, &once).unwrap();
+    assert_eq!(accepted.graph, relation.statement.release.graph);
+    assert_eq!(accepted.select, relation.statement.release.select);
+    assert_eq!(
+        stored.verify(&owner, &wire, &r.domain, &once),
+        Err(Error::Replay)
+    );
+}
+
+#[test]
+fn exchange_and_layout() {
+    use service::StoredRequest;
     let cases = [
         (B, vec![1, 0]),
         (C, vec![7, 7]),
@@ -505,8 +703,29 @@ fn exchange_and_layout() {
         r.verification_key = owner.digest();
         let mut cache = HolderCache::default();
         let bytes = setup.encode();
-        let key = cache.prefetch(owner.digest(), &bytes).unwrap();
         let stored = StoredRequest::create(r.clone(), &owner, [9; 32]).unwrap();
+        StoredRequest::check_profile(stored.bytes()).unwrap();
+        let key = cache.prefetch(owner.digest(), &bytes).unwrap();
+        if q == C {
+            // Equivalent source text permits a second canonical artifact
+            // under the same verifier pin. Each hit must retain its own key.
+            let mut alternate = bytes.clone();
+            let start = bytes
+                .windows(r.query.len())
+                .position(|s| s == r.query.as_bytes())
+                .unwrap();
+            alternate[start] = b'p'; // PREFIX is case-insensitive.
+            let pin = owner.digest();
+            let second = cache.prefetch(pin, &alternate).unwrap();
+            assert_ne!(key.artifact_digest, second.artifact_digest);
+            assert!(!std::sync::Arc::ptr_eq(&key.pk, &second.pk));
+            for (blob, expected) in [(&bytes, &key), (&alternate, &second)] {
+                let hit = cache.prefetch(pin, blob).unwrap();
+                assert!(std::sync::Arc::ptr_eq(&expected.pk, &hit.pk));
+            }
+            assert!(cache.evict(pin));
+            assert_eq!(cache.retained_bytes(), 0);
+        }
         let local = StoredRequest::read(stored.bytes(), r.issuers.clone(), &key).unwrap();
         let store = Once(Default::default());
         let mut layouts = vec![];
@@ -535,10 +754,20 @@ fn exchange_and_layout() {
                     .is_err());
             }
             if i == 0 {
+                if matches!(q, B | C | D | GRAPH) {
+                    crate::prover::cross_verify(&key, &r, &[&wallet[0]], &Inputs::default());
+                }
                 let e = key
                     .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
                     .unwrap();
                 owner.verify(&r, &e).unwrap();
+                if q == C {
+                    use sha2::{Digest as _, Sha256};
+                    let pin = Sha256::digest(&bytes).into();
+                    let restored = VerifierKey::register_own(&bytes, pin).unwrap();
+                    assert_eq!(restored.digest(), owner.digest());
+                    restored.verify(&r, &e).unwrap();
+                }
                 for offset in [0, 32, 96] {
                     let mut altered = e.clone();
                     altered.proof[offset] ^= 1;

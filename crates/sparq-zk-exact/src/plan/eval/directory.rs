@@ -20,13 +20,13 @@ pub(super) fn authenticate(
         words[0] = constant(LEAF);
         words[1] = constant(which as u64);
         words.splice(3..3, [lo, hi]);
-        let mut value = sponge(&words);
+        let mut value = sponge(&words)?;
         for (other, right) in w.path {
             let sibling = alloc(cs, other)?;
             let side = Bit::new_witness(cs.clone(), || Ok(right))?;
             let a = side.select(&sibling, &value)?;
             let b = side.select(&value, &sibling)?;
-            value = sponge(&[constant(NODE), a, b]);
+            value = sponge(&[constant(NODE), a, b])?;
         }
         value.conditional_enforce_equal(root, live)?;
     }

@@ -223,7 +223,8 @@ esac
                 self.assertEqual(result.returncode, 0 if accepted else 1)
 
     def test_compact_step_requires_both_suites_and_a_successful_cargo_run(self):
-        job = workflow_jobs(CI_FAST)["test-exact"]
+        job = workflow_jobs(CI_FAST)["test-exact-compact"]
+        self.assertNotRegex(job, r"(?m)^    (?:if|continue-on-error):")
         step = next(s for s in job.split("\n      - ")
                     if s.startswith("name: Check the canonical predicate scan with the compact index\n"))
         self.assertNotIn("continue-on-error:", step)
@@ -297,7 +298,7 @@ exit "$STATUS"
         self.assertIn("          NEEDS: ${{ toJSON(needs) }}\n", aggregate)
         needs = re.search(r"^    needs: \[(.+)\]$", aggregate, re.M).group(1).split(", ")
         script = textwrap.dedent(aggregate.split("        run: |\n", 1)[1])
-        for required in ("test-exact", "evaluator-docs"):
+        for required in ("test-exact", "test-exact-compact", "evaluator-docs"):
             self.assertIn(required, needs)
             for status in ("success", "failure", "cancelled", "skipped"):
                 with self.subTest(job=required, status=status):

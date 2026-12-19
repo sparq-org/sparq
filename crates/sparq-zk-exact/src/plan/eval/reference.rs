@@ -52,7 +52,7 @@ pub(super) fn open(
         references.push(Reference { selectors, suffix });
     }
     if !cs.is_none() {
-        sponge(&words).conditional_enforce_equal(&roots[PAGES.len() + view], live)?;
+        sponge(&words)?.conditional_enforce_equal(&roots[PAGES.len() + view], live)?;
     }
     Ok(references)
 }

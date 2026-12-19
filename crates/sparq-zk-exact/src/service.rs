@@ -62,7 +62,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     };
     let from = instant(r.from)?;
     let until = instant(r.until)?;
-    let params = json!({"profile":PROFILE,"schema":LICENCE,"columnSchema":r.schema().to_be_bytes(),"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
+    let mut params = json!({"profile":PROFILE,"schema":LICENCE,"columnSchema":r.schema().to_be_bytes(),"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
     emit("_:r", RDF, "type", format!("<{VCQ}QueryRequest>"));
     emit(
         "_:r",
@@ -115,7 +115,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
         "_:m",
         VCQ,
         "parameters",
-        typed(&params.to_string(), RDF, "JSON"),
+        typed(&crate::compact_json(&mut params), RDF, "JSON"),
     );
     let mut trusted = vec![];
     if let Some(t) = &r.trust_list {
@@ -213,7 +213,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
         );
         doc["inputCommitment"] = mb(&k).into();
     }
-    let bytes = doc.to_string().into_bytes();
+    let bytes = crate::compact_json(&mut doc).into_bytes();
 
     if bytes.len() > MAX_REQUEST {
         return Err(Error::Capacity);
@@ -262,7 +262,7 @@ pub(super) fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
     if let Some(list) = &r.trust_list {
         doc["trustListContent"] = mb(&list.content).into();
     }
-    doc.to_string().into_bytes()
+    crate::compact_json(&mut doc).into_bytes()
 }
 
 /// Trusted holder clock. Use the same absolute UTC second for all outcomes
@@ -326,6 +326,30 @@ impl ReleaseSlot<'_> {
         inputs: &Inputs<'_>,
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Vec<u8>> {
+        self.receive_with_cache(
+            &mut crate::HolderCache::with_capacity(0),
+            incoming,
+            fetch,
+            wallet,
+            inputs,
+            select,
+        )
+    }
+
+    /// Receive inside the release slot with a caller-owned approval cache.
+    /// Use a separate cache per trust context. Always fetch the complete
+    /// artifact, including on a hit, and budget for a cold validation.
+    /// Only a byte-identical previously validated artifact under the same
+    /// verifier pin can reuse its tables. Use [Self::receive] for isolation.
+    pub fn receive_with_cache(
+        self,
+        cache: &mut crate::HolderCache,
+        incoming: Incoming<'_>,
+        fetch: impl FnOnce() -> Result<Vec<u8>>,
+        wallet: &[Imported],
+        inputs: &Inputs<'_>,
+        select: impl FnOnce(&Request) -> Option<Vec<usize>>,
+    ) -> Result<Vec<u8>> {
         self.run(|| {
             // These checks depend only on the request and local public
             // policy. No wallet or artifact cache is consulted. The proof
@@ -342,7 +366,7 @@ impl ReleaseSlot<'_> {
             r.shape_for_generation()?.check()?;
             self.window(r)?;
             let artifact = fetch()?;
-            let holder = crate::HolderCache::with_capacity(0).prefetch(incoming.pin, &artifact)?;
+            let holder = cache.prefetch(incoming.pin, &artifact)?;
             drop(artifact);
             stored.candidate(&holder, incoming.origin, wallet, inputs, &self, select)
         })
@@ -391,6 +415,42 @@ pub struct StoredRequest {
 }
 
 impl StoredRequest {
+    /// Check the request's profile before fetching or approving setup.
+    /// Check the size limit, compact JSON round trip, `QueryRequest` type
+    /// and one exact proof method with the current profile.
+    /// It does not authenticate a request, admit a query or check the key.
+    /// Still call [`Self::read`] or [`Self::read_pinned`] on the same bytes
+    /// after approval. [`ReleaseSlot::receive`] screens before fetching.
+    pub fn check_profile(bytes: &[u8]) -> Result<()> {
+        let mut doc = Self::profile_document(bytes).map_err(|_| Error::Refused)?;
+        // Reject duplicate members, including a second profile. The full
+        // reader independently re-encodes every field from the request.
+        if crate::compact_json(&mut doc).as_bytes() != bytes {
+            return Err(Error::Refused);
+        }
+        Ok(())
+    }
+
+    fn profile_document(bytes: &[u8]) -> Result<Value> {
+        if bytes.len() > MAX_REQUEST {
+            return Err(Error::Capacity);
+        }
+        let doc: Value = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
+        let Some([method]) = doc["proofMethod"].as_array().map(Vec::as_slice) else {
+            return Err(Error::Encoding);
+        };
+        if doc["type"] != "QueryRequest"
+            || !matches!(
+                method["method"].as_str(),
+                Some(crate::METHOD | crate::LINKABLE_METHOD)
+            )
+            || method["parameters"]["profile"] != PROFILE
+        {
+            return Err(Error::Encoding);
+        }
+        Ok(doc)
+    }
+
     /// Replace the template's digest, challenge and verifier pin.
     pub fn create(mut r: Request, v: &VerifierKey, session: Digest) -> Result<Self> {
         OsRng.fill_bytes(&mut r.challenge);
@@ -433,10 +493,7 @@ impl StoredRequest {
         content: Option<Vec<u8>>,
         pin: Digest,
     ) -> Result<Self> {
-        if bytes.len() > MAX_REQUEST {
-            return Err(Error::Capacity);
-        }
-        let doc: Value = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
+        let doc = Self::profile_document(bytes)?;
         let stamp = |name: &str| {
             doc.get(name)
                 .map(|v| {
@@ -493,9 +550,6 @@ impl StoredRequest {
                 .ok_or(Error::Encoding)
         };
         let params = &doc["proofMethod"][0]["parameters"];
-        if params["profile"] != PROFILE {
-            return Err(Error::Encoding);
-        }
         let count = |k: &str| {
             params[k]
                 .as_u64()
@@ -691,4 +745,139 @@ impl AcceptOnce for DirectoryStore<'_> {
             .and_then(|_| dir.sync_all())
             .map_err(|_| Error::Store)
     }
+}
+
+#[test]
+fn canonical_json_request_matches_the_default_profile() {
+    // Pin the compact bytes separately from the canonical RDF digest.
+    // The RDF parameters are themselves a JSON literal.
+    let mut req = crate::tests::request([1; 32]);
+    let (bytes, digest) = request_bytes(&req).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        "7a45e5110e39c26afbbb722b0c1beb6183cd42e490f95855eb73f991d2156ca9"
+    );
+    assert_eq!(mb(&digest), "unZIPZIhnDJfb7Nc-GJ9AkdmwkINDJPgseOnEl-ITeIQ");
+    StoredRequest::check_profile(&bytes).unwrap();
+    let parse = |b: &[u8]| StoredRequest::parse(b, req.issuers.clone(), None, [1; 32]);
+    let parsed = parse(&bytes).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let keys = r#""maxCredentials":1,"minCredentials":1"#;
+    for replacement in [
+        r#""minCredentials":1,"maxCredentials":1"#,
+        r#""maxCredentials":1,"minCredentials":1,"minCredentials":1"#,
+    ] {
+        let changed = text.replace(keys, replacement);
+        assert_ne!(changed, text);
+        assert_eq!(
+            serde_json::from_str::<Value>(&changed).unwrap(),
+            serde_json::from_str::<Value>(text).unwrap()
+        );
+        assert_eq!(
+            StoredRequest::check_profile(changed.as_bytes()),
+            Err(Error::Refused)
+        );
+        assert!(matches!(parse(changed.as_bytes()), Err(Error::Encoding)));
+    }
+    req.digest = digest;
+    assert_eq!(parsed.request(), &req);
+}
+
+#[test]
+fn canonical_json_select_preserves_row_order_and_multiplicity() {
+    use ark_bn254::Fr;
+    let mut req = crate::tests::request([1; 32]);
+    req.query = "SELECT ?v { ?s <urn:payments:amount> ?v }".into();
+    req.max_results = 8;
+    req.max_bytes = 1 << 18;
+    req.digest = request_bytes(&req).unwrap().1;
+    // The datatype key is inserted last, inside two arrays of objects.
+    let select = crate::Select {
+        variables: vec!["v".into()],
+        rows: [2_i64, 1, 2]
+            .map(|n| vec![Some(Literal::from(n).into())])
+            .to_vec(),
+    };
+    let e = Evidence {
+        answer: true,
+        graph: None,
+        select: Some(select.clone()),
+        commitment: [3; 32],
+        proof: vec![9; req.proof_len()],
+    };
+    let bytes = presentation(&req, &e);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        "7a03a5c1c12a8e2313a535aacff7785f1edf13d4723d69e6c060022719f73b7e"
+    );
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(crate::Select::read(&doc["result"]).unwrap(), select);
+    let statement = crate::statement::Statement::new(
+        &req,
+        &req.admit([1; 32]).unwrap(),
+        true,
+        Default::default(),
+        crate::plan::Release {
+            select: Some(select),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        statement.context,
+        [
+            Fr::from(0x54a0a3f4c1eaac68bee3a0eb75f4827b_u128),
+            Fr::from(0xb63bcecf116dbc4f4f3519b6054b4f7b_u128),
+        ]
+    );
+}
+
+#[test]
+fn profile_screen_precedes_setup_and_requires_one_unambiguous_method() {
+    let (bytes, _) = request_bytes(&crate::tests::request([1; 32])).unwrap();
+    let screen = StoredRequest::check_profile;
+    assert_eq!(screen(&bytes), Ok(()));
+    let valid: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut wrong = valid.clone();
+    wrong["proofMethod"][0]["parameters"]["profile"] = "algebra-bn254-v11".into();
+    let mut wrong_type = valid.clone();
+    wrong_type["type"] = "QueryResponse".into();
+    let mut wrong_method = valid.clone();
+    wrong_method["proofMethod"][0]["method"] = "unknown".into();
+    let mut many = valid.clone();
+    many["proofMethod"] = json!([valid["proofMethod"][0], wrong["proofMethod"][0]]);
+    let mut absent = valid.clone();
+    absent["proofMethod"][0]["parameters"]
+        .as_object_mut()
+        .unwrap()
+        .remove("profile");
+    let mut no_method = valid.clone();
+    no_method["proofMethod"] = json!([]);
+    for doc in [
+        wrong,
+        wrong_type,
+        wrong_method,
+        many,
+        absent,
+        no_method,
+        Value::Null,
+    ] {
+        assert_eq!(screen(doc.to_string().as_bytes()), Err(Error::Refused));
+    }
+    let duplicate = std::str::from_utf8(&bytes).unwrap().replace(
+        r#""profile":"#,
+        r#""profile":"algebra-bn254-v10","profile":"#,
+    );
+    assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), valid);
+    assert_eq!(screen(duplicate.as_bytes()), Err(Error::Refused));
+    assert_eq!(screen(&bytes[..bytes.len() - 1]), Err(Error::Refused));
+
+    // Screening is independent of admission. Pin the size boundary
+    // using a canonical JSON string, without a padding parse failure.
+    let mut long = valid;
+    long["query"] = "".into();
+    let size = long.to_string().len();
+    long["query"] = "x".repeat(MAX_REQUEST - size).into();
+    assert_eq!(screen(long.to_string().as_bytes()), Ok(()));
+    long["query"] = "x".repeat(MAX_REQUEST + 1 - size).into();
+    assert_eq!(screen(long.to_string().as_bytes()), Err(Error::Refused));
 }

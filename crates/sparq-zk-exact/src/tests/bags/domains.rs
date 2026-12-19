@@ -150,6 +150,27 @@ fn public_domains_and_lazy_branches() {
     }
 }
 #[test]
+fn canonical_choices_ignore_input_permutations() {
+    // With a complete order, a permutation cannot change the page. Without
+    // it the VALUES encounter order below is observable.
+    let doc = payments(1, 7);
+    for query in [
+        "SELECT ?x { VALUES ?x { 'a' 'b' 'c' } } ORDER BY ?x LIMIT 1",
+        "SELECT ?x { VALUES ?x { 'a' 'b' 'c' } } ORDER BY ?x OFFSET 1 LIMIT 1",
+        "CONSTRUCT { <urn:s> :copy ?x } WHERE { VALUES ?x { 'a' 'b' 'c' } } ORDER BY ?x LIMIT 1",
+    ] {
+        let original = req(query, 1);
+        let permuted = req(&query.replace("'a' 'b' 'c'", "'c' 'a' 'b'"), 1);
+        let a = check_result(&original, &doc);
+        let b = check_result(&permuted, &doc);
+        assert_eq!(a.statement.release.select, b.statement.release.select);
+        assert_eq!(a.statement.release.graph, b.statement.release.graph);
+        constrained(&original, &a);
+        constrained(&permuted, &b);
+    }
+}
+
+#[test]
 fn inline_choices_follow_the_engine_on_both_input_permutations() {
     let doc = payments(1, 7);
     let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
@@ -209,6 +230,37 @@ fn sample_uses_the_first_inline_member_even_under_exists() {
         compare(&request, &graph, &relation);
         constrained(&request, &relation);
     }
+}
+
+#[test]
+fn unsorted_concat_uses_canonical_argument_order() {
+    // For a closed table the canonical argument sequence is the given
+    // sequence. A sorted result is valid only for the sorted input.
+    let doc = payments(1, 7);
+    let concat = |values| {
+        let r = req(
+            &format!(
+                "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) {{ VALUES ?x {{ {values} }} }}"
+            ),
+            1,
+        );
+        let p = check_result(&r, &doc);
+        constrained(&r, &p);
+        (r, p)
+    };
+    let (r, unsorted) = concat("'c' 'a' 'b' 'a'");
+    let (_, sorted) = concat("'a' 'a' 'b' 'c'");
+    let answer = sorted.statement.release.select.unwrap();
+    let row = |s: &str| vec![Some(Term::from(oxrdf::Literal::new_simple_literal(s)))];
+    assert_eq!(answer.rows, [row("a,a,b,c")]);
+    assert_eq!(
+        unsorted.statement.release.select.as_ref().unwrap().rows,
+        [row("c,a,b,a")]
+    );
+    assert!(!valid(
+        &local(r.shape().unwrap()),
+        repack(&unsorted, answer)
+    ));
 }
 
 #[test]
@@ -1017,6 +1069,121 @@ fn directory_lookup_covers_absent_and_present_groups() {
 }
 
 #[test]
+fn indexed_proofs_cover_padded_and_full_selections() {
+    let snapshots = [checks::snapshot()];
+    let inputs = Inputs {
+        keys: &[keypair_from_seed(&[9; 32])],
+        snapshots: &snapshots,
+        ..Default::default()
+    };
+    let documents = |full: bool, shared_subject_object: Option<&str>| {
+        (0..if full { 4 } else { 1 })
+            .map(|i| {
+                let mut doc = checks::checked(1, Some(9), 8).document;
+                if i == 0 {
+                    doc += "<urn:s> <urn:payments:account> <urn:row0-1> .\n";
+                }
+                if full {
+                    if i == 1 {
+                        // A second permitted edge to the first endpoint.
+                        // Negated property paths return the endpoint once.
+                        doc += "<urn:s> <urn:another> <urn:row0-1> .\n";
+                    }
+                    for j in 0..7 {
+                        doc += &format!("<urn:s> <urn:item> <urn:obj{i}-{j}> .\n");
+                    }
+                    for j in 0..8 {
+                        // Share one subject across credentials, varying only
+                        // its second object to test exact triple identity.
+                        let (source, object) = match (i, j, shared_subject_object) {
+                            (1, 0, Some(object)) => (0, object),
+                            _ => (i, "urn:item"),
+                        };
+                        doc += &format!(
+                            "<urn:nonempty{source}-{j}> <urn:payments:absent> <{object}> .\n"
+                        );
+                    }
+                } else {
+                    doc += "<urn:s> <urn:payments:amount> <urn:excluded> .\n";
+                }
+                columns::issue_for(
+                    columns::INDEXED_SCHEMA,
+                    &doc,
+                    &issuer(1).method,
+                    &keypair_from_seed(&[1; 32]),
+                    [i + 1; 32],
+                    checks::times(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let wallets = [
+        (documents(false, None), 0),
+        (documents(true, Some("urn:item")), 31),
+        (documents(true, None), 32),
+        (documents(true, Some("urn:other")), 32),
+    ];
+    for (query, count) in [
+        ("SELECT ?v {<urn:s> !:amount ?v}", false),
+        ("SELECT (COUNT(*) AS ?n) {?s :absent ?x}", true),
+    ] {
+        let mut r = req(query, 4);
+        r.issuers.truncate(1);
+        r.issuers[0].schema = columns::INDEXED_SCHEMA;
+        r.checks = checks::policy(&snapshots[0]).checks;
+        r.max_results = 64;
+        let setup = Setup::generate_for(&r).unwrap();
+        let owner = setup.verifier().unwrap();
+        r.verification_key = owner.digest();
+        let key = HolderCache::default()
+            .prefetch(owner.digest(), &setup.encode())
+            .unwrap();
+        drop(setup);
+        // The last two variants only change the COUNT input.
+        let cases = if count { &wallets[..] } else { &wallets[..2] };
+        for (index, (docs, n)) in cases.iter().enumerate() {
+            r.challenge[0] = index as u8 + 1;
+            let wallet = docs
+                .iter()
+                .map(|c| Imported::import(c).unwrap())
+                .collect::<Vec<_>>();
+            crate::prover::cross_verify(&key, &r, &wallet.iter().collect::<Vec<_>>(), &inputs);
+            let mut e = key
+                .prove_many(
+                    &r,
+                    &r.domain,
+                    &wallet,
+                    &inputs,
+                    |_| Some((0..wallet.len()).collect()),
+                    |_, _| true,
+                )
+                .unwrap();
+            owner.verify(&r, &e).unwrap();
+            assert_eq!(e.proof.len(), 128);
+            let ds = columns::dataset(&docs.iter().collect::<Vec<_>>(), &r.digest, METHOD).unwrap();
+            let nq = ds.iter().map(|q| format!("{q} .\n")).collect::<String>();
+            let graph = sparq_core::Graph::load_dataset(&nq, "nquads").unwrap();
+            let plain = sparq_engine::query(&graph, &r.query).unwrap();
+            let s = e.select.as_mut().unwrap();
+            assert_eq!(
+                s.variables,
+                plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
+            );
+            assert_eq!(bag(&s.rows), bag(&plain.rows));
+            if count {
+                assert_eq!(s.rows, vec![vec![Some(oxrdf::Literal::from(*n).into())]]);
+                s.rows[0][0] = Some(oxrdf::Literal::from(n + 1).into());
+            } else {
+                assert_eq!(s.rows.len(), if docs.len() == 1 { 1 } else { 29 });
+                s.rows.push(s.rows[0].clone());
+            }
+            assert!(owner.verify(&r, &e).is_err());
+        }
+    }
+}
+
+#[test]
 fn zoned_milliseconds_preserve_order() {
     for second in ["001", "002"] {
         let doc = signed(&format!(
@@ -1525,6 +1692,28 @@ fn aggregates_charge_each_masked_comparison_before_setup() {
         Some("SAMPLE may distinguish private members")
     );
     assert_eq!(r.comparison_bits, 8 * 8 * 2);
+}
+
+#[test]
+fn construct_cuts_charge_the_final_template_once() {
+    // One rank per pair of input solutions, followed by one DISTINCT
+    // over the expanded triples, even when several triples use ?v.
+    for (template, triples) in [
+        ("?s :copy ?v", 1),
+        ("?s :copy ?v . ?s :tag ?v . ?s :again ?v", 3),
+    ] {
+        let query = format!(
+            "{PREFIX}CONSTRUCT {{ {template} }} WHERE {{ ?s :amount ?v }} ORDER BY ?v LIMIT 2"
+        );
+        let report = Plan::explain(&query, 4, 64, columns::NUMERIC_SCHEMA);
+        assert_eq!(report.first_failure, None);
+        let ranks = 28 * (247 + (columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS) * 250);
+        let rows = 8 * triples;
+        assert_eq!(
+            report.comparison_bits,
+            ranks + rows * (rows - 1) / 2 * 3 * 2
+        );
+    }
 }
 
 #[test]

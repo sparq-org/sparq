@@ -4,10 +4,7 @@
 mod admission;
 mod artifacts;
 mod plan;
-pub use plan::{
-    ClosedSelectPreview, Construct, Intermediate, ResourceReport, Select, SelectClassification,
-    Width, WidthEncoding,
-};
+mod prover;
 mod r1cs;
 mod relation;
 pub mod service;
@@ -17,13 +14,28 @@ mod witness;
 
 pub use admission::{Checks, Issuer, IssuerKey, Plan, Request, StatusPolicy, TrustList};
 pub use artifacts::{Approved, HolderCache, Setup, VerifierKey};
+pub use plan::{
+    ClosedSelectPreview, Construct, Intermediate, ResourceReport, Select, SelectClassification,
+    Width, WidthEncoding,
+};
+pub use prover::PROVER;
 pub use status::Snapshot;
 pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v1";
 pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:compact:v2";
-pub const PROFILE: &str = "algebra-bn254-v11";
+/// Request and statement profile for setup with ordered constraint factors.
+pub const PROFILE: &str = "algebra-bn254-v12";
 pub type Digest = [u8; 32];
+
+// Compact JSON for exact carriers and statement inputs. Feature unification
+// can enable serde_json's insertion-ordered maps. Keep the default key order
+// at every depth, including objects in arrays, without reordering the arrays.
+fn compact_json(value: &mut serde_json::Value) -> String {
+    value.sort_all_objects();
+    value.to_string()
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Error {
     UnsupportedQuery,

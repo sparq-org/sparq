@@ -16,7 +16,8 @@
 //! per credential (default 64) and `CIRCUIT_ROWS` the row buckets tried in
 //! order (default `2,4,8,16,32`). `ROUTING_QUERIES` limits the run to a
 //! comma-separated list of query ids. `SPARQ_BENCH_LABEL` is copied into each
-//! object as `label`.
+//! object as `label`. If set, `EXACT_PROVER` must match the executable's
+//! exact backend (`portable` or `arkworks`).
 //!
 //! Timed regions, as in `measure_answers`: `issuer` signs the one licence;
 //! `holder` is [`prove`] and [`AnswerPresentation::encode`]; `verifier` is
@@ -45,6 +46,8 @@
 mod bench;
 mod checked;
 mod fixtures;
+#[path = "../../../routing_output.rs"]
+mod routing_output;
 
 use bench::{RESULT_MARKER, arg_or_env, is_refusal, stats, time};
 use fixtures::{Authority, Method, Store, options, request, verifier};
@@ -567,7 +570,7 @@ fn measure_selection(
             .len();
         size = bytes.len();
     }
-    serde_json::json!({"api":"draft","constraints":holder.constraints(),"result":result,"proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
+    serde_json::json!({"api":"draft","prover":sparq_zk_exact::PROVER,"constraints":holder.constraints(),"result":result,"proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
 }
 
 fn main() {
@@ -587,6 +590,17 @@ fn main() {
             })
             .collect(),
     };
+    if methods.contains(&Method::ExactG16) {
+        // The shell can request a different backend from the one in this
+        // executable if another build replaced it in the target directory.
+        if std::env::var_os("EXACT_PROVER").is_some_and(|name| name != sparq_zk_exact::PROVER) {
+            eprintln!(
+                "EXACT_PROVER does not match the running executable ({})",
+                sparq_zk_exact::PROVER
+            );
+            std::process::exit(1);
+        }
+    }
     let circuit_reps: usize = arg_or_env(3, "CIRCUIT_REPS")
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
@@ -607,6 +621,17 @@ fn main() {
             reps
         };
         let exact = (method == Method::ExactG16).then(|| {
+            // Cargo feature unification must not silently change a comparison.
+            let expected = if cfg!(feature = "fast-prover") {
+                "portable"
+            } else {
+                "arkworks"
+            };
+            assert_eq!(
+                sparq_zk_exact::PROVER,
+                expected,
+                "check the exact feature tree"
+            );
             let start = Instant::now();
             let setup = sparq_zk_exact::Setup::generate().expect("local verifier setup");
             let owner = setup.verifier().expect("own key");
@@ -685,6 +710,7 @@ fn main() {
                     line["key_check_cached_s"] = (*cached).into();
                     line["key_bytes"] = (*size).into();
                     line["shape"] = sparq_zk_exact::PROFILE.into();
+                    line["prover"] = sparq_zk_exact::PROVER.into();
                     line["prepare_s"] = (*setup + *cold).into();
                     line["api"] = "answers".into();
                     line["bounds"] = serde_json::json!({"credentials":1,"quads_per_credential":64});
@@ -758,7 +784,7 @@ fn main() {
             if let Some(label) = &label {
                 line["label"] = label.as_str().into();
             }
-            println!("{RESULT_MARKER}{line}");
+            routing_output::emit(&line);
         }
     }
 }

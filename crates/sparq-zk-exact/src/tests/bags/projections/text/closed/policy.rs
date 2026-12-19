@@ -387,32 +387,39 @@ fn registered_matrix_pins_survive_closed_folding() {
         conflicting.min_credentials = minimum;
         before_preparation(&conflicting, "UnsupportedQuery");
     }
-    // Independent matrix digests from the pre-expansion v11 planner.
+    // Keep the pre-expansion v11 pins before factor ordering. Pin the v12
+    // local templates separately against ordered, arkworks-finalized rows.
     // The artifact source is the original unprefixed query in each case.
-    for (query, expected) in [
+    for (query, raw, ordered) in [
         (
             r#"SELECT (REPLACE('a b',' ','_') AS ?v) {}"#,
             "2fb3ef6d8c3038e635c7995deeca3df725ddc367a6a2db641b2f42086490f76d",
+            "808ce999130ce14b3294053333cf37e2ec705a7f096f5a8bd8d857ea6299592b",
         ),
         (
             r#"SELECT (REPLACE('a-b','-','_') AS ?v) {}"#,
             "2fb3ef6d8c3038e635c7995deeca3df725ddc367a6a2db641b2f42086490f76d",
+            "808ce999130ce14b3294053333cf37e2ec705a7f096f5a8bd8d857ea6299592b",
         ),
         (
             r#"SELECT (REPLACE('a_b','_','_') AS ?v) {}"#,
             "2fb3ef6d8c3038e635c7995deeca3df725ddc367a6a2db641b2f42086490f76d",
+            "808ce999130ce14b3294053333cf37e2ec705a7f096f5a8bd8d857ea6299592b",
         ),
         (
             r#"SELECT ?x { VALUES ?x { 'a' 'b' } } ORDER BY ?x"#,
             "425aec094243e0bc741e063f8a8dcbf3e98545d10fab4e2e4649e2570e9b2cb8",
+            "9bb691accc540bbfc6a9233e19d9ff681010ff4b59243c7b64e477143c03a0a6",
         ),
         (
             "SELECT (REPLACE(?s,'[0-9]','x') AS ?v) { VALUES ?s { 'A1' 'B2' 'A2' 'B1' UNDEF } } ORDER BY ASC(?v)",
             "e5d1570e85028e480fa12a11643aa32492ec8afd86d483e348e52d7d5c9f230e",
+            "cca8359ee0e35f6ff94e51064a8da51e17db804f978cfda910a90c9760ed0c53",
         ),
         (
             r#"SELECT (IF(true,1,REGEX("123","[0-9]")) AS ?v) {}"#,
             "ab2e4b6f78fbd6c41bfdf72ca94f1cda640ea3bbb0b72a6d7ae64ffd85ee5a2b",
+            "bb4ce01078e5555f011d3094d811547f12be84bfa0a0d2a1aa2f5dc798f21c03",
         ),
     ] {
         let mut r = request(query);
@@ -421,9 +428,10 @@ fn registered_matrix_pins_survive_closed_folding() {
         let folded = query.contains("UNDEF");
         assert_eq!(report.public_projection, folded);
         assert_eq!(report.ordinary_failure.is_some(), folded);
-        let matrix = local(r.shape().unwrap());
-        let actual = matrix.digest().map(|b| format!("{b:02x}")).concat();
-        assert_eq!(actual, expected, "{query}");
+        let shape = r.shape().unwrap();
+        let hex = |digest: Digest| digest.map(|b| format!("{b:02x}")).concat();
+        assert_eq!(hex(crate::artifacts::raw_matrix_digest(shape.clone())), raw, "{query}");
+        assert_eq!(hex(local(shape).digest()), ordered, "{query}");
     }
 }
 

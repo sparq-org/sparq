@@ -49,14 +49,14 @@ impl Signature {
             key.x.clone(),
             key.y.clone(),
             message.clone(),
-        ]);
+        ])?;
         let e = challenge_scalar(
             &active.select(&challenge, &constant(0))?,
             &private(&cs, self.e)?,
             &private(&cs, self.quotient)?,
         )?;
         let lhs = fixed(EdwardsProjective::generator(), &scalar(cs, self.response)?)?;
-        lhs.enforce_equal(&(r + key.scalar_mul_le(e.iter())?))
+        lhs.enforce_equal(&(r + hints::variable(&key, &e)?))
     }
 }
 
@@ -133,7 +133,7 @@ impl Slot {
         for block in dates.chunks(7) {
             packed.push(pack(block)?);
         }
-        Ok((count, sponge(&packed), any))
+        Ok((count, sponge(&packed)?, any))
     }
 }
 
@@ -256,7 +256,8 @@ impl ConstraintSynthesizer<Fr> for Relation {
         let holder_message = x
             .shape
             .holder
-            .then(|| sponge(&[constant(HOLDER), digest[0].clone(), digest[1].clone()]));
+            .then(|| sponge(&[constant(HOLDER), digest[0].clone(), digest[1].clone()]))
+            .transpose()?;
         let mut db = crate::plan::Database::default();
         let mut prior: Vec<Prior> = vec![];
         let mut messages = vec![];
@@ -287,7 +288,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 w.conditional_enforce_equal(&zero, &off)?;
                 tuple.push(w);
             }
-            sponge(&tuple).conditional_enforce_equal(&chosen, &live)?;
+            sponge(&tuple)?.conditional_enforce_equal(&chosen, &live)?;
             let [_, id1, id2, kx, ky, profile, class, scope, eligible]: [Wire; 9] =
                 tuple.try_into().expect("fixed authorization layout");
             let schema = alloc(slot.schema.into())?;
@@ -395,7 +396,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
             signed.push(status);
             signed.push(subject_date);
             signed.extend(roots);
-            let message = sponge(&signed);
+            let message = sponge(&signed)?;
             if x.shape.linkable {
                 live.enforce_equal(&Bit::TRUE)?;
                 // Fold the same signed digest used by the dataset commitment.
@@ -451,11 +452,11 @@ impl ConstraintSynthesizer<Fr> for Relation {
             constant(x.shape.message_domain()),
             constant(0),
         ];
-        let mut d = sponge(&data);
+        let mut d = sponge(&data)?;
         data[2] = n;
         for (slot, message) in prior.iter().zip(messages) {
             data.push(message);
-            d = slot.live.select(&sponge(&data), &d)?;
+            d = slot.live.select(&sponge(&data)?, &d)?;
         }
         let bits = d.to_bits_le()?;
         let k = fixed(BASES[0], &scalar(cs, self.blinder)?)?
@@ -463,6 +464,6 @@ impl ConstraintSynthesizer<Fr> for Relation {
             + fixed(BASES[2], &bits[..128])?;
         words.push(Wire::from(answer));
         words.extend(compressed(&k)?);
-        sponge(&words).enforce_equal(&input)
+        sponge(&words)?.enforce_equal(&input)
     }
 }

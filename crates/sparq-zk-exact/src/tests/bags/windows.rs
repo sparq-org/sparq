@@ -597,6 +597,54 @@ fn graph_fanout_distinguishes_issuer_padding() {
 }
 
 #[test]
+fn private_sample_accepts_each_member_without_ranking_the_others() {
+    // A private group can supply a sample when its key fixes the RDF
+    // identity. Check all four members without giving the holder a choice
+    // between different identities in the same group.
+    let a = issue(
+        1,
+        &[
+            ("s", "-9223372036854775808", "integer"),
+            ("s", "1", "integer"),
+        ],
+    );
+    let b = issue(2, &[("s", "-1", "integer"), ("s", "2", "integer")]);
+    let graph = reference(&[&a, &b]);
+    let docs = [&a, &b].map(|doc| Imported::import(doc).unwrap());
+    for (suffix, count) in [("", 4), ("FILTER(?x > 0)", 2), ("FILTER(false)", 0)] {
+        let mut r = window("", 2);
+        r.query =
+            format!("{PREFIX}SELECT (SAMPLE(?x) AS ?v) (COUNT(*) AS ?n) {{ ?s :p ?x {suffix} }}");
+        assert_eq!(
+            r.explain().first_failure.as_deref(),
+            Some("SAMPLE may distinguish private members")
+        );
+        r.query.push_str(" GROUP BY ?x");
+        let t = local(r.shape().unwrap());
+        for selected in [[&docs[0], &docs[1]], [&docs[1], &docs[0]]] {
+            let p = evaluate(&r, &selected);
+            compare(&r, &graph, &p);
+            let answer = p.statement.release.select.as_ref().unwrap();
+            assert_eq!(answer.rows.len(), count);
+            assert!(valid(&t, p.clone()));
+            for (i, row) in answer.rows.iter().enumerate() {
+                assert_eq!(row[1], Some(oxrdf::Literal::from(1).into()));
+                let mut wrong = answer.clone();
+                wrong.rows[i][0] = Some(oxrdf::Literal::from(7).into());
+                // Keep the bag canonical so the circuit checks membership.
+                wrong
+                    .rows
+                    .sort_by_cached_key(|r| r[0].as_ref().unwrap().to_string());
+                assert!(!valid(&t, repack(&p, wrong)));
+            }
+            let mut altered = p;
+            altered.slots[0].table.quantity_keys[6].swap(0, 1);
+            assert!(!valid(&t, altered));
+        }
+    }
+}
+
+#[test]
 fn sample_cannot_reveal_a_bound_on_other_private_members() {
     // Under the compact index the first object would be a dictionary
     // minimum. Even a hidden eligibility mask over known terms could
