@@ -600,7 +600,7 @@ fn try_indexed_probe(
                 return Some(Err(cause));
             }
             let matches = sjoin::probe_matches(row, keys, tables);
-            (!matches.is_empty()).then_some(Ok((0, row, matches)))
+            (!matches.is_empty()).then_some(Ok((0, (row, matches))))
         })
         .collect::<Result<Vec<_>, _>>();
     let mut runs = match runs {
@@ -611,42 +611,42 @@ fn try_indexed_probe(
         }
     };
     let mut total = 0usize;
-    for (end, _, matches) in &mut runs {
+    for (end, (_, matches)) in &mut runs {
         total = total.checked_add(matches.len())?;
         *end = total;
     }
 
-    let mut rows = Vec::new();
-    if budget::exhausted(0) {
-        return Some(rows);
-    }
-    rows.try_reserve_exact(total).ok()?;
-    // Bound work between cancellation checks even if one posting is huge.
-    const BATCH: usize = 1 << 20;
-    for start in (0..total).step_by(BATCH) {
-        if budget::exhausted(start) {
+    collect_indexed_rows(&runs, |&(prow, matches), remaining| {
+        let bi = matches[matches.len() - remaining];
+        sjoin::merge_rows(&build[bi], prow, &[], &keys.right_only)
+    })
+}
+
+/// Store exclusive output and source ends. Strictly increasing keys
+/// give disjoint ranges. Coalesce adjacent matches.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn bind_runs(keys: &[Row], rows: &[[Id; 3]], col: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let (mut total, mut cursor) = (0, 0);
+    for row in keys {
+        if budget::exhausted(total) {
             break;
         }
-        let end = (start + BATCH).min(total);
-        rows.par_extend((start..end).into_par_iter().with_min_len(1024).map_init(
-            || (0, 0),
-            |(next, run), i| {
-                // Seek once when a worker starts inside a posting, then
-                // advance linearly as it fills consecutive output slots.
-                if i != *next {
-                    *run = runs.partition_point(|&(end, _, _)| end <= i);
-                }
-                let (end, prow, matches) = runs[*run];
-                *next = i + 1;
-                if *next == end {
-                    *run += 1;
-                }
-                let bi = matches[matches.len() - (end - i)];
-                sjoin::merge_rows(&build[bi], prow, &[], &keys.right_only)
-            },
-        ));
+        let id = row[0];
+        cursor += bind_seek(&rows[cursor..], col, id);
+        let rest = &rows[cursor..];
+        let Some(first) = rest.first() else { break };
+        if first[col] == id {
+            let size = equal_run_len(rest, |r| r[col] == id);
+            if matches!(runs.last(), Some(&(_, end)) if end == cursor) {
+                runs.pop();
+            }
+            total += size;
+            cursor += size;
+            runs.push((total, cursor));
+        }
     }
-    Some(rows)
+    runs
 }
 
 #[cfg(feature = "parallel")]
@@ -842,20 +842,20 @@ pub(super) fn bind_join_from(
             let probe = store.scan(&bound);
             #[cfg(test)]
             bind_join_run_grouping::observe_scan(probe.perm);
-            // All keys have the same bound positions, so the first probe
-            // determines the exact permutation for every subsequent probe.
-            // Removing the key leaves a valid prefix in that permutation
-            // only if the key followed all constants. Otherwise scan_perm
-            // declines and we keep making individual bound probes.
-            if i == 0
-                && run.len() < result.rows.len()
-                && !store.has_overlay()
-                && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
-            {
+            // scan_perm declines unless all constants precede the key.
+            let can_widen = i == 0 && run.len() < result.rows.len() && !store.has_overlay();
+            if can_widen && matches!(probe.rows, std::borrow::Cow::Borrowed(_)) {
                 batch = store.scan_perm(id_pat, probe.perm);
                 #[cfg(test)]
                 if let Some(source) = &batch {
                     bind_join_run_grouping::observe_scan(source.perm);
+                }
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                if let Some(rows) =
+                    project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
+                {
+                    out_rows = rows;
+                    break;
                 }
             }
             probe
@@ -1319,4 +1319,93 @@ pub(super) fn try_project_scans(
         }
     }
     Some(Bindings::new(vars, rows, Some(key.clone())))
+}
+
+/// When each input is just a unique key and the index suffix is already
+/// in binding order, every matching triple is one complete output row.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn project_bind_batch(
+    keys: &[Row],
+    scan: Option<&sparq_core::store::Scan<'_>>,
+    key: usize,
+    positions: &[usize],
+    filter: Option<(usize, ScanCmp)>,
+) -> Option<Vec<Row>> {
+    let scan = scan?;
+    if filter.is_some() || !parallel_rows_allowed(keys.len()) {
+        return None;
+    }
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return None;
+    }
+    let col = 2 - positions.len();
+    let order = scan.perm.order();
+    if keys[0].len() != 1
+        || order[col] != key
+        || &order[col + 1..] != positions
+        || !keys.is_sorted_by(|a, b| a[0] < b[0])
+    {
+        return None;
+    }
+
+    let runs = bind_runs(keys, &scan.rows, col);
+    #[cfg(test)]
+    bind_join_run_grouping::PROJECTED.set(true);
+    collect_indexed_rows(&runs, |&end, remaining| {
+        Row::from_slice(&scan.rows[end - remaining][col..])
+    })
+}
+
+/// Each nonempty run stores its exclusive end in the output. Pass the
+/// number of rows remaining in that run, including the current one.
+#[cfg(feature = "parallel")]
+fn collect_indexed_rows<T: Sync>(
+    runs: &[(usize, T)],
+    row: impl Fn(&T, usize) -> Row + Sync,
+) -> Option<Vec<Row>> {
+    use rayon::prelude::*;
+
+    let mut rows = Vec::new();
+    if budget::exhausted(0) {
+        return Some(rows);
+    }
+    let total = runs.last().map_or(0, |r| r.0);
+    rows.try_reserve_exact(total).ok()?;
+    // Bound work between cancellation checks even if one run is huge.
+    const BATCH: usize = 1 << 20;
+    for start in (0..total).step_by(BATCH) {
+        if budget::exhausted(start) {
+            break;
+        }
+        let end = (start + BATCH).min(total);
+        rows.par_extend((start..end).into_par_iter().with_min_len(1024).map_init(
+            || (0, 0),
+            |(next, run), i| {
+                // Seek once when a worker starts inside a run, then
+                // advance linearly as it fills consecutive output slots.
+                if i != *next {
+                    *run = runs.partition_point(|&(end, _)| end <= i);
+                }
+                let (end, ref data) = runs[*run];
+                *next = i + 1;
+                if *next == end {
+                    *run += 1;
+                }
+                row(data, end - i)
+            },
+        ));
+    }
+    Some(rows)
+}
+
+#[cfg(all(test, feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn bind_runs_coalesce_only_contiguous_matches() {
+    let rows = [1, 1, 2, 4, 4, 5, 6, 6, 7].map(|id| [8, id, 9]);
+    // A missing input key splits the ranges. A key absent from the
+    // index leaves the source contiguous.
+    let keys = [1, 3, 4, 5, 7, 10].map(|id| Row::from_slice(&[id]));
+    assert_eq!(bind_runs(&keys, &rows, 1), [(2, 2), (5, 6), (6, 9)]);
+    assert!(bind_runs(&keys[5..], &rows, 1).is_empty());
 }

@@ -5,6 +5,8 @@ use sparq_core::store::{Perm, BUILT};
 // Thread-local observation keeps parallel tests independent and compiles out of
 // production. Small reachability fixtures execute on the calling thread.
 std::thread_local! {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pub(super) static PROJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
@@ -904,4 +906,90 @@ fn dp_prefilters_repeated_keys_and_skips_balanced_ordered_merges() {
             if ordered && !extra { 0 } else { 2 }
         );
     }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn bind_projection_matches_general_rows_and_declines_incompatible_runs() {
+    use crate::QueryBudget;
+
+    let g = query_graph();
+    let vars = ["s", "p", "o"].map(|v| Variable::new(v).unwrap());
+    let all = [None; 3];
+    let payload = [None, Some(id(&g, "http://ex/payload")), None];
+    let pso = BUILT.contains(&Perm::Pso);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        #[derive(Debug)]
+        enum Case {
+            Plain,
+            Duplicate,
+            ExtraColumn,
+            Filtered,
+        }
+        use Case::*;
+        for (pat, key, case, direct) in [
+            (all, 0, Plain, true),
+            (all, 1, Plain, pso),
+            (all, 2, Plain, true),
+            (payload, 2, Plain, true),
+            (payload, 0, Plain, false),
+            (all, 0, Duplicate, false),
+            (all, 0, ExtraColumn, false),
+            (all, 0, Filtered, false),
+        ] {
+            let positions = std::array::from_fn(|i| pat[i].is_none().then(|| vars[i].clone()));
+            // Leave gaps between groups of matches, then pad with absent keys.
+            let mut keys: Vec<_> = g.iter_ids().map(|t| t[key]).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            if key != 1 {
+                keys.retain(|k| k % 3 != 0);
+            }
+            if matches!(case, Duplicate) {
+                keys.push(keys[0]);
+            }
+            keys.extend((1..=PAR_THRESHOLD as Id).map(|i| Id::MAX - i));
+            let run = |limits: &QueryBudget| {
+                let mut header = vec![vars[key].clone()];
+                if matches!(case, ExtraColumn) {
+                    header.push(Variable::new("tag").unwrap());
+                }
+                let rows = keys
+                    .iter()
+                    .map(|&k| {
+                        let mut row = Row::from_slice(&[k]);
+                        if matches!(case, ExtraColumn) {
+                            row.push(k);
+                        }
+                        row
+                    })
+                    .collect();
+                let input = Bindings::unsorted(header, rows);
+                let cmp = matches!(case, Filtered).then_some((2, ScanCmp::Num(NumCmp::Lt(21.0))));
+                PROJECTED.set(false);
+                budget::with_budget(limits, || {
+                    bind_join(&g, input, &pat, &positions, 0, key, cmp).unwrap()
+                })
+            };
+            let reference = run(&QueryBudget {
+                max_rows: Some(1_000_000),
+                ..Default::default()
+            });
+            assert!(!PROJECTED.get());
+            assert!(!reference.rows.is_empty());
+            let actual = run(&QueryBudget::unlimited());
+            assert_eq!(
+                PROJECTED.get(),
+                direct,
+                "key {key}, pattern {pat:?}, {case:?}"
+            );
+            assert_eq!(actual.vars, reference.vars);
+            assert_eq!(actual.sorted_by, reference.sorted_by);
+            assert_eq!(actual.rows, reference.rows);
+        }
+    });
 }
