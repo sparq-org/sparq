@@ -798,7 +798,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
             }
             let v = rows[i][k];
             out.push(v);
-            i += gallop(&rows[i..], |r| r[k] <= v);
+            i += equal_run_len(&rows[i..], |r| r[k] <= v);
         }
         // `out` is strictly increasing by construction (each pushed value exceeds the
         // previous block's) — already sorted + deduped.
@@ -847,22 +847,32 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
         return None;
     }
     let k = order.iter().position(|&c| c == target_pos)?;
-    let rows = scan.rows.as_ref();
+    skipscan_rows(&scan.rows, |r| r[k])
+}
+
+fn skipscan_rows(
+    rows: &[[Id; 3]],
+    mut key: impl FnMut(&[Id; 3]) -> Id,
+) -> Option<(Vec<Id>, usize)> {
     let mut out: Vec<Id> = Vec::new();
-    let mut scanned = 0usize;
     let mut i = 0usize;
     while i < rows.len() {
         if budget::exhausted(out.len()) {
             return None;
         }
-        let v = rows[i][k];
+        let tail = &rows[i..];
+        let v = key(&tail[0]);
+        // Galloping costs roughly twice the log of the run length. Start
+        // with one binary search and switch when the observed mean run is
+        // short enough to beat a binary search of the remaining suffix.
+        i += if !out.is_empty() && (i / out.len()).saturating_pow(2) < tail.len() {
+            equal_run_len(tail, |r| key(r) <= v)
+        } else {
+            tail.partition_point(|r| key(r) <= v).max(1)
+        };
         out.push(v);
-        scanned += 1;
-        // Gallop to the end of this value's contiguous block (all rows[i..] have
-        // `col >= v`, so `col <= v` is exactly the v-block).
-        let block_len = gallop(&rows[i..], |r| r[k] <= v);
-        i += block_len;
     }
+    let scanned = out.len();
     Some((out, scanned))
 }
 
@@ -1028,31 +1038,14 @@ pub(super) fn two_pattern_distinct(
 /// Prepared-pattern triple `(id_pat, pos_vars, unsat)` passed by reference.
 pub(super) type PreparedRef<'a> = (&'a IdPattern, &'a [Option<Variable>; 3], bool);
 
-/// Build a hash set only if repeated short probes justify it or
-/// an incidence scan needs it. UNION branches share both representations.
+/// UNION branches share the sorted IDs. Only repeated short probes or an
+/// incidence scan need an additional membership index.
 pub(super) struct AnchorSet {
-    hash: std::cell::OnceCell<FxHashSet<Id>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    members: std::cell::OnceCell<crate::semijoin::KeyFilter>,
+    #[cfg(target_arch = "wasm32")]
+    members: std::cell::OnceCell<FxHashSet<Id>>,
     pub(super) sorted: Vec<Id>,
-}
-
-impl AnchorSet {
-    fn membership(&self) -> &FxHashSet<Id> {
-        self.hash.get_or_init(|| self.sorted.iter().copied().collect())
-    }
-
-    fn probe_short_block(&self, mut block: &[[Id; 3]], jk: usize) -> (bool, usize) {
-        let members = self.membership();
-        let mut examined = 0;
-        while let Some(row) = block.first() {
-            let key = row[jk];
-            examined += 1;
-            if members.contains(&key) {
-                return (true, examined);
-            }
-            block = &block[gallop(block, |r| r[jk] <= key)..];
-        }
-        (false, examined)
-    }
 }
 
 /// (sq-7d3dj.30.10) Per-pushdown cache of anchor membership sets, keyed by the
@@ -1076,7 +1069,7 @@ pub(super) fn cached_anchor_ids(
     }
     let sorted = collect_var_ids_sorted(graph, anchor_ip, anchor_jpos)?;
     let set = std::rc::Rc::new(AnchorSet {
-        hash: std::cell::OnceCell::new(),
+        members: std::cell::OnceCell::new(),
         sorted,
     });
     cache.insert(key, set.clone());
@@ -1146,14 +1139,13 @@ pub(super) fn anchor_probe_incidence(
     let hi = rows.partition_point(|r| r[jk] <= a_max);
     let window = &rows[lo..hi];
     let mut inc: FxHashSet<Id> = FxHashSet::default();
-    let members = anchor.membership();
     for (n, r) in window.iter().enumerate() {
         if n & 4095 == 0 && budget::exhausted(inc.len()) {
             return None;
         }
         // Only rows whose join value is an ACTUAL anchor member contribute (the window can
         // include non-member ids that merely fall inside `[a_min, a_max]`).
-        if members.contains(&r[jk]) {
+        if anchor.contains(r[jk]) {
             inc.insert(r[pk]);
         }
     }
@@ -1286,7 +1278,7 @@ pub(super) fn probe_anchor_distinct(
     if jpos == ppos {
         return Ok(None);
     }
-    // The anchor's join-variable sorted membership set, shared across the
+    // The anchor's join-variable membership set, shared across the
     // pushdown's UNION branches (SP2Bench q09's two branches share the same anchor).
     let a = match cached_anchor_ids(graph, anchor_ip, anchor_jpos, anchor_cache) {
         Some(s) => s,
@@ -1357,16 +1349,16 @@ pub(super) fn probe_anchor_distinct(
     // `a.sorted` is non-empty (checked above) and sorted, so min/max are its ends.
     let (a_min, a_max) = (a.sorted[0], a.sorted[a.sorted.len() - 1]);
     // Each short block restarts the search in the anchor. Amortize the
-    // hash build over actual searches. Large blocks can skip whole gaps
-    // with the sorted intersection even after the hash has been built.
+    // membership index over actual searches. Large blocks can still
+    // skip whole gaps with the sorted intersection.
     let short = a.sorted.len() / (a.sorted.len().ilog2() as usize + 1);
-    let mut remaining = if a.hash.get().is_some() { 0 } else { short };
+    let mut remaining = if a.members.get().is_some() { 0 } else { short };
     while i < rows.len() {
         if budget::exhausted(out.len()) {
             return Ok(None);
         }
         let pv_id = rows[i][kp];
-        let block_len = gallop(&rows[i..], |r| r[kp] <= pv_id);
+        let block_len = equal_run_len(&rows[i..], |r| r[kp] <= pv_id);
         let block = &rows[i..i + block_len];
         i += block_len;
         // Already emitted by an earlier branch — no re-check needed.
@@ -3860,5 +3852,182 @@ fn projected_join_respects_filter_scope_and_budget() {
         let result = crate::query_with_budget(&graph, &query, &budget).unwrap();
         assert_eq!(NARROW_JOINS.get(), usize::from(narrow));
         assert_eq!(result.rows.len(), count);
+    }
+}
+
+impl AnchorSet {
+    #[inline]
+    fn contains(&self, id: Id) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self
+            .members
+            .get_or_init(|| crate::semijoin::KeyFilter::from_sorted(&self.sorted))
+            .contains(id);
+        #[cfg(target_arch = "wasm32")]
+        self.members
+            .get_or_init(|| self.sorted.iter().copied().collect())
+            .contains(&id)
+    }
+
+    fn probe_short_block(&self, mut block: &[[Id; 3]], jk: usize) -> (bool, usize) {
+        let mut examined = 0;
+        while let Some(row) = block.first() {
+            let key = row[jk];
+            examined += 1;
+            if self.contains(key) {
+                return (true, examined);
+            }
+            block = &block[equal_run_len(block, |r| r[jk] <= key)..];
+        }
+        (false, examined)
+    }
+}
+
+/// Length of the first equal-key run in a nonempty sorted slice. Check
+/// the next row first, then double the search window to bracket the end
+/// and binary search just the remaining gap.
+#[inline]
+fn equal_run_len(rows: &[[Id; 3]], same: impl FnMut(&[Id; 3]) -> bool) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut same = same;
+        let mut hi = 1;
+        while hi < rows.len() && same(&rows[hi]) {
+            hi *= 2;
+        }
+        // Index zero and every power of two below hi matched.
+        let lo = hi / 2 + 1;
+        lo + rows[lo..hi.min(rows.len())].partition_point(same)
+    }
+    #[cfg(target_arch = "wasm32")]
+    rows.partition_point(same).max(1)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod distinct_scan_tests {
+    use super::*;
+
+    fn counted_skipscan(rows: &[[Id; 3]]) -> (Vec<Id>, usize) {
+        let mut reads = 0;
+        let (ids, scanned) = skipscan_rows(rows, |r| {
+            reads += 1;
+            r[0]
+        })
+        .unwrap();
+        assert_eq!(scanned, ids.len());
+        (ids, reads)
+    }
+
+    #[test]
+    fn distinct_skipscan_stays_local_on_short_runs() {
+        for len in [1, 2, 4] {
+            let rows: Vec<_> = (0..1024).map(|i| [i / len, i, 0]).collect();
+            let (ids, reads) = counted_skipscan(&rows);
+            assert_eq!(ids, (0..1024 / len).collect::<Vec<_>>());
+            assert!(reads <= 6 * ids.len(), "run length {len}: {reads} reads");
+        }
+    }
+
+    #[test]
+    fn distinct_skipscan_bounds_key_reads_on_long_runs() {
+        for len in [1023, 1024, 1025] {
+            let rows: Vec<_> = (0..4)
+                .flat_map(|p| (0..len).map(move |s| [p, s, 0]))
+                .collect();
+            let (ids, reads) = counted_skipscan(&rows);
+            assert_eq!(ids, [0, 1, 2, 3]);
+            // One run head and at most one binary search per distinct key.
+            let bound = ids.len() * (2 + rows.len().next_power_of_two().ilog2() as usize);
+            assert!(
+                reads <= bound,
+                "run length {len}: {reads} reads exceed {bound}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_search_stays_local_and_stops_at_first_change() {
+        for len in [1, 2, 3, 4, 5, 7, 8, 9, 63, 64, 65, 1023, 1024, 1025] {
+            let mut rows = vec![[0, 7, 0]; len];
+            for tail in [0, 1, 4096] {
+                rows.resize(len + tail, [0, Id::MAX, 0]);
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row[0] = i as Id;
+                }
+                let end = equal_run_len(&rows, |r| {
+                    assert!(r[0] as usize <= len.next_power_of_two());
+                    r[1] <= 7
+                });
+                assert_eq!(end, len);
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_anchor_membership_matches_full_join_for_dense_and_sparse_ids() {
+        use crate::distinct_pushdown_testing as pushdown;
+        use std::fmt::Write;
+
+        for sparse in [false, true] {
+            let mut data = String::new();
+            for i in 0..320 {
+                writeln!(data, "<urn:s{i}> <urn:member> {} .", 2 * i).unwrap();
+                // Long and singleton runs in holes between anchor members.
+                for j in 0..=i % 9 {
+                    writeln!(data, "<urn:x{j}> <urn:miss> {} .", 2 * i + 1).unwrap();
+                }
+            }
+            data.push_str(
+                "<urn:x> <urn:member> 128 ; <urn:hit> 63, 65, 128, 638 ; <urn:far> <urn:z> .",
+            );
+            if sparse {
+                // Mixing a dictionary ID with inline integers rules out a bitmap.
+                data.push_str("\n<urn:x> <urn:member> <urn:z> .");
+            }
+            let g = Graph::load_str(&data, "turtle").unwrap();
+            let pred = Term::NamedNode(oxrdf::NamedNode::new("urn:member").unwrap());
+            let anchor = cached_anchor_ids(
+                &g,
+                &[None, Some(g.id_of(&pred).unwrap()), None],
+                2,
+                &mut AnchorCache::default(),
+            )
+            .unwrap();
+            assert!(anchor.members.get().is_none());
+            assert_eq!(anchor.sorted.len(), 320 + usize::from(sparse));
+            let miss = dict::INLINE_BASE + 1;
+            let hit = dict::INLINE_BASE + 2;
+            let block = [[0, miss, 0], [0, miss, 1], [0, hit, 0]];
+            assert_eq!(anchor.probe_short_block(&block, 1), (true, 2));
+            assert_eq!(anchor.members.get().unwrap().is_bitmap(), !sparse);
+            for i in 0..640 {
+                assert_eq!(anchor.contains(dict::INLINE_BASE + i), i % 2 == 0);
+            }
+
+            for (extra, eligible) in [("", true), ("FILTER(?s != ?t)", false)] {
+                let query = format!(
+                    "SELECT DISTINCT ?p WHERE {{ ?s <urn:member> ?v . ?t ?p ?v . {extra} }}"
+                );
+                let run = |enabled| {
+                    let prev = pushdown::set_enabled(enabled);
+                    pushdown::reset_stats();
+                    let result = crate::query(&g, &query);
+                    pushdown::set_enabled(prev);
+                    assert_eq!(pushdown::stats().0, enabled && eligible);
+                    let mut rows: Vec<_> = result
+                        .unwrap()
+                        .rows
+                        .iter()
+                        .map(|r| r[0].as_ref().unwrap().to_string())
+                        .collect();
+                    rows.sort();
+                    rows
+                };
+                let expected = run(false);
+                assert_eq!(run(true), expected);
+                assert!(!expected.iter().any(|p| p == "<urn:miss>"));
+                assert!(expected.iter().any(|p| p == "<urn:hit>"));
+            }
+        }
     }
 }
