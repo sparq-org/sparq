@@ -21,6 +21,7 @@ pub(super) fn parse(
     let mut names = Names {
         prefixes: header.prefixes().collect(),
         expanded: String::new(),
+        last_namespace: None,
     };
     let mut dict = Dict::with_capacity(capacity);
     // One row per line. Cap the reservation for non-matching input full of blank lines.
@@ -33,10 +34,8 @@ pub(super) fn parse(
     let mut previous = None;
     for line in std::str::from_utf8(body).ok()?.lines() {
         let line = line.trim_matches([' ', '\t']).strip_suffix('.')?;
-        let (subject, rest) = line.split_once([' ', '\t'])?;
-        let (predicate, object) = rest
-            .trim_start_matches([' ', '\t'])
-            .split_once([' ', '\t'])?;
+        let (subject, rest) = field(line)?;
+        let (predicate, object) = field(rest.trim_start_matches([' ', '\t']))?;
         let s = match previous {
             Some((token, id)) if token == subject => id,
             _ => {
@@ -88,35 +87,76 @@ pub(super) fn parse(
     Some((dict, rows))
 }
 
+// Both separators are single-byte ASCII, so both cuts are UTF-8 boundaries.
+fn field(line: &str) -> Option<(&str, &str)> {
+    let i = memchr::memchr2(b' ', b'\t', line.as_bytes())?;
+    Some((&line[..i], &line[i + 1..]))
+}
+
 struct Names<'a> {
     prefixes: FxHashMap<&'a str, &'a str>,
     expanded: String,
+    last_namespace: Option<&'a str>,
 }
 
-impl Names<'_> {
-    fn resource(&mut self, token: &str, dict: &mut Dict) -> Option<Id> {
+impl<'a> Names<'a> {
+    fn resource(&mut self, token: &'a str, dict: &mut Dict) -> Option<Id> {
         if let Some(label) = token.strip_prefix("_:") {
             return simple_name(label).then(|| dict.intern_blank(label));
         }
-        Some(dict.intern_iri(self.iri(token)?))
+        let (prefix, local) = if let Some(raw) = token.strip_prefix('<') {
+            let iri = raw.strip_suffix('>')?;
+            if let Some(prefix) = self.last_namespace {
+                if let Some(local) = iri.strip_prefix(prefix).filter(|name| simple_name(name)) {
+                    return Some(dict.intern_iri_parts(prefix, local));
+                }
+            }
+            let parts = crate::dict::split_iri(checked_iri(iri)?);
+            self.last_namespace = can_append_local(parts.0).then_some(parts.0);
+            parts
+        } else {
+            let (prefix, local) = self.prefixed(token)?;
+            if !can_append_local(prefix) {
+                return Some(dict.intern_iri(self.expand(prefix, local)?));
+            }
+            (prefix, local)
+        };
+        Some(dict.intern_iri_parts(prefix, local))
     }
 
-    fn iri<'a>(&'a mut self, token: &'a str) -> Option<&'a str> {
-        let iri = if let Some(raw) = token.strip_prefix('<') {
-            raw.strip_suffix('>')?
-        } else {
-            let (prefix, local) = token.split_once(':')?;
-            if !simple_name(local) {
-                return None;
-            }
-            self.expanded.clear();
-            self.expanded.push_str(self.prefixes.get(prefix)?);
-            self.expanded.push_str(local);
-            &self.expanded
-        };
-        // Validate the complete IRI, including expansions into an authority.
-        NamedNodeRef::new(iri).ok().map(|node| node.as_str())
+    fn prefixed<'b>(&self, token: &'b str) -> Option<(&'a str, &'b str)> {
+        let (prefix, local) = token.split_once(':')?;
+        if !simple_name(local) {
+            return None;
+        }
+        Some((*self.prefixes.get(prefix)?, local))
     }
+
+    fn iri<'b>(&'b mut self, token: &'b str) -> Option<&'b str> {
+        if let Some(raw) = token.strip_prefix('<') {
+            return checked_iri(raw.strip_suffix('>')?);
+        }
+        let (prefix, local) = self.prefixed(token)?;
+        self.expand(prefix, local)
+    }
+
+    fn expand(&mut self, prefix: &str, local: &str) -> Option<&str> {
+        self.expanded.clear();
+        self.expanded.push_str(prefix);
+        self.expanded.push_str(local);
+        checked_iri(&self.expanded)
+    }
+}
+
+// A simple name contains only unreserved bytes. After a checked slash or
+// fragment delimiter it cannot change IRI syntax or the dictionary split.
+// Exclude a possible authority introducer and revalidate other expansions.
+fn can_append_local(prefix: &str) -> bool {
+    prefix.ends_with(['/', '#']) && !prefix.ends_with("//")
+}
+
+fn checked_iri(iri: &str) -> Option<&str> {
+    NamedNodeRef::new(iri).ok().map(|node| node.as_str())
 }
 
 // Common subset of PN_LOCAL and BLANK_NODE_LABEL, without escapes or dots.
@@ -131,7 +171,7 @@ fn simple_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse_turtle_chunk, TurtleChunks};
+    use crate::{dict::IRI_SPLITS, parse_turtle_chunk, TurtleChunks};
 
     fn compare(chunks: &TurtleChunks<'_>, fast: bool) {
         let (end, body) = chunks.bodies[0];
@@ -152,6 +192,56 @@ mod tests {
             }
             (Err(expected), Err(actual)) => assert_eq!(actual, expected),
             _ => panic!("acceptance changed for {}", String::from_utf8_lossy(body)),
+        }
+    }
+
+    #[test]
+    fn resource_namespaces_reuse_only_checked_boundaries() {
+        let directives =
+            b"PREFIX ex: <http://example.org/path/>\nPREFIX f: <urn:test#>\nPREFIX u: <urn:>\n";
+        for (first, second, splits) in [
+            ("ex:Name", "<http://example.org/path/Name>", 1),
+            ("f:Name", "f:Name_1", 0),
+            ("ex:Name", "ex:Name-1", 0),
+            ("<urn:test#A>", "<urn:test#B>", 1),
+            ("<http://example.org/a>", "<http://example.org/b>", 1),
+            ("<http://example.org/a>", "<http://example.org/x/y>", 2),
+            ("<http://example.org/a>", "<http://example.org/b%20c>", 2),
+            ("<http://example.org/a>", "<http://example.org/δ>", 2),
+            ("<urn:test>", "<urn:next>", 2),
+            ("u:name", "u:next", 2),
+            ("<http://one>", "<http://two>", 2),
+            ("<http://a/x>", "<http://ab/y>", 2),
+            ("<urn:test#A>", "<urn:test#B.C>", 2),
+            ("<urn:test#A>", "<urn:test#B/C>", 2),
+        ] {
+            let body = format!("{first} a {second} .\n{second} a {first} .");
+            let chunks = TurtleChunks {
+                directives: directives.to_vec(),
+                bodies: vec![(directives.len(), body.as_bytes())],
+            };
+            compare(&chunks, true);
+            IRI_SPLITS.set(0);
+            let line = body.lines().next().unwrap();
+            parse(directives, line.as_bytes(), 0).unwrap();
+            // The predicate shorthand also interns the type IRI once.
+            assert_eq!(IRI_SPLITS.get(), splits + 1, "{line}");
+        }
+        let header = b"PREFIX port: <http://example.org:>\n";
+        for (seed, tail) in [
+            ("<http://x/a>", "<http://x/bad%>"),
+            ("<http://x/a>", "<http://x/has space>"),
+            ("<urn:test#A>", "<urn:test#A#B>"),
+            ("<urn:test>", "<relative>"),
+            ("port:80", "port:word"),
+        ] {
+            let body = format!("{seed} a {seed} .\n{seed} a {tail} .");
+            parse(header, body.lines().next().unwrap().as_bytes(), 0).unwrap();
+            let chunks = TurtleChunks {
+                directives: header.to_vec(),
+                bodies: vec![(header.len(), body.as_bytes())],
+            };
+            compare(&chunks, false);
         }
     }
 
