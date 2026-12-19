@@ -1703,7 +1703,8 @@ fn dp_drives_a_wide_star_from_the_selective_key() {
 #[test]
 fn dp_large_star_preserves_the_ordered_key_intersection() {
     let mut ttl = String::from("@prefix : <urn:> . :s0 :rare true .\n");
-    for i in 0..PAR_THRESHOLD {
+    let subjects = 2 * PAR_THRESHOLD;
+    for i in 0..subjects {
         let kind = if i % 2 == 0 { "even" } else { "odd" };
         ttl.push_str(&format!(":s{i} :kind :{kind} ; :value {i} .\n"));
         if i % 2 == 0 {
@@ -1712,13 +1713,18 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
         if i % 16 == 0 {
             ttl.push_str(&format!(":s{i} :active true .\n"));
         }
+        // Include one member of each kind so the intersection drops rows.
+        if i % 128 < 2 {
+            ttl.push_str(&format!(":s{i} :member true .\n"));
+        }
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     // In the first two cases Cout intersects :rank with the sole key-only
     // range first. Neither functional arm is worth probing from that range.
     for (middle, rows) in [
         (":kind :odd", 0),
-        (":active true", PAR_THRESHOLD.div_ceil(16)),
+        (":active true", subjects.div_ceil(16)),
+        (":member true", subjects.div_ceil(128)), // only :value is worth probing
         (":kind :odd ; :active true ; :kind :even", 0),
         (":rare ?a ; :kind :even", 1), // the smallest leaf also binds ?a
         (":rare ?a", 1),               // no key-only range
@@ -1738,7 +1744,9 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
     // pair :active with :value, which cannot merge in that order.
     for (first, filter, rows, probes) in [
         (":kind :odd", "active", 0, 0),
-        (":kind :even", "active", PAR_THRESHOLD.div_ceil(16), 0),
+        (":kind :even", "active", subjects.div_ceil(16), 0),
+        // :member can probe :value, but :kind :even still needs a parallel scan.
+        (":kind :even", "member", subjects.div_ceil(128), 0),
         (":kind :even", "rare", 1, 2),
         (":rank 0", "rare", 1, 1), // only :value is worth probing
     ] {

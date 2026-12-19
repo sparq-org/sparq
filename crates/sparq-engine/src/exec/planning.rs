@@ -529,15 +529,21 @@ pub(super) fn plan_bgp_dp(
         } else if star {
             let seed = prepared
                 .iter()
-                .filter(|p| p.pos_vars.iter().flatten().count() == 1)
-                .map(|p| p.est)
-                .min();
-            // Keep Cout and parallel scans unless the smallest key-only
-            // range can drive a cheaper lookup into at least one other leaf.
+                .enumerate()
+                .filter(|(_, p)| p.pos_vars.iter().flatten().count() == 1)
+                .min_by_key(|(_, p)| p.est);
+            // Keep Cout and parallel scans unless the smallest key-only range
+            // can probe every other large leaf. The cheapest scan decides,
+            // and a lone large seed has no parallel scan to save.
             #[cfg(feature = "parallel")]
             if parallel_scan
-                && !seed.zip(probe_cost).is_some_and(|(rows, cost)| {
-                    prepared.iter().any(|p| p.prefer_bind_at_cost(rows, cost))
+                && !seed.zip(probe_cost).is_some_and(|((i, seed), cost)| {
+                    prepared
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, p)| *j != i && p.est >= PAR_THRESHOLD)
+                        .min_by_key(|(_, p)| p.est)
+                        .is_some_and(|(_, p)| p.prefer_bind_at_cost(seed.est, cost))
                 })
             {
                 probe_cost = None;
