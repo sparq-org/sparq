@@ -444,7 +444,7 @@ fn a_failed_drop_cleanup_preserves_the_survivors() {
     assert!(g.apply_delta(&[triple("refused")], &[]).is_err());
     assert!(has(sub(&g, "g0"), "b2"));
     drop(g);
-    let g = Graph::open(&dir).unwrap();
+    let g = Graph::open_with_slots(&dir).unwrap();
     assert!(has(&g, "a2") && has(sub(&g, "g0"), "b2"));
     assert!(g.named_graph(&iri("g1")).is_none());
     assert!(!dir.join("named/1").exists());

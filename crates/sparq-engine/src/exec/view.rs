@@ -1,7 +1,7 @@
 use crate::{DatasetView, DefaultGraphMode};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
-use sparq_core::Graph;
+use sparq_core::{Graph, NamedGraph};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -116,7 +116,7 @@ impl<'a> BlankNodes<'a> {
         }
     }
 
-    fn named(&self) -> impl Iterator<Item = &'a (Term, Graph)> + '_ {
+    fn named(&self) -> impl Iterator<Item = &'a (Term, NamedGraph)> + '_ {
         self.dataset.named().iter().filter(|(name, _)| {
             #[cfg(test)]
             NAMED_VISITS.set(NAMED_VISITS.get() + 1);
@@ -128,7 +128,7 @@ impl<'a> BlankNodes<'a> {
         if !self.view.default_empty && self.dataset.id_of(node).is_some() {
             return true;
         }
-        let matches = |(name, g): &(Term, Graph)| name == node || g.id_of(node).is_some();
+        let matches = |(name, g): &(Term, NamedGraph)| name == node || g.id_of(node).is_some();
         let Some(index) = &self.index else {
             return self.named().any(matches);
         };

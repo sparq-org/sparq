@@ -29,7 +29,7 @@ fn named<'a>(g: &'a Graph, frag: &str) -> Option<&'a Graph> {
     g.named()
         .iter()
         .find(|(n, _)| n.to_string().contains(frag))
-        .map(|(_, sub)| sub)
+        .map(|(_, sub)| &**sub)
 }
 
 /// A unique temp dir per test, cleaned on entry.
