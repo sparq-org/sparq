@@ -106,16 +106,61 @@ fn select_bindings(
     if let GraphPattern::Project { inner, variables } = pattern {
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
             if patterns.len() >= 3
-                && !budget::active()
+                // Deadlines and cancellation allow indexed joins. Keep the
+                // original intermediates for working-set and capacity checks.
+                && !budget::working_set_limited()
+                && !budget::evaluation_capacity_active()
+                // An ordered scan can sort the entire overlay even for a
+                // narrow range. Keep interruptible reads on the ordinary plan.
+                && (!budget::active() || !graph.store().has_overlay())
                 && flat_dp_candidate(patterns)
                 && bgp_uses_binary(patterns)
             {
-                let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect)?;
+                // The flat path can still fall back to an ordinary parallel scan.
+                budget::check(0)?;
+                let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect(variables))?;
+                budget::check(b.rows.len())?;
                 return Ok(project_bindings(b, variables));
             }
         }
     }
     eval_query_root(graph, local, pattern)
+}
+
+#[cfg(all(test, feature = "dp-planner"))]
+#[test]
+fn cancelled_merge_stops_before_projection() {
+    let mut ttl = String::from("@prefix : <http://ex/> . :a :r :warm, :hot .\n");
+    // Complete one group before the larger product. Merge polls report
+    // completed groups even while expanding the next group.
+    for i in 0..32 {
+        ttl.push_str(&format!(":x{i} :p :warm . :y{i} :q :warm .\n"));
+    }
+    for i in 0..128 {
+        ttl.push_str(&format!(":x{i} :p :hot . :y{i} :q :hot . :a :r :k{i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = crate::PreparedQuery::parse(
+        "PREFIX : <http://ex/> SELECT ?x ?y ?k WHERE { ?x :p ?k . ?y :q ?k . :a :r ?k }",
+    )
+    .unwrap();
+    let spargebra::Query::Select { pattern, .. } = q.query() else {
+        unreachable!()
+    };
+    let run = || select_bindings(&g, &mut LocalVocab::for_dataset(&g), pattern);
+    // Only the final merge can reach this range. Exercise the binding
+    // boundary directly so the materialiser's final check cannot mask it.
+    let result = bind_join_run_grouping::cancel_at(1024..2048, 0, |b| budget::with_budget(b, run));
+    assert_eq!(
+        result.err().as_deref(),
+        Some("query budget exceeded (cancelled)")
+    );
+    // The same plan with the flag left clear must preserve merge order.
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let projected = budget::with_budget(&live, run).unwrap();
+    assert_eq!(projected.sorted_by, Some(Variable::new("k").unwrap()));
+    assert_eq!(projected.rows.len(), 32 * 32 + 128 * 128);
+    assert!(projected.rows.iter().all(|row| row.len() == 3));
 }
 
 /// A one-column subject range drives grouped lookups in an all-variable
@@ -420,22 +465,20 @@ pub(super) fn single_pattern_scan_json_emit(
                 let frags: Vec<_> = rows
                     .par_chunks(chunk)
                     .map(|part| {
-                        // Row and byte caps stay serial. A deadline is checked by
-                        // each worker and again on the installing thread below.
+                        limits.worker_check(0)?;
                         let mut n = 0;
                         let mut fragment = String::new();
-                        if !limits.hit(0) {
-                            for spo in part.iter().filter_map(matching) {
-                                if n != 0 {
-                                    fragment.push(',');
-                                }
-                                write_row(spo, &mut fragment, &mut []);
-                                n += 1;
+                        for spo in part.iter().filter_map(matching) {
+                            if n != 0 {
+                                fragment.push(',');
                             }
+                            write_row(spo, &mut fragment, &mut []);
+                            n += 1;
                         }
-                        (n, fragment)
+                        Ok((n, fragment))
                     })
-                    .collect();
+                    .collect::<Result<_, _>>()
+                    .unwrap_or_else(budget::failed_worker_rows);
                 if budget::exhausted(0) {
                     return ControlFlow::Break(());
                 }
@@ -621,15 +664,7 @@ pub fn eval_select_json_emit(
             .rows
             .par_chunks(chunk)
             .map(|rows| {
-                // Coarse deadline/cancel re-check at the chunk boundary: once the budget is
-                // past, every later chunk produces nothing, so at most the chunks already in
-                // flight (~one per worker) run to completion. The post-fan-out gate below
-                // turns that into the budget error and discards this (now partial) result —
-                // a skipped chunk never escapes as a truncated body. Under no budget this is
-                // one non-tripping read per chunk.
-                if limits.hit(0) {
-                    return String::new();
-                }
+                limits.worker_check(0)?;
                 let mut f = String::new();
                 // Offsets belong to this fragment and never cross a flush boundary.
                 let mut recent = [None; RECENT_TERMS];
@@ -639,23 +674,17 @@ pub fn eval_select_json_emit(
                     }
                     write_row(row, &mut f, &mut recent);
                 }
-                f
+                Ok(f)
             })
-            .collect();
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(budget::failed_worker_rows);
         // Accumulate into `s` (which already holds the head) and hand a chunk to `emit` at
         // each flush boundary. The concatenation is byte-identical to the old `emit_chunk`
-        // Vec layout; only the chunk boundaries differ. A skipped (empty) fragment is
-        // dropped rather than separated by a comma; every non-skipped chunk holds at least
-        // one row object, so on the untripped path the `wrote` flag is exactly `i > 0`.
-        let mut wrote = false;
-        for f in frags {
-            if f.is_empty() {
-                continue;
-            }
-            if wrote {
+        // Vec layout. Every successful chunk contains at least one row.
+        for (i, f) in frags.into_iter().enumerate() {
+            if i != 0 {
                 s.push(',');
             }
-            wrote = true;
             s.push_str(&f);
             if flush.is_some_and(|n| s.len() >= n) {
                 // The previous sink call may have cancelled the query.

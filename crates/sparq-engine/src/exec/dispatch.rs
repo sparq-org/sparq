@@ -3834,6 +3834,9 @@ fn projected_join_respects_filter_scope_and_budget() {
     .unwrap();
     for (filter, limited, narrow, count) in [
         ("", false, true, 9),
+        // A split sharing both ?s and ?a declines indexed execution.
+        // The generic root join must still receive the projection.
+        ("?s x:a ?a", false, true, 9),
         ("FILTER(?a < ?b)", false, true, 7),
         ("FILTER(?a < ?b && ?c = 6)", false, false, 4),
         ("FILTER(?a < ?b)", true, false, 7),
@@ -3850,7 +3853,7 @@ fn projected_join_respects_filter_scope_and_budget() {
         };
         let budget = QueryBudget {
             max_bytes: limited.then_some(1 << 20),
-            // Exercise the general SELECT plan even for a plain BGP.
+            // Also exercise the interruptible plain SELECT path.
             ..QueryBudget::cancelled_by(Default::default())
         };
         budget::with_budget(&budget, || {

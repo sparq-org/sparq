@@ -1286,9 +1286,20 @@ SPARQL Update `USING` identity behavior.
 - **DP join-order enumerator (DPccp)** is the `dp-planner` cargo feature (bead `sq-iywur`;
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
   The library leaves the feature off by default. When compiled, DP is active on
-  eligible binary groups with at least three patterns. It chooses a bushy tree
-  minimizing estimated intermediate cardinalities (`Cout`) within the planning
-  budget. Use these helpers to change the planner for the calling thread.
+  eligible binary groups with at least three patterns. It minimizes the sum
+  of estimated intermediate cardinalities (`Cout`). Chains and independent
+  subtrees use this order with or without a deadline. For a star with a
+  deadline or cancellation flag, the planner can also price leaf scans
+  and index lookups. This requires a common key, a pattern whose only
+  variable is that key, and no pending updates. At most one arm may lack
+  evidence of uniqueness on the key. The planner treats distinct subject
+  counts as evidence only if the store has the PSO index. In parallel
+  builds, an interruptible star with a leaf large enough for a parallel
+  scan keeps `Cout` and the generic executor unless the smallest key-only
+  range has at least one other parallel-sized leaf to probe and probing
+  each such leaf costs less than scanning it.
+  The planner compares range estimates before executing any joins.
+  Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
   // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
@@ -1302,13 +1313,29 @@ SPARQL Update `USING` identity behavior.
   winning splits with ordered scans and index bind joins. Each split must
   share exactly one variable, and each pattern must have distinct variable
   slots. A selective subtree can drive a leaf lookup. Other scans can use
-  the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
-  merge join. Other connected inputs use a hash join.
+  the optional `semijoin-bitmap` prefilter. Under a deadline or cancellation
+  flag, the executor accounts for block decoding when choosing between
+  compressed lookups and an ordered scan. In parallel builds, an interruptible
+  non-star plan keeps the generic executor if an initial join needs to scan
+  both inputs and any leaf is large enough for a parallel scan. This includes
+  leaves joined later in the plan. An interruptible join tries to merge
+  compatible ordered ranges directly, skipping gaps in the keys. On compressed
+  indexes it does so only when both leaves need scans.
+  Other connected inputs use a merge or hash join. Each subtree evaluates
+  its own leaves, with no lookups into pending subtrees.
 
-  Any active query limit or capacity check, FILTER, expression projection,
-  VALUES, LIMIT or OFFSET keeps the ordinary execution path. Nested groups
-  and tracing also keep their existing plans. A declined optimization leaves
-  the original generic DP executor available. DP falls back to greedy GOO
+  A deadline or cancellation flag alone allows indexed joins. The executor
+  checks the budget before choosing a fallback and before projection.
+  Bind joins and merges of materialized rows can also poll during large
+  groups. A worker that observes cancellation during
+  parallel hash probing or JSON serialization reports it even if the flag is
+  later cleared. Row or byte limits, evaluation-capacity checks,
+  FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
+  execution path. With row or byte limits, merge and bind joins keep their
+  group boundary checks. At each check a row or byte failure takes priority
+  over a concurrent interruption. Nested groups and tracing also keep their
+  existing plans. A declined optimization leaves the original generic DP
+  executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
   in the DP table remain unimplemented.

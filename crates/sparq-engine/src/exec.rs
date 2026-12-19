@@ -332,21 +332,10 @@ impl sjoin::Budget for EngineBudget {
     fn exhausted(&self, rows: usize) -> bool {
         budget::exhausted(rows)
     }
-}
 
-/// sq-hknqs: the parallel hash-join's per-worker exhaustion snapshot. Wraps the
-/// flattened [`budget::Limits`] (the installing thread's sticky flag is invisible to rayon
-/// workers) so a worker that hits the limits stops adding to its accumulator; the caller's next
-/// on-thread check raises the actual error. Generic ([`sjoin::BudgetSnapshot`]), so the rayon
-/// fold carries no vtable.
-#[cfg(feature = "parallel")]
-struct EngineSnapshot(budget::Limits);
-
-#[cfg(feature = "parallel")]
-impl sjoin::BudgetSnapshot for EngineSnapshot {
     #[inline]
-    fn hit(&self, rows: usize) -> bool {
-        self.0.hit(rows)
+    fn poll_within_group(&self) -> bool {
+        !budget::working_set_limited()
     }
 }
 
