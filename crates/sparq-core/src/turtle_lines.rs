@@ -43,6 +43,12 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
         .enumerate()
         .map(|(i, block)| {
             let start = i * BLOCK;
+            // A comment ending in a dot can hide a continuation inside a
+            // triple term. Include one byte of overlap for a split opener.
+            let window = &body[start.saturating_sub(1)..start + block.len()];
+            if memchr::memmem::find(window, b"<<").is_some() {
+                return None;
+            }
             let significant = |&b: &u8| !matches!(b, b' ' | b'\t' | b'\r');
             // A line cut inside a long string has no lexical context. Look
             // past the block edge for delimiters and extra units after a dot.
@@ -382,7 +388,7 @@ mod tests {
         pool.install(|| {
             // The LF before the tail is the last byte of a count block.
             let rows = "<urn:s> <urn:p> \"language\"@en .\n".repeat(2048);
-            // Split both long-string delimiters across count blocks.
+            // Split long-string delimiters and a triple term opener across blocks.
             let prefix = "<urn:t> <urn:p> ";
             let padding = " ".repeat(65_535 - prefix.len());
             let value = "a".repeat(65_532);
@@ -395,6 +401,8 @@ mod tests {
                 "<urn:s> <urn:p> \"text\"@en . # tail\n<urn:t> a <urn:o> .",
                 "<urn:t> <urn:p>\r\n  <urn:o> .",
                 "<urn:t> a <urn:o> ; \t\n <urn:p> <urn:v> .\n",
+                ":s2 :p <<( :s :p # note.\n  :a\\~\\~\\~ )>> .",
+                &format!("{prefix}{padding}<<( :s :p # note.\r\n  :a\\~ )>> ."),
                 "  @prefix x: <urn:> .\nx:t x:p x:o .",
                 "\t@base <https://example.org/> .\n<t> a <o> .",
                 "PrEfIx x: <urn:>\nx:t x:p x:o .",
@@ -407,7 +415,7 @@ mod tests {
                 &format!("{prefix}{padding}\"\"\"{value}\"\"\"@en ."),
                 &format!("{prefix}{padding}'''{value}'''@en ."),
             ] {
-                let doc = format!("{rows}{tail}");
+                let doc = format!("@prefix : <https://example.org/> .\n{rows}{tail}");
                 let mut serial = Dict::new();
                 IRI_SPLITS.set(0);
                 let expected = parse_turtle_chunk(doc.as_bytes(), &mut serial).unwrap();
