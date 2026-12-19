@@ -243,6 +243,8 @@ impl Overlay {
     /// Count in-range deletions directly unless sorted projections are enabled.
     #[cfg(not(feature = "overlay-deleted-projections"))]
     fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
+        #[cfg(test)]
+        overlay_deleted_tests::DELETIONS_SCANNED.with(|n| n.set(n.get() + self.deleted.len()));
         let order = perm.order();
         self.deleted
             .iter()
@@ -1407,6 +1409,13 @@ impl TripleStore {
         self.len() == 0
     }
 
+    /// Whether any base permutation uses block compression. Pending updates
+    /// do not change the base layout. An empty raw base returns false.
+    #[inline]
+    pub fn is_compressed(&self) -> bool {
+        self.perms.iter().any(|p| matches!(p, PermData::Compressed(_)))
+    }
+
     /// Whether a delta-overlay of pending updates exists (i.e. updates were applied
     /// since the base was built / last compacted).
     pub fn has_overlay(&self) -> bool {
@@ -1540,11 +1549,12 @@ impl TripleStore {
             + self.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1)
     }
 
-    /// A full reader can open a compact image with only SPO, POS and OSP.
+    /// Whether this store can scan the given order. A full reader can open
+    /// a compact image with only SPO, POS and OSP.
     /// Compare optional orders with the immutable SPO row count before merging
     /// any overlay. An empty base can serve every compiled order from the overlay.
     #[inline]
-    fn has_perm(&self, perm: Perm) -> bool {
+    pub fn has_perm(&self, perm: Perm) -> bool {
         BUILT.contains(&perm)
             && (!cfg!(feature = "mmap")
                 || COMPACT.contains(&perm)
@@ -2871,7 +2881,9 @@ mod tests {
                 assert_eq!(&*scan.rows, &[[2, 4, 1], [2, 5, 1]]);
                 assert_scan_batches(store, &pattern, sort, scan.perm, &scan.rows);
             }
+            assert!(store.has_perm(Perm::Pos));
             for perm in missing {
+                assert!(!store.has_perm(perm));
                 assert!(store.scan_perm(&[None; 3], perm).is_none());
             }
         };
@@ -2931,6 +2943,8 @@ mod tests {
         let raw = TripleStore::from_triples(triples.clone());
         let cmp = TripleStore::from_triples_compressed(triples);
         assert_eq!(raw.len(), cmp.len());
+        assert!(!raw.is_compressed());
+        assert!(cmp.is_compressed());
 
         let dump = |s: &Scan| {
             let mut v: Vec<[Id; 3]> = s.rows.iter().map(|r| s.to_spo(r)).collect();
@@ -3079,6 +3093,9 @@ mod tests {
         let mut eager = TripleStore::open(&cmp_dir, None).unwrap();
         eager.decompress_to_ram(); // load-time decompression mode
         assert!(matches!(lazy.perms[Perm::Spo as usize], PermData::Compressed(_)), "compressed file not auto-detected");
+        assert!(lazy.is_compressed());
+        assert!(!eager.is_compressed());
+        assert!(!raw.is_compressed());
         assert!(matches!(raw.perms[Perm::Spo as usize], PermData::Mapped(_)), "raw file must stay mmap'd");
         assert!(matches!(eager.perms[Perm::Spo as usize], PermData::Owned(_)), "decompress_to_ram must own the rows");
         assert_eq!(raw.len(), lazy.len());

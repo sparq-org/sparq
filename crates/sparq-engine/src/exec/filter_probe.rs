@@ -96,8 +96,8 @@ impl<'a> Arm<'a> {
         if prepared[0].id_pat[2] != Some(key) || prepared.iter().any(|p| p.unsatisfiable) {
             return Ok(None);
         }
-        let Some((tree, _)) =
-            crate::dp::active().and_then(|cfg| plan_bgp_dp(graph, &prepared, cfg, false))
+        let Some((tree, ..)) =
+            crate::dp::active().and_then(|cfg| plan_bgp_dp(graph, &prepared, cfg, None))
         else {
             return Ok(None);
         };
