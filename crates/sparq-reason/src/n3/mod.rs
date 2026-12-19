@@ -1928,10 +1928,12 @@ impl<'a> ProjectionRule<'a> {
     }
 
     fn program(parsed: &'a parser::Parsed) -> Option<Vec<Self>> {
+        // Projection hashes every input predicate each round. For long IRIs
+        // let the scheduler compare predicates directly on sparse deltas.
         let rules = parsed
             .rules
             .iter()
-            .map(Self::detect)
+            .map(|r| Self::detect(r).filter(|rule| BoundTerm::fits_inline(rule.input)))
             .collect::<Option<_>>()?;
         parsed
             .facts
@@ -13190,6 +13192,25 @@ mod tests {
         let plain = reason_n3_proof(&mut Dict::new(), src).unwrap();
         assert_eq!(plain, (proof.closure, proof.steps));
         assert_eq!(INDEX_BUILDS.get() - before, 2);
+    }
+
+    #[test]
+    fn borrowed_projections_leave_long_input_predicates_to_the_scheduler() {
+        let long = "p".repeat(200);
+        let src = format!(
+            "@prefix : <urn:> . :a :p :b .
+             {{ ?x :p ?y }} => {{ ?x :{long} ?y }} ."
+        );
+        check_paths(&src, ClosureLimits::default(), true);
+        let chain = format!("{src} {{ ?x :{long} ?y }} => {{ ?y :r ?x }} .");
+        check_paths(&chain, ClosureLimits::default(), false);
+
+        // A path seed compares its predicate only during the initial scan.
+        let path = format!(
+            "@prefix : <urn:> . :a :{long} :b . :b :q :c .
+             {{ ?x :{long} ?y }} => {{ ?x :p ?y }} . {CHAIN_RULE}"
+        );
+        check_paths(&path, ClosureLimits::default(), true);
     }
 
     #[test]
