@@ -98,6 +98,9 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static SCANS: std::cell::RefCell<Option<Vec<IdPattern>>> = const { std::cell::RefCell::new(None) };
+    #[cfg(feature = "id-filter-fastpath")]
+    pub(super) static CLASSIFICATIONS: Cell<usize> = const { Cell::new(0) };
+    static ASK_WITNESS: Cell<bool> = const { Cell::new(false) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -120,20 +123,19 @@ fn set_disabled(v: bool) {
     DISABLED.with(|d| d.set(v));
 }
 
+pub(super) fn record_probe() {
+    FIRED.with(|f| f.set(f.get() + 1));
+}
+
 #[cfg(test)]
 fn fired() -> u64 {
     FIRED.with(|f| f.get())
 }
 
-/// Both plans can change the row stream seen by a filter, budget or proof trace.
-fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
-    #[cfg(feature = "zk")]
-    if crate::zk::enabled() {
-        return false;
-    }
+/// All plans can change the row stream seen by a filter, budget or proof trace.
+pub(super) fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
     !DISABLED.with(Cell::get)
-        && !budget::working_set_limited()
-        && !budget::evaluation_capacity_active()
+        && filter_reordering_allowed()
         && !patterns.iter().any(has_quoted_triple_term)
         && filters.iter().all(expr_total)
 }
@@ -220,6 +222,65 @@ pub(crate) fn component_join_plan(
     })
 }
 
+/// ASK over two anchored paths joined by one value equality. The
+/// ordinary component plans bind both endpoints before we look for a
+/// witness, so neither index selection nor scan count can change.
+pub(super) fn try_ask(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    root: &GraphPattern,
+) -> Result<Option<bool>, String> {
+    let GraphPattern::Project { inner, .. } = root else {
+        return Ok(None);
+    };
+    let GraphPattern::Filter { expr, inner } = inner.as_ref() else {
+        return Ok(None);
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        return Ok(None);
+    };
+    if patterns.len() != 6
+        || trace::enabled()
+        || view::default_is_empty()
+        || graph.store().has_overlay()
+        || patterns.iter().any(has_intra_triple_repeated_var)
+    {
+        return Ok(None);
+    }
+    let Some((a, b)) = as_var_eq(expr) else {
+        return Ok(None);
+    };
+    let Some(plan) = component_join_plan(patterns, std::slice::from_ref(expr)) else {
+        return Ok(None);
+    };
+    let anchored = |component: &Component| {
+        let [anchor, link, end] = component.patterns.as_slice() else {
+            return false;
+        };
+        let TermPattern::Variable(v) = &end.object else {
+            return false;
+        };
+        (v == a || v == b)
+            && matches!(
+                anchor.object,
+                TermPattern::NamedNode(_) | TermPattern::Literal(_)
+            )
+            && anchor.subject == link.subject
+            && link.object == end.subject
+            && component.patterns.iter().all(|p| {
+                matches!(p.subject, TermPattern::Variable(_))
+                    && matches!(p.predicate, NamedNodePattern::NamedNode(_))
+            })
+            && collect_vars(&component.patterns).len() == 3
+    };
+    if plan.components.len() != 2 || !plan.components.iter().all(anchored) {
+        return Ok(None);
+    }
+    budget::check(0)?;
+    let bindings = execute_component_join(graph, local, plan, true)?;
+    Ok(Some(!bindings.rows.is_empty()))
+}
+
 /// The value-join attempt over a flattened conjunctive group. `Ok(None)` = declined
 /// (the caller runs the verbatim path); `Ok(Some(b))` = the complete, filtered result
 /// of the group (residual filters already applied). See the module docs for the
@@ -230,16 +291,25 @@ pub(super) fn try_eq_component_join(
     patterns: &[TriplePattern],
     filters: &[Expression],
 ) -> Result<Option<Bindings>, String> {
-    let Some(ComponentJoin {
+    let Some(plan) = component_join_plan(patterns, filters) else {
+        return Ok(None);
+    };
+    execute_component_join(graph, local, plan, false).map(Some)
+}
+
+fn execute_component_join(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    plan: ComponentJoin,
+    ask: bool,
+) -> Result<Bindings, String> {
+    let ComponentJoin {
         components,
         residual,
         var_comp,
         edges,
-    }) = component_join_plan(patterns, filters)
-    else {
-        return Ok(None);
-    };
-    FIRED.with(|f| f.set(f.get() + 1));
+    } = plan;
+    record_probe();
 
     let n_comps = components.len();
     let mut clusters: Vec<Option<Bindings>> = Vec::with_capacity(n_comps);
@@ -266,6 +336,35 @@ pub(super) fn try_eq_component_join(
             }
             let left = clusters[ca].take().expect("live cluster");
             let right = clusters[cb].take().expect("live cluster");
+            if ask {
+                // A matching ID is only a candidate (e.g. NaN). On a
+                // miss reuse both relations in the ordinary value join.
+                if let (Some(lc), Some(rc)) = (left.col(a), right.col(b)) {
+                    let sample: FxHashSet<_> = left
+                        .rows
+                        .iter()
+                        .take(CAPPED_SEED_BLOCK)
+                        .map(|row| row[lc])
+                        .collect();
+                    let mut witness = Bindings::unsorted(vec![a.clone(), b.clone()], Vec::new());
+                    for (i, row) in right.rows.iter().enumerate() {
+                        if i.is_multiple_of(4096) {
+                            budget::check(0)?;
+                        }
+                        let id = row[rc];
+                        if sample.contains(&id) {
+                            witness.rows.push(smallvec::smallvec![id, id]);
+                            apply_filter(graph, local, &mut witness, &residual[0])?;
+                            if !witness.rows.is_empty() {
+                                #[cfg(test)]
+                                ASK_WITNESS.set(true);
+                                return Ok(witness);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             clusters[ca] = Some(value_join(graph, local, left, a, right, b)?);
             for c in cluster_of_comp.iter_mut() {
                 if *c == cb {
@@ -291,7 +390,7 @@ pub(super) fn try_eq_component_join(
     for f in &residual {
         apply_filter(graph, local, &mut b, f)?;
     }
-    Ok(Some(b))
+    Ok(b)
 }
 
 /// TOTAL filter expressions: evaluation can neither return a hard `Err` nor observe
@@ -333,7 +432,7 @@ fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
 }
 
 /// `Some((a, b))` iff `e` is exactly `?a = ?b` for two distinct variables.
-fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
+pub(super) fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
     if let Expression::Equal(x, y) = e {
         if let (Expression::Variable(a), Expression::Variable(b)) = (x.as_ref(), y.as_ref()) {
             if a != b {
@@ -652,7 +751,7 @@ pub(super) fn try_literal_seed(
         }
     }
 
-    FIRED.with(|f| f.set(f.get() + 1));
+    record_probe();
     let var = plan.var;
     let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
     let mut result: Option<Bindings> = None;
@@ -819,6 +918,15 @@ mod tests {
         bag
     }
 
+    fn general_bag(g: &Graph, q: &str) -> Vec<Vec<String>> {
+        let before = fired();
+        set_disabled(true);
+        let off = bag(g, q);
+        set_disabled(false);
+        assert_eq!(fired(), before, "disabled value-join ran: {q}");
+        off
+    }
+
     /// The load-bearing differential: the SAME query through the value-join path
     /// (asserting it actually FIRED) and through the verbatim path (kill switch),
     /// which must produce the SAME bag. Returns the bag.
@@ -827,10 +935,7 @@ mod tests {
         let on = bag(g, q);
         let after = fired();
         assert!(after > before, "value-join must fire for this shape: {}", q);
-        set_disabled(true);
-        let off = bag(g, q);
-        set_disabled(false);
-        assert_eq!(fired(), after, "disabled value-join ran: {q}");
+        let off = general_bag(g, q);
         assert_eq!(on, off, "value-join result differs from the verbatim path: {}", q);
         on
     }
@@ -1772,6 +1877,415 @@ mod tests {
         let r = query_with_budget(&g, &q, &QueryBudget { deadline: Some(deadline), ..Default::default() }).unwrap();
         assert!(fired() > before, "a deadline alone must keep the value join");
         assert_eq!(r.rows.len(), 1);
+    }
+
+    // Record both full scans and the index lookups done by a bind join.
+    fn access_plan<T>(run: impl FnOnce() -> T) -> (T, Vec<IdPattern>, usize) {
+        bind_join_run_grouping::take_observed();
+        let (result, scans) = with_scans(run);
+        (result, scans, bind_join_run_grouping::take_observed().1)
+    }
+
+    #[cfg(feature = "algebra-rewrite")]
+    #[test]
+    fn filtered_plan_keeps_the_missing_join_key() {
+        let mut data = format!("{PFX} ex:me ex:interest ex:rare . ex:found ex:topic ex:rare .");
+        for i in 0..64 {
+            data.push_str(&format!(" ex:d{i} ex:topic ex:popular ."));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        for (key, rows) in [("ex:popular", 0), ("ex:rare", 1)] {
+            let text = format!(
+                "{PFX} SELECT ?s WHERE {{
+                ex:me ex:interest ?k . ?s ex:topic ?k FILTER(?k = {key}) }}"
+            );
+            let raw = spargebra::SparqlParser::new().parse_query(&text).unwrap();
+            let prepared = crate::PreparedQuery::from(raw);
+            let run = |budget| {
+                crate::query_prepared_with_budget(&g, &prepared, &budget)
+                    .unwrap()
+                    .rows
+            };
+            let ordinary = access_plan(|| {
+                run(QueryBudget {
+                    strict_numeric_capacity: true,
+                    ..Default::default()
+                })
+            });
+            assert_eq!(ordinary.0.len(), rows);
+            assert_eq!((ordinary.1.len(), ordinary.2), (1, 1));
+            assert_eq!(
+                access_plan(|| run(QueryBudget::default())),
+                ordinary,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_plan_stops_at_an_empty_repeated_variable_prefix() {
+        let mut data = format!(
+            "{PFX} ex:me a ex:Work . ex:other ex:interest ex:k .
+            ex:x ex:topic ex:k . ex:y ex:category ex:k ."
+        );
+        for i in 0..64 {
+            data.push_str(&format!(" ex:d{i} ex:related ex:d{i} ."));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        let q = format!(
+            "{PFX} ASK {{ ex:me ex:interest ?k . ?k ex:related ?k .
+            {{ ?x ex:topic ?k . ?x a ex:Work FILTER(?x != ?k) }} UNION
+            {{ ?y ex:category ?k . ?y a ex:Work FILTER(?y != ?k) }} }}"
+        );
+        let ordinary = access_plan(|| general_bag(&g, &q));
+        assert!(ordinary.0.is_empty());
+        assert_eq!((ordinary.1.len(), ordinary.2), (1, 0));
+        assert_eq!(access_plan(|| bag(&g, &q)), ordinary);
+    }
+
+    #[cfg(all(feature = "algebra-rewrite", feature = "id-filter-fastpath"))]
+    #[test]
+    fn filtered_plan_avoids_classifying_a_predicate_for_a_subject_lookup() {
+        let g = Graph::load_str(
+            &format!("{PFX} ex:p0 ex:worksFor ex:org . ex:p1 ex:worksFor ex:org ."),
+            "turtle",
+        )
+        .unwrap();
+        let text = format!("{PFX} SELECT ?o WHERE {{ ex:p0 ?p ?o FILTER(?p = ex:worksFor) }}");
+        let raw = spargebra::SparqlParser::new().parse_query(&text).unwrap();
+        let prepared = crate::PreparedQuery::from(raw);
+        let run = |budget| {
+            crate::query_prepared_with_budget(&g, &prepared, &budget)
+                .unwrap()
+                .rows
+        };
+        let ordinary = access_plan(|| {
+            run(QueryBudget {
+                strict_numeric_capacity: true,
+                ..Default::default()
+            })
+        });
+        assert_eq!(ordinary.0.len(), 1);
+        assert_eq!(ordinary.1.len(), 1);
+        CLASSIFICATIONS.set(0);
+        assert_eq!(access_plan(|| run(QueryBudget::default())), ordinary);
+        assert_eq!(CLASSIFICATIONS.take(), 0);
+    }
+
+    #[cfg(feature = "id-filter-fastpath")]
+    #[test]
+    fn filtered_plan_skips_classification_without_a_residual_filter() {
+        let g = Graph::load_str(
+            &format!("{PFX} ex:p0 ex:worksFor ex:org . ex:p1 ex:worksFor ex:org ."),
+            "turtle",
+        )
+        .unwrap();
+        for query in [
+            "SELECT ?o WHERE { ex:p0 ex:worksFor ?o }",
+            "ASK { ex:p0 ex:worksFor ?o . ex:p1 ex:worksFor ?o }",
+            "ASK { ex:p0 ex:worksFor ?o . { ?x ex:worksFor ?o FILTER(?x != ex:p0) }
+                  UNION { ?y ex:worksFor ?o FILTER(?y != ex:p0) } }",
+        ] {
+            CLASSIFICATIONS.set(0);
+            let rows = bag(&g, &format!("{PFX} {query}"));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(CLASSIFICATIONS.take(), 0, "{query}");
+        }
+    }
+
+    #[test]
+    fn filtered_plan_compares_bound_equality_endpoints_without_rescanning() {
+        for (a, b, answer, early) in [
+            ("ex:n", "ex:n", true, true),
+            ("1", "1.0", true, false),
+            ("1", "2", false, false),
+            (r#""NaN"^^xsd:double"#, r#""NaN"^^xsd:double"#, false, false),
+        ] {
+            let g = Graph::load_str(
+                &format!(
+                    "{PFX} ex:d a ex:D ; ex:link ex:s . ex:e a ex:E ; ex:link ex:t .
+                           ex:s ex:value {a} . ex:t ex:value {b} ."
+                ),
+                "turtle",
+            )
+            .unwrap();
+            for cmp in ["?a = ?b", "?b = ?a"] {
+                let q = format!(
+                    "{PFX} ASK {{
+                    ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:link ?t .
+                    ?s ex:value ?a . ?t ex:value ?b FILTER({cmp}) }}"
+                );
+                // LIMIT uses the ordinary component value join. Disabling
+                // value joins altogether would compare against a product.
+                let reference = q.replace("ASK", "SELECT * WHERE") + " LIMIT 1";
+                let ordinary = access_plan(|| !bag(&g, &reference).is_empty());
+                assert_eq!(ordinary.0, answer, "{a} {b}");
+                ASK_WITNESS.set(false);
+                assert_eq!(access_plan(|| crate::ask(&g, &q).unwrap()), ordinary, "{q}");
+                assert_eq!(ASK_WITNESS.take(), early, "{q} {a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_plan_reuses_grouped_lookups_after_expansion() {
+        let mut data = format!("{PFX} ex:team ex:id 1 ; ex:lead ex:m0 .");
+        for i in 0..32 {
+            data.push_str(&format!(
+                " ex:team ex:member ex:m{i} . ex:m{i} ex:in ex:team ."
+            ));
+        }
+        for i in 0..1024 {
+            data.push_str(&format!(" ex:t{i} ex:member ex:u{i} ; ex:lead ex:u{i} ."));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        for members in ["?team ex:member ?m", "?m ?role ?team"] {
+            for form in ["SELECT ?other", "ASK"] {
+                let q = format!(
+                    "{PFX} {form} WHERE {{ ?team ex:id 1 . {members} .
+                    ?other ex:lead ?m FILTER(?team != ?other) }}"
+                );
+                let ordinary = access_plan(|| general_bag(&g, &q));
+                assert!(ordinary.0.is_empty());
+                assert_eq!(access_plan(|| assert_declines(&g, &q)), ordinary, "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_plan_matches_ordinary_union_scans_and_bags() {
+        let mut data = format!(
+            r#"{PFX}
+            ex:a a ex:Person ; ex:tag "start" ; ex:name "A" .
+            ex:b ex:name "B", "Bee" . ex:c ex:name "C" .
+            ex:d ex:member ex:a, ex:b, ex:c . ex:e ex:member ex:b, ex:c .
+            ex:other ex:member ex:a, ex:b .
+            ex:u ex:member ex:a, <<( ex:x ex:r 1 )>> .
+            ex:v ex:member <<( ex:x ex:r 1 )>>, <<( ex:x ex:r 1.0 )>> ; ex:name "V" ."#
+        );
+        // Reuse member keys so the DP tree has a multi-leaf right subtree.
+        for i in 0..128 {
+            data.push_str(&format!(
+                " ex:t{i} ex:member ex:m{j}, ex:n{j} . ex:n{j} ex:name \"other\" .",
+                j = i % 32
+            ));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        let short = "?d ex:member ?s, ?a . ?a ex:name ?n FILTER(?a != ?s)";
+        let long = "?d ex:member ?s, ?a . ?e ex:member ?a, ?b . ?b ex:name ?n
+                    FILTER(?a != ?s && ?d != ?e && ?b != ?a && ?b != ?s)";
+        let objects = "?d ex:member ?s, ?a . ?e ex:member ?a, ?b . ?e ex:name ?n
+                       FILTER(?a != ?s && ?a != ?b)";
+        let nested = "?d ex:member ?s, ?a . ?a ex:name ?n
+                      FILTER(?a != ?s && (?d != ?s && ?d != ?a))";
+        let repeated = "?d ex:member ?s, ?d . ?d ex:name ?n FILTER(?d != ?s)";
+        // The document inequality permits ?a = ?s, so both copies of "A" must survive.
+        let unrelated = "?d ex:member ?s, ?a . ?a ex:name ?n FILTER(?d != ?a)";
+        for (prefix, left, right, eligible) in [
+            ("?s a ex:Person ; ex:tag \"start\"", short, long, true),
+            ("?s a ex:Person ; ex:tag \"start\"", long, short, true),
+            (
+                "?s a ex:Person ; ex:tag \"start\"",
+                short,
+                objects,
+                !cfg!(feature = "id-filter-fastpath"),
+            ),
+            ("?s a ex:Person ; ex:tag \"start\"", short, nested, false),
+            ("?s a ex:Person ; ex:tag \"start\"", nested, long, false),
+            ("?s a ex:Person ; ex:tag \"start\"", short, repeated, false),
+            ("?s a ex:Person ; ex:tag \"start\"", short, unrelated, false),
+            ("?s a ex:Person", short, long, false),
+        ] {
+            for form in ["SELECT ?n", "SELECT DISTINCT ?n", "ASK"] {
+                let q =
+                    format!("{PFX} {form} WHERE {{ {prefix} . {{ {left} }} UNION {{ {right} }} }}");
+                let ordinary = access_plan(|| general_bag(&g, &q));
+                assert!(!ordinary.0.is_empty(), "{q}");
+                let before = fired();
+                let actual = access_plan(|| bag(&g, &q));
+                let enabled = cfg!(all(feature = "dp-planner", not(feature = "yannakakis")));
+                // Compare every range in order, including duplicate patterns.
+                assert_eq!(actual, ordinary, "{q}");
+                assert_eq!(fired() > before, eligible && enabled, "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_plan_groups_repeated_keys_on_compressed_indexes() {
+        let mut ttl = PFX.to_owned();
+        for i in 0..64 {
+            ttl.push_str(&format!(" ex:s{i} ex:parent ex:k{} .", i % 4));
+            ttl.push_str(&format!(" ex:k{} ex:p{i} ex:group .", i % 4));
+        }
+        for i in 0..1024 {
+            ttl.push_str(&format!(" ex:k{i} ex:name \"{i}\" ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap().into_compressed();
+        for seed in ["?s ex:parent ?k", "?k ?p ex:group"] {
+            for (form, rows) in [
+                ("SELECT DISTINCT ?k", 3),
+                ("SELECT ?k ?name", 48),
+                ("ASK", 1),
+            ] {
+                let q = format!(
+                    "{PFX} {form} WHERE {{ {seed} . ?k ex:name ?name FILTER(?k != ex:k0) }}"
+                );
+                let ordinary = access_plan(|| general_bag(&g, &q));
+                assert_eq!(ordinary.0.len(), rows);
+                assert_eq!(access_plan(|| assert_declines(&g, &q)), ordinary, "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_plan_leaves_mixed_keys_in_the_original_prefix() {
+        for (owner, hit) in [
+            ("ex:a", true),
+            ("_:b", true),
+            ("\"c\"", true),
+            ("ex:d", false),
+        ] {
+            let g = Graph::load_str(
+                &format!(
+                    "{PFX} ex:start ex:owner _:b, ex:a, \"c\" ; a ex:A, ex:B .
+                    ex:other ex:owner {owner} ; a ex:A ."
+                ),
+                "turtle",
+            )
+            .unwrap();
+            let q = format!(
+                "{PFX} ASK {{ ex:start ex:owner ?key .
+                {{ ?s ex:owner ?key ; a ex:A FILTER(?s != ex:start) }} UNION
+                {{ ?s ex:owner ?key ; a ex:B FILTER(?s != ex:start) }} }}"
+            );
+            let ordinary = access_plan(|| general_bag(&g, &q));
+            assert_eq!(!ordinary.0.is_empty(), hit);
+            assert_eq!(access_plan(|| assert_declines(&g, &q)), ordinary, "{owner}");
+        }
+    }
+
+    #[test]
+    fn mixed_ask_decline_keeps_a_leading_iri_bound() {
+        let mut docs = String::new();
+        // Each bound range drives an ordered bind join, so neither arm
+        // uses a filtered probe. Only the topic arm can have a witness.
+        for i in 0..64 {
+            docs.push_str(&format!(
+                " ex:d{i} ex:topic ex:t{t} ; ex:tag ex:t{t} . ex:me ex:wrote ex:d{i} .",
+                t = i / 2
+            ));
+        }
+        let topic = "?d ex:topic ?t . ?a ex:wrote ?d FILTER(?a != ex:me)";
+        let tag = "?d ex:tag ?t . ?a ex:wrote ?d FILTER(?a != ex:me)";
+        for (keys, witness) in [
+            ("ex:t0, 10", "ex:t0"),
+            ("ex:t0, 10", "10"),
+            ("ex:t0, 10", "ex:t1"),
+            ("_:b, ex:t0", "ex:t0"),
+        ] {
+            let data = format!(
+                "{PFX} ex:me ex:category {keys} . {docs} ex:other ex:wrote ex:x . ex:x ex:topic {witness} ."
+            );
+            let g = Graph::load_str(&data, "turtle").unwrap();
+            for (l, r) in [(topic, tag), (tag, topic)] {
+                let q = format!("{PFX} ASK {{ ex:me ex:category ?t . {{ {l} }} UNION {{ {r} }} }}");
+                let (expected, ordinary) = with_scans(|| general_bag(&g, &q));
+                assert_eq!(expected.is_empty(), witness == "ex:t1");
+                let (actual, scans) = with_scans(|| assert_declines(&g, &q));
+                assert_eq!(actual, expected, "{q} {keys} {witness}");
+                assert_eq!(scans, ordinary, "{q}");
+                let key = iri_id(&g, "http://ex/t0");
+                let bound = scans.iter().filter(|p| p[2] == Some(key)).count();
+                if keys == "_:b, ex:t0" {
+                    // Deferring the blank node must not promote a later IRI.
+                    assert_eq!(bound, 0);
+                } else if witness == "ex:t0" {
+                    assert_eq!(bound, 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_ask_decline_keeps_the_shared_key_for_ordinary_joins() {
+        const N: usize = 64;
+        let mut ttl = format!(
+            "{PFX} ex:start ex:interest ex:rare, \"misc\", ex:popular, 10 ;
+                ex:likes ex:popular, 10 . ex:other a ex:Expert ."
+        );
+        for i in 0..N {
+            ttl.push_str(&format!(
+                " ex:x{i} ex:topic ex:popular . ex:s{i} ex:topic ex:t{i} . ex:e{i} a ex:Expert ."
+            ));
+        }
+        let topic = "?x ex:topic ?k . ?y ex:topic ?k . ?y a ex:Expert FILTER(?x != ?y)";
+        let category = "?y ex:category ?k ; a ex:Expert FILTER(?y != ex:start)";
+        // With no category predicate both arms decline. A category miss
+        // alone cannot rule out the IRI whose topic arm declined.
+        for (suffix, extra, hit) in [
+            ("", "", false),
+            ("", " ex:x0 ex:category ex:popular .", false),
+            ("", " ex:x0 a ex:Expert . ex:s0 ex:category ex:rare .", true),
+            ("", " ex:other ex:category \"misc\" .", true),
+            // The joined prefix starts with the popular IRI. Binding it
+            // separately would disconnect the two topic scans.
+            ("; ex:likes ?k", "", false),
+            ("; ex:likes ?k", " ex:other ex:category 10 .", true),
+        ] {
+            let g = Graph::load_str(&format!("{ttl}{extra}"), "turtle").unwrap();
+            let check = |(left, right)| {
+                let q = format!(
+                    "{PFX} ASK {{ ex:start ex:interest ?k {suffix} .
+                    {{ {left} }} UNION {{ {right} }} }}"
+                );
+                let ordinary = access_plan(|| general_bag(&g, &q));
+                let expected = &ordinary.0;
+                assert_eq!(!expected.is_empty(), hit, "{extra}");
+                PEAK_ROWS.set(0);
+                let actual = access_plan(|| assert_declines(&g, &q));
+                assert_eq!(actual, ordinary, "{q}");
+                let peak = PEAK_ROWS.get();
+                assert!((1..=2 * N).contains(&peak), "{q} {extra}: peak {peak}");
+            };
+            #[cfg(feature = "dp-planner")]
+            let check = |arms| crate::without_dp_planner(|| check(arms));
+            check((topic, category));
+            check((category, topic));
+        }
+    }
+
+    #[cfg(feature = "id-filter-fastpath")]
+    #[test]
+    fn filtered_triple_terms_use_dictionary_identity() {
+        for (object, equal) in [
+            ("1", true),
+            ("1.0", false),
+            ("2", false),
+            (r#""one""#, false),
+        ] {
+            let g = Graph::load_str(
+                &format!("{PFX} ex:s ex:p <<( ex:x ex:r 1 )>> ; ex:q <<( ex:x ex:r {object} )>> ."),
+                "turtle",
+            )
+            .unwrap();
+            for (op, expected) in [("!=", !equal), ("=", equal)] {
+                let body = format!("{{ ?s ex:p ?a ; ex:q ?b FILTER(?a {op} ?b) }}");
+                let q = format!("{PFX} SELECT ?s WHERE {body}");
+                let rows = assert_declines(&g, &q);
+                let want = if expected {
+                    vec![vec!["?s=<http://ex/s>"]]
+                } else {
+                    vec![]
+                };
+                assert_eq!(rows, want, "{object}: {q}");
+                assert_eq!(bag(&g, &format!("{q} LIMIT 1")), rows);
+                assert_eq!(
+                    crate::ask(&g, &format!("{PFX} ASK {body}")).unwrap(),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

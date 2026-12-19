@@ -3,6 +3,12 @@ use super::*;
 // ---- Modifiers ----------------------------------------------------------------
 
 pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
+    // A selective filter can leave the entire join allocation live while
+    // a sibling subquery runs. Keep ordinary growth slack, but compact
+    // buffers less than a quarter full, even for an identity projection.
+    if b.rows.capacity() > b.rows.len().saturating_mul(4) {
+        b.rows.shrink_to_fit();
+    }
     let cols: Vec<Option<usize>> = vars.iter().map(|v| b.col(v)).collect();
     // A join can already emit the requested columns in order. Reuse its
     // rows instead of copying the full fan-out into a second buffer.
@@ -22,21 +28,30 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
     b
 }
 
+#[cfg(test)]
+thread_local! {
+    #[cfg(feature = "parallel")]
+    pub(super) static PARALLEL_PROJECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "dp-planner")]
+    pub(super) static NARROW_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Extra synchronous submissions can wait behind unrelated work past a
+// deadline or cancellation. Keep the original passes for budgeted queries.
 #[cfg(feature = "parallel")]
-pub(super) fn parallel_rows_allowed(len: usize) -> bool {
-    len >= PAR_THRESHOLD
-        && !budget::working_set_limited()
-        && !budget::evaluation_capacity_active()
-        && rayon::current_num_threads() > 1
+pub(super) fn extra_rayon_pass_allowed() -> bool {
+    !budget::active() && rayon::current_num_threads() > 1
 }
 
 #[cfg(feature = "parallel")]
 fn try_parallel_project(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) -> bool {
     use rayon::prelude::*;
 
-    if !parallel_rows_allowed(rows.len()) {
+    if rows.len() < PAR_THRESHOLD || !extra_rayon_pass_allowed() {
         return false;
     }
+    #[cfg(test)]
+    PARALLEL_PROJECTS.set(PARALLEL_PROJECTS.get() + 1);
     // Each block owns its scratch row. Rewriting disjoint slots in place
     // preserves solution order and the associated blank-node identities.
     rows.par_chunks_mut(2048)
@@ -85,6 +100,8 @@ pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable])
     if left_vars.len() + right_vars.len() > limit {
         return join_bindings(left, right);
     }
+    #[cfg(test)]
+    NARROW_JOINS.set(NARROW_JOINS.get() + 1);
     // If one projection suffices, avoid rewriting a large probe input
     // whose rows might mostly miss. Never swap the join's input order.
     let left_only = left_vars.len() + right.vars.len() <= limit;
@@ -101,77 +118,19 @@ pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable])
     )
 }
 
-// Width is fixed for a binding set, so padding with NO_ID preserves
-// equality even when some cells are unbound.
-#[cfg(not(target_arch = "wasm32"))]
-fn narrow_key(row: &Row) -> (Id, Id) {
-    (
-        row.first().copied().unwrap_or(NO_ID),
-        row.get(1).copied().unwrap_or(NO_ID),
-    )
-}
-
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn try_parallel_distinct(b: &mut Bindings) -> bool {
-    if !(1..=2).contains(&b.vars.len()) || !parallel_rows_allowed(b.rows.len()) {
-        return false;
-    }
-
-    // Free the partition offsets before compaction. Retaining in input
-    // order also preserves the first occurrence's BNODE(str) identity.
-    let mut flags = duplicate_flags(&b.rows).into_iter();
-    b.retain_rows(|_| !flags.next().unwrap().into_inner());
-    true
-}
-
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn distinct_partition(row: &Row) -> usize {
-    use std::hash::BuildHasher;
-
-    // DISTINCT has no external probe. Leave the low bits free for
-    // each private set's buckets when routing keys to partitions.
-    let hash = rustc_hash::FxBuildHasher.hash_one(narrow_key(row));
-    (hash >> (usize::BITS / 2)) as usize % JOIN_PARTS
-}
-
-/// Mark every occurrence after the first for one- and two-column rows.
-///
-/// Equal keys always reach the same set, even across block boundaries.
-/// Each set sees its rows in input order, so the choice of which row
-/// survives is independent of the order in which workers finish.
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn duplicate_flags(rows: &[Row]) -> Vec<std::sync::atomic::AtomicBool> {
-    use rayon::prelude::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let partitions = partition::RowPartitions::new(rows, distinct_partition);
-
-    // Each offset belongs to exactly one partition. Relaxed stores suffice
-    // because each flag has one writer and the loop joins before any read.
-    let duplicates: Vec<_> = (0..rows.len()).map(|_| AtomicBool::new(false)).collect();
-
-    (0..JOIN_PARTS).into_par_iter().for_each(|part| {
-        let mut seen = FxHashSet::default();
-        for i in partitions.indices(part) {
-            if !seen.insert(narrow_key(&rows[i])) {
-                duplicates[i].store(true, Ordering::Relaxed);
-            }
-        }
-    });
-    duplicates
-}
-
 pub(super) fn distinct_bindings(b: &mut Bindings) {
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if try_parallel_distinct(b) {
-        return;
-    }
-
-    // Stable retention also preserves the first solution's BNODE(str) identity.
+    // All rows share one width. For narrow solutions the pair is the
+    // complete key, including NO_ID for unbound cells. Retain the first
+    // occurrence in input order, including its BNODE(str) identity.
     #[cfg(not(target_arch = "wasm32"))]
     if b.vars.len() <= 2 {
         let mut seen = FxHashSet::default();
-        b.retain_rows(|r| seen.insert(narrow_key(r)));
+        b.retain_rows(|r| {
+            seen.insert((
+                r.first().copied().unwrap_or(NO_ID),
+                r.get(1).copied().unwrap_or(NO_ID),
+            ))
+        });
         return;
     }
     let mut seen = WorkSet::new();
@@ -553,6 +512,65 @@ pub(super) fn cmp_strid_val(graph: &Graph, a: Id, vclass: u8, vkind: u8, vkey: O
     }
 }
 
+/// A plain string's lexical bytes are its complete sort key. Retain only
+/// the best k borrowed keys, breaking ties by original position even for
+/// DESC. Leave the rows untouched on the first non-string or computed ID.
+#[cfg(not(target_arch = "wasm32"))]
+fn string_top_k<'a, K: Ord>(
+    graph: &'a Graph,
+    b: &mut Bindings,
+    col: usize,
+    k: usize,
+    key: impl Fn(&'a str) -> K,
+) -> Result<bool, String> {
+    let string_value = |row: &Row| {
+        let id = row[col];
+        if id == NO_ID || is_local(id) {
+            return None;
+        }
+        graph.dict().plain_string_value(id)
+    };
+    // A later UNION arm can change the key type. Sample across the input
+    // and always check the tail before allocating a heap. Still check every
+    // key below, since an isolated non-string can fall between samples.
+    let stride = b.rows.len().div_ceil(8).max(1);
+    let mut sample = b.rows.iter().step_by(stride).chain(b.rows.last());
+    if sample.any(|row| string_value(row).is_none()) {
+        budget::check(0)?;
+        return Ok(false);
+    }
+    #[cfg(test)]
+    STRING_HEAP_STARTED.set(true);
+    let mut heap = std::collections::BinaryHeap::with_capacity(k);
+    for (i, row) in b.rows.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            budget::check(0)?;
+        }
+        let Some(value) = string_value(row) else {
+            return Ok(false);
+        };
+        let entry = (key(value), i);
+        if heap.len() < k {
+            heap.push(entry);
+        } else if heap.peek().is_some_and(|worst| entry < *worst) {
+            *heap.peek_mut().expect("full heap") = entry;
+        }
+    }
+    reorder_rows(b, heap.into_sorted_vec());
+    Ok(true)
+}
+
+fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
+    if let Some(scope) = b.bnode_scope.get_mut() {
+        scope.remap(keyed.iter().map(|(_, i)| *i));
+    }
+    b.rows = keyed
+        .into_iter()
+        .map(|(_, i)| std::mem::take(&mut b.rows[i]))
+        .collect();
+    b.sorted_by = None;
+}
+
 /// Sort or bounded-select the bindings according to `exprs`.
 ///
 /// When `row_budget` is `Some(k)` AND `k < b.rows.len()`, uses bounded selection
@@ -582,6 +600,32 @@ pub(super) fn order_bindings(
             OrderExpression::Desc(e) => (true, compile_expr(e, b, local)),
         })
         .collect();
+
+    let n = b.rows.len();
+
+    if row_budget == Some(0) {
+        b.rows.clear();
+        b.sorted_by = None;
+        return Ok(());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(k), [(desc, CompiledExpr::Var(Some(col)))]) =
+        (row_budget, compiled_order.as_slice())
+    {
+        if k < n && !budget::evaluation_capacity_active() {
+            let sorted = if *desc {
+                string_top_k(graph, b, *col, k, std::cmp::Reverse)?
+            } else {
+                string_top_k(graph, b, *col, k, std::convert::identity)?
+            };
+            if sorted {
+                #[cfg(test)]
+                STRING_HEAP_USED.set(true);
+                return Ok(());
+            }
+        }
+    }
 
     // The sort key cell for one compiled ORDER expression of one row. Numeric keys use the
     // numerics cache; temporal keys borrow prevalidated exact cache entries. IRI
@@ -646,14 +690,6 @@ pub(super) fn order_bindings(
         }
         Ok((key, i))
     };
-
-    let n = b.rows.len();
-
-    if row_budget == Some(0) {
-        b.rows.clear();
-        b.sorted_by = None;
-        return Ok(());
-    }
 
     #[cfg(feature = "parallel")]
     let mut keyed: Vec<_> = if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
@@ -721,12 +757,74 @@ pub(super) fn order_bindings(
         keyed.sort_by(cmp);
     }
 
-    if let Some(scope) = b.bnode_scope.get_mut() {
-        scope.remap(keyed.iter().map(|(_, i)| *i));
-    }
-    b.rows = keyed.into_iter().map(|(_, i)| std::mem::take(&mut b.rows[i])).collect();
-    b.sorted_by = None;
+    reorder_rows(b, keyed);
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static STRING_HEAP_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STRING_HEAP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn string_heap_checks_mixed_union_samples_and_unsampled_keys() {
+    let mut ttl = String::from(r#"<urn:a> <urn:alias> "alias"@en ; <urn:last> "last" ."#);
+    for i in 0..512 {
+        ttl.push_str(&format!(r#" <urn:s{i}> <urn:name> "{i}" ."#));
+    }
+    for i in 0..16 {
+        ttl.push_str(&format!(r#" <urn:s{i}> <urn:tagged> "{i}"@en ."#));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    for (left, right, suffix, starts) in [
+        ("name", "alias", "", false),
+        ("alias", "name", "", false),
+        // Both ends are plain strings, but the middle sample is tagged.
+        ("name", "tagged", "UNION { ?s <urn:name> ?v }", false),
+        // A final plain string places the tagged key between samples.
+        ("name", "alias", "UNION { ?s <urn:last> ?v }", true),
+    ] {
+        let q = format!(
+            "SELECT ?s ?v WHERE {{
+                {{ ?s <urn:{left}> ?v }} UNION {{ ?s <urn:{right}> ?v }} {suffix}
+            }} ORDER BY DESC(?v)"
+        );
+        let full = crate::query(&g, &q).unwrap();
+        STRING_HEAP_STARTED.set(false);
+        STRING_HEAP_USED.set(false);
+        let limited = crate::query(&g, &format!("{q} LIMIT 10")).unwrap();
+        assert_eq!(limited.rows, full.rows[..10]);
+        assert_eq!(STRING_HEAP_STARTED.take(), starts, "{q}");
+        assert!(!STRING_HEAP_USED.take(), "{q}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn string_heap_matches_stable_slices_and_declines_mixed_columns() {
+    // Include equal keys on both sides of the cutoff and distinguish them by subject.
+    let data = r#"<urn:a> <urn:p> "z" . <urn:b> <urn:p> "" .
+        <urn:c> <urn:p> "é" . <urn:d> <urn:p> "10" . <urn:e> <urn:p> "2" .
+        <urn:f> <urn:p> "10" . <urn:g> <urn:p> "10" ."#;
+    for extra in ["", "1", "<urn:t>", r#""abc"@en"#] {
+        let mut ttl = data.to_owned();
+        if !extra.is_empty() {
+            ttl.push_str(&format!(" <urn:h> <urn:p> {extra} ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for dir in ["ASC", "DESC"] {
+            let q = format!("SELECT ?s WHERE {{ ?s <urn:p> ?v }} ORDER BY {dir}(?v)");
+            let full = crate::query(&g, &q).unwrap();
+            for (offset, len) in [(0, 1), (1, 2), (3, 2)] {
+                STRING_HEAP_USED.set(false);
+                let slice = crate::query(&g, &format!("{q} OFFSET {offset} LIMIT {len}")).unwrap();
+                assert_eq!(STRING_HEAP_USED.take(), extra.is_empty(), "{q} {extra}");
+                assert_eq!(slice.rows, full.rows[offset..offset + len], "{q} {extra}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -875,12 +973,14 @@ mod tests {
             strict_numeric_capacity: true,
             ..free.clone()
         };
+        let cancellable = QueryBudget::cancelled_by(Default::default());
         let vars = [Variable::new("a").unwrap(), Variable::new("b").unwrap()];
         for (workers, n, limits) in [
             (2, PAR_THRESHOLD - 1, &free),
             (1, PAR_THRESHOLD, &free),
             (2, PAR_THRESHOLD, &limited),
             (2, PAR_THRESHOLD, &strict),
+            (2, PAR_THRESHOLD, &cancellable),
         ] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
@@ -897,6 +997,34 @@ mod tests {
                     assert!(out.rows.iter().all(|r| r.as_slice() == [2]));
                 })
             });
+        }
+    }
+
+    #[test]
+    fn projection_releases_filtered_rows_before_the_next_subquery() {
+        let x = Variable::new("x").unwrap();
+        let y = Variable::new("y").unwrap();
+        let vars = vec![x.clone(), y.clone()];
+        for keep in [0, 1, 8, 255, 256, 512, 1024] {
+            for projection in [std::slice::from_ref(&x), vars.as_slice()] {
+                let rows = (0..1024).map(|i| Row::from_slice(&[i, i % 2])).collect();
+                let mut input = Bindings::new(vars.clone(), rows, Some(x.clone()));
+                let scope = input.bnode_solution(0).0;
+                input.retain_rows(|row| row[0] >= 1024 - keep);
+                let capacity = input.rows.capacity();
+                let projected = project_bindings(input, projection);
+
+                assert_eq!(projected.vars, projection);
+                assert_eq!(projected.sorted_by.as_ref(), Some(&x));
+                assert_eq!(projected.rows.len(), keep as usize);
+                for (i, row) in projected.rows.iter().enumerate() {
+                    let original = 1024 - keep + i as Id;
+                    assert_eq!(row.as_slice(), &[original, original % 2][..projection.len()]);
+                    assert_eq!(projected.bnode_solution(i), (scope, u64::from(original)));
+                }
+                let expected_capacity = if keep < 256 { keep as usize } else { capacity };
+                assert_eq!(projected.rows.capacity(), expected_capacity);
+            }
         }
     }
 
@@ -960,7 +1088,7 @@ mod tests {
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     #[test]
-    fn parallel_distinct_preserves_first_positions_across_blocks() {
+    fn distinct_preserves_first_positions_across_blocks() {
         let block = usize::from(u16::MAX) + 1;
         let n = block * 2 + 7;
         let vars = [Variable::new("a").unwrap(), Variable::new("b").unwrap()];
@@ -992,7 +1120,7 @@ mod tests {
                 let mut b = Bindings::unsorted(vars[..width].to_vec(), rows);
                 let scope = b.bnode_solution(0).0;
                 b.bnode_scope.get_mut().unwrap().remap((0..n).rev());
-                assert!(try_parallel_distinct(&mut b));
+                distinct_bindings(&mut b);
                 assert_eq!(b.rows.len(), expected.len());
                 for (i, (key, original)) in expected.iter().enumerate() {
                     assert_eq!(&b.rows[i], key);
@@ -1004,7 +1132,7 @@ mod tests {
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     #[test]
-    fn parallel_distinct_threshold_and_declines() {
+    fn distinct_across_thresholds_and_budgets() {
         use crate::QueryBudget;
 
         let vars: Vec<_> = (0..3)
@@ -1018,14 +1146,14 @@ mod tests {
             strict_numeric_capacity: true,
             ..QueryBudget::unlimited()
         };
-        for (workers, width, n, limits, eligible) in [
-            (2, 2, PAR_THRESHOLD, QueryBudget::unlimited(), true),
-            (2, 0, PAR_THRESHOLD, QueryBudget::unlimited(), false),
-            (2, 3, PAR_THRESHOLD, QueryBudget::unlimited(), false),
-            (2, 2, PAR_THRESHOLD - 1, QueryBudget::unlimited(), false),
-            (1, 2, PAR_THRESHOLD, QueryBudget::unlimited(), false),
-            (2, 2, PAR_THRESHOLD, limited, false),
-            (2, 2, PAR_THRESHOLD, strict, false),
+        for (workers, width, n, limits) in [
+            (2, 2, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 0, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 3, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 2, PAR_THRESHOLD - 1, QueryBudget::unlimited()),
+            (1, 2, PAR_THRESHOLD, QueryBudget::unlimited()),
+            (2, 2, PAR_THRESHOLD, limited),
+            (2, 2, PAR_THRESHOLD, strict),
         ] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
@@ -1038,11 +1166,7 @@ mod tests {
                     let mut rows = vec![first.clone(); n];
                     rows[n - 1] = last.clone();
                     let mut b = Bindings::unsorted(vars[..width].to_vec(), rows);
-                    assert_eq!(try_parallel_distinct(&mut b), eligible);
-                    if !eligible {
-                        assert_eq!(b.rows.len(), n);
-                        distinct_bindings(&mut b);
-                    }
+                    distinct_bindings(&mut b);
                     let expected = if first == last {
                         vec![first]
                     } else {

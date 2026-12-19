@@ -1,4 +1,4 @@
-//! Stable row partitions for hash joins and DISTINCT.
+//! Stable row partitions for hash joins.
 use super::*;
 use rayon::prelude::*;
 
