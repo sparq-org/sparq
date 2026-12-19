@@ -198,6 +198,30 @@ jobs:
           cargo test --locked -p sparq-zk-exact ${{ matrix.profile }} ${{ matrix.features }} \
             -- --test-threads=2 "${filter[@]}" | tee exact-tests.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed' exact-tests.log
+          # The integration target alone can satisfy the nonzero check.
+          # Keep the setup and matrix oracles in both backend jobs.
+          if [[ ${{ matrix.group }} == other ]]; then
+            for name in \
+              artifacts::matrix::tests::compacted_rows_release_duplicate_storage \
+              artifacts::matrix::tests::real_rows_match_arkworks \
+              artifacts::matrix::tests::random_symbolic_systems_match_arkworks \
+              artifacts::matrix::tests::shared_rows_and_coefficient_cache_boundary \
+              artifacts::matrix::tests::unused_nested_lc_changes_duplicate_handling \
+              artifacts::tests::approval_checks_both_dimensions_before_inlining \
+              artifacts::tests::generation_refuses_before_inlining_but_finalizes_at_the_limit \
+              artifacts::tests::synthesis_rejects_outlining_before_extraction \
+              artifacts::tests::preview_includes_outlined_witnesses_and_rows \
+              artifacts::tests::small_artifact_with_a_different_program_stops_before_extraction \
+              artifacts::tests::owner_registration_and_witness_independent_prefetch \
+              tests::e2e \
+              oversized_setup_reports_the_size_before_refusing_admission_and_generation
+            do
+              if [[ $(grep -Fxc "test $name ... ok" exact-tests.log) != 1 ]]; then
+                echo "Expected one passing result for $name" >&2
+                exit 1
+              fi
+            done
+          fi
       - name: Recompute the exact blinding vector independently
         if: matrix.group == 'routing'
         run: python3 scripts/tests/test_exact_blinding.py
@@ -234,7 +258,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p sparq-zk-exact --lib --features serde_json/preserve_order -- canonical_json_ profile_screen_precedes_setup --test-threads=2 | tee exact-json.log
+          SPARQ_EXPECT_ORDERED_JSON=1 cargo test --locked -p sparq-zk-exact --lib --features serde_json/preserve_order -- canonical_json_ profile_screen_precedes_setup --test-threads=2 | tee exact-json.log
           for name in \
             plan::release::canonical_json_blank_node_ties_use_sorted_object_keys \
             service::canonical_json_request_matches_the_default_profile \
@@ -243,7 +267,10 @@ jobs:
             tests::bags::canonical_json_numeric_variable_names_and_utf8 \
             tests::bags::canonical_json_construct_round_trip
           do
-            grep -Fxq "test $name ... ok" exact-json.log
+            if [[ $(grep -Fxc "test $name ... ok" exact-json.log) != 1 ]]; then
+              echo "Expected one passing result for $name" >&2
+              exit 1
+            fi
           done
 
   test-backing:

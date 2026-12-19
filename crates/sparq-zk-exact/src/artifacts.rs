@@ -122,21 +122,22 @@ impl Template {
 }
 
 fn synthesize(shape: Shape) -> crate::Result<ConstraintSystemRef<Fr>> {
+    synthesize_in(shape, ConstraintSystem::new_ref())
+}
+
+fn synthesize_in(
+    shape: Shape,
+    cs: ConstraintSystemRef<Fr>,
+) -> crate::Result<ConstraintSystemRef<Fr>> {
     // Assignment-only mode omits the rows needed to size the domain.
-    let cs = ConstraintSystem::new_ref();
     cs.set_mode(SynthesisMode::Setup);
     Relation::template(shape).generate_constraints(cs.clone())?;
     // The early dimension checks rely on ordinary inlining. Only the
     // synthetic tests of the finalization helpers install an outliner.
-    require_inline(&cs)?;
-    Ok(cs)
-}
-
-fn require_inline(cs: &ConstraintSystemRef<Fr>) -> crate::Result<()> {
     if cs.should_outline_instances() {
         return Err(Error::Plan);
     }
-    Ok(())
+    Ok(cs)
 }
 
 fn system_bytes(shape: &Shape, cs: &ConstraintSystemRef<Fr>) -> crate::Result<usize> {
@@ -1024,21 +1025,37 @@ mod tests {
         t
     }
 
-    fn outlined_system() -> ConstraintSystemRef<Fr> {
+    fn install_outliner(cs: &ConstraintSystemRef<Fr>) {
         use ark_relations::gr1cs::instance_outliner::{outline_r1cs, InstanceOutliner};
-        let (cs, _) = sizing_system(6);
         cs.set_instance_outliner(InstanceOutliner {
             pred_label: R1CS_PREDICATE_LABEL.into(),
             func: std::rc::Rc::new(outline_r1cs),
         });
         assert!(cs.should_outline_instances());
+    }
+
+    fn outlined_system() -> ConstraintSystemRef<Fr> {
+        let (cs, _) = sizing_system(6);
+        install_outliner(&cs);
         cs
+    }
+
+    #[test]
+    fn synthesis_rejects_outlining_before_extraction() {
+        let cs = ConstraintSystem::new_ref();
+        install_outliner(&cs);
+        let before = matrix::EXTRACTIONS.get();
+        assert_eq!(
+            synthesize_in(Shape::BASE, cs.clone()).err(),
+            Some(Error::Plan)
+        );
+        assert!(cs.num_constraints() > 0);
+        assert_eq!(matrix::EXTRACTIONS.get(), before);
     }
 
     #[test]
     fn preview_includes_outlined_witnesses_and_rows() {
         let cs = outlined_system();
-        assert_eq!(require_inline(&cs), Err(Error::Plan));
         let preview = preview_bytes(&Shape::BASE, &cs).unwrap();
         let t = extract(cs.clone());
         // Six constraints plus the two input rows exactly fill the smaller

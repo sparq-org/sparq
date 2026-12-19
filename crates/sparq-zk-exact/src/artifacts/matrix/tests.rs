@@ -50,6 +50,39 @@ fn unused_nested_lc_changes_duplicate_handling() {
 }
 
 #[test]
+fn compacted_rows_release_duplicate_storage() {
+    for width in [2, 3, 64, 4096] {
+        for uses in [1, 3] {
+            let cs = ConstraintSystem::new_ref();
+            cs.set_mode(SynthesisMode::Setup);
+            let y = cs.new_input_variable(|| Ok(Fr::ONE)).unwrap();
+            let x = cs.new_witness_variable(|| Ok(Fr::ONE)).unwrap();
+            let duplicate = cs.new_lc(|| Lc(vec![(Fr::ONE, x); width])).unwrap();
+            for _ in 0..uses {
+                cs.enforce_r1cs_constraint(|| lc!() + duplicate, Lc::zero, Lc::zero)
+                    .unwrap();
+            }
+            // Even a dead nested expression triggers global compaction.
+            let _ = cs.new_lc(|| lc!() + duplicate + y).unwrap();
+            let rows = matrices(&cs);
+            cs.finalize();
+            let reference = extract(cs);
+            assert_eq!(rows, reference.matrices);
+            assert_eq!(rows[0].len(), uses);
+            for (row, expected) in rows[0].iter().zip(&reference.matrices[0]) {
+                assert_eq!(row.len(), 1);
+                assert!(
+                    row.capacity() <= expected.capacity(),
+                    "width {width}, uses {uses}, retained {} slots, expected {}",
+                    row.capacity(),
+                    expected.capacity()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn shared_rows_and_coefficient_cache_boundary() {
     let cs = ConstraintSystem::new_ref();
     cs.set_mode(SynthesisMode::Setup);
