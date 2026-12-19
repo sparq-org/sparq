@@ -337,14 +337,16 @@ mod fact_set {
     }
 
     impl<'a> FactSet<&'a [Term; 3]> {
-        pub(super) fn assertions(rows: &'a [[Term; 3]]) -> (Self, bool) {
+        pub(super) fn unique_assertions(rows: &'a [[Term; 3]]) -> Option<(Self, bool)> {
             let mut unique = Self::default();
             let mut atomic = true;
             for row in rows {
-                unique.insert(row.into());
+                if !unique.insert(row.into()) {
+                    return None;
+                }
                 atomic = atomic && row.iter().all(super::is_atomic);
             }
-            (unique, atomic)
+            Some((unique, atomic))
         }
     }
 
@@ -1726,15 +1728,15 @@ fn materialize_n3<K: KeyMode>(
     mode: StepMode,
 ) -> Result<N3ProofRun, String> {
     let parsed = bounded::parse_n3(src, "", truncated)?;
-    // A top-level ID result with no rules needs no predicate indexes.
-    // Borrow its assertions until interning finishes. Replay even duplicates
-    // in source order, since growth can change the global scan and thus IDs.
+    // Borrow only distinct assertions. On a repeat, let the index consume the
+    // original sequence and drop duplicates before list expansion and interning.
     if parsed.rules.is_empty() && parsed.backward_rules.is_empty() {
-        let (unique, atomic) = FactSet::assertions(&parsed.facts);
-        // Even an empty document runs one closing round. Check the distinct
-        // fact count and deadline before writing anything to the dictionary.
-        bounded::ClosureRounds::forward(truncated).round(unique.len(), truncated)?;
-        return intern_rows::<K>(dict, unique.iter().copied(), || atomic, &[]);
+        if let Some((unique, atomic)) = FactSet::unique_assertions(&parsed.facts) {
+            // Even an empty document runs one closing round. Check the distinct
+            // fact count and deadline before writing anything to the dictionary.
+            bounded::ClosureRounds::forward(truncated).round(unique.len(), truncated)?;
+            return intern_rows::<K>(dict, unique.iter().copied(), || atomic, &[]);
+        }
     }
     let (facts, steps, _) =
         run_closure(parsed, None, None, truncated, mode, cycles, None)?.top_level();
@@ -12219,12 +12221,15 @@ mod tests {
 
     #[test]
     fn assertion_only_materialization_matches_indexed_scans_and_proofs() {
+        let literal = "x".repeat(4096);
         let mut docs = vec![
             String::new(),
             "@prefix : <urn:> . _:a :p :a, 7, \"é\"@fr . :a :q _:a .".into(),
             "@prefix : <urn:> . _:_l1 :p (:x (:y)), () . :a :q << :s :p (:z) >> .".into(),
             "@prefix : <urn:> . (:x) :p :q .".into(),
             "@prefix : <urn:> . :a (:p) :q .".into(),
+            "@prefix : <urn:> . :s :p (:x :y), (:x :y), (:z) .".into(),
+            format!(r#"@prefix : <urn:> . :s :p "{literal}", "{literal}" ."#),
         ];
         // Include duplicate insertions just as the set fills.
         for n in [3, 7, 14, 33, 2051] {
@@ -12232,6 +12237,7 @@ mod tests {
             for i in 0..n {
                 doc.push_str(&format!(" :s{i} :p :o ."));
             }
+            docs.push(doc.clone());
             doc.push_str(" :s0 :p :o .");
             docs.push(doc);
         }
@@ -12270,11 +12276,16 @@ mod tests {
             let hashes = FACT_HASHES.get();
             let allocations = FACT_ALLOCATIONS.get();
             let ids = reason_n3(&mut actual, &doc).unwrap();
-            assert_eq!(FACT_HASHES.get() - hashes, assertions);
+            let hashed = FACT_HASHES.get() - hashes;
             let (proof_ids, proof) = reason_n3_proof(&mut dict(), &doc).unwrap();
             let keyed = reason_n3_proof_run(&mut dict(), &doc).unwrap();
-            assert_eq!(INDEX_BUILDS.get(), before);
-            assert_eq!(FACT_ALLOCATIONS.get(), allocations);
+            if assertions == index.all.len() {
+                assert_eq!(INDEX_BUILDS.get(), before);
+                assert_eq!(FACT_ALLOCATIONS.get(), allocations);
+                assert_eq!(hashed, assertions);
+            } else {
+                assert_eq!(INDEX_BUILDS.get() - before, 3);
+            }
             assert_eq!(ids, full.closure);
             assert_eq!(proof_ids, ids);
             assert_eq!(keyed.closure, ids);
@@ -12288,7 +12299,7 @@ mod tests {
 
     #[test]
     fn assertion_only_materialization_checks_limits_and_declines_rules() {
-        let facts = "@prefix : <urn:> . :s :p :o, :o . :s :p :q .";
+        let facts = "@prefix : <urn:> . :s :p :o, :q .";
         let before = INDEX_BUILDS.get();
         for (max_rounds, max_facts, allowed) in [(0, 2, false), (1, 1, false), (1, 2, true)] {
             let limits = ClosureLimits {
@@ -12324,6 +12335,25 @@ mod tests {
             assert_eq!(reason_n3(&mut Dict::new(), &doc).unwrap().len(), count);
             assert!(INDEX_BUILDS.get() > before);
         }
+    }
+
+    #[test]
+    fn duplicate_assertions_decline_at_first_repeat_and_count_distinct_facts() {
+        let doc = "@prefix : <urn:> . :s :p :o, :o . :s :p :q .";
+        let parsed = parser::parse(doc).unwrap();
+        let hashes = FACT_HASHES.get();
+        assert!(FactSet::unique_assertions(&parsed.facts).is_none());
+        assert_eq!(FACT_HASHES.get() - hashes, 2);
+
+        let limits = ClosureLimits {
+            max_facts: 2,
+            ..ClosureLimits::default()
+        };
+        let before = INDEX_BUILDS.get();
+        let ids =
+            reason_n3_with_limits(&mut Dict::new(), doc, NegationCycles::Reject, limits).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(INDEX_BUILDS.get(), before + 1);
     }
 
     #[test]
