@@ -11,18 +11,17 @@
 //! One New Dynamic Programming Algorithm for the Generation of Optimal Bushy Join
 //! Trees without Cross Products"*, VLDB 2006). It enumerates every connected
 //! subgraph of the BGP join graph and, for each, its connected complements, filling
-//! a DP table `best[S]` with the minimum `Cout` and split for each pattern set `S`. It
-//! considers **bushy** trees and never introduces a cross product between two
-//! patterns that do not share a variable, so on shapes where greedy mis-orders it
-//! finds a provably `Cout`-optimal tree.
+//! a DP table `best[S]` with the minimum cost and split for each pattern set `S`.
+//! It considers **bushy** trees without cross products. Generic plans minimize
+//! the sum of intermediate cardinalities (`Cout`). Indexed plans can also
+//! charge for reading each leaf, since its parent can avoid a full scan.
 //!
 //! ## Execution
 //!
-//! For an unbudgeted SELECT projection over a plain BGP with one key at
-//! each split and no repeated slots, the executor can use ordered scans,
-//! index bind joins and optional semijoin filters. Other DP plans retain
-//! full leaf scans and generic natural joins. Both execute the same winning
-//! splits and preserve the solution multiset.
+//! For a plain SELECT projection with one key at each split and no repeated
+//! slots, indexed plans can use ordered scans, bind joins and optional semijoin
+//! filters, including under a deadline or cancellation flag. Working-set and
+//! evaluation-capacity limits keep the generic plan and its intermediate sizes.
 //!
 //! ## Bounded blow-up: greedy fallback above a budget
 //!
@@ -223,6 +222,8 @@ pub(crate) struct QueryGraph {
     neigh: Vec<u64>,
     /// Join variables (those in ≥2 patterns), for the cardinality model.
     vars: Vec<VarEntry>,
+    /// Scan rows per indexed lookup, or None to minimize Cout alone.
+    probe_cost: Option<usize>,
 }
 
 impl QueryGraph {
@@ -234,11 +235,15 @@ impl QueryGraph {
     ///
     /// `neigh` (pattern adjacency) is derived: two patterns are adjacent iff some
     /// variable appears in both.
-    pub(crate) fn build(est: Vec<f64>, var_pats: Vec<u64>, var_ndv: Vec<Vec<(usize, f64)>>) -> QueryGraph {
+    pub(crate) fn build(
+        est: Vec<f64>,
+        var_pats: Vec<u64>,
+        var_ndv: Vec<Vec<(usize, f64)>>,
+    ) -> QueryGraph {
         let n = est.len();
         let mut neigh = vec![0u64; n];
         let mut vars = Vec::new();
-        for (k, &pats) in var_pats.iter().enumerate() {
+        for (pats, ndv) in var_pats.into_iter().zip(var_ndv) {
             if pats.count_ones() >= 2 {
                 // Every pair of patterns sharing this variable is adjacent.
                 let mut m = pats;
@@ -247,10 +252,24 @@ impl QueryGraph {
                     m &= m - 1;
                     neigh[p] |= pats & !(1u64 << p);
                 }
-                vars.push(VarEntry { pats, ndv: var_ndv[k].clone() });
+                vars.push(VarEntry { pats, ndv });
             }
         }
-        QueryGraph { n, est, neigh, vars }
+        QueryGraph {
+            n,
+            est,
+            neigh,
+            vars,
+            probe_cost: None,
+        }
+    }
+
+    /// Reuse the same graph if the Cout tree allows indexed repricing.
+    pub(crate) fn price_probes(&mut self, cost: usize) {
+        self.probe_cost = Some(cost);
+        for v in &mut self.vars {
+            v.ndv.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        }
     }
 
     /// The union of the neighbours of every node in `s`, excluding `s` itself.
@@ -295,13 +314,12 @@ impl QueryGraph {
         seen == mask
     }
 
-    /// Estimated output cardinality of joining every pattern in the set `s`, under
-    /// the per-variable independence model shared with greedy GOO: the product of
-    /// the single-pattern estimates, divided — for each join variable present in
-    /// `occ ≥ 2` of the patterns — by its distinct-value estimate `occ-1` times
-    /// (each extra pattern that shares the variable is one equi-join, cutting the
-    /// product by the variable's selectivity). The distinct-value estimate is the
-    /// smallest (most selective) over the patterns in `s`.
+    /// Estimated output cardinality of joining every pattern in the set `s`.
+    /// When pricing probes, assume the smallest key domain is contained in the
+    /// others. The output is its size times each input's rows per key. Thus
+    /// two inputs divide by max(ndv), as in GOO, and a star divides by every
+    /// ndv except the smallest. Dividing repeatedly by the smallest instead
+    /// makes a selective key look like a cross product with each broad input.
     fn card(&self, s: u64) -> f64 {
         let mut c = 1.0f64;
         let mut m = s;
@@ -313,6 +331,14 @@ impl QueryGraph {
         for v in &self.vars {
             let occ = (v.pats & s).count_ones();
             if occ >= 2 {
+                if self.probe_cost.is_some() {
+                    // Sorted once when enabling probe costs. Skip the minimum in THIS subset.
+                    for &(_, d) in v.ndv.iter().filter(|(p, _)| s & (1 << p) != 0).skip(1) {
+                        c /= d.max(1.0);
+                    }
+                    continue;
+                }
+                // Preserve generic plan order (including slices and budgeted intermediates).
                 let mut ndv = f64::INFINITY;
                 for &(p, d) in &v.ndv {
                     if (s >> p) & 1 == 1 {
@@ -484,9 +510,25 @@ impl QueryGraph {
 /// is final by the time we process the parent in increasing union-size order.
 struct Entry {
     cost: f64,
+    /// Depends only on the subset, so compute it once across all splits.
+    card: f64,
     /// Left child mask, or zero for a singleton. The disjoint right child is
     /// the rest of the parent mask.
     left: u64,
+}
+
+impl Entry {
+    fn input_cost(&self, sibling: &Entry, probe_cost: Option<usize>) -> f64 {
+        if let Some(cost) = probe_cost.filter(|_| self.left == 0) {
+            // A subtree drives its sibling leaf. Between two leaves this
+            // always prices the smaller as a scan and the larger as the
+            // cheaper of a scan and probes. Execution can also skip gaps
+            // by merging compatible raw ranges directly.
+            self.card.min(sibling.card * cost as f64)
+        } else {
+            self.cost
+        }
+    }
 }
 
 /// Follow the winning splits once, keeping boxed trees out of the DP table.
@@ -501,7 +543,7 @@ fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
     ))
 }
 
-/// Runs the DPccp enumerator over `qg`, returning the minimum-`Cout` bushy join tree
+/// Runs the DPccp enumerator over `qg`, returning the minimum-cost bushy join tree
 /// spanning **all** patterns, or `None` — meaning "fall back to greedy GOO" — when:
 ///
 /// * there are fewer than **3** patterns or more than `MAX_PATTERNS` — for n=1 there is
@@ -547,17 +589,23 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
 
     let mut best: FxHashMap<u64, Entry> = FxHashMap::default();
     for v in 0..n {
-        best.insert(1u64 << v, Entry { cost: 0.0, left: 0 });
+        best.insert(1u64 << v, Entry { cost: 0.0, card: qg.est[v], left: 0 });
     }
     for (s1, s2) in pairs {
         let s = s1 | s2;
-        let (cost1, cost2) = match (best.get(&s1), best.get(&s2)) {
-            (Some(a), Some(b)) => (a.cost, b.cost),
+        let inputs = match (best.get(&s1), best.get(&s2)) {
+            (Some(a), Some(b)) => a.input_cost(b, qg.probe_cost) + b.input_cost(a, qg.probe_cost),
             _ => continue,
         };
-        let cost = cost1 + cost2 + qg.card(s);
-        if best.get(&s).is_none_or(|e| cost < e.cost) {
-            best.insert(s, Entry { cost, left: s1 });
+        let entry = best.entry(s).or_insert_with(|| Entry {
+            card: qg.card(s),
+            cost: f64::INFINITY,
+            left: s1,
+        });
+        let cost = inputs + entry.card;
+        if cost < entry.cost {
+            entry.cost = cost;
+            entry.left = s1;
         }
     }
     materialize_tree(&best, full)
@@ -638,6 +686,21 @@ mod tests {
                 (cl + cr + qg.card(s), s)
             }
         }
+    }
+
+    #[test]
+    fn indexed_cardinality_keeps_the_smallest_domain_in_each_subset() {
+        // Each input has two rows per key. Vary the location of the
+        // minimum and exclude the global minimum in one subset.
+        let mut g = QueryGraph::build(
+            vec![40.0, 4.0, 10.0],
+            vec![0b111],
+            vec![vec![(0, 20.0), (1, 2.0), (2, 5.0)]],
+        );
+        g.price_probes(8);
+        assert_eq!(g.card(0b011), 8.0);
+        assert_eq!(g.card(0b101), 20.0);
+        assert_eq!(g.card(0b111), 16.0);
     }
 
     #[test]
