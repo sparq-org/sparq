@@ -770,11 +770,16 @@ impl PredicateFacts {
     }
 }
 
+#[cfg(not(test))]
+type PredicateMap = FxHashMap<Term, PredicateFacts>;
+#[cfg(test)]
+type PredicateMap = HashMap<Term, PredicateFacts, tests::CountPredicateHashes>;
+
 /// Each predicate's rows are append-only, so positions remain valid across rounds.
 #[derive(Default)]
 struct FactIndex {
     all: FactSet,
-    p: FxHashMap<Term, PredicateFacts>,
+    p: PredicateMap,
 }
 
 fn is_atomic(t: &Term) -> bool {
@@ -2890,7 +2895,7 @@ impl<'a> Composition<'a> {
     /// Decline before emitting anything if either relation needs substitution.
     fn visit(
         &self,
-        predicates: &FxHashMap<Term, PredicateFacts>,
+        predicates: &PredicateMap,
         delta: Option<&RoundDelta>,
         mut emit: impl FnMut([&Term; 3], [&[Term; 3]; 2]),
     ) -> bool {
@@ -3256,11 +3261,10 @@ fn run_closure_in(
     impl TransState {
         /// Emit endpoints and the middle term in the original firing order,
         /// charging each adjacency before visiting any of its paths.
-        fn visit<'a>(
+        fn visit<'a, 'p>(
             &self,
             seeds: impl Iterator<Item = &'a SharedFact>,
-            pred: &PredicateFacts,
-            generator: impl Fn(&SharedFact) -> bool,
+            reverse_index: impl Fn(&SharedFact) -> Option<&'p PredicateFacts>,
             bw: &BwCtx<'_>,
             mut emit: impl FnMut([&Term; 3], &Term),
         ) {
@@ -3278,7 +3282,7 @@ fn run_closure_in(
                     }
                 }
                 // Backward: extend all paths ending at a new generator's start.
-                if generator(f) {
+                if let Some(pred) = reverse_index(f) {
                     let paths = pred.objects.matching(&pred.rows, &f.column(0));
                     if !bw.work.charge(paths.len(), &bw.truncated) {
                         break;
@@ -3471,10 +3475,10 @@ fn run_closure_in(
                 let mut queue = |g, prem| produced.push((SharedFact::new(g), ri, prem));
                 if let Some(&si) = trans_rules.get(&ri) {
                     let st = &trans_states[si];
-                    let Some(pred) = facts.p.get_mut(&st.pred) else {
-                        continue;
-                    };
                     if stream_transitive && !closing_check {
+                        let Some(pred) = facts.p.get_mut(&st.pred) else {
+                            continue;
+                        };
                         // Only the initial round has generators. Later rounds
                         // read the previous delta, disjoint from the set we grow.
                         let seeds = std::mem::take(&mut initial);
@@ -3482,8 +3486,7 @@ fn run_closure_in(
                         let mut probe = false;
                         st.visit(
                             seeds.iter().chain(delta.iter()),
-                            pred,
-                            |_| naive_round,
+                            |_| naive_round.then_some(&*pred),
                             &bw,
                             |row, _| {
                                 if let Some(fact) =
@@ -3514,17 +3517,23 @@ fn run_closure_in(
                     } else {
                         (delta.single.as_ref().map(HashedFact::row), &delta.many)
                     };
-                    let generator = |f: &SharedFact| {
-                        if track_generators || closing_check {
+                    // Only a matching generator needs the reverse index. Other
+                    // rules can drive many rounds without touching this predicate.
+                    let reverse_index = |f: &SharedFact| {
+                        let generator = if track_generators || closing_check {
                             st.gen_set.contains(f)
                         } else {
                             naive_round
+                        };
+                        if generator {
+                            facts.p.get(&st.pred)
+                        } else {
+                            None
                         }
                     };
                     st.visit(
                         single.into_iter().chain(rows.iter()),
-                        pred,
-                        generator,
+                        reverse_index,
                         &bw,
                         |row, mid| {
                             let g = own_projection(row);
@@ -12621,6 +12630,44 @@ mod tests {
         assert_eq!(STREAM_PROBES.get(), before);
     }
 
+    // Count actual predicate index probes, including misses, with the same hasher.
+    #[derive(Default)]
+    pub(super) struct CountPredicateHashes;
+
+    impl std::hash::BuildHasher for CountPredicateHashes {
+        type Hasher = rustc_hash::FxHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            PREDICATE_HASHES.set(PREDICATE_HASHES.get() + 1);
+            Self::Hasher::default()
+        }
+    }
+
+    #[test]
+    fn queued_transitivity_skips_unrelated_predicates() {
+        let run = |src: &str| {
+            let before = PREDICATE_HASHES.get();
+            let closure = reason_n3_terms(src, None).unwrap();
+            (closure, PREDICATE_HASHES.get() - before)
+        };
+        let facts = "@prefix : <urn:> . :root :reaches :a .
+                     :a :next :b . :b :next :c . :c :next :d .";
+        let rule = "{ ?x :p ?y . ?y :p ?z } => { ?x :p ?z } .";
+        // Streaming can stop immediately when the predicate is absent.
+        let idle = reason_n3(&mut Dict::new(), &format!("{facts} {rule}")).unwrap();
+        assert_eq!(idle.len(), 4);
+
+        // In a mixed program the other rule keeps producing unrelated deltas.
+        let src = format!("{facts} {{ ?s :reaches ?x . ?x :next ?y }} => {{ ?s :reaches ?y }} .");
+        let (expected, hashes) = run(&src);
+        assert_eq!(expected.derived.len(), 3);
+        assert!(hashes > 0);
+        let (actual, mixed_hashes) = run(&format!("{src} {rule}"));
+        assert_eq!(actual.facts, expected.facts);
+        assert_eq!(actual.derived, expected.derived);
+        assert_eq!(mixed_hashes, hashes);
+    }
+
     #[test]
     fn transitive_deltas_do_not_extend_the_seed_object_index() {
         let run = |src: &str| {
@@ -12954,6 +13001,7 @@ mod tests {
         pub(super) static DEFERRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static OBJECT_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static GENERATOR_MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PREDICATE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PREDICATE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PREDICATE_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
