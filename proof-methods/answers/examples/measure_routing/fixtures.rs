@@ -109,7 +109,7 @@ impl Authority {
     pub fn keys_for(&self, method: Method, profile: sparq_zkrdf::Profile) -> Vec<IssuerKey> {
         let key = match profile {
             sparq_zkrdf::Profile::Ask => Key::Bbs,
-            sparq_zkrdf::Profile::AskV2 => Key::BbsAskV2,
+            sparq_zkrdf::Profile::AskV3 => Key::BbsAskV3,
             sparq_zkrdf::Profile::Matches => Key::BbsMatches,
         };
         let (verification_method, key) = match method {

@@ -6,7 +6,7 @@ use sparq_zkrdf::{Answer as NativeAnswer, Error, Presentation, Profile, QueryReq
 pub struct ZkRdf;
 
 /// Single-witness ASK with fixed-width presentation framing.
-pub struct ZkRdfAskV2;
+pub struct ZkRdfAskV3;
 
 /// Individually authenticated matches under a separate method and result kind.
 pub struct ZkRdfMatches;
@@ -45,8 +45,8 @@ trait MaskedMethod {
 impl MaskedMethod for ZkRdf {
     const PROFILE: Profile = Profile::Ask;
 }
-impl MaskedMethod for ZkRdfAskV2 {
-    const PROFILE: Profile = Profile::AskV2;
+impl MaskedMethod for ZkRdfAskV3 {
+    const PROFILE: Profile = Profile::AskV3;
 }
 impl MaskedMethod for ZkRdfMatches {
     const PROFILE: Profile = Profile::Matches;
@@ -89,8 +89,8 @@ fn refusal(error: Error) -> Rejection {
 pub(super) fn admit(method: &Declaration, query: &str) -> Outcome<()> {
     let profile = if method == &ZkRdf.declaration() {
         Profile::Ask
-    } else if method == &ZkRdfAskV2.declaration() {
-        Profile::AskV2
+    } else if method == &ZkRdfAskV3.declaration() {
+        Profile::AskV3
     } else if method == &ZkRdfMatches.declaration() {
         Profile::Matches
     } else {
@@ -106,7 +106,7 @@ fn inner(profile: Profile, req: &Request, digest: Digest) -> QueryRequest {
         .iter()
         .filter_map(|k| match (profile, &k.key) {
             (Profile::Ask, Key::Bbs(pk))
-            | (Profile::AskV2, Key::BbsAskV2(pk))
+            | (Profile::AskV3, Key::BbsAskV3(pk))
             | (Profile::Matches, Key::BbsMatches(pk)) => Some((
                 &k.verification_method,
                 sparq_zkrdf::IssuerKey {

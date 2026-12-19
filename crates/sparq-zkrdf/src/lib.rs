@@ -89,8 +89,8 @@ pub fn iri() -> &'static str {
 }
 
 /// Positive ASK with one witness and a distinct credential suite.
-pub fn ask_v2_iri() -> &'static str {
-    "urn:sparq:vcq:method:zkrdf:v2"
+pub fn ask_v3_iri() -> &'static str {
+    "urn:sparq:vcq:method:zkrdf:v3"
 }
 
 /// Separate research method for individually authenticated SELECT and CONSTRUCT matches.
@@ -104,7 +104,7 @@ pub enum Profile {
     /// The original compact ASK protocol, including all matching witnesses.
     Ask,
     /// A single positive witness, with fixed-width framing.
-    AskV2,
+    AskV3,
     Matches,
 }
 
@@ -116,8 +116,8 @@ impl Profile {
     pub fn declaration(self) -> Declaration {
         match self {
             Self::Ask => declaration(),
-            Self::AskV2 => Declaration {
-                method: ask_v2_iri(),
+            Self::AskV3 => Declaration {
+                method: ask_v3_iri(),
                 cryptosuite: "zkrdf-bbs-sha256-v2",
                 ..declaration()
             },
@@ -157,7 +157,7 @@ pub fn declaration() -> Declaration {
 impl Declaration {
     fn permits(&self, ask: bool) -> bool {
         let expected = match (ask, self.method) {
-            (true, name) if name == ask_v2_iri() => Profile::AskV2,
+            (true, name) if name == ask_v3_iri() => Profile::AskV3,
             (true, _) => Profile::Ask,
             (false, _) => Profile::Matches,
         }
@@ -463,7 +463,7 @@ fn challenge(
         &commitments,
         match profile {
             Profile::Ask => b"SPARQ_ZKRDF_COMPOSITE_V1_",
-            Profile::AskV2 => b"SPARQ_ZKRDF_COMPOSITE_V2_",
+            Profile::AskV3 => b"SPARQ_ZKRDF_COMPOSITE_V2_",
             Profile::Matches => b"SPARQ_ZKRDF_MATCHES_ORDERED_V1_",
         },
     ))
@@ -1553,7 +1553,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
         Profile::Ask => serde_json::to_vec(p)
             .map_err(|_| Error::InvalidProof)?
             .len(),
-        Profile::AskV2 | Profile::Matches => encode_presentation(p)
+        Profile::AskV3 | Profile::Matches => encode_presentation(p)
             .map_err(|_| Error::InvalidProof)?
             .len(),
     };

@@ -32,9 +32,11 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
   every matching witness, uses the first owner of each fact and reveals
   public terms everywhere. Incomparable operands abort evaluation. Compact
   JSON lengths vary. This profile permits a zero result limit.
-- `Profile::AskV2` uses `ask_v2_iri()` and `zkrdf-bbs-sha256-v2`. Issue with
-  `Profile::AskV2.issue`. It skips unsupported operands, proves one witness,
+- `Profile::AskV3` uses `ask_v3_iri()` and `zkrdf-bbs-sha256-v2`. Issue with
+  `Profile::AskV3.issue`. It skips unsupported operands, proves one witness,
   requires a positive result limit and refuses directional query literals.
+  The specification reserves `urn:sparq:vcq:method:zkrdf:v2` for a different
+  successor that binds listed issuer keys; this crate does not implement it.
 - `Profile::Matches` uses `matches_iri()` and its own declaration for nonempty
   SELECT and CONSTRUCT. Its suite is `zkrdf-matches-bbs-sha256-ordered-v1`.
   `ResultKind::AuthenticatedMatches` authenticates individual matches.
@@ -50,7 +52,7 @@ Fill LIMIT in lexical N-Triples order over all projected terms, including
 all named CONSTRUCT variables. `max_result_size` bounds SELECT rows after
 modifiers or unique graph triples. It also bounds pairwise witness checks.
 
-ASK v2 and matches group eligible providers by used facts. Strict retries
+ASK v3 and matches group eligible providers by used facts. Strict retries
 include potential inputs to rejected rows. Try up to `MAX_SELECTIONS`
 issuer choices. Original ASK refuses excess choices up front. Prefer the
 wallet answer, then issuer and document hash order. Try larger covers as
@@ -90,7 +92,7 @@ share a Fiat–Shamir challenge. Each placeholder shares a response across its
 signed occurrences and weighted bit commitments. Trust rests on issuance,
 BBS, discrete logs and the composite proof construction. No trusted setup.
 Views reveal issuer indices, graph sizes, visible terms, equality and bounds.
-Original ASK reveals lexical rank. Matches and ASK v2 use derived suite keys
+Original ASK reveals lexical rank. Matches and ASK v3 use derived suite keys
 for HMAC-SHA-256 order. Verifiers cannot check it. Positions can link views.
 Issuance order is fixed per issuer and suite, so known lines constrain
 which hidden lines can precede a disclosed line.
