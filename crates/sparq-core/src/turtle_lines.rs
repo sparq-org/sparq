@@ -37,10 +37,27 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
     // Count in fixed byte blocks. Only revisit blocks containing a cut,
     // retaining one count per block instead of a range per statement.
     const BLOCK: usize = 64 * 1024;
-    let counts: Vec<_> = body
+    let counts = body
         .par_chunks(BLOCK)
-        .map(|block| memchr::memchr_iter(b'\n', block).count())
-        .collect();
+        .enumerate()
+        .map(|(i, block)| {
+            let mut count = 0;
+            for lf in memchr::memchr_iter(b'\n', block) {
+                count += 1;
+                // A blank or comment-only line invalidates the count. Look
+                // across block boundaries before any group builds a dictionary.
+                let next = &body[i * BLOCK + lf + 1..];
+                if next.is_empty() {
+                    break; // A final LF just terminates the preceding line.
+                }
+                let first = next.iter().find(|&&b| !matches!(b, b' ' | b'\t' | b'\r'));
+                if matches!(first, None | Some(b'\n' | b'#')) {
+                    return None;
+                }
+            }
+            Some(count)
+        })
+        .collect::<Option<Vec<_>>>()?;
     let lines = counts.iter().sum::<usize>() + usize::from(!body.ends_with(b"\n"));
     let per = turtle_group_size(lines, target)?;
     let mut cuts = vec![0];
@@ -325,6 +342,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn late_blank_or_comment_lines_do_not_reparse_earlier_groups() {
+        // Keep the thread-local split counter on one worker while forcing
+        // multiple groups. The language tag sends each group to the full parser.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            // The LF before the tail is the last byte of a count block.
+            let rows = "<urn:s> <urn:p> \"language\"@en .\n".repeat(2048);
+            for tail in [
+                "\n",
+                " \t\r\n",
+                " \t",
+                "# note\n<urn:t> a <urn:o> .",
+                "\t # note",
+            ] {
+                let doc = format!("{rows}{tail}");
+                let mut serial = Dict::new();
+                IRI_SPLITS.set(0);
+                let expected = parse_turtle_chunk(doc.as_bytes(), &mut serial).unwrap();
+                let once = IRI_SPLITS.replace(0);
+                assert!(once > 0);
+                TURTLE_SCANS.set(0);
+                let (dict, actual) = parse_turtle_chunked(doc.as_bytes(), 8).unwrap();
+                assert_eq!(TURTLE_SCANS.get(), 1, "{tail:?}");
+                assert_eq!(IRI_SPLITS.get(), once, "{tail:?}");
+                assert_eq!(actual, expected, "{tail:?}");
+                assert_same_terms(&dict, &serial);
+            }
+        });
     }
 
     #[test]
