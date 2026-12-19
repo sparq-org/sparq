@@ -1298,9 +1298,11 @@ SPARQL Update `USING` identity behavior.
   scan keeps `Cout` and the generic executor unless the smallest key-only
   range has at least one other parallel-sized leaf to probe and probing
   each such leaf costs less than scanning it.
-  If the original tree can merge ordered ranges directly, only a
-  parallel-sized star on raw indexes with fixed predicates can replace
-  that plan. The smallest key-only range starts the join. At most one
+  If the original tree can merge ordered ranges directly, the planner
+  considers a probe plan only for a parallel-sized star on raw indexes
+  with fixed predicates and at most nine patterns. Wider ordered stars
+  keep `Cout` to avoid a second exponential search.
+  The smallest key-only range starts the probe plan. At most one
   other arm can join it before lookups begin, so the planner skips a
   second enumeration if two or more other arms are cheaper or equally
   cheap to scan. It also skips repricing when the standalone scans

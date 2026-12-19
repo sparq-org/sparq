@@ -1915,6 +1915,14 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     // the last column must preserve the duplicate for :s0.
     check(":small ?x ; :class ?c ; :seed :yes", 13, (2, 0), 1, 12);
     check(":small ?x ; :class ?c ; :seed :miss", 0, (2, 0), 1, 0);
+    // Cout pairs :medium with :seed. A second search would discard that
+    // intersection, then fall back to the very same tree.
+    let wide = ":label ?x ; :medium :yes ; :class ?c ; :left ?l ; :right ?r ;
+                :active ?a ; :member ?m ; :far ?f";
+    for (extra, joins, merges) in [("", 9, 4), (":one ?o ; :left ?u ;", 11, 5)] {
+        let body = format!("{wide} ; {extra} :seed :yes ; :label ?v");
+        check(&body, 2, (0, joins), merges, 0);
+    }
     // A payload merge can skip whole clusters even when the ranges
     // overlap. Keep both merges for sparse and dense intersections.
     for (body, rows) in [
@@ -1930,13 +1938,11 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     }
     // The original tree has a standalone scan and an independent
     // payload intersection. Expand the multivalued arm last.
-    check(
-        ":left ?x ; :seed :yes ; :label ?y ; :class ?c ; :right ?z",
-        13,
-        (4, 0),
-        0,
-        48,
-    );
+    let star = ":left ?x ; :seed :yes ; :label ?y ; :class ?c ; :right ?z";
+    check(star, 13, (4, 0), 0, 48);
+    // Probes still win at the width limit. Only :s0 survives :far.
+    let boundary = format!("{star} ; :member ?m ; :active ?a ; :medium ?u ; :far ?f");
+    check(&boundary, 2, (8, 0), 0, 19);
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]

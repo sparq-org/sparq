@@ -567,12 +567,16 @@ pub(super) fn plan_bgp_dp(
     let parallel_chain = !star && parallel_scan;
     if let Some((cost, seed)) = pricing {
         let ordered = preserve_cout(graph, prepared, &tree, false, cost);
-        // Only one arm can join the seed before the probes begin.
+        // A star forms a clique. Bound the exponential second search even
+        // when the scans look expensive enough to justify probing.
+        const MAX_REPRICED_ORDERED_STAR_PATTERNS: usize = 9;
         if ordered
-            && (!parallel_scan
+            && (n > MAX_REPRICED_ORDERED_STAR_PATTERNS
+                || !parallel_scan
                 || graph.store().is_compressed()
                 || graph.store().has_overlay()
                 || prepared.iter().any(|p| p.id_pat[1].is_none())
+                // Only one arm can join the seed before the probes begin.
                 || prepared
                     .iter()
                     .enumerate()
