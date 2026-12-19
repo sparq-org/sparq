@@ -112,7 +112,7 @@ impl Limits {
         }
         if let Some(cancel) = self.cancel {
             #[cfg(test)]
-            let pulse = WORKER_PULSE.take();
+            let pulse = worker_pulse();
             #[cfg(test)]
             if let Some(flag) = &pulse {
                 flag.store(true, Ordering::Relaxed);
@@ -496,7 +496,18 @@ pub(super) fn failed_worker_rows<T>(cause: BudgetExceeded) -> Vec<T> {
 // A single-thread Rayon pool keeps the trigger local to each test.
 #[cfg(test)]
 thread_local! {
-    static WORKER_PULSE: Cell<Option<std::sync::Arc<AtomicBool>>> = const { Cell::new(None) };
+    static WORKER_PULSE: Cell<Option<(usize, std::sync::Arc<AtomicBool>)>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn worker_pulse() -> Option<std::sync::Arc<AtomicBool>> {
+    let (skip, flag) = WORKER_PULSE.take()?;
+    if skip == 0 {
+        Some(flag)
+    } else {
+        WORKER_PULSE.set(Some((skip - 1, flag)));
+        None
+    }
 }
 
 #[cfg(all(test, feature = "parallel"))]
@@ -505,30 +516,31 @@ mod worker_cancel_tests {
     use crate::exec::{hash_join, Bindings, Row, Variable, PAR_THRESHOLD};
     use std::sync::Arc;
 
-    fn pulse(run: impl FnOnce(&QueryBudget) + Send) {
+    fn pulse(after: usize, run: impl FnOnce(&mut QueryBudget) + Send) {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .unwrap();
         pool.install(|| {
             let flag = Arc::new(AtomicBool::new(false));
-            WORKER_PULSE.set(Some(flag.clone()));
-            run(&QueryBudget::cancelled_by(flag.clone()));
+            WORKER_PULSE.set(Some((after, flag.clone())));
+            run(&mut QueryBudget::cancelled_by(flag.clone()));
             assert!(WORKER_PULSE.take().is_none(), "no worker polled");
             assert!(!flag.load(Ordering::Relaxed));
             assert_eq!(failure(), None);
         });
     }
 
+    fn rows(n: usize) -> Bindings {
+        Bindings::unsorted(
+            vec![Variable::new("x").unwrap()],
+            vec![Row::from_slice(&[1]); n],
+        )
+    }
+
     #[test]
     fn hash_probe_preserves_worker_cancellation() {
-        pulse(|budget| {
-            let rows = |n| {
-                Bindings::unsorted(
-                    vec![Variable::new("x").unwrap()],
-                    vec![Row::from_slice(&[1]); n],
-                )
-            };
+        pulse(0, |budget| {
             with_budget(budget, || {
                 let joined = hash_join(rows(1), rows(PAR_THRESHOLD));
                 assert_eq!(
@@ -546,6 +558,31 @@ mod worker_cancel_tests {
     }
 
     #[test]
+    fn hash_probe_checks_all_emitted_rows_before_a_later_interrupt() {
+        use BudgetExceeded::{Bytes, Cancelled, Rows};
+
+        // One worker splits this probe in two. Each match emits one row.
+        // Capped folds stop polling the flag, so the next poll is in fold two.
+        let half = PAR_THRESHOLD / 2;
+        for (max_rows, cells, after, want) in [
+            (64, PAR_THRESHOLD, 65, Rows),
+            (PAR_THRESHOLD, 64, 65, Bytes),
+            (half + 1, half, half + 2, Rows),
+            (half + 2, half + 2, half + 2, Cancelled),
+        ] {
+            pulse(after, |budget| {
+                budget.max_rows = Some(max_rows);
+                budget.max_bytes = Some(cells * BYTES_PER_ID);
+                with_budget(budget, || {
+                    let joined = hash_join(rows(1), rows(PAR_THRESHOLD));
+                    assert_eq!(failure(), Some(QueryFailure::Budget(want)));
+                    assert!(joined.rows.is_empty());
+                });
+            });
+        }
+    }
+
+    #[test]
     fn json_preserves_worker_cancellation() {
         use std::fmt::Write;
         let mut data = String::new();
@@ -557,7 +594,7 @@ mod worker_cancel_tests {
             "SELECT ?x WHERE { <urn:s> <urn:p> ?x }",
             "SELECT ?x WHERE { <urn:s> <urn:p> ?x } ORDER BY ?x",
         ] {
-            pulse(|budget| {
+            pulse(0, |budget| {
                 assert_eq!(
                     crate::query_json_with_budget(&g, q, budget)
                         .err()

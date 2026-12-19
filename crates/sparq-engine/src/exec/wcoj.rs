@@ -719,8 +719,11 @@ pub(super) fn hash_join_with_parallelism(
         use rayon::prelude::*;
         let rows =
             try_indexed_probe(&build.rows, &probe.rows, &keys, &tables).unwrap_or_else(|| {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
                 // Workers cannot see the installing thread's budget.
                 let limits = budget::snapshot();
+                let produced = AtomicUsize::new(0);
                 probe
                     .rows
                     .par_iter()
@@ -730,7 +733,7 @@ pub(super) fn hash_join_with_parallelism(
                         use crate::BudgetExceeded::{Bytes, Rows};
                         match limits.worker_check(acc.len()) {
                             Err(Rows | Bytes) => return Ok(acc),
-                            Err(interrupt) => return Err(interrupt),
+                            Err(interrupt) => return Err((interrupt, acc.len())),
                             Ok(()) => {}
                         }
                         sjoin::probe_emit(
@@ -743,11 +746,24 @@ pub(super) fn hash_join_with_parallelism(
                         );
                         Ok(acc)
                     })
+                    // try_reduce discards other folds on interruption. Count
+                    // each capped fold once, including the interrupted prefix.
+                    .inspect(|fold| {
+                        if limits.working_set_limited() {
+                            let len = fold.as_ref().map_or_else(|&(_, n)| n, Vec::len);
+                            produced.fetch_add(len, Ordering::Relaxed);
+                        }
+                    })
                     .try_reduce(Vec::new, |mut a, mut b| {
                         a.append(&mut b);
                         Ok(a)
                     })
-                    .unwrap_or_else(budget::failed_worker_rows)
+                    .unwrap_or_else(|(interrupt, _)| {
+                        if limits.working_set_limited() {
+                            budget::exhausted(produced.into_inner());
+                        }
+                        budget::failed_worker_rows(interrupt)
+                    })
             });
         let _ = budget::exhausted(rows.len()); // sticky gate on the combined size
         return Bindings::unsorted(out_vars, rows);
