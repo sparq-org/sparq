@@ -763,6 +763,96 @@ fn filtered_object_runs_decline_compression_and_pending_updates() {
 }
 
 #[test]
+fn subject_probes_reuse_only_key_ordered_ranges() {
+    let ttl = format!("{TTL} ex:n1 ex:name 'A' . ex:n3 ex:name 'B' .");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let mut updated = g.fork();
+    updated
+        .insert_triple(
+            NamedNode::new("http://ex/n3").unwrap(),
+            NamedNode::new("http://ex/age").unwrap(),
+            Literal::from(20),
+        )
+        .unwrap();
+
+    for (g, raw) in [
+        (g.fork(), true),
+        (updated, false),
+        (g.into_compressed(), false),
+    ] {
+        let key = Variable::new("person").unwrap();
+        let [a, b, c] = ["n1", "n2", "n3"].map(|s| id(&g, &format!("http://ex/{s}")));
+        // The first key misses, even on the overlay. Equal keys carry
+        // different payloads, and b fans out when age is free.
+        let driver = || {
+            let rows = [b, c, NO_ID, b, a, Id::MAX]
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| Row::from_slice(&[i as Id, k]))
+                .collect();
+            Bindings::unsorted(vec![Variable::new("payload").unwrap(), key.clone()], rows)
+        };
+        // The server can push an exact predicate filter into an otherwise
+        // open lookup. The predicate remains a projected variable.
+        #[cfg(feature = "algebra-rewrite")]
+        for predicate in [id(&g, "http://ex/age"), id(&g, "http://ex/name"), NO_ID] {
+            let vars = ["person", "p", "o"].map(|name| Some(Variable::new(name).unwrap()));
+            let join = |filter| bind_join(&g, driver(), &[None; 3], &vars, 1, 0, filter).unwrap();
+            let mut expected = join(None);
+            expected.rows.retain(|row| row[2] == predicate);
+            take_observed();
+            let actual = join(Some((1, ScanCmp::Predicate(predicate))));
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.rows, expected.rows);
+            let scans = if !raw {
+                vec![Perm::Spo; 5]
+            } else if g.store().has_perm(Perm::Pso) {
+                vec![Perm::Spo, Perm::Pso]
+            } else {
+                vec![Perm::Spo; 2]
+            };
+            assert_eq!(OBSERVED.take().1, scans);
+        }
+        let twenty = g.id_of(&Literal::from(20).into()).unwrap();
+        for (age, perm) in [(None, Perm::Pso), (Some(twenty), Perm::Pos)] {
+            let pat = [None, Some(id(&g, "http://ex/age")), age];
+            let vars = [
+                Some(key.clone()),
+                None,
+                age.is_none().then(|| Variable::new("age").unwrap()),
+            ];
+            let expected = bind_join(&g, driver(), &pat, &vars, 1, 0, None).unwrap();
+            let trial = |limit| {
+                bind_join_bounded::<true>(
+                    (&g, g.store()),
+                    driver(),
+                    &pat,
+                    &vars,
+                    (1, 0),
+                    None,
+                    limit,
+                )
+                .unwrap()
+            };
+            take_observed();
+            let actual = trial(expected.rows.len()).unwrap();
+            // Compact indexes lack PSO. POS can group subjects only
+            // when the object is fixed as well.
+            let scans = if raw && g.store().has_perm(perm) {
+                vec![Perm::Spo, perm]
+            } else {
+                vec![Perm::Spo; 5]
+            };
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(OBSERVED.take().1, scans);
+            assert!(trial(expected.rows.len() - 1).is_none());
+        }
+    }
+}
+
+#[test]
 fn randomized_sparse_runs_match_full_scan_for_every_key_and_prefix() {
     let g = query_graph();
     let triples: Vec<_> = g.iter_ids().collect();
@@ -1387,6 +1477,12 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
     // single run larger than the whole speculative allowance.
     for i in 0..60_000 {
         writeln!(ttl, ":hot :edge :i{i} . :s{i} :edge :j{i} .").unwrap();
+        if i < 2_400 {
+            writeln!(ttl, ":s{i} :group :small .").unwrap();
+        }
+        if i < 10_000 {
+            writeln!(ttl, ":s{i} :group :large . :j{i} :label {i}, {} .", i + 1).unwrap();
+        }
         if i < 256 {
             writeln!(ttl, ":j{i} :name {i} ; :tag {i} .").unwrap();
         }
@@ -1396,6 +1492,19 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
     let capped = crate::QueryBudget {
         max_rows: Some(1 << 20),
         ..live.clone()
+    };
+    let check = |body: &str, rows, used| {
+        let q = format!("PREFIX : <urn:> SELECT ?n ?s ?absent WHERE {{ {body} }}");
+        SPARSE_USED.take();
+        let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+        assert!(!SPARSE_USED.take());
+        assert_eq!(expected.rows.len(), rows, "{body}");
+        take_observed();
+        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(query_bag(actual), query_bag(expected), "{body}");
+        assert_eq!(SPARSE_USED.take(), used, "{body}");
+        take_observed().1 > 0
     };
     for (body, rows, used) in [
         (
@@ -1416,18 +1525,17 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         ("?s :active true ; :edge ?i . ?i :name ?n ; :tag 0", 0, true),
         ("?s :active false ; :edge ?i . ?i :name ?n", 2, false),
     ] {
-        let q = format!("PREFIX : <urn:> SELECT ?n ?s ?absent WHERE {{ {body} }}");
-        SPARSE_USED.take();
-        let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
-        assert!(!SPARSE_USED.take());
-        assert_eq!(expected.rows.len(), rows, "{body}");
-        take_observed();
-        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
-        assert_eq!(actual.vars, expected.vars);
-        assert_eq!(query_bag(actual), query_bag(expected), "{body}");
-        assert_eq!(SPARSE_USED.take(), used, "{body}");
-        assert!(take_observed().1 > 0, "must attempt the probes for {body}");
+        assert!(check(body, rows, used), "must attempt the probes for {body}");
     }
+
+    // The smaller group pays for a trial only if the subject probes
+    // can share a range. Even ordered probes cannot justify the larger one.
+    let ordered = g.store().has_perm(Perm::Pso);
+    assert_eq!(
+        check("?s :group :small ; :edge ?i . ?i :label ?n", 4_800, ordered),
+        ordered
+    );
+    assert!(!check("?s :group :large ; :edge ?i . ?i :label ?n", 20_000, false));
 }
 
 #[cfg(all(

@@ -19,16 +19,18 @@ pub(crate) struct Prepared {
 /// Index lookup cost in scan rows for greedy plans and unlimited DP joins.
 const BIND_PROBE_COST: usize = 8;
 
-/// Interruptible joins budget for both range boundaries per driver row.
-/// Unlimited joins keep the fixed crossover even when updates are pending
-/// or multiple keys can share an ordered range.
+/// Independent probes search both boundaries across the full index.
+/// Ordered keys share a forward cursor. Price its exponential search and
+/// binary refinement at the average gap, conservatively using the whole
+/// store as the span. Repeated keys can only reduce the number of seeks.
 #[cfg(feature = "dp-planner")]
-fn bind_probe_cost(graph: &Graph) -> usize {
+fn bind_probe_cost(graph: &Graph, ordered_keys: usize) -> usize {
     if !budget::active() {
         return BIND_PROBE_COST;
     }
     let store = graph.store();
-    let depth = (usize::BITS - store.len().leading_zeros()) as usize;
+    let span = store.len().div_ceil(ordered_keys.max(1));
+    let depth = (usize::BITS - span.leading_zeros()) as usize;
     let floor = if store.is_compressed() {
         sparq_core::compress::BLOCK / 2 // a seek also decodes a block
     } else {
@@ -557,7 +559,7 @@ pub(super) fn plan_bgp_dp(
             == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let mut probe_cost = single_key.then(|| bind_probe_cost(graph));
+    let mut probe_cost = single_key.then(|| bind_probe_cost(graph, 1));
     let mut pricing = None;
     let star = var_pats.iter().any(|m| m.count_ones() as usize == n);
     let interruptible = single_key && budget::active();
@@ -630,7 +632,10 @@ pub(super) fn plan_bgp_dp(
     #[cfg(feature = "parallel")]
     if parallel_chain && probe_cost.is_none() && !graph.store().is_compressed() {
         let seed = prepared[goo_seed(prepared)].est;
-        let cost = bind_probe_cost(graph);
+        // With fixed predicates a full index groups either possible key
+        // after the constants. Compact stores can lack subject order.
+        let ordered = graph.store().has_perm(sparq_core::store::Perm::Pso);
+        let cost = bind_probe_cost(graph, if ordered { seed } else { 1 });
         if prepared.iter().all(|p| p.id_pat[1].is_some())
             && prepared.iter().any(|p| p.saves_parallel_scan(seed, cost))
         {
@@ -718,7 +723,7 @@ fn try_root_leaf(
     }
     // Reconsider the leaf's access only when the actual intersection
     // is more selective than any input the planner could start from.
-    if n < prepared[goo_seed(prepared)].est && p.saves_parallel_scan(n, bind_probe_cost(graph)) {
+    if n < prepared[goo_seed(prepared)].est && p.saves_parallel_scan(n, bind_probe_cost(graph, 1)) {
         return probe_leaf(graph, p, driver, PAR_THRESHOLD - n);
     }
     let other = eval_join_tree(graph, prepared, leaf, &[], None);
