@@ -226,3 +226,94 @@ fn persistent_view_write_failure_disables_grants_even_when_cleanup_is_refused() 
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cached_views_wait_for_completion_or_reopen() {
+    let (dir, mut store) = pod("pending");
+    let session = Session {
+        agent: Some(ALICE),
+        ..Session::default()
+    };
+    assert!(!store.accessible_set(&session, Mode::Read).is_empty());
+    store
+        .graph_unchecked_mut()
+        .commit_txn_ops(&[sparq_core::TxnOp::Drop(named("https://pod.ex/note.acl"))])
+        .unwrap();
+    for failed in [false, true] {
+        if failed {
+            store.graph_unchecked_mut().poison_txn();
+        }
+        assert!(store.accessible(&session, Mode::Read).is_empty());
+        assert!(store.auth().accessible(&session, Mode::Read).is_empty());
+        assert!(!store.decide(&session, DOC, Mode::Read).allow);
+        assert!(!store.decide_batch(&session, &[(DOC, Mode::Read)])[0].allow);
+        assert!(store.resolve_acl(DOC).is_none());
+        assert!(!store.may_install_grants());
+        assert!(store.materialize_wac().is_err());
+        assert!(store.update_as(&session, "INSERT DATA {}").is_err());
+    }
+    let store = PodStore::new(store.graph);
+    assert!(store.graph().is_directory_backed());
+    assert!(!store.may_install_grants());
+    drop(store);
+    let mut store = PodStore::new(Graph::open(&dir).unwrap());
+    store.materialize_wac().unwrap();
+    assert!(!store.decide(&session, DOC, Mode::Read).allow);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn constructor_forks_only_ordinary_read_only_images() {
+    let (dir, mut store) = pod("frozen-reader");
+    store
+        .graph_unchecked_mut()
+        .apply_delta_nquads(
+            &format!("<{DOC}.acl#r> <{ACL}mode> <{ACL}Write> <{DOC}.acl> ."),
+            "",
+        )
+        .unwrap();
+    drop(store);
+    let request = format!(
+        "CLEAR GRAPH <{DOC}> ; INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} \
+         WHERE {{ VALUES ?g {{ <{DOC}> }} }}"
+    );
+    let session = Session {
+        agent: Some(ALICE),
+        ..Session::default()
+    };
+    for frozen in [true, false] {
+        let mut graph = Graph::open_read_only(&dir).unwrap();
+        if frozen {
+            graph.freeze_for_test("directory swap failed");
+        }
+        let mut pod = PodStore::new(graph);
+        assert_eq!(pod.graph().is_frozen(), frozen);
+        assert_eq!(pod.materialize_wac().is_ok(), !frozen);
+        assert_eq!(pod.decide(&session, DOC, Mode::Read).allow, !frozen);
+        assert_eq!(pod.update_as(&session, &request).is_ok(), !frozen);
+        let child = pod.graph().named_graph(&named(DOC)).unwrap();
+        let rows: Vec<_> = child
+            .iter_ids()
+            .map(|ids| ids.map(|id| child.dict().term(id).to_string()))
+            .collect();
+        if frozen {
+            assert_eq!(
+                rows,
+                [[
+                    format!("<{DOC}#it>"),
+                    "<https://ex.dev/p>".into(),
+                    "\"value\"".into()
+                ]]
+            );
+        } else {
+            assert_eq!(rows, [["<urn:s>", "<urn:p>", "<urn:new>"]]);
+        }
+    }
+    let recovered = Graph::open(&dir).unwrap();
+    let child = recovered.named_graph(&named(DOC)).unwrap();
+    assert_eq!(child.len(), 1);
+    assert!(child.id_of(&named("urn:new")).is_none());
+    drop(recovered);
+    std::fs::remove_dir_all(dir).unwrap();
+}

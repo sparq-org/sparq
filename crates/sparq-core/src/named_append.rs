@@ -268,7 +268,7 @@ pub(super) fn stable_boundary(
     let redo = std::fs::read(&journal)?;
     if redo.is_empty()
         || RedoRange::of(&redo) != expected
-        || TxnJournal::scan(&journal, &redo)?.1 != redo.len()
+        || TxnJournal::scan(&journal, &redo, &mut Default::default())?.1 != redo.len()
     {
         return Err(invalid(&record, "checkpoint redo range does not match"));
     }

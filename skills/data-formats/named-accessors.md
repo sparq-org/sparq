@@ -45,14 +45,24 @@ ordinary slot removals do not scan those records, and a whole-tree swap prunes t
 
 With `mmap`, `TxnOp::Insert { slot, triple }`, `Delete { slot, triple }`, `Create(name)` and
 `Drop(name)` are the ordered journal vocabulary. `slot: None` names the default graph;
-`Some(name)` names a named graph. `commit_txn_ops(&ops)` records one frame;
-`commit_txn_ops_checked(&ops)` reports errors as `(possibly_written, message)`. The caller
-materializes those operations through the durable graph methods, then calls `finish_txn()`.
-Call `clear_txn()` for an immediate checkpoint instead. Named layout changes within a
-frame are published at checkpoint, after dirty WALs and new slot markers are synced.
-If materialization fails, call `poison_txn()` and reopen the store before accepting more writes.
+`Some(name)` names a named graph. `commit_txn_ops(&ops)` records one frame.
+`commit_txn_ops_checked(&ops)` and `commit_txn_ops_owned_checked(ops)` report errors
+as `(possibly_written, message)`. The latter transfers ownership of the records.
+Call `finish_txn()` on the same graph to apply the frame, or `clear_txn()` to apply
+and checkpoint immediately. A caller can first materialize a matching prefix through
+`apply_delta`, `apply_delta_to_named`, `ensure_named` and `drop_named_durable`.
+Finishing applies the remainder. The whole tree refuses independent writes until
+completion. A materialization failure freezes it until reopen. Checkpoint publishes
+the named layout after syncing dirty WALs and new slot markers. A restore requires a
+resolved source and a destination without retained journals anywhere in its tree.
 The existing tuple-based `commit_txn` methods remain available for triple-only operations.
-Recovery reads the previous journal format as well as the operation format.
+`Drop(name)` removes the first matching graph. Later operations see the next
+occurrence if one exists. Frames changing the layout use `WTX3` and record the
+allocated slot IDs or, for removals alone, the first removed ID. Both open modes
+use the manifest to recognize a published journal range. Writable recovery can
+reuse unpublished reservations even when the last slot ID was allocated.
+Readers also accept `WTX1` and `WTX2` frames. Recover and close the store with
+the current build before using a reader that predates `WTX3`.
 
 Named manifests from full saves use version 2. Journal checkpoints use version 3,
 which adds checksummed slot changes to a full manifest image and folds accumulated

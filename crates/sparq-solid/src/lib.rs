@@ -501,18 +501,15 @@ impl PodStore {
     /// # Ok::<(), String>(())
     /// ```
     ///
-    /// A graph that refuses writes (opened read-only, or frozen) is replaced by an in-memory
-    /// [`fork`](Graph::fork) of it. A directory-backed input removes reserved slots through
-    /// durable drops, retaining its root; if that cannot complete, it uses a fork instead.
-    /// Only views materialized by this store are served.
+    /// Ordinary read-only inputs use an in-memory [`fork`](Graph::fork). Writable
+    /// directory-backed inputs remove reserved slots through durable drops. Frozen
+    /// images and trees with unfinished frames stay unavailable until recovery or completion.
     pub fn new(mut graph: Graph) -> PodStore {
-        if graph.check_writable().is_err() {
+        if !graph.is_frozen() && !graph.is_directory_backed() && graph.check_writable().is_err() {
             graph = graph.fork();
         }
-        if loader::strip_reserved_graphs(&mut graph).is_err() {
-            graph = graph.fork();
-            loader::strip_reserved_graphs(&mut graph).expect("a fork is in memory");
-        }
+        let view_dropped = graph.check_writable().is_err()
+            || loader::strip_reserved_graphs(&mut graph).is_err();
         PodStore {
             graph,
             auth: Arc::new(AuthIndex::default()),
@@ -522,7 +519,7 @@ impl PodStore {
             cache: session_cache::SessionCache::new(), // sq-cnuqd: bounded + sharded
             #[cfg(feature = "odrl-bridge")]
             bridge_ledger: odrl_bridge::BridgeLedger::new(),
-            view_dropped: false,
+            view_dropped,
             #[cfg(feature = "odrl-bridge")]
             odrl: odrl_enforce::OdrlEnforcement::default(),
             #[cfg(feature = "odrl-bridge")]
@@ -1438,6 +1435,9 @@ impl PodStore {
         mode: Mode,
         grant: bool,
     ) -> WacDecision {
+        if self.graph.check_writable().is_err() {
+            return WacDecision::deny(AclStatus::Transient);
+        }
         if !self.odrl_attached() {
             return d;
         }
@@ -1844,6 +1844,7 @@ impl PodStore {
     /// ```
     /// Names outside the installed view's resource caps return `None` before discovery.
     pub fn resolve_acl(&self, resource: &str) -> Option<EffectiveAcl> {
+        self.graph.check_writable().ok()?;
         // sq-j8qtt: reuse the persistent per-generation index.
         let index = self.acl_index();
         index.validate_resource_iri(resource).ok()?;
@@ -1871,6 +1872,9 @@ impl PodStore {
     /// Generation pinning (#1584): the `auth` snapshot is pinned ONCE per call, so a racing
     /// re-materialization never yields a half-old/half-new set.
     fn session_sets(&self, s: &Session, mode: Mode) -> SessionSets {
+        if self.graph.check_writable().is_err() {
+            return SessionEntry::sets_from(Vec::new());
+        }
         let key = (
             s.agent.map(str::to_owned),
             s.client.map(str::to_owned),
@@ -2049,33 +2053,21 @@ impl PodStore {
     /// graph, which the rules grant only to `acl:Control` holders — so Control gates the
     /// rules through exactly the same auth view, with no Solid-specific branch.
     ///
-    /// Fail-closed:
+    /// A multi-operation request with a `GRAPH ?var` target runs on a fork. Each
+    /// WHERE sees earlier operations through the session's read view. Its instantiated
+    /// targets are checked against the permissions in force before the request. A
+    /// refusal discards the entire candidate. Default-graph writes are denied.
+    /// Wildcard operations also check graphs created earlier in this request.
     ///
-    /// - if any target is not writable, the update is **denied** (`Err`) and the store
-    ///   is left untouched (the whole check runs before [`sparq_engine::update_in_place`]);
-    /// - writes to the **default graph** are always denied (pod data lives in named
-    ///   graphs only);
-    /// - a `DELETE`/`INSERT … WHERE` with a `GRAPH ?var` slot is resolved **precisely**
-    ///   (sq-biss): the operation's WHERE is evaluated to enumerate the
-    ///   concrete graphs `?var` binds to (exactly the set the apply will write), and
-    ///   write is required only on those — not on every store graph. Still fail-closed:
-    ///   any bound graph the actor cannot write denies the whole update, and a binding
-    ///   that cannot be reduced to a writable named graph (a blank-node graph name, a
-    ///   `USING`/`WITH`-re-scoped op, or a WHERE the check cannot evaluate) falls back to
-    ///   the conservative all-graphs check below;
-    /// - a target that spans all graphs (`CLEAR`/`DROP` `ALL`/`NAMED`), or a `GRAPH ?var`
-    ///   slot that fell back, requires write on **every** graph in the store — sound
-    ///   (never permissive), at the cost of denying some updates a per-solution check
-    ///   might allow.
+    /// On a directory-backed dataset, one journal frame covers the authorized triple
+    /// changes and graph creations and removals. After a storage failure, reopen the
+    /// store to recover a frame that may already have committed.
     ///
-    /// On a permitted update that touched an `.acl`/`.acr`/group document — a static
-    /// control-doc write, a static write to a graph the current access-control documents
-    /// reference via `acl:agentGroup` (a **group document**, which has no naming
-    /// convention and so is recognized by that reference), any precisely-resolved
-    /// variable-graph update, or any graph-wildcard update — the auth view is
-    /// **re-materialized** automatically (WAC by default; pass
-    /// [`PodStore::update_as_acp`] for ACP pods), so a changed rule takes effect on the
-    /// next call.
+    /// The store rebuilds the authorization view for graph wildcards and writes
+    /// to `.acl`, `.acr` or referenced `acl:agentGroup` documents. This includes
+    /// variable targets once resolved. Ordinary document writes leave
+    /// [`Self::auth_generation`] unchanged unless the ACP view depends on
+    /// provenance changed by the request. Use [`Self::update_as_acp`] for ACP pods.
     ///
     /// # Errors
     ///
@@ -2149,13 +2141,8 @@ impl PodStore {
     /// refusing the operations. Authorization is unchanged — a budget can only turn a
     /// permitted update into an error, never a denied one into a write.
     ///
-    /// Failure semantics are otherwise exactly [`PodStore::update_as`]'s, including its
-    /// engine-inherited **non-atomicity on error**: a budget that trips part-way through a
-    /// multi-operation (`;`-separated) request leaves the earlier operations' prefix
-    /// applied. A single operation's WHERE is fully evaluated before any of its delta is
-    /// applied, so the common case — one over-budget `DELETE/INSERT … WHERE` — mutates
-    /// nothing. A caller needing all-or-nothing request semantics should wrap this in its
-    /// own fork/commit, exactly as it must around [`PodStore::update_as`].
+    /// A budget failure during evaluation discards the whole candidate, including
+    /// earlier operations of a multi-operation request.
     ///
     /// An unlimited budget is byte-for-byte [`PodStore::update_as`].
     ///
@@ -2196,6 +2183,7 @@ impl PodStore {
         acp: bool,
         budget: &QueryBudget,
     ) -> Result<(), String> {
+        self.graph.check_writable()?;
         // Every update takes this one path. Authorize against the CURRENT auth view before
         // anything is applied (fail-closed); this static check fails fast.
         let auth = Arc::clone(&self.auth);
@@ -2432,7 +2420,7 @@ impl PodStore {
         allow(dead_code)
     )]
     pub(crate) fn may_install_grants(&self) -> bool {
-        !self.view_dropped
+        !self.view_dropped && self.graph.check_writable().is_ok()
     }
 
     /// The auth view a grant source other than the static WAC/ACP rules writes its grants
@@ -2883,6 +2871,10 @@ impl PodStore {
     /// atomic `put_acl`/`delete_acl`, sq-b7k7u); an un-materialized store exposes an
     /// empty index.
     pub fn auth(&self) -> &AuthIndex {
+        if self.graph.check_writable().is_err() {
+            static EMPTY: OnceLock<AuthIndex> = OnceLock::new();
+            return EMPTY.get_or_init(AuthIndex::default);
+        }
         &self.auth
     }
 }

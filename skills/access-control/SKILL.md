@@ -34,8 +34,10 @@ On a directory-backed dataset, authorization materialization creates `<urn:sparq
 with `ensure_named` and logs only the inserted and deleted triples relative to the
 previous view. An unchanged view adds no WAL frames. Absent reserved slots are not dropped.
 The dataset retains its durable root and named-graph manifest across repeated rebuilds.
-`PodStore::new` removes reserved input graphs through durable drops when possible;
-if removal cannot complete, it serves a fork as before.
+`PodStore::new` removes reserved input graphs through durable drops. It forks ordinary
+read-only inputs in memory. A pending transaction or frozen image keeps decisions,
+session visibility, grant installation and updates unavailable until completion or
+recovery. After a failed commit, reopen the dataset and materialize the view again.
 `put_acl`/`delete_acl` and their ACP variants refuse directory-backed stores because
 slot replacement and rollback require an in-memory dataset. Use the session-checked
 SPARQL update methods for durable rule edits.
@@ -323,25 +325,25 @@ Materialize the authorization view from the access-control documents, then enfor
   cannot read refuses the update, `GRAPH ?var` ranges over readable graphs only, and a
   default-graph pattern with no `USING`/`WITH` is refused. A conditional write needs read
   access to its condition; a blind `INSERT DATA`/`DELETE DATA` needs none. The WHERE is
-  evaluated once: a `GRAPH ?var` write target is authorized against the graphs that
-  evaluation instantiates, before anything is written. In a multi-operation request a
-  denial in any operation leaves the store untouched; on a directory-backed store such an
-  operation must still be sent on its own (a multi-operation request that includes one is
-  refused there). Every update entry point
-  takes one path: the update runs on a fork, what it actually wrote is authorized against
-  the view in force (so a later operation cannot reach a graph an earlier one named), rules
-  it leaves are materialized on the fork first (rules that cannot be **refuse the update**),
-  and only then is it committed to the store itself (journaled and durable for a
-  directory-backed graph) and the view rebuilt; a refused update leaves the store
-  untouched. A `put_acl`/`delete_acl` that cannot put its prior rules back in force
+  evaluated once. A multi-operation request with a `GRAPH ?var` target runs on a fork
+  on both in-memory and directory-backed stores. Each operation sees earlier changes
+  through the session's read view. The store checks the instantiated targets against
+  pre-request permissions, including earlier writes reached by a later wildcard.
+  It validates rule changes before committing. A denial discards the whole request.
+  Wildcards and writes to rules or referenced group documents rebuild the view.
+  A resolved variable target on ordinary data leaves `auth_generation()` unchanged
+  unless the request also affects those inputs or changes provenance used by ACP.
+  A durable commit journals triple changes, graph creation and graph removal in one
+  ordered frame. Reopen after a storage failure to recover a possibly committed frame.
+  A `put_acl`/`delete_acl` that cannot put its prior rules back in force
   **drops** the view: every request is denied (retryably, as an un-materialized store), and
   no ODRL bridge refresh, bridged grant or trust grant rebuilds it, until a `materialize_*`,
   `put_acl` or `delete_acl` succeeds; the error says so.
 - `store.update_as_with_budget(&Session, sparql, &QueryBudget)` /
   `store.update_as_acp_with_budget(...)` — the same write path under a cooperative
   `QueryBudget`, for a caller obliged to bound **every SPARQL evaluation** it issues (an
-  agent tool surface, an HTTP handler). sq-yhlf0. The budget reaches both places an
-  update evaluates SPARQL — the `DELETE`/`INSERT … WHERE`, evaluated once. It does **not** bound the remaining operations, and a
+  agent tool surface, an HTTP handler). The budget covers WHERE evaluation.
+  It does **not** bound the remaining operations, and a
   request-size cap does not cover all of them: `INSERT`/`DELETE DATA` carry their triples
   inline (a text cap *does* bound those; `CREATE` adds one empty-graph entry), but
   `CLEAR`/`DROP` cost whatever
@@ -350,11 +352,8 @@ Materialize the authorization view from the access-control documents, then enfor
   and `LOAD` reads a file whose size is independent of the update text (refused entirely
   unless an allowlisted base is installed via `sparq_engine::with_load_base`). A caller
   wanting a hard ceiling on those must add it itself. A budget can only add a failure mode,
-  never widen authorization; an unlimited budget is byte-for-byte `update_as`. Failure
-  semantics are `update_as`'s, including its engine-inherited **non-atomicity on error**
-  across a `;`-separated multi-operation request (a single operation's WHERE is fully
-  evaluated before any of its delta lands, so the common over-budget case mutates
-  nothing).
+  never widen authorization. A budget failure during evaluation discards the entire
+  candidate, including any earlier operations. An unlimited budget matches `update_as`.
 - `store.put_acl(acl_iri, content, format) -> AclWriteOutcome` /
   `store.delete_acl(acl_iri)` (+ `…_acp` variants) — **authoritative ACL write-through**
   (issue #992 FR-3, sq-snopa.5): the LDP `PUT`/`DELETE /resource.acl` STORAGE

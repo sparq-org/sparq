@@ -255,9 +255,10 @@ Update (data lives in the default + named graphs):
   WAL-durable for directory-backed graphs. NON-atomic on error: a failing op leaves the earlier
   ops' partial prefix applied (request-level atomicity is the caller's responsibility).
 - `update_in_place_atomic(&mut Graph, &str) -> Result<(), String>` (+ `_with_budget`) — request-ATOMIC
-  delta-overlay: forks, applies, and commits back ONLY if every op succeeds (else `graph` is left at
-  its pre-request state). Use this for SPARQL-1.1 all-or-nothing semantics from a direct library
-  consumer without writing your own fork/seal recovery.
+  evaluation on a fork leaves the original untouched on evaluation failure. Success
+  replaces an in-memory graph or commits the captured effects to the durable root in
+  one journal frame. Reopen after a storage error to recover a possibly committed frame.
+  Update entry points refuse a tree with an unfinished journal frame.
 - `update_in_place_algebra_with_budget(&mut Graph, &spargebra::Update, reads, authorize, &QueryBudget)`
   — apply an already-parsed update without re-parsing text, so an authorizer applies exactly the
   algebra it checked. `reads: Option<&Arc<FxHashSet<Term>>>` evaluates every WHERE under a read view
@@ -272,13 +273,16 @@ Update (data lives in the default + named graphs):
   anywhere in the request, including nested expressions. They reserve labels against
   the whole destination store even when USING, WITH or a read view narrows WHERE. Use
   `update_in_place_algebra_capturing` on that same algebra, then apply the effects to the
-  complete dataset. The atomic helpers retain a full fork because they replace the whole dataset.
+  complete dataset. The atomic helpers evaluate the entire request on a full fork.
 - `update_in_place_capturing(&mut Graph, &str, &QueryBudget) -> Result<Vec<UpdateEffect>, String>`
   + `apply_effects(&mut Graph, &[UpdateEffect])` — apply once, capturing the RESOLVED delta, then
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
   mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
   and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
-  Durable application syncs one journal frame before materialization and calls `finish_txn()`;
+  Durable application records triples, graph creations and removals in order.
+  When names repeat, `DROP GRAPH` removes the first occurrence. A subsequent
+  `CLEAR GRAPH` targets the next occurrence, as it does on the fork. Outside a group,
+  it syncs one journal frame before `finish_txn()` applies the records.
   WALs and named layout are flushed at checkpoint before retained frames are discarded.
   A failure after that commit point requires reopen and may recover the entire update.
 - `where_update_effects(&Graph, &spargebra::Update, reads, &QueryBudget) -> Result<Option<Vec<UpdateEffect>>, String>`
