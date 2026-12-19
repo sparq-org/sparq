@@ -28,10 +28,6 @@ fn bind_probe_cost(graph: &Graph) -> usize {
         return BIND_PROBE_COST;
     }
     let store = graph.store();
-    if store.has_overlay() {
-        // Live cardinality does not bound the base index or deletion checks.
-        return usize::MAX;
-    }
     let depth = (usize::BITS - store.len().leading_zeros()) as usize;
     let floor = if store.is_compressed() {
         sparq_core::compress::BLOCK / 2 // a seek also decodes a block
@@ -513,17 +509,16 @@ pub(super) fn plan_bgp_dp(
         // A subtree is unique on its boundary key if every leaf is unique
         // on all its join keys. With at most one exception, each split has
         // a functional side, even when successive joins use different keys.
-        let may_multiply = graph.store().has_overlay()
-            || prepared
-                .iter()
-                .filter(|p| {
-                    p.pos_vars
-                        .iter()
-                        .flatten()
-                        .any(|v| var_pats[var_idx[v]].count_ones() > 1 && !unique_on(graph, p, v))
-                })
-                .nth(1)
-                .is_some();
+        let may_multiply = prepared
+            .iter()
+            .filter(|p| {
+                p.pos_vars
+                    .iter()
+                    .flatten()
+                    .any(|v| var_pats[var_idx[v]].count_ones() > 1 && !unique_on(graph, p, v))
+            })
+            .nth(1)
+            .is_some();
         if may_multiply && var_idx.keys().any(|v| !vars.contains(v)) {
             // Keep the generic planner's projection before a product.
             probe_cost = None;

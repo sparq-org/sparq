@@ -1221,6 +1221,42 @@ fn dp_sparse_tags_keep_the_compressed_offer_plan() {
 
 #[cfg(feature = "dp-planner")]
 #[test]
+fn dp_interruptible_select_keeps_pending_inserts_in_spo_order() {
+    let mut g = Graph::load_str(
+        "@prefix : <urn:> . :alice :follows :eve, :doug ; :knows :jake .
+         :bob :knows :eve, :pat . :carol :knows :eve, :eliza .",
+        "turtle",
+    )
+    .unwrap();
+    g.apply_delta_nquads("<urn:other> <urn:knows> <urn:jake> .", "")
+        .unwrap();
+    assert!(g.store().has_overlay());
+    // All three ranges are available in SPO. Ordering Alice's range by
+    // ?friend would build an SOP projection of every pending insert.
+    let q = "PREFIX : <urn:> SELECT ?rel ?friend WHERE {
+        :alice ?rel ?friend . :bob :knows ?friend . :carol :knows ?friend
+    }";
+    let iri = |s| Some(Term::NamedNode(NamedNode::new(s).unwrap()));
+    for budget in [
+        crate::QueryBudget::cancelled_by(Arc::default()),
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::QueryBudget {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..Default::default()
+        },
+    ] {
+        let cold = g.fork();
+        let before = cold.store().heap_bytes();
+        DP_JOINS.take();
+        let got = crate::query_with_budget(&cold, q, &budget).unwrap();
+        assert_eq!(got.rows, [vec![iri("urn:follows"), iri("urn:eve")]]);
+        assert_eq!(cold.store().heap_bytes(), before);
+        assert_eq!(DP_JOINS.take(), (0, 2));
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
 fn dp_selective_chain_preserves_the_plan_after_updates() {
     let mut ttl = String::from("@prefix : <urn:> . :big :name 'Big' .\n");
     for i in 0..1300 {
@@ -1236,19 +1272,22 @@ fn dp_selective_chain_preserves_the_plan_after_updates() {
         // alongside it must preserve both rows.
         for (add, del, rows) in [
             ("", "", 1),
+            ("", "<urn:a0> <urn:stocks> <urn:i0> .", 1),
             ("<urn:x> <urn:other> <urn:y> .", "", 1),
             (new, old, 1),
             (old, "", 2),
         ] {
             g.apply_delta_nquads(add, del).unwrap();
+            let updated = !add.is_empty() || !del.is_empty();
             for body in [
                 "?s :name 'Big' . ?s :stocks ?item . ?item :sku 'sku0'",
                 "?item :sku 'sku0' . ?s :stocks ?item . ?s :name 'Big'",
             ] {
                 let q = format!("PREFIX : <urn:> SELECT ?s ?item WHERE {{ {body} }}");
-                let (bag, [unlimited, interruptible]) = check_cout_plan_and_probes(&g, &q, true);
+                let (bag, [unlimited, interruptible]) =
+                    check_cout_plan_and_probes(&g, &q, !updated);
                 assert_eq!(bag.len(), rows);
-                if !add.is_empty() {
+                if updated {
                     assert!(unlimited > 0, "selective lookups survive updates");
                     assert_eq!(interruptible, 0, "pending updates require a scan");
                 }

@@ -110,6 +110,9 @@ fn select_bindings(
                 // original intermediates for working-set and capacity checks.
                 && !budget::working_set_limited()
                 && !budget::evaluation_capacity_active()
+                // An ordered scan can sort the entire overlay even for a
+                // narrow range. Keep interruptible reads on the ordinary plan.
+                && (!budget::active() || !graph.store().has_overlay())
                 && flat_dp_candidate(patterns)
                 && bgp_uses_binary(patterns)
             {
