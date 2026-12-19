@@ -905,6 +905,8 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 
 #[cfg(feature = "dp-planner")]
 thread_local! {
+    #[cfg(feature = "parallel")]
+    pub(super) static SPARSE_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DP_PLAN: std::cell::Cell<Option<crate::dp::JoinTree>> = const { std::cell::Cell::new(None) };
     pub(super) static DP_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1363,6 +1365,112 @@ fn dp_selective_chain_preserves_the_plan_after_updates() {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
+    use std::fmt::Write;
+    let mut ttl = String::from(
+        "@prefix : <urn:> .
+         :a :active true ; :edge :x, :y . :b :active true ; :edge :x .
+         :x :name 'X', 'X2' ; :tag 1, 2 . :y :name 'Y' ; :tag 2 .
+         :hot :active false ; :edge :x . :root :pick :x, :y .",
+    );
+    // The cold and hot keys share an index. A stale average can hide a
+    // single run larger than the whole speculative allowance.
+    for i in 0..60_000 {
+        writeln!(ttl, ":hot :edge :i{i} . :s{i} :edge :j{i} .").unwrap();
+        if i < 256 {
+            writeln!(ttl, ":j{i} :name {i} ; :tag {i} .").unwrap();
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let capped = crate::QueryBudget {
+        max_rows: Some(1 << 20),
+        ..live.clone()
+    };
+    for (body, rows, used) in [
+        (
+            "?s :active true ; :edge ?i . ?i :name ?n ; :tag ?t",
+            9,
+            true,
+        ),
+        (
+            "?i :tag ?t ; :name ?n . ?s :edge ?i ; :active true",
+            9,
+            true,
+        ),
+        (
+            ":root :pick ?i . ?s :edge ?i . ?s :active true . ?i :name ?n",
+            5,
+            true,
+        ),
+        ("?s :active true ; :edge ?i . ?i :name ?n ; :tag 0", 0, true),
+        ("?s :active false ; :edge ?i . ?i :name ?n", 2, false),
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT ?n ?s ?absent WHERE {{ {body} }}");
+        SPARSE_USED.take();
+        let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+        assert!(!SPARSE_USED.take());
+        assert_eq!(expected.rows.len(), rows, "{body}");
+        take_observed();
+        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(query_bag(actual), query_bag(expected), "{body}");
+        assert_eq!(SPARSE_USED.take(), used, "{body}");
+        assert!(take_observed().1 > 0, "must attempt the probes for {body}");
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :a :tag 1, 3 . :b :tag 2, 3 .
+         :root :pick :a, :c . :a :name 'A' . :c :tag 4 . :b :tag 4 .",
+    );
+    for i in 0..60_000 {
+        ttl.push_str(&format!(" :s{i} :name {i} . :c :name :s{i} ."));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    for (body, rows, probes, scans) in [
+        ("?s :name ?n . ?s :tag 2 . :root :pick ?s", 0, 0, 0),
+        ("?s :tag 2 . :root :pick ?s . ?s :name ?n", 0, 0, 0),
+        ("?s :name ?n . ?s :tag 1 . :root :pick ?s", 1, 0, 1),
+        ("?s :name ?n . ?s :tag 3 . :root :pick ?s", 1, 1, 0),
+        ("?s :tag 3 . :root :pick ?s . ?s :name ?n", 1, 1, 0),
+        // One surviving key exceeds the allowance. The full scan must
+        // supply every row after the unsuccessful probe.
+        ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000, 1, 1),
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT ?n ?s WHERE {{ {body} }}");
+        let expected = crate::without_dp_planner(|| crate::query(&g, &q).unwrap());
+        assert_eq!(expected.rows.len(), rows);
+        wcoj_tests::PROJECTED_SCANS.take();
+        take_observed();
+        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(query_bag(actual), query_bag(expected));
+        assert_eq!(take_observed().1, probes, "{body}");
+        assert_eq!(
+            wcoj_tests::PROJECTED_SCANS.take(),
+            scans * usize::from(BUILT.contains(&Perm::Pso)),
+            "{body}"
+        );
     }
 }
 

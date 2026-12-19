@@ -1287,8 +1287,7 @@ SPARQL Update `USING` identity behavior.
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
   The library leaves the feature off by default. When compiled, DP is active on
   eligible binary groups with at least three patterns. It minimizes the sum
-  of estimated intermediate cardinalities (`Cout`). Chains and independent
-  subtrees use this order with or without a deadline. For a star with a
+  of estimated intermediate cardinalities (`Cout`) by default. For a star with a
   deadline or cancellation flag, the planner can also price leaf scans
   and index lookups. This requires a common key, a pattern whose only
   variable is that key, and no pending updates. At most one arm may lack
@@ -1315,10 +1314,18 @@ SPARQL Update `USING` identity behavior.
   slots. A selective subtree can drive a leaf lookup. Other scans can use
   the optional `semijoin-bitmap` prefilter. Under a deadline or cancellation
   flag, the executor accounts for block decoding when choosing between
-  compressed lookups and an ordered scan. In parallel builds, an interruptible
-  non-star plan keeps the generic executor if an initial join needs to scan
-  both inputs and any leaf is large enough for a parallel scan. This includes
-  leaves joined later in the plan. An interruptible join tries to merge
+  compressed lookups and an ordered scan. In parallel builds, a selective
+  non-star BGP with fixed predicates on raw indexes can also try a chain
+  of bind joins when the estimated savings justify avoiding a parallel scan.
+  The alternative must add one leaf at each join. The executor retains
+  the original `Cout` tree for fallback if the chain exceeds its row allowance.
+  The allowance covers the seed and every intermediate result. A deadline
+  or cancellation still stops the query. When the largest range is a leaf
+  at the projected root and all other leaves are small, the executor can
+  skip it for an empty sibling. If the sibling produces fewer rows than
+  every input and probes save a parallel scan, the executor can probe
+  that leaf within the same row allowance. The chosen splits stay intact.
+  An interruptible join tries to merge
   compatible ordered ranges directly, skipping gaps in the keys. On compressed
   indexes it does so only when both leaves need scans.
   Other connected inputs use a merge or hash join. Each subtree evaluates
