@@ -435,12 +435,12 @@ pub(super) fn scan_to_bindings_from(
             }
         }
     }
-    #[cfg(all(test, feature = "value-join"))]
-    eqjoin::observe_scan(*id_pat);
     let scan = match sort_col {
         Some(c) => store.scan_sorted(id_pat, c),
         None => store.scan(id_pat),
     };
+    #[cfg(test)]
+    wcoj_tests::observe_scan(*id_pat);
     let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
 
@@ -576,40 +576,31 @@ fn try_indexed_probe(
     probe: &[Row],
     keys: &sjoin::JoinKeys,
     tables: &[sjoin::JoinTable],
-    snap: &EngineSnapshot,
 ) -> Option<Vec<Row>> {
     use rayon::prelude::*;
 
-    // A posting descriptor costs about as much as an inline row. Keep
-    // the existing probe when too few build rows share each key to pay
-    // for it, or when the working set is capped.
-    let distinct = tables.iter().map(|t| t.len()).sum::<usize>();
-    if snap.0.working_set_limited()
-        || rayon::current_num_threads() == 1
-        || distinct == 0
-        || build.len() / 2 < distinct
-    {
+    // Collecting matches and filling rows require separate Rayon submissions.
+    // Keep the single-submission probe for every active budget.
+    if !extra_rayon_pass_allowed() {
         return None;
     }
+    // A posting descriptor costs about as much as an inline row. Only
+    // allocate it when enough build rows share each key to pay for it.
+    let distinct = tables.iter().map(|t| t.len()).sum::<usize>();
+    if distinct == 0 || build.len() / 4 < distinct {
+        return None;
+    }
+    #[cfg(test)]
+    indexed_probe_tests::INDEXED_PROBES.set(indexed_probe_tests::INDEXED_PROBES.get() + 1);
     // The parallel collector preserves probe order. Each nonempty posting
     // occupies one contiguous range, with its indices already in build order.
-    let runs = probe
+    let mut runs: Vec<_> = probe
         .par_iter()
         .filter_map(|row| {
-            if let Some(cause) = snap.0.why(0) {
-                return Some(Err(cause));
-            }
             let matches = sjoin::probe_matches(row, keys, tables);
-            (!matches.is_empty()).then_some(Ok((0, (row, matches))))
+            (!matches.is_empty()).then_some((0, (row, matches)))
         })
-        .collect::<Result<Vec<_>, _>>();
-    let mut runs = match runs {
-        Ok(runs) => runs,
-        Err(cause) => {
-            budget::record_worker_failure(cause);
-            return Some(Vec::new());
-        }
-    };
+        .collect();
     let mut total = 0usize;
     for (end, (_, matches)) in &mut runs {
         total = total.checked_add(matches.len())?;
@@ -622,44 +613,55 @@ fn try_indexed_probe(
     })
 }
 
-/// Store exclusive output and source ends. Strictly increasing keys
-/// give disjoint ranges. Coalesce adjacent matches.
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn bind_runs(keys: &[Row], rows: &[[Id; 3]], col: usize) -> Vec<(usize, usize)> {
-    let mut runs = Vec::new();
-    let (mut total, mut cursor) = (0, 0);
-    for row in keys {
-        if budget::exhausted(total) {
-            break;
-        }
-        let id = row[0];
-        cursor += bind_seek(&rows[cursor..], col, id);
-        let rest = &rows[cursor..];
-        let Some(first) = rest.first() else { break };
-        if first[col] == id {
-            let size = equal_run_len(rest, |r| r[col] == id);
-            if matches!(runs.last(), Some(&(_, end)) if end == cursor) {
-                runs.pop();
+/// Each nonempty run stores its exclusive end in the output. Pass the
+/// number of rows remaining in that run, including the current one.
+#[cfg(feature = "parallel")]
+fn collect_indexed_rows<T: Sync>(
+    runs: &[(usize, T)],
+    row: impl Fn(&T, usize) -> Row + Sync,
+) -> Option<Vec<Row>> {
+    use rayon::prelude::*;
+
+    let mut rows = Vec::new();
+    let total = runs.last().map_or(0, |r| r.0);
+    rows.try_reserve_exact(total).ok()?;
+    rows.par_extend((0..total).into_par_iter().with_min_len(1024).map_init(
+        || (0, 0),
+        |(next, run), i| {
+            // Seek once when a worker starts inside a run, then
+            // advance linearly as it fills consecutive output slots.
+            if i != *next {
+                *run = runs.partition_point(|&(end, _)| end <= i);
             }
-            total += size;
-            cursor += size;
-            runs.push((total, cursor));
-        }
-    }
-    runs
+            let (end, ref data) = runs[*run];
+            *next = i + 1;
+            if *next == end {
+                *run += 1;
+            }
+            row(data, end - i)
+        },
+    ));
+    Some(rows)
 }
 
 #[cfg(feature = "parallel")]
 fn try_partitioned_build(build: &[Row], keys: &sjoin::JoinKeys) -> Option<Vec<sjoin::JoinTable>> {
     use rayon::prelude::*;
-    if !parallel_rows_allowed(build.len()) {
+    if build.len() < PAR_THRESHOLD || budget::evaluation_capacity_active() {
         return None;
+    }
+    let partition = |row: &Row| (key_hash(&keys.left_key(row)) % JOIN_PARTS as u64) as usize;
+    // Keep the partitioned layout even when only the tagging pass can
+    // run on Rayon. Build the private tables on the caller in row order.
+    if !extra_rayon_pass_allowed() {
+        let tags: Vec<_> = build.par_iter().map(|row| partition(row) as u8).collect();
+        return Some(sjoin::build_partitioned(build, keys, &tags));
     }
     // Route each row once. Each worker constructs a private map from its
     // ordered indices, so posting order matches the serial build.
-    let partitions = partition::RowPartitions::new(build, |row| {
-        (key_hash(&keys.left_key(row)) % JOIN_PARTS as u64) as usize
-    });
+    let partitions = partition::RowPartitions::new(build, partition);
+    #[cfg(test)]
+    indexed_probe_tests::INDEXED_BUILD.set(true);
     Some(
         (0..JOIN_PARTS)
             .into_par_iter()
@@ -674,11 +676,21 @@ pub(super) fn hash_join(left: Bindings, right: Bindings) -> Bindings {
 
 // Borrow rows so the capped caller can reuse its RHS without cloning it.
 pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
+    hash_join_with_parallelism(left, right, true)
+}
+
+pub(super) fn hash_join_with_parallelism(
+    left: &Bindings,
+    right: &Bindings,
+    _parallel: bool,
+) -> Bindings {
+    // Build the hash table on the smaller side.
     let (build, probe) = if left.rows.len() <= right.rows.len() {
         (left, right)
     } else {
         (right, left)
     };
+    // Shared vars relative to (build, probe).
     let shared: Vec<(usize, usize)> = build
         .vars
         .iter()
@@ -696,42 +708,76 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
             i
         })
         .collect();
+    // The join column layout for the shared substrate kernel: `key_cols` are the (build, probe)
+    // shared-variable index pairs (the equi-join key); the probe-only columns are appended after
+    // the build row. Both probe paths share the substrate lookup and row layout.
     let keys = sjoin::JoinKeys {
         key_cols: shared,
         right_only: probe_only,
     };
     #[cfg(feature = "parallel")]
-    let tables = try_partitioned_build(&build.rows, &keys)
-        .unwrap_or_else(|| vec![sjoin::build_table(&build.rows, &keys)]);
+    let tables = if _parallel {
+        try_partitioned_build(&build.rows, &keys)
+    } else {
+        None
+    };
+    #[cfg(feature = "parallel")]
+    let tables = tables.unwrap_or_else(|| vec![sjoin::build_table(&build.rows, &keys)]);
     #[cfg(not(feature = "parallel"))]
     let tables = vec![sjoin::build_table(&build.rows, &keys)];
-
+    #[cfg(all(test, feature = "parallel"))]
+    indexed_probe_tests::BUILD_TABLES.set(tables.len());
+    // The probe is read-only over the (partitioned) table, so for a large probe side build the
+    // output in parallel on native.
     #[cfg(feature = "parallel")]
-    if probe.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+    if _parallel && probe.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // Workers cannot see the installing thread's budget.
-        let snap = EngineSnapshot(budget::snapshot());
-        let rows = try_indexed_probe(&build.rows, &probe.rows, &keys, &tables, &snap)
-            .unwrap_or_else(|| {
+        let rows =
+            try_indexed_probe(&build.rows, &probe.rows, &keys, &tables).unwrap_or_else(|| {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                // Workers cannot see the installing thread's budget.
+                let limits = budget::snapshot();
+                let produced = AtomicUsize::new(0);
                 probe
                     .rows
                     .par_iter()
-                    .fold(Vec::new, |mut acc, prow| {
-                        if !sjoin::BudgetSnapshot::hit(&snap, acc.len()) {
-                            sjoin::probe_emit(
-                                prow,
-                                &keys,
-                                &build.rows,
-                                &tables,
-                                &keys.right_only,
-                                &mut acc,
-                            );
+                    .try_fold(Vec::new, |mut acc, prow| {
+                        // Stop growing a capped fold, but keep its rows so the
+                        // combined check below can apply row-before-byte priority.
+                        use crate::BudgetExceeded::{Bytes, Rows};
+                        match limits.worker_check(acc.len()) {
+                            Err(Rows | Bytes) => return Ok(acc),
+                            Err(interrupt) => return Err((interrupt, acc.len())),
+                            Ok(()) => {}
                         }
-                        acc
+                        sjoin::probe_emit(
+                            prow,
+                            &keys,
+                            &build.rows,
+                            &tables,
+                            &keys.right_only,
+                            &mut acc,
+                        );
+                        Ok(acc)
                     })
-                    .reduce(Vec::new, |mut a, mut b| {
+                    // try_reduce discards other folds on interruption. Count
+                    // each capped fold once, including the interrupted prefix.
+                    .inspect(|fold| {
+                        if limits.working_set_limited() {
+                            let len = fold.as_ref().map_or_else(|&(_, n)| n, Vec::len);
+                            produced.fetch_add(len, Ordering::Relaxed);
+                        }
+                    })
+                    .try_reduce(Vec::new, |mut a, mut b| {
                         a.append(&mut b);
-                        a
+                        Ok(a)
+                    })
+                    .unwrap_or_else(|(interrupt, _)| {
+                        if limits.working_set_limited() {
+                            budget::exhausted(produced.into_inner());
+                        }
+                        budget::failed_worker_rows(interrupt)
                     })
             });
         let _ = budget::exhausted(rows.len()); // sticky gate on the combined size
@@ -761,6 +807,66 @@ fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
     }
     let end = rows.len().min(start + step - 1);
     start + rows[start..end].partition_point(|row| row[col] < key)
+}
+
+/// Store exclusive output and source ends. Strictly increasing keys
+/// give disjoint ranges. Coalesce adjacent matches.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn bind_runs(keys: &[Row], rows: &[[Id; 3]], col: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let (mut total, mut cursor) = (0, 0);
+    for row in keys {
+        let id = row[0];
+        cursor += bind_seek(&rows[cursor..], col, id);
+        let rest = &rows[cursor..];
+        let Some(first) = rest.first() else { break };
+        if first[col] == id {
+            let size = equal_run_len(rest, |r| r[col] == id);
+            if matches!(runs.last(), Some(&(_, end)) if end == cursor) {
+                runs.pop();
+            }
+            total += size;
+            cursor += size;
+            runs.push((total, cursor));
+        }
+    }
+    runs
+}
+
+/// When each input is just a unique key and the index suffix is already
+/// in binding order, every matching triple is one complete output row.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn project_bind_batch(
+    keys: &[Row],
+    scan: Option<&sparq_core::store::Scan<'_>>,
+    key: usize,
+    positions: &[usize],
+    filter: Option<(usize, ScanCmp)>,
+) -> Option<Vec<Row>> {
+    let scan = scan?;
+    if filter.is_some() || keys.len() < PAR_THRESHOLD || !extra_rayon_pass_allowed() {
+        return None;
+    }
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return None;
+    }
+    let col = 2 - positions.len();
+    let order = scan.perm.order();
+    if keys[0].len() != 1
+        || order[col] != key
+        || &order[col + 1..] != positions
+        || !keys.is_sorted_by(|a, b| a[0] < b[0])
+    {
+        return None;
+    }
+
+    let runs = bind_runs(keys, &scan.rows, col);
+    #[cfg(test)]
+    bind_join_run_grouping::PROJECTED.set(true);
+    collect_indexed_rows(&runs, |&end, remaining| {
+        Row::from_slice(&scan.rows[end - remaining][col..])
+    })
 }
 
 fn sort_bind_rows(rows: &mut [Row], rk: usize) {
@@ -818,11 +924,16 @@ pub(super) fn bind_join_from(
     let col = id_pat.iter().flatten().count();
     let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
+    // The join key occupies one triple slot. Reuse the other two slots
+    // across all matches, including runs that span multiple budget polls.
+    let mut values = [NO_ID; 2];
+    let new_vals = &mut values[..new_positions.len()];
     // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
     for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
-        if budget::exhausted(out_rows.len()) {
+        let run_start = out_rows.len();
+        if budget::exhausted(run_start) {
             break;
         }
         let val = run[0][rk];
@@ -842,9 +953,16 @@ pub(super) fn bind_join_from(
             let probe = store.scan(&bound);
             #[cfg(test)]
             bind_join_run_grouping::observe_scan(probe.perm);
-            // scan_perm declines unless all constants precede the key.
-            let can_widen = i == 0 && run.len() < result.rows.len() && !store.has_overlay();
-            if can_widen && matches!(probe.rows, std::borrow::Cow::Borrowed(_)) {
+            // All keys have the same bound positions, so the first probe
+            // determines the exact permutation for every subsequent probe.
+            // Removing the key leaves a valid prefix in that permutation
+            // only if the key followed all constants. Otherwise scan_perm
+            // declines and we keep making individual bound probes.
+            if i == 0
+                && run.len() < result.rows.len()
+                && !store.has_overlay()
+                && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
+            {
                 batch = store.scan_perm(id_pat, probe.perm);
                 #[cfg(test)]
                 if let Some(source) = &batch {
@@ -860,6 +978,8 @@ pub(super) fn bind_join_from(
             }
             probe
         };
+        // Bound both dimensions of the product, even for a single key.
+        let mut until_poll = 1024;
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
             if let Some((fpos, cmp)) = filt {
@@ -871,8 +991,24 @@ pub(super) fn bind_join_from(
             if crate::zk::enabled() {
                 zk_matched.push(pspo);
             }
-            let new_vals: SmallVec<[Id; 4]> = new_positions.iter().map(|&p| pspo[p]).collect();
-            sjoin::bind_combine_rows(run, &new_vals, &mut out_rows);
+            for (value, &pos) in new_vals.iter_mut().zip(&new_positions) {
+                *value = pspo[pos];
+            }
+            let mut rest = run;
+            while !rest.is_empty() {
+                let (chunk, tail) = rest.split_at(rest.len().min(until_poll));
+                sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                until_poll -= chunk.len();
+                if until_poll == 0 {
+                    // A completed run's row or byte failure takes priority
+                    // over an interrupt first seen during its expansion.
+                    if sjoin::Budget::poll_within_group(&EngineBudget) {
+                        budget::check(run_start)?;
+                    }
+                    until_poll = 1024;
+                }
+                rest = tail;
+            }
         }
     }
     // The last run has no following poll. Charge the full intermediate
@@ -948,12 +1084,84 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
 mod indexed_probe_tests {
     use super::*;
     use crate::QueryBudget;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
     fn pool(threads: usize) -> rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .unwrap()
+    }
+
+    thread_local! {
+        pub(super) static INDEXED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static INDEXED_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static BUILD_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn repeated_key(n: usize) -> Bindings {
+        Bindings::unsorted(
+            vec![Variable::new("k").unwrap()],
+            vec![Row::from_slice(&[1]); n],
+        )
+    }
+
+    #[test]
+    fn parallel_hash_probe_checks_limits_on_combined_rows() {
+        use crate::{BudgetExceeded, QueryFailure};
+
+        let build = repeated_key(1);
+        let probe = repeated_key(PAR_THRESHOLD);
+        // Even a single worker splits the probe into folds. A fold can
+        // reach the byte cap first while the combined rows exceed both caps.
+        pool(1).install(|| {
+            for (max_rows, cells, cause) in [
+                (96, 64, BudgetExceeded::Rows),
+                (PAR_THRESHOLD, 64, BudgetExceeded::Bytes),
+                (64, PAR_THRESHOLD, BudgetExceeded::Rows),
+            ] {
+                let limits = QueryBudget {
+                    max_rows: Some(max_rows),
+                    max_bytes: Some(cells * budget::BYTES_PER_ID),
+                    ..Default::default()
+                };
+                budget::with_budget(&limits, || {
+                    let joined = hash_join_ref(&build, &probe);
+                    assert_eq!(budget::failure(), Some(QueryFailure::Budget(cause)));
+                    assert!(joined.rows.len() > 64 && joined.rows.len() < PAR_THRESHOLD);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn select_uses_indexed_probe_and_parallel_projection() {
+        let graph = Graph::load_str("", "turtle").unwrap();
+        // The product probes a repeated key. OFFSET keeps the final answer
+        // small without limiting either the probe or the projection.
+        let query = format!(
+            "SELECT ?v ?b WHERE {{
+                VALUES ?k {{ {} }} VALUES ?v {{ {} }}
+                VALUES (?k ?b) {{ (1 2) (1 3) (1 4) (1 5) }}
+            }} OFFSET 262140",
+            "1 ".repeat(256),
+            (0..256).map(|v| format!(" {v}")).collect::<String>()
+        );
+        let run = |workers| {
+            pool(workers).install(|| {
+                INDEXED_PROBES.set(0);
+                PARALLEL_PROJECTS.set(0);
+                let answer = crate::query(&graph, &query).unwrap();
+                assert_eq!(INDEXED_PROBES.get(), usize::from(workers > 1));
+                assert_eq!(PARALLEL_PROJECTS.get(), usize::from(workers > 1));
+                assert_eq!(answer.rows.len(), 4);
+                answer.rows
+            })
+        };
+        assert_eq!(run(2), run(1));
     }
 
     fn serial(
@@ -1019,14 +1227,15 @@ mod indexed_probe_tests {
     }
 
     #[test]
-    fn partitioned_build_declines_to_serial_tables() {
+    fn hash_join_selects_build_for_budget_and_preserves_probe_order() {
+        const N: usize = 50_000;
         let keys = sjoin::JoinKeys {
-            key_cols: vec![(0, 0)],
-            right_only: vec![1],
+            key_cols: vec![(0, 1), (1, 0)],
+            right_only: vec![2],
         };
         let free = QueryBudget::unlimited();
         let rows = QueryBudget {
-            max_rows: Some(PAR_THRESHOLD),
+            max_rows: Some(N),
             ..free.clone()
         };
         let bytes = QueryBudget {
@@ -1037,40 +1246,69 @@ mod indexed_probe_tests {
             strict_numeric_capacity: true,
             ..free.clone()
         };
-        let vars = |name: &str| vec![Variable::new("k").unwrap(), Variable::new(name).unwrap()];
-        for (workers, n, budget) in [
-            (3, PAR_THRESHOLD - 1, &free),
-            (1, PAR_THRESHOLD, &free),
-            (3, PAR_THRESHOLD, &rows),
-            (3, PAR_THRESHOLD, &bytes),
-            (3, PAR_THRESHOLD, &strict),
+        let temporal = QueryBudget {
+            temporal_year_range: Some((1, 9999)),
+            ..free.clone()
+        };
+        let cancellable = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        #[cfg(not(target_arch = "wasm32"))]
+        let timed = QueryBudget {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..free.clone()
+        };
+        let vars = |names: [&str; 3]| names.map(|name| Variable::new(name).unwrap()).to_vec();
+        for (workers, n, budget, tables, indexed) in [
+            (3, N, &free, JOIN_PARTS, true),
+            #[cfg(not(target_arch = "wasm32"))]
+            (3, N, &timed, JOIN_PARTS, false),
+            (3, N - 1, &free, 1, false),
+            (1, N, &free, JOIN_PARTS, false),
+            (3, N, &rows, JOIN_PARTS, false),
+            (3, N, &bytes, JOIN_PARTS, false),
+            (3, N, &strict, 1, false),
+            (3, N, &temporal, 1, false),
+            (3, N, &cancellable, JOIN_PARTS, false),
         ] {
+            // Duplicate composite keys, reversed probes and misses make both
+            // posting order and probe order visible in the output.
             let build = Bindings::unsorted(
-                vars("a"),
-                (0..n as Id).map(|i| Row::from_slice(&[i, i])).collect(),
-            );
-            let probe = Bindings::unsorted(
-                vars("b"),
+                vars(["i", "j", "a"]),
                 (0..n as Id)
-                    .rev()
-                    .map(|i| Row::from_slice(&[i, i + 1]))
+                    .map(|i| {
+                        let k = i % (N / 2) as Id;
+                        Row::from_slice(&[k / 257, k % 257, i])
+                    })
                     .collect(),
             );
+            let probe = Bindings::unsorted(
+                vars(["j", "i", "b"]),
+                (0..n as Id)
+                    .rev()
+                    .map(|i| Row::from_slice(&[i % 257, i / 257, i + 1]))
+                    .collect(),
+            );
+            let reference = [sjoin::build_table(&build.rows, &keys)];
+            let expected = serial(&build.rows, &probe.rows, &keys, &reference);
+            assert_eq!(expected.len(), n);
             pool(workers).install(|| {
                 budget::with_budget(budget, || {
-                    assert!(try_partitioned_build(&build.rows, &keys).is_none());
+                    BUILD_TABLES.set(0);
+                    INDEXED_BUILD.set(false);
                     let out = hash_join_ref(&build, &probe);
-                    assert_eq!(out.rows.len(), n);
-                    for (row, i) in out.rows.iter().zip((0..n as Id).rev()) {
-                        assert_eq!(row.as_slice(), &[i, i, i + 1]);
-                    }
+                    assert_eq!(
+                        (BUILD_TABLES.get(), INDEXED_BUILD.get()),
+                        (tables, indexed),
+                        "{workers} workers, {n} rows, {budget:?}"
+                    );
+                    budget::check(out.rows.len()).unwrap();
+                    assert_eq!(out.rows, expected);
                 });
             });
         }
     }
 
     #[test]
-    fn ordered_matches_across_worker_and_batch_boundaries() {
+    fn ordered_matches_across_worker_boundaries() {
         pool(3).install(|| {
             // Include long postings, near misses on a composite key, repeated
             // payloads, and rows spilling their inline storage.
@@ -1102,14 +1340,7 @@ mod indexed_probe_tests {
                     sjoin::build_partitioned(&build, &keys, &parts),
                 ] {
                     let expected = serial(&build, &probe, &keys, &tables);
-                    let got = try_indexed_probe(
-                        &build,
-                        &probe,
-                        &keys,
-                        &tables,
-                        &EngineSnapshot(budget::snapshot()),
-                    )
-                    .unwrap();
+                    let got = try_indexed_probe(&build, &probe, &keys, &tables).unwrap();
                     assert_eq!(got.len(), expected.len());
                     for (actual, wanted) in got.iter().zip(&expected) {
                         assert_eq!(actual, wanted);
@@ -1120,7 +1351,7 @@ mod indexed_probe_tests {
     }
 
     #[test]
-    fn declines_low_multiplicity_single_worker_and_working_set_limits() {
+    fn declines_low_multiplicity_single_worker_and_active_budgets() {
         let key = Variable::new("k").unwrap();
         let keys = sjoin::JoinKeys {
             key_cols: vec![(0, 0)],
@@ -1140,14 +1371,25 @@ mod indexed_probe_tests {
             max_bytes: Some(1 << 24),
             ..QueryBudget::unlimited()
         };
+        let cancellable = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        #[cfg(not(target_arch = "wasm32"))]
+        let timed = QueryBudget {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..QueryBudget::unlimited()
+        };
         let free = QueryBudget::unlimited();
         for (threads, repeats, limits, eligible) in [
             (2, 4, &free, true),
             (1, 4, &free, false),
+            (2, 3, &free, false),
+            (2, 2, &free, false),
             (2, 1, &free, false),
             (2, 0, &free, false),
             (2, 4, &rows, false),
             (2, 4, &bytes, false),
+            (2, 4, &cancellable, false),
+            #[cfg(not(target_arch = "wasm32"))]
+            (2, 4, &timed, false),
         ] {
             let build = Bindings::unsorted(
                 vec![key.clone(), Variable::new("b").unwrap()],
@@ -1157,13 +1399,9 @@ mod indexed_probe_tests {
             let expected = serial(&build.rows, &probe.rows, &keys, &tables);
             pool(threads).install(|| {
                 budget::with_budget(limits, || {
-                    let snap = EngineSnapshot(budget::snapshot());
-                    assert_eq!(
-                        try_indexed_probe(&build.rows, &probe.rows, &keys, &tables, &snap)
-                            .is_some(),
-                        eligible
-                    );
+                    INDEXED_PROBES.set(0);
                     let actual = hash_join_ref(&probe, &build);
+                    assert_eq!(INDEXED_PROBES.get(), usize::from(eligible));
                     budget::check(actual.rows.len()).unwrap();
                     assert_eq!(actual.rows, expected);
                 })
@@ -1172,24 +1410,17 @@ mod indexed_probe_tests {
     }
 
     #[test]
-    fn cancelled_probe_reports_worker_failure_even_after_flag_clears() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
+    fn cancelled_probe_reports_cancellation_even_after_flag_clears() {
         let flag = Arc::new(AtomicBool::new(true));
         let limits = QueryBudget::cancelled_by(flag.clone());
-        let keys = sjoin::JoinKeys {
-            key_cols: vec![(0, 0)],
-            right_only: vec![],
-        };
-        let rows = vec![Row::from_slice(&[1]); 4];
-        let tables = [sjoin::build_table(&rows, &keys)];
+        let build = repeated_key(4);
+        let probe = repeated_key(PAR_THRESHOLD);
         pool(2).install(|| {
             budget::with_budget(&limits, || {
-                let snap = EngineSnapshot(budget::snapshot());
-                let out = try_indexed_probe(&rows, &rows, &keys, &tables, &snap).unwrap();
-                assert!(out.is_empty());
+                INDEXED_PROBES.set(0);
+                let out = hash_join_ref(&build, &probe);
+                assert_eq!(INDEXED_PROBES.get(), 0);
+                assert!(out.rows.is_empty());
                 flag.store(false, Ordering::Relaxed);
                 assert_eq!(
                     budget::check(0).unwrap_err(),
@@ -1198,6 +1429,24 @@ mod indexed_probe_tests {
             })
         });
     }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn needs_pso(p: &Prepared) -> bool {
+    matches!(p.id_pat, [None, Some(_), None])
+}
+
+/// Check the layout without opening or decoding either range during planning.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) fn ordered_scan_pair(graph: &Graph, left: &Prepared, right: &Prepared) -> bool {
+    // Keep left-to-right scan order. If only the right leaf needs PSO,
+    // decline before decoding a left range we might have to discard.
+    let index = if needs_pso(left) {
+        graph.store().has_perm(sparq_core::store::Perm::Pso)
+    } else {
+        !needs_pso(right)
+    };
+    index && left.pos_vars.iter().flatten().next() == right.pos_vars.iter().flatten().next()
 }
 
 /// Project directly from the stored suffix when it is already in binding
@@ -1211,6 +1460,7 @@ pub(super) fn try_project_scans(
     filters: &[Option<(usize, ScanCmp)>],
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::Perm;
     if budget::working_set_limited() || budget::evaluation_capacity_active() || trace::enabled() {
         return None;
     }
@@ -1219,22 +1469,28 @@ pub(super) fn try_project_scans(
         return None;
     }
     let filtered = |i| filters.get(i).is_some_and(Option::is_some);
+    // With only the predicate bound, projection needs PSO. A full-index
+    // reader can open a compact image where scan() would decode POS.
     let ordered = |p: &Prepared| {
-        let scan = graph.store().scan(&p.id_pat);
         let col = p.id_pat.iter().flatten().count();
-        // Compact indexes may return a different first variable. Compare
-        // the actual stored columns against canonical projection order.
+        if col == 3 {
+            return None;
+        }
+        let scan = if needs_pso(p) {
+            graph.store().scan_perm(&p.id_pat, Perm::Pso)?
+        } else {
+            graph.store().scan(&p.id_pat)
+        };
+        #[cfg(test)]
+        wcoj_tests::observe_scan(p.id_pat);
         let positions = (0..3).filter(|&i| p.pos_vars[i].is_some());
         // An unbound shared key needs the compatibility join. In a sorted
         // suffix the sentinel would come first.
-        if col == 3
-            || !positions.eq(scan.perm.order()[col..].iter().copied())
+        if !positions.eq(scan.perm.order()[col..].iter().copied())
             || scan.rows.first().is_some_and(|row| row[col] == NO_ID)
         {
             return None;
         }
-        #[cfg(all(test, feature = "value-join"))]
-        eqjoin::observe_scan(p.id_pat);
         Some((scan, col))
     };
 
@@ -1271,14 +1527,13 @@ pub(super) fn try_project_scans(
         return None;
     }
     let (left, right) = (&prepared[*i], &prepared[*j]);
-    let mut lv = left.pos_vars.iter().flatten();
-    let mut rv = right.pos_vars.iter().flatten();
-    let key = lv.next()?;
-    if rv.next()? != key {
+    if !ordered_scan_pair(graph, left, right) {
         return None;
     }
+    let mut lv = left.pos_vars.iter().flatten();
+    let key = lv.next()?;
     let mut vars = vec![key.clone()];
-    for v in lv.chain(rv) {
+    for v in lv.chain(right.pos_vars.iter().flatten().skip(1)) {
         // Repeats need equality checks. A wide result may need early projection.
         if vars.contains(v) || vars.len() == Row::new().inline_size() {
             return None;
@@ -1289,10 +1544,7 @@ pub(super) fn try_project_scans(
     let (lhs, lk) = ordered(left)?;
     let (rhs, rk) = ordered(right)?;
     #[cfg(test)]
-    {
-        bind_join_run_grouping::observe_dp_join(false);
-        wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
-    }
+    wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
     let mut rows = Vec::new();
     while let (Some(a), Some(b)) = (l.first(), r.first()) {
@@ -1319,84 +1571,6 @@ pub(super) fn try_project_scans(
         }
     }
     Some(Bindings::new(vars, rows, Some(key.clone())))
-}
-
-/// When each input is just a unique key and the index suffix is already
-/// in binding order, every matching triple is one complete output row.
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn project_bind_batch(
-    keys: &[Row],
-    scan: Option<&sparq_core::store::Scan<'_>>,
-    key: usize,
-    positions: &[usize],
-    filter: Option<(usize, ScanCmp)>,
-) -> Option<Vec<Row>> {
-    let scan = scan?;
-    if filter.is_some() || !parallel_rows_allowed(keys.len()) {
-        return None;
-    }
-    #[cfg(feature = "zk")]
-    if crate::zk::enabled() {
-        return None;
-    }
-    let col = 2 - positions.len();
-    let order = scan.perm.order();
-    if keys[0].len() != 1
-        || order[col] != key
-        || &order[col + 1..] != positions
-        || !keys.is_sorted_by(|a, b| a[0] < b[0])
-    {
-        return None;
-    }
-
-    let runs = bind_runs(keys, &scan.rows, col);
-    #[cfg(test)]
-    bind_join_run_grouping::PROJECTED.set(true);
-    collect_indexed_rows(&runs, |&end, remaining| {
-        Row::from_slice(&scan.rows[end - remaining][col..])
-    })
-}
-
-/// Each nonempty run stores its exclusive end in the output. Pass the
-/// number of rows remaining in that run, including the current one.
-#[cfg(feature = "parallel")]
-fn collect_indexed_rows<T: Sync>(
-    runs: &[(usize, T)],
-    row: impl Fn(&T, usize) -> Row + Sync,
-) -> Option<Vec<Row>> {
-    use rayon::prelude::*;
-
-    let mut rows = Vec::new();
-    if budget::exhausted(0) {
-        return Some(rows);
-    }
-    let total = runs.last().map_or(0, |r| r.0);
-    rows.try_reserve_exact(total).ok()?;
-    // Bound work between cancellation checks even if one run is huge.
-    const BATCH: usize = 1 << 20;
-    for start in (0..total).step_by(BATCH) {
-        if budget::exhausted(start) {
-            break;
-        }
-        let end = (start + BATCH).min(total);
-        rows.par_extend((start..end).into_par_iter().with_min_len(1024).map_init(
-            || (0, 0),
-            |(next, run), i| {
-                // Seek once when a worker starts inside a run, then
-                // advance linearly as it fills consecutive output slots.
-                if i != *next {
-                    *run = runs.partition_point(|&(end, _)| end <= i);
-                }
-                let (end, ref data) = runs[*run];
-                *next = i + 1;
-                if *next == end {
-                    *run += 1;
-                }
-                row(data, end - i)
-            },
-        ));
-    }
-    Some(rows)
 }
 
 #[cfg(all(test, feature = "parallel", not(target_arch = "wasm32")))]
