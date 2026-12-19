@@ -1225,8 +1225,10 @@ SPARQL Update `USING` identity behavior.
   ordinary value join handles the equality.
   For a strict comparison of two projected plain strings, a shared variable can split
   the group into independent joins. The executor keeps unique pairs across all shared keys.
-  The estimated join output must justify the split. Before sorting, the executor
-  checks that matching values on both sides are plain strings. It compares pairs
+  The estimated join output must justify the split. Before evaluating either group,
+  the executor checks that every object in each range binding a compared variable
+  is a plain string. Mixed ranges and ranges that favor an indexed probe stay
+  with the ordinary planner. The executor compares pairs
   directly if the actual candidate count does not justify building and sorting
   the postings for shared keys.
   Both pair plans fall back if a full input scan or an isolated group would exceed

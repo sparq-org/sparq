@@ -369,6 +369,12 @@ fn unique_on(graph: &Graph, p: &Prepared, pos: usize) -> bool {
     all_keys(graph, p, pos, |id| last.replace(id) != Some(id))
 }
 
+fn plain_strings(graph: &Graph, p: &Prepared) -> bool {
+    all_keys(graph, p, 2, |id| {
+        graph.dict().plain_string_value(id).is_some()
+    })
+}
+
 /// Check a sorted column of a predicate range. A compact index may lack
 /// the requested order.
 fn all_keys(graph: &Graph, p: &Prepared, pos: usize, mut accept: impl FnMut(Id) -> bool) -> bool {
@@ -464,12 +470,7 @@ fn restrict_edge(
     // Rule out non-string ranges before materialising any arm. Never
     // scan a whole column just to qualify a potential indexed probe.
     let p = &edge_plan[0];
-    if alias.is_some()
-        && (p.prefer_bind(original.seed_rows)
-            || !all_keys(graph, p, 2, |id| {
-                graph.dict().plain_string_value(id).is_some()
-            }))
-    {
+    if alias.is_some() && (p.prefer_bind(original.seed_rows) || !plain_strings(graph, p)) {
         return Ok(None);
     }
 
@@ -594,25 +595,6 @@ fn posting_cost(rows: f64) -> f64 {
     rows * (1.0 + rows.max(1.0).log2())
 }
 
-/// Sample one object per binding pattern before building either arm. A
-/// non-string can rule out the split even on an unrelated key. Mixed ranges
-/// still need the exact checks on matching keys in `ordered_pairs`.
-fn string_candidate(graph: &Graph, plan: &[Prepared], var: &Variable) -> bool {
-    plan.iter().all(|p| match p.var_pos(var) {
-        None => true,
-        Some(2) => {
-            let mut plain = false;
-            let _ = graph.store().scan_batches(&p.id_pat, None, |scan| {
-                let object = scan.to_spo(&scan.rows[0])[2];
-                plain = graph.dict().plain_string_value(object).is_some();
-                ControlFlow::Break(())
-            });
-            plain
-        }
-        _ => false, // Subjects and predicates cannot be strings.
-    })
-}
-
 /// Split a strict comparison of two projected strings when the estimated
 /// join would cost more than building and sorting both arms.
 fn join_arms(
@@ -635,17 +617,29 @@ fn join_arms(
     let Some((key, arms)) = split(patterns, vars) else {
         return Ok(None);
     };
-    // Check both arms before inspecting either for uniqueness.
+    // Checking a whole object range must not replace an indexed probe.
+    // Check a range shared by both arms only once.
     let plans = [prepare_bgp(graph, &arms[0])?, prepare_bgp(graph, &arms[1])?];
-    if arms
-        .iter()
-        .zip(&plans)
-        .any(|(arm, plan)| original.risks_losing_probe(arm, plan))
-        || plans
-            .iter()
-            .zip(vars)
-            .any(|(plan, v)| !string_candidate(graph, plan, v))
-    {
+    let mut ranges = SmallVec::<[&Prepared; 2]>::new();
+    for ((arm, plan), var) in arms.iter().zip(&plans).zip(vars) {
+        if original.risks_losing_probe(arm, plan) {
+            return Ok(None);
+        }
+        for (pattern, p) in arm.iter().zip(plan) {
+            let Some(pos) = p.var_pos(var) else { continue };
+            if pos != 2
+                || p.prefer_bind(original.seed_rows)
+                || original.probes.contains_key(pattern)
+            {
+                return Ok(None);
+            }
+            if !ranges.iter().any(|other| other.id_pat == p.id_pat) {
+                ranges.push(p);
+            }
+        }
+    }
+    // Reject mixed ranges before arm_estimate scans for unique keys.
+    if !ranges.into_iter().all(|p| plain_strings(graph, p)) {
         return Ok(None);
     }
     let mut setup = 0.0;
@@ -735,17 +729,6 @@ fn ordered_pairs(
                 .map(|(x, y)| smallvec::smallvec![x, y])
                 .collect(),
         ));
-    }
-    // The right strings were checked while building the postings. Check
-    // matching left values before paying for either sort.
-    for chunk in left.chunks(4096) {
-        budget::check(0)?;
-        if chunk
-            .iter()
-            .any(|&(x, _)| graph.dict().plain_string_value(x).is_none())
-        {
-            return Ok(None);
-        }
     }
     #[cfg(test)]
     SORTED.set(left.len() + right_rows);
@@ -925,14 +908,59 @@ mod tests {
     }";
 
     #[test]
+    fn ordered_pairs_skip_string_checks_on_probed_ranges() {
+        use std::fmt::Write;
+        let mut data = site_data();
+        // The first join can probe the alerts by subject. The split would
+        // preserve that probe, but certifying every alert would scan them all.
+        for i in 0..512 {
+            writeln!(data, r#":unused{i} :alert "Z" ."#).unwrap();
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let check = || check_probe(&graph, SITE_PAIRS, "alert", false, 48 * 48);
+        #[cfg(feature = "dp-planner")]
+        crate::without_dp_planner(check);
+        #[cfg(not(feature = "dp-planner"))]
+        check();
+    }
+
+    #[test]
+    fn ordered_pairs_decline_mixed_ranges_in_either_input_order() {
+        use std::fmt::Write;
+        let q = "SELECT DISTINCT ?x ?y WHERE {
+            ?a :at ?s ; :value ?y . ?e :site ?s ; :value ?x . FILTER(?x < ?y)
+        }";
+        for first in [0, 1] {
+            let mut data = String::from("@prefix : <urn:test:> .");
+            // Make each arm large enough to trigger uniqueness checks.
+            for i in 0..128 {
+                let j = i ^ first;
+                let (x, y) = [(r#""A""#, r#""Z""#), ("2", "10")][j % 2];
+                writeln!(
+                    data,
+                    ":e{j} :site :s ; :value {x} . :a{j} :at :s ; :value {y} ."
+                )
+                .unwrap();
+            }
+            for load in [Graph::load_str, Graph::load_str_compressed] {
+                let graph = load(&data, "trig").unwrap();
+                let (rows, scans) = compare_with_scans(&graph, q, false, QueryBudget::unlimited());
+                assert_eq!(rows, 2);
+                // One shared range check followed by the ordinary plan's four scans.
+                assert_eq!(scans.len(), 5, "first={first}: {scans:?}");
+            }
+        }
+    }
+
+    #[test]
     fn ordered_pairs_decline_numeric_ranges_before_scanning_arms() {
         use std::fmt::Write;
         // High fan-out predicts a large join, but only one site overlaps.
-        for (x, y, fires, count) in [
-            ("2", "10", false, 1),
-            (r#""A""#, "10", false, 0),
-            ("2", r#""Z""#, false, 0),
-            (r#""A""#, r#""Z""#, true, 1),
+        for (x, y, fires, count, checks) in [
+            ("2", "10", false, 1, 1),
+            (r#""A""#, "10", false, 0, 2),
+            ("2", r#""Z""#, false, 0, 1),
+            (r#""A""#, r#""Z""#, true, 1, 2),
         ] {
             let mut data = String::from("@prefix : <urn:test:> .");
             for i in 0..128 {
@@ -949,8 +977,8 @@ mod tests {
                 let (rows, scans) =
                     compare_with_scans(&graph, SITE_PAIRS, fires, QueryBudget::unlimited());
                 assert_eq!(rows, count);
-                // Either plan should materialize each input only once.
-                assert_eq!(scans.len(), 4, "{x} < {y}: {scans:?}");
+                // The range checks stop at the first non-string column.
+                assert_eq!(scans.len(), 4 + checks, "{x} < {y}: {scans:?}");
             }
         }
     }
@@ -983,18 +1011,16 @@ mod tests {
     }
 
     #[test]
-    fn ordered_pairs_decline_mixed_labels_before_sorting() {
+    fn ordered_pairs_decline_mixed_labels_even_on_unmatched_keys() {
         let mut data = site_data();
-        // Only a label at a site with alerts can affect the comparison.
         data.push_str(r#":other :site :quiet ; :label "A"@en ."#);
-        for (extra, fires) in [("", true), (":other :site :s .", false)] {
+        for extra in ["", ":other :site :s ."] {
             data.push_str(extra);
-            SORTED.set(0);
-            assert_eq!(
-                compare_on(&data, SITE_PAIRS, fires, QueryBudget::unlimited()),
-                48 * 48
-            );
-            assert_eq!(SORTED.get(), if fires { 96 } else { 0 });
+            let graph = Graph::load_str(&data, "turtle").unwrap();
+            let (rows, scans) =
+                compare_with_scans(&graph, SITE_PAIRS, false, QueryBudget::unlimited());
+            assert_eq!(rows, 48 * 48);
+            assert_eq!(scans.len(), 5);
         }
     }
 
