@@ -2018,7 +2018,8 @@ mod post_quantum {
         let target = TARGETS[0];
         let default = canonical_plan(target, Size::Small);
         // The insurance-count shape at 2/8/2 is unchanged from 18700d3bb.
-        // Its generated source now passes checked reads for typed ordering.
+        // Its generated source passes checked reads for typed ordering
+        // and for the numeric equality on the claims count.
         use sha2::{Digest, Sha256};
         assert_eq!(
             blake3::Hash::from(default.hash()).to_hex().as_str(),
@@ -2029,7 +2030,7 @@ mod post_quantum {
         assert!(source.contains("ops_closed_expr::evaluate_opened("));
         assert_eq!(
             format!("{:x}", Sha256::digest(source)),
-            "3967930e01fc3fefe7c797859481f4d2622ec1975d623f0e55649a251560d1a8"
+            "20d0b86aca3c0c586a67a9f4e85b8fd9f9da2b6138fbca2b01e6d2e86322024a"
         );
         assert_eq!(
             default.hash(),

@@ -90,7 +90,10 @@
         "expr-signed-absent-error",
         "expr-signed-choice-scale",
         "expr-signed-choice-floor",
-        "expr-signed-choice-max"
+        "expr-signed-choice-max",
+        "expr-signed-origins-sample-p",
+        "expr-signed-origins-sample-q",
+        "expr-signed-origins-sample-filter"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -196,7 +199,10 @@
         "expr-signed-scalars-seconds",
         "expr-signed-compare-range",
         "expr-signed-stamp-ordering",
-        "expr-signed-stamp-reverse"
+        "expr-signed-stamp-reverse",
+        "expr-signed-origins-sample-p",
+        "expr-signed-origins-sample-q",
+        "expr-signed-origins-sample-filter"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -342,7 +348,26 @@
         "expr-signed-instants-fraction",
         "expr-signed-pairs-ordering",
         "expr-signed-pairs-public",
-        "expr-signed-pairs-reverse"
+        "expr-signed-pairs-reverse",
+        "expr-signed-buckets-alias",
+        "expr-signed-buckets-capture",
+        "expr-signed-origins-graph",
+        "expr-signed-branches-needle-if",
+        "expr-signed-branches-needle-coalesce",
+        "expr-signed-branches-member",
+        "expr-signed-branches-variable",
+        "expr-signed-branches-both",
+        "expr-signed-branches-mixed",
+        "expr-signed-branches-error",
+        "expr-signed-branches-capture",
+        "expr-signed-signedlist-stamp",
+        "expr-signed-signedlist-fraction",
+        "expr-signed-exacteq-equal",
+        "expr-signed-exacteq-not",
+        "expr-signed-exacteq-list",
+        "expr-signed-exacteq-columns",
+        "expr-signed-exacteq-constant",
+        "expr-signed-exacteq-float"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -943,7 +968,9 @@
         "expr-identity",
         "expr-branch",
         "expr-signed-branch",
-        "expr-signed-optional-bucket"
+        "expr-signed-optional-bucket",
+        "expr-signed-branches-mixed",
+        "expr-signed-branches-capture"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -967,7 +994,11 @@
         "expr-signed-truth-product",
         "expr-signed-truth-date",
         "expr-signed-absent-nested",
-        "expr-signed-absent-error"
+        "expr-signed-absent-error",
+        "expr-signed-branches-needle-if",
+        "expr-signed-branches-mixed",
+        "expr-signed-branches-error",
+        "expr-signed-branches-capture"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -983,7 +1014,13 @@
         "expr-signed-guards-skip",
         "expr-signed-guards-used",
         "expr-signed-absent-skip",
-        "expr-signed-absent-nested"
+        "expr-signed-absent-nested",
+        "expr-signed-branches-needle-coalesce",
+        "expr-signed-branches-member",
+        "expr-signed-branches-variable",
+        "expr-signed-branches-both",
+        "expr-signed-branches-error",
+        "expr-signed-branches-capture"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1578,7 +1615,11 @@
         "expr-signed-special",
         "expr-signed-edges-decimal",
         "expr-signed-lex-nbsp",
-        "expr-signed-truth-cast"
+        "expr-signed-truth-cast",
+        "expr-signed-exacteq-equal",
+        "expr-signed-exacteq-not",
+        "expr-signed-exacteq-list",
+        "expr-signed-exacteq-columns"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1654,7 +1695,17 @@
         "expr-signed-instants-fraction",
         "expr-signed-pairs-ordering",
         "expr-signed-pairs-public",
-        "expr-signed-pairs-reverse"
+        "expr-signed-pairs-reverse",
+        "expr-signed-branches-needle-if",
+        "expr-signed-branches-needle-coalesce",
+        "expr-signed-branches-member",
+        "expr-signed-branches-variable",
+        "expr-signed-branches-both",
+        "expr-signed-branches-mixed",
+        "expr-signed-branches-error",
+        "expr-signed-branches-capture",
+        "expr-signed-signedlist-stamp",
+        "expr-signed-signedlist-fraction"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -3245,6 +3296,94 @@
     },
     {
       "id": "expr-signed-pairs-reverse",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-buckets-alias",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-buckets-capture",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-origins-sample-p",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-origins-sample-q",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-origins-sample-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-origins-graph",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-needle-if",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-needle-coalesce",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-member",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-variable",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-both",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-error",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-capture",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-signedlist-stamp",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-signedlist-fraction",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-equal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-not",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-list",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-columns",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-constant",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-float",
       "status": "passing"
     }
   ],

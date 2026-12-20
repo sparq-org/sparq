@@ -494,6 +494,11 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
             name if name.starts_with("signed-slots-") => "private_slots",
             name if name.starts_with("signed-instants-") => "private_instants",
             name if name.starts_with("signed-pairs-") => "private_pairs",
+            name if name.starts_with("signed-buckets-") => "private_buckets",
+            name if name.starts_with("signed-origins-") => "private_origins",
+            name if name.starts_with("signed-branches-") => "private_branches",
+            name if name.starts_with("signed-signedlist-") => "private_signedlist",
+            name if name.starts_with("signed-exacteq-") => "private_exacteq",
             "signed-lexical" => "private_text",
             "signed-chain" | "signed-iri" | "signed-relative" => "private_iri",
             "signed-date" | "signed-date-cast" => "private_calendar",
@@ -908,6 +913,56 @@ fn expression_corpus_private_pairs() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_buckets() {
+    let Some(gate) = support::gate("expression_corpus_private_buckets", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_buckets");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_origins() {
+    let Some(gate) = support::gate("expression_corpus_private_origins", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_origins");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_branches() {
+    let Some(gate) = support::gate("expression_corpus_private_branches", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_branches");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_signedlist() {
+    let Some(gate) = support::gate("expression_corpus_private_signedlist", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_signedlist");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_exacteq() {
+    let Some(gate) = support::gate("expression_corpus_private_exacteq", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_exacteq");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
 fn expression_corpus_private_math() {
     let Some(gate) = support::gate("expression_corpus_private_math", &["nargo", "bb"]) else {
         return;
@@ -1034,6 +1089,42 @@ fn is_property_path_case(fixture: &Value) -> bool {
         })
 }
 
+// Rebind the public statement too. Dropping only the result would test
+// release equality without exercising completeness of the producing operator.
+fn omit_answer(plan: &Plan, trace: &Trace) -> Option<(Trace, &'static str)> {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let mut changed = trace.clone();
+    match &mut changed.result {
+        ResultValue::Select { rows, .. } if !rows.is_empty() => rows.clear(),
+        ResultValue::Ask(value) if *value => *value = false,
+        _ => return None,
+    }
+    let mut node = plan.result_node();
+    let diagnostic = loop {
+        changed.tables[node as usize].rows.clear();
+        match &plan.nodes()[node as usize].operator {
+            Operator::Project(input)
+            | Operator::Distinct(input)
+            | Operator::Slice { input, .. } => {
+                node = *input;
+            }
+            Operator::Scan(_) => break "scan completeness or capacity",
+            Operator::Join(..) => break "join completeness or capacity",
+            Operator::Closed(ClosedOperator::Group {
+                keys, aggregates, ..
+            }) if aggregates.iter().any(|a| a.lexical) => {
+                break if keys.is_empty() {
+                    "global group"
+                } else {
+                    "missing group"
+                };
+            }
+            _ => break "operator length",
+        }
+    };
+    Some((changed, diagnostic))
+}
+
 fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
     let corpus = corpus();
     let manifest = merged_manifest();
@@ -1079,6 +1170,17 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
         driver
             .execute(&input, "corpus")
             .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
+        if mode == GenerationMode::Suite {
+            if let Some((changed, diagnostic)) = omit_answer(&plan, &trace) {
+                fixture_support::assert_execution_refused(
+                    &driver,
+                    &render(&changed, 7),
+                    "omitted_rows",
+                    diagnostic,
+                );
+                eprintln!("Omitted trace and answer rejected for {}", fixture["id"]);
+            }
+        }
         for (n, table) in trace.tables.iter().enumerate() {
             let mut changed = trace.clone();
             if table.rows.is_empty() {
@@ -1113,7 +1215,16 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             );
         }
         fixture_support::assert_result_refused(&driver, &trace, |changed| render(changed, 7));
-        let alternate = render(&trace, 8);
+        let alternate = if uses_named_graph(&plan) {
+            // Graph identities are derived from the request digest. Open
+            // an honest second view before substituting the old binding.
+            let other = graph_trace(&plan, &data, 8);
+            let input = render(&other, 8);
+            driver.execute(&input, "alternate_graph_request").unwrap();
+            input
+        } else {
+            render(&trace, 8)
+        };
         fixture_support::assert_digest_refused(&driver, &input, &alternate);
         executed += 1;
         eprintln!("Corpus execution and controls passed for {}", fixture["id"]);
@@ -1215,6 +1326,26 @@ fn signed_input(plan: &Plan, credential: &Credential, trace: &Trace, digest: u8)
     .unwrap()
 }
 
+fn uses_named_graph(plan: &Plan) -> bool {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    plan.nodes().iter().any(|node| {
+        matches!(
+            node.operator,
+            Operator::Closed(ClosedOperator::Graph { .. } | ClosedOperator::GraphScan { .. })
+        )
+    })
+}
+
+fn graph_trace(plan: &Plan, cells: &[CredentialCells], digest: u8) -> Trace {
+    sparq_zk_query::credential_graphs::evaluate_cells_for_request(
+        plan,
+        cells,
+        &FixtureEncoder,
+        [digest; 32],
+    )
+    .unwrap()
+}
+
 fn host_fixture(
     fixture: &Value,
     plan: &sparq_zk_query::plan::Plan,
@@ -1249,8 +1380,13 @@ fn host_fixture(
         (vec![cells], Some(credential))
     };
     let (_, vocabulary) = dataset(&rdf);
-    let mut trace = evaluate_with_vocabulary(plan, &cells, &FixtureEncoder, vocabulary.clone())
-        .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
+    let named_graph = uses_named_graph(plan);
+    let mut trace = if named_graph {
+        graph_trace(plan, &cells, 7)
+    } else {
+        evaluate_with_vocabulary(plan, &cells, &FixtureEncoder, vocabulary.clone())
+            .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]))
+    };
     if let Some(expected) = fixture["expected"]["result"]["Graph"]["ntriples"].as_str() {
         let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
         assert_eq!(
@@ -1289,7 +1425,18 @@ fn host_fixture(
     } else {
         assert_expected(&trace, fixture);
     }
-    fixture_support::assert_engine(query, &rdf, &trace.result);
+    if named_graph {
+        // Mirror the single signed credential in the merged default graph
+        // and one presentation-local named graph for the engine oracle.
+        let mut quads = rdf.clone();
+        for triple in oxttl::NTriplesParser::new().for_reader(rdf.as_bytes()) {
+            quads.push_str(&format!("\n{} _:g0 .", triple.unwrap()));
+        }
+        let graph = sparq_core::Graph::load_dataset(&quads, "nquads").unwrap();
+        fixture_support::assert_engine_on_graph(query, &graph, &trace.result, &FixtureEncoder);
+    } else {
+        fixture_support::assert_engine(query, &rdf, &trace.result);
+    }
     (cells, trace, signed)
 }
 
@@ -1301,6 +1448,14 @@ fn every_corpus_capture_addresses_an_input_slot() {
         let Ok((plan, mode)) = corpus_plan(fixture) else {
             continue;
         };
+        if plan.form() == sparq_zk_query::plan::ResultForm::Select {
+            assert_eq!(
+                sparq_zk_query::statement::Layout::new(&plan).rows,
+                plan.result_schema().capacity as usize,
+                "{}",
+                fixture["id"]
+            );
+        }
         for node in plan.nodes() {
             if let Operator::Closed(ClosedOperator::Capture { input, row, .. }) = node.operator {
                 let capacity = plan.nodes()[input as usize].output.capacity;

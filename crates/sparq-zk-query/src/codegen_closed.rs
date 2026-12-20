@@ -675,6 +675,7 @@ pub(super) fn generate(
         )
         .unwrap(),
         C::Capture { input, row, parent } => {
+            plan.check_capture(*input, *row)?;
             let (ctx, pc, has) = match parent {
                 Some(p) => (format!("t{p}"), cols(*p), true),
                 None => (

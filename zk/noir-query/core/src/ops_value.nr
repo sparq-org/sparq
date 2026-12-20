@@ -124,10 +124,7 @@ pub(crate) struct TimeOperand<let L: u32> {
 pub(crate) fn read_time<let L: u32, let D: u32, let G: u32>(
     cell: TermCell, raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
 ) -> TimeOperand<L> {
-    assert(raw.lexical_len <= L);
-    let text = BoundedVec::from_parts_unchecked(
-        raw.lexical, raw.lexical_len,
-    );
+    let text = lexical(raw);
     let date = cell.dt == DT_DATE;
     let stamp = cell.dt == crate::suite_constants::DT_DATETIMESTAMP;
     let mut at = moment(text, date, stamp);
@@ -180,6 +177,53 @@ pub(crate) fn time_parameter<let L: u32>(
     }
 }
 
+// The read checker has already authenticated the key and spelling. The
+// noncompact class of a valid exact numeral proves it has nonzero digits
+// beyond scale 18 or a magnitude outside the compact range. It cannot be
+// equal to a compact exact number. IEEE promotion can still produce a tie.
+pub(crate) struct DecimalImages {
+    single: Field,
+    double: Field,
+    valid: bool,
+}
+
+fn lexical<let L: u32, let D: u32, let G: u32>(
+    raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
+) -> BoundedVec<u8, L> {
+    assert(raw.lexical_len <= L);
+    BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len)
+}
+
+pub(crate) fn decimal_images<let L: u32, let D: u32, let G: u32>(
+    raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
+) -> DecimalImages {
+    let (n, valid) = crate::ops_decimal::parse(lexical(raw), crate::suite_constants::DT_DECIMAL);
+    let single = crate::term_float::from_decimal(n.magnitude, n.scale, n.negative, true);
+    let double = crate::term_float::from_decimal(n.magnitude, n.scale, n.negative, false);
+    DecimalImages {
+        single: crate::term_key::float_key(true, false, crate::expr_arith::widen_float(single)).1,
+        double: crate::term_key::float_key(true, false, double).1,
+        valid,
+    }
+}
+
+pub(crate) fn decimal_parameter(x: DecimalImages, other: TermCell) -> (Lane<bool>, bool) {
+    if !other.bound { truth(false, true) }
+    else if (other.kind != 3) | (other.dt == DT_LANGSTRING) | (other.key_class == 1) {
+        truth(false, false)
+    } else if other.key_class == 2 {
+        let key = if other.dt == DT_FLOAT { x.single } else { x.double };
+        truth(key == other.key, !x.valid)
+    } else { truth(false, !x.valid | !crate::ops_key_number::nan(other)) }
+}
+
+pub(crate) fn decimal_equality<let L: u32, let D: u32, let G: u32>(
+    a: crate::suite_entry::BoundedTermOpening<L, D, G>,
+    b: crate::suite_entry::BoundedTermOpening<L, D, G>,
+) -> (Lane<bool>, bool) {
+    truth(crate::ops_decimal::lexical_relation(lexical(a), lexical(b), EQ), false)
+}
+
 // Public numeric and calendar parameters with a compact key retain
 // their reusable circuit. The read checker authenticates every private
 // spelling. A non-keyable parameter uses the full pair comparison above.
@@ -187,11 +231,12 @@ pub(crate) fn compare_parameter<let L: u32, let D: u32, let G: u32>(
     cell: TermCell, raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
     parameter: TermCell, family: u8, op: u8,
 ) -> (Lane<bool>, bool) {
-    if (op == EQ) | (family == 2) | (family == 3) {
+    if (op == EQ) & crate::ops_core_expr::keyless_exact(cell) {
+        truth(false, (family != 1) | (parameter.key_class != 1))
+    } else if (op == EQ) | (family == 2) | (family == 3) {
         time_parameter(read_time(cell, raw), parameter, op)
     } else if family == 1 {
-        assert(raw.lexical_len <= L);
-        let text = BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len);
+        let text = lexical(raw);
         let integer = crate::term_key::integer_datatype(cell.dt);
         let (_, rank, negative) = crate::term_key::decimal_order(text, cell.dt, integer);
         let target = parameter.key - crate::ops_closed_numeric::PREFIX;

@@ -352,6 +352,41 @@ fn check_stamp_queries(rdf: &str, queries: &[&str]) {
 }
 
 #[test]
+fn sample_aliases_pin_the_lexical_width_before_the_scan() {
+    let stamp = format!(
+        r#""2024-01-01T00:00:00.{}1Z"^^xsd:dateTimeStamp"#,
+        "0".repeat(300)
+    );
+    let instant = r#""2024-01-01T00:00:00Z"^^xsd:dateTime"#;
+    let group =
+        format!("{{ SELECT (SAMPLE(?x) AS ?m) {{ ?s <urn:p> ?o VALUES ?x {{ {stamp} }} }} }}");
+    let queries = [
+        format!("ASK {{ {group} FILTER(?m = {instant}) }}"),
+        format!("ASK {{ {group} FILTER(?m IN ({instant})) }}"),
+        format!("SELECT ?e {{ {group} BIND(?m = {instant} AS ?e) }}"),
+        format!("SELECT ?m {{ {group} VALUES ?m {{ UNDEF }} FILTER(?m != {instant}) }}"),
+    ];
+    for query in &queries {
+        let hash = |q: &str| {
+            lower(
+                &format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {q}"),
+                B,
+            )
+            .unwrap()
+            .hash()
+        };
+        assert_ne!(
+            hash(query),
+            hash(&query.replace(&"0".repeat(300), "")),
+            "{query}"
+        );
+    }
+    for rdf in ["<urn:a> <urn:p> <urn:b> .", "<urn:a> <urn:q> <urn:b> ."] {
+        check_stamp_queries(rdf, &queries.each_ref().map(String::as_str));
+    }
+}
+
+#[test]
 fn stamps_compare_by_instant_in_filters_lists_and_captures() {
     let rdf = r#"<urn:a> <urn:ts> "2024-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .
 <urn:a> <urn:ts2> "2024-01-01T01:00:00+01:00"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .

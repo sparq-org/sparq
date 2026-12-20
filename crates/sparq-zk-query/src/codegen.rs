@@ -859,14 +859,15 @@ fn parameter_reads(
         if s.op == 8 && steps[s.a].op == 0 {
             reads[i] = opened(&steps[s.a]);
         }
-        if s.op != 2 {
+        // An expression-list member (6) consumes the same operands as
+        // binary equality (2). Its needle can be shared by several steps.
+        if !matches!(s.op, 2 | 6) {
             continue;
         }
         let (a, b) = (&steps[s.a], &steps[s.b]);
         let (variable, constant, reverse) = match (a.op, b.op) {
             (0, 0) if s.comparison == 0 => {
-                // Each variable load belongs to just one subtree. Mark
-                // both columns when either may need a lexical comparison.
+                // Mark both columns when either may need a lexical comparison.
                 reads[s.a] = opened(a);
                 reads[s.b] = opened(b);
                 continue;
@@ -883,7 +884,10 @@ fn parameter_reads(
         if s.comparison == 0
             && !matches!(
                 class,
-                ConstantClass::Date | ConstantClass::DateTime | ConstantClass::OtherLiteral
+                ConstantClass::Numeric
+                    | ConstantClass::Date
+                    | ConstantClass::DateTime
+                    | ConstantClass::OtherLiteral
             )
         {
             continue;

@@ -228,10 +228,10 @@ pub struct Layout {
 impl Layout {
     pub fn new(plan: &Plan) -> Self {
         Self {
-            rows: if plan.form() == ResultForm::Construct {
-                plan.graph_capacity()
-            } else {
-                plan.capacity().rows_per_table as usize
+            rows: match plan.form() {
+                ResultForm::Construct => plan.graph_capacity(),
+                ResultForm::Select => plan.result_schema().capacity as usize,
+                ResultForm::Ask => plan.capacity().rows_per_table as usize,
             },
             credentials: plan.capacity().credentials as usize,
             variables: if plan.form() == ResultForm::Construct {

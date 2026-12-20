@@ -158,14 +158,14 @@ impl Builder {
     }
 }
 
-enum SignedConstant {
+pub(super) enum SignedConstant {
     Value(oxrdf::Literal),
     Invalid,
 }
 
 // Adjacent signs are part of a literal. Fold actual unary operators only
 // on public constants, keeping the lexical form observable through BIND.
-fn signed_constant(e: &Expression) -> Option<SignedConstant> {
+pub(super) fn signed_constant(e: &Expression) -> Option<SignedConstant> {
     use Expression as E;
     let (negative, child) = match e {
         E::UnaryPlus(e) => (false, e.as_ref()),

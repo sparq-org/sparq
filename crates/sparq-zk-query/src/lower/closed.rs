@@ -163,9 +163,7 @@ impl Builder {
         row: u32,
         parent: Option<NodeId>,
     ) -> Result<NodeId, Error> {
-        if row >= self.plan.nodes[input as usize].output.capacity {
-            return Err(Error::Capacity("capture row".into()));
-        }
+        self.plan.check_capture(input, row)?;
         let vars = parent.map_or_else(|| self.schema(input), |p| self.merged_schema(input, p));
         self.closed_push(C::Capture { input, row, parent }, vars)
     }
@@ -777,14 +775,21 @@ fn uncorrelated_shape(p: &GraphPattern, bound: &mut Vec<String>) -> bool {
 }
 /// Collect direct variable reads. Return false for expressions requiring broader scope.
 pub(super) fn expression_variables(e: &Expression, out: &mut Vec<String>) -> bool {
+    visit_variables(&mut e.clone(), &mut |v| out.push(v.as_str().into()))
+}
+
+pub(super) fn visit_variables(
+    e: &mut Expression,
+    visit: &mut impl FnMut(&mut spargebra::term::Variable),
+) -> bool {
     use Expression as E;
     match e {
         E::Variable(v) => {
-            out.push(v.as_str().into());
+            visit(v);
             true
         }
         E::Bound(v) => {
-            out.push(v.as_str().into());
+            visit(v);
             false
         }
         E::Exists(_) => false,
@@ -800,19 +805,17 @@ pub(super) fn expression_variables(e: &Expression, out: &mut Vec<String>) -> boo
         | E::Add(a, b)
         | E::Subtract(a, b)
         | E::Multiply(a, b)
-        | E::Divide(a, b) => expression_variables(a, out) & expression_variables(b, out),
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expression_variables(a, out),
-        E::In(a, bs) => bs.iter().fold(expression_variables(a, out), |local, b| {
-            local & expression_variables(b, out)
+        | E::Divide(a, b) => visit_variables(a, visit) & visit_variables(b, visit),
+        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => visit_variables(a, visit),
+        E::In(a, bs) => bs.iter_mut().fold(visit_variables(a, visit), |local, b| {
+            local & visit_variables(b, visit)
         }),
         E::If(a, b, c) => {
-            expression_variables(a, out)
-                & expression_variables(b, out)
-                & expression_variables(c, out)
+            visit_variables(a, visit) & visit_variables(b, visit) & visit_variables(c, visit)
         }
         E::Coalesce(args) | E::FunctionCall(_, args) => args
-            .iter()
-            .fold(true, |local, a| local & expression_variables(a, out)),
+            .iter_mut()
+            .fold(true, |local, a| local & visit_variables(a, visit)),
     }
 }
 fn has_membership(e: &Expression) -> bool {

@@ -57,7 +57,6 @@ fn binding_inputs(op: &Operator) -> Vec<u32> {
         Operator::Closed(
             C::Scan { .. }
             | C::GraphScan { .. }
-            | C::GraphSeed { .. }
             | C::Unit { .. }
             | C::PathNegated { .. },
         ) => vec![],
@@ -124,6 +123,22 @@ pub(crate) fn pin_dimensions(plan: &mut Plan) {
                     }
                 }
             }
+            Operator::Closed(C::Group {
+                input, aggregates, ..
+            }) => {
+                // SAMPLE can forward a whole RDF term without opening it at
+                // the group itself. A later consumer may need all its bytes.
+                for aggregate in aggregates {
+                    if required.remove(&aggregate.variable) {
+                        if let Some(v) = aggregate.operand {
+                            source(*input, &Slot::Variable(v), false);
+                        }
+                    }
+                }
+            }
+            Operator::Closed(C::BindBoolean { variable, .. }) => {
+                required.remove(variable);
+            }
             Operator::Closed(C::Extend {
                 input,
                 variable,
@@ -137,8 +152,18 @@ pub(crate) fn pin_dimensions(plan: &mut Plan) {
             }
             _ => (),
         }
-        for input in binding_inputs(&node.operator) {
-            live[input as usize].extend(schema(input).iter().filter(|v| required.contains(v)));
+        let inputs = binding_inputs(&node.operator);
+        // Don't lose a public width if an operator introduces an alias
+        // without a known source. Conservatively follow its binding inputs.
+        let unmapped = required
+            .iter()
+            .any(|v| !inputs.iter().any(|&id| schema(id).contains(v)));
+        for input in inputs {
+            live[input as usize].extend(
+                schema(input)
+                    .iter()
+                    .filter(|v| unmapped || required.contains(v)),
+            );
         }
     }
     for (id, standalone) in candidates {

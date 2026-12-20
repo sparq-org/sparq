@@ -142,7 +142,10 @@ remains available. An outer OPTIONAL may use LIMIT 1 for an unrelated label.
 Inside the body, a sliced OPTIONAL is allowed when only emptiness matters.
 The subprocess driver remains native.
 Use `plan_closed::exists_row_bounds` to keep smaller capture inputs when raising
-the row limits for a fixture. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
+the row limits for a fixture. Code generation checks every capture against its
+input capacity. For SELECT, `statement::Layout::new(&plan).rows` follows the
+final projection's public capacity, which can be below the request ceiling.
+The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.

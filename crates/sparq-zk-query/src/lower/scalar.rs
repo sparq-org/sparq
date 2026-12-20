@@ -2,7 +2,11 @@
 //! A VALUES domain is fixed before any credential is opened. Compile a pure
 //! scalar once per possible public tuple, then select by RDF identity in Noir.
 //! The selected tuple, its multiplicity and even its presence can stay private.
-use super::{closed, Builder};
+use super::{
+    closed,
+    n0::{signed_constant, SignedConstant},
+    Builder,
+};
 use crate::{
     plan::{Compare, Expr, NodeId, Operator, Parameter, ParameterId, Slot, TermOp, Var},
     plan_closed::{ClosedOperator as C, Predicate},
@@ -48,22 +52,54 @@ fn temporal(e: &E) -> bool {
     matches!(e, E::Literal(l) if [xsd::DATE, xsd::DATE_TIME, xsd::DATE_TIME_STAMP].contains(&l.datatype()))
 }
 
-// An unkeyed public instant needs its full spelling. Keyed parameters
-// can stay in the reusable program, even for a private dateTimeStamp.
-fn unkeyed_time(e: &E) -> bool {
-    matches!(e, E::Literal(l) if temporal(e)
-        && !matches!(sparq_merkle_suite::comparison_key(l)[0], 3 | 4 | 8))
+fn signed_value(e: &E) -> Option<oxrdf::Literal> {
+    match signed_constant(e)? {
+        SignedConstant::Value(l) => Some(l),
+        SignedConstant::Invalid => None,
+    }
+}
+
+// Keyless parameters require their pinned public spelling. A unary
+// sign on another list member does not change this requirement.
+fn unkeyed_literal(e: &E) -> bool {
+    let signed = signed_value(e);
+    let literal = match e {
+        E::Literal(l) => l,
+        _ => match &signed {
+            Some(l) => l,
+            None => return false,
+        },
+    };
+    let class = sparq_merkle_suite::comparison_key(literal)[0];
+    (temporal(e) && !matches!(class, 3 | 4 | 8))
+        || (class == 0x7f && crate::numeric::plain(literal))
+}
+
+fn compound_comparison(e: &E) -> bool {
+    let compound = |v: &E| {
+        !matches!(v, E::Variable(_) | E::NamedNode(_) | E::Literal(_)) && signed_value(v).is_none()
+    };
+    match e {
+        E::In(a, list) => compound(a) || list.iter().any(compound),
+        E::If(..) | E::Coalesce(..) => !closed::has_exists(e),
+        _ => comparison(e).is_some_and(|(_, a, b)| compound(a) || compound(b)),
+    }
 }
 
 // A captured or merged predicate has no standalone FILTER read site.
 // Use the typed operands for temporal equality and membership as well.
 fn parameter_comparison(e: &E) -> bool {
-    if let E::In(value, list) = e {
-        return matches!(**value, E::Variable(_))
-            && list.iter().any(temporal)
-            && list
-                .iter()
-                .all(|v| matches!(v, E::Literal(_) | E::NamedNode(_)));
+    let value = |arg: &E| {
+        temporal(arg)
+            || signed_value(arg).is_some()
+            || matches!(arg, E::Literal(l) if sparq_substrate::numeric::as_numeric(l).is_some())
+    };
+    if let E::In(needle, list) = e {
+        return matches!(**needle, E::Variable(_))
+            && list.iter().any(value)
+            && list.iter().all(|v| {
+                matches!(v, E::Literal(_) | E::NamedNode(_)) || signed_value(v).is_some()
+            });
     }
     if matches!(
         comparison(e),
@@ -75,7 +111,7 @@ fn parameter_comparison(e: &E) -> bool {
         comparison(e),
         Some((op, E::Variable(_), constant @ (E::Literal(_) | E::NamedNode(_))))
             | Some((op, constant @ (E::Literal(_) | E::NamedNode(_)), E::Variable(_)))
-            if op != Compare::Equal || temporal(constant)
+            if op != Compare::Equal || value(constant)
     )
 }
 
@@ -83,7 +119,7 @@ pub(super) fn needs_merge(e: &E) -> bool {
     match e {
         E::And(a, b) | E::Or(a, b) => needs_merge(a) || needs_merge(b),
         E::Not(a) => needs_merge(a),
-        _ => parameter_comparison(e) || numeric_predicate(e),
+        _ => parameter_comparison(e) || numeric_predicate(e) || compound_comparison(e),
     }
 }
 
@@ -95,6 +131,7 @@ fn numeric_predicate(e: &E) -> bool {
         match e {
             // Literal validity and equality with IRIs are value semantics.
             E::Literal(_) | E::NamedNode(_) | E::Variable(_) => true,
+            E::UnaryPlus(_) | E::UnaryMinus(_) => signed_value(e).is_some(),
             E::Add(a, b) | E::Subtract(a, b) | E::Multiply(a, b) | E::Divide(a, b) => {
                 number(a) && number(b)
             }
@@ -117,7 +154,7 @@ fn numeric_predicate(e: &E) -> bool {
         | E::GreaterOrEqual(a, b) => {
             let pair = !matches!(e, E::Equal(..))
                 && matches!((&**a, &**b), (E::Variable(_), E::Variable(_)));
-            (pair || unkeyed_time(a) || unkeyed_time(b) || arithmetic(a) || arithmetic(b))
+            (pair || unkeyed_literal(a) || unkeyed_literal(b) || arithmetic(a) || arithmetic(b))
                 && number(a)
                 && number(b)
         }
@@ -126,10 +163,10 @@ fn numeric_predicate(e: &E) -> bool {
                 && number(a)
                 && list.iter().all(number)
                 && (arithmetic(a)
-                    || unkeyed_time(a)
-                    || list
-                        .iter()
-                        .any(|v| arithmetic(v) || unkeyed_time(v) || matches!(v, E::Variable(_))))
+                    || unkeyed_literal(a)
+                    || list.iter().any(|v| {
+                        arithmetic(v) || unkeyed_literal(v) || matches!(v, E::Variable(_))
+                    }))
         }
         _ => false,
     }
@@ -437,6 +474,10 @@ impl Builder {
         match e {
             E::Variable(v) => Expr::Term(Slot::Variable(alias(self.variable(v.as_str())))),
             E::Literal(n) => Expr::Term(Slot::Parameter(self.folded(n.clone().into()))),
+            E::UnaryPlus(_) | E::UnaryMinus(_) => {
+                let literal = signed_value(e).expect("checked signed constant");
+                Expr::Term(Slot::Parameter(self.folded(literal.into())))
+            }
             E::NamedNode(n) => Expr::Term(Slot::Parameter(self.folded(n.clone().into()))),
             E::Add(a, b) | E::Subtract(a, b) | E::Multiply(a, b) | E::Divide(a, b) => {
                 let op = match e {
@@ -595,7 +636,8 @@ impl Builder {
         context: NodeId,
         expr: &E,
     ) -> Result<Option<(NodeId, Expr)>, Error> {
-        if (!numeric_predicate(expr) && !parameter_comparison(expr))
+        let compound = compound_comparison(expr) && !numeric_predicate(expr);
+        if (!compound && !numeric_predicate(expr) && !parameter_comparison(expr))
             || self.compact_overlay(input, context, expr)
         {
             return Ok(None);
@@ -611,6 +653,17 @@ impl Builder {
         for name in reads {
             let v = self.variable(&name);
             aliases.insert(v, self.capture_operand(&mut input, context, v)?);
+        }
+        if compound {
+            // Apply the overlay to every leaf, including BOUND and
+            // conditions inside the expression, before computing columns.
+            let mut local = expr.clone();
+            closed::visit_variables(&mut local, &mut |v| {
+                let id = aliases[&self.variable(v.as_str())];
+                *v = Variable::new_unchecked(&self.plan.variable_names[id as usize]);
+            });
+            let value = self.scalar(&local, &mut input, Consumer::Term)?;
+            return Ok(Some((input, value)));
         }
         let tree = self.numeric_tree(expr, &|v| aliases[&v]);
         // These operands are now columns on the same row. A Boolean
@@ -957,9 +1010,27 @@ impl Builder {
     // materializing their public term as a column with a checked opening.
     fn comparison_column(&mut self, table: &mut NodeId, e: &E) -> Result<Option<Expr>, Error> {
         use crate::plan::ConstantClass;
-        let Some((op, a, b)) = comparison(e) else {
-            return Ok(None);
+        let (op, a, rest) = match e {
+            E::In(a, list) => {
+                if list.len() > crate::plan::IN_CAPACITY {
+                    return Err(Error::Capacity("IN list".into()));
+                }
+                // Keep the parameter-list program for an ordinary load
+                // and compact constants. Every computed member uses the
+                // same typed evaluator as an independent equality.
+                if !compound_comparison(e) && !numeric_predicate(e) {
+                    return Ok(None);
+                }
+                (None, a.as_ref(), list.as_slice())
+            }
+            _ => match comparison(e) {
+                Some((op, a, b)) => (Some(op), a, std::slice::from_ref(b)),
+                None => return Ok(None),
+            },
         };
+        if !self.open_operand(*table, e) {
+            return Ok(None);
+        }
         let other = |arg: &E| {
             use crate::{credential::SuiteEncoder, interp::EncodeTerm};
             let E::Literal(l) = arg else { return false };
@@ -969,48 +1040,36 @@ impl Builder {
                     .encode(&term)
                     .is_ok_and(|c| c.key_class == 0x7f)
         };
-        let unknown = op != Compare::Equal
-            && ((matches!(a, E::Variable(_)) && other(b))
-                || (matches!(b, E::Variable(_)) && other(a)))
-            && self.open_operand(*table, e);
-        let mut operand = |builder: &mut Self, arg: &E| -> Result<Option<Expr>, Error> {
-            let value = if unknown && other(arg) {
-                builder.expression(arg)?
-            } else if matches!(arg, E::If(..) | E::Coalesce(..))
-                && builder.open_operand(*table, arg)
-            {
-                builder.scalar(arg, table, Consumer::Term)?
-            } else if let Some(value) = builder.private_column(arg, *table)? {
-                value
-            } else {
-                return Ok(None);
-            };
-            builder.materialize(table, value).map(Some)
-        };
-        let left = operand(self, a)?;
-        let right = operand(self, b)?;
-        if left.is_none() && right.is_none() {
+        let unknown = op.is_some_and(|op| op != Compare::Equal)
+            && ((matches!(a, E::Variable(_)) && other(&rest[0]))
+                || (matches!(rest[0], E::Variable(_)) && other(a)));
+        if op.is_some() && !unknown && !compound_comparison(e) {
             return Ok(None);
         }
-        let mut finish = |value: Option<Expr>, arg: &E| -> Result<Expr, Error> {
+        let mut column = None;
+        let mut operand = |arg: &E| -> Result<Expr, Error> {
+            let value = self.scalar(arg, table, Consumer::Term)?;
             let value = match value {
-                Some(value) => value,
-                None => self.expression(arg)?,
+                Expr::Term(Slot::Parameter(p)) if !(unknown && other(arg)) => {
+                    self.plan.folded_terms.push(p);
+                    return Ok(value);
+                }
+                Expr::Term(Slot::Variable(v)) if self.schema(*table).contains(&v) => value,
+                _ => self.materialize(table, value)?,
             };
-            match value {
-                Expr::Term(Slot::Parameter(p)) => self.plan.folded_terms.push(p),
-                Expr::Term(Slot::Variable(v)) if self.schema(*table).contains(&v) => (),
-                _ => return Err(Error::Unsupported("computed comparison operand".into())),
-            }
+            let Expr::Term(Slot::Variable(v)) = value else {
+                unreachable!("materialized comparison")
+            };
+            column.get_or_insert(v);
             Ok(value)
         };
-        let left = finish(left, a)?;
-        let right = finish(right, b)?;
-        let column = match (&left, &right) {
-            (Expr::Term(Slot::Variable(v)), _) | (_, Expr::Term(Slot::Variable(v))) => *v,
-            _ => unreachable!("materialized comparison"),
+        let left = Box::new(operand(a)?);
+        let tree = if let Some(op) = op {
+            Expr::Compare(op, left, Box::new(operand(&rest[0])?))
+        } else {
+            Expr::In(left, rest.iter().map(operand).collect::<Result<_, _>>()?)
         };
-        let tree = Expr::Compare(op, Box::new(left), Box::new(right));
+        let column = column.expect("private comparison operand");
         Ok(Some(self.call(
             TermOp::NumericPredicate,
             vec![Expr::Term(Slot::Variable(column)), tree],

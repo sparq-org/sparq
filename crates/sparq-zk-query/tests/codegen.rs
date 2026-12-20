@@ -448,6 +448,14 @@ fn only_opened_constants_can_change_read_dimensions() {
             ))
         };
         assert_ne!(read(1).name, read(66).name);
+        let graph = |n| {
+            program(format!(
+                r#"SELECT ?x {{ VALUES ?x {{ "{}" }} FILTER EXISTS {{
+                    GRAPH ?g {{ VALUES ?v {{ 1 }} FILTER(?x < "z") }} }} }}"#,
+                "a".repeat(n)
+            ))
+        };
+        assert_ne!(graph(1).name, graph(66).name);
         for pattern in [
             r#"ASK { ?s <urn:ID> ?x FILTER(?x < "z") }"#,
             r#"ASK { VALUES (?x ?unused) { ("a" "ID") } FILTER(?x < "z") }"#,

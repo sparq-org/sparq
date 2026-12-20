@@ -98,9 +98,15 @@ Exact numerics stay comparable outside the arithmetic accumulator range.
 A correlated arithmetic filter reads the captured binding at the same
 width as its producer. In `FILTER EXISTS` and `FILTER NOT EXISTS`,
 expressions such as `ABS(?x) + 1 > 3` can read the outer `?x`.
-For a comparison between a decimal and a
-floating-point key, the circuit checks the decimal against the rounding
-interval of the selected IEEE width. Decimal casts accept XML whitespace.
+Public values that reach a lexical read through a `SAMPLE` alias or a
+correlated `GRAPH` retain their required opening width even when a private
+scan has no matches. Oversized public spellings are bound into the plan.
+When two exact numbers exceed the compact key, equality compares their
+full digits. A valid noncompact decimal differs from every compact exact
+value. For mixed comparisons the circuit checks the rounding interval
+or converts the opened decimal to the selected IEEE width. A rounded
+match can make `?x IN (1e0)` true even when `?x = 1` is false.
+Decimal casts accept XML whitespace.
 A nonbreaking space is outside that lexical space.
 
 ## Conditions and ordering
@@ -116,6 +122,10 @@ A larger gap gives the UTC order, including the fractional seconds.
 Use the Wide opening profile for a signed `xsd:dateTimeStamp`. Equality,
 ordering and `IN` compare instants across offsets and with `xsd:dateTime`.
 For example, midnight UTC equals 01:00 at +01:00 on the same day.
+An `IF` or `COALESCE` on either side of `IN` can select the timestamp,
+including in a correlated filter. A public list containing a stamp or
+an instant finer than milliseconds pins the spellings in the plan,
+including numeric members with unary signs.
 A stamp requires a timezone. A failed value comparison remains an error
 under negation. `sameTerm` still compares RDF identity.
 When a public `VALUES` term widens a lexical read, even through an alias,

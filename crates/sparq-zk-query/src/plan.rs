@@ -601,6 +601,13 @@ impl Plan {
         &self.nodes[self.result as usize].output
     }
 
+    pub(crate) fn check_capture(&self, input: NodeId, row: u32) -> Result<(), crate::Error> {
+        if row >= self.nodes[input as usize].output.capacity {
+            return Err(crate::Error::Capacity("capture row".into()));
+        }
+        Ok(())
+    }
+
     // Specialize only directly produced columns. Crossing a union or a
     // capture could introduce a value with a different datatype.
     pub(crate) fn producer(&self, input: NodeId, var: Var) -> Option<TermOp> {
@@ -1062,6 +1069,39 @@ impl Encoding<'_> {
 mod tests {
     use super::*;
     use crate::{lower::lower, plan_closed::with_row_bounds, Error};
+
+    #[test]
+    fn codegen_rejects_a_capture_past_the_last_input_slot() {
+        use crate::{codegen, plan_closed::ClosedOperator};
+        let mut plan = lower(
+            "SELECT ?x { VALUES ?x { 1 2 } FILTER EXISTS { ?s <urn:p> ?y FILTER(?x = ?y) } }",
+            Bounds {
+                credentials: 1,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap();
+        let mut changed = false;
+        for i in 0..plan.nodes.len() {
+            let (inputs, rest) = plan.nodes.split_at_mut(i);
+            if let Operator::Closed(ClosedOperator::Capture { input, row, .. }) =
+                &mut rest[0].operator
+            {
+                *row = inputs[*input as usize].output.capacity;
+                changed = true;
+                break;
+            }
+        }
+        assert!(changed);
+        for emit in [
+            codegen::generate,
+            codegen::generate_suite_fixture,
+            codegen::generate_operator_fixture,
+        ] {
+            assert!(matches!(emit(&plan), Err(Error::Capacity(reason)) if reason == "capture row"));
+        }
+    }
 
     #[test]
     fn check_credential_counts_enforces_each_slots_public_bound() {

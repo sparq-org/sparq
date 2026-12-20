@@ -207,6 +207,10 @@ fn call(op: u8, a: Value, b: Value, other: Value) -> Value {
 
 // Stamps have no suite key. Other temporal values can lie outside
 // the compact year or fractional precision of their key.
+pub(crate) fn keyless_exact(cell: TermCell) -> bool {
+    (cell.key_class == 0x7f) & ((cell.dt == DT_DECIMAL) | crate::term_key::integer_datatype(cell.dt))
+}
+
 fn keyless_time(cell: TermCell) -> bool {
     (cell.dt == crate::suite_constants::DT_DATETIMESTAMP)
         | ((cell.key_class == 0x7f) & ((cell.dt == crate::suite_constants::DT_DATE)
@@ -259,10 +263,13 @@ fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
             let lt = x.lt(y) | ((x == y) & (a.key_class < b.key_class));
             truth(expr_compare::relation(eq, lt, !eq & !lt, op), false)
         } else if (op == 0) & (keyless_time(a) | keyless_time(b)) {
-            // Only mismatched literal families remain here. An ordinary
-            // numeric, Boolean or string parameter needs no time parser.
-            let same = crate::table::same_term(a, b);
-            truth(same, !same)
+            // Comparable temporal operands use the opened path. A Boolean,
+            // numeric or plain string parameter is a type error.
+            truth(false, true)
+        } else if (op == 0) & (keyless_exact(a) | keyless_exact(b)) {
+            // Compatible noncompact pairs and IEEE promotion use openings.
+            let other = if keyless_exact(a) { b } else { a };
+            truth(false, (other.key_class != 1) & (other.dt != DT_LANGSTRING))
         } else if (op == 0) & same_string_type {
             expr_compare::same_term((Lane {value:term_contract(a),capacity:false},false),
                 (Lane {value:term_contract(b),capacity:false},false))
@@ -389,7 +396,10 @@ fn evaluate_rows<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
     input:Table<R,V>, parameters:[TermCell;P], indices:[u32;I], steps:[Step;E],
 ) -> [Value;R] {
     let empty = crate::ops_core_profile::empty::<1>();
-    opened_rows(input, parameters, indices, steps, [[empty]; R], [(0, 0, false); E])
+    opened_rows(
+        input, parameters, indices, steps, [[empty]; R], [(0, 0, false); E],
+        [[std::mem::zeroed()]; R],
+    )
 }
 
 // The compiler fixes each parameter family, read column and direction.
@@ -402,7 +412,26 @@ pub fn evaluate_opened<
     raw: [[crate::suite_entry::BoundedTermOpening<L,D,G>; K]; R],
     reads: [(u8, u32, bool); E],
 ) -> [Boolean; R] {
-    flags(opened_rows(input, parameters, indices, steps, raw, reads))
+    // Only column pairs, lists and OtherLiteral parameters can promote
+    // a keyless decimal to IEEE. Share both images across the program.
+    let mut images = [[std::mem::zeroed(); K]; R];
+    for k in 0..K {
+        let mut promote = false;
+        for s in 0..E {
+            let (family, column, _) = reads[s];
+            promote = promote | ((column == k) & ((family == 1) | (family == 7)));
+        }
+        if promote {
+            for r in 0..R {
+                // A noncompact numeric read always has a checked opening,
+                // even when the term equals a public request parameter.
+                if (r < input.len) & (raw[r][k].key[0] == 0x7f) {
+                    images[r][k] = crate::ops_value::decimal_images(raw[r][k]);
+                }
+            }
+        }
+    }
+    flags(opened_rows(input, parameters, indices, steps, raw, reads, images))
 }
 
 fn opened_rows<
@@ -412,6 +441,7 @@ fn opened_rows<
     input: Table<R,V>, parameters: [TermCell;P], indices: [u32;I], steps: [Step;E],
     raw: [[crate::suite_entry::BoundedTermOpening<L,D,G>; K]; R],
     reads: [(u8, u32, bool); E],
+    images: [[crate::ops_value::DecimalImages; K]; R],
 ) -> [Value; R] {
     std::static_assert(E > 0, "expression root");
     check_steps::<P,I,E>(steps,indices);
@@ -456,11 +486,14 @@ fn opened_rows<
                     assert(column < K);
                     crate::ops_value::read_time(needle.term, raw[r][column])
                 } else { std::mem::zeroed() };
+                let decimal = (opened != 0) & keyless_exact(needle.term);
+                assert(!decimal | (column < K));
                 let mut result = truth(false, false);
                 for i in 0..16 {
                     if i < count {
                         let item = parameters[step.parameter + i];
                         let equal = if temporal { crate::ops_value::time_parameter(time, item, 0) }
+                            else if decimal { crate::ops_value::decimal_parameter(images[r][column], item) }
                             else { compare(0, needle, term(item), true) };
                         result = expr_core::logical_or(result, equal);
                     }
@@ -481,8 +514,11 @@ fn opened_rows<
                     let (right, j, _) = reads[step.b];
                     let x = keyless_time(a.term);
                     let y = keyless_time(b.term);
-                    if (steps[step.a].op == 0) & (steps[step.b].op == 0)
-                        & (left != 0) & (right != 0) & (x | y) {
+                    let columns = (steps[step.a].op == 0) & (steps[step.b].op == 0)
+                        & (left != 0) & (right != 0);
+                    let u = keyless_exact(a.term);
+                    let v = keyless_exact(b.term);
+                    if columns & (x | y) {
                         assert(i < K);
                         assert(j < K);
                         let u = crate::ops_value::read_time(a.term, raw[r][i]);
@@ -491,7 +527,22 @@ fn opened_rows<
                             else if x { crate::ops_value::time_parameter(u, b.term, 0) }
                             else { crate::ops_value::time_parameter(v, a.term, 0) };
                         values[s] = boolean(equal);
-                    } else if (family != 0) & (temporal | (unavailable & (step.comparison != 0))) {
+                    } else if columns & (u | v) {
+                        assert(i < K);
+                        assert(j < K);
+                        let equal = if u & v {
+                            crate::ops_value::decimal_equality(raw[r][i], raw[r][j])
+                        } else {
+                            let image = if u { images[r][i] } else { images[r][j] };
+                            let other = if u { b.term } else { a.term };
+                            crate::ops_value::decimal_parameter(image, other)
+                        };
+                        values[s] = boolean(equal);
+                    } else if (family == 7) & keyless_exact(cell) & (step.comparison == 0) {
+                        assert(column < K);
+                        let other = if reverse { a.term } else { b.term };
+                        values[s] = boolean(crate::ops_value::decimal_parameter(images[r][column], other));
+                    } else if (family != 0) & (temporal | unavailable) {
                         let parameter = if reverse { a.term } else { b.term };
                         let op = if !reverse | (step.comparison == 0) { step.comparison }
                             else if step.comparison <= 2 { step.comparison + 2 }
@@ -584,4 +635,46 @@ fn opened_stamp_compares_by_instant_in_both_directions_and_lists() {
     parameters[0] = stamp;
     let same = evaluate_opened(input, parameters, [1], steps, [[raw]], reads)[0];
     assert(same.value & !same.is_error);
+}
+
+#[test]
+fn opened_decimal_equality_lists_and_columns() {
+    let mut decimal = unbound();
+    decimal.bound = true;
+    decimal.kind = 3;
+    decimal.enc = 1;
+    decimal.dt = DT_DECIMAL;
+    decimal.key_class = 0x7f;
+    decimal.key = 0x7f * crate::ops_closed_numeric::PREFIX;
+    let mut raw = crate::ops_core_profile::empty::<22>();
+    raw.key[0] = 0x7f;
+    raw.lexical = "1.00000000000000000010".as_bytes();
+    raw.lexical_len = 22;
+    let mut different = raw;
+    different.lexical = "1.00000000000000000011".as_bytes();
+    let mut same = raw;
+    same.lexical[21] = 0;
+    same.lexical_len = 21;
+    let mut one = decimal;
+    one.enc = 3;
+    one.key_class = 1;
+    one.key = crate::ops_closed_numeric::PREFIX + crate::ops_closed_numeric::OFFSET
+        + crate::expr_core::SCALE;
+    let (yes, first_error) = crate::ops_value::decimal_equality(raw, same);
+    let (no, second_error) = crate::ops_value::decimal_equality(raw, different);
+    assert(yes.value & !first_error);
+    assert(!no.value & !second_error);
+    let (exact, failed) = crate::ops_value::compare_parameter(decimal, raw, one, 1, 0);
+    assert(!exact.value & !failed);
+    let input = Table { len: 1, rows: [[decimal]] };
+    let load = Step { op: 0, a: 0, b: 0, parameter: 0, comparison: 0 };
+    let member = Step { op: 8, a: 0, b: 0, parameter: 0, comparison: 0 };
+    let mut parameters = [one; 16];
+    parameters[1].dt = DT_DOUBLE;
+    parameters[1].key_class = 2;
+    parameters[1].key = crate::term_key::float_key(true, false, 0x3ff0000000000000).1;
+    let list = [load, member];
+    let columns = [(0, 0, false), (1, 0, false)];
+    let promoted = evaluate_opened(input, parameters, [2], list, [[raw]], columns)[0];
+    assert(promoted.value & !promoted.is_error);
 }
