@@ -465,10 +465,14 @@ pub(super) fn eval_bgp_dp(
         };
         #[cfg(feature = "parallel")]
         if single_key && budget::active() && !graph.store().is_compressed() {
-            let trial = match &access {
-                DpAccess::Sparse(candidate) => {
+            let trial = match (&access, plain_select) {
+                (DpAccess::Sparse(candidate), Some(vars)) => {
+                    let mut projection = SparseProjection {
+                        selected: vars,
+                        pending: Vec::with_capacity(prepared.len()),
+                    };
                     let mut remaining = PAR_THRESHOLD;
-                    try_sparse_chain(graph, prepared, candidate, None, &mut remaining)
+                    try_sparse_chain(graph, prepared, candidate, &mut projection, &mut remaining)
                 }
                 _ => try_root_leaf(graph, prepared, &tree, projection),
             };
@@ -746,16 +750,24 @@ fn try_root_leaf(
     Ok(Some(out))
 }
 
+/// Pending leaves are stacked from the root down. Their variables and
+/// the SELECT list must survive each probe, even if the next key changes.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+struct SparseProjection<'a> {
+    selected: &'a [Variable],
+    pending: Vec<&'a Prepared>,
+}
+
 /// Follow a linear tree from its smallest initial range. Each split has
 /// exactly one shared variable and all slots in a leaf are distinct.
 /// Discard the trial if its intermediates together grow to scan size.
 /// No partial result may escape a decline.
 #[cfg(all(feature = "dp-planner", feature = "parallel"))]
-fn try_sparse_chain(
+fn try_sparse_chain<'a>(
     graph: &Graph,
-    prepared: &[Prepared],
+    prepared: &'a [Prepared],
     tree: &crate::dp::JoinTree,
-    next: Option<&Prepared>,
+    projection: &mut SparseProjection<'a>,
     remaining: &mut usize,
 ) -> Result<Option<Bindings>, String> {
     use crate::dp::JoinTree::{Join, Leaf};
@@ -782,9 +794,11 @@ fn try_sparse_chain(
         }
         (Leaf(i), child) | (child, Leaf(i)) => {
             let p = &prepared[*i];
-            let Some(rows) = try_sparse_chain(graph, prepared, child, Some(p), remaining)? else {
+            projection.pending.push(p);
+            let Some(rows) = try_sparse_chain(graph, prepared, child, projection, remaining)? else {
                 return Ok(None);
             };
+            projection.pending.pop();
             (rows, p)
         }
         _ => return Ok(None),
@@ -793,7 +807,7 @@ fn try_sparse_chain(
     if driver.rows.is_empty() {
         return Ok(Some(driver));
     }
-    probe_leaf(graph, p, driver, next, remaining)
+    probe_leaf(graph, p, driver, Some(projection), remaining)
 }
 
 /// A new endpoint must also occur in the next leaf if it is the next
@@ -869,11 +883,19 @@ fn probe_leaf(
     graph: &Graph,
     p: &Prepared,
     driver: Bindings,
-    next: Option<&Prepared>,
+    projection: Option<&SparseProjection<'_>>,
     remaining: &mut usize,
 ) -> Result<Option<Bindings>, String> {
     let key = p.driver_key(&driver);
-    let mut filter = next.and_then(|next| next_keys(graph, p, key.1, next));
+    let mut filter = projection
+        .and_then(|project| project.pending.last())
+        .and_then(|next| next_keys(graph, p, key.1, next));
+    let needed = |v: &Variable| {
+        projection.is_none_or(|project| {
+            project.selected.contains(v)
+                || project.pending.iter().any(|leaf| leaf.var_pos(v).is_some())
+        })
+    };
     bind_join_bounded::<true>(
         (graph, graph.store()),
         driver,
@@ -881,7 +903,11 @@ fn probe_leaf(
         &p.pos_vars,
         key,
         None,
-        (remaining, |row| filter.as_mut().is_none_or(|keep| keep(row))),
+        (
+            remaining,
+            |row| filter.as_mut().is_none_or(|keep| keep(row)),
+            needed,
+        ),
     )
 }
 

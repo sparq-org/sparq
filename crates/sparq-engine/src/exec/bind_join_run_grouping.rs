@@ -134,7 +134,7 @@ fn bind_cancels_within_a_single_key_in_either_dimension() {
                     &vals,
                     (0, 0),
                     None,
-                    (&mut remaining, |r| *r == keep),
+                    (&mut remaining, |r| *r == keep, |_| true),
                 )
             };
             let err = cancel_at(0..1, 1, |b| budget::with_budget(b, trial)).err();
@@ -179,7 +179,7 @@ fn sparse_probes_share_polls_across_hits_and_misses() {
                         &vars,
                         (0, 2),
                         None,
-                        (&mut remaining, |_| keep),
+                        (&mut remaining, |_| keep, |_| true),
                     )
                 })?;
                 assert_eq!(remaining, 0);
@@ -914,7 +914,7 @@ fn subject_probes_reuse_only_key_ordered_ranges() {
                     &vars,
                     (1, 0),
                     None,
-                    (&mut limit, |_| keep),
+                    (&mut limit, |_| keep, |_| true),
                 )
                 .unwrap()
             };
@@ -1598,8 +1598,8 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         max_rows: Some(1 << 20),
         ..live.clone()
     };
-    let check = |body: &str, rows, used| {
-        let q = format!("PREFIX : <urn:> SELECT ?n ?s ?absent WHERE {{ {body} }}");
+    let check_select = |vars: &str, body: &str, rows, used| {
+        let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ {body} }}");
         SPARSE_USED.take();
         let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
         assert!(!SPARSE_USED.take());
@@ -1609,10 +1609,39 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         let actual = crate::query_with_budget(&g, &q, &live).unwrap();
         assert_eq!(crate::dp::PAIR_WALKS.take(), 1, "{body}");
         assert_eq!(actual.vars, expected.vars);
-        assert_eq!(query_bag(actual), query_bag(expected), "{body}");
-        assert_eq!(SPARSE_USED.take(), used, "{body}");
+        assert_eq!(query_bag(actual), query_bag(expected), "{q}");
+        assert_eq!(SPARSE_USED.take(), used, "{q}");
         take_observed().1
     };
+    let ordered = g.store().has_perm(Perm::Pso);
+    // Hide each column in turn, including the last probe key and its
+    // payload. Omitting a column must preserve duplicate solutions.
+    let path = "?s :start ?a ; :edge ?i . ?i :edge ?d . ?d :stop ?n";
+    for vars in [
+        "?a ?i ?d ?n",
+        "?s ?i ?d ?n",
+        "?n ?d ?a ?s",
+        "?s ?a ?i ?n",
+        "?s ?a ?i ?d",
+    ] {
+        check_select(vars, path, 12, true);
+        assert_eq!(DP_SPILLS.take(), 0, "{vars}");
+    }
+    // All columns are live. Without subject order the planner uses the
+    // ordinary indexed join for this projection. Both plans need wide rows.
+    check_select("*", path, 12, ordered);
+    assert_eq!(DP_SPILLS.take(), 12);
+
+    // The final probe needs a hidden key from before the last key switch.
+    check_select(
+        "?a ?b ?absent",
+        "?s :start ?a, ?b ; :edge ?i . ?i :edge ?d ; :mark ?m . ?d :stop ?n . ?p :points ?i",
+        32,
+        true,
+    );
+    assert_eq!(DP_SPILLS.take(), 0);
+
+    let check = |body: &str, rows, used| check_select("?n ?s ?absent", body, rows, used);
     for (body, rows, used) in [
         (
             "?s :active true ; :edge ?i . ?i :name ?n ; :tag ?t",
@@ -1638,7 +1667,6 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
     // One seed probe produces three new keys. Only the middle one
     // has payloads. Filtering before the next join leaves a single
     // point probe (or none on a miss), in either edge direction.
-    let ordered = g.store().has_perm(Perm::Pso);
     for edge in ["?s :start ?t ; :edge ?i", "?s :stop ?t . ?i :edge ?s"] {
         for (leaf, rows, probes) in [
             ("?n :points ?i", 4, 2),

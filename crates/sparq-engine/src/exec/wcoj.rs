@@ -907,7 +907,7 @@ pub(super) fn bind_join_from(
         pos_vars,
         (rk, pp),
         filt,
-        (&mut remaining, |_| true),
+        (&mut remaining, |_| true, |_| true),
     )
     .map(|result| result.expect("unbounded join cannot decline"))
 }
@@ -922,27 +922,48 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     pos_vars: &[Option<Variable>; 3],
     (rk, pp): (usize, usize),
     filt: Option<(usize, ScanCmp)>,
-    (remaining, mut keep): (&mut usize, impl FnMut(&[Id; 3]) -> bool),
+    (remaining, mut keep, needed): (
+        &mut usize,
+        impl FnMut(&[Id; 3]) -> bool,
+        impl Fn(&Variable) -> bool,
+    ),
 ) -> Result<Option<Bindings>, String> {
-    // The pattern's NEW variable columns (every variable position except the join one;
-    // the only shared variable is the join variable, so the rest are new).
-    let new_positions: SmallVec<[usize; 2]> = (0..3)
-        .filter(|&p| p != pp && pos_vars[p].is_some())
-        .collect();
-    let mut out_vars = result.vars;
-    for &p in &new_positions {
-        out_vars.push(pos_vars[p].clone().unwrap());
-    }
-
     // Stale metadata must never split a key across runs. The input is owned,
     // so sorting it in place needs neither per-key postings nor a row index.
     let presorted = result
         .sorted_by
         .as_ref()
-        .is_some_and(|sv| out_vars.get(rk) == Some(sv))
+        .is_some_and(|sv| result.vars.get(rk) == Some(sv))
         && result.rows.is_sorted_by_key(|row| row[rk]);
     if !presorted {
         sort_bind_rows(&mut result.rows, rk);
+    }
+
+    // The pattern's NEW variable columns (every variable position except the join one;
+    // the only shared variable is the join variable, so the rest are new).
+    let mut new_positions: SmallVec<[usize; 2]> = (0..3)
+        .filter(|&p| p != pp && pos_vars[p].is_some())
+        .collect();
+    let mut out_vars = result.vars;
+
+    // A fixed-predicate probe adds at most one column. At the inline
+    // boundary, omit a dead payload or replace a column after its last
+    // use. The driver (including its key) stays intact during lookup.
+    let mut reuse = None;
+    if TRIAL && out_vars.len() == Row::new().inline_size() && new_positions.len() == 1 {
+        if needed(pos_vars[new_positions[0]].as_ref().unwrap()) {
+            reuse = out_vars.iter().position(|v| !needed(v));
+        } else {
+            new_positions.clear();
+        }
+    }
+    for &p in &new_positions {
+        let var = pos_vars[p].clone().unwrap();
+        if let Some(slot) = reuse {
+            out_vars[slot] = var;
+        } else {
+            out_vars.push(var);
+        }
     }
 
     let mut batch: Option<sparq_core::store::Scan<'_>> = None;
@@ -1084,7 +1105,15 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             let mut rest = run;
             while !rest.is_empty() {
                 let (chunk, tail) = rest.split_at(rest.len().min(until_poll));
-                sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                if let Some(slot) = reuse {
+                    out_rows.extend(chunk.iter().map(|row| {
+                        let mut out = row.clone();
+                        out[slot] = new_vals[0];
+                        out
+                    }));
+                } else {
+                    sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                }
                 until_poll -= chunk.len();
                 if until_poll == 0 {
                     // A completed run's row or byte failure takes priority
