@@ -5,7 +5,7 @@ use std::path::Path;
 
 impl Graph {
     /// Loads one UTF-8 file with the same format names and default-graph semantics as
-    /// [`load_str`](Self::load_str). Requires the `mmap` feature. This buffers the entire
+    /// [`load_str`](Self::load_str). Requires the `mmap` feature. This may buffer the entire
     /// input in memory. For streaming input, see [`load_reader`](Self::load_reader).
     ///
     /// File errors propagate unchanged. Invalid UTF-8, unknown formats and RDF parse
@@ -17,6 +17,15 @@ impl Graph {
 }
 
 fn parse_file(mut file: File, format: &str) -> io::Result<(Dict, Vec<[Id; 3]>)> {
+    #[cfg(all(unix, feature = "parallel", not(feature = "native-ttl")))]
+    if super::is_turtle_format(format) {
+        let parts = parallel_len(&file)
+            .and_then(|len| turtle_cuts(&file, len))
+            .and_then(|cuts| read_turtle_lines(&file, &cuts));
+        if let Some(partials) = parts {
+            return Ok(super::merge_partials(partials));
+        }
+    }
     let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
     #[cfg(all(unix, feature = "parallel"))]
     if let Some(bytes) = read_parallel(&file) {
@@ -40,19 +49,31 @@ fn parse_file(mut file: File, format: &str) -> io::Result<(Dict, Vec<[Id; 3]>)> 
 const PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(all(unix, feature = "parallel"))]
-fn read_parallel(file: &File) -> Option<memmap2::MmapMut> {
+fn parallel_len(file: &File) -> Option<usize> {
     let meta = file.metadata().ok()?;
     let len = usize::try_from(meta.len()).ok()?;
     if !meta.is_file() || len < PARALLEL_MIN_BYTES || rayon::current_num_threads() == 1 {
         return None;
     }
+    Some(len)
+}
+
+#[cfg(all(unix, feature = "parallel"))]
+fn input_buffer(len: usize) -> Option<memmap2::MmapMut> {
     // Anonymous memory lets us release the input before dictionary consolidation.
     // The source file is never mapped, so subsequent edits cannot change parsed bytes.
-    let mut bytes = memmap2::MmapMut::map_anon(len).ok()?;
-    // Every page is written. Larger pages reduce both first-touch and unmap work
-    // where available. The kernel may ignore or reject this hint.
+    let bytes = memmap2::MmapMut::map_anon(len).ok()?;
+    // Large sequential writes benefit from larger pages where available.
+    // The kernel may ignore or reject this hint.
     #[cfg(target_os = "linux")]
     let _ = bytes.advise(memmap2::Advice::HugePage);
+    Some(bytes)
+}
+
+#[cfg(all(unix, feature = "parallel"))]
+fn read_parallel(file: &File) -> Option<memmap2::MmapMut> {
+    let len = parallel_len(file)?;
+    let mut bytes = input_buffer(len)?;
     let chunk = len.div_ceil(rayon::current_num_threads());
     read_ranges(file, &mut bytes, chunk).then_some(bytes)
 }
@@ -68,7 +89,94 @@ fn read_ranges(file: &File, bytes: &mut [u8], chunk: usize) -> bool {
         .par_chunks_mut(chunk)
         .enumerate()
         .all(|(i, dst)| file.read_exact_at(dst, (i * chunk) as u64).is_ok())
-        && matches!(file.read_at(&mut [0], bytes.len() as u64), Ok(0))
+        && at_eof(file, bytes.len())
+}
+
+#[cfg(all(unix, feature = "parallel"))]
+fn at_eof(file: &File, len: usize) -> bool {
+    use std::os::unix::fs::FileExt;
+    matches!(file.read_at(&mut [0], len as u64), Ok(0))
+}
+
+// Probe near evenly spaced offsets. Decline early on long lines or unsupported
+// syntax. The actual ranges are always read and checked again.
+#[cfg(all(unix, feature = "parallel", not(feature = "native-ttl")))]
+fn turtle_cuts(file: &File, len: usize) -> Option<Vec<usize>> {
+    use super::turtle_lines;
+    use std::os::unix::fs::FileExt;
+
+    let stride = len.div_ceil(4 * rayon::current_num_threads());
+    if stride < 1024 * 1024 {
+        return None;
+    }
+    let mut cuts = Vec::new();
+    let mut previous = None;
+    for start in (0..len).step_by(stride) {
+        let mut probe = [0; 8192];
+        file.read_exact_at(&mut probe, start as u64).ok()?;
+        let skip = if start == 0 {
+            0
+        } else {
+            memchr::memchr(b'\n', &probe)? + 1
+        };
+        let sample = &probe[skip..];
+        let end = memchr::memchr(b'\n', sample)?;
+        turtle_lines::parse(b"", &sample[..=end], None)?;
+
+        // As in the in-memory planner, pair neighboring runs that can share IDs.
+        let stem = turtle_lines::run_stem(sample);
+        if previous.is_some() && previous.as_deref() == stem {
+            previous = None;
+        } else {
+            cuts.push(start + skip);
+            previous = stem.map(str::to_owned);
+        }
+    }
+    cuts.push(len);
+    Some(cuts)
+}
+
+// A successful simple parse validates every line, including UTF-8, without
+// a directive snapshot. Any decline discards all partials and leaves the file
+// cursor untouched for the whole-document loader.
+#[cfg(all(unix, feature = "parallel", not(feature = "native-ttl")))]
+fn read_turtle_lines(file: &File, cuts: &[usize]) -> Option<super::ChunkPartials> {
+    use rayon::prelude::*;
+    use std::os::unix::fs::FileExt;
+
+    let len = *cuts.last()?;
+    let width = cuts.windows(2).map(|w| w[1] - w[0]).max()?;
+    // Hold the lock only to take or return a buffer. Each worker reads
+    // directly into private memory and releases it before dictionary merge.
+    let buffers = std::sync::Mutex::new(Vec::new());
+    let parts = cuts
+        .par_windows(2)
+        .with_max_len(1)
+        .map(|w| {
+            let spare = buffers.lock().unwrap().pop();
+            let mut buffer = spare.or_else(|| input_buffer(width))?;
+            let bytes = &mut buffer[..w[1] - w[0]];
+            file.read_exact_at(bytes, w[0] as u64).ok()?;
+            if w[1] != len && !bytes.ends_with(b"\n") {
+                return None;
+            }
+            let hint = super::estimate_turtle_triples(bytes.len()) / 2;
+            let part = super::turtle_lines::parse(b"", bytes, Some(hint))?;
+            buffers.lock().unwrap().push(buffer);
+            Some(part)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if !at_eof(file, len) {
+        return None;
+    }
+    #[cfg(test)]
+    TURTLE_BUFFERS.set(buffers.into_inner().unwrap().len());
+    Some(parts)
+}
+
+#[cfg(all(test, unix, feature = "parallel", not(feature = "native-ttl")))]
+thread_local! {
+    static TURTLE_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -84,6 +192,91 @@ mod tests {
         assert_eq!(actual.dict().len(), expected.dict().len());
         for id in 1..=expected.dict().len() as Id {
             assert_eq!(actual.dict().term(id), expected.dict().term(id));
+        }
+    }
+
+    #[cfg(all(unix, feature = "parallel", not(feature = "native-ttl")))]
+    #[test]
+    fn turtle_file_reuses_buffers_and_retries_with_document_scope() {
+        use std::fmt::Write;
+        let dir = ScratchDir::create(&std::env::temp_dir(), "turtle-ranges").unwrap();
+        let path = dir.path().join("data");
+        let mut text = String::new();
+        let subject = "s".repeat(240);
+        for i in 0..32_000 {
+            let ending = if i % 2 == 0 { "\r\n" } else { "\n" };
+            write!(text, "<urn:{subject}> a <urn:x#item{}> .{ending}", i % 257).unwrap();
+        }
+        let prefix = text.len();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for (tail, fast) in [
+                ("_:b <urn:p> \"λ\" .\n<urn:s> a _:b .", true),
+                ("<urn:t> a <urn:x#item001> .\n", true),
+                ("<urn:t> a \"hello\"@en .", false),
+                ("@prefix x: <urn:new:> .\nx:t a x:o .", false),
+                ("<urn:t> a \"\"\"first .\nsecond\"\"\" .", false),
+            ] {
+                text.truncate(prefix);
+                text.push_str(tail);
+                std::fs::write(&path, &text).unwrap();
+                TURTLE_BUFFERS.set(0);
+                let (dict, rows) = parse_file(File::open(&path).unwrap(), "text/turtle").unwrap();
+                let buffers = TURTLE_BUFFERS.get();
+                assert_eq!(buffers != 0, fast, "{tail}");
+                assert!(buffers <= 2);
+                let (reference, expected) = Graph::parse_to_triples(&text, "ttl").unwrap();
+                assert_eq!(rows, expected);
+                assert_eq!(dict.len(), reference.len());
+                for id in 1..=dict.len() as Id {
+                    assert_eq!(dict.term(id), reference.term(id));
+                }
+                // Independent serial oracle, including labeled blank nodes and duplicates.
+                let mut serial = Dict::new();
+                let expected = crate::parse_turtle_chunk(text.as_bytes(), &mut serial).unwrap();
+                let mut actual = Vec::new();
+                crate::remap_extend(&mut actual, rows, &serial.merge_remap(&dict));
+                assert_eq!(actual, expected);
+            }
+            text.truncate(prefix);
+            text.push_str("<urn:t> a <bad%> .");
+            std::fs::write(&path, &text).unwrap();
+            let error = || {
+                parse_file(File::open(&path).unwrap(), "turtle")
+                    .err()
+                    .unwrap()
+            };
+            assert_eq!(
+                error().to_string(),
+                Graph::parse_to_triples(&text, "ttl").err().unwrap()
+            );
+            std::fs::write(&path, [text.as_bytes(), b"\n#\xff"].concat()).unwrap();
+            assert_eq!(error().to_string(), "stream did not contain valid UTF-8");
+        });
+    }
+
+    #[cfg(all(unix, feature = "parallel", not(feature = "native-ttl")))]
+    #[test]
+    fn turtle_file_rechecks_the_actual_ranges_and_eof() {
+        use std::io::Seek;
+        let dir = ScratchDir::create(&std::env::temp_dir(), "stale-cuts").unwrap();
+        let path = dir.path().join("data");
+        let row = "<urn:a> a <urn:x> .\n";
+        let n = row.len();
+        let cuts = [0, n, 2 * n];
+        for (text, ok) in [
+            (row.repeat(2), true),
+            (row.repeat(2).replacen('\n', " ", 1), false),
+            (row.to_owned(), false),
+            (row.repeat(3), false),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let mut file = File::open(&path).unwrap();
+            assert_eq!(read_turtle_lines(&file, &cuts).is_some(), ok);
+            assert_eq!(file.stream_position().unwrap(), 0);
         }
     }
 

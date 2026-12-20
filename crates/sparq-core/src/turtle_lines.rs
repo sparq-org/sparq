@@ -117,7 +117,7 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
 }
 
 // A bounded scheduling hint only. The parser still checks every line.
-fn run_stem(group: &[u8]) -> Option<&str> {
+pub(super) fn run_stem(group: &[u8]) -> Option<&str> {
     let mut sample = triple_lines(&group[..group.len().min(4096)]).take(8);
     let line = std::str::from_utf8(sample.next()?).ok()?;
     let (head, iri) = line
@@ -138,7 +138,7 @@ fn run_stem(group: &[u8]) -> Option<&str> {
 pub(super) fn parse(
     directives: &[u8],
     body: &[u8],
-    expected_lines: Option<usize>,
+    line_hint: Option<usize>,
 ) -> Option<(Dict, Vec<[Id; 3]>)> {
     // Let the regular parser handle declaration syntax and prefix redefinitions.
     // A base can also affect absolute references via dot-segment resolution.
@@ -153,7 +153,7 @@ pub(super) fn parse(
     };
     let mut dict = Dict::with_capacity(turtle_chunk_capacity(body));
     // One row per line. Cap the reservation for non-matching input full of blank lines.
-    let lines = expected_lines.unwrap_or_else(|| {
+    let lines = line_hint.unwrap_or_else(|| {
         memchr::memchr_iter(b'\n', body).count() + usize::from(!body.ends_with(b"\n"))
     });
     let mut rows = Vec::with_capacity(lines.min(body.len() / 8));
@@ -301,7 +301,7 @@ impl<'a> IriRun<'a> {
         }
         let before = dict.len();
         let id = dict.intern_iri_parts(self.namespace, local);
-        // Spend at most one slot per line, only after observing reuse.
+        // Bound the slots by the line estimate, only after observing reuse.
         if lines >= 8192 && numbers.is_none() && id as usize <= before {
             *numbers = NumberedIris::repeated(self.namespace, local, lines, id);
         }

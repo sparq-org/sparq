@@ -225,7 +225,9 @@ pub fn load_str_with_base(text: &str, format: &str, base: &str) -> Result<Graph,
 
 // With mmap, read a whole UTF-8 file. Same format aliases and folding of named
 // graphs as load_str. Invalid UTF-8 and RDF return std::io::ErrorKind::InvalidData.
-// On Unix with parallel enabled, large regular files can be read in parallel.
+// On Unix with parallel enabled, workers can read large regular files concurrently.
+// Simple Turtle triple lines can use reusable range buffers. Allow for the whole
+// input in memory if a range needs the general parser.
 pub fn load_file(path: impl AsRef<std::path::Path>, format: &str) -> std::io::Result<Graph>
 
 // Dataset load (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs
