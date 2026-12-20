@@ -2854,7 +2854,7 @@ fn eval_graph_pattern_unsubstituted(
             if let Some(b) = try_theta_antijoin(graph, local, expr, inner)? {
                 return Ok(b);
             }
-            let mut b = eval_graph_pattern(graph, local, inner)?;
+            let mut b = eval_filter_input(graph, local, inner, expr)?;
             #[cfg(feature = "id-filter-fastpath")]
             {
                 let cols = nonliteral_filter_cols(graph, inner, &b);
@@ -2907,18 +2907,7 @@ fn eval_graph_pattern_unsubstituted(
             // NOT recorded as a FilterObligation (see zk module docs).
             #[cfg(feature = "zk")]
             let _zk = crate::zk::op_scope(crate::zk::Op::Optional);
-            let l = eval_graph_pattern(graph, local, left)?;
-            // Bind-join pushdown for `… OPTIONAL { SERVICE { … } }`: the SERVICE may
-            // only be the RIGHT (preserved) side of a left join — pushing the left's
-            // bound join vars restricts the remote relation, then the SAME
-            // `left_outer_join` reattaches it, so OPTIONAL semantics are unchanged
-            // (a left row with no remote match still survives, unbound). (sq-sjkj)
-            #[cfg(feature = "service")]
-            if let Some(r) = try_bound_join_service(graph, local, &l, right)? {
-                return left_outer_join(graph, local, l, r, expression.as_ref());
-            }
-            let r = eval_graph_pattern(graph, local, right)?;
-            left_outer_join(graph, local, l, r, expression.as_ref())
+            eval_optional(graph, local, left, right, expression.as_ref(), None)
         }
         GraphPattern::Union { left, right } => {
             #[cfg(feature = "zk")]

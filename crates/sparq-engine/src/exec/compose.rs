@@ -2,6 +2,113 @@ use super::*;
 
 // ---- OPTIONAL / UNION / MINUS / VALUES / BIND --------------------------------
 
+/// A following !BOUND can make every matched solution disposable. Keep
+/// both operator budget checks and feed the survivors to the usual filter.
+pub(super) fn eval_filter_input(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    inner: &GraphPattern,
+    _filter: &Expression,
+) -> Result<Bindings, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let GraphPattern::LeftJoin {
+        left,
+        right,
+        expression,
+    } = inner
+    {
+        if let Some(witness) = unmatched_witness(local, _filter) {
+            return eval_operator(graph, inner, &[], || {
+                budget::check(0)?;
+                eval_optional(
+                    graph,
+                    local,
+                    left,
+                    right,
+                    expression.as_ref(),
+                    Some(&witness),
+                )
+            });
+        }
+    }
+    eval_graph_pattern(graph, local, inner)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn unmatched_witness(local: &LocalVocab, filter: &Expression) -> Option<Variable> {
+    let witness = as_not_bound_var(filter)?;
+    // Captured bindings override columns. Limits and traces must see
+    // the entire intermediate, including solutions the filter removes.
+    if !local.correlation.is_empty()
+        || local.substitute_exists_domains
+        || budget::working_set_limited()
+        || budget::evaluation_capacity_active()
+        || trace::enabled()
+    {
+        return None;
+    }
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return None;
+    }
+    Some(witness)
+}
+
+pub(super) fn eval_optional(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    left: &GraphPattern,
+    right: &GraphPattern,
+    expr: Option<&Expression>,
+    witness: Option<&Variable>,
+) -> Result<Bindings, String> {
+    let l = eval_graph_pattern(graph, local, left)?;
+    // SERVICE pushdown restricts the remote relation. Reattach the same
+    // left input once, including all rows with no remote match.
+    #[cfg(feature = "service")]
+    let r = match try_bound_join_service(graph, local, &l, right)? {
+        Some(r) => r,
+        None => eval_graph_pattern(graph, local, right)?,
+    };
+    #[cfg(not(feature = "service"))]
+    let r = eval_graph_pattern(graph, local, right)?;
+    left_outer_join_impl(graph, local, l, r, expr, usize::MAX, witness)
+}
+
+/// Once the witness is known to be bound on every right row and absent
+/// from the left, only unmatched left rows can pass. A condition on a
+/// right-only binding can be checked once per right row before the merge.
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_unmatched_merge(
+    left: &Bindings,
+    right: &mut Bindings,
+    witness: &Variable,
+    expr: Option<&Expression>,
+) -> bool {
+    let right_only = |v| right.col(v).filter(|_| left.col(v).is_none());
+    let Some(col) = right_only(witness) else {
+        return false;
+    };
+    if any_unbound(&right.rows, &[col]) {
+        return false;
+    }
+    if let Some(expr) = expr {
+        let (var, bound) = match expr {
+            Expression::Bound(v) => (v, true),
+            Expression::Not(inner) => match inner.as_ref() {
+                Expression::Bound(v) => (v, false),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(c) = right_only(var) else {
+            return false;
+        };
+        right.rows.retain(|row| (row[c] != NO_ID) == bound);
+    }
+    true
+}
+
 pub(super) fn left_outer_join(graph: &Graph, local: &mut LocalVocab, left: Bindings, right: Bindings, expr: Option<&Expression>) -> Result<Bindings, String> {
     left_outer_join_capped(graph, local, left, right, expr, usize::MAX)
 }
@@ -13,6 +120,18 @@ pub(super) fn left_outer_join_capped(
     right: Bindings,
     expr: Option<&Expression>,
     cap: usize,
+) -> Result<Bindings, String> {
+    left_outer_join_impl(graph, local, left, right, expr, cap, None)
+}
+
+fn left_outer_join_impl(
+    graph: &Graph,
+    local: &LocalVocab,
+    left: Bindings,
+    right: Bindings,
+    expr: Option<&Expression>,
+    cap: usize,
+    _witness: Option<&Variable>,
 ) -> Result<Bindings, String> {
     let (out_vars, shared, right_only) = join_layout(&left, &right);
     let mut join = LeftJoin {
@@ -36,7 +155,14 @@ pub(super) fn left_outer_join_capped(
     if shared.len() == 1 {
         let (lk, rk) = shared[0];
         if !any_unbound(&left.rows, &[lk]) && !any_unbound(&right.rows, &[rk]) {
-            return left_outer_merge(left, right, lk, rk, join);
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut right = right;
+            #[cfg(not(target_arch = "wasm32"))]
+            let unmatched_only =
+                _witness.is_some_and(|v| prepare_unmatched_merge(&left, &mut right, v, expr));
+            #[cfg(target_arch = "wasm32")]
+            let unmatched_only = false;
+            return left_outer_merge(left, right, lk, rk, join, unmatched_only);
         }
     }
 
@@ -110,6 +236,11 @@ impl LeftJoin<'_> {
     ) -> Result<bool, String> {
         let before = self.output.rows.len();
         for rrow in candidates {
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            {
+                use unmatched_tests::COMBINED;
+                COMBINED.set(COMBINED.get() + 1);
+            }
             let combined = merge_rows(lrow, rrow, self.shared, self.right_only);
             if let Some(expr) = self.expr {
                 // Even rejected candidates can expose BNODE(str) to callbacks.
@@ -142,6 +273,7 @@ fn left_outer_merge(
     lk: usize,
     rk: usize,
     mut join: LeftJoin<'_>,
+    unmatched_only: bool,
 ) -> Result<Bindings, String> {
     // Both sides come from index scans that are usually already key-sorted, so
     // these sorts are near-linear (pattern-defeating quicksort detects sortedness).
@@ -168,9 +300,13 @@ fn left_outer_merge(
         while j2 < r.len() && r[j2][rk] == key {
             j2 += 1;
         }
-        for lrow in &l[i..i2] {
-            if join.emit(lrow, r[j..j2].iter())? {
-                break 'groups;
+        // With the condition already applied, a nonempty right run
+        // rejects the entire left run, including every duplicate.
+        if !unmatched_only || j == j2 {
+            for lrow in &l[i..i2] {
+                if join.emit(lrow, r[j..j2].iter())? {
+                    break 'groups;
+                }
             }
         }
         i = i2;
@@ -179,4 +315,108 @@ fn left_outer_merge(
     // Output is ordered by the join variable (at column lk of out_vars).
     join.output.sorted_by = join.output.vars.get(lk).cloned();
     Ok(join.output)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod unmatched_tests {
+    use super::*;
+    use crate::QueryBudget;
+    use spargebra::SparqlParser;
+
+    std::thread_local! {
+        pub(super) static COMBINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn unmatched_merge_matches_full_optional_then_filter() {
+        let graph = Graph::new();
+        let check = |rhs: &str, filter: &str, captured: bool, skipped: usize| {
+            let text = format!(
+                "SELECT * WHERE {{
+                    VALUES (?label ?k) {{ (1 3) (2 1) (3 1) (4 2) (5 3) }}
+                    OPTIONAL {{ {rhs} }}
+                    FILTER({filter})
+                }}"
+            );
+            let spargebra::Query::Select { pattern, .. } =
+                SparqlParser::new().parse_query(&text).unwrap()
+            else {
+                panic!()
+            };
+            let GraphPattern::Project { inner, .. } = pattern else {
+                panic!()
+            };
+            let GraphPattern::Filter {
+                expr,
+                inner: optional,
+            } = inner.as_ref()
+            else {
+                panic!()
+            };
+            let mut local = LocalVocab::default();
+            if captured {
+                local
+                    .correlation
+                    .insert(Variable::new("w").unwrap(), Literal::from(1).into());
+            }
+            COMBINED.take();
+            let mut expected = eval_graph_pattern(&graph, &mut local, optional).unwrap();
+            apply_filter(&graph, &local, &mut expected, expr).unwrap();
+
+            // Count real row combinations, including those later rejected.
+            let full = COMBINED.take();
+            let actual = eval_graph_pattern(&graph, &mut local, &inner).unwrap();
+            assert_eq!(COMBINED.take() + skipped, full, "{text}");
+            assert_eq!(actual.vars, expected.vars, "{text}");
+            assert_eq!(actual.sorted_by, expected.sorted_by, "{text}");
+            assert_eq!(actual.rows, expected.rows, "{text}");
+        };
+        let values =
+            "VALUES (?w ?k ?test ?extra) { (9 1 UNDEF 1) (9 1 UNDEF 1) (7 2 3 2) (8 1 5 3) }";
+        let filtered = format!("{values} FILTER(!BOUND(?test))");
+        for (rhs, skipped) in [
+            (values, 7),
+            (&filtered, 7),
+            (&format!("{values} FILTER(BOUND(?test))"), 7),
+            (
+                "VALUES (?w ?k) { (9 1) (7 2) }
+                 OPTIONAL { VALUES (?w ?flag) { (7 1) (7 2) } }
+                 FILTER(!BOUND(?flag))",
+                4,
+            ),
+            (&format!("{values} FILTER(BOUND(?label))"), 0),
+            (&format!("{values} FILTER(?test = 3)"), 0),
+            ("VALUES (?w ?k) { (1 1) (UNDEF 1) }", 0),
+            ("VALUES (?w ?k) { (1 1) (2 UNDEF) }", 0),
+            ("VALUES (?w ?k ?label) { (1 1 2) }", 0),
+            ("VALUES ?w { 1 2 }", 0),
+        ] {
+            check(rhs, "!BOUND(?w)", false, skipped);
+        }
+        check(values, "BOUND(?w)", false, 0);
+        check(values, "!BOUND(?label)", false, 0);
+        check(values, "!BOUND(?k)", false, 0);
+        check(values, "!BOUND(?w)", true, 0);
+        for limits in [
+            QueryBudget {
+                max_rows: Some(32),
+                ..Default::default()
+            },
+            QueryBudget {
+                max_bytes: Some(4096),
+                ..Default::default()
+            },
+            QueryBudget {
+                strict_numeric_capacity: true,
+                ..Default::default()
+            },
+        ] {
+            budget::with_budget(&limits, || check(&filtered, "!BOUND(?w)", false, 0));
+        }
+        budget::with_budget(&QueryBudget::cancelled_by(Default::default()), || {
+            check(&filtered, "!BOUND(?w)", false, 7)
+        });
+        let _trace = trace::install();
+        check(&filtered, "!BOUND(?w)", false, 0);
+    }
 }
