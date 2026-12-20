@@ -144,6 +144,71 @@ fn bind_cancels_within_a_single_key_in_either_dimension() {
 }
 
 #[test]
+fn sparse_probes_share_polls_across_hits_and_misses() {
+    use std::fmt::Write;
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in (0..4096).step_by(4) {
+        writeln!(ttl, ":s :p {i} .").unwrap();
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let key = Variable::new("k").unwrap();
+    let vars = [Some(Variable::new("s").unwrap()), None, Some(key.clone())];
+    let pat = [None, Some(id(&g, "urn:p")), None];
+
+    // Interleave misses, then probe only hits with duplicate drivers.
+    for (step, copies) in [(1, 1), (4, 3)] {
+        let seed = || {
+            let rows = (0..4096)
+                .step_by(step)
+                .map(|i| Row::from_slice(&[dict::inline_id_of_int(i).unwrap()]))
+                .flat_map(|row| std::iter::repeat_n(row, copies))
+                .collect();
+            Bindings::unsorted(vec![key.clone()], rows)
+        };
+        let join = || bind_join(&g, seed(), &pat, &vars, 0, 2, None);
+        let expected = join().unwrap();
+        assert_eq!(expected.rows.len(), 1024 * copies);
+        for keep in [true, false] {
+            let trial = |b: &crate::QueryBudget| {
+                let mut remaining = expected.rows.len();
+                let result = budget::with_budget(b, || {
+                    bind_join_bounded::<true>(
+                        (&g, g.store()),
+                        seed(),
+                        &pat,
+                        &vars,
+                        (0, 2),
+                        None,
+                        (&mut remaining, |_| keep),
+                    )
+                })?;
+                assert_eq!(remaining, 0);
+                Ok::<_, String>(result.unwrap())
+            };
+            // A check per key would cancel this batch, even on misses.
+            let actual = cancel_at(0..usize::MAX, 16, trial).unwrap();
+            assert_eq!(actual.vars, expected.vars);
+            if keep {
+                assert_eq!(actual.rows, expected.rows);
+            } else {
+                assert!(actual.rows.is_empty());
+            }
+            // Counting hits alone misses the first window. With no
+            // output, require more than the entry and exit polls.
+            let err = if keep {
+                cancel_at(1..512 * copies, 0, trial).err()
+            } else {
+                cancel_at(0..1, 2, trial).err()
+            };
+            assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+        }
+        // The ordinary join still checks at each run boundary.
+        let err = cancel_at(copies..copies + 1, 0, |b| budget::with_budget(b, join)).err();
+        assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+    }
+}
+
+#[test]
 fn join_limits_take_priority_over_cancellation_during_a_group() {
     use crate::{BudgetExceeded, QueryBudget, QueryFailure};
 

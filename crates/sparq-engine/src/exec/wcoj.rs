@@ -956,10 +956,19 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
+    // An ordered trial can visit many small runs. Carry the expansion
+    // counter across keys, retaining per-run checks for point scans and
+    // joins with working-set limits or a residual filter.
+    const POLL_INTERVAL: usize = 1024;
+    let share_polls = TRIAL && filt.is_none() && !budget::working_set_limited();
+    let mut until_poll = 0;
     for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
         let run_start = out_rows.len();
-        if budget::exhausted(run_start) {
-            break;
+        if !share_polls || batch.is_none() || until_poll == 0 {
+            if budget::exhausted(run_start) {
+                break;
+            }
+            until_poll = POLL_INTERVAL;
         }
         // Bound the product without multiplying the two lengths. A trial
         // need not walk the rest of a skewed key to know it cannot fit.
@@ -1042,9 +1051,13 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
         // leaf must not hide an oversized intermediate from the trial.
         if TRIAL {
             *remaining -= scan.rows.len() * run.len();
+            // A miss has no rejected or emitted row to advance the counter.
+            if scan.rows.is_empty() {
+                until_poll -= 1;
+                continue;
+            }
         }
         // Bound both dimensions of the product, even for a single key.
-        let mut until_poll = 1024;
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
             if TRIAL && !keep(&pspo) {
@@ -1052,7 +1065,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                 until_poll -= 1;
                 if until_poll == 0 {
                     budget::check(run_start)?;
-                    until_poll = 1024;
+                    until_poll = POLL_INTERVAL;
                 }
                 continue;
             }
@@ -1079,7 +1092,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                     if sjoin::Budget::poll_within_group(&EngineBudget) {
                         budget::check(run_start)?;
                     }
-                    until_poll = 1024;
+                    until_poll = POLL_INTERVAL;
                 }
                 rest = tail;
             }
