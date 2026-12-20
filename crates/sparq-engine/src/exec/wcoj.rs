@@ -1567,6 +1567,19 @@ pub(super) fn try_project_scans(
     let (Leaf(i), Leaf(j)) = (l, r) else {
         return None;
     };
+    // Before materialising a large key list, try the payload scan first.
+    // Its PSO index may be absent. A single variable with the other two
+    // positions fixed gives at most one triple per key, so reversing the
+    // scans preserves both column order and the order within every run.
+    #[cfg(feature = "parallel")]
+    let (i, j) = if prepared[*i].est >= PAR_THRESHOLD
+        && prepared[*i].pos_vars.iter().flatten().count() == 1
+        && matches!(prepared[*j].id_pat, [None, Some(_), None])
+    {
+        (j, i)
+    } else {
+        (i, j)
+    };
     if filtered(*i) || filtered(*j) {
         return None;
     }
@@ -1592,8 +1605,35 @@ pub(super) fn try_project_scans(
     wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
     let mut rows = Vec::new();
-    while let (Some(a), Some(b)) = (l.first(), r.first()) {
-        if budget::exhausted(rows.len()) {
+    // A key-only scan cannot multiply its partner. Keep ordinary checks
+    // for intersections and for payloads bounded by a single batch.
+    const BATCH: usize = 4096;
+    let batch_rows = match (lk, rk) {
+        (2, 2) => false,
+        (2, _) => r.len() >= BATCH,
+        (_, 2) => l.len() >= BATCH,
+        _ => true,
+    };
+    // Working-set limits have already declined. Count both comparisons
+    // and emitted rows so long gaps and large products both poll.
+    let mut steps = 0usize;
+    let mut exhausted = |n| {
+        let poll = steps.is_multiple_of(BATCH);
+        steps += 1;
+        if !poll {
+            return false;
+        }
+        #[cfg(test)]
+        wcoj_tests::observe_merge_poll();
+        budget::exhausted(n)
+    };
+    'merge: while let (Some(a), Some(b)) = (l.first(), r.first()) {
+        let stop = if batch_rows {
+            exhausted(rows.len())
+        } else {
+            budget::exhausted(rows.len())
+        };
+        if stop {
             break;
         }
         match a[lk].cmp(&b[rk]) {
@@ -1605,8 +1645,19 @@ pub(super) fn try_project_scans(
                 // Preserve left-major order and every pair of duplicate keys.
                 for x in &l[..nl] {
                     for y in &r[..nr] {
-                        let mut row = Row::from_slice(&x[lk..]);
-                        row.extend_from_slice(&y[rk + 1..]);
+                        if batch_rows && exhausted(rows.len()) {
+                            break 'merge;
+                        }
+                        // A key-only side contributes no payload. Otherwise
+                        // the two suffixes together fit in one inline row.
+                        let row = match (lk, rk) {
+                            (_, 2) => Row::from_slice(&x[lk..]),
+                            (2, _) => Row::from_slice(&y[rk..]),
+                            (1, 1) => Row::from_slice(&[x[1], x[2], y[2]]),
+                            (0, 1) => Row::from_buf([x[0], x[1], x[2], y[2]]),
+                            (1, 0) => Row::from_buf([x[1], x[2], y[1], y[2]]),
+                            _ => unreachable!("wide projections declined above"),
+                        };
                         rows.push(row);
                     }
                 }

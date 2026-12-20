@@ -652,3 +652,93 @@ fn projected_scans_match_filtered_and_unfiltered_leaves() {
         assert!(actual.rows == reference.rows, "{body}");
     }
 }
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+std::thread_local! {
+    static MERGE_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANCEL_MERGE: std::cell::Cell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) fn observe_merge_poll() {
+    MERGE_POLLS.set(MERGE_POLLS.get() + 1);
+    if MERGE_POLLS.get() == 2 {
+        if let Some(flag) = CANCEL_MERGE.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn scan_runs_batch_polls_across_keys_and_within_products() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use crate::QueryBudget;
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..50_001 {
+        ttl.push_str(&format!(":n{i} :key :yes .\n"));
+        if i % 3 == 0 {
+            ttl.push_str(&format!(":n{i} :p {i}, :extra .\n"));
+        }
+    }
+    for i in 0..64 {
+        ttl.push_str(&format!(":a :many {i} . :b :many {i} .\n"));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let capped = QueryBudget {
+        max_rows: Some(graph.len()),
+        ..Default::default()
+    };
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancellable = QueryBudget::cancelled_by(flag.clone());
+    let pso = BUILT.contains(&Perm::Pso);
+    for (body, count, eligible) in [
+        #[cfg(feature = "parallel")]
+        ("?s :key :yes . ?s :p ?v", 33_334, pso),
+        ("?s :key ?value . ?s :p ?v", 33_334, pso),
+        (":a ?k ?x . :b ?k ?y", 64 * 64, true),
+        ("?s ?p :extra . ?s ?q ?o", 50_001, true),
+        (":a ?k 0 . :b ?k 0", 1, false),
+        (":a ?k 0 . :b ?k ?v", 64, false),
+        ("?s :key :yes . ?s :p ?s", 0, false),
+    ] {
+        let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        for (i, j) in [(0, 1), (1, 0)] {
+            let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
+            let run = || eval_join_tree(&graph, &prepared, &tree, &[], None);
+            MERGE_POLLS.take();
+            let reference = budget::with_budget(&capped, run);
+            assert_eq!(MERGE_POLLS.take(), 0);
+            assert_eq!(reference.rows.len(), count);
+            let result = budget::with_budget(&cancellable, run);
+            let polls = MERGE_POLLS.take();
+            if eligible {
+                assert!((2..32).contains(&polls), "{body} left {i}, {polls} polls");
+            } else {
+                assert_eq!(polls, 0);
+            }
+            assert_eq!(result.vars, reference.vars);
+            assert_eq!(result.sorted_by, reference.sorted_by);
+            assert!(result.rows == reference.rows, "{body} left {i}");
+
+            // The second poll must interrupt even a single matching key.
+            if eligible {
+                CANCEL_MERGE.set(Some(flag.clone()));
+                budget::with_budget(&cancellable, || {
+                    let partial = run();
+                    assert!(!partial.rows.is_empty() && partial.rows.len() < count);
+                    assert_eq!(MERGE_POLLS.take(), 2);
+                    flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(
+                        budget::check(0).unwrap_err(),
+                        "query budget exceeded (cancelled)"
+                    );
+                });
+            }
+        }
+    }
+}
