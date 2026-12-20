@@ -899,12 +899,22 @@ pub(super) fn bind_join_from(
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
-    bind_join_bounded::<false>(source, result, id_pat, pos_vars, (rk, pp), filt, usize::MAX)
-        .map(|result| result.expect("unbounded join cannot decline"))
+    let mut remaining = usize::MAX;
+    bind_join_bounded::<false>(
+        source,
+        result,
+        id_pat,
+        pos_vars,
+        (rk, pp),
+        filt,
+        (&mut remaining, |_| true),
+    )
+    .map(|result| result.expect("unbounded join cannot decline"))
 }
 
 /// A speculative plan may discard the whole join before a skewed key
-/// expands. This is separate from the caller's sticky budget failures.
+/// expands. The trial allowance counts the raw product even when the
+/// next join rejects a key. It is separate from sticky budget failures.
 pub(super) fn bind_join_bounded<const TRIAL: bool>(
     (graph, store): (&Graph, &sparq_core::store::TripleStore),
     mut result: Bindings,
@@ -912,7 +922,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     pos_vars: &[Option<Variable>; 3],
     (rk, pp): (usize, usize),
     filt: Option<(usize, ScanCmp)>,
-    limit: usize,
+    (remaining, keep): (&mut usize, impl Fn(&[Id; 3]) -> bool),
 ) -> Result<Option<Bindings>, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
@@ -954,7 +964,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
         // Bound the product without multiplying the two lengths. A trial
         // need not walk the rest of a skewed key to know it cannot fit.
         let max_matches = if TRIAL {
-            (limit - run_start) / run.len()
+            *remaining / run.len()
         } else {
             usize::MAX
         };
@@ -1028,10 +1038,24 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             }
             probe
         };
+        // Charge the complete run before filtering. A selective next
+        // leaf must not hide an oversized intermediate from the trial.
+        if TRIAL {
+            *remaining -= scan.rows.len() * run.len();
+        }
         // Bound both dimensions of the product, even for a single key.
         let mut until_poll = 1024;
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
+            if TRIAL && !keep(&pspo) {
+                // Rejected keys do not reach the expansion loop below.
+                until_poll -= 1;
+                if until_poll == 0 {
+                    budget::check(run_start)?;
+                    until_poll = 1024;
+                }
+                continue;
+            }
             if let Some((fpos, cmp)) = filt {
                 if !cmp.test_id(graph, pspo[fpos]) {
                     continue;

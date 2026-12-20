@@ -113,14 +113,33 @@ fn bind_cancels_within_a_single_key_in_either_dimension() {
         let vals = [Some(k.clone()), None, Some(Variable::new("v").unwrap())];
         let pat = [None, Some(id(&g, "http://ex/p")), None];
         let row = Row::from_slice(&[id(&g, "http://ex/k")]);
-        let join = || {
-            let seed = Bindings::unsorted(vec![k.clone()], vec![row.clone(); drivers]);
-            bind_join(&g, seed, &pat, &vals, 0, 0, None)
-        };
+        let seed = || Bindings::unsorted(vec![k.clone()], vec![row.clone(); drivers]);
+        let join = || bind_join(&g, seed(), &pat, &vals, 0, 0, None);
         // Skip the initial zero. Only a poll inside the run can see zero again.
         let err = cancel_at(0..1, 1, |b| budget::with_budget(b, join)).err();
         assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
         assert_eq!(join().unwrap().rows.len(), drivers * matches);
+
+        if drivers == 1 {
+            // Keep only the first match so the final poll sees one row.
+            // Even a long sequence of rejections must poll inside the run.
+            let first = g.store().scan(&[Some(row[0]), pat[1], None]);
+            let keep = first.to_spo(&first.rows[0]);
+            let trial = || {
+                let mut remaining = matches;
+                bind_join_bounded::<true>(
+                    (&g, g.store()),
+                    seed(),
+                    &pat,
+                    &vals,
+                    (0, 0),
+                    None,
+                    (&mut remaining, |r| *r == keep),
+                )
+            };
+            let err = cancel_at(0..1, 1, |b| budget::with_budget(b, trial)).err();
+            assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+        }
     }
 }
 
@@ -822,7 +841,7 @@ fn subject_probes_reuse_only_key_ordered_ranges() {
                 age.is_none().then(|| Variable::new("age").unwrap()),
             ];
             let expected = bind_join(&g, driver(), &pat, &vars, 1, 0, None).unwrap();
-            let trial = |limit| {
+            let trial = |mut limit, keep| {
                 bind_join_bounded::<true>(
                     (&g, g.store()),
                     driver(),
@@ -830,12 +849,12 @@ fn subject_probes_reuse_only_key_ordered_ranges() {
                     &vars,
                     (1, 0),
                     None,
-                    limit,
+                    (&mut limit, |_| keep),
                 )
                 .unwrap()
             };
             take_observed();
-            let actual = trial(expected.rows.len()).unwrap();
+            let actual = trial(expected.rows.len(), true).unwrap();
             // Compact indexes lack PSO. POS can group subjects only
             // when the object is fixed as well.
             let scans = if raw && g.store().has_perm(perm) {
@@ -847,7 +866,11 @@ fn subject_probes_reuse_only_key_ordered_ranges() {
             assert_eq!(actual.sorted_by, expected.sorted_by);
             assert_eq!(actual.rows, expected.rows);
             assert_eq!(OBSERVED.take().1, scans);
-            assert!(trial(expected.rows.len() - 1).is_none());
+            // Rejected products across different keys still consume
+            // the same cumulative allowance.
+            for keep in [true, false] {
+                assert!(trial(expected.rows.len() - 1, keep).is_none());
+            }
         }
     }
 }
@@ -1471,7 +1494,11 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         "@prefix : <urn:> .
          :a :active true ; :edge :x, :y . :b :active true ; :edge :x .
          :x :name 'X', 'X2' ; :tag 1, 2 . :y :name 'Y' ; :tag 2 .
-         :hot :active false ; :edge :x . :root :pick :x, :y .",
+         :hot :active false ; :edge :x . :root :pick :x, :y .
+         :src :start 1, 2 ; :edge :left, :middle, :right . :dst :stop 1, 2 .
+         :left :edge :dst . :middle :edge :dst . :right :edge :dst .
+         :middle :mark 1, 2 . :other :mark 1, 2, 3 . :extra :mark 1, 3 . :fourth :mark 3 .
+         :p :points :middle . :q :points :middle . :r :points :other .",
     );
     // The cold and hot keys share an index. A stale average can hide a
     // single run larger than the whole speculative allowance.
@@ -1504,7 +1531,7 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         assert_eq!(actual.vars, expected.vars);
         assert_eq!(query_bag(actual), query_bag(expected), "{body}");
         assert_eq!(SPARSE_USED.take(), used, "{body}");
-        take_observed().1 > 0
+        take_observed().1
     };
     for (body, rows, used) in [
         (
@@ -1525,17 +1552,32 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         ("?s :active true ; :edge ?i . ?i :name ?n ; :tag 0", 0, true),
         ("?s :active false ; :edge ?i . ?i :name ?n", 2, false),
     ] {
-        assert!(check(body, rows, used), "must attempt the probes for {body}");
+        assert!(check(body, rows, used) > 0, "must attempt the probes for {body}");
+    }
+
+    // One seed probe produces three new keys. Only the middle one
+    // has payloads. Filtering before the next join leaves a single
+    // point probe (or none on a miss), in either edge direction.
+    let ordered = g.store().has_perm(Perm::Pso);
+    for edge in ["?s :start ?t ; :edge ?i", "?s :stop ?t . ?i :edge ?s"] {
+        for (leaf, rows, probes) in [
+            ("?n :points ?i", 4, 2),
+            ("?i :mark ?n", 4, if ordered { 2 } else { 4 }),
+            ("?i :mark 1", 2, 2),
+            ("?i :mark 3", 0, 1),
+        ] {
+            let body = format!("{edge} . {leaf}");
+            assert_eq!(check(&body, rows, true), probes, "{body}");
+        }
     }
 
     // The smaller group pays for a trial only if the subject probes
     // can share a range. Even ordered probes cannot justify the larger one.
-    let ordered = g.store().has_perm(Perm::Pso);
     assert_eq!(
-        check("?s :group :small ; :edge ?i . ?i :label ?n", 4_800, ordered),
+        check("?s :group :small ; :edge ?i . ?i :label ?n", 4_800, ordered) > 0,
         ordered
     );
-    assert!(!check("?s :group :large ; :edge ?i . ?i :label ?n", 20_000, false));
+    assert_eq!(check("?s :group :large ; :edge ?i . ?i :label ?n", 20_000, false), 0);
 }
 
 #[cfg(all(

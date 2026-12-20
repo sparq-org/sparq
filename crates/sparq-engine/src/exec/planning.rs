@@ -468,7 +468,7 @@ pub(super) fn eval_bgp_dp(
             let trial = match &access {
                 DpAccess::Sparse(candidate) => {
                     let mut remaining = PAR_THRESHOLD;
-                    try_sparse_chain(graph, prepared, candidate, &mut remaining)
+                    try_sparse_chain(graph, prepared, candidate, None, &mut remaining)
                 }
                 _ => try_root_leaf(graph, prepared, &tree, projection),
             };
@@ -724,7 +724,7 @@ fn try_root_leaf(
     // Reconsider the leaf's access only when the actual intersection
     // is more selective than any input the planner could start from.
     if n < prepared[goo_seed(prepared)].est && p.saves_parallel_scan(n, bind_probe_cost(graph, 1)) {
-        return probe_leaf(graph, p, driver, PAR_THRESHOLD - n);
+        return probe_leaf(graph, p, driver, None, &mut (PAR_THRESHOLD - n));
     }
     let other = eval_join_tree(graph, prepared, leaf, &[], None);
     let out = if matches!(l.as_ref(), Leaf(_)) {
@@ -746,6 +746,7 @@ fn try_sparse_chain(
     graph: &Graph,
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
+    next: Option<&Prepared>,
     remaining: &mut usize,
 ) -> Result<Option<Bindings>, String> {
     use crate::dp::JoinTree::{Join, Leaf};
@@ -771,10 +772,11 @@ fn try_sparse_chain(
             (rows, rhs)
         }
         (Leaf(i), child) | (child, Leaf(i)) => {
-            let Some(rows) = try_sparse_chain(graph, prepared, child, remaining)? else {
+            let p = &prepared[*i];
+            let Some(rows) = try_sparse_chain(graph, prepared, child, Some(p), remaining)? else {
                 return Ok(None);
             };
-            (rows, &prepared[*i])
+            (rows, p)
         }
         _ => return Ok(None),
     };
@@ -782,11 +784,39 @@ fn try_sparse_chain(
     if driver.rows.is_empty() {
         return Ok(Some(driver));
     }
-    let Some(out) = probe_leaf(graph, p, driver, *remaining)? else {
-        return Ok(None);
+    probe_leaf(graph, p, driver, next, remaining)
+}
+
+/// A new endpoint must also occur in the next leaf if it is the next
+/// join key. Check a selective range before copying and sorting the
+/// product. The next join still emits all matching payloads and duplicates.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn next_keys<'a>(
+    graph: &'a Graph,
+    p: &Prepared,
+    bound: usize,
+    next: &Prepared,
+) -> Option<impl Fn(&[Id; 3]) -> bool + 'a> {
+    // Sparse chains have fixed predicates. Only consider large ranges
+    // where the next leaf can cover at most half the estimated distinct keys.
+    let pos = 2 - bound;
+    let key = next.var_pos(p.pos_vars[pos].as_ref()?)?;
+    if p.est < PAR_THRESHOLD
+        || next.est > PAR_THRESHOLD
+        || 2.0 * next.est as f64 > pattern_var_ndv(graph, &p.id_pat, pos, p.est)
+    {
+        return None;
+    }
+    let scan = graph.store().scan_sorted(&next.id_pat, key);
+    let col = next.id_pat.iter().flatten().count();
+    // A compact store can return a different order.
+    if scan.perm.order()[col] != key {
+        return None;
+    }
+    let std::borrow::Cow::Borrowed(rows) = scan.rows else {
+        return None;
     };
-    *remaining -= out.rows.len();
-    Ok(Some(out))
+    Some(move |row: &[Id; 3]| rows.binary_search_by_key(&row[pos], |r| r[col]).is_ok())
 }
 
 #[cfg(all(feature = "dp-planner", feature = "parallel"))]
@@ -794,9 +824,11 @@ fn probe_leaf(
     graph: &Graph,
     p: &Prepared,
     driver: Bindings,
-    remaining: usize,
+    next: Option<&Prepared>,
+    remaining: &mut usize,
 ) -> Result<Option<Bindings>, String> {
     let key = p.driver_key(&driver);
+    let filter = next.and_then(|next| next_keys(graph, p, key.1, next));
     bind_join_bounded::<true>(
         (graph, graph.store()),
         driver,
@@ -804,7 +836,7 @@ fn probe_leaf(
         &p.pos_vars,
         key,
         None,
-        remaining,
+        (remaining, |row| filter.as_ref().is_none_or(|keep| keep(row))),
     )
 }
 
