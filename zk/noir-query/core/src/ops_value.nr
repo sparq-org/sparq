@@ -198,13 +198,16 @@ pub(crate) fn decimal_images<let L: u32, let D: u32, let G: u32>(
     raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
 ) -> DecimalImages {
     let (n, valid) = crate::ops_decimal::parse(lexical(raw), crate::suite_constants::DT_DECIMAL);
-    let single = crate::term_float::from_decimal(n.magnitude, n.scale, n.negative, true);
-    let double = crate::term_float::from_decimal(n.magnitude, n.scale, n.negative, false);
-    DecimalImages {
-        single: crate::term_key::float_key(true, false, crate::expr_arith::widen_float(single)).1,
-        double: crate::term_key::float_key(true, false, double).1,
-        valid,
+    // Keep one conversion call site until Noir unrolls the two precisions.
+    // Inlining both before specializing the expression can exhaust the compiler stack.
+    let mut keys = [0; 2];
+    for i in 0..2 {
+        let single = i == 0;
+        let bits = crate::term_float::from_decimal(n.magnitude, n.scale, n.negative, single);
+        let wide = if single { crate::expr_arith::widen_float(bits) } else { bits };
+        keys[i] = crate::term_key::float_key(true, false, wide).1;
     }
+    DecimalImages { single: keys[0], double: keys[1], valid }
 }
 
 pub(crate) fn decimal_parameter(x: DecimalImages, other: TermCell) -> (Lane<bool>, bool) {

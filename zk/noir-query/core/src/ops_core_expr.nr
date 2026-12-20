@@ -205,12 +205,12 @@ fn call(op: u8, a: Value, b: Value, other: Value) -> Value {
     }
 }
 
-// Stamps have no suite key. Other temporal values can lie outside
-// the compact year or fractional precision of their key.
 pub(crate) fn keyless_exact(cell: TermCell) -> bool {
     (cell.key_class == 0x7f) & ((cell.dt == DT_DECIMAL) | crate::term_key::integer_datatype(cell.dt))
 }
 
+// Stamps have no suite key. Other temporal values can lie outside
+// the compact year or fractional precision of their key.
 fn keyless_time(cell: TermCell) -> bool {
     (cell.dt == crate::suite_constants::DT_DATETIMESTAMP)
         | ((cell.key_class == 0x7f) & ((cell.dt == crate::suite_constants::DT_DATE)
@@ -677,4 +677,13 @@ fn opened_decimal_equality_lists_and_columns() {
     let columns = [(0, 0, false), (1, 0, false)];
     let promoted = evaluate_opened(input, parameters, [2], list, [[raw]], columns)[0];
     assert(promoted.value & !promoted.is_error);
+
+    // This value rounds to one only at binary32 precision.
+    raw.lexical = "1.00000001000000000010".as_bytes();
+    let images = crate::ops_value::decimal_images(raw);
+    let (double, double_error) = crate::ops_value::decimal_parameter(images, parameters[1]);
+    parameters[1].dt = DT_FLOAT;
+    let (single, single_error) = crate::ops_value::decimal_parameter(images, parameters[1]);
+    assert(single.value & !single_error);
+    assert(!double.value & !double_error);
 }

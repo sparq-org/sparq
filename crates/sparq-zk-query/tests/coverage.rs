@@ -496,6 +496,7 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
             name if name.starts_with("signed-pairs-") => "private_pairs",
             name if name.starts_with("signed-buckets-") => "private_buckets",
             name if name.starts_with("signed-origins-") => "private_origins",
+            "signed-branches-capture" => "private_branches_capture",
             name if name.starts_with("signed-branches-") => "private_branches",
             name if name.starts_with("signed-signedlist-") => "private_signedlist",
             name if name.starts_with("signed-exacteq-") => "private_exacteq",
@@ -938,6 +939,21 @@ fn expression_corpus_private_branches() {
         return;
     };
     execute_expression_family("private_branches");
+    support::complete(gate);
+}
+
+// The correlated plan expands the entire expression for every outer slot.
+// Run it independently so a retry doesn't recompile the other branch cases.
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_branches_capture() {
+    let Some(gate) = support::gate(
+        "expression_corpus_private_branches_capture",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    execute_expression_family("private_branches_capture");
     support::complete(gate);
 }
 

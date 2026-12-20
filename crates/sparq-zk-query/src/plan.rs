@@ -1082,18 +1082,26 @@ mod tests {
             },
         )
         .unwrap();
-        let mut changed = false;
-        for i in 0..plan.nodes.len() {
-            let (inputs, rest) = plan.nodes.split_at_mut(i);
-            if let Operator::Closed(ClosedOperator::Capture { input, row, .. }) =
-                &mut rest[0].operator
-            {
-                *row = inputs[*input as usize].output.capacity;
-                changed = true;
-                break;
-            }
-        }
-        assert!(changed);
+        let (index, input) = plan
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(i, node)| match node.operator {
+                Operator::Closed(ClosedOperator::Capture { input, .. }) => Some((i, input)),
+                _ => None,
+            })
+            .expect("correlated filter must capture a row");
+        let capacity = plan.nodes[input as usize].output.capacity;
+        plan.check_capture(input, capacity - 1).unwrap();
+        assert!(matches!(
+            plan.check_capture(input, capacity),
+            Err(Error::Capacity(reason)) if reason == "capture row"
+        ));
+        let Operator::Closed(ClosedOperator::Capture { row, .. }) = &mut plan.nodes[index].operator
+        else {
+            unreachable!()
+        };
+        *row = capacity;
         for emit in [
             codegen::generate,
             codegen::generate_suite_fixture,
