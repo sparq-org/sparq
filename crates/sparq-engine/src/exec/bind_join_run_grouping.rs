@@ -1808,7 +1808,8 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
             assert_eq!(wcoj_tests::MERGED_SCANS.take(), 1);
             assert_eq!(
                 wcoj_tests::PROJECTED_SCANS.take(),
-                usize::from(BUILT.contains(&Perm::Pso))
+                // Only a nonempty intersection needs the :value scan.
+                usize::from(rows != 0 && BUILT.contains(&Perm::Pso))
             );
         }
     }

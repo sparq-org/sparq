@@ -447,6 +447,7 @@ pub(super) fn eval_bgp_dp(
             &tree,
             pat_filters,
             projection,
+            plain_select.is_some(),
         ))
     };
     #[cfg(test)]
@@ -1007,6 +1008,8 @@ fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String>
 
 /// Evaluate the chosen join tree. Adjacent scans in merge order can project
 /// matches directly. Other inputs use the ordinary materialised natural join.
+/// Only a plain SELECT may propagate an empty child with a partial schema.
+/// Its caller projects the final columns and checks for cancellation.
 #[cfg(feature = "dp-planner")]
 pub(super) fn eval_join_tree(
     graph: &Graph,
@@ -1014,18 +1017,20 @@ pub(super) fn eval_join_tree(
     tree: &crate::dp::JoinTree,
     pat_filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
+    plain_select: bool,
 ) -> Bindings {
+    use crate::dp::JoinTree::{Join, Leaf};
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(out) = try_project_scans(graph, prepared, tree, pat_filters) {
         #[cfg(test)]
-        if matches!(tree, crate::dp::JoinTree::Join(..)) {
+        if matches!(tree, Join(..)) {
             bind_join_run_grouping::observe_dp_join(false);
             bind_join_run_grouping::observe_dp_work(out.rows.len());
         }
         return out;
     }
     match tree {
-        crate::dp::JoinTree::Leaf(i) => {
+        Leaf(i) => {
             let p = &prepared[*i];
             scan_to_bindings(
                 graph,
@@ -1038,11 +1043,30 @@ pub(super) fn eval_join_tree(
                 None,
             )
         }
-        crate::dp::JoinTree::Join(l, r) => {
+        Join(l, r) => {
             #[cfg(test)]
             bind_join_run_grouping::observe_dp_join(false);
-            let left = eval_join_tree(graph, prepared, l, pat_filters, None);
-            let right = eval_join_tree(graph, prepared, r, pat_filters, None);
+            // Every ancestor is an inner join. A subtree that finds no
+            // matches can save its sibling scan in either orientation.
+            // Restore operand order before joining nonempty inputs.
+            let defer_left =
+                plain_select && matches!((l.as_ref(), r.as_ref()), (Leaf(_), Join(..)));
+            let (first, second) = if defer_left { (r, l) } else { (l, r) };
+            let eval =
+                |child| eval_join_tree(graph, prepared, child, pat_filters, None, plain_select);
+            let first = eval(first);
+            if plain_select && first.rows.is_empty() {
+                return first;
+            }
+            let second = eval(second);
+            if plain_select && second.rows.is_empty() {
+                return second;
+            }
+            let (left, right) = if defer_left {
+                (second, first)
+            } else {
+                (first, second)
+            };
             let result = match projection {
                 Some(vars) => join_projected(left, right, vars),
                 None => join_bindings(left, right),

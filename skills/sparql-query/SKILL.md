@@ -1358,8 +1358,11 @@ SPARQL Update `USING` identity behavior.
   execution path. With row or byte limits, merge and bind joins keep their
   group boundary checks. At each check a row or byte failure takes priority
   over a concurrent interruption. Nested groups and tracing also keep their
-  existing plans. A declined optimization leaves the original generic DP
-  executor available. DP falls back to greedy GOO
+  existing plans. When a plain SELECT uses the materialized DP tree,
+  the executor evaluates a join before its sibling scan. An empty
+  subtree makes the whole inner join empty, so remaining scans can be
+  skipped. Nonempty inputs retain their planned operand order. DP
+  falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
   in the DP table remain unimplemented.

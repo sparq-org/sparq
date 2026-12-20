@@ -223,7 +223,7 @@ fn compact_compressed_fallback_scans_each_leaf_once() {
     };
     for (i, j) in [(0, 1), (1, 0)] {
         let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
-        let run = || eval_join_tree(&graph, &prepared, &tree, &[], None);
+        let run = || eval_join_tree(&graph, &prepared, &tree, &[], None, false);
         let reference = budget::with_budget(&budget, run);
         assert_eq!(reference.rows.len(), 1);
         BINDING_SCANS.take();
@@ -235,6 +235,63 @@ fn compact_compressed_fallback_scans_each_leaf_once() {
     }
     drop(graph);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn empty_star_intersection_skips_only_unneeded_scans() {
+    use crate::QueryBudget;
+    use std::fmt::Write;
+
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :s0 :active true ; :group :hit ; :name -1 . :s1 :active true ; :group :hit .
+         :s2 :group :miss . :s3 :group :miss .",
+    );
+    for i in 0..4097 {
+        writeln!(ttl, ":s{i} :name {i} ; :tag 1, 2 .").unwrap();
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let capped = QueryBudget {
+        max_rows: Some(g.len()),
+        ..Default::default()
+    };
+    let live = QueryBudget::cancelled_by(Default::default());
+    for g in [g.fork(), g.into_compressed()] {
+        for (group, count, scans) in [("miss", 0, 2), ("hit", 6, 4)] {
+            for body in [
+                format!("?s :active true ; :group :{group} ; :name ?name ; :tag ?tag"),
+                format!("?s :tag ?tag ; :name ?name ; :active true ; :group :{group}"),
+            ] {
+                for projection in ["?name ?s ?absent", "?name ?tag"] {
+                    let q = format!("PREFIX : <urn:> SELECT {projection} WHERE {{ {body} }}");
+                    BINDING_SCANS.take();
+                    let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+                    assert_eq!(BINDING_SCANS.take(), 4);
+                    assert_eq!(expected.len(), count);
+                    let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+                    assert_eq!(actual.vars, expected.vars);
+                    assert_eq!(actual.rows, expected.rows);
+                    assert_eq!(BINDING_SCANS.take(), scans, "{q}");
+                }
+            }
+        }
+        // An empty intersection must not hide a subsequent scan's row failure.
+        let q = "PREFIX : <urn:> SELECT ?name WHERE {
+            ?s :active true ; :group :miss ; :name ?name ; :tag ?tag
+        }";
+        let tight = QueryBudget {
+            max_rows: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::query_with_budget(&g, q, &tight).unwrap_err(),
+            "query budget exceeded (max-rows)"
+        );
+    }
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -272,11 +329,11 @@ fn merged_scans_match_materialised_leaves_in_order() {
             let prepared = prepare(body);
             assert!(prepared.iter().all(|p| !p.unsatisfiable));
             for (i, j) in [(0, 1), (1, 0)] {
-                let leaf = |k| eval_join_tree(&g, &prepared, &Leaf(k), filters, None);
+                let leaf = |k| eval_join_tree(&g, &prepared, &Leaf(k), filters, None, false);
                 let reference = join_bindings(leaf(i), leaf(j));
                 let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
                 MERGED_SCANS.take();
-                let actual = eval_join_tree(&g, &prepared, &tree, filters, None);
+                let actual = eval_join_tree(&g, &prepared, &tree, filters, None, false);
                 assert_eq!(MERGED_SCANS.take(), usize::from(expected[i]), "{body}");
                 assert_eq!(actual.vars, reference.vars, "{body}");
                 assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
@@ -326,7 +383,7 @@ fn merged_scans_match_materialised_leaves_in_order() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
             let prepared = prepare(body);
             let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
-            assert!(eval_join_tree(&g, &prepared, &tree, &[], None)
+            assert!(eval_join_tree(&g, &prepared, &tree, &[], None, false)
                 .rows
                 .is_empty());
             flag.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -387,7 +444,7 @@ fn projected_scans_match_filtered_and_unfiltered_leaves() {
             None,
         );
         PROJECTED_SCANS.take();
-        let actual = eval_join_tree(&graph, &prepared, &Leaf(0), &[cmp], None);
+        let actual = eval_join_tree(&graph, &prepared, &Leaf(0), &[cmp], None, false);
         assert_eq!(PROJECTED_SCANS.take(), usize::from(projected), "{body}");
         assert_eq!(actual.vars, reference.vars, "{body}");
         assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
