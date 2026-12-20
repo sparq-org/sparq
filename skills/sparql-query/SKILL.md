@@ -1293,13 +1293,20 @@ SPARQL Update `USING` identity behavior.
   and index lookups. This requires a common key, a pattern whose only
   variable is that key, and no pending updates. At most one arm may lack
   evidence of uniqueness on the key. The planner treats distinct subject
-  counts as evidence only if the store has the PSO index. In parallel
-  builds, an interruptible star with a leaf large enough for a parallel
-  scan keeps `Cout` and the generic executor unless the smallest key-only
-  range has at least one other parallel-sized leaf to probe and probing
-  each such leaf costs less than scanning it.
-  If the original tree can merge ordered ranges directly, the planner
-  also checks the proposed probe order before executing any joins.
+  counts as evidence only if the store has the PSO index.
+  In parallel builds, if any scan is large enough to run in parallel,
+  the planner only reprices a star when the smallest key-only range
+  can probe at least one other parallel-sized leaf and the lookups
+  cost less than scanning each such leaf.
+  If that test fails, the planner keeps the original `Cout` splits.
+  It can still probe the only parallel-sized leaf when it stands alone
+  at the root on raw indexes with fixed predicates. Each row of a
+  single non-unique arm can match at most one row in every other arm,
+  so its full row count bounds the lookups. If every arm is unique on
+  the key, the smallest range gives the bound. The lookups must cost
+  less than the standalone scan.
+  When repricing a tree that can merge ordered ranges directly, the
+  planner checks the proposed probe order before executing any joins.
   Only a parallel-sized star on raw indexes with fixed predicates can
   replace that plan. It must retain each ordered intersection involving
   a key-only pattern, start with the smallest key-only range and use

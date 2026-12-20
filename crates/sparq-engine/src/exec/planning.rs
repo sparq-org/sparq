@@ -508,86 +508,120 @@ pub(super) fn plan_bgp_dp(
             == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let mut probe_cost = single_key.then(|| bind_probe_cost(graph));
-    let mut pricing = None;
+    let probe_cost = single_key.then(|| bind_probe_cost(graph));
     let star = var_pats.iter().any(|m| m.count_ones() as usize == n);
     let interruptible = single_key && budget::active();
     #[cfg(feature = "parallel")]
     let parallel_scan = interruptible && prepared.iter().any(|p| p.est >= PAR_THRESHOLD);
     #[cfg(not(feature = "parallel"))]
     let parallel_scan = false;
-    if let (true, Some(vars)) = (interruptible, plain_select) {
-        // A subtree is unique on its boundary key if every leaf is unique
-        // on all its join keys. With at most one exception, each split has
-        // a functional side, even when successive joins use different keys.
-        let may_multiply = prepared
+    // With at most one non-unique leaf each split has a functional side,
+    // even when successive joins use different keys.
+    let mut non_unique = prepared.iter().filter(|p| {
+        p.pos_vars
             .iter()
-            .filter(|p| {
-                p.pos_vars
-                    .iter()
-                    .flatten()
-                    .any(|v| var_pats[var_idx[v]].count_ones() > 1 && !unique_on(graph, p, v))
-            })
-            .nth(1)
-            .is_some();
-        if may_multiply && var_idx.keys().any(|v| !vars.contains(v)) {
-            // Keep the generic planner's projection before a product.
-            probe_cost = None;
-        } else if star {
-            let seed = prepared
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| p.key_only())
-                .min_by_key(|(_, p)| p.est);
-            // Keep Cout and parallel scans unless the smallest key-only range
-            // can probe every other large leaf. The cheapest scan decides,
-            // and a lone large seed has no parallel scan to save.
-            #[cfg(feature = "parallel")]
-            if parallel_scan
-                && !seed.zip(probe_cost).is_some_and(|((i, seed), cost)| {
-                    prepared
-                        .iter()
-                        .enumerate()
-                        .filter(|(j, p)| *j != i && p.est >= PAR_THRESHOLD)
-                        .min_by_key(|(_, p)| p.est)
-                        .is_some_and(|(_, p)| p.prefer_bind_at_cost(seed.est, cost))
-                })
-            {
-                probe_cost = None;
-            }
-            if !may_multiply {
-                pricing = probe_cost.zip(seed.map(|(i, _)| i));
-            }
-        }
-    }
+            .flatten()
+            .any(|v| var_pats[var_idx[v]].count_ones() > 1 && !unique_on(graph, p, v))
+    });
+    let first_non_unique = if interruptible {
+        non_unique.next()
+    } else {
+        None
+    };
+    let may_multiply = first_non_unique.is_some() && non_unique.next().is_some();
     let mut qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
-    let mut tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    // Inspect Cout before repricing can discard independent intersections.
-    // Chains already keep its splits, but indexed scans run on the caller.
-    let parallel_chain = !star && parallel_scan;
-    if let Some((cost, _seed)) = pricing {
-        let ordered = preserve_cout(graph, prepared, &tree, false, cost);
-        if ordered
-            && (!parallel_scan
-                || graph.store().is_compressed()
-                || graph.store().has_overlay()
-                || prepared.iter().any(|p| p.id_pat[1].is_none()))
-        {
-            return Some((tree, single_key, None));
-        }
-        qg.price_probes(cost);
-        let candidate = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if ordered && !cheaper_ordered_star(graph, prepared, &tree, &candidate, _seed, cost) {
-            return Some((tree, single_key, None));
-        }
-        tree = candidate;
-    } else if parallel_chain
-        && probe_cost.is_some_and(|cost| preserve_cout(graph, prepared, &tree, true, cost))
-    {
-        probe_cost = None;
+    let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    let (true, Some(vars), Some(cost)) = (interruptible, plain_select, probe_cost) else {
+        return Some((tree, single_key, probe_cost));
+    };
+    if may_multiply && var_idx.keys().any(|v| !vars.contains(v)) {
+        // Keep the generic planner's projection before a product.
+        return Some((tree, single_key, None));
     }
-    Some((tree, single_key, probe_cost))
+    if !star {
+        // Chains keep the Cout splits, but indexed scans run on the caller.
+        let keep = parallel_scan && preserve_cout(graph, prepared, &tree, true, cost);
+        return Some((tree, single_key, (!keep).then_some(cost)));
+    }
+
+    let seed = prepared
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.key_only())
+        .min_by_key(|(_, p)| p.est);
+    let Some((_seed, _driver)) = seed else {
+        return Some((tree, single_key, (!parallel_scan).then_some(cost)));
+    };
+    let raw_star = || {
+        !graph.store().is_compressed()
+            && !graph.store().has_overlay()
+            && prepared.iter().all(|p| p.id_pat[1].is_some())
+    };
+    // Repricing must pay for every other large leaf. The cheapest
+    // scan decides, and a lone large seed has no other scan to save.
+    #[cfg(feature = "parallel")]
+    if parallel_scan {
+        let cheapest = prepared
+            .iter()
+            .enumerate()
+            .filter(|(j, p)| *j != _seed && p.est >= PAR_THRESHOLD)
+            .map(|(_, p)| p)
+            .min_by_key(|p| p.est);
+        if !cheapest.is_some_and(|p| p.prefer_bind_at_cost(_driver.est, cost)) {
+            // A smaller payload can bound a standalone final probe
+            // without changing any of the Cout splits.
+            let probe = !may_multiply
+                && raw_star()
+                && can_probe_star_root(prepared, &tree, first_non_unique, cost);
+            return Some((tree, single_key, probe.then_some(cost)));
+        }
+    }
+    if may_multiply {
+        return Some((tree, single_key, probe_cost));
+    }
+    // Inspect Cout before repricing can discard independent intersections.
+    let ordered = preserve_cout(graph, prepared, &tree, false, cost);
+    if ordered && (!parallel_scan || !raw_star()) {
+        return Some((tree, single_key, None));
+    }
+    qg.price_probes(cost);
+    let candidate = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if ordered && !cheaper_ordered_star(graph, prepared, &tree, &candidate, _seed, cost) {
+        return Some((tree, single_key, None));
+    }
+    Some((candidate, single_key, probe_cost))
+}
+
+/// Each row of the one non-unique arm can match at most one row in
+/// every other arm. If all arms are functional, the smallest range
+/// bounds the driver. Require the only parallel scan to be a standalone
+/// leaf at the root so the driver includes every range used in the bound.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn can_probe_star_root(
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    non_unique: Option<&Prepared>,
+    cost: usize,
+) -> bool {
+    use crate::dp::JoinTree::{Join, Leaf};
+    let Join(l, r) = tree else { return false };
+    let i = match (l.as_ref(), r.as_ref()) {
+        (Leaf(i), Join(..)) | (Join(..), Leaf(i)) => *i,
+        _ => return false,
+    };
+    if prepared
+        .iter()
+        .enumerate()
+        .any(|(j, p)| j != i && p.est >= PAR_THRESHOLD)
+    {
+        return false;
+    }
+    let rows = match non_unique {
+        Some(p) => p.est,
+        None => prepared.iter().map(|p| p.est).min().unwrap(),
+    };
+    prepared[i].prefer_bind_at_cost(rows, cost)
 }
 
 /// Bound the work of replacing ordered scans with a single probe chain.

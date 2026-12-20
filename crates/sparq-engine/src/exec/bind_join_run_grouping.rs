@@ -1765,6 +1765,10 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
         let q = format!("PREFIX : <urn:> SELECT * WHERE {{ ?s :rank ?r ; {middle} ; :value ?v }}");
         assert_eq!(check_cout_plan(&g, &q, false).len(), rows);
     }
+    // :rare bounds the driver of the standalone :value scan, but the
+    // driver itself contains a parallel-sized :kind range.
+    let q = "PREFIX : <urn:> SELECT * WHERE { ?s :value ?v ; :kind :even ; :rare ?a }";
+    assert_eq!(check_cout_plan(&g, q, false).len(), 1);
     let deadline = crate::QueryBudget {
         deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
         ..Default::default()
@@ -1806,6 +1810,73 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
                 wcoj_tests::PROJECTED_SCANS.take(),
                 usize::from(BUILT.contains(&Perm::Pso))
             );
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_bounds_the_final_star_probe_by_payload_rows() {
+    use std::fmt::Write;
+
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..PAR_THRESHOLD {
+        writeln!(ttl, ":s{i} :label {i} .").unwrap();
+        if i < 3_000 {
+            writeln!(ttl, ":s{i} :active true . :s{} :active false .", i + 3_000).unwrap();
+        }
+        if i < 4_000 && i % 2 == 0 {
+            writeln!(ttl, ":s{i} :member true .").unwrap();
+        }
+        if i < 2_000 {
+            writeln!(ttl, ":a{i} :wide :s{} .", i / 2).unwrap();
+        }
+        if i < 1_000 {
+            writeln!(ttl, ":a{i} :edge :s{} ; :link :s{i} .", i / 2).unwrap();
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let pso = BUILT.contains(&Perm::Pso);
+    for (body, rows, indexed) in [
+        // A pair of edges per key must survive hiding the edge variable.
+        ("?s :active true ; :label ?v . ?a :edge ?s", 1_000, pso),
+        ("?s :label ?v ; :active true . ?a :link ?s", 1_000, pso),
+        ("?a :edge ?s . ?s :active false ; :label ?v", 0, pso),
+        (
+            "?s :member true ; :label ?v . ?a :edge ?s . ?s :active true",
+            500,
+            pso,
+        ),
+        // Counting distinct keys instead of rows would admit :wide.
+        ("?s :active true ; :label ?v . ?a :wide ?s", 2_000, false),
+        // The smaller functional input cannot bound a multiplying join.
+        (
+            "?s :active true ; :label ?v . ?a :link ?s . ?b :wide ?s",
+            2_000,
+            false,
+        ),
+        (
+            "?s :active true ; :label ?v . ?a :edge ?s . ?b :edge ?s",
+            2_000,
+            false,
+        ),
+        // Keep the independent pair of parallel scans.
+        (
+            "?s :active true ; :label ?v, ?w . ?a :edge ?s",
+            1_000,
+            false,
+        ),
+    ] {
+        for projection in ["?s ?v", "*"] {
+            let q = format!("PREFIX : <urn:> SELECT {projection} WHERE {{ {body} }}");
+            let (bag, probes) = check_cout_plan_and_probes(&g, &q, indexed);
+            assert_eq!(bag.len(), rows, "{q}");
+            assert_eq!(probes[1] > 0, indexed && rows > 0, "{q}");
         }
     }
 }
