@@ -1381,6 +1381,7 @@ pub(super) fn try_project_scans(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     filters: &[Option<(usize, ScanCmp)>],
+    materialized_select: bool,
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::{Join, Leaf};
     use sparq_core::store::Perm;
@@ -1450,11 +1451,27 @@ pub(super) fn try_project_scans(
         return None;
     }
     let (left, right) = (&prepared[*i], &prepared[*j]);
-    if !ordered_scan_pair(graph, left, right) {
-        return None;
-    }
     let mut lv = left.pos_vars.iter().flatten();
     let key = lv.next()?;
+    if !ordered_scan_pair(graph, left, right) {
+        // A materialized star already needs both scans. A key-only left
+        // side cannot multiply the payload, so check PSO from the right
+        // without swapping the scans. Keep parallel scans and chains that
+        // change keys on their original paths.
+        #[cfg(feature = "parallel")]
+        if left.est.max(right.est) >= PAR_THRESHOLD {
+            return None;
+        }
+        if !materialized_select
+            || !left.key_only()
+            || graph.store().is_compressed()
+            || graph.store().has_overlay()
+            || !ordered_scan_pair(graph, right, left)
+            || !prepared.iter().all(|p| p.var_pos(key).is_some())
+        {
+            return None;
+        }
+    }
     let mut vars = vec![key.clone()];
     for v in lv.chain(right.pos_vars.iter().flatten().skip(1)) {
         // Repeats need equality checks. A wide result may need early projection.

@@ -39,7 +39,7 @@ fn bind_probe_cost(graph: &Graph) -> usize {
 
 impl Prepared {
     #[cfg(feature = "dp-planner")]
-    fn key_only(&self) -> bool {
+    pub(super) fn key_only(&self) -> bool {
         self.pos_vars.iter().flatten().count() == 1
     }
 
@@ -1103,7 +1103,7 @@ fn eval_plain_tree(
             if budget::active()
                 && (!rhs.prefer_bind_at_cost(p.est, probe_cost) || !graph.store().is_compressed())
             {
-                if let Some(out) = try_project_scans(graph, prepared, tree, &[]) {
+                if let Some(out) = try_project_scans(graph, prepared, tree, &[], false) {
                     return Ok(out);
                 }
             }
@@ -1194,7 +1194,7 @@ pub(super) fn eval_join_tree(
 ) -> Bindings {
     use crate::dp::JoinTree::{Join, Leaf};
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(out) = try_project_scans(graph, prepared, tree, pat_filters) {
+    if let Some(out) = try_project_scans(graph, prepared, tree, pat_filters, plain_select) {
         #[cfg(test)]
         if matches!(tree, Join(..)) {
             bind_join_run_grouping::observe_dp_join(false);

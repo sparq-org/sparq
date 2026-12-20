@@ -296,6 +296,77 @@ fn empty_star_intersection_skips_only_unneeded_scans() {
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 #[test]
+fn materialized_stars_check_the_right_index_before_scanning() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use crate::QueryBudget;
+    use sparq_core::store::{Perm, BUILT};
+
+    let raw = Graph::load_str(
+        "@prefix : <urn:> .
+         :a :flag true ; :label 1, 2 . :b :flag false .
+         :c :flag true ; :label 3 . :d :label 4 .
+         :a :tag 1, 2, 3, 4 . :c :tag 5, 6, 7, 8 .",
+        "turtle",
+    )
+    .unwrap();
+    let mut updated = raw.fork();
+    updated
+        .apply_delta_nquads("<urn:b> <urn:label> <urn:extra> .", "")
+        .unwrap();
+    let live = QueryBudget::cancelled_by(Default::default());
+    let capped = QueryBudget {
+        max_rows: Some(32),
+        ..Default::default()
+    };
+    // Hiding one of two multiplying payloads keeps the materialized
+    // executor. Each matching label must survive projection onto the key.
+    let query = "PREFIX : <urn:> SELECT ?s WHERE { ?s :flag true ; :label ?v ; :tag ?t }";
+    let expected = crate::query_with_budget(&raw, query, &capped).unwrap();
+    assert_eq!(expected.len(), 12);
+    MERGED_SCANS.take();
+    let result = crate::query_with_budget(&raw, query, &live).unwrap();
+    assert_eq!(MERGED_SCANS.take(), usize::from(BUILT.contains(&Perm::Pso)));
+    assert_eq!(result.rows, expected.rows);
+
+    let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+    #[cfg(feature = "parallel")]
+    for i in [0, 1] {
+        // Check the cost boundary independently for each input.
+        let mut prepared = prepare_bgp(&raw, &bgp(query)).unwrap();
+        prepared[i].est = PAR_THRESHOLD;
+        assert!(try_project_scans(&raw, &prepared, &tree, &[], true).is_none());
+    }
+    for (graph, eligible) in [
+        (raw.fork(), BUILT.contains(&Perm::Pso)),
+        (raw.into_compressed(), false),
+        (updated, false),
+    ] {
+        for (body, merge) in [
+            ("?s :flag true ; :label ?v", eligible),
+            ("?s :flag false ; :label ?v", eligible),
+            ("?s :flag true . ?s :label ?s", false),
+            ("?s :flag true . ?v :label ?s", false),
+            ("?s ?p ?o . ?s :label ?v", false),
+        ] {
+            let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
+            let prepared = prepare_bgp(&graph, &patterns).unwrap();
+            let run = || eval_join_tree(&graph, &prepared, &tree, &[], None, true);
+            MERGED_SCANS.take();
+            let reference = budget::with_budget(&capped, run);
+            assert_eq!(MERGED_SCANS.take(), 0);
+            BINDING_SCANS.take();
+            let actual = budget::with_budget(&live, run);
+            assert_eq!(BINDING_SCANS.take(), 2);
+            assert_eq!(MERGED_SCANS.take(), usize::from(merge), "{body}");
+            assert_eq!(actual.vars, reference.vars);
+            assert_eq!(actual.sorted_by, reference.sorted_by);
+            assert_eq!(actual.rows, reference.rows, "{body}");
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
 fn ordered_intersection_polls_on_misses_and_before_expanding_matches() {
     use crate::dp::JoinTree::{Join, Leaf};
     use crate::{BudgetExceeded, QueryFailure};
@@ -323,7 +394,7 @@ fn ordered_intersection_polls_on_misses_and_before_expanding_matches() {
         let prepared = prepare_bgp(&graph, &patterns).unwrap();
         for (i, j) in [(0, 1), (1, 0)] {
             let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
-            let merge = || try_project_scans(&graph, &prepared, &tree, &[]);
+            let merge = || try_project_scans(&graph, &prepared, &tree, &[], false);
             let expected = budget::with_budget(&capped, || {
                 assert!(merge().is_none());
                 eval_join_tree(&graph, &prepared, &tree, &[], None, false)

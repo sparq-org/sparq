@@ -1350,6 +1350,11 @@ SPARQL Update `USING` identity behavior.
   predicate-object-subject index. The key must follow the fixed predicate
   or the fixed predicate and object. Each repeated key in the input
   retains every matching row in index order.
+  For a plain SELECT star on the materialized path, a key-only arm can
+  merge directly with a following predicate range ordered by subject.
+  Both scans must be serial and the raw predicate-subject-object index
+  must be available without pending updates. The executor checks the
+  index before opening either range and keeps the planned scan order.
   Other connected inputs use a merge or hash join. Each subtree evaluates
   its own leaves, with no lookups into pending subtrees.
 
