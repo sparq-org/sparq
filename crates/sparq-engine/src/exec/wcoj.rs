@@ -922,7 +922,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     pos_vars: &[Option<Variable>; 3],
     (rk, pp): (usize, usize),
     filt: Option<(usize, ScanCmp)>,
-    (remaining, keep): (&mut usize, impl Fn(&[Id; 3]) -> bool),
+    (remaining, mut keep): (&mut usize, impl FnMut(&[Id; 3]) -> bool),
 ) -> Result<Option<Bindings>, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).

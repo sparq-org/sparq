@@ -1020,6 +1020,8 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 thread_local! {
     #[cfg(feature = "parallel")]
     pub(super) static SPARSE_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pub(super) static SPARSE_BITMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DP_PLAN: std::cell::Cell<Option<crate::dp::JoinTree>> = const { std::cell::Cell::new(None) };
     pub(super) static DP_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1498,12 +1500,23 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
          :src :start 1, 2 ; :edge :left, :middle, :right . :dst :stop 1, 2 .
          :left :edge :dst . :middle :edge :dst . :right :edge :dst .
          :middle :mark 1, 2 . :other :mark 1, 2, 3 . :extra :mark 1, 3 . :fourth :mark 3 .
-         :p :points :middle . :q :points :middle . :r :points :other .",
+         :p :points :middle . :q :points :middle . :r :points :other .
+         :wide :seed 1, 2 . :few :tiny 1, 2 ; :edge :j1, :j4 .
+         :third :far 42 .",
     );
     // The cold and hot keys share an index. A stale average can hide a
     // single run larger than the whole speculative allowance.
     for i in 0..60_000 {
         writeln!(ttl, ":hot :edge :i{i} . :s{i} :edge :j{i} .").unwrap();
+        if i < 4096 {
+            writeln!(ttl, ":wide :edge :j{i} .").unwrap();
+            if i % 4 == 0 {
+                writeln!(ttl, ":j{i} :from :first, :second .").unwrap();
+                for src in ["first", "second"] {
+                    writeln!(ttl, ":{src} :to :j{i} ; :far :j{i} .").unwrap();
+                }
+            }
+        }
         if i < 2_400 {
             writeln!(ttl, ":s{i} :group :small .").unwrap();
         }
@@ -1569,6 +1582,21 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
             let body = format!("{edge} . {leaf}");
             assert_eq!(check(&body, rows, true), probes, "{body}");
         }
+    }
+
+    // The same selective leaf can see a few probes or a long run.
+    // Each surviving key has two payloads and two seed bindings.
+    // Adding an inline integer to the leaf makes its ID span too wide.
+    for (seed, leaf, rows, bitmap) in [
+        ("seed", "?n :to ?i", 4096, true),
+        ("seed", "?i :from ?n", 4096, ordered),
+        ("tiny", "?n :to ?i", 4, false),
+        ("seed", "?n :far ?i", 4096, false),
+    ] {
+        let body = format!("?s :{seed} ?t ; :edge ?i . {leaf}");
+        SPARSE_BITMAP.take();
+        check(&body, rows, true);
+        assert_eq!(SPARSE_BITMAP.take(), bitmap, "{body}");
     }
 
     // The smaller group pays for a trial only if the subject probes

@@ -796,7 +796,7 @@ fn next_keys<'a>(
     p: &Prepared,
     bound: usize,
     next: &Prepared,
-) -> Option<impl Fn(&[Id; 3]) -> bool + 'a> {
+) -> Option<impl FnMut(&[Id; 3]) -> bool + 'a> {
     // Sparse chains have fixed predicates. Only consider large ranges
     // where the next leaf can cover at most half the estimated distinct keys.
     let pos = 2 - bound;
@@ -816,7 +816,43 @@ fn next_keys<'a>(
     let std::borrow::Cow::Borrowed(rows) = scan.rows else {
         return None;
     };
-    Some(move |row: &[Id; 3]| rows.binary_search_by_key(&row[pos], |r| r[col]).is_ok())
+    // Wait until binary searches have done roughly a scan's worth of
+    // comparisons. Count actual probes, since repeated drivers share a run.
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut until_build = match rows.len() {
+        0 | 1 => 0,
+        n => 1 + n.div_ceil(n.ilog2() as usize),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut bitmap = None;
+    // Keep the adaptive lookup out of the bind loop when no filter applies.
+    Some(
+        #[inline(never)]
+        move |row: &[Id; 3]| {
+            let id = row[pos];
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if until_build > 0 {
+                    until_build -= 1;
+                    if until_build == 0 {
+                        // Spend at most one binding row per input triple.
+                        bitmap = crate::semijoin::KeyFilter::bounded_bitmap(
+                            rows[0][col],
+                            rows[rows.len() - 1][col],
+                            rows.iter().map(|r| r[col]),
+                            (rows.len() * size_of::<Row>() * 8) as u64,
+                        );
+                    }
+                }
+                if let Some(keys) = &bitmap {
+                    #[cfg(test)]
+                    bind_join_run_grouping::SPARSE_BITMAP.set(true);
+                    return keys.contains(id);
+                }
+            }
+            rows.binary_search_by_key(&id, |r| r[col]).is_ok()
+        },
+    )
 }
 
 #[cfg(all(feature = "dp-planner", feature = "parallel"))]
@@ -828,7 +864,7 @@ fn probe_leaf(
     remaining: &mut usize,
 ) -> Result<Option<Bindings>, String> {
     let key = p.driver_key(&driver);
-    let filter = next.and_then(|next| next_keys(graph, p, key.1, next));
+    let mut filter = next.and_then(|next| next_keys(graph, p, key.1, next));
     bind_join_bounded::<true>(
         (graph, graph.store()),
         driver,
@@ -836,7 +872,7 @@ fn probe_leaf(
         &p.pos_vars,
         key,
         None,
-        (remaining, |row| filter.as_ref().is_none_or(|keep| keep(row))),
+        (remaining, |row| filter.as_mut().is_none_or(|keep| keep(row))),
     )
 }
 
