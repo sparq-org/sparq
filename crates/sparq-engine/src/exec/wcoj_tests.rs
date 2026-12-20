@@ -250,6 +250,88 @@ fn direct_join_matches_ordered_hash_rows_and_declines_sparse_or_capped_inputs() 
         assert_eq!(out.sorted_by, expected.sorted_by);
         assert_eq!(out.rows, expected.rows);
     }
+
+    // With one shared column, an unbound key on either side still
+    // matches the other side's bound key through solution compatibility.
+    for (x, y) in [(NO_ID, 3), (3, NO_ID)] {
+        let k = Variable::new("k").unwrap();
+        let left = Bindings::unsorted(
+            vec![Variable::new("a").unwrap(), k.clone()],
+            vec![Row::from_slice(&[7, x])],
+        );
+        let right = Bindings::unsorted(vec![k], vec![Row::from_slice(&[y])]);
+        assert_eq!(join_bindings(left, right).rows, [Row::from_slice(&[7, 3])]);
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn direct_join_reuses_probe_slots_only_for_unique_build_keys() {
+    let n = PAR_THRESHOLD;
+    let vars = |names: &[&str]| names.iter().map(|&v| Variable::new(v).unwrap()).collect();
+    let key = |i: usize| 2 * i as Id + 2;
+    // A tie builds on the left. Reversing unequal inputs must still emit
+    // the build columns first, including when a match spills out of line.
+    for (reverse, duplicate, misses) in [
+        (false, false, 0),
+        (true, false, 5),
+        (false, false, 1),
+        (true, true, 5),
+    ] {
+        let build = Bindings::unsorted(
+            vars(&["a", "k"]),
+            (0..n)
+                .map(|i| {
+                    let k = if duplicate && i == n - 1 {
+                        key(0)
+                    } else {
+                        key(i)
+                    };
+                    Row::from_slice(&[i as Id, k])
+                })
+                .collect(),
+        );
+        let probe = Bindings::unsorted(
+            vars(if reverse {
+                &["k", "b", "c", "d"]
+            } else {
+                &["k", "b"]
+            }),
+            (0..n + usize::from(reverse))
+                .rev()
+                .map(|i| {
+                    let k = if misses != 0 && i % misses == 0 {
+                        [1, key(i / 2) + 1, Id::MAX][i % 3]
+                    } else {
+                        key(i / 2)
+                    };
+                    let cells = [k, i as Id, NO_ID, 7];
+                    Row::from_slice(&cells[..if reverse { 4 } else { 2 }])
+                })
+                .collect(),
+        );
+        let slots = probe.rows.as_ptr();
+        let scope = probe.bnode_solution(0);
+        let (left, right) = if reverse {
+            (probe, build)
+        } else {
+            (build, probe)
+        };
+        let expected = hash_join_ref(&left, &right);
+        DIRECT_SLOTS.set(0);
+        let actual = join_bindings(left, right);
+        assert_ne!(DIRECT_SLOTS.get(), 0);
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(actual.sorted_by, expected.sorted_by);
+        assert!(actual.rows == expected.rows);
+        if misses == 1 {
+            assert!(actual.rows.is_empty());
+            assert_eq!(actual.rows.capacity(), 0);
+        } else {
+            assert_eq!(actual.rows.as_ptr() == slots, !duplicate);
+            assert_ne!(actual.bnode_solution(0), scope);
+        }
+    }
 }
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]

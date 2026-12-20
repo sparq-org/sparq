@@ -926,9 +926,17 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
             return Bindings::new(out_vars, rows, left.sorted_by);
         }
     }
-    let lcols: Vec<usize> = shared.iter().map(|&(lc, _)| lc).collect();
-    let rcols: Vec<usize> = shared.iter().map(|&(_, rc)| rc).collect();
-    if !any_unbound(&left.rows, &lcols) && !any_unbound(&right.rows, &rcols) {
+    // A single known column avoids an inner column loop on every input row.
+    let bound = match shared.as_slice() {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        [(lc, rc)] => !any_unbound(&left.rows, &[*lc]) && !any_unbound(&right.rows, &[*rc]),
+        _ => {
+            let lcols: Vec<usize> = shared.iter().map(|&(lc, _)| lc).collect();
+            let rcols: Vec<usize> = shared.iter().map(|&(_, rc)| rc).collect();
+            !any_unbound(&left.rows, &lcols) && !any_unbound(&right.rows, &rcols)
+        }
+    };
+    if bound {
         if let (Some(lv), Some(rv)) = (&left.sorted_by, &right.sorted_by) {
             if lv == rv && right.col(lv).is_some() {
                 let jv = lv.clone();
@@ -936,7 +944,7 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
             }
         }
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        if let Some(out) = try_direct_join(&left, &right, &shared) {
+        if let Some(out) = try_direct_join(&mut left, &mut right, &shared) {
             return out;
         }
         return hash_join(left, right);
@@ -961,8 +969,8 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
 /// of build side, output columns and probe-major order.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 fn try_direct_join(
-    left: &Bindings,
-    right: &Bindings,
+    left: &mut Bindings,
+    right: &mut Bindings,
     shared: &[(usize, usize)],
 ) -> Option<Bindings> {
     use rayon::prelude::*;
@@ -1000,36 +1008,70 @@ fn try_direct_join(
     let (next, heads) = index.split_at_mut(n);
     // Prepend in reverse so even non-adjacent duplicates are visited
     // in build order. Every valid row offset is below the sentinel.
+    let mut unique = true;
     for (i, row) in build.rows.iter().enumerate().rev() {
         let head = &mut heads[(row[bk] - lo) as usize];
         next[i] = std::mem::replace(head, i as u32);
+        unique &= next[i] == u32::MAX;
     }
 
     #[cfg(test)]
     wcoj_tests::DIRECT_SLOTS.set(heads.len());
     let (vars, _, cols) = join_layout(build, probe);
     let limits = budget::snapshot();
-    let rows = probe
-        .rows
-        .par_iter()
-        .with_min_len(2048)
-        .try_fold(Vec::new, |mut rows, row| {
-            if let Some(cause) = limits.why(0) {
-                return Err(cause);
+    let lookup = |row: &Row| {
+        if let Some(cause) = limits.why(0) {
+            return Err(cause);
+        }
+        let key = row[pk];
+        Ok(if (lo..=hi).contains(&key) {
+            heads[(key - lo) as usize]
+        } else {
+            u32::MAX
+        })
+    };
+    // With a unique build key each probe slot suffices for its output.
+    // Mark misses with an empty row (matches always include the key).
+    let rows = if unique {
+        let mut rows = std::mem::take(&mut probe.rows);
+        let all_matched = rows
+            .par_iter_mut()
+            .with_min_len(2048)
+            .map(|row| {
+                let i = lookup(row)?;
+                if i == u32::MAX {
+                    row.clear();
+                    Ok(false)
+                } else {
+                    *row = merge_rows(&build.rows[i as usize], row, &[], &cols);
+                    Ok(true)
+                }
+            })
+            .try_reduce(|| true, |a, b| Ok(a && b));
+        all_matched.map(|all| {
+            if !all {
+                rows.retain(|row| !row.is_empty());
             }
-            if (lo..=hi).contains(&row[pk]) {
-                let mut i = heads[(row[pk] - lo) as usize];
+            trim_join_rows(rows)
+        })
+    } else {
+        probe
+            .rows
+            .par_iter()
+            .with_min_len(2048)
+            .try_fold(Vec::new, |mut rows, row| {
+                let mut i = lookup(row)?;
                 while i != u32::MAX {
                     rows.push(merge_rows(&build.rows[i as usize], row, &[], &cols));
                     i = next[i as usize];
                 }
-            }
-            Ok(rows)
-        })
-        .try_reduce(Vec::new, |mut a, mut b| {
-            a.append(&mut b);
-            Ok(a)
-        });
+                Ok(rows)
+            })
+            .try_reduce(Vec::new, |mut a, mut b| {
+                a.append(&mut b);
+                Ok(a)
+            })
+    };
     let rows = match rows {
         Ok(rows) => {
             budget::exhausted(rows.len());
@@ -1241,11 +1283,16 @@ fn try_retain_merge(left: &mut Bindings, right: &mut Bindings) -> Option<Vec<Row
         }
         false
     });
-    // Avoid retaining a large allocation behind a selective result.
+    Some(trim_join_rows(rows))
+}
+
+/// Avoid retaining a large input allocation behind a selective join.
+#[cfg(not(target_arch = "wasm32"))]
+fn trim_join_rows(mut rows: Vec<Row>) -> Vec<Row> {
     if rows.len() < rows.capacity() / 2 {
         rows.shrink_to_fit();
     }
-    Some(rows)
+    rows
 }
 
 #[cfg(all(test, feature = "parallel"))]
