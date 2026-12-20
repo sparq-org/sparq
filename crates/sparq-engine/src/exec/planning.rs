@@ -925,6 +925,148 @@ pub(super) fn eval_bgp_cluster(
     Ok(join_bindings(cluster, rest))
 }
 
+/// Merge an ordered plain-tree input with a borrowed POS range. After the
+/// fixed prefix the key is either the object followed by a new subject,
+/// or the subject alone. The planner has ruled out further shared columns.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn merge_pos_leaf(
+    graph: &Graph,
+    driver: &Bindings,
+    p: &Prepared,
+    col: usize,
+    pos: usize,
+) -> Option<Bindings> {
+    let key = match (p.id_pat, pos) {
+        ([None, Some(_), None], 2) => 1,
+        ([None, Some(_), Some(_)], 0) => 2,
+        _ => return None,
+    };
+    let store = graph.store();
+    if store.is_compressed() || store.has_overlay() {
+        return None;
+    }
+    let scan = store.scan_perm(&p.id_pat, sparq_core::store::Perm::Pos)?;
+    #[cfg(test)]
+    {
+        wcoj_tests::observe_scan(p.id_pat);
+        POS_MERGES.set(POS_MERGES.get() + 1);
+    }
+    let mut vars = driver.vars.clone();
+    if key == 1 {
+        vars.push(p.pos_vars[0].clone()?);
+    }
+    let mut rows = Vec::new();
+    let mut rest = scan.rows.as_ref();
+    'driver: for (i, row) in driver.rows.iter().enumerate() {
+        if i.is_multiple_of(INTERSECTION_POLL_INTERVAL) && budget::exhausted(rows.len()) {
+            break;
+        }
+        let id = row[col];
+        rest = &rest[bind_seek(rest, key, id)..];
+        if rest.is_empty() {
+            break;
+        }
+        // Keep the cursor on the first hit for repeated driver keys.
+        for (j, hit) in rest.iter().take_while(|r| r[key] == id).enumerate() {
+            if key == 1
+                && j.is_multiple_of(INTERSECTION_POLL_INTERVAL)
+                && budget::exhausted(rows.len())
+            {
+                break 'driver;
+            }
+            let mut out = row.clone();
+            out.extend_from_slice(&hit[key + 1..]);
+            rows.push(out);
+        }
+    }
+    Some(Bindings::new(vars, rows, driver.sorted_by.clone()))
+}
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+thread_local! {
+    static POS_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn ordered_pos_merges_match_materialized_leaves() {
+    use crate::dp::JoinTree::{Join, Leaf};
+
+    let raw = Graph::load_str(
+        "@prefix : <urn:> .
+         :a :edge :x, :y . :b :edge :x . :c :edge :z .
+         :x :wide true ; :few true . :y :wide true .
+         :i :wide true ; :few true ; :none true . :j :wide true ; :none true .
+         :k :wide true . :p :other :x, :y . :q :other :x, :z .",
+        "turtle",
+    )
+    .unwrap();
+    let mut updated = raw.fork();
+    updated
+        .apply_delta_nquads("<urn:d> <urn:edge> <urn:x> .", "")
+        .unwrap();
+    let interruptible = crate::QueryBudget::cancelled_by(Default::default());
+    for (graph, borrowed) in [
+        (raw.fork(), true),
+        (raw.into_compressed(), false),
+        (updated, false),
+    ] {
+        for (arm, merges) in [
+            // Change which side drives and which column holds the key.
+            ("?s :wide true", 1),
+            ("?s :few true", 1),
+            ("?s :none true", 1),
+            ("?v :other ?s", 1),
+            ("?s :edge ?v", 0),
+            // A subtree can drive another merge only on its sorted column.
+            ("?s :wide true . ?v :other ?s", 2),
+            ("?s :wide true . ?a :few true", 1),
+        ] {
+            let patterns = wcoj_tests::bgp(&format!(
+                "PREFIX : <urn:> SELECT * WHERE {{ ?a :edge ?s . {arm} }}"
+            ));
+            let prepared = prepare_bgp(&graph, &patterns).unwrap();
+            let tree = (1..prepared.len())
+                .fold(Leaf(0), |left, i| Join(Box::new(left), Box::new(Leaf(i))));
+            let run = || eval_plain_tree(&graph, &prepared, &tree, BIND_PROBE_COST).unwrap();
+            POS_MERGES.take();
+            let reference = run();
+            assert_eq!(POS_MERGES.take(), 0);
+            let got = budget::with_budget(&interruptible, run);
+            assert_eq!(
+                POS_MERGES.take(),
+                if borrowed { merges } else { 0 },
+                "{arm}"
+            );
+            assert_eq!(got.vars, reference.vars);
+            assert_eq!(got.sorted_by, reference.sorted_by);
+            assert_eq!(got.rows, reference.rows, "{arm}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn ordered_pos_merge_polls_inside_a_single_key() {
+    use crate::dp::JoinTree::{Join, Leaf};
+
+    let ttl = (0..2048)
+        .map(|i| format!("<urn:n{i}> <urn:edge> <urn:key> .\n"))
+        .collect::<String>();
+    let graph = Graph::load_str(&(ttl + "<urn:key> <urn:flag> true ."), "turtle").unwrap();
+    let patterns = wcoj_tests::bgp("SELECT * WHERE { ?s <urn:flag> true . ?a <urn:edge> ?s }");
+    let prepared = prepare_bgp(&graph, &patterns).unwrap();
+    let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+    POS_MERGES.take();
+    bind_join_run_grouping::cancel_at(2..2048, 0, |limits| {
+        // Force a scan even though the driver consists of a single key.
+        let result =
+            budget::with_budget(limits, || eval_plain_tree(&graph, &prepared, &tree, 2048));
+        assert_eq!(POS_MERGES.take(), 1);
+        assert!(matches!(result, Err(e) if e.contains("cancel")));
+    });
+}
+
 /// Run a connected DP tree with exactly one shared variable at each split.
 /// Orient a leaf pair by estimated size. A subtree always drives a sibling
 /// leaf, so a selective result can probe the index without scanning that leaf.
@@ -996,6 +1138,13 @@ fn eval_plain_tree(
         return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
     }
     let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);
+    #[cfg(not(target_arch = "wasm32"))]
+    if ordered && budget::active() {
+        if let Some(out) = merge_pos_leaf(graph, &driver, p, col, pos) {
+            budget::check(out.rows.len())?;
+            return Ok(out);
+        }
+    }
     // A balanced merge with unique driver keys gains little from
     // building a membership set as large as the scan itself.
     #[cfg(feature = "semijoin-bitmap")]

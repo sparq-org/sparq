@@ -1345,6 +1345,11 @@ SPARQL Update `USING` identity behavior.
   leaves joined later in the plan. An interruptible join tries to merge
   compatible ordered ranges directly, skipping gaps in the keys. On compressed
   indexes it does so only when both leaves need scans.
+  When an interruptible join chooses a scan and its input is already
+  sorted by the join key, it can read matches directly from a raw
+  predicate-object-subject index. The key must follow the fixed predicate
+  or the fixed predicate and object. Each repeated key in the input
+  retains every matching row in index order.
   Other connected inputs use a merge or hash join. Each subtree evaluates
   its own leaves, with no lookups into pending subtrees.
 
