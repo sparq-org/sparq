@@ -2,7 +2,7 @@ use super::*;
 use spargebra::SparqlParser;
 
 /// Extracts the BGP triple patterns from a simple `SELECT * WHERE { ... }`.
-fn bgp(sparql: &str) -> Vec<TriplePattern> {
+pub(super) fn bgp(sparql: &str) -> Vec<TriplePattern> {
     let q = SparqlParser::new().parse_query(sparql).unwrap();
     let spargebra::Query::Select { pattern, .. } = q else { panic!() };
     let mut patterns = Vec::new();
@@ -291,6 +291,59 @@ fn empty_star_intersection_skips_only_unneeded_scans() {
             crate::query_with_budget(&g, q, &tight).unwrap_err(),
             "query budget exceeded (max-rows)"
         );
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn ordered_intersection_polls_on_misses_and_before_expanding_matches() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use crate::{BudgetExceeded, QueryFailure};
+    use std::fmt::Write;
+
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..513 {
+        writeln!(ttl, ":s{i} :p true ; :q true ; :side {} .", i % 2).unwrap();
+        writeln!(ttl, ":root :s{i} 1, 2 .").unwrap();
+    }
+    // Keep the two disjoint ranges interleaved in dictionary order.
+    let (dict, ids) = Graph::parse_to_triples(&ttl, "trig").unwrap();
+    let graph = Graph::from_parts(dict, ids);
+    let capped = crate::QueryBudget {
+        max_rows: Some(graph.len()),
+        ..Default::default()
+    };
+    for (body, count, before_cancel) in [
+        ("?s :p true ; :q true", 513, 256),
+        ("?s :side 0 ; :p true", 257, 128),
+        ("?s :side 0, 1", 0, 0),
+        ("?s :p true . :root ?s ?v", 1026, 2),
+    ] {
+        let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        for (i, j) in [(0, 1), (1, 0)] {
+            let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
+            let merge = || try_project_scans(&graph, &prepared, &tree, &[]);
+            let expected = budget::with_budget(&capped, || {
+                assert!(merge().is_none());
+                eval_join_tree(&graph, &prepared, &tree, &[], None, false)
+            });
+            let actual = merge().unwrap();
+            assert_eq!(actual.rows.len(), count);
+            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+
+            // Cancel at the second poll, even if no keys have matched.
+            bind_join_run_grouping::cancel_at(0..usize::MAX, 1, |limits| {
+                budget::with_budget(limits, || {
+                    let partial = merge().unwrap();
+                    let cancelled = QueryFailure::Budget(BudgetExceeded::Cancelled);
+                    assert_eq!(budget::failure(), Some(cancelled));
+                    assert_eq!(partial.rows.len(), before_cancel, "{body}");
+                });
+            });
+        }
     }
 }
 

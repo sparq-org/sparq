@@ -1350,6 +1350,10 @@ SPARQL Update `USING` identity behavior.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
   checks the budget before choosing a fallback and before projection.
+  Ordered index intersections check for interruption in batches of key
+  comparisons, even across misses, and before each match that can expand
+  into multiple rows. The planner also checks in batches when bounding
+  the overlap of two key filters.
   Bind joins and merges of materialized rows can also poll during large
   groups. A worker that observes cancellation during
   parallel hash probing or JSON serialization reports it even if the flag is

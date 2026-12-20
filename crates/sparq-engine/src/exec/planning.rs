@@ -729,7 +729,7 @@ fn filter_overlap_fits(
     let mut rest = &b.rows[..];
     let mut matches = 0;
     for (i, row) in a.rows.iter().enumerate() {
-        if budget::exhausted(0) {
+        if i.is_multiple_of(INTERSECTION_POLL_INTERVAL) && budget::exhausted(0) {
             return false;
         }
         rest = &rest[bind_seek(rest, 2, row[2])..];
@@ -746,6 +746,30 @@ fn filter_overlap_fits(
         }
     }
     true
+}
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn ordered_intersection_bounds_planning_work_between_polls() {
+    use std::cell::Cell;
+    let ttl = (0..513)
+        .map(|i| format!("<urn:s{i}> <urn:p> true .\n"))
+        .collect::<String>();
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let patterns = wcoj_tests::bgp("SELECT * WHERE { ?s <urn:p> true }");
+    let p = &prepare_bgp(&graph, &patterns).unwrap()[0];
+    for (skip, expected) in [(0, 0), (1, 256), (2, 512)] {
+        let visited = Cell::new(0);
+        bind_join_run_grouping::cancel_at(0..1, skip, |limits| {
+            budget::with_budget(limits, || {
+                assert!(!filter_overlap_fits(&graph, p, p, |keys| {
+                    visited.set(keys);
+                    true
+                }));
+            });
+        });
+        assert_eq!(visited.get(), expected);
+    }
 }
 
 /// A standalone scan reads its full range. Preserve ordered intersections

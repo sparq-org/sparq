@@ -1349,6 +1349,11 @@ mod indexed_probe_tests {
     }
 }
 
+/// Bound the number of ordered seeks between interruption checks, even
+/// when two filters never match. Neither path runs with working-set caps.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) const INTERSECTION_POLL_INTERVAL: usize = 256;
+
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 fn needs_pso(p: &Prepared) -> bool {
     matches!(p.id_pat, [None, Some(_), None])
@@ -1465,11 +1470,19 @@ pub(super) fn try_project_scans(
     wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
     let mut rows = Vec::new();
+    // Two fixed terms make the remaining key unique by triple identity.
+    // Poll before every match that could expand into a product.
+    let can_expand = lk < 2 || rk < 2;
+    let mut steps = 0usize;
     while let (Some(a), Some(b)) = (l.first(), r.first()) {
-        if budget::exhausted(rows.len()) {
+        let order = a[lk].cmp(&b[rk]);
+        if (steps.is_multiple_of(INTERSECTION_POLL_INTERVAL) || (can_expand && order.is_eq()))
+            && budget::exhausted(rows.len())
+        {
             break;
         }
-        match a[lk].cmp(&b[rk]) {
+        steps += 1;
+        match order {
             Ordering::Less => l = &l[bind_seek(l, lk, b[rk])..],
             Ordering::Greater => r = &r[bind_seek(r, rk, a[lk])..],
             Ordering::Equal => {
