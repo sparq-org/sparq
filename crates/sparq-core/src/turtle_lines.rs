@@ -1,6 +1,7 @@
 //! Borrow terms in Turtle chunks made entirely of simple triple lines.
 //! Declining drops the entire partial dictionary, including any earlier rows.
 
+use super::dict::{NumberedIris, NO_ID};
 use super::{
     parse_turtle_body, scan_turtle_block, skip_ws_comments, turtle_chunk_capacity,
     turtle_group_size, turtle_unit_end, ChunkPartials, Dict, Id, TurtleParser, TurtleUnit,
@@ -62,30 +63,76 @@ pub(super) fn parse_document(bytes: &[u8], target: usize) -> Option<ChunkPartial
     if cuts.last() != Some(&body.len()) {
         cuts.push(body.len());
     }
-    cuts.par_windows(2)
-        .enumerate()
-        .map(|(i, pair)| {
-            let group = &body[pair[0]..pair[1]];
-            let expected = per.min(lines - i * per);
-            // Successful simple parsing consumes one complete triple per line.
-            if let Some(partial) = parse(&directives, group, Some(expected)) {
-                return Some(partial);
+    let group = |i: usize| &body[cuts[i]..cuts[i + 1]];
+    let single = |i| {
+        let group = group(i);
+        let expected = per.min(lines - i * per);
+        // Successful simple parsing consumes one complete triple per line.
+        if let Some(partial) = parse(&directives, group, Some(expected)) {
+            return Some(partial);
+        }
+        // A language tag or escape can require the full parser in just
+        // this group. Check the proposed cut before giving it that input.
+        let block = scan_turtle_block(group, 0)?;
+        let (TurtleUnit::Statement(first), TurtleUnit::Statement(last)) =
+            (block.units.first()?, block.units.last()?)
+        else {
+            return None;
+        };
+        // Any intervening directive would add a unit without a statement.
+        if block.statements != expected || block.units.len() != expected {
+            return None;
+        }
+        parse_turtle_body(&directives, &group[first.start..last.end]).ok()
+    };
+
+    // One dictionary can cover two neighboring runs without re-interning
+    // their common objects. Keep enough independent jobs for the pool.
+    let count = cuts.len() - 1;
+    if per < 65_536 || count < 2 * rayon::current_num_threads() {
+        return (0..count).into_par_iter().map(single).collect();
+    }
+    let mut jobs = Vec::with_capacity(count);
+    let mut i = 0;
+    while i < count {
+        let pair = i + 1 < count
+            && run_stem(group(i)).is_some_and(|stem| run_stem(group(i + 1)) == Some(stem));
+        let end = i + 1 + usize::from(pair);
+        jobs.push(i..end);
+        i = end;
+    }
+    jobs.into_par_iter()
+        .flat_map_iter(|range| {
+            if range.len() == 2 {
+                let bytes = &body[cuts[range.start]..cuts[range.end]];
+                let expected = (2 * per).min(lines - range.start * per);
+                if let Some(partial) = parse(&directives, bytes, Some(expected)) {
+                    return vec![Some(partial)];
+                }
             }
-            // A language tag or escape can require the full parser in just
-            // this group. Check the proposed cut before giving it that input.
-            let block = scan_turtle_block(group, 0)?;
-            let (TurtleUnit::Statement(first), TurtleUnit::Statement(last)) =
-                (block.units.first()?, block.units.last()?)
-            else {
-                return None;
-            };
-            // Any intervening directive would add a unit without a statement.
-            if block.statements != expected || block.units.len() != expected {
-                return None;
-            }
-            parse_turtle_body(&directives, &group[first.start..last.end]).ok()
+            // A late miss must still verify each original cut and scope.
+            range.map(single).collect()
         })
         .collect()
+}
+
+// A bounded scheduling hint only. The parser still checks every line.
+fn run_stem(group: &[u8]) -> Option<&str> {
+    let mut sample = triple_lines(&group[..group.len().min(4096)]).take(8);
+    let line = std::str::from_utf8(sample.next()?).ok()?;
+    let (head, iri) = line
+        .trim_end()
+        .strip_suffix('.')?
+        .trim_end()
+        .strip_suffix('>')?
+        .rsplit_once('<')?;
+    let (stem, _) = NumberedIris::split(iri, NumberedIris::LIMIT)?;
+    (!head.is_empty()
+        && sample
+            .filter(|line| line.starts_with(head.as_bytes()))
+            .count()
+            >= 5)
+        .then_some(stem)
 }
 
 pub(super) fn parse(
@@ -116,10 +163,14 @@ pub(super) fn parse(
     let mut datatypes = FxHashMap::<&str, String>::default();
     let mut previous = None;
     let mut run: Option<IriRun<'_>> = None;
+    let mut numbers = None;
     // A hit has already matched the checked head and tail byte for byte.
     // Validate just the changing local name there and the full line on a miss.
     for bytes in triple_lines(body) {
-        if let Some(row) = run.as_ref().and_then(|r| r.parse(bytes, &mut dict)) {
+        if let Some(row) = run
+            .as_ref()
+            .and_then(|r| r.parse(bytes, &mut dict, &mut numbers, lines))
+        {
             rows.push(row);
             continue;
         }
@@ -221,17 +272,47 @@ struct IriRun<'a> {
     p: Id,
 }
 
-impl IriRun<'_> {
-    fn parse(&self, line: &[u8], dict: &mut Dict) -> Option<[Id; 3]> {
+impl<'a> IriRun<'a> {
+    fn parse(
+        &self,
+        line: &'a [u8],
+        dict: &mut Dict,
+        numbers: &mut Option<NumberedIris<'a>>,
+        lines: usize,
+    ) -> Option<[Id; 3]> {
         let local = line.strip_prefix(self.head)?.strip_suffix(self.tail)?;
         let local = std::str::from_utf8(local).ok()?;
-        simple_name(local).then(|| [self.s, self.p, dict.intern_iri_parts(self.namespace, local)])
+        // The seed passed simple_name. Replacing only its trailing digits
+        // with another canonical decimal preserves that check across runs.
+        if let Some(id) = numbers
+            .as_mut()
+            .and_then(|n| n.object(self.namespace, local))
+        {
+            if *id == NO_ID {
+                *id = dict.intern_iri_parts(self.namespace, local);
+            } else {
+                #[cfg(test)]
+                OBJECT_HITS.set(OBJECT_HITS.get() + 1);
+            }
+            return Some([self.s, self.p, *id]);
+        }
+        if !simple_name(local) {
+            return None;
+        }
+        let before = dict.len();
+        let id = dict.intern_iri_parts(self.namespace, local);
+        // Spend at most one slot per line, only after observing reuse.
+        if lines >= 8192 && numbers.is_none() && id as usize <= before {
+            *numbers = NumberedIris::repeated(self.namespace, local, lines, id);
+        }
+        Some([self.s, self.p, id])
     }
 }
 
 #[cfg(test)]
 thread_local! {
     static FIELD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OBJECT_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Both separators are single-byte ASCII, so both cuts are UTF-8 boundaries.
@@ -381,6 +462,40 @@ mod tests {
     }
 
     #[test]
+    fn paired_numbered_runs_match_separate_groups_and_retry_original_cuts() {
+        const N: usize = 65_536;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for (last, sizes) in [
+                ("<urn:b> a <urn:x#item1> .", vec![2 * N, N, N]),
+                ("<urn:b> a \"late\"@en .", vec![N; 4]),
+            ] {
+                let mut doc = "<urn:a> a <urn:x#item1> .\n".repeat(N);
+                doc.push_str(&"<urn:b> a <urn:x#item2> .\r\n".repeat(N - 1));
+                doc.push_str(last);
+                doc.push('\n');
+                // Same head but distinct object namespaces must not invite pairing.
+                doc.push_str(&"<urn:c> a <urn:y#item1> .\n".repeat(N));
+                doc.push_str(&"<urn:c> a <urn:z#item1> .\n".repeat(N));
+                let bytes = doc.as_bytes();
+                let parts = parse_document(bytes, 4).unwrap();
+                assert!(parts.iter().map(|p| p.1.len()).eq(sizes));
+                let (dict, rows) = crate::merge_partials(parts);
+                let scanned = turtle_chunks(bytes, 4).unwrap();
+                let separate = (0..scanned.len())
+                    .map(|i| scanned.parse(i).unwrap())
+                    .collect();
+                let (reference, expected) = crate::merge_partials(separate);
+                assert_eq!(rows, expected);
+                assert_same_terms(&dict, &reference);
+            }
+        });
+    }
+
+    #[test]
     fn uncertain_lines_restart_with_document_scope() {
         let header = "@prefix : <urn:before:> .\n";
         let rows = ":s :p _:same .\n".repeat(7);
@@ -480,6 +595,53 @@ mod tests {
                     bodies: vec![(header.len(), body.as_bytes())],
                 };
                 assert_eq!(compare(&chunks, true), 2, "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn numbered_objects_reuse_exact_spellings_only_within_a_chunk() {
+        use std::fmt::Write;
+
+        for (lines, stem, distinct, reuse) in [
+            (128, "item", 2, false),
+            (8192, "item", 8192, false),
+            // The second pass discovers reuse but never revisits a filled slot.
+            (8192, "item", 4096, false),
+            (8192, "item", 257, true),
+            (8192, "", 3, true),
+        ] {
+            let mut body = String::new();
+            for i in 0..lines {
+                let n = i % distinct + 1;
+                writeln!(body, "<urn:s> a <urn:one#{stem}{n}> .").unwrap();
+            }
+            if reuse {
+                // Revisit the same numbers under other names and across runs.
+                for suffix in ["01", "+1", "-1", "0", "1x", "4294967297", "9999999"] {
+                    writeln!(body, "<urn:s> a <urn:one#{stem}{suffix}> .").unwrap();
+                }
+                for base in ["two", "one"] {
+                    for local in ["other1", "item1", "1"] {
+                        writeln!(body, "<urn:t> <urn:p> <urn:{base}#{local}> .").unwrap();
+                    }
+                }
+            }
+            let bytes = body.as_bytes();
+            let mut reference = Dict::new();
+            let expected = parse_turtle_chunk(bytes, &mut reference).unwrap();
+            OBJECT_HITS.set(0);
+            let (dict, rows) = parse(b"", bytes, None).unwrap();
+            assert_eq!(OBJECT_HITS.get() > 0, reuse);
+            assert_eq!(rows, expected);
+            assert_same_terms(&dict, &reference);
+            if reuse {
+                body.push_str("<urn:t> <urn:p> <urn:one#item1%> .");
+                let chunks = TurtleChunks {
+                    directives: vec![],
+                    bodies: vec![(0, body.as_bytes())],
+                };
+                compare(&chunks, false);
             }
         }
     }

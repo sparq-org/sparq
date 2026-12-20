@@ -2699,7 +2699,7 @@ pub struct ShardedDict {
 /// A repeated namespace and local stem followed by a canonical decimal.
 /// The spelling must be injective because a hit skips string comparison.
 #[cfg(feature = "parallel")]
-struct NumberedIris<'a> {
+pub(super) struct NumberedIris<'a> {
     prefix: &'a str,
     stem: &'a str,
     slots: Vec<AtomicU32>,
@@ -2707,13 +2707,46 @@ struct NumberedIris<'a> {
 
 #[cfg(feature = "parallel")]
 impl<'a> NumberedIris<'a> {
+    pub(super) const LIMIT: usize = 1 << 20;
+
+    fn new(prefix: &'a str, stem: &'a str, limit: usize) -> Self {
+        Self {
+            prefix,
+            stem,
+            slots: (0..limit).map(|_| AtomicU32::new(NO_ID)).collect(),
+        }
+    }
+
+    pub(super) fn split(suffix: &str, limit: usize) -> Option<(&str, usize)> {
+        let stem = suffix.trim_end_matches(|c: char| c.is_ascii_digit());
+        let index = Self::number(&suffix[stem.len()..]) as usize;
+        (index < limit).then_some((stem, index))
+    }
+
+    // The parser found this object IRI in the chunk's existing dictionary.
+    #[cfg(not(feature = "native-ttl"))]
+    pub(super) fn repeated(prefix: &'a str, suffix: &'a str, lines: usize, id: Id) -> Option<Self> {
+        let limit = lines.min(Self::LIMIT);
+        let (stem, index) = Self::split(suffix, limit)?;
+        let mut iris = Self::new(prefix, stem, limit);
+        *iris.slots[index].get_mut() = id;
+        Some(iris)
+    }
+
+    #[cfg(not(feature = "native-ttl"))]
+    #[inline]
+    pub(super) fn object(&mut self, prefix: &str, suffix: &str) -> Option<&mut Id> {
+        let key = self.key(&TermParts::Iri { prefix, suffix });
+        self.slots.get_mut(key as usize).map(AtomicU32::get_mut)
+    }
+
     fn sample(partials: &'a [(Dict, Vec<[Id; 3]>)]) -> Option<Self> {
         // Budget one slot per eight input terms, with a fixed ceiling. Avoid
         // growing the routing records for small batches or repeated shared bases.
         if partials.len() < 4 || partials.iter().any(|(d, _)| d.base != 0) {
             return None;
         }
-        let limit = (partials.iter().map(|(d, _)| d.len()).sum::<usize>() / 8).min(1 << 20);
+        let limit = (partials.iter().map(|(d, _)| d.len()).sum::<usize>() / 8).min(Self::LIMIT);
         if limit < 4096 {
             return None;
         }
@@ -2728,21 +2761,16 @@ impl<'a> NumberedIris<'a> {
             let TermParts::Iri { prefix, suffix } = d.term_parts((d.len() / 2 + 1) as Id) else {
                 continue;
             };
-            let stem = suffix.trim_end_matches(|c: char| c.is_ascii_digit());
-            if Self::number(&suffix[stem.len()..]) as usize >= limit {
+            let Some((stem, _)) = Self::split(suffix, limit) else {
                 continue;
-            }
+            };
             let hash = hash_iri_parts(prefix, suffix);
             if pair[1].0.find_iri_parts(hash, prefix, suffix).is_some() {
                 *counts.entry((prefix, stem)).or_insert(0usize) += 1;
             }
         }
         let ((prefix, stem), count) = counts.into_iter().max_by_key(|&(_, n)| n)?;
-        (count >= partials.len().div_ceil(4)).then(|| Self {
-            prefix,
-            stem,
-            slots: (0..limit).map(|_| AtomicU32::new(NO_ID)).collect(),
-        })
+        (count >= partials.len().div_ceil(4)).then(|| Self::new(prefix, stem, limit))
     }
 
     // Accept only positive decimal digits without a sign or padding. The sentinel
