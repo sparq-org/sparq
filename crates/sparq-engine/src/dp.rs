@@ -16,7 +16,8 @@
 //! the sum of intermediate cardinalities (`Cout`). Indexed plans can also
 //! charge for reading each leaf, since its parent can avoid a full scan.
 //! When all patterns share a variable and the subsets fit the default table
-//! budget, the planner visits the same splits directly in a dense table.
+//! budget, the planner visits splits directly in a dense table. Indexed
+//! stars can skip branches proved more expensive than a complete plan.
 //!
 //! ## Execution
 //!
@@ -607,7 +608,54 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     plan_general(qg, full, max_subgraphs)
 }
 
-/// Visit each star split directly, without collecting or sorting pairs.
+/// Any tree that does not grow one arm at a time from the seed must
+/// first join two leaves outside it. Their cost is a lower bound on that
+/// tree because every ancestor adds only nonnegative costs. Require a
+/// strict win over every such pair to preserve DPccp's choice on ties.
+fn required_star_seed(qg: &QueryGraph, full: u64) -> Option<u64> {
+    let price = qg.probe_cost?;
+    // Below six leaves the proof can require more cardinality estimates
+    // than it saves. It prices up to (n - 1)^2 subsets to skip 2^(n-1) - n.
+    if qg.n < 6 || qg.est.iter().any(|&rows| !rows.is_finite() || rows < 0.0) {
+        return None;
+    }
+    let (seed, &rows) = qg
+        .est
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(b.1))?;
+    let arms = || (0..qg.n).filter(|&i| i != seed);
+    // Only try the proof when the seed can cheaply probe every arm.
+    if arms().any(|i| rows * price as f64 >= qg.est[i]) {
+        return None;
+    }
+
+    // Price one feasible order, preferring small intermediates. This
+    // only proves the bound. The DP still chooses the actual order.
+    let mut mask = 1 << seed;
+    let mut plan = Entry::leaf(rows);
+    while mask != full {
+        let (i, card) = arms()
+            .filter(|&i| mask & (1 << i) == 0)
+            .map(|i| (i, qg.card(mask | (1 << i))))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let inputs = plan.inputs(&Entry::leaf(qg.est[i]), qg.probe_cost);
+        plan = Entry::join(card, mask);
+        plan.consider(mask, inputs);
+        mask |= 1 << i;
+    }
+    for i in arms() {
+        for j in arms().take_while(|&j| j < i) {
+            let inputs = Entry::leaf(qg.est[i]).inputs(&Entry::leaf(qg.est[j]), qg.probe_cost);
+            if inputs <= plan.cost && inputs + qg.card((1 << i) | (1 << j)) <= plan.cost {
+                return None;
+            }
+        }
+    }
+    Some(1 << seed)
+}
+
+/// Visit star splits directly, without collecting or sorting pairs.
 /// Every proper subset has a smaller mask, so its entry is already final.
 fn plan_star(qg: &QueryGraph, full: u64, pair_cap: usize) -> Option<JoinTree> {
     // Assign each pattern to left, right or neither. Exclude empty
@@ -617,6 +665,15 @@ fn plan_star(qg: &QueryGraph, full: u64, pair_cap: usize) -> Option<JoinTree> {
         return None;
     }
 
+    // Keep the ordinary Cout search free of per-subset seed checks.
+    let best = match required_star_seed(qg, full) {
+        Some(seed) => star_table::<true>(qg, full, seed),
+        None => star_table::<false>(qg, full, 0),
+    };
+    materialize_tree(full, &|s| Some(best[s as usize].left))
+}
+
+fn star_table<const SEEDED: bool>(qg: &QueryGraph, full: u64, seed: u64) -> Vec<Entry> {
     let mut best = Vec::with_capacity(full as usize + 1);
     best.push(Entry::leaf(0.0)); // unused empty set
     for s in 1..=full {
@@ -626,25 +683,43 @@ fn plan_star(qg: &QueryGraph, full: u64, pair_cap: usize) -> Option<JoinTree> {
             continue;
         }
 
+        if SEEDED && s & seed == 0 {
+            best.push(Entry::leaf(0.0)); // unused branch outside the seed
+            continue;
+        }
+
         // DPccp puts the lowest bit on the left. For a clique it visits
         // that singleton first, then its extensions in descending mask
         // order. Preserve this order because ties keep the first split.
         let first = s ^ rest;
         let mut winner = Entry::join(qg.card(s), first);
         let mut consider = |left: u64| {
+            #[cfg(test)]
+            tests::STAR_SPLITS.set(tests::STAR_SPLITS.get() + 1);
             let a = &best[left as usize];
             let b = &best[(s ^ left) as usize];
             winner.consider(left, a.inputs(b, qg.probe_cost));
         };
-        consider(first);
-        let mut extra = (rest - 1) & rest;
-        while extra != 0 {
-            consider(first | extra);
-            extra = (extra - 1) & rest;
+        if SEEDED {
+            // In the same order, peel off each non-seed singleton.
+            // Ascending right bits give descending left masks.
+            let mut arms = s ^ seed;
+            while arms != 0 {
+                let arm = arms & arms.wrapping_neg();
+                consider(if arm == first { arm } else { s ^ arm });
+                arms ^= arm;
+            }
+        } else {
+            consider(first);
+            let mut extra = (rest - 1) & rest;
+            while extra != 0 {
+                consider(first | extra);
+                extra = (extra - 1) & rest;
+            }
         }
         best.push(winner);
     }
-    materialize_tree(full, &|s| Some(best[s as usize].left))
+    best
 }
 
 fn plan_general(qg: &QueryGraph, full: u64, max_subgraphs: usize) -> Option<JoinTree> {
@@ -795,7 +870,66 @@ mod tests {
     }
 
     thread_local! {
+        pub(super) static STAR_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PAIR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn check_star_splits(g: &QueryGraph, pruned: bool) {
+        let n = g.n;
+        let full = (1u64 << n) - 1;
+        let expected = plan_general(g, full, full as usize).unwrap();
+        let pairs = (3usize.pow(n as u32) - 1) / 2 - full as usize;
+        assert!(plan_star(g, full, pairs - 1).is_none());
+        assert!(plan(g, full as usize - 1).is_none());
+        STAR_SPLITS.set(0);
+        assert_eq!(plan(g, full as usize), Some(expected), "est={:?}", g.est);
+        // Each possible last arm joins every subset containing the seed
+        // but excluding that arm.
+        let splits = if pruned { (n - 1) << (n - 2) } else { pairs };
+        assert_eq!(STAR_SPLITS.get(), splits, "est={:?}", g.est);
+    }
+
+    #[test]
+    fn selective_stars_prune_splits_in_general_tie_order() {
+        for n in 4..=9 {
+            let full = (1u64 << n) - 1;
+            for seed in 0..n {
+                for fanout in [1.0, 3.0] {
+                    let mut est = vec![4096.0; n];
+                    est[seed] = 2.0;
+                    let ndv = est.iter().copied().enumerate().collect();
+                    // Equal-cost functional arms and a possible expanding
+                    // arm whose position in the best tree matters.
+                    est[(seed + 1) % n] *= fanout;
+                    let mut g = QueryGraph::build(est, vec![full], vec![ndv]);
+                    g.price_probes(48);
+                    check_star_splits(&g, n >= 6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selective_stars_require_a_strict_bound_on_every_independent_pair() {
+        // The chain costs 46. The cheapest independent pair (the last
+        // two arms) costs 15 + rows + 15 including its output.
+        for rows in [15.0, 16.0, 17.0] {
+            let est = vec![40.0, 1.0, 40.0, 40.0, 15.0, rows];
+            let ndv = est.iter().copied().enumerate().collect();
+            let mut g = QueryGraph::build(est, vec![0b111111], vec![ndv]);
+            check_star_splits(&g, false);
+            g.price_probes(8);
+            check_star_splits(&g, rows > 16.0);
+        }
+
+        // A cheap seed alone is insufficient. Other shared variables
+        // make joining the middle arms first cheaper than a seed chain.
+        let mut g = qg(
+            &[1.0, 16.0, 16.0, 17.0, 32.0, 32.0],
+            &[(0b111111, 1.0), (0b0110, 16.0), (0b0110, 16.0)],
+        );
+        g.price_probes(8);
+        check_star_splits(&g, false);
     }
 
     #[test]

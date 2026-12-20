@@ -1294,6 +1294,10 @@ SPARQL Update `USING` identity behavior.
   variable is that key, and no pending updates. At most one arm may lack
   evidence of uniqueness on the key. The planner treats distinct subject
   counts as evidence only if the store has the PSO index.
+  When a complete probe plan from the cheapest scan costs strictly less
+  than joining any two other leaves, the planner can limit its search
+  to orders that add one leaf at a time to that scan. Ties keep the original order
+  and both enumeration budgets still apply to the full search space.
   In parallel builds, if any scan is large enough to run in parallel,
   the planner only reprices a star when the smallest key-only range
   can probe at least one other parallel-sized leaf and the lookups
