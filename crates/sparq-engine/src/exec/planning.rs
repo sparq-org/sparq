@@ -610,13 +610,21 @@ pub(super) fn plan_bgp_dp(
         }
     }
     let mut qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
-    let mut tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     // Inspect Cout before repricing can discard independent intersections.
     // Indexed scans run on the caller, so retain a parallel fallback.
     #[cfg(feature = "parallel")]
     let parallel_chain = !star && parallel_scan;
     #[cfg(not(feature = "parallel"))]
     let parallel_chain = false;
+    #[cfg(feature = "parallel")]
+    let (mut tree, splits) = if parallel_chain {
+        let splits = crate::dp::ProbeSplits::new(&qg, cfg.max_subgraphs)?;
+        (splits.plan(&qg)?, Some(splits))
+    } else {
+        (crate::dp::plan(&qg, cfg.max_subgraphs)?, None)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let mut tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     if (pricing.is_some() || parallel_chain)
         && probe_cost
             .is_some_and(|cost| preserve_cout(graph, prepared, &tree, parallel_chain, cost))
@@ -630,7 +638,8 @@ pub(super) fn plan_bgp_dp(
     // after pricing the smallest input's probes. Retain the original
     // splits for fallback if an actual key produces too many matches.
     #[cfg(feature = "parallel")]
-    if parallel_chain && probe_cost.is_none() && !graph.store().is_compressed() {
+    if let Some(splits) = splits.filter(|_| probe_cost.is_none() && !graph.store().is_compressed())
+    {
         let seed = prepared[goo_seed(prepared)].est;
         // With fixed predicates a full index groups either possible key
         // after the constants. Compact stores can lack subject order.
@@ -640,7 +649,7 @@ pub(super) fn plan_bgp_dp(
             && prepared.iter().any(|p| p.saves_parallel_scan(seed, cost))
         {
             qg.price_probes(cost);
-            if let Some(priced) = crate::dp::plan_chain(&qg, cfg.max_subgraphs) {
+            if let Some(priced) = splits.chain(&qg) {
                 return Some((tree, single_key, DpAccess::Sparse(priced)));
             }
         }

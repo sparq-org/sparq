@@ -1540,7 +1540,9 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         assert!(!SPARSE_USED.take());
         assert_eq!(expected.rows.len(), rows, "{body}");
         take_observed();
+        crate::dp::PAIR_WALKS.take();
         let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(crate::dp::PAIR_WALKS.take(), 1, "{body}");
         assert_eq!(actual.vars, expected.vars);
         assert_eq!(query_bag(actual), query_bag(expected), "{body}");
         assert_eq!(SPARSE_USED.take(), used, "{body}");
