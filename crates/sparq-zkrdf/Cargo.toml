@@ -28,4 +28,4 @@ hex = "0.4"
 
 # The authenticated RDF guest patches this pairing backend to its accelerated fork.
 [target.'cfg(target_os = "zkvm")'.dependencies]
-bls12_381 = { version = "0.8", default-features = false, features = ["pairings"] }
+bls12_381 = { version = "0.9", default-features = false, features = ["pairings"] }
