@@ -265,7 +265,7 @@ jobs:
       # lanes are only equivalent if they build with the same renderer, and
       # scripts/check-guide-publish-wiring.py fails the build if they diverge.
       - name: Install mdbook (pinned)
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: mdbook@0.4.40
       # Shared with docs.yml so the validate lane and the publish lane cannot drift. The script
@@ -345,7 +345,7 @@ jobs:
       # 0.23.0 is the version lycheeverse/lychee-action@v2.8.0 ships, so behaviour matches the
       # markdown gate.
       - name: Install lychee
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: lychee@0.23.0
       - name: Link-check the static-export HTML (lychee --offline)
@@ -509,7 +509,7 @@ jobs:
           echo "OK: Pages artifact smoke check passed" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site/out
 
