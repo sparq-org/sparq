@@ -729,9 +729,12 @@ fn scan_probes_match_materialised_join_in_probe_order() {
     for i in 0..PAR_THRESHOLD {
         let object = [":obj", ":miss", ":second"][i % 3];
         let target = if i == 1 { ":miss" } else { ":obj" };
-        ttl.push_str(&format!("\n:s{i} :pad {object} . :hub :s{i} {target} ."));
+        let reverse = PAR_THRESHOLD - 1 - i;
+        ttl.push_str(&format!(
+            "\n:s{i} :pad {object} ; :next :s{reverse} ; :gap :s{i} . :hub :s{i} {target} ."
+        ));
     }
-    ttl.push_str(&format!(" :s0 :pad :s{} .", PAR_THRESHOLD - 1));
+    ttl.push_str(&format!(" :s0 :pad :s{}, 8 ; :gap 7 .", PAR_THRESHOLD - 1));
     for i in 0..2049 {
         ttl.push_str(&format!(" :s{i} :fan :once ."));
     }
@@ -766,7 +769,7 @@ fn scan_probes_match_materialised_join_in_probe_order() {
             assert_eq!(BINDING_SCANS.take(), prepared.len(), "{body}");
             assert_eq!(PROBED_SCANS.take(), usize::from(expected), "{body}");
             if expected {
-                assert!(!reference.rows.is_empty());
+                assert_eq!(reference.rows.is_empty(), filters[0].is_some(), "{body}");
                 assert_eq!(PROJECTED_SCANS.take(), 0, "{body}");
             }
             assert_eq!(actual.vars, reference.vars, "{body}");
@@ -778,8 +781,19 @@ fn scan_probes_match_materialised_join_in_probe_order() {
     let pso = BUILT.contains(&Perm::Pso);
     let simple = "?s ?p ?o . :seed ?x ?s";
     let wide = "?s ?p ?o . :seed ?x ?s . ?x :label ?v";
+    let chain = "?k :pad ?o . ?s :next ?k";
     for (body, expected) in [
         (simple, true),
+        // Reverse key order, repeated probes, misses, and a build-size tie.
+        (chain, pso),
+        ("?s :pad ?k . ?k :next ?o", pso),
+        ("?s :next ?k . ?k :next ?o", pso),
+        // The inline integer makes this otherwise unique range sparse.
+        ("?k :pad ?o . ?s :gap ?k", false),
+        ("?s :pad ?k . ?k :pad ?o", false),
+        ("?s :next ?k . ?k :next ?s", false),
+        ("?k :pad ?o . ?k :next ?k", false),
+        ("?s ?p :obj . ?k :next ?s", false),
         ("?s :pad ?o . ?o :payload ?x", pso),
         ("?s :pad ?o . :links ?x ?o . ?x :label ?v", pso),
         ("?s :pad ?o . ?s :fan ?o", false),
@@ -817,29 +831,48 @@ fn scan_probes_match_materialised_join_in_probe_order() {
         }
     }
     compare(wide, None, true, false);
+    compare(chain, None, true, false);
+    compare(chain, Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))), false, false);
+    // A build filter rejects every row. The old object probe handles
+    // the empty input, but reading the unfiltered range would emit hits.
+    compare(
+        "?k :next ?o . ?s :pad ?k",
+        Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))),
+        false,
+        pso,
+    );
     compare(object, None, true, false);
     compare(object, Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))), false, false);
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     budget::with_budget(&QueryBudget::cancelled_by(flag), || {
         compare(simple, None, false, true);
+        compare(chain, None, false, pso);
         compare(object, None, false, pso);
         compare("?s :pad ?o . ?a :fan ?o", None, false, pso);
     });
     if pso {
-        // Only one probe matches. Cancel partway through that single posting.
-        let patterns = bgp("PREFIX : <urn:> SELECT * WHERE { ?s :pad ?o . ?a :fan ?o }");
-        let prepared = prepare_bgp(&graph, &patterns).unwrap();
         let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        pool.install(|| {
-            bind_join_run_grouping::cancel_at(1024..1025, 0, |limits| {
-                budget::with_budget(limits, || {
-                    let out = eval_join_tree(&graph, &prepared, &tree, &[], None);
-                    assert!(out.rows.is_empty());
-                    assert_eq!(budget::check(0).unwrap_err(), "query budget exceeded (cancelled)");
+        // Cancel before allocation, during the build, during the probe,
+        // and partway through one long posting on the fallback path.
+        for (body, rows, skip) in [
+            (chain, 0, 0),
+            (chain, 0, 2),
+            (chain, 1024, 0),
+            ("?s :pad ?o . ?a :fan ?o", 1024, 0),
+        ] {
+            let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
+            let prepared = prepare_bgp(&graph, &patterns).unwrap();
+            pool.install(|| {
+                bind_join_run_grouping::cancel_at(rows..rows + 1, skip, |limits| {
+                    budget::with_budget(limits, || {
+                        let out = eval_join_tree(&graph, &prepared, &tree, &[], None);
+                        assert!(out.rows.is_empty());
+                        assert_eq!(budget::check(0).unwrap_err(), "query budget exceeded (cancelled)");
+                    });
                 });
             });
-        });
+        }
     }
     for b in [
         QueryBudget {
@@ -857,6 +890,7 @@ fn scan_probes_match_materialised_join_in_probe_order() {
     ] {
         budget::with_budget(&b, || {
             compare(simple, None, false, false);
+            compare(chain, None, false, false);
             compare(object, None, false, false);
         });
     }

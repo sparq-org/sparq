@@ -1428,6 +1428,13 @@ fn try_scan_join(
     {
         return None;
     }
+    if let Leaf(j) = other {
+        if !filters.get(*j).is_some_and(Option::is_some) {
+            if let Some(out) = project_unique_chain(graph, &prepared[*j], p) {
+                return Some(out);
+            }
+        }
+    }
     let input = eval_join_tree(graph, prepared, other, filters, None);
     if let Some(out) = project_sparse_matches(graph, p, &input)
         .or_else(|| project_object_matches(graph, p, &input))
@@ -1442,6 +1449,115 @@ fn try_scan_join(
     } else {
         join_bindings(input, leaf)
     })
+}
+
+/// For two predicate scans linked object-to-subject, a unique build key
+/// needs just its other ID. Read the build in key order but retain the
+/// probe's PSO order and the hash join's build-first column layout.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn project_unique_chain(graph: &Graph, build: &Prepared, probe: &Prepared) -> Option<Bindings> {
+    use sparq_core::store::Perm;
+
+    let [Some(bs), None, Some(bo)] = &build.pos_vars else {
+        return None;
+    };
+    let [Some(ps), None, Some(po)] = &probe.pos_vars else {
+        return None;
+    };
+    let store = graph.store();
+    if bs == bo
+        || !needs_pso(build)
+        || !needs_pso(probe)
+        || probe.prefer_bind(build.est)
+        || store.has_overlay()
+        || store.is_compressed()
+    {
+        return None;
+    }
+    let stat = store.pred_stat(build.id_pat[1]?)?;
+    let (perm, ndv, extra) = match (bs == po, bo == ps) {
+        (true, false) => (Perm::Pso, stat.ndv_subj, ps),
+        (false, true) => (Perm::Pos, stat.ndv_obj, po),
+        _ => return None,
+    };
+    if ndv != build.est {
+        return None;
+    }
+    let keys = store.scan_perm(&build.id_pat, perm)?;
+    let lo = keys.rows.first()?[1];
+    let hi = keys.rows.last()?[1];
+    let span = ((hi - lo) as usize).checked_add(1)?;
+    // Cap the scratch table at the size of the unprojected probe vector.
+    if lo == NO_ID || span > probe.est.saturating_mul(size_of::<Row>() / size_of::<Id>()) {
+        return None;
+    }
+    let scan = store.scan_perm(&probe.id_pat, Perm::Pso)?;
+    let probe_subject = perm == Perm::Pos;
+    // An unbound probe key sorts first in its own permutation.
+    let first = if probe_subject {
+        scan.rows.first()?[1]
+    } else {
+        store.scan_perm(&probe.id_pat, Perm::Pos)?.rows.first()?[1]
+    };
+    if first == NO_ID || keys.rows.len() != build.est || scan.rows.len() != probe.est {
+        return None;
+    }
+
+    #[cfg(test)]
+    {
+        wcoj_tests::observe_scan(build.id_pat);
+        wcoj_tests::observe_scan(probe.id_pat);
+        wcoj_tests::PROBED_SCANS.set(wcoj_tests::PROBED_SCANS.get() + 1);
+    }
+    let vars = vec![bs.clone(), bo.clone(), extra.clone()];
+    if budget::exhausted(0) {
+        return Some(Bindings::unsorted(vars, Vec::new()));
+    }
+    let mut table = Vec::new();
+    table.try_reserve_exact(span).ok()?;
+    table.resize(span, NO_ID);
+    const BATCH: usize = 1024;
+    for chunk in keys.rows.chunks(BATCH) {
+        if budget::exhausted(0) {
+            return Some(Bindings::unsorted(vars, Vec::new()));
+        }
+        for &[_, key, value] in chunk {
+            let slot = &mut table[(key - lo) as usize];
+            // Statistics guide eligibility only. Verify before emitting.
+            if *slot != NO_ID || value == NO_ID {
+                return None;
+            }
+            *slot = value;
+        }
+    }
+    // A key may repeat on the probe side, but each probe emits at most once.
+    let mut rows = Vec::with_capacity(probe.est);
+    for chunk in scan.rows.chunks(BATCH) {
+        if budget::exhausted(rows.len()) {
+            return Some(Bindings::unsorted(vars, Vec::new()));
+        }
+        for &[_, s, o] in chunk {
+            let key = if probe_subject { s } else { o };
+            if !(lo..=hi).contains(&key) {
+                continue;
+            }
+            let value = table[(key - lo) as usize];
+            if value != NO_ID {
+                let cells = if probe_subject {
+                    [value, s, o]
+                } else {
+                    [o, value, s]
+                };
+                rows.push(Row::from_slice(&cells));
+            }
+        }
+    }
+    budget::exhausted(rows.len());
+    Some(Bindings::unsorted(vars, trim_join_rows(rows)))
 }
 
 #[cfg(all(
