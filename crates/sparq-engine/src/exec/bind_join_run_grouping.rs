@@ -1158,7 +1158,6 @@ thread_local! {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) static SPARSE_BITMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DP_PLAN: std::cell::Cell<Option<crate::dp::JoinTree>> = const { std::cell::Cell::new(None) };
-    pub(super) static DP_REPRICED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DP_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -1902,14 +1901,14 @@ fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
         let q = format!("PREFIX : <urn:> SELECT ?n ?s WHERE {{ {body} }}");
         let expected = crate::without_dp_planner(|| crate::query(&g, &q).unwrap());
         assert_eq!(expected.rows.len(), rows);
-        DP_REPRICED.take();
+        crate::dp::PAIR_WALKS.take();
         DP_JOINS.take();
         wcoj_tests::PROJECTED_SCANS.take();
         take_observed();
         let actual = crate::query_with_budget(&g, &q, &live).unwrap();
         assert_eq!(actual.vars, expected.vars);
         assert_eq!(query_bag(actual), query_bag(expected));
-        assert!(!DP_REPRICED.take(), "{body}");
+        assert_eq!(crate::dp::PAIR_WALKS.take(), 1, "{body}");
         assert_eq!(DP_JOINS.take(), (0, 2), "visit each join once for {body}");
         assert_eq!(take_observed().1, probes, "{body}");
         assert_eq!(
@@ -2348,12 +2347,12 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
             let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
             assert_eq!(expected.len(), subjects.div_ceil(128));
             for budget in [&deadline, &crate::QueryBudget::cancelled_by(Arc::default())] {
-                DP_REPRICED.take();
+                crate::dp::PAIR_WALKS.take();
                 take_observed();
                 let got = query_bag(crate::query_with_budget(&g, &q, budget).unwrap());
                 assert_eq!(got, expected);
                 assert_eq!(take_observed().1, 2, "{q}");
-                assert!(!DP_REPRICED.take(), "{q}");
+                assert_eq!(crate::dp::PAIR_WALKS.take(), 1, "{q}");
             }
         }
     }
@@ -2401,7 +2400,7 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
     not(target_arch = "wasm32")
 ))]
 #[test]
-fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
+fn dp_ordered_stars_only_probe_inline_chains_on_the_original_tree() {
     use std::fmt::Write;
     use std::time::{Duration, Instant};
 
@@ -2459,37 +2458,40 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
         deadline: Some(Instant::now() + Duration::from_secs(60)),
         ..Default::default()
     };
-    // Only one short feature range can share the initial pair with :seed.
-    // The final tree alone cannot distinguish a rejected second enumeration.
-    for (features, repriced) in [
-        (":f0", true),
-        (":f0, :f1", false),
-        (":f0, :f1, :f2, :f3, :f4, :f5, :f6, :f7, :f8, :f9", false),
+    // Intersecting key filters alone stays on the generic path.
+    for features in [
+        ":f0",
+        ":f0, :f1",
+        ":f0, :f1, :f2, :f3, :f4, :f5, :f6, :f7, :f8, :f9",
     ] {
         let q = format!(
             "PREFIX : <urn:> SELECT ?s ?x WHERE {{ ?s :label ?x ; :seed :yes ; :feature {features} }}"
         );
         let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
         assert_eq!(expected.len(), 12);
-        DP_REPRICED.take();
+        crate::dp::PAIR_WALKS.take();
+        DP_JOINS.take();
         let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
         assert_eq!(got, expected);
-        assert_eq!(DP_REPRICED.take(), repriced, "{features}");
+        assert_eq!(DP_JOINS.take().0, 0, "{features}");
+        assert_eq!(crate::dp::PAIR_WALKS.take(), 1, "{features}");
     }
     let check = |body: &str, rows, dispatch, merges, probes| {
         for vars in ["*", "?s ?x"] {
             let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ ?s {body} }}");
             let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
             assert_eq!(expected.len(), rows);
+            let cout = DP_PLAN.take().unwrap();
             for budget in [&deadline, &crate::QueryBudget::cancelled_by(Arc::default())] {
-                DP_REPRICED.take();
+                crate::dp::PAIR_WALKS.take();
                 DP_JOINS.take();
                 wcoj_tests::MERGED_SCANS.take();
                 take_observed();
                 let got = query_bag(crate::query_with_budget(&g, &q, budget).unwrap());
                 assert_eq!(got, expected, "{body}");
                 assert_eq!(DP_JOINS.take(), dispatch, "{body}");
-                assert_eq!(DP_REPRICED.take(), dispatch.0 > 0, "{body}");
+                assert_eq!(DP_PLAN.take().as_ref(), Some(&cout), "{body}");
+                assert_eq!(crate::dp::PAIR_WALKS.take(), 1, "{body}");
                 assert_eq!(wcoj_tests::MERGED_SCANS.take(), merges, "{body}");
                 assert_eq!(take_observed().1, probes, "{body}");
             }
@@ -2499,6 +2501,35 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     // the last column must preserve the duplicate for :s0.
     check(":small ?x ; :class ?c ; :seed :yes", 13, (2, 0), 1, 12);
     check(":small ?x ; :class ?c ; :seed :miss", 0, (2, 0), 1, 0);
+    // At the inline limit, only the final probe can multiply rows.
+    check(
+        ":small ?x ; :seed :yes ; :medium ?m ; :class ?c",
+        13,
+        (3, 0),
+        1,
+        24,
+    );
+    // A multivalued driver or a second multivalued arm invalidates the bound.
+    check(":feature ?x ; :seed :yes ; :label ?l", 120, (0, 2), 1, 0);
+    check(
+        ":small ?x ; :seed :yes ; :feature ?f ; :label ?l",
+        120,
+        (0, 3),
+        1,
+        0,
+    );
+    let product = "PREFIX : <urn:> SELECT ?s WHERE { ?s :feature ?x ; :seed :yes ; :class ?c }";
+    assert_eq!(check_cout_plan(&g, product, false).len(), 130);
+    // The standalone range is too small even for a selective seed.
+    check(":small ?x ; :seed :yes ; :left ?l", 12, (0, 2), 1, 0);
+    // An object-side payload prevents relying on subject order.
+    check(
+        ":small ?x ; :seed :yes ; :label ?l . ?m :manages ?s",
+        12,
+        (0, 3),
+        1,
+        0,
+    );
     // :common occurs only on :class. With no matching :seed rows the
     // original plan can skip the large :class scan for the narrow projection.
     let empty = ":class ?c ; :left ?x ; :right ?r ; :member ?m ; :medium ?u ;
@@ -2552,16 +2583,15 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     ] {
         check(body, rows, (0, 3), 2, 0);
     }
-    // The original tree has a standalone scan and an independent
-    // payload intersection. Expand the multivalued arm last.
+    // A narrow projection cannot make the full indexed row fit inline.
     let star = ":left ?x ; :seed :yes ; :label ?y ; :class ?c ; :right ?z";
-    check(star, 13, (4, 0), 0, 48);
+    check(star, 13, (0, 4), 1, 0);
     // A fixed manager binds only the key and can still seed the probes.
-    let incoming = ":left ?x . :m0 :manages ?s . ?s :label ?y ; :class ?c ; :right ?z";
-    check(incoming, 2, (4, 0), 0, 4);
-    // Probes still win at the width limit. Only :s0 survives :far.
+    let incoming = ":small ?x . :m0 :manages ?s . ?s :class ?c";
+    check(incoming, 2, (2, 0), 1, 1);
+    // Only :s0 survives :far.
     let boundary = format!("{star} ; :member ?m ; :active ?a ; :medium ?u ; :far ?f");
-    check(&boundary, 2, (8, 0), 0, 19);
+    check(&boundary, 2, (0, 8), 3, 0);
 }
 
 #[cfg(all(
@@ -2571,7 +2601,46 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     not(target_arch = "wasm32")
 ))]
 #[test]
-fn dp_skips_repricing_stars_with_small_standalone_scans() {
+fn dp_wide_ordered_star_projects_before_expanding_matches() {
+    use std::fmt::Write;
+
+    if !BUILT.contains(&Perm::Pso) {
+        return;
+    }
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :featured true ; :pinned :p .\n");
+    for i in 0..100 {
+        writeln!(ttl, ":s{i} :page :p ; :owner :o ; :name :n .").unwrap();
+        for j in 0..560 {
+            writeln!(ttl, ":s{i} :member :m{j} .").unwrap();
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // Both projections hide payloads carried by indexed joins. Only the
+    // second tree already forms a probe chain from the featured subject.
+    for page in [":page", ":pinned"] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?s WHERE {{
+                ?s {page} ?p ; :featured true ; :owner ?o ; :name ?n ; :member ?m
+            }}"
+        );
+        assert_eq!(check_cout_plan(&g, &q, false).len(), 560);
+        assert_eq!(DP_SPILLS.take(), 0, "{page}");
+    }
+    // Unbound projected variables count towards the SELECT width too.
+    let q = "PREFIX : <urn:> SELECT ?s ?p ?m ?a ?b WHERE {
+        ?s :pinned ?p ; :featured true ; :member ?m
+    }";
+    assert_eq!(check_cout_plan(&g, q, false).len(), 560);
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_wide_ordered_stars_enumerate_once() {
     use std::fmt::Write;
 
     if !BUILT.contains(&Perm::Pso) {
@@ -2580,6 +2649,14 @@ fn dp_skips_repricing_stars_with_small_standalone_scans() {
     let mut ttl =
         String::from("@prefix : <urn:> . :s0 :code '145' ; :_28 :item . :other :_28 :item .\n");
     for (predicate, count) in [
+        ("tel", 352),
+        ("vat", 137),
+        ("street", 388),
+        ("registration", 239),
+        ("contact", 202),
+        ("category", 400),
+        ("name", 55_400),
+        ("mail", 360),
         ("email", 82_660),
         ("address", 75_366),
         ("storeName", 384),
@@ -2602,18 +2679,30 @@ fn dp_skips_repricing_stars_with_small_standalone_scans() {
         }
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
-    // The large scans merge with each other in the shop query and with
-    // the key filter in the list query. Neither leaves much work to save.
-    for body in [
-        "?shop :code '145' ; :email ?email ; :address ?address ; :storeName ?name ;
+    // The first shop has a standalone name scan but must retain its
+    // code intersection. The other large scans are already merged.
+    for (vars, body) in [
+        (
+            "?s ?name",
+            "?s :tel ?tel ; :vat ?vat ; :code '145' ; :street ?a ;
+                        :registration ?r ; :contact ?c ; :category ?k ; :name ?name ; :mail ?m",
+        ),
+        (
+            "*",
+            "?shop :code '145' ; :email ?email ; :address ?address ; :storeName ?name ;
                :manager ?manager ; :phone ?phone ; :hours ?hours ; :payment ?payment ; :url ?url",
-        "?list :type ?kind ; :_28 :item ; :_29 ?a ; :_30 ?b ; :_31 ?c ;
+        ),
+        (
+            "*",
+            "?list :type ?kind ; :_28 :item ; :_29 ?a ; :_30 ?b ; :_31 ?c ;
                :_32 ?d ; :_33 ?e ; :_34 ?f ; :_35 ?g",
+        ),
     ] {
-        let q = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}");
-        DP_REPRICED.take();
+        let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ {body} }}");
+        crate::dp::PAIR_WALKS.take();
         assert_eq!(check_cout_plan(&g, &q, false).len(), 1);
-        assert!(!DP_REPRICED.take(), "{body}");
+        // One enumeration each for the capped, unlimited and cancellable runs.
+        assert_eq!(crate::dp::PAIR_WALKS.take(), 3, "{body}");
     }
 }
 

@@ -1297,27 +1297,20 @@ SPARQL Update `USING` identity behavior.
   scan keeps `Cout` and the generic executor unless the smallest key-only
   range has at least one other parallel-sized leaf to probe and probing
   each such leaf costs less than scanning it.
-  If the original tree can merge ordered ranges directly, the planner
-  considers a probe plan only for a parallel-sized star on raw indexes
-  with fixed predicates and at most nine patterns. Wider ordered stars
-  keep `Cout` to avoid a second exponential search.
-  The shared key must also be the first variable in every pattern.
-  For a star on `?shop`, the planner keeps `Cout` if an arm such as
-  `?manager :manages ?shop` can already drive a sparse scan of a large
-  sibling. With a fixed subject, `:owner :manages ?shop` can still seed probes.
-  The smallest key-only range starts the probe plan. At most one
-  other arm can join it before lookups begin, so the planner skips a
-  second enumeration if two or more other arms are cheaper or equally
-  cheap to scan. It also skips repricing when the standalone scans
-  fall below the parallel scan threshold or cannot cover the estimated
-  cost of the remaining lookups. Independent ordered merges contribute
-  no savings because they can skip large gaps even when subject ranges
-  overlap. A probe plan must retain every ordered intersection involving
-  a key-only pattern. Only the last arm may expand the number of rows.
-  For three patterns, the planner keeps the original tree when two
-  key-only patterns drive a multivalued arm. It also keeps that tree when
-  an ordered intersection can drive batched probes on the only large leaf,
-  even if one input to the intersection binds another variable.
+  When the original tree can merge ordered ranges directly, the planner
+  keeps the `Cout` splits without a second search. On raw indexes it can
+  use lookups if the tree already starts by intersecting the smallest
+  key-only range with a functional arm that binds another variable.
+  Both inputs must be small and at least one standalone scan must reach
+  the parallel threshold. Each remaining join must have a leaf that is
+  cheaper to probe from the seed. Only the final leaf may multiply rows.
+  The planner checks these conditions before executing any joins.
+  It requires fixed predicates, nonempty estimates and the shared key
+  first in each pattern. This preserves sparse scans and batched probes
+  available to the generic executor. Both the SELECT projection and the
+  full binding must fit inline because indexed joins retain hidden columns.
+  For example, selecting only `?group` from a wide membership query keeps
+  the generic join that can drop unused columns as it emits matches.
   Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }

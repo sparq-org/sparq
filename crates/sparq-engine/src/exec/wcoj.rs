@@ -2041,26 +2041,6 @@ pub(super) fn ordered_scan_pair(graph: &Graph, left: &Prepared, right: &Prepared
     index && left.pos_vars.iter().flatten().next() == right.pos_vars.iter().flatten().next()
 }
 
-/// Choose the direct merge order for execution and star pricing without opening either range.
-#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
-pub(super) fn projected_scan_pair<'a>(
-    graph: &Graph,
-    left: &'a Prepared,
-    right: &'a Prepared,
-) -> Option<(&'a Prepared, &'a Prepared)> {
-    // Before materialising a large key list, try the payload scan first.
-    // Its PSO index may be absent. A single variable with the other two
-    // positions fixed gives at most one triple per key, so reversing the
-    // scans preserves both column order and the order within every run.
-    #[cfg(feature = "parallel")]
-    let (left, right) = if left.est >= PAR_THRESHOLD && left.key_only() && needs_pso(right) {
-        (right, left)
-    } else {
-        (left, right)
-    };
-    ordered_scan_pair(graph, left, right).then_some((left, right))
-}
-
 /// Project directly from the stored suffix when it is already in binding
 /// order. Adjacent leaves can also omit both intermediate row vectors when
 /// the same merge key comes first on each side.
@@ -2131,10 +2111,26 @@ pub(super) fn try_project_scans(
     let (Leaf(i), Leaf(j)) = (l, r) else {
         return None;
     };
+    // Before materialising a large key list, try the payload scan first.
+    // Its PSO index may be absent. A single variable with the other two
+    // positions fixed gives at most one triple per key, so reversing the
+    // scans preserves both column order and the order within every run.
+    #[cfg(feature = "parallel")]
+    let (i, j) = if prepared[*i].est >= PAR_THRESHOLD
+        && prepared[*i].pos_vars.iter().flatten().count() == 1
+        && needs_pso(&prepared[*j])
+    {
+        (j, i)
+    } else {
+        (i, j)
+    };
     if filtered(*i) || filtered(*j) {
         return None;
     }
-    let (left, right) = projected_scan_pair(graph, &prepared[*i], &prepared[*j])?;
+    let (left, right) = (&prepared[*i], &prepared[*j]);
+    if !ordered_scan_pair(graph, left, right) {
+        return None;
+    }
     let mut lv = left.pos_vars.iter().flatten();
     let key = lv.next()?;
     let mut vars = vec![key.clone()];
