@@ -651,6 +651,11 @@ fn best_objects<'a, K: Ord + Send>(
         .len()
         .div_ceil(rayon::current_num_threads())
         .max(PAR_THRESHOLD);
+    // A later partition can repeatedly compare long common prefixes that
+    // the global heap would reject on the first byte. Bound that extra work
+    // before admitting a key to a local heap. A single heap needs no bound.
+    const MAX_PARTITION_KEY_BYTES: usize = 256;
+    let partitioned = chunk < rows.len();
     let parts: Vec<_> = rows
         .par_chunks(chunk)
         .map(|part| {
@@ -662,6 +667,9 @@ fn best_objects<'a, K: Ord + Send>(
                 let Some(value) = graph.dict().plain_string_value(id) else {
                     return Ok(None);
                 };
+                if partitioned && value.len() > MAX_PARTITION_KEY_BYTES {
+                    return Ok(None);
+                }
                 retain_best(&mut heap, k, (key(value), id));
             }
             Ok(Some(heap))
@@ -957,6 +965,50 @@ fn indexed_string_slice_keeps_best_first_subject_order() {
             assert!(!STRING_HEAP_REPLACED.take());
         }
     });
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn indexed_string_slice_declines_long_keys_inside_worker_ranges() {
+    let mut dict = dict::Dict::new();
+    let p = dict.intern_iri("urn:p");
+    let prefix = "x".repeat(4096);
+    let [early, a, b, last] = ["early", &prefix, &format!("{prefix}b"), "best"]
+        .map(|s| dict.intern_lit(s, xsd::STRING.as_str(), None));
+    // Only the first partition starts with good ascending keys. Keep both
+    // endpoints short and put the best key after the long common prefixes.
+    let triples = (0..200_000)
+        .map(|i| {
+            let value = match i {
+                0..50_000 => early,
+                199_999 => last,
+                _ => [a, b][i % 2],
+            };
+            [dict.intern_blank(&format!("s{i}")), p, value]
+        })
+        .collect();
+    let g = Graph::from_parts(dict, triples);
+    let general = crate::QueryBudget {
+        max_rows: Some(g.len()),
+        ..Default::default()
+    };
+    for workers in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        let indexed = workers == 1 && g.store().has_perm(sparq_core::store::Perm::Pso);
+        pool.install(|| {
+            for dir in ["ASC", "DESC"] {
+                let q = format!("SELECT ?v WHERE {{ ?s <urn:p> ?v }} ORDER BY {dir}(?v) LIMIT 10");
+                let expected = crate::query_with_budget(&g, &q, &general).unwrap();
+                STRING_HEAP_USED.take();
+                let actual = crate::query(&g, &q).unwrap();
+                assert_eq!(actual.rows, expected.rows, "{q}");
+                assert_eq!(STRING_HEAP_USED.take(), !indexed, "{workers} workers, {q}");
+            }
+        });
+    }
 }
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
