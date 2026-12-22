@@ -217,7 +217,9 @@ returns `Result<Option<Arc<[u16]>>, ()>` for a dictionary predicate ID. Entries 
 with `scan_perm(&[None, Some(predicate), None], Perm::Pos)`. Compare keys only within
 one column. Unequal keys establish lexical order. On a tie, compare the strings from
 `graph.dict().plain_string_value(row[1])`. Empty ranges, non-string objects, overlays,
-compression or missing POS return `Ok(None)`. A fallible callback can cancel the build.
+compression or missing POS return `Ok(None)`. Workers stop early on a non-string
+object, so the callback may run for only part of the range. A callback error
+takes precedence over a concurrent non-string result. Neither publishes partial keys.
 The store retains a key per row for each successfully indexed predicate. Forks start
 without these columns. They are never persisted.
 

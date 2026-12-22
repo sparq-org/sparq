@@ -333,7 +333,7 @@ pub(super) fn try_ask(
         if left
             .iter()
             .chain(&right)
-            .all(|p| p.est >= CAPPED_SEED_BLOCK)
+            .all(|p| p.prefer_bind(CAPPED_SEED_BLOCK))
         {
             let steps = [
                 (left[0].id_pat, 2),
@@ -344,7 +344,7 @@ pub(super) fn try_ask(
                 (right[0].id_pat, 0),
             ];
             let mut path = smallvec::smallvec![left[0].id_pat[2].unwrap()];
-            let mut remaining = CAPPED_SEED_BLOCK;
+            let mut remaining = ASK_PROBE_LIMIT;
             if probe_chain(graph, &steps, &mut path, &mut remaining, &|_| true)
                 && checked_endpoint(graph, local, a, b, path[3], expr)?.is_some()
             {
@@ -2071,33 +2071,30 @@ mod tests {
 
     #[test]
     fn indexed_ask_checks_both_anchors_and_value_equality() {
-        let mut padding = String::new();
-        for i in 0..1100 {
-            padding.push_str(&format!(
-                " ex:d{i} a ex:D ; ex:link ex:s . ex:e{i} a ex:E . ex:x{i} ex:value {i} ; ex:other ex:y{i} ."
-            ));
-        }
-        for (left, right, anchor, answer, early) in [
-            ("ex:n", "ex:n", "ex:E", true, true),
-            ("1", "1.0", "ex:E", true, false),
-            ("ex:n", "ex:n", "ex:Other", false, false),
-            ("ex:n", "ex:m", "ex:E", false, false),
-            (
-                r#""NaN"^^xsd:double"#,
-                r#""NaN"^^xsd:double"#,
-                "ex:E",
-                false,
-                false,
-            ),
+        let nan = r#""NaN"^^xsd:double"#;
+        for (left, right, anchor, subjects, hit, answer, early) in [
+            ("ex:n", "ex:n", "ex:E", 8192, 0, true, false),
+            ("ex:n", "ex:n", "ex:E", 8193, 0, true, true),
+            ("ex:n", "ex:n", "ex:E", 8193, 129, true, false),
+            ("1", "1.0", "ex:E", 8193, 0, true, false),
+            ("ex:n", "ex:n", "ex:Other", 8193, 0, false, false),
+            ("ex:n", "ex:m", "ex:E", 8193, 0, false, false),
+            (nan, nan, "ex:E", 8193, 0, false, false),
         ] {
-            let g = Graph::load_str(
-                &format!(
-                    "{PFX} ex:d a ex:D ; ex:link ex:s . ex:e a {anchor} ; ex:other ex:t .
-                     ex:s ex:value {left} . ex:t ex:value {right} . {padding}"
-                ),
-                "turtle",
-            )
-            .unwrap();
+            // Serial TriG orders the subjects by first appearance. Only d{hit}
+            // has a link among the D subjects, even after the probe runs out.
+            let mut data = PFX.to_owned();
+            for i in 0..subjects {
+                data.push_str(&format!(
+                    " ex:d{i} a ex:D . ex:e{i} a ex:E .
+                      ex:x{i} ex:value {i} ; ex:link ex:y{i} ; ex:other ex:y{i} ."
+                ));
+            }
+            data.push_str(&format!(
+                " ex:d{hit} ex:link ex:s . ex:e a {anchor} ; ex:other ex:t .
+                  ex:s ex:value {left} . ex:t ex:value {right} ."
+            ));
+            let g = Graph::load_str(&data, "trig").unwrap();
             for cmp in ["?a = ?b", "?b = ?a"] {
                 let q = format!(
                     "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
@@ -2107,8 +2104,53 @@ mod tests {
                 assert_eq!(!bag(&g, &full).is_empty(), answer);
                 let (actual, scans) = with_scans(|| crate::ask(&g, &q).unwrap());
                 assert_eq!(actual, answer, "{left} {right} {anchor}");
-                assert_eq!(scans.is_empty(), early, "{left} {right} {anchor}");
+                assert_eq!(
+                    scans.is_empty(),
+                    early,
+                    "{left} {right} {anchor} {subjects} {hit}"
+                );
             }
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    #[test]
+    fn indexed_ask_bounds_work_across_union_arms() {
+        let q = format!(
+            "{PFX} ASK {{ ?s a ex:T ; ex:id 0 .
+             {{ ?d ex:p ?s, ?a . ?a ex:name ?n FILTER(?a != ?s) }} UNION
+             {{ ?e ex:q ?s, ?b . ?b ex:name ?m FILTER(?b != ?s) }} }}"
+        );
+        // Serial TriG puts the only named sibling after a known number
+        // of misses. With no hit in the first arm, the second has one immediately.
+        for (names, siblings, hit, early) in [
+            (8192, 8193, Some(0), false),
+            (8193, 8192, Some(0), false),
+            (8193, 8193, Some(0), true),
+            (8193, 8193, Some(129), false),
+            (8193, 8193, None, false),
+        ] {
+            let mut data =
+                format!("{PFX} ex:s a ex:T ; ex:id 0 . ex:d ex:p ex:s . ex:e ex:q ex:s .");
+            for i in 0..siblings - 1 {
+                data.push_str(&format!(" ex:d ex:p ex:x{i} . ex:f{i} ex:q ex:z ."));
+            }
+            match hit {
+                Some(i) => data.push_str(&format!(" ex:x{i} ex:name 0 .")),
+                None => data.push_str(" ex:e ex:q ex:hit . ex:hit ex:name 0 ."),
+            }
+            for i in 1..names {
+                data.push_str(&format!(" ex:v{i} ex:name {i} ."));
+            }
+            let g = Graph::load_str(&data, "trig").unwrap();
+            let (answer, scans) = with_scans(|| crate::ask(&g, &q).unwrap());
+            assert!(answer);
+            assert_eq!(general_bag(&g, &q).len(), 1);
+            assert_eq!(
+                scans.iter().all(|p| p[2].is_some()),
+                early,
+                "{names} {siblings} {hit:?}"
+            );
         }
     }
 
@@ -2119,7 +2161,7 @@ mod tests {
             "{PFX} ex:a a ex:Person ; ex:id 1 ; ex:name 1 . ex:b ex:name ex:d .
              ex:d ex:p ex:a, ex:b, ex:c . ex:e ex:q ex:a, ex:c ."
         );
-        for i in 0..1100 {
+        for i in 0..8193 {
             data.push_str(&format!(
                 " ex:x{i} ex:p ex:y{i} ; ex:q ex:y{i} ; ex:name {i} ."
             ));

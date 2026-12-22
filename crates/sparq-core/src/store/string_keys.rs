@@ -85,22 +85,27 @@ impl Graph {
         let prefix = &first[..shared];
         let mut keys = vec![0; rows.len()];
         const BLOCK: usize = 1024;
+        // Stop on either kind of failure. Keep callback errors separate so
+        // a mixed block on another worker cannot mask a concurrent error.
+        let error = Mutex::new(None);
         let valid = keys
             .par_chunks_mut(BLOCK)
             .zip(rows.par_chunks(BLOCK))
-            .map(|(chunk, rows)| {
-                check()?;
+            .all(|(chunk, rows)| {
+                if let Err(e) = check() {
+                    *error.lock().unwrap() = Some(e);
+                    return false;
+                }
                 for (key, row) in chunk.iter_mut().zip(rows) {
                     let Some(bytes) = value(row) else {
-                        return Ok(false);
+                        return false;
                     };
                     *key = abbreviate(bytes, prefix);
                 }
-                Ok(true)
-            })
-            .try_reduce(|| true, |a, b| Ok(a && b))?;
+                true
+            });
         if !valid {
-            return Ok(None);
+            return error.into_inner().unwrap().map_or(Ok(None), Err);
         }
         let keys = Arc::from(keys);
         let mut columns = columns.lock().unwrap();
@@ -131,6 +136,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mixed_column_stops_in_the_first_block() {
+        let mut data = String::from(r#"<urn:s> <urn:p> "first", "mixed"@en"#);
+        for i in 0..4096 {
+            data.push_str(&format!(r#", "{i}""#));
+        }
+        // Serial TriG preserves the order of the object IDs in POS.
+        let g = Graph::load_str(&(data + " ."), "trig").unwrap();
+        let p = g
+            .dict()
+            .lookup(&Term::NamedNode(NamedNode::new("urn:p").unwrap()));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let calls = AtomicUsize::new(0);
+            let keys = g.plain_string_object_keys(p, || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, ()>(())
+            });
+            assert_eq!(keys, Ok(None));
+            // One initial poll and one for the block containing the mixed term.
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        });
     }
 
     #[test]
