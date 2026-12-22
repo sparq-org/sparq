@@ -90,18 +90,7 @@ fn select_bindings(
     local: &mut LocalVocab,
     pattern: &GraphPattern,
 ) -> Result<Bindings, String> {
-    #[cfg(feature = "algebra-rewrite")]
-    if let GraphPattern::Project { inner, variables } = pattern {
-        if let Some(b) = predicate_bind_filter(graph, inner)? {
-            #[cfg(test)]
-            IRI_FILTER_USED.set(true);
-            return Ok(project_bindings(b, variables));
-        }
-    }
-    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
-    if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
-        return Ok(b);
-    }
+    // A flat BGP cannot have a predicate FILTER or a seeded UNION.
     #[cfg(feature = "dp-planner")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
@@ -123,6 +112,18 @@ fn select_bindings(
                 return Ok(project_bindings(b, variables));
             }
         }
+    }
+    #[cfg(feature = "algebra-rewrite")]
+    if let GraphPattern::Project { inner, variables } = pattern {
+        if let Some(b) = predicate_bind_filter(graph, inner)? {
+            #[cfg(test)]
+            IRI_FILTER_USED.set(true);
+            return Ok(project_bindings(b, variables));
+        }
+    }
+    #[cfg(all(feature = "value-join", feature = "dp-planner"))]
+    if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
+        return Ok(b);
     }
     eval_query_root(graph, local, pattern)
 }
@@ -216,35 +217,54 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     }
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
     let store = graph.store();
-    if !store.is_compressed() && prepared[seed].est >= CAPPED_SEED_BLOCK {
-        // Both ranges are ordered by subject. When the predicate is rare,
-        // seek into the unique anchor subjects instead of building a row
-        // and issuing a bind probe for every one of them.
-        use sparq_core::store::Perm;
-        if let Some(matches) = store.scan_perm(&[None, Some(id), None], Perm::Pso) {
-            if prepared[seed].prefer_bind(matches.rows.len()) {
-                let subjects = store.scan(&prepared[seed].id_pat);
-                let mut rest = subjects.rows.as_ref();
-                let mut rows = Vec::new();
-                for (n, &[p, s, o]) in matches.rows.iter().enumerate() {
-                    if n.is_multiple_of(1024) {
-                        budget::check(0)?;
-                    }
-                    // Two bound slots leave the subject last in either index.
-                    rest = &rest[bind_seek(rest, 2, s)..];
-                    let Some(first) = rest.first() else { break };
-                    if first[2] == s {
-                        rows.push(smallvec::smallvec![s, p, o]);
-                    }
-                }
-                let vars = collect_vars(std::slice::from_ref(lookup));
-                return Ok(Some(Bindings::unsorted(vars, rows)));
-            }
+    // The grouped bind join opens its own predicate range. Decline common
+    // predicates from the stored count before touching that index. Check
+    // the actual range below too, since statistics are only a planning hint.
+    if !store.is_compressed()
+        && prepared[seed].est >= CAPPED_SEED_BLOCK
+        && store
+            .pred_stat(id)
+            .is_none_or(|stat| prepared[seed].prefer_bind(stat.count))
+    {
+        if let Some(rows) = seek_predicate(graph, id, &prepared[seed])? {
+            let vars = collect_vars(std::slice::from_ref(lookup));
+            return Ok(Some(Bindings::unsorted(vars, rows)));
         }
     }
     let mut filters = [None; 2];
     filters[i] = Some((1, ScanCmp::Predicate(id)));
     eval_bgp_binary(graph, patterns, &filters).map(Some)
+}
+
+/// Seek the rare predicate's subjects in the unique anchor range. Both
+/// scans are subject-ordered. Keep their buffers off the ordinary SELECT path.
+#[cfg(feature = "algebra-rewrite")]
+#[inline(never)]
+fn seek_predicate(graph: &Graph, id: Id, anchor: &Prepared) -> Result<Option<Vec<Row>>, String> {
+    use sparq_core::store::Perm;
+    let Some(matches) = graph.store().scan_perm(&[None, Some(id), None], Perm::Pso) else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    bind_join_run_grouping::observe_scan(matches.perm);
+    if !anchor.prefer_bind(matches.rows.len()) {
+        return Ok(None);
+    }
+    let subjects = graph.store().scan(&anchor.id_pat);
+    let mut rest = subjects.rows.as_ref();
+    let mut rows = Vec::new();
+    for (n, &[p, s, o]) in matches.rows.iter().enumerate() {
+        if n.is_multiple_of(1024) {
+            budget::check(0)?;
+        }
+        // Two bound slots leave the subject last in either index.
+        rest = &rest[bind_seek(rest, 2, s)..];
+        let Some(first) = rest.first() else { break };
+        if first[2] == s {
+            rows.push(smallvec::smallvec![s, p, o]);
+        }
+    }
+    Ok(Some(rows))
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1303,6 +1323,30 @@ fn missing_filter_anchors_prepare_the_bgp_once() {
     }
 }
 
+#[cfg(all(test, feature = "dp-planner", feature = "value-join"))]
+#[test]
+fn flat_projection_skips_filtered_root_checks() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a :p :b . :b :q :c . :c :r :d, :e .",
+        "turtle",
+    )
+    .unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?x . ?x :q ?y . ?y :r ?z }";
+    let limited = crate::QueryBudget {
+        max_rows: Some(100),
+        ..Default::default()
+    };
+    let expected = crate::query_with_budget(&g, q, &limited).unwrap();
+    filter_probe::ROOT_CHECKED.take();
+    bind_join_run_grouping::DP_PLAN.take();
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let actual = crate::query_with_budget(&g, q, &live).unwrap();
+    assert!(bind_join_run_grouping::DP_PLAN.take().is_some());
+    assert_eq!(actual.len(), 2);
+    assert_eq!(actual.rows, expected.rows);
+    assert!(!filter_probe::ROOT_CHECKED.take());
+}
+
 #[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
 #[test]
 fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
@@ -1311,6 +1355,11 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
         data.push_str(&format!(" :s{i} a :T ; :common 0,1,2,3,4,5,6,7 ."));
     }
     data.push_str(" :s1 :rare 1, 2 . :s1099 :rare 3 . :other :rare 4 .");
+    // One subject, with triple counts on either side of the bind crossover.
+    for i in 0..137 {
+        data.push_str(&format!(" :s2 :below {i} ; :above {i} ."));
+    }
+    data.push_str(" :s2 :above 137 .");
     let g = Graph::load_str(&data, "turtle").unwrap();
     let general = crate::QueryBudget {
         strict_numeric_capacity: true,
@@ -1320,6 +1369,8 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
         ("?p = :rare", 3, true),
         ("sameTerm(:rare, ?p)", 3, true),
         ("?p = :common", 8800, false),
+        ("?p = :below", 137, true),
+        ("?p = :above", 138, false),
         ("?p = :outside", 0, true),
     ] {
         for projection in ["?s", "?v ?s ?p"] {
@@ -1331,11 +1382,10 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
             bind_join_run_grouping::take_observed();
             let actual = crate::query_prepared(&g, &prepared).unwrap();
             let probes = bind_join_run_grouping::take_observed().1;
-            assert_eq!(
-                probes == 0,
-                sparse && g.store().has_perm(sparq_core::store::Perm::Pso),
-                "{q}"
-            );
+            // A sparse probe opens just PSO. The grouped join opens the
+            // first subject and its batch, without a speculative PSO scan.
+            let indexed = sparse && g.store().has_perm(sparq_core::store::Perm::Pso);
+            assert_eq!(probes, if indexed { 1 } else { 2 }, "{q}");
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.len(), n);
             assert_eq!(actual.rows, expected.rows, "{q}");
