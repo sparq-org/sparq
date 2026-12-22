@@ -354,7 +354,14 @@ pub(super) fn bgp_is_cyclic(patterns: &[TriplePattern]) -> bool {
     !edges.is_empty()
 }
 
+#[cfg(all(test, feature = "parallel", not(target_arch = "wasm32")))]
+thread_local! {
+    pub(super) static PATTERN_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn prepare_pattern(graph: &Graph, tp: &TriplePattern) -> Result<(IdPattern, [Option<Variable>; 3], bool), String> {
+    #[cfg(all(test, feature = "parallel", not(target_arch = "wasm32")))]
+    PATTERN_PREPARATIONS.set(PATTERN_PREPARATIONS.get() + 1);
     let mut id_pat: IdPattern = [None, None, None];
     let mut pos_vars: [Option<Variable>; 3] = [None, None, None];
     let mut unsat = false;
@@ -799,7 +806,7 @@ pub(super) fn hash_join_with_parallelism(
 
 /// Skip a gap between successive bind keys. Exponential search keeps adjacent
 /// probes cheap and avoids walking the intervening rows of a sparse index.
-fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
+pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
     let mut start = 0;
     let mut step = 1;
     while start + step <= rows.len() && rows[start + step - 1][col] < key {

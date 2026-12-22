@@ -801,6 +801,51 @@ fn string_heap_checks_mixed_union_samples_and_unsampled_keys() {
     }
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn string_slice_prepares_its_input_once() {
+    let mut dict = dict::Dict::new();
+    let [early, late, mixed] = ["urn:early", "urn:late", "urn:mixed"].map(|p| dict.intern_iri(p));
+    let long = dict.intern_lit(&"z".repeat(300), xsd::STRING.as_str(), None);
+    let longer = dict.intern_lit(&"z".repeat(301), xsd::STRING.as_str(), None);
+    let number = dict.intern_lit("1", xsd::INTEGER.as_str(), None);
+    let mut triples = Vec::new();
+    for i in 0..60_000 {
+        let s = dict.intern_blank(&format!("s{i}"));
+        let label = dict.intern_lit(&format!("item{i:05}"), xsd::STRING.as_str(), None);
+        // Subject order makes each successive label a better DESC candidate.
+        triples.push([s, early, if i == 1 { long } else { label }]);
+        triples.push([s, late, if i == 55_000 { long } else { label }]);
+        let value = match i {
+            0..7_500 => [long, longer][i % 2],
+            59_999 => label,
+            _ => number,
+        };
+        triples.push([s, mixed, value]);
+    }
+    let graph = Graph::from_parts(dict, triples);
+    // An interruptible query skips the integer-only index probe.
+    let budget = crate::QueryBudget::cancelled_by(Default::default());
+    let preparations = [("late", 4), ("early", 4), ("mixed", 1)].map(|(pred, workers)| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let q = format!("SELECT ?v WHERE {{ ?s <urn:{pred}> ?v }} ORDER BY DESC(?v)");
+            let full = crate::query_with_budget(&graph, &q, &budget).unwrap();
+            PATTERN_PREPARATIONS.take();
+            STRING_HEAP_USED.take();
+            let actual =
+                crate::query_with_budget(&graph, &format!("{q} LIMIT 100"), &budget).unwrap();
+            assert_eq!(actual.rows, full.rows[..100], "{q}");
+            assert_eq!(STRING_HEAP_USED.take(), pred != "mixed", "{q}");
+            PATTERN_PREPARATIONS.take()
+        })
+    });
+    assert_eq!(preparations, [1, 1, 1], "late, early, mixed");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn string_heap_matches_stable_slices_and_declines_mixed_columns() {
