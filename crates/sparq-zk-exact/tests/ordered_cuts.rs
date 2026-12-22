@@ -868,3 +868,119 @@ fn auxiliary_examples_obey_each_signed_capacity() {
         }
     }
 }
+
+#[test]
+fn required_credential_facts_cannot_be_assumed_absent() {
+    for predicate in [
+        "https://www.w3.org/2018/credentials#issuer",
+        "https://www.w3.org/2018/credentials#credentialSubject",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+    ] {
+        for cut in ["LIMIT 1", "OFFSET 1"] {
+            let request =
+                |test: &str| format!("SELECT ?s {{ ?s :p ?x FILTER({test}) }} ORDER BY ?x {cut}");
+            let absent = format!("NOT EXISTS {{ ?d <{predicate}> ?i }}");
+            check_cut(&request(&format!("?x=1 || {absent}")), FIXED);
+            check_cut(&request(&format!("EXISTS {{ ?d <{predicate}> ?i }}")), None);
+            // The predicate is required, but its exact subject is unknown.
+            for op in ["EXISTS", "NOT EXISTS"] {
+                check_cut(
+                    &request(&format!("?x=1 || {op} {{ ?s <{predicate}> ?i }}")),
+                    FIXED,
+                );
+            }
+            check_cut(&request(&format!("BOUND(?s) || {absent}")), None);
+            check_cut(
+                &request(&format!(
+                    "(BOUND(?s) || {absent}) && NOT EXISTS {{ ?s <urn:other> ?v }}"
+                )),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn positive_conjuncts_share_a_page_without_the_excluded_object() {
+    for source in ["?s :p ?x", "VALUES ?s { <urn:a> <urn:b> }"] {
+        for cut in ["LIMIT 1", "OFFSET 1"] {
+            let a = "EXISTS { ?s :category 1 }";
+            let b = "EXISTS { ?s :q 2 }";
+            let c = "NOT EXISTS { ?s :category 3 }";
+            for parts in [
+                [a, b, c],
+                [a, c, b],
+                [c, b, a],
+                [b, c, a],
+                [b, a, c],
+                [c, a, b],
+            ] {
+                let test = parts.join(" && ");
+                let query = format!("SELECT ?s {{ {source} FILTER({test}) }} ORDER BY ?s {cut}");
+                check_cut(&query, None);
+                let impossible = query.replace("category 3", "category 1");
+                let q = format!("{PREFIX}{impossible}");
+                let report = Plan::explain(&q, 1, 64, NUMERIC_SCHEMA);
+                assert!(
+                    matches!(
+                        report.first_failure.as_deref(),
+                        FIXED | Some("private slice ORDER BY example budget exceeded")
+                    ),
+                    "{q}"
+                );
+                assert!(Plan::with_schema(&q, 1, 64, NUMERIC_SCHEMA).is_err(), "{q}");
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_example_groups_include_every_predicate() {
+    use sparq_merkle_suite::columns::{directory::GROUP, INDEXED_SCHEMA, WIDE_SCHEMA};
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for last in ["category", "q"] {
+            for size in [GROUP, GROUP + 1] {
+                let terms = (1..=size)
+                    .map(|n| {
+                        let p = if n == size { last } else { "category" };
+                        format!("EXISTS {{ <urn:b> :{p} {n} }}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                let q = format!("{PREFIX}SELECT ?s {{ VALUES ?s {{ <urn:a> <urn:b> }} FILTER(?s=<urn:a> || ({terms})) }} ORDER BY ?s {cut}");
+                for schema in [WIDE_SCHEMA, INDEXED_SCHEMA] {
+                    let expected = if schema == INDEXED_SCHEMA && size > GROUP {
+                        FIXED
+                    } else {
+                        None
+                    };
+                    let report = Plan::explain(&q, 1, 64, schema);
+                    assert_eq!(report.first_failure.as_deref(), expected, "{q}");
+                    assert_eq!(
+                        Plan::with_schema(&q, 1, 64, schema).is_ok(),
+                        expected.is_none(),
+                        "{q}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inactive_lookups_leave_room_for_source_restrictions() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for p in ["<urn:other>", ":category"] {
+            let guard = format!("(BOUND(?s) || EXISTS {{ <urn:u> {p} <urn:v> }})");
+            let restriction = "?s IN (<urn:c>, <urn:d>)";
+            for test in [
+                format!("{guard} && {restriction}"),
+                format!("{restriction} && {guard}"),
+            ] {
+                let q = format!("SELECT ?s {{ ?s :p ?x FILTER({test}) }} ORDER BY ?s {cut}");
+                check_cut(&q, None);
+                check_cut(&q.replace("urn:d", "urn:c"), FIXED);
+            }
+        }
+    }
+}

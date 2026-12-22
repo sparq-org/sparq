@@ -1814,20 +1814,27 @@ fn ordered_filters_use_the_issued_predicates_after_planning() {
         + &triple("b", "payments:category", 1);
     let pair =
         numeric_facts(&(source.clone() + &categories + &triple("b", "payments:category", 2)));
-    let one = numeric_facts(&(source + &categories + &triple("b", "other", 1)));
+    let excluded = numeric_facts(
+        &(source.clone()
+            + &categories
+            + &triple("b", "payments:category", 2)
+            + &triple("b", "other", 1)),
+    );
+    let missing = numeric_facts(&(source + &categories));
     let subjects = ["urn:a", "urn:b"].map(|s| Some(Term::from(oxrdf::NamedNode::new(s).unwrap())));
-    for (condition, key) in [
-        ("FILTER NOT EXISTS { ?s <urn:other> ?v }", "?x"),
+    for (condition, key, one) in [
+        ("FILTER NOT EXISTS { ?s <urn:other> ?v }", "?x", &excluded),
         (
             "FILTER(EXISTS { ?s :category 1 } && EXISTS { ?s :category 2 })",
             "?s",
+            &missing,
         ),
     ] {
         for (cut, i) in [("LIMIT 1", 0), ("OFFSET 1", 1)] {
             let q = format!("SELECT ?s {{ ?s :p ?x {condition} }} ORDER BY {key} {cut}");
             let request = numeric_request(&q, 1);
             let left = checked_ordered_rows(&request, &pair, &subjects[i..=i]);
-            let right = checked_ordered_rows(&request, &one, &subjects[i..1]);
+            let right = checked_ordered_rows(&request, one, &subjects[i..1]);
             assert_eq!(
                 left.statement.release.words == right.statement.release.words,
                 i == 0
@@ -1839,6 +1846,95 @@ fn ordered_filters_use_the_issued_predicates_after_planning() {
                     repack(&right, extra)
                 ));
             }
+        }
+    }
+}
+
+#[test]
+fn ordered_lookups_retain_two_rows_in_both_directions() {
+    let mut facts = String::new();
+    for s in ["a", "b", "c"] {
+        for n in [1, 2] {
+            facts.push_str(&format!(
+                "<urn:{s}> <urn:payments:category> {} .\n",
+                oxrdf::Literal::from(n)
+            ));
+        }
+    }
+    let full = numeric_facts(&facts);
+    let values = "VALUES (?s ?x) { (<urn:a> 2) (<urn:b> 1) (<urn:c> 3) }";
+    let [a, b, c] =
+        ["urn:a", "urn:b", "urn:c"].map(|s| Some(Term::from(oxrdf::NamedNode::new(s).unwrap())));
+    for (key, expected) in [("?x", [b, a.clone()]), ("DESC(?x)", [c, a])] {
+        for condition in [
+            "FILTER(EXISTS { ?s :category 1 } && EXISTS { ?s :category 2 })",
+            "FILTER NOT EXISTS { ?s <urn:other> ?v }",
+        ] {
+            let q = format!("SELECT ?s {{ {values} {condition} }} ORDER BY {key} LIMIT 2");
+            let r = numeric_request(&q, 1);
+            let p = checked_ordered_rows(&r, &full, &expected);
+            let mut changed = p.statement.release.select.clone().unwrap();
+            changed.rows.swap(0, 1);
+            assert!(!valid(&local(r.shape().unwrap()), repack(&p, changed)));
+        }
+    }
+}
+
+#[test]
+fn mixed_lookups_and_inactive_constants_match_issued_answers() {
+    let mut facts = String::new();
+    for (s, x) in [("c", 1), ("d", 2)] {
+        for (predicate, n) in [("p", x), ("category", 1), ("q", 2)] {
+            facts.push_str(&format!(
+                "<urn:{s}> <urn:payments:{predicate}> {} .\n",
+                oxrdf::Literal::from(n)
+            ));
+        }
+    }
+    let doc = numeric_facts(&facts);
+    let excluded = numeric_facts(
+        &(facts
+            + &format!(
+                "<urn:d> <urn:payments:category> {} .\n",
+                oxrdf::Literal::from(3)
+            )),
+    );
+    let subjects = ["urn:c", "urn:d"].map(|s| Some(Term::from(oxrdf::NamedNode::new(s).unwrap())));
+    let mixed =
+        "FILTER(EXISTS { ?s :category 1 } && EXISTS { ?s :q 2 } && NOT EXISTS { ?s :category 3 })";
+    let guard = "(BOUND(?s) || EXISTS { <urn:u> <urn:other> <urn:v> })";
+    let direct = "?s IN (<urn:c>, <urn:d>)";
+    for (cut, i) in [("LIMIT 1", 0), ("OFFSET 1", 1)] {
+        for source in ["?s :p ?x", "VALUES ?s { <urn:c> <urn:d> }"] {
+            let q = format!("SELECT ?s {{ {source} {mixed} }} ORDER BY ?s {cut}");
+            let r = numeric_request(&q, 1);
+            checked_ordered_rows(&r, &doc, &subjects[i..=i]);
+            checked_ordered_rows(&r, &excluded, &subjects[i..1]);
+        }
+        for test in [
+            format!("{guard} && {direct}"),
+            format!("{direct} && {guard}"),
+        ] {
+            let q = format!("SELECT ?s {{ ?s :p ?x FILTER({test}) }} ORDER BY ?s {cut}");
+            checked_ordered_rows(&numeric_request(&q, 1), &doc, &subjects[i..=i]);
+        }
+    }
+    for p in [
+        "https://www.w3.org/2018/credentials#issuer",
+        "https://www.w3.org/2018/credentials#credentialSubject",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+    ] {
+        let q = format!(
+            "SELECT ?s {{ ?s :p ?x FILTER(?x=1 || NOT EXISTS {{ ?d <{p}> ?i }}) }} ORDER BY ?x"
+        );
+        let r = numeric_request(&q, 1);
+        let reference_rows = sparq_engine::query(&reference(&[&doc]), &r.query)
+            .unwrap()
+            .rows;
+        assert_eq!(reference_rows, [vec![subjects[0].clone()]]);
+        for cut in ["LIMIT 1", "OFFSET 1"] {
+            let r = numeric_request(&format!("{q} {cut}"), 1);
+            consumers::refuse(&r, "private slice ORDER BY key variation not established");
         }
     }
 }

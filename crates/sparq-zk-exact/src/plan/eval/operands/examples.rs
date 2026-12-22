@@ -114,19 +114,14 @@ fn term(
         .map(|v| v.term.clone())
 }
 
-// Only the filter has access to this view. Build it from scratch after
-// each change to the listed pages so both candidates see the same set.
-pub(super) fn refresh_union(db: &mut Database) {
-    if db.pages.contains_key(&0) {
-        let all = db
-            .pages
-            .range(1..)
-            .flat_map(|(_, rows)| rows)
-            .cloned()
-            .collect();
-        db.pages.insert(0, all);
-    }
-}
+// The issuer requires both types, an issuer and a credential subject.
+// Their root can be distinct from every subject on the listed pages.
+pub(super) const REQUIRED: [&str; 4] = [
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+    "https://www.w3.org/2018/credentials#issuer",
+    "https://www.w3.org/2018/credentials#credentialSubject",
+];
 
 pub(super) fn propose(
     db: &mut Database,
@@ -156,71 +151,132 @@ pub(super) fn propose(
     if !page.valid(&subject.cell, &object.cell) {
         return None;
     }
-    // Each distinct pattern proposes at most one triple per candidate.
-    // The whole credential and each predicate have separate signed limits.
-    // The derived page zero must not count towards either limit.
-    let used: usize = db.pages.range(1..).map(|(_, rows)| rows.len()).sum();
-    if used >= page_capacity(0, profile) {
+    let sid = subject.cell.id.value().ok()?;
+    let oid = object.cell.id.value().ok()?;
+    let rows = db.pages.get(index)?;
+    if rows
+        .iter()
+        .any(|t| t.cells[0].id.value() == Ok(sid) && t.cells[2].id.value() == Ok(oid))
+    {
+        return Some(());
+    }
+    // The source and all auxiliary pages share one document. An indexed
+    // subject group also spans predicates. Never charge duplicate triples.
+    let listed = || db.pages.range(1..).map(|(_, rows)| rows);
+    if rows.len() >= page_capacity(*index, profile)
+        || REQUIRED.len() + listed().map(Vec::len).sum::<usize>() >= page_capacity(0, profile)
+        || (profile == sparq_merkle_suite::columns::INDEXED_SCHEMA
+            && listed()
+                .flatten()
+                .filter(|t| t.cells[0].id.value() == Ok(sid))
+                .count()
+                >= sparq_merkle_suite::columns::directory::GROUP)
+    {
         return None;
     }
-    let rows = db.pages.get_mut(index)?;
-    if rows.len() < page_capacity(*index, profile)
-        && !rows.iter().any(|t| {
-            t.cells[0].id.value() == subject.cell.id.value()
-                && t.cells[2].id.value() == object.cell.id.value()
-        })
-    {
-        rows.push(page.triple((&subject, &object)));
-    }
+    db.pages
+        .get_mut(index)?
+        .push(page.triple((&subject, &object)));
     Some(())
 }
 
-#[test]
-fn union_tracks_the_current_pages_and_respects_the_document_limit() {
-    use sparq_merkle_suite::columns::SCHEMA;
-    let mut db = Database::default();
-    let mut params = Vec::new();
-    let mut add = |db: &mut Database, page: usize, n: usize| {
-        let offset = params.len();
-        let terms = [
-            Term::from(NamedNode::new(format!("urn:example:{n}")).unwrap()),
-            Term::from(NamedNode::new(PAGES[page].0).unwrap()),
-            Term::from(Literal::from(1)),
-        ];
-        db.params.extend(terms.iter().map(|t| cell(t).unwrap()));
-        params.extend(terms);
-        let scan = (page, [0, 1, 2].map(|i| Atom::Param(offset + i)));
-        db.pages.entry(page).or_default();
-        propose(db, SCHEMA, &params, &[], &Row::unit(), &scan);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparq_merkle_suite::{
+        columns::{self, directory::GROUP, INDEXED_SCHEMA, SCHEMA, WIDE_SCHEMA},
+        poseidon::keypair_from_seed,
     };
-    add(&mut db, 6, 1);
-    add(&mut db, 6, 1);
-    assert_eq!(db.pages[&6].len(), 1);
-    refresh_union(&mut db);
-    assert!(!db.pages.contains_key(&0));
-    db.pages.insert(0, vec![]);
-    for page in [2, 3, 4, 6, 7, 8, 9] {
-        for i in 0..page_capacity(page, SCHEMA) {
-            add(&mut db, page, i);
-            refresh_union(&mut db);
+
+    fn add(db: &mut Database, profile: u64, page: usize, s: usize, n: i32) -> bool {
+        let params = [
+            Term::from(NamedNode::new(format!("urn:example:{s}")).unwrap()),
+            Term::from(NamedNode::new(PAGES[page].0).unwrap()),
+            Term::from(Literal::from(n)),
+        ];
+        db.params = params.iter().map(|t| cell(t).unwrap()).collect();
+        let scan = (page, [0, 1, 2].map(Atom::Param));
+        db.pages.entry(page).or_default();
+        propose(db, profile, &params, &[], &Row::unit(), &scan).is_some()
+    }
+
+    fn credential() -> String {
+        format!(
+            "<urn:vc> <{}> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+                 <urn:vc> <{}> <{}> .\n\
+                 <urn:vc> <{}> <urn:authority> .\n\
+                 <urn:vc> <{}> <urn:driver> .\n",
+            REQUIRED[0],
+            REQUIRED[1],
+            columns::LICENCE,
+            REQUIRED[2],
+            REQUIRED[3]
+        )
+    }
+
+    fn fact(page: usize, s: usize, n: i32) -> String {
+        format!(
+            "<urn:example:{s}> <{}> {} .\n",
+            PAGES[page].0,
+            Literal::from(n)
+        )
+    }
+
+    fn issues(profile: u64, document: &str) -> bool {
+        columns::issue_for(
+            profile,
+            document,
+            "urn:key",
+            &keypair_from_seed(&[1; 32]),
+            [1; 32],
+            Default::default(),
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn listed_rows_leave_room_for_the_required_facts() {
+        let mut db = Database::default();
+        let mut doc = credential();
+        for page in [2, 3, 4, 6, 7, 8, 9] {
+            for s in 0..page_capacity(page, SCHEMA) {
+                if doc.lines().count() == columns::CAPACITY {
+                    break;
+                }
+                assert!(add(&mut db, SCHEMA, page, s, 1));
+                doc.push_str(&fact(page, s, 1));
+            }
+        }
+        assert_eq!(doc.lines().count(), columns::CAPACITY);
+        assert!(issues(SCHEMA, &doc));
+        assert!(add(&mut db, SCHEMA, 6, 1, 1));
+        assert!(!add(&mut db, SCHEMA, 10, 0, 1));
+        doc.push_str(&fact(10, 0, 1));
+        assert!(!issues(SCHEMA, &doc));
+        db.pages.get_mut(&6).unwrap().clear();
+        assert!(add(&mut db, SCHEMA, 10, 0, 1));
+    }
+
+    #[test]
+    fn indexed_subjects_include_source_and_auxiliary_triples() {
+        for last in [4, 7] {
+            let mut db = Database::default();
+            let mut doc = credential();
+            assert!(add(&mut db, INDEXED_SCHEMA, 6, 0, 1));
+            doc.push_str(&fact(6, 0, 1));
+            for n in 1..GROUP as i32 {
+                assert!(add(&mut db, INDEXED_SCHEMA, 4, 0, n));
+                doc.push_str(&fact(4, 0, n));
+            }
+            assert!(issues(INDEXED_SCHEMA, &doc));
+            assert!(add(&mut db, INDEXED_SCHEMA, 4, 0, 1));
+            assert_eq!(db.pages[&4].len(), GROUP - 1);
+            assert!(!add(&mut db, INDEXED_SCHEMA, last, 0, 99));
+            assert!(add(&mut db, INDEXED_SCHEMA, last, 1, 99));
+            doc.push_str(&fact(last, 0, 99));
+            assert!(!issues(INDEXED_SCHEMA, &doc));
+            assert!(issues(WIDE_SCHEMA, &doc));
+            assert!(add(&mut db, WIDE_SCHEMA, last, 0, 99));
         }
     }
-    assert_eq!(db.pages[&0].len(), page_capacity(0, SCHEMA));
-    add(&mut db, 10, 0);
-    assert!(db.pages[&10].is_empty());
-    db.pages.get_mut(&6).unwrap().clear();
-    add(&mut db, 10, 0);
-    refresh_union(&mut db);
-    assert_eq!(
-        db.pages[&0].len(),
-        page_capacity(0, SCHEMA) - page_capacity(6, SCHEMA) + 1
-    );
-    let count = |page: usize| {
-        db.pages[&0]
-            .iter()
-            .filter(|t| t.cells[1].id.value().unwrap() == iri(PAGES[page].0).id.value().unwrap())
-            .count()
-    };
-    assert_eq!(count(6), 0);
-    assert_eq!(count(10), 1);
 }

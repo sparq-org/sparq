@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 struct Inputs {
     vars: Scope,
     params: BTreeSet<usize>,
+    lookup_params: BTreeSet<usize>,
+    pages: BTreeSet<usize>,
     scans: Vec<(usize, [Atom; 3])>,
 }
 
@@ -27,23 +29,33 @@ impl Inputs {
         }
     }
 
-    fn test(&mut self, t: &Test) {
+    // Only a necessary negative conjunct rules out seeding its pattern.
+    // In alternatives and computed expressions try the ordinary proposals.
+    fn test(&mut self, t: &Test, required: Option<bool>) {
         match t {
             Test::Exists(n) => {
                 if let Some((page, atoms)) = lookup(n) {
-                    for a in atoms {
-                        self.atom(a);
+                    self.pages.insert(page);
+                    for atom in atoms {
+                        if let Atom::Param(i) = atom {
+                            self.lookup_params.insert(*i);
+                        } else {
+                            self.atom(atom);
+                        }
                     }
                     if let Op::Filter(t, _) = &n.op {
-                        self.test(t);
+                        self.test(t, None);
                     }
-                    self.scans.push((page, atoms.clone()));
+                    if page != 0 && required != Some(false) {
+                        self.scans.push((page, atoms.clone()));
+                    }
                 }
             }
-            Test::Not(a) => self.test(a),
+            Test::Not(a) => self.test(a, required.map(|v| !v)),
             Test::And(a, b) | Test::Or(a, b) => {
-                self.test(a);
-                self.test(b);
+                let needed = required.filter(|v| *v == matches!(t, Test::And(..)));
+                self.test(a, needed);
+                self.test(b, needed);
             }
             Test::Compare(_, a, b) => {
                 self.expr(a);
@@ -70,9 +82,9 @@ impl Inputs {
                 self.expr(a);
                 self.expr(b);
             }
-            Expr::Truth(t) => self.test(t),
+            Expr::Truth(t) => self.test(t, None),
             Expr::If(t, a, b) => {
-                self.test(t);
+                self.test(t, None);
                 self.expr(a);
                 self.expr(b);
             }
@@ -220,7 +232,7 @@ impl<'a> Key<'a> {
                     filters.push(node);
                 }
                 Op::Filter(test, _) => {
-                    masks.test(test);
+                    masks.test(test, Some(true));
                     filters.push(node);
                 }
                 _ => return None,
@@ -270,12 +282,20 @@ impl<'a> Key<'a> {
             source.params.extend(pin.indices());
         }
         source.params.extend(&self.masks.params);
+        source.params.extend(&self.inputs.lookup_params);
+        source.params.extend(&self.masks.lookup_params);
+        let mut required_predicates = BTreeSet::new();
         let mut cells = vec![Cell::empty(); params.len()];
         for &i in self.inputs.params.union(&source.params) {
             cells[i] = cell(params.get(i)?)?;
+            if matches!(&params[i], Term::NamedNode(p) if examples::REQUIRED.contains(&p.as_str()))
+            {
+                required_predicates.insert(i);
+            }
         }
         Some(Database {
             params: cells,
+            required_predicates,
             ..Default::default()
         })
     }
@@ -367,18 +387,17 @@ impl<'a> Key<'a> {
             .enumerate()
             .map(|(i, row)| self.value(db, row, source.get(i).map(|p| p.0)))
             .collect();
-        let mut scans = Vec::new();
-        for scan @ (page, _) in &self.masks.scans {
-            if Some(*page) != primary {
-                db.pages.entry(*page).or_default();
-                // Page zero is a view of the example, never a source of
-                // proposals. Only listed predicates can add a triple.
-                if *page != 0 {
-                    scans.push(scan);
-                }
-            }
+        // A fixed predicate assigned to page zero cannot occur on any
+        // listed page. The filter checks required facts separately.
+        for &page in &self.masks.pages {
+            db.pages.entry(page).or_default();
         }
-        examples::refresh_union(db);
+        let scans: Vec<_> = self
+            .masks
+            .scans
+            .iter()
+            .filter(|(page, _)| Some(*page) != primary)
+            .collect();
 
         // First try empty auxiliary pages. Each eligible row must pass
         // every original FILTER, including its computed dependencies.
@@ -428,7 +447,6 @@ impl<'a> Key<'a> {
                                 }
                             }
                         }
-                        examples::refresh_union(db);
                         let left = self.passes(db, &rows[i]);
                         let right = self.passes(db, &rows[j]);
                         if left && right {
@@ -466,11 +484,25 @@ impl<'a> Key<'a> {
             ),
             Op::Scan(page, [s, Atom::Param(p), o]) if *page != 0 && *page < PAGES.len() => {
                 let predicate = PAGES[*page].0;
+                // Reserve the bounded examples for direct terms first.
+                // Pattern constants are still encoded for evaluation. Only
+                // listed proposals can contribute additional source terms.
+                let lookups = self
+                    .inputs
+                    .scans
+                    .iter()
+                    .chain(&self.masks.scans)
+                    .flat_map(|(_, atoms)| atoms)
+                    .filter_map(|a| match a {
+                        Atom::Param(i) => Some(i),
+                        Atom::Var(_) => None,
+                    });
                 let terms = self
                     .inputs
                     .params
                     .iter()
                     .chain(self.masks.params.difference(&self.inputs.params))
+                    .chain(lookups)
                     .map(|&i| &params[i]);
                 let sample = Page {
                     index: *page,

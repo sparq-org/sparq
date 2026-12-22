@@ -140,15 +140,27 @@ For filter membership the planner models one triple pattern with a
 fixed predicate in the default graph, optionally guarded by BOUND.
 GRAPH, directory lookups and other active forms outside this fragment
 can prevent admission. Start with empty pages outside the source.
-Then each distinct listed pattern can propose one triple per candidate.
-Repeated triples count once. Both the predicate and document capacities
-apply. Two subjects can each require two category triples if the page
-has room for all four. For one pattern, also try each candidate alone.
-For several, also try the first two patterns separately.
+The planner first draws candidate terms from direct expressions.
+It keeps lookup parameters available to evaluate the original filter.
+A required negative condition does not seed the pattern it excludes.
+For example, the planner can propose both category 1 and q 2 while
+leaving category 3 absent. It still tests all three conditions on both rows.
+Alternatives and computed expressions retain bounded trials.
 
-All lookups read the same pages within an attempt. For a fixed
-unlisted predicate on the full document page, the planner reads
-the union of the listed example pages. In that example
+Each distinct listed proposal can add one triple per candidate.
+Repeated triples count once. The document budget reserves two type
+triples, the issuer and the credential subject. Each signed predicate
+has its own limit. Under INDEXED3, at most eight triples can share a
+subject across the source and auxiliary pages. For one pattern, also
+try each candidate alone. For several, also try the first two separately.
+
+All lookups read the same pages within an attempt. A fixed predicate
+assigned to the document page cannot occur on a listed predicate page.
+An unguarded pattern with distinct, unbound subject and object variables
+always matches `rdf:type`, `vc:issuer` or `vc:credentialSubject`, where
+`vc:` denotes `https://www.w3.org/2018/credentials#`. More specific
+active lookups on those predicates remain unresolved. An optional
+predicate can be absent from an example, so
 `NOT EXISTS { ?s <urn:other> ?v }` can pass. A real credential can
 contain this predicate and exclude the row. For example, `EXISTS { ?s :q 1 }` and
 `NOT EXISTS { ?s :q ?v }` cannot both pass on the same subject.
