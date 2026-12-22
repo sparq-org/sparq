@@ -1339,6 +1339,13 @@ SPARQL Update `USING` identity behavior.
   parallel scan, the executor can probe that leaf within the same row
   allowance. If the probe exceeds the allowance, the executor scans the
   leaf and joins it with the completed sibling.
+  For a wide interruptible SELECT on native parallel builds, a subject
+  star can start from a small, exact key-only range on raw indexes.
+  Each other arm must have a fixed predicate and cost less to probe
+  than to scan. The executor requires a large scan beside a pair of
+  ordered payload scans in the original tree. It bounds the total seed,
+  intermediate and final rows by the scan savings and a fixed cap.
+  Exceeding either bound discards the trial and runs the original tree.
   An interruptible join tries to merge compatible ordered ranges directly,
   skipping gaps in the keys. On compressed indexes it does so only when
   both leaves need scans.
