@@ -1010,8 +1010,8 @@ fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String>
     })
 }
 
-/// Evaluate the chosen join tree. Adjacent scans in merge order can project
-/// matches directly. Other inputs use the ordinary materialised natural join.
+/// Evaluate the chosen join tree. Project matching rows directly for ordered
+/// sibling scans or a large ordered probe with sparse build keys.
 #[cfg(feature = "dp-planner")]
 pub(super) fn eval_join_tree(
     graph: &Graph,
@@ -1021,7 +1021,7 @@ pub(super) fn eval_join_tree(
     projection: Option<&[Variable]>,
 ) -> Bindings {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(out) = try_project_scans(graph, prepared, tree, pat_filters) {
+    if let Some(out) = try_project_tree(graph, prepared, tree, pat_filters, projection) {
         #[cfg(test)]
         if matches!(tree, crate::dp::JoinTree::Join(..)) {
             bind_join_run_grouping::observe_dp_join(false);
