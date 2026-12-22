@@ -512,7 +512,17 @@ impl HolderCache {
         if vk_digest(&artifact.pk.vk) != pin {
             return Err(Error::Key);
         }
-        let template = local_template(&shape, Some(&artifact.pk))?;
+        // A rotated key can reuse local rows only for identical synthesis
+        // inputs. Validate every new artifact against those rows before
+        // preparing any key-specific tables or changing the eviction order.
+        let template = match self
+            .entries
+            .iter()
+            .find(|e| e.approved.verifier.shape.same_template(&shape))
+        {
+            Some(entry) => entry.approved.template.clone(),
+            None => local_template(&shape, Some(&artifact.pk))?,
+        };
         artifact.validate_queries(&template)?;
         let verifier = VerifierKey::new(&artifact, shape)?;
         let pk = Arc::new(artifact.pk);
@@ -922,6 +932,7 @@ fn msm(points: &[G1Affine], r: &[Fr]) -> crate::Result<G1> {
 #[cfg(test)]
 mod tests {
     mod mutations;
+    mod rotation;
 
     use super::*;
     use crate::witness::encode;

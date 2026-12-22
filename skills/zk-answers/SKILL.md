@@ -390,8 +390,11 @@ early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source
 bytes. The holder applies the local matrix checks or reuses the validated comparison as described above.
 Budget for temporary memory beyond the serialized cap. For dynamic templates,
-holder approval and owner registration synthesize the full symbolic circuit
-under the plan limits even for a small key. They check dimensions before
+owner registration and the first holder approval synthesize the full symbolic circuit
+under the plan limits even for a small key. A rotated key can reuse a resident
+local matrix in the same holder cache when all public synthesis inputs match,
+including the query source and parameters. Every new artifact undergoes full
+validation. When building a new matrix, both paths check dimensions before
 expanding symbolic rows. Only synthetic tests enable instance outlining.
 Production synthesis rejects it with `Error::Plan`.
 The fixed age template builds its matrix once per process on first use,

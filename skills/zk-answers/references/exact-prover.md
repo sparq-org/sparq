@@ -61,6 +61,8 @@ This preserves the order and multiplicity of array elements. Compare the result 
 Use `HolderCache::default()` for at most eight valid artifacts and one GiB of tables, `HolderCache::with_limits(n, bytes)` to set both limits, or `HolderCache::with_capacity(n)` for count only. Zero in either limit disables retention.
 Eviction removes the least recently used approvals first. An oversized approval works for the current request without displacing retained entries. `evict(pin)` removes all matching entries. Existing handles stay valid.
 
+Rotating a key can leave several approvals in the cache. If all public synthesis inputs match, including the exact query source, parameters, flags and bounds, these approvals share the same locally compiled matrix. Each new artifact still goes through decoding, pin checks and full validation, with its own proving key and last admitted request. Reusing the matrix does not refresh the older artifact's position in the eviction order. The remaining entries keep the matrix after one pin is evicted.
+
 `HolderCache::retained_bytes()` charges allocated vector capacities for key queries, the prepared verifier's public inputs and pairing coefficients, sparse matrices and prover tables. Shared buffers count once. `Approved::prover_table_bytes()` counts the portable tables including the domain transform, or zero for stock arkworks.
 These figures exclude metadata, cached requests and plans, external handles, transient buffers and allocator overhead. Allow additional memory for validation and proving.
 
