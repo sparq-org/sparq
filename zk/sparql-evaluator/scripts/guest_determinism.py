@@ -247,6 +247,57 @@ def finish():
 '''
 
 
+# The SDK spawns the executor and waits only ten seconds for it to connect back.
+# Under gdb, startup (symbol loading, breakpoint setup) can exceed that on a busy
+# runner. The driver connects to the SDK at once, then relays the connection to
+# the observed executor whenever it is ready. Bytes pass through unchanged.
+DRIVER = r'''import os, socket, subprocess, sys, threading
+
+if sys.argv[1:] == ['--version']:
+    raise SystemExit(subprocess.call([RUNTIME, '--version']))
+if len(sys.argv) != 3 or sys.argv[1] != '--port':
+    raise SystemExit(f"unexpected executor arguments: {sys.argv[1:]!r}")
+upstream = socket.create_connection(('127.0.0.1', int(sys.argv[2])))
+listener = socket.socket()
+listener.bind(('127.0.0.1', 0))
+listener.listen(1)
+listener.settimeout(0.5)
+stopped = threading.Event()
+
+def pump(source, sink):
+    try:
+        while data := source.recv(65536):
+            sink.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            sink.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def relay():
+    while not stopped.is_set():
+        try:
+            downstream, _ = listener.accept()
+        except socket.timeout:
+            continue
+        threading.Thread(target=pump, args=(upstream, downstream), daemon=True).start()
+        pump(downstream, upstream)
+        return
+
+relaying = threading.Thread(target=relay)
+relaying.start()
+with open(LOG, 'a') as log:
+    result = subprocess.call(['gdb', '--nx', '--quiet', '--batch', '-x', COMMANDS, '--args',
+                              RUNTIME, '--port', str(listener.getsockname()[1])],
+                             stdout=log, stderr=log, env=dict(os.environ, DEBUGINFOD_URLS=''))
+stopped.set()
+relaying.join()
+upstream.close()
+raise SystemExit(result)
+'''
+
 def validate_observations(observations, per_sample, samples):
     if len(observations) != per_sample * len(samples):
         raise ValueError("missing or extra executor syscall observations")
@@ -281,15 +332,11 @@ def wrapper(directory, runtime, seed, counters):
     )
     driver = directory / "r0vm-observed"
     driver.write_text(
-        "#!/usr/bin/env python3\nimport os, subprocess, sys\n"
-        f"runtime = {str(runtime)!r}\n"
-        "if sys.argv[1:] == ['--version']:\n"
-        "    raise SystemExit(subprocess.call([runtime, '--version']))\n"
-        f"with open({str(counters.parent / 'debugger.log')!r}, 'a') as log:\n"
-        f"    result = subprocess.call(['gdb', '--nx', '--quiet', '--batch', '-x', {str(commands)!r}, "
-        "'--args', runtime, *sys.argv[1:]], stdout=log, stderr=log, "
-        "env=dict(os.environ, DEBUGINFOD_URLS=''))\n"
-        "raise SystemExit(result)\n"
+        "#!/usr/bin/env python3\n"
+        f"RUNTIME = {str(runtime)!r}\n"
+        f"COMMANDS = {str(commands)!r}\n"
+        f"LOG = {str(counters.parent / 'debugger.log')!r}\n"
+        + DRIVER
     )
     driver.chmod(0o755)
     return driver

@@ -1,5 +1,10 @@
 import copy
 import json
+import os
+import socket
+import subprocess
+import sys
+import time
 from pathlib import Path
 import re
 import tempfile
@@ -47,6 +52,60 @@ class GuestDeterminismTests(unittest.TestCase):
             "python3 -m unittest discover -s zk/sparql-evaluator/scripts -p 'test_guest_determinism.py'",
             'python3 zk/sparql-evaluator/scripts/guest_determinism.py --output "$RUNNER_TEMP/sparq-guest-determinism"',
         ])
+
+    def test_driver_connects_at_once_and_relays_a_late_executor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            tools = directory / "bin"
+            tools.mkdir()
+            fake_gdb = tools / "gdb"
+            fake_gdb.write_text(
+                "#!" + sys.executable + "\nimport subprocess, sys\n"
+                "args = sys.argv[sys.argv.index('--args') + 1:]\n"
+                "raise SystemExit(subprocess.call(args))\n")
+            runtime = directory / "r0vm"
+            runtime.write_text(
+                "#!" + sys.executable + "\nimport socket, sys, time\n"
+                "time.sleep(2)\n"
+                "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
+                "data = b''\n"
+                "while not data.endswith(b'\\n'):\n"
+                "    data += peer.recv(1)\n"
+                "peer.sendall(data.upper())\n"
+                "peer.close()\n")
+            for tool in (fake_gdb, runtime):
+                tool.chmod(0o755)
+            driver = gate.wrapper(directory, runtime, 0, directory / "counters.jsonl")
+            sdk = socket.socket()
+            sdk.bind(("127.0.0.1", 0))
+            sdk.listen(1)
+            sdk.settimeout(10)
+            env = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}")
+            started = time.monotonic()
+            process = subprocess.Popen([str(driver), "--port", str(sdk.getsockname()[1])],
+                                       env=env)
+            try:
+                connection, _ = sdk.accept()
+                self.assertLess(time.monotonic() - started, 1.5)
+                connection.settimeout(10)
+                connection.sendall(b"ping\n")
+                reply = b""
+                while chunk := connection.recv(64):
+                    reply += chunk
+                self.assertEqual(reply, b"PING\n")
+                self.assertEqual(process.wait(timeout=10), 0)
+            finally:
+                process.kill()
+                process.wait()
+                sdk.close()
+
+    def test_driver_refuses_unexpected_executor_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            driver = gate.wrapper(directory, directory / "r0vm", 0, directory / "counters.jsonl")
+            result = subprocess.run([str(driver), "--listen"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unexpected executor arguments", result.stderr)
 
     def test_canon_host_and_guest_share_the_bounded_profile(self):
         guest = (gate.ROOT / "zk/sparql-evaluator/methods/guest-canon/src/main.rs").read_text()
