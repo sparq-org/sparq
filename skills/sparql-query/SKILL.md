@@ -1318,10 +1318,11 @@ SPARQL Update `USING` identity behavior.
   non-star BGP with fixed predicates on raw indexes can also try a chain
   of bind joins when the estimated savings justify avoiding a parallel scan.
   A pair of leaves that `Cout` can merge directly contributes no scan savings.
-  The chain adds one leaf at each join. It falls back to the original `Cout`
-  tree if the actual driver grows too large to justify probing a parallel
-  range or if the seed and intermediate results exceed their shared row
-  allowance. A deadline or cancellation still stops the query.
+  The chain adds one leaf at each join. The estimated cost of probing with
+  the actual driver must stay below the cost of scanning that leaf or
+  the smallest parallel scan, whichever is larger. The original `Cout` tree
+  takes over if this limit is reached or the seed and intermediate results
+  exceed their shared row allowance. A deadline or cancellation still stops the query.
   When the largest range is a leaf at the projected root and all other
   leaves are small, the executor can skip it for an empty sibling.
   If the sibling produces fewer rows than every input and probes save a

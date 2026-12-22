@@ -1419,12 +1419,15 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         "@prefix : <urn:> .
          :a :active true ; :edge :x, :y . :b :active true ; :edge :x .
          :x :name 'X', 'X2' ; :tag 1, 2 . :y :name 'Y' ; :tag 2 .
-         :hot :active false ; :edge :x . :root :pick :x, :y .",
+         :hot :active false ; :edge :x . :warm :active 1 . :root :pick :x, :y .",
     );
     // The cold and hot keys share an index. A stale average can hide a
     // single run larger than the whole speculative allowance.
     for i in 0..60_000 {
         writeln!(ttl, ":hot :edge :i{i} . :s{i} :edge :j{i} .").unwrap();
+        if i < 2048 {
+            writeln!(ttl, ":warm :edge :j{i} .").unwrap();
+        }
         if i < 256 {
             writeln!(ttl, ":j{i} :name {i} ; :tag {i} .").unwrap();
         }
@@ -1479,6 +1482,14 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         assert_eq!(wcoj_tests::MERGED_SCANS.take(), merges, "{body}");
         assert_eq!(take_observed().1 > 0, merges == 0, "{body}");
     }
+
+    // One edge probe fits, but its result dwarfs both remaining ranges
+    // even though the whole chain fits the shared row allowance.
+    let q = "PREFIX : <urn:> SELECT ?s ?i ?n ?t WHERE {
+        ?s :active 1 ; :edge ?i . ?i :name ?n ; :tag ?t }";
+    let (bag, probes) = check_cout_plan_and_probes(&g, q, false);
+    assert_eq!(bag.len(), 256);
+    assert_eq!(probes[1], 1);
 }
 
 #[cfg(all(

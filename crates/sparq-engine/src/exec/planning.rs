@@ -782,15 +782,10 @@ fn try_sparse_chain(
     use crate::dp::JoinTree::{Join, Leaf};
     let Join(l, r) = tree else { unreachable!() };
     budget::check(0)?;
-    // Push the strict bind crossover into the join producing the driver.
-    // A single run can exceed it before we materialize any of its rows.
-    let driver_limit = |p: &Prepared| {
-        if p.est >= PAR_THRESHOLD {
-            (p.est - 1) / bind_probe_cost(graph)
-        } else {
-            usize::MAX
-        }
-    };
+    // A small leaf can still be worth probing to avoid a parallel scan
+    // elsewhere in the chain. Bound that work by the smallest such scan.
+    // Pass the limit down so a large run can decline before expansion.
+    let driver_limit = |p: &Prepared| (p.est.max(PAR_THRESHOLD) - 1) / bind_probe_cost(graph);
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
             let (seed, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
