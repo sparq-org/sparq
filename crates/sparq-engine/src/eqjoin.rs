@@ -101,6 +101,7 @@ thread_local! {
     #[cfg(feature = "id-filter-fastpath")]
     pub(super) static CLASSIFICATIONS: Cell<usize> = const { Cell::new(0) };
     static ASK_WITNESS: Cell<bool> = const { Cell::new(false) };
+    static PROBE_EDGES: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -222,6 +223,11 @@ pub(crate) fn component_join_plan(
     })
 }
 
+// A miss still pays for the ordinary join. Keep speculative index seeks
+// to a small fraction of even the shortest range they might save.
+pub(super) const ASK_PROBE_LIMIT: usize = 128;
+pub(super) const MIN_PROBE_RANGE: usize = 64 * ASK_PROBE_LIMIT;
+
 /// Follow a short chain of fixed predicates from a known term. Each step
 /// binds the previous term as subject (0) or object (2). Charge every
 /// visited edge, including dead ends, against one shared allowance. The
@@ -244,6 +250,8 @@ pub(super) fn probe_chain(
             break;
         }
         *remaining -= 1;
+        #[cfg(test)]
+        PROBE_EDGES.set(PROBE_EDGES.get() + 1);
         path.push(scan.to_spo(row)[2 - input]);
         if probe_chain(graph, rest, path, remaining, accept) {
             return true;
@@ -330,11 +338,7 @@ pub(super) fn try_ask(
     if !graph.store().is_compressed() {
         let left = prepare_bgp(graph, &plan.components[0].patterns)?;
         let right = prepare_bgp(graph, &plan.components[1].patterns)?;
-        if left
-            .iter()
-            .chain(&right)
-            .all(|p| p.est >= CAPPED_SEED_BLOCK)
-        {
+        if left.iter().chain(&right).all(|p| p.est >= MIN_PROBE_RANGE) {
             let steps = [
                 (left[0].id_pat, 2),
                 (left[1].id_pat, 0),
@@ -344,7 +348,7 @@ pub(super) fn try_ask(
                 (right[0].id_pat, 0),
             ];
             let mut path = smallvec::smallvec![left[0].id_pat[2].unwrap()];
-            let mut remaining = CAPPED_SEED_BLOCK;
+            let mut remaining = ASK_PROBE_LIMIT;
             if probe_chain(graph, &steps, &mut path, &mut remaining, &|_| true)
                 && checked_endpoint(graph, local, a, b, path[3], expr)?.is_some()
             {
@@ -2070,9 +2074,62 @@ mod tests {
     }
 
     #[test]
+    fn indexed_ask_skips_modest_disjoint_paths() {
+        let mut data = PFX.to_owned();
+        for i in 0..1200 {
+            data.push_str(&format!(
+                " ex:d{i} a ex:D ; ex:link ex:s{i} . ex:e{i} a ex:E ; ex:other ex:t{i} .
+                  ex:s{i} ex:value ex:a{i} . ex:t{i} ex:value ex:b{i} ."
+            ));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        let q = format!(
+            "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
+             ?s ex:value ?a . ?t ex:value ?b FILTER(?a = ?b) }}"
+        );
+        assert!(bag(&g, &q.replace("ASK", "SELECT * WHERE")).is_empty());
+        PROBE_EDGES.take();
+        assert!(!crate::ask(&g, &q).unwrap());
+        assert_eq!(PROBE_EDGES.take(), 0);
+    }
+
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    #[test]
+    fn indexed_ask_bounds_misses_across_union_arms() {
+        let q = format!(
+            "{PFX} ASK {{ ?s a ex:Person ; ex:id 1 .
+              {{ ?d ex:by ?s, ?a . ?a ex:name ?n FILTER(?s != ?a) }}
+              UNION {{ ?d ex:ed ?s, ?a . ?a ex:name ?n FILTER(?s != ?a) }} }}"
+        );
+        for (n, late_hit, edges) in [(1200, false, 0), (8500, false, 128), (8500, true, 128)] {
+            let mut data = format!("{PFX} ex:s a ex:Person ; ex:id 1 ; ex:name 0 .");
+            for i in 0..300 {
+                data.push_str(&format!(
+                    " ex:d{i} ex:by ex:s, ex:a{i} ; ex:ed ex:s, ex:b{i} ."
+                ));
+            }
+            for i in 0..n {
+                data.push_str(&format!(" ex:u{i} ex:name {i} ."));
+                if i >= 600 {
+                    data.push_str(&format!(" ex:x{i} ex:by ex:u{i} ; ex:ed ex:u{i} ."));
+                }
+            }
+            if late_hit {
+                data.push_str(" ex:b299 ex:name 1 .");
+            }
+            let g = Graph::load_str(&data, "trig").unwrap();
+            let expected = general_bag(&g, &q);
+            assert_eq!(!expected.is_empty(), late_hit);
+            PROBE_EDGES.take();
+            assert_eq!(bag(&g, &q), expected);
+            assert_eq!(PROBE_EDGES.take(), edges);
+        }
+    }
+
+    #[test]
     fn indexed_ask_checks_both_anchors_and_value_equality() {
         let mut padding = String::new();
-        for i in 0..1100 {
+        for i in 0..8500 {
             padding.push_str(&format!(
                 " ex:d{i} a ex:D ; ex:link ex:s . ex:e{i} a ex:E . ex:x{i} ex:value {i} ; ex:other ex:y{i} ."
             ));
@@ -2119,7 +2176,7 @@ mod tests {
             "{PFX} ex:a a ex:Person ; ex:id 1 ; ex:name 1 . ex:b ex:name ex:d .
              ex:d ex:p ex:a, ex:b, ex:c . ex:e ex:q ex:a, ex:c ."
         );
-        for i in 0..1100 {
+        for i in 0..8500 {
             data.push_str(&format!(
                 " ex:x{i} ex:p ex:y{i} ; ex:q ex:y{i} ; ex:name {i} ."
             ));

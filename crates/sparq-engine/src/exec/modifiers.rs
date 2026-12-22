@@ -560,13 +560,15 @@ fn retain_best<T: Ord>(heap: &mut std::collections::BinaryHeap<T>, k: usize, ent
     if heap.len() < k {
         heap.push(entry);
     } else if heap.peek().is_some_and(|worst| entry < *worst) {
+        #[cfg(all(test, feature = "parallel"))]
+        STRING_HEAP_REPLACED.set(true);
         *heap.peek_mut().expect("full heap") = entry;
     }
 }
 
 /// Only the sort key is projected, so equal keys are indistinguishable.
-/// Scan in object ID order for dictionary locality, comparing the actual
-/// strings. Keep every occurrence, including ties across worker boundaries.
+/// Keep the ordinary subject order. Scanning by object ID can turn a
+/// best-first input into a heap replacement on almost every row.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 pub(super) fn indexed_string_keys(
     graph: &Graph,
@@ -617,12 +619,12 @@ pub(super) fn indexed_string_keys(
     if absent {
         return Ok(None);
     }
-    let Some(scan) = graph.store().scan_perm(&pat, Perm::Pos) else {
+    let Some(scan) = graph.store().scan_perm(&pat, Perm::Pso) else {
         return Ok(None);
     };
     let rows = scan.rows.as_ref();
     if rows.len() < PAR_THRESHOLD
-        || [rows[0][1], rows[rows.len() - 1][1]]
+        || [rows[0][2], rows[rows.len() - 1][2]]
             .iter()
             .any(|&id| graph.dict().plain_string_value(id).is_none())
     {
@@ -653,7 +655,7 @@ fn best_objects<'a, K: Ord + Send>(
         .par_chunks(chunk)
         .map(|part| {
             let mut heap = std::collections::BinaryHeap::with_capacity(k);
-            for (i, &[_, id, _]) in part.iter().enumerate() {
+            for (i, &[_, _, id]) in part.iter().enumerate() {
                 if i.is_multiple_of(1024) {
                     limits.worker_check(0)?;
                 }
@@ -885,6 +887,8 @@ pub(super) fn order_bindings(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
+    #[cfg(feature = "parallel")]
+    static STRING_HEAP_REPLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STRING_HEAP_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STRING_HEAP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -925,6 +929,38 @@ fn string_heap_checks_mixed_union_samples_and_unsampled_keys() {
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[test]
+fn indexed_string_slice_keeps_best_first_subject_order() {
+    use std::fmt::Write;
+    let mut data = String::from("@prefix : <urn:> .");
+    for i in (0..60_000).rev() {
+        write!(data, " :s{i} a :T .").unwrap();
+    }
+    for i in 0..60_000 {
+        write!(data, " :s{i} :label \"item{i:05}\" .").unwrap();
+    }
+    // Serial parsing makes the subject and label ID orders opposite.
+    let g = Graph::load_str(&data, "trig").unwrap();
+    let q = "SELECT ?v WHERE { ?s <urn:label> ?v } ORDER BY DESC(?v)";
+    let full = crate::query(&g, q).unwrap();
+    // Keep heap observations on the calling thread and use a single partition.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        STRING_HEAP_REPLACED.take();
+        wcoj_tests::BINDING_SCANS.take();
+        let result = crate::query(&g, &format!("{q} LIMIT 20 OFFSET 980")).unwrap();
+        assert_eq!(result.rows, full.rows[980..1000]);
+        if g.store().has_perm(sparq_core::store::Perm::Pso) {
+            assert_eq!(wcoj_tests::BINDING_SCANS.take(), 0);
+            assert!(!STRING_HEAP_REPLACED.take());
+        }
+    });
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
 fn indexed_string_slice_keeps_ties_and_declines_mixed_keys() {
     use std::fmt::Write;
     let mut data = String::from("@prefix : <urn:> .");
@@ -934,6 +970,7 @@ fn indexed_string_slice_keeps_ties_and_declines_mixed_keys() {
     // Only the per-key checks can catch a mixed key between the endpoints.
     for (extra, indexed) in [("", true), (" :tail :p 'zzz'@en, 'last' .", false)] {
         let g = Graph::load_str(&format!("{data}{extra}"), "turtle").unwrap();
+        let indexed = indexed && g.store().has_perm(sparq_core::store::Perm::Pso);
         for dir in ["ASC", "DESC"] {
             let q = format!("PREFIX : <urn:> SELECT ?v WHERE {{ ?s :p ?v }} ORDER BY {dir}(?v)");
             let full = crate::query(&g, &q).unwrap();

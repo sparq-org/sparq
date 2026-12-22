@@ -116,21 +116,21 @@ impl<'a> Arm<'a> {
         graph: &Graph,
         local: &LocalVocab,
         key: Id,
+        remaining: &mut usize,
     ) -> Result<Option<Bindings>, String> {
         let [anchor, sibling, end] = self.prepared.as_slice() else {
             return Ok(None);
         };
         if end.pos_vars[0].as_ref() != Some(self.excluded)
-            || end.est < CAPPED_SEED_BLOCK
-            || sibling.est < CAPPED_SEED_BLOCK
+            || end.est < eqjoin::MIN_PROBE_RANGE
+            || sibling.est < eqjoin::MIN_PROBE_RANGE
         {
             return Ok(None);
         }
         let steps = [(anchor.id_pat, 2), (sibling.id_pat, 0), (end.id_pat, 0)];
         let mut path = smallvec::smallvec![key];
-        let mut remaining = CAPPED_SEED_BLOCK;
         // eligible_arm proved that the inequality with the key is mandatory.
-        if !eqjoin::probe_chain(graph, &steps, &mut path, &mut remaining, &|p| p[2] != key) {
+        if !eqjoin::probe_chain(graph, &steps, &mut path, remaining, &|p| p[2] != key) {
             return Ok(None);
         }
         let mut b = Bindings::unsorted(
@@ -222,11 +222,15 @@ pub(super) fn try_union(
     };
     eqjoin::record_probe();
     if ask && !graph.store().is_compressed() {
+        let mut remaining = eqjoin::ASK_PROBE_LIMIT;
         for arm in [&l, &r] {
-            if let Some(b) = arm.witness(graph, local, key)? {
+            if let Some(b) = arm.witness(graph, local, key, &mut remaining)? {
                 return Ok(Some(b));
             }
             budget::check(0)?;
+            if remaining == 0 {
+                break;
+            }
         }
     }
     Ok(Some(union_bindings(
