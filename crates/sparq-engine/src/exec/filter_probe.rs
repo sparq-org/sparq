@@ -123,8 +123,8 @@ impl<'a> Arm<'a> {
             return Ok(None);
         };
         if end.pos_vars[0].as_ref() != Some(self.excluded)
-            || !end.prefer_bind(CAPPED_SEED_BLOCK)
-            || !sibling.prefer_bind(CAPPED_SEED_BLOCK)
+            || end.est < eqjoin::MIN_PROBE_RANGE
+            || sibling.est < eqjoin::MIN_PROBE_RANGE
         {
             return Ok(None);
         }
@@ -224,7 +224,7 @@ pub(super) fn try_union(
     };
     eqjoin::record_probe();
     if ask && !graph.store().is_compressed() {
-        let mut remaining = ASK_PROBE_LIMIT;
+        let mut remaining = eqjoin::ASK_PROBE_LIMIT;
         for arm in [&l, &r] {
             if let Some(b) = arm.witness(graph, local, key, &mut remaining)? {
                 return Ok(Some(b));

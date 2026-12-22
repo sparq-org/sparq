@@ -19,12 +19,6 @@ pub(crate) struct Prepared {
 /// Index lookup cost in scan rows for greedy plans and unlimited DP joins.
 pub(super) const BIND_PROBE_COST: usize = 8;
 
-/// Only try an ASK witness when probing a full seed block would beat
-/// each large scan. Spend at most one block's worth of scan work on
-/// speculative seeks, since a miss still pays for the original plan.
-#[cfg(feature = "value-join")]
-pub(super) const ASK_PROBE_LIMIT: usize = CAPPED_SEED_BLOCK / BIND_PROBE_COST;
-
 /// Interruptible joins budget for both range boundaries per driver row.
 /// Unlimited joins keep the fixed crossover even when updates are pending
 /// or multiple keys can share an ordered range.

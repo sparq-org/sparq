@@ -223,6 +223,11 @@ pub(crate) fn component_join_plan(
     })
 }
 
+// A miss still pays for the ordinary join. Keep speculative index seeks
+// to a small fraction of even the shortest range they might save.
+pub(super) const ASK_PROBE_LIMIT: usize = 128;
+pub(super) const MIN_PROBE_RANGE: usize = 64 * ASK_PROBE_LIMIT;
+
 /// Follow a short chain of fixed predicates from a known term. Each step
 /// binds the previous term as subject (0) or object (2). Charge every
 /// visited edge, including dead ends, against one shared allowance. The
@@ -333,11 +338,7 @@ pub(super) fn try_ask(
     if !graph.store().is_compressed() {
         let left = prepare_bgp(graph, &plan.components[0].patterns)?;
         let right = prepare_bgp(graph, &plan.components[1].patterns)?;
-        if left
-            .iter()
-            .chain(&right)
-            .all(|p| p.prefer_bind(CAPPED_SEED_BLOCK))
-        {
+        if left.iter().chain(&right).all(|p| p.est >= MIN_PROBE_RANGE) {
             let steps = [
                 (left[0].id_pat, 2),
                 (left[1].id_pat, 0),
@@ -2172,9 +2173,9 @@ mod tests {
 
         let nan = r#""NaN"^^xsd:double"#;
         for (left, right, anchor, subjects, hit, answer, early) in [
-            ("ex:n", "ex:n", "ex:E", 8192, 0, true, false),
-            ("ex:n", "ex:n", "ex:E", 8193, 0, true, true),
-            ("ex:n", "ex:n", "ex:E", 8193, 129, true, false),
+            ("ex:n", "ex:n", "ex:E", 8191, 0, true, false),
+            ("ex:n", "ex:n", "ex:E", 8192, 0, true, true),
+            ("ex:n", "ex:n", "ex:E", 8192, 129, true, false),
             ("1", "1.0", "ex:E", 8193, 0, true, false),
             ("ex:n", "ex:n", "ex:Other", 8193, 0, false, false),
             ("ex:n", "ex:m", "ex:E", 8193, 0, false, false),
@@ -2214,11 +2215,11 @@ mod tests {
         // Serial TriG puts the only named sibling after a known number
         // of misses. With no hit in the first arm, the second has one immediately.
         for (names, siblings, hit, early) in [
-            (8192, 8193, Some(0), false),
-            (8193, 8192, Some(0), false),
-            (8193, 8193, Some(0), true),
-            (8193, 8193, Some(129), false),
-            (8193, 8193, None, false),
+            (8191, 8192, Some(0), false),
+            (8192, 8191, Some(0), false),
+            (8192, 8192, Some(0), true),
+            (8192, 8192, Some(129), false),
+            (8192, 8192, None, false),
         ] {
             let mut data =
                 format!("{PFX} ex:s a ex:T ; ex:id 0 . ex:d ex:p ex:s . ex:e ex:q ex:s .");
