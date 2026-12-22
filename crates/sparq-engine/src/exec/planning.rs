@@ -627,11 +627,10 @@ pub(super) fn plan_bgp_dp(
         if ordered
             && (n > MAX_REPRICED_ORDERED_STAR_PATTERNS
                 || !parallel_scan
-                // An empty seed can already let try_root_leaf skip the final scan.
-                || prepared[seed].est == 0
                 || graph.store().is_compressed()
                 || graph.store().has_overlay()
-                || prepared.iter().any(|p| p.id_pat[1].is_none())
+                // Any empty arm can let try_root_leaf skip the final scan.
+                || prepared.iter().any(|p| p.est == 0 || p.id_pat[1].is_none())
                 // Only one arm can join the seed before the probes begin.
                 || prepared
                     .iter()

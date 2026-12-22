@@ -2100,6 +2100,11 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     let empty = ":class ?c ; :left ?x ; :right ?r ; :member ?m ; :medium ?u ;
                  :far ?f ; :one ?o ; :small ?a ; :seed :common";
     check(empty, 0, (0, 8), 1, 0);
+    // The seed matches, but :common is present only as an object.
+    // An empty payload can also let the root skip the :label scan.
+    let empty_payload = ":label ?x ; :seed :yes ; :left ?l ; :right ?r ; :member ?m ;
+                         :medium ?u ; :far ?f ; :one ?o ; :common ?c";
+    check(empty_payload, 0, (0, 8), 1, 0);
     // Cout merges :feature with :seed. Keeping that pair would multiply
     // the driver before the probes. Projecting out ?f keeps all ten rows.
     let multi = ":feature ?f ; :seed :yes ; :label ?x ; :left ?l ; :right ?r ;
