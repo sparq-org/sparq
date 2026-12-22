@@ -706,6 +706,7 @@ fn merged_scans_match_materialised_leaves_in_order() {
 ))]
 std::thread_local! {
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -722,13 +723,15 @@ fn scan_probes_match_materialised_join_in_probe_order() {
 
     let mut ttl = String::from(
         "@prefix : <urn:> . :seed :x :s0, :s7, :absent ; :y :s0 .
-         :links :x :obj, :second ; :y :obj . :obj :payload :x . :s0 :pad :once .
+         :links :x :obj, :second ; :y :obj . :obj :payload :x . :s0 :pad :once, :s0 .
          :ref :x :s0 . :x :label 1, 2 . :y :label 3 . :s0 :detail 1, 2 ; :x :s0 .",
     );
     for i in 0..PAR_THRESHOLD {
         let object = [":obj", ":miss", ":second"][i % 3];
-        ttl.push_str(&format!("\n:s{i} :pad {object} . :hub :s{i} :obj ."));
+        let target = if i == 1 { ":miss" } else { ":obj" };
+        ttl.push_str(&format!("\n:s{i} :pad {object} . :hub :s{i} {target} ."));
     }
+    ttl.push_str(&format!(" :s0 :pad :s{} .", PAR_THRESHOLD - 1));
     for i in 0..2049 {
         ttl.push_str(&format!(" :s{i} :fan :once ."));
     }
@@ -777,7 +780,6 @@ fn scan_probes_match_materialised_join_in_probe_order() {
     let wide = "?s ?p ?o . :seed ?x ?s . ?x :label ?v";
     for (body, expected) in [
         (simple, true),
-        (object, pso),
         ("?s :pad ?o . ?o :payload ?x", pso),
         ("?s :pad ?o . :links ?x ?o . ?x :label ?v", pso),
         ("?s :pad ?o . ?s :fan ?o", false),
@@ -799,6 +801,21 @@ fn scan_probes_match_materialised_join_in_probe_order() {
         false,
         false,
     );
+    // A near-threshold unique build needs just one word per posting.
+    // Non-adjacent repeats may additionally link each build row once.
+    for (body, keys, links) in [
+        ("?s :pad ?o . :hub ?o :obj", PAR_THRESHOLD - 1, 0),
+        (object, 2, 3),
+    ] {
+        OBJECT_POSTING_BYTES.take();
+        compare(body, None, false, pso);
+        let bytes = OBJECT_POSTING_BYTES.take();
+        if pso {
+            assert!(bytes > 0 && bytes <= keys * size_of::<Id>() + links * size_of::<u16>());
+        } else {
+            assert_eq!(bytes, 0);
+        }
+    }
     compare(wide, None, true, false);
     compare(object, None, true, false);
     compare(object, Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))), false, false);

@@ -1560,22 +1560,38 @@ fn project_object_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
 
     let mut vars = input.vars.clone();
     vars.push(subject.clone());
-    let mut table = FxHashMap::<Id, Posting>::with_capacity_and_hasher(n, Default::default());
+    // The build limit bounds both row offsets and posting lengths. Store
+    // just (head, length) per key and allocate links only on a duplicate.
+    const { assert!(PAR_THRESHOLD <= u16::MAX as usize) };
+    let mut table = FxHashMap::<Id, (u16, u16)>::with_capacity_and_hasher(n, Default::default());
+    let mut next = Vec::new();
     const BATCH: usize = 1024;
-    for (i, row) in input.rows.iter().enumerate() {
-        if i.is_multiple_of(BATCH) && budget::exhausted(0) {
+    for (offset, row) in input.rows.iter().rev().enumerate() {
+        if offset.is_multiple_of(BATCH) && budget::exhausted(0) {
             return Some(Bindings::unsorted(vars, Vec::new()));
         }
         if row[key] == NO_ID {
             return None;
         }
-        table.entry(row[key]).or_default().push(i);
+        // Prepend in reverse so even interleaved duplicates retain build order.
+        let i = n - 1 - offset;
+        let (head, len) = table.entry(row[key]).or_default();
+        if *len != 0 {
+            if next.is_empty() {
+                next.resize(n, 0);
+            }
+            next[i] = *head;
+        }
+        *head = i as u16;
+        *len += 1;
     }
     if prefer_indexed_probe(n, table.len()) {
         return None;
     }
     #[cfg(test)]
     {
+        let heads = table.values().map(std::mem::size_of_val).sum::<usize>();
+        wcoj_tests::OBJECT_POSTING_BYTES.set(heads + std::mem::size_of_val(next.as_slice()));
         wcoj_tests::observe_scan(p.id_pat);
         wcoj_tests::PROBED_SCANS.set(wcoj_tests::PROBED_SCANS.get() + 1);
     }
@@ -1591,15 +1607,18 @@ fn project_object_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
         .try_fold(Vec::new, |mut rows, chunk| {
             limits.worker_check(0)?;
             for &[_, s, o] in chunk {
-                if let Some(matches) = table.get(&o) {
-                    rows.reserve(matches.len());
-                    for &i in matches {
+                if let Some(&(mut i, len)) = table.get(&o) {
+                    rows.reserve(len as usize);
+                    for j in 0..len {
+                        if j != 0 {
+                            i = next[i as usize];
+                        }
                         if rows.len().is_multiple_of(BATCH) {
                             #[cfg(test)]
                             bind_join_run_grouping::observe_poll(rows.len());
                             limits.worker_check(rows.len())?;
                         }
-                        let mut row = input.rows[i].clone();
+                        let mut row = input.rows[i as usize].clone();
                         row.push(s);
                         rows.push(row);
                     }
