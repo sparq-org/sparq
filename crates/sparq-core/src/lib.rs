@@ -2823,6 +2823,7 @@ impl Graph {
             let _ = sharded;
             false
         };
+        #[cfg(all(feature = "mmap", feature = "parallel"))]
         let mut sharded_remap: Option<(Vec<u64>, u32)> = None;
         // [sq-3l43] Serial dict-consolidation seconds (`into_merged`) on the sharded
         // default path, folded into the phase report so the FULL dict-consolidation bucket
@@ -9660,7 +9661,13 @@ fn sharded_extend(
 #[cfg(feature = "parallel")]
 #[inline]
 fn remap_row(row: [Id; 3], remap: &[Id]) -> [Id; 3] {
-    row.map(|id| if id >= dict::INLINE_BASE { id } else { remap[id as usize] })
+    row.map(|id| {
+        if id >= dict::INLINE_BASE {
+            id
+        } else {
+            remap[id as usize]
+        }
+    })
 }
 
 /// Release the dictionaries on the remap workers and keep both the chunk list
@@ -10252,8 +10259,10 @@ fn turtle_partials(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
     if chunks.len() < 2 {
         return None;
     }
-    let partials: Result<ChunkPartials, String> =
-        (0..chunks.len()).into_par_iter().map(|i| chunks.parse(i)).collect();
+    let partials: Result<ChunkPartials, String> = (0..chunks.len())
+        .into_par_iter()
+        .map(|i| chunks.parse(i))
+        .collect();
     partials.ok()
 }
 
@@ -10880,12 +10889,15 @@ fn read_line_blocks<R: std::io::Read>(
     }
 }
 
-/// Keep the full row estimate for small chunks to avoid repeated growth.
-/// For larger chunks, discount repeated terms and long lines. The partial
-/// tables all stay live until the merge, and can grow if the estimate is low.
+/// Keep the full row estimate for small chunks and small pools, where
+/// growing a large partial can delay the entire merge. With more workers,
+/// discount repeated terms and long lines in the many live partials.
 #[cfg(feature = "parallel")]
 fn nt_partial_capacity(bytes: usize) -> usize {
     let rows = bytes / nt::AVG_NT_LINE_BYTES;
+    if rayon::current_num_threads() <= 2 {
+        return rows;
+    }
     rows.min((rows / 2).max(32 * 1024))
 }
 
@@ -14429,9 +14441,18 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn merge_partials_writes_final_ids_without_staging_rows() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
         pool.install(|| {
-            for lengths in [&[][..], &[0], &[3], &[0, 5, 0, 1, 11, 0], &[2, 3, 4, 5, 6, 7, 8]] {
+            for lengths in [
+                &[][..],
+                &[0],
+                &[3],
+                &[0, 5, 0, 1, 11, 0],
+                &[2, 3, 4, 5, 6, 7, 8],
+            ] {
                 let mut partials = Vec::new();
                 for (i, &len) in lengths.iter().enumerate() {
                     let mut d = Dict::new();
@@ -14445,9 +14466,12 @@ mod tests {
                     assert_eq!(n, dict::INLINE_BASE);
                     let inner = d.intern_triple_ids([blank, p, n]);
                     let nested = d.intern_triple_ids([blank, p, inner]);
-                    let label = d.intern_lit("chat", oxrdf::vocab::rdf::LANG_STRING.as_str(), Some("fr"));
+                    let label =
+                        d.intern_lit("chat", oxrdf::vocab::rdf::LANG_STRING.as_str(), Some("fr"));
                     let objects = [n, nested, label, blank, d.intern(&lit_int("-7"))];
-                    let rows = (0..len).map(|j| [s, p, objects[j % objects.len()]]).collect();
+                    let rows = (0..len)
+                        .map(|j| [s, p, objects[j % objects.len()]])
+                        .collect();
                     partials.push((if i % 3 == 1 { d.fork() } else { d }, rows));
                 }
 
@@ -14557,21 +14581,30 @@ mod tests {
     fn partial_dictionary_limits_large_nt_reservations() {
         // A single long line stays in one chunk. Its byte length is a poor
         // predictor of the number of distinct terms it will produce.
-        for estimate in [1024, 128 * 1024] {
+        for (workers, estimate, reduced) in [
+            (1, 128 * 1024, false),
+            (2, 128 * 1024, false),
+            (3, 128 * 1024, true),
+            (4, 1024, false),
+        ] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
             let input = format!(
                 "<urn:s> <urn:p> <urn:o> . #{}\n",
                 "x".repeat(estimate * nt::AVG_NT_LINE_BYTES)
             );
-            let partials = parse_block(input.as_bytes()).unwrap();
+            let partials = pool.install(|| parse_block(input.as_bytes()).unwrap());
             let (dict, rows) = partials.iter().find(|(_, rows)| !rows.is_empty()).unwrap();
             assert_eq!(rows, &[[1, 2, 3]]);
             let mut full = Dict::with_capacity(estimate);
             assert_eq!(nt::parse_chunk(input.as_bytes(), &mut full).unwrap(), *rows);
             assert_eq!(dict.term(3), full.term(3));
-            if estimate == 1024 {
-                assert_eq!(dict.heap_bytes(), full.heap_bytes());
-            } else {
+            if reduced {
                 assert!(dict.heap_bytes() < full.heap_bytes());
+            } else {
+                assert_eq!(dict.heap_bytes(), full.heap_bytes());
             }
         }
     }

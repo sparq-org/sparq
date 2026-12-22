@@ -243,6 +243,8 @@ impl Overlay {
     /// Count in-range deletions directly unless sorted projections are enabled.
     #[cfg(not(feature = "overlay-deleted-projections"))]
     fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
+        #[cfg(test)]
+        overlay_deleted_tests::DELETIONS_SCANNED.with(|n| n.set(n.get() + self.deleted.len()));
         let order = perm.order();
         self.deleted
             .iter()
@@ -838,12 +840,31 @@ fn radix_pass(
     std::mem::swap(rows, scratch);
 }
 
+/// Skip the subject sort if one subject appears to fill at least a quarter
+/// of a chunk. Vary the offset within each window so a fixed stride
+/// doesn't keep hitting the same field in repeated records.
+#[cfg(feature = "parallel")]
+fn sampled_subject_skew(rows: &[[Id; 3]], chunk_len: usize) -> bool {
+    const SAMPLES_PER_CHUNK: usize = 128;
+    let mut counts = FxHashMap::default();
+    let windows = rows.chunks(chunk_len.div_ceil(SAMPLES_PER_CHUNK));
+    for (i, window) in windows.enumerate() {
+        let offset = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        let subject = window[offset as usize % window.len()][0];
+        let count = counts.entry(subject).or_insert(0);
+        *count += 1;
+        if *count >= SAMPLES_PER_CHUNK / 4 {
+            return true;
+        }
+    }
+    false
+}
+
 /// A long run cannot be split between workers. Probe the sorted leading
 /// column at regular intervals to bound the extra work at each cut.
 #[cfg(feature = "parallel")]
-fn balanced_runs(rows: &[[Id; 3]], chunk_len: usize) -> bool {
+fn balanced_runs(rows: &[[Id; 3]], step: usize) -> bool {
     // A run spanning two probe intervals must contain two probes.
-    let step = chunk_len.div_ceil(8);
     (step..rows.len())
         .step_by(step)
         .all(|i| rows[i - step][0] != rows[i][0])
@@ -893,11 +914,14 @@ fn sort_subject_groups<'a>(
         return None;
     };
     let wide = |mask: &Id| mask.to_ne_bytes().iter().filter(|&&b| b != 0).count() >= 3;
-    if !BUILT.contains(&Perm::Sop) || !wide(s) || !wide(o) {
+    if !BUILT.contains(&Perm::Sop) || !wide(s) || !wide(o) || sampled_subject_skew(rows, len) {
         return None;
     }
     parallel_radix_sort(rows, scratch, &keys[..1], len);
-    if !balanced_runs(rows, len) {
+    // Use the smallest radix chunk's probe interval even on large inputs.
+    // This bounds each comparison sort to fewer than two intervals.
+    const SUBJECT_PROBE_STEP: usize = 4096;
+    if !balanced_runs(rows, SUBJECT_PROBE_STEP) {
         return None;
     }
     let ends = run_ends(rows, len);
@@ -1166,7 +1190,7 @@ impl TripleStore {
                 let mut rows = vec![[0; 3]; n];
                 if let (true, Perm::Ops, RadixKey::Ranks(ranks)) = (paired, dst, &keys[1]) {
                     let osp = perms[Perm::Osp as usize].as_slice();
-                    if balanced_runs(osp, len) {
+                    if balanced_runs(osp, len.div_ceil(8)) {
                         predicate_second(osp, &mut rows, len, ranks);
                         perms[dst as usize] = PermData::Owned(rows);
                         continue;
@@ -1552,6 +1576,13 @@ impl TripleStore {
         self.len() == 0
     }
 
+    /// Whether any base permutation uses block compression. Pending updates
+    /// do not change the base layout. An empty raw base returns false.
+    #[inline]
+    pub fn is_compressed(&self) -> bool {
+        self.perms.iter().any(|p| matches!(p, PermData::Compressed(_)))
+    }
+
     /// Whether a delta-overlay of pending updates exists (i.e. updates were applied
     /// since the base was built / last compacted).
     pub fn has_overlay(&self) -> bool {
@@ -1685,11 +1716,12 @@ impl TripleStore {
             + self.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1)
     }
 
-    /// A full reader can open a compact image with only SPO, POS and OSP.
+    /// Whether this store can scan the given order. A full reader can open
+    /// a compact image with only SPO, POS and OSP.
     /// Compare optional orders with the immutable SPO row count before merging
     /// any overlay. An empty base can serve every compiled order from the overlay.
     #[inline]
-    fn has_perm(&self, perm: Perm) -> bool {
+    pub fn has_perm(&self, perm: Perm) -> bool {
         BUILT.contains(&perm)
             && (!cfg!(feature = "mmap")
                 || COMPACT.contains(&perm)
@@ -2215,17 +2247,26 @@ mod tests {
     #[test]
     fn grouped_permutations_match_waves_and_decline_skew() {
         let (narrow, wide) = radix_test_pools();
-        let n = 275_003;
+        let n = 275_103; // A fixed sampling stride would miss the interleaved subject.
         let id = |i: Id| i.wrapping_mul(0x9e37_79b9);
         let full = BUILT.contains(&Perm::Sop);
-        for (subjects, objects, predicates, expected_sorts) in [
-            // Both pairs, skewed objects, skewed subjects, rank overflow.
-            (2501, 2053, 256, 4),
-            (400_009, 2, 37, 5),
-            (2, 400_009, 37, 7),
-            (2501, 2053, 257, 6),
+        for (subjects, objects, predicates, hot_every, expected_sorts) in [
+            // Both pairs, skewed objects, rank overflow.
+            (2501, 2053, 256, None, 4),
+            (400_009, 2, 37, None, 5),
+            (2501, 2053, 257, None, 6),
+            // Balanced high-degree subjects need radix sorting. Equally
+            // large object groups only need a linear predicate partition.
+            (40, 400_009, 17, None, 7),
+            (400_009, 40, 17, None, 4),
+            // Obvious subject skew skips the preliminary sort, including
+            // a catalog membership interleaved with per-item metadata.
+            (400_009, 400_009, 37, Some(4), 6),
+            (2, 400_009, 37, None, 6),
+            // A smaller run at the start still trips the sorted check.
+            (400_009, 400_009, 37, Some(26), 7),
             // Deduplication drops this build below the parallel threshold.
-            (257, 3, 7, 1),
+            (257, 3, 7, None, 1),
         ] {
             let mut state = 47_u32;
             let mut next = |bound| {
@@ -2235,6 +2276,11 @@ mod tests {
             let mut rows: Vec<_> = (0..n)
                 .map(|_| [id(next(subjects)), id(next(predicates)), id(next(objects))])
                 .collect();
+            if let Some(stride) = hot_every {
+                for row in rows.iter_mut().skip(1).step_by(stride) {
+                    row[0] = 0;
+                }
+            }
             rows.extend_from_within(..5003);
             let reference = narrow.install(|| TripleStore::from_triples(rows.clone()));
             let store = wide.install(|| {
@@ -2245,9 +2291,14 @@ mod tests {
                 } else {
                     BUILT.len()
                 };
-                assert_eq!(PARALLEL_RADIX_SORTS.get(), sorts, "{subjects} subjects");
+                assert_eq!(
+                    PARALLEL_RADIX_SORTS.get(),
+                    sorts,
+                    "{subjects} subjects, {hot_every:?}"
+                );
                 store
             });
+            assert_eq!(store.pred_stats, reference.pred_stats);
             for &perm in BUILT {
                 let PermData::Owned(rows) = &store.perms[perm as usize] else {
                     panic!("missing {perm:?}");
@@ -2310,6 +2361,51 @@ mod tests {
     }
 
     #[cfg(feature = "parallel")]
+    fn radix_test_triples(n: usize, distinct: usize, predicates: Id) -> Vec<[Id; 3]> {
+        let mut triples = Vec::with_capacity(2 * n);
+        let stride = if predicates == 7 { 1 } else { 0x1100_00ff };
+        for i in (0..n).rev() {
+            let id = (i % distinct) as Id;
+            let p = (id % predicates).wrapping_mul(stride);
+            triples.push([id % 257, p, id.wrapping_mul(0x9e37_79b9)]);
+        }
+        triples.extend_from_within(..101);
+        triples
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn large_build_matches_wave_build_including_dedup_and_fallback() {
+        let (narrow, wide) = radix_test_pools();
+        let n = 262_147;
+        assert!(narrow.install(|| radix_chunk_len(n)).is_none());
+        assert!(wide.install(|| radix_chunk_len(3072)).is_none());
+        assert!(wide.install(|| radix_chunk_len(n)).is_some());
+
+        // Both inputs start large. Only the first stays large after dedup.
+        for distinct in [n, 4099] {
+            let triples = radix_test_triples(n, distinct, 7);
+            let reference = narrow.install(|| TripleStore::from_triples(triples.clone()));
+            let store = wide.install(|| TripleStore::from_triples(triples));
+            assert_eq!(store.len(), distinct);
+            for &perm in BUILT {
+                let PermData::Owned(rows) = &store.perms[perm as usize] else {
+                    panic!("missing {perm:?} index");
+                };
+                assert_eq!(
+                    rows.capacity(),
+                    distinct,
+                    "{perm:?} retained scratch capacity"
+                );
+                assert!(
+                    rows == reference.perms[perm as usize].as_slice(),
+                    "{perm:?} differs"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "parallel")]
     #[test]
     fn large_build_uses_parallel_radix_and_matches_comparison_sort() {
         let (narrow, wide) = radix_test_pools();
@@ -2322,14 +2418,7 @@ mod tests {
             (262_147, 4099, 1, 7),
             (3072, 3072, 0, 7),
         ] {
-            let mut triples = Vec::with_capacity(2 * n);
-            let stride = if predicates == 7 { 1 } else { 0x1100_00ff };
-            for i in (0..n).rev() {
-                let id = (i % distinct) as Id;
-                let p = (id % predicates).wrapping_mul(stride);
-                triples.push([id % 257, p, id.wrapping_mul(0x9e37_79b9)]);
-            }
-            triples.extend_from_within(..101);
+            let triples = radix_test_triples(n, distinct, predicates);
             let build = |pool: &rayon::ThreadPool, compressed: bool, expected_sorts| {
                 pool.install(|| {
                     PARALLEL_RADIX_SORTS.set(0);
@@ -2480,8 +2569,15 @@ mod tests {
         assert!(store.contains([0, 0, 0]));
 
         // Queue independent builds together. A worker waiting for
-        // a stolen chunk can pick up another caller's build on the same stack.
+        // a stolen chunk can pick up another caller's build on the same stack,
+        // so one stack may hold up to one build per caller. Size the shared
+        // pool for that nesting; the single build above keeps the tight bound.
         let callers = 8;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .stack_size(stack_kib * 1024 * callers)
+            .build()
+            .unwrap();
         let start = std::sync::Barrier::new(callers);
         std::thread::scope(|scope| {
             for _ in 0..callers {
@@ -3021,7 +3117,9 @@ mod tests {
                 assert_eq!(&*scan.rows, &[[2, 4, 1], [2, 5, 1]]);
                 assert_scan_batches(store, &pattern, sort, scan.perm, &scan.rows);
             }
+            assert!(store.has_perm(Perm::Pos));
             for perm in missing {
+                assert!(!store.has_perm(perm));
                 assert!(store.scan_perm(&[None; 3], perm).is_none());
             }
         };
@@ -3081,6 +3179,8 @@ mod tests {
         let raw = TripleStore::from_triples(triples.clone());
         let cmp = TripleStore::from_triples_compressed(triples);
         assert_eq!(raw.len(), cmp.len());
+        assert!(!raw.is_compressed());
+        assert!(cmp.is_compressed());
 
         let dump = |s: &Scan| {
             let mut v: Vec<[Id; 3]> = s.rows.iter().map(|r| s.to_spo(r)).collect();
@@ -3229,6 +3329,9 @@ mod tests {
         let mut eager = TripleStore::open(&cmp_dir, None).unwrap();
         eager.decompress_to_ram(); // load-time decompression mode
         assert!(matches!(lazy.perms[Perm::Spo as usize], PermData::Compressed(_)), "compressed file not auto-detected");
+        assert!(lazy.is_compressed());
+        assert!(!eager.is_compressed());
+        assert!(!raw.is_compressed());
         assert!(matches!(raw.perms[Perm::Spo as usize], PermData::Mapped(_)), "raw file must stay mmap'd");
         assert!(matches!(eager.perms[Perm::Spo as usize], PermData::Owned(_)), "decompress_to_ram must own the rows");
         assert_eq!(raw.len(), lazy.len());

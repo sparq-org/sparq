@@ -784,7 +784,11 @@ impl SpillInterner {
                     }
                     Ok(v)
                 };
-                let comps = [resolve(local_ids[0])?, resolve(local_ids[1])?, resolve(local_ids[2])?];
+                let comps = [
+                    resolve(local_ids[0])?,
+                    resolve(local_ids[1])?,
+                    resolve(local_ids[2])?,
+                ];
                 let tt_index = self.triples.len() as u64;
                 self.triples.push(comps);
                 remaps[pidx][i as usize] = TRIPLE_TT_BASE | tt_index;
@@ -1660,18 +1664,26 @@ mod tests {
     #[test]
     fn spill_stages_nested_terms_from_compacted_partials() {
         let dir = crate::ScratchDir::create(&std::env::temp_dir(), "spill-terms").unwrap();
-        let cfg = SpillConfig { mem_budget: 1 << 20, disk_floor: 0 };
+        let cfg = SpillConfig {
+            mem_budget: 1 << 20,
+            disk_floor: 0,
+        };
         let mut state = SpillInterner::new(1, dir.path(), &cfg).unwrap();
         let mut pd = Dict::new();
         let s = pd.intern_iri("urn:s");
         let p = pd.intern_iri("urn:p");
         let inner = pd.intern_triple_ids([s, p, dict::INLINE_BASE]);
         let outer = pd.intern_triple_ids([s, p, inner]);
-        state.intern_batch(&[(pd.into_blob(), vec![[s, p, outer]])]).unwrap();
+        state
+            .intern_batch(&[(pd.into_blob(), vec![[s, p, outer]])])
+            .unwrap();
 
         let a = STAGED_DICT_BASE;
         let b = STAGED_DICT_BASE | 1;
-        assert_eq!(state.triples, [[a, b, dict::INLINE_BASE as u64], [a, b, TRIPLE_TT_BASE]]);
+        assert_eq!(
+            state.triples,
+            [[a, b, dict::INLINE_BASE as u64], [a, b, TRIPLE_TT_BASE]]
+        );
         state.staged.flush().unwrap();
         let expected = [a, b, TRIPLE_TT_BASE | 1].map(u64::to_le_bytes).concat();
         assert_eq!(std::fs::read(&state.staged_path).unwrap(), expected);
