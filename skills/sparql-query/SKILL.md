@@ -1301,6 +1301,10 @@ SPARQL Update `USING` identity behavior.
   considers a probe plan only for a parallel-sized star on raw indexes
   with fixed predicates and at most nine patterns. Wider ordered stars
   keep `Cout` to avoid a second exponential search.
+  The shared key must also be the first variable in every pattern.
+  For a star on `?shop`, the planner keeps `Cout` if an arm such as
+  `?manager :manages ?shop` can already drive a sparse scan of a large
+  sibling. With a fixed subject, `:owner :manages ?shop` can still seed probes.
   The smallest key-only range starts the probe plan. At most one
   other arm can join it before lookups begin, so the planner skips a
   second enumeration if two or more other arms are cheaper or equally

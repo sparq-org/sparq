@@ -633,6 +633,7 @@ pub(super) fn plan_bgp_dp(
     let mut tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     if let Some((cost, seed)) = pricing {
         let ordered = preserve_cout(graph, prepared, &tree, false, cost);
+        let key = prepared[seed].pos_vars.iter().flatten().next();
         // A star forms a clique. Bound the exponential second search even
         // when the scans look expensive enough to justify probing.
         const MAX_REPRICED_ORDERED_STAR_PATTERNS: usize = 9;
@@ -641,8 +642,11 @@ pub(super) fn plan_bgp_dp(
                 || !parallel_scan
                 || graph.store().is_compressed()
                 || graph.store().has_overlay()
-                // Any empty arm can let try_root_leaf skip the final scan.
-                || prepared.iter().any(|p| p.est == 0 || p.id_pat[1].is_none())
+                // An empty arm can skip the final scan. A payload before
+                // the key can drive a sparse scan of a large sibling.
+                || prepared.iter().any(|p| {
+                    p.est == 0 || p.id_pat[1].is_none() || p.pos_vars.iter().flatten().next() != key
+                })
                 // Only one arm can join the seed before the probes begin.
                 || prepared
                     .iter()

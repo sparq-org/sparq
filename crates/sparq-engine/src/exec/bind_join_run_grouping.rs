@@ -2446,6 +2446,9 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     for i in 1..40_000 {
         writeln!(ttl, ":f{i} :far :yes .").unwrap();
     }
+    for i in 0..1000 {
+        writeln!(ttl, ":m{i} :manages :s{i} .").unwrap();
+    }
     let (dict, ids) = Graph::parse_to_triples(&ttl, "trig").unwrap();
     let g = Graph::from_parts(dict, ids);
     let capped = crate::QueryBudget {
@@ -2519,6 +2522,12 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     let small_scans = ":label ?x ; :seed :yes ; :left ?l ; :member ?m ; :right ?r ;
                        :medium ?a, ?b, ?c, ?d";
     check(small_scans, 3, (0, 8), 3, 0);
+    // The manager scan is ordered by manager, so its shop keys can
+    // drive sparse lookups into :label in the original plan.
+    let sparse = ":medium ?x ; :seed :yes ; :label ?l . ?m :manages ?s";
+    wcoj_tests::SPARSE_SCANS.take();
+    check(sparse, 12, (0, 3), 1, 0);
+    assert_eq!(wcoj_tests::SPARSE_SCANS.take(), 4);
     // Cout pairs :medium with :seed. A second search would discard that
     // intersection, then fall back to the very same tree.
     let wide = ":label ?x ; :medium :yes ; :class ?c ; :left ?l ; :right ?r ;
@@ -2547,6 +2556,9 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     // payload intersection. Expand the multivalued arm last.
     let star = ":left ?x ; :seed :yes ; :label ?y ; :class ?c ; :right ?z";
     check(star, 13, (4, 0), 0, 48);
+    // A fixed manager binds only the key and can still seed the probes.
+    let incoming = ":left ?x . :m0 :manages ?s . ?s :label ?y ; :class ?c ; :right ?z";
+    check(incoming, 2, (4, 0), 0, 4);
     // Probes still win at the width limit. Only :s0 survives :far.
     let boundary = format!("{star} ; :member ?m ; :active ?a ; :medium ?u ; :far ?f");
     check(&boundary, 2, (8, 0), 0, 19);
