@@ -1126,6 +1126,11 @@ fn try_direct_join(
     {
         return None;
     }
+    // join_layout finds the first occurrence, but the hash join keys on
+    // every matching build column, including repeated SERVICE variables.
+    if build.vars[bk + 1..].contains(&build.vars[bk]) {
+        return None;
+    }
 
     // Limit the heads to eight u32 slots per build row, regardless of
     // the absolute ID values. Leave sparse ranges to the hash join.

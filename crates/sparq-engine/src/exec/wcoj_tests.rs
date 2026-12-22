@@ -299,6 +299,35 @@ fn direct_join_matches_ordered_hash_rows_and_declines_sparse_or_capped_inputs() 
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[test]
+fn direct_join_declines_repeated_build_columns() {
+    let k = Variable::new("k").unwrap();
+    let keys = 1..=PAR_THRESHOLD as Id;
+    // SERVICE XML fills only the first column of a repeated variable.
+    // A bound second occurrence must also agree with the probe key.
+    for second in [NO_ID, 7] {
+        let build = Bindings::unsorted(
+            vec![k.clone(), Variable::new("v").unwrap(), k.clone()],
+            keys.clone()
+                .map(|id| Row::from_slice(&[id, 9, second]))
+                .collect(),
+        );
+        let probe = Bindings::unsorted(
+            vec![k.clone()],
+            keys.clone().map(|id| Row::from_slice(&[id])).collect(),
+        );
+        let expected = hash_join_ref(&build, &probe);
+        assert_eq!(expected.rows.len(), usize::from(second != NO_ID));
+        DIRECT_SLOTS.set(0);
+        let actual = join_bindings(build, probe);
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(actual.rows.len(), expected.rows.len());
+        assert_eq!(actual.rows, expected.rows);
+        assert_eq!(DIRECT_SLOTS.get(), 0);
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
 fn direct_join_reuses_probe_slots_only_for_unique_build_keys() {
     let n = PAR_THRESHOLD;
     let vars = |names: &[&str]| names.iter().map(|&v| Variable::new(v).unwrap()).collect();
