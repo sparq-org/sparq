@@ -5,6 +5,8 @@ use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, TryLockError};
 
 const BLOCK: usize = 64;
+// Bound the work of rehashing unrelated predicates during publication.
+const MAX_PREDICATES: usize = 64;
 
 /// Conservative lexical bounds for a block of plain string objects.
 #[derive(Clone, Copy)]
@@ -63,9 +65,11 @@ impl StringBlocks {
 impl Graph {
     /// Visit plain string objects in PSO order, preserving original row offsets.
     /// Before each block, `skip` can reject it using a previous complete scan's
-    /// bounds. Blocks without bounds must be read. Only raw, overlay-free PSO
-    /// ranges of at least one block are eligible. Returns false for an ineligible
-    /// range or a non-string, in which case discard any partial visitor state.
+    /// bounds. Blocks without bounds must be read. Once the store's index is
+    /// full, scans of new predicates read every block without building bounds.
+    /// Only raw, overlay-free PSO ranges of at least one block are eligible.
+    /// Returns false for an ineligible range or a non-string, in which case
+    /// discard any partial visitor state.
     /// An error stops the scan. Neither callbacks nor scans hold the map lock.
     pub fn scan_string_objects<'g, T, E>(
         &'g self,
@@ -89,7 +93,7 @@ impl Graph {
         // cannot race a stale miss. Other scans never wait for the builder.
         let bounds = cache.bounds.lock().unwrap();
         let known = bounds.get(&predicate).cloned();
-        let builder = if known.is_some() {
+        let builder = if known.is_some() || bounds.len() >= MAX_PREDICATES {
             None
         } else {
             match cache.builder.try_lock() {
@@ -138,9 +142,9 @@ mod tests {
     use super::*;
     use crate::dict::Dict;
 
-    fn string_graph() -> (Graph, Id) {
+    fn string_graph<const N: usize>() -> (Graph, [Id; N]) {
         let mut dict = Dict::new();
-        let p = dict.intern_iri("urn:p");
+        let predicates = std::array::from_fn(|i| dict.intern_iri(&format!("urn:p{i}")));
         let mut triples = Vec::new();
         for i in 0..BLOCK * 2 + 1 {
             let value = match i / BLOCK {
@@ -150,14 +154,47 @@ mod tests {
             };
             let s = dict.intern_blank(&format!("s{i}"));
             let o = dict.intern_lit(value, oxrdf::vocab::xsd::STRING.as_str(), None);
-            triples.push([s, p, o]);
+            triples.extend(predicates.iter().map(|&p| [s, p, o]));
         }
-        (Graph::from_parts(dict, triples), p)
+        (Graph::from_parts(dict, triples), predicates)
+    }
+
+    #[test]
+    fn full_string_index_keeps_existing_bounds_and_reads_new_predicates() {
+        let (g, predicates) = string_graph::<65>();
+        if !g.store().has_perm(Perm::Pso) {
+            return;
+        }
+        let (&extra, admitted) = predicates.split_last().unwrap();
+        let scan = |p| {
+            let mut rows = Vec::new();
+            // Request every skip. Only a published summary permits one.
+            let result = g.scan_string_objects(
+                p,
+                &mut rows,
+                |_, _| Ok::<_, ()>(true),
+                |rows, i, v| rows.push((i, v)),
+            );
+            assert_eq!(result, Ok(true));
+            rows
+        };
+        let expected = scan(admitted[0]);
+        assert_eq!(expected.len(), BLOCK * 2 + 1);
+        for &p in &admitted[1..] {
+            assert_eq!(scan(p), expected);
+        }
+        let full = g.heap_bytes();
+        assert_eq!(scan(extra), expected);
+        assert_eq!(scan(extra), expected);
+        assert_eq!(g.heap_bytes(), full);
+        for &p in admitted {
+            assert!(scan(p).is_empty());
+        }
     }
 
     #[test]
     fn competing_string_scan_reads_without_publishing_bounds() {
-        let (g, p) = string_graph();
+        let (g, [p]) = string_graph();
         if !g.store().has_perm(Perm::Pso) {
             return;
         }
@@ -198,7 +235,7 @@ mod tests {
 
     #[test]
     fn string_bounds_require_a_complete_scan_and_keep_offsets() {
-        let (g, p) = string_graph();
+        let (g, [p]) = string_graph();
         let before = g.heap_bytes();
         let mut visits = Vec::new();
         let visit = |out: &mut Vec<_>, i, v| out.push((i, v));
