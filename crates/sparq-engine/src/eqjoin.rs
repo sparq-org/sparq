@@ -222,9 +222,57 @@ pub(crate) fn component_join_plan(
     })
 }
 
-/// ASK over two anchored paths joined by one value equality. The
-/// ordinary component plans bind both endpoints before we look for a
-/// witness, so neither index selection nor scan count can change.
+/// Follow a short chain of fixed predicates from a known term. Each step
+/// binds the previous term as subject (0) or object (2). Charge every
+/// visited edge, including dead ends, against one shared allowance. The
+/// caller supplies a verified linear shape and rechecks its FILTER.
+/// A miss is inconclusive and must resume ordinary evaluation.
+pub(super) fn probe_chain(
+    graph: &Graph,
+    steps: &[(IdPattern, usize)],
+    path: &mut Row,
+    remaining: &mut usize,
+    accept: &impl Fn(&Row) -> bool,
+) -> bool {
+    let Some((&(mut pattern, input), rest)) = steps.split_first() else {
+        return accept(path);
+    };
+    pattern[input] = path.last().copied();
+    let scan = graph.store().scan(&pattern);
+    for row in scan.rows.iter() {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        path.push(scan.to_spo(row)[2 - input]);
+        if probe_chain(graph, rest, path, remaining, accept) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+// Recheck candidates from both index probes and materialised endpoints.
+// Equal IDs need not compare equal (NaN), and a miss cannot rule out
+// distinct IDs with the same value.
+fn checked_endpoint(
+    graph: &Graph,
+    local: &LocalVocab,
+    a: &Variable,
+    b: &Variable,
+    id: Id,
+    expr: &Expression,
+) -> Result<Option<Bindings>, String> {
+    let mut witness = Bindings::unsorted(
+        vec![a.clone(), b.clone()],
+        vec![smallvec::smallvec![id, id]],
+    );
+    apply_filter(graph, local, &mut witness, expr)?;
+    Ok((!witness.rows.is_empty()).then_some(witness))
+}
+
+/// ASK over two anchored paths joined by one value equality.
 pub(super) fn try_ask(
     graph: &Graph,
     local: &mut LocalVocab,
@@ -277,6 +325,35 @@ pub(super) fn try_ask(
         return Ok(None);
     }
     budget::check(0)?;
+    // Look for a shared endpoint by walking the second path backwards.
+    // Only borrow raw ranges, and only speculate when all scans are large.
+    if !graph.store().is_compressed() {
+        let left = prepare_bgp(graph, &plan.components[0].patterns)?;
+        let right = prepare_bgp(graph, &plan.components[1].patterns)?;
+        if left
+            .iter()
+            .chain(&right)
+            .all(|p| p.est >= CAPPED_SEED_BLOCK)
+        {
+            let steps = [
+                (left[0].id_pat, 2),
+                (left[1].id_pat, 0),
+                (left[2].id_pat, 0),
+                (right[2].id_pat, 2),
+                (right[1].id_pat, 2),
+                (right[0].id_pat, 0),
+            ];
+            let mut path = smallvec::smallvec![left[0].id_pat[2].unwrap()];
+            let mut remaining = CAPPED_SEED_BLOCK;
+            if probe_chain(graph, &steps, &mut path, &mut remaining, &|_| true)
+                && checked_endpoint(graph, local, a, b, path[3], expr)?.is_some()
+            {
+                record_probe();
+                return Ok(Some(true));
+            }
+            budget::check(0)?;
+        }
+    }
     let bindings = execute_component_join(graph, local, plan, true)?;
     Ok(Some(!bindings.rows.is_empty()))
 }
@@ -346,16 +423,15 @@ fn execute_component_join(
                         .take(CAPPED_SEED_BLOCK)
                         .map(|row| row[lc])
                         .collect();
-                    let mut witness = Bindings::unsorted(vec![a.clone(), b.clone()], Vec::new());
                     for (i, row) in right.rows.iter().enumerate() {
                         if i.is_multiple_of(4096) {
                             budget::check(0)?;
                         }
                         let id = row[rc];
                         if sample.contains(&id) {
-                            witness.rows.push(smallvec::smallvec![id, id]);
-                            apply_filter(graph, local, &mut witness, &residual[0])?;
-                            if !witness.rows.is_empty() {
+                            if let Some(witness) =
+                                checked_endpoint(graph, local, a, b, id, &residual[0])?
+                            {
                                 #[cfg(test)]
                                 ASK_WITNESS.set(true);
                                 return Ok(witness);
@@ -1990,6 +2066,83 @@ mod tests {
             let rows = bag(&g, &format!("{PFX} {query}"));
             assert_eq!(rows.len(), 1);
             assert_eq!(CLASSIFICATIONS.take(), 0, "{query}");
+        }
+    }
+
+    #[test]
+    fn indexed_ask_checks_both_anchors_and_value_equality() {
+        let mut padding = String::new();
+        for i in 0..1100 {
+            padding.push_str(&format!(
+                " ex:d{i} a ex:D ; ex:link ex:s . ex:e{i} a ex:E . ex:x{i} ex:value {i} ; ex:other ex:y{i} ."
+            ));
+        }
+        for (left, right, anchor, answer, early) in [
+            ("ex:n", "ex:n", "ex:E", true, true),
+            ("1", "1.0", "ex:E", true, false),
+            ("ex:n", "ex:n", "ex:Other", false, false),
+            ("ex:n", "ex:m", "ex:E", false, false),
+            (
+                r#""NaN"^^xsd:double"#,
+                r#""NaN"^^xsd:double"#,
+                "ex:E",
+                false,
+                false,
+            ),
+        ] {
+            let g = Graph::load_str(
+                &format!(
+                    "{PFX} ex:d a ex:D ; ex:link ex:s . ex:e a {anchor} ; ex:other ex:t .
+                     ex:s ex:value {left} . ex:t ex:value {right} . {padding}"
+                ),
+                "turtle",
+            )
+            .unwrap();
+            for cmp in ["?a = ?b", "?b = ?a"] {
+                let q = format!(
+                    "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
+                    ?s ex:value ?a . ?t ex:value ?b FILTER({cmp}) }}"
+                );
+                let full = q.replace("ASK", "SELECT * WHERE");
+                assert_eq!(!bag(&g, &full).is_empty(), answer);
+                let (actual, scans) = with_scans(|| crate::ask(&g, &q).unwrap());
+                assert_eq!(actual, answer, "{left} {right} {anchor}");
+                assert_eq!(scans.is_empty(), early, "{left} {right} {anchor}");
+            }
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    #[test]
+    fn indexed_ask_only_accepts_complete_union_solutions() {
+        let mut data = format!(
+            "{PFX} ex:a a ex:Person ; ex:id 1 ; ex:name 1 . ex:b ex:name ex:d .
+             ex:d ex:p ex:a, ex:b, ex:c . ex:e ex:q ex:a, ex:c ."
+        );
+        for i in 0..1100 {
+            data.push_str(&format!(
+                " ex:x{i} ex:p ex:y{i} ; ex:q ex:y{i} ; ex:name {i} ."
+            ));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        let hit = "?d ex:p ?s, ?a . ?a ex:name ?n FILTER(?s != ?a)";
+        let miss = "?d ex:q ?s, ?a . ?a ex:name ?n FILTER(?s != ?a)";
+        let rejected = "?d ex:p ?s, ?a . ?a ex:name ?n FILTER(?s != ?a && ?d != ?n)";
+        let long = "?d ex:p ?s, ?a . ?e ex:p ?a, ?b . ?b ex:name ?n FILTER(?s != ?a)";
+        for (l, r, answer, early) in [
+            (long, hit, true, true),
+            (hit, miss, true, true),
+            (miss, rejected, false, false),
+            (miss, long, true, false),
+        ] {
+            let q = format!("{PFX} ASK {{ ?s a ex:Person ; ex:id 1 . {{ {l} }} UNION {{ {r} }} }}");
+            let expected = general_bag(&g, &q);
+            assert_eq!(!expected.is_empty(), answer);
+            let (actual, scans) = with_scans(|| bag(&g, &q));
+            assert_eq!(actual, expected, "{q}");
+            assert_eq!(scans.iter().all(|p| p[2].is_some()), early, "{q} {scans:?}");
+            let select = q.replace("ASK", "SELECT * WHERE");
+            assert_eq!(bag(&g, &select), general_bag(&g, &select));
         }
     }
 

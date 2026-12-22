@@ -549,15 +549,137 @@ fn string_top_k<'a, K: Ord>(
         let Some(value) = string_value(row) else {
             return Ok(false);
         };
-        let entry = (key(value), i);
-        if heap.len() < k {
-            heap.push(entry);
-        } else if heap.peek().is_some_and(|worst| entry < *worst) {
-            *heap.peek_mut().expect("full heap") = entry;
-        }
+        retain_best(&mut heap, k, (key(value), i));
     }
     reorder_rows(b, heap.into_sorted_vec());
     Ok(true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn retain_best<T: Ord>(heap: &mut std::collections::BinaryHeap<T>, k: usize, entry: T) {
+    if heap.len() < k {
+        heap.push(entry);
+    } else if heap.peek().is_some_and(|worst| entry < *worst) {
+        *heap.peek_mut().expect("full heap") = entry;
+    }
+}
+
+/// Only the sort key is projected, so equal keys are indistinguishable.
+/// Scan in object ID order for dictionary locality, comparing the actual
+/// strings. Keep every occurrence, including ties across worker boundaries.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+pub(super) fn indexed_string_keys(
+    graph: &Graph,
+    inner: &GraphPattern,
+    k: usize,
+) -> Result<Option<Bindings>, String> {
+    use sparq_core::store::Perm;
+    use GraphPattern as G;
+    let G::Project { inner, variables } = inner else {
+        return Ok(None);
+    };
+    let G::OrderBy { inner, expression } = inner.as_ref() else {
+        return Ok(None);
+    };
+    let G::Bgp { patterns } = inner.as_ref() else {
+        return Ok(None);
+    };
+    let [tp] = patterns.as_slice() else {
+        return Ok(None);
+    };
+    let (TermPattern::Variable(s), NamedNodePattern::NamedNode(_), TermPattern::Variable(o)) =
+        (&tp.subject, &tp.predicate, &tp.object)
+    else {
+        return Ok(None);
+    };
+    let desc = match expression.as_slice() {
+        [OrderExpression::Asc(Expression::Variable(v))] if v == o => false,
+        [OrderExpression::Desc(Expression::Variable(v))] if v == o => true,
+        _ => return Ok(None),
+    };
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return Ok(None);
+    }
+    if s == o
+        || variables != std::slice::from_ref(o)
+        || trace::enabled()
+        || view::default_is_empty()
+        || budget::working_set_limited()
+        || budget::evaluation_capacity_active()
+        || graph.store().has_overlay()
+        || graph.store().is_compressed()
+    {
+        return Ok(None);
+    }
+    budget::check(0)?;
+    let (pat, _, absent) = prepare_pattern(graph, tp)?;
+    if absent {
+        return Ok(None);
+    }
+    let Some(scan) = graph.store().scan_perm(&pat, Perm::Pos) else {
+        return Ok(None);
+    };
+    let rows = scan.rows.as_ref();
+    if rows.len() < PAR_THRESHOLD
+        || [rows[0][1], rows[rows.len() - 1][1]]
+            .iter()
+            .any(|&id| graph.dict().plain_string_value(id).is_none())
+    {
+        return Ok(None);
+    }
+    let keys = if desc {
+        best_objects(graph, rows, k, std::cmp::Reverse)?
+    } else {
+        best_objects(graph, rows, k, std::convert::identity)?
+    };
+    Ok(keys.map(|rows| Bindings::unsorted(variables.clone(), rows)))
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn best_objects<'a, K: Ord + Send>(
+    graph: &'a Graph,
+    rows: &[[Id; 3]],
+    k: usize,
+    key: impl Fn(&'a str) -> K + Sync,
+) -> Result<Option<Vec<Row>>, String> {
+    use rayon::prelude::*;
+    let limits = budget::snapshot();
+    let chunk = rows
+        .len()
+        .div_ceil(rayon::current_num_threads())
+        .max(PAR_THRESHOLD);
+    let parts: Vec<_> = rows
+        .par_chunks(chunk)
+        .map(|part| {
+            let mut heap = std::collections::BinaryHeap::with_capacity(k);
+            for (i, &[_, id, _]) in part.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    limits.worker_check(0)?;
+                }
+                let Some(value) = graph.dict().plain_string_value(id) else {
+                    return Ok(None);
+                };
+                retain_best(&mut heap, k, (key(value), id));
+            }
+            Ok(Some(heap))
+        })
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(budget::failed_worker_rows);
+    budget::check(0)?;
+    let mut best = std::collections::BinaryHeap::with_capacity(k);
+    for part in parts {
+        let Some(part) = part else { return Ok(None) };
+        for entry in part {
+            retain_best(&mut best, k, entry);
+        }
+    }
+    Ok(Some(
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|(_, id)| smallvec::smallvec![id])
+            .collect(),
+    ))
 }
 
 fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
@@ -798,6 +920,37 @@ fn string_heap_checks_mixed_union_samples_and_unsampled_keys() {
         assert_eq!(limited.rows, full.rows[..10]);
         assert_eq!(STRING_HEAP_STARTED.take(), starts, "{q}");
         assert!(!STRING_HEAP_USED.take(), "{q}");
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn indexed_string_slice_keeps_ties_and_declines_mixed_keys() {
+    use std::fmt::Write;
+    let mut data = String::from("@prefix : <urn:> .");
+    for i in 0..100_100 {
+        write!(data, " :s{i} :p \"{}\" .", i % 901).unwrap();
+    }
+    // Only the per-key checks can catch a mixed key between the endpoints.
+    for (extra, indexed) in [("", true), (" :tail :p 'zzz'@en, 'last' .", false)] {
+        let g = Graph::load_str(&format!("{data}{extra}"), "turtle").unwrap();
+        for dir in ["ASC", "DESC"] {
+            let q = format!("PREFIX : <urn:> SELECT ?v WHERE {{ ?s :p ?v }} ORDER BY {dir}(?v)");
+            let full = crate::query(&g, &q).unwrap();
+            let budget = crate::QueryBudget {
+                max_rows: Some(10),
+                ..Default::default()
+            };
+            let err = crate::query_with_budget(&g, &format!("{q} LIMIT 1"), &budget).unwrap_err();
+            assert!(err.contains("budget exceeded"), "{err}");
+            for (offset, len) in [(0, 1), (110, 10), (927, 97)] {
+                let limited = format!("{q} OFFSET {offset} LIMIT {len}");
+                wcoj_tests::BINDING_SCANS.take();
+                let actual = crate::query(&g, &limited).unwrap();
+                assert_eq!(wcoj_tests::BINDING_SCANS.take() == 0, indexed, "{limited}");
+                assert_eq!(actual.rows, full.rows[offset..offset + len]);
+            }
+        }
     }
 }
 

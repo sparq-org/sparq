@@ -1206,6 +1206,10 @@ SPARQL Update `USING` identity behavior.
   the cache holds at most B × P predicate ids and B entries. It is dropped after the pushdown.
   Non-predicate projections, pending updates and missing index orders use exact evaluation.
   See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.
+- For a bounded `SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 10 OFFSET 5`,
+  native parallel builds can select plain string keys directly from a large predicate
+  range. Each worker keeps up to OFFSET plus LIMIT occurrences, including ties. Mixed
+  terms or additional projected variables use the ordinary ordering path.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
@@ -1396,8 +1400,10 @@ SPARQL Update `USING` identity behavior.
   not exactly meet a rewrite's conditions is left **verbatim** (conservative). `From<Query>` and
   `from_query_with_versions` retain the supplied algebra. For a plain projection over
   `?s <urn:kind> <urn:T> . ?s ?p ?o FILTER(?p = <urn:property>)`, the executor can
-  test the predicate ID during the original grouped lookups. All variables remain available
-  for projection and the executor keeps the original join key and index. Prepared execution under
+  test the predicate ID during grouped subject lookups. If the predicate range is much
+  smaller than the subject range, it can instead scan that predicate in subject order
+  and seek matching subjects in the other range. Each matching object contributes a row
+  even when only the subject is projected. Prepared execution under
   `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
   bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
   Prepared parameter binding retains both plans; `with_query` evaluates its replacement algebra
@@ -1435,17 +1441,18 @@ SPARQL Update `USING` identity behavior.
   EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
   temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
   join, and the join polls it. Literal seeding declines correlated evaluation and constants
-  without a safe key, including floats and dates. ASK can check for equal IDs among the bound endpoints
-  of two anchored paths. The equality must hold under SPARQL value comparison. A miss
-  uses the same component results for the value join, since distinct RDF terms can
-  denote equal values. LIMIT retains the value join.
+  without a safe key, including floats and dates. ASK can probe from one anchor through a
+  shared endpoint to the other anchor before evaluating both components. A candidate
+  must pass SPARQL value comparison. A miss resumes the component plan because distinct
+  RDF terms can denote equal values. LIMIT retains the value join.
   With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
   in filtered UNION arms. Two constant tests on one subject must supply a single key.
   Ordinary sideways information passing binds the IRI before the arm checks a mandatory
   inequality against it. Right-nested conjunctions use the ordinary plan.
   With `id-filter-fastpath`, each inequality must also involve the key or a subject
-  so object-only comparisons retain the ordinary plan. Each eligible arm keeps its
-  planned join tree and index ranges and evaluates the complete FILTER on surviving rows.
+  so object-only comparisons retain the ordinary plan. ASK can stop after a short arm
+  yields a complete match that passes its FILTER. If bounded probes find no such match,
+  both arms keep their planned join trees. SELECT evaluates both arms for multiplicity.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK

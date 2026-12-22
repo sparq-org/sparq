@@ -90,6 +90,23 @@ fn select_bindings(
     local: &mut LocalVocab,
     pattern: &GraphPattern,
 ) -> Result<Bindings, String> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if let GraphPattern::Slice {
+        inner,
+        start,
+        length: Some(len),
+    } = pattern
+    {
+        if let Some(k) = start
+            .checked_add(*len)
+            .filter(|&k| *len > 0 && k <= TOP_K_ORDER_BY_THRESHOLD)
+        {
+            if let Some(mut b) = indexed_string_keys(graph, inner, k)? {
+                slice_bindings(&mut b, *start, Some(*len));
+                return Ok(b);
+            }
+        }
+    }
     #[cfg(feature = "algebra-rewrite")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let Some(b) = predicate_bind_filter(graph, inner)? {
@@ -99,7 +116,7 @@ fn select_bindings(
         }
     }
     #[cfg(all(feature = "value-join", feature = "dp-planner"))]
-    if let Some(b) = filter_probe::try_root(graph, local, pattern)? {
+    if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
         return Ok(b);
     }
     #[cfg(feature = "dp-planner")]
@@ -163,9 +180,8 @@ fn cancelled_merge_stops_before_projection() {
     assert!(projected.rows.iter().all(|row| row.len() == 3));
 }
 
-/// A one-column subject range drives grouped lookups in an all-variable
-/// pattern. Test the predicate inside those lookups without replacing a
-/// variable or changing the planner's cardinalities.
+/// Join a one-column subject range with an all-variable pattern whose
+/// predicate is fixed by an IRI equality. Keep the predicate column.
 #[cfg(feature = "algebra-rewrite")]
 fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<Bindings>, String> {
     let GraphPattern::Filter { expr, inner } = inner else {
@@ -216,6 +232,33 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
         return Ok(None);
     }
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
+    let store = graph.store();
+    if !store.is_compressed() && prepared[seed].est >= CAPPED_SEED_BLOCK {
+        // Both ranges are ordered by subject. When the predicate is rare,
+        // seek into the unique anchor subjects instead of building a row
+        // and issuing a bind probe for every one of them.
+        use sparq_core::store::Perm;
+        if let Some(matches) = store.scan_perm(&[None, Some(id), None], Perm::Pso) {
+            if prepared[seed].prefer_bind(matches.rows.len()) {
+                let subjects = store.scan(&prepared[seed].id_pat);
+                let mut rest = subjects.rows.as_ref();
+                let mut rows = Vec::new();
+                for (n, &[p, s, o]) in matches.rows.iter().enumerate() {
+                    if n.is_multiple_of(1024) {
+                        budget::check(0)?;
+                    }
+                    // Two bound slots leave the subject last in either index.
+                    rest = &rest[bind_seek(rest, 2, s)..];
+                    let Some(first) = rest.first() else { break };
+                    if first[2] == s {
+                        rows.push(smallvec::smallvec![s, p, o]);
+                    }
+                }
+                let vars = collect_vars(std::slice::from_ref(lookup));
+                return Ok(Some(Bindings::unsorted(vars, rows)));
+            }
+        }
+    }
     let mut filters = [None; 2];
     filters[i] = Some((1, ScanCmp::Predicate(id)));
     eval_bgp_binary(graph, patterns, &filters).map(Some)
@@ -753,7 +796,7 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
         return Ok(answer);
     }
     #[cfg(all(feature = "value-join", feature = "dp-planner"))]
-    if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified)? {
+    if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified, true)? {
         budget::check(b.rows.len())?;
         return Ok(!b.rows.is_empty());
     }
@@ -1274,6 +1317,46 @@ fn missing_filter_anchors_prepare_the_bgp_once() {
                 {{ ?p :reviewer ?s, ?o . ?o :role ?r FILTER(?o != ?s) }}
             }}"#
         ));
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
+#[test]
+fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
+    let mut data = String::from("@prefix : <urn:> . :outside :rare 0 .");
+    for i in 0..1100 {
+        data.push_str(&format!(" :s{i} a :T ; :common 0,1,2,3,4,5,6,7 ."));
+    }
+    data.push_str(" :s1 :rare 1, 2 . :s1099 :rare 3 . :other :rare 4 .");
+    let g = Graph::load_str(&data, "turtle").unwrap();
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    for (filter, n, sparse) in [
+        ("?p = :rare", 3, true),
+        ("sameTerm(:rare, ?p)", 3, true),
+        ("?p = :common", 8800, false),
+        ("?p = :outside", 0, true),
+    ] {
+        for projection in ["?s", "?v ?s ?p"] {
+            let q = format!(
+                "PREFIX : <urn:> SELECT {projection} WHERE {{ ?s ?p ?v . ?s a :T FILTER({filter}) }}"
+            );
+            let prepared = prepare_without_rewrite(&q);
+            let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+            bind_join_run_grouping::take_observed();
+            let actual = crate::query_prepared(&g, &prepared).unwrap();
+            let probes = bind_join_run_grouping::take_observed().1;
+            assert_eq!(
+                probes == 0,
+                sparse && g.store().has_perm(sparq_core::store::Perm::Pso),
+                "{q}"
+            );
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.len(), n);
+            assert_eq!(actual.rows, expected.rows, "{q}");
+        }
     }
 }
 
