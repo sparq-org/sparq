@@ -891,14 +891,29 @@ pub(super) fn bind_join(
 }
 
 pub(super) fn bind_join_from(
-    (graph, store): (&Graph, &sparq_core::store::TripleStore),
-    mut result: Bindings,
+    source: (&Graph, &sparq_core::store::TripleStore),
+    result: Bindings,
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     rk: usize,
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
+    bind_join_bounded::<false>(source, result, id_pat, pos_vars, (rk, pp), filt, usize::MAX)
+        .map(|result| result.expect("unbounded join cannot decline"))
+}
+
+/// A speculative plan may discard the whole join before a skewed key
+/// expands. This is separate from the caller's sticky budget failures.
+pub(super) fn bind_join_bounded<const TRIAL: bool>(
+    (graph, store): (&Graph, &sparq_core::store::TripleStore),
+    mut result: Bindings,
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    (rk, pp): (usize, usize),
+    filt: Option<(usize, ScanCmp)>,
+    limit: usize,
+) -> Result<Option<Bindings>, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
     let new_positions: SmallVec<[usize; 2]> = (0..3)
@@ -943,6 +958,8 @@ pub(super) fn bind_join_from(
             while cursor < source.rows.len() && source.rows[cursor][col] == val {
                 cursor += 1;
             }
+            #[cfg(test)]
+            bind_join_run_grouping::BATCH_ROWS.with(|n| n.set(n.get() + (cursor - start)));
             sparq_core::store::Scan {
                 rows: std::borrow::Cow::Borrowed(&source.rows[start..cursor]),
                 perm: source.perm,
@@ -958,7 +975,9 @@ pub(super) fn bind_join_from(
             // Removing the key leaves a valid prefix in that permutation
             // only if the key followed all constants. Otherwise scan_perm
             // declines and we keep making individual bound probes.
-            if i == 0
+            // Trials need each bound range's length before walking its rows.
+            if !TRIAL
+                && i == 0
                 && run.len() < result.rows.len()
                 && !store.has_overlay()
                 && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
@@ -978,6 +997,10 @@ pub(super) fn bind_join_from(
             }
             probe
         };
+        // Check the entire product without multiplying the two lengths.
+        if TRIAL && scan.rows.len() > (limit - run_start) / run.len() {
+            return Ok(None);
+        }
         // Bound both dimensions of the product, even for a single key.
         let mut until_poll = 1024;
         for prow in scan.rows.iter() {
@@ -1018,7 +1041,7 @@ pub(super) fn bind_join_from(
     if crate::zk::enabled() {
         crate::zk::record_scan_ids(graph, id_pat, pos_vars, &zk_matched, true);
     }
-    Ok(Bindings::unsorted(out_vars, out_rows))
+    Ok(Some(Bindings::unsorted(out_vars, out_rows)))
 }
 
 
@@ -1054,6 +1077,14 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
     if shared.is_empty() {
         return cross_product(left, right);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut left, mut right) = (left, right);
+    #[cfg(not(target_arch = "wasm32"))]
+    if shared.as_slice() == [(0, 0)] {
+        if let Some(rows) = try_retain_merge(&mut left, &mut right) {
+            return Bindings::new(out_vars, rows, left.sorted_by);
+        }
+    }
     let lcols: Vec<usize> = shared.iter().map(|&(lc, _)| lc).collect();
     let rcols: Vec<usize> = shared.iter().map(|&(_, rc)| rc).collect();
     if !any_unbound(&left.rows, &lcols) && !any_unbound(&right.rows, &rcols) {
@@ -1078,6 +1109,72 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
         }
     }
     Bindings::unsorted(out_vars, rows)
+}
+
+/// With just one shared column, first on each side, a unique key-only
+/// input can only remove rows from its partner. Keep matching rows in
+/// place, including duplicates, in their original merge order.
+#[cfg(not(target_arch = "wasm32"))]
+fn try_retain_merge(left: &mut Bindings, right: &mut Bindings) -> Option<Vec<Row>> {
+    let (keys, data) = if left.vars.len() == 1 {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if keys.vars.len() != 1
+        || keys.sorted_by.as_ref() != keys.vars.first()
+        || data.sorted_by != keys.sorted_by
+        || budget::working_set_limited()
+    {
+        return None;
+    }
+
+    let mut keys = keys.rows.as_slice();
+    // A small input ending before the middle key lets the ordinary merge
+    // stop early. Don't scan the whole key side for uniqueness first.
+    let mid = keys.len() / 2;
+    if data.rows.len() < mid && data.rows.last()?[0] < keys[mid][0] {
+        return None;
+    }
+
+    // Verify the order before mutating anything. NO_ID sorts first
+    // and requires the compatibility join.
+    if keys.first()?[0] == NO_ID
+        || data.rows.first()?[0] == NO_ID
+        || !keys.is_sorted_by(|a, b| {
+            #[cfg(test)]
+            wcoj_tests::CHECKED_UNIQUENESS.set(true);
+            a[0] < b[0]
+        })
+        || !data.rows.is_sorted_by_key(|r| r[0])
+    {
+        return None;
+    }
+
+    // Both cursors count towards the next poll, even across long gaps.
+    // Row and byte caps retain the ordinary per-group checks.
+    let mut steps = 0usize;
+    let mut rows = std::mem::take(&mut data.rows);
+    rows.retain(|row| {
+        while let Some(key) = keys.first() {
+            if steps.is_multiple_of(4096) && budget::exhausted(0) {
+                keys = &[];
+                break;
+            }
+            steps += 1;
+            match key[0].cmp(&row[0]) {
+                Ordering::Less => keys = &keys[1..],
+                Ordering::Equal => return true,
+                Ordering::Greater => return false,
+            }
+        }
+        false
+    });
+    // Avoid retaining a large allocation behind a selective result.
+    if rows.len() < rows.capacity() / 2 {
+        rows.shrink_to_fit();
+    }
+    Some(rows)
 }
 
 #[cfg(all(test, feature = "parallel"))]

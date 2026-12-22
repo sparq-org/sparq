@@ -65,6 +65,124 @@ fn assert_plans_agree(sparql: &str, graph: &Graph) {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn key_only_merge_reuses_ordered_rows_and_declines_incompatible_inputs() {
+    use crate::QueryBudget;
+
+    let k = Variable::new("key").unwrap();
+    let val = Variable::new("value").unwrap();
+    let payload = [1, 2, 2, 4, 5, 5, 7, 8];
+    let unique = [2, 3, 5, 7, 9];
+    let long: Vec<Id> = (1..=100).collect();
+    for (keys, data, reuse) in [
+        (&unique[..], &payload[..], true),
+        (&long, &[1, 2], false),
+        (&long, &[1, 100], true),
+        (&unique, &[2, 2, 3, 3], true),
+        (&[2, 2, 5, 7], &payload, false),
+        (&[2, 5, 3, 7], &payload, false),
+        (&[NO_ID, 2, 5, 7], &payload, false),
+        (&unique, &[NO_ID, 2, 2, 5, 7], false),
+        (&unique, &[2, 5, 2, 7], false),
+        (&[], &payload, false),
+        (&unique, &[], false),
+    ] {
+        for reverse in [false, true] {
+            let run = |limits: &QueryBudget, expected_reuse: bool| {
+                let filter = Bindings::new(
+                    vec![k.clone()],
+                    keys.iter().map(|&id| Row::from_slice(&[id])).collect(),
+                    Some(k.clone()),
+                );
+                let input = Bindings::new(
+                    vec![k.clone(), val.clone()],
+                    data.iter()
+                        .enumerate()
+                        .map(|(i, &id)| Row::from_slice(&[id, i as Id + 1]))
+                        .collect(),
+                    Some(k.clone()),
+                );
+                let ptr = input.rows.as_ptr();
+                let old_scope = input.bnode_solution(0).0;
+                let out = budget::with_budget(limits, || {
+                    if reverse {
+                        join_bindings(input, filter)
+                    } else {
+                        join_bindings(filter, input)
+                    }
+                });
+                assert_eq!(
+                    !data.is_empty() && out.rows.as_ptr() == ptr,
+                    expected_reuse,
+                    "keys={keys:?}, data={data:?}, reverse={reverse}"
+                );
+                assert_ne!(out.bnode_solution(0).0, old_scope);
+                out
+            };
+            // A generous working-set cap forces the general path.
+            let reference = run(
+                &QueryBudget {
+                    max_rows: Some(128),
+                    ..Default::default()
+                },
+                false,
+            );
+            let actual = run(&QueryBudget::unlimited(), reuse);
+            assert_eq!(actual.vars, reference.vars);
+            assert_eq!(actual.sorted_by, reference.sorted_by);
+            assert_eq!(actual.rows, reference.rows);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn key_only_merge_skips_uniqueness_scan_for_a_short_prefix() {
+    let k = Variable::new("key").unwrap();
+    let v = Variable::new("value").unwrap();
+    // Both joins decline on these keys. Only the second needs to
+    // discover the duplicate, which must produce two matching rows.
+    for (id, checked, matches) in [(1, false, 1), (100, true, 2)] {
+        let keys = Bindings::new(
+            vec![k.clone()],
+            (1..=100)
+                .chain([100])
+                .map(|i| Row::from_slice(&[i]))
+                .collect(),
+            Some(k.clone()),
+        );
+        let row = Row::from_slice(&[id, 7]);
+        let data = Bindings::new(
+            vec![k.clone(), v.clone()],
+            vec![row.clone()],
+            Some(k.clone()),
+        );
+        CHECKED_UNIQUENESS.set(false);
+        let out = join_bindings(keys, data);
+        assert_eq!(CHECKED_UNIQUENESS.get(), checked);
+        assert_eq!(out.rows, vec![row; matches]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn key_only_merge_moves_wide_rows_and_releases_spare_capacity() {
+    let vars = ["k", "a", "b", "c", "d"].map(|s| Variable::new(s).unwrap());
+    let sorted = Some(vars[0].clone());
+    let row = Row::from_slice(&[7, 2, 3, 4, 5]);
+    let payload = row.as_ptr();
+    let mut rows = vec![Row::from_slice(&[1, 2, 3, 4, 5]); 32];
+    rows.push(row);
+    let data = Bindings::new(vars.to_vec(), rows, sorted.clone());
+    let filter = Bindings::new(vec![vars[0].clone()], vec![Row::from_slice(&[7])], sorted);
+    let out = join_bindings(filter, data);
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0].as_slice(), &[7, 2, 3, 4, 5]);
+    assert_eq!(out.rows[0].as_ptr(), payload);
+    assert!(out.rows.capacity() < 32);
+}
+
 #[test]
 fn cyclicity_classification() {
     assert!(!bgp_is_cyclic(&bgp("PREFIX ex: <http://ex/> SELECT * WHERE { ?a ex:e ?b . ?b ex:e ?c }")));
@@ -177,6 +295,8 @@ fn yannakakis_cost_gate_falls_back_below_threshold() {
 
 std::thread_local! {
     static BINDING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) static CHECKED_UNIQUENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static MERGED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
