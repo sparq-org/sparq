@@ -549,145 +549,15 @@ fn string_top_k<'a, K: Ord>(
         let Some(value) = string_value(row) else {
             return Ok(false);
         };
-        retain_best(&mut heap, k, (key(value), i));
+        let entry = (key(value), i);
+        if heap.len() < k {
+            heap.push(entry);
+        } else if heap.peek().is_some_and(|worst| entry < *worst) {
+            *heap.peek_mut().expect("full heap") = entry;
+        }
     }
     reorder_rows(b, heap.into_sorted_vec());
     Ok(true)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn retain_best<T: Ord>(heap: &mut std::collections::BinaryHeap<T>, k: usize, entry: T) {
-    if heap.len() < k {
-        heap.push(entry);
-    } else if heap.peek().is_some_and(|worst| entry < *worst) {
-        #[cfg(all(test, feature = "parallel"))]
-        STRING_HEAP_REPLACED.set(true);
-        *heap.peek_mut().expect("full heap") = entry;
-    }
-}
-
-/// Only the sort key is projected, so equal keys are indistinguishable.
-/// Keep the ordinary subject order. Scanning by object ID can turn a
-/// best-first input into a heap replacement on almost every row.
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-pub(super) fn indexed_string_keys(
-    graph: &Graph,
-    inner: &GraphPattern,
-    k: usize,
-) -> Result<Option<Bindings>, String> {
-    use sparq_core::store::Perm;
-    use GraphPattern as G;
-    let G::Project { inner, variables } = inner else {
-        return Ok(None);
-    };
-    let G::OrderBy { inner, expression } = inner.as_ref() else {
-        return Ok(None);
-    };
-    let G::Bgp { patterns } = inner.as_ref() else {
-        return Ok(None);
-    };
-    let [tp] = patterns.as_slice() else {
-        return Ok(None);
-    };
-    let (TermPattern::Variable(s), NamedNodePattern::NamedNode(_), TermPattern::Variable(o)) =
-        (&tp.subject, &tp.predicate, &tp.object)
-    else {
-        return Ok(None);
-    };
-    let desc = match expression.as_slice() {
-        [OrderExpression::Asc(Expression::Variable(v))] if v == o => false,
-        [OrderExpression::Desc(Expression::Variable(v))] if v == o => true,
-        _ => return Ok(None),
-    };
-    #[cfg(feature = "zk")]
-    if crate::zk::enabled() {
-        return Ok(None);
-    }
-    if s == o
-        || variables != std::slice::from_ref(o)
-        || trace::enabled()
-        || view::default_is_empty()
-        || budget::working_set_limited()
-        || budget::evaluation_capacity_active()
-        || graph.store().has_overlay()
-        || graph.store().is_compressed()
-    {
-        return Ok(None);
-    }
-    budget::check(0)?;
-    let (pat, _, absent) = prepare_pattern(graph, tp)?;
-    if absent {
-        return Ok(None);
-    }
-    let Some(scan) = graph.store().scan_perm(&pat, Perm::Pso) else {
-        return Ok(None);
-    };
-    let rows = scan.rows.as_ref();
-    if rows.len() < PAR_THRESHOLD
-        || [rows[0][2], rows[rows.len() - 1][2]]
-            .iter()
-            .any(|&id| graph.dict().plain_string_value(id).is_none())
-    {
-        return Ok(None);
-    }
-    let keys = if desc {
-        best_objects(graph, rows, k, std::cmp::Reverse)?
-    } else {
-        best_objects(graph, rows, k, std::convert::identity)?
-    };
-    Ok(keys.map(|rows| Bindings::unsorted(variables.clone(), rows)))
-}
-
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn best_objects<'a, K: Ord + Send>(
-    graph: &'a Graph,
-    rows: &[[Id; 3]],
-    k: usize,
-    key: impl Fn(&'a str) -> K + Sync,
-) -> Result<Option<Vec<Row>>, String> {
-    use rayon::prelude::*;
-    let limits = budget::snapshot();
-    let chunk = rows
-        .len()
-        .div_ceil(rayon::current_num_threads())
-        .max(PAR_THRESHOLD);
-    // Even a single partition can compare long prefixes before reaching a
-    // non-string that the ordinary top-k sample would catch up front.
-    const MAX_INDEX_KEY_BYTES: usize = 256;
-    let parts: Vec<_> = rows
-        .par_chunks(chunk)
-        .map(|part| {
-            let mut heap = std::collections::BinaryHeap::with_capacity(k);
-            for (i, &[_, _, id]) in part.iter().enumerate() {
-                if i.is_multiple_of(1024) {
-                    limits.worker_check(0)?;
-                }
-                let Some(value) = graph.dict().plain_string_value(id) else {
-                    return Ok(None);
-                };
-                if value.len() > MAX_INDEX_KEY_BYTES {
-                    return Ok(None);
-                }
-                retain_best(&mut heap, k, (key(value), id));
-            }
-            Ok(Some(heap))
-        })
-        .collect::<Result<_, _>>()
-        .unwrap_or_else(budget::failed_worker_rows);
-    budget::check(0)?;
-    let mut best = std::collections::BinaryHeap::with_capacity(k);
-    for part in parts {
-        let Some(part) = part else { return Ok(None) };
-        for entry in part {
-            retain_best(&mut best, k, entry);
-        }
-    }
-    Ok(Some(
-        best.into_sorted_vec()
-            .into_iter()
-            .map(|(_, id)| smallvec::smallvec![id])
-            .collect(),
-    ))
 }
 
 fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
@@ -893,8 +763,6 @@ pub(super) fn order_bindings(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
-    #[cfg(feature = "parallel")]
-    static STRING_HEAP_REPLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STRING_HEAP_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STRING_HEAP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -935,135 +803,47 @@ fn string_heap_checks_mixed_union_samples_and_unsampled_keys() {
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[test]
-fn indexed_string_slice_keeps_best_first_subject_order() {
-    use std::fmt::Write;
-    let mut data = String::from("@prefix : <urn:> .");
-    for i in (0..60_000).rev() {
-        write!(data, " :s{i} a :T .").unwrap();
-    }
-    for i in 0..60_000 {
-        write!(data, " :s{i} :label \"item{i:05}\" .").unwrap();
-    }
-    // Serial parsing makes the subject and label ID orders opposite.
-    let g = Graph::load_str(&data, "trig").unwrap();
-    let q = "SELECT ?v WHERE { ?s <urn:label> ?v } ORDER BY DESC(?v)";
-    let full = crate::query(&g, q).unwrap();
-    // Keep heap observations on the calling thread and use a single partition.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    pool.install(|| {
-        STRING_HEAP_REPLACED.take();
-        wcoj_tests::BINDING_SCANS.take();
-        let result = crate::query(&g, &format!("{q} LIMIT 20 OFFSET 980")).unwrap();
-        assert_eq!(result.rows, full.rows[980..1000]);
-        if g.store().has_perm(sparq_core::store::Perm::Pso) {
-            assert_eq!(wcoj_tests::BINDING_SCANS.take(), 0);
-            assert!(!STRING_HEAP_REPLACED.take());
-        }
-    });
-}
-
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-#[test]
-fn indexed_string_slice_declines_long_keys_inside_worker_ranges() {
+fn string_slice_prepares_its_input_once() {
     let mut dict = dict::Dict::new();
-    let p = dict.intern_iri("urn:p");
-    let prefix = "x".repeat(4096);
-    let [early, a, b, last] = ["early", &prefix, &format!("{prefix}b"), "best"]
-        .map(|s| dict.intern_lit(s, xsd::STRING.as_str(), None));
-    // Only the first partition starts with good ascending keys. Keep both
-    // endpoints short and put the best key after the long common prefixes.
-    let mut triples: Vec<_> = (0..200_000)
-        .map(|i| {
-            let value = match i {
-                0..50_000 => early,
-                199_999 => last,
-                _ => [a, b][i % 2],
-            };
-            [dict.intern_blank(&format!("s{i}")), p, value]
-        })
-        .collect();
-    // A single partition can encounter long keys before the first integer.
-    // The ordinary top-k sample catches the integer before starting a heap.
-    let mixed = dict.intern_iri("urn:mixed");
+    let [early, late, mixed] = ["urn:early", "urn:late", "urn:mixed"].map(|p| dict.intern_iri(p));
+    let long = dict.intern_lit(&"z".repeat(300), xsd::STRING.as_str(), None);
+    let longer = dict.intern_lit(&"z".repeat(301), xsd::STRING.as_str(), None);
     let number = dict.intern_lit("1", xsd::INTEGER.as_str(), None);
-    triples.extend((0..50_000).map(|i| {
+    let mut triples = Vec::new();
+    for i in 0..60_000 {
+        let s = dict.intern_blank(&format!("s{i}"));
+        let label = dict.intern_lit(&format!("item{i:05}"), xsd::STRING.as_str(), None);
+        // Subject order makes each successive label a better DESC candidate.
+        triples.push([s, early, if i == 1 { long } else { label }]);
+        triples.push([s, late, if i == 55_000 { long } else { label }]);
         let value = match i {
-            0..6_250 => [a, b][i % 2],
-            49_999 => last,
+            0..7_500 => [long, longer][i % 2],
+            59_999 => label,
             _ => number,
         };
-        [dict.intern_blank(&format!("s{i}")), mixed, value]
-    }));
-    let g = Graph::from_parts(dict, triples);
-    let general = crate::QueryBudget {
-        max_rows: Some(g.len()),
-        ..Default::default()
-    };
-    for workers in [1, 4] {
+        triples.push([s, mixed, value]);
+    }
+    let graph = Graph::from_parts(dict, triples);
+    // An interruptible query skips the integer-only index probe.
+    let budget = crate::QueryBudget::cancelled_by(Default::default());
+    let preparations = [("late", 4), ("early", 4), ("mixed", 1)].map(|(pred, workers)| {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
             .unwrap();
         pool.install(|| {
-            for (pred, dir) in [
-                ("mixed", "ASC"),
-                ("mixed", "DESC"),
-                ("p", "ASC"),
-                ("p", "DESC"),
-            ] {
-                let q =
-                    format!("SELECT ?v WHERE {{ ?s <urn:{pred}> ?v }} ORDER BY {dir}(?v) LIMIT 10");
-                let expected = crate::query_with_budget(&g, &q, &general).unwrap();
-                STRING_HEAP_USED.take();
-                STRING_HEAP_REPLACED.take();
-                let actual = crate::query(&g, &q).unwrap();
-                assert_eq!(actual.rows, expected.rows, "{q}");
-                assert_eq!(
-                    STRING_HEAP_USED.take(),
-                    pred == "p",
-                    "{workers} workers, {q}"
-                );
-                if pred == "mixed" {
-                    assert!(!STRING_HEAP_REPLACED.take(), "{workers} workers, {q}");
-                }
-            }
-        });
-    }
-}
-
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-#[test]
-fn indexed_string_slice_keeps_ties_and_declines_mixed_keys() {
-    use std::fmt::Write;
-    let mut data = String::from("@prefix : <urn:> .");
-    for i in 0..100_100 {
-        write!(data, " :s{i} :p \"{}\" .", i % 901).unwrap();
-    }
-    // Only the per-key checks can catch a mixed key between the endpoints.
-    for (extra, indexed) in [("", true), (" :tail :p 'zzz'@en, 'last' .", false)] {
-        let g = Graph::load_str(&format!("{data}{extra}"), "turtle").unwrap();
-        let indexed = indexed && g.store().has_perm(sparq_core::store::Perm::Pso);
-        for dir in ["ASC", "DESC"] {
-            let q = format!("PREFIX : <urn:> SELECT ?v WHERE {{ ?s :p ?v }} ORDER BY {dir}(?v)");
-            let full = crate::query(&g, &q).unwrap();
-            let budget = crate::QueryBudget {
-                max_rows: Some(10),
-                ..Default::default()
-            };
-            let err = crate::query_with_budget(&g, &format!("{q} LIMIT 1"), &budget).unwrap_err();
-            assert!(err.contains("budget exceeded"), "{err}");
-            for (offset, len) in [(0, 1), (110, 10), (927, 97)] {
-                let limited = format!("{q} OFFSET {offset} LIMIT {len}");
-                wcoj_tests::BINDING_SCANS.take();
-                let actual = crate::query(&g, &limited).unwrap();
-                assert_eq!(wcoj_tests::BINDING_SCANS.take() == 0, indexed, "{limited}");
-                assert_eq!(actual.rows, full.rows[offset..offset + len]);
-            }
-        }
-    }
+            let q = format!("SELECT ?v WHERE {{ ?s <urn:{pred}> ?v }} ORDER BY DESC(?v)");
+            let full = crate::query_with_budget(&graph, &q, &budget).unwrap();
+            PATTERN_PREPARATIONS.take();
+            STRING_HEAP_USED.take();
+            let actual =
+                crate::query_with_budget(&graph, &format!("{q} LIMIT 100"), &budget).unwrap();
+            assert_eq!(actual.rows, full.rows[..100], "{q}");
+            assert_eq!(STRING_HEAP_USED.take(), pred != "mixed", "{q}");
+            PATTERN_PREPARATIONS.take()
+        })
+    });
+    assert_eq!(preparations, [1, 1, 1], "late, early, mixed");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

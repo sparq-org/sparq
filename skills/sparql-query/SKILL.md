@@ -1206,10 +1206,6 @@ SPARQL Update `USING` identity behavior.
   the cache holds at most B × P predicate ids and B entries. It is dropped after the pushdown.
   Non-predicate projections, pending updates and missing index orders use exact evaluation.
   See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.
-- For a bounded `SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 10 OFFSET 5`,
-  native parallel builds can select plain string keys directly from a large predicate
-  range. Each worker keeps up to OFFSET plus LIMIT occurrences, including ties. Mixed
-  terms or additional projected variables use the ordinary ordering path.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation

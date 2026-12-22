@@ -90,23 +90,6 @@ fn select_bindings(
     local: &mut LocalVocab,
     pattern: &GraphPattern,
 ) -> Result<Bindings, String> {
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if let GraphPattern::Slice {
-        inner,
-        start,
-        length: Some(len),
-    } = pattern
-    {
-        if let Some(k) = start
-            .checked_add(*len)
-            .filter(|&k| *len > 0 && k <= TOP_K_ORDER_BY_THRESHOLD)
-        {
-            if let Some(mut b) = indexed_string_keys(graph, inner, k)? {
-                slice_bindings(&mut b, *start, Some(*len));
-                return Ok(b);
-            }
-        }
-    }
     #[cfg(feature = "algebra-rewrite")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let Some(b) = predicate_bind_filter(graph, inner)? {
