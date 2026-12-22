@@ -590,10 +590,10 @@ pub(super) fn plan_bgp_dp(
         let savings = if ordered {
             let mut required = None;
             let scans = star_scan_rows(graph, prepared, &tree, &mut required).unwrap_or(0);
-            // The required merge may already include the only large scan.
+            // Ordered merges may already cover all the large scans.
             // Avoid a second search just to replace small standalone scans.
             #[cfg(feature = "parallel")]
-            if required.is_some() && scans < PAR_THRESHOLD {
+            if scans < PAR_THRESHOLD {
                 return Some((tree, single_key, None));
             }
             let probes = prepared[seed]

@@ -1958,6 +1958,59 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     check(&boundary, 2, (8, 0), 0, 19);
 }
 
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_skips_repricing_stars_with_small_standalone_scans() {
+    use std::fmt::Write;
+
+    if !BUILT.contains(&Perm::Pso) {
+        return;
+    }
+    let mut ttl =
+        String::from("@prefix : <urn:> . :s0 :code '145' ; :_28 :item . :other :_28 :item .\n");
+    for (predicate, count) in [
+        ("email", 82_660),
+        ("address", 75_366),
+        ("storeName", 384),
+        ("manager", 110),
+        ("phone", 351),
+        ("hours", 228),
+        ("payment", 208),
+        ("url", 181),
+        ("type", 50_000),
+        ("_29", 478),
+        ("_30", 395),
+        ("_31", 331),
+        ("_32", 265),
+        ("_33", 220),
+        ("_34", 175),
+        ("_35", 147),
+    ] {
+        for i in 0..count {
+            writeln!(ttl, ":s{i} :{predicate} :value .").unwrap();
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // The large scans merge with each other in the shop query and with
+    // the key filter in the list query. Neither leaves much work to save.
+    for body in [
+        "?shop :code '145' ; :email ?email ; :address ?address ; :storeName ?name ;
+               :manager ?manager ; :phone ?phone ; :hours ?hours ; :payment ?payment ; :url ?url",
+        "?list :type ?kind ; :_28 :item ; :_29 ?a ; :_30 ?b ; :_31 ?c ;
+               :_32 ?d ; :_33 ?e ; :_34 ?f ; :_35 ?g",
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}");
+        DP_REPRICED.take();
+        assert_eq!(check_cout_plan(&g, &q, false).len(), 1);
+        assert!(!DP_REPRICED.take(), "{body}");
+    }
+}
+
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 fn check_ordered_pair(g: &Graph, body: &str, rows: usize, direct: bool, probes: usize) {
     let deadline = crate::QueryBudget {
