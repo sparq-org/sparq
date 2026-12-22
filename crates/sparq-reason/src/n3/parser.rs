@@ -1145,7 +1145,7 @@ impl<'a> Parser<'a> {
         Some(row)
     }
 
-    /// Borrow a simple declared name ending in whitespace or an IRIREF
+    /// Borrow a short declared name ending in whitespace or an IRIREF
     /// needing no resolution or escapes. Leave other tokens to the full lexer.
     #[inline]
     fn plain_iri(&self, at: &mut usize) -> Option<(&str, &str)> {
@@ -1159,19 +1159,22 @@ impl<'a> Parser<'a> {
                 ("", &self.source[start + 1..end], end + 1)
             }
             b':' | b'a'..=b'z' | b'A'..=b'Z' => {
+                // Both statement and term probes can precede pname_token.
+                // Bound their combined work even when the delimiter is late.
+                let probe = &self.s[..self.s.len().min(start + 16)];
                 let mut colon = start;
-                while self.s.get(colon)?.is_ascii_alphanumeric() {
+                while probe.get(colon)?.is_ascii_alphanumeric() {
                     colon += 1;
                 }
-                if self.s[colon] != b':' {
+                if probe[colon] != b':' {
                     return None;
                 }
                 let local = colon + 1;
                 let end = local
-                    + self.s[local..].iter().position(|&c| {
+                    + probe[local..].iter().position(|&c| {
                         !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'-' | b':')
                     })?;
-                if !is_ws_byte(self.s[end]) {
+                if !is_ws_byte(probe[end]) {
                     return None;
                 }
                 let ns = self.namespace(&self.source[start..colon])?;
@@ -2227,6 +2230,9 @@ pub(super) mod parse_surface_tests {
             ("<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .", true),
             (": \t# comment\n.", true),
             (":abc_-:3 ! :p .", true),
+            (":12345678901234 .", true),
+            (":123456789012345 .", false),
+            (":12345678901234é .", false),
             ("x2:key\r\n.", true),
             ("true:value .", true),
             ("true .", false),
@@ -2263,6 +2269,24 @@ pub(super) mod parse_surface_tests {
                 let mut p = Parser::new(&src);
                 assert!(p.term(&mut vec![]).is_err(), "{src:?}");
                 assert_eq!(p.plain_terms, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_iris_leave_long_prefixed_names_to_the_lexer() {
+        let long = "abcdef0123456789".repeat(8);
+        for (prefix, local) in [("key", long.as_str()), (long.as_str(), "value")] {
+            for suffix in [".", " .", ".more .", ", 'other' ."] {
+                let src = format!(
+                    "@prefix : <urn:> . @prefix {prefix}: <urn:key:> . :s :p {prefix}:{local}{suffix}"
+                );
+                let mut fast = Parser::new(&src);
+                let expected = charged_parser(&src).document().unwrap();
+                assert_eq!(fast.document().unwrap(), expected, "{src}");
+                assert_eq!(fast.plain_statements, 0, "{src}");
+                // Only the short subject and predicate take the term shortcut.
+                assert_eq!(fast.plain_terms, 2, "{src}");
             }
         }
     }

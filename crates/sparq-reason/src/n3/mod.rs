@@ -1974,6 +1974,7 @@ impl<'a> BorrowedRule<'a> {
         let mut rules = Vec::new();
         let mut outputs = HashMap::new();
         let mut path_first = false;
+        let mut paths = 0;
         for rule in &parsed.rules {
             let (input, output, transitive) = if let Some(projection) = ProjectionRule::detect(rule)
             {
@@ -1984,6 +1985,12 @@ impl<'a> BorrowedRule<'a> {
                 rules.push(Self::Project(projection));
                 (input, output, false)
             } else {
+                // Grouping probes every path each round, even when its fixed
+                // edge predicate is absent. Bound that cost on sparse deltas.
+                paths += 1;
+                if paths > 16 {
+                    return None;
+                }
                 let path = Composition::recursive(rule)?;
                 path_first |= path.predicates[0] == path.output;
                 rules.push(Self::Path(path));
@@ -13919,6 +13926,24 @@ mod tests {
         ] {
             check_paths(&doc, ClosureLimits::default(), false);
         }
+    }
+
+    #[test]
+    fn grouped_paths_leave_many_inactive_paths_to_the_scheduler() {
+        let mut src =
+            format!("@prefix : <urn:> . :start :p :a . :a :q :b . :b :q :c . {CHAIN_RULE}");
+        for i in 1..=64 {
+            src.push(' ');
+            src.push_str(&CHAIN_RULE.replace(":q", &format!(":edge{i}")));
+            if matches!(i, 1 | 15 | 16 | 64) {
+                check_paths(&src, ClosureLimits::default(), i < 16);
+            }
+        }
+        // A late rule can still extend the path after the active rule fires.
+        src.push_str(" :c :edge64 :d .");
+        check_paths(&src, ClosureLimits::default(), false);
+        let (dict, facts) = closure(&src);
+        assert!(has(&dict, &facts, "urn:start", "urn:p", "urn:d"));
     }
 
     #[test]
