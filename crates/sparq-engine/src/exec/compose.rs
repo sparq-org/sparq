@@ -89,7 +89,13 @@ fn prepare_unmatched_merge(
     let Some(col) = right_only(witness) else {
         return false;
     };
-    if any_unbound(&right.rows, &[col]) {
+    // The witness must land at its declared column after appending right-only values.
+    if left.rows.iter().any(|row| row.len() != left.vars.len())
+        || right
+            .rows
+            .iter()
+            .any(|row| row.len() != right.vars.len() || row[col] == NO_ID)
+    {
         return false;
     }
     if let Some(expr) = expr {
@@ -325,6 +331,53 @@ mod unmatched_tests {
 
     std::thread_local! {
         pub(super) static COMBINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn unmatched_merge_preserves_filter_on_uneven_left_rows() {
+        let graph = Graph::new();
+        let local = LocalVocab::default();
+        let [k, label, w, extra] = ["k", "label", "w", "extra"].map(|v| Variable::new(v).unwrap());
+        // Right-only values follow the actual left row, while BOUND uses the header.
+        for row in [Row::from_slice(&[2]), Row::from_slice(&[2, 3, NO_ID])] {
+            let run = |witness| {
+                let left = Bindings::unsorted(
+                    vec![k.clone(), label.clone()],
+                    vec![Row::from_slice(&[1, 3]), row.clone()],
+                );
+                let right = Bindings::unsorted(
+                    vec![k.clone(), w.clone(), extra.clone()],
+                    vec![Row::from_slice(&[2, 4, NO_ID])],
+                );
+                let mut out =
+                    left_outer_join_impl(&graph, &local, left, right, None, usize::MAX, witness)
+                        .unwrap();
+                let filter = Expression::Not(Box::new(Expression::Bound(w.clone())));
+                apply_filter(&graph, &local, &mut out, &filter).unwrap();
+                out.rows
+            };
+            let expected = run(None);
+            assert_eq!(expected.len(), 2);
+            assert_eq!(run(Some(&w)), expected);
+        }
+    }
+
+    #[test]
+    fn unmatched_merge_declines_uneven_right_rows_before_filtering() {
+        let [k, w, test] = ["k", "w", "test"].map(|v| Variable::new(v).unwrap());
+        let left = Bindings::unsorted(vec![k.clone()], vec![]);
+        let expr = Expression::Bound(test.clone());
+        for (tail, condition) in [
+            (&[2][..], None),
+            (&[2, 3], Some(&expr)),
+            (&[2, 3, 4, 5], Some(&expr)),
+        ] {
+            let rows = vec![Row::from_slice(&[1, 3, NO_ID]), Row::from_slice(tail)];
+            let mut right =
+                Bindings::unsorted(vec![k.clone(), w.clone(), test.clone()], rows.clone());
+            assert!(!prepare_unmatched_merge(&left, &mut right, &w, condition));
+            assert_eq!(right.rows, rows);
+        }
     }
 
     #[test]
