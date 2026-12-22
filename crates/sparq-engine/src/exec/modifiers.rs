@@ -565,8 +565,8 @@ fn retain_best<T: Ord>(heap: &mut std::collections::BinaryHeap<T>, k: usize, ent
 }
 
 /// Only the sort key is projected, so equal keys are indistinguishable.
-/// Scan in object ID order for dictionary locality, comparing the actual
-/// strings. Keep every occurrence, including ties across worker boundaries.
+/// Scan abbreviated keys in POS order. Only a strictly worse key rules out
+/// a row. Compare full strings for ties and keep every winning occurrence.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 pub(super) fn indexed_string_keys(
     graph: &Graph,
@@ -621,17 +621,22 @@ pub(super) fn indexed_string_keys(
         return Ok(None);
     };
     let rows = scan.rows.as_ref();
-    if rows.len() < PAR_THRESHOLD
-        || [rows[0][1], rows[rows.len() - 1][1]]
-            .iter()
-            .any(|&id| graph.dict().plain_string_value(id).is_none())
-    {
+    if rows.len() < PAR_THRESHOLD {
         return Ok(None);
     }
+    let limits = budget::snapshot();
+    let codes = graph
+        .plain_string_object_keys(rows[0][0], || limits.worker_check(0))
+        .unwrap_or_else(|cause| {
+            budget::record_worker_failure(cause);
+            None
+        });
+    budget::check(0)?;
+    let Some(codes) = codes else { return Ok(None) };
     let keys = if desc {
-        best_objects(graph, rows, k, std::cmp::Reverse)?
+        best_objects(graph, rows, &codes, k, |code| !code, std::cmp::Reverse)?
     } else {
-        best_objects(graph, rows, k, std::convert::identity)?
+        best_objects(graph, rows, &codes, k, |code| code, std::convert::identity)?
     };
     Ok(keys.map(|rows| Bindings::unsorted(variables.clone(), rows)))
 }
@@ -640,7 +645,9 @@ pub(super) fn indexed_string_keys(
 fn best_objects<'a, K: Ord + Send>(
     graph: &'a Graph,
     rows: &[[Id; 3]],
+    codes: &[u16],
     k: usize,
+    rank: impl Fn(u16) -> u16 + Sync,
     key: impl Fn(&'a str) -> K + Sync,
 ) -> Result<Option<Vec<Row>>, String> {
     use rayon::prelude::*;
@@ -651,16 +658,26 @@ fn best_objects<'a, K: Ord + Send>(
         .max(PAR_THRESHOLD);
     let parts: Vec<_> = rows
         .par_chunks(chunk)
-        .map(|part| {
+        .zip(codes.par_chunks(chunk))
+        .map(|(part, codes)| {
             let mut heap = std::collections::BinaryHeap::with_capacity(k);
-            for (i, &[_, id, _]) in part.iter().enumerate() {
+            let mut cutoff = u16::MAX;
+            for (i, &code) in codes.iter().enumerate() {
                 if i.is_multiple_of(1024) {
                     limits.worker_check(0)?;
                 }
+                let code = rank(code);
+                if code > cutoff {
+                    continue;
+                }
+                let id = part[i][1];
                 let Some(value) = graph.dict().plain_string_value(id) else {
                     return Ok(None);
                 };
-                retain_best(&mut heap, k, (key(value), id));
+                retain_best(&mut heap, k, (code, key(value), id));
+                if heap.len() == k {
+                    cutoff = heap.peek().expect("full heap").0;
+                }
             }
             Ok(Some(heap))
         })
@@ -677,7 +694,7 @@ fn best_objects<'a, K: Ord + Send>(
     Ok(Some(
         best.into_sorted_vec()
             .into_iter()
-            .map(|(_, id)| smallvec::smallvec![id])
+            .map(|(_, _, id)| smallvec::smallvec![id])
             .collect(),
     ))
 }
@@ -920,6 +937,52 @@ fn string_heap_checks_mixed_union_samples_and_unsampled_keys() {
         assert_eq!(limited.rows, full.rows[..10]);
         assert_eq!(STRING_HEAP_STARTED.take(), starts, "{q}");
         assert!(!STRING_HEAP_USED.take(), "{q}");
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn abbreviated_keys_prune_only_strictly_worse_objects() {
+    use sparq_core::store::Perm;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let g = Graph::load_str(
+        r#"<urn:s> <urn:p> "abz", "aby", "abx", "ff", "aba", "z", "zz" ."#,
+        "turtle",
+    )
+    .unwrap();
+    let p = g
+        .dict()
+        .lookup(&Term::NamedNode(oxrdf::NamedNode::new("urn:p").unwrap()));
+    let scan = g
+        .store()
+        .scan_perm(&[None, Some(p), None], Perm::Pos)
+        .unwrap();
+    let codes = g
+        .plain_string_object_keys(p, || Ok::<_, ()>(()))
+        .unwrap()
+        .unwrap();
+    let text = |id| g.dict().plain_string_value(id).unwrap();
+    let mut ordered: Vec<_> = scan.rows.iter().map(|r| r[1]).collect();
+    ordered.sort_by_key(|&id| text(id));
+    // "aba" must displace an earlier "ab" prefix even after the heap fills.
+    assert_eq!(codes[0], codes[4]);
+    for k in [1, 2, 3, 5] {
+        let reads = AtomicUsize::new(0);
+        let rows = best_objects(
+            &g,
+            &scan.rows,
+            &codes,
+            k,
+            |c| c,
+            |s| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                s
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows.iter().map(|r| r[0]).collect::<Vec<_>>(), ordered[..k]);
+        assert!(reads.into_inner() < ordered.len());
     }
 }
 

@@ -212,6 +212,15 @@ can scan in predicate, subject, object order without issuing a scan. A full buil
 open a compact store that lacks this order. The pattern supplied to `scan_perm` must
 also bind a leading prefix of the requested order.
 
+On native builds with `parallel`, `graph.plain_string_object_keys(predicate, || Ok::<_, ()>(()))`
+returns `Result<Option<Arc<[u16]>>, ()>` for a dictionary predicate ID. Entries align
+with `scan_perm(&[None, Some(predicate), None], Perm::Pos)`. Compare keys only within
+one column. Unequal keys establish lexical order. On a tie, compare the strings from
+`graph.dict().plain_string_value(row[1])`. Empty ranges, non-string objects, overlays,
+compression or missing POS return `Ok(None)`. A fallible callback can cancel the build.
+The store retains a key per row for each successfully indexed predicate. Forks start
+without these columns. They are never persisted.
+
 To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
 Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
 Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.
