@@ -1317,19 +1317,26 @@ SPARQL Update `USING` identity behavior.
   compressed lookups and an ordered scan. In parallel builds, a selective
   non-star BGP with fixed predicates on raw indexes can also try a chain
   of bind joins when the estimated savings justify avoiding a parallel scan.
-  The alternative must add one leaf at each join. The executor retains
-  the original `Cout` tree for fallback if the chain exceeds its row allowance.
-  The allowance covers the seed and every intermediate result. A deadline
-  or cancellation still stops the query. When the largest range is a leaf
-  at the projected root and all other leaves are small, the executor can
-  skip it for an empty sibling. If the sibling produces fewer rows than
-  every input and probes save a parallel scan, the executor can probe
-  that leaf within the same row allowance. The chosen splits stay intact.
-  An interruptible join tries to merge
-  compatible ordered ranges directly, skipping gaps in the keys. On compressed
-  indexes it does so only when both leaves need scans.
-  Other connected inputs use a merge or hash join. Each subtree evaluates
-  its own leaves, with no lookups into pending subtrees.
+  A pair of leaves that `Cout` can merge directly contributes no scan savings.
+  The chain adds one leaf at each join. The estimated cost of probing with
+  the actual driver must stay below the cost of scanning that leaf or
+  the smallest parallel scan, whichever is larger. The original `Cout` tree
+  takes over if this limit is reached or the seed and intermediate results
+  exceed their shared row allowance. The executor counts matching pairs
+  before filtering. It can check a new key against the next leaf's ordered
+  range before copying a row, then join all matches to preserve duplicates.
+  It can reuse columns once neither the projection nor any pending leaf
+  needs them. A deadline or cancellation still stops the query.
+  When the largest range is a leaf at the projected root and all other
+  leaves are small, the executor can skip it for an empty sibling.
+  If the sibling produces fewer rows than every input and probes save a
+  parallel scan, the executor can probe that leaf within the same row
+  allowance. If the probe exceeds the allowance, the executor scans the
+  leaf and joins it with the completed sibling.
+  An interruptible join tries to merge compatible ordered ranges directly,
+  skipping gaps in the keys. On compressed indexes it does so only when
+  both leaves need scans.
+  Other connected inputs use a merge or hash join.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
   checks the budget before choosing a fallback and before projection.

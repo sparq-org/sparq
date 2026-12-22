@@ -650,7 +650,7 @@ pub(super) fn plan_bgp_dp(
         let ordered = graph.store().has_perm(sparq_core::store::Perm::Pso);
         let cost = bind_probe_cost(graph, if ordered { seed } else { 1 });
         if prepared.iter().all(|p| p.id_pat[1].is_some())
-            && prepared.iter().any(|p| p.saves_parallel_scan(seed, cost))
+            && saves_scan(graph, prepared, &tree, seed, cost)
         {
             qg.price_probes(cost);
             if let Some(priced) = splits.chain(&qg) {
@@ -663,6 +663,31 @@ pub(super) fn plan_bgp_dp(
         single_key,
         probe_cost.map_or(DpAccess::Generic, DpAccess::Indexed),
     ))
+}
+
+/// An ordered leaf pair skips gaps directly. Neither range in that
+/// pair represents a full scan that sparse execution could save.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn saves_scan(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    seed: usize,
+    cost: usize,
+) -> bool {
+    use crate::dp::JoinTree::{Join, Leaf};
+    match tree {
+        Leaf(i) => prepared[*i].saves_parallel_scan(seed, cost),
+        Join(l, r) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Leaf(i), Leaf(j)) = (l.as_ref(), r.as_ref()) {
+                if ordered_scan_pair(graph, &prepared[*i], &prepared[*j]) {
+                    return false;
+                }
+            }
+            saves_scan(graph, prepared, l, seed, cost) || saves_scan(graph, prepared, r, seed, cost)
+        }
+    }
 }
 
 #[cfg(feature = "dp-planner")]
@@ -737,7 +762,17 @@ fn try_root_leaf(
     // Reconsider the leaf's access only when the actual intersection
     // is more selective than any input the planner could start from.
     if n < prepared[goo_seed(prepared)].est && p.saves_parallel_scan(n, bind_probe_cost(graph, 1)) {
-        return probe_leaf(graph, p, driver, None, &mut (PAR_THRESHOLD - n));
+        // Probing can sort its input. Keep the completed sibling in its
+        // original order for the projected join if a key fans out.
+        let trial = Bindings::new(
+            driver.vars.clone(),
+            driver.rows.clone(),
+            driver.sorted_by.clone(),
+        );
+        if let Some(rows) = probe_leaf(graph, p, trial, None, &mut (PAR_THRESHOLD - n))? {
+            return Ok(Some(rows));
+        }
+        budget::check(0)?;
     }
     let other = eval_join_tree(graph, prepared, leaf, &[], None);
     let out = if matches!(l.as_ref(), Leaf(_)) {
@@ -773,6 +808,10 @@ fn try_sparse_chain<'a>(
     use crate::dp::JoinTree::{Join, Leaf};
     let Join(l, r) = tree else { unreachable!() };
     budget::check(0)?;
+    // A small leaf can still be worth probing to avoid a parallel scan
+    // elsewhere in the chain. Use the full lookup cost for the actual
+    // driver, even when the estimate assumed well-spaced ordered keys.
+    let driver_limit = |p: &Prepared| (p.est.max(PAR_THRESHOLD) - 1) / bind_probe_cost(graph, 1);
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
             let (seed, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
@@ -789,13 +828,17 @@ fn try_sparse_chain<'a>(
                 #[cfg(feature = "semijoin-bitmap")]
                 None,
             );
+            if rows.rows.len() > (*remaining).min(driver_limit(rhs)) {
+                return Ok(None);
+            }
             *remaining -= rows.rows.len();
             (rows, rhs)
         }
         (Leaf(i), child) | (child, Leaf(i)) => {
             let p = &prepared[*i];
             projection.pending.push(p);
-            let Some(rows) = try_sparse_chain(graph, prepared, child, projection, remaining)? else {
+            let Some(rows) = try_sparse_chain(graph, prepared, child, projection, remaining)?
+            else {
                 return Ok(None);
             };
             projection.pending.pop();
@@ -807,7 +850,16 @@ fn try_sparse_chain<'a>(
     if driver.rows.is_empty() {
         return Ok(Some(driver));
     }
-    probe_leaf(graph, p, driver, Some(projection), remaining)
+    // The next leaf caps this step only. Charge the shared allowance
+    // for every pair examined, including keys rejected by lookahead.
+    let limit = projection
+        .pending
+        .last()
+        .map_or(*remaining, |next| (*remaining).min(driver_limit(next)));
+    let mut available = limit;
+    let out = probe_leaf(graph, p, driver, Some(projection), &mut available)?;
+    *remaining -= limit - available;
+    Ok(out)
 }
 
 /// A new endpoint must also occur in the next leaf if it is the next
