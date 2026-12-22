@@ -202,6 +202,9 @@ It requires separate issuance with `sparq_zkrdf::Profile::Matches.issue` and
 `Key::Bbs`. It includes all matching witnesses in its selected credentials.
 For single-witness ASK use `ZkRdfAskV3`, `sparq_zkrdf::Profile::AskV3.issue`
 and `Key::BbsAskV3`.
+For integer and timestamp casts of typed constants, use
+`ZkRdfTypedMatches`, `sparq_zkrdf::Profile::TypedMatches.issue` and
+`Key::BbsTypedMatches`. This method also returns `AuthenticatedMatches`.
 A holder can use `ZkRdfMatches.available()` to skip rows missing an
 OPTIONAL witness or a provable operand. Verification uses the original
 offer and only counts positive matches. Selection accounts for envelope

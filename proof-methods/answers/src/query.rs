@@ -24,12 +24,13 @@ pub(crate) fn check(
 ) -> Outcome<Vec<TriplePattern>> {
     // Original ASK also passed the carrier's positive algebra checks at
     // both endpoints. In particular, they exclude unary sign expressions.
-    let extended = method == &ZkRdfAskV3.declaration() || method == &ZkRdfMatches.declaration();
+    let profile = zkrdf::extended_profile(method);
+    let extended = profile.is_some();
     if extended && req.max_result_size == 0 {
         return Err(Rejection::ResultSize);
     }
-    let query = if extended {
-        zkrdf::admit(method, &req.query)?;
+    let query = if let Some(profile) = profile {
+        zkrdf::admit(profile, &req.query)?;
         SparqlParser::new()
             .parse_query(&req.query)
             .map_err(|_| Rejection::UnsupportedQuery)?

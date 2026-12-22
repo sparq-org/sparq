@@ -614,7 +614,7 @@ fn checked_select(req: &QueryRequest, docs: &[(&SecretKey, String)]) -> Presenta
     };
     let creds: Vec<_> = docs
         .iter()
-        .map(|(key, doc)| Profile::Matches.issue(key, doc).unwrap())
+        .map(|(key, doc)| req.profile.issue(key, doc).unwrap())
         .collect();
     req.profile.declaration().admit(&req.query).unwrap();
     let bytes = prove(req, &creds).unwrap().encode().unwrap();
@@ -997,6 +997,146 @@ fn typed_record(value: &str, datatype: &str) -> String {
 }
 
 const XSD_PREFIX: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+
+#[test]
+fn typed_matches_validate_the_input_before_widening_a_filter_constant() {
+    let key = SecretKey::generate();
+    let query = format!(
+        r#"{XSD_PREFIX} SELECT ?s {{ ?s <urn:value> ?v
+      FILTER (xsd:integer(-1) < ?v && ?v <= xsd:integer("20"^^xsd:unsignedByte)) }} GROUP BY ?s"#
+    );
+    let mut req = request(&query, &[&key]);
+    assert_eq!(
+        req.profile.declaration().admit(&query),
+        Err(Error::UnsupportedComparison)
+    );
+    req.profile = Profile::TypedMatches;
+    let mut sizes = Vec::new();
+    for (n, kind) in [("0", "integer"), ("20", "unsignedInt")] {
+        let mut p = checked_select(&req, &[(&key, typed_record(n, kind))]);
+        let bytes = p.encode().unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!wire["view"].to_string().contains("XMLSchema"));
+        assert_eq!(wire["ranges"].as_array().unwrap().len(), 1);
+        sizes.push(bytes.len());
+        let mut other = req.clone();
+        other.query = other
+            .query
+            .replace("20\"^^xsd:unsignedByte", "21\"^^xsd:unsignedByte");
+        assert!(verify(&other, &p).is_err());
+        let Answer::Select { rows, .. } = &mut p.result else {
+            unreachable!()
+        };
+        rows[0][0] = NamedNode::new("urn:other").unwrap().into();
+        assert!(verify(&req, &p).is_err());
+    }
+    assert_eq!(sizes[0], sizes[1]);
+    for n in ["-1", "21"] {
+        let data = typed_record(n, "integer");
+        let graph = sparq_core::Graph::load_str(&data, "nt").unwrap();
+        assert!(sparq_engine::query(&graph, &query).unwrap().rows.is_empty());
+        assert_eq!(
+            prove(&req, &[req.profile.issue(&key, &data).unwrap()]).unwrap_err(),
+            Error::ResultNotProvable
+        );
+    }
+    for bad in [
+        r#""256"^^xsd:unsignedByte"#,
+        r#""0"^^xsd:positiveInteger"#,
+        r#""-1"^^xsd:unsignedInt"#,
+        r#""1"^^xsd:boolean"#,
+        r#""20"@en"#,
+        "20.0",
+        "?v",
+        "xsd:integer(20)",
+        "20, 21",
+    ] {
+        let q = query.replace(r#""20"^^xsd:unsignedByte"#, bad);
+        assert_eq!(
+            req.profile.declaration().admit(&q),
+            Err(Error::UnsupportedComparison),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn typed_matches_compare_zoned_instants_and_bind_the_original_constructor() {
+    let key = SecretKey::generate();
+    let query = format!(
+        r#"{XSD_PREFIX} SELECT ?s {{ ?s <urn:value> ?v
+        FILTER (?v >= xsd:dateTime("2024-03-01T00:00:00+01:00"^^xsd:dateTimeStamp) &&
+         xsd:dateTime("2024-02-29T23:00:02Z"^^xsd:dateTime) > ?v) }}"#
+    );
+    let mut req = request(&query, &[&key]);
+    assert!(req.profile.declaration().admit(&query).is_err());
+    req.profile = Profile::TypedMatches;
+    let data = typed_record("2024-02-29T23:00:00Z", "dateTime");
+    let p = checked_select(&req, &[(&key, data.clone())]);
+    let mut wire: serde_json::Value = serde_json::from_slice(&p.encode().unwrap()).unwrap();
+    assert!(!wire["view"].to_string().contains("2024"));
+    wire["ranges"] = serde_json::json!([]);
+    let changed = Presentation::decode(&req, &serde_json::to_vec(&wire).unwrap()).unwrap();
+    assert!(verify(&req, &changed).is_err());
+    let mut other = req.clone();
+    other.query = other.query.replace("dateTimeStamp", "dateTime");
+    assert!(verify(&other, &p).is_err());
+    for invalid in [
+        "2024-02-29T23:00:00",
+        "2024-02-29T23:00:00.5Z",
+        "2024-02-30T23:00:00Z",
+    ] {
+        let q = query.replace("2024-03-01T00:00:00+01:00", invalid);
+        assert_eq!(
+            req.profile.declaration().admit(&q),
+            Err(Error::UnsupportedComparison)
+        );
+    }
+    let creds = [req.profile.issue(&key, &data).unwrap()];
+    other.query = query.replace(">=", ">");
+    assert_eq!(prove(&other, &creds).unwrap_err(), Error::ResultNotProvable);
+    other.query = query.replace("SELECT ?s", "CONSTRUCT { ?s <urn:seen> ?v } WHERE");
+    let graph = sparq_core::Graph::load_str(&data, "nt").unwrap();
+    let expected = sparq_engine::construct_ntriples(&graph, &other.query).unwrap();
+    let mut result = prove(&other, &creds).unwrap();
+    assert_eq!(result.result, Answer::Construct { nquads: expected });
+    assert_eq!(
+        verify(&other, &result),
+        Ok(ResultKind::AuthenticatedMatches)
+    );
+    result.result = Answer::Construct {
+        nquads: "<urn:file> <urn:seen> <urn:other> .\n".into(),
+    };
+    assert!(verify(&other, &result).is_err());
+}
+
+#[test]
+fn typed_matches_require_their_own_declaration_credentials_and_proofs() {
+    let key = SecretKey::generate();
+    let data = typed_record("20", "integer");
+    let mut req = request("SELECT ?s { ?s <urn:value> ?v FILTER (?v <= 20) }", &[&key]);
+    for (profile, other) in [
+        (Profile::Matches, Profile::TypedMatches),
+        (Profile::TypedMatches, Profile::Matches),
+    ] {
+        req.profile = profile;
+        let mut bad = profile.declaration();
+        bad.cryptosuite = other.declaration().cryptosuite;
+        assert_eq!(bad.admit(&req.query), Err(Error::UnsupportedQuery));
+        assert!(profile
+            .declaration()
+            .admit("ASK { ?s <urn:value> ?v }")
+            .is_err());
+        assert_eq!(
+            prove(&req, &[other.issue(&key, &data).unwrap()]).unwrap_err(),
+            Error::ResultNotProvable
+        );
+        let p = checked_select(&req, &[(&key, data.clone())]);
+        req.profile = other;
+        let decoded = Presentation::decode(&req, &p.encode().unwrap()).unwrap();
+        assert!(verify(&req, &decoded).is_err());
+    }
+}
 
 #[test]
 fn integer_subtypes_share_comparisons_and_proof_shape_but_keep_rdf_identity() {
@@ -1865,7 +2005,9 @@ fn alternate_witnesses_in_one_credential_can_meet_the_byte_limit() {
                 assert_eq!(p.result, Answer::Ask(true));
                 p
             }
-            Profile::Matches => checked_select(&req, &[(&key, both.clone())]),
+            Profile::Matches | Profile::TypedMatches => {
+                checked_select(&req, &[(&key, both.clone())])
+            }
         };
         assert!(p.encode().unwrap().len() <= 4_500);
         let claims = p.view[0].statements.iter().flatten().collect::<Vec<_>>();
@@ -4501,6 +4643,49 @@ fn limit_reprices_each_shared_arm_after_its_first_selection() {
         (count("<urn:v>"), count("<urn:w>"), count("<urn:x>")),
         (8, 1, 1)
     );
+    req.max_presentation_bytes -= 1;
+    let wallet = [req.profile.issue(&key, &docs[0].1).unwrap()];
+    assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+}
+
+#[test]
+fn revisit_earlier_choices_when_a_later_group_pays_the_shared_charge() {
+    let key = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let a = format!("<urn:{}>", "a".repeat(224));
+    let b = format!("<urn:{}>", "b".repeat(130));
+    let g = "<urn:j> <urn:k> <urn:l> .";
+    let h = format!(
+        "<urn:{}> <urn:k> <urn:{}> .",
+        "h".repeat(220),
+        "l".repeat(221)
+    );
+    let extra = "<urn:j> <urn:k> <urn:t> .";
+    let mut data = format!("{g}\n{h}\n{extra}\n");
+    for i in 0..6 {
+        for pred in [&a[..], &b, "<urn:q>"] {
+            data.push_str(&format!("<urn:s{i}> {pred} <urn:v> .\n"));
+        }
+    }
+    let docs = [(&key, document(0, &data))];
+    let query = |arm: &str| {
+        request(&format!(
+        "SELECT DISTINCT ?s {{ {{ ?s {b} <urn:v> . {g} }} {arm} UNION {{ ?s <urn:q> <urn:v> . {h} }} }}"),&[&key])
+    };
+    let control = checked_select(&query(""), &docs);
+    let mut req = query(&format!("UNION {{ ?s {a} <urn:v> . {extra} }}"));
+    req.max_presentation_bytes = control.encode().unwrap().len();
+    let p = checked_select(&req, &docs);
+    assert_eq!(p.result, control.result);
+    assert_eq!(p.encode().unwrap().len(), req.max_presentation_bytes);
+    let count = |pred: &str| {
+        p.view[0]
+            .statements
+            .iter()
+            .flatten()
+            .filter(|f| f[1].to_string() == pred)
+            .count()
+    };
+    assert_eq!((count(&a), count(&b), count("<urn:q>")), (0, 1, 5));
     req.max_presentation_bytes -= 1;
     let wallet = [req.profile.issue(&key, &docs[0].1).unwrap()];
     assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);

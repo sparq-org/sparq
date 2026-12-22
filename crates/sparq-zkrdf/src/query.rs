@@ -4,7 +4,7 @@
 use crate::filters::{filters, satisfies};
 use crate::patterns::Patterns;
 use crate::range::Bounds;
-use crate::{Answer, Error, Fact, Result, Selection, View};
+use crate::{Answer, Error, Fact, Profile, Result, Selection, View};
 use oxrdf::{BlankNode, Term, Variable};
 use spargebra::algebra::GraphPattern as Pattern;
 use spargebra::term::TermPattern;
@@ -81,7 +81,8 @@ impl Plan {
         })
     }
 
-    pub fn parse(text: &str, v1: bool) -> Result<Self> {
+    pub fn parse(text: &str, profile: Profile) -> Result<Self> {
+        let v1 = profile.is_v1();
         let (query, versions) = SparqlParser::new()
             .parse_query_with_versions(text)
             .map_err(|_| Error::UnsupportedQuery)?;
@@ -116,7 +117,7 @@ impl Plan {
                 return Err(Error::UnsupportedQuery);
             };
             while let Pattern::Filter { expr, inner: next } = *inner {
-                filters(&expr, true, &mut legacy)?;
+                filters(&expr, Profile::Ask, &mut legacy)?;
                 inner = next;
             }
             let triples = match inner.as_ref() {
@@ -213,7 +214,8 @@ impl Plan {
         let mut required = form.projection().to_vec();
         required.extend_from_slice(&group);
         required.extend(legacy.keys().cloned());
-        let (mut patterns, deferred) = Patterns::prepare(pattern.clone(), &required, false)?;
+        let (mut patterns, deferred) =
+            Patterns::prepare(pattern.clone(), &required, profile, false)?;
         if ask {
             patterns.scopes[0].ranges = legacy;
         }
@@ -233,7 +235,9 @@ impl Plan {
         let plaintext = if patterns.optional
             || (!ask && patterns.scopes.iter().any(|s| !s.ranges.is_empty()))
         {
-            Some(prepare(Patterns::prepare(pattern, &required, true)?.1)?)
+            Some(prepare(
+                Patterns::prepare(pattern, &required, profile, true)?.1,
+            )?)
         } else {
             None
         };
@@ -510,48 +514,30 @@ impl Plan {
     // credential. Only the complete frame can account for cross-row reuse,
     // mandatory roots and the eventual choice of providers.
     fn witness_cost(&self, row: &Row) -> (i128, usize) {
-        self.estimate(row, &Reuse::default())
-    }
-
-    fn estimate(&self, row: &Row, reuse: &Reuse<'_>) -> (i128, usize) {
-        let Ok((mut facts, local)) = self.row_disclosure(row) else {
+        let Ok(terms) = self.cost_terms(row) else {
             return (i128::MAX, usize::MAX);
         };
-        let mut bytes = 0;
-        let mut count = 0;
-        for (fact, classes) in facts.iter_mut().zip(local.classes.chunks_exact(3)) {
-            if crate::rdf::required(fact) {
-                continue;
+        terms.iter().fold((0, 0), |(bytes, count), (term, mask)| {
+            (
+                bytes + term.bytes(*mask),
+                count + usize::from(term.is_fact()),
+            )
+        })
+    }
+
+    fn cost_terms<'r>(&self, row: &'r Row) -> Result<Vec<(Expense<'r>, usize)>> {
+        let (facts, local) = self.row_disclosure(row)?;
+        let mut terms = Vec::with_capacity(facts.len() + local.ranges.len());
+        for (fact, slots) in facts.into_iter().zip(local.classes.chunks_exact(3)) {
+            if !crate::rdf::required(&fact) {
+                let mask = slots.iter().enumerate().fold(0, |bits, (i, slot)| {
+                    bits | (usize::from(slot.is_none()) << i)
+                });
+                terms.push((Expense::Statement(fact), mask));
             }
-            let previous = reuse.statements.get(fact);
-            let uses = reuse
-                .frequency
-                .get(fact)
-                .map_or(1, |uses| uses.count(reuse.seats));
-            if let Some(masked) = previous {
-                bytes -= crate::rdf::statement_delta(masked);
-            } else {
-                count += 1;
-            }
-            for (i, (term, class)) in fact.iter_mut().zip(classes).enumerate() {
-                if class.is_some() && previous.is_none_or(|old| old[i].is_blank_node()) {
-                    *term = Term::BlankNode(crate::placeholder(0));
-                }
-            }
-            let delta = crate::rdf::statement_delta(fact);
-            // A costly shared statement can pay for itself over several
-            // rows. A saving is credited once when we first reveal it.
-            bytes += if previous.is_none() && uses > 1 && delta > 0 {
-                (delta as usize).div_ceil(uses) as i128
-            } else {
-                delta
-            };
         }
         for (_, var, scope) in local.ranges {
             let bounds = self.patterns.scopes[scope].ranges[&var];
-            // The variable and optional scope are part of the wire key.
-            // Count a separator per entry. The complete frame handles the
-            // first entry and claims shared across rows.
             let key = crate::RangeKey {
                 node: crate::placeholder(0),
                 variable: var.as_str().to_owned(),
@@ -560,15 +546,13 @@ impl Plan {
             let header = crate::encode_presentation(&key.size_sample())
                 .expect("serializable range entry")
                 .len();
-            let uses = reuse
-                .ranges
-                .get(&(scope, &var, &row[&var]))
-                .map_or(1, |uses| uses.count(reuse.seats));
-            if uses != 0 {
-                bytes += (header + 1 + bounds.bit_bytes()).div_ceil(uses) as i128;
-            }
+            let (var, value) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
+            terms.push((
+                Expense::Range(scope, var, value, header + 1 + bounds.bit_bytes()),
+                0,
+            ));
         }
-        (bytes, count)
+        Ok(terms)
     }
 
     // Retain the original signed-view order. A holder estimate must
@@ -870,21 +854,31 @@ impl Plan {
                 repeated = true;
                 continue;
             }
-            // Each differing fact ID must establish a distinction. A column
-            // can rely on a common deduplicated source or on fully disclosed
-            // triples, even when those triples come from different issuers.
-            if all_distinct
-                && (0..witnesses[0].len()).all(|i| {
-                    witnesses
-                        .iter()
-                        .fold(u8::MAX, |mask, key| mask & sources[key[i]])
-                        != 0
-                        || witnesses
+            // A subset of columns can already distinguish every pair.
+            // Only use columns backed by one common deduplicated source
+            // or entirely visible triples. Other columns remain available
+            // for the bounded pairwise fallback.
+            if all_distinct {
+                let columns: Vec<_> = (0..witnesses[0].len())
+                    .filter(|&i| {
+                        witnesses
                             .iter()
-                            .all(|key| facts[key[i]].iter().all(|t| !t.is_blank_node()))
-                })
-            {
-                continue;
+                            .fold(u8::MAX, |mask, key| mask & sources[key[i]])
+                            != 0
+                            || witnesses
+                                .iter()
+                                .all(|key| facts[key[i]].iter().all(|t| !t.is_blank_node()))
+                    })
+                    .collect();
+                let mut keys = HashSet::new();
+                if columns.len() == witnesses[0].len()
+                    || (!columns.is_empty()
+                        && witnesses.iter().all(|row| {
+                            keys.insert(columns.iter().map(|&c| row[c]).collect::<Vec<_>>())
+                        }))
+                {
+                    continue;
+                }
             }
             remaining = remaining
                 .checked_sub(pairs(group.len()))
@@ -1102,83 +1096,190 @@ impl Uses {
     }
 }
 
-// Marginal estimates are local to one trial. The full view still
-// determines all transitive visibility links and provider assignments.
-#[derive(Default)]
-struct Reuse<'a> {
-    seats: usize,
-    statements: HashMap<Fact, Fact>,
-    frequency: HashMap<Fact, Uses>,
-    // Zero once the range has been included.
-    ranges: HashMap<(usize, &'a Variable, &'a Term), Uses>,
+// Compute each row's disclosure once. Identical statement masks and range
+// entries reuse their byte delta throughout the selection and revision passes.
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum Expense<'r> {
+    Statement(Fact),
+    Range(usize, &'r Variable, &'r Term, usize),
 }
 
-impl<'a> Reuse<'a> {
-    // Each discarded alternative loses its share of any unpaid cost.
-    // With a single alternative all its costs are already paid.
-    fn retire(&mut self, plan: &Plan, group: &'a [Row], tied: bool) -> Result<()> {
-        if group.len() > 1 {
-            for fact in plan.origins(group) {
-                self.frequency
-                    .get_mut(&fact)
-                    .expect("indexed fact")
-                    .retire(tied);
-            }
-            if !self.ranges.is_empty() {
-                let mut seen = HashSet::new();
-                for row in group {
-                    for (_, var, scope) in plan.row_disclosure(row)?.1.ranges {
-                        let (var, value) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
-                        let key = (scope, var, value);
-                        if seen.insert(key) {
-                            if let Some(uses) = self.ranges.get_mut(&key) {
-                                if uses.count(self.seats) != 0 {
-                                    uses.retire(tied);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+impl Expense<'_> {
+    fn is_fact(&self) -> bool {
+        matches!(self, Self::Statement(_))
     }
+    fn bytes(&self, mask: usize) -> i128 {
+        match self {
+            Self::Range(_, _, _, bytes) => *bytes as i128,
+            Self::Statement(fact) => crate::rdf::statement_delta(&std::array::from_fn(|i| {
+                if mask & (1 << i) == 0 {
+                    Term::BlankNode(crate::placeholder(0))
+                } else {
+                    fact[i].clone()
+                }
+            })),
+        }
+    }
+}
 
-    fn record(
-        &mut self,
-        plan: &Plan,
-        row: &'a Row,
+struct Charge<'r> {
+    item: Expense<'r>,
+    uses: Uses,
+    selected: usize,
+    visible: [usize; 3],
+    deltas: [std::cell::OnceCell<i128>; 8],
+}
+
+impl<'r> Charge<'r> {
+    fn new(item: Expense<'r>) -> Self {
+        Self {
+            item,
+            uses: Uses::default(),
+            selected: 0,
+            visible: [0; 3],
+            deltas: Default::default(),
+        }
+    }
+    fn mask(&self) -> usize {
+        self.visible
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, &count)| bits | (usize::from(count > 0) << i))
+    }
+    fn bytes(&self, mask: usize) -> i128 {
+        *self.deltas[mask].get_or_init(|| self.item.bytes(mask))
+    }
+    fn update(&mut self, mask: usize, add: bool) -> bool {
+        let paid = self.selected != 0;
+        let old = self.mask();
+        let adjust = |n: &mut usize| if add { *n += 1 } else { *n -= 1 };
+        adjust(&mut self.selected);
+        for (i, n) in self.visible.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                adjust(n);
+            }
+        }
+        paid != (self.selected != 0) || old != self.mask()
+    }
+}
+
+#[derive(Default, Hash, Eq, PartialEq)]
+struct RowCost {
+    fixed: (i128, usize),
+    shared: Vec<(usize, usize)>,
+}
+
+impl RowCost {
+    fn price(&self, charges: &[Charge<'_>], seats: usize) -> (i128, usize) {
+        #[cfg(test)]
+        PRICES.set(PRICES.get() + 1);
+        let (mut bytes, mut count) = self.fixed;
+        for &(id, mask) in &self.shared {
+            let c = &charges[id];
+            if c.selected != 0 {
+                let old = c.mask();
+                bytes += c.bytes(old | mask) - c.bytes(old);
+            } else {
+                let delta = c.bytes(mask);
+                let uses = c.uses.count(seats);
+                bytes += if delta > 0 && uses > 1 {
+                    (delta as usize).div_ceil(uses) as i128
+                } else {
+                    delta
+                };
+                count += usize::from(c.item.is_fact());
+            }
+        }
+        (bytes, count)
+    }
+    fn select(
+        &self,
+        charges: &mut [Charge<'_>],
+        add: bool,
         mut changed: Option<&mut BTreeSet<usize>>,
-    ) -> Result<()> {
-        let (facts, local) = plan.row_disclosure(row)?;
-        for (fact, slots) in facts.into_iter().zip(local.classes.chunks_exact(3)) {
-            let mut update = false;
-            let masked = self.statements.entry(fact.clone()).or_insert_with(|| {
-                update = true;
-                std::array::from_fn(|_| Term::BlankNode(crate::placeholder(0)))
-            });
-            for (i, slot) in slots.iter().enumerate() {
-                if slot.is_none() && masked[i].is_blank_node() {
-                    masked[i] = fact[i].clone();
-                    update = true;
-                }
-            }
-            if update {
-                if let Some(indices) = &mut changed {
-                    indices.extend(&self.frequency[&fact].tied);
+    ) {
+        for &(id, mask) in &self.shared {
+            if charges[id].update(mask, add) {
+                if let Some(groups) = &mut changed {
+                    groups.extend(&charges[id].uses.tied);
                 }
             }
         }
-        for (_, var, scope) in local.ranges {
-            let (var, term) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
-            if let Some(uses) = self.ranges.get_mut(&(scope, var, term)) {
-                if let Some(indices) = &mut changed {
-                    indices.extend(&uses.tied);
-                }
-                *uses = Uses::default();
+    }
+}
+
+#[cfg(test)]
+thread_local! {static PRICES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+
+fn retire(group: &[RowCost], charges: &mut [Charge<'_>], tied: bool) {
+    let mut seen = HashSet::new();
+    for &(id, _) in group.iter().flat_map(|row| &row.shared) {
+        if seen.insert(id) {
+            charges[id].uses.retire(tied);
+        }
+    }
+}
+
+// Group identical cost functions, retaining each occurrence in input order.
+// Losing a seat can only increase an unpaid positive cost. Recalculate a
+// stale lower bound at the front. A newly paid cost can lower a price,
+// so refresh the affected queues immediately.
+fn choose_tied(
+    costs: &[Vec<RowCost>],
+    charges: &mut [Charge<'_>],
+    first: usize,
+    mut seats: usize,
+    picks: &mut Vec<(usize, usize)>,
+) {
+    let mut classes = HashMap::new();
+    let mut queues = Vec::<std::collections::VecDeque<usize>>::new();
+    let mut owner = vec![0; costs.len()];
+    for (i, group) in costs.iter().enumerate().skip(first) {
+        let class = *classes.entry(group).or_insert_with(|| {
+            queues.push(Default::default());
+            queues.len() - 1
+        });
+        owner[i] = class;
+        queues[class].push_back(i);
+    }
+    let price = |i: usize, charges: &[Charge<'_>], seats| {
+        costs[i]
+            .iter()
+            .enumerate()
+            .map(|(j, r)| (r.price(charges, seats), i, j))
+            .min()
+            .expect("nonempty witness group")
+    };
+    let mut prices: Vec<_> = queues.iter().map(|q| price(q[0], charges, seats)).collect();
+    let mut queue: BTreeSet<_> = prices.iter().copied().collect();
+    let mut changed = BTreeSet::new();
+    while seats > 0 {
+        let entry @ (_, i, j) = queue.pop_first().expect("remaining seat");
+        let class = owner[i];
+        let current = price(i, charges, seats);
+        if entry != current {
+            prices[class] = current;
+            queue.insert(current);
+            continue;
+        }
+        picks.push((i, j));
+        queues[class].pop_front();
+        changed.clear();
+        costs[i][j].select(charges, true, Some(&mut changed));
+        retire(&costs[i], charges, true);
+        seats -= 1;
+        if seats == 0 {
+            break;
+        }
+        let mut refresh = BTreeSet::from([class]);
+        refresh.extend(changed.iter().map(|&i| owner[i]));
+        for c in refresh {
+            queue.remove(&prices[c]);
+            if let Some(&next) = queues[c].front() {
+                prices[c] = price(next, charges, seats);
+                queue.insert(prices[c]);
             }
         }
-        Ok(())
     }
 }
 
@@ -1231,90 +1332,79 @@ impl Witnesses {
         if self.count < 2 {
             return None;
         }
-        let mut reuse = Reuse {
-            seats: self.count - self.tied_from,
-            ..Reuse::default()
-        };
-        let share_ranges = policy != Selection::SeparateMasks
-            && plan.patterns.scopes.iter().any(|s| !s.ranges.is_empty());
+        let mut charges = Vec::new();
+        let mut index = HashMap::new();
+        let mut costs = Vec::with_capacity(self.groups.len());
         for (i, group) in self.groups.iter().enumerate() {
+            let mut alternatives = Vec::with_capacity(group.len());
             for row in group {
-                for pattern in plan.patterns.triples(row) {
-                    let fact = substitute(pattern, row);
-                    reuse.frequency.entry(fact).or_default().observe(i, self);
-                }
-                if share_ranges {
-                    let (_, disclosure) = plan.row_disclosure(row).ok()?;
-                    for (_, var, scope) in disclosure.ranges {
-                        let (var, value) = row.get_key_value(&var)?;
-                        reuse
-                            .ranges
-                            .entry((scope, var, value))
-                            .or_default()
-                            .observe(i, self);
+                let mut cost = RowCost::default();
+                for (item, mask) in plan.cost_terms(row).ok()? {
+                    if !item.is_fact() && policy == Selection::SeparateMasks {
+                        cost.fixed.0 += item.bytes(mask);
+                        continue;
                     }
+                    let id = *index.entry(item).or_insert_with_key(|item| {
+                        charges.push(Charge::new(item.clone()));
+                        charges.len() - 1
+                    });
+                    charges[id].uses.observe(i, self);
+                    cost.shared.push((id, mask));
                 }
+                alternatives.push(cost);
             }
+            costs.push(alternatives);
         }
-        let mut rows = Vec::with_capacity(self.count);
-        for group in &self.groups[..self.tied_from] {
-            let row = group.iter().min_by_key(|r| plan.estimate(r, &reuse))?;
-            reuse.record(plan, row, None).ok()?;
-            reuse.retire(plan, group, false).ok()?;
-            rows.push(row);
+        // Private costs never interact with another group. Folding them
+        // into the base price lets interchangeable LIMIT rows share work.
+        for price in costs.iter_mut().flatten() {
+            price.shared.retain(|&(id, mask)| {
+                let c = &charges[id];
+                if c.uses.count(usize::MAX) > 1 {
+                    return true;
+                }
+                price.fixed.0 += c.bytes(mask);
+                price.fixed.1 += usize::from(c.item.is_fact());
+                false
+            });
+            price.shared.sort_unstable();
         }
-        // Keep one best alternative per boundary group. Paying a shared
-        // statement or range can lower a price, so revisit its dependents
-        // immediately. Losing seats can only increase an unpaid cost.
-        // Refresh those optimistic prices lazily at the front of the queue.
-        if reuse.seats > 0 {
-            let price = |i: usize, reuse: &Reuse<'_>| {
-                self.groups[i]
-                    .iter()
-                    .enumerate()
-                    .map(|(j, r)| (plan.estimate(r, reuse), i, j))
-                    .min()
-            };
-            let mut prices = vec![None; self.groups.len()];
-            let mut queue = BTreeSet::new();
-            for (i, slot) in prices.iter_mut().enumerate().skip(self.tied_from) {
-                *slot = price(i, &reuse);
-                queue.insert((*slot)?);
+        let mut picks = Vec::with_capacity(self.count);
+        let seats = self.count - self.tied_from;
+        for (i, group) in costs[..self.tied_from].iter().enumerate() {
+            let (j, row) = group
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| r.price(&charges, seats))?;
+            row.select(&mut charges, true, None);
+            retire(group, &mut charges, false);
+            picks.push((i, j));
+        }
+        if seats > 0 {
+            choose_tied(&costs, &mut charges, self.tied_from, seats, &mut picks);
+        }
+        // Later selections can pay a cost passed over by an earlier
+        // choice. Remove that choice and its unique visibility first.
+        // With no seats left every unpaid cost counts in full.
+        for (i, j) in picks.iter_mut().rev() {
+            let group = &costs[*i];
+            if group.len() == 1 {
+                continue;
             }
-            let mut changed = BTreeSet::new();
-            while reuse.seats > 0 {
-                let entry @ (_, i, _) = queue.pop_first()?;
-                let current @ (_, _, j) = price(i, &reuse)?;
-                if entry != current {
-                    prices[i] = Some(current);
-                    queue.insert(current);
-                    continue;
-                }
-                prices[i] = None;
-                let group = &self.groups[i];
-                let row = &group[j];
-                rows.push(row);
-                if reuse.seats == 1 {
-                    break;
-                }
-                changed.clear();
-                reuse.record(plan, row, Some(&mut changed)).ok()?;
-                reuse.retire(plan, group, true).ok()?;
-                reuse.seats -= 1;
-                for &index in &changed {
-                    if let Some(old) = prices[index] {
-                        queue.remove(&old);
-                        let new = price(index, &reuse)?;
-                        prices[index] = Some(new);
-                        queue.insert(new);
-                    }
-                }
-            }
+            group[*j].select(&mut charges, false, None);
+            *j = (0..group.len()).min_by_key(|&k| (group[k].price(&charges, 0), k != *j))?;
+            group[*j].select(&mut charges, true, None);
         }
-        rows.iter()
-            .zip(&self.groups)
-            .any(|(row, group)| *row != &group[0])
-            .then(|| rows.into_iter().cloned().collect())
+        picks
+            .iter()
+            .enumerate()
+            .any(|(at, &(i, j))| i != at || j != 0)
+            .then(|| {
+                picks
+                    .into_iter()
+                    .map(|(i, j)| self.groups[i][j].clone())
+                    .collect()
+            })
     }
 
     fn rows(&self, (seats, indices): Picks) -> Vec<Row> {
@@ -1552,4 +1642,40 @@ fn shared_charges_count_distinct_groups_and_only_available_limit_seats() {
     assert_eq!(uses.count(1), 1);
     assert_eq!(uses.count(4), 3);
     assert_eq!(uses.count(0), 0);
+}
+
+#[test]
+fn limit_reprices_a_shared_losing_cost_once_per_seat() {
+    let var = Variable::new("value").unwrap();
+    let value = Term::Literal(oxrdf::Literal::from(8));
+    let mut charge = Charge::new(Expense::Range(0, &var, &value, 512));
+    charge.uses.tied = (0..1024).collect();
+    let mut costs: Vec<_> = (0..1024)
+        .map(|_| {
+            vec![RowCost {
+                fixed: (-178, 1),
+                shared: vec![(0, 0)],
+            }]
+        })
+        .collect();
+    for n in [
+        -147, -145, -142, -140, -137, -134, -130, -125, -120, -113, -103, -91, -74, -49, -6, 62,
+    ] {
+        costs.push(vec![RowCost {
+            fixed: (n, 1),
+            shared: Vec::new(),
+        }]);
+    }
+    PRICES.set(0);
+    let mut picks = Vec::new();
+    choose_tied(&costs, &mut [charge], 0, 16, &mut picks);
+    assert_eq!(picks, (1024..1040).map(|i| (i, 0)).collect::<Vec<_>>());
+    assert!(PRICES.get() <= 64, "{} prices", PRICES.get());
+
+    // Equal cost functions still denote separate SPARQL occurrences.
+    let mut repeated = Vec::new();
+    let mut charge = Charge::new(Expense::Range(0, &var, &value, 512));
+    charge.uses.tied = (0..1024).collect();
+    choose_tied(&costs[..1024], &mut [charge], 0, 16, &mut repeated);
+    assert_eq!(repeated, (0..16).map(|i| (i, 0)).collect::<Vec<_>>());
 }

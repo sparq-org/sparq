@@ -72,7 +72,7 @@ The request digest binds each offer's `result_kind`. Regenerate earlier requests
 and presentations. Full disclosure, circuit and V5 methods return
 `ResultKind::Exact` for the chosen dataset except under ECDSA SD. All
 ECDSA SD methods, selective disclosure, `ZkRdf` and `ZkRdfAskV3` return
-`ResultKind::Contained` for true ASK only. Use `ZkRdfMatches` for
+`ResultKind::Contained` for true ASK only. Use `ZkRdfMatches` or `ZkRdfTypedMatches` for
 `ResultKind::AuthenticatedMatches` on nonempty SELECT or CONSTRUCT.
 
 Resolve the adapter and its verification key or image ID from local policy.
@@ -224,6 +224,18 @@ unsigned integers and zoned timestamps to the two ASK comparison domains.
 See [the native profile](../zkrdf/SKILL.md) for accepted
 terms, positive patterns and limits.
 
+For typed FILTER constants such as
+`xsd:integer("18"^^xsd:unsignedByte)`, bind the `xsd:` prefix and use
+`sparq_zkrdf::Profile::TypedMatches.issue(&issuer, triples)?`.
+Authorize `Key::BbsTypedMatches(issuer.public_key())`, offer
+`ZkRdfTypedMatches.declaration()` and pass `&ZkRdfTypedMatches` at both
+ends. Check `ResultKind::AuthenticatedMatches`. The holder can also use
+`ZkRdfTypedMatches.available()` or `ZkRdfTypedMatches.separate_masks()`.
+Keep the verifier and offer fixed. This method accepts integer widening
+and whole-second zoned timestamp casts that preserve the instant.
+Its credentials, key entries and proofs are separate from `ZkRdfMatches`.
+Regenerate requests and presentations when changing the offer.
+
 By default the holder refuses rows missing an OPTIONAL witness or a
 provable comparison operand. To allow the holder to omit these rows,
 pass `&ZkRdfMatches.available()` to `prove`. Keep the original offer and
@@ -265,9 +277,10 @@ identifier can reject positive rows if their signed facts also produce an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
 Conversely, a newer verifier can reject an older `ordered-v1` proof
 even if its CONSTRUCT graph fits. With N = `max_result_size`, all
-groups share N(N − 1)/2 pair checks. Distinct tuples need no pair
-checks when each column uses a common credential or only fully visible
-facts. Exceeding the allowance returns `Capacity` at verification.
+groups share N(N − 1)/2 pair checks. Skip these checks if a subset of
+columns distinguishes all the tuples. Each such column must use one
+common credential or fully visible facts throughout the group.
+Exceeding the allowance returns `Capacity` at verification.
 A failed holder self-check can instead yield `ResultNotProvable`.
 Reissue interim `zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
 Strict selection checks proof support after the engine applies the original
@@ -280,6 +293,10 @@ Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
 refuses excess choices before the search. For a single issuer, ASK v3
 tries documents supporting a complete solution before truncating the
 search, retaining hash order within each class.
+For a large set of equivalent answers, the holder can try one extra
+combination. It estimates shared costs, revisits choices once in reverse
+order and checks the actual frame. Across mask orders each distinct
+witness bag gets one trial per provider assignment.
 The bounded search can miss a feasible assignment. It prefers the eligible
 wallet's answer, falling back to the first feasible answer in issuer IRI
 and signed document hash order. For that answer it prefers fewer views,

@@ -4,7 +4,7 @@
 use crate::filters::filters;
 use crate::query::Row;
 use crate::range::Bounds;
-use crate::{Error, Result};
+use crate::{Error, Profile, Result};
 use oxrdf::{Literal, Term, Variable};
 use spargebra::algebra::{Expression as Expr, Function, GraphPattern as Pattern};
 use spargebra::term::{GroundTerm, TermPattern};
@@ -37,6 +37,7 @@ pub(crate) struct Patterns {
     pub scopes: Vec<Scope>,
     pub choices: Vec<Variable>,
     variables: Vec<Variable>,
+    profile: Profile,
     keep_filters: bool,
     pub optional: bool,
 }
@@ -45,6 +46,7 @@ impl Patterns {
     pub fn prepare(
         pattern: Pattern,
         required: &[Variable],
+        profile: Profile,
         keep_filters: bool,
     ) -> Result<(Self, Pattern)> {
         let mut variables = Vec::new();
@@ -60,6 +62,7 @@ impl Patterns {
             scopes: vec![Scope::default()],
             choices: vec![],
             optional: false,
+            profile,
             keep_filters,
             variables,
         };
@@ -155,6 +158,7 @@ impl Patterns {
                             &mut self.scopes[scope],
                             expr,
                             &|v| binds(&left, v) || binds(&right, v),
+                            self.profile,
                             self.keep_filters,
                         )
                     })
@@ -179,6 +183,7 @@ impl Patterns {
                     &mut self.scopes[scope],
                     expr,
                     &|v| binds(&inner, v),
+                    self.profile,
                     self.keep_filters,
                 )?;
                 Pattern::Filter {
@@ -300,23 +305,24 @@ fn lower_filter(
     scope: &mut Scope,
     expr: Expr,
     bound: &impl Fn(&Variable) -> bool,
+    profile: Profile,
     keep_filters: bool,
 ) -> Result<Expr> {
     if let Expr::And(a, b) = expr {
         return Ok(Expr::And(
-            Box::new(lower_filter(scope, *a, bound, keep_filters)?),
-            Box::new(lower_filter(scope, *b, bound, keep_filters)?),
+            Box::new(lower_filter(scope, *a, bound, profile, keep_filters)?),
+            Box::new(lower_filter(scope, *b, bound, profile, keep_filters)?),
         ));
     }
     let mut local = BTreeMap::new();
-    filters(&expr, false, &mut local)?;
+    filters(&expr, profile, &mut local)?;
     // A later join must not supply a value missing at the FILTER.
     let mut vars = local.into_keys();
     let var = vars.next().ok_or(Error::UnsupportedComparison)?;
     if vars.next().is_some() || !bound(&var) {
         return Err(Error::UnsupportedQuery);
     }
-    filters(&expr, false, &mut scope.ranges)?;
+    filters(&expr, profile, &mut scope.ranges)?;
     if keep_filters {
         return Ok(expr);
     }

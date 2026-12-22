@@ -98,6 +98,11 @@ pub fn matches_iri() -> &'static str {
     "urn:sparq:vcq:method:zkrdf-matches:ordered-v1"
 }
 
+/// Authenticated matches with typed literal arguments to integer and timestamp casts.
+pub fn typed_matches_iri() -> &'static str {
+    "urn:sparq:vcq:method:zkrdf-matches:typed-v1"
+}
+
 /// The verifier selects the method and result semantics before requesting a proof.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub enum Profile {
@@ -106,9 +111,15 @@ pub enum Profile {
     /// A single positive witness, with fixed-width framing.
     AskV3,
     Matches,
+    /// Matches with value-preserving casts of typed comparison constants.
+    TypedMatches,
 }
 
 impl Profile {
+    fn is_matches(self) -> bool {
+        matches!(self, Self::Matches | Self::TypedMatches)
+    }
+
     fn is_v1(&self) -> bool {
         *self == Self::Ask
     }
@@ -119,6 +130,12 @@ impl Profile {
             Self::AskV3 => Declaration {
                 method: ask_v3_iri(),
                 cryptosuite: "zkrdf-bbs-sha256-v2",
+                ..declaration()
+            },
+            Self::TypedMatches => Declaration {
+                method: typed_matches_iri(),
+                cryptosuite: "zkrdf-matches-bbs-sha256-typed-v1",
+                result_kind: ResultKind::AuthenticatedMatches,
                 ..declaration()
             },
             Self::Matches => Declaration {
@@ -155,26 +172,32 @@ pub fn declaration() -> Declaration {
 }
 
 impl Declaration {
-    fn permits(&self, ask: bool) -> bool {
-        let expected = match (ask, self.method) {
-            (true, name) if name == ask_v3_iri() => Profile::AskV3,
-            (true, _) => Profile::Ask,
-            (false, _) => Profile::Matches,
+    fn profile(&self) -> Profile {
+        match self.method {
+            name if name == matches_iri() => Profile::Matches,
+            name if name == typed_matches_iri() => Profile::TypedMatches,
+            name if name == ask_v3_iri() => Profile::AskV3,
+            _ => Profile::Ask,
         }
-        .declaration();
+    }
+
+    fn permits(&self, ask: bool) -> bool {
+        let profile = self.profile();
+        let expected = profile.declaration();
         // Original ASK admission checked only the method and result kind.
         // Actual requests always use the declaration pinned by the profile.
-        self.method == expected.method
+        ask != profile.is_matches()
+            && self.method == expected.method
             && self.result_kind == expected.result_kind
             && (self.method == iri() || self.cryptosuite == expected.cryptosuite)
     }
 
     fn plan(&self, query: &str) -> Result<Plan> {
-        let ask = self.method != matches_iri();
+        let ask = !self.profile().is_matches();
         if !self.permits(ask) {
             return Err(Error::UnsupportedQuery);
         }
-        let plan = Plan::parse(query, self.method == iri())?;
+        let plan = Plan::parse(query, self.profile())?;
         if plan.is_ask() != ask {
             return Err(Error::UnsupportedQuery);
         }
@@ -188,7 +211,7 @@ impl Declaration {
 
     /// Positive evidence cannot attest to the absence of solutions.
     pub fn admit_answer(&self, result: &Answer) -> Result<()> {
-        if matches!(result, Answer::Ask(false)) && self.method != matches_iri() {
+        if matches!(result, Answer::Ask(false)) && !self.profile().is_matches() {
             return Err(Error::FalseAsk);
         }
         if !self.permits(matches!(result, Answer::Ask(_))) {
@@ -389,7 +412,7 @@ impl Presentation {
         {
             return Err(Error::InvalidProof);
         }
-        if request.profile != Profile::Matches
+        if !request.profile.is_matches()
             && presentation.ranges.iter().any(|(key, _)| key.scope != 0)
         {
             return Err(Error::InvalidProof);
@@ -465,6 +488,7 @@ fn challenge(
             Profile::Ask => b"SPARQ_ZKRDF_COMPOSITE_V1_",
             Profile::AskV3 => b"SPARQ_ZKRDF_COMPOSITE_V2_",
             Profile::Matches => b"SPARQ_ZKRDF_MATCHES_ORDERED_V1_",
+            Profile::TypedMatches => b"SPARQ_ZKRDF_MATCHES_TYPED_V1_",
         },
     ))
 }
@@ -628,7 +652,7 @@ pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Prese
 }
 
 /// Opt in to omitting rows lacking an OPTIONAL witness or a provable
-/// comparison operand. Only available for [`Profile::Matches`]. The
+/// comparison operand. Only available for the two matches profiles. The
 /// original query, its limits and the verifier are unchanged. Use [`prove`]
 /// to retain explicit refusals for these cases.
 pub fn prove_available_matches(
@@ -638,7 +662,7 @@ pub fn prove_available_matches(
     Selection::Available.prove_with_budget(request, credentials, |_| usize::MAX)
 }
 
-/// Keep independent hidden positions separate for [`Profile::Matches`].
+/// Keep independent hidden positions separate in either matches profile.
 /// As in [`prove_available_matches`], the holder may omit unprovable rows.
 /// In projection order, skip a row if a shared position would have to be
 /// hidden in one match and public in another. Use a separate placeholder
@@ -698,7 +722,7 @@ fn prove_with(
     holder: Holder<'_>,
 ) -> Result<Presentation> {
     let policy = holder.policy;
-    if policy != Selection::Strict && request.profile != Profile::Matches {
+    if policy != Selection::Strict && !request.profile.is_matches() {
         return Err(Error::UnsupportedQuery);
     }
     let plan = request.plan()?;
@@ -1130,11 +1154,16 @@ fn advance(indices: &mut [usize], sizes: &[usize], remaining: &mut usize) -> boo
 
 // A shuffled order can revisit a combination in reverse. Keep every
 // binding (including UNION markers) and the number of equal occurrences.
-fn witness_bag(rows: &[Row]) -> HashMap<BTreeMap<&Variable, &Term>, usize> {
-    let mut bag = HashMap::new();
+fn witness_bag(rows: &[Row], ids: &mut HashMap<BTreeMap<Variable, Term>, usize>) -> Vec<usize> {
+    let mut bag = Vec::with_capacity(rows.len());
     for row in rows {
-        *bag.entry(row.iter().collect()).or_default() += 1;
+        let next = ids.len();
+        bag.push(
+            *ids.entry(row.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .or_insert(next),
+        );
     }
+    bag.sort_unstable();
     bag
 }
 
@@ -1158,9 +1187,9 @@ fn try_cover<'a>(
         None
     };
     let compatible = alternate.as_ref().filter(|other| {
-        let first = other.first();
-        witness_bag(&first) != witness_bag(&choices.first())
-            && plan.answer(&first, None, request.max_result_size).as_ref() == Ok(expected)
+        plan.answer(&other.first(), None, request.max_result_size)
+            .as_ref()
+            == Ok(expected)
     });
     let check = |rows: &[Row]| {
         if plan.answer(rows, None, request.max_result_size).as_ref() != Ok(expected) {
@@ -1192,8 +1221,23 @@ fn try_cover<'a>(
     let mut tried = 0;
     let sets = std::iter::once(choices).chain(compatible);
     let mut truncated = false;
-    for (attempt, rows) in sets.flat_map(query::Witnesses::selections).enumerate() {
-        if attempt > 0 {
+    // Two mask orders can start with the same bag but disagree later.
+    // Charge a bag once and try every permitted provider assignment for it.
+    let mut ids = HashMap::new();
+    let mut visited = HashSet::new();
+    // Bound traversal as well as charged trials, even when an order
+    // repeats a bag. Each order gets to inspect the same prefix.
+    let per_order = *remaining + 1;
+    for (attempt, rows) in sets.flat_map(|set| set.selections().enumerate()) {
+        if attempt == per_order {
+            truncated = true;
+            break;
+        }
+        let bag = alternate.as_ref().map(|_| witness_bag(&rows, &mut ids));
+        if bag.as_ref().is_some_and(|key| visited.contains(key)) {
+            continue;
+        }
+        if tried > 0 {
             if *remaining == 0 {
                 truncated = true;
                 break;
@@ -1202,6 +1246,9 @@ fn try_cover<'a>(
         }
         if plan.answer(&rows, None, request.max_result_size).as_ref() != Ok(expected) {
             return Err(Error::ResultNotProvable);
+        }
+        if let Some(key) = bag {
+            visited.insert(key);
         }
         tried += 1;
         let assignments = providers(plan, &rows, credentials);
@@ -1253,14 +1300,7 @@ fn try_cover<'a>(
         // Credit only the observed combination, and only if it is new.
         plan.alternate_masks(facts(credentials), true)
             .and_then(|other| other.draw(plan, 0, query::draw_index))
-            .filter(|(rows, _)| {
-                let sampled = witness_bag(rows);
-                !std::iter::once(choices)
-                    .chain(compatible)
-                    .flat_map(query::Witnesses::selections)
-                    .take(tried)
-                    .any(|visited| witness_bag(&visited) == sampled)
-            })
+            .filter(|(rows, _)| !visited.contains(&witness_bag(rows, &mut ids)))
             .map(|(rows, _)| (rows, 1))
     } else {
         choices.draw(plan, tried, query::draw_index)
@@ -1565,7 +1605,7 @@ impl<'a> Feasible<'a> {
                 return Err(Error::UnsupportedComparison);
             };
             let (kind, x) = filters::number(lit).ok_or(Error::UnsupportedComparison)?;
-            let kind = if request.profile != Profile::Matches {
+            let kind = if !request.profile.is_matches() {
                 bounds.kind
             } else {
                 kind
@@ -1638,7 +1678,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
         Profile::Ask => serde_json::to_vec(p)
             .map_err(|_| Error::InvalidProof)?
             .len(),
-        Profile::AskV3 | Profile::Matches => encode_presentation(p)
+        Profile::AskV3 | Profile::Matches | Profile::TypedMatches => encode_presentation(p)
             .map_err(|_| Error::InvalidProof)?
             .len(),
     };

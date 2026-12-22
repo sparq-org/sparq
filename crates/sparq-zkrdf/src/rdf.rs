@@ -18,6 +18,7 @@ impl Profile {
             Self::Ask => RDF,
             Self::AskV3 => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V2_",
             Self::Matches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_ORDERED_V1_",
+            Self::TypedMatches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_TYPED_V1_",
         }
     }
 
@@ -26,6 +27,7 @@ impl Profile {
             Self::Ask => b"urn:sparq:vcq:zkrdf:ground-statements:v1",
             Self::AskV3 => b"urn:sparq:vcq:zkrdf:ground-statements:v3",
             Self::Matches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:ordered-v1",
+            Self::TypedMatches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:typed-v1",
         }
     }
 }
@@ -54,13 +56,13 @@ fn line([s, p, o]: &Fact) -> String {
 fn encode(profile: Profile, t: &Term) -> Result<Scalar> {
     match t {
         Term::Literal(l)
-            if profile != Profile::Matches
+            if !profile.is_matches()
                 && (l.datatype() == xsd::INTEGER || l.datatype() == xsd::DATE) =>
         {
             let (kind, x) = number(l).ok_or(Error::UnsupportedRdf)?;
             Ok(kind.encode(x))
         }
-        Term::Literal(l) if profile == Profile::Matches => Ok(match number(l) {
+        Term::Literal(l) if profile.is_matches() => Ok(match number(l) {
             Some((kind, x)) => kind.encode(x),
             None => message(profile.api(), t.to_string().as_bytes()),
         }),

@@ -15,7 +15,7 @@ Use the unpublished `crates/sparq-zkrdf` path dependency for positive answers ov
 a disclosed view. The verifier sees the issuer indices, statement positions,
 predicates, credential types, issuer IRIs, constants, repeated placeholders and
 tested bounds. Pin `Profile::Ask` or `Profile::AskV3` for a contained true ASK.
-Pin `Profile::Matches`
+Pin `Profile::Matches` or `Profile::TypedMatches`
 for authenticated SELECT or CONSTRUCT matches. The holder can omit other
 facts and credentials, so the overall answer can change as facts are added.
 
@@ -120,7 +120,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   changes in visibility and hidden responses on reused facts. It splits
   positive statement costs across groups still choosing witnesses.
   As each LIMIT slot fills, it reprices alternatives that use the same
-  statements or ranges. Each shared saving counts once.
+  statements or ranges. Each shared saving counts once. The holder
+  revisits choices once in reverse order to account for costs now
+  covered by later rows. Only a full view check can establish a fit.
   Ordinary and available holders can also split a range cost across
   rows with the same RDF term, variable and FILTER scope. Sharing a
   range reveals equality. Separate masks do not assume such reuse.
@@ -193,7 +195,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   This also allows the omissions above. In lexical projection order the
   holder keeps a row if each shared position can keep the visibility it
   would have in that row alone. It can reverse projection ties for the
-  same answer. If enumeration stops early, a shuffled order can add
+  same answer. Both orders can contribute distinct bags even when
+  their first bags agree. If the search stops early, a shuffle can add
   one new tied witness with weight one. Reordering a visited bag
   earns no extra vote. This can still omit provable
   rows. Each independent hidden binding gets its own placeholder,
@@ -209,8 +212,20 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   to ordered datatypes, integer constants can use `xsd:int`, `xsd:short`,
   `xsd:byte`, `xsd:unsignedShort`, `xsd:unsignedByte`, `xsd:nonNegativeInteger`
   and `xsd:positiveInteger` in range. String constants can be cast with
-  `xsd:integer`, `xsd:date` or `xsd:dateTime`. The
-  [profile](../../crates/sparq-zkrdf/README.md) lists the exact operators and limits.
+  `xsd:integer`, `xsd:date` or `xsd:dateTime`.
+- For a typed literal inside a FILTER constructor, issue with
+  `Profile::TypedMatches.issue(&issuer, triples)?`. Set the request profile
+  to `Profile::TypedMatches` and pin `typed_matches_iri()`. The declaration
+  uses `zkrdf-matches-bbs-sha256-typed-v1` and `AuthenticatedMatches`.
+  With the XML Schema namespace bound to `xsd:`, try
+  `FILTER (?age >= xsd:integer("18"^^xsd:unsignedByte))`.
+  `xsd:integer` accepts integer constants from the list above after
+  checking the source datatype. `xsd:dateTime` accepts a whole-second
+  zoned `xsd:dateTime` or `xsd:dateTimeStamp`. Both preserve the value.
+  Variables, nested calls, fractional inputs and cross-family casts
+  are refused. Send the original query at both ends. Use the same
+  selection functions and limits as for `Profile::Matches`.
+- The [profile](../../crates/sparq-zkrdf/README.md) lists operators and limits.
   Handle `AbsenceDependent`, `ResultNotProvable`, `FalseAsk`, `Aggregate`,
   `UnsupportedComparison` and `UnsupportedQuery` as refusals. Never turn one into
   a verified negative answer. Keep the specific error on the holder.
@@ -276,6 +291,11 @@ passes `&ZkRdfMatches.available()` or `&ZkRdfMatches.separate_masks()` to
 `urn:sparq:vcq:method:zkrdf-matches:ordered-v1` requires
 `zkrdf-matches-bbs-sha256-ordered-v1`. Reissue interim `zkrdf-matches:v1`
 credentials with `Profile::Matches.issue` and authorize `Key::BbsMatches`.
+For typed constructors use `Key::BbsTypedMatches` with
+`ZkRdfTypedMatches.declaration()` and `&ZkRdfTypedMatches` at both ends.
+This separately issued profile uses `urn:sparq:vcq:method:zkrdf-matches:typed-v1`.
+Its holder can also use `.available()` and `.separate_masks()`.
+
 Original ASK credentials retain their term encoding. The interim shared
 ordered encoding could change integer ranges and unsigned or timestamp
 messages. Reissue those ASK credentials with `issue` and `Key::Bbs`.
@@ -284,9 +304,10 @@ same ordered identifier may reject a view whose facts recombine into an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
 Conversely, a newer verifier can reject an older `ordered-v1` proof
 even if its CONSTRUCT graph fits. With N = `max_result_size`, all
-groups share N(N − 1)/2 pair checks. Distinct tuples need no pair
-checks when each column uses a common credential or only fully visible
-facts. Exceeding the allowance returns `Capacity` at verification.
+groups share N(N − 1)/2 pair checks. Skip these checks if a subset of
+columns distinguishes all the tuples. Each such column must use one
+common credential or fully visible facts throughout the group.
+Exceeding the allowance returns `Capacity` at verification.
 A failed holder self-check can instead yield `ResultNotProvable`.
 For ASK v3 and matches the adapter reserves envelope space and reports
 wallet-dependent failures as `Rejection::ZkRdf(Error::ResultNotProvable)`.

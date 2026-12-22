@@ -27,6 +27,8 @@ pub enum Key {
     BbsAskV3(sparq_zkrdf::bbs::PublicKey),
     /// Ordered term slots for the authenticated matches suite only.
     BbsMatches(sparq_zkrdf::bbs::PublicKey),
+    /// Dedicated authority for matches with typed comparison constants.
+    BbsTypedMatches(sparq_zkrdf::bbs::PublicKey),
 }
 
 impl Key {
@@ -43,6 +45,9 @@ impl Key {
             Self::Bbs(_) => sparq_zkrdf::declaration().cryptosuite,
             Self::BbsAskV3(_) => sparq_zkrdf::Profile::AskV3.declaration().cryptosuite,
             Self::BbsMatches(_) => sparq_zkrdf::Profile::Matches.declaration().cryptosuite,
+            Self::BbsTypedMatches(_) => {
+                sparq_zkrdf::Profile::TypedMatches.declaration().cryptosuite
+            }
         }
     }
 
@@ -54,9 +59,11 @@ impl Key {
                 sparq_vc::ecdsa::compressed_p256_key(pk).map_err(|_| Rejection::Issuer)?;
                 ([0x80, 0x24], pk)
             }
-            Self::Bbs(pk) | Self::BbsAskV3(pk) | Self::BbsMatches(pk) | Self::Bbs2023(pk) => {
-                ([0xeb, 1], &pk.to_bytes())
-            } // bls12_381-g2-pub
+            Self::Bbs(pk)
+            | Self::BbsAskV3(pk)
+            | Self::BbsMatches(pk)
+            | Self::BbsTypedMatches(pk)
+            | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
             Self::Schnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);
             }

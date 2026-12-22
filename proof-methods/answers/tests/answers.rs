@@ -2442,6 +2442,87 @@ fn zk_unavailable_issuer_cannot_change_a_fixed_offer() {
 }
 
 #[test]
+fn typed_matches_pin_the_suite_and_check_casts_at_both_endpoints() {
+    let (mut wallet, mut keys) = bank_with_matches();
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    let typed = sparq_zkrdf::Profile::TypedMatches;
+    wallet.zkrdf.push(typed.issue(&key, DOCUMENT).unwrap());
+    keys.push(IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:typed".into(),
+        key: Key::BbsTypedMatches(key.public_key()),
+    });
+    assert_eq!(
+        ZkRdfTypedMatches.declaration().iri,
+        "urn:sparq:vcq:method:zkrdf-matches:typed-v1"
+    );
+    assert_eq!(
+        ZkRdfTypedMatches.declaration().suite,
+        "zkrdf-matches-bbs-sha256-typed-v1"
+    );
+    let methods: [&dyn ProofMethod; 2] = [&ZkRdfMatches, &ZkRdfTypedMatches];
+    let query = SELECT.replace("1300", "<http://www.w3.org/2001/XMLSchema#integer>(1300)");
+    let req = request(&query, &keys, &methods);
+    assert_eq!(
+        prove(&ZkRdfMatches, &req, &wallet, &options()),
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::UnsupportedComparison))
+    );
+    let mut missing = req.clone();
+    missing.keys.pop();
+    assert_eq!(
+        prove(&ZkRdfTypedMatches, &missing, &wallet, &options()),
+        Err(Rejection::Issuer)
+    );
+    let available = ZkRdfTypedMatches.available();
+    let separate = ZkRdfTypedMatches.separate_masks();
+    let holders: [&dyn ProofMethod; 3] = [&ZkRdfTypedMatches, &available, &separate];
+    let mut sizes = Vec::new();
+    for holder in holders {
+        let p = prove(holder, &req, &wallet, &options()).unwrap();
+        let store = Store::default();
+        let v = verifier(&store);
+        sizes.push(p.encode().len());
+        let mut bad = p.clone();
+        bad.commitment = [0; 32];
+        let zero = bad.encode().len();
+        bad.commitment = [255; 32];
+        assert_eq!(bad.encode().len(), zero);
+        let mut bad = p.clone();
+        edit_proof(&mut bad, |proof| proof["ranges"] = serde_json::json!([]));
+        assert_eq!(
+            verify(&ZkRdfTypedMatches, &req, &bad.encode(), &v),
+            Err(Rejection::InvalidProof)
+        );
+        let mut bad = p.clone();
+        let Answer::Select { rows, .. } = &mut bad.result else {
+            unreachable!()
+        };
+        rows[0][0] = Some("<urn:wrong>".into());
+        assert_eq!(
+            verify(&ZkRdfTypedMatches, &req, &bad.encode(), &v),
+            Err(Rejection::ResultMismatch)
+        );
+        assert_eq!(p.result_kind, ResultKind::AuthenticatedMatches);
+        assert_eq!(
+            verify(&ZkRdfTypedMatches, &req, &p.encode(), &v),
+            Ok(p.clone())
+        );
+        assert_eq!(
+            verify(&ZkRdfTypedMatches, &req, &p.encode(), &v),
+            Err(Rejection::Replay)
+        );
+    }
+    assert!(sizes.windows(2).all(|p| p[0] == p[1]));
+    let common = request(SELECT, &keys, &methods);
+    for (method, other) in [(methods[0], methods[1]), (methods[1], methods[0])] {
+        let mut p = prove(method, &common, &wallet, &options()).unwrap();
+        p.method = other.declaration().iri.into();
+        p.suite = other.declaration().suite.into();
+        assert!(verify(other, &common, &p.encode(), &verifier(&Store::default())).is_err());
+    }
+}
+
+#[test]
 fn zk_ask_versions_pin_their_credentials_keys_and_envelopes() {
     let (wallet, keys) = bank_with_matches();
     let query = "ASK { ?s <https://bank.example/vocab#amount> ?v }";

@@ -49,6 +49,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
 | `zkrdf:v3` | `ZkRdfAskV3` | `zkrdf-bbs-sha256-v2` | Disclosed, single-witness ASK |
+| `zkrdf-matches:typed-v1` | `ZkRdfTypedMatches` | `zkrdf-matches-bbs-sha256-typed-v1` | Disclosed, matches with typed casts |
 | `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Disclosed, individually authenticated matches |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
 | `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
@@ -108,7 +109,7 @@ the result kind to each offer. Regenerate earlier requests and presentations.
 Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
 disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
 dataset except that every ECDSA SD adapter, selective disclosure, `ZkRdf` and `ZkRdfAskV3`
-return `ResultKind::Contained`. The `ZkRdfMatches` extension returns
+return `ResultKind::Contained`. Both zkRDF matches methods return
 `ResultKind::AuthenticatedMatches`, encoded as `authenticatedMatches`.
 
 To enable receipts, build the local helper with the
@@ -247,6 +248,18 @@ projection order, including all named bindings for CONSTRUCT. A different
 unordered slice can also be valid.
 The commitment covers the view and fresh placeholders. `Options::salt` has no effect.
 
+For typed FILTER constants such as
+`xsd:integer("18"^^xsd:unsignedByte)`, bind the `xsd:` prefix and use
+`sparq_zkrdf::Profile::TypedMatches.issue(&issuer, triples)?`.
+Authorize `Key::BbsTypedMatches(issuer.public_key())`, offer
+`ZkRdfTypedMatches.declaration()` and pass `&ZkRdfTypedMatches` at both
+ends. Check `ResultKind::AuthenticatedMatches`. The holder can also use
+`ZkRdfTypedMatches.available()` or `ZkRdfTypedMatches.separate_masks()`.
+Keep the verifier and offer fixed. This method accepts integer widening
+and whole-second zoned timestamp casts that preserve the instant.
+Its credentials, key entries and proofs are separate from `ZkRdfMatches`.
+Regenerate requests and presentations when changing the offer.
+
 By default the holder refuses rows missing an OPTIONAL witness or a
 provable comparison operand. To allow the holder to omit these rows,
 pass `&ZkRdfMatches.available()` to `prove`. Keep the original offer and
@@ -288,9 +301,10 @@ identifier can reject positive rows if their signed facts also produce an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
 Conversely, a newer verifier can reject an older `ordered-v1` proof
 even if its CONSTRUCT graph fits. With N = `max_result_size`, all
-groups share N(N − 1)/2 pair checks. Distinct tuples need no pair
-checks when each column uses a common credential or only fully visible
-facts. Exceeding the allowance returns `Capacity` at verification.
+groups share N(N − 1)/2 pair checks. Skip these checks if a subset of
+columns distinguishes all the tuples. Each such column must use one
+common credential or fully visible facts throughout the group.
+Exceeding the allowance returns `Capacity` at verification.
 A failed holder self-check can instead yield `ResultNotProvable`.
 Reissue interim `zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
 Strict selection checks proof support after the engine applies the original
@@ -303,6 +317,10 @@ Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
 refuses excess choices before the search. For a single issuer, ASK v3
 tries documents supporting a complete solution before truncating the
 search, retaining hash order within each class.
+For a large set of equivalent answers, the holder can try one extra
+combination. It estimates shared costs, revisits choices once in reverse
+order and checks the actual frame. Across mask orders each distinct
+witness bag gets one trial per provider assignment.
 The bounded search can miss a feasible assignment. It prefers the eligible
 wallet's answer, falling back to the first feasible answer in issuer IRI
 and signed document hash order. For that answer it prefers fewer views,
