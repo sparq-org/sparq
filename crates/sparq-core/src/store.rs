@@ -840,9 +840,9 @@ fn radix_pass(
     std::mem::swap(rows, scratch);
 }
 
-/// Skip the subject sort if one subject looks large enough to span two
-/// of the intervals in `balanced_runs`. Vary the offset within each window
-/// so a fixed stride doesn't keep hitting the same field in repeated records.
+/// Skip the subject sort if one subject appears to fill at least a quarter
+/// of a chunk. Vary the offset within each window so a fixed stride
+/// doesn't keep hitting the same field in repeated records.
 #[cfg(feature = "parallel")]
 fn sampled_subject_skew(rows: &[[Id; 3]], chunk_len: usize) -> bool {
     const SAMPLES_PER_CHUNK: usize = 128;
@@ -863,9 +863,8 @@ fn sampled_subject_skew(rows: &[[Id; 3]], chunk_len: usize) -> bool {
 /// A long run cannot be split between workers. Probe the sorted leading
 /// column at regular intervals to bound the extra work at each cut.
 #[cfg(feature = "parallel")]
-fn balanced_runs(rows: &[[Id; 3]], chunk_len: usize) -> bool {
+fn balanced_runs(rows: &[[Id; 3]], step: usize) -> bool {
     // A run spanning two probe intervals must contain two probes.
-    let step = chunk_len.div_ceil(8);
     (step..rows.len())
         .step_by(step)
         .all(|i| rows[i - step][0] != rows[i][0])
@@ -919,7 +918,10 @@ fn sort_subject_groups<'a>(
         return None;
     }
     parallel_radix_sort(rows, scratch, &keys[..1], len);
-    if !balanced_runs(rows, len) {
+    // Use the smallest radix chunk's probe interval even on large inputs.
+    // This bounds each comparison sort to fewer than two intervals.
+    const SUBJECT_PROBE_STEP: usize = 4096;
+    if !balanced_runs(rows, SUBJECT_PROBE_STEP) {
         return None;
     }
     let ends = run_ends(rows, len);
@@ -1188,7 +1190,7 @@ impl TripleStore {
                 let mut rows = vec![[0; 3]; n];
                 if let (true, Perm::Ops, RadixKey::Ranks(ranks)) = (paired, dst, &keys[1]) {
                     let osp = perms[Perm::Osp as usize].as_slice();
-                    if balanced_runs(osp, len) {
+                    if balanced_runs(osp, len.div_ceil(8)) {
                         predicate_second(osp, &mut rows, len, ranks);
                         perms[dst as usize] = PermData::Owned(rows);
                         continue;
@@ -2253,6 +2255,10 @@ mod tests {
             (2501, 2053, 256, None, 4),
             (400_009, 2, 37, None, 5),
             (2501, 2053, 257, None, 6),
+            // Balanced high-degree subjects need radix sorting. Equally
+            // large object groups only need a linear predicate partition.
+            (40, 400_009, 17, None, 7),
+            (400_009, 40, 17, None, 4),
             // Obvious subject skew skips the preliminary sort, including
             // a catalog membership interleaved with per-item metadata.
             (400_009, 400_009, 37, Some(4), 6),
@@ -2292,6 +2298,7 @@ mod tests {
                 );
                 store
             });
+            assert_eq!(store.pred_stats, reference.pred_stats);
             for &perm in BUILT {
                 let PermData::Owned(rows) = &store.perms[perm as usize] else {
                     panic!("missing {perm:?}");
