@@ -568,6 +568,14 @@ pub(super) fn join_layout(left: &Bindings, right: &Bindings) -> (Vec<Variable>, 
     (out_vars, shared, right_only)
 }
 
+/// A posting descriptor costs about as much as an inline row. Only pay
+/// for it when enough build rows share each key and we can submit the
+/// separate Rayon passes for collecting matches and filling rows.
+#[cfg(feature = "parallel")]
+fn prefer_indexed_probe(build_len: usize, distinct: usize) -> bool {
+    distinct != 0 && distinct <= build_len / 4 && extra_rayon_pass_allowed()
+}
+
 /// Assign matches their final positions before materialising the rows.
 /// This avoids repeatedly moving worker output up a tree of vector appends.
 #[cfg(feature = "parallel")]
@@ -579,15 +587,8 @@ fn try_indexed_probe(
 ) -> Option<Vec<Row>> {
     use rayon::prelude::*;
 
-    // Collecting matches and filling rows require separate Rayon submissions.
-    // Keep the single-submission probe for every active budget.
-    if !extra_rayon_pass_allowed() {
-        return None;
-    }
-    // A posting descriptor costs about as much as an inline row. Only
-    // allocate it when enough build rows share each key to pay for it.
-    let distinct = tables.iter().map(|t| t.len()).sum::<usize>();
-    if distinct == 0 || build.len() / 4 < distinct {
+    let distinct = tables.iter().map(|t| t.len()).sum();
+    if !prefer_indexed_probe(build.len(), distinct) {
         return None;
     }
     #[cfg(test)]
@@ -1144,11 +1145,16 @@ fn try_direct_join(
     let (next, heads) = index.split_at_mut(n);
     // Prepend in reverse so even non-adjacent duplicates are visited
     // in build order. Every valid row offset is below the sentinel.
-    let mut unique = true;
+    let mut distinct = 0;
     for (i, row) in build.rows.iter().enumerate().rev() {
         let head = &mut heads[(row[bk] - lo) as usize];
         next[i] = std::mem::replace(head, i as u32);
-        unique &= next[i] == u32::MAX;
+        distinct += usize::from(next[i] == u32::MAX);
+    }
+    // Let the hash join fill final slots instead of repeatedly appending
+    // worker-local vectors when many build rows share a key.
+    if prefer_indexed_probe(n, distinct) {
+        return None;
     }
 
     #[cfg(test)]
@@ -1166,7 +1172,7 @@ fn try_direct_join(
     };
     // With a unique build key each probe slot suffices for its output.
     // Mark misses with an empty row (matches always include the key).
-    let rows = if unique {
+    let rows = if distinct == n {
         let mut rows = std::mem::take(&mut probe.rows);
         let all_matched = rows
             .par_iter_mut()
@@ -1464,6 +1470,45 @@ mod indexed_probe_tests {
             vec![Variable::new("k").unwrap()],
             vec![Row::from_slice(&[1]); n],
         )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn direct_join_yields_to_eligible_indexed_probe() {
+        let free = QueryBudget::unlimited();
+        let cancellable = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        // Gaps make the key span wider than the distinct count. Cycle the
+        // payloads across keys so build order within each posting matters.
+        let side = |name: &str, keys: Id| {
+            Bindings::unsorted(
+                vec![Variable::new(name).unwrap(), Variable::new("k").unwrap()],
+                (1..=65_536)
+                    .map(|i| Row::from_slice(&[i, 2 * (i % keys) + 1]))
+                    .collect(),
+            )
+        };
+        for (keys, workers, limits, indexed) in [
+            (2_048, 4, &free, true),
+            (16_384, 2, &free, true),
+            (16_385, 2, &free, false),
+            (16_384, 1, &free, false),
+            (16_384, 2, &cancellable, false),
+        ] {
+            let build = side("a", keys);
+            let probe = side("b", 16_384);
+            let expected = hash_join_with_parallelism(&build, &probe, false);
+            pool(workers).install(|| {
+                budget::with_budget(limits, || {
+                    INDEXED_PROBES.set(0);
+                    wcoj_tests::DIRECT_SLOTS.set(0);
+                    let actual = join_bindings(build, probe);
+                    assert_eq!(INDEXED_PROBES.get(), usize::from(indexed));
+                    assert_eq!(wcoj_tests::DIRECT_SLOTS.get() == 0, indexed);
+                    assert_eq!(actual.vars, expected.vars);
+                    assert_eq!(actual.rows, expected.rows);
+                });
+            });
+        }
     }
 
     #[test]
