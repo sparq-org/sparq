@@ -1322,7 +1322,11 @@ SPARQL Update `USING` identity behavior.
   the actual driver must stay below the cost of scanning that leaf or
   the smallest parallel scan, whichever is larger. The original `Cout` tree
   takes over if this limit is reached or the seed and intermediate results
-  exceed their shared row allowance. A deadline or cancellation still stops the query.
+  exceed their shared row allowance. The executor counts matching pairs
+  before filtering. It can check a new key against the next leaf's ordered
+  range before copying a row, then join all matches to preserve duplicates.
+  It can reuse columns once neither the projection nor any pending leaf
+  needs them. A deadline or cancellation still stops the query.
   When the largest range is a leaf at the projected root and all other
   leaves are small, the executor can skip it for an empty sibling.
   If the sibling produces fewer rows than every input and probes save a
@@ -1332,8 +1336,7 @@ SPARQL Update `USING` identity behavior.
   An interruptible join tries to merge compatible ordered ranges directly,
   skipping gaps in the keys. On compressed indexes it does so only when
   both leaves need scans.
-  Other connected inputs use a merge or hash join. Each subtree evaluates
-  its own leaves, with no lookups into pending subtrees.
+  Other connected inputs use a merge or hash join.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
   checks the budget before choosing a fallback and before projection.

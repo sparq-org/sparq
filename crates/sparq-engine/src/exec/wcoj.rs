@@ -900,12 +900,22 @@ pub(super) fn bind_join_from(
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
-    bind_join_bounded::<false>(source, result, id_pat, pos_vars, (rk, pp), filt, usize::MAX)
-        .map(|result| result.expect("unbounded join cannot decline"))
+    let mut remaining = usize::MAX;
+    bind_join_bounded::<false>(
+        source,
+        result,
+        id_pat,
+        pos_vars,
+        (rk, pp),
+        filt,
+        (&mut remaining, |_| true, |_| true),
+    )
+    .map(|result| result.expect("unbounded join cannot decline"))
 }
 
 /// A speculative plan may discard the whole join before a skewed key
-/// expands. This is separate from the caller's sticky budget failures.
+/// expands. The trial allowance counts the raw product even when the
+/// next join rejects a key. It is separate from sticky budget failures.
 pub(super) fn bind_join_bounded<const TRIAL: bool>(
     (graph, store): (&Graph, &sparq_core::store::TripleStore),
     mut result: Bindings,
@@ -913,31 +923,52 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     pos_vars: &[Option<Variable>; 3],
     (rk, pp): (usize, usize),
     filt: Option<(usize, ScanCmp)>,
-    limit: usize,
+    (remaining, mut keep, needed): (
+        &mut usize,
+        impl FnMut(&[Id; 3]) -> bool,
+        impl Fn(&Variable) -> bool,
+    ),
 ) -> Result<Option<Bindings>, String> {
-    // The pattern's NEW variable columns (every variable position except the join one;
-    // the only shared variable is the join variable, so the rest are new).
-    let new_positions: SmallVec<[usize; 2]> = (0..3)
-        .filter(|&p| p != pp && pos_vars[p].is_some())
-        .collect();
-    let mut out_vars = result.vars;
-    for &p in &new_positions {
-        out_vars.push(pos_vars[p].clone().unwrap());
-    }
-
     // Stale metadata must never split a key across runs. The input is owned,
     // so sorting it in place needs neither per-key postings nor a row index.
     let presorted = result
         .sorted_by
         .as_ref()
-        .is_some_and(|sv| out_vars.get(rk) == Some(sv))
+        .is_some_and(|sv| result.vars.get(rk) == Some(sv))
         && result.rows.is_sorted_by_key(|row| row[rk]);
     if !presorted {
         sort_bind_rows(&mut result.rows, rk);
     }
 
+    // The pattern's NEW variable columns (every variable position except the join one;
+    // the only shared variable is the join variable, so the rest are new).
+    let mut new_positions: SmallVec<[usize; 2]> = (0..3)
+        .filter(|&p| p != pp && pos_vars[p].is_some())
+        .collect();
+    let mut out_vars = result.vars;
+
+    // A fixed-predicate probe adds at most one column. At the inline
+    // boundary, omit a dead payload or replace a column after its last
+    // use. The driver (including its key) stays intact during lookup.
+    let mut reuse = None;
+    if TRIAL && out_vars.len() == Row::new().inline_size() && new_positions.len() == 1 {
+        if needed(pos_vars[new_positions[0]].as_ref().unwrap()) {
+            reuse = out_vars.iter().position(|v| !needed(v));
+        } else {
+            new_positions.clear();
+        }
+    }
+    for &p in &new_positions {
+        let var = pos_vars[p].clone().unwrap();
+        if let Some(slot) = reuse {
+            out_vars[slot] = var;
+        } else {
+            out_vars.push(var);
+        }
+    }
+
     let mut batch: Option<sparq_core::store::Scan<'_>> = None;
-    let col = id_pat.iter().flatten().count();
+    let mut col = id_pat.iter().flatten().count();
     let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
     // The join key occupies one triple slot. Reuse the other two slots
@@ -947,20 +978,52 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
+    // An ordered trial can visit many small runs. Carry the expansion
+    // counter across keys, retaining per-run checks for point scans and
+    // joins with working-set limits or a residual filter.
+    const POLL_INTERVAL: usize = 1024;
+    let share_polls = TRIAL && filt.is_none() && !budget::working_set_limited();
+    let mut until_poll = 0;
     for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
         let run_start = out_rows.len();
-        if budget::exhausted(run_start) {
-            break;
+        if !share_polls || batch.is_none() || until_poll == 0 {
+            if budget::exhausted(run_start) {
+                break;
+            }
+            until_poll = POLL_INTERVAL;
         }
+        // Bound the product without multiplying the two lengths. A trial
+        // need not walk the rest of a skewed key to know it cannot fit.
+        let max_matches = if TRIAL {
+            *remaining / run.len()
+        } else {
+            usize::MAX
+        };
         let val = run[0][rk];
         let scan = if let Some(source) = &batch {
             cursor += bind_seek(&source.rows[cursor..], col, val);
             let start = cursor;
-            while cursor < source.rows.len() && source.rows[cursor][col] == val {
-                cursor += 1;
+            let same = |row: &[Id; 3]| {
+                #[cfg(test)]
+                bind_join_run_grouping::BATCH_COMPARISONS.with(|n| n.set(n.get() + 1));
+                row[col] == val
+            };
+            if TRIAL {
+                // Find the far boundary without walking a potentially
+                // oversized key. A miss leaves the cursor at the next key.
+                let rest = &source.rows[start..];
+                if rest.first().is_some_and(same) {
+                    let len = equal_run_len(rest, same);
+                    if len > max_matches {
+                        return Ok(None);
+                    }
+                    cursor += len;
+                }
+            } else {
+                while cursor < source.rows.len() && same(&source.rows[cursor]) {
+                    cursor += 1;
+                }
             }
-            #[cfg(test)]
-            bind_join_run_grouping::BATCH_ROWS.with(|n| n.set(n.get() + (cursor - start)));
             sparq_core::store::Scan {
                 rows: std::borrow::Cow::Borrowed(&source.rows[start..cursor]),
                 perm: source.perm,
@@ -971,41 +1034,78 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             let probe = store.scan(&bound);
             #[cfg(test)]
             bind_join_run_grouping::observe_scan(probe.perm);
-            // All keys have the same bound positions, so the first probe
-            // determines the exact permutation for every subsequent probe.
-            // Removing the key leaves a valid prefix in that permutation
-            // only if the key followed all constants. Otherwise scan_perm
-            // declines and we keep making individual bound probes.
-            // Trials need each bound range's length before walking its rows.
-            if !TRIAL
-                && i == 0
+            if TRIAL && probe.rows.len() > max_matches {
+                return Ok(None);
+            }
+            // Widen the first probe only if the constants still form a
+            // prefix and the key is the next column.
+            if i == 0
                 && run.len() < result.rows.len()
                 && !store.has_overlay()
                 && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
             {
-                batch = store.scan_perm(id_pat, probe.perm);
+                // A bound subject picks SPO. Fixing the predicate lets us
+                // seek subjects within one range without reordering objects.
+                // A pushed predicate equality fixes the same prefix but the
+                // predicate still belongs in the output and the filter.
+                let prefix = match (pp, *id_pat, filt) {
+                    (0, [None, Some(_), _], _) if TRIAL => Some(*id_pat),
+                    #[cfg(feature = "algebra-rewrite")]
+                    (0, [None, None, None], Some((1, ScanCmp::Predicate(p)))) => {
+                        Some([None, Some(p), None])
+                    }
+                    _ => None,
+                };
+                if let Some(pattern) = prefix.filter(|_| !store.is_compressed()) {
+                    let source = store.scan_sorted(&pattern, pp);
+                    let key = pattern.iter().flatten().count();
+                    // A compact index may fall back to object order.
+                    if source.perm.order()[key] == pp {
+                        col = key;
+                        batch = Some(source);
+                    }
+                }
+                if batch.is_none() {
+                    batch = store.scan_perm(id_pat, probe.perm);
+                }
                 #[cfg(test)]
                 if let Some(source) = &batch {
                     bind_join_run_grouping::observe_scan(source.perm);
                 }
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                if let Some(rows) =
-                    project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
-                {
-                    out_rows = rows;
-                    break;
+                if !TRIAL {
+                    if let Some(rows) =
+                        project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
+                    {
+                        out_rows = rows;
+                        break;
+                    }
                 }
             }
             probe
         };
-        // Check the entire product without multiplying the two lengths.
-        if TRIAL && scan.rows.len() > (limit - run_start) / run.len() {
-            return Ok(None);
+        // Charge the complete run before filtering. A selective next
+        // leaf must not hide an oversized intermediate from the trial.
+        if TRIAL {
+            *remaining -= scan.rows.len() * run.len();
+            // A miss has no rejected or emitted row to advance the counter.
+            if scan.rows.is_empty() {
+                until_poll -= 1;
+                continue;
+            }
         }
         // Bound both dimensions of the product, even for a single key.
-        let mut until_poll = 1024;
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
+            if TRIAL && !keep(&pspo) {
+                // Rejected keys do not reach the expansion loop below.
+                until_poll -= 1;
+                if until_poll == 0 {
+                    budget::check(run_start)?;
+                    until_poll = POLL_INTERVAL;
+                }
+                continue;
+            }
             if let Some((fpos, cmp)) = filt {
                 if !cmp.test_id(graph, pspo[fpos]) {
                     continue;
@@ -1021,7 +1121,15 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             let mut rest = run;
             while !rest.is_empty() {
                 let (chunk, tail) = rest.split_at(rest.len().min(until_poll));
-                sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                if let Some(slot) = reuse {
+                    out_rows.extend(chunk.iter().map(|row| {
+                        let mut out = row.clone();
+                        out[slot] = new_vals[0];
+                        out
+                    }));
+                } else {
+                    sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                }
                 until_poll -= chunk.len();
                 if until_poll == 0 {
                     // A completed run's row or byte failure takes priority
@@ -1029,7 +1137,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                     if sjoin::Budget::poll_within_group(&EngineBudget) {
                         budget::check(run_start)?;
                     }
-                    until_poll = 1024;
+                    until_poll = POLL_INTERVAL;
                 }
                 rest = tail;
             }
