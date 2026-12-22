@@ -14,6 +14,7 @@ struct CancelAt {
 std::thread_local! {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) static PROJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BATCH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
@@ -394,6 +395,43 @@ fn last_run_is_budgeted_at_join_width_before_residual_filter() {
         assert!(id(&g, "http://ex/a") < id(&g, "http://ex/b"));
         check_join_budget(&g, query, 33, 3, 10, 2);
     }
+}
+
+#[test]
+fn trial_rejects_an_oversized_second_object_without_walking_its_range() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a :tag :cold, :hot . :b :tag :hot . :c :tag :hot .",
+        "turtle",
+    )
+    .unwrap();
+    let [cold, hot] = ["urn:cold", "urn:hot"].map(|iri| id(&g, iri));
+    assert!(cold < hot);
+    let key = Variable::new("tag").unwrap();
+    let item = Variable::new("item").unwrap();
+    let pat = [None, Some(id(&g, "urn:tag")), None];
+    let vars = [Some(item), None, Some(key.clone())];
+    let driver = || {
+        let rows = [cold, hot].map(|k| Row::from_slice(&[k]));
+        Bindings::unsorted(vec![key.clone()], rows.into())
+    };
+    let trial = |limit| {
+        bind_join_bounded::<true>((&g, g.store()), driver(), &pat, &vars, (0, 2), None, limit)
+            .unwrap()
+    };
+
+    // The second key fits alone, but the first key has consumed one row.
+    BATCH_ROWS.take();
+    take_observed();
+    assert!(trial(3).is_none());
+    assert_eq!(take_observed().1, 2);
+    assert_eq!(BATCH_ROWS.take(), 0);
+
+    let exact = trial(4).unwrap();
+    assert_eq!(BATCH_ROWS.take(), 0);
+    let full = bind_join(&g, driver(), &pat, &vars, 0, 2, None).unwrap();
+    assert_eq!(BATCH_ROWS.take(), 3);
+    assert_eq!(exact.vars, full.vars);
+    assert_eq!(exact.rows, full.rows);
 }
 
 #[test]

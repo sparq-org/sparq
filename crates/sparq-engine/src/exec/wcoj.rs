@@ -958,6 +958,8 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             while cursor < source.rows.len() && source.rows[cursor][col] == val {
                 cursor += 1;
             }
+            #[cfg(test)]
+            bind_join_run_grouping::BATCH_ROWS.with(|n| n.set(n.get() + (cursor - start)));
             sparq_core::store::Scan {
                 rows: std::borrow::Cow::Borrowed(&source.rows[start..cursor]),
                 perm: source.perm,
@@ -973,7 +975,9 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             // Removing the key leaves a valid prefix in that permutation
             // only if the key followed all constants. Otherwise scan_perm
             // declines and we keep making individual bound probes.
-            if i == 0
+            // Trials need each bound range's length before walking its rows.
+            if !TRIAL
+                && i == 0
                 && run.len() < result.rows.len()
                 && !store.has_overlay()
                 && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
@@ -984,13 +988,11 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                     bind_join_run_grouping::observe_scan(source.perm);
                 }
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                if !TRIAL {
-                    if let Some(rows) =
-                        project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
-                    {
-                        out_rows = rows;
-                        break;
-                    }
+                if let Some(rows) =
+                    project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
+                {
+                    out_rows = rows;
+                    break;
                 }
             }
             probe
