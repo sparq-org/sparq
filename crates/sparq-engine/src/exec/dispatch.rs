@@ -175,6 +175,10 @@ pub(super) fn try_topk_orderby(
             if let Some(b) = try_topk_orderby_indexed(graph, local, ord_inner, expression, row_budget)? {
                 return Ok(Some(b));
             }
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            if let Some(b) = try_string_scan(graph, local, ord_inner, expression, row_budget)? {
+                return Ok(Some(b));
+            }
             let mut b = eval_modified(graph, local, ord_inner)?;
             // Use the top-k path only when the budget is strictly less than n;
             // otherwise the heap adds overhead with no benefit.
