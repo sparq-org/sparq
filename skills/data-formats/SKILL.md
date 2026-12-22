@@ -77,8 +77,12 @@ bytes or change the existing trusted-storage assumption.
 
 On native targets, `Graph::scan_string_objects(predicate_id, &mut state, skip, visit)`
 walks a raw predicate range in predicate, subject, object (PSO) order.
-The first complete scan records a pair of fixed-width byte prefixes per block
-in memory. A later scan can use these bounds across different operations.
+One scan per store at a time can build bounds. It records a pair of fixed-width
+byte prefixes per block in memory only after a complete scan. Concurrent scans
+without published bounds read every block without waiting for the builder.
+An interrupted build can be retried. Later scans can reuse the bounds across
+operations. `heap_bytes()` estimates the retained slices, their reference
+counts and the map capacity.
 `skip(&state, bounds)` runs before each block and can return an error to stop.
 With `None`, the block must be read. With `Some(b)`, return `Ok(true)` to
 skip the block. `sparq_core::store::StringBounds::compare` returns the order

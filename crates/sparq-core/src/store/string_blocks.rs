@@ -1,9 +1,8 @@
 //! Lazy zone maps for the object column of a raw predicate range.
-use super::{Id, Perm};
+use super::{FxHashMap, Id, Perm};
 use crate::Graph;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 const BLOCK: usize = 64;
 
@@ -42,16 +41,22 @@ impl StringBounds {
 // The immutable PSO base owns these summaries. A fork starts empty and
 // overlays bypass them. Rebuilding the base drops its summaries.
 #[derive(Default)]
-pub(super) struct StringBlocks(Mutex<BTreeMap<Id, Arc<[StringBounds]>>>);
+pub(super) struct StringBlocks {
+    bounds: Mutex<FxHashMap<Id, Arc<[StringBounds]>>>,
+    builder: Mutex<()>,
+}
 
 impl StringBlocks {
     pub(super) fn heap_bytes(&self) -> usize {
-        self.0
-            .lock()
-            .unwrap()
-            .values()
-            .map(|v| std::mem::size_of_val(&**v))
-            .sum()
+        let bounds = self.bounds.lock().unwrap();
+        // Match the store's predicate stats estimate, including spare slots
+        // and control bytes. Each shared slice also owns two Arc counters.
+        let slots = bounds.capacity() * (size_of::<(Id, Arc<[StringBounds]>)>() + 1);
+        slots
+            + bounds
+                .values()
+                .map(|v| size_of_val(&**v) + 2 * size_of::<usize>())
+                .sum::<usize>()
     }
 }
 
@@ -79,8 +84,22 @@ impl Graph {
         if scan.rows.len() < BLOCK {
             return Ok(false);
         }
-        let cache = &store.string_blocks.0;
-        let known = cache.lock().unwrap().get(&predicate).cloned();
+        let cache = &store.string_blocks;
+        // Claim the single builder while checking for a hit so publication
+        // cannot race a stale miss. Other scans never wait for the builder.
+        let bounds = cache.bounds.lock().unwrap();
+        let known = bounds.get(&predicate).cloned();
+        let builder = if known.is_some() {
+            None
+        } else {
+            match cache.builder.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::WouldBlock) => None,
+                // A panicking callback drops the scan's private buffer.
+                Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            }
+        };
+        drop(bounds);
         let mut blocks = Vec::new();
         for (i, rows) in scan.rows.chunks(BLOCK).enumerate() {
             let bounds = known.as_ref().map(|v| &v[i]);
@@ -96,19 +115,19 @@ impl Graph {
                     return Ok(false);
                 };
                 visit(state, i * BLOCK + j, value);
-                if bounds.is_none() {
+                if builder.is_some() {
                     let key = StringBounds::prefix(value);
                     range.low = range.low.min(key);
                     range.high = range.high.max(key);
                 }
             }
-            if bounds.is_none() {
+            if builder.is_some() {
                 blocks.push(range);
             }
         }
-        if known.is_none() {
+        if builder.is_some() {
             let blocks = Arc::from(blocks);
-            cache.lock().unwrap().entry(predicate).or_insert(blocks);
+            cache.bounds.lock().unwrap().insert(predicate, blocks);
         }
         Ok(true)
     }
@@ -119,8 +138,7 @@ mod tests {
     use super::*;
     use crate::dict::Dict;
 
-    #[test]
-    fn string_bounds_require_a_complete_scan_and_keep_offsets() {
+    fn string_graph() -> (Graph, Id) {
         let mut dict = Dict::new();
         let p = dict.intern_iri("urn:p");
         let mut triples = Vec::new();
@@ -134,7 +152,53 @@ mod tests {
             let o = dict.intern_lit(value, oxrdf::vocab::xsd::STRING.as_str(), None);
             triples.push([s, p, o]);
         }
-        let g = Graph::from_parts(dict, triples);
+        (Graph::from_parts(dict, triples), p)
+    }
+
+    #[test]
+    fn competing_string_scan_reads_without_publishing_bounds() {
+        let (g, p) = string_graph();
+        if !g.store().has_perm(Perm::Pso) {
+            return;
+        }
+        let before = g.heap_bytes();
+        let read = || {
+            let mut values = Vec::new();
+            let result = g.scan_string_objects(
+                p,
+                &mut values,
+                |_, b| {
+                    assert!(b.is_none());
+                    Ok::<_, ()>(true)
+                },
+                |values, i, v| values.push((i, v)),
+            );
+            assert_eq!(result, Ok(true));
+            assert_eq!(values.len(), g.len());
+            assert_eq!(values[BLOCK], (BLOCK, "m"));
+        };
+        // Hold the first scan inside its callback while a second reader finishes.
+        let result = g.scan_string_objects(
+            p,
+            &mut (),
+            |_, _| {
+                std::thread::scope(|scope| {
+                    scope.spawn(read);
+                });
+                Err("stop")
+            },
+            |_, _, _| unreachable!(),
+        );
+        assert_eq!(result, Err("stop"));
+        assert_eq!(g.heap_bytes(), before, "the competing scan built bounds");
+        // The interrupted builder must release its claim for the next scan.
+        read();
+        assert!(g.heap_bytes() > before);
+    }
+
+    #[test]
+    fn string_bounds_require_a_complete_scan_and_keep_offsets() {
+        let (g, p) = string_graph();
         let before = g.heap_bytes();
         let mut visits = Vec::new();
         let visit = |out: &mut Vec<_>, i, v| out.push((i, v));
@@ -171,7 +235,14 @@ mod tests {
             )
             .unwrap());
         assert_eq!(visits.len(), g.len());
-        assert!(g.heap_bytes() > before);
+        let payload = g.len().div_ceil(BLOCK) * size_of::<StringBounds>();
+        let entry = size_of::<(Id, Arc<[StringBounds]>)>();
+        let counts = 2 * size_of::<usize>();
+        let capacity = g.store().string_blocks.bounds.lock().unwrap().capacity();
+        assert_eq!(
+            g.heap_bytes() - before,
+            payload + capacity * (entry + 1) + counts
+        );
         visits.clear();
         assert!(g
             .scan_string_objects(
