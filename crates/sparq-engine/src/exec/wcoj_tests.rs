@@ -2,7 +2,7 @@ use super::*;
 use spargebra::SparqlParser;
 
 /// Extracts the BGP triple patterns from a simple `SELECT * WHERE { ... }`.
-fn bgp(sparql: &str) -> Vec<TriplePattern> {
+pub(super) fn bgp(sparql: &str) -> Vec<TriplePattern> {
     let q = SparqlParser::new().parse_query(sparql).unwrap();
     let spargebra::Query::Select { pattern, .. } = q else { panic!() };
     let mut patterns = Vec::new();
@@ -183,6 +183,247 @@ fn key_only_merge_moves_wide_rows_and_releases_spare_capacity() {
     assert!(out.rows.capacity() < 32);
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+thread_local! {
+    pub(super) static DIRECT_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn direct_join_matches_ordered_hash_rows_and_declines_sparse_or_capped_inputs() {
+    use crate::QueryBudget;
+
+    let free = QueryBudget::unlimited();
+    let rows = QueryBudget {
+        max_rows: Some(4 * PAR_THRESHOLD),
+        ..free.clone()
+    };
+    let bytes = QueryBudget {
+        max_bytes: Some(1 << 26),
+        ..free.clone()
+    };
+    let strict = QueryBudget {
+        strict_numeric_capacity: true,
+        ..free.clone()
+    };
+    let timed = QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..free.clone()
+    };
+    let n = PAR_THRESHOLD;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    // Non-adjacent duplicate build keys, holes, misses on both sides
+    // of the interval and rows wider than the inline representation.
+    for (len, span, reverse, second, limits, slots) in [
+        (n, n, false, "c", &free, n),
+        (n, 8 * n, true, "c", &timed, 8 * n),
+        (n, 8 * n + 1, false, "c", &free, 0),
+        (n, n, false, "a", &free, 0), // composite key
+        (n - 1, n, false, "c", &free, 0),
+        (n, n, true, "c", &rows, 0),
+        (n, n, true, "c", &bytes, 0),
+        (n, n, false, "c", &strict, 0),
+    ] {
+        let lo = if reverse {
+            Id::MAX - (span - 1) as Id
+        } else {
+            10
+        };
+        let hi = lo + (span - 1) as Id;
+        let vars = |names: [&str; 3]| names.map(|name| Variable::new(name).unwrap()).to_vec();
+        let build = Bindings::unsorted(
+            vars(["a", "k", "b"]),
+            (0..len)
+                .map(|i| {
+                    let k = if i == 1 {
+                        hi
+                    } else {
+                        lo + (i % (len / 2)) as Id
+                    };
+                    Row::from_slice(&[i as Id + 1, k, 9])
+                })
+                .collect(),
+        );
+        let probe = Bindings::unsorted(
+            vars(["k", second, "d"]),
+            (0..len + usize::from(reverse))
+                .rev()
+                .map(|i| {
+                    let k = match i % 7 {
+                        0 => lo - 1,
+                        1 => hi,
+                        2 => hi - 1,
+                        3 if hi < Id::MAX => hi + 1,
+                        _ => lo + (i % (len / 2)) as Id,
+                    };
+                    Row::from_slice(&[k, i as Id + 1, 4])
+                })
+                .collect(),
+        );
+        let (l, r) = if reverse {
+            (probe, build)
+        } else {
+            (build, probe)
+        };
+        let expected = hash_join_ref(&l, &r);
+        assert!(!expected.rows.is_empty());
+        let out = pool.install(|| {
+            budget::with_budget(limits, || {
+                DIRECT_SLOTS.set(0);
+                let out = join_bindings(l, r);
+                budget::check(out.rows.len()).unwrap();
+                assert_eq!(DIRECT_SLOTS.get(), slots);
+                out
+            })
+        });
+        assert_eq!(out.vars, expected.vars);
+        assert_eq!(out.sorted_by, expected.sorted_by);
+        assert_eq!(out.rows, expected.rows);
+    }
+
+    // With one shared column, an unbound key on either side still
+    // matches the other side's bound key through solution compatibility.
+    for (x, y) in [(NO_ID, 3), (3, NO_ID)] {
+        let k = Variable::new("k").unwrap();
+        let left = Bindings::unsorted(
+            vec![Variable::new("a").unwrap(), k.clone()],
+            vec![Row::from_slice(&[7, x])],
+        );
+        let right = Bindings::unsorted(vec![k], vec![Row::from_slice(&[y])]);
+        assert_eq!(join_bindings(left, right).rows, [Row::from_slice(&[7, 3])]);
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn direct_join_declines_repeated_build_columns() {
+    let k = Variable::new("k").unwrap();
+    let keys = 1..=PAR_THRESHOLD as Id;
+    // SERVICE XML fills only the first column of a repeated variable.
+    // A bound second occurrence must also agree with the probe key.
+    for second in [NO_ID, 7] {
+        let build = Bindings::unsorted(
+            vec![k.clone(), Variable::new("v").unwrap(), k.clone()],
+            keys.clone()
+                .map(|id| Row::from_slice(&[id, 9, second]))
+                .collect(),
+        );
+        let probe = Bindings::unsorted(
+            vec![k.clone()],
+            keys.clone().map(|id| Row::from_slice(&[id])).collect(),
+        );
+        let expected = hash_join_ref(&build, &probe);
+        assert_eq!(expected.rows.len(), usize::from(second != NO_ID));
+        DIRECT_SLOTS.set(0);
+        let actual = join_bindings(build, probe);
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(actual.rows.len(), expected.rows.len());
+        assert_eq!(actual.rows, expected.rows);
+        assert_eq!(DIRECT_SLOTS.get(), 0);
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn direct_join_reuses_probe_slots_only_for_unique_build_keys() {
+    let n = PAR_THRESHOLD;
+    let vars = |names: &[&str]| names.iter().map(|&v| Variable::new(v).unwrap()).collect();
+    let key = |i: usize| 2 * i as Id + 2;
+    // A tie builds on the left. Reversing unequal inputs must still emit
+    // the build columns first, including when a match spills out of line.
+    for (reverse, duplicate, misses) in [
+        (false, false, 0),
+        (true, false, 5),
+        (false, false, 1),
+        (true, true, 5),
+    ] {
+        let build = Bindings::unsorted(
+            vars(&["a", "k"]),
+            (0..n)
+                .map(|i| {
+                    let k = if duplicate && i == n - 1 {
+                        key(0)
+                    } else {
+                        key(i)
+                    };
+                    Row::from_slice(&[i as Id, k])
+                })
+                .collect(),
+        );
+        let probe = Bindings::unsorted(
+            vars(if reverse {
+                &["k", "b", "c", "d"]
+            } else {
+                &["k", "b"]
+            }),
+            (0..n + usize::from(reverse))
+                .rev()
+                .map(|i| {
+                    let k = if misses != 0 && i % misses == 0 {
+                        [1, key(i / 2) + 1, Id::MAX][i % 3]
+                    } else {
+                        key(i / 2)
+                    };
+                    let cells = [k, i as Id, NO_ID, 7];
+                    Row::from_slice(&cells[..if reverse { 4 } else { 2 }])
+                })
+                .collect(),
+        );
+        let slots = probe.rows.as_ptr();
+        let scope = probe.bnode_solution(0);
+        let (left, right) = if reverse {
+            (probe, build)
+        } else {
+            (build, probe)
+        };
+        let expected = hash_join_ref(&left, &right);
+        DIRECT_SLOTS.set(0);
+        let actual = join_bindings(left, right);
+        assert_ne!(DIRECT_SLOTS.get(), 0);
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(actual.sorted_by, expected.sorted_by);
+        assert!(actual.rows == expected.rows);
+        if misses == 1 {
+            assert!(actual.rows.is_empty());
+            assert_eq!(actual.rows.capacity(), 0);
+        } else {
+            assert_eq!(actual.rows.as_ptr() == slots, !duplicate);
+            assert_ne!(actual.bnode_solution(0), scope);
+        }
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn direct_join_propagates_worker_cancellation_after_flag_clears() {
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let input = || {
+        Bindings::unsorted(
+            vec![Variable::new("k").unwrap()],
+            (1..=PAR_THRESHOLD as Id)
+                .map(|i| Row::from_slice(&[i]))
+                .collect(),
+        )
+    };
+    let flag = Arc::new(AtomicBool::new(true));
+    let limits = crate::QueryBudget::cancelled_by(flag.clone());
+    budget::with_budget(&limits, || {
+        DIRECT_SLOTS.set(0);
+        let out = join_bindings(input(), input());
+        assert_eq!(DIRECT_SLOTS.get(), PAR_THRESHOLD);
+        assert!(out.rows.is_empty());
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            budget::check(0).unwrap_err(),
+            "query budget exceeded (cancelled)"
+        );
+    });
+}
+
 #[test]
 fn cyclicity_classification() {
     assert!(!bgp_is_cyclic(&bgp("PREFIX ex: <http://ex/> SELECT * WHERE { ?a ex:e ?b . ?b ex:e ?c }")));
@@ -294,7 +535,7 @@ fn yannakakis_cost_gate_falls_back_below_threshold() {
 }
 
 std::thread_local! {
-    static BINDING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BINDING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) static CHECKED_UNIQUENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -465,6 +706,109 @@ fn merged_scans_match_materialised_leaves_in_order() {
 ))]
 std::thread_local! {
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SPARSE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn sparse_scan_matches_materialised_join_in_probe_order() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use crate::QueryBudget;
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :seed :x :s0, :s7, :absent ; :y :s0 .
+         :ref :x :s0 . :x :label 1, 2 . :y :label 3 . :s0 :detail 1, 2 ; :x :s0 .",
+    );
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!("\n:s{i} :pad :obj . :hub :s{i} :obj ."));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let compare = |body: &str, filter: Option<(usize, ScanCmp)>, project: bool, expected: bool| {
+        let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        assert!(prepared.iter().all(|p| !p.unsatisfiable));
+        let filters = [filter];
+        let projection = [Variable::new("s").unwrap()];
+        let projection = project.then_some(projection.as_slice());
+        for reverse in [false, true] {
+            let mut l = Leaf(0);
+            let mut r = if prepared.len() == 3 {
+                Join(Box::new(Leaf(1)), Box::new(Leaf(2)))
+            } else {
+                Leaf(1)
+            };
+            if reverse {
+                std::mem::swap(&mut l, &mut r);
+            }
+            let eval = |tree| eval_join_tree(&graph, &prepared, tree, &filters, None);
+            let reference = match projection {
+                Some(vars) => join_projected(eval(&l), eval(&r), vars),
+                None => join_bindings(eval(&l), eval(&r)),
+            };
+            SPARSE_SCANS.take();
+            PROJECTED_SCANS.take();
+            BINDING_SCANS.take();
+            let tree = Join(Box::new(l), Box::new(r));
+            let actual = eval_join_tree(&graph, &prepared, &tree, &filters, projection);
+            assert_eq!(BINDING_SCANS.take(), prepared.len(), "{body}");
+            assert_eq!(SPARSE_SCANS.take(), usize::from(expected), "{body}");
+            if expected {
+                assert!(!reference.rows.is_empty());
+                assert_eq!(PROJECTED_SCANS.take(), 0, "{body}");
+            }
+            assert_eq!(actual.vars, reference.vars, "{body}");
+            assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
+            assert!(actual.rows == reference.rows, "{body}");
+        }
+    };
+    let simple = "?s ?p ?o . :seed ?x ?s";
+    let wide = "?s ?p ?o . :seed ?x ?s . ?x :label ?v";
+    for (body, expected) in [
+        (simple, true),
+        (wide, true),
+        ("?s :pad ?o . :seed ?x ?s", BUILT.contains(&Perm::Pso)),
+        ("?s ?p :obj . :seed ?x ?s", true),
+        (":hub ?s ?o . :seed ?x ?s", true),
+        ("?s ?p ?s . :seed ?x ?s", false),
+        ("?s ?p ?o . :seed ?p ?s", false),
+        ("?s ?p ?o . :seed ?s ?x . :ref ?s ?v", false),
+        ("?s ?p ?o . :seed ?x ?o", false),
+        ("?s ?p ?o . :hub ?x ?s", false),
+    ] {
+        compare(body, None, false, expected);
+    }
+    compare(
+        simple,
+        Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))),
+        false,
+        false,
+    );
+    compare(wide, None, true, false);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    budget::with_budget(&QueryBudget::cancelled_by(flag), || {
+        compare(simple, None, false, true)
+    });
+    for b in [
+        QueryBudget {
+            max_rows: Some(3 * PAR_THRESHOLD),
+            ..Default::default()
+        },
+        QueryBudget {
+            max_bytes: Some(64 << 20),
+            ..Default::default()
+        },
+        QueryBudget {
+            strict_numeric_capacity: true,
+            ..Default::default()
+        },
+    ] {
+        budget::with_budget(&b, || compare(simple, None, false, false));
+    }
 }
 
 #[cfg(all(
@@ -512,5 +856,95 @@ fn projected_scans_match_filtered_and_unfiltered_leaves() {
         assert_eq!(actual.vars, reference.vars, "{body}");
         assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
         assert!(actual.rows == reference.rows, "{body}");
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+std::thread_local! {
+    static MERGE_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANCEL_MERGE: std::cell::Cell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) fn observe_merge_poll() {
+    MERGE_POLLS.set(MERGE_POLLS.get() + 1);
+    if MERGE_POLLS.get() == 2 {
+        if let Some(flag) = CANCEL_MERGE.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn scan_runs_batch_polls_across_keys_and_within_products() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use crate::QueryBudget;
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..50_001 {
+        ttl.push_str(&format!(":n{i} :key :yes .\n"));
+        if i % 3 == 0 {
+            ttl.push_str(&format!(":n{i} :p {i}, :extra .\n"));
+        }
+    }
+    for i in 0..64 {
+        ttl.push_str(&format!(":a :many {i} . :b :many {i} .\n"));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let capped = QueryBudget {
+        max_rows: Some(graph.len()),
+        ..Default::default()
+    };
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancellable = QueryBudget::cancelled_by(flag.clone());
+    let pso = BUILT.contains(&Perm::Pso);
+    for (body, count, eligible) in [
+        #[cfg(feature = "parallel")]
+        ("?s :key :yes . ?s :p ?v", 33_334, pso),
+        ("?s :key ?value . ?s :p ?v", 33_334, pso),
+        (":a ?k ?x . :b ?k ?y", 64 * 64, true),
+        ("?s ?p :extra . ?s ?q ?o", 50_001, true),
+        (":a ?k 0 . :b ?k 0", 1, false),
+        (":a ?k 0 . :b ?k ?v", 64, false),
+        ("?s :key :yes . ?s :p ?s", 0, false),
+    ] {
+        let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        for (i, j) in [(0, 1), (1, 0)] {
+            let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
+            let run = || eval_join_tree(&graph, &prepared, &tree, &[], None);
+            MERGE_POLLS.take();
+            let reference = budget::with_budget(&capped, run);
+            assert_eq!(MERGE_POLLS.take(), 0);
+            assert_eq!(reference.rows.len(), count);
+            let result = budget::with_budget(&cancellable, run);
+            let polls = MERGE_POLLS.take();
+            if eligible {
+                assert!((2..32).contains(&polls), "{body} left {i}, {polls} polls");
+            } else {
+                assert_eq!(polls, 0);
+            }
+            assert_eq!(result.vars, reference.vars);
+            assert_eq!(result.sorted_by, reference.sorted_by);
+            assert!(result.rows == reference.rows, "{body} left {i}");
+
+            // The second poll must interrupt even a single matching key.
+            if eligible {
+                CANCEL_MERGE.set(Some(flag.clone()));
+                budget::with_budget(&cancellable, || {
+                    let partial = run();
+                    assert!(!partial.rows.is_empty() && partial.rows.len() < count);
+                    assert_eq!(MERGE_POLLS.take(), 2);
+                    flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(
+                        budget::check(0).unwrap_err(),
+                        "query budget exceeded (cancelled)"
+                    );
+                });
+            }
+        }
     }
 }

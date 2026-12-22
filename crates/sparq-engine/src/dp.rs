@@ -209,6 +209,11 @@ struct VarEntry {
     ndv: Vec<(usize, f64)>,
 }
 
+#[cfg(all(test, feature = "parallel"))]
+thread_local! {
+    pub(crate) static PAIR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The planner's view of a BGP: per-pattern base cardinality, the pattern-adjacency
 /// graph (an edge iff two patterns share a variable), and the shared-variable
 /// statistics used to estimate a join's output cardinality. Built by the executor
@@ -416,6 +421,8 @@ impl QueryGraph {
     /// `F: FnMut` (rather than `&mut dyn FnMut`) so the hot per-emission call inlines
     /// and carries no vtable indirection.
     fn enumerate_csg_cmp_pairs<F: FnMut(u64, u64)>(&self, cap: usize, emit: &mut F) -> bool {
+        #[cfg(all(test, feature = "parallel"))]
+        PAIR_WALKS.set(PAIR_WALKS.get() + 1);
         let mut count = 0usize;
         for i in (0..self.n).rev() {
             let s1 = 1u64 << i;
@@ -557,17 +564,45 @@ fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
 ///   guard: pairs grow super-linearly in the subgraph count, so this is what bounds the
 ///   `pairs` allocation + sort even for a very large `max_subgraphs`).
 pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
-    plan_inner(qg, max_subgraphs, false)
+    let mut pairs = Vec::new();
+    enumerate(qg, max_subgraphs, |a, b| pairs.push((a, b)))?;
+    pairs.sort_by_key(|&(a, b)| (a | b).count_ones());
+    best_tree(qg, &[pairs], 0, false)
 }
 
-/// The bounded executor extends one driver by one leaf at a time. A
-/// cheaper bushy split would hide a usable chain in the same DP entry.
+/// Repricing changes the costs, never the connected splits. Keep them in
+/// increasing union size, preserving emission order within each size so
+/// ties select the same oriented tree as the stable sort in `plan`.
 #[cfg(feature = "parallel")]
-pub(crate) fn plan_chain(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
-    plan_inner(qg, max_subgraphs, true)
+pub(crate) struct ProbeSplits {
+    by_size: Vec<Vec<(u64, u64)>>,
+    subgraphs: usize,
 }
 
-fn plan_inner(qg: &QueryGraph, max_subgraphs: usize, linear: bool) -> Option<JoinTree> {
+#[cfg(feature = "parallel")]
+impl ProbeSplits {
+    pub(crate) fn new(qg: &QueryGraph, max_subgraphs: usize) -> Option<Self> {
+        let mut by_size = vec![Vec::new(); qg.n.min(MAX_PATTERNS) + 1];
+        let subgraphs = enumerate(qg, max_subgraphs, |a, b| {
+            by_size[(a | b).count_ones() as usize].push((a, b));
+        })?;
+        Some(Self { by_size, subgraphs })
+    }
+
+    pub(crate) fn plan(&self, qg: &QueryGraph) -> Option<JoinTree> {
+        best_tree(qg, &self.by_size, self.subgraphs, false)
+    }
+
+    pub(crate) fn chain(&self, qg: &QueryGraph) -> Option<JoinTree> {
+        best_tree(qg, &self.by_size, self.subgraphs, true)
+    }
+}
+
+fn enumerate(
+    qg: &QueryGraph,
+    max_subgraphs: usize,
+    mut emit: impl FnMut(u64, u64),
+) -> Option<usize> {
     let n = qg.n;
     if !(3..=MAX_PATTERNS).contains(&n) || max_subgraphs == 0 {
         return None;
@@ -578,35 +613,37 @@ fn plan_inner(qg: &QueryGraph, max_subgraphs: usize, linear: bool) -> Option<Joi
     if !qg.is_connected(full) {
         return None;
     }
-    if qg.count_csg(max_subgraphs) > max_subgraphs {
+    let subgraphs = qg.count_csg(max_subgraphs);
+    if subgraphs > max_subgraphs {
         return None;
     }
 
-    // Collect the complete SET of connected-subgraph / connected-complement pairs,
-    // then combine them in ascending union-size order. The DPccp enumeration yields
-    // exactly the right pairs; processing by increasing `|s1∪s2|` makes the DP
-    // trivially correct — both components (which are strictly smaller) are always
-    // finalised before their union is built, with no reliance on emission order.
-    //
     // The pair count grows super-linearly in `count_csg` (≈`#csg^1.585` on a clique),
     // so the DP-table budget above does not bound this allocation + sort; cap emitted
     // pairs at `max_subgraphs * PAIR_BUDGET_FACTOR` and fall back to greedy on overflow.
     let pair_cap = max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR);
-    let mut pairs: Vec<(u64, u64)> = Vec::new();
-    if !qg.enumerate_csg_cmp_pairs(pair_cap, &mut |s1, s2| {
-        if !linear || s1.is_power_of_two() || s2.is_power_of_two() {
-            pairs.push((s1, s2));
-        }
-    }) {
-        return None;
-    }
-    pairs.sort_by_key(|&(s1, s2)| (s1 | s2).count_ones());
+    qg.enumerate_csg_cmp_pairs(pair_cap, &mut emit)
+        .then_some(subgraphs)
+}
 
-    let mut best: FxHashMap<u64, Entry> = FxHashMap::default();
+/// In increasing union size, both children are final before their parent.
+fn best_tree(
+    qg: &QueryGraph,
+    groups: &[Vec<(u64, u64)>],
+    capacity: usize,
+    linear: bool,
+) -> Option<JoinTree> {
+    let n = qg.n;
+    let full = (1u64 << n) - 1;
+    let mut best = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
     for v in 0..n {
         best.insert(1u64 << v, Entry { cost: 0.0, card: qg.est[v], left: 0 });
     }
-    for (s1, s2) in pairs {
+    for &(s1, s2) in groups.iter().flatten() {
+        // A cheaper bushy split would hide a usable chain in the same entry.
+        if linear && !s1.is_power_of_two() && !s2.is_power_of_two() {
+            continue;
+        }
         let s = s1 | s2;
         let inputs = match (best.get(&s1), best.get(&s2)) {
             (Some(a), Some(b)) => a.input_cost(b, qg.probe_cost) + b.input_cost(a, qg.probe_cost),
@@ -733,7 +770,7 @@ mod tests {
             panic!()
         };
         assert!(matches!((l.as_ref(), r.as_ref()), (Join(..), Join(..))));
-        let tree = plan_chain(&g, 4096).unwrap();
+        let tree = ProbeSplits::new(&g, 4096).unwrap().chain(&g).unwrap();
         assert_eq!(tree_cost(&g, &tree).1, 0b1111);
         let mut node = &tree;
         while let Join(l, r) = node {
@@ -742,7 +779,37 @@ mod tests {
                 _ => panic!("two independent subtrees"),
             };
         }
-        assert!(plan_chain(&g, 0).is_none());
+        assert!(ProbeSplits::new(&g, 0).is_none());
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn probe_splits_match_separate_searches_including_ties_and_budgets() {
+        // The two cliques meet at one pattern. Vary the leaf estimates
+        // from exact ties to skew and overflow, and reprice unequal NDVs.
+        for est in [[1.0; 6], [5., 30., 1., 1000., 4., 2.], [f64::MAX; 6]] {
+            let mut g = qg(&est, &[(0b001111, 1.), (0b111000, 1.)]);
+            let count = g.count_csg(usize::MAX);
+            assert!(ProbeSplits::new(&g, count - 1).is_none());
+            let splits = ProbeSplits::new(&g, count).unwrap();
+            assert_eq!(splits.plan(&g), plan(&g, count));
+
+            // Independently filter during enumeration and stable-sort
+            // the remaining splits, as in a separate linear search.
+            let mut linear = Vec::new();
+            enumerate(&g, count, |a, b| {
+                if a.count_ones() == 1 || b.count_ones() == 1 {
+                    linear.push((a, b));
+                }
+            })
+            .unwrap();
+            linear.sort_by_key(|&(a, b)| (a | b).count_ones());
+            g.vars[0].ndv[0].1 = 10.;
+            g.price_probes(8);
+            assert_eq!(splits.chain(&g), best_tree(&g, &[linear], 0, false));
+        }
+        let disconnected = qg(&[1.; 4], &[(0b0011, 1.), (0b1100, 1.)]);
+        assert!(ProbeSplits::new(&disconnected, DEFAULT_MAX_SUBGRAPHS).is_none());
     }
 
     #[test]

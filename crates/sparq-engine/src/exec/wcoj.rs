@@ -568,6 +568,14 @@ pub(super) fn join_layout(left: &Bindings, right: &Bindings) -> (Vec<Variable>, 
     (out_vars, shared, right_only)
 }
 
+/// A posting descriptor costs about as much as an inline row. Only pay
+/// for it when enough build rows share each key and we can submit the
+/// separate Rayon passes for collecting matches and filling rows.
+#[cfg(feature = "parallel")]
+fn prefer_indexed_probe(build_len: usize, distinct: usize) -> bool {
+    distinct != 0 && distinct <= build_len / 4 && extra_rayon_pass_allowed()
+}
+
 /// Assign matches their final positions before materialising the rows.
 /// This avoids repeatedly moving worker output up a tree of vector appends.
 #[cfg(feature = "parallel")]
@@ -579,15 +587,8 @@ fn try_indexed_probe(
 ) -> Option<Vec<Row>> {
     use rayon::prelude::*;
 
-    // Collecting matches and filling rows require separate Rayon submissions.
-    // Keep the single-submission probe for every active budget.
-    if !extra_rayon_pass_allowed() {
-        return None;
-    }
-    // A posting descriptor costs about as much as an inline row. Only
-    // allocate it when enough build rows share each key to pay for it.
-    let distinct = tables.iter().map(|t| t.len()).sum::<usize>();
-    if distinct == 0 || build.len() / 4 < distinct {
+    let distinct = tables.iter().map(|t| t.len()).sum();
+    if !prefer_indexed_probe(build.len(), distinct) {
         return None;
     }
     #[cfg(test)]
@@ -899,12 +900,22 @@ pub(super) fn bind_join_from(
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
-    bind_join_bounded::<false>(source, result, id_pat, pos_vars, (rk, pp), filt, usize::MAX)
-        .map(|result| result.expect("unbounded join cannot decline"))
+    let mut remaining = usize::MAX;
+    bind_join_bounded::<false>(
+        source,
+        result,
+        id_pat,
+        pos_vars,
+        (rk, pp),
+        filt,
+        (&mut remaining, |_| true, |_| true),
+    )
+    .map(|result| result.expect("unbounded join cannot decline"))
 }
 
 /// A speculative plan may discard the whole join before a skewed key
-/// expands. This is separate from the caller's sticky budget failures.
+/// expands. The trial allowance counts the raw product even when the
+/// next join rejects a key. It is separate from sticky budget failures.
 pub(super) fn bind_join_bounded<const TRIAL: bool>(
     (graph, store): (&Graph, &sparq_core::store::TripleStore),
     mut result: Bindings,
@@ -912,31 +923,52 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     pos_vars: &[Option<Variable>; 3],
     (rk, pp): (usize, usize),
     filt: Option<(usize, ScanCmp)>,
-    limit: usize,
+    (remaining, mut keep, needed): (
+        &mut usize,
+        impl FnMut(&[Id; 3]) -> bool,
+        impl Fn(&Variable) -> bool,
+    ),
 ) -> Result<Option<Bindings>, String> {
-    // The pattern's NEW variable columns (every variable position except the join one;
-    // the only shared variable is the join variable, so the rest are new).
-    let new_positions: SmallVec<[usize; 2]> = (0..3)
-        .filter(|&p| p != pp && pos_vars[p].is_some())
-        .collect();
-    let mut out_vars = result.vars;
-    for &p in &new_positions {
-        out_vars.push(pos_vars[p].clone().unwrap());
-    }
-
     // Stale metadata must never split a key across runs. The input is owned,
     // so sorting it in place needs neither per-key postings nor a row index.
     let presorted = result
         .sorted_by
         .as_ref()
-        .is_some_and(|sv| out_vars.get(rk) == Some(sv))
+        .is_some_and(|sv| result.vars.get(rk) == Some(sv))
         && result.rows.is_sorted_by_key(|row| row[rk]);
     if !presorted {
         sort_bind_rows(&mut result.rows, rk);
     }
 
+    // The pattern's NEW variable columns (every variable position except the join one;
+    // the only shared variable is the join variable, so the rest are new).
+    let mut new_positions: SmallVec<[usize; 2]> = (0..3)
+        .filter(|&p| p != pp && pos_vars[p].is_some())
+        .collect();
+    let mut out_vars = result.vars;
+
+    // A fixed-predicate probe adds at most one column. At the inline
+    // boundary, omit a dead payload or replace a column after its last
+    // use. The driver (including its key) stays intact during lookup.
+    let mut reuse = None;
+    if TRIAL && out_vars.len() == Row::new().inline_size() && new_positions.len() == 1 {
+        if needed(pos_vars[new_positions[0]].as_ref().unwrap()) {
+            reuse = out_vars.iter().position(|v| !needed(v));
+        } else {
+            new_positions.clear();
+        }
+    }
+    for &p in &new_positions {
+        let var = pos_vars[p].clone().unwrap();
+        if let Some(slot) = reuse {
+            out_vars[slot] = var;
+        } else {
+            out_vars.push(var);
+        }
+    }
+
     let mut batch: Option<sparq_core::store::Scan<'_>> = None;
-    let col = id_pat.iter().flatten().count();
+    let mut col = id_pat.iter().flatten().count();
     let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
     // The join key occupies one triple slot. Reuse the other two slots
@@ -946,20 +978,52 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
+    // An ordered trial can visit many small runs. Carry the expansion
+    // counter across keys, retaining per-run checks for point scans and
+    // joins with working-set limits or a residual filter.
+    const POLL_INTERVAL: usize = 1024;
+    let share_polls = TRIAL && filt.is_none() && !budget::working_set_limited();
+    let mut until_poll = 0;
     for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
         let run_start = out_rows.len();
-        if budget::exhausted(run_start) {
-            break;
+        if !share_polls || batch.is_none() || until_poll == 0 {
+            if budget::exhausted(run_start) {
+                break;
+            }
+            until_poll = POLL_INTERVAL;
         }
+        // Bound the product without multiplying the two lengths. A trial
+        // need not walk the rest of a skewed key to know it cannot fit.
+        let max_matches = if TRIAL {
+            *remaining / run.len()
+        } else {
+            usize::MAX
+        };
         let val = run[0][rk];
         let scan = if let Some(source) = &batch {
             cursor += bind_seek(&source.rows[cursor..], col, val);
             let start = cursor;
-            while cursor < source.rows.len() && source.rows[cursor][col] == val {
-                cursor += 1;
+            let same = |row: &[Id; 3]| {
+                #[cfg(test)]
+                bind_join_run_grouping::BATCH_COMPARISONS.with(|n| n.set(n.get() + 1));
+                row[col] == val
+            };
+            if TRIAL {
+                // Find the far boundary without walking a potentially
+                // oversized key. A miss leaves the cursor at the next key.
+                let rest = &source.rows[start..];
+                if rest.first().is_some_and(same) {
+                    let len = equal_run_len(rest, same);
+                    if len > max_matches {
+                        return Ok(None);
+                    }
+                    cursor += len;
+                }
+            } else {
+                while cursor < source.rows.len() && same(&source.rows[cursor]) {
+                    cursor += 1;
+                }
             }
-            #[cfg(test)]
-            bind_join_run_grouping::BATCH_ROWS.with(|n| n.set(n.get() + (cursor - start)));
             sparq_core::store::Scan {
                 rows: std::borrow::Cow::Borrowed(&source.rows[start..cursor]),
                 perm: source.perm,
@@ -970,41 +1034,78 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             let probe = store.scan(&bound);
             #[cfg(test)]
             bind_join_run_grouping::observe_scan(probe.perm);
-            // All keys have the same bound positions, so the first probe
-            // determines the exact permutation for every subsequent probe.
-            // Removing the key leaves a valid prefix in that permutation
-            // only if the key followed all constants. Otherwise scan_perm
-            // declines and we keep making individual bound probes.
-            // Trials need each bound range's length before walking its rows.
-            if !TRIAL
-                && i == 0
+            if TRIAL && probe.rows.len() > max_matches {
+                return Ok(None);
+            }
+            // Widen the first probe only if the constants still form a
+            // prefix and the key is the next column.
+            if i == 0
                 && run.len() < result.rows.len()
                 && !store.has_overlay()
                 && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
             {
-                batch = store.scan_perm(id_pat, probe.perm);
+                // A bound subject picks SPO. Fixing the predicate lets us
+                // seek subjects within one range without reordering objects.
+                // A pushed predicate equality fixes the same prefix but the
+                // predicate still belongs in the output and the filter.
+                let prefix = match (pp, *id_pat, filt) {
+                    (0, [None, Some(_), _], _) if TRIAL => Some(*id_pat),
+                    #[cfg(feature = "algebra-rewrite")]
+                    (0, [None, None, None], Some((1, ScanCmp::Predicate(p)))) => {
+                        Some([None, Some(p), None])
+                    }
+                    _ => None,
+                };
+                if let Some(pattern) = prefix.filter(|_| !store.is_compressed()) {
+                    let source = store.scan_sorted(&pattern, pp);
+                    let key = pattern.iter().flatten().count();
+                    // A compact index may fall back to object order.
+                    if source.perm.order()[key] == pp {
+                        col = key;
+                        batch = Some(source);
+                    }
+                }
+                if batch.is_none() {
+                    batch = store.scan_perm(id_pat, probe.perm);
+                }
                 #[cfg(test)]
                 if let Some(source) = &batch {
                     bind_join_run_grouping::observe_scan(source.perm);
                 }
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                if let Some(rows) =
-                    project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
-                {
-                    out_rows = rows;
-                    break;
+                if !TRIAL {
+                    if let Some(rows) =
+                        project_bind_batch(&result.rows, batch.as_ref(), pp, &new_positions, filt)
+                    {
+                        out_rows = rows;
+                        break;
+                    }
                 }
             }
             probe
         };
-        // Check the entire product without multiplying the two lengths.
-        if TRIAL && scan.rows.len() > (limit - run_start) / run.len() {
-            return Ok(None);
+        // Charge the complete run before filtering. A selective next
+        // leaf must not hide an oversized intermediate from the trial.
+        if TRIAL {
+            *remaining -= scan.rows.len() * run.len();
+            // A miss has no rejected or emitted row to advance the counter.
+            if scan.rows.is_empty() {
+                until_poll -= 1;
+                continue;
+            }
         }
         // Bound both dimensions of the product, even for a single key.
-        let mut until_poll = 1024;
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
+            if TRIAL && !keep(&pspo) {
+                // Rejected keys do not reach the expansion loop below.
+                until_poll -= 1;
+                if until_poll == 0 {
+                    budget::check(run_start)?;
+                    until_poll = POLL_INTERVAL;
+                }
+                continue;
+            }
             if let Some((fpos, cmp)) = filt {
                 if !cmp.test_id(graph, pspo[fpos]) {
                     continue;
@@ -1020,7 +1121,15 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             let mut rest = run;
             while !rest.is_empty() {
                 let (chunk, tail) = rest.split_at(rest.len().min(until_poll));
-                sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                if let Some(slot) = reuse {
+                    out_rows.extend(chunk.iter().map(|row| {
+                        let mut out = row.clone();
+                        out[slot] = new_vals[0];
+                        out
+                    }));
+                } else {
+                    sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                }
                 until_poll -= chunk.len();
                 if until_poll == 0 {
                     // A completed run's row or byte failure takes priority
@@ -1028,7 +1137,7 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
                     if sjoin::Budget::poll_within_group(&EngineBudget) {
                         budget::check(run_start)?;
                     }
-                    until_poll = 1024;
+                    until_poll = POLL_INTERVAL;
                 }
                 rest = tail;
             }
@@ -1085,14 +1194,26 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
             return Bindings::new(out_vars, rows, left.sorted_by);
         }
     }
-    let lcols: Vec<usize> = shared.iter().map(|&(lc, _)| lc).collect();
-    let rcols: Vec<usize> = shared.iter().map(|&(_, rc)| rc).collect();
-    if !any_unbound(&left.rows, &lcols) && !any_unbound(&right.rows, &rcols) {
+    // A single known column avoids an inner column loop on every input row.
+    let bound = match shared.as_slice() {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        [(lc, rc)] => !any_unbound(&left.rows, &[*lc]) && !any_unbound(&right.rows, &[*rc]),
+        _ => {
+            let lcols: Vec<usize> = shared.iter().map(|&(lc, _)| lc).collect();
+            let rcols: Vec<usize> = shared.iter().map(|&(_, rc)| rc).collect();
+            !any_unbound(&left.rows, &lcols) && !any_unbound(&right.rows, &rcols)
+        }
+    };
+    if bound {
         if let (Some(lv), Some(rv)) = (&left.sorted_by, &right.sorted_by) {
             if lv == rv && right.col(lv).is_some() {
                 let jv = lv.clone();
                 return merge_join(left, right, &jv);
             }
+        }
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if let Some(out) = try_direct_join(&mut left, &mut right, &shared) {
+            return out;
         }
         return hash_join(left, right);
     }
@@ -1109,6 +1230,288 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
         }
     }
     Bindings::unsorted(out_vars, rows)
+}
+
+/// Direct addressing avoids hashing and allocating posting lists for a
+/// single bound key in a compact ID range. Match the hash join's choice
+/// of build side, output columns and probe-major order.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn try_direct_join(
+    left: &mut Bindings,
+    right: &mut Bindings,
+    shared: &[(usize, usize)],
+) -> Option<Bindings> {
+    use rayon::prelude::*;
+
+    let [(lc, rc)] = *shared else { return None };
+    let (build, probe, bk, pk) = if left.rows.len() <= right.rows.len() {
+        (left, right, lc, rc)
+    } else {
+        (right, left, rc, lc)
+    };
+    let n = build.rows.len();
+    if n < PAR_THRESHOLD
+        || n > u32::MAX as usize
+        || budget::working_set_limited()
+        || budget::evaluation_capacity_active()
+    {
+        return None;
+    }
+    // join_layout finds the first occurrence, but the hash join keys on
+    // every matching build column, including repeated SERVICE variables.
+    if build.vars[bk + 1..].contains(&build.vars[bk]) {
+        return None;
+    }
+
+    // Limit the heads to eight u32 slots per build row, regardless of
+    // the absolute ID values. Leave sparse ranges to the hash join.
+    let (mut lo, mut hi) = (Id::MAX, 0);
+    for row in &build.rows {
+        lo = lo.min(row[bk]);
+        hi = hi.max(row[bk]);
+    }
+    let span = ((hi - lo) as usize).checked_add(1)?;
+    if span > n.saturating_mul(8) {
+        return None;
+    }
+    let len = n.checked_add(span)?;
+    let mut index = Vec::new();
+    index.try_reserve_exact(len).ok()?;
+    index.resize(len, u32::MAX);
+    let (next, heads) = index.split_at_mut(n);
+    // Prepend in reverse so even non-adjacent duplicates are visited
+    // in build order. Every valid row offset is below the sentinel.
+    let mut distinct = 0;
+    for (i, row) in build.rows.iter().enumerate().rev() {
+        let head = &mut heads[(row[bk] - lo) as usize];
+        next[i] = std::mem::replace(head, i as u32);
+        distinct += usize::from(next[i] == u32::MAX);
+    }
+    // Let the hash join fill final slots instead of repeatedly appending
+    // worker-local vectors when many build rows share a key.
+    if prefer_indexed_probe(n, distinct) {
+        return None;
+    }
+
+    #[cfg(test)]
+    wcoj_tests::DIRECT_SLOTS.set(heads.len());
+    let (vars, _, cols) = join_layout(build, probe);
+    let limits = budget::snapshot();
+    let lookup = |row: &Row| {
+        limits.worker_check(0)?;
+        let key = row[pk];
+        Ok(if (lo..=hi).contains(&key) {
+            heads[(key - lo) as usize]
+        } else {
+            u32::MAX
+        })
+    };
+    // With a unique build key each probe slot suffices for its output.
+    // Mark misses with an empty row (matches always include the key).
+    let rows = if distinct == n {
+        let mut rows = std::mem::take(&mut probe.rows);
+        let all_matched = rows
+            .par_iter_mut()
+            .with_min_len(2048)
+            .map(|row| {
+                let i = lookup(row)?;
+                if i == u32::MAX {
+                    row.clear();
+                    Ok(false)
+                } else {
+                    *row = merge_rows(&build.rows[i as usize], row, &[], &cols);
+                    Ok(true)
+                }
+            })
+            .try_reduce(|| true, |a, b| Ok(a && b));
+        all_matched.map(|all| {
+            if !all {
+                rows.retain(|row| !row.is_empty());
+            }
+            trim_join_rows(rows)
+        })
+    } else {
+        probe
+            .rows
+            .par_iter()
+            .with_min_len(2048)
+            .try_fold(Vec::new, |mut rows, row| {
+                let mut i = lookup(row)?;
+                while i != u32::MAX {
+                    rows.push(merge_rows(&build.rows[i as usize], row, &[], &cols));
+                    i = next[i as usize];
+                }
+                Ok(rows)
+            })
+            .try_reduce(Vec::new, |mut a, mut b| {
+                a.append(&mut b);
+                Ok(a)
+            })
+    };
+    let rows = match rows {
+        Ok(rows) => {
+            budget::exhausted(rows.len());
+            rows
+        }
+        Err(cause) => budget::failed_worker_rows(cause),
+    };
+    Some(Bindings::unsorted(vars, rows))
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn can_project_scans() -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    !budget::working_set_limited() && !budget::evaluation_capacity_active() && !trace::enabled()
+}
+
+/// Preserve early projection at the root of a wide join. Only subtrees
+/// keeping all their columns may substitute a sparse probe for a hash join.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) fn try_project_tree(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    filters: &[Option<(usize, ScanCmp)>],
+    projection: Option<&[Variable]>,
+) -> Option<Bindings> {
+    let out = try_project_scans(graph, prepared, tree, filters);
+    if out.is_some() || projection.is_some() {
+        return out;
+    }
+    #[cfg(feature = "parallel")]
+    if let crate::dp::JoinTree::Join(l, r) = tree {
+        return try_sparse_scan_join(graph, prepared, l, r, filters);
+    }
+    None
+}
+
+/// A large ordered leaf would be the probe side of a hash join. Defer
+/// projecting it until we know the other input's keys. If they are sparse,
+/// seek to just their runs and emit in the original scan order.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn try_sparse_scan_join(
+    graph: &Graph,
+    prepared: &[Prepared],
+    left: &crate::dp::JoinTree,
+    right: &crate::dp::JoinTree,
+    filters: &[Option<(usize, ScanCmp)>],
+) -> Option<Bindings> {
+    use crate::dp::JoinTree::Leaf;
+
+    let (i, other, scan_first) = match (left, right) {
+        (Leaf(i), Leaf(j)) if prepared[*i].est > prepared[*j].est => (*i, right, true),
+        (_, Leaf(i)) => (*i, left, false),
+        (Leaf(i), _) => (*i, right, true),
+        _ => return None,
+    };
+    let p = &prepared[i];
+    if p.est < PAR_THRESHOLD
+        || p.pos_vars.iter().flatten().count() < 2
+        || filters.get(i).is_some_and(Option::is_some)
+        || !distinct_pattern_vars(&p.pos_vars)
+        || !can_project_scans()
+    {
+        return None;
+    }
+    let input = eval_join_tree(graph, prepared, other, filters, None);
+    if let Some(out) = project_sparse_matches(graph, p, &input) {
+        return Some(out);
+    }
+
+    // Keep the evaluated subtree, even if the runtime shape declines.
+    let leaf = eval_join_tree(graph, prepared, &Leaf(i), filters, None);
+    Some(if scan_first {
+        join_bindings(leaf, input)
+    } else {
+        join_bindings(input, leaf)
+    })
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Option<Bindings> {
+    use sparq_core::store::Perm;
+
+    // Bound the sort and leave denser inputs to the parallel join.
+    if input.rows.len() >= PAR_THRESHOLD || !p.prefer_bind(input.rows.len()) {
+        return None;
+    }
+    let mut vars = p.pos_vars.iter().flatten();
+    let key = vars.next()?;
+    let k = input.col(key)?;
+    if input.sorted_by.as_ref() == Some(key)
+        || vars.clone().any(|v| input.col(v).is_some())
+        || input.rows.iter().any(|row| row[k] == NO_ID)
+    {
+        return None;
+    }
+    // These are the natural scan orders with the variable suffix
+    // already in projection order. Compact stores may lack PSO.
+    let (perm, col) = match p.id_pat {
+        [None, None, None] => (Perm::Spo, 0),
+        [Some(_), None, None] => (Perm::Spo, 1),
+        [None, Some(_), None] => (Perm::Pso, 1),
+        [None, None, Some(_)] => (Perm::Osp, 1),
+        _ => return None,
+    };
+    // Stable sort preserves build order within each posting. Count groups
+    // before opening the scan so the indexed join can read it just once.
+    let mut postings: Vec<_> = input.rows.iter().collect();
+    postings.sort_by_key(|row| row[k]);
+    let groups = postings.chunk_by(|a, b| a[k] == b[k]);
+    if prefer_indexed_probe(postings.len(), groups.clone().count()) {
+        return None;
+    }
+
+    let scan = graph.store().scan_perm(&p.id_pat, perm)?;
+    #[cfg(test)]
+    wcoj_tests::observe_scan(p.id_pat);
+    if scan.rows.len() <= input.rows.len() || scan.rows[0][col] == NO_ID {
+        return None;
+    }
+    #[cfg(test)]
+    wcoj_tests::SPARSE_SCANS.set(wcoj_tests::SPARSE_SCANS.get() + 1);
+
+    // Iterate the matching triples first, just as the hash probe would do.
+    let mut data = scan.rows.as_ref();
+    let mut rows = Vec::new();
+    'groups: for group in groups {
+        if budget::exhausted(rows.len()) {
+            break;
+        }
+        let id = group[0][k];
+        data = &data[bind_seek(data, col, id)..];
+        while let Some((triple, rest)) = data.split_first() {
+            if triple[col] != id {
+                break;
+            }
+            data = rest;
+            for row in group {
+                if rows.len().is_multiple_of(1024) && budget::exhausted(rows.len()) {
+                    break 'groups;
+                }
+                let suffix = &triple[col + 1..];
+                let mut out = Row::with_capacity(row.len() + suffix.len());
+                out.extend_from_slice(row);
+                out.extend_from_slice(suffix);
+                rows.push(out);
+            }
+        }
+    }
+    let _ = budget::exhausted(rows.len());
+    let mut output = input.vars.clone();
+    output.extend(vars.cloned());
+    Some(Bindings::unsorted(output, rows))
 }
 
 /// With just one shared column, first on each side, a unique key-only
@@ -1170,11 +1573,16 @@ fn try_retain_merge(left: &mut Bindings, right: &mut Bindings) -> Option<Vec<Row
         }
         false
     });
-    // Avoid retaining a large allocation behind a selective result.
+    Some(trim_join_rows(rows))
+}
+
+/// Avoid retaining a large input allocation behind a selective join.
+#[cfg(not(target_arch = "wasm32"))]
+fn trim_join_rows(mut rows: Vec<Row>) -> Vec<Row> {
     if rows.len() < rows.capacity() / 2 {
         rows.shrink_to_fit();
     }
-    Some(rows)
+    rows
 }
 
 #[cfg(all(test, feature = "parallel"))]
@@ -1204,6 +1612,93 @@ mod indexed_probe_tests {
             vec![Variable::new("k").unwrap()],
             vec![Row::from_slice(&[1]); n],
         )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn direct_join_yields_to_eligible_indexed_probe() {
+        let free = QueryBudget::unlimited();
+        let cancellable = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        // Gaps make the key span wider than the distinct count. Cycle the
+        // payloads across keys so build order within each posting matters.
+        let side = |name: &str, keys: Id| {
+            Bindings::unsorted(
+                vec![Variable::new(name).unwrap(), Variable::new("k").unwrap()],
+                (1..=65_536)
+                    .map(|i| Row::from_slice(&[i, 2 * (i % keys) + 1]))
+                    .collect(),
+            )
+        };
+        for (keys, workers, limits, indexed) in [
+            (2_048, 4, &free, true),
+            (16_384, 2, &free, true),
+            (16_385, 2, &free, false),
+            (16_384, 1, &free, false),
+            (16_384, 2, &cancellable, false),
+        ] {
+            let build = side("a", keys);
+            let probe = side("b", 16_384);
+            let expected = hash_join_with_parallelism(&build, &probe, false);
+            pool(workers).install(|| {
+                budget::with_budget(limits, || {
+                    INDEXED_PROBES.set(0);
+                    wcoj_tests::DIRECT_SLOTS.set(0);
+                    let actual = join_bindings(build, probe);
+                    assert_eq!(INDEXED_PROBES.get(), usize::from(indexed));
+                    assert_eq!(wcoj_tests::DIRECT_SLOTS.get() == 0, indexed);
+                    assert_eq!(actual.vars, expected.vars);
+                    assert_eq!(actual.rows, expected.rows);
+                });
+            });
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn sparse_scan_yields_to_eligible_indexed_probe() {
+        use crate::dp::JoinTree::{Join, Leaf};
+        use wcoj_tests::{bgp, BINDING_SCANS, SPARSE_SCANS};
+
+        // Subject-bound scans keep the same order even with compact indexes.
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for i in 0..4 {
+            ttl.push_str(&format!(":left :u{i} :c0, :c1 . :right :u{i} :c0, :c1 .\n"));
+        }
+        for i in 0..50_000 {
+            ttl.push_str(&format!(":posts :c{} :p{i} .\n", i % 8));
+        }
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        let patterns = bgp("PREFIX : <urn:> SELECT * WHERE {
+            :left ?u ?c . :right ?u ?c . :posts ?c ?p
+        }");
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let eval = |tree: &crate::dp::JoinTree| eval_join_tree(&graph, &prepared, tree, &[], None);
+        let build = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+        let expected = hash_join_with_parallelism(&eval(&build), &eval(&Leaf(2)), false);
+        assert_eq!(expected.rows.len(), 50_000);
+        let tree = Join(Box::new(build), Box::new(Leaf(2)));
+        let free = QueryBudget::unlimited();
+        let cancellable = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        for (workers, limits, indexed) in [
+            (4, &free, true),
+            (1, &free, false),
+            (4, &cancellable, false),
+        ] {
+            pool(workers).install(|| {
+                budget::with_budget(limits, || {
+                    INDEXED_PROBES.take();
+                    SPARSE_SCANS.take();
+                    BINDING_SCANS.take();
+                    let actual = eval(&tree);
+                    assert_eq!(INDEXED_PROBES.take(), usize::from(indexed));
+                    assert_eq!(SPARSE_SCANS.take(), usize::from(!indexed));
+                    assert_eq!(BINDING_SCANS.take(), patterns.len());
+                    assert_eq!(actual.vars, expected.vars);
+                    assert_eq!(actual.sorted_by, expected.sorted_by);
+                    assert_eq!(actual.rows, expected.rows);
+                });
+            });
+        }
     }
 
     #[test]
@@ -1546,6 +2041,26 @@ pub(super) fn ordered_scan_pair(graph: &Graph, left: &Prepared, right: &Prepared
     index && left.pos_vars.iter().flatten().next() == right.pos_vars.iter().flatten().next()
 }
 
+/// Choose the direct merge order for execution and star pricing without opening either range.
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+pub(super) fn projected_scan_pair<'a>(
+    graph: &Graph,
+    left: &'a Prepared,
+    right: &'a Prepared,
+) -> Option<(&'a Prepared, &'a Prepared)> {
+    // Before materialising a large key list, try the payload scan first.
+    // Its PSO index may be absent. A single variable with the other two
+    // positions fixed gives at most one triple per key, so reversing the
+    // scans preserves both column order and the order within every run.
+    #[cfg(feature = "parallel")]
+    let (left, right) = if left.est >= PAR_THRESHOLD && left.key_only() && needs_pso(right) {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    ordered_scan_pair(graph, left, right).then_some((left, right))
+}
+
 /// Project directly from the stored suffix when it is already in binding
 /// order. Adjacent leaves can also omit both intermediate row vectors when
 /// the same merge key comes first on each side.
@@ -1558,11 +2073,7 @@ pub(super) fn try_project_scans(
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::{Join, Leaf};
     use sparq_core::store::Perm;
-    if budget::working_set_limited() || budget::evaluation_capacity_active() || trace::enabled() {
-        return None;
-    }
-    #[cfg(feature = "zk")]
-    if crate::zk::enabled() {
+    if !can_project_scans() {
         return None;
     }
     let filtered = |i| filters.get(i).is_some_and(Option::is_some);
@@ -1623,10 +2134,7 @@ pub(super) fn try_project_scans(
     if filtered(*i) || filtered(*j) {
         return None;
     }
-    let (left, right) = (&prepared[*i], &prepared[*j]);
-    if !ordered_scan_pair(graph, left, right) {
-        return None;
-    }
+    let (left, right) = projected_scan_pair(graph, &prepared[*i], &prepared[*j])?;
     let mut lv = left.pos_vars.iter().flatten();
     let key = lv.next()?;
     let mut vars = vec![key.clone()];
@@ -1644,8 +2152,35 @@ pub(super) fn try_project_scans(
     wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
     let mut rows = Vec::new();
-    while let (Some(a), Some(b)) = (l.first(), r.first()) {
-        if budget::exhausted(rows.len()) {
+    // A key-only scan cannot multiply its partner. Keep ordinary checks
+    // for intersections and for payloads bounded by a single batch.
+    const BATCH: usize = 4096;
+    let batch_rows = match (lk, rk) {
+        (2, 2) => false,
+        (2, _) => r.len() >= BATCH,
+        (_, 2) => l.len() >= BATCH,
+        _ => true,
+    };
+    // Working-set limits have already declined. Count both comparisons
+    // and emitted rows so long gaps and large products both poll.
+    let mut steps = 0usize;
+    let mut exhausted = |n| {
+        let poll = steps.is_multiple_of(BATCH);
+        steps += 1;
+        if !poll {
+            return false;
+        }
+        #[cfg(test)]
+        wcoj_tests::observe_merge_poll();
+        budget::exhausted(n)
+    };
+    'merge: while let (Some(a), Some(b)) = (l.first(), r.first()) {
+        let stop = if batch_rows {
+            exhausted(rows.len())
+        } else {
+            budget::exhausted(rows.len())
+        };
+        if stop {
             break;
         }
         match a[lk].cmp(&b[rk]) {
@@ -1657,8 +2192,19 @@ pub(super) fn try_project_scans(
                 // Preserve left-major order and every pair of duplicate keys.
                 for x in &l[..nl] {
                     for y in &r[..nr] {
-                        let mut row = Row::from_slice(&x[lk..]);
-                        row.extend_from_slice(&y[rk + 1..]);
+                        if batch_rows && exhausted(rows.len()) {
+                            break 'merge;
+                        }
+                        // A key-only side contributes no payload. Otherwise
+                        // the two suffixes together fit in one inline row.
+                        let row = match (lk, rk) {
+                            (_, 2) => Row::from_slice(&x[lk..]),
+                            (2, _) => Row::from_slice(&y[rk..]),
+                            (1, 1) => Row::from_slice(&[x[1], x[2], y[2]]),
+                            (0, 1) => Row::from_buf([x[0], x[1], x[2], y[2]]),
+                            (1, 0) => Row::from_buf([x[1], x[2], y[1], y[2]]),
+                            _ => unreachable!("wide projections declined above"),
+                        };
                         rows.push(row);
                     }
                 }

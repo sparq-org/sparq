@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// this thread's stack. Private installation/restoration enforces nesting:
 /// a restored parent's borrow outlives the child. Only `install`/`Guard::drop`
 /// change ACTIVE's `cancel` pointer; other writers update width/bytes for the
-/// innermost frame. Private construction and the four synchronous snapshot
+/// innermost frame. Private construction and the synchronous snapshot
 /// consumers documented on `snapshot` uphold this usage-level invariant:
 /// their parallel work joins before the owning frame returns, and pointer
 /// dereferences are atomic loads.
@@ -21,10 +21,10 @@ struct CancelPtr(NonNull<AtomicBool>);
 // SAFETY: `AtomicBool` is `Sync`; moving this shared pointer to a worker is
 // sound because only atomic loads occur while the owning `with_budget` frame
 // borrows its QueryBudget, including until scoped rayon work joins. This relies
-// on private construction and the four audited consumers documented on `snapshot`.
+// on private construction and the audited consumers documented on `snapshot`.
 unsafe impl Send for CancelPtr {}
 // SAFETY: `AtomicBool` is `Sync`; all shared access through `CancelPtr` is an
-// atomic load; private construction and the four audited scoped-join consumers
+// atomic load. Private construction and the audited scoped-join consumers
 // documented on `snapshot` keep the owning `with_budget` frame alive.
 unsafe impl Sync for CancelPtr {}
 
@@ -288,11 +288,11 @@ pub(crate) fn add_bytes(n: usize) {
 
 /// Snapshot of the installed limits for local planning and Rayon workers.
 ///
-/// This lifetime-free Copy is trusted only inside exec. It must
-/// not escape its owning with_budget frame or enter detached work. The four
-/// parallel consumers are scan SELECT-JSON, bindings SELECT-JSON, parallel hash join,
-/// and the parallel residual anti-join; all join before returning. A new
-/// consumer must establish the same owner lifetime and scoped-join invariant.
+/// This lifetime-free copy must stay inside exec and must never escape its
+/// owning `with_budget` frame or enter detached work. Scan SELECT-JSON,
+/// bindings SELECT-JSON, the hash join, the direct join and the residual
+/// anti-join all join their Rayon workers before returning. Every new
+/// consumer must preserve this lifetime and scoped-join invariant.
 #[inline]
 pub(in crate::exec) fn snapshot() -> Limits {
     ACTIVE.with(|a| a.get())
