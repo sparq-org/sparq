@@ -224,7 +224,7 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
         return Ok(None);
     }
     budget::check(0)?;
-    let prepared = prepare_bgp(graph, patterns)?;
+    let mut prepared = prepare_bgp(graph, patterns)?;
     if prepared[seed].est == 0 {
         return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
     }
@@ -234,12 +234,12 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
     let store = graph.store();
     if !store.is_compressed() && prepared[seed].est >= CAPPED_SEED_BLOCK {
-        // Both ranges are ordered by subject. When the predicate is rare,
-        // seek into the unique anchor subjects instead of building a row
-        // and issuing a bind probe for every one of them.
         use sparq_core::store::Perm;
         if let Some(matches) = store.scan_perm(&[None, Some(id), None], Perm::Pso) {
-            if prepared[seed].prefer_bind(matches.rows.len()) {
+            // Use the filtered predicate count for the bind cost decision.
+            // A scan can walk both subject orders without building anchor rows.
+            prepared[i].est = matches.rows.len();
+            if !prepared[i].prefer_bind(prepared[seed].est) {
                 let subjects = store.scan(&prepared[seed].id_pat);
                 let mut rest = subjects.rows.as_ref();
                 let mut rows = Vec::new();
@@ -1323,9 +1323,17 @@ fn missing_filter_anchors_prepare_the_bgp_once() {
 #[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
 #[test]
 fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
-    let mut data = String::from("@prefix : <urn:> . :outside :rare 0 .");
+    // The two widest predicates straddle the bind crossover by one
+    // non-matching triple. Both must preserve the same subject multiplicities.
+    let mut data = String::from("@prefix : <urn:> . :outside :rare 0 ; :wide 0 .");
     for i in 0..1100 {
-        data.push_str(&format!(" :s{i} a :T ; :common 0,1,2,3,4,5,6,7 ."));
+        data.push_str(&format!(
+            " :s{i} a :T ; :common 0,1,2,3,4,5,6,7 ; :wide 0,1,2,3,4,5,6,7 ."
+        ));
+        data.push_str(&format!(" :x{i} :disjoint 0 ; :mixed 0 ."));
+        if i % 2 == 0 {
+            data.push_str(&format!(" :s{i} :mixed 1,2,3 ."));
+        }
     }
     data.push_str(" :s1 :rare 1, 2 . :s1099 :rare 3 . :other :rare 4 .");
     let g = Graph::load_str(&data, "turtle").unwrap();
@@ -1333,16 +1341,22 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
         strict_numeric_capacity: true,
         ..Default::default()
     };
-    for (filter, n, sparse) in [
+    for (filter, n, indexed) in [
         ("?p = :rare", 3, true),
         ("sameTerm(:rare, ?p)", 3, true),
-        ("?p = :common", 8800, false),
+        ("?p = :mixed", 1650, true),
+        ("?p = :disjoint", 0, true),
+        ("?p = :common", 8800, true),
+        ("?p = :wide", 8800, false),
         ("?p = :outside", 0, true),
     ] {
-        for projection in ["?s", "?v ?s ?p"] {
-            let q = format!(
-                "PREFIX : <urn:> SELECT {projection} WHERE {{ ?s ?p ?v . ?s a :T FILTER({filter}) }}"
-            );
+        for (projection, bgp) in [
+            ("?s", "?s a :T . ?s ?p ?v"),
+            ("?s", "?s ?p ?v . ?s a :T"),
+            ("?v ?s ?p", "?s ?p ?v . ?s a :T"),
+        ] {
+            let q =
+                format!("PREFIX : <urn:> SELECT {projection} WHERE {{ {bgp} FILTER({filter}) }}");
             let prepared = prepare_without_rewrite(&q);
             let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
             bind_join_run_grouping::take_observed();
@@ -1350,7 +1364,7 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
             let probes = bind_join_run_grouping::take_observed().1;
             assert_eq!(
                 probes == 0,
-                sparse && g.store().has_perm(sparq_core::store::Perm::Pso),
+                indexed && g.store().has_perm(sparq_core::store::Perm::Pso),
                 "{q}"
             );
             assert_eq!(actual.vars, expected.vars);

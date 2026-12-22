@@ -1402,9 +1402,9 @@ SPARQL Update `USING` identity behavior.
   not exactly meet a rewrite's conditions is left **verbatim** (conservative). `From<Query>` and
   `from_query_with_versions` retain the supplied algebra. For a plain projection over
   `?s <urn:kind> <urn:T> . ?s ?p ?o FILTER(?p = <urn:property>)`, the executor can
-  test the predicate ID during grouped subject lookups. If the predicate range is much
-  smaller than the subject range, it can instead scan that predicate in subject order
-  and seek matching subjects in the other range. Each matching object contributes a row
+  compare the cost of grouped subject lookups with scanning the filtered predicate
+  range. When a scan is cheaper, it walks both ranges in subject order without
+  materialising the anchor subjects. Each matching object contributes a row
   even when only the subject is projected. Prepared execution under
   `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
   bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
