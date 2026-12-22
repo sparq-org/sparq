@@ -14,7 +14,7 @@ struct CancelAt {
 std::thread_local! {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) static PROJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static BATCH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BATCH_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
@@ -483,11 +483,12 @@ fn last_run_is_budgeted_at_join_width_before_residual_filter() {
 
 #[test]
 fn trial_rejects_an_oversized_second_object_without_walking_its_range() {
-    let g = Graph::load_str(
-        "@prefix : <urn:> . :a :tag :cold, :hot . :b :tag :hot . :c :tag :hot .",
-        "turtle",
-    )
-    .unwrap();
+    let hot_rows = 4096usize;
+    let mut ttl = String::from("@prefix : <urn:> . :a :tag :cold .\n");
+    for i in 0..hot_rows {
+        ttl.push_str(&format!(":s{i} :tag :hot .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
     let [cold, hot] = ["urn:cold", "urn:hot"].map(|iri| id(&g, iri));
     assert!(cold < hot);
     let key = Variable::new("tag").unwrap();
@@ -512,16 +513,18 @@ fn trial_rejects_an_oversized_second_object_without_walking_its_range() {
     };
 
     // The second key fits alone, but the first key has consumed one row.
-    BATCH_ROWS.take();
+    BATCH_COMPARISONS.take();
     take_observed();
-    assert!(trial(3).is_none());
+    assert!(trial(hot_rows).is_none());
     assert_eq!(take_observed().1, 2);
-    assert_eq!(BATCH_ROWS.take(), 0);
+    let comparisons = BATCH_COMPARISONS.take();
+    let bound = 2 * hot_rows.ilog2() as usize + 2;
+    assert!((2..=bound).contains(&comparisons), "{comparisons}");
 
-    let exact = trial(4).unwrap();
-    assert_eq!(BATCH_ROWS.take(), 0);
+    let exact = trial(hot_rows + 1).unwrap();
+    assert_eq!(BATCH_COMPARISONS.take(), comparisons);
     let full = bind_join(&g, driver(), &pat, &vars, 0, 2, None).unwrap();
-    assert_eq!(BATCH_ROWS.take(), 3);
+    assert_eq!(BATCH_COMPARISONS.take(), hot_rows);
     assert_eq!(exact.vars, full.vars);
     assert_eq!(exact.rows, full.rows);
 }
@@ -1801,21 +1804,15 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
         }
     }
 
-    // Only ordered probes justify trying the smaller group. The label
-    // range is too small for the resulting driver, but another edge
-    // range can accept it. The larger group never warrants a trial.
-    assert_eq!(
-        check("?s :group :small ; :edge ?i . ?i :label ?n", 4_800, false),
-        2 * usize::from(ordered)
-    );
-    assert_eq!(
-        check("?s :group :small ; :edge ?i . ?i :edge ?n", 1, ordered) > 0,
-        ordered
-    );
-    assert_eq!(
-        check("?s :group :large ; :edge ?i . ?i :label ?n", 20_000, false),
-        0
-    );
+    // Neither group saves a parallel scan at the full probe cost,
+    // even when both joins could reuse ordered ranges.
+    for (body, rows) in [
+        ("?s :group :small ; :edge ?i . ?i :label ?n", 4_800),
+        ("?s :group :small ; :edge ?i . ?i :edge ?n", 1),
+        ("?s :group :large ; :edge ?i . ?i :label ?n", 20_000),
+    ] {
+        assert_eq!(check(body, rows, false), 0, "{body}");
+    }
 
     // One edge probe fits, but its result dwarfs both remaining ranges
     // even though the whole chain fits the shared row allowance.
@@ -1833,11 +1830,54 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
     not(target_arch = "wasm32")
 ))]
 #[test]
+fn dp_sparse_chain_starts_from_active_subjects_under_object_skew() {
+    use std::fmt::Write;
+    // Starting from names hits the popular object and exhausts the
+    // next driver's allowance. Only one active subject has edges.
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :active true .\n");
+    for i in 0..6250 {
+        for j in 0..16 {
+            let key = if i < 2000 && j == 0 { 0 } else { i * 16 + j };
+            writeln!(ttl, ":s{i} :edge :b{key} .").unwrap();
+        }
+    }
+    for i in 1..100 {
+        writeln!(ttl, ":other{i} :active true .").unwrap();
+    }
+    for i in 0..150 {
+        writeln!(ttl, ":b{i} :name {i} .").unwrap();
+    }
+    ttl.push_str(":b149 :name 150 .");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s ?n WHERE { ?s :active true . ?s :edge ?i . ?i :name ?n }";
+    let expected = crate::without_dp_planner(|| crate::query(&g, q).unwrap());
+    assert_eq!(expected.rows.len(), 16);
+    SPARSE_USED.take();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let actual = crate::query_with_budget(&g, q, &live).unwrap();
+    assert_eq!(actual.vars, expected.vars);
+    assert_eq!(query_bag(actual), query_bag(expected));
+    assert!(SPARSE_USED.take());
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
 fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
     let mut ttl = String::from(
         "@prefix : <urn:> . :a :tag 1, 3 . :b :tag 2, 3 .
          :root :pick :a, :c, :d, :e . :a :name 'A' . :b :tag 4, 5 . :c :tag 4 . :d :tag 4 . :e :tag 5 .",
     );
+    // Only one active subject has an edge. Intersect before deciding
+    // whether to probe the large name range with the surviving key.
+    ttl.push_str(" :s0 :edge :a ; :active true .");
+    for i in 1..3500 {
+        ttl.push_str(&format!(" :s{i} :edge :b . :other{i} :active true ."));
+    }
     for i in 0..60_000 {
         let key = if i % 2 == 0 { "c" } else { "d" };
         ttl.push_str(&format!(" :e :name {i} . :{key} :name :s{i} ."));
@@ -1845,6 +1885,7 @@ fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let live = crate::QueryBudget::cancelled_by(Arc::default());
     for (body, rows, probes, scans) in [
+        ("?s :edge ?i . ?s :active true . ?i :name ?n", 1, 1, 0),
         ("?s :name ?n . ?s :tag 2 . :root :pick ?s", 0, 0, 0),
         ("?s :tag 2 . :root :pick ?s . ?s :name ?n", 0, 0, 0),
         ("?s :name ?n . ?s :tag 1 . :root :pick ?s", 1, 0, 1),

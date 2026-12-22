@@ -1002,23 +1002,26 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
         let scan = if let Some(source) = &batch {
             cursor += bind_seek(&source.rows[cursor..], col, val);
             let start = cursor;
+            let same = |row: &[Id; 3]| {
+                #[cfg(test)]
+                bind_join_run_grouping::BATCH_COMPARISONS.with(|n| n.set(n.get() + 1));
+                row[col] == val
+            };
             if TRIAL {
                 // Find the far boundary without walking a potentially
                 // oversized key. A miss leaves the cursor at the next key.
                 let rest = &source.rows[start..];
-                if rest.first().is_some_and(|row| row[col] == val) {
-                    let len = equal_run_len(rest, |row| row[col] == val);
+                if rest.first().is_some_and(same) {
+                    let len = equal_run_len(rest, same);
                     if len > max_matches {
                         return Ok(None);
                     }
                     cursor += len;
                 }
             } else {
-                while cursor < source.rows.len() && source.rows[cursor][col] == val {
+                while cursor < source.rows.len() && same(&source.rows[cursor]) {
                     cursor += 1;
                 }
-                #[cfg(test)]
-                bind_join_run_grouping::BATCH_ROWS.with(|n| n.set(n.get() + (cursor - start)));
             }
             sparq_core::store::Scan {
                 rows: std::borrow::Cow::Borrowed(&source.rows[start..cursor]),
