@@ -2095,6 +2095,11 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     // the last column must preserve the duplicate for :s0.
     check(":small ?x ; :class ?c ; :seed :yes", 13, (2, 0), 1, 12);
     check(":small ?x ; :class ?c ; :seed :miss", 0, (2, 0), 1, 0);
+    // :common occurs only on :class. With no matching :seed rows the
+    // original plan can skip the large :class scan for the narrow projection.
+    let empty = ":class ?c ; :left ?x ; :right ?r ; :member ?m ; :medium ?u ;
+                 :far ?f ; :one ?o ; :small ?a ; :seed :common";
+    check(empty, 0, (0, 8), 1, 0);
     // Cout merges :feature with :seed. Keeping that pair would multiply
     // the driver before the probes. Projecting out ?f keeps all ten rows.
     let multi = ":feature ?f ; :seed :yes ; :label ?x ; :left ?l ; :right ?r ;
