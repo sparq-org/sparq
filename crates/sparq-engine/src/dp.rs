@@ -557,6 +557,17 @@ fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
 ///   guard: pairs grow super-linearly in the subgraph count, so this is what bounds the
 ///   `pairs` allocation + sort even for a very large `max_subgraphs`).
 pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
+    plan_inner(qg, max_subgraphs, false)
+}
+
+/// The bounded executor extends one driver by one leaf at a time. A
+/// cheaper bushy split would hide a usable chain in the same DP entry.
+#[cfg(feature = "parallel")]
+pub(crate) fn plan_chain(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
+    plan_inner(qg, max_subgraphs, true)
+}
+
+fn plan_inner(qg: &QueryGraph, max_subgraphs: usize, linear: bool) -> Option<JoinTree> {
     let n = qg.n;
     if !(3..=MAX_PATTERNS).contains(&n) || max_subgraphs == 0 {
         return None;
@@ -582,7 +593,11 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     // pairs at `max_subgraphs * PAIR_BUDGET_FACTOR` and fall back to greedy on overflow.
     let pair_cap = max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR);
     let mut pairs: Vec<(u64, u64)> = Vec::new();
-    if !qg.enumerate_csg_cmp_pairs(pair_cap, &mut |s1, s2| pairs.push((s1, s2))) {
+    if !qg.enumerate_csg_cmp_pairs(pair_cap, &mut |s1, s2| {
+        if !linear || s1.is_power_of_two() || s2.is_power_of_two() {
+            pairs.push((s1, s2));
+        }
+    }) {
         return None;
     }
     pairs.sort_by_key(|&(s1, s2)| (s1 | s2).count_ones());
@@ -701,6 +716,33 @@ mod tests {
         assert_eq!(g.card(0b011), 8.0);
         assert_eq!(g.card(0b101), 20.0);
         assert_eq!(g.card(0b111), 16.0);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn probe_chain_retains_a_leaf_at_every_split() {
+        use JoinTree::{Join, Leaf};
+        // The unconstrained winner probes the two endpoints independently
+        // before joining on a low-cardinality middle key.
+        let mut g = qg(
+            &[1.0, 1000.0, 1000.0, 1.0],
+            &[(0b0011, 1000.0), (0b0110, 1.0), (0b1100, 1000.0)],
+        );
+        g.price_probes(8);
+        let Join(l, r) = &plan(&g, 4096).unwrap() else {
+            panic!()
+        };
+        assert!(matches!((l.as_ref(), r.as_ref()), (Join(..), Join(..))));
+        let tree = plan_chain(&g, 4096).unwrap();
+        assert_eq!(tree_cost(&g, &tree).1, 0b1111);
+        let mut node = &tree;
+        while let Join(l, r) = node {
+            node = match (l.as_ref(), r.as_ref()) {
+                (Leaf(_), rest) | (rest, Leaf(_)) => rest,
+                _ => panic!("two independent subtrees"),
+            };
+        }
+        assert!(plan_chain(&g, 0).is_none());
     }
 
     #[test]
