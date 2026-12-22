@@ -837,9 +837,13 @@ fn try_root_leaf(
     if n == 0 {
         return Ok(Some(driver));
     }
-    // Reconsider the leaf's access only when the actual intersection
-    // is more selective than any input the planner could start from.
-    if n < prepared[goo_seed(prepared)].est && p.saves_parallel_scan(n, bind_probe_cost(graph)) {
+    // A single key needs just one range lookup even when it ties the
+    // smallest input. The bounded probe checks fanout before copying rows.
+    // Otherwise require the intersection to improve on the smallest input.
+    let lone_key = n == 1 && driver.vars.len() == 1;
+    if (lone_key || n < prepared[goo_seed(prepared)].est)
+        && p.saves_parallel_scan(n, bind_probe_cost(graph))
+    {
         // Probing can sort its input. Keep the completed sibling in its
         // original order for the projected join if a key fans out.
         let trial = Bindings::new(
