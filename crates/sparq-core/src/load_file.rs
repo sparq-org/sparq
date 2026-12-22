@@ -98,8 +98,8 @@ fn at_eof(file: &File, len: usize) -> bool {
     matches!(file.read_at(&mut [0], len as u64), Ok(0))
 }
 
-// Probe near evenly spaced offsets. Decline early on long lines or unsupported
-// syntax. The actual ranges are always read and checked again.
+// Only speculate on neighboring runs that can share IDs. Check complete lines
+// at each probe and at EOF before any worker builds a range dictionary.
 #[cfg(all(unix, feature = "parallel", not(feature = "native-ttl")))]
 fn turtle_cuts(file: &File, len: usize) -> Option<Vec<usize>> {
     use super::turtle_lines;
@@ -111,27 +111,31 @@ fn turtle_cuts(file: &File, len: usize) -> Option<Vec<usize>> {
     }
     let mut cuts = Vec::new();
     let mut previous = None;
+    let mut probe = [0; 8192];
     for start in (0..len).step_by(stride) {
-        let mut probe = [0; 8192];
         file.read_exact_at(&mut probe, start as u64).ok()?;
-        let skip = if start == 0 {
-            0
-        } else {
-            memchr::memchr(b'\n', &probe)? + 1
-        };
-        let sample = &probe[skip..];
-        let end = memchr::memchr(b'\n', sample)?;
-        turtle_lines::parse(b"", &sample[..=end], None)?;
-
-        // As in the in-memory planner, pair neighboring runs that can share IDs.
-        let stem = turtle_lines::run_stem(sample);
-        if previous.is_some() && previous.as_deref() == stem {
-            previous = None;
+        // Sample after the first LF, but validate the first line at offset zero too.
+        let first = memchr::memchr(b'\n', &probe)? + 1;
+        let end = memchr::memrchr(b'\n', &probe)? + 1;
+        let stem = turtle_lines::run_stem(&probe[first..end])?;
+        let skip = if start == 0 { 0 } else { first };
+        turtle_lines::parse(b"", &probe[skip..end], None)?;
+        if let Some(prev) = previous.take() {
+            if prev != stem {
+                return None;
+            }
         } else {
             cuts.push(start + skip);
-            previous = stem.map(str::to_owned);
+            previous = Some(stem.to_owned());
         }
     }
+    let offset = len.checked_sub(probe.len())?;
+    file.read_exact_at(&mut probe, offset as u64).ok()?;
+    let tail = &probe[memchr::memchr(b'\n', &probe)? + 1..];
+    if tail.is_empty() {
+        return None;
+    }
+    turtle_lines::parse(b"", tail, None)?;
     cuts.push(len);
     Some(cuts)
 }
@@ -213,18 +217,30 @@ mod tests {
             .build()
             .unwrap();
         pool.install(|| {
-            for (tail, fast) in [
-                ("_:b <urn:p> \"λ\" .\n<urn:s> a _:b .", true),
-                ("<urn:t> a <urn:x#item001> .\n", true),
-                ("<urn:t> a \"hello\"@en .", false),
-                ("@prefix x: <urn:new:> .\nx:t a x:o .", false),
-                ("<urn:t> a \"\"\"first .\nsecond\"\"\" .", false),
+            // An unsupported line outside the probes must still trigger a retry.
+            let interior = "<urn:t> a \"hello\"@en .\n".to_owned()
+                + &"<urn:t> a <urn:x#item1> .\n".repeat(512);
+            for (tail, planned, fast) in [
+                ("_:b <urn:p> \"λ\" .\n<urn:s> a _:b .", true, true),
+                ("<urn:t> a <urn:x#item001> .\n", true, true),
+                ("<urn:t> a \"hello\"@en .", false, false),
+                (
+                    "<urn:t> a \"hello\"@en .\r\n<urn:t> a <urn:o> .\n",
+                    false,
+                    false,
+                ),
+                ("@prefix x: <urn:new:> .\nx:t a x:o .", false, false),
+                ("<urn:t> a \"\"\"first .\nsecond\"\"\" .", false, false),
+                (interior.as_str(), true, false),
             ] {
                 text.truncate(prefix);
                 text.push_str(tail);
                 std::fs::write(&path, &text).unwrap();
+                // Detect a late decline even when the document retry would succeed.
+                let file = File::open(&path).unwrap();
+                assert_eq!(turtle_cuts(&file, text.len()).is_some(), planned, "{tail}");
                 TURTLE_BUFFERS.set(0);
-                let (dict, rows) = parse_file(File::open(&path).unwrap(), "text/turtle").unwrap();
+                let (dict, rows) = parse_file(file, "text/turtle").unwrap();
                 let buffers = TURTLE_BUFFERS.get();
                 assert_eq!(buffers != 0, fast, "{tail}");
                 assert!(buffers <= 2);
@@ -255,6 +271,33 @@ mod tests {
             );
             std::fs::write(&path, [text.as_bytes(), b"\n#\xff"].concat()).unwrap();
             assert_eq!(error().to_string(), "stream did not contain valid UTF-8");
+        });
+    }
+
+    #[cfg(all(unix, feature = "parallel", not(feature = "native-ttl")))]
+    #[test]
+    fn turtle_ranges_require_reusable_runs_at_every_probe() {
+        let dir = ScratchDir::create(&std::env::temp_dir(), "turtle-probes").unwrap();
+        let path = dir.path().join("data");
+        let stem = "x".repeat(256);
+        let run = format!("<urn:a> a <urn:{stem}1> .\n").repeat(4_000);
+        let different = run.replace("x1>", "y1>");
+        let mixed = format!("<urn:a> a <urn:{stem}1> .\n<urn:b> a <urn:{stem}2> .\n").repeat(8_000);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for text in [
+                mixed.repeat(2),
+                run.repeat(4) + &mixed,
+                (run + &different).repeat(4),
+            ] {
+                check_file(&path, &text, "ttl");
+                let file = File::open(&path).unwrap();
+                let len = parallel_len(&file).unwrap();
+                assert!(turtle_cuts(&file, len).is_none());
+            }
         });
     }
 

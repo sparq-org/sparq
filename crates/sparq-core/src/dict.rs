@@ -3154,6 +3154,10 @@ impl ShardedDict {
     /// `(base, stride)` to remap temp ids → final ids. Moves term strings; only the small
     /// prefix/datatype id fields are remapped to the unified tables.
     pub fn into_merged(self) -> (Dict, Vec<u64>, u32) {
+        #[cfg(all(test, feature = "parallel"))]
+        if let Some(base) = tests::PARTIAL_BASE.take() {
+            assert_eq!(base.strong_count(), 0, "partial dictionary still live");
+        }
         let base = self.bases();
         let stride = self.stride;
         // Validate capacity before producing the merged dict. (1) No shard may
@@ -3860,6 +3864,34 @@ mod tests {
         assert_eq!(d2.term(iid), inner);
         assert_eq!(d2.lookup(&outer), oid);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "parallel")]
+    thread_local! {
+        pub(super) static PARTIAL_BASE: std::cell::Cell<Option<std::sync::Weak<Dict>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn merge_releases_partial_dictionaries_before_consolidation() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut dict = Dict::new();
+            let row = ["urn:s", "urn:p", "urn:o"].map(|iri| dict.intern_iri(iri));
+            // Both chunks share the frozen arena. Observe its lifetime without
+            // depending on allocator behavior or a machine-specific memory limit.
+            let partial = dict.fork();
+            let base = std::sync::Arc::downgrade(partial.frozen.as_ref().unwrap());
+            PARTIAL_BASE.set(Some(base));
+            let (merged, rows) =
+                crate::merge_partials(vec![(partial.clone(), vec![row]), (partial, vec![row])]);
+            assert!(PARTIAL_BASE.take().is_none(), "missed consolidation");
+            assert_eq!(rows, vec![row.map(|id| merged.lookup(&dict.term(id))); 2]);
+        });
     }
 
     #[cfg(feature = "parallel")]

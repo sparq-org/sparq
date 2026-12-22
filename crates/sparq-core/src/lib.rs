@@ -9496,6 +9496,7 @@ fn parse_ntriples_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]
 /// breaks the measured serial-`merge_remap` ceiling); serial `merge_remap` on one thread.
 #[cfg(feature = "parallel")]
 fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
+    use rayon::prelude::*;
     let total: usize = partials.iter().map(|(_, t)| t.len()).sum();
     // (sq-87bq) RDF 1.2 triple terms are now consolidated by the SHARDED merge
     // too: `ShardedDict::intern_partials` interns them structurally into a dedicated triple
@@ -9524,25 +9525,24 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
     let remaps = sd
         .intern_partials(&partials)
         .expect("sharded merge: well-formed partials must not error");
+    // Release the local arenas before allocating the consolidated dictionary.
+    let chunks: Vec<_> = partials.into_par_iter().map(|(_, rows)| rows).collect();
     let (mut dict, base, stride) = sd.into_merged();
-    // All shards are complete. Resolve each local ID once in its chunk's map and
-    // write final rows directly, independently of rebuilding the lookup table.
+    // Resolve each local ID once and write final rows in parallel with the table rebuild.
     let ((), all) = rayon::join(
         || dict.build_table(),
         || {
-            use rayon::prelude::*;
             let mut all = vec![[0; 3]; total];
             let mut rest = all.as_mut_slice();
-            let outputs: Vec<_> = partials
+            let outputs: Vec<_> = chunks
                 .iter()
-                .map(|(_, rows)| rest.split_off_mut(..rows.len()).unwrap())
+                .map(|rows| rest.split_off_mut(..rows.len()).unwrap())
                 .collect();
-            partials
+            chunks
                 .into_par_iter()
                 .zip_eq(remaps)
                 .zip_eq(outputs)
-                .for_each(|(((pd, rows), mut remap), out)| {
-                    drop(pd);
+                .for_each(|((rows, mut remap), out)| {
                     // Local IDs start at one. Inline integers bypass the map.
                     for id in &mut remap[1..] {
                         *id = dict::remap_sharded(*id, &base, stride);
