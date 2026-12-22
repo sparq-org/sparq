@@ -491,6 +491,15 @@ class ExactEvaluatorSelection(unittest.TestCase):
             self.assertFalse(path.startswith(selector.PR_PREFIXES) or path in selector.PR_FILES,
                              path)
 
+    def test_pull_request_prefixes_cover_the_evaluator_path_closure(self):
+        # Check the PR gate independently of the broader push classifier.
+        # A parent prefix can cover nested crates such as the guest workspaces.
+        required = {f"{crate.relative_to(ROOT).as_posix()}/"
+                    for crate in evaluator_path_closure()}
+        self.assertIn("crates/sparq-zkrdf/", required)
+        missing = sorted(path for path in required if not path.startswith(selector.PR_PREFIXES))
+        self.assertEqual(missing, [], "evaluator dependencies missing from PR_PREFIXES")
+
     def test_every_execution_input_is_relevant(self):
         for path in EXACT_INPUTS:
             self.assertTrue(selector.relevant_path(path), path)

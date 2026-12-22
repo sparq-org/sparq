@@ -521,6 +521,51 @@ fn conflicts<'a>(
         .collect()
 }
 
+// Rank a document only if it contains a complete witness for each
+// required tuple. Start with the least common fact of each alternative.
+// The caller still evaluates the original query on every chosen cover.
+fn complete_documents<'r>(
+    plan: &Plan,
+    credentials: &[&Credential],
+    groups: impl IntoIterator<Item = &'r [Row]>,
+) -> HashSet<*const Credential> {
+    let mut owners = HashMap::<&Fact, Vec<usize>>::new();
+    for (i, doc) in credentials.iter().enumerate() {
+        for fact in &doc.facts {
+            owners.entry(fact).or_default().push(i);
+        }
+    }
+    let mut covered = vec![0; credentials.len()];
+    let mut required = 0;
+    for alternatives in groups {
+        let mut any = false;
+        for row in alternatives {
+            let facts = plan.origins(std::slice::from_ref(row));
+            let Some(first) = facts.iter().min_by_key(|f| owners[*f].len()) else {
+                continue;
+            };
+            for &i in &owners[first] {
+                if covered[i] == required
+                    && facts.iter().all(|f| owners[f].binary_search(&i).is_ok())
+                {
+                    covered[i] += 1;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return HashSet::new();
+        }
+        required += 1;
+    }
+    credentials
+        .iter()
+        .zip(covered)
+        .filter(|(_, n)| *n == required)
+        .map(|(&c, _)| std::ptr::from_ref(c))
+        .collect()
+}
+
 // Two documents that support exactly the same facts of the target
 // are interchangeable for counting issuer choices. Keep every physical
 // document in the bucket for the provider, mask and byte checks. On a
@@ -709,7 +754,7 @@ fn prove_with(
         return Err(first_error.unwrap_or(no_match));
     }
     let candidates = contributors(&plan, &wallet, &rows);
-    let groups = provider_choices(
+    let mut groups = provider_choices(
         request,
         &candidates,
         &plan.origins(&rows),
@@ -732,6 +777,18 @@ fn prove_with(
     // A large product of distinct provider sets still has a deterministic
     // prefix. Limit the work, even if the product would overflow usize.
     let attempts = selection_count(groups.iter().map(Vec::len));
+    if attempts.is_err()
+        && plan.is_ask()
+        && candidates
+            .iter()
+            .all(|c| issuer_iri(request, c) == issuer_iri(request, candidates[0]))
+    {
+        // A single issuer cannot combine two documents. Prioritize a
+        // complete join before truncation, preserving hash order within
+        // each class. Each bucket has an identical set of used facts.
+        let complete = complete_documents(&plan, &candidates, [rows.as_slice()]);
+        groups[0].sort_by_key(|bucket| !complete.contains(&std::ptr::from_ref(bucket[0])));
+    }
     // Positive rows can identify the desired answer even when their
     // union failed strict evaluation. They never authorize a proof.
     let mut search = Search::default();
@@ -942,7 +999,25 @@ impl<'a> Search<'a> {
                     return Ok(());
                 }
                 let mut smaller = remaining;
-                if self.smaller_cover(request, plan, &candidates, &result, holder, &mut smaller) {
+                let mut ordered = candidates.clone();
+                if ordered.len() > 1 {
+                    let complete = if self.reduced && remaining < ordered.len() {
+                        // The last trial must reach a document known to
+                        // support every tuple before any partial cover.
+                        complete_documents(plan, &ordered, groups.groups.iter().map(Vec::as_slice))
+                    } else {
+                        HashSet::new()
+                    };
+                    ordered.sort_by_cached_key(|&c| {
+                        (
+                            !complete.contains(&std::ptr::from_ref(c)),
+                            c.facts.len(),
+                            c.document_hash(),
+                            c.issuer.to_bytes(),
+                        )
+                    });
+                }
+                if self.smaller_cover(request, plan, &ordered, &result, holder, &mut smaller) {
                     return Ok(());
                 }
                 // Full answers have an independent cover allowance. A
@@ -994,8 +1069,7 @@ impl<'a> Search<'a> {
         }
         let mut found = false;
         let target = digest(result).expect("serializable answer");
-        let mut candidates = credentials.to_vec();
-        candidates.sort_by_cached_key(|c| (c.facts.len(), c.document_hash(), c.issuer.to_bytes()));
+        let candidates = credentials;
         for size in 1..=candidates.len().saturating_sub(1).min(MAX_CREDENTIALS) {
             // Share the budget across covers of this size. Bound the binomial
             // calculation by the number of candidates we can actually reach.
@@ -1054,6 +1128,16 @@ fn advance(indices: &mut [usize], sizes: &[usize], remaining: &mut usize) -> boo
     false
 }
 
+// A shuffled order can revisit a combination in reverse. Keep every
+// binding (including UNION markers) and the number of equal occurrences.
+fn witness_bag(rows: &[Row]) -> HashMap<BTreeMap<&Variable, &Term>, usize> {
+    let mut bag = HashMap::new();
+    for row in rows {
+        *bag.entry(row.iter().collect()).or_default() += 1;
+    }
+    bag
+}
+
 fn try_cover<'a>(
     request: &QueryRequest,
     plan: &Plan,
@@ -1075,7 +1159,7 @@ fn try_cover<'a>(
     };
     let compatible = alternate.as_ref().filter(|other| {
         let first = other.first();
-        first != choices.first()
+        witness_bag(&first) != witness_bag(&choices.first())
             && plan.answer(&first, None, request.max_result_size).as_ref() == Ok(expected)
     });
     let check = |rows: &[Row]| {
@@ -1170,11 +1254,12 @@ fn try_cover<'a>(
         plan.alternate_masks(facts(credentials), true)
             .and_then(|other| other.draw(plan, 0, query::draw_index))
             .filter(|(rows, _)| {
+                let sampled = witness_bag(rows);
                 !std::iter::once(choices)
                     .chain(compatible)
                     .flat_map(query::Witnesses::selections)
                     .take(tried)
-                    .any(|visited| visited == *rows)
+                    .any(|visited| witness_bag(&visited) == sampled)
             })
             .map(|(rows, _)| (rows, 1))
     } else {

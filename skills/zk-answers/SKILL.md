@@ -253,10 +253,22 @@ for original credentials. For one witness issue with
 and pass `&ZkRdfAskV3` at both ends. It requires a positive limit, skips
 unsupported operands, refuses directional query literals and returns
 `ResultKind::Contained`. The signing domains are separate.
+Single-witness credentials from PR #7604 used an earlier header and
+cannot verify under ASK v3. Reissue them with `Profile::AskV3.issue`,
+authorize `Key::BbsAskV3` and replace the offer with `ZkRdfAskV3`.
+Regenerate requests and presentations for any offer that changed,
+even when another method answered. Original ASK and matches credentials
+need no reissuance for this change.
 
 Upgrade matches verifiers first. Earlier verifiers under the same ordered
 identifier can reject positive rows if their signed facts also produce an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
+Conversely, a newer verifier can reject an older `ordered-v1` proof
+even if its CONSTRUCT graph fits. With N = `max_result_size`, all
+groups share N(N − 1)/2 pair checks. Distinct tuples need no pair
+checks when each column uses a common credential or only fully visible
+facts. Exceeding the allowance returns `Capacity` at verification.
+A failed holder self-check can instead yield `ResultNotProvable`.
 Reissue interim `zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
 Strict selection checks proof support after the engine applies the original
 scoped FILTERs. The verifier applies visible comparisons in the same scope.
@@ -265,7 +277,9 @@ Hidden operands still require range proofs.
 ASK v3 and matches group equivalent providers by the facts they cover.
 Strict retries check repeated variables in potential input triples.
 Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
-refuses excess choices before the search.
+refuses excess choices before the search. For a single issuer, ASK v3
+tries documents supporting a complete solution before truncating the
+search, retaining hash order within each class.
 The bounded search can miss a feasible assignment. It prefers the eligible
 wallet's answer, falling back to the first feasible answer in issuer IRI
 and signed document hash order. For that answer it prefers fewer views,
@@ -297,8 +311,8 @@ to recover the correct encoding from cached JSON.
 Original ASK statement indices reveal lexical rank. New matches and
 ASK v3 issuance uses HMAC-SHA-256 order with a suite key derived from
 the issuer secret. Verifiers rely on issuers to follow this order.
-Issuance order is fixed per issuer and suite, so known lines constrain
-which hidden lines can precede a disclosed line.
+Relative order is stable for a signing key and suite. Key rotation can
+change it. Known lines limit which hidden lines can precede a shown line.
 Reissue older matches credentials to change their order. Views reveal
 graph sizes and stable positions can link presentations. Without DISTINCT,
 witness count and shape are visible. Multiplicities are lower bounds. The

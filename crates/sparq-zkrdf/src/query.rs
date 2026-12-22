@@ -524,7 +524,10 @@ impl Plan {
                 continue;
             }
             let previous = reuse.statements.get(fact);
-            let uses = reuse.frequency.get(fact).map_or(1, Uses::count);
+            let uses = reuse
+                .frequency
+                .get(fact)
+                .map_or(1, |uses| uses.count(reuse.seats));
             if let Some(masked) = previous {
                 bytes -= crate::rdf::statement_delta(masked);
             } else {
@@ -560,7 +563,7 @@ impl Plan {
             let uses = reuse
                 .ranges
                 .get(&(scope, &var, &row[&var]))
-                .map_or(1, Uses::count);
+                .map_or(1, |uses| uses.count(reuse.seats));
             if uses != 0 {
                 bytes += (header + 1 + bounds.bit_bytes()).div_ceil(uses) as i128;
             }
@@ -828,7 +831,8 @@ impl Plan {
                 sources[id] |= 1 << index;
             }
         }
-        let mut cache = HashMap::new();
+        let mut unresolved = Vec::new();
+        let mut repeated = false;
         // A filled LIMIT can collapse to one triple. Invalid template triples
         // can also omit fresh nodes. Bound the total pairwise work across all
         // groups even when the graph cannot bound the number of witnesses.
@@ -863,16 +867,21 @@ impl Plan {
             let mut unique = HashSet::new();
             let all_distinct = witnesses.iter().all(|key| unique.insert(key));
             if !all_distinct && public.len() == self.group.len() {
-                return Err(Error::ResultNotProvable);
+                repeated = true;
+                continue;
             }
-            // With one signed source per column, distinct position tuples
-            // already distinguish all solutions, even for a large product.
+            // Each differing fact ID must establish a distinction. A column
+            // can rely on a common deduplicated source or on fully disclosed
+            // triples, even when those triples come from different issuers.
             if all_distinct
                 && (0..witnesses[0].len()).all(|i| {
                     witnesses
                         .iter()
                         .fold(u8::MAX, |mask, key| mask & sources[key[i]])
                         != 0
+                        || witnesses
+                            .iter()
+                            .all(|key| facts[key[i]].iter().all(|t| !t.is_blank_node()))
                 })
             {
                 continue;
@@ -880,6 +889,15 @@ impl Plan {
             remaining = remaining
                 .checked_sub(pairs(group.len()))
                 .ok_or(Error::Capacity)?;
+            unresolved.push((group, witnesses));
+        }
+        // Reserve the entire view first so hash iteration order cannot
+        // decide between a capacity refusal and a failed distinction.
+        if repeated {
+            return Err(Error::ResultNotProvable);
+        }
+        let mut cache = HashMap::new();
+        for (group, witnesses) in unresolved {
             for (i, a) in witnesses.iter().enumerate() {
                 for (j, b) in witnesses[..i].iter().enumerate() {
                     #[cfg(test)]
@@ -1054,7 +1072,8 @@ fn substitute(pattern: &[TermPattern; 3], row: &Row) -> Fact {
 struct Uses {
     last: Option<usize>,
     fixed: usize,
-    tied: usize,
+    tied: Vec<usize>,
+    retired: usize,
 }
 
 impl Uses {
@@ -1066,12 +1085,20 @@ impl Uses {
         if group < choices.tied_from {
             self.fixed += 1;
         } else {
-            self.tied = (self.tied + 1).min(choices.count - choices.tied_from);
+            self.tied.push(group);
         }
     }
 
-    fn count(&self) -> usize {
-        self.fixed + self.tied
+    fn count(&self, seats: usize) -> usize {
+        self.fixed + (self.tied.len() - self.retired).min(seats)
+    }
+
+    fn retire(&mut self, tied: bool) {
+        if tied {
+            self.retired += 1;
+        } else {
+            self.fixed -= 1;
+        }
     }
 }
 
@@ -1079,6 +1106,7 @@ impl Uses {
 // determines all transitive visibility links and provider assignments.
 #[derive(Default)]
 struct Reuse<'a> {
+    seats: usize,
     statements: HashMap<Fact, Fact>,
     frequency: HashMap<Fact, Uses>,
     // Zero once the range has been included.
@@ -1086,22 +1114,67 @@ struct Reuse<'a> {
 }
 
 impl<'a> Reuse<'a> {
-    fn record(&mut self, plan: &Plan, row: &'a Row) -> Result<()> {
+    // Each discarded alternative loses its share of any unpaid cost.
+    // With a single alternative all its costs are already paid.
+    fn retire(&mut self, plan: &Plan, group: &'a [Row], tied: bool) -> Result<()> {
+        if group.len() > 1 {
+            for fact in plan.origins(group) {
+                self.frequency
+                    .get_mut(&fact)
+                    .expect("indexed fact")
+                    .retire(tied);
+            }
+            if !self.ranges.is_empty() {
+                let mut seen = HashSet::new();
+                for row in group {
+                    for (_, var, scope) in plan.row_disclosure(row)?.1.ranges {
+                        let (var, value) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
+                        let key = (scope, var, value);
+                        if seen.insert(key) {
+                            if let Some(uses) = self.ranges.get_mut(&key) {
+                                if uses.count(self.seats) != 0 {
+                                    uses.retire(tied);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        plan: &Plan,
+        row: &'a Row,
+        mut changed: Option<&mut BTreeSet<usize>>,
+    ) -> Result<()> {
         let (facts, local) = plan.row_disclosure(row)?;
         for (fact, slots) in facts.into_iter().zip(local.classes.chunks_exact(3)) {
-            let masked = self
-                .statements
-                .entry(fact.clone())
-                .or_insert_with(|| std::array::from_fn(|_| Term::BlankNode(crate::placeholder(0))));
+            let mut update = false;
+            let masked = self.statements.entry(fact.clone()).or_insert_with(|| {
+                update = true;
+                std::array::from_fn(|_| Term::BlankNode(crate::placeholder(0)))
+            });
             for (i, slot) in slots.iter().enumerate() {
-                if slot.is_none() {
+                if slot.is_none() && masked[i].is_blank_node() {
                     masked[i] = fact[i].clone();
+                    update = true;
+                }
+            }
+            if update {
+                if let Some(indices) = &mut changed {
+                    indices.extend(&self.frequency[&fact].tied);
                 }
             }
         }
         for (_, var, scope) in local.ranges {
             let (var, term) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
             if let Some(uses) = self.ranges.get_mut(&(scope, var, term)) {
+                if let Some(indices) = &mut changed {
+                    indices.extend(&uses.tied);
+                }
                 *uses = Uses::default();
             }
         }
@@ -1158,7 +1231,10 @@ impl Witnesses {
         if self.count < 2 {
             return None;
         }
-        let mut reuse = Reuse::default();
+        let mut reuse = Reuse {
+            seats: self.count - self.tied_from,
+            ..Reuse::default()
+        };
         let share_ranges = policy != Selection::SeparateMasks
             && plan.patterns.scopes.iter().any(|s| !s.ranges.is_empty());
         for (i, group) in self.groups.iter().enumerate() {
@@ -1180,29 +1256,61 @@ impl Witnesses {
                 }
             }
         }
-        let mut rows = Vec::with_capacity(self.groups.len());
-        for (index, group) in self.groups.iter().enumerate() {
+        let mut rows = Vec::with_capacity(self.count);
+        for group in &self.groups[..self.tied_from] {
             let row = group.iter().min_by_key(|r| plan.estimate(r, &reuse))?;
-            if index < self.tied_from {
-                reuse.record(plan, row).ok()?;
-            }
+            reuse.record(plan, row, None).ok()?;
+            reuse.retire(plan, group, false).ok()?;
             rows.push(row);
         }
-        if self.tied_from < self.count {
-            // Price the provisional slice in order. Later occurrences
-            // cannot earn the first one's saving on a common statement.
-            rows[self.tied_from..].sort_by_cached_key(|row| plan.estimate(row, &reuse));
-            let mut priced = Vec::with_capacity(rows.len() - self.tied_from);
-            for (i, row) in rows.drain(self.tied_from..).enumerate() {
-                priced.push((plan.estimate(row, &reuse), row));
-                if i < self.count - self.tied_from {
-                    reuse.record(plan, row).ok()?;
+        // Keep one best alternative per boundary group. Paying a shared
+        // statement or range can lower a price, so revisit its dependents
+        // immediately. Losing seats can only increase an unpaid cost.
+        // Refresh those optimistic prices lazily at the front of the queue.
+        if reuse.seats > 0 {
+            let price = |i: usize, reuse: &Reuse<'_>| {
+                self.groups[i]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, r)| (plan.estimate(r, reuse), i, j))
+                    .min()
+            };
+            let mut prices = vec![None; self.groups.len()];
+            let mut queue = BTreeSet::new();
+            for (i, slot) in prices.iter_mut().enumerate().skip(self.tied_from) {
+                *slot = price(i, &reuse);
+                queue.insert((*slot)?);
+            }
+            let mut changed = BTreeSet::new();
+            while reuse.seats > 0 {
+                let entry @ (_, i, _) = queue.pop_first()?;
+                let current @ (_, _, j) = price(i, &reuse)?;
+                if entry != current {
+                    prices[i] = Some(current);
+                    queue.insert(current);
+                    continue;
+                }
+                prices[i] = None;
+                let group = &self.groups[i];
+                let row = &group[j];
+                rows.push(row);
+                if reuse.seats == 1 {
+                    break;
+                }
+                changed.clear();
+                reuse.record(plan, row, Some(&mut changed)).ok()?;
+                reuse.retire(plan, group, true).ok()?;
+                reuse.seats -= 1;
+                for &index in &changed {
+                    if let Some(old) = prices[index] {
+                        queue.remove(&old);
+                        let new = price(index, &reuse)?;
+                        prices[index] = Some(new);
+                        queue.insert(new);
+                    }
                 }
             }
-            priced.sort_by_key(|(cost, _)| *cost);
-            rows.extend(priced.into_iter().map(|(_, row)| row));
         }
-        rows.truncate(self.count);
         rows.iter()
             .zip(&self.groups)
             .any(|(row, group)| *row != &group[0])
@@ -1436,6 +1544,12 @@ fn shared_charges_count_distinct_groups_and_only_available_limit_seats() {
     // latter can contribute. The other fixed group never uses the fact.
     for (group, total) in [(0, 1), (0, 1), (2, 2), (2, 2), (3, 3), (4, 3), (5, 3)] {
         uses.observe(group, &choices);
-        assert_eq!(uses.count(), total);
+        assert_eq!(uses.count(2), total);
     }
+    uses.retire(false);
+    assert_eq!(uses.count(2), 2);
+    uses.retire(true);
+    assert_eq!(uses.count(1), 1);
+    assert_eq!(uses.count(4), 3);
+    assert_eq!(uses.count(0), 0);
 }

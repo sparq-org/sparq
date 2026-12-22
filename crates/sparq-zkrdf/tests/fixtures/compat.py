@@ -58,7 +58,7 @@ def main():
         original = build(args, root, PUBLISHED, root / src)
         current = build(args, root, "current", src)
         for verifier in [original, current]:
-            run(verifier, "verify", cwd=FIXTURES.parent)
+            run(verifier, "archive", cwd=FIXTURES.parent)
         for issuer, verifier in [(current, original), (original, current)]:
             print(f"{verifier.name} verifies {issuer.name}", flush=True)
             work = root / f"from-{issuer.name}"

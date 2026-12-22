@@ -830,6 +830,48 @@ fn grouping_proves_positive_keys_and_saturated_limits() {
 }
 
 #[test]
+fn visible_type_matches_fill_a_collapsed_slice_across_issuers() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let types = [0, 1].map(|i| {
+        format!("<urn:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:T{i}> .\n")
+    });
+    let mut req = request(
+        "CONSTRUCT { <urn:r> <urn:seen> ?s } WHERE { VALUES ?s { <urn:s> } ?s a [] } LIMIT 2",
+        &[&a, &b],
+    );
+    req.max_result_size = 1;
+    let graph = sparq_core::Graph::load_str(&types.concat(), "nt").unwrap();
+    let expected = sparq_engine::construct_ntriples(&graph, &req.query).unwrap();
+    assert_eq!(expected.trim(), "<urn:r> <urn:seen> <urn:s> .");
+    let sign = |k, i, body: &str| Profile::Matches.issue(k, &document(i, body)).unwrap();
+    let split = vec![sign(&a, 0, &types[0]), sign(&b, 1, &types[1])];
+    assert!(prove(&req, &split[..1]).is_err());
+    for docs in [vec![sign(&a, 0, &types.concat())], split] {
+        let mut proof = prove(&req, &docs).unwrap();
+        assert_eq!(proof.view.len(), docs.len());
+        assert_eq!(
+            proof.result,
+            Answer::Construct {
+                nquads: expected.clone()
+            }
+        );
+        assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
+        let mut shown = proof
+            .view
+            .iter_mut()
+            .flat_map(|v| v.statements.iter_mut().flatten())
+            .filter(|f| f[0].to_string() == "<urn:s>");
+        let first = shown.next().unwrap()[2].clone();
+        let second = shown.next().unwrap();
+        assert!(first.is_named_node() && second[2].is_named_node());
+        assert_ne!(second[2], first);
+        second[2] = first;
+        assert!(verify(&req, &proof).is_err());
+    }
+}
+
+#[test]
 fn construct_uses_the_full_projection_and_template_graph_semantics() {
     let key = SecretKey::generate();
     let data = |extra: &str| {
@@ -3501,6 +3543,37 @@ fn tight_caps_use_the_masked_statement_cost_across_distinct_keys() {
 }
 
 #[test]
+fn single_issuer_ask_prioritizes_a_complete_join_before_truncation() {
+    let mut scalar = [0; 32];
+    scalar[31] = 1;
+    let key = SecretKey::from_bytes(&scalar).unwrap();
+    let mut req = request("ASK { <urn:s> <urn:p> ?x . <urn:s> <urn:q> ?y }", &[&key]);
+    req.profile = Profile::AskV3;
+    let mut text = String::new();
+    let mut docs = Vec::new();
+    for i in 0..=MAX_SELECTIONS {
+        let mut body = format!("<urn:s> <urn:p> <urn:v{i}> .\n");
+        if i == 1 {
+            body.push_str("<urn:s> <urn:q> <urn:w> .\n");
+        }
+        text.push_str(&body);
+        docs.push(req.profile.issue(&key, &document(0, &body)).unwrap());
+    }
+    let graph = sparq_core::Graph::load_str(&document(0, &text), "nt").unwrap();
+    assert!(sparq_engine::ask(&graph, &req.query).unwrap());
+    for _ in 0..2 {
+        let p = prove(&req, &docs).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(p.view[0].statements.iter().flatten().count(), 4);
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+        docs.reverse();
+    }
+    docs.remove(1);
+    assert!(prove(&req, &docs).is_err());
+}
+
+#[test]
 fn bounded_issuer_prefix_is_tried_before_refusal() {
     use sparq_zkrdf::Selection;
     use std::cell::Cell;
@@ -4309,4 +4382,126 @@ fn duplicate_providers_cannot_spend_the_bag_reduction() {
         assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
         wallet.reverse();
     }
+}
+
+#[test]
+fn reduced_bag_reserves_the_last_trial_for_a_complete_document() {
+    let [a, b] = [1, 2].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut req = request("SELECT ?o { ?s <urn:p> ?o }", &[&a, &b]);
+    let shared: String = (0..7)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:m> .\n"))
+        .collect();
+    let full = format!("{shared}<urn:s7> <urn:p> <urn:z> .");
+    let docs = [(&a, document(0, &shared)), (&b, document(1, &full))];
+    let mut wallet = docs
+        .each_ref()
+        .map(|(k, doc)| req.profile.issue(k, doc).unwrap());
+    let mut control = req.clone();
+    control.query = req.query.replace("SELECT", "SELECT DISTINCT");
+    let expected = checked_select(&control, &docs);
+    req.max_presentation_bytes = expected.encode().unwrap().len();
+    for limit in [2, 10] {
+        req.max_result_size = limit;
+        for _ in 0..2 {
+            let mut p = prove(&req, &wallet).unwrap();
+            assert_eq!(p.view.len(), 1);
+            assert_eq!(p.view[0].issuer, 1);
+            assert_eq!(p.result, expected.result);
+            assert_eq!(p.encode().unwrap().len(), req.max_presentation_bytes);
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            let Answer::Select { rows, .. } = &mut p.result else {
+                unreachable!()
+            };
+            rows.pop();
+            assert!(verify(&req, &p).is_err());
+            wallet.reverse();
+        }
+    }
+}
+
+#[test]
+fn a_skipped_arm_cannot_discount_an_unpaid_statement() {
+    let key = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let a = format!("<urn:{}>", "a".repeat(46));
+    let b = format!("<urn:{}>", "b".repeat(130));
+    let g = "<urn:j> <urn:k> <urn:l> .";
+    let h = format!(
+        "<urn:{}> <urn:k> <urn:{}> .",
+        "h".repeat(220),
+        "l".repeat(221)
+    );
+    let mut body = format!("{g}\n{h}\n");
+    for i in 0..6 {
+        for p in [&a[..], &b, "<urn:q>"] {
+            body.push_str(&format!("<urn:s{i}> {p} <urn:v> .\n"));
+        }
+    }
+    let docs = [(&key, document(0, &body))];
+    let query = |extra: &str| {
+        request(
+            &format!(
+        "SELECT DISTINCT ?s {{ {{ ?s {b} <urn:v> . {g} }} UNION {{ ?s {a} <urn:v> }} {extra} }}"),
+            &[&key],
+        )
+    };
+    let control = checked_select(&query(""), &docs);
+    let mut req = query(&format!("UNION {{ ?s <urn:q> <urn:v> . {h} }}"));
+    req.max_presentation_bytes = control.encode().unwrap().len();
+    let p = checked_select(&req, &docs);
+    assert_eq!(p.result, control.result);
+    assert!(matches!(&p.result, Answer::Select { rows, .. } if rows.len() == 6));
+    assert_eq!(p.encode().unwrap().len(), req.max_presentation_bytes);
+    let count = |predicate: &str| {
+        p.view[0]
+            .statements
+            .iter()
+            .flatten()
+            .filter(|f| f[1].to_string() == predicate)
+            .count()
+    };
+    assert_eq!((count(&a), count(&b), count("<urn:q>")), (5, 1, 0));
+    req.max_presentation_bytes -= 1;
+    assert_eq!(verify(&req, &p), Err(Error::Capacity));
+}
+
+#[test]
+fn limit_reprices_each_shared_arm_after_its_first_selection() {
+    let key = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let w = "z".repeat(85);
+    let x = "y".repeat(86);
+    let mut body = String::from("<urn:j> <urn:k> <urn:l> .\n<urn:j> <urn:k> <urn:t> .\n");
+    for i in 0..10 {
+        body.push_str(&format!(
+            "<urn:a> <urn:p{i}> <urn:v> .\n<urn:a> <urn:{w}{i}> <urn:w> .\n<urn:a> <urn:{x}{i}> <urn:x> .\n"
+        ));
+    }
+    let docs = [(&key, document(0, &body))];
+    let query = |pw: &str, px: &str| {
+        request(&format!(
+        "SELECT ?s {{ {{ ?s ?p <urn:v> }} UNION {{ ?s {pw} <urn:w> . <urn:j> <urn:k> <urn:l> }} UNION {{ ?s {px} <urn:x> . <urn:j> <urn:k> <urn:t> }} }} LIMIT 10"), &[&key])
+    };
+    let control = checked_select(
+        &query(&format!("<urn:{w}0>"), &format!("<urn:{x}0>")),
+        &docs,
+    );
+    let mut req = query("?p", "?p");
+    req.max_presentation_bytes = control.encode().unwrap().len();
+    let p = checked_select(&req, &docs);
+    assert_eq!(p.result, control.result);
+    assert_eq!(p.encode().unwrap().len(), req.max_presentation_bytes);
+    let count = |object: &str| {
+        p.view[0]
+            .statements
+            .iter()
+            .flatten()
+            .filter(|f| f[2].to_string() == object)
+            .count()
+    };
+    assert_eq!(
+        (count("<urn:v>"), count("<urn:w>"), count("<urn:x>")),
+        (8, 1, 1)
+    );
+    req.max_presentation_bytes -= 1;
+    let wallet = [req.profile.issue(&key, &docs[0].1).unwrap()];
+    assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
 }

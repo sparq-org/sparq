@@ -107,7 +107,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   first feasible answer in issuer IRI and signed document hash order.
   If there are more than `MAX_SELECTIONS` choices it tries that many
   and returns `Error::SelectionLimit` if the search fails. Original ASK
-  refuses excess choices up front. Each newer profile has two retry
+  refuses excess choices up front. With a single issuer, ASK v3
+  prioritizes documents supporting an entire solution before truncation,
+  preserving hash order within each class. Each newer profile has two retry
   budgets of this size per choice. Smaller covers share one with a quota
   per cover at a given size. The full selection has the other.
   Count a successful document set once per answer, even across
@@ -116,8 +118,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   a fitting proof. When many witnesses compete, the holder can check
   one additional combination per cover before enumeration. It prices
   changes in visibility and hidden responses on reused facts. It splits
-  positive statement costs across possible uses, counts only available
-  LIMIT slots and credits each saving on a shared statement once.
+  positive statement costs across groups still choosing witnesses.
+  As each LIMIT slot fills, it reprices alternatives that use the same
+  statements or ranges. Each shared saving counts once.
   Ordinary and available holders can also split a range cost across
   rows with the same RDF term, variable and FILTER scope. Sharing a
   range reveals equality. Separate masks do not assume such reuse.
@@ -152,6 +155,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   row per tuple, including after a row or byte overflow. The retry uses
   the remaining full selection budget minus one, with a minimum of
   one trial. It shares this allowance with its smaller covers.
+  If the allowance cannot reach every document, the retry first tries
+  those known to support all tuples. It still checks the full query.
   Prefer a full answer over a different lower bound. A reduction proving
   the same answer still competes on cost.
   The verifier always checks the original query and both limits.
@@ -189,7 +194,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   holder keeps a row if each shared position can keep the visibility it
   would have in that row alone. It can reverse projection ties for the
   same answer. If enumeration stops early, a shuffled order can add
-  one new tied witness with weight one. This can still omit provable
+  one new tied witness with weight one. Reordering a visited bag
+  earns no extra vote. This can still omit provable
   rows. Each independent hidden binding gets its own placeholder,
   even for equal terms. Required joins and credential roots remain linked.
   Repeated comparisons may need more range proofs. A short LIMIT or a byte
@@ -234,8 +240,8 @@ New matches and ASK v3 issuance deduplicates lines and orders them by
 HMAC-SHA-256 of each domain-tagged canonical line. A separate HMAC over
 a key derivation label and suite header derives the ordering key from the
 issuer secret. The verifier relies on the issuer to follow this procedure.
-Issuance order is fixed per issuer and suite, so known lines constrain
-which hidden lines can precede a disclosed line.
+Relative order is stable for a signing key and suite. Key rotation can
+change it. Known lines limit which hidden lines can precede a shown line.
 Positions can still link repeated disclosures. Reissue older matches
 credentials to replace their lexical ordering. By default,
 equal hidden terms share a placeholder across rows. Without DISTINCT, the
@@ -256,6 +262,12 @@ store. Check `accepted.result_kind == ResultKind::Contained` for true ASK.
 For single-witness ASK, issue with `Profile::AskV3.issue`, authorize
 `Key::BbsAskV3(issuer.public_key())`, offer `ZkRdfAskV3.declaration()`
 and pass `&ZkRdfAskV3` to both endpoints.
+Single-witness credentials from PR #7604 used an earlier header and
+cannot verify under ASK v3. Reissue them with `Profile::AskV3.issue`,
+authorize `Key::BbsAskV3` and replace the offer with `ZkRdfAskV3`.
+Regenerate requests and presentations for any offer that changed,
+even when another method answered. Original ASK and matches credentials
+need no reissuance for this change.
 For SELECT and CONSTRUCT authorize `Key::BbsMatches(issuer.public_key())`,
 offer `ZkRdfMatches.declaration()`, pass `&ZkRdfMatches` at both ends and
 check `ResultKind::AuthenticatedMatches`. A holder opting into omissions
@@ -270,6 +282,12 @@ messages. Reissue those ASK credentials with `issue` and `Key::Bbs`.
 Upgrade matches verifiers before holders. Earlier verifiers under the
 same ordered identifier may reject a view whose facts recombine into an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
+Conversely, a newer verifier can reject an older `ordered-v1` proof
+even if its CONSTRUCT graph fits. With N = `max_result_size`, all
+groups share N(N − 1)/2 pair checks. Distinct tuples need no pair
+checks when each column uses a common credential or only fully visible
+facts. Exceeding the allowance returns `Capacity` at verification.
+A failed holder self-check can instead yield `ResultNotProvable`.
 For ASK v3 and matches the adapter reserves envelope space and reports
 wallet-dependent failures as `Rejection::ZkRdf(Error::ResultNotProvable)`.
 Original ASK retains the adapter's generic query restrictions and detailed

@@ -1041,20 +1041,20 @@ fn construct_pair_budget_counts_the_whole_view_and_keeps_filled_slices() {
     let plain = "<urn:r> <urn:seen> <urn:s> .\n";
     let facts = |start, end, value| {
         (start..end)
-            .map(|i| format!("<urn:x{i}> <urn:p> <urn:{value}> .\n"))
+            .map(|i| format!("<urn:x{i}> <urn:{value}> <urn:v{i}> .\n"))
             .collect::<String>()
     };
     let left = facts(0, 6, "s");
     let right = facts(6, 12, "s");
     let check = |template: &str, slice: &str, a: &str, b: &str, answer, expected| {
-        let query = format!("CONSTRUCT {{ {template} }} WHERE {{ [] <urn:p> ?s }}{slice}");
-        let (req, p) = signed_views(&query, &[a, b], answer, false);
+        let query = format!("CONSTRUCT {{ {template} }} WHERE {{ VALUES ?s {{ <urn:s> <urn:t> }} [] ?s [] }}{slice}");
+        let (req, p) = signed_views(&query, &[a, b], answer, true);
         assert_eq!(req.max_result_size, 12);
         PAIR_COMPARISONS.set(0);
         assert_eq!(verify(&req, &p), expected);
         PAIR_COMPARISONS.get()
     };
-    // Both issuers contribute to one group. All pairs need checking.
+    // Subjects are masked. Only the visible objects distinguish facts across issuers.
     let ok = Ok(ResultKind::AuthenticatedMatches);
     let template = "<urn:r> <urn:seen> ?s";
     assert_eq!(
@@ -1107,7 +1107,33 @@ fn construct_pair_budget_counts_the_whole_view_and_keeps_filled_slices() {
         graph(&both),
         Err(Error::Capacity),
     );
-    assert!(matches!(pairs, 28 | 45));
+    assert_eq!(pairs, 0);
+}
+
+#[test]
+fn construct_reserves_all_pairs_before_comparing_masked_groups() {
+    // The two-row group alone has no visible distinction across issuers.
+    // In either order, the other group already exceeds the entire budget.
+    for (large, small) in [("s", "t"), ("t", "s")] {
+        let docs = [0, 1].map(|issuer| {
+            let mut body = format!("<urn:y{issuer}> <urn:p> <urn:{small}> .\n");
+            for i in (issuer..13).step_by(2) {
+                body.push_str(&format!("<urn:x{i}> <urn:p> <urn:{large}> .\n"));
+            }
+            body
+        });
+        let (req, p) = signed_views(
+            "CONSTRUCT { <urn:r> <urn:seen> ?s } WHERE { [] <urn:p> ?s } LIMIT 15",
+            &[&docs[0], &docs[1]],
+            Answer::Construct {
+                nquads: "<urn:r> <urn:seen> <urn:s> .\n<urn:r> <urn:seen> <urn:t> .\n".into(),
+            },
+            true,
+        );
+        PAIR_COMPARISONS.set(0);
+        assert_eq!(verify(&req, &p), Err(Error::Capacity));
+        assert_eq!(PAIR_COMPARISONS.get(), 0);
+    }
 }
 
 #[test]
@@ -2368,4 +2394,90 @@ fn overlapping_mask_orders_credit_only_the_new_sample() {
         let proof = best.finish(&req).unwrap();
         assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
     }
+}
+
+#[test]
+fn shuffled_limit_pairs_count_each_witness_bag_once() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let req = cover_request(
+        "SELECT ?x { { ?x <urn:p> ?y . ?y <urn:q> ?a } UNION { ?z <urn:p> ?x . ?z <urn:r> ?b } } LIMIT 2", &keys,
+    );
+    let plan = req.plan().unwrap();
+    let mut body = String::from("<urn:a> <urn:p> <urn:a> .\n");
+    for p in ["q", "r"] {
+        for i in 0..12 {
+            body.push_str(&format!("<urn:a> <urn:{p}> <urn:y{i}> .\n"));
+        }
+    }
+    let doc = cover_document(&keys, 0, &body);
+    let cover = [&doc];
+    let holder = Holder {
+        policy: Selection::SeparateMasks,
+        budget: &|_| usize::MAX,
+    };
+    let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
+    let result = plan.answer(&choices.first(), None, 2).unwrap();
+    assert_eq!(choices.selections().count(), 66);
+    let reverse = plan.alternate_masks(facts(&cover), false).unwrap();
+    assert_eq!(reverse.selections().count(), 66);
+    // Swap only the first two elements. Sample those in reverse order,
+    // then the last (unvisited) pair from the same arm.
+    for (indices, votes) in [
+        (
+            &[
+                23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 0,
+                0, 0,
+            ],
+            65,
+        ),
+        (
+            &[
+                23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 0,
+                10, 10,
+            ],
+            66,
+        ),
+    ] {
+        let mut remaining = MAX_SELECTIONS;
+        let best = with_indices(indices, || {
+            try_cover(
+                &req,
+                &plan,
+                &cover,
+                &choices,
+                &result,
+                holder,
+                &mut remaining,
+            )
+        })
+        .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(best.ties, votes);
+        let proof = best.finish(&req).unwrap();
+        assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
+    }
+}
+
+#[test]
+fn witness_bags_preserve_union_choices_and_duplicate_counts() {
+    let plan = Plan::parse(
+        "SELECT ?s { { ?s <urn:p> ?x } UNION { ?s <urn:p> ?x } }",
+        false,
+    )
+    .unwrap();
+    let rows = plan
+        .wallet_rows(
+            vec![[iri_term("urn:s"), iri_term("urn:p"), iri_term("urn:x")]],
+            Selection::Strict,
+        )
+        .unwrap();
+    let [a, b] = &rows[..] else {
+        panic!("one row per arm")
+    };
+    let pair = |first: &Row, second: &Row| [first.clone(), second.clone(), first.clone()];
+    assert_ne!(witness_bag(&pair(a, b)), witness_bag(&pair(b, a)));
+    assert_eq!(
+        witness_bag(&pair(a, b)),
+        witness_bag(&[b.clone(), a.clone(), a.clone()])
+    );
 }
