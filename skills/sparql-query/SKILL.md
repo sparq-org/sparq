@@ -1333,6 +1333,13 @@ SPARQL Update `USING` identity behavior.
   parallel scan, the executor can probe that leaf within the same row
   allowance. If the probe exceeds the allowance, the executor scans the
   leaf and joins it with the completed sibling.
+  For a wide interruptible SELECT on native parallel builds, a subject
+  star can start from a small, exact key-only range on raw indexes.
+  Each other arm must have a fixed predicate and cost less to probe
+  than to scan. The executor requires a large scan beside a pair of
+  ordered payload scans in the original tree. It bounds the total seed,
+  intermediate and final rows by the scan savings and a fixed cap.
+  Exceeding either bound discards the trial and runs the original tree.
   An interruptible join tries to merge compatible ordered ranges directly,
   skipping gaps in the keys. On compressed indexes it does so only when
   both leaves need scans.
@@ -1396,9 +1403,9 @@ SPARQL Update `USING` identity behavior.
   not exactly meet a rewrite's conditions is left **verbatim** (conservative). `From<Query>` and
   `from_query_with_versions` retain the supplied algebra. For a plain projection over
   `?s <urn:kind> <urn:T> . ?s ?p ?o FILTER(?p = <urn:property>)`, the executor can
-  test the predicate ID during grouped subject lookups. If the predicate range is much
-  smaller than the subject range, it can instead scan that predicate in subject order
-  and seek matching subjects in the other range. Each matching object contributes a row
+  compare the cost of grouped subject lookups with scanning the filtered predicate
+  range. When a scan is cheaper, it walks both ranges in subject order without
+  materialising the anchor subjects. Each matching object contributes a row
   even when only the subject is projected. Prepared execution under
   `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
   bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
@@ -1447,8 +1454,9 @@ SPARQL Update `USING` identity behavior.
   inequality against it. Right-nested conjunctions use the ordinary plan.
   With `id-filter-fastpath`, each inequality must also involve the key or a subject
   so object-only comparisons retain the ordinary plan. ASK can stop after a short arm
-  yields a complete match that passes its FILTER. If bounded probes find no such match,
-  both arms keep their planned join trees. SELECT evaluates both arms for multiplicity.
+  yields a complete match that passes its FILTER. The arms share one probe allowance.
+  Small ranges and inconclusive probes keep the planned join trees. SELECT evaluates
+  both arms for multiplicity.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK

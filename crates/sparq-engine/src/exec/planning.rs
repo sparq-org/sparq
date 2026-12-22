@@ -17,7 +17,7 @@ pub(crate) struct Prepared {
 }
 
 /// Index lookup cost in scan rows for greedy plans and unlimited DP joins.
-const BIND_PROBE_COST: usize = 8;
+pub(super) const BIND_PROBE_COST: usize = 8;
 
 /// Interruptible joins budget for both range boundaries per driver row.
 /// Unlimited joins keep the fixed crossover even when updates are pending
@@ -472,6 +472,10 @@ pub(super) fn eval_bgp_dp(
                     let mut remaining = PAR_THRESHOLD;
                     try_sparse_chain(graph, prepared, candidate, &mut projection, &mut remaining)
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                (DpAccess::Generic, Some(_)) if projection.is_none() => {
+                    try_seeded_star(graph, prepared, &tree)
+                }
                 _ => try_root_leaf(graph, prepared, &tree, projection),
             };
             #[cfg(test)]
@@ -719,6 +723,85 @@ fn preserve_cout(
 #[cfg(feature = "dp-planner")]
 fn leaf_pair<'a>(a: &'a Prepared, b: &'a Prepared) -> (&'a Prepared, &'a Prepared) {
     if a.est <= b.est { (a, b) } else { (b, a) }
+}
+
+/// A wide, single-key SELECT can start from an exact key-only range.
+/// Only bypass the generic tree when it must materialize a large leaf.
+/// Charge the seed and every product, including the final wide rows,
+/// against one small allowance. A decline discards the entire trial.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn try_seeded_star(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+) -> Result<Option<Bindings>, String> {
+    use crate::dp::JoinTree::{self, Join, Leaf};
+
+    // A pair of payload scans merges in subject order. Its sorted output
+    // rules out a sparse hash probe of the sibling (project_sparse_matches).
+    fn scan_size(tree: &JoinTree, prepared: &[Prepared], seed: usize) -> usize {
+        let Join(l, r) = tree else { return 0 };
+        let payload = |t: &JoinTree| matches!(t, Leaf(j) if *j != seed);
+        match (l.as_ref(), r.as_ref()) {
+            (Leaf(i), Join(a, b)) | (Join(a, b), Leaf(i)) if payload(a) && payload(b) => {
+                prepared[*i].est
+            }
+            _ => scan_size(l, prepared, seed).max(scan_size(r, prepared, seed)),
+        }
+    }
+
+    let i = goo_seed(prepared);
+    let seed = &prepared[i];
+    if !matches!(
+        seed.id_pat,
+        [Some(_), Some(_), None] | [None, Some(_), Some(_)]
+    ) || seed.est > CAPPED_SEED_BLOCK
+        || !graph.store().has_perm(sparq_core::store::Perm::Pso)
+    {
+        return Ok(None);
+    }
+    let key = seed.pos_vars.iter().flatten().next();
+    let cost = bind_probe_cost(graph);
+    // Price every intermediate row as a probe, leaving at least one
+    // parallel-sized range of savings even if the trial fills its quota.
+    let limit =
+        (scan_size(tree, prepared, i).saturating_sub(PAR_THRESHOLD) / cost).min(CAPPED_SEED_BLOCK);
+    if seed.est >= limit {
+        return Ok(None);
+    }
+    let mut arms = Vec::with_capacity(prepared.len() - 1);
+    for (j, p) in prepared.iter().enumerate() {
+        if j == i {
+            continue;
+        }
+        if !matches!(p.id_pat, [None, Some(_), None])
+            || p.pos_vars[0].as_ref() != key
+            || !p.prefer_bind_at_cost(seed.est, cost)
+        {
+            return Ok(None);
+        }
+        arms.push(p);
+    }
+
+    budget::check(0)?;
+    arms.sort_unstable_by_key(|p| p.est);
+    let mut driver = eval_join_tree(graph, prepared, &Leaf(i), &[], None);
+    let mut remaining = limit - seed.est;
+    for p in arms {
+        budget::check(0)?;
+        if driver.rows.is_empty() {
+            break;
+        }
+        let Some(rows) = probe_leaf(graph, p, driver, None, &mut remaining)? else {
+            return Ok(None);
+        };
+        driver = rows;
+    }
+    Ok(Some(driver))
 }
 
 /// Keep the selected splits. If the final leaf is the largest range and

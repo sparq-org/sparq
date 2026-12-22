@@ -217,6 +217,7 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     }
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
     let store = graph.store();
+    let scan_limit = prepared[seed].est.saturating_mul(BIND_PROBE_COST);
     // The grouped bind join opens its own predicate range. Decline common
     // predicates from the stored count before touching that index. Check
     // the actual range below too, since statistics are only a planning hint.
@@ -224,9 +225,9 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
         && prepared[seed].est >= CAPPED_SEED_BLOCK
         && store
             .pred_stat(id)
-            .is_none_or(|stat| prepared[seed].prefer_bind(stat.count))
+            .is_none_or(|stat| stat.count <= scan_limit)
     {
-        if let Some(rows) = seek_predicate(graph, id, &prepared[seed])? {
+        if let Some(rows) = seek_predicate(graph, id, &prepared[seed], scan_limit)? {
             let vars = collect_vars(std::slice::from_ref(lookup));
             return Ok(Some(Bindings::unsorted(vars, rows)));
         }
@@ -236,18 +237,23 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     eval_bgp_binary(graph, patterns, &filters).map(Some)
 }
 
-/// Seek the rare predicate's subjects in the unique anchor range. Both
+/// Seek the filtered predicate's subjects in the unique anchor range. Both
 /// scans are subject-ordered. Keep their buffers off the ordinary SELECT path.
 #[cfg(feature = "algebra-rewrite")]
 #[inline(never)]
-fn seek_predicate(graph: &Graph, id: Id, anchor: &Prepared) -> Result<Option<Vec<Row>>, String> {
+fn seek_predicate(
+    graph: &Graph,
+    id: Id,
+    anchor: &Prepared,
+    scan_limit: usize,
+) -> Result<Option<Vec<Row>>, String> {
     use sparq_core::store::Perm;
     let Some(matches) = graph.store().scan_perm(&[None, Some(id), None], Perm::Pso) else {
         return Ok(None);
     };
     #[cfg(test)]
     bind_join_run_grouping::observe_scan(matches.perm);
-    if !anchor.prefer_bind(matches.rows.len()) {
+    if matches.rows.len() > scan_limit {
         return Ok(None);
     }
     let subjects = graph.store().scan(&anchor.id_pat);
@@ -1350,12 +1356,20 @@ fn flat_projection_skips_filtered_root_checks() {
 #[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
 #[test]
 fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
-    let mut data = String::from("@prefix : <urn:> . :outside :rare 0 .");
+    // The two widest predicates straddle the bind crossover by one
+    // non-matching triple. Both must preserve the same subject multiplicities.
+    let mut data = String::from("@prefix : <urn:> . :outside :rare 0 ; :wide 0 .");
     for i in 0..1100 {
-        data.push_str(&format!(" :s{i} a :T ; :common 0,1,2,3,4,5,6,7 ."));
+        data.push_str(&format!(
+            " :s{i} a :T ; :common 0,1,2,3,4,5,6,7 ; :wide 0,1,2,3,4,5,6,7 ."
+        ));
+        data.push_str(&format!(" :x{i} :disjoint 0 ; :mixed 0 ."));
+        if i % 2 == 0 {
+            data.push_str(&format!(" :s{i} :mixed 1,2,3 ."));
+        }
     }
     data.push_str(" :s1 :rare 1, 2 . :s1099 :rare 3 . :other :rare 4 .");
-    // One subject, with triple counts on either side of the bind crossover.
+    // Retain both sides of the former rare-predicate threshold on one subject.
     for i in 0..137 {
         data.push_str(&format!(" :s2 :below {i} ; :above {i} ."));
     }
@@ -1365,26 +1379,32 @@ fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
         strict_numeric_capacity: true,
         ..Default::default()
     };
-    for (filter, n, sparse) in [
+    for (filter, n, indexed) in [
         ("?p = :rare", 3, true),
         ("sameTerm(:rare, ?p)", 3, true),
-        ("?p = :common", 8800, false),
+        ("?p = :mixed", 1650, true),
+        ("?p = :disjoint", 0, true),
+        ("?p = :common", 8800, true),
+        ("?p = :wide", 8800, false),
         ("?p = :below", 137, true),
-        ("?p = :above", 138, false),
+        ("?p = :above", 138, true),
         ("?p = :outside", 0, true),
     ] {
-        for projection in ["?s", "?v ?s ?p"] {
-            let q = format!(
-                "PREFIX : <urn:> SELECT {projection} WHERE {{ ?s ?p ?v . ?s a :T FILTER({filter}) }}"
-            );
+        for (projection, bgp) in [
+            ("?s", "?s a :T . ?s ?p ?v"),
+            ("?s", "?s ?p ?v . ?s a :T"),
+            ("?v ?s ?p", "?s ?p ?v . ?s a :T"),
+        ] {
+            let q =
+                format!("PREFIX : <urn:> SELECT {projection} WHERE {{ {bgp} FILTER({filter}) }}");
             let prepared = prepare_without_rewrite(&q);
             let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
             bind_join_run_grouping::take_observed();
             let actual = crate::query_prepared(&g, &prepared).unwrap();
             let probes = bind_join_run_grouping::take_observed().1;
-            // A sparse probe opens just PSO. The grouped join opens the
+            // A subject intersection opens just PSO. The grouped join opens the
             // first subject and its batch, without a speculative PSO scan.
-            let indexed = sparse && g.store().has_perm(sparq_core::store::Perm::Pso);
+            let indexed = indexed && g.store().has_perm(sparq_core::store::Perm::Pso);
             assert_eq!(probes, if indexed { 1 } else { 2 }, "{q}");
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.len(), n);

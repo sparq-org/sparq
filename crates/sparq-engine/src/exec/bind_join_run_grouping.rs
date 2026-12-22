@@ -1867,6 +1867,90 @@ fn dp_sparse_chain_starts_from_active_subjects_under_object_skew() {
     not(target_arch = "wasm32")
 ))]
 #[test]
+fn dp_wide_star_bounds_all_probes_and_replays_on_overflow() {
+    if !BUILT.contains(&Perm::Pso) {
+        return;
+    }
+    const FIT: usize = CAPPED_SEED_BLOCK - 4; // seed and three single-match probes
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :good :pick :s0, :s2, :missing . :lost :pick :missing .
+         :s0 :tag :ok ; :fan 0 . :s2 :tag :ok ; :fan 0, 1 . :hot :pick :s0, :s1 . :warm :pick :s1 .",
+    );
+    for i in 0..90_000 {
+        ttl.push_str(&format!(" :s{i} :wide {i} . :unused :fan {i} ."));
+        if i < FIT {
+            ttl.push_str(&format!(" :s{i} :small {i} . :s1 :fan {i} ."));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    // Force ordinary DP joins for the reference without limiting any result.
+    let general = crate::QueryBudget {
+        max_rows: Some(1 << 20),
+        ..Default::default()
+    };
+    for (seed, prop, last, count, tried, completed) in [
+        (":good :pick ?s", ":wide", ":fan ?d", 3, true, true),
+        (":lost :pick ?s", ":wide", ":fan ?d", 0, true, true),
+        ("?s :tag :ok", ":wide", ":fan ?d", 3, true, true),
+        // Projecting away the fan-out must preserve duplicate solutions.
+        (
+            ":good :pick ?s",
+            ":wide",
+            ":small ?d ; :fan ?e",
+            3,
+            true,
+            true,
+        ),
+        (":warm :pick ?s", ":wide", ":fan ?d", FIT, true, true),
+        // Every arm fits alone. The final product exceeds the shared cap.
+        (":hot :pick ?s", ":wide", ":fan ?d", FIT + 1, true, false),
+        // A competing tiny range or a tree with no large scan stays generic.
+        (
+            ":good :pick ?s",
+            ":wide",
+            ":fan ?d ; :tag ?v",
+            3,
+            false,
+            false,
+        ),
+        (":good :pick ?s", ":small", ":small ?d", 2, false, false),
+        // The only large range is already paired with the key-only seed.
+        (":good :pick ?s", ":small", ":fan ?d", 3, false, false),
+    ] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?c ?s ?a ?b ?d WHERE {{
+                {seed} . ?s {prop} ?a ; {prop} ?b ; {prop} ?c ; {last}
+            }}"
+        );
+        let expected = crate::query_with_budget(&g, &q, &general).unwrap();
+        assert_eq!(expected.rows.len(), count, "{q}");
+        DP_JOINS.take();
+        take_observed();
+        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(actual.vars, expected.vars, "{q}");
+        assert_eq!(query_bag(actual), query_bag(expected), "{q}");
+        assert_eq!(take_observed().1 > 0, tried, "{q}");
+        assert_eq!(DP_JOINS.take() == (0, 0), completed, "{q}");
+    }
+
+    // Cancel after the first arm has reduced the three seed keys to two.
+    let q = "PREFIX : <urn:> SELECT * WHERE {
+        :good :pick ?s . ?s :wide ?a ; :wide ?b ; :wide ?c ; :fan ?d
+    }";
+    take_observed();
+    let err = cancel_at(2..3, 0, |b| crate::query_with_budget(&g, q, b)).err();
+    assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+    assert!(take_observed().1 > 0);
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
 fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
     let mut ttl = String::from(
         "@prefix : <urn:> . :a :tag 1, 3 . :b :tag 2, 3 .

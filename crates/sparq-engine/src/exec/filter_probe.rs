@@ -1,5 +1,6 @@
 //! Reduce materialization in filtered UNION arms after ordinary SIP has
-//! bound a single subject. Keep the DP tree and its original index ranges.
+//! bound a single subject. ASK can stop at a verified match in a short arm.
+//! SELECT and the ASK fallback keep the DP trees and original index ranges.
 
 use super::*;
 use crate::dp::JoinTree;
