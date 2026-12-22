@@ -73,6 +73,23 @@ Until saved, legacy opens repeat the dictionary scan and cache allocation.
 Cache versions signal semantic compatibility; they do not authenticate archive
 bytes or change the existing trusted-storage assumption.
 
+## Plain string object scans
+
+On native targets, `Graph::scan_string_objects(predicate_id, &mut state, skip, visit)`
+walks a raw predicate range in predicate, subject, object (PSO) order.
+The first complete scan records a pair of fixed-width byte prefixes per block
+in memory. A later scan can use these bounds across different operations.
+`skip(&state, bounds)` runs before each block and can return an error to stop.
+With `None`, the block must be read. With `Some(b)`, return `Ok(true)` to
+skip the block. `sparq_core::store::StringBounds::compare` returns the order
+of all values relative to its argument. Treat `Equal` as inconclusive, even
+when two prefixes match exactly. `visit(&mut state, offset, value)` receives
+the original zero-based PSO range offset and the borrowed plain string.
+
+Use the state only on `Ok(true)`. A non-string can return `Ok(false)` after a
+partial scan. Short ranges, missing PSO, compressed indexes and pending
+updates also return `Ok(false)`. Forks and rebuilt indexes start without bounds.
+
 ## Named graph access
 
 `Graph::named` is private. Read `graph.named()` (an ordered slice) or

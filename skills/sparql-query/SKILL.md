@@ -1206,6 +1206,14 @@ SPARQL Update `USING` identity behavior.
   the cache holds at most B × P predicate ids and B entries. It is dropped after the pushdown.
   Non-predicate projections, pending updates and missing index orders use exact evaluation.
   See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.
+- **Bounded string ordering** keeps input order for ties in both directions.
+  On native parallel builds a single `?s <urn:p> ?value` pattern with
+  `ORDER BY ?value` or `ORDER BY DESC(?value)` and a small LIMIT plus OFFSET
+  can select directly from a large raw PSO range. A complete plain-string
+  scan records [block bounds](../data-formats/SKILL.md#plain-string-object-scans)
+  for later scans. Inconclusive blocks still use full lexical comparisons.
+  Mixed objects use general selection. Working-set limits retain the original
+  intermediate row and byte checks.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
