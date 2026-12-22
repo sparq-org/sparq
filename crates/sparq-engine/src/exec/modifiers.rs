@@ -651,11 +651,9 @@ fn best_objects<'a, K: Ord + Send>(
         .len()
         .div_ceil(rayon::current_num_threads())
         .max(PAR_THRESHOLD);
-    // A later partition can repeatedly compare long common prefixes that
-    // the global heap would reject on the first byte. Bound that extra work
-    // before admitting a key to a local heap. A single heap needs no bound.
-    const MAX_PARTITION_KEY_BYTES: usize = 256;
-    let partitioned = chunk < rows.len();
+    // Even a single partition can compare long prefixes before reaching a
+    // non-string that the ordinary top-k sample would catch up front.
+    const MAX_INDEX_KEY_BYTES: usize = 256;
     let parts: Vec<_> = rows
         .par_chunks(chunk)
         .map(|part| {
@@ -667,7 +665,7 @@ fn best_objects<'a, K: Ord + Send>(
                 let Some(value) = graph.dict().plain_string_value(id) else {
                     return Ok(None);
                 };
-                if partitioned && value.len() > MAX_PARTITION_KEY_BYTES {
+                if value.len() > MAX_INDEX_KEY_BYTES {
                     return Ok(None);
                 }
                 retain_best(&mut heap, k, (key(value), id));
@@ -977,7 +975,7 @@ fn indexed_string_slice_declines_long_keys_inside_worker_ranges() {
         .map(|s| dict.intern_lit(s, xsd::STRING.as_str(), None));
     // Only the first partition starts with good ascending keys. Keep both
     // endpoints short and put the best key after the long common prefixes.
-    let triples = (0..200_000)
+    let mut triples: Vec<_> = (0..200_000)
         .map(|i| {
             let value = match i {
                 0..50_000 => early,
@@ -987,6 +985,18 @@ fn indexed_string_slice_declines_long_keys_inside_worker_ranges() {
             [dict.intern_blank(&format!("s{i}")), p, value]
         })
         .collect();
+    // A single partition can encounter long keys before the first integer.
+    // The ordinary top-k sample catches the integer before starting a heap.
+    let mixed = dict.intern_iri("urn:mixed");
+    let number = dict.intern_lit("1", xsd::INTEGER.as_str(), None);
+    triples.extend((0..50_000).map(|i| {
+        let value = match i {
+            0..6_250 => [a, b][i % 2],
+            49_999 => last,
+            _ => number,
+        };
+        [dict.intern_blank(&format!("s{i}")), mixed, value]
+    }));
     let g = Graph::from_parts(dict, triples);
     let general = crate::QueryBudget {
         max_rows: Some(g.len()),
@@ -997,15 +1007,28 @@ fn indexed_string_slice_declines_long_keys_inside_worker_ranges() {
             .num_threads(workers)
             .build()
             .unwrap();
-        let indexed = workers == 1 && g.store().has_perm(sparq_core::store::Perm::Pso);
         pool.install(|| {
-            for dir in ["ASC", "DESC"] {
-                let q = format!("SELECT ?v WHERE {{ ?s <urn:p> ?v }} ORDER BY {dir}(?v) LIMIT 10");
+            for (pred, dir) in [
+                ("mixed", "ASC"),
+                ("mixed", "DESC"),
+                ("p", "ASC"),
+                ("p", "DESC"),
+            ] {
+                let q =
+                    format!("SELECT ?v WHERE {{ ?s <urn:{pred}> ?v }} ORDER BY {dir}(?v) LIMIT 10");
                 let expected = crate::query_with_budget(&g, &q, &general).unwrap();
                 STRING_HEAP_USED.take();
+                STRING_HEAP_REPLACED.take();
                 let actual = crate::query(&g, &q).unwrap();
                 assert_eq!(actual.rows, expected.rows, "{q}");
-                assert_eq!(STRING_HEAP_USED.take(), !indexed, "{workers} workers, {q}");
+                assert_eq!(
+                    STRING_HEAP_USED.take(),
+                    pred == "p",
+                    "{workers} workers, {q}"
+                );
+                if pred == "mixed" {
+                    assert!(!STRING_HEAP_REPLACED.take(), "{workers} workers, {q}");
+                }
             }
         });
     }
