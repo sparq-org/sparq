@@ -1206,12 +1206,6 @@ SPARQL Update `USING` identity behavior.
   the cache holds at most B × P predicate ids and B entries. It is dropped after the pushdown.
   Non-predicate projections, pending updates and missing index orders use exact evaluation.
   See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.
-- For a bounded `SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 10 OFFSET 5`,
-  native parallel builds can select plain string keys directly from a large predicate
-  range. The first scan builds abbreviated lexical keys in POS order. Later slices
-  and both sort directions share them. Each worker keeps up to OFFSET plus LIMIT
-  occurrences, skips strictly worse keys and compares full strings on ties. Mixed
-  terms or additional projected variables use the ordinary ordering path.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
@@ -1460,8 +1454,9 @@ SPARQL Update `USING` identity behavior.
   inequality against it. Right-nested conjunctions use the ordinary plan.
   With `id-filter-fastpath`, each inequality must also involve the key or a subject
   so object-only comparisons retain the ordinary plan. ASK can stop after a short arm
-  yields a complete match that passes its FILTER. If bounded probes find no such match,
-  both arms keep their planned join trees. SELECT evaluates both arms for multiplicity.
+  yields a complete match that passes its FILTER. The arms share one probe allowance.
+  Small ranges and inconclusive probes keep the planned join trees. SELECT evaluates
+  both arms for multiplicity.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK

@@ -17,7 +17,7 @@ pub(crate) struct Prepared {
 }
 
 /// Index lookup cost in scan rows for greedy plans and unlimited DP joins.
-const BIND_PROBE_COST: usize = 8;
+pub(super) const BIND_PROBE_COST: usize = 8;
 
 /// Only try an ASK witness when probing a full seed block would beat
 /// each large scan. Spend at most one block's worth of scan work on

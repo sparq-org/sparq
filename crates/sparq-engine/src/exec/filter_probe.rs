@@ -134,13 +134,14 @@ impl<'a> Arm<'a> {
         if !eqjoin::probe_chain(graph, &steps, &mut path, remaining, &|p| p[2] != key) {
             return Ok(None);
         }
+        path.remove(0); // The prefix already binds the key.
         let mut b = Bindings::unsorted(
             vec![
                 anchor.pos_vars[0].clone().unwrap(),
                 self.excluded.clone(),
                 end.pos_vars[2].clone().unwrap(),
             ],
-            vec![Row::from_slice(&path[1..])],
+            vec![path],
         );
         apply_filter(graph, local, &mut b, self.expr)?;
         Ok((!b.rows.is_empty()).then_some(b))
@@ -225,19 +226,24 @@ pub(super) fn try_union(
     if ask && !graph.store().is_compressed() {
         let mut remaining = ASK_PROBE_LIMIT;
         for arm in [&l, &r] {
-            if remaining == 0 {
-                break;
-            }
             if let Some(b) = arm.witness(graph, local, key, &mut remaining)? {
                 return Ok(Some(b));
             }
             budget::check(0)?;
+            if remaining == 0 {
+                break;
+            }
         }
     }
     Ok(Some(union_bindings(
         l.run(graph, local, key)?,
         r.run(graph, local, key)?,
     )))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROOT_CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Restrict the shortcut to unordered roots. Two constant tests on the same
@@ -250,6 +256,8 @@ pub(super) fn try_root(
     ask: bool,
 ) -> Result<Option<Bindings>, String> {
     use GraphPattern as G;
+    #[cfg(test)]
+    ROOT_CHECKED.set(true);
     let (project, distinct) = match root {
         G::Distinct { inner } => (inner.as_ref(), true),
         _ => (root, false),

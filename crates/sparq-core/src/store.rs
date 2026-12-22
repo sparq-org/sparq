@@ -367,9 +367,6 @@ impl Overlay {
     }
 }
 
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-mod string_keys;
-
 pub struct TripleStore {
     // Each permutation in its column order, sorted (so binary search on a bound prefix
     // is a plain lexicographic comparison of the leading columns) — owned or mmap'd.
@@ -385,9 +382,6 @@ pub struct TripleStore {
     // Per-predicate stats keyed by predicate id (for the cost-based planner).
     // Arc-shared across forks like the permutations (read-only after build).
     pred_stats: std::sync::Arc<FxHashMap<Id, PredStat>>,
-    // Derived only from the immutable POS range and its dictionary.
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    string_keys: string_keys::Columns,
     // The delta-overlay of pending updates, `None` when there are none — so the scan
     // hot path pays exactly one (perfectly predicted) branch when no update happened.
     // NOTE: `pred_stats` is not overlay-adjusted (planner estimates only); `estimate`
@@ -1024,8 +1018,6 @@ impl TripleStore {
         TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            string_keys: Default::default(),
             overlay: None,
             #[cfg(feature = "mmap")]
             pin: None,
@@ -1057,8 +1049,6 @@ impl TripleStore {
         TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            string_keys: Default::default(),
             overlay: None,
             #[cfg(feature = "mmap")]
             pin: None,
@@ -1506,8 +1496,6 @@ impl TripleStore {
         Ok(TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            string_keys: Default::default(),
             overlay: None,
             pin,
         })
@@ -1706,8 +1694,6 @@ impl TripleStore {
         TripleStore {
             perms: std::sync::Arc::clone(&self.perms),
             pred_stats: std::sync::Arc::clone(&self.pred_stats),
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            string_keys: Default::default(),
             overlay: self.overlay.clone(),
             #[cfg(feature = "mmap")]
             pin: self.pin.clone(),
@@ -1720,16 +1706,12 @@ impl TripleStore {
         self.overlay.as_ref().map_or(0, |ov| ov.added.len() + ov.deleted.len())
     }
 
-    /// Heap footprint of the permutation indexes, string keys, overlay and planner's
+    /// Heap footprint of the permutation indexes, the overlay and the planner's
     /// per-predicate statistics map in bytes (for benchmarking). Memory-mapped
     /// permutations contribute 0 — their resident pages are OS page cache. The stats map
     /// is counted as capacity × (entry + 1 control byte), like `Dict`'s tables (#3115).
     pub fn heap_bytes(&self) -> usize {
-        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        let keys = self.string_keys.heap_bytes();
-        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-        let keys = 0;
-        keys + self.perms.iter().map(PermData::heap_bytes).sum::<usize>()
+        self.perms.iter().map(PermData::heap_bytes).sum::<usize>()
             + self.overlay.as_ref().map_or(0, |ov| ov.heap_bytes())
             + self.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1)
     }

@@ -101,6 +101,7 @@ thread_local! {
     #[cfg(feature = "id-filter-fastpath")]
     pub(super) static CLASSIFICATIONS: Cell<usize> = const { Cell::new(0) };
     static ASK_WITNESS: Cell<bool> = const { Cell::new(false) };
+    static PROBE_EDGES: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -244,6 +245,8 @@ pub(super) fn probe_chain(
             break;
         }
         *remaining -= 1;
+        #[cfg(test)]
+        PROBE_EDGES.set(PROBE_EDGES.get() + 1);
         path.push(scan.to_spo(row)[2 - input]);
         if probe_chain(graph, rest, path, remaining, accept) {
             return true;
@@ -2070,7 +2073,103 @@ mod tests {
     }
 
     #[test]
+    fn indexed_ask_skips_modest_disjoint_paths() {
+        let mut data = PFX.to_owned();
+        for i in 0..1200 {
+            data.push_str(&format!(
+                " ex:d{i} a ex:D ; ex:link ex:s{i} . ex:e{i} a ex:E ; ex:other ex:t{i} .
+                  ex:s{i} ex:value ex:a{i} . ex:t{i} ex:value ex:b{i} ."
+            ));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        let q = format!(
+            "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
+             ?s ex:value ?a . ?t ex:value ?b FILTER(?a = ?b) }}"
+        );
+        assert!(bag(&g, &q.replace("ASK", "SELECT * WHERE")).is_empty());
+        PROBE_EDGES.take();
+        assert!(!crate::ask(&g, &q).unwrap());
+        assert_eq!(PROBE_EDGES.take(), 0);
+    }
+
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    #[test]
+    fn indexed_ask_bounds_misses_across_union_arms() {
+        let q = format!(
+            "{PFX} ASK {{ ?s a ex:Person ; ex:id 1 .
+              {{ ?d ex:by ?s, ?a . ?a ex:name ?n FILTER(?s != ?a) }}
+              UNION {{ ?d ex:ed ?s, ?a . ?a ex:name ?n FILTER(?s != ?a) }} }}"
+        );
+        for (n, late_hit, edges) in [(1200, false, 0), (8500, false, 128), (8500, true, 128)] {
+            let mut data = format!("{PFX} ex:s a ex:Person ; ex:id 1 ; ex:name 0 .");
+            for i in 0..300 {
+                data.push_str(&format!(
+                    " ex:d{i} ex:by ex:s, ex:a{i} ; ex:ed ex:s, ex:b{i} ."
+                ));
+            }
+            for i in 0..n {
+                data.push_str(&format!(" ex:u{i} ex:name {i} ."));
+                if i >= 600 {
+                    data.push_str(&format!(" ex:x{i} ex:by ex:u{i} ; ex:ed ex:u{i} ."));
+                }
+            }
+            if late_hit {
+                data.push_str(" ex:b299 ex:name 1 .");
+            }
+            let g = Graph::load_str(&data, "trig").unwrap();
+            let expected = general_bag(&g, &q);
+            assert_eq!(!expected.is_empty(), late_hit);
+            PROBE_EDGES.take();
+            assert_eq!(bag(&g, &q), expected);
+            assert_eq!(PROBE_EDGES.take(), edges);
+        }
+    }
+
+    #[test]
     fn indexed_ask_checks_both_anchors_and_value_equality() {
+        let check = |g: &Graph, answer: bool, early: bool, case: &str| {
+            for cmp in ["?a = ?b", "?b = ?a"] {
+                let q = format!(
+                    "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
+                    ?s ex:value ?a . ?t ex:value ?b FILTER({cmp}) }}"
+                );
+                let full = q.replace("ASK", "SELECT * WHERE");
+                assert_eq!(!bag(g, &full).is_empty(), answer);
+                let (actual, scans) = with_scans(|| crate::ask(g, &q).unwrap());
+                assert_eq!(actual, answer, "{case}");
+                assert_eq!(scans.is_empty(), early, "{case}");
+            }
+        };
+        let mut padding = String::new();
+        for i in 0..8500 {
+            padding.push_str(&format!(
+                " ex:d{i} a ex:D ; ex:link ex:s . ex:e{i} a ex:E . ex:x{i} ex:value {i} ; ex:other ex:y{i} ."
+            ));
+        }
+        for (left, right, anchor, answer, early) in [
+            ("ex:n", "ex:n", "ex:E", true, true),
+            ("1", "1.0", "ex:E", true, false),
+            ("ex:n", "ex:n", "ex:Other", false, false),
+            ("ex:n", "ex:m", "ex:E", false, false),
+            (
+                r#""NaN"^^xsd:double"#,
+                r#""NaN"^^xsd:double"#,
+                "ex:E",
+                false,
+                false,
+            ),
+        ] {
+            let g = Graph::load_str(
+                &format!(
+                    "{PFX} ex:d a ex:D ; ex:link ex:s . ex:e a {anchor} ; ex:other ex:t .
+                     ex:s ex:value {left} . ex:t ex:value {right} . {padding}"
+                ),
+                "turtle",
+            )
+            .unwrap();
+            check(&g, answer, early, &format!("{left} {right} {anchor}"));
+        }
+
         let nan = r#""NaN"^^xsd:double"#;
         for (left, right, anchor, subjects, hit, answer, early) in [
             ("ex:n", "ex:n", "ex:E", 8192, 0, true, false),
@@ -2095,21 +2194,12 @@ mod tests {
                   ex:s ex:value {left} . ex:t ex:value {right} ."
             ));
             let g = Graph::load_str(&data, "trig").unwrap();
-            for cmp in ["?a = ?b", "?b = ?a"] {
-                let q = format!(
-                    "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
-                    ?s ex:value ?a . ?t ex:value ?b FILTER({cmp}) }}"
-                );
-                let full = q.replace("ASK", "SELECT * WHERE");
-                assert_eq!(!bag(&g, &full).is_empty(), answer);
-                let (actual, scans) = with_scans(|| crate::ask(&g, &q).unwrap());
-                assert_eq!(actual, answer, "{left} {right} {anchor}");
-                assert_eq!(
-                    scans.is_empty(),
-                    early,
-                    "{left} {right} {anchor} {subjects} {hit}"
-                );
-            }
+            check(
+                &g,
+                answer,
+                early,
+                &format!("{left} {right} {anchor} {subjects} {hit}"),
+            );
         }
     }
 
@@ -2161,7 +2251,7 @@ mod tests {
             "{PFX} ex:a a ex:Person ; ex:id 1 ; ex:name 1 . ex:b ex:name ex:d .
              ex:d ex:p ex:a, ex:b, ex:c . ex:e ex:q ex:a, ex:c ."
         );
-        for i in 0..8193 {
+        for i in 0..8500 {
             data.push_str(&format!(
                 " ex:x{i} ex:p ex:y{i} ; ex:q ex:y{i} ; ex:name {i} ."
             ));
