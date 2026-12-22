@@ -1496,7 +1496,11 @@ impl<'a> Parser<'a> {
         // A prefix ends at the first ASCII colon, always a UTF-8 boundary.
         let (pfx, local) = match tok.bytes().position(|b| b == b':') {
             Some(i) => (&tok[..i], &tok[i + 1..]),
-            None if self.keywords.as_ref().is_some_and(|kws| !tok.is_empty() && !kws.contains(tok)) => {
+            None if self
+                .keywords
+                .as_ref()
+                .is_some_and(|kws| !tok.is_empty() && !kws.contains(tok)) =>
+            {
                 ("", tok)
             }
             None => return Err(format!("bad token '{tok}' at {start}")),
@@ -2398,13 +2402,31 @@ pub(super) mod parse_surface_tests {
         // through the map. Equal offsets make diagnostics comparable too.
         let extra = "@prefix unused: <urn:other:> . ";
         for (name, body) in [
-            ("", r#":s :p :o, :a:b . @prefix : <new/> . :s :p "x"^^:dt ."#),
-            ("é", r"é:s é:p é:a\#b . @prefix éx: <urn:q:> . éx:s é:p é:x:y ."),
-            ("e.g", "e.g:s e.g:p e.g:o . @prefix e.g: <#> . e.g:s a e.g:v ."),
+            (
+                "",
+                r#":s :p :o, :a:b . @prefix : <new/> . :s :p "x"^^:dt ."#,
+            ),
+            (
+                "é",
+                r"é:s é:p é:a\#b . @prefix éx: <urn:q:> . éx:s é:p é:x:y .",
+            ),
+            (
+                "e.g",
+                "e.g:s e.g:p e.g:o . @prefix e.g: <#> . e.g:s a e.g:v .",
+            ),
             ("a", "a:s a a:o . @prefix ab: <urn:q:> . ab:s a:p ab:x ."),
-            ("p", "@prefix q: <urn:q:> . q:x p:y q:z . PREFIX p: <urn:new:> p:s q:p p:o ."),
-            ("p", "{ @prefix p: <urn:inner:> . p:x p:y p:z } => { p:s p:p p:o } ."),
-            ("rdf", "rdf:s rdf:type rdf:nil . @prefix rdf: <urn:next:> . rdf:s a rdf:o ."),
+            (
+                "p",
+                "@prefix q: <urn:q:> . q:x p:y q:z . PREFIX p: <urn:new:> p:s q:p p:o .",
+            ),
+            (
+                "p",
+                "{ @prefix p: <urn:inner:> . p:x p:y p:z } => { p:s p:p p:o } .",
+            ),
+            (
+                "rdf",
+                "rdf:s rdf:type rdf:nil . @prefix rdf: <urn:next:> . rdf:s a rdf:o .",
+            ),
             ("", "@keywords a, is . s a o ."),
             ("e", "@forAll e:s . { e:s e:p e:o } => { e:s e:q e:o } ."),
             ("e", "e:s e:p missing:o ."),

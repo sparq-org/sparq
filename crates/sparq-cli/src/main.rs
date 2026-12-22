@@ -124,7 +124,6 @@ fn open_direct_output(path: &std::path::Path) -> std::io::Result<std::fs::File> 
 fn check_output_path(out: &str) -> std::io::Result<Target> {
     let path = std::path::Path::new(out);
     let target = output_target(path)?;
-    #[cfg(feature = "mmap")]
     if let Target::Staged(resolved) = &target {
         let reserved = sparq_core::dir_lock::is_reserved_store_path(path)?
             || (resolved != path && sparq_core::dir_lock::is_reserved_store_path(resolved)?);
@@ -868,10 +867,7 @@ fn cmd_compact(args: &[String]) {
 #[cfg(feature = "diff")]
 fn diff_format(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
-    let uncompressed = [".gz", ".bz2", ".zst", ".zstd"]
-        .into_iter()
-        .find_map(|suffix| lower.strip_suffix(suffix))
-        .unwrap_or(&lower);
+    let (uncompressed, _) = split_compression(&lower);
     match std::path::Path::new(uncompressed)
         .extension()
         .and_then(std::ffi::OsStr::to_str)
@@ -1749,27 +1745,42 @@ fn die_unknown_format(format: &str) -> ! {
     std::process::exit(2);
 }
 
+enum Compression {
+    Gzip,
+    Bzip2,
+    Zstd,
+}
+
+fn split_compression(path: &str) -> (&str, Option<Compression>) {
+    match path.rsplit_once('.') {
+        Some((stem, "gz")) => (stem, Some(Compression::Gzip)),
+        Some((stem, "bz2")) => (stem, Some(Compression::Bzip2)),
+        Some((stem, "zst" | "zstd")) => (stem, Some(Compression::Zstd)),
+        _ => (path, None),
+    }
+}
+
 /// Opens a (possibly compressed) RDF document as a streaming reader. `.gz`/`.bz2`/`.zst[d]` are
 /// decompressed transparently on the fly — the decompressed bytes are never all held at once.
 fn open_reader(path: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+    #[cfg(test)]
+    post_load_tests::record(post_load_tests::Event::Reader);
     let file = std::fs::File::open(path)?;
-    Ok(if path.ends_with(".gz") {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
-    } else if path.ends_with(".bz2") {
-        Box::new(bzip2::read::MultiBzDecoder::new(file))
-    } else if path.ends_with(".zst") || path.ends_with(".zstd") {
-        // (sq-fo528) Accept frames produced with zstd's large-window mode.
-        let mut decoder = zstd::stream::read::Decoder::new(file)?;
-        decoder.window_log_max(31)?;
-        Box::new(decoder)
-    } else {
-        Box::new(file)
+    Ok(match split_compression(path).1 {
+        Some(Compression::Gzip) => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        Some(Compression::Bzip2) => Box::new(bzip2::read::MultiBzDecoder::new(file)),
+        Some(Compression::Zstd) => {
+            // (sq-fo528) Accept frames produced with zstd's large-window mode.
+            let mut decoder = zstd::stream::read::Decoder::new(file)?;
+            decoder.window_log_max(31)?;
+            Box::new(decoder)
+        }
+        None => Box::new(file),
     })
 }
 
 #[cfg(test)]
 mod open_reader_tests {
-    #[cfg(feature = "mmap")]
     #[test]
     fn reserved_output_refusal_leaves_the_store_untouched() {
         const CHILD: &str = "SPARQ_TEST_RESERVED_OUTPUT";
@@ -1935,8 +1946,6 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         sparq_core::Graph::load_reader_parallel(reader, format).unwrap_or_else(|e| die(e))
     } else {
         use std::io::Read;
-        let mut text = String::new();
-        open_reader(path).and_then(|mut r| r.read_to_string(&mut text)).unwrap_or_else(|e| die(e.to_string()));
         // N-Quads / TriG (and — sq-oy1f.4 — JSON-LD, whose `@graph` carries named
         // graphs) load as a DATASET so GRAPH queries and full-dataset re-serialisation (`dump …
         // jsonld`) see the named graphs instead of folding them into the default graph.
@@ -1948,6 +1957,16 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         );
         #[cfg(not(feature = "jsonld"))]
         let dataset = matches!(format, "nquads" | "n-quads" | "trig" | "application/trig");
+        // Hand the core loader the file so it can read ranges in parallel and
+        // release the input before merging dictionaries and building indexes.
+        if !dataset && split_compression(path).1.is_none() {
+            return sparq_core::Graph::load_file(path, format)
+                .unwrap_or_else(|e| die(e.to_string()));
+        }
+        let mut text = String::new();
+        open_reader(path)
+            .and_then(|mut r| r.read_to_string(&mut text))
+            .unwrap_or_else(|e| die(e.to_string()));
         if dataset {
             sparq_core::Graph::load_dataset(&text, format).unwrap_or_else(|e| die(e))
         } else {
@@ -2053,6 +2072,7 @@ mod post_load_tests {
 
     #[derive(Debug, PartialEq, Eq)]
     pub(super) enum Event {
+        Reader,
         Ready(StoreProfile),
         #[cfg(feature = "mimalloc")]
         Collected,
@@ -2083,6 +2103,67 @@ mod post_load_tests {
         assert!(force);
         super::mi_collect(force);
         record(Event::Collected);
+    }
+
+    #[test]
+    fn whole_graph_files_bypass_the_reader_and_match_buffered_input() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("sparq-graph-{}.ttl", std::process::id()));
+        let gzip = base.with_extension("ttl.gz");
+        let triples = "<urn:s> <urn:p> \"猫\" .\n<urn:s> <urn:p> <urn:o> .\n";
+        let turtle = "@prefix : <http://ex/> .\n:s :p \"é\" ; :q :o, :o .\n";
+        let quad = "<urn:s> <urn:p> <urn:o> <urn:g> .\n";
+        for (format, text, reader) in [
+            ("turtle", turtle, false),
+            ("ttl", turtle, false),
+            ("text/turtle", turtle, false),
+            ("application/turtle", turtle, false),
+            ("nt", triples, false),
+            ("application/n-triples", triples, false),
+            ("ntriples", triples, true),
+            ("n-triples", triples, true),
+            ("nq", quad, false),
+            ("application/n-quads", quad, false),
+            ("nquads", quad, true),
+            ("n-quads", quad, true),
+            ("trig", "<urn:g> { <urn:s> <urn:p> <urn:o> . }", true),
+        ] {
+            std::fs::write(&base, text).unwrap();
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(text.as_bytes()).unwrap();
+            std::fs::write(&gzip, encoder.finish().unwrap()).unwrap();
+            let expected = if matches!(format, "nquads" | "n-quads" | "trig") {
+                sparq_core::Graph::load_dataset(text, format)
+            } else {
+                sparq_core::Graph::load_str(text, format)
+            }
+            .unwrap();
+            for path in [&base, &gzip] {
+                let graph = load_quiet_raw(path.to_str().unwrap(), format);
+                let events = EVENTS.take();
+                assert_eq!(
+                    events.contains(&Event::Reader),
+                    reader || path == &gzip,
+                    "{path:?} {format}"
+                );
+                assert_eq!(diff_triples(&graph), diff_triples(&expected));
+                assert!(graph
+                    .named()
+                    .iter()
+                    .map(|(name, _)| name)
+                    .eq(expected.named().iter().map(|(name, _)| name)));
+                if !reader {
+                    assert!(graph.iter_ids().eq(expected.iter_ids()));
+                    assert_eq!(graph.dict().len(), expected.dict().len());
+                    for id in 1..=expected.dict().len() as u32 {
+                        assert_eq!(graph.dict().term(id), expected.dict().term(id));
+                    }
+                }
+            }
+        }
+        std::fs::remove_file(base).unwrap();
+        std::fs::remove_file(gzip).unwrap();
     }
 
     fn scan_bytes(graph: &sparq_core::Graph) -> Vec<u8> {
@@ -2142,7 +2223,7 @@ mod post_load_tests {
             Ok("compressed") => StoreProfile::Compressed,
             other => panic!("unexpected child profile {other:?}"),
         };
-        let mut expected = vec![Event::Ready(profile)];
+        let mut expected = vec![Event::Reader, Event::Ready(profile)];
         #[cfg(feature = "mimalloc")]
         expected.push(Event::Collected);
 
@@ -2170,9 +2251,10 @@ mod post_load_tests {
         let actual = std::fs::read(&out).unwrap();
         std::fs::remove_file(out).unwrap();
         assert_eq!(actual, scan_bytes(&oracle));
+        // N3 reads its source directly, bypassing open_reader in both profiles.
         let closure_events = match profile {
-            StoreProfile::Raw => &expected[1..],
-            StoreProfile::Compressed => &expected[..],
+            StoreProfile::Raw => &expected[2..],
+            StoreProfile::Compressed => &expected[1..],
         };
         assert_eq!(EVENTS.take(), closure_events, "standalone closure");
 
@@ -2187,7 +2269,7 @@ mod post_load_tests {
         assert_eq!(EVENTS.take(), expected, "memstat");
 
         args.push("compressed".into());
-        expected[0] = Event::Ready(StoreProfile::Compressed);
+        expected[1] = Event::Ready(StoreProfile::Compressed);
         cmd_memstat(&args);
         assert_eq!(EVENTS.take(), expected, "memstat with positional override");
     }

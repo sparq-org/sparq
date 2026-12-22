@@ -2322,12 +2322,11 @@ mod tests {
         (r.map(|c| c.facts.len()), run.get())
     }
 
-    /// Rounds the `n`-edge linear chain needs: one per edge, plus the round that finds
-    /// nothing new and the closing check of the stratum.
-    const fn linear_rounds(n: usize) -> usize {
-        n + LINEAR_EXTRA_ROUNDS
+    /// One round per edge and one that finds nothing new. This chain has no
+    /// downstream reader, so only debug builds run a further closing check.
+    fn linear_rounds(n: usize) -> usize {
+        n + 1 + usize::from(cfg!(debug_assertions))
     }
-    const LINEAR_EXTRA_ROUNDS: usize = 2;
 
     #[test]
     fn a_long_linear_walk_closes_under_the_default_allowance() {

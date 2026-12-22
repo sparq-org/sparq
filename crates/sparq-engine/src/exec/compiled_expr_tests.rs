@@ -433,3 +433,127 @@ fn compile_expr_matches_eval_expr_for_all_variants() {
         assert_compiled_matches_original(&g, &captured, &b, e);
     }
 }
+
+// Count column evaluations on the owned-value path. Only the compiled
+// evaluator records visits, so the reference evaluator cannot mask a miss.
+thread_local! {
+    static COLUMN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_operand(expr: &CompiledExpr) {
+    if matches!(expr, CompiledExpr::Var(Some(_))) {
+        COLUMN_VISITS.set(COLUMN_VISITS.get() + 1);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_borrowed_comparison(
+    graph: &Graph,
+    local: &LocalVocab,
+    eligible: &Bindings,
+    mixed: &Bindings,
+    expr: &Expression,
+) {
+    COLUMN_VISITS.set(0);
+    assert_compiled_matches_original(graph, local, eligible, expr);
+    assert_eq!(COLUMN_VISITS.get(), 0, "{expr:?}");
+    assert_compiled_matches_original(graph, local, mixed, expr);
+    assert!(COLUMN_VISITS.get() > 0, "{expr:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn borrowed_string_comparisons_preserve_order_and_decline_mixed_rows() {
+    let graph = Graph::load_str(
+        r#"<urn:s> <urn:p> "", "ä", "10", "2", "2"@en, "2"^^<urn:other> ."#,
+        "turtle",
+    )
+    .unwrap();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let id = |l: Literal| graph.id_of(&Term::Literal(l)).unwrap();
+    let strings = ["", "ä", "10", "2"].map(|s| id(Literal::new_simple_literal(s)));
+    let tagged = Literal::new_language_tagged_literal("2", "en").unwrap();
+    let others = [
+        NO_ID,
+        dict::inline_id_of_int(2).unwrap(),
+        id(tagged.clone()),
+        id(Literal::new_typed_literal(
+            "2",
+            oxrdf::NamedNode::new("urn:other").unwrap(),
+        )),
+        local.intern(Literal::new_simple_literal("2").into()),
+    ];
+    let vars = vec![Variable::new("x").unwrap(), Variable::new("y").unwrap()];
+    let rows = |ids: &[Id]| {
+        let mut rows = Vec::new();
+        for &x in &strings {
+            for &y in ids {
+                rows.push(Row::from_slice(&[x, y]));
+                rows.push(Row::from_slice(&[y, x]));
+            }
+        }
+        Bindings::unsorted(vars.clone(), rows)
+    };
+    let eligible = rows(&strings);
+    let mixed = rows(&others);
+    for op in [
+        Expression::Equal,
+        Expression::Less,
+        Expression::LessOrEqual,
+        Expression::Greater,
+        Expression::GreaterOrEqual,
+    ] {
+        for (left, right) in [
+            (var_expr("x"), var_expr("y")),
+            (var_expr("x"), str_expr("2")),
+            (str_expr("10"), var_expr("y")),
+        ] {
+            let expr = op(Box::new(left), Box::new(right));
+            assert_borrowed_comparison(&graph, &local, &eligible, &mixed, &expr);
+        }
+        for other in [
+            Expression::Literal(tagged.clone()),
+            int_expr("2"),
+            var_expr("absent"),
+        ] {
+            let expr = op(Box::new(var_expr("x")), Box::new(other));
+            assert_compiled_matches_original(&graph, &local, &eligible, &expr);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn borrowed_iri_equality_checks_both_parts_in_either_position() {
+    let graph = Graph::load_str(
+        r#"<urn:s> <urn:p> <http://ex/#é>, <http://ex/#éx>, <http://other/#é>, <urn:a>, "urn:a" ."#,
+        "turtle",
+    )
+    .unwrap();
+    let iri = |s: &str| oxrdf::NamedNode::new(s).unwrap();
+    let vars = vec![Variable::new("x").unwrap()];
+    let names = ["http://ex/#é", "http://ex/#éx", "http://other/#é", "urn:a"];
+    let mut local = LocalVocab::for_dataset(&graph);
+    let rows = names
+        .iter()
+        .map(|s| Row::from_slice(&[graph.id_of(&iri(s).into()).unwrap()]))
+        .collect();
+    let eligible = Bindings::unsorted(vars.clone(), rows);
+    let mixed = Bindings::unsorted(
+        vars,
+        vec![
+            Row::from_slice(&[graph
+                .id_of(&Literal::new_simple_literal("urn:a").into())
+                .unwrap()]),
+            Row::from_slice(&[local.intern(iri("urn:a").into())]),
+            Row::from_slice(&[NO_ID]),
+        ],
+    );
+    for name in names.into_iter().chain(["http://ex/#", "urn:missing"]) {
+        let constant = Expression::NamedNode(iri(name));
+        for (left, right) in [(var_expr("x"), constant.clone()), (constant, var_expr("x"))] {
+            let expr = Expression::Equal(Box::new(left), Box::new(right));
+            assert_borrowed_comparison(&graph, &local, &eligible, &mixed, &expr);
+        }
+    }
+}
