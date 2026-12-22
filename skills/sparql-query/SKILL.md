@@ -1310,9 +1310,10 @@ SPARQL Update `USING` identity behavior.
   no savings because they can skip large gaps even when subject ranges
   overlap. A probe plan must retain every ordered intersection involving
   a key-only pattern. Only the last arm may expand the number of rows.
-  When two key-only patterns intersect before a single arm that may
-  produce multiple matches per key, the planner keeps the original
-  tree so the root join can bound the probes and fall back to a scan.
+  For three patterns, the planner keeps the original tree when two
+  key-only patterns drive a multivalued arm. It also keeps that tree when
+  an ordered intersection can drive batched probes on the only large leaf,
+  even if one input to the intersection binds another variable.
   Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }

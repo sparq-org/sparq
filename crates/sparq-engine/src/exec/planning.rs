@@ -663,6 +663,20 @@ pub(super) fn plan_bgp_dp(
             if scans < PAR_THRESHOLD {
                 return Some((tree, single_key, DpAccess::Generic));
             }
+            // Leave a lone large root to try_root_leaf. It can batch probes
+            // when the intersection yields at least two keys but fewer rows
+            // than either input, even if the seed's partner binds a payload.
+            #[cfg(feature = "parallel")]
+            if n == 3
+                && required.is_some_and(|(i, j)| {
+                    [i, j]
+                        .into_iter()
+                        .all(|k| (3..PAR_THRESHOLD).contains(&prepared[k].est))
+                })
+                && prepared.iter().any(|p| p.saves_parallel_scan(2, cost))
+            {
+                return Some((tree, single_key, DpAccess::Generic));
+            }
             let probes = prepared[seed]
                 .est
                 .saturating_mul(cost)

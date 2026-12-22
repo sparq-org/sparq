@@ -2297,7 +2297,7 @@ fn dp_drives_a_wide_star_from_the_selective_key() {
 ))]
 #[test]
 fn dp_large_star_preserves_the_ordered_key_intersection() {
-    let mut ttl = String::from("@prefix : <urn:> . :s0 :rare true .\n");
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :rare true . :outside :kind :x, :y .\n");
     let subjects = 2 * PAR_THRESHOLD;
     for i in 0..subjects {
         let kind = if i % 2 == 0 { "even" } else { "odd" };
@@ -2335,6 +2335,28 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
         max_rows: Some(g.len()),
         ..deadline.clone()
     };
+    // Only one of each pair of members is active. Batch the surviving
+    // keys for either root orientation, including a multivalued predicate.
+    // Hiding the subject must keep every copy of :even.
+    if BUILT.contains(&Perm::Pso) {
+        for (vars, body) in [
+            ("?s ?v", ":active ?a ; :member true ; :kind ?v"),
+            ("?v", ":active ?a ; :member true ; :kind ?v"),
+            ("?v", ":value ?v ; :active ?a ; :member true"),
+        ] {
+            let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ ?s {body} }}");
+            let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
+            assert_eq!(expected.len(), subjects.div_ceil(128));
+            for budget in [&deadline, &crate::QueryBudget::cancelled_by(Arc::default())] {
+                DP_REPRICED.take();
+                take_observed();
+                let got = query_bag(crate::query_with_budget(&g, &q, budget).unwrap());
+                assert_eq!(got, expected);
+                assert_eq!(take_observed().1, 2, "{q}");
+                assert!(!DP_REPRICED.take(), "{q}");
+            }
+        }
+    }
     // Cout joins the two key-only ranges first. Repricing can instead
     // pair :active with :value, which cannot merge in that order.
     for (first, second, rows, probes) in [
