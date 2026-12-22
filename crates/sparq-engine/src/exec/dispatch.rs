@@ -878,19 +878,26 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
         return None;
     }
     let k = order.iter().position(|&c| c == target_pos)?;
-    let rows = scan.rows.as_ref();
+    skipscan_rows(&scan.rows, |r| r[k])
+}
+
+fn skipscan_rows(
+    rows: &[[Id; 3]],
+    mut key: impl FnMut(&[Id; 3]) -> Id,
+) -> Option<(Vec<Id>, usize)> {
     let mut out: Vec<Id> = Vec::new();
-    let mut scanned = 0usize;
     let mut i = 0usize;
     while i < rows.len() {
         if distinct_scan_exhausted(out.len()) {
             return None;
         }
-        let v = rows[i][k];
+        let v = key(&rows[i]);
         out.push(v);
-        scanned += 1;
-        i += equal_run_len(&rows[i..], |r| r[k] <= v);
+        // A projected value can span most of the index. Search the suffix
+        // directly to avoid probing a long run twice.
+        i += rows[i..].partition_point(|r| key(r) <= v).max(1);
     }
+    let scanned = out.len();
     Some((out, scanned))
 }
 
@@ -1538,7 +1545,11 @@ fn try_capped(
             }
             // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
             // capped join chain.
-            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap)
+            if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
+                return Ok(None); // Cycles and triple-term decomposition need a different plan.
+            }
+            let prepared = prepare_bgp(graph, &patterns)?;
+            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap, prepared).map(Some)
         }
         GraphPattern::Union { left, right } => {
             // Left branch first; the right branch is only touched when the left did
@@ -1653,7 +1664,13 @@ fn try_capped(
                     // This untraced BGP is already flat. Borrow it for the
                     // ordinary plan, retaining the operator's budget checks.
                     budget::check(0)?;
-                    direct = Some(eval_flat_conjunctive(graph, local, patterns, Vec::new(), None)?);
+                    direct = Some(eval_flat_conjunctive(
+                        graph,
+                        local,
+                        patterns,
+                        Vec::new(),
+                        None,
+                    )?);
                     false
                 }
                 G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. } => true,
@@ -1767,33 +1784,24 @@ pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 /// each block's actual cardinality and sort metadata. Pinning a cached hash build
 /// to the RHS can change row order, which the multiset contract allows.
 ///
-/// Returns `None` (caller falls back to full evaluation) for the shapes the binary
-/// chain does not cover: cyclic (WCOJ / LFTJ) BGPs and quoted-triple (RDF 1.2)
-/// constraint decompositions.
+/// The caller supplies a prepared binary group without triple-term constraints.
 pub(super) fn eval_bgp_binary_capped(
     graph: &Graph,
     local: &mut LocalVocab,
     patterns: &[TriplePattern],
     filters: &[Expression],
     cap: usize,
-) -> Result<Option<Bindings>, String> {
-    if !bgp_uses_binary(patterns) {
-        return Ok(None); // Only a root slice can try capped LFTJ.
-    }
-    let (_, constraints) = extract_quoted_constraints(patterns);
-    if !constraints.is_empty() {
-        return Ok(None); // triple-term decomposition: keep the full path
-    }
+    prepared: Vec<Prepared>,
+) -> Result<Bindings, String> {
     let (pat_filters, residual) = split_sargable(graph, patterns, filters);
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
-    let prepared = prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     if cap == 0 {
         // Zero rows requested: an empty partial answer is valid under the contract
         // (`|result| >= cap` — the caller's slice truncates to nothing either way).
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     let seed = goo_seed(&prepared);
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
@@ -1861,7 +1869,7 @@ pub(super) fn eval_bgp_binary_capped(
                 result.vars.iter().filter(|v| prepared[i].var_pos(v).is_some()).cloned().collect();
             if connecting.len() == 1
                 && distinct_pattern_vars(&prepared[i].pos_vars)
-                && result.rows.len().saturating_mul(8) < prepared[i].est
+                && prepared[i].prefer_bind(result.rows.len())
             {
                 let jv = &connecting[0];
                 let rk = result.col(jv).unwrap();
@@ -1927,10 +1935,7 @@ pub(super) fn eval_bgp_binary_capped(
         // block's `result` layout — the BGP variables) so the id fast path fires on capped fused
         // BGP+FILTER shapes too. Drain-safe as in `eval_flat_conjunctive`.
         #[cfg(feature = "id-filter-fastpath")]
-        let idfast_cols = {
-            let bgp = GraphPattern::Bgp { patterns: patterns.to_vec() };
-            nonliteral_filter_cols(graph, &bgp, &result)
-        };
+        let idfast_cols = residual_filter_cols(graph, patterns, &result, &residual);
         for f in &residual {
             if result.rows.is_empty() {
                 break;
@@ -1952,7 +1957,7 @@ pub(super) fn eval_bgp_binary_capped(
         }
         start = end;
     }
-    Ok(Some(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]))))
+    Ok(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
 }
 
 // Conservative private allowance for retained scan and index storage, not a
@@ -3040,9 +3045,12 @@ pub(super) fn eval_flat_conjunctive(
         let bound = match (seeded, projection) {
             (Some(b), _) => b,
             #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
-            (None, Some(vars)) if can_narrow_join(patterns, &residual, vars) => {
-                eval_flat_select(graph, patterns, &pat_filters, BgpOutput::General(Some(vars)))?
-            }
+            (None, Some(vars)) if can_narrow_join(patterns, &residual, vars) => eval_flat_select(
+                graph,
+                patterns,
+                &pat_filters,
+                BgpOutput::General(Some(vars)),
+            )?,
             // The optional Yannakakis prepass cost-gates the unseeded binary join.
             #[cfg(feature = "yannakakis")]
             (None, _) => eval_bgp_yannakakis(graph, patterns, &pat_filters)?,
@@ -3060,10 +3068,7 @@ pub(super) fn eval_flat_conjunctive(
     // set). Drain-safe: `with_idfast_nonlit_cols` drains on the first consuming `apply_filter`, so
     // a nested EXISTS on a different layout sees the empty default. Built once (cheap) and reused.
     #[cfg(feature = "id-filter-fastpath")]
-    let idfast_cols = {
-        let bgp = GraphPattern::Bgp { patterns: patterns.to_vec() };
-        nonliteral_filter_cols(graph, &bgp, &b)
-    };
+    let idfast_cols = residual_filter_cols(graph, patterns, &b, &residual);
     for f in &residual {
         // Spatial pushdown (sq-mg9): if this residual FILTER is a pushable geof:
         // predicate and a SpatialProvider is installed, pre-restrict the rows to the
@@ -3818,6 +3823,9 @@ fn projected_join_respects_filter_scope_and_budget() {
     .unwrap();
     for (filter, limited, narrow, count) in [
         ("", false, true, 9),
+        // A split sharing both ?s and ?a declines indexed execution.
+        // The generic root join must still receive the projection.
+        ("?s x:a ?a", false, true, 9),
         ("FILTER(?a < ?b)", false, true, 7),
         ("FILTER(?a < ?b && ?c = 6)", false, false, 4),
         ("FILTER(?a < ?b)", true, false, 7),
@@ -3834,7 +3842,8 @@ fn projected_join_respects_filter_scope_and_budget() {
         };
         let budget = QueryBudget {
             max_bytes: limited.then_some(1 << 20),
-            ..QueryBudget::unlimited()
+            // Also exercise the interruptible plain SELECT path.
+            ..QueryBudget::cancelled_by(Default::default())
         };
         budget::with_budget(&budget, || {
             let mut local = LocalVocab::for_dataset(&graph);
@@ -3849,6 +3858,10 @@ fn projected_join_respects_filter_scope_and_budget() {
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.rows, expected.rows);
         });
+        NARROW_JOINS.set(0);
+        let result = crate::query_with_budget(&graph, &query, &budget).unwrap();
+        assert_eq!(NARROW_JOINS.get(), usize::from(narrow));
+        assert_eq!(result.rows.len(), count);
     }
 }
 
@@ -3903,6 +3916,29 @@ pub(super) fn equal_run_len(rows: &[[Id; 3]], same: impl FnMut(&[Id; 3]) -> bool
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod distinct_scan_tests {
     use super::*;
+
+    #[test]
+    fn distinct_skipscan_bounds_key_reads_on_long_runs() {
+        for len in [1023, 1024, 1025] {
+            let rows: Vec<_> = (0..4)
+                .flat_map(|p| (0..len).map(move |s| [p, s, 0]))
+                .collect();
+            let mut reads = 0;
+            let (ids, scanned) = skipscan_rows(&rows, |r| {
+                reads += 1;
+                r[0]
+            })
+            .unwrap();
+            assert_eq!(ids, [0, 1, 2, 3]);
+            assert_eq!(scanned, ids.len());
+            // One run head and at most one binary search per distinct key.
+            let bound = ids.len() * (2 + rows.len().next_power_of_two().ilog2() as usize);
+            assert!(
+                reads <= bound,
+                "run length {len}: {reads} reads exceed {bound}"
+            );
+        }
+    }
 
     #[test]
     fn run_search_stays_local_and_stops_at_first_change() {
@@ -3960,22 +3996,25 @@ mod distinct_scan_tests {
         use std::fmt::Write;
         use std::time::{Duration, Instant};
 
-        let mut data = String::new();
-        for i in 0..=DISTINCT_POLL_MASK + 1 {
-            writeln!(data, "<urn:s{i}> <urn:p> {i} .").unwrap();
-            writeln!(data, "<urn:t> <urn:q> {i} .").unwrap();
-        }
-        let graph = Graph::load_str(&data, "turtle").unwrap();
         let limits = crate::QueryBudget {
             deadline: Some(Instant::now() + Duration::from_secs(60)),
             ..Default::default()
         };
-        for query in [
-            "SELECT DISTINCT ?v WHERE { ?s ?p ?v }",
-            "SELECT DISTINCT ?p WHERE { ?s <urn:p> ?v . ?t ?p ?v }",
-        ] {
-            assert_same_rows(&graph, query, true, &limits);
-            assert_eq!(POLLS.get(), 2);
+        // Pin the polling boundary independently of the implementation's mask.
+        for (distinct, polls) in [(4096, 1), (4097, 2)] {
+            let mut data = String::new();
+            for i in 0..distinct {
+                writeln!(data, "<urn:s{i}> <urn:p> {i} .").unwrap();
+                writeln!(data, "<urn:t> <urn:q> {i} .").unwrap();
+            }
+            let graph = Graph::load_str(&data, "turtle").unwrap();
+            for query in [
+                "SELECT DISTINCT ?v WHERE { ?s ?p ?v }",
+                "SELECT DISTINCT ?p WHERE { ?s <urn:p> ?v . ?t ?p ?v }",
+            ] {
+                assert_same_rows(&graph, query, true, &limits);
+                assert_eq!(POLLS.get(), polls, "{distinct} distinct keys in {query}");
+            }
         }
     }
 

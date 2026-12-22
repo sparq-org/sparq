@@ -74,8 +74,12 @@ fn key_only_merge_reuses_ordered_rows_and_declines_incompatible_inputs() {
     let val = Variable::new("value").unwrap();
     let payload = [1, 2, 2, 4, 5, 5, 7, 8];
     let unique = [2, 3, 5, 7, 9];
+    let long: Vec<Id> = (1..=100).collect();
     for (keys, data, reuse) in [
         (&unique[..], &payload[..], true),
+        (&long, &[1, 2], false),
+        (&long, &[1, 100], true),
+        (&unique, &[2, 2, 3, 3], true),
         (&[2, 2, 5, 7], &payload, false),
         (&[2, 5, 3, 7], &payload, false),
         (&[NO_ID, 2, 5, 7], &payload, false),
@@ -129,6 +133,35 @@ fn key_only_merge_reuses_ordered_rows_and_declines_incompatible_inputs() {
             assert_eq!(actual.sorted_by, reference.sorted_by);
             assert_eq!(actual.rows, reference.rows);
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn key_only_merge_skips_uniqueness_scan_for_a_short_prefix() {
+    let k = Variable::new("key").unwrap();
+    let v = Variable::new("value").unwrap();
+    // Both joins decline on these keys. Only the second needs to
+    // discover the duplicate, which must produce two matching rows.
+    for (id, checked, matches) in [(1, false, 1), (100, true, 2)] {
+        let keys = Bindings::new(
+            vec![k.clone()],
+            (1..=100)
+                .chain([100])
+                .map(|i| Row::from_slice(&[i]))
+                .collect(),
+            Some(k.clone()),
+        );
+        let row = Row::from_slice(&[id, 7]);
+        let data = Bindings::new(
+            vec![k.clone(), v.clone()],
+            vec![row.clone()],
+            Some(k.clone()),
+        );
+        CHECKED_UNIQUENESS.set(false);
+        let out = join_bindings(keys, data);
+        assert_eq!(CHECKED_UNIQUENESS.get(), checked);
+        assert_eq!(out.rows, vec![row; matches]);
     }
 }
 
@@ -472,9 +505,68 @@ fn yannakakis_cost_gate_falls_back_below_threshold() {
     assert_eq!(prepass.rows.len(), 1); // only s1 has both a and b
 }
 
-#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 std::thread_local! {
+    static BINDING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) static CHECKED_UNIQUENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static MERGED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Count physical scans even when the projection subsequently declines.
+pub(super) fn observe_scan(_pattern: IdPattern) {
+    BINDING_SCANS.set(BINDING_SCANS.get() + 1);
+    #[cfg(feature = "value-join")]
+    eqjoin::observe_scan(_pattern);
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn compact_compressed_fallback_scans_each_leaf_once() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::Perm;
+
+    let mut ttl = String::from("<urn:s0> <urn:q> <urn:yes> .\n");
+    for i in 0..=PAR_THRESHOLD {
+        ttl.push_str(&format!("<urn:s{i}> <urn:p> {i} .\n"));
+    }
+    let root = std::env::temp_dir().join(oxrdf::BlankNode::default().as_str());
+    let dir = root.join("compact");
+    Graph::load_str(&ttl, "turtle")
+        .unwrap()
+        .save_compressed(&dir)
+        .unwrap();
+    // A full-index reader can also open an image written by a compact build.
+    for perm in [Perm::Sop, Perm::Pso, Perm::Ops] {
+        std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), []).unwrap();
+    }
+    let graph = Graph::open(&dir).unwrap();
+    let patterns = bgp("SELECT * WHERE { ?s <urn:p> ?v . ?s <urn:q> <urn:yes> }");
+    let prepared = prepare_bgp(&graph, &patterns).unwrap();
+    assert!(prepared[0].est >= PAR_THRESHOLD);
+    // A row cap forces the materialised reference path.
+    let budget = crate::QueryBudget {
+        max_rows: Some(graph.len()),
+        ..Default::default()
+    };
+    for (i, j) in [(0, 1), (1, 0)] {
+        let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
+        let run = || eval_join_tree(&graph, &prepared, &tree, &[], None);
+        let reference = budget::with_budget(&budget, run);
+        assert_eq!(reference.rows.len(), 1);
+        BINDING_SCANS.take();
+        let result = run();
+        assert_eq!(BINDING_SCANS.take(), 2, "left leaf {i}");
+        assert_eq!(result.vars, reference.vars);
+        assert_eq!(result.sorted_by, reference.sorted_by);
+        assert_eq!(result.rows, reference.rows);
+    }
+    drop(graph);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -508,7 +600,7 @@ fn merged_scans_match_materialised_leaves_in_order() {
             let patterns = bgp(&format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}"));
             prepare_bgp(&g, &patterns).unwrap()
         };
-        let compare = |body: &str, filters: &[Option<(usize, ScanCmp)>], expected: bool| {
+        let compare = |body: &str, filters: &[Option<(usize, ScanCmp)>], expected: [bool; 2]| {
             let prepared = prepare(body);
             assert!(prepared.iter().all(|p| !p.unsatisfiable));
             for (i, j) in [(0, 1), (1, 0)] {
@@ -517,7 +609,7 @@ fn merged_scans_match_materialised_leaves_in_order() {
                 let tree = Join(Box::new(Leaf(i)), Box::new(Leaf(j)));
                 MERGED_SCANS.take();
                 let actual = eval_join_tree(&g, &prepared, &tree, filters, None);
-                assert_eq!(MERGED_SCANS.take(), usize::from(expected), "{body}");
+                assert_eq!(MERGED_SCANS.take(), usize::from(expected[i]), "{body}");
                 assert_eq!(actual.vars, reference.vars, "{body}");
                 assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
                 assert_eq!(actual.rows, reference.rows, "{body}");
@@ -525,7 +617,6 @@ fn merged_scans_match_materialised_leaves_in_order() {
         };
         for (body, expected) in [
             ("?k :p ?a . ?k :q ?b", pso),
-            ("?k :p 1 . ?k :q ?b", pso),
             ("?k :p 1 . ?k :q 4", true),
             ("?k :p 1 . ?k :q 6", true),
             ("?k :p 6 . ?k :q 4", true),
@@ -539,10 +630,12 @@ fn merged_scans_match_materialised_leaves_in_order() {
             ("?k :p ?a . ?x :q ?k", false),
             ("?k ?p ?o . ?k ?q ?v", false),
         ] {
-            compare(body, &[], expected);
+            compare(body, &[], [expected; 2]);
         }
+        // Only the reverse orientation can check PSO on the first scan.
+        compare("?k :p 1 . ?k :q ?b", &[], [false, pso]);
         let body = ":a ?k ?a . :z ?k ?b";
-        compare(body, &[Some((2, ScanCmp::Num(NumCmp::Gt(2.0))))], false);
+        compare(body, &[Some((2, ScanCmp::Num(NumCmp::Gt(2.0))))], [false; 2]);
         for budget in [
             QueryBudget {
                 max_rows: Some(2048),
@@ -557,11 +650,11 @@ fn merged_scans_match_materialised_leaves_in_order() {
                 ..Default::default()
             },
         ] {
-            budget::with_budget(&budget, || compare(body, &[], false));
+            budget::with_budget(&budget, || compare(body, &[], [false; 2]));
         }
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         budget::with_budget(&QueryBudget::cancelled_by(flag.clone()), || {
-            compare(body, &[], true);
+            compare(body, &[], [true; 2]);
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
             let prepared = prepare(body);
             let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
@@ -630,8 +723,10 @@ fn sparse_scan_matches_materialised_join_in_probe_order() {
             };
             SPARSE_SCANS.take();
             PROJECTED_SCANS.take();
+            BINDING_SCANS.take();
             let tree = Join(Box::new(l), Box::new(r));
             let actual = eval_join_tree(&graph, &prepared, &tree, &filters, projection);
+            assert_eq!(BINDING_SCANS.take(), prepared.len(), "{body}");
             assert_eq!(SPARSE_SCANS.take(), usize::from(expected), "{body}");
             if expected {
                 assert!(!reference.rows.is_empty());
