@@ -2,7 +2,7 @@ use super::*;
 use spargebra::SparqlParser;
 
 /// Extracts the BGP triple patterns from a simple `SELECT * WHERE { ... }`.
-fn bgp(sparql: &str) -> Vec<TriplePattern> {
+pub(super) fn bgp(sparql: &str) -> Vec<TriplePattern> {
     let q = SparqlParser::new().parse_query(sparql).unwrap();
     let spargebra::Query::Select { pattern, .. } = q else { panic!() };
     let mut patterns = Vec::new();
@@ -506,7 +506,7 @@ fn yannakakis_cost_gate_falls_back_below_threshold() {
 }
 
 std::thread_local! {
-    static BINDING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BINDING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) static CHECKED_UNIQUENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]

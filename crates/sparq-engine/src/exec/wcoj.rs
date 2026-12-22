@@ -1328,6 +1328,15 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
         [None, None, Some(_)] => (Perm::Osp, 1),
         _ => return None,
     };
+    // Stable sort preserves build order within each posting. Count groups
+    // before opening the scan so the indexed join can read it just once.
+    let mut postings: Vec<_> = input.rows.iter().collect();
+    postings.sort_by_key(|row| row[k]);
+    let groups = postings.chunk_by(|a, b| a[k] == b[k]);
+    if prefer_indexed_probe(postings.len(), groups.clone().count()) {
+        return None;
+    }
+
     let scan = graph.store().scan_perm(&p.id_pat, perm)?;
     #[cfg(test)]
     wcoj_tests::observe_scan(p.id_pat);
@@ -1337,13 +1346,10 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
     #[cfg(test)]
     wcoj_tests::SPARSE_SCANS.set(wcoj_tests::SPARSE_SCANS.get() + 1);
 
-    // Stable sort preserves the build order within each posting. Iterate
-    // the matching triples first, just as the hash probe would do.
-    let mut postings: Vec<_> = input.rows.iter().collect();
-    postings.sort_by_key(|row| row[k]);
+    // Iterate the matching triples first, just as the hash probe would do.
     let mut data = scan.rows.as_ref();
     let mut rows = Vec::new();
-    'groups: for group in postings.chunk_by(|a, b| a[k] == b[k]) {
+    'groups: for group in groups {
         if budget::exhausted(rows.len()) {
             break;
         }
@@ -1505,6 +1511,54 @@ mod indexed_probe_tests {
                     assert_eq!(INDEXED_PROBES.get(), usize::from(indexed));
                     assert_eq!(wcoj_tests::DIRECT_SLOTS.get() == 0, indexed);
                     assert_eq!(actual.vars, expected.vars);
+                    assert_eq!(actual.rows, expected.rows);
+                });
+            });
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn sparse_scan_yields_to_eligible_indexed_probe() {
+        use crate::dp::JoinTree::{Join, Leaf};
+        use wcoj_tests::{bgp, BINDING_SCANS, SPARSE_SCANS};
+
+        // Subject-bound scans keep the same order even with compact indexes.
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for i in 0..4 {
+            ttl.push_str(&format!(":left :u{i} :c0, :c1 . :right :u{i} :c0, :c1 .\n"));
+        }
+        for i in 0..50_000 {
+            ttl.push_str(&format!(":posts :c{} :p{i} .\n", i % 8));
+        }
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        let patterns = bgp("PREFIX : <urn:> SELECT * WHERE {
+            :left ?u ?c . :right ?u ?c . :posts ?c ?p
+        }");
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let eval = |tree: &crate::dp::JoinTree| eval_join_tree(&graph, &prepared, tree, &[], None);
+        let build = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+        let expected = hash_join_with_parallelism(&eval(&build), &eval(&Leaf(2)), false);
+        assert_eq!(expected.rows.len(), 50_000);
+        let tree = Join(Box::new(build), Box::new(Leaf(2)));
+        let free = QueryBudget::unlimited();
+        let cancellable = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        for (workers, limits, indexed) in [
+            (4, &free, true),
+            (1, &free, false),
+            (4, &cancellable, false),
+        ] {
+            pool(workers).install(|| {
+                budget::with_budget(limits, || {
+                    INDEXED_PROBES.take();
+                    SPARSE_SCANS.take();
+                    BINDING_SCANS.take();
+                    let actual = eval(&tree);
+                    assert_eq!(INDEXED_PROBES.take(), usize::from(indexed));
+                    assert_eq!(SPARSE_SCANS.take(), usize::from(!indexed));
+                    assert_eq!(BINDING_SCANS.take(), patterns.len());
+                    assert_eq!(actual.vars, expected.vars);
+                    assert_eq!(actual.sorted_by, expected.sorted_by);
                     assert_eq!(actual.rows, expected.rows);
                 });
             });
