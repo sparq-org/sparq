@@ -1390,20 +1390,21 @@ pub(super) fn try_project_tree(
     }
     #[cfg(feature = "parallel")]
     if let crate::dp::JoinTree::Join(l, r) = tree {
-        return try_sparse_scan_join(graph, prepared, l, r, filters);
+        return try_scan_join(graph, prepared, l, r, filters);
     }
     None
 }
 
 /// A large ordered leaf would be the probe side of a hash join. Defer
 /// projecting it until we know the other input's keys. If they are sparse,
-/// seek to just their runs and emit in the original scan order.
+/// seek to just their runs. For an object key, probe in the original
+/// subject order so hash-join output (including ties) stays unchanged.
 #[cfg(all(
     feature = "dp-planner",
     feature = "parallel",
     not(target_arch = "wasm32")
 ))]
-fn try_sparse_scan_join(
+fn try_scan_join(
     graph: &Graph,
     prepared: &[Prepared],
     left: &crate::dp::JoinTree,
@@ -1428,7 +1429,9 @@ fn try_sparse_scan_join(
         return None;
     }
     let input = eval_join_tree(graph, prepared, other, filters, None);
-    if let Some(out) = project_sparse_matches(graph, p, &input) {
+    if let Some(out) = project_sparse_matches(graph, p, &input)
+        .or_else(|| project_object_matches(graph, p, &input))
+    {
         return Some(out);
     }
 
@@ -1487,7 +1490,7 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
         return None;
     }
     #[cfg(test)]
-    wcoj_tests::SPARSE_SCANS.set(wcoj_tests::SPARSE_SCANS.get() + 1);
+    wcoj_tests::PROBED_SCANS.set(wcoj_tests::PROBED_SCANS.get() + 1);
 
     // Iterate the matching triples first, just as the hash probe would do.
     let mut data = scan.rows.as_ref();
@@ -1519,6 +1522,98 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
     let mut output = input.vars.clone();
     output.extend(vars.cloned());
     Some(Bindings::unsorted(output, rows))
+}
+
+/// The object is not the leading key of PSO. Instead of materialising the
+/// entire probe and hashing a tuple per row, match object IDs in place.
+/// Keep larger builds on the partitioned and direct-addressing paths.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn project_object_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Option<Bindings> {
+    use rayon::prelude::*;
+    use sparq_core::store::Perm;
+
+    let [Some(subject), None, Some(object)] = &p.pos_vars else {
+        return None;
+    };
+    let key = input.col(object)?;
+    let store = graph.store();
+    let n = input.rows.len();
+    if !needs_pso(p)
+        || n >= PAR_THRESHOLD
+        || input.vars.len() >= Row::new().inline_size()
+        || input.col(subject).is_some()
+        || store.has_overlay()
+        || store.is_compressed()
+    {
+        return None;
+    }
+    let scan = store.scan_perm(&p.id_pat, Perm::Pso)?;
+    // Only substitute a strict build/probe split with fully bound keys.
+    // An unbound object would sort first in POS.
+    if scan.rows.len() <= n || store.scan_perm(&p.id_pat, Perm::Pos)?.rows.first()?[1] == NO_ID {
+        return None;
+    }
+
+    let mut vars = input.vars.clone();
+    vars.push(subject.clone());
+    let mut table = FxHashMap::<Id, Posting>::with_capacity_and_hasher(n, Default::default());
+    const BATCH: usize = 1024;
+    for (i, row) in input.rows.iter().enumerate() {
+        if i.is_multiple_of(BATCH) && budget::exhausted(0) {
+            return Some(Bindings::unsorted(vars, Vec::new()));
+        }
+        if row[key] == NO_ID {
+            return None;
+        }
+        table.entry(row[key]).or_default().push(i);
+    }
+    if prefer_indexed_probe(n, table.len()) {
+        return None;
+    }
+    #[cfg(test)]
+    {
+        wcoj_tests::observe_scan(p.id_pat);
+        wcoj_tests::PROBED_SCANS.set(wcoj_tests::PROBED_SCANS.get() + 1);
+    }
+    if n == 0 || budget::exhausted(0) {
+        return Some(Bindings::unsorted(vars, Vec::new()));
+    }
+    // Bound cancellation latency both on long stretches of misses and
+    // within a single high-fanout posting. Preserve build order on ties.
+    let limits = budget::snapshot();
+    let rows = scan
+        .rows
+        .par_chunks(BATCH)
+        .try_fold(Vec::new, |mut rows, chunk| {
+            limits.worker_check(0)?;
+            for &[_, s, o] in chunk {
+                if let Some(matches) = table.get(&o) {
+                    rows.reserve(matches.len());
+                    for &i in matches {
+                        if rows.len().is_multiple_of(BATCH) {
+                            #[cfg(test)]
+                            bind_join_run_grouping::observe_poll(rows.len());
+                            limits.worker_check(rows.len())?;
+                        }
+                        let mut row = input.rows[i].clone();
+                        row.push(s);
+                        rows.push(row);
+                    }
+                }
+            }
+            Ok(rows)
+        })
+        .try_reduce(Vec::new, |mut a, mut b| {
+            a.append(&mut b);
+            Ok(a)
+        })
+        .unwrap_or_else(budget::failed_worker_rows);
+    budget::exhausted(rows.len());
+    Some(Bindings::unsorted(vars, rows))
 }
 
 /// With just one shared column, first on each side, a unique key-only
@@ -1664,7 +1759,7 @@ mod indexed_probe_tests {
     #[test]
     fn sparse_scan_yields_to_eligible_indexed_probe() {
         use crate::dp::JoinTree::{Join, Leaf};
-        use wcoj_tests::{bgp, BINDING_SCANS, SPARSE_SCANS};
+        use wcoj_tests::{bgp, BINDING_SCANS, PROBED_SCANS};
 
         // Subject-bound scans keep the same order even with compact indexes.
         let mut ttl = String::from("@prefix : <urn:> .\n");
@@ -1694,11 +1789,11 @@ mod indexed_probe_tests {
             pool(workers).install(|| {
                 budget::with_budget(limits, || {
                     INDEXED_PROBES.take();
-                    SPARSE_SCANS.take();
+                    PROBED_SCANS.take();
                     BINDING_SCANS.take();
                     let actual = eval(&tree);
                     assert_eq!(INDEXED_PROBES.take(), usize::from(indexed));
-                    assert_eq!(SPARSE_SCANS.take(), usize::from(!indexed));
+                    assert_eq!(PROBED_SCANS.take(), usize::from(!indexed));
                     assert_eq!(BINDING_SCANS.take(), patterns.len());
                     assert_eq!(actual.vars, expected.vars);
                     assert_eq!(actual.sorted_by, expected.sorted_by);

@@ -706,7 +706,7 @@ fn merged_scans_match_materialised_leaves_in_order() {
 ))]
 std::thread_local! {
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static SPARSE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(
@@ -715,17 +715,22 @@ std::thread_local! {
     not(target_arch = "wasm32")
 ))]
 #[test]
-fn sparse_scan_matches_materialised_join_in_probe_order() {
+fn scan_probes_match_materialised_join_in_probe_order() {
     use crate::dp::JoinTree::{Join, Leaf};
     use crate::QueryBudget;
     use sparq_core::store::{Perm, BUILT};
 
     let mut ttl = String::from(
         "@prefix : <urn:> . :seed :x :s0, :s7, :absent ; :y :s0 .
+         :links :x :obj, :second ; :y :obj . :obj :payload :x . :s0 :pad :once .
          :ref :x :s0 . :x :label 1, 2 . :y :label 3 . :s0 :detail 1, 2 ; :x :s0 .",
     );
     for i in 0..PAR_THRESHOLD {
-        ttl.push_str(&format!("\n:s{i} :pad :obj . :hub :s{i} :obj ."));
+        let object = [":obj", ":miss", ":second"][i % 3];
+        ttl.push_str(&format!("\n:s{i} :pad {object} . :hub :s{i} :obj ."));
+    }
+    for i in 0..2049 {
+        ttl.push_str(&format!(" :s{i} :fan :once ."));
     }
     let graph = Graph::load_str(&ttl, "turtle").unwrap();
     let compare = |body: &str, filter: Option<(usize, ScanCmp)>, project: bool, expected: bool| {
@@ -750,13 +755,13 @@ fn sparse_scan_matches_materialised_join_in_probe_order() {
                 Some(vars) => join_projected(eval(&l), eval(&r), vars),
                 None => join_bindings(eval(&l), eval(&r)),
             };
-            SPARSE_SCANS.take();
+            PROBED_SCANS.take();
             PROJECTED_SCANS.take();
             BINDING_SCANS.take();
             let tree = Join(Box::new(l), Box::new(r));
             let actual = eval_join_tree(&graph, &prepared, &tree, &filters, projection);
             assert_eq!(BINDING_SCANS.take(), prepared.len(), "{body}");
-            assert_eq!(SPARSE_SCANS.take(), usize::from(expected), "{body}");
+            assert_eq!(PROBED_SCANS.take(), usize::from(expected), "{body}");
             if expected {
                 assert!(!reference.rows.is_empty());
                 assert_eq!(PROJECTED_SCANS.take(), 0, "{body}");
@@ -766,12 +771,18 @@ fn sparse_scan_matches_materialised_join_in_probe_order() {
             assert!(actual.rows == reference.rows, "{body}");
         }
     };
+    let object = "?s :pad ?o . :links ?x ?o";
+    let pso = BUILT.contains(&Perm::Pso);
     let simple = "?s ?p ?o . :seed ?x ?s";
     let wide = "?s ?p ?o . :seed ?x ?s . ?x :label ?v";
     for (body, expected) in [
         (simple, true),
+        (object, pso),
+        ("?s :pad ?o . ?o :payload ?x", pso),
+        ("?s :pad ?o . :links ?x ?o . ?x :label ?v", pso),
+        ("?s :pad ?o . ?s :fan ?o", false),
         (wide, true),
-        ("?s :pad ?o . :seed ?x ?s", BUILT.contains(&Perm::Pso)),
+        ("?s :pad ?o . :seed ?x ?s", pso),
         ("?s ?p :obj . :seed ?x ?s", true),
         (":hub ?s ?o . :seed ?x ?s", true),
         ("?s ?p ?s . :seed ?x ?s", false),
@@ -789,10 +800,30 @@ fn sparse_scan_matches_materialised_join_in_probe_order() {
         false,
     );
     compare(wide, None, true, false);
+    compare(object, None, true, false);
+    compare(object, Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))), false, false);
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     budget::with_budget(&QueryBudget::cancelled_by(flag), || {
-        compare(simple, None, false, true)
+        compare(simple, None, false, true);
+        compare(object, None, false, pso);
+        compare("?s :pad ?o . ?a :fan ?o", None, false, pso);
     });
+    if pso {
+        // Only one probe matches. Cancel partway through that single posting.
+        let patterns = bgp("PREFIX : <urn:> SELECT * WHERE { ?s :pad ?o . ?a :fan ?o }");
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool.install(|| {
+            bind_join_run_grouping::cancel_at(1024..1025, 0, |limits| {
+                budget::with_budget(limits, || {
+                    let out = eval_join_tree(&graph, &prepared, &tree, &[], None);
+                    assert!(out.rows.is_empty());
+                    assert_eq!(budget::check(0).unwrap_err(), "query budget exceeded (cancelled)");
+                });
+            });
+        });
+    }
     for b in [
         QueryBudget {
             max_rows: Some(3 * PAR_THRESHOLD),
@@ -807,7 +838,10 @@ fn sparse_scan_matches_materialised_join_in_probe_order() {
             ..Default::default()
         },
     ] {
-        budget::with_budget(&b, || compare(simple, None, false, false));
+        budget::with_budget(&b, || {
+            compare(simple, None, false, false);
+            compare(object, None, false, false);
+        });
     }
 }
 
