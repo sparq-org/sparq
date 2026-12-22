@@ -352,7 +352,7 @@ fn fold_and(conjuncts: Vec<Expression>) -> Option<Expression> {
 /// `Some((v, iri))` iff `e` is `?v = <iri>` / `<iri> = ?v` / `sameTerm(?v, <iri>)`
 /// / `sameTerm(<iri>, ?v)`. **IRI-only**: a `Literal` operand (numeric or plain)
 /// returns `None` and is never rewritten (the `sq-lr2ii` avoidance contract).
-fn as_iri_equality(e: &Expression) -> Option<(&Variable, &NamedNode)> {
+pub(crate) fn as_iri_equality(e: &Expression) -> Option<(&Variable, &NamedNode)> {
     let (a, b) = match e {
         Expression::Equal(a, b) | Expression::SameTerm(a, b) => (a.as_ref(), b.as_ref()),
         _ => return None,

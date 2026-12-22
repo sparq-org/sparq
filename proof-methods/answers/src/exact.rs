@@ -137,10 +137,10 @@ impl ProofMethod for ExactG16 {
         r.check_time(now()).map_err(|_| refuse)?;
         // Reserve the false ASK envelope before selection. The common carrier
         // checks the final size including any SELECT cells.
-        let bound = presentation(
+        let bound = envelope(
             r,
-            &self.declaration(),
             digest,
+            &self.declaration(),
             Evidence {
                 result: Answer::Ask(false),
                 commitment: [0; 32],

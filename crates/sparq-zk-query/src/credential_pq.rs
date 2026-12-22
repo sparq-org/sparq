@@ -176,6 +176,7 @@ impl PqCredential {
             self.key_cell()?,
         )
         .map_err(suite_error)
+        .and_then(credential::zoned_creation)
     }
     pub(crate) fn config_digest(&self) -> [u8; 32] {
         Sha256::digest(self.proof_config.as_bytes()).into()

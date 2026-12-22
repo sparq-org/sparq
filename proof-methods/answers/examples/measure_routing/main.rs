@@ -25,7 +25,8 @@
 //! query's program and key (`prepare_s`) is outside the holder region, and
 //! the row bucket is the smallest one in `CIRCUIT_ROWS` the query fits.
 //!
-//! The [`Circuit`] comparison adapter refuses CONSTRUCT.
+//! The [`Circuit`] comparison adapter refuses CONSTRUCT. Both [`ExactG16`]
+//! and [`ZkRdfMatches`] support it under their respective query profiles.
 //! For a CONSTRUCT query the circuit row instead uses the native method API
 //! (`sparq_zk_query::method::Compiler::prove` and `verify` over the same
 //! credential, bounds, key and hidden mode) and is marked `"api": "native"`;
@@ -832,6 +833,10 @@ fn exact_adapter() {
     }
     let mut p = prove(&method, &req, &wallet, &options()).unwrap();
     assert_eq!(p.result, Answer::Ask(true));
+    let mut foreign = p.clone();
+    foreign.result_kind = ResultKind::AuthenticatedMatches;
+    foreign.request_digest[0] ^= 1;
+    assert_eq!(check(&req, &foreign), Err(Rejection::Malformed));
     let no_lookup = ExactG16::new(
         method.verifier().clone(),
         method.approved().clone(),
@@ -903,6 +908,7 @@ fn exact_select_adapter() {
     for query in [
         "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 1 2 } }",
         "SELECT DISTINCT ?n { VALUES ?n { 1 3 3 } } ORDER BY DESC(?n) LIMIT 1",
+        "SELECT DISTINCT ?n { VALUES ?n { 1 3 3 } } ORDER BY DESC(?n) LIMIT 3",
         "CONSTRUCT { _:t <urn:p> ?v } WHERE { VALUES ?v { 1 1 } }",
         "CONSTRUCT { <urn:s> <urn:p> ?v } WHERE { VALUES ?v {} }",
     ] {

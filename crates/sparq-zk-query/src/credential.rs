@@ -60,6 +60,30 @@ pub(crate) fn suite_error(e: sparq_merkle_suite::Error) -> Error {
     Error::Invalid(e.to_string())
 }
 
+/// Refuse an `xsd:dateTime` creation time without a time zone: Data Integrity
+/// writes `created` as an `xsd:dateTimeStamp` (MRK-30).
+pub(crate) fn zoned_creation(
+    metadata: sparq_merkle_suite::metadata::Metadata,
+) -> Result<sparq_merkle_suite::metadata::Metadata, Error> {
+    if let Some(Term::Literal(created)) = &metadata.created {
+        if created.datatype() == oxrdf::vocab::xsd::DATE_TIME && !zoned_date_time(created) {
+            return Err(Error::Invalid("credential created".into()));
+        }
+    }
+    Ok(metadata)
+}
+
+/// A valid `xsd:dateTime` literal whose lexical form ends in `Z` or `±hh:mm`.
+/// The time of day of a valid form ends in a digit, so no local form matches.
+fn zoned_date_time(literal: &oxrdf::Literal) -> bool {
+    let b = literal.value().as_bytes();
+    let zone = b.last() == Some(&b'Z')
+        || b.len()
+            .checked_sub(6)
+            .is_some_and(|i| matches!(b[i], b'+' | b'-'));
+    zone && sparq_merkle_suite::comparison_key(literal)[0] != sparq_merkle_suite::key_class::NONE
+}
+
 /// Complete suite credential and its private issuer-set membership witness.
 #[derive(Clone, Debug)]
 pub struct Credential {
@@ -108,6 +132,7 @@ impl Credential {
             &self.issuer,
         )
         .map_err(suite_error)
+        .and_then(zoned_creation)
     }
     pub fn signed_message(&self) -> Result<Fr, Error> {
         let config: [u8; 32] = Sha256::digest(self.credential.proof_config.as_bytes()).into();

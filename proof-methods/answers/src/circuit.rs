@@ -361,8 +361,8 @@ impl ProofMethod for Circuit<'_> {
         let inner = self.inner(req, p.request_digest)?;
         let frame: Frame = serde_json::from_slice(proof).map_err(|_| Rejection::Malformed)?;
         let result = match &p.result {
-            Answer::Construct { .. } => return Err(Rejection::ResultForm),
             Answer::Ask(v) => NativeAnswer::Ask(*v),
+            Answer::Construct { .. } => return Err(Rejection::ResultForm),
             Answer::Select { variables, rows } => NativeAnswer::Select {
                 variables: variables.clone(),
                 rows: rows

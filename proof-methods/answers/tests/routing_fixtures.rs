@@ -42,13 +42,32 @@ fn method(m: Method) -> &'static dyn ProofMethod {
 
 /// The verified answer, or the holder's refusal.
 fn outcome(authority: &Authority, m: Method, id: &str) -> Result<Answer, Rejection> {
+    outcome_with(authority, m, method(m), id)
+}
+
+fn outcome_with(
+    authority: &Authority,
+    m: Method,
+    pm: &dyn ProofMethod,
+    id: &str,
+) -> Result<Answer, Rejection> {
     let q = licence::QUERIES
         .iter()
         .find(|q| q.query.id == id)
         .expect("query id");
-    let pm = method(m);
-    let wallet = authority.issue(m, q.variant);
-    let req = fixtures::request(q.query.text, &authority.keys(m), pm.declaration());
+    let profile = if pm.declaration() == ZkRdfMatches.declaration() {
+        sparq_zkrdf::Profile::Matches
+    } else if pm.declaration() == ZkRdfAskV3.declaration() {
+        sparq_zkrdf::Profile::AskV3
+    } else {
+        sparq_zkrdf::Profile::Ask
+    };
+    let wallet = authority.issue_for(m, q.variant, profile);
+    let req = fixtures::request(
+        q.query.text,
+        &authority.keys_for(m, profile),
+        pm.declaration(),
+    );
     let p = prove(pm, &req, &wallet, &fixtures::options())?;
     let checked = verify(
         pm,
@@ -241,6 +260,57 @@ fn disclosure_methods_and_zkrdf_admit_only_the_true_asks() {
             );
         }
     }
+}
+
+#[test]
+fn selective_asks_and_authenticated_projections() {
+    let authority = Authority::generate();
+    for id in ["age", "flag", "flag-open"] {
+        assert_eq!(
+            outcome_with(&authority, Method::ZkRdf, &ZkRdfAskV3, id),
+            Ok(Answer::Ask(true)),
+            "{id}"
+        );
+    }
+    for id in ["export-select", "name"] {
+        assert_eq!(
+            outcome_with(&authority, Method::ZkRdf, &ZkRdfMatches, id),
+            outcome(&authority, Method::Full, id),
+            "{id}"
+        );
+    }
+    assert_eq!(
+        outcome_with(&authority, Method::ZkRdf, &ZkRdfMatches, "export-construct"),
+        Ok(Answer::Construct {
+            nquads: licence::document(Variant::Base)
+        })
+    );
+}
+
+#[test]
+fn authenticated_matches_must_fill_the_requested_limit() {
+    let authority = Authority::generate();
+    let profile = sparq_zkrdf::Profile::Matches;
+    let wallet = authority.issue_for(Method::ZkRdf, Variant::Base, profile);
+    let req = fixtures::request(
+        "SELECT * WHERE { ?s ?p ?o } LIMIT 2",
+        &authority.keys_for(Method::ZkRdf, profile),
+        ZkRdfMatches.declaration(),
+    );
+    let p = prove(&ZkRdfMatches, &req, &wallet, &fixtures::options()).unwrap();
+    let mut short = p.clone();
+    let Answer::Select { rows, .. } = &mut short.result else {
+        panic!("expected matches")
+    };
+    assert_eq!(rows.len(), 2);
+    rows.pop();
+    let store = Store::default();
+    let verifier = fixtures::verifier(&store);
+    assert_eq!(
+        verify(&ZkRdfMatches, &req, &short.encode(), &verifier),
+        Err(Rejection::ResultForm)
+    );
+    assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &verifier), Ok(p));
 }
 
 #[test]

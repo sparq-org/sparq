@@ -1,13 +1,51 @@
 use super::*;
 use oxrdf::NamedNode;
 use sparq_core::store::{Perm, BUILT};
+use std::sync::{atomic::AtomicBool, Arc};
+
+struct CancelAt {
+    range: std::ops::Range<usize>,
+    skip: usize,
+    flag: Arc<AtomicBool>,
+}
 
 // Thread-local observation keeps parallel tests independent and compiles out of
 // production. Small reachability fixtures execute on the calling thread.
 std::thread_local! {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pub(super) static PROJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
+    static CANCEL_AT: std::cell::RefCell<Option<CancelAt>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// Skip matching polls at group entry to distinguish intra-group checks.
+pub(super) fn observe_poll(rows: usize) {
+    CANCEL_AT.with_borrow_mut(|trigger| {
+        let Some(at) = trigger.as_mut().filter(|at| at.range.contains(&rows)) else {
+            return;
+        };
+        if at.skip > 0 {
+            at.skip -= 1;
+        } else {
+            at.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
+pub(super) fn cancel_at<T>(
+    range: std::ops::Range<usize>,
+    skip: usize,
+    run: impl FnOnce(&crate::QueryBudget) -> T,
+) -> T {
+    let flag = Arc::default();
+    let budget = crate::QueryBudget::cancelled_by(Arc::clone(&flag));
+    CANCEL_AT.replace(Some(CancelAt { range, skip, flag }));
+    let result = run(&budget);
+    CANCEL_AT.take();
+    result
 }
 
 pub(super) fn observe_sort() {
@@ -18,7 +56,7 @@ pub(super) fn observe_scan(perm: Perm) {
     OBSERVED.with_borrow_mut(|state| state.1.push(perm));
 }
 
-fn take_observed() -> (usize, usize) {
+pub(super) fn take_observed() -> (usize, usize) {
     let (sorts, scans) = OBSERVED.take();
     (sorts, scans.len())
 }
@@ -61,6 +99,111 @@ fn expected(g: &Graph, subjects: &[Id]) -> Vec<(Id, Id)> {
         subjects.iter().flat_map(|&s| ages.iter().filter(move |(a, _)| *a == s).copied()).collect();
     out.sort_unstable();
     out
+}
+
+#[test]
+fn bind_cancels_within_a_single_key_in_either_dimension() {
+    for (drivers, matches) in [(1, 5000), (5000, 1), (80, 80)] {
+        let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+        for i in 0..matches {
+            ttl.push_str(&format!("ex:k ex:p {i} .\n"));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let k = Variable::new("k").unwrap();
+        let vals = [Some(k.clone()), None, Some(Variable::new("v").unwrap())];
+        let pat = [None, Some(id(&g, "http://ex/p")), None];
+        let row = Row::from_slice(&[id(&g, "http://ex/k")]);
+        let join = || {
+            let seed = Bindings::unsorted(vec![k.clone()], vec![row.clone(); drivers]);
+            bind_join(&g, seed, &pat, &vals, 0, 0, None)
+        };
+        // Skip the initial zero. Only a poll inside the run can see zero again.
+        let err = cancel_at(0..1, 1, |b| budget::with_budget(b, join)).err();
+        assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+        assert_eq!(join().unwrap().rows.len(), drivers * matches);
+    }
+}
+
+#[test]
+fn join_limits_take_priority_over_cancellation_during_a_group() {
+    use crate::{BudgetExceeded, QueryBudget, QueryFailure};
+
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..256 {
+        ttl.push_str(&format!(":s :has {i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let key = Variable::new("s").unwrap();
+    let pat = [None, Some(id(&g, "urn:has")), None];
+    let vars = [Some(key.clone()), None, Some(Variable::new("y").unwrap())];
+    let subject = id(&g, "urn:s");
+    let side = |v| {
+        Bindings::new(
+            vec![key.clone(), Variable::new(v).unwrap()],
+            (0..256).map(|i| Row::from_slice(&[subject, i])).collect(),
+            Some(key.clone()),
+        )
+    };
+    for bind in [false, true] {
+        for (max_rows, max_bytes, cause) in [
+            (Some(10_000), None, BudgetExceeded::Rows),
+            (None, Some(40_000), BudgetExceeded::Bytes),
+            (Some(10_000), Some(40_000), BudgetExceeded::Rows),
+            (Some(65_536), None, BudgetExceeded::Cancelled),
+        ] {
+            // Let the group start, then signal cancellation at the next
+            // poll, whether inside the product or at its final check.
+            let failure = cancel_at(0..usize::MAX, 1, |b| {
+                let limits = QueryBudget {
+                    max_rows,
+                    max_bytes,
+                    ..b.clone()
+                };
+                budget::with_budget(&limits, || {
+                    if bind {
+                        assert!(bind_join(&g, side("x"), &pat, &vars, 0, 0, None).is_err());
+                    } else {
+                        let out = merge_join(side("x"), side("y"), &key);
+                        assert!(budget::check_with_width(out.rows.len(), out.vars.len()).is_err());
+                    }
+                    let flag = limits.cancel.as_ref().unwrap();
+                    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+                    budget::failure()
+                })
+            });
+            assert_eq!(failure, Some(QueryFailure::Budget(cause)), "bind={bind}");
+        }
+    }
+}
+
+#[test]
+fn bind_charges_working_set_limits_at_run_boundaries() {
+    use crate::{BudgetExceeded, PreparedQuery, QueryBudget, QueryFailure};
+
+    let q =
+        PreparedQuery::parse("PREFIX : <urn:> SELECT ?s ?x WHERE { ?s :active true ; :has ?x }")
+            .unwrap();
+    // A partial run crosses the byte cap first. With two keys, even the
+    // completed first run would cross it if charged at the final join width.
+    for runs in [&[3000][..], &[1000, 2000]] {
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for (key, &len) in runs.iter().enumerate() {
+            ttl.push_str(&format!(":s{key} :active true .\n"));
+            for i in 0..len {
+                ttl.push_str(&format!(":s{key} :has {i} .\n"));
+            }
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for (rows, cause) in [(2000, BudgetExceeded::Rows), (3000, BudgetExceeded::Bytes)] {
+            let budget = QueryBudget {
+                max_rows: Some(rows),
+                max_bytes: Some(7500),
+                ..Default::default()
+            };
+            let err = crate::query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err();
+            assert_eq!(err, QueryFailure::Budget(cause), "runs {runs:?}");
+        }
+    }
 }
 
 #[test]
@@ -694,7 +837,8 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
     for seed in 0..32 {
         let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
         let mut edges = Vec::new();
-        for i in 0..96 {
+        // Both arms should be sparse enough to probe even with block decoding.
+        for i in 0..256 {
             let (l, r) = (next(), next());
             edges.push((l, r));
             ttl.push_str(&format!("ex:n{i} ex:left ex:k{l} ; ex:right ex:k{r} .\n"));
@@ -761,6 +905,9 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 
 #[cfg(feature = "dp-planner")]
 thread_local! {
+    pub(super) static DP_PLAN: std::cell::Cell<Option<crate::dp::JoinTree>> = const { std::cell::Cell::new(None) };
+    pub(super) static DP_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -772,6 +919,1080 @@ pub(super) fn observe_dp_join(indexed: bool) {
     } else {
         (fast, generic + 1)
     });
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn observe_dp_work(rows: usize) {
+    DP_WORK.set(DP_WORK.get() + rows);
+}
+
+// Check actual splits and intermediate sizes under skew in both index layouts.
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_skew_work_is_bounded_by_generic_plan() {
+    use std::fmt::Write;
+    let mut rng = Rng(0x81d6_f297);
+    for (groups, p, q, pad, extra, fillers, arm, deep) in [
+        // Force each orientation of the same chain by widening one leaf.
+        (1, 160, 160, "p", 320, 160, "?x", false),
+        (1, 160, 160, "q", 320, 160, "?x", false),
+        // Only a constraint two hops away rules out the product.
+        (1, 160, 160, "p", 320, 160, "?x", true),
+        // Accumulate many modest products in scan and bind joins.
+        (10, 96, 42, "q", 1400, 700, "?s", false),
+        (6, 112, 24, "p", 1000, 600, "?x", false),
+        (6, 112, 24, "p", 1000, 600, "?s", false),
+    ] {
+        for round in 0..4 {
+            let mut ttl =
+                String::from("@prefix : <urn:> . :a :p :b ; :q :c . :a :r :z . :b :r :z .\n");
+            for i in 0..groups {
+                let width = if round == 0 { q } else { q - 3 + rng.below(7) };
+                for j in 0..p {
+                    writeln!(ttl, ":hot{i} :p :x{j} .").unwrap();
+                }
+                for j in 0..width {
+                    writeln!(ttl, ":hot{i} :q :y{j} .").unwrap();
+                }
+            }
+            for i in 0..extra {
+                writeln!(ttl, ":u{i} :{pad} :v{i} .").unwrap();
+            }
+            for i in 0..fillers {
+                writeln!(ttl, ":f{i} :r 1, 2, 3, 4 .").unwrap();
+            }
+            if round > 0 {
+                // Preserve every projected duplicate for a surviving value.
+                let hit = if arm == "?s" {
+                    format!("hot{}", rng.below(groups))
+                } else {
+                    format!("x{}", rng.below(p))
+                };
+                writeln!(ttl, ":{hit} :r :z .").unwrap();
+            }
+            let tail = if deep {
+                for j in 0..p {
+                    writeln!(ttl, ":x{j} :r :missing .").unwrap();
+                }
+                for i in 0..400 {
+                    writeln!(ttl, ":t{i} :t 1 .").unwrap();
+                }
+                ttl.push_str(":z :t :w .");
+                ". ?z :t ?w"
+            } else {
+                ""
+            };
+            let text = format!(
+                "PREFIX : <urn:> SELECT ?s ?x ?z WHERE {{ ?s :p ?x ; :q ?y . {arm} :r ?z {tail} }}"
+            );
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            for g in [g.fork(), g.into_compressed()] {
+                let rows = check_cout_plan(&g, &text, false);
+                assert!(!rows.is_empty());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_merge_charges_completed_groups_at_the_next_boundary() {
+    // A fixed subject puts the shared predicate first after the prefix
+    // in both index sets, so this exercises merge even on compact indexes.
+    let text = "PREFIX : <urn:> SELECT ?s WHERE { :p ?s ?x . :q ?s ?y . :r ?s ?z }";
+    let mut ttl = String::from("@prefix : <urn:> . :p :hit 1 . :q :hit 2 . :r :hit 3 .\n");
+    for i in 0..33 {
+        ttl.push_str(&format!(":p :a {i} . :q :a {i} .\n"));
+    }
+    for i in 0..60 {
+        ttl.push_str(&format!(":r :d{i} 1 .\n"));
+    }
+    for next_group in [false, true] {
+        if next_group {
+            ttl.push_str(":p :late 1 . :q :late 2 . :r :late 3 .");
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for (max_rows, max_bytes, cause) in [
+            (Some(100), None, "max-rows"),
+            (None, Some(2000), "max-bytes"),
+        ] {
+            let limit = crate::QueryBudget {
+                max_rows,
+                max_bytes,
+                ..Default::default()
+            };
+            let result = crate::query_with_budget(&g, text, &limit);
+            if next_group {
+                assert_eq!(result.unwrap_err(), format!("query budget exceeded ({cause})"));
+            } else {
+                // The last product is discarded by :r before the next group poll.
+                let hit = Term::NamedNode(NamedNode::new("urn:hit").unwrap());
+                assert_eq!(result.unwrap().rows, [vec![Some(hit)]]);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_checks_the_completed_driver_before_starting_probes() {
+    let g = query_graph();
+    let q = "PREFIX ex: <http://ex/> SELECT * WHERE { ?k ex:seed 31 . ?k ex:payload ?x, ?y }";
+    take_observed();
+    let err = cancel_at(1..2, 0, |b| crate::query_with_budget(&g, q, b)).unwrap_err();
+    assert_eq!(err, "query budget exceeded (cancelled)");
+    assert_eq!(take_observed().1, 0);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_skewed_star_keeps_the_original_plan_for_a_missing_key() {
+    // On compact indexes Cout can form the full hot-key product first.
+    // Keep it within the reference budget and below the optional prepass.
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..512 {
+        ttl.push_str(&format!("ex:hot ex:p ex:x{i} ; ex:q ex:y{i} .\n"));
+    }
+    for i in 0..1024 {
+        ttl.push_str(&format!("ex:s{i} ex:q ex:v ; ex:r 1, 2 .\n"));
+    }
+    ttl.push_str("ex:s0 ex:p ex:x .");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX ex: <http://ex/> SELECT * WHERE { ?s ex:p ?x ; ex:q ?y ; ex:r ?z }";
+    // An absent key's product would exceed even the largest input.
+    let expected = query_bag(
+        crate::query(
+            &g,
+            "PREFIX ex: <http://ex/> SELECT ?s ?x ?y ?z WHERE {
+            VALUES (?s ?x ?y ?z) { (ex:s0 ex:x ex:v 1) (ex:s0 ex:x ex:v 2) }
+        }",
+        )
+        .unwrap(),
+    );
+    for g in [g.fork(), g.into_compressed()] {
+        assert_eq!(check_cout_plan(&g, q, true), expected);
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_skewed_chain_keeps_the_original_splits_after_updates() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:s0 ex:p ex:z0 .\n");
+    for i in 0..160 {
+        ttl.push_str(&format!(
+            "ex:hot ex:p ex:x{i} ; ex:q ex:y{i} . ex:z{i} ex:r 1, 2, 3, 4 .\n"
+        ));
+    }
+    for i in 0..320 {
+        ttl.push_str(&format!("ex:s{i} ex:q ex:v .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX ex: <http://ex/> SELECT ?s ?x ?z WHERE { ?s ex:p ?x ; ex:q ?y . ?x ex:r ?z }";
+    for mut g in [g.fork(), g.into_compressed()] {
+        for updated in [false, true] {
+            if updated {
+                // Keep just one value of ?x for the hot subject, including
+                // every duplicate from projecting away ?y.
+                g.apply_delta_nquads("<http://ex/x7> <http://ex/r> <http://ex/z> .", "")
+                    .unwrap();
+            }
+            let expected = crate::without_dp_planner(|| query_bag(crate::query(&g, q).unwrap()));
+            assert_eq!(expected.len(), if updated { 164 } else { 4 });
+            assert_eq!(check_cout_plan(&g, q, false), expected);
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_single_driver_preserves_all_projected_duplicates() {
+    let q = "PREFIX : <urn:> SELECT ?s ?z WHERE {
+        ?s :flag true . ?item :link ?s . ?z :other ?s
+    }";
+    let mut ttl = String::from("@prefix : <urn:> . :hot :flag true .\n");
+    for i in 0..2048 {
+        ttl.push_str(&format!(":b{i} :link :hot . :a{i} :other :cold .\n"));
+    }
+    let mut g = Graph::load_str_compressed(&ttl, "turtle").unwrap();
+    assert!(check_cout_plan(&g, q, false).is_empty());
+    g.apply_delta_nquads(
+        "<urn:hit> <urn:other> <urn:hot> .",
+        "<urn:b0> <urn:link> <urn:hot> .",
+    )
+    .unwrap();
+    assert_eq!(check_cout_plan(&g, q, false).len(), 2047);
+}
+
+// A working-set limit uses the original Cout planner and generic executor.
+// Compare the actual splits, all intermediate row counts (including any
+// speculative visits), and the complete projected bag with both budget modes.
+#[cfg(feature = "dp-planner")]
+fn check_cout_plan(g: &Graph, q: &str, interruptible_indexed: bool) -> Vec<String> {
+    check_cout_plan_and_probes(g, q, interruptible_indexed).0
+}
+
+#[cfg(feature = "dp-planner")]
+fn check_cout_plan_and_probes(
+    g: &Graph,
+    q: &str,
+    interruptible_indexed: bool,
+) -> (Vec<String>, [usize; 2]) {
+    let run = |budget: &crate::QueryBudget| {
+        DP_WORK.take();
+        DP_JOINS.take();
+        DP_PLAN.take();
+        let bag = query_bag(crate::query_with_budget(g, q, budget).unwrap());
+        let plan = DP_PLAN.take().expect("fixture must reach DP");
+        (bag, plan, DP_WORK.take(), DP_JOINS.take())
+    };
+    let (expected, plan, work, (indexed, joins)) = run(&crate::QueryBudget {
+        max_rows: Some(1 << 20),
+        ..Default::default()
+    });
+    assert_eq!(indexed, 0);
+    assert!(joins > 0);
+    let probes = [
+        (crate::QueryBudget::unlimited(), true),
+        (
+            crate::QueryBudget::cancelled_by(Arc::default()),
+            interruptible_indexed,
+        ),
+    ]
+    .map(|(b, indexed)| {
+        take_observed();
+        let (got, tree, actual, dispatch) = run(&b);
+        assert_eq!(got, expected);
+        assert_eq!(
+            dispatch,
+            if indexed { (joins, 0) } else { (0, joins) },
+            "{q}"
+        );
+        assert_eq!(tree, plan, "{q}");
+        assert_eq!(actual, work, "{q}");
+        take_observed().1
+    });
+    (expected, probes)
+}
+
+#[cfg(feature = "dp-planner")]
+fn check_catalogue(store: &str, brand: &str, rows: usize) {
+    for products in [800, 2400] {
+        let mut ttl = String::from("@prefix : <urn:> . :big :name 'Big' .\n");
+        // Object keys have exact distinct counts on compact indexes too.
+        for i in 0..100 {
+            for j in 0..8 {
+                ttl.push_str(&format!(
+                    ":s{i} :tag :t{j} ; :contact :c{j} . :t{j} :tags :s{i} . :c{j} :contacts :s{i} .\n"
+                ));
+            }
+        }
+        for i in 0..products {
+            let b = i / 40;
+            if i % 40 == 0 {
+                ttl.push_str(&format!(":b{b} :label 'Brand{b}' .\n"));
+            }
+            ttl.push_str(&format!(
+                ":i{i} :brand :b{b} . :s{} :stocks :i{i} .\n",
+                i % 100
+            ));
+            if i % 2 == 0 {
+                ttl.push_str(&format!(":big :stocks :i{i} .\n"));
+            }
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?s ?item WHERE {{ {store} . ?s :stocks ?item . {brand} }}"
+        );
+        assert_eq!(check_cout_plan(&g, &q, false).len(), rows);
+        assert_eq!(check_cout_plan(&g.into_compressed(), &q, false).len(), rows);
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_distant_endpoints_keep_the_selective_brand_plan() {
+    check_catalogue("?s :name 'Big'", "?item :brand ?b . ?b :label 'Brand0'", 20);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_store_properties_leave_the_label_subtree_independent() {
+    for properties in ["?s :tag ?t ; :contact ?c", "?t :tags ?s . ?c :contacts ?s"] {
+        check_catalogue(properties, "?item :brand ?b . ?b :label 'Brand0'", 40 * 8 * 8);
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+#[test]
+fn dp_store_properties_leave_the_brand_subtree_independent() {
+    // The brand and stock patterns form their own subtree. The product
+    // of tags and contacts must do no additional inventory lookups.
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..1100 {
+        ttl.push_str(&format!(":s{i} :tag 1, 2 ; :contact 3, 4 .\n"));
+    }
+    for i in 0..8000 {
+        ttl.push_str(&format!(":i{i} :brand :b{} .\n", i / 500));
+        for j in 0..5 {
+            ttl.push_str(&format!(":s{} :stocks :i{i} .\n", (i * 5 + j) % 1100));
+        }
+    }
+    let g = Graph::load_str_compressed(&ttl, "turtle").unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s ?item WHERE {
+        ?s :tag ?t ; :contact ?c ; :stocks ?item . ?item :brand :b15
+    }";
+    assert_eq!(check_cout_plan(&g, q, false).len(), 500 * 5 * 2 * 2);
+}
+
+#[cfg(feature = "dp-planner")]
+fn check_compressed_offers(tagged: usize, offers: usize, others: usize, extra_prices: usize) {
+    let q = "PREFIX : <urn:> SELECT ?s WHERE {
+        ?s :offer ?o . ?s :tag ?t . ?o :price ?v
+    }";
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..tagged + others {
+        if i < tagged {
+            ttl.push_str(&format!(":s{i} :tag 1, 2 .\n"));
+        }
+        for j in 0..if i < tagged { offers } else { 2 } {
+            ttl.push_str(&format!(":s{i} :offer :o{i}_{j} .\n"));
+            if j != offers - 1 {
+                ttl.push_str(&format!(":o{i}_{j} :price {j} .\n"));
+            }
+        }
+    }
+    for i in 0..extra_prices {
+        ttl.push_str(&format!(":other{i} :price 0 .\n"));
+    }
+    let g = Graph::load_str_compressed(&ttl, "turtle").unwrap();
+    assert_eq!(check_cout_plan(&g, q, false).len(), tagged * 2 * (offers - 1));
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_dense_compressed_offers_keep_the_price_join() {
+    check_compressed_offers(320, 6, 480, 0);
+    #[cfg(not(feature = "yannakakis"))]
+    check_compressed_offers(36, 6, 2300, 0);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_sparse_tags_keep_the_compressed_offer_plan() {
+    check_compressed_offers(45, 72, 200, 0);
+    // Larger relations trigger the optional full-semijoin prepass before DP.
+    #[cfg(not(feature = "yannakakis"))]
+    for (tagged, offers, others, extra) in
+        [(45, 72, 200, 3000), (70, 30, 3500, 0), (35, 72, 1500, 0)]
+    {
+        check_compressed_offers(tagged, offers, others, extra);
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_interruptible_select_keeps_pending_inserts_in_spo_order() {
+    let mut g = Graph::load_str(
+        "@prefix : <urn:> . :alice :follows :eve, :doug ; :knows :jake .
+         :bob :knows :eve, :pat . :carol :knows :eve, :eliza .",
+        "turtle",
+    )
+    .unwrap();
+    g.apply_delta_nquads("<urn:other> <urn:knows> <urn:jake> .", "")
+        .unwrap();
+    assert!(g.store().has_overlay());
+    // All three ranges are available in SPO. Ordering Alice's range by
+    // ?friend would build an SOP projection of every pending insert.
+    let q = "PREFIX : <urn:> SELECT ?rel ?friend WHERE {
+        :alice ?rel ?friend . :bob :knows ?friend . :carol :knows ?friend
+    }";
+    let iri = |s| Some(Term::NamedNode(NamedNode::new(s).unwrap()));
+    for budget in [
+        crate::QueryBudget::cancelled_by(Arc::default()),
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::QueryBudget {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..Default::default()
+        },
+    ] {
+        let cold = g.fork();
+        let before = cold.store().heap_bytes();
+        DP_JOINS.take();
+        let got = crate::query_with_budget(&cold, q, &budget).unwrap();
+        assert_eq!(got.rows, [vec![iri("urn:follows"), iri("urn:eve")]]);
+        assert_eq!(cold.store().heap_bytes(), before);
+        assert_eq!(DP_JOINS.take(), (0, 2));
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_selective_chain_preserves_the_plan_after_updates() {
+    let mut ttl = String::from("@prefix : <urn:> . :big :name 'Big' .\n");
+    for i in 0..1300 {
+        ttl.push_str(&format!(
+            ":big :stocks :i{i} . :i{i} :sku 'sku{i}' . :a{i} :stocks :i{i} . :b{i} :stocks :i{i} .\n"
+        ));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    for mut g in [g.fork(), g.into_compressed()] {
+        let old = "<urn:i0> <urn:sku> \"sku0\" .";
+        let new = "<urn:i1> <urn:sku> \"sku0\" .";
+        // Replacing the only key changes the match. Restoring the old one
+        // alongside it must preserve both rows.
+        for (add, del, rows) in [
+            ("", "", 1),
+            ("", "<urn:a0> <urn:stocks> <urn:i0> .", 1),
+            ("<urn:x> <urn:other> <urn:y> .", "", 1),
+            (new, old, 1),
+            (old, "", 2),
+        ] {
+            g.apply_delta_nquads(add, del).unwrap();
+            let updated = !add.is_empty() || !del.is_empty();
+            for body in [
+                "?s :name 'Big' . ?s :stocks ?item . ?item :sku 'sku0'",
+                "?item :sku 'sku0' . ?s :stocks ?item . ?s :name 'Big'",
+            ] {
+                let q = format!("PREFIX : <urn:> SELECT ?s ?item WHERE {{ {body} }}");
+                let (bag, [unlimited, interruptible]) =
+                    check_cout_plan_and_probes(&g, &q, !updated);
+                assert_eq!(bag.len(), rows);
+                if updated {
+                    assert!(unlimited > 0, "selective lookups survive updates");
+                    assert_eq!(interruptible, 0, "pending updates require a scan");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis")
+))]
+#[test]
+fn dp_chain_keeps_parallel_scans_when_the_first_pair_cannot_probe() {
+    let mut ttl =
+        String::from("@prefix : <urn:> . :s0 :active true . :i0 :rare 0 . :l0 :kind :rare .\n");
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!(":s{i} :item :i{i} .\n"));
+        if i < PAR_THRESHOLD / 8 {
+            ttl.push_str(&format!(":i{i} :label :l{i} .\n"));
+        }
+        if i < PAR_THRESHOLD / 16 {
+            ttl.push_str(&format!(":l{i} :kind :common .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // Both possible first joins tie under Cout. With the active filter
+    // last, only the sparse label range warrants probing the item index.
+    for (label, indexed) in [("label", false), ("rare", true)] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT * WHERE {{
+                ?s :active true . ?item :{label} ?name . ?s :item ?item }}"
+        );
+        assert_eq!(check_cout_plan(&g, &q, indexed).len(), 1);
+    }
+    // Only the later item scan is parallel-sized. Keep the generic plan
+    // even when the first pair has a selective key.
+    for (kind, rows) in [("common", PAR_THRESHOLD / 16), ("rare", 1)] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?s ?item WHERE {{
+                ?item :label ?label . ?label :kind :{kind} . ?s :item ?item }}"
+        );
+        assert_eq!(check_cout_plan(&g, &q, false).len(), rows);
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_preserves_parallel_chain_join_after_fanout() {
+    let mut ttl = String::from("@prefix : <urn:> . :u :active true .\n");
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!(":v{i} :name 'name' .\n"));
+        if i < 2048 {
+            ttl.push_str(&format!(":u :follows :v{i} .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // The first pair can probe in either order. Only one orientation can
+    // merge directly. Both switch keys before scanning the name range.
+    let pso = BUILT.contains(&Perm::Pso);
+    for (body, direct) in [
+        ("?u :follows ?v . ?v :name ?name . ?u :active true", pso),
+        ("?u :active true . ?v :name ?name . ?u :follows ?v", false),
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT ?u WHERE {{ {body} }}");
+        wcoj_tests::MERGED_SCANS.take();
+        wcoj_tests::PROJECTED_SCANS.take();
+        assert_eq!(check_cout_plan(&g, &q, false).len(), 2048);
+        assert_eq!(wcoj_tests::MERGED_SCANS.take(), usize::from(direct));
+        assert_eq!(wcoj_tests::PROJECTED_SCANS.take(), usize::from(pso));
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_variable_predicate_keeps_all_predicates() {
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :big :name 'Big' ; :also :i0 .
+         :i0 :tag 1, 2 . :i1 :tag 2 . :missing :tag 3 .\n",
+    );
+    for i in 0..1536 {
+        ttl.push_str(&format!(":big :stocks :i{i} . :i{i} :from :big .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    for mut g in [g.fork(), g.into_compressed()] {
+        for updated in [false, true] {
+            if updated {
+                g.apply_delta_nquads(
+                    "<urn:big> <urn:other> <urn:missing> .",
+                    "<urn:big> <urn:stocks> <urn:i1> .",
+                )
+                .unwrap();
+            }
+            for (edge, rows) in [("?s ?p ?item", 5), ("?item ?p ?s", 3)] {
+                let q = format!(
+                    "PREFIX : <urn:> SELECT ?item ?p WHERE {{
+                        ?s :name 'Big' . {edge} . ?item :tag ?tag }}"
+                );
+                assert_eq!(check_cout_plan(&g, &q, false).len(), rows);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+fn check_star_probes(g: &Graph, q: &str, expected: &[String], probes: [usize; 2]) {
+    let budgets = [
+        crate::QueryBudget::unlimited(),
+        crate::QueryBudget::cancelled_by(Arc::default()),
+    ];
+    for (budget, count) in budgets.into_iter().zip(probes) {
+        take_observed();
+        DP_JOINS.take();
+        let got = crate::query_with_budget(g, q, &budget).unwrap();
+        assert_eq!(query_bag(got), expected);
+        assert_eq!(DP_JOINS.take(), (2, 0));
+        assert_eq!(take_observed().1, count, "{q} {budget:?}");
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_index_depth_only_limits_interruptible_subject_probes() {
+    // Put the key-only range before :age so the Cout pair needs PSO
+    // only on the right and declines the direct merge. Each subject
+    // then requires a separate SPO range search on both arms.
+    let q = "PREFIX : <urn:> SELECT * WHERE { ?s :name ?n ; :country :c0 ; :age ?a }";
+    for (people, countries, probes) in [
+        (240, 24, [20, 20]),
+        (2400, 24, [200, 0]),
+        (1000, 10, [200, 0]),
+        (1000, 8, [0, 0]),
+        (1000, 1000, [2, 2]),
+    ] {
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for i in 0..people {
+            ttl.push_str(&format!(
+                ":s{i} :country :c{} ; :name :n{i} ; :age {} .\n",
+                i % countries,
+                i % 80
+            ));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let capped = crate::QueryBudget {
+            max_rows: Some(people),
+            ..Default::default()
+        };
+        let expected = query_bag(crate::query_with_budget(&g, q, &capped).unwrap());
+        assert_eq!(expected.len(), people / countries);
+        check_star_probes(&g, q, &expected, probes);
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_compressed_star_scans_moderate_arms_but_probes_sparse_keys() {
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :rare true .\n");
+    // Make joining the two broad arms first strictly more expensive under Cout.
+    ttl.push_str(":extra :first :outside .\n");
+    for i in 0..3072 {
+        // Both index layouts track distinct objects.
+        ttl.push_str(&format!(":v{i} :first :s{i} ; :last :s{i} .\n"));
+        if i % 12 == 0 {
+            ttl.push_str(&format!(":s{i} :common true .\n"));
+        }
+        if i % 32 == 0 {
+            ttl.push_str(&format!(":s{i} :moderate true .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let compressed = g.fork().into_compressed();
+    // Raw object probes share one ordered range after the first key.
+    for (anchor, rows, raw_probes, compressed_probes) in [
+        ("common", 256, [4, 0], [512, 0]),
+        ("moderate", 96, [4, 4], [192, 0]),
+        ("rare", 1, [2, 2], [2, 2]),
+    ] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?s ?x ?y WHERE {{
+                ?s :{anchor} true . ?x :first ?s . ?y :last ?s }}"
+        );
+        let expected = crate::without_dp_planner(|| query_bag(crate::query(&g, &q).unwrap()));
+        assert_eq!(expected.len(), rows);
+        check_star_probes(&g, &q, &expected, raw_probes);
+        check_star_probes(&compressed, &q, &expected, compressed_probes);
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_short_driver_keeps_the_skewed_join_order() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:s0 ex:p ex:x .\n");
+    for i in 0..16 {
+        ttl.push_str(&format!("ex:hot ex:p ex:x{i} .\n"));
+    }
+    // Both index sets have exact distinct-object statistics. Put the
+    // last arm's key there so both plans expand the same pair first.
+    // Keep the last relation below the Yannakakis prepass threshold.
+    for i in 0..2046 {
+        ttl.push_str(&format!(
+            "ex:s{i} ex:q ex:v . ex:a ex:r ex:s{i} . ex:b ex:r ex:s{i} .\n"
+        ));
+    }
+    ttl.push_str("ex:left ex:r ex:x7 . ex:right ex:r ex:x9 .\n");
+    for matches in [8, 1024] {
+        let mut data = ttl.clone();
+        for i in 0..matches {
+            data.push_str(&format!("ex:hot ex:q ex:y{i} .\n"));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        for g in [g.fork(), g.into_compressed()] {
+            for (arm, rows) in [("?s", 2), ("?x", 2 * matches)] {
+                let q = format!(
+                    "PREFIX ex: <http://ex/> SELECT ?s ?x ?z WHERE {{
+                        ?s ex:p ?x ; ex:q ?y . ?z ex:r {arm}
+                    }}"
+                );
+                let expected =
+                    crate::without_dp_planner(|| query_bag(crate::query(&g, &q).unwrap()));
+                assert_eq!(expected.len(), rows);
+                assert_eq!(check_cout_plan(&g, &q, false), expected);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_skewed_star_preserves_matching_duplicates_after_updates() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:a ex:r ex:v .\n");
+    for i in 0..80 {
+        for s in ["a", "b"] {
+            ttl.push_str(&format!("ex:{s} ex:p ex:x{i} ; ex:q ex:y{i} .\n"));
+        }
+    }
+    for i in 0..320 {
+        ttl.push_str(&format!("ex:s{i} ex:q ex:v ; ex:r 1, 2 .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX ex: <http://ex/> SELECT ?s ?x WHERE { ?s ex:p ?x ; ex:q ?y ; ex:r ?z }";
+    for mut g in [g.fork(), g.into_compressed()] {
+        for updated in [false, true] {
+            if updated {
+                g.apply_delta_nquads(
+                    "<http://ex/b> <http://ex/r> <http://ex/v> .",
+                    "<http://ex/a> <http://ex/r> <http://ex/v> .",
+                )
+                .unwrap();
+            }
+            let expected = crate::without_dp_planner(|| query_bag(crate::query(&g, q).unwrap()));
+            assert_eq!(expected.len(), 80 * 80);
+            assert_eq!(check_cout_plan(&g, q, false), expected);
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_projected_joins_keep_the_final_product_inline() {
+    use crate::QueryBudget;
+    use std::time::{Duration, Instant};
+
+    let g = Graph::load_str(
+        "@prefix : <urn:> .
+         :a :likedBy :u, :v, :w ; :tag :x, :y ; :year 2001 ; :title 'A' ; :author :p .
+         :b :likedBy :u, :v ; :tag :x, :z ; :year 2002 ; :title 'B' ; :author :q .
+         :p :name 'P' . :q :name 'Q' .
+         :x :about :p . :y :about :q . :z :about :q .",
+        "turtle",
+    )
+    .unwrap();
+    let deadline = QueryBudget {
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        ..Default::default()
+    };
+    for g in [g.fork(), g.into_compressed()] {
+        let star = "; :year ?year ; :title ?title";
+        for (vars, tail, joins, spills) in [
+            ("?name", "; :author ?w . ?w :name ?name", 3, 0),
+            ("?name", ". ?tag :about ?w . ?w :name ?name", 3, 0),
+            ("?a", star, 3, 0),
+            (
+                "?user ?tag",
+                "; :year ?year ; :title ?title ; :author ?who",
+                4,
+                0,
+            ),
+            ("?a ?title ?tag ?user", star, 3, 0),
+            ("?missing ?title ?tag ?user", star, 3, 0),
+            // The hidden join key still needs a slot alongside the visible columns.
+            ("?year ?title ?tag ?user", star, 3, 10),
+            ("*", star, 3, 10),
+        ] {
+            let q = format!(
+                "PREFIX : <urn:> SELECT {vars} WHERE {{
+                    ?a :likedBy ?user ; :tag ?tag {tail} }}"
+            );
+            let run = |budget: &QueryBudget, spills, dispatch| {
+                DP_JOINS.take();
+                DP_SPILLS.take();
+                let bag = query_bag(crate::query_with_budget(&g, &q, budget).unwrap());
+                assert_eq!(DP_SPILLS.take(), spills, "{q} {budget:?}");
+                assert_eq!(DP_JOINS.take(), dispatch);
+                assert_eq!(bag.len(), 10);
+                bag
+            };
+            // A working-set cap requires the original width. Compare the
+            // complete bag, including duplicates when the key is hidden.
+            let capped = QueryBudget {
+                max_rows: Some(100),
+                ..Default::default()
+            };
+            let expected = run(&capped, 10, (0, joins));
+            assert_eq!(run(&QueryBudget::unlimited(), 10, (joins, 0)), expected);
+            for b in [&deadline, &QueryBudget::cancelled_by(Arc::default())] {
+                let dispatch = if vars == "*" { (joins, 0) } else { (0, joins) };
+                assert_eq!(run(b, spills, dispatch), expected);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_projected_product_declines_even_with_a_dominant_leaf() {
+    let mut ttl = String::from("@prefix : <urn:> . :s :p 1, 2 ; :q 3, 4 ; :r 5 ; :t 6 .\n");
+    for i in 0..1024 {
+        ttl.push_str(&format!(":other{i} :p {i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?p ; :q ?q ; :r ?r ; :t ?t }";
+    let (bag, probes) = check_cout_plan_and_probes(&g, q, false);
+    assert_eq!(bag.len(), 4);
+    // Only the unrestricted execution probes the surviving key.
+    assert_eq!(probes, [1, 0]);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_drives_a_wide_star_from_the_selective_key() {
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :seed true .\n");
+    for i in 0..1024 {
+        ttl.push_str(&format!(":v{i} :p :s{i} ; :q :s{i} ; :r :s{i} .\n"));
+    }
+    ttl.push_str(":extra :p :s0 .");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // A second multi-valued arm can multiply rows. Keep the original splits.
+    ttl.push_str("\n:extra :q :s0 .");
+    let repeated = Graph::load_str(&ttl, "turtle").unwrap();
+    for body in [
+        "?s :seed true . ?x :p ?s . ?y :q ?s . ?z :r ?s",
+        "?x :p ?s . ?y :q ?s . ?z :r ?s . ?s :seed true",
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT ?s ?y WHERE {{ {body} }}");
+        let expected = query_bag(crate::query(&g, &q).unwrap());
+        assert_eq!(expected.len(), 2);
+        take_observed();
+        let budget = crate::QueryBudget::cancelled_by(Arc::default());
+        let got = query_bag(crate::query_with_budget(&g, &q, &budget).unwrap());
+        assert_eq!(take_observed().1, 3, "{body}");
+        assert_eq!(got, expected);
+        assert_eq!(check_cout_plan(&repeated, &q, false).len(), 4);
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_large_star_preserves_the_ordered_key_intersection() {
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :rare true .\n");
+    let subjects = 2 * PAR_THRESHOLD;
+    for i in 0..subjects {
+        let kind = if i % 2 == 0 { "even" } else { "odd" };
+        ttl.push_str(&format!(":s{i} :kind :{kind} ; :value {i} .\n"));
+        if i % 2 == 0 {
+            ttl.push_str(&format!(":s{i} :rank {i} .\n"));
+        }
+        if i % 16 == 0 {
+            ttl.push_str(&format!(":s{i} :active true .\n"));
+        }
+        // Include one member of each kind so the intersection drops rows.
+        if i % 128 < 2 {
+            ttl.push_str(&format!(":s{i} :member true .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // In the first two cases Cout intersects :rank with the sole key-only
+    // range first. Neither functional arm is worth probing from that range.
+    for (middle, rows) in [
+        (":kind :odd", 0),
+        (":active true", subjects.div_ceil(16)),
+        (":member true", subjects.div_ceil(128)), // only :value is worth probing
+        (":kind :odd ; :active true ; :kind :even", 0),
+        (":rare ?a ; :kind :even", 1), // the smallest leaf also binds ?a
+        (":rare ?a", 1),               // no key-only range
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT * WHERE {{ ?s :rank ?r ; {middle} ; :value ?v }}");
+        assert_eq!(check_cout_plan(&g, &q, false).len(), rows);
+    }
+    let deadline = crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let capped = crate::QueryBudget {
+        max_rows: Some(g.len()),
+        ..deadline.clone()
+    };
+    // Cout joins the two key-only ranges first. Repricing can instead
+    // pair :active with :value, which cannot merge in that order.
+    for (first, second, rows, probes) in [
+        (":kind :odd", ":active true", 0, 0),
+        (":kind :even", ":active true", subjects.div_ceil(16), 0),
+        // :member can probe :value, but :kind :even still needs a parallel scan.
+        (":kind :even", ":member true", subjects.div_ceil(128), 0),
+        (":kind :even", ":rare true", 1, 0),
+        (":rank 0", ":rare true", 1, 0),
+        // A key-only leaf on the left cannot merge directly with :rank.
+        (":rare true", ":rank ?r", 1, 2),
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT * WHERE {{ ?s {first} ; {second} ; :value ?v }}");
+        let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
+        assert_eq!(expected.len(), rows);
+        let cout = DP_PLAN.take().expect("generic plan");
+        DP_JOINS.take();
+        wcoj_tests::MERGED_SCANS.take();
+        wcoj_tests::PROJECTED_SCANS.take();
+        take_observed();
+        let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
+        assert_eq!(got, expected);
+        if probes > 0 {
+            assert_eq!(DP_JOINS.take(), (2, 0));
+            assert_eq!(take_observed().1, probes);
+        } else {
+            assert_eq!(DP_PLAN.take(), Some(cout));
+            assert_eq!(DP_JOINS.take(), (0, 2));
+            assert_eq!(wcoj_tests::MERGED_SCANS.take(), 1);
+            assert_eq!(
+                wcoj_tests::PROJECTED_SCANS.take(),
+                usize::from(BUILT.contains(&Perm::Pso))
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+fn check_ordered_pair(g: &Graph, body: &str, rows: usize, direct: bool, probes: usize) {
+    let deadline = crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let capped = crate::QueryBudget {
+        max_rows: Some(g.len()),
+        ..deadline.clone()
+    };
+    let q = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}");
+    let expected = query_bag(crate::query_with_budget(g, &q, &capped).unwrap());
+    assert_eq!(expected.len(), rows);
+    wcoj_tests::MERGED_SCANS.take();
+    take_observed();
+    let got = query_bag(crate::query_with_budget(g, &q, &deadline).unwrap());
+    assert_eq!(got, expected);
+    assert_eq!(
+        wcoj_tests::MERGED_SCANS.take(),
+        usize::from(direct),
+        "{body}"
+    );
+    assert_eq!(take_observed().1, probes, "{body}");
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_interruptible_chain_intersects_sparse_ordered_keys_before_probing() {
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :a :region :north . :b :region :north . :c :region :north .
+         :u0 :city :b ; :status :active .\n",
+    );
+    for i in 0..1024 {
+        ttl.push_str(&format!(":u{i} :city :a .\n"));
+    }
+    for i in 0..8 {
+        ttl.push_str(&format!(":other{i} :status :active, :idle .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // Both status ranges are small enough to drive individual subject
+    // lookups. Only raw PSO can skip the gap without decoding the city range.
+    let pso = BUILT.contains(&Perm::Pso);
+    for (g, direct) in [(g.fork(), pso), (g.into_compressed(), false)] {
+        for (status, rows, probes) in [("idle", 0, 8), ("active", 2, 9)] {
+            let body =
+                format!("?city :region :north . ?user :city ?city . ?user :status :{status}");
+            check_ordered_pair(&g, &body, rows, direct, if direct { 0 } else { probes });
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_preserves_independent_ordered_star_intersections() {
+    let mut ttl =
+        String::from("@prefix : <urn:> . :hit :isbn 1 ; :pages 2 ; :duration 3 ; :studio :X .\n");
+    for i in 0..1200 {
+        ttl.push_str(&format!(":book{i} :pages 2 .\n"));
+        if i < 400 {
+            ttl.push_str(&format!(":book{i} :isbn 1 .\n"));
+        }
+    }
+    for i in 0..800 {
+        ttl.push_str(&format!(":film{i} :duration 3 .\n"));
+        if i < 20 {
+            ttl.push_str(&format!(":film{i} :studio :X .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q =
+        "PREFIX : <urn:> SELECT * WHERE { ?s :isbn ?i ; :pages ?p ; :duration ?d ; :studio :X }";
+    let pso = BUILT.contains(&Perm::Pso);
+    wcoj_tests::MERGED_SCANS.take();
+    assert_eq!(check_cout_plan(&g, q, !pso).len(), 1);
+    assert_eq!(wcoj_tests::MERGED_SCANS.take(), if pso { 2 } else { 0 });
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_interruptible_star_merges_disjoint_ordered_ranges_directly() {
+    let mut ttl = String::from("@prefix : <urn:> . :hit :editor :e ; :title 1 ; :name 2 .\n");
+    for pred in ["title", "name"] {
+        for i in 0..1024 {
+            ttl.push_str(&format!(":{pred}{i} :{pred} {i} .\n"));
+        }
+    }
+    let (dict, ids) = Graph::parse_to_triples(&ttl, "trig").unwrap();
+    let g = Graph::from_parts(dict, ids);
+    // Reversing the pattern order breaks a cost tie. PSO can merge the
+    // editor range with one broad range and probe the remaining one.
+    let pso = BUILT.contains(&Perm::Pso);
+    for (body, probes) in [
+        ("?s :editor ?e ; :title ?t ; :name ?n", 0),
+        (
+            "?s :title ?t ; :name ?n ; :editor ?e",
+            if pso { 1 } else { 2 },
+        ),
+    ] {
+        check_ordered_pair(&g, body, 1, pso, probes);
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_interruptible_select_matches_generic_bags() {
+    use crate::QueryBudget;
+    use std::time::{Duration, Instant};
+
+    let g = query_graph();
+    let deadline = QueryBudget {
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        ..Default::default()
+    };
+    for g in [g.fork(), g.into_compressed()] {
+        for (vars, body, rows) in [
+            ("*", "?k ex:seed ?v . ?k ex:payload ?x, ?y", 128),
+            (
+                "*",
+                "?k ex:payload ?x . ?other ex:payload ?x . ?k ex:seed ?v",
+                64,
+            ),
+            // Each payload has one owner. Only the middle leaf can
+            // repeat a join key, so hiding ?other still permits probes.
+            (
+                "?k ?x",
+                "?k ex:payload ?x . ?other ex:payload ?x . ?k ex:seed 31",
+                2,
+            ),
+            ("*", "?k ex:payload ?x . ?k ex:seed 99 . ?k ex:payload ?y", 0),
+        ] {
+            let q = format!("PREFIX ex: <http://ex/> SELECT {vars} WHERE {{ {body} }}");
+            let run = |b: &QueryBudget, joins| {
+                DP_JOINS.take();
+                let bag = query_bag(crate::query_with_budget(&g, &q, b).unwrap());
+                assert_eq!(DP_JOINS.take(), joins, "{body} {b:?}");
+                assert_eq!(bag.len(), rows);
+                bag
+            };
+            let capped = QueryBudget {
+                max_rows: Some(65536),
+                ..deadline.clone()
+            };
+            let expected = run(&capped, (0, 2));
+            assert_eq!(run(&deadline, (2, 0)), expected);
+            assert_eq!(
+                run(&QueryBudget::cancelled_by(Default::default()), (2, 0)),
+                expected
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_interrupt_before_first_scan_preserves_the_typed_cause() {
+    use crate::{BudgetExceeded, PreparedQuery, QueryBudget, QueryFailure};
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let g = query_graph();
+    let q = PreparedQuery::parse(
+        "PREFIX ex: <http://ex/> SELECT ?k WHERE { ?k ex:seed ?v . ?k ex:payload ?x, ?y }",
+    )
+    .unwrap();
+    let expired = QueryBudget {
+        deadline: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    let cancelled = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(true)));
+    for (budget, why) in [
+        (expired, BudgetExceeded::Deadline),
+        (cancelled, BudgetExceeded::Cancelled),
+    ] {
+        DP_JOINS.take();
+        let err = crate::query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err();
+        assert_eq!(err, QueryFailure::Budget(why));
+        assert_eq!(
+            DP_JOINS.take(),
+            (0, 0),
+            "stop before entering any join"
+        );
+    }
 }
 
 #[cfg(feature = "dp-planner")]
@@ -904,4 +2125,106 @@ fn dp_prefilters_repeated_keys_and_skips_balanced_ordered_merges() {
             if ordered && !extra { 0 } else { 2 }
         );
     }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn bind_projection_matches_general_rows_and_declines_incompatible_runs() {
+    use crate::QueryBudget;
+
+    let g = query_graph();
+    let vars = ["s", "p", "o"].map(|v| Variable::new(v).unwrap());
+    let all = [None; 3];
+    let payload = [None, Some(id(&g, "http://ex/payload")), None];
+    let pso = BUILT.contains(&Perm::Pso);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        #[derive(Debug)]
+        enum Case {
+            Plain,
+            Duplicate,
+            ExtraColumn,
+            Filtered,
+        }
+        use Case::*;
+        for (pat, key, case, direct) in [
+            (all, 0, Plain, true),
+            (all, 1, Plain, pso),
+            (all, 2, Plain, true),
+            (payload, 2, Plain, true),
+            (payload, 0, Plain, false),
+            (all, 0, Duplicate, false),
+            (all, 0, ExtraColumn, false),
+            (all, 0, Filtered, false),
+        ] {
+            let positions = std::array::from_fn(|i| pat[i].is_none().then(|| vars[i].clone()));
+            // Leave gaps between groups of matches, then pad with absent keys.
+            let mut keys: Vec<_> = g.iter_ids().map(|t| t[key]).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            if key != 1 {
+                keys.retain(|k| k % 3 != 0);
+            }
+            if matches!(case, Duplicate) {
+                keys.push(keys[0]);
+            }
+            keys.extend((1..=PAR_THRESHOLD as Id).map(|i| Id::MAX - i));
+            let run = |limits: &QueryBudget| {
+                let mut header = vec![vars[key].clone()];
+                if matches!(case, ExtraColumn) {
+                    header.push(Variable::new("tag").unwrap());
+                }
+                let rows = keys
+                    .iter()
+                    .map(|&k| {
+                        let mut row = Row::from_slice(&[k]);
+                        if matches!(case, ExtraColumn) {
+                            row.push(k);
+                        }
+                        row
+                    })
+                    .collect();
+                let input = Bindings::unsorted(header, rows);
+                let cmp = matches!(case, Filtered).then_some((2, ScanCmp::Num(NumCmp::Lt(21.0))));
+                PROJECTED.set(false);
+                budget::with_budget(limits, || {
+                    bind_join(&g, input, &pat, &positions, 0, key, cmp).unwrap()
+                })
+            };
+            let reference = run(&QueryBudget {
+                max_rows: Some(1_000_000),
+                ..Default::default()
+            });
+            assert!(!PROJECTED.get());
+            assert!(!reference.rows.is_empty());
+            // Even an untripped interrupt must keep the caller's polling loop.
+            if direct {
+                for limits in [
+                    QueryBudget::cancelled_by(Arc::default()),
+                    QueryBudget {
+                        deadline: Some(
+                            std::time::Instant::now() + std::time::Duration::from_secs(60),
+                        ),
+                        ..Default::default()
+                    },
+                ] {
+                    let interruptible = run(&limits);
+                    assert!(!PROJECTED.get(), "{limits:?}");
+                    assert_eq!(interruptible.rows, reference.rows);
+                }
+            }
+            let actual = run(&QueryBudget::unlimited());
+            assert_eq!(
+                PROJECTED.get(),
+                direct,
+                "key {key}, pattern {pat:?}, {case:?}"
+            );
+            assert_eq!(actual.vars, reference.vars);
+            assert_eq!(actual.sorted_by, reference.sorted_by);
+            assert_eq!(actual.rows, reference.rows);
+        }
+    });
 }

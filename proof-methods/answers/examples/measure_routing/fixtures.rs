@@ -160,6 +160,15 @@ impl Authority {
 
     /// The verifier's one-entry key table for `method`.
     pub fn keys(&self, method: Method) -> Vec<IssuerKey> {
+        self.keys_for(method, sparq_zkrdf::Profile::Ask)
+    }
+
+    pub fn keys_for(&self, method: Method, profile: sparq_zkrdf::Profile) -> Vec<IssuerKey> {
+        let key = match profile {
+            sparq_zkrdf::Profile::Ask => Key::Bbs,
+            sparq_zkrdf::Profile::AskV3 => Key::BbsAskV3,
+            sparq_zkrdf::Profile::Matches => Key::BbsMatches,
+        };
         let (verification_method, key) = match method {
             Method::Full => (
                 vm("ed"),
@@ -173,7 +182,7 @@ impl Authority {
                 )
             }
             Method::Bbs => (vm("bbs-2023"), Key::Bbs2023(self.bbs2023.public_key())),
-            Method::ZkRdf => (vm("zkrdf"), Key::Bbs(self.zkrdf.public_key())),
+            Method::ZkRdf => (vm("zkrdf"), key(self.zkrdf.public_key())),
             Method::ExactG16 => (vm("columns"), Key::Columns(self.columns.public_key())),
             Method::Circuit => (CIRCUIT_VM.into(), Key::Schnorr(self.schnorr.public_key())),
         };
@@ -215,6 +224,15 @@ impl Authority {
 
     /// Issuer step: the authority signs the licence under `method`'s suite.
     pub fn issue(&self, method: Method, variant: Variant) -> Wallet {
+        self.issue_for(method, variant, sparq_zkrdf::Profile::Ask)
+    }
+
+    pub fn issue_for(
+        &self,
+        method: Method,
+        variant: Variant,
+        profile: sparq_zkrdf::Profile,
+    ) -> Wallet {
         let text = licence::document(variant);
         let triples: Vec<oxrdf::Triple> = oxttl::NTriplesParser::new()
             .for_slice(text.as_bytes())
@@ -233,7 +251,7 @@ impl Authority {
             ),
             Method::ZkRdf => wallet
                 .zkrdf
-                .push(sparq_zkrdf::issue(&self.zkrdf, &text).expect("issues")),
+                .push(profile.issue(&self.zkrdf, &text).expect("issues")),
             Method::ExactG16 => wallet.columns.push(
                 sparq_zk_exact::Imported::import(&self.issue_columns(variant))
                     .expect("wallet import"),

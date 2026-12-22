@@ -1,7 +1,7 @@
 {
   "base_commit": "d34b709ea9c8140c66fd67305c02d79b4cc283a5",
   "base_lock_sha256": "67d4fc7ad7f2a52d75aec3e963f372f93dc901a646922954376322fb529d3f02",
-  "candidate_lock_sha256": "79b8867c3b7810a6c9208891b6c0e94d5da52149349f0e1dee543209a2c00c67",
+  "candidate_lock_sha256": "b41bb756b4106e7e998d5e5a3cb5c91997585177d3c254333089cd2ffff27a50",
   "chain_root_lock_sha256": "9ecb9375da91831500a18d235817a46c6485d7477ee993223bfdcce94c237b22",
   "chain_root_note": "chain-root.Cargo.lock is the native lock as #6647 re-pinned it; earlier unrecorded re-pins after the Wasmer edit predate it. since_chain_root is the exact difference from it to the current lock, recomputed by verify.py.",
   "removed_registry_packages": [
@@ -91,7 +91,7 @@
       },
       {
         "name": "sparq-canon",
-        "version": "0.1.8",
+        "version": "0.1.9",
         "dependencies": [
           "base16ct",
           "digest",
@@ -107,7 +107,7 @@
       },
       {
         "name": "sparq-core",
-        "version": "0.1.8",
+        "version": "0.1.9",
         "dependencies": [
           "hashbrown 0.17.1",
           "oxrdf 0.3.3",

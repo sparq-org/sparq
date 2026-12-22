@@ -271,18 +271,21 @@ fn ecdsa_prepared_shape_and_signed_lexical_forms() {
         }
     };
     let good = [
-        issue("a", "", "2024-02-29T24:00:00"),
+        issue("a", "", "2024-02-29T24:00:00Z"),
         issue("b", &lines, "2026-01-02T03:04:05.123456Z"),
     ];
     let invalid = [issue("a", "", "2026-02-29T03:04:05.123456Z")];
+    let local = [issue("a", "", "2024-02-29T24:00:00")];
     for mode in [SignatureMode::Hidden, SignatureMode::Revealed] {
         let request = req.clone().with_signature_mode(mode).unwrap();
         let prove =
             |data: &[ecdsa::Credential]| compiler.prove_ecdsa(&request, data, [5; 32], || NOW);
-        assert_eq!(
-            prove(&invalid).unwrap_err(),
-            Error::Invalid("RDFC created".into())
-        );
+        for refused in [&invalid, &local] {
+            assert_eq!(
+                prove(refused).unwrap_err(),
+                Error::Invalid("RDFC created".into())
+            );
+        }
         assert_eq!(
             prove(&good[1..]).unwrap_err(),
             Error::Capacity("per-credential quad count".into())
@@ -3040,7 +3043,10 @@ fn pq_request_round_trip(suite: sparq_zk_query::plan::IssuerSuite) {
     // The request materializes the implicit uniform quad bounds.
     let rebuilt = request.plan().unwrap();
     assert_eq!(rebuilt.canonical_bytes(), prepared.plan.canonical_bytes());
-    assert_eq!(rebuilt.credential_quad_bounds(), prepared.plan.credential_quad_bounds());
+    assert_eq!(
+        rebuilt.credential_quad_bounds(),
+        prepared.plan.credential_quad_bounds()
+    );
     assert_eq!(request.issuer_suite(), suite);
     assert!(request.canonical_rdf().contains("issuerSuite"));
     let opposite = if suite == IssuerSuite::HashBased {
@@ -3054,9 +3060,7 @@ fn pq_request_round_trip(suite: sparq_zk_query::plan::IssuerSuite) {
         .unwrap();
     assert_eq!(presentation.result, Answer::Ask(true));
     let store = Store::default();
-    let verify = |r: &Request, p: &_| {
-        compiler.verify_pq(r, p, &id("urn:verifier"), &store, || NOW)
-    };
+    let verify = |r: &Request, p: &_| compiler.verify_pq(r, p, &id("urn:verifier"), &store, || NOW);
     let mut changed = presentation.clone();
     if suite == IssuerSuite::HashBased {
         assert!(changed.revealed_signatures.is_empty());

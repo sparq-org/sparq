@@ -24,22 +24,44 @@ pub(crate) fn check(
 ) -> Outcome<Vec<TriplePattern>> {
     let exact =
         method.iri == sparq_zk_exact::METHOD && method.suite == sparq_merkle_suite::columns::SUITE;
-    let query = if exact {
+    // Original ASK also passed the carrier's positive algebra checks at
+    // both endpoints. In particular, they exclude unary sign expressions.
+    let extended = method.is_extended_zkrdf();
+    if exact {
         sparq_zk_exact::Plan::bounded(&req.query, 1, req.max_result_size).map_err(|e| match e {
             sparq_zk_exact::Error::Capacity => Rejection::Capacity,
             _ => Rejection::UnsupportedQuery,
         })?;
+    } else if extended {
+        if req.max_result_size == 0 {
+            return Err(Rejection::ResultSize);
+        }
+        zkrdf::admit(method, &req.query)?;
+    }
+    let query = if exact || extended {
         SparqlParser::new()
             .parse_query(&req.query)
             .map_err(|_| Rejection::UnsupportedQuery)?
     } else {
         parse(&req.query)?
     };
-    let pattern = admitted_pattern(method, &query)?;
     let mut patterns = Vec::new();
-    if !exact {
-        collect(pattern, method, &mut patterns)?;
-    }
+    // Only the pinned masked-view extension can prove an individual projection.
+    // Its native allowlist also runs inside the proof and verification calls.
+    let pattern = if extended {
+        match &query {
+            Query::Ask { pattern, .. }
+            | Query::Select { pattern, .. }
+            | Query::Construct { pattern, .. } => pattern,
+            _ => return Err(Rejection::UnsupportedQuery),
+        }
+    } else {
+        let pattern = admitted_pattern(method, &query)?;
+        if !exact {
+            collect(pattern, method, &mut patterns)?;
+        }
+        pattern
+    };
     if let Some(answer) = result {
         match (&query, answer) {
             (Query::Construct { .. }, Answer::Construct { nquads }) if exact => {
@@ -54,17 +76,47 @@ pub(crate) fn check(
                     return Err(Rejection::RequiresCompleteDataset);
                 }
             }
+            (Query::Construct { .. }, Answer::Construct { nquads }) if extended => {
+                if nquads.is_empty() {
+                    return Err(Rejection::ResultForm);
+                }
+                if nquads.lines().count() > req.max_result_size as usize {
+                    return Err(Rejection::ResultSize);
+                }
+            }
             (Query::Select { .. }, Answer::Select { variables, rows }) => {
                 if rows.len() > req.max_result_size as usize {
                     return Err(Rejection::ResultSize);
                 }
-                let mut inner = pattern;
-                while let G::Distinct { inner: a }
-                | G::Reduced { inner: a }
-                | G::Slice { inner: a, .. } = inner
+                if method.disclosure == Disclosure::MaskedStatements
+                    && (rows.is_empty() || rows.iter().flatten().any(Option::is_none))
                 {
-                    inner = a;
+                    return Err(Rejection::ResultForm);
                 }
+                let inner = if exact {
+                    // An exact slice can return fewer rows than its limit.
+                    let mut inner = pattern;
+                    while let G::Distinct { inner: a }
+                    | G::Reduced { inner: a }
+                    | G::Slice { inner: a, .. } = inner
+                    {
+                        inner = a;
+                    }
+                    inner
+                } else {
+                    let pattern = match pattern {
+                        G::Slice {
+                            inner,
+                            length: Some(n),
+                            ..
+                        } if extended && *n == rows.len() => inner.as_ref(),
+                        other => other,
+                    };
+                    match pattern {
+                        G::Distinct { inner } => inner.as_ref(),
+                        _ => pattern,
+                    }
+                };
                 let G::Project {
                     variables: expected,
                     ..
