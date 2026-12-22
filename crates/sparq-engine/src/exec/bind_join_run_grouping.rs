@@ -1923,6 +1923,11 @@ fn dp_ordered_stars_price_the_remaining_scans_before_probing() {
     // The ordered :right / :member pair cannot start a chain from :seed.
     let separate = ":seed :yes ; :left ?l ; :label ?x ; :right ?r ; :member true ; :medium ?m";
     check(separate, 3, (0, 5), 1, 0);
+    // The only parallel-sized arm is already merged with :seed. The
+    // standalone scans cover the probe cost but not a second search.
+    let small_scans = ":label ?x ; :seed :yes ; :left ?l ; :member ?m ; :right ?r ;
+                       :medium ?a, ?b, ?c, ?d";
+    check(small_scans, 3, (0, 8), 3, 0);
     // Cout pairs :medium with :seed. A second search would discard that
     // intersection, then fall back to the very same tree.
     let wide = ":label ?x ; :medium :yes ; :class ?c ; :left ?l ; :right ?r ;
