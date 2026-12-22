@@ -615,7 +615,8 @@ pub(super) fn f32_promotion_may_tie(x: f64, y: f64) -> bool {
 }
 
 pub(super) fn dedup_values(vals: &mut Vec<Value>) {
-    let mut seen = WorkSet::new();
+    // Hash, not `WorkSet`: the guest's `WorkSet` is a `BTreeSet`, and `Term` has no order.
+    let mut seen: FxHashSet<Option<Term>> = FxHashSet::default();
     // DISTINCT compares RDF terms, including datatype and original spelling.
     // A computed number or Boolean can denote the very same term as a scan.
     vals.retain(|v| seen.insert(value_as_term(v)));
