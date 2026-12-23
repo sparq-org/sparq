@@ -1764,7 +1764,8 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
     let mut postings: Vec<_> = input.rows.iter().collect();
     postings.sort_by_key(|row| row[k]);
     let groups = postings.chunk_by(|a, b| a[k] == b[k]);
-    if prefer_indexed_probe(postings.len(), groups.clone().count()) {
+    let distinct = groups.clone().count();
+    if prefer_indexed_probe(postings.len(), distinct) {
         return None;
     }
 
@@ -1776,6 +1777,19 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
     }
     #[cfg(test)]
     wcoj_tests::PROBED_SCANS.set(wcoj_tests::PROBED_SCANS.get() + 1);
+
+    let finish = |rows: Vec<Row>| {
+        let _ = budget::exhausted(rows.len());
+        let mut output = input.vars.clone();
+        output.extend(vars.cloned());
+        Some(Bindings::unsorted(output, rows))
+    };
+    // Only an open SPO scan appends both predicate and object.
+    if col == 0 && distinct == postings.len() {
+        if let Some(rows) = project_subject_runs(&postings, k, &scan.rows) {
+            return finish(rows);
+        }
+    }
 
     // Iterate the matching triples first, just as the hash probe would do.
     let mut data = scan.rows.as_ref();
@@ -1803,10 +1817,67 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
             }
         }
     }
-    let _ = budget::exhausted(rows.len());
-    let mut output = input.vars.clone();
-    output.extend(vars.cloned());
-    Some(Bindings::unsorted(output, rows))
+    finish(rows)
+}
+
+/// With unique build keys each subject run contributes at most once. Locate
+/// the runs before expanding the narrow prefixes so the result needs only
+/// one reservation, even when a few subjects have many outgoing edges.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn project_subject_runs(postings: &[&Row], k: usize, mut data: &[[Id; 3]]) -> Option<Vec<Row>> {
+    if postings.len() < PROBE_BATCH || postings.iter().any(|row| !matches!(row.len(), 2 | 3)) {
+        return None;
+    }
+    let mut runs = Vec::new();
+    runs.try_reserve_exact(postings.len()).ok()?;
+    let mut total = 0;
+    for &row in postings {
+        if budget::exhausted(0) {
+            return Some(Vec::new());
+        }
+        let key = row[k];
+        data = &data[bind_seek(data, 0, key)..];
+        let Some(first) = data.first() else { break };
+        if first[0] == key {
+            let len = equal_run_len(data, |triple| triple[0] == key);
+            runs.push((row, &data[..len]));
+            total += len;
+            data = &data[len..];
+        }
+    }
+    if budget::exhausted(0) {
+        return Some(Vec::new());
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(total).ok()?;
+    #[cfg(test)]
+    indexed_probe_tests::SUBJECT_RUNS.set(true);
+    for (row, run) in runs {
+        for chunk in run.chunks(1024) {
+            if budget::exhausted(rows.len()) {
+                return Some(Vec::new());
+            }
+            let (a, b) = (row[0], row[1]);
+            if let Some(&c) = row.get(2) {
+                rows.extend(
+                    chunk
+                        .iter()
+                        .map(|&[_, p, o]| Row::from_slice(&[a, b, c, p, o])),
+                );
+            } else {
+                rows.extend(
+                    chunk
+                        .iter()
+                        .map(|&[_, p, o]| Row::from_slice(&[a, b, p, o])),
+                );
+            }
+        }
+    }
+    Some(rows)
 }
 
 /// The object is not the leading key of PSO. Instead of materialising the
@@ -2008,6 +2079,8 @@ mod indexed_probe_tests {
     }
 
     thread_local! {
+        #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+        pub(super) static SUBJECT_RUNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static INDEXED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INDEXED_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static BUILD_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2399,6 +2472,91 @@ mod indexed_probe_tests {
                     assert_eq!(wcoj_tests::DIRECT_SLOTS.get() == 0, indexed);
                     assert_eq!(actual.vars, expected.vars);
                     assert_eq!(actual.rows, expected.rows);
+                });
+            });
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn unique_sparse_runs_reserve_once_and_preserve_probe_order() {
+        use crate::dp::JoinTree::Leaf;
+        use std::fmt::Write;
+
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for n in 0..2049 {
+            writeln!(ttl, ":hot :p {n} . :root :hot {n} .").unwrap();
+        }
+        for i in 0..PROBE_BATCH {
+            writeln!(ttl, ":s{i} :q :x, :y .").unwrap();
+        }
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        let patterns = wcoj_tests::bgp("SELECT * WHERE { ?s ?p ?o }");
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let leaf = eval_join_tree(&graph, &prepared, &Leaf(0), &[], None);
+        let subjects: Vec<_> = leaf
+            .rows
+            .chunk_by(|a, b| a[0] == b[0])
+            .map(|g| g[0][0])
+            .collect();
+        let make = |n: usize, width: usize, duplicate: bool| {
+            let mut vars = vec![Variable::new("v").unwrap(), Variable::new("s").unwrap()];
+            vars.extend((2..width).map(|i| Variable::new(format!("v{i}")).unwrap()));
+            let rows = (0..n)
+                .rev()
+                .map(|i| {
+                    let id = if i + 1 == n {
+                        Id::MAX
+                    } else if duplicate && i == 3 {
+                        subjects[1]
+                    } else {
+                        subjects[i]
+                    };
+                    Row::from_slice(&[i as Id + 1, id, NO_ID, 2][..width])
+                })
+                .collect();
+            Bindings::unsorted(vars, rows)
+        };
+        let check = |p: &Prepared, scan: &Bindings, input: &Bindings, reserve: bool| {
+            let expected = hash_join_with_parallelism(input, scan, false);
+            SUBJECT_RUNS.take();
+            let actual = project_sparse_matches(&graph, p, input).unwrap();
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert!(actual.rows == expected.rows);
+            assert_eq!(SUBJECT_RUNS.take(), reserve);
+            if reserve {
+                assert_eq!(actual.rows.capacity(), expected.rows.len());
+            }
+        };
+        for (n, width, duplicate, reserve) in [
+            (PROBE_BATCH, 2, false, true),
+            (PROBE_BATCH + 1, 3, false, true),
+            (PROBE_BATCH - 1, 2, false, false),
+            (PROBE_BATCH, 4, false, false),
+            (PROBE_BATCH, 3, true, false),
+        ] {
+            check(&prepared[0], &leaf, &make(n, width, duplicate), reserve);
+        }
+
+        // A fixed subject appends only the object, even with unique keys.
+        let fixed = wcoj_tests::bgp("SELECT * WHERE { <urn:root> ?s ?o }");
+        let fixed = prepare_bgp(&graph, &fixed).unwrap();
+        let input = make(PROBE_BATCH, 2, false);
+        let scan = eval_join_tree(&graph, &fixed, &Leaf(0), &[], None);
+        check(&fixed[0], &scan, &input, false);
+
+        // Interrupt range discovery and the middle of a long subject run.
+        let input = make(subjects.len() + 1, 3, false);
+        for (range, skip) in [(0..1, 3), (1024..2049, 0)] {
+            bind_join_run_grouping::cancel_at(range, skip, |limits| {
+                budget::with_budget(limits, || {
+                    let out = project_sparse_matches(&graph, &prepared[0], &input).unwrap();
+                    assert!(out.rows.is_empty());
+                    assert_eq!(
+                        budget::check(0).unwrap_err(),
+                        "query budget exceeded (cancelled)"
+                    );
                 });
             });
         }
