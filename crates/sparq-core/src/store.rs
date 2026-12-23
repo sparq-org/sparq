@@ -3206,8 +3206,19 @@ mod tests {
             let dir = crate::ScratchDir::create(&std::env::temp_dir(), "raw-indexes").unwrap();
             let path = dir.path().join("store");
             g.save(&path).unwrap();
-            let mapped =
-                crate::backing::with_threshold(0, || crate::Graph::open_read_only(&path)).unwrap();
+            let open = |threshold| {
+                crate::backing::with_threshold(threshold, || crate::Graph::open_read_only(&path))
+                    .unwrap()
+            };
+            let owned = open(crate::backing::SMALL_FILE_BYTES);
+            assert!(owned.has_raw_memory_indexes());
+            assert!(owned.fork().has_raw_memory_indexes());
+
+            // Each permutation fits in memory, but the dictionary offsets do not.
+            let mixed = open(std::mem::size_of::<[Id; 3]>());
+            assert!(!mixed.has_raw_memory_indexes());
+            assert!(!mixed.fork().has_raw_memory_indexes());
+            let mapped = open(0);
             // Isolate each half. A rebuilt graph can still read through a
             // mapped dictionary, even through the frozen base of a fork.
             let rebuilt = crate::Graph::from_parts(mapped.dict().clone(), g.iter_ids().collect());

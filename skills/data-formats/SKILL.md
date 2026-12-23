@@ -77,8 +77,13 @@ bytes or change the existing trusted-storage assumption.
 
 On native targets, `Graph::scan_string_objects(predicate_id, &mut state, skip, visit)`
 walks a raw predicate range in predicate, subject, object (PSO) order.
-The first complete scan records a pair of fixed-width byte prefixes per block
-in memory. A later scan can use these bounds across different operations.
+One scan per store at a time can build bounds. It records a pair of fixed-width
+byte prefixes per block in memory only after a complete scan. Concurrent scans
+without published bounds read every block without waiting for the builder.
+The store retains bounds for a limited number of predicates. Once full, it
+keeps existing bounds and scans other predicates with `None` for every block.
+An interrupted build can be retried while space remains. `heap_bytes()`
+estimates the retained slices, their reference counts and the map capacity.
 `skip(&state, bounds)` runs before each block and can return an error to stop.
 With `None`, the block must be read. With `Some(b)`, return `Ok(true)` to
 skip the block. `sparq_core::store::StringBounds::compare` returns the order
@@ -386,8 +391,9 @@ pub fn fork_scoped(&self, names: &[Term]) -> Graph // default graph plus selecte
 
 `Graph::has_raw_memory_indexes() -> bool` checks the default graph's base storage.
 It returns false for compressed or mapped indexes and for a mapped dictionary,
-including one shared through a fork. Inspect named graphs separately and use
-`graph.store().has_overlay()` to check for pending updates.
+including one shared through a fork. A reopened dictionary counts as in memory
+when its term records, offsets, hashes and IDs are all owned. Inspect named graphs
+separately and use `graph.store().has_overlay()` to check for pending updates.
 
 `sparq_hdt` (native-only; opt-in):
 

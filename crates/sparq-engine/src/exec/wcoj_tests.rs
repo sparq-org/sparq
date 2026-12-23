@@ -1104,7 +1104,12 @@ fn scan_probes_match_materialised_join_in_probe_order() {
     }
     compare(wide, None, true, false);
     compare(chain, None, true, false);
-    compare(chain, Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))), false, false);
+    compare(
+        chain,
+        Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))),
+        false,
+        false,
+    );
     // A build filter rejects every row. The old object probe handles
     // the empty input, but reading the unfiltered range would emit hits.
     compare(
@@ -1114,7 +1119,12 @@ fn scan_probes_match_materialised_join_in_probe_order() {
         pso,
     );
     compare(object, None, true, false);
-    compare(object, Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))), false, false);
+    compare(
+        object,
+        Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))),
+        false,
+        false,
+    );
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     budget::with_budget(&QueryBudget::cancelled_by(flag), || {
         compare(simple, None, false, true);
@@ -1124,7 +1134,10 @@ fn scan_probes_match_materialised_join_in_probe_order() {
     });
     if pso {
         let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
         // Cancel before allocation, during the build, during the probe,
         // and partway through one long posting on the fallback path.
         for (body, rows, skip) in [
@@ -1140,7 +1153,10 @@ fn scan_probes_match_materialised_join_in_probe_order() {
                     budget::with_budget(limits, || {
                         let out = eval_join_tree(&graph, &prepared, &tree, &[], None);
                         assert!(out.rows.is_empty());
-                        assert_eq!(budget::check(0).unwrap_err(), "query budget exceeded (cancelled)");
+                        assert_eq!(
+                            budget::check(0).unwrap_err(),
+                            "query budget exceeded (cancelled)"
+                        );
                     });
                 });
             });
