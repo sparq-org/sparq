@@ -63,16 +63,138 @@ pub(super) fn eval_optional(
     witness: Option<&Variable>,
 ) -> Result<Bindings, String> {
     let l = eval_graph_pattern(graph, local, left)?;
+    // The outer condition can exclude exactly the inner OPTIONAL matches.
+    // A following !BOUND on the witness then needs only the surviving keys.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (
+        Some(w),
+        Some(condition),
+        GraphPattern::LeftJoin {
+            left: middle,
+            right: tail,
+            expression: None,
+        },
+    ) = (witness, expr, right)
+    {
+        if let Some(flag) = as_not_bound_var(condition) {
+            budget::check(0)?;
+            let m = eval_graph_pattern(graph, local, middle)?;
+            let t = optional_right(graph, local, &m, tail)?;
+            if let Some((lk, vars, keys)) = nested_unmatched_keys(&l, &m, &t, w, &flag) {
+                drop((m, t));
+                budget::check(0)?;
+                // Use the same left sort as the merge, including its tie order.
+                let mut rows = l.rows;
+                rows.sort_unstable_by_key(|row| row[lk]);
+                rows.retain(|row| !keys.contains(row[lk]));
+                for (i, row) in rows.iter_mut().enumerate() {
+                    if i.is_multiple_of(1024) {
+                        budget::check(i)?;
+                    }
+                    row.resize(vars.len(), NO_ID);
+                }
+                return Ok(Bindings::new(vars, rows, Some(l.vars[lk].clone())));
+            }
+            // Both operands are intact on decline. Run the usual joins once.
+            let r = eval_operator(graph, right, &[], || {
+                left_outer_join(graph, local, m, t, None)
+            })?;
+            return left_outer_join_impl(graph, local, l, r, expr, usize::MAX, witness);
+        }
+    }
+    let r = optional_right(graph, local, &l, right)?;
+    left_outer_join_impl(graph, local, l, r, expr, usize::MAX, witness)
+}
+
+fn optional_right(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    _left: &Bindings,
+    right: &GraphPattern,
+) -> Result<Bindings, String> {
     // SERVICE pushdown restricts the remote relation. Reattach the same
     // left input once, including all rows with no remote match.
     #[cfg(feature = "service")]
-    let r = match try_bound_join_service(graph, local, &l, right)? {
-        Some(r) => r,
-        None => eval_graph_pattern(graph, local, right)?,
+    if let Some(r) = try_bound_join_service(graph, local, _left, right)? {
+        return Ok(r);
+    }
+    eval_graph_pattern(graph, local, right)
+}
+
+/// In L OPTIONAL (M OPTIONAL T), a bound T-only flag excludes every
+/// matched M row. An L row survives iff its key is absent from the M
+/// rows whose witness is missing from T. Both joins must be fully bound
+/// single-key merges and neither tested variable may come from L.
+#[cfg(not(target_arch = "wasm32"))]
+fn nested_unmatched_keys(
+    left: &Bindings,
+    middle: &Bindings,
+    tail: &Bindings,
+    witness: &Variable,
+    flag: &Variable,
+) -> Option<(usize, Vec<Variable>, crate::semijoin::KeyFilter)> {
+    use crate::semijoin::KeyFilter;
+
+    // Only replace two spilled inputs. Keep narrow merges on their usual path.
+    let inline = Row::new().inline_size();
+    if middle.vars.len() <= inline
+        || tail.vars.len() <= inline
+        || left.rows.len() > middle.rows.len()
+        || tail.rows.len() > middle.rows.len()
+        || tail.vars.iter().any(|v| left.col(v).is_some())
+        || middle.col(flag).is_some()
+    {
+        return None;
+    }
+    let mw = middle.col(witness)?;
+    let tw = tail.col(witness)?;
+    let (mut vars, outer, _) = join_layout(left, middle);
+    let &[(lk, mk)] = outer.as_slice() else {
+        return None;
     };
-    #[cfg(not(feature = "service"))]
-    let r = eval_graph_pattern(graph, local, right)?;
-    left_outer_join_impl(graph, local, l, r, expr, usize::MAX, witness)
+    let (_, inner, append) = join_layout(middle, tail);
+    if inner != [(mw, tw)]
+        || left
+            .rows
+            .iter()
+            .any(|r| r.len() != left.vars.len() || r[lk] == NO_ID)
+    {
+        return None;
+    }
+
+    let bounds = |input: &Bindings, key: usize, required: usize| {
+        let (mut lo, mut hi) = (Id::MAX, NO_ID);
+        for row in &input.rows {
+            if row.len() != input.vars.len() || row[required] == NO_ID {
+                return None;
+            }
+            lo = lo.min(row[key]);
+            hi = hi.max(row[key]);
+        }
+        (lo != NO_ID && lo <= hi).then_some((lo, hi))
+    };
+    let (tmin, tmax) = bounds(tail, tw, tail.col(flag)?)?;
+    let (mmin, mmax) = bounds(middle, mk, mw)?;
+    // Each bitmap costs at most one word per input row. Membership stays
+    // linear even for alternating witnesses or already sorted inputs.
+    let witnesses = KeyFilter::bounded_bitmap(
+        tmin,
+        tmax,
+        tail.rows.iter().map(|row| row[tw]),
+        tail.rows.len() as u64 * u64::BITS as u64,
+    )?;
+    let keys = KeyFilter::bounded_bitmap(
+        mmin,
+        mmax,
+        middle
+            .rows
+            .iter()
+            .filter(|row| !witnesses.contains(row[mw]))
+            .map(|row| row[mk]),
+        middle.rows.len() as u64 * u64::BITS as u64,
+    )?;
+    vars.extend(append.into_iter().map(|i| tail.vars[i].clone()));
+    Some((lk, vars, keys))
 }
 
 /// Once the witness is known to be bound on every right row and absent
@@ -492,7 +614,18 @@ mod unmatched_tests {
 
     #[test]
     fn unmatched_merge_matches_full_optional_then_filter() {
-        let graph = Graph::new();
+        let graph = Graph::load_str(
+            "PREFIX : <urn:>
+             :type :sub :root .
+             :one a :type ; :refs :a .
+             :two a :type ; :refs :b .
+             :three a :type ; :list :c .
+             :a :slot 1, 2, 4 .
+             :b :slot 2, 3 .
+             :c :first :one ; :second :one ; :third :other .",
+            "turtle",
+        )
+        .unwrap();
         let check = |rhs: &str, filter: &str, captured: bool, skipped: usize| {
             let text = format!(
                 "SELECT * WHERE {{
@@ -556,6 +689,16 @@ mod unmatched_tests {
         ] {
             check(rhs, "!BOUND(?w)", false, skipped);
         }
+        // Two wide BGPs with the witness in opposite positions. Pruning
+        // skips all six inner matches and all nine outer candidates.
+        let wide = "?type <urn:sub> <urn:root> . ?w a ?type ; <urn:refs> ?bag .
+                    ?bag ?member ?k
+                    OPTIONAL {
+                        ?kind <urn:sub> <urn:root> . ?flag a ?kind ; <urn:list> ?list .
+                        ?list ?slot ?w
+                    } FILTER(!BOUND(?flag))";
+        check(wide, "!BOUND(?w)", false, 15);
+        check(wide, "!BOUND(?w)", true, 0);
         let nested = |tail: &str| {
             format!(
                 "VALUES (?w ?k ?a ?b ?c) {{
@@ -567,14 +710,15 @@ mod unmatched_tests {
         let matches = nested("VALUES (?w ?flag) { (7 1) (7 2) }");
         // Keep all four inner matches. Only the outer merge skips candidates.
         check(&matches, "!BOUND(?w)", false, 8);
-        // Ordered and alternating witnesses both admit a linear inner merge.
-        // Only the five outer candidates may be skipped.
+        // Ordered and alternating witnesses with a narrow tail keep the
+        // linear inner merge. Only the five outer candidates may be skipped.
         for (n, repeats) in [(5_usize, 2), (1024, 1)] {
             for witnesses in [
                 (1..=n).map(|i| i.div_ceil(repeats)).collect::<Vec<_>>(),
                 (1..=n).rev().map(|i| i.div_ceil(repeats)).collect(),
                 (1..=n).map(|i| 1 + i % 2).collect(),
             ] {
+                let hits = witnesses.iter().filter(|&&w| w % 2 == 0).count();
                 let mut middle = String::new();
                 let mut tail = String::new();
                 for (i, w) in (1..=n).zip(witnesses) {
@@ -588,7 +732,28 @@ mod unmatched_tests {
                      OPTIONAL {{ VALUES (?w ?flag) {{ {tail} }} }} FILTER(!BOUND(?flag))"
                 );
                 check(&rhs, "!BOUND(?w)", false, 5);
+                // With a spilled tail the same distributions use the bitmaps.
+                let wide = rhs.replace("} FILTER", "VALUES (?x ?y ?z) { (4 5 6) } } FILTER");
+                check(&wide, "!BOUND(?w)", false, 5 + hits);
             }
+        }
+        // Repeated witnesses can use bounded membership. Check both span
+        // limits and the single-key, fully bound requirements on wide rows.
+        let dense = nested("VALUES (?w ?flag ?x ?y ?z) { (7 1 2 3 4) (7 2 2 3 4) }");
+        check(&dense, "!BOUND(?w)", false, 12);
+        for (rhs, skipped) in [
+            (dense.replace("(7 2 2 3 4)", "(10000 2 2 3 4)"), 6),
+            (dense.replace("(8 4 1 2 3)", "(8 10000 1 2 3)"), 8),
+            (dense.replace("(7 1 2 3 4)", "(7 UNDEF 2 3 4)"), 8),
+            (dense.replace("(7 1 2 3 4)", "(UNDEF 1 2 3 4)"), 8),
+            (dense.replace("(9 1 1", "(9 UNDEF 1"), 0),
+            (dense.replace("?k", "?other"), 0),
+            (dense.replace("?x", "?a"), 6),
+            (dense.replace("?x", "?label"), 0),
+            (dense.replace("!BOUND(?flag)", "!BOUND(?a)"), 8),
+            (dense.replace("!BOUND(?flag)", "BOUND(?flag)"), 8),
+        ] {
+            check(&rhs, "!BOUND(?w)", false, skipped);
         }
         check(&matches, "!BOUND(?w)", true, 0);
         check(
@@ -640,6 +805,7 @@ mod unmatched_tests {
         ] {
             budget::with_budget(&limits, || {
                 check(&filtered, "!BOUND(?w)", false, 0);
+                check(wide, "!BOUND(?w)", false, 0);
                 check(&matches, "!BOUND(?w)", false, 0);
             });
         }
@@ -648,6 +814,7 @@ mod unmatched_tests {
             check(&matches, "!BOUND(?w)", false, 8);
         });
         let _trace = trace::install();
+        check(wide, "!BOUND(?w)", false, 0);
         check(&matches, "!BOUND(?w)", false, 0);
         check(&filtered, "!BOUND(?w)", false, 0);
     }
