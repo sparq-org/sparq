@@ -1217,8 +1217,20 @@ pub(super) fn eval_join_tree(
     pat_filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
 ) -> Bindings {
+    eval_subtree(graph, prepared, tree, pat_filters, projection, None)
+}
+
+#[cfg(feature = "dp-planner")]
+fn eval_subtree(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    projection: Option<&[Variable]>,
+    _sibling: Option<&Bindings>,
+) -> Bindings {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(out) = try_project_tree(graph, prepared, tree, pat_filters, projection) {
+    if let Some(out) = try_project_tree(graph, prepared, tree, pat_filters, projection, _sibling) {
         #[cfg(test)]
         if matches!(tree, crate::dp::JoinTree::Join(..)) {
             bind_join_run_grouping::observe_dp_join(false);
@@ -1244,7 +1256,9 @@ pub(super) fn eval_join_tree(
             #[cfg(test)]
             bind_join_run_grouping::observe_dp_join(false);
             let left = eval_join_tree(graph, prepared, l, pat_filters, None);
-            let right = eval_join_tree(graph, prepared, r, pat_filters, None);
+            // Only the immediate, unprojected parent may prune its right input.
+            let sibling = projection.is_none().then_some(&left);
+            let right = eval_subtree(graph, prepared, r, pat_filters, None, sibling);
             let result = match projection {
                 Some(vars) => join_projected(left, right, vars),
                 None => join_bindings(left, right),

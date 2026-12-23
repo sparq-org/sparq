@@ -707,7 +707,76 @@ fn merged_scans_match_materialised_leaves_in_order() {
 std::thread_local! {
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::{Perm, BUILT};
+
+    // A long subject run crosses the prefix boundary. Keep duplicate
+    // sibling keys and include a key at the far end of the probe.
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :x :pick :s0, :s9, :missing . :y :pick :s0 .
+         :s0 :other :value ; :edge :missing . :x :absent :missing .",
+    );
+    for i in 0..PAR_THRESHOLD {
+        let group = i * 10 / PAR_THRESHOLD;
+        let rare = if i == 0 { "k" } else { "unused" };
+        if i < 512 {
+            ttl.push_str(&format!(" :missing :many :k{i} ."));
+        }
+        ttl.push_str(&format!(
+            "\n:s{group} :edge :k{i} . :k{i} :all :value . :{rare}{i} :rare :value ."
+        ));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let chain = Join(Box::new(Leaf(1)), Box::new(Leaf(2)));
+    let tree = Join(Box::new(Leaf(0)), Box::new(chain));
+    for (left, predicate, project, prune) in [
+        ("?x :pick ?s", "all", false, true),
+        ("?x :absent ?s", "all", false, true),
+        // The chain is shorter than the sibling, so it must build first.
+        ("?x :pick ?s", "rare", false, false),
+        ("?x :pick ?s", "all", true, false),
+        ("?s :other ?v", "all", false, false),
+        ("?s :many ?x", "all", false, false),
+    ] {
+        let patterns = bgp(&format!(
+            "PREFIX : <urn:> SELECT * WHERE {{ {left} . ?s :edge ?k . ?k :{predicate} ?v }}"
+        ));
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let leaf = |i| eval_join_tree(&graph, &prepared, &Leaf(i), &[], None);
+        let right = join_bindings(leaf(1), leaf(2));
+        let projection = [Variable::new("s").unwrap()];
+        let projection = project.then_some(projection.as_slice());
+        let expected = match projection {
+            Some(vars) => join_projected(leaf(0), right, vars),
+            None => join_bindings(leaf(0), right),
+        };
+        CHAIN_PROBES.take();
+        let actual = eval_join_tree(&graph, &prepared, &tree, &[], projection);
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(actual.sorted_by, expected.sorted_by);
+        assert!(actual.rows == expected.rows, "{left} {predicate}");
+        let probes = CHAIN_PROBES.take();
+        if BUILT.contains(&Perm::Pso) {
+            if prune {
+                assert!((1..prepared[1].est).contains(&probes), "{left}");
+            } else {
+                assert_eq!(probes, prepared[1].est, "{left} {predicate}");
+            }
+        } else {
+            assert_eq!(probes, 0);
+        }
+    }
 }
 
 #[cfg(all(

@@ -1552,6 +1552,7 @@ pub(super) fn try_project_tree(
     tree: &crate::dp::JoinTree,
     filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
+    _sibling: Option<&Bindings>,
 ) -> Option<Bindings> {
     let out = try_project_scans(graph, prepared, tree, filters, false);
     if out.is_some() || projection.is_some() {
@@ -1559,7 +1560,7 @@ pub(super) fn try_project_tree(
     }
     #[cfg(feature = "parallel")]
     if let crate::dp::JoinTree::Join(l, r) = tree {
-        return try_scan_join(graph, prepared, l, r, filters);
+        return try_scan_join(graph, prepared, l, r, filters, _sibling);
     }
     None
 }
@@ -1579,6 +1580,7 @@ fn try_scan_join(
     left: &crate::dp::JoinTree,
     right: &crate::dp::JoinTree,
     filters: &[Option<(usize, ScanCmp)>],
+    sibling: Option<&Bindings>,
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::Leaf;
 
@@ -1599,7 +1601,7 @@ fn try_scan_join(
     }
     if let Leaf(j) = other {
         if !filters.get(*j).is_some_and(Option::is_some) {
-            if let Some(out) = project_unique_chain(graph, &prepared[*j], p) {
+            if let Some(out) = project_unique_chain(graph, &prepared[*j], p, sibling) {
                 return Some(out);
             }
         }
@@ -1628,7 +1630,12 @@ fn try_scan_join(
     feature = "parallel",
     not(target_arch = "wasm32")
 ))]
-fn project_unique_chain(graph: &Graph, build: &Prepared, probe: &Prepared) -> Option<Bindings> {
+fn project_unique_chain(
+    graph: &Graph,
+    build: &Prepared,
+    probe: &Prepared,
+    sibling: Option<&Bindings>,
+) -> Option<Bindings> {
     use sparq_core::store::Perm;
 
     let [Some(bs), None, Some(bo)] = &build.pos_vars else {
@@ -1705,10 +1712,9 @@ fn project_unique_chain(graph: &Graph, build: &Prepared, probe: &Prepared) -> Op
     }
     // A key may repeat on the probe side, but each probe emits at most once.
     let mut rows = Vec::with_capacity(probe.est);
-    for chunk in scan.rows.chunks(BATCH) {
-        if budget::exhausted(rows.len()) {
-            return Some(Bindings::unsorted(vars, Vec::new()));
-        }
+    let project = |chunk: &[[Id; 3]], rows: &mut Vec<Row>| {
+        #[cfg(test)]
+        wcoj_tests::CHAIN_PROBES.set(wcoj_tests::CHAIN_PROBES.get() + chunk.len());
         for &[_, s, o] in chunk {
             let key = if probe_subject { s } else { o };
             if !(lo..=hi).contains(&key) {
@@ -1723,6 +1729,52 @@ fn project_unique_chain(graph: &Graph, build: &Prepared, probe: &Prepared) -> Op
                 };
                 rows.push(Row::from_slice(&cells));
             }
+        }
+    };
+    // Only restrict the probe's subject when it is the sole shared
+    // variable with the parent and is bound on both sides.
+    let mut data = scan.rows.as_ref();
+    let driver = sibling.and_then(|left| {
+        if probe_subject
+            || data[0][1] == NO_ID
+            || !(1..=PROBE_BATCH).contains(&left.rows.len())
+            || left.col(bs).is_some()
+            || left.col(bo).is_some()
+        {
+            return None;
+        }
+        let k = left.col(ps)?;
+        (!any_unbound(&left.rows, &[k])).then_some((left, k))
+    });
+    let mut runs = None;
+    if let Some((left, k)) = driver {
+        // Keep an unconditional prefix. Once the right side is at least
+        // as long as the left, pruning cannot flip the parent's build
+        // side (left wins ties). Otherwise finish the ordinary scan.
+        if budget::exhausted(0) {
+            return Some(Bindings::unsorted(vars, Vec::new()));
+        }
+        let (prefix, tail) = data.split_at(BATCH.min(data.len()));
+        project(prefix, &mut rows);
+        data = tail;
+        if rows.len() >= left.rows.len() {
+            let mut keys: Vec<_> = left.rows.iter().map(|r| Row::from_slice(&[r[k]])).collect();
+            keys.sort_unstable_by_key(|r| r[0]);
+            keys.dedup();
+            runs = Some(bind_runs(&keys, data, 1));
+        }
+    }
+    // bind_runs gives cumulative match counts and exclusive source ends.
+    let mut previous = 0;
+    let all = [(data.len(), data.len())];
+    for &(end, cursor) in runs.as_deref().unwrap_or(&all) {
+        let len = end - previous;
+        previous = end;
+        for chunk in data[cursor - len..cursor].chunks(BATCH) {
+            if budget::exhausted(rows.len()) {
+                return Some(Bindings::unsorted(vars, Vec::new()));
+            }
+            project(chunk, &mut rows);
         }
     }
     budget::exhausted(rows.len());
