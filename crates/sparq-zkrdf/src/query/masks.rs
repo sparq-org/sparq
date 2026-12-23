@@ -608,4 +608,83 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn evaluated_inputs_share_one_cache_with_independent_stage_limits() {
+        let plan = Plan::parse("SELECT DISTINCT ?s { ?s <urn:p> ?o }", Profile::Matches).unwrap();
+        let facts = |i| {
+            vec![[format!("urn:s{i}"), "urn:p".into(), "urn:o".into()]
+                .map(|s| oxrdf::NamedNode::new(s).unwrap().into())]
+        };
+        let budget = MaskBudget::default();
+        DISCLOSURES.set(0);
+        let first = budget.bindings(&plan, facts(0), Stage::Selection).unwrap();
+        for i in 1..=MAX_SELECTIONS {
+            budget.bindings(&plan, facts(i), Stage::Cover).unwrap();
+        }
+        assert!(matches!(
+            budget.bindings(&plan, facts(MAX_SELECTIONS + 1), Stage::Cover),
+            Err(crate::Error::Capacity)
+        ));
+        for stage in [Stage::Cover, Stage::Selection, Stage::Alternative] {
+            let again = budget.bindings(&plan, facts(0), stage).unwrap();
+            assert!(Rc::ptr_eq(&first, &again));
+        }
+        assert_eq!(DISCLOSURES.get(), MAX_SELECTIONS + 1);
+        let next = facts(MAX_SELECTIONS + 1);
+        budget
+            .bindings(&plan, next.clone(), Stage::Selection)
+            .unwrap();
+        budget.bindings(&plan, next, Stage::Alternative).unwrap();
+        let cache = budget.cache.borrow();
+        assert_eq!(
+            (cache.selections, cache.covers, cache.alternatives),
+            (2, MAX_SELECTIONS, 0)
+        );
+        assert_eq!(DISCLOSURES.get(), MAX_SELECTIONS + 2);
+    }
+
+    #[test]
+    fn proving_reuses_evaluated_bindings_across_issuer_choices_and_covers() {
+        use crate::tests::{cover_document, cover_request};
+        let keys = [1, 2].map(|n| crate::bbs::SecretKey::from_bytes(&[n; 32]).unwrap());
+        let req = cover_request(
+            "PREFIX : <urn:> SELECT DISTINCT ?s {
+            { ?s :p ?y } UNION { ?z :p ?s }
+            UNION { VALUES ?s { :b } ?x :p :a } UNION { ?s :r :o }
+        } LIMIT 3",
+            &keys,
+        );
+        let a = "<urn:a> <urn:p> <urn:a> .";
+        let c = "<urn:c> <urn:r> <urn:o> .";
+        let wallet = [
+            cover_document(&keys, 0, &format!("{a}\n{c}")),
+            cover_document(&keys, 0, a),
+            cover_document(&keys, 1, c),
+        ];
+        let orders = MaskBudget::default();
+        let p = crate::prove_with(
+            &req,
+            &wallet,
+            crate::Holder {
+                policy: Selection::SeparateMasks,
+                budget: &|_| usize::MAX,
+                orders: &orders,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            crate::verify(&req, &p),
+            Ok(crate::ResultKind::AuthenticatedMatches)
+        );
+        assert_eq!(p.view.len(), 1);
+        let cache = orders.cache.borrow();
+        // The wallet, each issuer choice and each single document. The
+        // competing orders on those same inputs must use cached masks.
+        assert_eq!(
+            (cache.selections, cache.covers, cache.alternatives),
+            (3, 3, 0)
+        );
+        assert_eq!(cache.inputs.len(), 6);
+        assert!(orders.orders.get() > 1 && orders.orders.get() <= MAX_SELECTIONS);
+    }
 }

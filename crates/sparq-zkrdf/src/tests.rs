@@ -2206,7 +2206,7 @@ fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() 
         .is_none());
 }
 
-fn cover_request(query: &str, keys: &[SecretKey]) -> QueryRequest {
+pub(crate) fn cover_request(query: &str, keys: &[SecretKey]) -> QueryRequest {
     QueryRequest {
         profile: Profile::Matches,
         query: query.into(),
@@ -2226,7 +2226,7 @@ fn cover_request(query: &str, keys: &[SecretKey]) -> QueryRequest {
     }
 }
 
-fn cover_document(keys: &[SecretKey], i: usize, body: &str) -> Credential {
+pub(crate) fn cover_document(keys: &[SecretKey], i: usize, body: &str) -> Credential {
     Profile::Matches.issue(&keys[i], &format!(
         "<urn:r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
          <urn:r> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n{body}"

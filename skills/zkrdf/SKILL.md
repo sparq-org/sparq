@@ -204,10 +204,19 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   distinct full slices. Each issuer choice can retry even if the
   merged wallet has no conflict. A smaller cover must prove the
   chosen answer even when its own preferred answer differs.
+  Each issuer choice and smaller cover starts its LIMIT search with
+  the preferred witnesses found in its own graph. For the same answer
+  the holder can try a further order ranked by estimated disclosure
+  cost within each conflicting tie, including without LIMIT.
+  The complete encoded frames decide which candidates fit.
   Across the proof, extra mask orders share `MAX_SELECTIONS` trials
-  and the working row limit. The search can miss fitting slices.
-  The forward and reverse orders can contribute distinct bags
-  even when their first bags agree. If the search stops early, a shuffle can add
+  and the working row limit. The holder caches evaluated rows and masks
+  for repeated inputs within that proof. After the initial wallet,
+  issuer choices, smaller covers and alternative witness orders each
+  have a separate allowance of `MAX_SELECTIONS` new evaluations.
+  A search can miss fitting witnesses or show an avoidable issuer.
+  Different orders can contribute distinct bags even when their first
+  bags agree. If the search stops early, a shuffle can add
   one new tied witness with weight one. Reordering a visited bag
   earns no extra vote. This can still omit provable
   rows. Each independent hidden binding gets its own placeholder,

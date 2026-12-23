@@ -5889,3 +5889,25 @@ fn smaller_cover_reuses_the_wallet_order_across_six_mask_ties() {
 fn issuer_choice_reuses_the_wallet_order_across_six_mask_ties() {
     check_six_mask_ties(true);
 }
+
+#[test]
+fn equal_slice_can_use_a_joined_interior_mask_across_shared_facts() {
+    let first = format!("<urn:{}>", "p".repeat(512));
+    let last = format!("<urn:{}>", "q".repeat(512));
+    let claims = format!("<urn:a> <urn:p> <urn:a> .\n<urn:a> <urn:q> <urn:v> .\n<urn:k> {first} <urn:m> .\n<urn:k2> {last} <urn:m2> .");
+    let outer = |long| format!("{{ VALUES ?s {{ :a }} ?x :p :a . :a :q ?w . ?k {long} ?m }}");
+    let middle = "{ VALUES ?s { :a } ?x :p :a . ?x :q :v }";
+    let query = |arms: &str| {
+        format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} UNION {{ VALUES ?s {{ :b }} ?x :p :a }} }} LIMIT 2")
+    };
+    let left = outer(&first);
+    let right = outer(&last);
+    check_equal_mask_answers(
+        &claims,
+        &query(middle),
+        &[
+            query(&format!("{left} UNION {middle} UNION {right}")),
+            query(&format!("{right} UNION {middle} UNION {left}")),
+        ],
+    );
+}
