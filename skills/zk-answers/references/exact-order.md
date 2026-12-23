@@ -84,7 +84,10 @@ account objects. Generic objects have two independent budgets of four
 terms each, one for quantities and one for IRIs and plain strings together.
 The planner gives key constants and same-page key lookups priority,
 then required same-page lookups, then direct filter constants.
-Other lookup terms come last. For example, the lookup in
+Other lookup terms follow. When a scan or a direct binding guarantees
+that `?s` is bound, the planner defers terms from the unused arm of
+`IF(BOUND(?s), …, …)` or its negation until after the live terms.
+Both arms still undergo expression validation. For example, the lookup in
 `ORDER BY (EXISTS { ?s :p 2 })` on `?s :p ?x` can use the object
 `2` even if a long `FILTER(?x IN (...))` mentions it last. The planner
 skips known exclusions before counting examples and tries the two
@@ -167,8 +170,19 @@ request, `Request::explain()` checks the credential policy too.
 Requiring a status entry reserves its link, type, list, index and purpose.
 When every allowed issuer requires holder binding, reserve the confidence
 method link, Multikey type and public key. With partial scope the example
-can use an issuer outside that scope. A request must also pass the
-schema check used when decoding a setup. The checks share the row budget.
+can use an issuer outside that scope. Each issuer IRI must fit the
+signed table’s 256-byte limit. If `earliest_created` is later than
+`validity_time`, the creation time cannot serve as the start of validity,
+so every eligible document needs an explicit `vc:validFrom`.
+
+A request must also pass the schema check used when decoding a setup.
+The planner reuses the request search when no attempted key or filter
+consults the full document page and even the maximum number of proposed
+triples fits alongside the required facts. Otherwise a policy that adds
+facts can require a second search without those facts. The two searches
+share the 512-row limit. A schema search that cannot establish variation
+or exhausts the remaining rows causes `Request::explain()` to report a
+refusal even if the request search succeeded.
 
 All lookups read the same pages within an attempt. A fixed predicate
 assigned to the document page cannot occur on a listed predicate page.

@@ -131,6 +131,7 @@ const BASE: [Fact; 4] = [
         None,
     ),
 ];
+const VALID_FROM: Fact = ("https://www.w3.org/2018/credentials#validFrom", None);
 const STATUS: [Fact; 5] = [
     ("https://www.w3.org/2018/credentials#credentialStatus", None),
     (
@@ -159,6 +160,7 @@ const HOLDER: [Fact; 3] = [
 impl OrderExamples {
     pub(super) fn facts(self) -> impl Iterator<Item = Fact> {
         BASE.into_iter()
+            .chain(self.valid_from.then_some(VALID_FROM))
             .chain(self.status.then_some(STATUS).into_iter().flatten())
             .chain(self.holder.then_some(HOLDER).into_iter().flatten())
     }
@@ -391,15 +393,18 @@ mod tests {
 
     #[test]
     fn document_and_page_limits_restart_at_each_slot() {
-        for (status, holder, reserved) in [
-            (false, false, 4),
-            (false, true, 7),
-            (true, false, 9),
-            (true, true, 12),
+        for (status, holder, valid_from, reserved) in [
+            (false, false, false, 4),
+            (false, true, false, 7),
+            (true, false, false, 9),
+            (true, true, false, 12),
+            (false, false, true, 5),
+            (true, true, true, 13),
         ] {
             let mut db = Database {
                 examples: OrderExamples {
                     slots: 1,
+                    valid_from,
                     status,
                     holder,
                 },

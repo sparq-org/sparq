@@ -104,6 +104,8 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
     for (i, k) in keys.iter().enumerate() {
         if columns::capacity(k.schema).is_none()
             || k.schema != keys[0].schema
+            // The issuer IRI is also a required object in the signed table.
+            || k.iri.len() > columns::WIDE_IRI_BYTES
             || (k.schema != columns::SCHEMA && matches!(k.key, IssuerKey::Linkable(_)))
             || !match &k.key {
                 IssuerKey::Hidden(pk) => pk.is_prime_order(),

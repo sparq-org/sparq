@@ -315,9 +315,10 @@ fn structurally_equal_programs_can_have_different_parameters() {
 
 // Admission examples are public. Keep the request policy out of the
 // compiled program and the setup shape. A schema preview has no policy.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct OrderExamples {
     slots: usize,
+    valid_from: bool,
     status: bool,
     holder: bool,
 }
@@ -326,6 +327,12 @@ impl OrderExamples {
     fn new(slots: usize, request: Option<&crate::Request>) -> Self {
         Self {
             slots,
+            // Without an explicit start, creation must be no later than
+            // the validity instant as well as meeting the freshness bound.
+            valid_from: request.is_some_and(|r| {
+                matches!((r.checks.earliest_created, r.checks.validity_time),
+                    (Some(earliest), Some(at)) if earliest > at)
+            }),
             status: request
                 .and_then(|r| r.checks.status.as_ref())
                 .is_some_and(|p| !p.allow_missing),

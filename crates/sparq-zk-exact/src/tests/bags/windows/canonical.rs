@@ -2057,7 +2057,7 @@ fn indexed_examples_merge_two_issued_subject_groups() {
     };
     assert!(part(1, group + 1).is_err());
     let docs = [part(1, group).unwrap(), part(group + 1, group + 1).unwrap()];
-    let graph = reference(&[&docs[0], &docs[1]]);
+    let wallet = docs.each_ref().map(|doc| Imported::import(doc).unwrap());
     let checks = (1..=group + 1)
         .map(|n| format!("EXISTS {{ <urn:b> :category {n} }}"))
         .collect::<Vec<_>>()
@@ -2070,10 +2070,190 @@ fn indexed_examples_merge_two_issued_subject_groups() {
         }
         consumers::refuse(&r, "private slice ORDER BY key variation not established");
         r.max_credentials = 2;
-        assert!(Plan::with_schema(&r.query, 2, 64, columns::INDEXED_SCHEMA).is_ok());
-        assert_eq!(
-            sparq_engine::query(&graph, &r.query).unwrap().rows,
-            [vec![Some(Term::from(oxrdf::NamedNode::new(s).unwrap()))]]
+        assert_eq!(r.explain().first_failure, None);
+        let template = local(r.shape().unwrap());
+        for [i, j] in [[0, 1], [1, 0]] {
+            let p = evaluate(&r, &[&wallet[i], &wallet[j]]);
+            compare(&r, &reference(&[&docs[i], &docs[j]]), &p);
+            assert_eq!(
+                p.statement.release.select.as_ref().unwrap().rows,
+                [vec![Some(Term::from(oxrdf::NamedNode::new(s).unwrap()))]]
+            );
+            assert!(valid(&template, p));
+        }
+    }
+}
+
+#[test]
+fn request_examples_respect_the_creation_time_fallback() {
+    let at = 1_767_225_600_000;
+    let mut doc = licence(1, &[], false).document;
+    for (s, n) in [("a", 1), ("b", 2)] {
+        doc.push_str(&format!(
+            "<urn:{s}> <urn:payments:p> {} .\n",
+            oxrdf::Literal::from(n)
+        ));
+    }
+    let issued = |text: &str, created| {
+        columns::issue_for(
+            columns::NUMERIC_SCHEMA,
+            text,
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [1; 32],
+            columns::ProofTimes {
+                created: Some(created),
+                expires: None,
+            },
+        )
+        .unwrap()
+    };
+    let explicit = issued(&doc, at + 1);
+    let fallback = issued(&doc.replace("#validFrom", "#ignored"), at);
+    assert_eq!(
+        columns::open(&explicit).unwrap().times,
+        [Some(at), None, Some(at + 1), None]
+    );
+    assert_eq!(
+        columns::open(&fallback).unwrap().times,
+        [None, None, Some(at), None]
+    );
+    let [a, b] =
+        ["urn:a", "urn:b"].map(|x| vec![Some(Term::from(oxrdf::NamedNode::new(x).unwrap()))]);
+    for (cut, i) in [("LIMIT 1", 0), ("OFFSET 1", 1)] {
+        let mut r = numeric_request(
+            &format!(
+                "PREFIX vc: <https://www.w3.org/2018/credentials#>
+                 SELECT ?s {{ ?s :p ?x
+                   FILTER(?x=1 || (EXISTS {{ ?d a vc:VerifiableCredential }} &&
+                                   NOT EXISTS {{ ?v vc:validFrom ?t }}))
+                 }} ORDER BY ?x {cut}"
+            ),
+            1,
         );
+        assert!(Plan::with_schema(&r.query, 1, 64, columns::NUMERIC_SCHEMA).is_ok());
+        assert_eq!(
+            sparq_engine::query(&reference(&[&explicit]), &r.query)
+                .unwrap()
+                .rows,
+            [a.clone()][i..]
+        );
+        assert_eq!(
+            sparq_engine::query(&reference(&[&fallback]), &r.query)
+                .unwrap()
+                .rows,
+            [a.clone(), b.clone()][i..=i]
+        );
+        for (instant, created) in [
+            (Some(at), Some(at - 1)),
+            (Some(at), Some(at)),
+            (None, Some(at + 1)),
+            (Some(at), None),
+        ] {
+            r.checks.validity_time = instant;
+            r.checks.earliest_created = created;
+            assert_eq!(r.explain().first_failure, None);
+            assert!(r.admit(r.verification_key).is_ok());
+        }
+        r.checks.earliest_created = Some(at);
+        checked_ordered_rows(&r, &fallback, &[a.clone(), b.clone()][i]);
+        r.checks.earliest_created = Some(at + 1);
+        let reason = "private slice ORDER BY key variation not established";
+        consumers::refuse(&r, reason);
+
+        // The policy guarantees the positive lookup, but a decoder has
+        // only the schema. Both checks must admit the same query.
+        r.query = r.query.replace("NOT EXISTS", "EXISTS");
+        assert_eq!(
+            sparq_engine::query(&reference(&[&explicit]), &r.query)
+                .unwrap()
+                .rows,
+            [a.clone(), b.clone()][i..=i]
+        );
+        assert!(Plan::with_schema(&r.query, 1, 64, columns::NUMERIC_SCHEMA).is_err());
+        consumers::refuse(&r, reason);
+    }
+}
+
+#[test]
+fn holder_scope_requires_an_issuable_issuer_iri() {
+    let mut r = numeric_request(
+        "PREFIX vc: <https://www.w3.org/2018/credentials#>
+         SELECT ?s { ?s :p ?x FILTER(?x=1 || NOT EXISTS { ?d vc:confidenceMethod ?m }) }
+         ORDER BY ?x LIMIT 1",
+        1,
+    );
+    r.checks.holder_binding = Some(vec![issuer(1).iri]);
+    let mut doc = licence(2, &[], false).document;
+    for (s, n) in [("a", 1), ("b", 2)] {
+        doc.push_str(&format!(
+            "<urn:{s}> <urn:payments:p> {} .\n",
+            oxrdf::Literal::from(n)
+        ));
+    }
+    for extra in [0, 1] {
+        let iri = format!("urn:{}", "x".repeat(columns::WIDE_IRI_BYTES - 4 + extra));
+        let text = doc.replace(&issuer(2).iri, &iri);
+        let issued = columns::issue_for(
+            columns::NUMERIC_SCHEMA,
+            &text,
+            &issuer(2).method,
+            &keypair_from_seed(&[2; 32]),
+            [2; 32],
+            Default::default(),
+        );
+        assert_eq!(issued.is_ok(), extra == 0);
+        r.issuers[1].iri = iri;
+        if extra == 0 {
+            assert_eq!(r.explain().first_failure, None);
+            let expected = Some(Term::from(oxrdf::NamedNode::new("urn:a").unwrap()));
+            checked_ordered_rows(&r, &issued.unwrap(), &[expected]);
+        } else {
+            assert_eq!(r.explain().first_failure.as_deref(), Some("Issuer"));
+            assert!(matches!(r.admit(r.verification_key), Err(Error::Issuer)));
+        }
+    }
+}
+
+#[test]
+fn required_status_does_not_repeat_independent_values_trials() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        let mut r = numeric_request(
+            &format!(
+                "SELECT ?x {{ VALUES ?x {{ 0 1 2 3 4 5 6 7 8 9 }}
+                 FILTER(?x>=8 && EXISTS {{ <urn:a> :q ?x }}) }} ORDER BY ?x {cut}"
+            ),
+            1,
+        );
+        for allow_missing in [true, false] {
+            r.checks.status = Some(StatusPolicy {
+                accepted: vec![checks::snapshot().digest()],
+                allow_missing,
+            });
+            assert_eq!(r.explain().first_failure, None);
+            assert!(r.admit(r.verification_key).is_ok());
+        }
+    }
+}
+
+#[test]
+fn unreachable_order_lookup_yields_to_live_filter_values() {
+    let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
+    for (cut, s) in [("LIMIT 1", "urn:a"), ("OFFSET 1", "urn:b")] {
+        let query = |key: &str| {
+            numeric_request(
+                &format!("SELECT ?s {{ ?s :p ?x FILTER(?x IN (6,7)) }} ORDER BY {key} {cut}"),
+                1,
+            )
+        };
+        let expected = [Some(Term::from(oxrdf::NamedNode::new(s).unwrap()))];
+        for key in [
+            "?x",
+            "(IF(BOUND(?s), ?x, IF(EXISTS { ?s :p 2 }, 3, 4)))",
+            "(IF(!BOUND(?s), IF(EXISTS { ?s :p 2 }, 3, 4), ?x))",
+        ] {
+            checked_ordered_rows(&query(key), &doc, &expected);
+        }
+        assert!(query("(IF(BOUND(?s), ?x, RAND()))").admit([1; 32]).is_err());
     }
 }

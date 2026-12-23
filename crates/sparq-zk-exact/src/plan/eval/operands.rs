@@ -28,6 +28,7 @@ struct Inputs {
     vars: Scope,
     params: BTreeSet<usize>,
     lookup_params: BTreeSet<usize>,
+    deferred: BTreeSet<usize>,
     pages: BTreeSet<usize>,
     scans: Vec<Proposal>,
 }
@@ -46,7 +47,7 @@ impl Inputs {
 
     // Only a necessary negative conjunct rules out seeding its pattern.
     // In alternatives and computed expressions try the ordinary proposals.
-    fn test(&mut self, t: &Test, required: Option<bool>) {
+    fn test(&mut self, t: &Test, required: Option<bool>, bound: Option<&Node>) {
         match t {
             Test::Exists(n) => {
                 if let Some((page, atoms)) = lookup(n) {
@@ -59,7 +60,7 @@ impl Inputs {
                         }
                     }
                     if let Op::Filter(t, _) = &n.op {
-                        self.test(t, None);
+                        self.test(t, None, bound);
                     }
                     if page != 0 && required != Some(false) {
                         self.scans.push(Proposal {
@@ -70,46 +71,68 @@ impl Inputs {
                     }
                 }
             }
-            Test::Not(a) => self.test(a, required.map(|v| !v)),
+            Test::Not(a) => self.test(a, required.map(|v| !v), bound),
             Test::And(a, b) | Test::Or(a, b) => {
                 let needed = required.filter(|v| *v == matches!(t, Test::And(..)));
-                self.test(a, needed);
-                self.test(b, needed);
+                self.test(a, needed, bound);
+                self.test(b, needed, bound);
             }
             Test::Compare(_, a, b) => {
-                self.expr(a);
-                self.expr(b);
+                self.expr(a, bound);
+                self.expr(b, bound);
             }
-            Test::Ebv(x) => self.expr(x),
+            Test::Ebv(x) => self.expr(x, bound),
             Test::Bound(v) => {
                 self.vars.insert(*v);
             }
             Test::In(a, xs) => {
-                self.expr(a);
+                self.expr(a, bound);
                 for x in xs {
-                    self.expr(x);
+                    self.expr(x, bound);
                 }
             }
         }
     }
 
-    fn expr(&mut self, e: &Expr) {
+    fn expr(&mut self, e: &Expr, bound: Option<&Node>) {
         match e {
             Expr::Term(a) => self.atom(a),
-            Expr::Plus(a) => self.expr(a),
+            Expr::Plus(a) => self.expr(a, bound),
             Expr::Math(_, a, b, _) => {
-                self.expr(a);
-                self.expr(b);
+                self.expr(a, bound);
+                self.expr(b, bound);
             }
-            Expr::Truth(t) => self.test(t, None),
+            Expr::Truth(t) => self.test(t, None, bound),
             Expr::If(t, a, b) => {
-                self.test(t, None);
-                self.expr(a);
-                self.expr(b);
+                self.test(t, None, bound);
+                let guaranteed = |v: &Var| bound.is_some_and(|node| node.guaranteed().contains(v));
+                let arms = match t.as_ref() {
+                    Test::Bound(v) if guaranteed(v) => Some((a, b)),
+                    Test::Not(t) if matches!(t.as_ref(), Test::Bound(v) if guaranteed(v)) => {
+                        Some((b, a))
+                    }
+                    _ => None,
+                };
+                if let Some((live, skipped)) = arms {
+                    self.expr(live, bound);
+                    // Keep the entire expression for validation and evaluation.
+                    // An inactive arm supplies only fallback candidate terms.
+                    let mut tail = Self::default();
+                    tail.expr(skipped, None);
+                    self.vars.extend(tail.vars);
+                    self.pages.extend(tail.pages);
+                    self.deferred.extend(tail.params);
+                    self.deferred
+                        .extend(tail.scans.iter().flat_map(Proposal::endpoints));
+                    self.lookup_params.extend(tail.lookup_params);
+                } else {
+                    self.expr(a, bound);
+                    self.expr(b, bound);
+                }
             }
             Expr::Coalesce(xs) | Expr::Call(_, xs) => {
                 for x in xs {
-                    self.expr(x);
+                    self.expr(x, bound);
                 }
             }
         }
@@ -189,6 +212,7 @@ const DISTINCT_KEYS: usize = 32;
 #[derive(Default)]
 struct Trials {
     rows: usize,
+    policy_sensitive: bool,
     examples: OrderExamples,
 }
 
@@ -214,18 +238,18 @@ struct Key<'a> {
 }
 
 impl<'a> Key<'a> {
-    fn new(expr: &'a Expr, trace: &'a pins::Trace<'a>, signed: bool) -> Option<Self> {
+    fn new(expr: &'a Expr, trace: &'a pins::Trace<'a>, signed: bool, input: &Node) -> Option<Self> {
         let mut inputs = Inputs::default();
-        inputs.expr(expr);
+        inputs.expr(expr, Some(input));
         let mut masks = Inputs::default();
         let mut key_steps = Vec::new();
         let mut filters = Vec::new();
         let mut direct = matches!(expr, Expr::Term(Atom::Var(_)));
         for &node in &trace.steps {
             match &node.op {
-                Op::Extend(v, e, _) => {
+                Op::Extend(v, e, child) => {
                     if inputs.vars.remove(v) {
-                        inputs.expr(e);
+                        inputs.expr(e, Some(child));
                         key_steps.push(node);
                         direct &= matches!(e, Expr::Term(Atom::Var(_)));
                     }
@@ -241,7 +265,7 @@ impl<'a> Key<'a> {
                                 }
                             }
                         }
-                        masks.expr(e);
+                        masks.expr(e, Some(child));
                         filters.push(node);
                     }
                 }
@@ -251,8 +275,8 @@ impl<'a> Key<'a> {
                     key_steps.push(node);
                     filters.push(node);
                 }
-                Op::Filter(test, _) => {
-                    masks.test(test, Some(true));
+                Op::Filter(test, child) => {
+                    masks.test(test, Some(true), Some(child));
                     filters.push(node);
                 }
                 _ => return None,
@@ -304,6 +328,8 @@ impl<'a> Key<'a> {
             source.params.extend(pin.indices());
         }
         source.params.extend(&self.masks.params);
+        source.params.extend(&self.inputs.deferred);
+        source.params.extend(&self.masks.deferred);
         source.params.extend(&self.inputs.lookup_params);
         source.params.extend(&self.masks.lookup_params);
         let mut required_predicates = BTreeMap::new();
@@ -532,6 +558,7 @@ impl<'a> Key<'a> {
                     .chain(key.chain(required).flat_map(Proposal::endpoints))
                     .chain(self.masks.params.iter().copied())
                     .chain(others.flat_map(Proposal::endpoints))
+                    .chain(self.inputs.deferred.union(&self.masks.deferred).copied())
                     .map(|i| &params[i]);
                 let sample = Page {
                     index: *page,
@@ -724,11 +751,12 @@ impl Node {
             ..Default::default()
         };
         self.check_order(params, profile, &mut trials)?;
-        if examples.status || examples.holder {
+        let schema = OrderExamples::new(examples.slots, None);
+        if examples != schema && trials.policy_sensitive {
             // Setup decoding only knows the schema and slot bound. Never
             // admit a request whose query could not be reconstructed there.
             // Both checks share the same per-cut row budget.
-            trials.examples = OrderExamples::new(examples.slots, None);
+            trials.examples = schema;
             self.check_order(params, profile, &mut trials)?;
         }
         Ok(())
@@ -768,12 +796,20 @@ impl Node {
             let signed = input
                 .subject_page(expr)
                 .is_some_and(|p| ordered_subject(p, profile));
-            if let Some(key) = Key::new(expr, &trace, signed) {
+            if let Some(key) = Key::new(expr, &trace, signed, input) {
                 checks.push(key);
             }
         }
         checks.sort_by_key(|key| !key.direct);
         for key in checks {
+            // A policy only affects required facts on the full page and
+            // space left there for listed triples. Each trial has at most
+            // two source triples and two proposals per auxiliary lookup.
+            // Include failed keys since their charges also affect decoding.
+            trials.policy_sensitive |= key.inputs.pages.contains(&0)
+                || key.masks.pages.contains(&0)
+                || trials.examples.facts().count() + 2 + 2 * key.masks.scans.len()
+                    > page_capacity(0, profile);
             if key
                 .database(params, trials.examples)
                 .is_some_and(|mut db| key.prove(&mut db, params, profile, trials))
