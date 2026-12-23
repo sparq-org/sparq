@@ -1301,7 +1301,14 @@ impl Dict {
 
     #[cfg(feature = "mmap")]
     pub(crate) fn is_mapped(&self) -> bool {
-        self.mapped.is_some() || self.frozen.as_ref().is_some_and(|base| base.is_mapped())
+        use crate::backing::{Array, Backing};
+
+        self.mapped.as_ref().is_some_and(|m| {
+            matches!(m.blob, Backing::Mapped(_))
+                || matches!(m.offsets, Array::Mapped(_))
+                || matches!(m.hashes, Array::Mapped(_))
+                || matches!(m.hashids, Array::Mapped(_))
+        }) || self.frozen.as_ref().is_some_and(|base| base.is_mapped())
     }
 
     pub fn new() -> Self {

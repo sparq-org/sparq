@@ -97,7 +97,8 @@ let yes = sparq_engine::ask(&g, "PREFIX ex: <http://ex/> ASK { ex:alice ex:knows
 graphs (so `GRAPH <g> {…}` / `GRAPH ?g {…}` work), use `Graph::load_dataset(text, "nquads"|"trig")`.
 
 `g.has_raw_memory_indexes()` checks whether the default graph uses raw in-memory
-indexes and an in-memory dictionary. Check `g.store().has_overlay()` separately
+indexes and an in-memory dictionary, including after reopening a store with
+all these sections loaded into memory. Check `g.store().has_overlay()` separately
 when scheduling point lookups against the base alone.
 
 ## Key APIs
@@ -1214,7 +1215,7 @@ SPARQL Update `USING` identity behavior.
   On native parallel builds a single `?s <urn:p> ?value` pattern with
   `ORDER BY ?value` or `ORDER BY DESC(?value)` and a small LIMIT plus OFFSET
   can select directly from a large raw PSO range. A complete plain-string
-  scan records [block bounds](../data-formats/SKILL.md#plain-string-object-scans)
+  scan can record [block bounds](../data-formats/SKILL.md#plain-string-object-scans)
   for later scans. Inconclusive blocks still use full lexical comparisons.
   Mixed objects use general selection. Working-set limits retain the original
   intermediate row and byte checks.

@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // ---- Algebra dispatch ---------------------------------------------------------
 
@@ -2315,12 +2316,7 @@ pub(super) fn count_single_filtered(
 /// streamed from the sorted indexes. Returns `None` (fall back to full evaluation)
 /// for non-star shapes (e.g. 3+-pattern chains, where the product formula overcounts).
 pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usize> {
-    if !is_conjunctive(inner) {
-        return None;
-    }
-    let mut patterns = Vec::new();
-    let mut filters = Vec::new();
-    flatten_conjunction(inner, &mut patterns, &mut filters);
+    let (patterns, filters) = scan_conjunction(inner)?;
 
     if patterns.len() == 1 {
         let (id_pat, pos_vars, unsat) = prepare_pattern(graph, &patterns[0]).ok()?;
@@ -2348,7 +2344,7 @@ pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usiz
     // Prepare every pattern; each must have distinct in-pattern vars (no repeated var,
     // so a group-count per value is well defined).
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
-    for p in &patterns {
+    for p in patterns.iter() {
         let (ip, pv, unsat) = prepare_pattern(graph, p).ok()?;
         if unsat {
             return Some(0);
@@ -3797,7 +3793,31 @@ pub(super) fn filter_scope_ok(e: &Expression, bound: &FxHashSet<Variable>) -> bo
     }
 }
 
+/// Count and streaming scan checks only read the patterns. Borrow a flat BGP
+/// so the single-pattern scan can decline a join without copying its triples.
+pub(super) fn scan_conjunction(
+    p: &GraphPattern,
+) -> Option<(Cow<'_, [TriplePattern]>, Vec<Expression>)> {
+    if let GraphPattern::Bgp { patterns } = p {
+        return Some((Cow::Borrowed(patterns), Vec::new()));
+    }
+    if !is_conjunctive(p) {
+        return None;
+    }
+    let mut patterns = Vec::new();
+    let mut filters = Vec::new();
+    flatten_conjunction(p, &mut patterns, &mut filters);
+    Some((Cow::Owned(patterns), filters))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FLATTENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn flatten_conjunction(p: &GraphPattern, patterns: &mut Vec<TriplePattern>, filters: &mut Vec<Expression>) {
+    #[cfg(test)]
+    FLATTENED.set(true);
     match p {
         GraphPattern::Bgp { patterns: tps } => patterns.extend(tps.iter().cloned()),
         GraphPattern::Join { left, right } => {
@@ -3809,6 +3829,56 @@ pub(crate) fn flatten_conjunction(p: &GraphPattern, patterns: &mut Vec<TriplePat
             filters.push(expr.clone());
         }
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn flat_ask_counts_without_flattening() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1, 2 ; <urn:q> 3 .", "turtle").unwrap();
+    for (body, answer, flattened) in [
+        ("<urn:a> <urn:p> 1", true, false),
+        ("<urn:b> <urn:p> 1", false, false),
+        ("?s <urn:p> ?x . ?s <urn:q> ?y", true, false),
+        ("?s <urn:p> ?x FILTER(?x > 2)", false, true),
+    ] {
+        FLATTENED.take();
+        assert_eq!(
+            crate::ask(&g, &format!("ASK {{ {body} }}")).unwrap(),
+            answer
+        );
+        assert_eq!(FLATTENED.take(), flattened, "{body}");
+    }
+}
+
+#[test]
+fn flat_json_scan_declines_joins_without_flattening() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1, 2 ; <urn:q> 3 .", "turtle").unwrap();
+    for (body, handled, flattened, rows) in [
+        ("?s <urn:p> ?n", true, false, 2),
+        ("?s <urn:p> ?n . ?s <urn:q> ?x", false, false, 2),
+        ("?s <urn:p> ?n FILTER(?n > 1)", true, true, 1),
+        ("?s <urn:p> ?n OPTIONAL { ?s <urn:r> ?x }", false, false, 2),
+    ] {
+        let text = format!("SELECT ?s WHERE {{ {body} }}");
+        let q = crate::PreparedQuery::parse(&text).unwrap();
+        let spargebra::Query::Select { pattern, .. } = q.query() else {
+            unreachable!()
+        };
+        let mut json = String::new();
+        FLATTENED.take();
+        let result = single_pattern_scan_json_emit(&g, pattern, None, &mut |chunk| {
+            json.push_str(&chunk);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(result.is_some(), handled, "{body}");
+        assert_eq!(FLATTENED.take(), flattened, "{body}");
+        if !handled {
+            assert!(json.is_empty());
+            json = crate::query_json(&g, &text).unwrap();
+        }
+        let expected = crate::query(&g, &text).unwrap();
+        assert_eq!(expected.len(), rows, "{body}");
+        assert_eq!(json, crate::json::to_sparql_json(&expected));
     }
 }
 
