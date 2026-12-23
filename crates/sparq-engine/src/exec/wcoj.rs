@@ -1339,7 +1339,9 @@ fn try_direct_join(
 
     // Limit direct addressing to eight u32 slots per build row.
     let (mut lo, mut hi) = (Id::MAX, 0);
+    let mut narrow = probe.vars.len() <= Row::new().inline_size();
     for row in &build.rows {
+        narrow &= row.len() <= Row::new().inline_size();
         lo = lo.min(row[bk]);
         hi = hi.max(row[bk]);
     }
@@ -1392,8 +1394,15 @@ fn try_direct_join(
     wcoj_tests::DIRECT_SLOTS.set(heads.len());
     let (vars, _, cols) = join_layout(build, probe);
     let limits = budget::snapshot();
-    let lookup = |row: &Row| {
-        limits.worker_check(0)?;
+    // Poll by input position even on misses, without changing Rayon's
+    // splits. Bound the copy per match by checking the actual build row
+    // widths above and the probe columns appended by merge_rows.
+    let lookup = |pos: usize, row: &Row| {
+        if !narrow || pos.is_multiple_of(PROBE_BATCH) {
+            #[cfg(test)]
+            bind_join_run_grouping::observe_poll(0);
+            limits.worker_check(0)?;
+        }
         let key = row[pk];
         Ok(if sparse {
             by_id.get(&key).copied().unwrap_or(u32::MAX)
@@ -1410,8 +1419,9 @@ fn try_direct_join(
         let all_matched = rows
             .par_iter_mut()
             .with_min_len(2048)
-            .map(|row| {
-                let i = lookup(row)?;
+            .enumerate()
+            .map(|(pos, row)| {
+                let i = lookup(pos, row)?;
                 if i == u32::MAX {
                     row.clear();
                     Ok(false)
@@ -1427,8 +1437,9 @@ fn try_direct_join(
             .rows
             .par_iter()
             .with_min_len(2048)
-            .try_fold(Vec::new, |mut rows, row| {
-                let mut i = lookup(row)?;
+            .enumerate()
+            .try_fold(Vec::new, |mut rows, (pos, row)| {
+                let mut i = lookup(pos, row)?;
                 while i != u32::MAX {
                     // One probe can match the entire build.
                     if rows.len().is_multiple_of(PROBE_BATCH) {
@@ -2254,6 +2265,56 @@ mod indexed_probe_tests {
             assert_eq!(actual.sorted_by, expected.sorted_by);
             assert!(actual.rows == expected.rows);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn direct_join_batches_misses_only_for_narrow_rows() {
+        pool(1).install(|| {
+            let n = PAR_THRESHOLD;
+            let batches = n.div_ceil(PROBE_BATCH);
+            let side = |names: &[&str], id| {
+                Bindings::unsorted(
+                    names.iter().map(|&v| Variable::new(v).unwrap()).collect(),
+                    vec![Row::from_slice(&[id; 5][..names.len()]); n],
+                )
+            };
+            for (bw, pw, narrow) in [(4, 3, true), (5, 1, false), (1, 5, false)] {
+                for duplicate in [false, true] {
+                    // Only the last probe hits. Allow one extra poll for
+                    // the first output from a duplicate posting.
+                    for skip in [batches - 1, batches + 1] {
+                        let mut build = side(&["k", "a", "b", "c", "d"][..bw], 1);
+                        for (i, row) in build.rows.iter_mut().enumerate().skip(1) {
+                            row[0] = i as Id + 1;
+                        }
+                        if duplicate {
+                            build.rows[n - 1][0] = 1;
+                        }
+                        let mut probe = side(&["k", "x", "y", "z", "w"][..pw], Id::MAX);
+                        probe.rows[n - 1][0] = 1;
+                        let expected = hash_join_with_parallelism(&build, &probe, false);
+                        bind_join_run_grouping::cancel_at(0..1, skip, |limits| {
+                            budget::with_budget(limits, || {
+                                let out =
+                                    try_direct_join(&mut build, &mut probe, &[(0, 0)]).unwrap();
+                                if narrow && skip > batches {
+                                    budget::check(out.rows.len()).unwrap();
+                                    assert_eq!(out.vars, expected.vars);
+                                    assert_eq!(out.rows, expected.rows);
+                                } else {
+                                    assert!(out.rows.is_empty());
+                                    assert_eq!(
+                                        budget::check(0).unwrap_err(),
+                                        "query budget exceeded (cancelled)"
+                                    );
+                                }
+                            });
+                        });
+                    }
+                }
+            }
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
