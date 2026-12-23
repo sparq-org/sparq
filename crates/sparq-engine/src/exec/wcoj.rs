@@ -915,23 +915,36 @@ pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 fn bind_runs(keys: &[Row], rows: &[[Id; 3]], col: usize) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
-    let (mut total, mut cursor) = (0, 0);
+    let mut cursor = 0;
     for row in keys {
-        let id = row[0];
-        cursor += bind_seek(&rows[cursor..], col, id);
-        let rest = &rows[cursor..];
-        let Some(first) = rest.first() else { break };
-        if first[col] == id {
-            let size = equal_run_len(rest, |r| r[col] == id);
-            if matches!(runs.last(), Some(&(_, end)) if end == cursor) {
-                runs.pop();
-            }
-            total += size;
-            cursor += size;
-            runs.push((total, cursor));
+        cursor += bind_seek(&rows[cursor..], col, row[0]);
+        if cursor == rows.len() {
+            break;
         }
+        cursor = record_run(&mut runs, rows, col, cursor, row[0]);
     }
     runs
+}
+
+/// Consume the equal run at a lower bound and return the next unread offset.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn record_run(
+    runs: &mut Vec<(usize, usize)>,
+    rows: &[[Id; 3]],
+    col: usize,
+    start: usize,
+    id: Id,
+) -> usize {
+    if rows[start][col] != id {
+        return start;
+    }
+    let size = equal_run_len(&rows[start..], |r| r[col] == id);
+    let total = runs.last().map_or(0, |&(n, _)| n);
+    if matches!(runs.last(), Some(&(_, end)) if end == start) {
+        runs.pop();
+    }
+    runs.push((total + size, start + size));
+    start + size
 }
 
 /// When each input is just a unique key and the index suffix is already
@@ -1696,10 +1709,66 @@ fn try_scan_join(
     feature = "parallel",
     not(target_arch = "wasm32")
 ))]
-fn subject_runs(mut keys: Vec<Row>, data: &[[Id; 3]]) -> Vec<(usize, usize)> {
-    keys.sort_unstable_by_key(|r| r[0]);
+fn subject_runs(mut keys: Vec<Id>, data: &[[Id; 3]]) -> Vec<(usize, usize)> {
+    keys.sort_unstable();
     keys.dedup();
-    bind_runs(&keys, data, 1)
+    let mut runs = Vec::new();
+    let mut cursor = 0;
+    for group in keys.chunks(8) {
+        let base = cursor;
+        let starts = subject_starts(group, &data[base..]);
+        for (i, &id) in group.iter().enumerate() {
+            cursor = match starts {
+                Some(offsets) => base + offsets[i],
+                None => cursor + bind_seek(&data[cursor..], 1, id),
+            };
+            if cursor == data.len() {
+                return runs;
+            }
+            cursor = record_run(&mut runs, data, 1, cursor, id);
+        }
+    }
+    runs
+}
+
+/// Interleave independent lower bounds so a cache miss on one subject
+/// need not stall the others. Keep clustered keys on the ordinary cursor.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn subject_starts(keys: &[Id], rows: &[[Id; 3]]) -> Option<[usize; 8]> {
+    let keys: &[Id; 8] = keys.try_into().ok()?;
+    let mut len = PROBE_BATCH;
+    if rows.get(len - 1)?[1] >= keys[7] {
+        return None;
+    }
+    #[cfg(test)]
+    indexed_probe_tests::GROUPED_SEEKS.set(true);
+    // Grow only to cover this group. The last key advances the cursor
+    // past at least half the window, even when every lookup misses.
+    while len < rows.len() && rows[len - 1][1] < keys[7] {
+        len *= 2;
+    }
+    len = len.min(rows.len());
+    // Keep all intervals the same width. On an odd split the halves
+    // overlap at the midpoint. Resolve the final element separately.
+    let mut starts = [0; 8];
+    while len > 1 {
+        let half = len / 2;
+        for i in 0..8 {
+            let mid = starts[i] + half;
+            if rows[mid][1] < keys[i] {
+                starts[i] = mid;
+            }
+        }
+        len -= half;
+    }
+    for i in 0..8 {
+        starts[i] += usize::from(rows[starts[i]][1] < keys[i]);
+    }
+    Some(starts)
 }
 
 /// For two predicate scans linked object-to-subject, a unique build key
@@ -1831,7 +1900,7 @@ fn project_unique_chain(
             return None;
         }
 
-        let mut keys = left.rows.iter().map(|r| Row::from_slice(&[r[k]])).collect();
+        let mut keys = left.rows.iter().map(|r| r[k]).collect();
         if probe_subject {
             // Follow distinct build subjects through one PSO range. The
             // parent expands duplicate bindings, so count each link once.
@@ -1845,7 +1914,7 @@ fn project_unique_chain(
             for (end, cursor) in runs {
                 let start = cursor - (end - keys.len());
                 let range = &links.rows[start..cursor];
-                keys.extend(range.iter().map(|r| Row::from_slice(&[r[2]])));
+                keys.extend(range.iter().map(|r| r[2]));
             }
         }
         Some(subject_runs(keys, data))
@@ -2236,11 +2305,7 @@ fn project_object_matches(
         // Seek only in the suffix, including when a subject straddles
         // the split. Duplicate subjects still participate in the parent.
         let tail = data.as_slice();
-        let subjects = left
-            .rows
-            .iter()
-            .map(|row| Row::from_slice(&[row[k]]))
-            .collect();
+        let subjects = left.rows.iter().map(|row| row[k]).collect();
         let runs = subject_runs(subjects, tail);
         if budget::exhausted(0) {
             return Some(Vec::new());
@@ -2388,6 +2453,8 @@ mod indexed_probe_tests {
     }
 
     thread_local! {
+        #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+        pub(super) static GROUPED_SEEKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
         pub(super) static OBJECT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -2991,6 +3058,33 @@ mod indexed_probe_tests {
             if n == 7 {
                 assert_eq!(hashed, 3);
             }
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn sparse_subject_windows_match_individual_seeks() {
+        // Repeated subjects straddle window boundaries. Odd keys miss,
+        // and distinct keys can land on the same insertion point.
+        let rows: Vec<_> = (0..4099).map(|i| [1, 2 * (i / 3 + 1), i]).collect();
+        let check = |ids: Vec<Id>, grouped: bool| {
+            let mut keys: Vec<_> = ids.iter().map(|&id| Row::from_slice(&[id])).collect();
+            keys.sort_unstable_by_key(|r| r[0]);
+            keys.dedup();
+            GROUPED_SEEKS.take();
+            assert_eq!(subject_runs(ids, &rows), bind_runs(&keys, &rows, 1));
+            assert_eq!(GROUPED_SEEKS.take(), grouped);
+        };
+        check(vec![], false);
+        check(vec![2, 4, 6, 8, 10, 12, 14, 172], false);
+        check(vec![2, 4, 6, 8, 10, 12, 14, 173], true);
+        check(vec![2, 4, 6, 8, 10, 12, 14, 14], false);
+        check(vec![1, 2, 3, 4, 339, 340, 341, 342, 344], true);
+        check(vec![1, 2, 3, 4, 341, 342, 343, 344, Id::MAX], true);
+        for n in 1..=32 {
+            let mut ids: Vec<_> = (0..n).rev().map(|i| 97 * i + 2).collect();
+            ids.extend_from_within(..);
+            check(ids, n >= 8);
         }
     }
 
