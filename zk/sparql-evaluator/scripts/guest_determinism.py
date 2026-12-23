@@ -280,7 +280,6 @@ listener.listen(1)
 lock = threading.Lock()
 errors = []
 accepted = threading.Event()
-executor_closed = threading.Event()
 tearing_down = threading.Event()
 debugger_done = threading.Event()
 debugger = None
@@ -288,11 +287,38 @@ downstream = None
 inbound = None
 
 
+def descendants(root):
+    """Every live process below `root`, read from /proc (gdb keeps its inferior in another group)."""
+    children = {}
+    for entry in os.listdir('/proc'):
+        if entry.isdigit():
+            try:
+                with open(f'/proc/{entry}/stat') as stat:
+                    parent = int(stat.read().rsplit(')', 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            children.setdefault(parent, []).append(int(entry))
+    found, pending = [], [root]
+    while pending:
+        for child in children.get(pending.pop(), []):
+            found.append(child)
+            pending.append(child)
+    return found
+
+
 def stop_debugger():
-    # gdb runs in its own process group, so this also stops an inferior it leaves behind.
-    if debugger is not None:
+    if debugger is None:
+        return
+    # Kill the inferior explicitly as well as gdb's group, since gdb runs the executor in its
+    # own process group.
+    targets = descendants(debugger.pid) if debugger.returncode is None else []
+    try:
+        os.killpg(debugger.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    for pid in targets:
         try:
-            os.killpg(debugger.pid, signal.SIGKILL)
+            os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
 
@@ -309,12 +335,13 @@ def fail(message):
                 pass
 
 
-def pump(source, sink, direction, expected_end):
+def pump(source, sink, direction):
     try:
         while data := source.recv(65536):
             sink.sendall(data)
     except OSError as error:
-        if not expected_end.is_set() and not tearing_down.is_set():
+        # Only the driver's own teardown may end a relay direction with an error.
+        if not tearing_down.is_set():
             fail(f"relay {direction} failed: {error}")
     finally:
         try:
@@ -345,14 +372,16 @@ def relay():
         return
     finally:
         listener.close()
-    downstream.settimeout(None)
-    accepted.set()
-    # Once the executor has closed its side, an error towards it is only teardown.
-    inbound = threading.Thread(target=pump, daemon=True,
-                               args=(upstream, downstream, 'from the SDK', executor_closed))
-    inbound.start()
-    pump(downstream, upstream, 'from the executor', tearing_down)
-    executor_closed.set()
+    try:
+        downstream.settimeout(None)
+        accepted.set()
+        worker = threading.Thread(target=pump, daemon=True,
+                                  args=(upstream, downstream, 'from the SDK'))
+        worker.start()
+        inbound = worker
+        pump(downstream, upstream, 'from the executor')
+    except Exception as error:
+        fail(f"relay setup failed: {error!r}")
 
 
 relaying = threading.Thread(target=relay, daemon=True)
@@ -385,6 +414,8 @@ finally:
         pass
     if inbound is not None:
         inbound.join(5)
+        if inbound.is_alive():
+            fail("relay from the SDK did not finish")
     upstream.close()
 if not accepted.is_set() and not errors:
     errors.append("executor never connected")

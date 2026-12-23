@@ -5,6 +5,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 import re
 import tempfile
@@ -165,9 +166,11 @@ class GuestDeterminismTests(unittest.TestCase):
             pid_file = directory / "executor.pid"
             driver, env = self.driver_fixture(directory, self.RUN_ARGS, (
                 "import os, time\n"
-                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "os.setpgid(0, 0)\n"
+                f"open({str(pid_file)!r} + '.tmp', 'w').write(str(os.getpid()))\n"
+                f"os.replace({str(pid_file)!r} + '.tmp', {str(pid_file)!r})\n"
                 "time.sleep(60)\n"))
-            env["SPARQ_DRIVER_STARTUP_SECONDS"] = "1"
+            env["SPARQ_DRIVER_STARTUP_SECONDS"] = "3"
             code, stderr = self.run_driver(driver, env)
             self.assertNotEqual(code, 0)
             self.assertIn("executor did not connect within", stderr)
@@ -175,11 +178,18 @@ class GuestDeterminismTests(unittest.TestCase):
 
     @staticmethod
     def alive(pid):
-        try:
-            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except FileNotFoundError:
-            return False
-        return state != "Z"
+        """Whether `pid` is still running after a grace period (zombies count as gone)."""
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                return False
+            if state == "Z":
+                return False
+            if time.monotonic() > deadline:
+                return True
+            time.sleep(0.05)
 
     def test_driver_fails_when_the_debugger_exits_cleanly_without_an_executor(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -195,7 +205,9 @@ class GuestDeterminismTests(unittest.TestCase):
             pid_file = directory / "executor.pid"
             driver, env = self.driver_fixture(directory, self.RUN_ARGS, (
                 "import os, socket, sys, time\n"
-                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "os.setpgid(0, 0)\n"
+                f"open({str(pid_file)!r} + '.tmp', 'w').write(str(os.getpid()))\n"
+                f"os.replace({str(pid_file)!r} + '.tmp', {str(pid_file)!r})\n"
                 "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
                 "peer.sendall(b'r')\n"
                 "time.sleep(60)\n"))
