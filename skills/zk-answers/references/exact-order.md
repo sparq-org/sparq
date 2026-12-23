@@ -73,6 +73,16 @@ supply an unbound value that enables a COALESCE fallback. An empty
 `COALESCE()` produces an expression error if evaluated. It can leave a
 BIND unbound, fail a FILTER or allow another fallback to run.
 
+**Admission guarantee for an observable private page.** With all other
+request, resource and tie-order checks satisfied, the planner admits
+a VALUES table or a single signed predicate scan under FILTER, BIND
+and projection exactly when its bounded search finds two live rows
+in the same example that pass every filter and differ on an effective
+order key. Both the request and the schema used to decode the setup
+must pass within the shared row limit. The candidate lists and lookup
+attempts below define the search. A pair outside those lists or beyond
+the row limit gives no admission guarantee.
+
 Only VALUES and scans on the signed predicate pages can supply this
 evidence. A scan of a predicate outside that table refuses an observable
 private cut, even when the credential has a complete triple table.
