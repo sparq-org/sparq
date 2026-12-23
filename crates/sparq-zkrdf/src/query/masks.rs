@@ -24,8 +24,9 @@ struct Bindings {
 #[derive(Default)]
 struct Evaluations {
     selections: usize,
-    covers: usize,
-    singletons: usize,
+    // The same ordinal on a later slice reuses its reservation. The
+    // issuer product is truncated before we choose an ordinal.
+    covers: HashMap<(usize, bool), usize>,
     reductions: usize,
     alternatives: usize,
     retained: usize,
@@ -36,8 +37,7 @@ struct Evaluations {
 pub(crate) enum Stage {
     Selection,
     Reduced,
-    Singleton,
-    Cover,
+    Cover { choice: usize, reduced: bool },
     Alternative,
 }
 
@@ -54,8 +54,15 @@ impl MaskBudget {
         let (used, limit) = match stage {
             Stage::Selection => (&mut cache.selections, MAX_SELECTIONS + 1),
             Stage::Reduced => (&mut cache.reductions, MAX_SELECTIONS),
-            Stage::Singleton => (&mut cache.singletons, MAX_SELECTIONS),
-            Stage::Cover => (&mut cache.covers, MAX_SELECTIONS),
+            Stage::Cover { choice, reduced } => {
+                if choice >= MAX_SELECTIONS {
+                    return Err(crate::Error::Capacity);
+                }
+                (
+                    cache.covers.entry((choice, reduced)).or_default(),
+                    MAX_SELECTIONS,
+                )
+            }
             Stage::Alternative => (&mut cache.alternatives, MAX_SELECTIONS),
         };
         if *used >= limit {
@@ -642,38 +649,37 @@ mod tests {
         };
         let budget = MaskBudget::default();
         DISCLOSURES.set(0);
+        let cover = |choice, reduced| Stage::Cover { choice, reduced };
         let first = budget.bindings(&plan, facts(0), Stage::Selection).unwrap();
         for i in 1..=MAX_SELECTIONS {
-            budget.bindings(&plan, facts(i), Stage::Cover).unwrap();
+            budget.bindings(&plan, facts(i), cover(0, false)).unwrap();
         }
         assert!(matches!(
-            budget.bindings(&plan, facts(MAX_SELECTIONS + 1), Stage::Cover),
+            budget.bindings(&plan, facts(MAX_SELECTIONS + 1), cover(0, false)),
             Err(crate::Error::Capacity)
         ));
-        for stage in [Stage::Cover, Stage::Selection, Stage::Alternative] {
+        for stage in [cover(0, false), Stage::Selection, Stage::Alternative] {
             let again = budget.bindings(&plan, facts(0), stage).unwrap();
             assert!(Rc::ptr_eq(&first, &again));
         }
         assert_eq!(DISCLOSURES.get(), MAX_SELECTIONS + 1);
         let next = facts(MAX_SELECTIONS + 1);
         budget
-            .bindings(&plan, next.clone(), Stage::Singleton)
+            .bindings(&plan, next.clone(), cover(1, false))
             .unwrap();
         budget
             .bindings(&plan, next.clone(), Stage::Selection)
             .unwrap();
         budget.bindings(&plan, next, Stage::Alternative).unwrap();
+        budget
+            .bindings(&plan, facts(MAX_SELECTIONS + 2), cover(0, true))
+            .unwrap();
         let cache = budget.cache.borrow();
-        assert_eq!(
-            (
-                cache.selections,
-                cache.singletons,
-                cache.covers,
-                cache.alternatives
-            ),
-            (1, 1, MAX_SELECTIONS, 0)
-        );
-        assert_eq!(DISCLOSURES.get(), MAX_SELECTIONS + 2);
+        assert_eq!(cache.covers[&(0, false)], MAX_SELECTIONS);
+        assert_eq!(cache.covers[&(1, false)], 1);
+        assert_eq!(cache.covers[&(0, true)], 1);
+        assert_eq!((cache.selections, cache.alternatives), (1, 0));
+        assert_eq!(DISCLOSURES.get(), MAX_SELECTIONS + 3);
     }
 
     #[test]
@@ -721,6 +727,7 @@ mod tests {
             &req,
             &wallet,
             crate::Holder {
+                choice: 0,
                 policy: Selection::SeparateMasks,
                 budget: &|_| usize::MAX,
                 orders: &orders,
@@ -735,15 +742,10 @@ mod tests {
         let cache = orders.cache.borrow();
         // The wallet, each issuer choice and each single document. The
         // competing orders on those same inputs must use cached masks.
-        assert_eq!(
-            (
-                cache.selections,
-                cache.singletons,
-                cache.covers,
-                cache.alternatives
-            ),
-            (3, 3, 0, 0)
-        );
+        assert_eq!((cache.selections, cache.alternatives), (3, 0));
+        // One shared single-issuer input is a hit under the other choice.
+        assert_eq!(cache.covers.len(), 2);
+        assert_eq!(cache.covers.values().sum::<usize>(), 3);
         assert_eq!(cache.inputs.len(), 6);
         assert!(orders.orders.get() > 1 && orders.orders.get() <= MAX_SELECTIONS);
     }

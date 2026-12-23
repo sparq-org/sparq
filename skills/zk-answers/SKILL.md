@@ -265,9 +265,10 @@ their graphs supply. Smaller sets must prove the chosen answer.
 For the same answer the holder can also rank conflicting witnesses
 by estimated cost and compare the resulting complete frames.
 Extra orders share the selection and working row limits across the proof.
-The holder caches rows and masks within a proof. Separate evaluation
-limits apply to issuer choices, single documents, larger sets, reduced
-bags and alternative orders.
+The holder caches rows and masks within a proof. Each issuer choice
+reserves its own smaller-set evaluations for full and reduced bags.
+Repeated slices share those reservations. Other mask orders share a
+proof-wide evaluation limit.
 The search can miss a fitting frame or show an avoidable issuer.
 The verifier slices the
 view in the same lexical projection order. Tied witnesses can differ.

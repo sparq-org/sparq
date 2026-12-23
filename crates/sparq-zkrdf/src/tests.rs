@@ -1481,6 +1481,7 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
         let choices = plan.witnesses(rows);
         let expected = plan.answer(&choices.first(), None, 1).unwrap();
         let holder = Holder {
+            choice: 0,
             orders: &query::MaskBudget::default(),
             policy,
             budget: &|_| usize::MAX,
@@ -1516,6 +1517,7 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
     let rows = plan.wallet_rows(facts(&cover), Selection::Strict).unwrap();
     let expected = plan.answer(&plan.witnesses(rows).first(), None, 1).unwrap();
     let holder = Holder {
+        choice: 0,
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
@@ -1581,6 +1583,7 @@ fn large_witness_sets_share_the_cover_budget() {
     assert_eq!(choices.selections().count(), 128);
     let expected = plan.answer(&choices.first(), None, 7).unwrap();
     let holder = Holder {
+        choice: 0,
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
@@ -1806,6 +1809,7 @@ fn alternative_masks_compete_only_when_their_answer_and_size_fit() {
     for _ in 0..80 {
         let mut remaining = MAX_SELECTIONS;
         let holder = Holder {
+            choice: 0,
             orders: &query::MaskBudget::default(),
             policy: Selection::SeparateMasks,
             budget: &|_| usize::MAX,
@@ -2250,6 +2254,7 @@ fn repeated_pairs_enter_the_draw_once_even_with_a_different_quota() {
     };
     let checks = std::cell::Cell::new(0);
     let holder = Holder {
+        choice: 0,
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|answer| {
@@ -2343,6 +2348,7 @@ fn reduction_charges_one_retry_and_only_the_winning_view_starts_a_proof() {
     let cover = [&wallet[0], &wallet[2]];
     let rows = plan.wallet_rows(facts(&cover), Selection::Strict).unwrap();
     let holder = Holder {
+        choice: 0,
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
@@ -2423,6 +2429,7 @@ fn overlapping_mask_orders_credit_only_the_new_sample() {
     let doc = cover_document(&keys, 0, &body);
     let cover = [&doc];
     let holder = Holder {
+        choice: 0,
         orders: &query::MaskBudget::default(),
         policy: Selection::SeparateMasks,
         budget: &|_| usize::MAX,
@@ -2480,6 +2487,7 @@ fn shuffled_limit_pairs_count_each_witness_bag_once() {
     let doc = cover_document(&keys, 0, &body);
     let cover = [&doc];
     let holder = Holder {
+        choice: 0,
         orders: &query::MaskBudget::default(),
         policy: Selection::SeparateMasks,
         budget: &|_| usize::MAX,
@@ -2579,6 +2587,7 @@ fn reverse_mask_search_keeps_later_choices_after_the_same_first_pair() {
         assert_eq!(result.rows, vec![vec![Some(iri_term("urn:a"))]; 2]);
         let plan = req.plan().unwrap();
         let holder = Holder {
+            choice: 0,
             orders: &query::MaskBudget::default(),
             policy: Selection::SeparateMasks,
             budget: &|_| usize::MAX,
@@ -2653,6 +2662,7 @@ fn priced_witnesses_leave_only_unvisited_ties_in_the_draw() {
     );
     let cover = [&doc];
     let holder = Holder {
+        choice: 0,
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
@@ -2737,7 +2747,7 @@ fn single_issuer_ask_prioritizes_a_complete_join_before_truncation() {
 }
 
 #[test]
-fn a_late_single_document_uses_its_own_cover_allowance() {
+fn a_late_issuer_choice_uses_its_own_cover_allowance() {
     for n in [8, 12] {
         let keys: Vec<_> = (1..=n)
             .map(|i| SecretKey::from_bytes(&[i as u8; 32]).unwrap())
@@ -2781,4 +2791,63 @@ fn a_late_single_document_uses_its_own_cover_allowance() {
             wallet.reverse();
         }
     }
+}
+
+#[test]
+fn a_late_issuer_choice_can_still_supply_a_pair() {
+    let keys: Vec<_> = (1..=10)
+        .map(|i| SecretKey::from_bytes(&[i; 32]).unwrap())
+        .collect();
+    let req = cover_request("SELECT DISTINCT ?s { ?s <urn:r> <urn:o> }", &keys);
+    let fact = |i| format!("<urn:c{i}> <urn:r> <urn:o> .\n");
+    let mut wallet: Vec<_> = (0..9).map(|i| cover_document(&keys, i, &fact(i))).collect();
+    // Place the only sufficient pair at the end of the pair traversal.
+    let missing = (0..9).max_by_key(|&i| wallet[i].document_hash()).unwrap();
+    let body: String = (0..10).filter(|&i| i != missing).map(fact).collect();
+    let full = cover_document(&keys, 9, &body);
+    let partial = (0..256)
+        .map(|i| {
+            cover_document(
+                &keys,
+                9,
+                &format!("{}<urn:k> <urn:irrelevant> <urn:v{i}> .", fact(9)),
+            )
+        })
+        .find(|c| c.document_hash() < full.document_hash())
+        .unwrap();
+    // A second incomplete choice adds fresh pairs. Pairs comprising
+    // only the unchanged documents can still reuse the cache.
+    let intermediate = (0..256)
+        .map(|i| {
+            cover_document(
+                &keys,
+                9,
+                &format!(
+                    "{}{}<urn:k> <urn:irrelevant> <urn:v{i}> .",
+                    fact(9),
+                    fact(0)
+                ),
+            )
+        })
+        .find(|c| c.document_hash() < full.document_hash())
+        .unwrap();
+    let pair = [wallet[missing].clone(), full.clone()];
+    let control = prove_with_separate_masks(&req, &pair).unwrap();
+    assert_eq!(control.view.len(), 2);
+    assert_eq!(verify(&req, &control), Ok(ResultKind::AuthenticatedMatches));
+    wallet.extend([partial, intermediate, full]);
+    let mut bounded = req.clone();
+    bounded.max_presentation_bytes = control.encode().unwrap().len();
+    for request in [&req, &bounded] {
+        let mut p = prove_with_separate_masks(request, &wallet).unwrap();
+        assert_eq!(p.view.len(), 2);
+        assert_eq!(p.result, control.result);
+        assert_eq!(p.encode().unwrap().len(), bounded.max_presentation_bytes);
+        assert_eq!(verify(request, &p), Ok(ResultKind::AuthenticatedMatches));
+        p.view.pop();
+        assert!(verify(request, &p).is_err());
+        wallet.reverse();
+    }
+    bounded.max_presentation_bytes -= 1;
+    assert!(prove_with_separate_masks(&bounded, &wallet).is_err());
 }

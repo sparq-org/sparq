@@ -214,9 +214,11 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   Across the proof, extra mask orders share `MAX_SELECTIONS` trials
   and the working row limit. The holder caches evaluated rows and masks
   for repeated inputs within that proof. After the initial wallet,
-  issuer choices, single documents, larger covers, reduced bags and
-  alternative orders each have a separate proof-wide allowance of
-  `MAX_SELECTIONS` new evaluations. Equal projected slices can still
+  issuer choices, reduced bags and alternative orders each have their
+  own proof-wide allowance of `MAX_SELECTIONS` new evaluations.
+  Each issuer choice separately reserves up to `MAX_SELECTIONS` cover
+  evaluations for full bags and the same allowance for reduced bags.
+  Repeated slices share these reservations. Equal projected slices can still
   conceal a cheaper set of witnesses missed by the price order.
   A search can miss fitting witnesses or show an avoidable issuer.
   Different orders can contribute distinct bags even when their first

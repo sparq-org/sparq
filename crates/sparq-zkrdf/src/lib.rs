@@ -639,7 +639,8 @@ fn provider_choices<'a>(
 /// keep the first feasible answer in issuer IRI and document hash order.
 /// For that answer prefer fewer views, then smaller frames, and sample
 /// among tied candidates. Try up to [`MAX_SELECTIONS`] issuer choices
-/// and the same number of smaller covers per choice. The full selection
+/// and up to that many smaller-cover trials per choice, including
+/// witness and provider retries. The full selection
 /// is the fallback. Original ASK refuses excess issuer choices up front.
 /// A failed ungrouped SELECT bag without LIMIT can retry one witness
 /// per tuple, including after a row or byte overflow. A full choice
@@ -668,9 +669,9 @@ pub fn prove_available_matches(
 /// hidden in one match and public in another. Use a separate placeholder
 /// and, if needed, range proof for each independent hidden binding.
 /// For LIMIT, check the local order and reuse compatible wallet rows
-/// when the local slice differs. Single documents, larger covers, issuer
-/// choices after the wallet, reduced bags and alternative mask orders
-/// each have a proof-wide allowance of [`MAX_SELECTIONS`] new evaluations.
+/// when the local slice differs. Each issuer choice reserves up to
+/// [`MAX_SELECTIONS`] smaller-cover evaluations for each of its full
+/// and reduced searches. Repeated slices share these reservations.
 /// This can reduce the answer or increase proof size. No fallback to wider
 /// disclosure is allowed. The verifier checks the original query and limits.
 pub fn prove_with_separate_masks(
@@ -707,6 +708,7 @@ impl Selection {
             request,
             credentials,
             Holder {
+                choice: 0,
                 policy: self,
                 budget: &budget,
                 orders: &query::MaskBudget::default(),
@@ -717,6 +719,7 @@ impl Selection {
 
 #[derive(Clone, Copy)]
 struct Holder<'a> {
+    choice: usize,
     policy: Selection,
     budget: &'a dyn Fn(&Answer) -> usize,
     orders: &'a query::MaskBudget,
@@ -906,6 +909,7 @@ fn search_wallet(
     let mut retries = Vec::new();
     let mut mask_retries = Vec::new();
     for choice in 0..attempts.unwrap_or(MAX_SELECTIONS) {
+        let holder = Holder { choice, ..holder };
         let selection = select(choice);
         let outcome = initial
             .take()
@@ -947,6 +951,7 @@ fn search_wallet(
     if search.best.is_none() && !mask_retries.is_empty() {
         search.checked.clear();
         for (choice, next, others) in mask_retries {
+            let holder = Holder { choice, ..holder };
             let selection = select(choice);
             for rows in std::iter::once(next).chain(others) {
                 if let Err(error) =
@@ -972,6 +977,7 @@ fn search_wallet(
     }
     let mut reduced_error = None;
     for (choice, remaining) in retries {
+        let holder = Holder { choice, ..holder };
         let selection = select(choice);
         let outcome = plan
             .wallet_selection(
@@ -1228,10 +1234,9 @@ impl<'a> Search<'a> {
                         facts(&cover),
                         holder.policy,
                         holder.orders,
-                        if size == 1 {
-                            query::MaskStage::Singleton
-                        } else {
-                            query::MaskStage::Cover
+                        query::MaskStage::Cover {
+                            choice: holder.choice,
+                            reduced,
                         },
                         preferred,
                     )?;
