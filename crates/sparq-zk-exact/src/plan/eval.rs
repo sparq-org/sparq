@@ -269,6 +269,8 @@ pub(crate) struct Database {
     // Parameter slots for the predicates required in every example.
     examples: super::OrderExamples,
     required_predicates: BTreeMap<usize, &'static str>,
+    // Set only by a public example lookup that can observe a policy fact.
+    policy_read: std::cell::Cell<bool>,
     pages: BTreeMap<usize, Vec<Triple>>,
     subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,

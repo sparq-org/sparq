@@ -85,9 +85,12 @@ terms each, one for quantities and one for IRIs and plain strings together.
 The planner gives key constants and same-page key lookups priority,
 then required same-page lookups, then direct filter constants.
 Other lookup terms follow. When a scan or a direct binding guarantees
-that `?s` is bound, the planner defers terms from the unused arm of
-`IF(BOUND(?s), …, …)` or its negation until after the live terms.
-Both arms still undergo expression validation. For example, the lookup in
+that `?s` is bound, a required Boolean result passes through the
+selected arm of `IF(BOUND(?s), …, …)` or its negation. With a nullable
+guard neither arm is mandatory. Both arms undergo expression validation.
+The planner defers terms used only in the skipped arm, including terms
+reached through BIND and projections, until it has tried the live terms
+and their numeric neighbors. A binding used by both arms stays live. For example, the lookup in
 `ORDER BY (EXISTS { ?s :p 2 })` on `?s :p ?x` can use the object
 `2` even if a long `FILTER(?x IN (...))` mentions it last. The planner
 skips known exclusions before counting examples and tries the two
@@ -171,18 +174,28 @@ Requiring a status entry reserves its link, type, list, index and purpose.
 When every allowed issuer requires holder binding, reserve the confidence
 method link, Multikey type and public key. With partial scope the example
 can use an issuer outside that scope. Each issuer IRI must fit the
-signed table’s 256-byte limit. If `earliest_created` is later than
+signed table’s 256-byte limit. `Setup::generate_for` checks the same
+bound before planning, even before the verifier key is pinned. If `earliest_created` is later than
 `validity_time`, the creation time cannot serve as the start of validity,
 so every eligible document needs an explicit `vc:validFrom`.
 
 A request must also pass the schema check used when decoding a setup.
-The planner reuses the request search when no attempted key or filter
-consults the full document page and even the maximum number of proposed
-triples fits alongside the required facts. Otherwise a policy that adds
-facts can require a second search without those facts. The two searches
+The planner can reuse the request search when every attempted lookup,
+including those from failed keys, is independent of policy and all
+proposed triples fit alongside the required facts. For example,
+`EXISTS { ?d a ?type }` with fresh variables already holds under the
+schema. A policy can add a specific type such as a status entry.
+An unexecuted lookup in a skipped branch consumes no document facts.
+When a lookup or the remaining capacity can change, repeat the search
+under the schema alone. The two searches
 share the 512-row limit. A schema search that cannot establish variation
 or exhausts the remaining rows causes `Request::explain()` to report a
 refusal even if the request search succeeded.
+
+Setup decoding recompiles the query. Candidate priorities can change
+admission between compiler revisions within v12, including for existing
+setups. Pin the same revision on both sides and recheck setup loading
+and request admission before upgrading.
 
 All lookups read the same pages within an attempt. A fixed predicate
 assigned to the document page cannot occur on a listed predicate page.

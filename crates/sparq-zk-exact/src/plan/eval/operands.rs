@@ -29,6 +29,7 @@ struct Inputs {
     params: BTreeSet<usize>,
     lookup_params: BTreeSet<usize>,
     deferred: BTreeSet<usize>,
+    deferred_vars: Scope,
     pages: BTreeSet<usize>,
     scans: Vec<Proposal>,
 }
@@ -81,7 +82,7 @@ impl Inputs {
                 self.expr(a, bound);
                 self.expr(b, bound);
             }
-            Test::Ebv(x) => self.expr(x, bound),
+            Test::Ebv(x) => self.outcome(x, bound, required),
             Test::Bound(v) => {
                 self.vars.insert(*v);
             }
@@ -94,7 +95,41 @@ impl Inputs {
         }
     }
 
+    // Keep the skipped arm's parameters for validation. Its bindings
+    // supply fallback terms only, even through a chain of copies.
+    fn defer(&mut self, e: &Expr) {
+        let mut tail = Self::default();
+        tail.expr(e, None);
+        self.deferred_vars.extend(tail.vars);
+        self.deferred.extend(tail.params);
+        self.deferred
+            .extend(tail.scans.iter().flat_map(Proposal::endpoints));
+        self.lookup_params.extend(tail.lookup_params);
+    }
+
+    fn consumes(&mut self, v: &Var, e: &Expr) -> bool {
+        let fallback = self.deferred_vars.remove(v);
+        if self.vars.remove(v) {
+            return true;
+        }
+        if fallback {
+            self.defer(e);
+        }
+        false
+    }
+
+    fn project(&mut self, schema: &Scope) {
+        self.vars.retain(|v| schema.contains(v));
+        self.deferred_vars.retain(|v| schema.contains(v));
+    }
+
     fn expr(&mut self, e: &Expr, bound: Option<&Node>) {
+        self.outcome(e, bound, None);
+    }
+
+    // Only a Boolean result or a known IF arm carries the required
+    // truth value. Neither arm of an uncertain choice is mandatory.
+    fn outcome(&mut self, e: &Expr, bound: Option<&Node>, required: Option<bool>) {
         match e {
             Expr::Term(a) => self.atom(a),
             Expr::Plus(a) => self.expr(a, bound),
@@ -102,7 +137,7 @@ impl Inputs {
                 self.expr(a, bound);
                 self.expr(b, bound);
             }
-            Expr::Truth(t) => self.test(t, None, bound),
+            Expr::Truth(t) => self.test(t, required, bound),
             Expr::If(t, a, b) => {
                 self.test(t, None, bound);
                 let guaranteed = |v: &Var| bound.is_some_and(|node| node.guaranteed().contains(v));
@@ -114,17 +149,8 @@ impl Inputs {
                     _ => None,
                 };
                 if let Some((live, skipped)) = arms {
-                    self.expr(live, bound);
-                    // Keep the entire expression for validation and evaluation.
-                    // An inactive arm supplies only fallback candidate terms.
-                    let mut tail = Self::default();
-                    tail.expr(skipped, None);
-                    self.vars.extend(tail.vars);
-                    self.pages.extend(tail.pages);
-                    self.deferred.extend(tail.params);
-                    self.deferred
-                        .extend(tail.scans.iter().flat_map(Proposal::endpoints));
-                    self.lookup_params.extend(tail.lookup_params);
+                    self.outcome(live, bound, required);
+                    self.defer(skipped);
                 } else {
                     self.expr(a, bound);
                     self.expr(b, bound);
@@ -190,6 +216,24 @@ fn neighbors(term: &Term) -> Option<[Term; 4]> {
     Some([step, -step, 2 * step, -2 * step].map(|delta| number(n + delta, DEC)))
 }
 
+// Spend the same family budget across both groups, exhausting live
+// bounds and their neighbors before drawing on skipped expressions.
+fn quantities<'a>(
+    terms: impl Iterator<Item = &'a Term> + Clone + 'a,
+    object: impl Fn(&Term) -> Option<Example> + Copy + 'a,
+) -> impl Iterator<Item = Example> + 'a {
+    terms
+        .clone()
+        .filter(|t| matches!(t, Term::Literal(l) if quantity_key(l).is_some()))
+        .filter_map(object)
+        .chain(
+            terms
+                .filter_map(neighbors)
+                .flatten()
+                .filter_map(move |t| object(&t)),
+        )
+}
+
 mod examples;
 mod identity;
 use examples::{Example, Page};
@@ -248,12 +292,12 @@ impl<'a> Key<'a> {
         for &node in &trace.steps {
             match &node.op {
                 Op::Extend(v, e, child) => {
-                    if inputs.vars.remove(v) {
+                    if inputs.consumes(v, e) {
                         inputs.expr(e, Some(child));
                         key_steps.push(node);
                         direct &= matches!(e, Expr::Term(Atom::Var(_)));
                     }
-                    if masks.vars.remove(v) {
+                    if masks.consumes(v, e) {
                         // Propose a correlated triple using the source of a
                         // direct copy. Evaluation still uses the bound name.
                         if let Expr::Term(origin) = e {
@@ -270,8 +314,8 @@ impl<'a> Key<'a> {
                     }
                 }
                 Op::Project(_) => {
-                    inputs.vars.retain(|v| node.schema.contains(v));
-                    masks.vars.retain(|v| node.schema.contains(v));
+                    inputs.project(&node.schema);
+                    masks.project(&node.schema);
                     key_steps.push(node);
                     filters.push(node);
                 }
@@ -550,7 +594,7 @@ impl<'a> Key<'a> {
                     .filter(primary)
                     .filter(|s| s.required);
                 let others = self.inputs.scans.iter().chain(&self.masks.scans);
-                let terms = self
+                let live = self
                     .inputs
                     .params
                     .iter()
@@ -558,8 +602,13 @@ impl<'a> Key<'a> {
                     .chain(key.chain(required).flat_map(Proposal::endpoints))
                     .chain(self.masks.params.iter().copied())
                     .chain(others.flat_map(Proposal::endpoints))
-                    .chain(self.inputs.deferred.union(&self.masks.deferred).copied())
                     .map(|i| &params[i]);
+                let deferred = self
+                    .inputs
+                    .deferred
+                    .union(&self.masks.deferred)
+                    .map(|&i| &params[i]);
+                let terms = live.clone().chain(deferred.clone());
                 let sample = Page {
                     index: *page,
                     profile,
@@ -625,17 +674,7 @@ impl<'a> Key<'a> {
                         .collect::<Vec<_>>();
                     add_examples(
                         &mut objects,
-                        terms
-                            .clone()
-                            .filter(|t| matches!(t, Term::Literal(l) if quantity_key(l).is_some()))
-                            .filter_map(object)
-                            .chain(
-                                terms
-                                    .clone()
-                                    .filter_map(neighbors)
-                                    .flatten()
-                                    .filter_map(|t| object(&t)),
-                            ),
+                        quantities(live, object).chain(quantities(deferred, object)),
                     );
                     objects
                 };
@@ -802,19 +841,17 @@ impl Node {
         }
         checks.sort_by_key(|key| !key.direct);
         for key in checks {
-            // A policy only affects required facts on the full page and
-            // space left there for listed triples. Each trial has at most
-            // two source triples and two proposals per auxiliary lookup.
-            // Include failed keys since their charges also affect decoding.
-            trials.policy_sensitive |= key.inputs.pages.contains(&0)
-                || key.masks.pages.contains(&0)
-                || trials.examples.facts().count() + 2 + 2 * key.masks.scans.len()
-                    > page_capacity(0, profile);
-            if key
-                .database(params, trials.examples)
-                .is_some_and(|mut db| key.prove(&mut db, params, profile, trials))
-            {
-                return Ok(());
+            // Track every attempted key, including earlier failures. The
+            // decoder must also be able to afford the same sequence.
+            trials.policy_sensitive |= trials
+                .examples
+                .capacity_sensitive(profile, key.masks.scans.len());
+            if let Some(mut db) = key.database(params, trials.examples) {
+                let different = key.prove(&mut db, params, profile, trials);
+                trials.policy_sensitive |= db.policy_read.get();
+                if different {
+                    return Ok(());
+                }
             }
             if trials.rows > EXAMPLE_ROWS {
                 return Err("private slice ORDER BY example budget exceeded");
@@ -912,4 +949,27 @@ fn filter_only_bindings_preserve_direct_trial_cost() {
     assert!(expected > 0);
     assert_eq!(cost(inline, &constants), expected);
     assert_eq!(cost("BIND(?x+0 AS ?y) FILTER(?y!=0)", &constants), expected);
+}
+
+#[test]
+fn a_nullable_guard_keeps_the_lookup_optional() {
+    let schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
+    for (first, required) in [("UNDEF", false), ("<urn:a>", true)] {
+        let q = format!(
+            "SELECT ?x {{ VALUES (?s ?x) {{ ({first} 1) (<urn:b> 2) }}
+              FILTER(IF(BOUND(?s), EXISTS {{ <urn:b> <urn:payments:p> 7 }}, ?x=1)) }}"
+        );
+        let p = Program::compile(&q, 1, 64, schema, &mut Default::default()).unwrap();
+        let Op::Project(inner) = &p.root.op else {
+            panic!("expected projection")
+        };
+        let Op::Filter(test, values) = &inner.op else {
+            panic!("expected filter")
+        };
+        let mut inputs = Inputs::default();
+        inputs.test(test, Some(true), Some(values));
+        assert_eq!(inputs.scans.len(), 1);
+        assert_eq!(inputs.scans[0].required, required);
+        assert_eq!(inputs.deferred.is_empty(), !required);
+    }
 }

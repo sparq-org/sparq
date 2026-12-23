@@ -158,9 +158,20 @@ const HOLDER: [Fact; 3] = [
 ];
 
 impl OrderExamples {
+    // At most two source rows and two proposals per auxiliary pattern.
+    // If they all fit with the policy facts, the schema has room too.
+    pub(super) fn capacity_sensitive(self, profile: u64, patterns: usize) -> bool {
+        self.facts().count() + 2 + 2 * patterns > page_capacity(0, profile)
+    }
+
     pub(super) fn facts(self) -> impl Iterator<Item = Fact> {
-        BASE.into_iter()
-            .chain(self.valid_from.then_some(VALID_FROM))
+        BASE.into_iter().chain(self.policy_facts())
+    }
+
+    fn policy_facts(self) -> impl Iterator<Item = Fact> {
+        self.valid_from
+            .then_some(VALID_FROM)
+            .into_iter()
             .chain(self.status.then_some(STATUS).into_iter().flatten())
             .chain(self.holder.then_some(HOLDER).into_iter().flatten())
     }
@@ -181,6 +192,12 @@ impl Database {
         let Some(&predicate) = self.required_predicates.get(p) else {
             return Ok(None);
         };
+        // Only live lookups get here. A predicate absent from the schema
+        // can change even an inconclusive match. For a shared predicate
+        // (notably rdf:type), only an additional fixed object can matter.
+        if !BASE.iter().any(|&(p, _)| p == predicate) {
+            self.policy_read.set(true);
+        }
         let subject = self.atom(s, row);
         let object = self.atom(o, row);
         let free_subject = subject.bound()? == Bit::FALSE;
@@ -201,12 +218,18 @@ impl Database {
         if !free_subject || s.variable() == o.variable() {
             return Err(AssignmentMissing);
         }
+        if free_object {
+            return Ok(Some(Bit::TRUE));
+        }
         let object_id = object.id.value()?;
-        if free_object
-            || self.examples.facts().any(|(p, fixed)| {
-                p == predicate && fixed.is_some_and(|name| iri(name).id.value() == Ok(object_id))
-            })
-        {
+        let matches = |(p, fixed): Fact| {
+            p == predicate && fixed.is_some_and(|name| iri(name).id.value() == Ok(object_id))
+        };
+        if BASE.into_iter().any(matches) {
+            return Ok(Some(Bit::TRUE));
+        }
+        if self.examples.policy_facts().any(matches) {
+            self.policy_read.set(true);
             return Ok(Some(Bit::TRUE));
         }
         Err(AssignmentMissing)
@@ -410,6 +433,9 @@ mod tests {
                 },
                 ..Database::default()
             };
+            let last = (columns::CAPACITY - reserved - 2) / 2;
+            assert!(!db.examples.capacity_sensitive(SCHEMA, last));
+            assert!(db.examples.capacity_sensitive(SCHEMA, last + 1));
             let mut left = columns::CAPACITY - reserved;
             for page in [2, 3, 4, 6, 7, 8, 9] {
                 for s in 0..left.min(page_capacity(page, SCHEMA)) {

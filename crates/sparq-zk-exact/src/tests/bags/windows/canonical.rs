@@ -2079,7 +2079,10 @@ fn indexed_examples_merge_two_issued_subject_groups() {
                 p.statement.release.select.as_ref().unwrap().rows,
                 [vec![Some(Term::from(oxrdf::NamedNode::new(s).unwrap()))]]
             );
-            assert!(valid(&template, p));
+            assert!(valid(&template, p.clone()));
+            let mut missing = p.statement.release.select.clone().unwrap();
+            missing.rows.clear();
+            assert!(!valid(&template, repack(&p, missing)));
         }
     }
 }
@@ -2204,11 +2207,15 @@ fn holder_scope_requires_an_issuable_issuer_iri() {
         );
         assert_eq!(issued.is_ok(), extra == 0);
         r.issuers[1].iri = iri;
+        r.verification_key = [0; 32];
         if extra == 0 {
+            assert!(r.shape_for_generation().is_ok());
             assert_eq!(r.explain().first_failure, None);
             let expected = Some(Term::from(oxrdf::NamedNode::new("urn:a").unwrap()));
             checked_ordered_rows(&r, &issued.unwrap(), &[expected]);
         } else {
+            assert!(matches!(r.shape_for_generation(), Err(Error::Issuer)));
+            assert!(matches!(Setup::generate_for(&r), Err(Error::Issuer)));
             assert_eq!(r.explain().first_failure.as_deref(), Some("Issuer"));
             assert!(matches!(r.admit(r.verification_key), Err(Error::Issuer)));
         }
@@ -2218,6 +2225,22 @@ fn holder_scope_requires_an_issuable_issuer_iri() {
 #[test]
 fn required_status_does_not_repeat_independent_values_trials() {
     for cut in ["LIMIT 1", "OFFSET 1"] {
+        // A specific additional rdf:type can change a lookup even though
+        // free type variables already match the schema.
+        let mut fixed = numeric_request(
+            &format!("SELECT ?s {{ ?s :p ?x FILTER(?x=1 || EXISTS {{ ?d a <https://www.w3.org/ns/credentials/status#BitstringStatusListEntry> }}) }} ORDER BY ?x {cut}"),
+            1,
+        );
+        fixed.checks.status = Some(StatusPolicy {
+            accepted: vec![checks::snapshot().digest()],
+            allow_missing: false,
+        });
+        assert!(Plan::with_schema(&fixed.query, 1, 64, columns::NUMERIC_SCHEMA).is_err());
+        consumers::refuse(
+            &fixed,
+            "private slice ORDER BY key variation not established",
+        );
+
         let mut r = numeric_request(
             &format!(
                 "SELECT ?x {{ VALUES ?x {{ 0 1 2 3 4 5 6 7 8 9 }}
@@ -2256,4 +2279,154 @@ fn unreachable_order_lookup_yields_to_live_filter_values() {
         }
         assert!(query("(IF(BOUND(?s), ?x, RAND()))").admit([1; 32]).is_err());
     }
+}
+
+#[test]
+fn guaranteed_filter_arms_keep_required_lookup_priority() {
+    let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
+    for (cut, subject) in [("LIMIT 1", "urn:a"), ("OFFSET 1", "urn:b")] {
+        let expected = [Some(Term::from(oxrdf::NamedNode::new(subject).unwrap()))];
+        for guard in [
+            "IF(BOUND(?s), EXISTS { <urn:b> :p 7 }, ?x=7)",
+            "IF(!BOUND(?s), ?x=7, EXISTS { <urn:b> :p 7 })",
+        ] {
+            for values in ["3,4,5,6,7", "7,6,5,4,3"] {
+                let r = numeric_request(
+                    &format!(
+                        "SELECT ?s {{ ?s :p ?x FILTER({guard} && ?x IN ({values})) }}
+                         ORDER BY ?x {cut}"
+                    ),
+                    1,
+                );
+                assert!(Plan::with_schema(&r.query, 1, 64, columns::NUMERIC_SCHEMA).is_ok());
+                checked_ordered_rows(&r, &doc, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn ordered_examples_follow_only_live_binding_consumers() {
+    let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
+    let fractional = issue(2, &[("a", "5.5", "decimal"), ("b", "6", "integer")]);
+    let shared = issue(3, &[("a", "2", "integer"), ("b", "6", "integer")]);
+    for (cut, first, second) in [
+        ("LIMIT 1", "urn:a", "urn:b"),
+        ("OFFSET 1", "urn:b", "urn:a"),
+    ] {
+        let query = |input: &str, key: &str| {
+            numeric_request(
+                &format!("SELECT ?s {{ {input} }} ORDER BY ({key}) {cut}"),
+                1,
+            )
+        };
+        let subject = |s| [Some(Term::from(oxrdf::NamedNode::new(s).unwrap()))];
+        for body in [
+            "?s :p ?x BIND(IF(EXISTS { ?s :p 2 },3,4) AS ?k)",
+            "{ SELECT ?s ?x ?k { ?s :p ?x BIND(IF(EXISTS { ?s :p 2 },3,4) AS ?v) BIND(?v AS ?k) } }",
+        ] {
+            let r = query(&format!("{body} FILTER(?x IN (6,7))"), "IF(BOUND(?s),?x,?k)");
+            checked_ordered_rows(&r, &doc, &subject(first));
+        }
+        // The skipped occurrence cannot demote a binding that is also live.
+        let live = query(
+            "?s :p ?x BIND(EXISTS { ?s :p 2 } AS ?k) FILTER(?x IN (3,4,5,6,2))",
+            "IF(BOUND(?s),?k,?k)",
+        );
+        checked_ordered_rows(&live, &shared, &subject(second));
+        for key in ["?x < 6", "IF(BOUND(?s), ?x < 6, ?x IN (7,8,9))"] {
+            let r = query("?s :p ?x FILTER(?x > 5)", key);
+            checked_ordered_rows(&r, &fractional, &subject(second));
+        }
+        let bad = query("?s :p ?x BIND(RAND() AS ?k)", "IF(BOUND(?s),?x,?k)");
+        assert!(bad.admit(bad.verification_key).is_err());
+    }
+}
+
+#[test]
+fn independent_type_lookups_share_the_order_search() {
+    let at = 1_767_225_600_000;
+    let data = issue_page("q", 1, &[("a", "8", "integer"), ("a", "9", "integer")]);
+    let doc = columns::issue_for(
+        columns::NUMERIC_SCHEMA,
+        &data.document,
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [1; 32],
+        columns::ProofTimes {
+            created: Some(at + 1),
+            expires: None,
+        },
+    )
+    .unwrap();
+    for (cut, n) in [("LIMIT 1", 8), ("OFFSET 1", 9)] {
+        for (extra, key) in [
+            ("", "(IF(BOUND(?x),?x,IF(EXISTS { ?d a ?v },3,4)))"),
+            (" && EXISTS { ?d a ?v }", "?x"),
+        ] {
+            let mut r = numeric_request(
+                &format!(
+                    "SELECT ?x {{ VALUES ?x {{ 0 1 2 3 4 5 6 7 8 9 }}
+                     FILTER(?x>=8 && EXISTS {{ <urn:a> :q ?x }}{extra}) }} ORDER BY {key} {cut}"
+                ),
+                1,
+            );
+            r.checks.validity_time = Some(at);
+            r.checks.earliest_created = Some(at + 1);
+            assert!(Plan::with_schema(&r.query, 1, 64, columns::NUMERIC_SCHEMA).is_ok());
+            assert_eq!(r.explain().first_failure, None);
+            checked_ordered_rows(&r, &doc, &[Some(Term::from(oxrdf::Literal::from(n)))]);
+        }
+    }
+}
+
+#[test]
+fn ordered_pages_enforce_signed_times_and_issuer_selection() {
+    let at = 1_767_225_600_000;
+    let base = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]).document;
+    let until = format!("{base}<urn:vc> <https://www.w3.org/2018/credentials#validUntil> \"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n");
+    let mut r = window("ORDER BY ?x LIMIT 1", 1);
+    r.checks.validity_time = Some(at);
+    r.checks.earliest_created = Some(at - 1);
+    let template = local(r.shape().unwrap());
+    let plan = r.admit(r.verification_key).unwrap();
+    let selected = |text: &str, created, expires| {
+        let doc = columns::issue_for(
+            columns::NUMERIC_SCHEMA,
+            text,
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [1; 32],
+            columns::ProofTimes {
+                created: Some(created),
+                expires: Some(expires),
+            },
+        )
+        .unwrap();
+        let wallet = Imported::import(&doc).unwrap();
+        let p = Relation::select(&r, &plan, &[&wallet], &Inputs::default()).unwrap();
+        compare(&r, &reference(&[&doc]), &p);
+        p
+    };
+    let good = selected(&until, at - 1, at + 1);
+    assert!(valid(&template, good.clone()));
+    let late = base.replace("00:00:00Z", "00:00:00.001Z");
+    let ended = until.replace(
+        "#validUntil> \"2026-01-01T00:00:00Z",
+        "#validUntil> \"2025-12-31T23:59:59.999Z",
+    );
+    for invalid in [
+        selected(&late, at - 1, at + 1),
+        selected(&ended, at - 1, at + 1),
+        selected(&base, at - 1, at),
+        selected(&base, at - 2, at + 1),
+    ] {
+        assert!(!valid(&template, invalid));
+    }
+    let mut other = good.clone();
+    other.slots[0].index = 1;
+    assert!(!valid(&template, other));
+    let mut changed = good;
+    changed.slots[0].times[2] = changed.slots[0].times[0];
+    assert!(!valid(&template, changed));
 }

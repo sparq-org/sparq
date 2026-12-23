@@ -97,15 +97,23 @@ impl TrustList {
     }
 }
 
+// Every issuer is a required object in the signed table. Setup planning
+// also uses the issuer list to determine the holder binding scope.
+fn check_issuer_width(keys: &[Issuer]) -> Result<()> {
+    if keys.iter().any(|k| k.iri.len() > columns::WIDE_IRI_BYTES) {
+        return Err(Error::Issuer);
+    }
+    Ok(())
+}
+
 fn validate_keys(keys: &[Issuer]) -> Result<()> {
     if !(1..=MAX_KEYS).contains(&keys.len()) {
         return Err(Error::Issuer);
     }
+    check_issuer_width(keys)?;
     for (i, k) in keys.iter().enumerate() {
         if columns::capacity(k.schema).is_none()
             || k.schema != keys[0].schema
-            // The issuer IRI is also a required object in the signed table.
-            || k.iri.len() > columns::WIDE_IRI_BYTES
             || (k.schema != columns::SCHEMA && matches!(k.key, IssuerKey::Linkable(_)))
             || !match &k.key {
                 IssuerKey::Hidden(pk) => pk.is_prime_order(),
@@ -678,6 +686,7 @@ impl Request {
     // Generation checks the actual finalized constraint system before key
     // generation. It does not need a second blank synthesis for a preview.
     pub(crate) fn shape_for_generation(&self) -> Result<Shape> {
+        check_issuer_width(&self.issuers)?;
         self.compile_plan(&mut ResourceReport::default())
             .map(|(_, shape)| shape)
     }
