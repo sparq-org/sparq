@@ -1553,7 +1553,7 @@ pub(super) fn try_project_tree(
     filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
 ) -> Option<Bindings> {
-    let out = try_project_scans(graph, prepared, tree, filters);
+    let out = try_project_scans(graph, prepared, tree, filters, false);
     if out.is_some() || projection.is_some() {
         return out;
     }
@@ -2959,6 +2959,7 @@ pub(super) fn try_project_scans(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     filters: &[Option<(usize, ScanCmp)>],
+    planned_merge: bool,
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::{Join, Leaf};
     use sparq_core::store::Perm;
@@ -3020,12 +3021,12 @@ pub(super) fn try_project_scans(
     let (Leaf(i), Leaf(j)) = (l, r) else {
         return None;
     };
-    // Before materialising a large key list, try the payload scan first.
-    // Its PSO index may be absent. A single variable with the other two
-    // positions fixed gives at most one triple per key, so reversing the
-    // scans preserves both column order and the order within every run.
+    // Check PSO first for a large key list or when the indexed plan would
+    // read both ranges anyway. With two fixed positions the key list has at
+    // most one triple per key, so reversing preserves column and tie order.
     #[cfg(feature = "parallel")]
-    let (i, j) = if prepared[*i].est >= PAR_THRESHOLD
+    let planned_merge = planned_merge || prepared[*i].est >= PAR_THRESHOLD;
+    let (i, j) = if planned_merge
         && prepared[*i].pos_vars.iter().flatten().count() == 1
         && needs_pso(&prepared[*j])
     {
