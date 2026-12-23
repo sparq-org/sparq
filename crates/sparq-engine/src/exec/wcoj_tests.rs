@@ -725,11 +725,23 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     // sibling keys and include a key at the far end of the probe.
     let mut ttl = String::from(
         "@prefix : <urn:> . :x :pick :s0, :s9, :missing . :y :pick :s0 .
-         :s0 :other :value ; :edge :missing . :x :absent :missing .",
+         :s0 :other :value ; :edge :missing . :x :absent :missing .
+         :x :full :wide ; :over :wide, :s0 .",
     );
     for i in 0..PAR_THRESHOLD {
         let group = i * 10 / PAR_THRESHOLD;
         let rare = if i == 0 { "k" } else { "unused" };
+        // One fewer link than :all makes :via the build side. Give
+        // :wide exactly one batch and scatter :s0 links across the scan.
+        if i != 0 {
+            let owner = match i {
+                1..=1024 => "wide",
+                _ if i % 100 == 0 => "s0",
+                _ if i % 2000 == 1 => "s9",
+                _ => "rest",
+            };
+            ttl.push_str(&format!(" :{owner} :via :k{i} ."));
+        }
         if i < 512 {
             ttl.push_str(&format!(" :missing :many :k{i} ."));
         }
@@ -740,17 +752,24 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     let graph = Graph::load_str(&ttl, "turtle").unwrap();
     let chain = Join(Box::new(Leaf(1)), Box::new(Leaf(2)));
     let tree = Join(Box::new(Leaf(0)), Box::new(chain));
-    for (left, predicate, project, prune) in [
-        ("?x :pick ?s", "all", false, true),
-        ("?x :absent ?s", "all", false, true),
+    for (left, edge, predicate, project, prune) in [
+        ("?x :pick ?s", "edge", "all", false, true),
+        ("?x :absent ?s", "edge", "all", false, true),
         // The chain is shorter than the sibling, so it must build first.
-        ("?x :pick ?s", "rare", false, false),
-        ("?x :pick ?s", "all", true, false),
-        ("?s :other ?v", "all", false, false),
-        ("?s :many ?x", "all", false, false),
+        ("?x :pick ?s", "edge", "rare", false, false),
+        ("?x :pick ?s", "edge", "all", true, false),
+        ("?s :other ?v", "edge", "all", false, false),
+        ("?s :many ?x", "edge", "all", false, false),
+        ("?x :pick ?s", "via", "all", false, true),
+        ("?x :absent ?s", "via", "all", false, true),
+        ("?x :full ?s", "via", "all", false, true),
+        ("?x :over ?s", "via", "all", false, false),
+        ("?x :pick ?s", "via", "rare", false, false),
+        ("?x :pick ?s", "via", "all", true, false),
+        ("?s :other ?v", "via", "all", false, false),
     ] {
         let patterns = bgp(&format!(
-            "PREFIX : <urn:> SELECT * WHERE {{ {left} . ?s :edge ?k . ?k :{predicate} ?v }}"
+            "PREFIX : <urn:> SELECT * WHERE {{ {left} . ?s :{edge} ?k . ?k :{predicate} ?v }}"
         ));
         let prepared = prepare_bgp(&graph, &patterns).unwrap();
         let leaf = |i| eval_join_tree(&graph, &prepared, &Leaf(i), &[], None);
@@ -765,13 +784,14 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
         let actual = eval_join_tree(&graph, &prepared, &tree, &[], projection);
         assert_eq!(actual.vars, expected.vars);
         assert_eq!(actual.sorted_by, expected.sorted_by);
-        assert!(actual.rows == expected.rows, "{left} {predicate}");
+        assert!(actual.rows == expected.rows, "{left} {edge} {predicate}");
         let probes = CHAIN_PROBES.take();
         if BUILT.contains(&Perm::Pso) {
+            let scan = prepared[1].est.max(prepared[2].est);
             if prune {
-                assert!((1..prepared[1].est).contains(&probes), "{left}");
+                assert!((1..scan).contains(&probes), "{left} {edge} {predicate}");
             } else {
-                assert_eq!(probes, prepared[1].est, "{left} {predicate}");
+                assert_eq!(probes, scan, "{left} {edge} {predicate}");
             }
         } else {
             assert_eq!(probes, 0);

@@ -1731,21 +1731,41 @@ fn project_unique_chain(
             }
         }
     };
-    // Only restrict the probe's subject when it is the sole shared
-    // variable with the parent and is bound on both sides.
+    // Only restrict the chain's starting subject when it is the sole
+    // shared variable with the parent and is bound on both sides.
     let mut data = scan.rows.as_ref();
     let driver = sibling.and_then(|left| {
-        if probe_subject
-            || data[0][1] == NO_ID
+        let (subject, other) = if probe_subject { (bs, po) } else { (ps, bs) };
+        if data[0][1] == NO_ID
             || !(1..=PROBE_BATCH).contains(&left.rows.len())
-            || left.col(bs).is_some()
+            || left.col(other).is_some()
             || left.col(bo).is_some()
         {
             return None;
         }
-        let k = left.col(ps)?;
+        let k = left.col(subject)?;
         (!any_unbound(&left.rows, &[k])).then_some((left, k))
     });
+    let probe_keys = |left: &Bindings, k: usize| {
+        let mut keys = Vec::with_capacity(left.rows.len());
+        for row in &left.rows {
+            if probe_subject {
+                // The sibling binds the build subject. Follow its edges
+                // to the probe subjects, limiting expansion to one batch.
+                let pat = [Some(row[k]), build.id_pat[1], None];
+                let links = store.scan_perm(&pat, Perm::Pso)?;
+                if links.rows.len() > BATCH - keys.len() {
+                    return None;
+                }
+                keys.extend(links.rows.iter().map(|r| Row::from_slice(&[r[2]])));
+            } else {
+                keys.push(Row::from_slice(&[row[k]]));
+            }
+        }
+        keys.sort_unstable_by_key(|r| r[0]);
+        keys.dedup();
+        Some(keys)
+    };
     let mut runs = None;
     if let Some((left, k)) = driver {
         // Keep an unconditional prefix. Once the right side is at least
@@ -1758,10 +1778,7 @@ fn project_unique_chain(
         project(prefix, &mut rows);
         data = tail;
         if rows.len() >= left.rows.len() {
-            let mut keys: Vec<_> = left.rows.iter().map(|r| Row::from_slice(&[r[k]])).collect();
-            keys.sort_unstable_by_key(|r| r[0]);
-            keys.dedup();
-            runs = Some(bind_runs(&keys, data, 1));
+            runs = probe_keys(left, k).map(|keys| bind_runs(&keys, data, 1));
         }
     }
     // bind_runs gives cumulative match counts and exclusive source ends.
