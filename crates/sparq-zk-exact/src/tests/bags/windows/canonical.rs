@@ -2322,6 +2322,51 @@ fn guaranteed_filter_arms_keep_required_lookup_priority() {
 }
 
 #[test]
+fn ordered_filters_keep_boolean_requirements_in_scope() {
+    let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
+    let binding = "?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?b)";
+    for (cut, subject) in [("LIMIT 1", "urn:a"), ("OFFSET 1", "urn:b")] {
+        let query = |input: &str, guard: &str| {
+            numeric_request(
+                &format!(
+                    "SELECT ?s {{ {input} FILTER({guard} && ?x IN (3,4,5,6,7)) }}
+                     ORDER BY ?x {cut}"
+                ),
+                1,
+            )
+        };
+        let expected = [Some(Term::from(oxrdf::NamedNode::new(subject).unwrap()))];
+        for guard in ["?b=true", "!(false=?b)", "?b IN (true)", "COALESCE(?b)"] {
+            checked_ordered_rows(&query(binding, guard), &doc, &expected);
+        }
+        let projected = format!("{{ SELECT ?s ?x ?b {{ {binding} }} }}");
+        checked_ordered_rows(&query(&projected, "?b"), &doc, &expected);
+        consumers::refuse(
+            &query(binding, "?b && !?b"),
+            "private slice ORDER BY key variation not established",
+        );
+    }
+}
+
+#[test]
+fn ordered_values_try_the_last_pair_with_a_required_lookup() {
+    let doc = issue_page("q", 1, &[("a", "11", "integer"), ("a", "12", "integer")]);
+    for (cut, value) in [("LIMIT 1", 11), ("OFFSET 1", 12)] {
+        let r = numeric_request(
+            &format!(
+                "SELECT ?x {{ VALUES ?x {{ 1 2 3 4 5 6 7 8 9 10 11 12 }}
+                 BIND(EXISTS {{ <urn:a> :q ?x }} AS ?b)
+                 FILTER(?b && ?x>=11 && (EXISTS {{ <urn:a> :category ?x }} || ?x>0)) }}
+                 ORDER BY ?x {cut}"
+            ),
+            1,
+        );
+        assert_eq!(r.explain().first_failure, None);
+        checked_ordered_rows(&r, &doc, &[Some(Term::from(oxrdf::Literal::from(value)))]);
+    }
+}
+
+#[test]
 fn ordered_examples_follow_only_live_binding_consumers() {
     let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
     let fractional = issue(2, &[("a", "5.5", "decimal"), ("b", "6", "integer")]);
@@ -2360,6 +2405,19 @@ fn ordered_examples_follow_only_live_binding_consumers() {
             "IF(BOUND(?s),?x,IF(?x=100,101,3))",
         );
         checked_ordered_rows(&r, &rounded, &subject(first));
+        let r = query(
+            "?s :p ?x FILTER(ROUND(?x)>99)",
+            "IF(BOUND(?s),?x,IF(?x=3,100,101))",
+        );
+        checked_ordered_rows(&r, &rounded, &subject(first));
+        for input in [
+            "?s :p ?x BIND(EXISTS { <urn:z> :p 100 } AS ?b)
+             BIND(EXISTS { <urn:z> :p 101 } AS ?c) FILTER(!?b && !?c && ROUND(?x)>99)",
+            "?s :p ?x FILTER(NOT EXISTS { <urn:z> :p 100 } &&
+             NOT EXISTS { <urn:z> :p 101 } && ROUND(?x)>99)",
+        ] {
+            checked_ordered_rows(&query(input, "?x"), &rounded, &subject(first));
+        }
         let bad = query("?s :p ?x BIND(RAND() AS ?k)", "IF(BOUND(?s),?x,?k)");
         assert!(bad.admit(bad.verification_key).is_err());
     }
@@ -2474,6 +2532,11 @@ fn ordered_pages_enforce_signed_times_and_issuer_selection() {
     assert!(valid(&template, good.clone()));
     // Index zero is revoked in the same accepted snapshot.
     assert!(matches!(page(0, 3), Err(Error::Credential)));
+    // Keep the signed entries and the holder proof intact. Only the
+    // membership path for the accepted snapshot changes.
+    let mut path = good.clone();
+    path.slots[0].paths[0].siblings[0] += Fr::from(1);
+    assert!(!valid(&template, path));
     let mut missing = good.clone();
     missing.slots[0].entries[0] = None;
     assert!(!valid(&template, missing));

@@ -24,7 +24,8 @@ impl Proposal {
 }
 
 #[derive(Default)]
-struct Inputs {
+struct Inputs<'a> {
+    terms: &'a [Term],
     vars: Scope,
     // An EBV required by a filter can reach a lookup through a BIND.
     // Keep conflicting requirements unprioritized.
@@ -37,7 +38,7 @@ struct Inputs {
     scans: Vec<Proposal>,
 }
 
-impl Inputs {
+impl Inputs<'_> {
     fn atom(&mut self, a: &Atom) {
         match a {
             Atom::Var(v) => {
@@ -46,6 +47,23 @@ impl Inputs {
             Atom::Param(i) => {
                 self.params.insert(*i);
             }
+        }
+    }
+
+    // Equality and a singleton IN have the same Boolean truth table.
+    // A non-Boolean constant gives no priority to either outcome.
+    fn equality(&mut self, a: &Expr, b: &Expr, bound: Option<&Node>, required: Option<bool>) {
+        for (operand, other) in [(a, b), (b, a)] {
+            let outcome = required.and_then(|expected| {
+                let Expr::Term(Atom::Param(i)) = other else {
+                    return None;
+                };
+                let Term::Literal(l) = self.terms.get(*i)? else {
+                    return None;
+                };
+                Some(crate::plan::boolean_value(l)? == expected)
+            });
+            self.outcome(operand, bound, outcome);
         }
     }
 
@@ -66,12 +84,19 @@ impl Inputs {
                     if let Op::Filter(t, _) = &n.op {
                         self.test(t, None, bound);
                     }
-                    if page != 0 && required != Some(false) {
-                        self.scans.push(Proposal {
+                    if page != 0 {
+                        let proposal = Proposal {
                             page,
                             atoms: atoms.clone(),
                             required: required == Some(true),
-                        });
+                        };
+                        if required == Some(false) {
+                            // The pattern must be absent. Its endpoints can
+                            // still occur in other triples on this page.
+                            self.deferred.extend(proposal.endpoints());
+                        } else {
+                            self.scans.push(proposal);
+                        }
                     }
                 }
             }
@@ -81,6 +106,7 @@ impl Inputs {
                 self.test(a, needed, bound);
                 self.test(b, needed, bound);
             }
+            Test::Compare(Comparison::Eq, a, b) => self.equality(a, b, bound, required),
             Test::Compare(_, a, b) => {
                 self.expr(a, bound);
                 self.expr(b, bound);
@@ -89,6 +115,7 @@ impl Inputs {
             Test::Bound(v) => {
                 self.vars.insert(*v);
             }
+            Test::In(a, xs) if xs.len() == 1 => self.equality(a, &xs[0], bound, required),
             Test::In(a, xs) => {
                 self.expr(a, bound);
                 for x in xs {
@@ -172,6 +199,7 @@ impl Inputs {
                     self.expr(b, bound);
                 }
             }
+            Expr::Coalesce(xs) if xs.len() == 1 => self.outcome(&xs[0], bound, required),
             Expr::Coalesce(xs) | Expr::Call(_, xs) => {
                 for x in xs {
                     self.expr(x, bound);
@@ -199,18 +227,10 @@ fn cell(term: &Term) -> Option<Cell> {
     Some(Cell { id, kind, value })
 }
 
+// Deduplicate by RDF term before charging a place. The comparison
+// value would collapse distinct lexical peers.
 fn add_examples(cells: &mut Vec<Example>, candidates: impl Iterator<Item = Example>) {
-    extend_examples(cells, candidates, 4);
-}
-
-// Deduplicate the built-ins and the parameter slots before charging the
-// limit. The comparison value would collapse distinct lexical peers.
-fn extend_examples(
-    cells: &mut Vec<Example>,
-    candidates: impl Iterator<Item = Example>,
-    count: usize,
-) {
-    let limit = cells.len() + count;
+    let limit = cells.len() + 4;
     for candidate in candidates {
         if cells.iter().any(|x| x.term == candidate.term) {
             continue;
@@ -295,19 +315,28 @@ struct Key<'a> {
     expr: &'a Expr,
     key_steps: Vec<&'a Node>,
     filters: Vec<&'a Node>,
-    masks: Inputs,
+    masks: Inputs<'a>,
     signed: bool,
     direct: bool,
     source: &'a Node,
-    inputs: Inputs,
+    inputs: Inputs<'a>,
     pins: &'a BTreeMap<Var, pins::Pin>,
 }
 
 impl<'a> Key<'a> {
-    fn new(expr: &'a Expr, trace: &'a pins::Trace<'a>, signed: bool, input: &Node) -> Option<Self> {
+    fn new(
+        expr: &'a Expr,
+        trace: &'a pins::Trace<'a>,
+        signed: bool,
+        input: &Node,
+        terms: &'a [Term],
+    ) -> Option<Self> {
         let mut inputs = Inputs::default();
         inputs.expr(expr, Some(input));
-        let mut masks = Inputs::default();
+        let mut masks = Inputs {
+            terms,
+            ..Inputs::default()
+        };
         let mut key_steps = Vec::new();
         let mut filters = Vec::new();
         let mut direct = matches!(expr, Expr::Term(Atom::Var(_)));
@@ -544,6 +573,12 @@ impl<'a> Key<'a> {
                         continue;
                     }
                     for attempt in usize::from(!mixed)..4 {
+                        // Required scans come first. With exactly one in
+                        // a mixed set, the first individual trial would
+                        // repeat the required-only pair on identical pages.
+                        if mixed && attempt == 2 && !scans[1].required {
+                            continue;
+                        }
                         if !trials.charge(2) {
                             return Err(AssignmentMissing);
                         }
@@ -695,13 +730,10 @@ impl<'a> Key<'a> {
                         .into_iter()
                         .filter_map(|l| object(&l.into()))
                         .collect::<Vec<_>>();
-                    let base = objects.len();
                     add_examples(&mut objects, quantities(live, object));
-                    // A single live bound and its neighbors can use all four
-                    // slots. Keep room for a deferred pair without displacing
-                    // a live candidate. All trials draw from the same row cap.
-                    let remaining = 4 - (objects.len() - base);
-                    extend_examples(&mut objects, quantities(deferred, object), remaining.max(2));
+                    // Neighbors of a live bound can fill the first group.
+                    // Give fallback terms an independent allowance.
+                    add_examples(&mut objects, quantities(deferred, object));
                     objects
                 };
                 if fixed(o).is_none()
@@ -861,7 +893,7 @@ impl Node {
             let signed = input
                 .subject_page(expr)
                 .is_some_and(|p| ordered_subject(p, profile));
-            if let Some(key) = Key::new(expr, &trace, signed, input) {
+            if let Some(key) = Key::new(expr, &trace, signed, input, params) {
                 checks.push(key);
             }
         }

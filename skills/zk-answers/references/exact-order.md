@@ -103,16 +103,20 @@ that `?s` is bound, a required Boolean result passes through the
 selected arm of `IF(BOUND(?s), …, …)` or its negation. With a nullable
 guard neither arm is mandatory. Both arms undergo expression validation.
 A filter that requires a variable to evaluate to true or false carries
-that requirement through BIND and direct copies in scope.
-A binding used by both arms stays live.
+that requirement through BIND and direct copies in scope. This also
+works through single-argument COALESCE, equality with a Boolean literal
+on either side and IN with a single Boolean literal. Conflicting
+requirements give neither outcome priority. A binding used by both
+arms stays live.
 
 The planner skips known exclusions before counting examples. It tries
 live quantities and the two closest fixed-point values on either side
-of each bound before quantities used only in a skipped arm. Deferred
-quantities can use the remaining allowance or two places, whichever
-is larger. For example, the neighbors of `99` can use every remaining
-place without satisfying `ROUND(?x)>99`. A skipped arm mentioning
-`100` and `101` can still supply a pair. The shared row limit applies
+of each bound before fallback quantities. The live group and the
+fallback group each have four places, counting their neighbors.
+Fallbacks include constants from a skipped IF arm and endpoints
+of excluded patterns. For example, the neighbors of `99` can use
+every remaining live place without satisfying `ROUND(?x)>99`.
+A skipped arm mentioning `3`, `100` and `101` can still supply a pair. The shared row limit applies
 to all attempts. Quantity-only pages use the quantity budget. Name objects
 use the plain string part of the second budget.
 Direct subjects and their copies on `NUMERIC4` pages with signed subject
@@ -169,7 +173,8 @@ fixed predicate in the default graph, optionally guarded by BOUND.
 GRAPH, directory lookups and other active forms outside this fragment
 can prevent admission. Start with empty pages outside the source.
 The planner keeps lookup parameters available to evaluate the original filter.
-A required negative condition does not seed the pattern it excludes.
+A required negative condition leaves the excluded pattern unseeded.
+Its constant subject and object can still supply values for other rows.
 For example, the planner can propose both category 1 and q 2 while
 leaving category 3 absent. It still tests all three conditions on both rows.
 When an alternative could add an excluded triple, the planner tries
@@ -185,6 +190,8 @@ at most eight triples per credential can share a subject across all
 predicates. Two credentials can therefore supply nine different facts
 for the same IRI in the merged default graph. For one pattern, also
 try each candidate alone. For several, also try the first two separately.
+When exactly one of several patterns is required, its individual trial
+already ran as the required set and counts only once.
 
 `Plan::explain()` uses the schema and public bounds. For an actual
 request, `Request::explain()` checks the credential policy too.
