@@ -232,9 +232,10 @@ class GuestDeterminismTests(unittest.TestCase):
             self.assertFalse(self.alive(int(pid_file.read_text())))
 
     def test_driver_fails_when_a_write_to_the_executor_fails_after_the_debugger_exits(self):
-        # The executor half-closes and exits 0, but a child in its own session keeps the socket
-        # open without reading, so the SDK's write stalls until after gdb exits. Holding it for
-        # 2 s makes the write fail during teardown; 8 s outlasts the driver's 5 s join.
+        # The executor half-closes and exits 0, but a child that has left gdb's session keeps the
+        # socket open without reading, so the SDK's write stalls until after gdb exits. The hold
+        # starts once the executor has exited: 2 s makes the write fail during teardown, and 8 s
+        # outlasts the driver's 5 s join.
         for hold, message in ((2, "relay from the SDK failed writing"),
                               (8, "relay from the SDK did not finish")):
             with self.subTest(hold=hold), tempfile.TemporaryDirectory() as tmp:
@@ -242,11 +243,16 @@ class GuestDeterminismTests(unittest.TestCase):
                     "import os, socket, sys, time\n"
                     "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
                     "peer.shutdown(socket.SHUT_WR)\n"
-                    "time.sleep(0.5)\n"
+                    "ready, detached = os.pipe()\n"
+                    "parent = os.getpid()\n"
                     "if os.fork() == 0:\n"
                     "    os.setsid()\n"
+                    "    os.write(detached, b'x')\n"
+                    "    while os.getppid() == parent:\n"
+                    "        time.sleep(0.01)\n"
                     f"    time.sleep({hold})\n"
                     "    os._exit(0)\n"
+                    "os.read(ready, 1)\n"
                     "raise SystemExit(0)\n"))
 
                 def talk(connection):
@@ -263,6 +269,40 @@ class GuestDeterminismTests(unittest.TestCase):
                 code, stderr = self.run_driver(driver, env, talk)
                 self.assertNotEqual(code, 0)
                 self.assertIn(message, stderr)
+
+    def test_driver_fails_when_the_sdk_read_resets_at_teardown(self):
+        # The executor exits cleanly. Teardown then wakes the SDK reader with shutdown(SHUT_RD).
+        # The injected fault turns that wakeup into a reset, which must fail the run; without
+        # the fault the same session passes.
+        inject = ("import socket\n"
+                  "shut = set()\n"
+                  "shutdown, recv = socket.socket.shutdown, socket.socket.recv\n"
+                  "def shutting(self, how):\n"
+                  "    if how == socket.SHUT_RD:\n"
+                  "        shut.add(self.fileno())\n"
+                  "    return shutdown(self, how)\n"
+                  "def receiving(self, *args):\n"
+                  "    data = recv(self, *args)\n"
+                  "    if not data and self.fileno() in shut:\n"
+                  "        raise ConnectionResetError(104, 'Connection reset by peer')\n"
+                  "    return data\n"
+                  "socket.socket.shutdown, socket.socket.recv = shutting, receiving\n")
+        for fault in (None, inject):
+            with self.subTest(fault=fault is not None), tempfile.TemporaryDirectory() as tmp:
+                driver, env = self.driver_fixture(Path(tmp), self.RUN_ARGS, (
+                    "import socket, sys\n"
+                    "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
+                    "peer.close()\n"))
+
+                def talk(connection):
+                    self.assertEqual(connection.recv(1), b"")
+
+                code, stderr = self.run_driver(driver, env, talk, inject=fault)
+                if fault is None:
+                    self.assertEqual((code, stderr), (0, ""))
+                else:
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("relay from the SDK failed reading", stderr)
 
     # The executor stays in gdb's group here, so the group kill alone must stop it.
     SLEEPING_EXECUTOR = ("import os, socket, sys, time\n"

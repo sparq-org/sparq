@@ -280,7 +280,6 @@ listener.listen(1)
 lock = threading.Lock()
 errors = []
 accepted = threading.Event()
-tearing_down = threading.Event()
 debugger_done = threading.Event()
 debugger = None
 downstream = None
@@ -431,7 +430,6 @@ finally:
         relaying.join(30)
         if relaying.is_alive():
             errors.append("relay did not finish after the debugger exited")
-    tearing_down.set()
     try:
         upstream.shutdown(socket.SHUT_RD)
     except OSError:
