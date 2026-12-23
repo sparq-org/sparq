@@ -354,16 +354,14 @@ mod tests {
     #[test]
     fn issuer_matches_distinguish_nonmatches_from_unknown_identities() {
         let program = Program::compile(
-            &format!("SELECT ?d ?v {{ ?d <{ISSUER}> ?v }}"),
+            &format!("ASK {{ ?d <{ISSUER}> ?v }}"),
             1,
-            64,
+            1,
             SCHEMA,
             &mut Default::default(),
         )
         .unwrap();
-        let Op::Project(scan) = &program.root.op else {
-            panic!("expected projection");
-        };
+        let scan = &program.root;
         let (page, atoms) = lookup(scan).unwrap();
         assert_eq!(page, 0);
         let [_, Atom::Param(p), Atom::Var(v)] = atoms else {
