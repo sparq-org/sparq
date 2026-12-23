@@ -1139,11 +1139,12 @@ fn eval_plain_tree(
             // range in full. Compressed scans decode the ranges up front,
             // so keep selective probes there.
             #[cfg(not(target_arch = "wasm32"))]
-            if budget::active()
-                && (!rhs.prefer_bind_at_cost(p.est, probe_cost) || !graph.store().is_compressed())
-            {
-                if let Some(out) = try_project_scans(graph, prepared, tree, &[]) {
-                    return Ok(out);
+            if budget::active() {
+                let merge = !rhs.prefer_bind_at_cost(p.est, probe_cost);
+                if merge || !graph.store().is_compressed() {
+                    if let Some(out) = try_project_scans(graph, prepared, tree, &[], merge) {
+                        return Ok(out);
+                    }
                 }
             }
             let sort = p
@@ -1216,8 +1217,20 @@ pub(super) fn eval_join_tree(
     pat_filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
 ) -> Bindings {
+    eval_subtree(graph, prepared, tree, pat_filters, projection, None)
+}
+
+#[cfg(feature = "dp-planner")]
+fn eval_subtree(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    projection: Option<&[Variable]>,
+    _sibling: Option<(&Bindings, bool)>,
+) -> Bindings {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(out) = try_project_tree(graph, prepared, tree, pat_filters, projection) {
+    if let Some(out) = try_project_tree(graph, prepared, tree, pat_filters, projection, _sibling) {
         #[cfg(test)]
         if matches!(tree, crate::dp::JoinTree::Join(..)) {
             bind_join_run_grouping::observe_dp_join(false);
@@ -1243,7 +1256,9 @@ pub(super) fn eval_join_tree(
             #[cfg(test)]
             bind_join_run_grouping::observe_dp_join(false);
             let left = eval_join_tree(graph, prepared, l, pat_filters, None);
-            let right = eval_join_tree(graph, prepared, r, pat_filters, None);
+            // Only the immediate parent can restrict the right subtree.
+            let sibling = Some((&left, projection.is_some()));
+            let right = eval_subtree(graph, prepared, r, pat_filters, None, sibling);
             let result = match projection {
                 Some(vars) => join_projected(left, right, vars),
                 None => join_bindings(left, right),

@@ -9,9 +9,9 @@
 The **[RDF](https://www.w3.org/TR/rdf12-concepts/) triplestore** at the heart of
 [sparq](../../README.md) — the storage substrate every other sparq crate builds on.
 
-Load [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/) (named graphs and triple terms
-included) from the text formats, in memory or out-of-core for datasets larger than RAM, and
-scan triple patterns. How the store is laid out and why is in the design docs linked below.
+Load [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/) with named graphs and triple terms.
+Even after reopening a store, `Graph::has_raw_memory_indexes()` checks whether the
+default graph's raw indexes and dictionary are held entirely in memory.
 
 ## 🚀 Quickstart
 

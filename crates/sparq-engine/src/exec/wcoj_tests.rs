@@ -707,7 +707,96 @@ fn merged_scans_match_materialised_leaves_in_order() {
 std::thread_local! {
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::{Perm, BUILT};
+
+    // A long subject run crosses the prefix boundary. Keep duplicate
+    // sibling keys and include a key at the far end of the probe.
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :x :pick :s0, :s9, :missing . :y :pick :s0 .
+         :s0 :other :value ; :edge :missing . :x :absent :missing .
+         :x :full :wide ; :over :wide, :s0 .",
+    );
+    for i in 0..PAR_THRESHOLD {
+        let group = i * 10 / PAR_THRESHOLD;
+        let rare = if i == 0 { "k" } else { "unused" };
+        // One fewer link than :all makes :via the build side. Give
+        // :wide exactly one batch and scatter :s0 links across the scan.
+        if i != 0 {
+            let owner = match i {
+                1..=1024 => "wide",
+                _ if i % 100 == 0 => "s0",
+                _ if i % 2000 == 1 => "s9",
+                _ => "rest",
+            };
+            ttl.push_str(&format!(" :{owner} :via :k{i} ."));
+        }
+        if i < 512 {
+            ttl.push_str(&format!(" :missing :many :k{i} ."));
+        }
+        ttl.push_str(&format!(
+            "\n:s{group} :edge :k{i} . :k{i} :all :value . :{rare}{i} :rare :value ."
+        ));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let chain = Join(Box::new(Leaf(1)), Box::new(Leaf(2)));
+    let tree = Join(Box::new(Leaf(0)), Box::new(chain));
+    for (left, edge, predicate, project, prune) in [
+        ("?x :pick ?s", "edge", "all", false, true),
+        ("?x :absent ?s", "edge", "all", false, true),
+        // The chain is shorter than the sibling, so it must build first.
+        ("?x :pick ?s", "edge", "rare", false, false),
+        ("?x :pick ?s", "edge", "all", true, false),
+        ("?s :other ?v", "edge", "all", false, false),
+        ("?s :many ?x", "edge", "all", false, false),
+        ("?x :pick ?s", "via", "all", false, true),
+        ("?x :absent ?s", "via", "all", false, true),
+        ("?x :full ?s", "via", "all", false, true),
+        ("?x :over ?s", "via", "all", false, false),
+        ("?x :pick ?s", "via", "rare", false, false),
+        ("?x :pick ?s", "via", "all", true, false),
+        ("?s :other ?v", "via", "all", false, false),
+    ] {
+        let patterns = bgp(&format!(
+            "PREFIX : <urn:> SELECT * WHERE {{ {left} . ?s :{edge} ?k . ?k :{predicate} ?v }}"
+        ));
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let leaf = |i| eval_join_tree(&graph, &prepared, &Leaf(i), &[], None);
+        let right = join_bindings(leaf(1), leaf(2));
+        let projection = [Variable::new("s").unwrap()];
+        let projection = project.then_some(projection.as_slice());
+        let expected = match projection {
+            Some(vars) => join_projected(leaf(0), right, vars),
+            None => join_bindings(leaf(0), right),
+        };
+        CHAIN_PROBES.take();
+        let actual = eval_join_tree(&graph, &prepared, &tree, &[], projection);
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(actual.sorted_by, expected.sorted_by);
+        assert!(actual.rows == expected.rows, "{left} {edge} {predicate}");
+        let probes = CHAIN_PROBES.take();
+        if BUILT.contains(&Perm::Pso) {
+            let scan = prepared[1].est.max(prepared[2].est);
+            if prune {
+                assert!((1..scan).contains(&probes), "{left} {edge} {predicate}");
+            } else {
+                assert_eq!(probes, scan, "{left} {edge} {predicate}");
+            }
+        } else {
+            assert_eq!(probes, 0);
+        }
+    }
 }
 
 #[cfg(all(

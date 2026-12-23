@@ -2498,6 +2498,34 @@ fn check_ordered_pair(g: &Graph, body: &str, rows: usize, direct: bool, probes: 
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 #[test]
+fn dp_merges_key_first_scans_only_when_both_ranges_are_needed() {
+    let mut ttl =
+        String::from("@prefix : <urn:> . :s0 :rare 1 . :root :want :extra, :more, 1, 2 .\n");
+    for i in 0..128 {
+        ttl.push_str(&format!(":s{i} :value :more, :extra .\n"));
+        if i % 2 == 0 {
+            ttl.push_str(&format!(":s{i} :key 1 . :other{i} :key 2 .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let pso = BUILT.contains(&Perm::Pso);
+    // The indexed subtree joins a key list to an ordered payload. Cover
+    // fanout, disjoint keys, equal range lengths and a lone point probe.
+    for g in [g.fork(), g.into_compressed()] {
+        for (pair, rows, direct, probes) in [
+            ("?s :key 1 . ?s :value ?v", 128, pso, 0),
+            ("?s :key 2 . ?s :value ?v", 0, pso, 0),
+            ("?s :value :extra . ?s :key ?v", 64, pso, 0),
+            ("?s :rare 1 . ?s :value ?v", 2, false, 1),
+        ] {
+            let body = format!(":root :want ?v . {pair}");
+            check_ordered_pair(&g, &body, rows, direct, probes);
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
 fn dp_interruptible_chain_intersects_sparse_ordered_keys_before_probing() {
     let mut ttl = String::from(
         "@prefix : <urn:> . :a :region :north . :b :region :north . :c :region :north .
