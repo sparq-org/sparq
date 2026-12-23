@@ -500,6 +500,17 @@ class ExactEvaluatorSelection(unittest.TestCase):
         missing = sorted(path for path in required if not path.startswith(selector.PR_PREFIXES))
         self.assertEqual(missing, [], "evaluator dependencies missing from PR_PREFIXES")
 
+    def test_detached_proof_tests_cover_native_zkrdf_changes(self):
+        # Only the detached workspace exercises the full answer envelope budget.
+        answers = ROOT / "proof-methods/answers"
+        native = (answers / _manifest(answers)["dependencies"]["sparq-zkrdf"]["path"]).resolve()
+        workflow = ROOT / ".github/workflows/proof-methods.yml"
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                paths = trigger_paths(workflow, event)
+                self.assertIn(f"{native.relative_to(ROOT).as_posix()}/**", paths)
+                self.assertIn("proof-methods/**", paths)
+
     def test_every_execution_input_is_relevant(self):
         for path in EXACT_INPUTS:
             self.assertTrue(selector.relevant_path(path), path)

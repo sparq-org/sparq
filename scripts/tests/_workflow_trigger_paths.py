@@ -17,8 +17,8 @@ def trigger_paths(workflow: Path, event: str) -> list[str]:
             break
         if line == "    paths:":
             in_paths = True
-        elif in_paths and (m := re.fullmatch(r"      - '([^']+)'", line)):
-            globs.append(m.group(1))
+        elif in_paths and (m := re.fullmatch(r"""      - (?:'([^']+)'|"([^"\\]+)")""", line)):
+            globs.append(m[1] or m[2])
         elif in_paths and not line.lstrip().startswith("#"):
             in_paths = False
     return globs
