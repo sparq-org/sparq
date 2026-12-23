@@ -159,6 +159,17 @@ fn prune_nested_matches(
     {
         return None;
     }
+    // Keep ordered witnesses on the ordinary merge's linear scan.
+    // Stop checking as soon as we have seen both directions.
+    let (mut rises, mut falls) = (false, false);
+    if !middle.rows.windows(2).any(|pair| {
+        let (a, b) = (pair[0][mw], pair[1][mw]);
+        rises |= a < b;
+        falls |= a > b;
+        rises && falls
+    }) {
+        return None;
+    }
     // The key array fits in the row reservation of the elided inner join.
     let mut keys = Vec::new();
     keys.try_reserve_exact(tail.rows.len()).ok()?;
@@ -668,6 +679,27 @@ mod unmatched_tests {
         let matches = nested("VALUES (?w ?flag) { (7 1) (7 2) }");
         // Four inner matches, then eight outer candidates before filtering.
         check(&matches, "!BOUND(?w)", false, 12);
+        // Ordered witnesses must still combine the inner matches in the
+        // linear merge. Only the five outer candidates may be skipped.
+        for (n, repeats) in [(5_usize, 2), (1024, 1)] {
+            for descending in [false, true] {
+                let mut middle = String::new();
+                let mut tail = String::new();
+                for i in 1..=n {
+                    let pos = if descending { n + 1 - i } else { i };
+                    let w = pos.div_ceil(repeats);
+                    middle.push_str(&format!("({i} {w} 1 2 3) "));
+                    if i % 2 == 0 {
+                        tail.push_str(&format!("({i} 1) "));
+                    }
+                }
+                let ordered = format!(
+                    "VALUES (?k ?w ?a ?b ?c) {{ {middle} }}
+                     OPTIONAL {{ VALUES (?w ?flag) {{ {tail} }} }} FILTER(!BOUND(?flag))"
+                );
+                check(&ordered, "!BOUND(?w)", false, 5);
+            }
+        }
         check(&matches, "!BOUND(?w)", true, 0);
         check(
             &matches.replace("(9 1 1", "(9 UNDEF 1"),
