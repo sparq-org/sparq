@@ -2851,3 +2851,117 @@ fn a_late_issuer_choice_can_still_supply_a_pair() {
     bounded.max_presentation_bytes -= 1;
     assert!(prove_with_separate_masks(&bounded, &wallet).is_err());
 }
+
+// Independent enumeration for self-loop UNION ties. Each selected
+// projection has one conflicting pair and contributes distinct facts.
+// The image of a fact assignment is precisely its credential cover.
+fn exhaustive_mask_cost(req: &QueryRequest, wallet: &[Credential]) -> (Answer, (usize, usize)) {
+    let plan = req.plan().unwrap();
+    let docs: Vec<_> = wallet.iter().collect();
+    let bindings = plan
+        .wallet_rows(facts(&docs), Selection::Available)
+        .unwrap();
+    let s = oxrdf::Variable::new("s").unwrap();
+    let mut groups = BTreeMap::<String, Vec<Row>>::new();
+    for row in bindings {
+        groups.entry(row[&s].to_string()).or_default().push(row);
+    }
+    let groups: Vec<_> = groups.into_values().take(req.max_result_size).collect();
+    assert_eq!(groups.len(), req.max_result_size);
+    assert!(groups.iter().all(|g| g.len() == 2));
+    let mut best = None;
+    let mut answer = None;
+    for order in 0..(1 << groups.len()) {
+        let rows: Vec<_> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| g[(order >> i) & 1usize].clone())
+            .collect();
+        let result = plan.answer(&rows, None, req.max_result_size).unwrap();
+        assert_eq!(&result, answer.get_or_insert_with(|| result.clone()));
+        let origins = plan.origins(&rows);
+        let mut assignments = vec![HashMap::new()];
+        for fact in &origins {
+            let mut next = Vec::new();
+            for (id, doc) in docs.iter().enumerate() {
+                if doc.facts.contains(fact) {
+                    for assignment in &assignments {
+                        let mut candidate = assignment.clone();
+                        candidate.insert(fact, id);
+                        next.push(candidate);
+                    }
+                }
+            }
+            assignments = next;
+        }
+        for assignment in assignments {
+            let holder = Holder {
+                choice: 0,
+                policy: Selection::SeparateMasks,
+                budget: &|_| usize::MAX,
+                orders: &query::MaskBudget::default(),
+            };
+            if let Ok(candidate) =
+                prepare_candidate(req, &plan, &docs, &rows, result.clone(), assignment, holder)
+            {
+                let (views, bytes, _) = candidate.cost();
+                best = Some(best.map_or((views, bytes), |old| std::cmp::min(old, (views, bytes))));
+            }
+        }
+    }
+    (answer.unwrap(), best.unwrap())
+}
+
+#[test]
+fn seeded_small_wallets_match_exhaustive_mask_and_provider_choices() {
+    let keys = [1, 2, 3].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut state = 0x57e3_21f0_u32;
+    let mut draw = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as usize % n
+    };
+    for case in 0..8 {
+        let ties = 1 + case % 4;
+        let limit = 1 + draw(ties);
+        let mut body = vec![String::new(); 3 + draw(2)];
+        for i in 0..ties {
+            let fact = format!("<urn:c{i}> <urn:p> <urn:c{i}> .\n");
+            let joined = format!("<urn:c{i}> <urn:q> <urn:v{i}> .\n");
+            body[draw(3)].push_str(&fact);
+            body[draw(3)].push_str(&joined);
+            let duplicate = draw(body.len());
+            body[duplicate].push_str(&fact);
+        }
+        let mut wallet: Vec<_> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(i, b)| cover_document(&keys, i % 3, b))
+            .collect();
+        let mut arms = ["{ ?s :p ?y }", "{ ?z :p ?s . ?z :q ?w }"];
+        if draw(2) != 0 {
+            arms.reverse();
+        }
+        let mut req = cover_request(
+            &format!(
+                "PREFIX : <urn:> SELECT DISTINCT ?s {{ {} UNION {} }} LIMIT {limit}",
+                arms[0], arms[1]
+            ),
+            &keys,
+        );
+        req.max_result_size = limit;
+        let (answer, (views, bytes)) = exhaustive_mask_cost(&req, &wallet);
+        req.max_presentation_bytes = bytes + draw(128);
+        for _ in 0..2 {
+            let p = prove_with_separate_masks(&req, &wallet).unwrap();
+            assert_eq!(p.result, answer, "case {case}");
+            assert_eq!(p.view.len(), views, "case {case}");
+            assert_eq!(p.encode().unwrap().len(), bytes, "case {case}");
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            req.max_presentation_bytes = bytes;
+            wallet.reverse();
+        }
+    }
+}
