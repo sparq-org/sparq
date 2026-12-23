@@ -116,13 +116,14 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   different quotas. A failed search can retry with a larger quota.
   Provider assignment is bounded and scored by overlap. It can miss
   a fitting proof. When many witnesses compete, the holder can check
-  one additional combination per cover before enumeration. It prices
+  up to two additional combinations per cover. It prices
   changes in visibility and hidden responses on reused facts. It splits
   positive statement costs across groups still choosing witnesses.
   As each LIMIT slot fills, it reprices alternatives that use the same
   statements or ranges. Each shared saving counts once. The holder
   revisits choices once in reverse order to account for costs now
-  covered by later rows. Only a full view check can establish a fit.
+  covered by later rows. It keeps the forward and revised choices for
+  full view checks. A repeated choice gets no extra vote.
   Ordinary and available holders can also split a range cost across
   rows with the same RDF term, variable and FILTER scope. Sharing a
   range reveals equality. Separate masks do not assume such reuse.
@@ -195,7 +196,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   This also allows the omissions above. In lexical projection order the
   holder keeps a row if each shared position can keep the visibility it
   would have in that row alone. It can reverse projection ties for the
-  same answer. Both orders can contribute distinct bags even when
+  same answer. If masks leave a LIMIT short, the reverse order must
+  fill the original projected slice. Both orders can contribute
+  distinct bags even when
   their first bags agree. If the search stops early, a shuffle can add
   one new tied witness with weight one. Reordering a visited bag
   earns no extra vote. This can still omit provable
@@ -221,7 +224,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   `FILTER (?age >= xsd:integer("18"^^xsd:unsignedByte))`.
   `xsd:integer` accepts integer constants from the list above after
   checking the source datatype. `xsd:dateTime` accepts a whole-second
-  zoned `xsd:dateTime` or `xsd:dateTimeStamp`. Both preserve the value.
+  zoned `xsd:dateTime` or `xsd:dateTimeStamp`. A public end-of-day
+  midnight compares as the start of the next day. Signed timestamp
+  slots still require a spelling that round-trips.
   Variables, nested calls, fractional inputs and cross-family casts
   are refused. Send the original query at both ends. Use the same
   selection functions and limits as for `Profile::Matches`.

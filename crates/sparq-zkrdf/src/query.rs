@@ -273,7 +273,7 @@ impl Plan {
         };
         let mut rows = self.evaluate(facts, &Claims::new(), mode)?;
         if policy == Selection::SeparateMasks {
-            self.retain_compatible(&mut rows)?;
+            self.retain_compatible(&mut rows, true)?;
         }
         Ok(rows)
     }
@@ -291,7 +291,7 @@ impl Plan {
         } else {
             rows.reverse();
         }
-        self.retain_compatible(&mut rows).ok()?;
+        self.retain_compatible(&mut rows, false).ok()?;
         (rows.len() < count).then(|| self.witnesses(rows))
     }
 
@@ -314,15 +314,32 @@ impl Plan {
         Ok((facts, local))
     }
 
+    // Rows are already in projection order. Collapse the same keys as
+    // witnesses() before counting seats, without building a result graph.
+    fn slice_projection<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a Row>,
+        limit: usize,
+    ) -> Vec<Vec<&'a Term>> {
+        let keys = self.witness_keys();
+        let mut seen = HashSet::new();
+        rows.filter(|row| {
+            keys.is_none_or(|vars| seen.insert(vars.iter().map(|v| &row[v]).collect::<Vec<_>>()))
+        })
+        .take(limit)
+        .map(|row| self.form.projection().iter().map(|v| &row[v]).collect())
+        .collect()
+    }
+
     // A signed slot has one visibility in a view. Compare the visibility
     // needed by each match alone, before combining their join equalities.
     // Ignoring a conflicting row must not reserve any of its other slots.
-    fn retain_compatible(&self, rows: &mut Vec<Row>) -> Result<()> {
+    fn retain_compatible(&self, rows: &mut Vec<Row>, retry_short: bool) -> Result<()> {
         self.sort_rows(rows, |row| row);
         let mut masks = HashMap::new();
         let mut kept = Vec::new();
-        for row in rows.drain(..) {
-            let (facts, local) = self.row_disclosure(&row)?;
+        for (index, row) in rows.iter().enumerate() {
+            let (facts, local) = self.row_disclosure(row)?;
             let required = facts.iter().enumerate().map(|(i, fact)| {
                 // Both mandatory statements share the root subject, and their
                 // predicates and objects are always public.
@@ -343,9 +360,35 @@ impl Plan {
             for (key, mask) in required {
                 masks.entry(key.to_vec()).or_insert(mask);
             }
-            kept.push(row);
+            kept.push(index);
         }
-        *rows = kept;
+        // A short slice never reaches cover selection. Try the opposite
+        // order within ties here, but only for the original projected bag.
+        if let Some(limit) = self
+            .limit
+            .filter(|&n| retry_short && rows.len() >= n && kept.len() < rows.len())
+        {
+            if self
+                .slice_projection(kept.iter().map(|&i| &rows[i]), limit)
+                .len()
+                < limit
+            {
+                let target = self.slice_projection(rows.iter(), limit);
+                if target.len() == limit {
+                    let mut other = rows.clone();
+                    other.reverse();
+                    self.retain_compatible(&mut other, false)?;
+                    if self.slice_projection(other.iter(), limit) == target {
+                        *rows = other;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        *rows = kept
+            .into_iter()
+            .map(|i| std::mem::take(&mut rows[i]))
+            .collect();
         Ok(())
     }
 
@@ -1328,7 +1371,7 @@ impl Witnesses {
     // Price a combination across the answer. A short ground fact
     // saves hidden responses only the first time it is disclosed.
     // A range can be cheaper across many groups than in any one row.
-    pub fn marginal(&self, plan: &Plan, policy: Selection) -> Option<Vec<Row>> {
+    pub fn marginal(&self, plan: &Plan, policy: Selection) -> Option<Vec<Vec<Row>>> {
         if self.count < 2 {
             return None;
         }
@@ -1383,6 +1426,9 @@ impl Witnesses {
         if seats > 0 {
             choose_tied(&costs, &mut charges, self.tied_from, seats, &mut picks);
         }
+        // Local estimates miss visibility propagated along joins. Keep
+        // the forward choice for exact sizing even if repricing changes it.
+        let forward = picks.clone();
         // Later selections can pay a cost passed over by an earlier
         // choice. Remove that choice and its unique visibility first.
         // With no seats left every unpaid cost counts in full.
@@ -1395,16 +1441,25 @@ impl Witnesses {
             *j = (0..group.len()).min_by_key(|&k| (group[k].price(&charges, 0), k != *j))?;
             group[*j].select(&mut charges, true, None);
         }
-        picks
-            .iter()
-            .enumerate()
-            .any(|(at, &(i, j))| i != at || j != 0)
-            .then(|| {
-                picks
-                    .into_iter()
-                    .map(|(i, j)| self.groups[i][j].clone())
-                    .collect()
-            })
+        let mut proposals = Vec::new();
+        for choice in [&forward, &picks] {
+            if choice
+                .iter()
+                .enumerate()
+                .any(|(at, &(i, j))| i != at || j != 0)
+            {
+                proposals.push(
+                    choice
+                        .iter()
+                        .map(|&(i, j)| self.groups[i][j].clone())
+                        .collect(),
+                );
+            }
+            if forward == picks {
+                break;
+            }
+        }
+        (!proposals.is_empty()).then_some(proposals)
     }
 
     fn rows(&self, (seats, indices): Picks) -> Vec<Row> {

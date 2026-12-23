@@ -2267,7 +2267,12 @@ fn check_matches_at_control_size(claims: &str, control: &str, queries: &[String]
         };
         let holder = if separate { masks } else { method };
         let mut req = request(control, &keys, &[method]);
-        req.max_result_size = 6;
+        req.max_result_size = sparq_engine::query(&graph, control)
+            .unwrap()
+            .rows
+            .len()
+            .try_into()
+            .unwrap();
         let reference = prove(holder, &req, &wallet, &options()).unwrap();
         let cap = reference.encode().len();
         for query in queries {
@@ -2333,6 +2338,90 @@ fn separate_masks_keep_the_fitting_detached_frame_in_both_arm_orders() {
         ],
         true,
     );
+}
+
+#[test]
+fn forward_distinct_choice_keeps_the_fitting_detached_frame() {
+    let h = format!(
+        "<urn:{}> <urn:k> <urn:{}>",
+        "h".repeat(174),
+        "l".repeat(174)
+    );
+    let t = format!("<urn:{}>", "a".repeat(240));
+    let claims = format!(
+        "<urn:g> <urn:k> <urn:u> .\n{h} .\n{t} <urn:p> <urn:o> .\n\
+         {t} <urn:q> <urn:o> .\n<urn:j> <urn:k> <urn:v> ."
+    );
+    let keys = ":y0 :y1 :y2 :y3 :y4 :y5 :y6";
+    let x = format!("{{ VALUES ?s {{ :x }} :g :k :u . {h} }}");
+    let y = format!("{{ VALUES ?s {{ {keys} }} {t} :p :o . :j :k :v }}");
+    let head = "PREFIX : <urn:> SELECT DISTINCT ?s";
+    let control = format!("{head} {{ {x} UNION {y} }}");
+    // The shared :p subject also becomes visible at :q in the joined arm.
+    let query = format!(
+        "{head} {{ {x} UNION {{ VALUES ?s {{ :x }} ?t :p :o . ?t :q :o }} \
+         UNION {y} UNION {{ VALUES ?s {{ {keys} }} {h} }} }}"
+    );
+    check_matches_at_control_size(&claims, &control, &[query], false);
+}
+
+#[test]
+fn separate_masks_fill_the_same_slice_in_both_arm_orders() {
+    let secret = sparq_zkrdf::bbs::SecretKey::generate();
+    let claims = format!(
+        r#"{DOCUMENT}<urn:a> <urn:p> <urn:a> .
+        <urn:a> <urn:q> "1"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        <urn:a> <urn:q> "2"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
+    );
+    let graph = sparq_core::Graph::load_str(&claims, "nt").unwrap();
+    let wallet = Wallet {
+        zkrdf: vec![
+            sparq_zkrdf::Profile::TypedMatches
+                .issue(&secret, &claims)
+                .unwrap(),
+        ],
+        ..Wallet::default()
+    };
+    let keys = [IssuerKey {
+        issuer: ISSUER.into(),
+        verification_method: "urn:bank:typed".into(),
+        key: Key::BbsTypedMatches(secret.public_key()),
+    }];
+    let direct = "{ ?s :p ?y }";
+    let filtered = "{ ?z :p ?s . ?z :q ?w FILTER(?w >= xsd:integer(1) && ?w <= xsd:integer(2)) }";
+    let method = &ZkRdfTypedMatches;
+    let masks = ZkRdfTypedMatches.separate_masks();
+    let mut size = None;
+    for (one, two) in [(direct, filtered), (filtered, direct)] {
+        let query = format!(
+            "PREFIX : <urn:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>              SELECT ?s {{ {one} UNION {two} }} LIMIT 2"
+        );
+        let mut req = request(&query, &keys, &[method]);
+        let plain = sparq_engine::query(&graph, &query).unwrap();
+        assert_eq!(plain.rows.len(), 2);
+        let presentation = prove(&masks, &req, &wallet, &options()).unwrap();
+        let mut short = presentation.clone();
+        let Answer::Select { rows, .. } = &mut short.result else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 2);
+        for (row, expected) in rows.iter().zip(&plain.rows) {
+            assert_eq!(row, &[Some(expected[0].as_ref().unwrap().to_string())]);
+        }
+        rows.pop();
+        assert!(verify(method, &req, &short.encode(), &verifier(&Store::default())).is_err());
+        let wire = presentation.encode();
+        assert_eq!(*size.get_or_insert(wire.len()), wire.len());
+        assert_eq!(
+            verify(method, &req, &wire, &verifier(&Store::default())),
+            Ok(presentation)
+        );
+        req.query = query.replace("LIMIT 2", "LIMIT 3");
+        assert_eq!(
+            prove(&masks, &req, &wallet, &options()),
+            Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+        );
+    }
 }
 
 #[test]
@@ -2827,5 +2916,101 @@ fn zk_detached_bag_uses_the_remaining_envelope_budget_for_the_same_offer() {
         req.max_presentation_bytes = full;
         assert_eq!(check(&req, &wallet, 2), full);
         wallet.zkrdf.reverse();
+    }
+}
+
+#[test]
+fn typed_timestamp_matches_hide_the_operand_and_preserve_construct_terms() {
+    let secret = sparq_zkrdf::bbs::SecretKey::generate();
+    let keys = [IssuerKey {
+        issuer: ISSUER.into(),
+        verification_method: "urn:bank:typed".into(),
+        key: Key::BbsTypedMatches(secret.public_key()),
+    }];
+    let method = &ZkRdfTypedMatches;
+    let pattern = r#"{ ?s <urn:at> ?t
+        FILTER (xsd:dateTime("2024-03-01T00:00:00+01:00"^^xsd:dateTimeStamp) <= ?t &&
+                ?t < xsd:dateTime("2024-02-29T23:00:02Z"^^xsd:dateTime)) }"#;
+    let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+    let select = format!("{prefix} SELECT ?s {pattern} GROUP BY ?s");
+    let construct = format!("{prefix} CONSTRUCT {{ ?s <urn:seen> ?t }} WHERE {pattern}");
+    let mut size = None;
+    let mut previous_graph = None;
+    for (time, datatype) in [
+        ("2024-02-29T23:00:00Z", "dateTime"),
+        ("2024-03-01T00:00:00+01:00", "dateTimeStamp"),
+        ("2024-02-29T23:00:02Z", "dateTime"),
+    ] {
+        let data = format!(
+            r#"{DOCUMENT}<urn:account> <urn:at> "{time}"^^<http://www.w3.org/2001/XMLSchema#{datatype}> ."#
+        );
+        let graph = sparq_core::Graph::load_str(&data, "nt").unwrap();
+        let wallet = Wallet {
+            zkrdf: vec![
+                sparq_zkrdf::Profile::TypedMatches
+                    .issue(&secret, &data)
+                    .unwrap(),
+            ],
+            ..Wallet::default()
+        };
+        let req = request(&select, &keys, &[method]);
+        let plain = sparq_engine::query(&graph, &select).unwrap();
+        let result = prove(method, &req, &wallet, &options());
+        if time == "2024-02-29T23:00:02Z" {
+            assert!(plain.rows.is_empty());
+            assert_eq!(
+                result,
+                Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+            );
+            continue;
+        }
+        let p = result.unwrap();
+        assert_eq!(plain.rows.len(), 1);
+        assert_eq!(
+            p.result,
+            Answer::Select {
+                variables: vec!["s".into()],
+                rows: vec![vec![Some(plain.rows[0][0].as_ref().unwrap().to_string())]],
+            }
+        );
+        let wire = p.encode();
+        assert_eq!(*size.get_or_insert(wire.len()), wire.len());
+        let inner: serde_json::Value = serde_json::from_slice(&proof_bytes(&p)).unwrap();
+        let views: Vec<sparq_zkrdf::View> = serde_json::from_value(inner["view"].clone()).unwrap();
+        let event = views[0]
+            .statements
+            .iter()
+            .flatten()
+            .find(|fact| fact[1].to_string() == "<urn:at>")
+            .unwrap();
+        assert_eq!(event[0].to_string(), "<urn:account>");
+        assert!(matches!(event[2], oxrdf::Term::BlankNode(_)));
+        assert_eq!(inner["ranges"].as_array().unwrap().len(), 1);
+        let store = Store::default();
+        let v = verifier(&store);
+        let mut changed = req.clone();
+        changed.query = select.replace("2024-03-01T00:00:00+01:00", "2024-02-29T23:00:00Z");
+        assert_eq!(
+            verify(method, &changed, &wire, &v),
+            Err(Rejection::RequestDigest)
+        );
+        assert_eq!(verify(method, &req, &wire, &v), Ok(p));
+
+        // Equal instants do not make the disclosed RDF terms interchangeable.
+        let req = request(&construct, &keys, &[method]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        let expected = sparq_engine::construct_ntriples(&graph, &construct).unwrap();
+        assert!(expected.contains(time));
+        assert_eq!(p.result, Answer::Construct { nquads: expected });
+        if let Some(first) = previous_graph.replace(p.result.clone()) {
+            let mut changed = p.clone();
+            changed.result = first;
+            assert_ne!(changed.result, p.result);
+            assert_eq!(
+                verify(method, &req, &changed.encode(), &v),
+                Err(Rejection::ResultMismatch)
+            );
+        }
+        assert_eq!(verify(method, &req, &p.encode(), &v), Ok(p));
     }
 }

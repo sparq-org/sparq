@@ -257,6 +257,8 @@ ends. Check `ResultKind::AuthenticatedMatches`. The holder can also use
 `ZkRdfTypedMatches.available()` or `ZkRdfTypedMatches.separate_masks()`.
 Keep the verifier and offer fixed. This method accepts integer widening
 and whole-second zoned timestamp casts that preserve the instant.
+Typed public bounds accept end-of-day midnight. The request keeps the
+original spelling. Signed timestamp slots still require round-trip forms.
 Its credentials, key entries and proofs are separate from `ZkRdfMatches`.
 Regenerate requests and presentations when changing the offer.
 
@@ -274,7 +276,9 @@ to `prove` only. This also allows the omissions above. The holder considers
 rows in lexical projection order and skips conflicting uses of a position.
 It separates independent hidden bindings, even when equal. This may cost
 more range proofs. Required joins and credential roots remain linked.
-A short LIMIT or byte cap can cause refusal. The verifier slices the
+If masks leave the slice short, the holder tries the reverse order
+within ties for the same projected slice. A short LIMIT or byte cap
+can still cause refusal. The verifier slices the
 view in the same lexical projection order. Tied witnesses can differ.
 At a LIMIT boundary the holder may try other occurrences of the same
 tuple without replacement. Left-only OPTIONAL combinations of signed
@@ -317,10 +321,11 @@ Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
 refuses excess choices before the search. For a single issuer, ASK v3
 tries documents supporting a complete solution before truncating the
 search, retaining hash order within each class.
-For a large set of equivalent answers, the holder can try one extra
-combination. It estimates shared costs, revisits choices once in reverse
-order and checks the actual frame. Across mask orders each distinct
-witness bag gets one trial per provider assignment.
+For a large set of equivalent answers, the holder can check up to two
+extra combinations per cover. It keeps the forward choice and revisits
+choices once in reverse order to estimate shared costs. Both compete on
+actual frame size. Across mask orders each distinct witness bag gets
+one trial per provider assignment.
 The bounded search can miss a feasible assignment. It prefers the eligible
 wallet's answer, falling back to the first feasible answer in issuer IRI
 and signed document hash order. For that answer it prefers fewer views,

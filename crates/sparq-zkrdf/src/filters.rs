@@ -75,7 +75,21 @@ pub(crate) fn number(lit: &Literal) -> Option<(Kind, i64)> {
     }
 }
 
-fn bound(lit: &Literal) -> Option<(Kind, i64)> {
+fn bound(lit: &Literal, profile: Profile) -> Option<(Kind, i64)> {
+    if profile == Profile::TypedMatches
+        && matches!(lit.datatype(), xsd::DATE_TIME | xsd::DATE_TIME_STAMP)
+    {
+        // A public comparison uses the instant, including end-of-day
+        // midnight. The request still binds the original spelling. Signed
+        // slots need the injective representation in timestamp() above.
+        let text = lit.value();
+        if text.get(10..11) != Some("T") || text.starts_with("0000") || text.contains('.') {
+            return None;
+        }
+        let instant = sparq_core::temporal::Timeline::parse_datetime(text)?;
+        let seconds = instant.secs.checked_sub(instant.tz?)?;
+        return Some((Kind::DateTime, seconds.checked_mul(TICKS)?));
+    }
     if let Some((kind, x)) = number(lit) {
         return Some((kind.family(), x));
     }
@@ -107,7 +121,7 @@ fn constant(expr: &Expr, profile: Profile) -> Option<(Kind, i64)> {
         Expr::Literal(lit) if legacy => {
             number(lit).filter(|(kind, _)| matches!(kind, Kind::Integer | Kind::Date))
         }
-        Expr::Literal(lit) => bound(lit),
+        Expr::Literal(lit) => bound(lit, profile),
         Expr::FunctionCall(Function::Custom(iri), args)
             if !legacy && matches!(iri.as_ref(), xsd::INTEGER | xsd::DATE_TIME | xsd::DATE) =>
         {
@@ -115,14 +129,17 @@ fn constant(expr: &Expr, profile: Profile) -> Option<(Kind, i64)> {
                 return None;
             };
             if lit.datatype() == xsd::STRING {
-                return bound(&Literal::new_typed_literal(lit.value(), iri.clone()));
+                return bound(
+                    &Literal::new_typed_literal(lit.value(), iri.clone()),
+                    profile,
+                );
             }
             if profile != Profile::TypedMatches {
                 return None;
             }
             // Check the input facet before widening. Only casts preserving
             // the integer or UTC instant can use the source bound unchanged.
-            let value = bound(lit)?;
+            let value = bound(lit, profile)?;
             match (iri.as_ref(), value.0) {
                 (xsd::INTEGER, Kind::Integer) | (xsd::DATE_TIME, Kind::DateTime) => Some(value),
                 _ => None,

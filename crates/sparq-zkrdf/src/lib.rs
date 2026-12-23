@@ -1209,12 +1209,10 @@ fn try_cover<'a>(
             holder,
         )
     };
-    // One extra trial per cover, outside the enumeration allowance.
-    // Keep the original prefix intact, including its provider retries.
+    // Preserve the enumeration allowance and all provider retries.
+    // At most two extra bags per cover compete after the prefix.
     let marginal = if choices.exceeds(*remaining + 1) {
-        choices
-            .marginal(plan, holder.policy)
-            .and_then(|rows| check(&rows).ok())
+        choices.marginal(plan, holder.policy)
     } else {
         None
     };
@@ -1233,7 +1231,7 @@ fn try_cover<'a>(
             truncated = true;
             break;
         }
-        let bag = alternate.as_ref().map(|_| witness_bag(&rows, &mut ids));
+        let bag = (alternate.is_some() || marginal.is_some()).then(|| witness_bag(&rows, &mut ids));
         if bag.as_ref().is_some_and(|key| visited.contains(key)) {
             continue;
         }
@@ -1279,11 +1277,13 @@ fn try_cover<'a>(
             }
         }
     }
-    // The seed can overlap either the prefix or the tied group. Use
-    // it only for a strict improvement so it cannot get a second vote.
-    if let Some(candidate) = marginal {
-        if best.as_ref().is_none_or(|b| candidate.cost() < b.cost()) {
-            best = Some(candidate);
+    // The forward and revised choices can overlap the prefix or each
+    // other. Size each new bag once, including the actual join disclosure.
+    for rows in marginal.into_iter().flatten() {
+        if visited.insert(witness_bag(&rows, &mut ids)) {
+            if let Ok(candidate) = check(&rows) {
+                Feasible::consider(&mut best, candidate);
+            }
         }
     }
     let fallback = best
@@ -1303,7 +1303,11 @@ fn try_cover<'a>(
             .filter(|(rows, _)| !visited.contains(&witness_bag(rows, &mut ids)))
             .map(|(rows, _)| (rows, 1))
     } else {
-        choices.draw(plan, tried, query::draw_index)
+        choices
+            .draw(plan, tried, query::draw_index)
+            .filter(|(rows, _)| {
+                visited.is_empty() || !visited.contains(&witness_bag(rows, &mut ids))
+            })
     };
     if let Some((rows, weight)) = sample {
         if let Ok(mut candidate) = check(&rows) {

@@ -158,6 +158,8 @@ jobs:
             tests::construct_pair_budget_counts_the_whole_view_and_keeps_filled_slices
             query::limit_reprices_a_shared_losing_cost_once_per_seat
             revisit_earlier_choices_when_a_later_group_pays_the_shared_charge
+            keep_the_forward_distinct_choice_when_repricing_misses_a_join_disclosure
+            typed_midnight_bounds_preserve_the_query_and_signed_term_rules
             a_skipped_arm_cannot_discount_an_unpaid_statement
             limit_reprices_each_shared_arm_after_its_first_selection
             visible_type_matches_fill_a_collapsed_slice_across_issuers

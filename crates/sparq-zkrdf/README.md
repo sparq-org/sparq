@@ -59,27 +59,28 @@ ASK v3 and matches group providers by used facts, including possible
 inputs to rejected rows on strict retries. Try up to `MAX_SELECTIONS`
 issuer choices. Original ASK rejects excess choices up front. For one
 issuer ASK v3 prioritizes complete witnesses. Prefer the wallet answer,
-then issuer and document hash order. Try larger covers as needed. Rank
-by fewest views, bytes, then facts. Revisit choices once for shared costs.
-Weight each successful set once. Search can miss solutions and bias ties.
+then issuer and document hash order. Try larger covers as needed. Check
+up to two extra choices per cover, before and after repricing shared costs.
+Rank by views, bytes, then facts. Count each successful set once.
+Search can miss solutions and bias ties.
 Use up to four views from distinct issuers, two hundred and fifty-six
 statements per view and one hundred thousand working rows.
 
-All profiles allow conjunctive variable-versus-constant FILTERs with
-`<`, `<=`, `=`, `>=` or `>` on canonical signed 64-bit `xsd:integer`
-and timezone-free `YYYY-MM-DD` dates. Matches evaluate visible operands in
-their FILTER scope and require range proofs for hidden operands.
+All profiles allow conjunctive variable-constant FILTERs (`<`, `<=`, `=`,
+`>=`, `>`) on canonical signed 64-bit `xsd:integer` and unzoned `YYYY-MM-DD`.
+Matches check visible terms in scope and require ranges for hidden ones.
 
 Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
 Bind projections and keys. Each row needs a signed triple. `prove` refuses
 missing OPTIONAL witnesses and unprovable comparisons. `prove_available_matches`
 can skip them. `prove_with_separate_masks` also skips visibility conflicts
-and separates hidden bindings, which can require more range proofs.
-Matches also support `xsd:unsignedInt` and whole-second zoned
-`xsd:dateTime` and `xsd:dateTimeStamp`. Comparisons use the instant while
-signed terms retain offsets and datatypes. Query blank nodes and fixed paths
-lowered to triples are existential matches. Absence, aggregates, ordering,
-offsets, general paths, named graphs and arbitrary expressions are refused.
+and separates hidden bindings, sometimes needing more ranges. For a short
+LIMIT it tries reversed ties for the same projected slice. Matches support
+`xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and `xsd:dateTimeStamp`.
+Typed bounds accept end-of-day midnight. Signed terms must round-trip.
+Query blanks and fixed paths lowered to triples are existential. Absence,
+aggregates, ORDER BY, OFFSET, general paths, named graphs and arbitrary
+expressions are refused.
 
 ### Evidence and trust
 
@@ -96,10 +97,9 @@ BBS, discrete logs and the composite proof construction. No trusted setup.
 Views reveal issuer indices, graph sizes, visible terms, equality and bounds.
 Original ASK reveals lexical rank. Matches and ASK v3 use derived suite keys
 for HMAC-SHA-256 order. Verifiers cannot check it. Positions can link views.
-Relative order is stable for a signing key and suite. Key rotation can
-change it. Known lines limit which hidden lines can precede a shown line.
-Ranking can signal that no preferred proof was found. Consider asynchronous
-delivery to limit exposure of wallet-dependent search time.
+Relative order is stable for a signing key and suite. Known lines bound
+hidden order. Ranking can signal that no preferred proof was found.
+Consider asynchronous delivery to limit exposure of wallet search time.
 
 Sort `QueryRequest.trusted_issuers` by unique method IRI. Pin each key once.
 Every signed view must show exactly one `rdf:type cred:VerifiableCredential`

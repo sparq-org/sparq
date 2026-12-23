@@ -1061,6 +1061,48 @@ fn typed_matches_validate_the_input_before_widening_a_filter_constant() {
 }
 
 #[test]
+fn typed_midnight_bounds_preserve_the_query_and_signed_term_rules() {
+    let key = SecretKey::generate();
+    let docs = [(&key, typed_record("2024-03-01T00:00:00Z", "dateTime"))];
+    for datatype in ["dateTime", "dateTimeStamp"] {
+        let query = format!(
+            r#"{XSD_PREFIX} SELECT ?s {{ ?s <urn:value> ?v
+            FILTER (?v = xsd:dateTime("2024-02-29T24:00:00Z"^^xsd:{datatype})) }}"#
+        );
+        let mut req = request(&query, &[&key]);
+        assert_eq!(
+            req.profile.declaration().admit(&query),
+            Err(Error::UnsupportedComparison)
+        );
+        req.profile = Profile::TypedMatches;
+        let p = checked_select(&req, &docs);
+        let mut changed = req.clone();
+        changed.query = query.replace("02-29T24", "03-01T00");
+        assert!(verify(&changed, &p).is_err());
+        let next = checked_select(&changed, &docs);
+        assert_eq!(p.result, next.result);
+        assert_eq!(p.encode().unwrap().len(), next.encode().unwrap().len());
+        for bad in [
+            "24:00:01Z",
+            "24:01:00Z",
+            "24:00:00",
+            "24:00:00.1Z",
+            "24:00:00+14:01",
+        ] {
+            let q = query.replace("24:00:00Z", bad);
+            assert_eq!(
+                req.profile.declaration().admit(&q),
+                Err(Error::UnsupportedComparison),
+                "{bad}"
+            );
+        }
+        let data = typed_record("2024-02-29T24:00:00Z", datatype);
+        let wallet = [req.profile.issue(&key, &data).unwrap()];
+        assert!(prove(&req, &wallet).is_err());
+    }
+}
+
+#[test]
 fn typed_matches_compare_zoned_instants_and_bind_the_original_constructor() {
     let key = SecretKey::generate();
     let query = format!(
@@ -1074,7 +1116,13 @@ fn typed_matches_compare_zoned_instants_and_bind_the_original_constructor() {
     let data = typed_record("2024-02-29T23:00:00Z", "dateTime");
     let p = checked_select(&req, &[(&key, data.clone())]);
     let mut wire: serde_json::Value = serde_json::from_slice(&p.encode().unwrap()).unwrap();
-    assert!(!wire["view"].to_string().contains("2024"));
+    let value = p.view[0]
+        .statements
+        .iter()
+        .flatten()
+        .find(|fact| fact[1].to_string() == "<urn:value>")
+        .unwrap();
+    assert!(matches!(value[2], Term::BlankNode(_)));
     wire["ranges"] = serde_json::json!([]);
     let changed = Presentation::decode(&req, &serde_json::to_vec(&wire).unwrap()).unwrap();
     assert!(verify(&req, &changed).is_err());
@@ -4689,4 +4737,51 @@ fn revisit_earlier_choices_when_a_later_group_pays_the_shared_charge() {
     req.max_presentation_bytes -= 1;
     let wallet = [req.profile.issue(&key, &docs[0].1).unwrap()];
     assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+}
+
+#[test]
+fn keep_the_forward_distinct_choice_when_repricing_misses_a_join_disclosure() {
+    let h = format!(
+        "<urn:{}> <urn:k> <urn:{}>",
+        "h".repeat(174),
+        "l".repeat(174)
+    );
+    let t = format!("<urn:{}>", "a".repeat(240));
+    let claims = format!(
+        "<urn:g> <urn:k> <urn:u> .\n{h} .\n{t} <urn:p> <urn:o> .\n\
+         {t} <urn:q> <urn:o> .\n<urn:j> <urn:k> <urn:v> ."
+    );
+    let keys = ":y0 :y1 :y2 :y3 :y4 :y5 :y6";
+    let x = format!("{{ VALUES ?s {{ :x }} :g :k :u . {h} }}");
+    let y = format!("{{ VALUES ?s {{ {keys} }} {t} :p :o . :j :k :v }}");
+    let head = "PREFIX : <urn:> SELECT DISTINCT ?s";
+    let control = format!("{head} {{ {x} UNION {y} }}");
+    // The shared :p subject also becomes visible at :q in the joined arm.
+    let query = format!(
+        "{head} {{ {x} UNION {{ VALUES ?s {{ :x }} ?t :p :o . ?t :q :o }} \
+         UNION {y} UNION {{ VALUES ?s {{ {keys} }} {h} }} }}"
+    );
+    let key = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let docs = [(&key, document(0, &claims))];
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        let mut req = request(&control, &[&key]);
+        req.profile = profile;
+        let reference = checked_select(&req, &docs);
+        req.max_presentation_bytes = reference.encode().unwrap().len();
+        req.query.clone_from(&query);
+        let presentation = checked_select(&req, &docs);
+        assert_eq!(presentation.result, reference.result);
+        assert_eq!(
+            presentation.encode().unwrap().len(),
+            req.max_presentation_bytes
+        );
+        assert!(presentation.view[0]
+            .statements
+            .iter()
+            .flatten()
+            .all(|fact| fact[1].to_string() != "<urn:q>"));
+        req.max_presentation_bytes -= 1;
+        let wallet = [profile.issue(&key, &docs[0].1).unwrap()];
+        assert_eq!(prove(&req, &wallet).unwrap_err(), Error::Capacity);
+    }
 }

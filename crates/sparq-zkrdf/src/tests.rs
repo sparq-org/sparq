@@ -2138,7 +2138,9 @@ fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() 
             .marginal(&plan, Selection::Strict)
             .is_none());
         let candidates = choices(2, repeated_last);
-        let shared = candidates.marginal(&plan, Selection::Strict).unwrap();
+        let mut proposals = candidates.marginal(&plan, Selection::Strict).unwrap();
+        assert_eq!(proposals.len(), 1);
+        let shared = proposals.pop().unwrap();
         // The short arm also contains 2, but uses a different FILTER.
         assert_eq!(
             plan.origins(&shared),
