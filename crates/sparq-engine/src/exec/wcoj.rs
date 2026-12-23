@@ -1554,7 +1554,7 @@ pub(super) fn try_project_tree(
     projection: Option<&[Variable]>,
     _sibling: Option<(&Bindings, bool)>,
 ) -> Option<Bindings> {
-    let out = try_project_scans(graph, prepared, tree, filters, false);
+    let out = try_project_scans(graph, prepared, tree, filters, None);
     if out.is_some() || projection.is_some() {
         return out;
     }
@@ -3325,7 +3325,7 @@ pub(super) fn try_project_scans(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     filters: &[Option<(usize, ScanCmp)>],
-    planned_merge: bool,
+    indexed_merge: Option<bool>,
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::{Join, Leaf};
     use sparq_core::store::Perm;
@@ -3387,11 +3387,21 @@ pub(super) fn try_project_scans(
     let (Leaf(i), Leaf(j)) = (l, r) else {
         return None;
     };
-    // Check PSO first for a large key list or when the indexed plan would
-    // read both ranges anyway. With two fixed positions the key list has at
-    // most one triple per key, so reversing preserves column and tie order.
+    // A generic tree may materialise a large PSO leaf even for a small
+    // key list. Merge borrowed ranges unless probes could save a full
+    // parallel scan. An indexed plan already made its own probe decision.
     #[cfg(feature = "parallel")]
-    let planned_merge = planned_merge || prepared[*i].est >= PAR_THRESHOLD;
+    let planned_merge = prepared[*i].est >= PAR_THRESHOLD
+        || indexed_merge.unwrap_or_else(|| {
+            prepared[*j].est >= PAR_THRESHOLD
+                && !prepared[*j].saves_parallel_scan(prepared[*i].est, BIND_PROBE_COST)
+                && !graph.store().is_compressed()
+                && !graph.store().has_overlay()
+        });
+    #[cfg(not(feature = "parallel"))]
+    let planned_merge = indexed_merge.unwrap_or(false);
+    // With two fixed positions the key list has at most one triple per
+    // key, so checking PSO first preserves column and tie order.
     let (i, j) = if planned_merge
         && prepared[*i].pos_vars.iter().flatten().count() == 1
         && needs_pso(&prepared[*j])

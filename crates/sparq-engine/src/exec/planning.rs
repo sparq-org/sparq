@@ -50,7 +50,7 @@ impl Prepared {
     }
 
     #[cfg(all(feature = "dp-planner", feature = "parallel"))]
-    fn saves_parallel_scan(&self, rows: usize, cost: usize) -> bool {
+    pub(super) fn saves_parallel_scan(&self, rows: usize, cost: usize) -> bool {
         self.est > PAR_THRESHOLD.saturating_add(rows.saturating_mul(cost))
     }
 
@@ -1142,7 +1142,7 @@ fn eval_plain_tree(
             if budget::active() {
                 let merge = !rhs.prefer_bind_at_cost(p.est, probe_cost);
                 if merge || !graph.store().is_compressed() {
-                    if let Some(out) = try_project_scans(graph, prepared, tree, &[], merge) {
+                    if let Some(out) = try_project_scans(graph, prepared, tree, &[], Some(merge)) {
                         return Ok(out);
                     }
                 }

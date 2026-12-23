@@ -555,6 +555,65 @@ pub(super) fn observe_scan(_pattern: IdPattern) {
     not(target_arch = "wasm32")
 ))]
 #[test]
+fn small_key_list_merges_only_with_a_planned_large_scan() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :s0 :key 1 ; :p 2, 3 . :missing :key 2 . :root :want :s0 .",
+    );
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!("\n:s{i} :p {i} ."));
+        if i % 11 == 0 {
+            ttl.push_str(&format!(" :s{i} :key 3 ."));
+        }
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+    let pso = BUILT.contains(&Perm::Pso);
+    let mut updated = graph.fork();
+    updated
+        .apply_delta_nquads("<urn:s0> <urn:p> <urn:added> .", "")
+        .unwrap();
+    assert!(updated.store().has_overlay());
+    let compressed = graph.fork().into_compressed();
+    let gt = Some((2, ScanCmp::Num(NumCmp::Gt(2.0))));
+    for (graph, keys, data, filter, direct) in [
+        (&graph, "?s :key 1", "?s :p ?o", None, pso),
+        (&graph, "?s :key 2", "?s :p ?o", None, pso),
+        (&graph, "?s :key 3", "?s :p ?o", None, pso),
+        (&graph, ":root :want ?s", "?s :p ?o", None, pso),
+        (&graph, "?s :key 1", "?s :key ?o", None, false),
+        (&graph, "?s :key 1", "?s :p ?s", None, false),
+        (&graph, "?s :key 1", "?x :p ?s", None, false),
+        (&graph, "?s :key 1", "?s :p ?o", gt, false),
+        (&updated, "?s :key 1", "?s :p ?o", None, false),
+        (&compressed, "?s :key 1", "?s :p ?o", None, false),
+    ] {
+        let body = format!("PREFIX : <urn:> SELECT * WHERE {{ {keys} . {data} }}");
+        let prepared = prepare_bgp(graph, &bgp(&body)).unwrap();
+        let filters = [None, filter];
+        let leaf = |i| eval_join_tree(graph, &prepared, &Leaf(i), &filters, None);
+        let reference = join_bindings(leaf(0), leaf(1));
+        // A selective indexed plan must still be able to use point probes.
+        assert!(try_project_scans(graph, &prepared, &tree, &filters, Some(false)).is_none());
+        MERGED_SCANS.take();
+        BINDING_SCANS.take();
+        let actual = eval_join_tree(graph, &prepared, &tree, &filters, None);
+        assert_eq!(MERGED_SCANS.take(), usize::from(direct), "{body}");
+        assert_eq!(BINDING_SCANS.take(), 2, "{body}");
+        assert_eq!(actual.vars, reference.vars, "{body}");
+        assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
+        assert_eq!(actual.rows, reference.rows, "{body}");
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
 fn compact_compressed_fallback_scans_each_leaf_once() {
     use crate::dp::JoinTree::{Join, Leaf};
     use sparq_core::store::Perm;
