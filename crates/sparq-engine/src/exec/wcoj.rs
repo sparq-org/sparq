@@ -1552,7 +1552,7 @@ pub(super) fn try_project_tree(
     tree: &crate::dp::JoinTree,
     filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
-    _sibling: Option<&Bindings>,
+    _sibling: Option<(&Bindings, bool)>,
 ) -> Option<Bindings> {
     let out = try_project_scans(graph, prepared, tree, filters, false);
     if out.is_some() || projection.is_some() {
@@ -1580,7 +1580,7 @@ fn try_scan_join(
     left: &crate::dp::JoinTree,
     right: &crate::dp::JoinTree,
     filters: &[Option<(usize, ScanCmp)>],
-    sibling: Option<&Bindings>,
+    sibling: Option<(&Bindings, bool)>,
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::Leaf;
 
@@ -1601,14 +1601,15 @@ fn try_scan_join(
     }
     if let Leaf(j) = other {
         if !filters.get(*j).is_some_and(Option::is_some) {
-            if let Some(out) = project_unique_chain(graph, &prepared[*j], p, sibling) {
+            let driver = sibling.and_then(|(left, projected)| (!projected).then_some(left));
+            if let Some(out) = project_unique_chain(graph, &prepared[*j], p, driver) {
                 return Some(out);
             }
         }
     }
     let input = eval_join_tree(graph, prepared, other, filters, None);
     if let Some(out) = project_sparse_matches(graph, p, &input)
-        .or_else(|| project_object_matches(graph, p, &input))
+        .or_else(|| project_object_matches(graph, p, &input, sibling.map(|(left, _)| left)))
     {
         return Some(out);
     }
@@ -1620,6 +1621,19 @@ fn try_scan_join(
     } else {
         join_bindings(input, leaf)
     })
+}
+
+/// A sibling can bind the same subject multiple times. Read each
+/// matching run once, in probe order, without filtering the sibling.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn subject_runs(mut keys: Vec<Row>, data: &[[Id; 3]]) -> Vec<(usize, usize)> {
+    keys.sort_unstable_by_key(|r| r[0]);
+    keys.dedup();
+    bind_runs(&keys, data, 1)
 }
 
 /// For two predicate scans linked object-to-subject, a unique build key
@@ -1762,8 +1776,6 @@ fn project_unique_chain(
                 keys.push(Row::from_slice(&[row[k]]));
             }
         }
-        keys.sort_unstable_by_key(|r| r[0]);
-        keys.dedup();
         Some(keys)
     };
     let mut runs = None;
@@ -1778,7 +1790,7 @@ fn project_unique_chain(
         project(prefix, &mut rows);
         data = tail;
         if rows.len() >= left.rows.len() {
-            runs = probe_keys(left, k).map(|keys| bind_runs(&keys, data, 1));
+            runs = probe_keys(left, k).map(|keys| subject_runs(keys, data));
         }
     }
     // bind_runs gives cumulative match counts and exclusive source ends.
@@ -1957,7 +1969,12 @@ fn project_subject_runs(postings: &[&Row], k: usize, mut data: &[[Id; 3]]) -> Op
     feature = "parallel",
     not(target_arch = "wasm32")
 ))]
-fn project_object_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Option<Bindings> {
+fn project_object_matches(
+    graph: &Graph,
+    p: &Prepared,
+    input: &Bindings,
+    sibling: Option<&Bindings>,
+) -> Option<Bindings> {
     use rayon::prelude::*;
     use sparq_core::store::Perm;
 
@@ -2061,28 +2078,92 @@ fn project_object_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
     if n == 0 || budget::exhausted(0) {
         return Some(Bindings::unsorted(vars, Vec::new()));
     }
+    let posting = |o: Id| {
+        if !direct {
+            return table.get(&o);
+        }
+        let (stored, posting) = &slots[slot(o)];
+        if *stored == o {
+            Some(posting)
+        } else if posting.1 == SPILLED {
+            table.get(&o)
+        } else {
+            None
+        }
+    };
+    let restricted = sibling.and_then(|left| {
+        if !direct
+            || !(1..=BATCH).contains(&left.rows.len())
+            || scan.rows[0][1] == NO_ID
+            || input.vars.iter().any(|v| left.col(v).is_some())
+        {
+            return None;
+        }
+        let k = left.col(subject)?;
+        if any_unbound(&left.rows, &[k]) {
+            return None;
+        }
+
+        // Keep enough actual matches to pin the parent's build side.
+        // Both ordinary and projected joins build left on a tie.
+        // Cap both the trial scan and the candidate buffer at a fraction
+        // of the ordinary scan, even if the subject ranges are dense.
+        let limit = (scan.rows.len() / BIND_PROBE_COST).min(PAR_THRESHOLD);
+        let mut selected = Vec::with_capacity(left.rows.len());
+        let mut matches = 0;
+        let mut data = scan.rows.iter();
+        for (i, row) in data.by_ref().take(limit).enumerate() {
+            if i.is_multiple_of(BATCH) && budget::exhausted(0) {
+                return Some(Vec::new());
+            }
+            if let Some(&(_, len)) = posting(row[2]) {
+                selected.push(*row);
+                matches += len as usize;
+                if matches >= left.rows.len() {
+                    break;
+                }
+            }
+        }
+        if matches < left.rows.len() {
+            return None;
+        }
+
+        // Seek only in the suffix, including when a subject straddles
+        // the split. Duplicate subjects still participate in the parent.
+        let tail = data.as_slice();
+        let subjects = left
+            .rows
+            .iter()
+            .map(|row| Row::from_slice(&[row[k]]))
+            .collect();
+        let runs = subject_runs(subjects, tail);
+        if budget::exhausted(0) {
+            return Some(Vec::new());
+        }
+        let count = runs.last().map_or(0, |&(end, _)| end);
+        if count > limit - selected.len() {
+            return None;
+        }
+        selected.reserve(count);
+        let mut previous = 0;
+        for (end, cursor) in runs {
+            selected.extend_from_slice(&tail[cursor - (end - previous)..cursor]);
+            previous = end;
+        }
+        Some(selected)
+    });
+    let data = restricted.as_deref().unwrap_or(&scan.rows);
+    #[cfg(test)]
+    indexed_probe_tests::OBJECT_PROBES.set(data.len());
     // Bound cancellation latency both on long stretches of misses and
     // within a single high-fanout posting. Preserve build order on ties.
     let limits = budget::snapshot();
-    let rows = scan
-        .rows
+    let rows = data
         .par_chunks(BATCH)
         .try_fold(Vec::new, |mut rows, chunk| {
             limits.worker_check(0)?;
             for &[_, s, o] in chunk {
-                let posting = if direct {
-                    let (stored, posting) = &slots[slot(o)];
-                    if *stored == o {
-                        Some(posting)
-                    } else if posting.1 == SPILLED {
-                        table.get(&o)
-                    } else {
-                        None
-                    }
-                } else {
-                    table.get(&o)
-                };
-                if let Some(&(mut i, len)) = posting {
+                if let Some(&(mut i, len)) = posting(o) {
                     rows.reserve(len as usize);
                     for j in 0..len {
                         if j != 0 {
@@ -2198,6 +2279,8 @@ mod indexed_probe_tests {
     }
 
     thread_local! {
+        #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+        pub(super) static OBJECT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
         pub(super) static OBJECT_BUCKETS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -2728,7 +2811,7 @@ mod indexed_probe_tests {
             );
             let expected = hash_join_with_parallelism(&input, &scan, false);
             OBJECT_BUCKETS.take();
-            let out = project_object_matches(&graph, &prepared[0], &input);
+            let out = project_object_matches(&graph, &prepared[0], &input, None);
             if !BUILT.contains(&Perm::Pso) {
                 assert!(out.is_none());
                 continue;
@@ -2741,6 +2824,70 @@ mod indexed_probe_tests {
             assert_eq!(buckets > 0, direct, "{predicate} {n}");
             if n == 7 {
                 assert_eq!(hashed, 3);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn object_probes_restrict_subjects_only_with_a_stable_parent_join() {
+        use crate::dp::JoinTree::{Join, Leaf};
+        use sparq_core::store::{Perm, BUILT};
+        use std::fmt::Write;
+
+        let mut ttl =
+            String::from("@prefix : <urn:> . :wide :large 1 . :x :rare 0 ; :kind 1 . :y :kind 2 .");
+        for i in 0..PAR_THRESHOLD {
+            writeln!(ttl, ":s{i} :p {i} .").unwrap();
+            if i % 10 == 0 {
+                writeln!(ttl, ":x :q {i} .").unwrap();
+            }
+            if i % 500 == 0 {
+                writeln!(ttl, ":s{i} :pick 1, 2 . :y :q {i} .").unwrap();
+            }
+            if i < PAR_THRESHOLD / 4 {
+                writeln!(ttl, ":wide :p {i} .").unwrap();
+            }
+        }
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        // Keep enough columns for the projected parent to narrow its input.
+        let build = Join(Box::new(Leaf(2)), Box::new(Leaf(3)));
+        let right = Join(Box::new(Leaf(1)), Box::new(build));
+        let tree = Join(Box::new(Leaf(0)), Box::new(right));
+        let projection = [Variable::new("s").unwrap(), Variable::new("x").unwrap()];
+        for (left, predicate, project, restrict) in [
+            ("?s :pick ?v", "q", false, true),
+            ("?s :pick ?v", "q", true, true),
+            ("?s :pick ?v", "rare", false, false), // right builds first
+            ("?s :large ?v", "q", false, false),   // wide subject range
+            ("?s :pick ?o", "q", false, false),    // second shared column
+        ] {
+            let patterns = wcoj_tests::bgp(&format!(
+                "PREFIX : <urn:> SELECT * WHERE {{ {left} . ?s :p ?o . ?x :{predicate} ?o ; :kind ?w }}"
+            ));
+            let prepared = prepare_bgp(&graph, &patterns).unwrap();
+            let leaf = |i| eval_join_tree(&graph, &prepared, &Leaf(i), &[], None);
+            let rhs = join_bindings(leaf(1), join_bindings(leaf(2), leaf(3)));
+            let vars = project.then_some(projection.as_slice());
+            let expected = match vars {
+                Some(vars) => join_projected(leaf(0), rhs, vars),
+                None => join_bindings(leaf(0), rhs),
+            };
+            if restrict {
+                assert_eq!(expected.rows.len(), 400);
+            }
+            OBJECT_PROBES.take();
+            let actual = eval_join_tree(&graph, &prepared, &tree, &[], vars);
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert!(actual.rows == expected.rows, "{left} {predicate}");
+            let probes = OBJECT_PROBES.take();
+            if !BUILT.contains(&Perm::Pso) {
+                assert_eq!(probes, 0);
+            } else if restrict {
+                assert!((1..prepared[1].est).contains(&probes), "{left} {project}");
+            } else {
+                assert_eq!(probes, prepared[1].est, "{left} {predicate}");
             }
         }
     }
