@@ -350,10 +350,9 @@ def pump(source, sink, direction):
             try:
                 data = source.recv(65536)
             except OSError as error:
-                # The driver's teardown shuts down the SDK socket's reads to wake this reader,
-                # which may surface as an error here. Any other read error is a failure.
-                if not tearing_down.is_set():
-                    fail(f"relay {direction} failed reading: {error}")
+                # Teardown wakes the SDK reader with shutdown(SHUT_RD), which ends the read
+                # cleanly (recv returns no data), so every read error is a failure.
+                fail(f"relay {direction} failed reading: {error}")
                 return
             if not data:
                 return

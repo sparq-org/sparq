@@ -231,35 +231,44 @@ class GuestDeterminismTests(unittest.TestCase):
             self.assertIn("relay from the SDK failed", stderr)
             self.assertFalse(self.alive(int(pid_file.read_text())))
 
-    def test_driver_fails_when_a_write_to_the_executor_is_lost_after_it_half_closes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            driver, env = self.driver_fixture(Path(tmp), self.RUN_ARGS, (
-                "import socket, sys, time\n"
-                "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
-                "peer.shutdown(socket.SHUT_WR)\n"
-                "time.sleep(1)\n"
-                "raise SystemExit(0)\n"))
+    def test_driver_fails_when_a_write_to_the_executor_fails_after_the_debugger_exits(self):
+        # The executor half-closes and exits 0, but a child in its own session keeps the socket
+        # open without reading, so the SDK's write stalls until after gdb exits. Holding it for
+        # 2 s makes the write fail during teardown; 8 s outlasts the driver's 5 s join.
+        for hold, message in ((2, "relay from the SDK failed writing"),
+                              (8, "relay from the SDK did not finish")):
+            with self.subTest(hold=hold), tempfile.TemporaryDirectory() as tmp:
+                driver, env = self.driver_fixture(Path(tmp), self.RUN_ARGS, (
+                    "import os, socket, sys, time\n"
+                    "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
+                    "peer.shutdown(socket.SHUT_WR)\n"
+                    "time.sleep(0.5)\n"
+                    "if os.fork() == 0:\n"
+                    "    os.setsid()\n"
+                    f"    time.sleep({hold})\n"
+                    "    os._exit(0)\n"
+                    "raise SystemExit(0)\n"))
 
-            def talk(connection):
-                def flood():
-                    try:
-                        connection.sendall(b"a" * (32 << 20))
-                    except OSError:
-                        pass
-                sender = threading.Thread(target=flood, daemon=True)
-                sender.start()
-                self.assertEqual(connection.recv(1), b"")
-                sender.join(60)
+                def talk(connection):
+                    def flood():
+                        try:
+                            connection.sendall(b"a" * (32 << 20))
+                        except OSError:
+                            pass
+                    sender = threading.Thread(target=flood, daemon=True)
+                    sender.start()
+                    self.assertEqual(connection.recv(1), b"")
+                    sender.join(60)
 
-            code, stderr = self.run_driver(driver, env, talk)
-            self.assertNotEqual(code, 0)
-            self.assertIn("relay from the SDK failed writing", stderr)
+                code, stderr = self.run_driver(driver, env, talk)
+                self.assertNotEqual(code, 0)
+                self.assertIn(message, stderr)
 
     # The executor stays in gdb's group here, so the group kill alone must stop it.
     SLEEPING_EXECUTOR = ("import os, socket, sys, time\n"
-                         "{connect}"
                          "open({pid!r} + '.tmp', 'w').write(str(os.getpid()))\n"
                          "os.replace({pid!r} + '.tmp', {pid!r})\n"
+                         "{connect}"
                          "time.sleep(60)\n")
 
     def test_driver_still_stops_the_debugger_when_the_process_scan_fails(self):
