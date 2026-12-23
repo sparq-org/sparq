@@ -1972,6 +1972,22 @@ impl TripleStore {
     }
 }
 
+impl crate::Graph {
+    /// Whether the default graph's dictionary and raw permutation indexes can
+    /// be read without accessing mapped files or decoding compressed blocks.
+    /// Named graphs and pending updates are independent of the base layout.
+    pub fn has_raw_memory_indexes(&self) -> bool {
+        #[cfg(feature = "mmap")]
+        if self.dict().is_mapped() {
+            return false;
+        }
+        self.store()
+            .perms
+            .iter()
+            .all(|p| matches!(p, PermData::Owned(_)))
+    }
+}
+
 /// Rows in a permutation's column order. [`TripleStore::scan`] borrows a raw
 /// range or owns the decoded or merged rows. [`TripleStore::scan_batches`]
 /// lends rows only for the duration of each callback, reusing scratch storage
@@ -3175,6 +3191,31 @@ mod tests {
             assert_eq!(rows.len(), distinct, "permutation {perm:?} still holds duplicate rows");
             // Fully sorted in this perm's column order, and strictly increasing (no dup).
             assert!(rows.windows(2).all(|w| w[0] < w[1]), "permutation {perm:?} not strictly sorted/deduped");
+        }
+    }
+
+    #[test]
+    fn raw_memory_indexes_follow_the_base_storage() {
+        let g = crate::Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
+        assert!(g.has_raw_memory_indexes());
+        assert!(g.fork().has_raw_memory_indexes());
+        assert!(!g.fork().into_compressed().has_raw_memory_indexes());
+
+        #[cfg(feature = "mmap")]
+        {
+            let dir = crate::ScratchDir::create(&std::env::temp_dir(), "raw-indexes").unwrap();
+            let path = dir.path().join("store");
+            g.save(&path).unwrap();
+            let mapped =
+                crate::backing::with_threshold(0, || crate::Graph::open_read_only(&path)).unwrap();
+            // Isolate each half. A rebuilt graph can still read through a
+            // mapped dictionary, even through the frozen base of a fork.
+            let rebuilt = crate::Graph::from_parts(mapped.dict().clone(), g.iter_ids().collect());
+            assert!(!rebuilt.has_raw_memory_indexes());
+            assert!(!rebuilt.fork().has_raw_memory_indexes());
+            let mut raw = g.fork();
+            raw.store = mapped.store().fork();
+            assert!(!raw.has_raw_memory_indexes());
         }
     }
 

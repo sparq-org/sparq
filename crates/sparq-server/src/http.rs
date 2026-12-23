@@ -6604,10 +6604,10 @@ pub(crate) async fn run_update(state: &AppState, update: String) -> Response {
 /// negotiated representation, stamped with the `Sparq-Generation` header under the
 /// `time-travel` feature.
 ///
-/// The engine call is synchronous + CPU-bound, so it runs on the blocking pool under a
-/// cooperative [`QueryBudget`] (deadline + SELECT row cap). The await is additionally
-/// hard-capped at `timeout + TIMEOUT_GRACE` so a worker stuck in an uninstrumented
-/// stretch still gets its 503 on time (the worker itself stops at its next budget check).
+/// All engine calls use a cooperative [`QueryBudget`] (deadline + SELECT row cap).
+/// Apart from [`can_inline_ask`] point lookups they run on the blocking pool.
+/// The wait for a worker is hard-capped at `timeout + TIMEOUT_GRACE` so even an
+/// uninstrumented stretch gets a 503 on time.
 async fn run_query(
     state: &AppState,
     sparql: &str,
@@ -6620,6 +6620,53 @@ async fn run_query(
     let number = gen.number();
     let resp = run_query_pinned(state, sparql, headers, head_only, explain, gen, dataset).await;
     with_generation_header(resp, number)
+}
+
+/// The engine answers a ground triple by dictionary lookup and an exact
+/// index count. Only run that bounded work on the request thread. Check
+/// the resolved terms (including prefix expansion) and the pinned store.
+fn can_inline_ask(graph: &Graph, query: &sparq_engine::PreparedQuery) -> bool {
+    use spargebra::algebra::GraphPattern;
+    use spargebra::term::{NamedNodePattern, TermPattern};
+
+    let spargebra::Query::Ask {
+        dataset: None,
+        pattern,
+        base_iri: None,
+    } = query.query()
+    else {
+        return false;
+    };
+    // The parser wraps the ASK body in a projection over its variables.
+    let body = match pattern {
+        GraphPattern::Project { inner, variables } if variables.is_empty() => inner.as_ref(),
+        other => other,
+    };
+    let GraphPattern::Bgp { patterns } = body else {
+        return false;
+    };
+    let [triple] = patterns.as_slice() else {
+        return false;
+    };
+    let (TermPattern::NamedNode(s), NamedNodePattern::NamedNode(p), TermPattern::NamedNode(o)) =
+        (&triple.subject, &triple.predicate, &triple.object)
+    else {
+        return false;
+    };
+    [s, p, o].iter().all(|iri| iri.as_str().len() <= 1024)
+        && query.versions().is_empty()
+        // The worker would not inherit a caller's thread-local empty default.
+        && !sparq_engine::view_empties_default_graph()
+        && !graph.store().has_overlay()
+        && graph.has_raw_memory_indexes()
+}
+
+// Keep the synchronous engine call out of the shared request future.
+// Match the worker's panic response even when the router is embedded.
+#[inline(never)]
+fn run_inline_ask(execute: impl FnOnce() -> Response) -> Response {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute))
+        .unwrap_or_else(|_| query_worker_panic())
 }
 
 async fn run_query_pinned(
@@ -6823,7 +6870,8 @@ async fn run_query_pinned(
             }
             let pquery = prepared.query;
             let select = prepared.runnable;
-            let task = tokio::task::spawn_blocking(move || {
+            let inline = is_ask && can_inline_ask(gen.snapshot(), &pquery);
+            let execute = move || {
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
                 with_engine_scope_allow(&allow, || {
@@ -6849,8 +6897,11 @@ async fn run_query_pinned(
                         render_select(&gen, &select, fmt, head_only, &budget, &cfg)
                     }
                 })
-            });
-            await_worker(task, &config).await
+            };
+            if inline {
+                return run_inline_ask(execute);
+            }
+            await_worker(tokio::task::spawn_blocking(execute), &config).await
         }
         // CONSTRUCT / DESCRIBE (T16): an RDF graph result, negotiated between
         // `application/n-triples` (default) and `text/turtle` (the N-Triples body is a
@@ -7026,12 +7077,15 @@ pub(crate) async fn await_worker(task: tokio::task::JoinHandle<Response>, config
 
 /// Shared response mapping for blocking query workers.
 pub(crate) fn query_worker_error(error: tokio::task::JoinError) -> Response {
-    let message = if error.is_panic() {
-        "query worker panicked"
+    if error.is_panic() {
+        query_worker_panic()
     } else {
-        "query worker was cancelled"
-    };
-    json_error(StatusCode::INTERNAL_SERVER_ERROR, message)
+        json_error(StatusCode::INTERNAL_SERVER_ERROR, "query worker was cancelled")
+    }
+}
+
+fn query_worker_panic() -> Response {
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, "query worker panicked")
 }
 
 /// (sq-ebii) The result of awaiting a SPARQL Update worker under the timeout cap.
@@ -11861,6 +11915,137 @@ mod dataset_override_tests {
         }
         // Note: if the engine accepts the URI (e.g. treats the space as valid after encoding),
         // the test is a no-op for the BadGraphUri arm — the arm coverage depends on the engine.
+    }
+}
+
+#[cfg(test)]
+mod inline_ask_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    const DATA: &str = "<urn:s> <urn:p> <urn:o> .";
+    const HIT: &str = "PREFIX ex: <urn:> ASK { ex:s ex:p ex:o }";
+
+    #[tokio::test]
+    async fn inline_ask_preserves_the_worker_panic_response() {
+        let fail = || -> Response { panic!("engine failed") };
+        let inline = run_inline_ask(fail);
+        let worker = query_worker_error(tokio::task::spawn_blocking(fail).await.unwrap_err());
+        assert_eq!(inline.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = |r: Response| axum::body::to_bytes(r.into_body(), 4096);
+        assert_eq!(bytes(inline).await.unwrap(), bytes(worker).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn point_asks_finish_on_first_poll_and_match_worker_responses() {
+        let graph = Graph::load_str(DATA, "nt").unwrap();
+        let worker = AppState::new(graph.fork().into_compressed());
+        let raw = AppState::new(graph);
+        let dataset = DatasetOverride::default();
+        for (ask, value) in [
+            (HIT, true),
+            ("ASK { <urn:o> <urn:p> <urn:s> }", false),
+            ("ASK { <urn:s> <urn:absent> <urn:o> }", false),
+        ] {
+            let query = crate::exec::prepare(ask).unwrap().query;
+            assert!(can_inline_ask(raw.current().snapshot(), &query));
+            assert!(!can_inline_ask(worker.current().snapshot(), &query));
+            for (accept, head) in [
+                ("application/sparql-results+json", false),
+                ("application/sparql-results+xml", false),
+                ("text/csv", true),
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::ACCEPT, accept.parse().unwrap());
+                let run = |state| {
+                    run_query(
+                        state,
+                        ask,
+                        &headers,
+                        head,
+                        ExplainMode::Off,
+                        state.current(),
+                        &dataset,
+                    )
+                };
+                let actual = run(&raw).now_or_never().expect("point lookup yielded");
+                let expected = run(&worker).await;
+                assert_eq!(actual.status(), StatusCode::OK);
+                assert_eq!(actual.headers(), expected.headers());
+                let bytes = |r: Response| axum::body::to_bytes(r.into_body(), 4096);
+                let body = bytes(actual).await.unwrap();
+                assert_eq!(body, bytes(expected).await.unwrap());
+                if head {
+                    assert!(body.is_empty());
+                } else {
+                    assert!(std::str::from_utf8(&body)
+                        .unwrap()
+                        .contains(&value.to_string()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_ask_declines_non_point_queries_and_pending_updates() {
+        let mut graph = Graph::load_str(DATA, "nt").unwrap();
+        for ask in [
+            "ASK { ?s <urn:p> <urn:o> }",
+            "ASK { <urn:s> ?p <urn:o> }",
+            "ASK { <urn:s> <urn:p> \"lit\" }",
+            "ASK { <urn:s> <urn:p> <urn:o> . <urn:o> <urn:p> <urn:s> }",
+            "ASK FROM <urn:g> { <urn:s> <urn:p> <urn:o> }",
+            "ASK { <urn:s> <urn:p> <urn:o> } OFFSET 1",
+            &format!(
+                "PREFIX ex: <urn:{}> ASK {{ ex:s ex:p ex:o }}",
+                "x".repeat(1024)
+            ),
+        ] {
+            assert!(
+                !can_inline_ask(&graph, &crate::exec::prepare(ask).unwrap().query),
+                "{ask}"
+            );
+        }
+        let query = crate::exec::prepare(HIT).unwrap().query;
+        let view = sparq_engine::DatasetView {
+            base: &graph,
+            named: Default::default(),
+            default: sparq_engine::DefaultGraphMode::Empty,
+        };
+        assert!(!sparq_engine::with_view(&view, || can_inline_ask(
+            &graph, &query
+        )));
+        let [s, p, o] = graph
+            .iter_ids()
+            .next()
+            .unwrap()
+            .map(|id| graph.dict().term(id));
+        graph.remove_triple(s, p, o).unwrap();
+        assert!(!can_inline_ask(&graph, &query));
+        assert!(!sparq_engine::ask_prepared(&graph, &query).unwrap());
+    }
+
+    #[tokio::test]
+    async fn inline_ask_observes_an_expired_query_budget() {
+        let state = AppState::with_config(
+            Graph::load_str(DATA, "nt").unwrap(),
+            ServerConfig {
+                query_timeout: Some(std::time::Duration::ZERO),
+                ..ServerConfig::default()
+            },
+        );
+        let response = run_query(
+            &state,
+            HIT,
+            &HeaderMap::new(),
+            false,
+            ExplainMode::Off,
+            state.current(),
+            &DatasetOverride::default(),
+        )
+        .now_or_never()
+        .expect("expired point lookup yielded");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
 

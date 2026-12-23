@@ -1299,6 +1299,11 @@ impl Dict {
         self.mapped.as_ref().and_then(|m| m._pin.clone())
     }
 
+    #[cfg(feature = "mmap")]
+    pub(crate) fn is_mapped(&self) -> bool {
+        self.mapped.is_some() || self.frozen.as_ref().is_some_and(|base| base.is_mapped())
+    }
+
     pub fn new() -> Self {
         Dict::default()
     }

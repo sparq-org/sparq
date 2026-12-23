@@ -96,6 +96,10 @@ let yes = sparq_engine::ask(&g, "PREFIX ex: <http://ex/> ASK { ex:alice ex:knows
 `Graph::load_str` ignores graph names in TriG/N-Quads (folds into the default graph). To keep named
 graphs (so `GRAPH <g> {…}` / `GRAPH ?g {…}` work), use `Graph::load_dataset(text, "nquads"|"trig")`.
 
+`g.has_raw_memory_indexes()` checks whether the default graph uses raw in-memory
+indexes and an in-memory dictionary. Check `g.store().has_overlay()` separately
+when scheduling point lookups against the base alone.
+
 ## Key APIs
 
 The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_, String>` (parse + eval errors are

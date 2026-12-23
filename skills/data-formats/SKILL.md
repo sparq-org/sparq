@@ -384,6 +384,11 @@ pub fn fork_scoped(&self, names: &[Term]) -> Graph // default graph plus selecte
 `len`, `id_of`, `pattern`, `iter_ids`, `store`/`dict`), **no** mutating methods.
 `into_graph(self) -> Graph` / `as_graph(&self) -> &Graph`.
 
+`Graph::has_raw_memory_indexes() -> bool` checks the default graph's base storage.
+It returns false for compressed or mapped indexes and for a mapped dictionary,
+including one shared through a fork. Inspect named graphs separately and use
+`graph.store().has_overlay()` to check for pending updates.
+
 `sparq_hdt` (native-only; opt-in):
 
 ```rust
