@@ -525,6 +525,9 @@ impl HolderCache {
         };
         artifact.validate_queries(&template)?;
         let verifier = VerifierKey::new(&artifact, shape)?;
+        // Validation and the verifier's size calculation both need the
+        // powers. Release them before allocating the prover tables.
+        drop(artifact.powers);
         let pk = Arc::new(artifact.pk);
         let cached = self
             .entries

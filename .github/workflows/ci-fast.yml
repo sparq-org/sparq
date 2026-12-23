@@ -215,11 +215,30 @@ jobs:
             other)
               filter=(--skip tests::bags::)
               required=(
+                artifacts::decode::recover::tests::fixed_exponent_and_roots_match_arkworks
+                artifacts::decode::recover::tests::noncanonical_twist_components_fail_before_the_subgroup_check
+                artifacts::decode::recover::tests::random_twist_signs_and_encodings_match_arkworks
+                artifacts::decode::recover::tests::signs_infinity_and_coordinate_boundaries
+                artifacts::decode::tests::canonical_check_requires_the_exact_arkworks_body
+                artifacts::decode::tests::canonical_coordinates_flags_and_vector_sizes
+                artifacts::decode::tests::canonical_round_trip_catches_a_wrong_recovered_sign
+                artifacts::decode::tests::canonical_writes_consume_only_matching_chunks
+                artifacts::decode::tests::cofactor_components_fail_individually_and_at_block_boundaries
+                artifacts::decode::tests::exceptional_step_rechecks_the_entire_original_block
+                artifacts::decode::tests::full_blocks_tail_infinity_and_opposite_nonmembers
+                artifacts::decode::tests::individual_decisions_match_arkworks_and_integer_order
+                artifacts::decode::tests::twist_frobenius_matches_field_order_and_square
                 artifacts::matrix::tests::compacted_rows_release_duplicate_storage
                 artifacts::matrix::tests::real_rows_match_arkworks
                 artifacts::matrix::tests::random_symbolic_systems_match_arkworks
                 artifacts::matrix::tests::shared_rows_and_coefficient_cache_boundary
                 artifacts::matrix::tests::unused_nested_lc_changes_duplicate_handling
+                artifacts::sum::tests::dense_validation_batches_match_in_both_groups
+                artifacts::sum::tests::duplicate_and_opposite_buckets_match_arkworks
+                artifacts::sum::tests::every_validation_width_matches_arkworks
+                artifacts::sum::tests::independent_bases_with_repeats_match_arkworks
+                artifacts::sum::tests::signed_windows_reconstruct_across_limbs
+                artifacts::sum::tests::validation_sums_match_arkworks_in_both_groups
                 artifacts::tests::approval_checks_both_dimensions_before_inlining
                 artifacts::tests::generation_refuses_before_inlining_but_finalizes_at_the_limit
                 artifacts::tests::synthesis_rejects_outlining_before_extraction
@@ -245,6 +264,7 @@ jobs:
                 artifacts::tests::template_identity_includes_source_and_parameters
                 prover::coins::tests::independent_os_masks_reject_without_reducing
                 prover::coins::tests::repeated_entropy_is_bound_to_every_input
+                prover::map::tests::checks_every_row_including_repeated_forms
                 prover::tests::fresh_blinding_and_wrong_witness
                 tests::e2e
                 oversized_setup_reports_the_size_before_refusing_admission_and_generation

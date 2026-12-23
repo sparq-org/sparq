@@ -339,7 +339,7 @@ page selection, variable wiring and bounds with the validated template.
 A new challenge, policy values or different scalar constants can reuse
 a key if the shape matches. Never select a plan from wallet contents.
 Use [`HolderCache::with_limits(n, bytes)`](references/exact-prover.md#holder-memory) for a count and byte budget. The defaults are eight artifacts and one GiB of tables.
-`ReleaseSlot::receive_with_cache` fetches the full artifact. A new key can reuse a local matrix across verifier pins when the public synthesis inputs match. A tight deadline can reveal prior use. Budget for cold validation and keep a separate cache per trust context. `receive` disables approval retention. Both paths can use the fixed base matrix if the process has already initialized it.
+`ReleaseSlot::receive_with_cache` fetches the full artifact. A new key can reuse a local matrix across verifier pins when the public synthesis inputs match. A tight deadline can reveal prior use. Budget for cold validation and keep a separate cache per trust context. `receive` disables approval retention. Only the default shape uses the process-wide base matrix. Either path initializes it on first use.
 `evict(pin)` removes all matching entries and leaves existing handles valid.
 After admission, matching the last query text, result limit, full template inputs and digest reuses only the matrix comparison. This includes a fresh challenge on a query different from the artifact.
 On a miss, budget for rehashing the approved matrices if the synthesis inputs match the artifact or compiling the incoming program afresh otherwise. The digest check precedes wallet selection.

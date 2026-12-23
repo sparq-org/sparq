@@ -317,7 +317,8 @@ impl ReleaseSlot<'_> {
     /// Fetch and check a fresh artifact inside the agreed interval. This path
     /// has no cross-request approval cache. Use it when another party can
     /// choose the artifact or observe whether a fetch takes place.
-    /// The process may already have initialized the fixed base matrix.
+    /// Only the default shape uses the process-wide base matrix. Either
+    /// receive path initializes it on first use.
     /// Budget for a cold check, proof and user decision on every invocation.
     pub fn receive(
         self,
@@ -344,7 +345,8 @@ impl ReleaseSlot<'_> {
     /// when all public synthesis inputs match. A tight deadline can reveal
     /// that prior use through success or refusal. Budget for cold validation
     /// and keep a separate cache per trust context. [Self::receive] disables
-    /// approval retention. Both paths share the process-wide base matrix.
+    /// approval retention. Only the default shape shares a process-wide
+    /// base matrix, initialized on first use by either path.
     pub fn receive_with_cache(
         self,
         cache: &mut crate::HolderCache,
