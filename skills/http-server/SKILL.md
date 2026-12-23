@@ -440,14 +440,13 @@ solutions it is instantiated from), which both paths do — see
 the first-read finding.
 
 <!-- sq-7d3dj.34.1 -->
-**Single parse per request (HTTP floor).** The read path parses each request query with
-`spargebra` exactly ONCE — the server parses to classify the form + apply any protocol dataset
-override, then hands the resulting algebra straight to the engine's `*_prepared` entry points
-(`query_json_stream_prepared_with_budget` for streamed JSON SELECT,
-`query_json_prepared_with_budget` for inline JSON SELECT, `ask_prepared_with_budget` for ASK),
-so the engine does not re-parse the query string. This shaves one full parse off the per-request
-floor for ARBITRARY novel queries (no query cache — parsing is still paid, just not twice);
-negligible on a trivial `ASK{}` (sub-µs), and larger on realistic multi-pattern queries.
+**Single parse for JSON SELECT and ASK.** For a direct query body or a `query=` form,
+the server keeps the parse used to classify the request. After authorization and generation
+selection it applies any protocol dataset override to that algebra, preserving SPARQL
+`VERSION` declarations. GET and HEAD parse after authorization. Ordinary JSON SELECT and ASK
+execution uses `query_json_stream_prepared_with_budget` for streamed SELECT,
+`query_json_prepared_with_budget` for inline SELECT and `ask_prepared_with_budget` for ASK.
+The parse belongs to one request. EXPLAIN and other renderers can parse the query text again.
 
 ```sh
 curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/sparql-results+xml' \

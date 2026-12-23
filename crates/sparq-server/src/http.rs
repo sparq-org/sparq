@@ -56,7 +56,7 @@ use sparq_serve::{
 };
 
 use crate::exec::{
-    apply_update_dataset, prepare_with_dataset, DatasetOverride, PrepareError, QueryForm,
+    apply_update_dataset, prepare_parsed, DatasetOverride, ParsedQuery, PrepareError, QueryForm,
     UpdateDatasetError, UsingOverride,
 };
 use crate::negotiate::{
@@ -1750,11 +1750,10 @@ pub(crate) fn unauthorized() -> Response {
 /// `update=` form field and `application/sparql-update` Content-Type are gated as writes
 /// unconditionally at their call sites (they ARE updates by protocol definition), without
 /// consulting this function.
-pub(crate) fn payload_mutates(sparql: &str) -> bool {
-    // Provably a read-only query => a read (`is_ok`). Otherwise (parses as an update, OR
-    // parses as neither) => fail-safe to a write (`is_err`). The two non-read cases share one
-    // branch on purpose: both must be gated as a write, so distinguishing them changes nothing.
-    spargebra::SparqlParser::new().parse_query(sparql).is_err()
+fn payload_mutates(query: &ParsedQuery<'_>) -> bool {
+    // Preserve the parser's syntax decision. VERSION metadata errors
+    // after a successful query parse still belong to preparation.
+    query.syntax_rejected()
 }
 
 /// (sq-gos8) Maps the auth-classifier [`Operation`] to the structured-audit
@@ -5886,7 +5885,7 @@ async fn sparql_endpoint(
                     let explain = explain_mode(&url_params, None, &headers);
                     let resp = run_query(
                         &state,
-                        q,
+                        ParsedQuery::parse(q),
                         &headers,
                         method == Method::HEAD,
                         explain,
@@ -5993,7 +5992,8 @@ async fn handle_post(
             Ok(s) => s,
             Err(_) => return bad_request("request body is not valid UTF-8"),
         };
-        let op = if payload_mutates(s) {
+        let query = ParsedQuery::parse(s);
+        let op = if payload_mutates(&query) {
             Operation::Write
         } else {
             Operation::Read
@@ -6043,7 +6043,7 @@ async fn handle_post(
             }
         };
         let explain = explain_mode(url_params, None, headers);
-        let resp = run_query(state, s, headers, false, explain, pin, url_dataset).await;
+        let resp = run_query(state, query, headers, false, explain, pin, url_dataset).await;
         #[cfg(feature = "audit-log")]
         if let Some(a) = audit {
             a.emit(&resp);
@@ -6064,7 +6064,8 @@ async fn handle_post(
         // an `update=` form field is rejected with an explicit 400 BEFORE any auth/work (matching
         // Oxigraph's "SPARQL updates are not compatible with the QUERY HTTP method"). A normal
         // `POST` (`is_query == false`) keeps accepting `update=` as a write below.
-        if is_query && params.contains_key("update") {
+        let update = params.get("update");
+        if is_query && update.is_some() {
             return bad_request(
                 "SPARQL updates are not compatible with the QUERY HTTP method; use POST for an \
                  'update=' form field",
@@ -6078,15 +6079,15 @@ async fn handle_post(
         // this fixes. Only the ambiguous `query=`/generic path falls through to content
         // inspection — a `query=` whose value parses as an UPDATE is still gated as a write
         // (an UPDATE smuggled through the query parameter).
-        let op = if params.contains_key("update") {
+        let query = params
+            .get("query")
+            .filter(|_| update.is_none())
+            .map(|text| ParsedQuery::parse(text));
+        let op = if update.is_some() || query.as_ref().is_some_and(payload_mutates) {
             Operation::Write
         } else {
-            match params.get("query") {
-                Some(q) if payload_mutates(q) => Operation::Write,
-                Some(_) => Operation::Read,
-                // Neither parameter present: not a write, let the query handler return its 400.
-                None => Operation::Read,
-            }
+            // A missing parameter still reaches the query handler's 400.
+            Operation::Read
         };
         // sq-0bxp: audit the url-encoded form request (fingerprint the update= or
         // query= payload it carries).
@@ -6124,7 +6125,7 @@ async fn handle_post(
         }
         // The SPARQL 1.1 Protocol url-encoded UPDATE operation (`update=` form) submits through
         // the same sequenced writer as `application/sparql-update`.
-        if let Some(u) = params.get("update") {
+        if let Some(u) = update {
             // (sq-ci2d6) `?generation` is a READ pin (default build, bounded to the
             // ring's concurrency-retention window); an update always applies to the current
             // generation, so pinning one is an HONEST refusal, never a silent ignore.
@@ -6156,7 +6157,7 @@ async fn handle_post(
             audit_access_finish(state, aa, &resp);
             return resp;
         }
-        let resp = match params.get("query") {
+        let resp = match query {
             Some(q) => {
                 let pin = match resolve_pin(state, url_params, Some(&params)) {
                     Ok(pin) => pin,
@@ -6610,7 +6611,7 @@ pub(crate) async fn run_update(state: &AppState, update: String) -> Response {
 /// uninstrumented stretch gets a 503 on time.
 async fn run_query(
     state: &AppState,
-    sparql: &str,
+    query: ParsedQuery<'_>,
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
@@ -6618,7 +6619,7 @@ async fn run_query(
     dataset: &DatasetOverride,
 ) -> Response {
     let number = gen.number();
-    let resp = run_query_pinned(state, sparql, headers, head_only, explain, gen, dataset).await;
+    let resp = run_query_pinned(state, query, headers, head_only, explain, gen, dataset).await;
     with_generation_header(resp, number)
 }
 
@@ -6753,7 +6754,7 @@ fn run_inline_query(execute: impl FnOnce() -> Response) -> Response {
 
 async fn run_query_pinned(
     state: &AppState,
-    sparql: &str,
+    query: ParsedQuery<'_>,
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
@@ -6762,7 +6763,8 @@ async fn run_query_pinned(
     // (`default-graph-uri` / `named-graph-uri`); empty for the common in-query / no-dataset case.
     dataset: &DatasetOverride,
 ) -> Response {
-    let prepared = match prepare_with_dataset(sparql, dataset) {
+    let sparql = query.text;
+    let prepared = match prepare_parsed(query, dataset) {
         Ok(p) => p,
         // (sq-cz89/sq-j9zs) The parser echoes the offending query token verbatim;
         // withhold it from the body (it is caller input, but an info-leak contract regardless)
@@ -11162,7 +11164,10 @@ mod auth_tests {
             "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
             "DESCRIBE <http://ex/s>",
         ] {
-            assert!(!payload_mutates(q), "{q:?} must be a read");
+            assert!(
+                !payload_mutates(&ParsedQuery::parse(q)),
+                "{q:?} must be a read"
+            );
         }
         // Writes (updates) mutate.
         for u in [
@@ -11173,13 +11178,66 @@ mod auth_tests {
             "CLEAR DEFAULT",
             "LOAD <http://ex/d> INTO GRAPH <http://ex/g>",
         ] {
-            assert!(payload_mutates(u), "{u:?} must be a write");
+            assert!(
+                payload_mutates(&ParsedQuery::parse(u)),
+                "{u:?} must be a write"
+            );
         }
         // Garbage that parses as neither is fail-closed to a write.
         assert!(
-            payload_mutates("this is not sparql"),
+            payload_mutates(&ParsedQuery::parse("this is not sparql")),
             "unparsable must fail closed to a write"
         );
+    }
+
+    #[tokio::test]
+    async fn post_reuses_the_classification_parse_after_dataset_selection() {
+        use crate::exec::QUERY_PARSES;
+
+        let state = AppState::with_config(
+            Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap(),
+            ServerConfig {
+                auth_token: Some("write".into()),
+                ..Default::default()
+            },
+        );
+        let ask = "VERSION '1.1' ASK { ?s ?p ?o }";
+        let form = format!("query=ASK+%7B%7D&query={ask}&default-graph-uri=urn:missing");
+        let denied = StatusCode::UNAUTHORIZED;
+        let bad = StatusCode::BAD_REQUEST;
+        let mixed = "query=ASK+{}&update=CLEAR+ALL";
+        for (ct, body, query_method, status, parses, answer) in [
+            (SPARQL_QUERY_CT, ask, false, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, &form, false, StatusCode::OK, 1, Some(false)),
+            (FORM_CT, &form, true, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, "query=VERSION+'9'+ASK+{}", false, bad, 1, None),
+            (SPARQL_QUERY_CT, "DROP ALL", false, denied, 1, None),
+            (FORM_CT, "query=invalid", false, denied, 1, None),
+            (FORM_CT, mixed, false, denied, 0, None),
+            (FORM_CT, "update=CLEAR+ALL", true, bad, 0, None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            QUERY_PARSES.set(0);
+            let response = handle_post(
+                &state,
+                &headers,
+                &Bytes::copy_from_slice(body.as_bytes()),
+                &HashMap::new(),
+                &DatasetOverride::default(),
+                &UsingOverride::default(),
+                query_method,
+            )
+            .await;
+            assert_eq!(response.status(), status, "{body}");
+            assert_eq!(QUERY_PARSES.get(), parses, "{body}");
+            if let Some(value) = answer {
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                assert_eq!(bytes, results::ask_to_json(value), "{body}");
+            }
+        }
     }
 
     #[test]
@@ -12064,7 +12122,7 @@ mod inline_query_tests {
         }
         let response = run_query(
             &state,
-            hit,
+            ParsedQuery::parse(hit),
             &headers,
             false,
             ExplainMode::Off,
@@ -12136,7 +12194,7 @@ mod inline_query_tests {
                 let run = |state| {
                     run_query(
                         state,
-                        text,
+                        ParsedQuery::parse(text),
                         &headers,
                         head,
                         ExplainMode::Off,
@@ -12211,7 +12269,7 @@ mod inline_query_tests {
         for text in [HIT, EMPTY] {
             let response = run_query(
                 &state,
-                text,
+                ParsedQuery::parse(text),
                 &HeaderMap::new(),
                 false,
                 ExplainMode::Off,
