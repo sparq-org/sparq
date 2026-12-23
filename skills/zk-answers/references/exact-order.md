@@ -80,22 +80,30 @@ The check keeps complete VALUES rows together. For a direct signed
 scan it tries subjects and objects independently, including blank subjects
 where permitted and nonintegral decimals. In addition to the built-in
 examples it tries up to four query IRIs for subjects and for IRI-only
-account objects. Generic objects have two independent budgets of four
-terms each, one for quantities and one for IRIs and plain strings together.
+account objects. Generic objects have separate allowances for quantities
+and for IRIs and plain strings together. Each starts with four terms.
 The planner gives key constants and same-page key lookups priority,
 then required same-page lookups, then direct filter constants.
-Other lookup terms follow. When a scan or a direct binding guarantees
+Other lookup terms follow. For example, the lookup in
+`ORDER BY (EXISTS { ?s :p 2 })` on `?s :p ?x` can use the object
+`2` even if a long `FILTER(?x IN (...))` mentions it last.
+
+When a scan or a direct binding guarantees
 that `?s` is bound, a required Boolean result passes through the
 selected arm of `IF(BOUND(?s), …, …)` or its negation. With a nullable
 guard neither arm is mandatory. Both arms undergo expression validation.
-The planner defers terms used only in the skipped arm, including terms
-reached through BIND and projections, until it has tried the live terms
-and their numeric neighbors. A binding used by both arms stays live. For example, the lookup in
-`ORDER BY (EXISTS { ?s :p 2 })` on `?s :p ?x` can use the object
-`2` even if a long `FILTER(?x IN (...))` mentions it last. The planner
-skips known exclusions before counting examples and tries the two
-closest fixed-point values on either side of numeric bounds within the
-same budget. Quantity-only pages use the quantity budget. Name objects
+A filter that requires a variable to evaluate to true or false carries
+that requirement through BIND and direct copies in scope.
+A binding used by both arms stays live.
+
+The planner skips known exclusions before counting examples. It tries
+live quantities and the two closest fixed-point values on either side
+of each bound before quantities used only in a skipped arm. Deferred
+quantities can use the remaining allowance or two places, whichever
+is larger. For example, the neighbors of `99` can use every remaining
+place without satisfying `ROUND(?x)>99`. A skipped arm mentioning
+`100` and `101` can still supply a pair. The shared row limit applies
+to all attempts. Quantity-only pages use the quantity budget. Name objects
 use the plain string part of the second budget.
 Direct subjects and their copies on `NUMERIC4` pages with signed subject
 order use the issuer's complete IRI words up to 256 bytes. The scalar

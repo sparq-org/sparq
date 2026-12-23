@@ -1944,17 +1944,15 @@ fn mixed_lookups_and_inactive_constants_match_issued_answers() {
     }
 }
 
-#[test]
-fn request_examples_enforce_required_status_and_holder_facts() {
-    let snapshot = checks::snapshot();
-    let mut doc = checks::checked(1, Some(3), 2).document;
+fn checked_page(index: u32, holder: u8) -> Credential {
+    let mut doc = checks::checked(1, Some(holder), index).document;
     for (s, n) in [("a", 1), ("b", 2)] {
         doc.push_str(&format!(
             "<urn:{s}> <urn:payments:p> {} .\n",
             oxrdf::Literal::from(n)
         ));
     }
-    let issued = columns::issue_for(
+    columns::issue_for(
         columns::NUMERIC_SCHEMA,
         &doc,
         &issuer(1).method,
@@ -1962,7 +1960,13 @@ fn request_examples_enforce_required_status_and_holder_facts() {
         [1; 32],
         checks::times(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn request_examples_enforce_required_status_and_holder_facts() {
+    let snapshot = checks::snapshot();
+    let issued = checked_page(2, 3);
     let opening = columns::open(&issued).unwrap();
     assert!(opening.holder.is_some());
     assert_eq!(opening.entries.len(), 2);
@@ -2286,14 +2290,26 @@ fn guaranteed_filter_arms_keep_required_lookup_priority() {
     let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
     for (cut, subject) in [("LIMIT 1", "urn:a"), ("OFFSET 1", "urn:b")] {
         let expected = [Some(Term::from(oxrdf::NamedNode::new(subject).unwrap()))];
-        for guard in [
-            "IF(BOUND(?s), EXISTS { <urn:b> :p 7 }, ?x=7)",
-            "IF(!BOUND(?s), ?x=7, EXISTS { <urn:b> :p 7 })",
+        for (bindings, guard) in [
+            ("", "IF(BOUND(?s), EXISTS { <urn:b> :p 7 }, ?x=7)"),
+            ("", "IF(!BOUND(?s), ?x=7, EXISTS { <urn:b> :p 7 })"),
+            (
+                "BIND(EXISTS { <urn:b> :p 7 } AS ?b)",
+                "IF(BOUND(?s), ?b, ?x=7)",
+            ),
+            (
+                "BIND(EXISTS { <urn:b> :p 7 } AS ?v) BIND(?v AS ?b)",
+                "IF(!BOUND(?s), ?x=1, ?b)",
+            ),
+            (
+                "BIND(NOT EXISTS { <urn:b> :p 7 } AS ?b)",
+                "!IF(BOUND(?s), ?b, ?x=1)",
+            ),
         ] {
             for values in ["3,4,5,6,7", "7,6,5,4,3"] {
                 let r = numeric_request(
                     &format!(
-                        "SELECT ?s {{ ?s :p ?x FILTER({guard} && ?x IN ({values})) }}
+                        "SELECT ?s {{ ?s :p ?x {bindings} FILTER({guard} && ?x IN ({values})) }}
                          ORDER BY ?x {cut}"
                     ),
                     1,
@@ -2310,6 +2326,7 @@ fn ordered_examples_follow_only_live_binding_consumers() {
     let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
     let fractional = issue(2, &[("a", "5.5", "decimal"), ("b", "6", "integer")]);
     let shared = issue(3, &[("a", "2", "integer"), ("b", "6", "integer")]);
+    let rounded = issue(4, &[("a", "100", "integer"), ("b", "101", "integer")]);
     for (cut, first, second) in [
         ("LIMIT 1", "urn:a", "urn:b"),
         ("OFFSET 1", "urn:b", "urn:a"),
@@ -2338,6 +2355,11 @@ fn ordered_examples_follow_only_live_binding_consumers() {
             let r = query("?s :p ?x FILTER(?x > 5)", key);
             checked_ordered_rows(&r, &fractional, &subject(second));
         }
+        let r = query(
+            "?s :p ?x FILTER(ROUND(?x)>99)",
+            "IF(BOUND(?s),?x,IF(?x=100,101,3))",
+        );
+        checked_ordered_rows(&r, &rounded, &subject(first));
         let bad = query("?s :p ?x BIND(RAND() AS ?k)", "IF(BOUND(?s),?x,?k)");
         assert!(bad.admit(bad.verification_key).is_err());
     }
@@ -2429,4 +2451,35 @@ fn ordered_pages_enforce_signed_times_and_issuer_selection() {
     let mut changed = good;
     changed.slots[0].times[2] = changed.slots[0].times[0];
     assert!(!valid(&template, changed));
+
+    let snapshot = checks::snapshot();
+    r.checks = checks::policy(&snapshot).checks;
+    let plan = r.admit(r.verification_key).unwrap();
+    let template = local(r.shape().unwrap());
+    let page = |index, holder| {
+        let doc = checked_page(index, holder);
+        let wallet = Imported::import(&doc).unwrap();
+        let inputs = Inputs {
+            keys: &[keypair_from_seed(&[holder; 32])],
+            snapshots: std::slice::from_ref(&snapshot),
+            ..Default::default()
+        };
+        let result = Relation::select(&r, &plan, &[&wallet], &inputs);
+        if let Ok(p) = &result {
+            compare(&r, &reference(&[&doc]), p);
+        }
+        result
+    };
+    let good = page(2, 3).unwrap();
+    assert!(valid(&template, good.clone()));
+    // Index zero is revoked in the same accepted snapshot.
+    assert!(matches!(page(0, 3), Err(Error::Credential)));
+    let mut missing = good.clone();
+    missing.slots[0].entries[0] = None;
+    assert!(!valid(&template, missing));
+    let other = page(2, 4).unwrap();
+    assert!(valid(&template, other.clone()));
+    let mut swapped = good;
+    swapped.slots[0].binding = other.slots[0].binding.clone();
+    assert!(!valid(&template, swapped));
 }

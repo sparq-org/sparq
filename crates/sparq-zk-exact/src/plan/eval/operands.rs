@@ -26,6 +26,9 @@ impl Proposal {
 #[derive(Default)]
 struct Inputs {
     vars: Scope,
+    // An EBV required by a filter can reach a lookup through a BIND.
+    // Keep conflicting requirements unprioritized.
+    outcomes: BTreeMap<Var, Option<bool>>,
     params: BTreeSet<usize>,
     lookup_params: BTreeSet<usize>,
     deferred: BTreeSet<usize>,
@@ -120,6 +123,7 @@ impl Inputs {
 
     fn project(&mut self, schema: &Scope) {
         self.vars.retain(|v| schema.contains(v));
+        self.outcomes.retain(|v, _| schema.contains(v));
         self.deferred_vars.retain(|v| schema.contains(v));
     }
 
@@ -131,7 +135,19 @@ impl Inputs {
     // truth value. Neither arm of an uncertain choice is mandatory.
     fn outcome(&mut self, e: &Expr, bound: Option<&Node>, required: Option<bool>) {
         match e {
-            Expr::Term(a) => self.atom(a),
+            Expr::Term(a) => {
+                self.atom(a);
+                if let (Atom::Var(v), Some(value)) = (a, required) {
+                    self.outcomes
+                        .entry(*v)
+                        .and_modify(|old| {
+                            if *old != Some(value) {
+                                *old = None;
+                            }
+                        })
+                        .or_insert(Some(value));
+                }
+            }
             Expr::Plus(a) => self.expr(a, bound),
             Expr::Math(_, a, b, _) => {
                 self.expr(a, bound);
@@ -183,11 +199,18 @@ fn cell(term: &Term) -> Option<Cell> {
     Some(Cell { id, kind, value })
 }
 
-// Include at most four additional term identities per family. Deduplicate
-// the built-ins and the parameter slots before charging the limit. The
-// comparison value would collapse distinct lexical peers.
 fn add_examples(cells: &mut Vec<Example>, candidates: impl Iterator<Item = Example>) {
-    let limit = cells.len() + 4;
+    extend_examples(cells, candidates, 4);
+}
+
+// Deduplicate the built-ins and the parameter slots before charging the
+// limit. The comparison value would collapse distinct lexical peers.
+fn extend_examples(
+    cells: &mut Vec<Example>,
+    candidates: impl Iterator<Item = Example>,
+    count: usize,
+) {
+    let limit = cells.len() + count;
     for candidate in candidates {
         if cells.iter().any(|x| x.term == candidate.term) {
             continue;
@@ -216,8 +239,7 @@ fn neighbors(term: &Term) -> Option<[Term; 4]> {
     Some([step, -step, 2 * step, -2 * step].map(|delta| number(n + delta, DEC)))
 }
 
-// Spend the same family budget across both groups, exhausting live
-// bounds and their neighbors before drawing on skipped expressions.
+// Within each group try written bounds before their numeric neighbors.
 fn quantities<'a>(
     terms: impl Iterator<Item = &'a Term> + Clone + 'a,
     object: impl Fn(&Term) -> Option<Example> + Copy + 'a,
@@ -309,7 +331,8 @@ impl<'a> Key<'a> {
                                 }
                             }
                         }
-                        masks.expr(e, Some(child));
+                        let required = masks.outcomes.remove(v).flatten();
+                        masks.outcome(e, Some(child), required);
                         filters.push(node);
                     }
                 }
@@ -672,10 +695,13 @@ impl<'a> Key<'a> {
                         .into_iter()
                         .filter_map(|l| object(&l.into()))
                         .collect::<Vec<_>>();
-                    add_examples(
-                        &mut objects,
-                        quantities(live, object).chain(quantities(deferred, object)),
-                    );
+                    let base = objects.len();
+                    add_examples(&mut objects, quantities(live, object));
+                    // A single live bound and its neighbors can use all four
+                    // slots. Keep room for a deferred pair without displacing
+                    // a live candidate. All trials draw from the same row cap.
+                    let remaining = 4 - (objects.len() - base);
+                    extend_examples(&mut objects, quantities(deferred, object), remaining.max(2));
                     objects
                 };
                 if fixed(o).is_none()
