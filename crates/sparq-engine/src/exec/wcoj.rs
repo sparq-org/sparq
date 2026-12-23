@@ -1426,8 +1426,6 @@ fn try_direct_join(
                 while i != u32::MAX {
                     // One probe can match the entire build.
                     if rows.len().is_multiple_of(PROBE_BATCH) {
-                        #[cfg(test)]
-                        bind_join_run_grouping::observe_poll(rows.len());
                         limits.worker_check(rows.len())?;
                     }
                     rows.push(merge_rows(&build.rows[i as usize], row, &[], &cols));
@@ -1464,6 +1462,9 @@ fn try_key_filter(build: &Bindings, probe: &mut Bindings, key: usize) -> Option<
         || probe.vars[key + 1..].contains(&probe.vars[key])
         || budget::working_set_limited()
         || budget::evaluation_capacity_active()
+        // Keep the serial hash probe when waiting for the sole worker
+        // would prevent the caller from polling its budget.
+        || (budget::active() && rayon::current_num_threads() == 1)
     {
         return None;
     }
@@ -1484,8 +1485,6 @@ fn try_key_filter(build: &Bindings, probe: &mut Bindings, key: usize) -> Option<
     let rows = rows
         .par_chunks_mut(PROBE_BATCH)
         .map(|chunk| {
-            #[cfg(test)]
-            bind_join_run_grouping::observe_poll(0);
             limits.worker_check(0)?;
             let mut all = true;
             for row in chunk {
@@ -2160,6 +2159,7 @@ mod indexed_probe_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn direct_join_filters_large_probes_with_small_key_sets() {
+        let workers = pool(2);
         let n = PAR_THRESHOLD;
         let keys = [7, Id::MAX, 8];
         let large: Vec<_> = (1..=(PROBE_BATCH + 1) as Id).collect();
@@ -2218,7 +2218,8 @@ mod indexed_probe_tests {
                     (build, probe)
                 };
                 let expected = hash_join_with_parallelism(&l, &r, false);
-                let actual = budget::with_budget(limits, || join_bindings(l, r));
+                let actual =
+                    workers.install(|| budget::with_budget(limits, || join_bindings(l, r)));
                 assert_eq!(actual.vars, expected.vars);
                 assert_eq!(actual.sorted_by, expected.sorted_by);
                 assert!(actual.rows == expected.rows);
@@ -2294,49 +2295,51 @@ mod indexed_probe_tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn assert_interrupted_join(build: &mut Bindings, probe: &mut Bindings, limits: &QueryBudget) {
+        use crate::{BudgetExceeded, QueryFailure};
+
+        budget::with_budget(limits, || {
+            let out = try_direct_join(build, probe, &[(0, 0)]).unwrap();
+            assert!(out.rows.is_empty());
+            assert_eq!(
+                budget::failure(),
+                Some(QueryFailure::Budget(BudgetExceeded::Cancelled))
+            );
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn direct_join_sparse_heads_poll_during_build_and_hot_posting() {
         pool(1).install(|| {
-            for (range, skip) in [(0..1, 0), (0..1, 3), (PROBE_BATCH..PROBE_BATCH + 1, 0)] {
-                let mut build = repeated_key(PAR_THRESHOLD);
-                build.rows[0][0] = Id::MAX;
-                let mut probe = repeated_key(2 * PAR_THRESHOLD);
-                for row in &mut probe.rows[1..] {
-                    row[0] = 2;
-                }
-                bind_join_run_grouping::cancel_at(range, skip, |limits| {
-                    budget::with_budget(limits, || {
-                        let out = try_direct_join(&mut build, &mut probe, &[(0, 0)]).unwrap();
-                        assert!(out.rows.is_empty());
-                        assert_eq!(
-                            budget::check(0).unwrap_err(),
-                            "query budget exceeded (cancelled)"
-                        );
-                    });
+            let mut build = repeated_key(PAR_THRESHOLD);
+            build.rows[0][0] = Id::MAX;
+            let mut probe = repeated_key(2 * PAR_THRESHOLD);
+            probe.rows.fill(Row::from_slice(&[2]));
+            probe.rows.last_mut().unwrap()[0] = 1;
+            for skip in [0, 3] {
+                bind_join_run_grouping::cancel_at(0..1, skip, |limits| {
+                    assert_interrupted_join(&mut build, &mut probe, limits);
                 });
             }
+            // Only the last probe matches. Skip all lookups and the first
+            // posting poll so only a check within the posting can fire.
+            budget::with_worker_pulse(probe.rows.len() + 1, |limits| {
+                assert_interrupted_join(&mut build, &mut probe, limits);
+            });
         });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn direct_join_key_filter_polls_on_misses() {
-        pool(1).install(|| {
+        pool(2).install(|| {
             let mut build = repeated_key(1);
+            build.rows[0][0] = 2;
             let mut probe = repeated_key(PAR_THRESHOLD);
-            for row in &mut probe.rows {
-                row[0] = 2;
-            }
-            // An exit poll alone would miss cancellation during the scan.
-            bind_join_run_grouping::cancel_at(0..1, 3, |limits| {
-                budget::with_budget(limits, || {
-                    let out = try_direct_join(&mut build, &mut probe, &[(0, 0)]).unwrap();
-                    assert!(out.rows.is_empty());
-                    assert_eq!(
-                        budget::check(0).unwrap_err(),
-                        "query budget exceeded (cancelled)"
-                    );
-                });
+            // The flag clears inside the worker poll, before the exit check.
+            budget::with_worker_pulse(0, |limits| {
+                assert_interrupted_join(&mut build, &mut probe, limits);
             });
         });
     }
