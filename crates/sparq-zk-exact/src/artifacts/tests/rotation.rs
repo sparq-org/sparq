@@ -1,6 +1,83 @@
 use super::*;
 use crate::tests::{licence, request};
-use crate::Imported;
+use crate::{Imported, IssuerKey, StatusPolicy};
+use sparq_merkle_suite::columns;
+
+// Hold the source fixed while varying one public input at a time. The
+// first approval must still be resident during every independent miss.
+fn check_shape_misses(cache: &mut HolderCache, first: &Approved, req: &Request) {
+    for change in [
+        |r: &mut Request| r.max_credentials = 2,
+        |r: &mut Request| r.checks.holder_binding = Some(vec![]),
+        |r: &mut Request| {
+            r.checks.status = Some(StatusPolicy {
+                accepted: vec![[1; 32]],
+                allow_missing: false,
+            });
+        },
+        |r: &mut Request| {
+            r.issuers.truncate(1);
+            let key = columns::link::SigningKey::ed25519([7; 32]);
+            r.issuers[0].key = IssuerKey::Linkable(key.public_key());
+        },
+        |r: &mut Request| {
+            for issuer in &mut r.issuers {
+                issuer.schema = columns::WIDE_SCHEMA;
+            }
+        },
+    ] {
+        let mut other = req.clone();
+        change(&mut other);
+        other.check_fields(other.verification_key).unwrap();
+        let setup = Setup::generate_for(&other).unwrap();
+        let pin = setup.verifier().unwrap().digest();
+        let bytes = setup.encode();
+        drop(setup);
+        let (approved, sources) = observe_local(|| cache.prefetch(pin, &bytes).unwrap());
+        assert_eq!(sources, [Some(req.query.clone())]);
+        assert!(!Arc::ptr_eq(&first.template, &approved.template));
+        assert_eq!(approved.digest(), pin);
+        assert!(cache.evict(pin));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(
+            cache.entries[0].approved.artifact_digest,
+            first.artifact_digest
+        );
+    }
+}
+
+// max_results caps admission. The canonical header records the compiled
+// result width even when the caller allows more rows.
+fn check_result_limit() {
+    let mut req = request([1; 32]);
+    req.query = "SELECT ?v { ?s <urn:payments:amount> ?v }".into();
+    req.max_results = 8;
+    req.max_bytes = 1 << 18;
+    let setup = Setup::generate_for(&req).unwrap();
+    let pin = setup.verifier().unwrap().digest();
+    let mut bytes = setup.encode();
+    drop(setup);
+    let mut cache = HolderCache::default();
+    let first = cache.prefetch(pin, &bytes).unwrap();
+    req.verification_key = pin;
+    req.max_results = 7;
+    assert_eq!(req.shape_for_generation().unwrap_err(), Error::Capacity);
+    req.max_results = 9;
+    let shape = req.shape_for_generation().unwrap();
+    assert!(first.verifier.shape.same_template(&shape));
+
+    // Smaller bounds fail admission. Larger noncanonical headers fail decoding.
+    for (bound, error) in [(7u16, Error::Capacity), (9, Error::Key)] {
+        bytes[5..7].copy_from_slice(&bound.to_be_bytes());
+        assert_eq!(cache.prefetch(pin, &bytes).err(), Some(error));
+    }
+    let rotated = Setup::generate_for(&req).unwrap();
+    let new_pin = rotated.verifier().unwrap().digest();
+    assert_ne!(new_pin, pin);
+    let (second, sources) = observe_local(|| cache.prefetch(new_pin, &rotated.encode()).unwrap());
+    assert!(sources.is_empty());
+    assert!(Arc::ptr_eq(&first.template, &second.template));
+}
 
 #[test]
 fn rotated_keys_share_only_identical_local_templates() {
@@ -14,6 +91,7 @@ fn rotated_keys_share_only_identical_local_templates() {
     let original_bytes = original.encode();
     let first = cache.prefetch(old_pin, &original_bytes).unwrap();
     let one = cache.retained_bytes();
+    check_shape_misses(&mut cache, &first, &req);
 
     // A different spelling has the same structure, key and matrix digest.
     // It must still be compiled independently, including its source.
@@ -105,4 +183,5 @@ fn rotated_keys_share_only_identical_local_templates() {
         mismatched.prepared = wrong.prepared.clone();
         assert_eq!(mismatched.verify(&req, &response), Err(Error::Proof));
     }
+    check_result_limit();
 }

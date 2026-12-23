@@ -21,12 +21,50 @@ fn compare(cs: ConstraintSystemRef<Fr>) {
 
 #[test]
 fn real_rows_match_arkworks() {
-    compare(synthesize(Shape::BASE).unwrap());
-    let mut req = crate::tests::request([1; 32]);
-    req.query = "SELECT ?v { ?s <urn:payments:amount> ?v }".into();
-    req.max_results = 8;
-    req.max_bytes = 1 << 18;
-    compare(synthesize(req.shape().unwrap()).unwrap());
+    use sparq_merkle_suite::columns;
+
+    for shape in [
+        Shape::BASE,
+        Shape {
+            linkable: true,
+            ..Shape::BASE
+        },
+        Shape {
+            slots: 2,
+            holder: true,
+            status: true,
+            ..Shape::BASE
+        },
+        Shape {
+            subject: true,
+            holder: true,
+            status: true,
+            ..Shape::BASE
+        },
+    ] {
+        compare(synthesize(shape.check().unwrap()).unwrap());
+    }
+
+    for (schema, query) in [
+        (columns::SCHEMA, "SELECT ?v { ?s <urn:payments:amount> ?v }"),
+        (columns::WIDE_SCHEMA, "CONSTRUCT { ?s <urn:value> ?v } WHERE { ?s <urn:payments:amount> ?v }"),
+        (columns::NUMERIC_SCHEMA, "SELECT ?v { ?s <urn:payments:amount> ?v FILTER(?v > 0) }"),
+        (columns::INDEXED_SCHEMA, "SELECT ?v { <urn:s> ?p ?v }"),
+        (columns::TEXT_SCHEMA, "SELECT (UCASE(?name) AS ?v) { ?s <https://schema.org/name> ?name }"),
+        (columns::REFERENCE_SCHEMA, "BASE <https://example.org/> SELECT (IRI(?x) AS ?v) { ?s <https://schema.org/name> ?x }"),
+    ] {
+        let mut req = crate::tests::request([1; 32]);
+        for issuer in &mut req.issuers {
+            issuer.schema = schema;
+        }
+        req.query = query.into();
+        req.max_results = 256;
+        req.max_bytes = 1 << 20;
+        let shape = req.shape_for_generation().unwrap();
+        assert!(shape.program.is_some());
+        assert_eq!(shape.schema, schema);
+        compare(synthesize(shape).unwrap());
+    }
 }
 
 #[test]

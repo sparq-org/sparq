@@ -337,10 +337,13 @@ impl ReleaseSlot<'_> {
     }
 
     /// Receive inside the release slot with a caller-owned approval cache.
-    /// Use a separate cache per trust context. Always fetch the complete
-    /// artifact, including on a hit, and budget for a cold validation.
-    /// Only a byte-identical previously validated artifact under the same
-    /// verifier pin can reuse its tables. Use [Self::receive] for isolation.
+    /// Always fetch the complete artifact. Reusing an approval requires
+    /// the same verifier pin and identical bytes. A new key still undergoes
+    /// full validation, but can share a resident local matrix across pins
+    /// when all public synthesis inputs match. A tight deadline can reveal
+    /// that prior use through success or refusal. Budget for cold validation
+    /// and keep a separate cache per trust context. Use [Self::receive] for
+    /// isolation.
     pub fn receive_with_cache(
         self,
         cache: &mut crate::HolderCache,

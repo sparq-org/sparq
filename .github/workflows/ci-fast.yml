@@ -191,14 +191,24 @@ jobs:
         env:
           SPARQ_EXPECT_EXACT_PROVER: ${{ matrix.backend }}
         run: |
+          if [[ -z "${SPARQ_EXPECT_EXACT_PROVER:-}" || "$SPARQ_EXPECT_EXACT_PROVER" != "${{ matrix.backend }}" ]]; then
+            echo "Expected SPARQ_EXPECT_EXACT_PROVER to match the native backend" >&2
+            exit 1
+          fi
           case ${{ matrix.group }} in
             domains)
               filter=(tests::bags::domains::)
-              required=(tests::bags::domains::admission_precedes_selection)
+              required=(
+                tests::bags::domains::admission_precedes_selection
+                tests::bags::domains::indexed_proofs_cover_padded_and_full_selections
+              )
               ;;
             bags)
               filter=(tests::bags:: --skip tests::bags::domains::)
-              required=(tests::bags::admission_and_shape)
+              required=(
+                tests::bags::admission_and_shape
+                tests::bags::exchange_and_layout
+              )
               ;;
             other)
               filter=(--skip tests::bags::)
