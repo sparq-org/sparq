@@ -252,10 +252,7 @@ def finish():
 # runner. The driver connects to the SDK at once, then relays the connection to
 # the observed executor when it is ready, within its own startup deadline. Bytes
 # pass through unchanged; any relay failure makes the driver exit non-zero.
-DRIVER = r'''import os, signal, socket, subprocess, sys, threading, time
-
-# The executor must connect within this many seconds; tests shorten it.
-STARTUP_SECONDS = float(os.environ.get('SPARQ_DRIVER_STARTUP_SECONDS', '300'))
+DRIVER = r'''import math, os, signal, socket, subprocess, sys, threading, time
 
 
 def terminated(signum, frame):
@@ -263,34 +260,62 @@ def terminated(signum, frame):
 
 
 signal.signal(signal.SIGTERM, terminated)
-
 if sys.argv[1:] == ['--version']:
     raise SystemExit(subprocess.call([RUNTIME, '--version']))
 if len(sys.argv) != 3 or sys.argv[1] != '--port':
     raise SystemExit(f"unexpected executor arguments: {sys.argv[1:]!r}")
+# The executor must connect within this many seconds (default 300); tests shorten it.
+setting = os.environ.get('SPARQ_DRIVER_STARTUP_SECONDS', '300')
+try:
+    STARTUP_SECONDS = float(setting)
+except ValueError:
+    STARTUP_SECONDS = math.nan
+if not (math.isfinite(STARTUP_SECONDS) and 0 < STARTUP_SECONDS <= 300):
+    raise SystemExit(f"invalid SPARQ_DRIVER_STARTUP_SECONDS: {setting!r}")
+
 upstream = socket.create_connection(('127.0.0.1', int(sys.argv[2])))
 listener = socket.socket()
 listener.bind(('127.0.0.1', 0))
 listener.listen(1)
-listener.settimeout(0.5)
-stopped = threading.Event()
+lock = threading.Lock()
 errors = []
+accepted = threading.Event()
+executor_closed = threading.Event()
+tearing_down = threading.Event()
+debugger_done = threading.Event()
 debugger = None
+downstream = None
+inbound = None
 
 
-def stop_debugger(message):
-    errors.append(message)
-    if debugger is not None and debugger.poll() is None:
-        debugger.kill()
+def stop_debugger():
+    # gdb runs in its own process group, so this also stops an inferior it leaves behind.
+    if debugger is not None:
+        try:
+            os.killpg(debugger.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
-def pump(source, sink, report):
+def fail(message):
+    with lock:
+        errors.append(message)
+    stop_debugger()
+    for connection in (upstream, downstream):
+        if connection is not None:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def pump(source, sink, direction, expected_end):
     try:
         while data := source.recv(65536):
             sink.sendall(data)
     except OSError as error:
-        if report:
-            errors.append(f"relay from the executor failed: {error}")
+        if not expected_end.is_set() and not tearing_down.is_set():
+            fail(f"relay {direction} failed: {error}")
     finally:
         try:
             sink.shutdown(socket.SHUT_WR)
@@ -299,26 +324,35 @@ def pump(source, sink, report):
 
 
 def relay():
+    global downstream, inbound
     deadline = time.monotonic() + STARTUP_SECONDS
     try:
         while True:
-            if stopped.is_set():
+            if debugger_done.is_set():
                 return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fail(f"executor did not connect within {STARTUP_SECONDS:g} s")
+                return
+            listener.settimeout(min(0.5, remaining))
             try:
                 downstream, _ = listener.accept()
                 break
             except socket.timeout:
-                if time.monotonic() > deadline:
-                    stop_debugger(f"executor did not connect within {STARTUP_SECONDS} s")
-                    return
+                continue
     except OSError as error:
-        stop_debugger(f"relay accept failed: {error}")
+        fail(f"relay accept failed: {error}")
         return
     finally:
         listener.close()
-    # The SDK-to-executor direction may fail harmlessly once the executor has exited.
-    threading.Thread(target=pump, args=(upstream, downstream, False), daemon=True).start()
-    pump(downstream, upstream, True)
+    downstream.settimeout(None)
+    accepted.set()
+    # Once the executor has closed its side, an error towards it is only teardown.
+    inbound = threading.Thread(target=pump, daemon=True,
+                               args=(upstream, downstream, 'from the SDK', executor_closed))
+    inbound.start()
+    pump(downstream, upstream, 'from the executor', tearing_down)
+    executor_closed.set()
 
 
 relaying = threading.Thread(target=relay, daemon=True)
@@ -328,22 +362,32 @@ try:
         debugger = subprocess.Popen(
             ['gdb', '--nx', '--quiet', '--batch', '-x', COMMANDS, '--args',
              RUNTIME, '--port', str(listener.getsockname()[1])],
-            stdout=log, stderr=log, env=dict(os.environ, DEBUGINFOD_URLS=''))
+            stdout=log, stderr=log, env=dict(os.environ, DEBUGINFOD_URLS=''),
+            start_new_session=True)
         relaying.start()
         # After the executor connects, the run itself is bounded by the CI step timeout.
         result = debugger.wait()
 except KeyboardInterrupt:
     result = 130
 finally:
-    stopped.set()
-    if debugger is not None and debugger.poll() is None:
-        debugger.kill()
+    stop_debugger()
+    if debugger is not None:
         debugger.wait()
+    debugger_done.set()
     if relaying.ident is not None:
         relaying.join(30)
         if relaying.is_alive():
             errors.append("relay did not finish after the debugger exited")
+    tearing_down.set()
+    try:
+        upstream.shutdown(socket.SHUT_RD)
+    except OSError:
+        pass
+    if inbound is not None:
+        inbound.join(5)
     upstream.close()
+if not accepted.is_set() and not errors:
+    errors.append("executor never connected")
 if errors:
     for error in errors:
         print(error, file=sys.stderr)

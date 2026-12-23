@@ -98,7 +98,10 @@ class GuestDeterminismTests(unittest.TestCase):
             ready = directory / "sdk-connected"
             driver, env = self.driver_fixture(directory, self.RUN_ARGS, (
                 "import os, socket, struct, sys, time\n"
+                "deadline = time.monotonic() + 60\n"
                 f"while not os.path.exists({str(ready)!r}):\n"
+                "    if time.monotonic() > deadline:\n"
+                "        raise SystemExit(6)\n"
                 "    time.sleep(0.05)\n"
                 "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
                 "def exact(n):\n"
@@ -158,12 +161,68 @@ class GuestDeterminismTests(unittest.TestCase):
 
     def test_driver_stops_the_debugger_when_the_executor_never_connects(self):
         with tempfile.TemporaryDirectory() as tmp:
-            driver, env = self.driver_fixture(Path(tmp), self.RUN_ARGS,
-                                              "import time\ntime.sleep(20)\n")
+            directory = Path(tmp)
+            pid_file = directory / "executor.pid"
+            driver, env = self.driver_fixture(directory, self.RUN_ARGS, (
+                "import os, time\n"
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "time.sleep(60)\n"))
             env["SPARQ_DRIVER_STARTUP_SECONDS"] = "1"
             code, stderr = self.run_driver(driver, env)
             self.assertNotEqual(code, 0)
             self.assertIn("executor did not connect within", stderr)
+            self.assertFalse(self.alive(int(pid_file.read_text())))
+
+    @staticmethod
+    def alive(pid):
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return False
+        return state != "Z"
+
+    def test_driver_fails_when_the_debugger_exits_cleanly_without_an_executor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver, env = self.driver_fixture(Path(tmp), "raise SystemExit(0)\n",
+                                              "raise SystemExit(0)\n")
+            code, stderr = self.run_driver(driver, env)
+            self.assertNotEqual(code, 0)
+            self.assertIn("executor never connected", stderr)
+
+    def test_driver_fails_and_stops_the_executor_when_the_sdk_resets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            pid_file = directory / "executor.pid"
+            driver, env = self.driver_fixture(directory, self.RUN_ARGS, (
+                "import os, socket, sys, time\n"
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
+                "peer.sendall(b'r')\n"
+                "time.sleep(60)\n"))
+
+            def talk(connection):
+                self.assertEqual(connection.recv(1), b"r")
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                      struct.pack("ii", 1, 0))
+                connection.close()
+
+            code, stderr = self.run_driver(driver, env, talk)
+            self.assertNotEqual(code, 0)
+            self.assertIn("relay from the SDK failed", stderr)
+            self.assertFalse(self.alive(int(pid_file.read_text())))
+
+    def test_driver_refuses_an_invalid_startup_deadline_but_still_reports_its_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver, env = self.driver_fixture(Path(tmp), None,
+                                              "print('risc0-r0vm 3.0.6')\n")
+            for value in ("nan", "inf", "-1", "0", "301", "soon"):
+                bad = dict(env, SPARQ_DRIVER_STARTUP_SECONDS=value)
+                version = subprocess.run([str(driver), "--version"], env=bad,
+                                         capture_output=True, text=True, timeout=20)
+                self.assertEqual(version.returncode, 0, value)
+                refused = subprocess.run([str(driver), "--port", "1"], env=bad,
+                                         capture_output=True, text=True, timeout=20)
+                self.assertIn("invalid SPARQ_DRIVER_STARTUP_SECONDS", refused.stderr, value)
 
     def test_driver_passes_version_through_and_refuses_other_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
