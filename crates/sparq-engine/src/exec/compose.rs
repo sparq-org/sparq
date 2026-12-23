@@ -63,24 +63,38 @@ pub(super) fn eval_optional(
     witness: Option<&Variable>,
 ) -> Result<Bindings, String> {
     let l = eval_graph_pattern(graph, local, left)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(w), Some(condition)) = (witness, expr) {
+        return eval_conditional_unmatched(graph, local, l, right, condition, w);
+    }
+    let r = optional_right(graph, local, &l, right)?;
+    left_outer_join_impl(graph, local, l, r, expr, usize::MAX, witness)
+}
+
+// Keep the nested join's temporaries out of each recursive OPTIONAL frame.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn eval_conditional_unmatched(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    l: Bindings,
+    right: &GraphPattern,
+    condition: &Expression,
+    witness: &Variable,
+) -> Result<Bindings, String> {
     // The outer condition can exclude exactly the inner OPTIONAL matches.
     // A following !BOUND on the witness then needs only the surviving keys.
-    #[cfg(not(target_arch = "wasm32"))]
-    if let (
-        Some(w),
-        Some(condition),
-        GraphPattern::LeftJoin {
-            left: middle,
-            right: tail,
-            expression: None,
-        },
-    ) = (witness, expr, right)
+    if let GraphPattern::LeftJoin {
+        left: middle,
+        right: tail,
+        expression: None,
+    } = right
     {
         if let Some(flag) = as_not_bound_var(condition) {
             budget::check(0)?;
             let m = eval_graph_pattern(graph, local, middle)?;
             let t = optional_right(graph, local, &m, tail)?;
-            if let Some((lk, vars, keys)) = nested_unmatched_keys(&l, &m, &t, w, &flag) {
+            if let Some((lk, vars, keys)) = nested_unmatched_keys(&l, &m, &t, witness, &flag) {
                 drop((m, t));
                 budget::check(0)?;
                 // Use the same left sort as the merge, including its tie order.
@@ -99,11 +113,13 @@ pub(super) fn eval_optional(
             let r = eval_operator(graph, right, &[], || {
                 left_outer_join(graph, local, m, t, None)
             })?;
-            return left_outer_join_impl(graph, local, l, r, expr, usize::MAX, witness);
+            return left_outer_join_impl(
+                graph, local, l, r, Some(condition), usize::MAX, Some(witness),
+            );
         }
     }
     let r = optional_right(graph, local, &l, right)?;
-    left_outer_join_impl(graph, local, l, r, expr, usize::MAX, witness)
+    left_outer_join_impl(graph, local, l, r, Some(condition), usize::MAX, Some(witness))
 }
 
 fn optional_right(
