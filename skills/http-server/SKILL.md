@@ -360,8 +360,11 @@ canonically. **CSV** writes each value's bare lexical string (datatype/lang drop
 spec); **JSON/XML** carry the full term (value + datatype) unchanged.
 
 <!-- sq-7d3dj.34.2 -->
-**SELECT-JSON streams (TTFB).** The `application/sparql-results+json` SELECT path streams its
-body: the engine serialises on a blocking worker feeding a bounded channel, so the results
+**SELECT-JSON streams (TTFB).** For a small projected basic graph pattern, an empty
+subject–predicate range in the pinned in-memory graph can prove the join empty. The server
+can then return the projected JSON header and empty bindings inline. Row and byte caps keep
+the original plan. For other `application/sparql-results+json` SELECTs the engine serialises
+on a blocking worker feeding a bounded channel, so the results
 header + early solutions are written to the socket **before the whole result is serialised**
 (first byte before full materialisation, rather than after it). The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
@@ -440,7 +443,8 @@ the first-read finding.
 **Single parse per request (HTTP floor).** The read path parses each request query with
 `spargebra` exactly ONCE — the server parses to classify the form + apply any protocol dataset
 override, then hands the resulting algebra straight to the engine's `*_prepared` entry points
-(`query_json_stream_prepared_with_budget` for JSON SELECT, `ask_prepared_with_budget` for ASK),
+(`query_json_stream_prepared_with_budget` for streamed JSON SELECT,
+`query_json_prepared_with_budget` for inline JSON SELECT, `ask_prepared_with_budget` for ASK),
 so the engine does not re-parse the query string. This shaves one full parse off the per-request
 floor for ARBITRARY novel queries (no query cache — parsing is still paid, just not twice);
 negligible on a trivial `ASK{}` (sub-µs), and larger on realistic multi-pattern queries.
