@@ -2061,6 +2061,10 @@ fn project_object_matches(
     if prefer_indexed_probe(n, distinct) {
         return None;
     }
+    // When every key spilled, probe the full-ID table directly.
+    if table.len() == distinct {
+        slots.clear();
+    }
     #[cfg(test)]
     {
         indexed_probe_tests::OBJECT_BUCKETS.set((slots.len(), table.len()));
@@ -2076,10 +2080,7 @@ fn project_object_matches(
     if n == 0 || budget::exhausted(0) {
         return Some(Bindings::unsorted(vars, Vec::new()));
     }
-    let posting = |o: Id| {
-        if !direct {
-            return table.get(&o);
-        }
+    let bucket_posting = |o: Id| {
         let (stored, posting) = &slots[slot(o)];
         if *stored == o {
             Some(posting)
@@ -2090,7 +2091,7 @@ fn project_object_matches(
         }
     };
     let restricted = sibling.and_then(|left| {
-        if !direct
+        if slots.is_empty()
             || !(1..=BATCH).contains(&left.rows.len())
             || scan.rows[0][1] == NO_ID
             || input.vars.iter().any(|v| left.col(v).is_some())
@@ -2114,7 +2115,7 @@ fn project_object_matches(
             if i.is_multiple_of(BATCH) && budget::exhausted(0) {
                 return Some(Vec::new());
             }
-            if let Some(&(_, len)) = posting(row[2]) {
+            if let Some(&(_, len)) = bucket_posting(row[2]) {
                 selected.push(*row);
                 matches += len as usize;
                 if matches >= left.rows.len() {
@@ -2160,23 +2161,33 @@ fn project_object_matches(
         .par_chunks(BATCH)
         .try_fold(Vec::new, |mut rows, chunk| {
             limits.worker_check(0)?;
-            for &[_, s, o] in chunk {
-                if let Some(&(mut i, len)) = posting(o) {
-                    rows.reserve(len as usize);
-                    for j in 0..len {
-                        if j != 0 {
-                            i = next[i as usize];
-                        }
-                        if rows.len().is_multiple_of(BATCH) {
-                            #[cfg(test)]
-                            bind_join_run_grouping::observe_poll(rows.len());
-                            limits.worker_check(rows.len())?;
-                        }
-                        let mut row = input.rows[i as usize].clone();
-                        row.push(s);
-                        rows.push(row);
+            let emit = |(s, &(mut i, len)): (Id, &(u16, u16))| {
+                rows.reserve(len as usize);
+                for j in 0..len {
+                    if j != 0 {
+                        i = next[i as usize];
                     }
+                    if rows.len().is_multiple_of(BATCH) {
+                        #[cfg(test)]
+                        bind_join_run_grouping::observe_poll(rows.len());
+                        limits.worker_check(rows.len())?;
+                    }
+                    let mut row = input.rows[i as usize].clone();
+                    row.push(s);
+                    rows.push(row);
                 }
+                Ok::<_, crate::BudgetExceeded>(())
+            };
+            if slots.is_empty() {
+                chunk
+                    .iter()
+                    .filter_map(|&[_, s, o]| table.get(&o).map(|p| (s, p)))
+                    .try_for_each(emit)?;
+            } else {
+                chunk
+                    .iter()
+                    .filter_map(|&[_, s, o]| bucket_posting(o).map(|p| (s, p)))
+                    .try_for_each(emit)?;
             }
             Ok(rows)
         })
@@ -2863,6 +2874,8 @@ mod indexed_probe_tests {
         }
         let graph = Graph::load_str(&ttl, "turtle").unwrap();
         for (predicate, n, direct) in [
+            ("p", 2, false), // all keys spill
+            ("p", 6, false), // all keys spill, with duplicates
             ("p", 7, true),
             ("p", 257, true),
             ("p", 2048, false), // too few distinct objects
@@ -2875,15 +2888,19 @@ mod indexed_probe_tests {
             let mut ids: Vec<_> = scan.rows.iter().map(|row| row[1]).collect();
             ids.sort_unstable();
             ids.dedup();
-            if n == 7 {
-                // Two duplicates already linked before a collision, another
-                // after it, a second colliding key and a private bucket.
+            if matches!(n, 2 | 6 | 7) {
+                // The same low bits collide at both bucket sizes. Include
+                // duplicates before and after the spill, then a private key.
                 let a = ids[0];
                 let mut collisions = ids.iter().copied().filter(|id| id & 15 == a & 15);
                 let b = collisions.nth(1).unwrap();
                 let c = collisions.next().unwrap();
                 let other = ids.iter().copied().find(|id| id & 15 != a & 15).unwrap();
-                ids = vec![a, c, b, other, b, a, a];
+                ids = match n {
+                    2 => vec![a, b],
+                    6 => vec![a, c, b, b, a, a],
+                    _ => vec![a, c, b, other, b, a, a],
+                };
             }
             let input = Bindings::unsorted(
                 vec![Variable::new("v").unwrap(), Variable::new("o").unwrap()],
@@ -2894,8 +2911,15 @@ mod indexed_probe_tests {
                     .collect(),
             );
             let expected = hash_join_with_parallelism(&input, &scan, false);
+            // A sibling must not start a bucket probe after a complete spill.
+            let sibling = (n == 6).then(|| {
+                Bindings::unsorted(
+                    vec![Variable::new("s").unwrap()],
+                    vec![Row::from_slice(&[scan.rows[0][0]])],
+                )
+            });
             OBJECT_BUCKETS.take();
-            let out = project_object_matches(&graph, &prepared[0], &input, None);
+            let out = project_object_matches(&graph, &prepared[0], &input, sibling.as_ref());
             if !BUILT.contains(&Perm::Pso) {
                 assert!(out.is_none());
                 continue;
@@ -2906,7 +2930,9 @@ mod indexed_probe_tests {
             assert!(actual.rows == expected.rows);
             let (buckets, hashed) = OBJECT_BUCKETS.take();
             assert_eq!(buckets > 0, direct, "{predicate} {n}");
-            if n == 7 {
+            if n == 2 {
+                assert_eq!(hashed, 2);
+            } else if matches!(n, 6 | 7) {
                 assert_eq!(hashed, 3);
             }
         }

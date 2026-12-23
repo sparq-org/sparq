@@ -97,7 +97,8 @@ let yes = sparq_engine::ask(&g, "PREFIX ex: <http://ex/> ASK { ex:alice ex:knows
 graphs (so `GRAPH <g> {…}` / `GRAPH ?g {…}` work), use `Graph::load_dataset(text, "nquads"|"trig")`.
 
 `g.has_raw_memory_indexes()` checks whether the default graph uses raw in-memory
-indexes and an in-memory dictionary. Check `g.store().has_overlay()` separately
+indexes and an in-memory dictionary, including after reopening a store with
+all these sections loaded into memory. Check `g.store().has_overlay()` separately
 when scheduling point lookups against the base alone.
 
 ## Key APIs
