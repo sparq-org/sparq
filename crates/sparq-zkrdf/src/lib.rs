@@ -738,6 +738,18 @@ struct Holder<'a> {
     orders: &'a query::MaskBudget,
 }
 
+impl Holder<'_> {
+    // A competing mask can use a join partner absent from the first
+    // compatible order. Count every positive supplier on this input,
+    // both when grouping issuer choices and when trying smaller covers.
+    fn supplier_rows<'r>(&'r self, rows: &'r [Row]) -> &'r [Row] {
+        match self.pricing {
+            Pricing::Search(Some(local)) => local.available(),
+            _ => rows,
+        }
+    }
+}
+
 fn prove_with(
     request: &QueryRequest,
     credentials: &[Credential],
@@ -784,16 +796,23 @@ fn prove_with(
         query::MaskStage::Selection,
         &query::Preferred::default(),
     );
-    if let Ok(query::WalletRows {
-        first: rows,
-        others: Some(others),
-        ..
-    }) = initial
-    {
+    let query::WalletRows {
+        first,
+        others,
+        local,
+    } = match initial {
+        Ok(rows) => rows,
+        Err(error) => return search_wallet(request, &plan, holder, wallet, Err(error), no_match),
+    };
+    let holder = Holder {
+        pricing: Pricing::Search(local.as_ref()),
+        ..holder
+    };
+    if let Some(others) = others {
         // Try the wallet projection first. A later full slice can need
         // different providers, including a different issuer choice.
         let mut last = Err(no_match);
-        for rows in std::iter::once(rows).chain(others) {
+        for rows in std::iter::once(first).chain(others) {
             last = search_wallet(request, &plan, holder, wallet.clone(), Ok(rows), no_match);
             if last.is_ok() {
                 break;
@@ -801,14 +820,7 @@ fn prove_with(
         }
         return last;
     }
-    search_wallet(
-        request,
-        &plan,
-        holder,
-        wallet,
-        initial.map(|rows| rows.first),
-        no_match,
-    )
+    search_wallet(request, &plan, holder, wallet, Ok(first), no_match)
 }
 
 fn search_wallet(
@@ -842,13 +854,9 @@ fn search_wallet(
     if rows.is_empty() {
         return Err(first_error.unwrap_or(no_match));
     }
-    let candidates = contributors(plan, &wallet, &rows);
-    let mut groups = provider_choices(
-        request,
-        &candidates,
-        &plan.origins(&rows),
-        first_error.map(|_| plan),
-    );
+    let used = plan.origins(holder.supplier_rows(&rows));
+    let candidates = supplying(&wallet, &used);
+    let mut groups = provider_choices(request, &candidates, &used, first_error.map(|_| plan));
     if let Some(error) = first_error {
         // Replace only issuers with a candidate. An unsupported row from
         // a different issuer must still cause a strict refusal.
@@ -930,19 +938,23 @@ fn search_wallet(
     for choice in 0..attempts.unwrap_or(MAX_SELECTIONS) {
         let holder = Holder { choice, ..holder };
         let selection = select(choice);
-        let outcome = initial
-            .take()
-            .map_or_else(
-                || {
-                    plan.wallet_selection(
-                        facts(&selection),
-                        policy,
-                        holder.orders,
-                        query::MaskStage::Selection,
-                        &preferred_rows,
-                    )
-                },
-                |rows| Ok(query::WalletRows::single(rows)),
+        let outcome = if let Some(rows) = initial.take() {
+            search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS)
+        } else {
+            plan.wallet_selection(
+                facts(&selection),
+                policy,
+                holder.orders,
+                search
+                    .target
+                    .as_ref()
+                    .map_or(query::MaskStage::Selection, |target| {
+                        query::MaskStage::Choice {
+                            target,
+                            max_size: request.max_result_size,
+                        }
+                    }),
+                &preferred_rows,
             )
             .and_then(
                 |query::WalletRows {
@@ -982,7 +994,8 @@ fn search_wallet(
                     }
                     outcome
                 },
-            );
+            )
+        };
         match outcome {
             Ok(Some(remaining)) => retries.push((choice, remaining)),
             Ok(None) => (),
@@ -1171,23 +1184,49 @@ impl<'a> Search<'a> {
         credentials: &[&'a Credential],
         rows: Vec<Row>,
         holder: Holder<'_>,
+        remaining: usize,
+    ) -> Result<Option<usize>> {
+        // Once the target wins, a different result cannot improve it.
+        // Do this before every primary and immediate pass as well as
+        // deferred retries. Keep looking for a cheaper matching cover.
+        if holder.policy == Selection::SeparateMasks {
+            self.require_target |= self.won_target();
+        }
+        let primary = self.build_order(request, plan, credentials, rows, holder, remaining);
+        let Pricing::Search(local) = holder.pricing else {
+            return primary;
+        };
+        if self.last_target && self.won_target() {
+            return primary;
+        }
+        let Some(other) = plan.unsliced_seed(local).next() else {
+            return primary;
+        };
+        let second = self.build_order(request, plan, credentials, other, holder, remaining);
+        // One reduced evaluation will also try both local orders. Keep
+        // its reservation if either full bag can use a reduction.
+        match (primary, second) {
+            (Ok(Some(a)), Ok(Some(b))) => Ok(Some(a.max(b))),
+            (Ok(Some(n)), _) | (_, Ok(Some(n))) => Ok(Some(n)),
+            (Ok(None), _) | (_, Ok(None)) => Ok(None),
+            (Err(error), Err(_)) => Err(error),
+        }
+    }
+
+    fn build_order(
+        &mut self,
+        request: &QueryRequest,
+        plan: &Plan,
+        credentials: &[&'a Credential],
+        rows: Vec<Row>,
+        holder: Holder<'_>,
         mut remaining: usize,
     ) -> Result<Option<usize>> {
         self.last_target = false;
         if rows.is_empty() {
             return Ok(None);
         }
-        // A second local order can use a different supplier even when
-        // the projected answer agrees. Keep its providers available.
-        let candidates = if let Pricing::Search(Some(local)) = holder.pricing {
-            let mut used = plan.origins(&rows);
-            for order in local.rows() {
-                used.extend(plan.origins(&order));
-            }
-            supplying(credentials, &used)
-        } else {
-            contributors(plan, credentials, &rows)
-        };
+        let candidates = contributors(plan, credentials, holder.supplier_rows(&rows));
         let preferred = if candidates.len() > 1 && holder.policy == Selection::SeparateMasks {
             query::Preferred::new(&rows)
         } else {
@@ -1323,7 +1362,10 @@ impl<'a> Search<'a> {
                         },
                         preferred,
                     )?;
-                    for matches in std::iter::once(first).chain(others.into_iter().flatten()) {
+                    for matches in std::iter::once(first)
+                        .chain(plan.unsliced_seed(local.as_ref()))
+                        .chain(others.into_iter().flatten())
+                    {
                         let choices = plan.witnesses(matches);
                         let choices = if reduced {
                             plan.bag_representatives(choices).expect("reducible bag")
@@ -1437,7 +1479,7 @@ fn try_cover<'a>(
     // witness for the same projection can require fewer disclosures.
     let (local, alternatives) = match holder.pricing {
         Pricing::Search(local) if holder.policy == Selection::SeparateMasks => (
-            local,
+            local.filter(|passes| passes.has_seeded()),
             plan.alternate_masks(facts(credentials), false, holder.orders),
         ),
         _ => (None, Vec::new()),

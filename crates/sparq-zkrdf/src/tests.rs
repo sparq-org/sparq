@@ -2236,7 +2236,11 @@ pub(crate) fn cover_request(query: &str, keys: &[SecretKey]) -> QueryRequest {
 }
 
 pub(crate) fn cover_document(keys: &[SecretKey], i: usize, body: &str) -> Credential {
-    Profile::Matches.issue(&keys[i], &format!(
+    cover_document_for(Profile::Matches, keys, i, body)
+}
+
+fn cover_document_for(profile: Profile, keys: &[SecretKey], i: usize, body: &str) -> Credential {
+    profile.issue(&keys[i], &format!(
         "<urn:r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
          <urn:r> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n{body}"
     )).unwrap()
@@ -3149,6 +3153,84 @@ fn exhaustive_masks_need_alternating_arms_for_one_view() {
         if c.suppliers.len() == 1 {
             assert_eq!(c.suppliers, [0]);
             assert_eq!(c.mask, 0b1010);
+        }
+    }
+}
+
+#[test]
+fn exhaustive_masks_keep_a_supplier_unique_to_a_competing_arm() {
+    let keys = [1, 2, 3, 4].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut req = cover_request(
+        "PREFIX : <urn:> SELECT DISTINCT ?s {
+            { ?s :p ?y . ?s :left ?m . ?s :extra ?n } UNION { ?z :p ?s . ?z :right ?w }
+        } LIMIT 1",
+        &keys,
+    );
+    req.max_result_size = 1;
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        req.profile = profile;
+        let issue = |i, body| cover_document_for(profile, &keys, i, body);
+        let first = [
+            issue(0, "<urn:c0> <urn:p> <urn:c0> ."),
+            issue(1, "<urn:c0> <urn:left> <urn:m> ."),
+            issue(2, "<urn:c0> <urn:extra> <urn:n> ."),
+        ];
+        // The right-hand document has no fact used by the natural pass.
+        // Try it as a new issuer and as another document of the left issuer.
+        for supplier in [3, 1] {
+            let mut wallet = first.to_vec();
+            wallet.push(issue(supplier, "<urn:c0> <urn:right> <urn:w> ."));
+            let (answer, costs) = exhaustive_mask_cost("split", &req, &wallet);
+            assert_eq!(costs.len(), 2);
+            assert_eq!(costs[0].suppliers, [0, 1, 2]);
+            assert_eq!(costs[1].suppliers, [0, 3]);
+            let cap = costs[1].bytes;
+            assert!(cap < costs[0].bytes && costs[0].bytes <= req.max_presentation_bytes);
+            let pair = [wallet[0].clone(), wallet[3].clone()];
+            let mut bounded = req.clone();
+            bounded.max_presentation_bytes = cap;
+            let control = prove_with_separate_masks(&bounded, &pair).unwrap();
+            assert_eq!(control.result, answer);
+            assert_eq!(
+                verify(&bounded, &control),
+                Ok(ResultKind::AuthenticatedMatches)
+            );
+            assert!(prove_with_separate_masks(&bounded, &first).is_err());
+            for allowance in [req.max_presentation_bytes, cap, cap - 1] {
+                bounded.max_presentation_bytes = allowance;
+                for _ in 0..2 {
+                    let result = prove_with_separate_masks(&bounded, &wallet);
+                    wallet.reverse();
+                    if allowance < cap {
+                        assert!(matches!(result, Err(Error::Capacity)), "{result:?}");
+                        continue;
+                    }
+                    let mut p = result.unwrap();
+                    assert_eq!(p.result, answer);
+                    assert_eq!(p.view.len(), 2);
+                    assert_eq!(p.encode().unwrap().len(), cap);
+                    assert_eq!(verify(&bounded, &p), Ok(ResultKind::AuthenticatedMatches));
+                    let statement = |issuer, predicate| {
+                        p.view
+                            .iter()
+                            .find(|v| v.issuer == issuer)
+                            .unwrap()
+                            .statements
+                            .iter()
+                            .flatten()
+                            .find(|f| f[1] == iri_term(predicate))
+                            .unwrap()
+                    };
+                    let shared = statement(0, "urn:p");
+                    let right = statement(supplier, "urn:right");
+                    assert_eq!(shared[2], iri_term("urn:c0"));
+                    assert!(shared[0].is_blank_node() && right[2].is_blank_node());
+                    assert_eq!(shared[0], right[0]);
+                    assert_ne!(shared[0], right[2]);
+                    p.view.pop();
+                    assert!(verify(&bounded, &p).is_err());
+                }
+            }
         }
     }
 }

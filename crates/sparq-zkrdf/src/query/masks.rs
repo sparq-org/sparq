@@ -8,7 +8,9 @@ use std::rc::{Rc, Weak};
 
 // Count cache misses, including failed evaluations, across every
 // wallet slice, issuer choice, cover, reduced bag and final removal.
-const FINAL_EVALUATIONS: usize = 2 * MAX_CREDENTIALS;
+// With no cache hits, a successful single removal at every size
+// visits n, n - 1, ... , 2 remainders. Each runs both local passes.
+const FINAL_EVALUATIONS: usize = MAX_CREDENTIALS * (MAX_CREDENTIALS + 1) / 2 - 1;
 const MAX_EVALUATIONS: usize =
     1 + 3 * MAX_SELECTIONS + 2 * MAX_SELECTIONS * MAX_SELECTIONS + FINAL_EVALUATIONS;
 
@@ -153,6 +155,16 @@ impl LocalOrders {
         }
     }
 
+    // A skipped row can introduce a supplier that no admitted row
+    // uses. Keep the positive matches separate from the mask passes.
+    pub(crate) fn available(&self) -> &[Row] {
+        &self.bindings.rows
+    }
+
+    pub(crate) fn has_seeded(&self) -> bool {
+        self.seeded.is_some()
+    }
+
     pub(crate) fn rows(&self) -> impl Iterator<Item = Vec<Row>> + '_ {
         std::iter::once(&self.natural)
             .chain(&self.seeded)
@@ -194,10 +206,17 @@ struct Evaluations {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Stage {
+pub(crate) enum Stage<'a> {
     Selection,
+    Choice {
+        target: &'a crate::Answer,
+        max_size: usize,
+    },
     Reduced,
-    Cover { choice: usize, reduced: bool },
+    Cover {
+        choice: usize,
+        reduced: bool,
+    },
     Alternative,
     Removal,
 }
@@ -207,7 +226,7 @@ impl MaskBudget {
     // selection never changes the engine's order within a projection tie.
     // Cache failures as well. Reserve the initial wallet and issuer choices
     // separately from smaller covers and optional witness orders.
-    fn bindings(&self, plan: &Plan, facts: Vec<Fact>, stage: Stage) -> Result<Rc<Bindings>> {
+    fn bindings(&self, plan: &Plan, facts: Vec<Fact>, stage: Stage<'_>) -> Result<Rc<Bindings>> {
         let mut cache = self.cache.borrow_mut();
         if let Some(hit) = cache.inputs.get(&facts) {
             return hit.clone();
@@ -220,7 +239,7 @@ impl MaskBudget {
         }
         let (used, limit) = match stage {
             Stage::Removal => (&mut cache.removals, FINAL_EVALUATIONS),
-            Stage::Selection => (&mut cache.selections, MAX_SELECTIONS + 1),
+            Stage::Selection | Stage::Choice { .. } => (&mut cache.selections, MAX_SELECTIONS + 1),
             Stage::Reduced => (&mut cache.reductions, MAX_SELECTIONS),
             Stage::Cover { choice, reduced } => {
                 if choice >= MAX_SELECTIONS {
@@ -535,7 +554,7 @@ impl Plan {
         facts: Vec<Fact>,
         policy: Selection,
         budget: &'a MaskBudget,
-        stage: Stage,
+        stage: Stage<'_>,
         preferred: &Preferred,
     ) -> Result<WalletRows<'a>> {
         if policy != Selection::SeparateMasks {
@@ -546,17 +565,37 @@ impl Plan {
         Ok(WalletRows {
             first,
             others,
-            local: local.seeded.is_some().then_some(local),
+            local: (local.natural.len() < local.available().len()).then_some(local),
         })
+    }
+
+    // A seeded pass can change the entire answer, not just the cost
+    // of a witness. LIMIT answers already go through mask_slices.
+    pub(crate) fn unsliced_seed<'a>(
+        &self,
+        local: Option<&'a LocalOrders>,
+    ) -> impl Iterator<Item = Vec<Row>> + 'a {
+        local
+            .filter(|_| self.limit.is_none())
+            .into_iter()
+            .filter_map(|order| {
+                order
+                    .seeded
+                    .as_ref()
+                    .map(|indices| order.bindings.materialize(indices))
+            })
     }
 
     fn mask_slices<'a>(
         &self,
         local: &LocalOrders,
         budget: &'a MaskBudget,
-        stage: Stage,
+        stage: Stage<'_>,
     ) -> (Vec<Row>, Option<Alternatives<'a>>) {
-        let prefer_wallet = matches!(stage, Stage::Selection | Stage::Reduced);
+        let prefer_wallet = matches!(
+            stage,
+            Stage::Selection | Stage::Choice { .. } | Stage::Reduced
+        );
         let bindings = &local.bindings;
         let rows = &bindings.rows;
         let just_forward = || (bindings.materialize(&local.natural), None);
@@ -603,7 +642,18 @@ impl Plan {
         }
         // Always keep the local forward pass. A subset can need a
         // different order to obtain the same answer as the wallet.
+        // A later choice has the wallet's actual answer as its target.
+        // Its lexical slice can differ even for the very same query.
+        let matches_wallet = |slice: &[usize]| match stage {
+            Stage::Choice { target, max_size } if slice.len() == limit => {
+                self.answer(&bindings.materialize(slice), None, max_size)
+                    .as_ref()
+                    == Ok(target)
+            }
+            _ => false,
+        };
         let current = choices.slice(&local.natural);
+        let mut reached = matches_wallet(&current);
         let mut first = local.natural.clone();
         if current.len() == limit {
             choices.seen.insert(current.clone());
@@ -614,7 +664,11 @@ impl Plan {
         if let Some(other) = &local.seeded {
             let slice = choices.slice(other);
             if slice.len() == limit && choices.seen.insert(slice.clone()) {
-                if current.len() < limit || (prefer_wallet && slice == target) {
+                let seeded_matches = matches_wallet(&slice);
+                if current.len() < limit
+                    || (!reached && (seeded_matches || (prefer_wallet && slice == target)))
+                {
+                    reached = seeded_matches;
                     if current.len() == limit {
                         choices.pending.push_back(first);
                     }
@@ -624,12 +678,12 @@ impl Plan {
                 }
             }
         }
-        if prefer_wallet && !choices.seen.contains(&target) {
+        if prefer_wallet && !reached && !choices.seen.contains(&target) {
             if choices.slice(&first).len() == limit {
                 choices.pending.push_front(first.clone());
             }
             while let Some(other) = choices.advance() {
-                if choices.seen.contains(&target) {
+                if choices.seen.contains(&target) || matches_wallet(&choices.slice(&other)) {
                     return (choices.materialize(other), Some(choices));
                 }
                 choices.pending.push_back(other);
@@ -1269,8 +1323,8 @@ mod tests {
             MAX_EVALUATIONS - FINAL_EVALUATIONS
         );
         exhaust(Stage::Removal, FINAL_EVALUATIONS);
-        assert_eq!(budget.cache.borrow().started, 8_393);
-        assert_eq!(MAX_EVALUATIONS, 8_393);
+        assert_eq!(budget.cache.borrow().started, 8_394);
+        assert_eq!(MAX_EVALUATIONS, 8_394);
     }
 
     #[test]
