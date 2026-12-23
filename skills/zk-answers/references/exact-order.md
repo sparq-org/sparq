@@ -113,7 +113,14 @@ scan it tries subjects and objects independently, including blank subjects
 where permitted and nonintegral decimals. In addition to the built-in
 examples it tries up to four query IRIs for subjects and for IRI-only
 account objects. Generic objects have separate allowances for quantities
-and for IRIs and plain strings together. Each starts with four terms.
+and for IRIs and plain strings together. IRIs and plain strings share
+four places per column. Live terms take priority. Fill the remaining
+places with skipped terms and excluded endpoints together in query
+parameter order, counting each RDF term once. When the opposite
+endpoint is constant, skip a candidate before truncation if a required
+negative lookup forbids that exact triple. For example, with `?s :p 1`
+a required `NOT EXISTS { <urn:z> :p 1 }` rules out `urn:z`.
+An exclusion of `<urn:z> :p 2` still permits that subject.
 The planner gives key constants and same-page key lookups priority,
 then required same-page lookups, then direct filter constants.
 Other lookup terms follow. For example, the lookup in
@@ -131,9 +138,10 @@ on either side and IN with a single Boolean literal. Conflicting
 requirements give neither outcome priority. A binding used by both
 arms stays live.
 
-The planner skips known exclusions before counting examples. Live
-quantities, skipped IF arms and excluded lookup endpoints each get
-four places, in that order. Within each group try written values first,
+The planner skips known exclusions before counting examples. Only
+unpinned quantities have three groups of four places each. Live
+quantities come first, then quantities from skipped IF arms, then
+quantities from excluded lookup endpoints. Within each group try written values first,
 then the two closest fixed-point values on either side of each bound
 as space permits. For example, the neighbors of `99` can use
 every remaining live place without satisfying `ROUND(?x)>99`.
@@ -149,7 +157,26 @@ schema can rule out any of these examples. Two schema-valid rows must
 yield different final keys in the same example.
 
 For a scan, first try the first two distinct required ground triples
-on its own page together. A correlated lookup such as
+on its own page together. With one credential and a two-row page,
+those facts fill the page. If the first key ties, the planner can
+check the next key on that same pair. For example, with required
+facts `<urn:a> :p 0` and `<urn:b> :p 0`, the subject can separate
+the rows in `ORDER BY ?x ?s` on `?s :p ?x`. When the two required
+subjects have free objects, try the candidate objects for one subject
+against those for the other, including live and fallback combinations.
+A required ground fact fixes the object for its subject in this case.
+A required lookup on the same subject binding, such as
+`EXISTS { ?s :p 0 }`, fixes that object on both rows. A projected-away
+or rebound name does not establish this correlation.
+
+For these subject pairs, check necessary filter conditions on the source
+before proposing auxiliary facts. A known false conjunct can eliminate
+a pair. A missing auxiliary lookup stays unknown. Every surviving trial
+must pass the original filters. On the first surviving tie, try the
+remaining eligible keys on the same pair before trying more objects.
+Each key still has to establish variation within its own example.
+
+On the general scan path, a correlated lookup such as
 `FILTER EXISTS { ?s :p 5 }` can also put the same written object
 on the first two subjects early. Then visit the live objects of each
 live subject in turn. Try rows that need fallback terms afterwards.
@@ -217,9 +244,13 @@ at most eight triples per credential can share a subject across all
 predicates. Two credentials can therefore supply nine different facts
 for the same IRI in the merged default graph. For one pattern, also
 try each candidate alone. For several, also try the first two separately.
-When exactly one of several patterns is required, its individual trial
-already ran as the required set and counts only once. If required
-lookups need different auxiliary pages, a single pattern would leave
+For each source pair, count a set of auxiliary triples just once after
+substitution and capacity checks. A proposal that adds no facts repeats
+the initial empty-page check and costs no further rows. For example,
+an integer subject cannot seed a triple. Both rows can propose
+the same fixed triple in `EXISTS { <urn:a> :q 1 }`. Distinct triples
+on the same page still give distinct trials. If required lookups
+need different auxiliary pages, a single pattern would leave
 at least one required page empty. Skip those individual trials.
 
 `Plan::explain()` uses the schema and public bounds. For an actual

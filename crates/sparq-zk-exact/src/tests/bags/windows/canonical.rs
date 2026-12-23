@@ -2871,6 +2871,72 @@ const ORDERED_PAGES: &[(&str, &str, Option<&str>)] = &[
          <urn:a> :category ?x } || ?x>0)) } ORDER BY ?x",
         NO_VARIATION,
     ),
+    (
+        "object-last",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x IN
+         (0,2,3,4,5) && IF(?s=<urn:a>,?x=5,?x=0) && EXISTS { ?s :q ?x }) } ORDER BY ?x",
+        None,
+    ),
+    (
+        "object-early",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x IN
+         (0,5,4,3,2) && IF(?s=<urn:a>,?x=5,?x=0) && EXISTS { ?s :q ?x }) } ORDER BY ?x",
+        None,
+    ),
+    (
+        "correlated-tie",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && EXISTS
+         { ?s :p 0 } && EXISTS { ?s :q ?x }) } ORDER BY ?x ?s",
+        None,
+    ),
+    (
+        "correlated-subject",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && EXISTS
+         { ?s :p 0 } && EXISTS { ?s :q ?x }) } ORDER BY ?s ?x",
+        None,
+    ),
+    (
+        "correlated-fixed",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && EXISTS
+         { ?s :p 0 } && EXISTS { ?s :q ?x }) } ORDER BY ?x",
+        NO_VARIATION,
+    ),
+    (
+        "forbidden-first",
+        "SELECT ?s { ?s :p 1 FILTER(?s != <urn:a> && NOT EXISTS { <urn:z> :p 1 } && IF(BOUND(?s),
+         ?s NOT IN (<urn:c>,<urn:d>,<urn:e>), ?s=<urn:f>)) } ORDER BY ?s",
+        None,
+    ),
+    (
+        "forbidden-last",
+        "SELECT ?s { ?s :p 1 FILTER(?s != <urn:a> && IF(BOUND(?s), ?s NOT IN
+         (<urn:c>,<urn:d>,<urn:e>), ?s=<urn:f>) && NOT EXISTS { <urn:z> :p 1 }) } ORDER BY ?s",
+        None,
+    ),
+    (
+        "empty-alternative",
+        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 } FILTER(?x>=16 &&
+         EXISTS { <urn:a> :q 1 } && (EXISTS { ?x :q 1 } || ?x>0)) } ORDER BY ?x",
+        None,
+    ),
+    (
+        "empty-alternative-early",
+        "SELECT ?x { VALUES ?x { 16 17 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 } FILTER(?x>=16 &&
+         EXISTS { <urn:a> :q 1 } && (EXISTS { ?x :q 1 } || ?x>0)) } ORDER BY ?x",
+        None,
+    ),
+    (
+        "correlated-ten",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && EXISTS
+         { ?s :p 10 } && EXISTS { ?s :q ?x }) } ORDER BY ?s",
+        None,
+    ),
+    (
+        "tie-before-grid",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x IN
+         (0,2,3,4,5) && IF(BOUND(?s),?x<=0,?x=2) && EXISTS { ?s :q ?x }) } ORDER BY ?x ?s",
+        None,
+    ),
 ];
 
 #[test]
@@ -2922,6 +2988,21 @@ fn ordered_page_lookup_pairs_use_one_document() {
          <urn:b> <urn:payments:q> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
     );
     let one = issue_page("q", 12, &[("a", "1", "integer")]);
+    let paired = |a: i32, b: i32| {
+        let mut facts = String::new();
+        for (subject, value) in [("a", a), ("b", b)] {
+            for page in ["p", "q"] {
+                facts.push_str(&format!(
+                    "<urn:{subject}> <urn:payments:{page}> {} .\n",
+                    oxrdf::Literal::from(value)
+                ));
+            }
+        }
+        numeric_facts(&facts)
+    };
+    let restricted = paired(5, 0);
+    let tens = paired(10, 10);
+    let allowed = issue(13, &[("b", "1", "integer"), ("f", "1", "integer")]);
     for (cut, first, second, last, n) in [
         ("LIMIT 1", "urn:b", "urn:a", "urn:b", 11),
         ("OFFSET 1", "urn:a", "urn:b", "urn:z", 12),
@@ -2973,5 +3054,22 @@ fn ordered_page_lookup_pairs_use_one_document() {
         checked_ordered_rows(&request("constant-lookup"), &one, &number(n + 2));
         checked_ordered_rows(&request("constant-lookup"), &just_q, &[]);
         checked_ordered_rows(&request("substituted-lookup"), &just_q, &number(n));
+        for name in ["object-last", "object-early"] {
+            checked_ordered_rows(&request(name), &restricted, &iri(first));
+            checked_ordered_rows(&request(name), &both, &[]);
+        }
+        for name in ["correlated-tie", "correlated-subject", "tie-before-grid"] {
+            checked_ordered_rows(&request(name), &tied, &iri(second));
+        }
+        checked_ordered_rows(&request("correlated-ten"), &tens, &iri(second));
+        for name in ["forbidden-first", "forbidden-last"] {
+            let expected = if cut == "LIMIT 1" { "urn:b" } else { "urn:f" };
+            checked_ordered_rows(&request(name), &allowed, &iri(expected));
+            checked_ordered_rows(&request(name), &iris, &[]);
+        }
+        for name in ["empty-alternative", "empty-alternative-early"] {
+            checked_ordered_rows(&request(name), &one, &number(n + 5));
+            checked_ordered_rows(&request(name), &just_q, &[]);
+        }
     }
 }

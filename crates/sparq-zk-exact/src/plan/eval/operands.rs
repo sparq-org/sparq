@@ -34,6 +34,7 @@ struct Inputs<'a> {
     lookup_params: BTreeSet<usize>,
     deferred: BTreeSet<usize>,
     excluded: BTreeSet<usize>,
+    forbidden: Vec<(usize, usize, usize)>,
     deferred_vars: Scope,
     pages: BTreeSet<usize>,
     scans: Vec<Proposal>,
@@ -95,6 +96,14 @@ impl Inputs<'_> {
                             // The pattern must be absent. Its endpoints can
                             // still occur in other triples on this page.
                             self.excluded.extend(proposal.endpoints());
+                            // A guarded lookup can fail even when its triple
+                            // exists. Only an unconditional ground exclusion
+                            // rules out that exact source triple.
+                            if let (Op::Scan(..), [Atom::Param(s), _, Atom::Param(o)]) =
+                                (&n.op, atoms)
+                            {
+                                self.forbidden.push((page, *s, *o));
+                            }
                         } else {
                             self.scans.push(proposal);
                         }
@@ -464,10 +473,29 @@ impl<'a> Key<'a> {
         })
     }
 
+    // Before adding auxiliary pages, a missing lookup is unknown.
+    // A false conjunct can still disqualify a row independently. Never
+    // split an alternative, a negation or an expression inside a test.
+    fn possible(db: &Database, test: &Test, row: &Row) -> Result<bool> {
+        if let Test::And(left, right) = test {
+            return Ok(Self::possible(db, left, row)? && Self::possible(db, right, row)?);
+        }
+        match db.test(test, row, None) {
+            Ok(truth) => truth.yes().value(),
+            Err(AssignmentMissing) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
     // Walk just the dependencies of one consumer. Unsupported lookups
     // propagate through bindings, including copies and BOUND. They can
     // never pass a filter by themselves or expose a fallback.
-    fn apply(db: &mut Database, source: &Row, steps: &[&Node]) -> Result<Option<Row>> {
+    fn apply(
+        db: &mut Database,
+        source: &Row,
+        steps: &[&Node],
+        partial: bool,
+    ) -> Result<Option<Row>> {
         let mut row = source.clone();
         db.unknown = Some(Scope::new());
         for node in steps.iter().rev() {
@@ -480,7 +508,12 @@ impl<'a> Key<'a> {
                         .retain(|v| node.schema.contains(v));
                 }
                 Op::Filter(test, _) => {
-                    if !db.test(test, &row, None)?.yes().value()? {
+                    let passes = if partial {
+                        Self::possible(db, test, &row)?
+                    } else {
+                        db.test(test, &row, None)?.yes().value()?
+                    };
+                    if !passes {
                         return Ok(None);
                     }
                 }
@@ -508,7 +541,7 @@ impl<'a> Key<'a> {
                 return None;
             }
         }
-        let row = Self::apply(db, row, &self.key_steps).ok()??;
+        let row = Self::apply(db, row, &self.key_steps, false).ok()??;
         let x = db.expr(self.expr, &row, None).ok()?;
         if self.signed {
             let subject = subject?;
@@ -524,7 +557,7 @@ impl<'a> Key<'a> {
     }
 
     fn passes(&self, db: &mut Database, row: &Row) -> bool {
-        matches!(Self::apply(db, row, &self.filters), Ok(Some(_)))
+        matches!(Self::apply(db, row, &self.filters, false), Ok(Some(_)))
     }
 
     fn varies(
@@ -534,6 +567,7 @@ impl<'a> Key<'a> {
         profile: u64,
         trials: &mut Trials,
         source: &[(&Example, &Example)],
+        required_pair: bool,
     ) -> Result<Variation> {
         // Drop all auxiliary pages before reading keys. Even when a
         // filter uses a lookup, that lookup cannot supply an order key.
@@ -545,6 +579,21 @@ impl<'a> Key<'a> {
         let rows = db.eval(self.source, &Row::unit(), None)?;
         if !trials.charge(rows.len()) {
             return Err(AssignmentMissing);
+        }
+        // Both rows must survive in a two-subject search. Source
+        // comparisons are already charged. Avoid auxiliary trials on
+        // impossible pairs, but rerun all filters on every real trial.
+        if required_pair
+            && self
+                .masks
+                .scans
+                .iter()
+                .any(|scan| Some(scan.page) != primary)
+            && rows
+                .iter()
+                .any(|row| matches!(Self::apply(db, row, &self.filters, true), Ok(None)))
+        {
+            return Ok(Variation::Neither);
         }
         let keys: Vec<_> = rows
             .iter()
@@ -623,7 +672,9 @@ impl<'a> Key<'a> {
                                 }
                             }
                         }
-                        if !tried.insert(examples::auxiliary(db, primary)?) {
+                        // Empty auxiliary pages were already checked above.
+                        let facts = examples::auxiliary(db, primary)?;
+                        if facts.is_empty() || !tried.insert(facts) {
                             continue;
                         }
                         if !trials.charge(2) {
@@ -657,11 +708,18 @@ impl<'a> Key<'a> {
         })
     }
 
-    fn prove(&self, db: &mut Database, params: &[Term], profile: u64, trials: &mut Trials) -> bool {
+    fn prove(
+        &self,
+        db: &mut Database,
+        params: &[Term],
+        profile: u64,
+        trials: &mut Trials,
+        later: &[Self],
+    ) -> bool {
         match &self.source.op {
             // Preserve the actual joint rows and UNDEF cells.
             Op::Values(_) => matches!(
-                self.varies(db, params, profile, trials, &[]),
+                self.varies(db, params, profile, trials, &[], false),
                 Ok(Variation::Different)
             ),
             Op::Scan(page, [s, Atom::Param(p), o]) if *page != 0 && *page < PAGES.len() => {
@@ -702,15 +760,34 @@ impl<'a> Key<'a> {
                 let allowed = |a: &Atom, x: &Example| {
                     pin(a).is_none_or(|p| p.accepts(&x.cell, db).unwrap_or(false))
                 };
-                let object = |t: &Term| sample.object(t).filter(|x| allowed(o, x));
+                let forbidden = |subject: &Term, object: &Term| {
+                    self.masks.forbidden.iter().any(|&(p, i, j)| {
+                        p == *page && params[i] == *subject && params[j] == *object
+                    })
+                };
+                let object = |t: &Term| {
+                    sample.object(t).filter(|x| {
+                        allowed(o, x) && !matches!(s, Atom::Param(i) if forbidden(&params[*i], t))
+                    })
+                };
                 let fixed = |a: &Atom| match a {
                     Atom::Param(i) => Some(*i),
                     Atom::Var(v) => self.pins.get(v).and_then(pins::Pin::fixed),
                 };
                 // Bound public work even when a key contains a long IN list.
                 // An incomplete search cannot authorize a private cut.
-                let iris = |a: &Atom| {
-                    let iri = |t: &Term| sample.subject(t).filter(|x| allowed(a, x));
+                let iris = |subject: bool| {
+                    let iri = |t: &Term| {
+                        sample.subject(t).filter(|x| {
+                            if subject {
+                                allowed(s, x)
+                                    && !matches!(o, Atom::Param(i) if forbidden(t, &params[*i]))
+                            } else {
+                                allowed(o, x)
+                                    && !matches!(s, Atom::Param(i) if forbidden(&params[*i], t))
+                            }
+                        })
+                    };
                     let mut examples = ["urn:a", "urn:b"]
                         .into_iter()
                         .filter_map(|s| iri(&NamedNode::new_unchecked(s).into()))
@@ -729,7 +806,7 @@ impl<'a> Key<'a> {
                         (subjects, count)
                     }
                     None => {
-                        let (mut subjects, mut count) = iris(s);
+                        let (mut subjects, mut count) = iris(true);
                         if !ground(predicate) && !ordered_subject(*page, profile) {
                             let blank = BlankNode::new("example").unwrap();
                             subjects.insert(count, Example::new(&blank.into()).unwrap());
@@ -752,7 +829,7 @@ impl<'a> Key<'a> {
                     let count = objects.len();
                     (objects, count)
                 } else if account_iri(predicate, profile) {
-                    iris(o)
+                    iris(false)
                 } else {
                     let mut objects = if predicate == NAME {
                         ["", "a"]
@@ -819,10 +896,32 @@ impl<'a> Key<'a> {
                     (objects, split)
                 };
                 let full_pair = trials.examples.slots == 1 && page_capacity(*page, profile) == 2;
-                let mut compare = |pair: [(&Example, &Example); 2]| {
+                let mut retried = false;
+                let mut compare = |pair: [(&Example, &Example); 2],
+                                   required_pair: bool|
+                 -> Result<Variation> {
                     let rows = pair.map(|row| sample.triple(row));
                     db.pages.insert(*page, rows.into());
-                    self.varies(db, params, profile, trials, &pair)
+                    let outcome = self.varies(db, params, profile, trials, &pair, required_pair)?;
+                    // Give later eligible keys the first surviving tied
+                    // pair before expanding the object search. Each key
+                    // uses its own parameters, filters and charged trials.
+                    if required_pair && !retried && matches!(outcome, Variation::Tied) {
+                        retried = true;
+                        for key in later {
+                            if let Some(mut next) = key.database(params, trials.examples) {
+                                next.pages
+                                    .insert(*page, pair.map(|row| sample.triple(row)).into());
+                                let result =
+                                    key.varies(&mut next, params, profile, trials, &pair, true);
+                                trials.policy_sensitive |= next.policy_read.get();
+                                if matches!(result?, Variation::Different) {
+                                    return Ok(Variation::Different);
+                                }
+                            }
+                        }
+                    }
+                    Ok(outcome)
                 };
                 // A required pair can be far apart in subject order. Test
                 // it together before either row can fall out of the window.
@@ -838,7 +937,7 @@ impl<'a> Key<'a> {
                         .then_some((subject, object))
                 });
                 if let (Some((s1, o1)), Some((s2, o2))) = (ground.next(), ground.next()) {
-                    match compare([(&s1, &o1), (&s2, &o2)]) {
+                    match compare([(&s1, &o1), (&s2, &o2)], false) {
                         Ok(Variation::Different) => return true,
                         // No other page can contain both facts. On a tie
                         // leave the remaining budget for the next key.
@@ -857,11 +956,24 @@ impl<'a> Key<'a> {
                         })
                     });
                     if let (Some(left), Some(right)) = (needed.next(), needed.next()) {
+                        // A correlated fixed object must be on the one
+                        // row available to that subject. Do not infer
+                        // correlation through a hidden or rebound name.
+                        let correlated = s.variable().filter(|v| {
+                            self.filters.iter().all(|node| match &node.op {
+                                Op::Project(_) => node.schema.contains(v),
+                                Op::Extend(bound, _, _) => bound != v,
+                                _ => true,
+                            })
+                        });
                         let possible = |subject: &Example, object: &Example| {
                             required.clone().all(|scan| match scan.atoms {
                                 [Atom::Param(i), _, Atom::Param(j)]
                                     if params[i] == subject.term =>
                                 {
+                                    params[j] == object.term
+                                }
+                                [Atom::Var(v), _, Atom::Param(j)] if Some(v) == correlated => {
                                     params[j] == object.term
                                 }
                                 _ => true,
@@ -876,7 +988,7 @@ impl<'a> Key<'a> {
                         let right_objects = candidates(right);
                         for a in candidates(left) {
                             for b in &right_objects {
-                                match compare([(left, a), (right, b)]) {
+                                match compare([(left, a), (right, b)], true) {
                                     Ok(Variation::Different) => return true,
                                     Err(_) => return false,
                                     _ => {}
@@ -898,7 +1010,7 @@ impl<'a> Key<'a> {
                             && sample.valid(&left.cell, &object.cell)
                             && sample.valid(&right.cell, &object.cell)
                         {
-                            match compare([(left, object), (right, object)]) {
+                            match compare([(left, object), (right, object)], false) {
                                 Ok(Variation::Different) => return true,
                                 Err(_) => return false,
                                 _ => {}
@@ -930,7 +1042,7 @@ impl<'a> Key<'a> {
                     let mut known = false;
                     let mut incomplete = false;
                     for anchor in &anchors {
-                        let Ok(outcome) = compare([*anchor, cells]) else {
+                        let Ok(outcome) = compare([*anchor, cells], false) else {
                             return false;
                         };
                         incomplete |= !matches!(outcome, Variation::Tied);
@@ -1027,14 +1139,14 @@ impl Node {
             }
         }
         checks.sort_by_key(|key| !key.direct);
-        for key in checks {
+        for (i, key) in checks.iter().enumerate() {
             // Track every attempted key, including earlier failures. The
             // decoder must also be able to afford the same sequence.
             trials.policy_sensitive |= trials
                 .examples
                 .capacity_sensitive(profile, key.masks.scans.len());
             if let Some(mut db) = key.database(params, trials.examples) {
-                let different = key.prove(&mut db, params, profile, trials);
+                let different = key.prove(&mut db, params, profile, trials, &checks[i + 1..]);
                 trials.policy_sensitive |= db.policy_read.get();
                 if different {
                     return Ok(());
@@ -1227,6 +1339,24 @@ fn ordered_lookups_charge_distinct_trials() {
              FILTER(?x>=13 && EXISTS {{ <urn:a> :q 1 }}) }} ORDER BY ?x {cut}"
         );
         assert_eq!(cost(&one), 14 + 2 * 91);
+        let empty = format!(
+            "PREFIX : <urn:payments:> SELECT ?x {{
+             VALUES ?x {{ 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 }}
+             FILTER(?x>=16 && EXISTS {{ <urn:a> :q 1 }} &&
+                    (EXISTS {{ ?x :q 1 }} || ?x>0)) }} ORDER BY ?x {cut}"
+        );
+        assert_eq!(cost(&empty), 17 + 2 * 136);
+        for values in ["0,2,3,4,5", "0,5,4,3,2"] {
+            let restricted = format!(
+                "PREFIX : <urn:payments:> SELECT ?s {{ ?s :p ?x
+                 FILTER(EXISTS {{ <urn:a> :p ?v }} && EXISTS {{ <urn:b> :p ?w }} &&
+                        ?x IN ({values}) && IF(?s=<urn:a>,?x=5,?x=0) &&
+                        EXISTS {{ ?s :q ?x }}) }} ORDER BY ?x {cut}"
+            );
+            // At most nine objects per subject. Only one candidate pair
+            // can require auxiliary facts, regardless of list order.
+            assert!(cost(&restricted) <= 2 * (9 * 9 + 1), "{restricted}");
+        }
         for (keys, expected) in [("?x ?s", 8), ("?s ?x", 4)] {
             let tied = format!(
                 "PREFIX : <urn:payments:> SELECT ?s {{ ?s :p ?x
@@ -1236,6 +1366,14 @@ fn ordered_lookups_charge_distinct_trials() {
                  }} ORDER BY {keys} {cut}"
             );
             assert_eq!(cost(&tied), expected, "{tied}");
+            for guard in ["EXISTS { ?s :p 0 }", "?x IN (0,2,3,4,5) && ?x<=0"] {
+                let correlated = format!(
+                    "PREFIX : <urn:payments:> SELECT ?s {{ ?s :p ?x
+                     FILTER(EXISTS {{ <urn:a> :p ?v }} && EXISTS {{ <urn:b> :p ?w }}
+                     && {guard} && EXISTS {{ ?s :q ?x }}) }} ORDER BY {keys} {cut}"
+                );
+                assert_eq!(cost(&correlated), expected, "{correlated}");
+            }
         }
     }
 }
