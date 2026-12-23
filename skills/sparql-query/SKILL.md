@@ -100,6 +100,9 @@ graphs (so `GRAPH <g> {…}` / `GRAPH ?g {…}` work), use `Graph::load_dataset(
 indexes and an in-memory dictionary, including after reopening a store with
 all these sections loaded into memory. Check `g.store().has_overlay()` separately
 when scheduling point lookups against the base alone.
+For a uniqueness check, use the counts from `g.store().pred_stat(predicate_id)`
+only when `g.store().has_exact_pred_stats()` is true. Otherwise verify the keys
+in the scan. Exact counts alone do not rule out an unbound ID.
 
 ## Key APIs
 

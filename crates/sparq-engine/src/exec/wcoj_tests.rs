@@ -767,7 +767,7 @@ std::thread_local! {
     pub(super) static SIBLING_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static CHAIN_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CHAIN_BUILD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_GROUPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -928,6 +928,22 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     for owner in ["urn:x", "urn:y"] {
         ids.push([dict.intern_iri(owner), dict.intern_iri("urn:few"), end]);
     }
+    // Keep the same unique keys, but put an unbound payload at the far
+    // end of the build in each orientation.
+    let via = dict.intern_iri("urn:via");
+    let all = dict.intern_iri("urn:all");
+    let bad_via = dict.intern_iri("urn:bad_via");
+    let bad_all = dict.intern_iri("urn:bad_all");
+    let bad = ids.iter().filter_map(|&[s, p, o]| {
+        if p == via {
+            Some([if o == last { NO_ID } else { s }, bad_via, o])
+        } else if p == all {
+            Some([s, bad_all, if s == last { NO_ID } else { o }])
+        } else {
+            None
+        }
+    });
+    ids.extend(bad.collect::<Vec<_>>());
     let graph = Graph::from_parts(dict, ids);
     let chain = Join(Box::new(Leaf(1)), Box::new(Leaf(2)));
     let tree = Join(Box::new(Leaf(0)), Box::new(chain));
@@ -936,6 +952,8 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
         ("?x :low ?s", "edge", "all", false, true),
         ("?x :few ?s", "edge", "all", false, true),
         ("?x :few ?s", "via", "all", false, true),
+        ("?x :few ?s", "edge", "bad_all", false, false),
+        ("?x :few ?s", "bad_via", "all", false, false),
         // A short prefix must retain its hits and still find the far key.
         ("?x :few ?s", "edge", "rare", false, false),
         ("?x :few ?s", "via", "rare", false, false),
@@ -967,7 +985,7 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
             Some(vars) => join_projected(leaf(0), right, vars),
             None => join_bindings(leaf(0), right),
         };
-        CHAIN_SLOTS.set(usize::MAX);
+        CHAIN_BUILD.set((usize::MAX, usize::MAX));
         CHAIN_PROBES.take();
         CHAIN_GROUPED.take();
         let actual = eval_join_tree(&graph, &prepared, &tree, &[], projection);
@@ -977,13 +995,30 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
         let probes = CHAIN_PROBES.take();
         if BUILT.contains(&Perm::Pso) {
             let scan = prepared[1].est.max(prepared[2].est);
-            let slots = CHAIN_SLOTS.take();
+            let (slots, verified) = CHAIN_BUILD.take();
             let grouped = CHAIN_GROUPED.take();
+            if edge == "bad_via" || predicate == "bad_all" {
+                assert!(probes > 0);
+                assert_eq!(slots, usize::MAX, "unbound payload must decline");
+                continue;
+            }
             if left == "?x :batch ?s" {
                 // Two groups in the prefix, then one in the retained run.
                 assert_eq!(grouped, 24);
                 assert_eq!(probes, 17 + 9);
                 assert_eq!(actual.rows.len(), 1 + 15 * 8);
+
+                // Even matching saved counts must leave verification on.
+                let root = std::env::temp_dir().join(oxrdf::BlankNode::default().as_str());
+                let dir = root.join("chain");
+                graph.save(&dir).unwrap();
+                let reopened = Graph::open(&dir).unwrap();
+                let result = eval_join_tree(&reopened, &prepared, &tree, &[], projection);
+                assert_eq!(CHAIN_BUILD.take(), (0, prepared[2].est));
+                assert_eq!(result.vars, expected.vars);
+                assert_eq!(result.rows, expected.rows);
+                drop(reopened);
+                std::fs::remove_dir_all(root).unwrap();
             } else if left == "?x :low ?s" {
                 assert_eq!(grouped, 0);
                 assert_eq!(probes, 1 + 8);
@@ -1009,8 +1044,10 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
                     ))
             {
                 assert_eq!(slots, 0);
+                assert_eq!(verified, 0);
             } else {
                 assert!(slots > 0 && slots < usize::MAX, "{left} {edge} {predicate}");
+                assert_eq!(verified, prepared[1].est.min(prepared[2].est));
             }
             if prune {
                 assert!((1..scan).contains(&probes), "{left} {edge} {predicate}");

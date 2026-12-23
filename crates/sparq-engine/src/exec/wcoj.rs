@@ -1976,10 +1976,20 @@ fn project_unique_chain(
         table.try_reserve_exact(span).ok()?;
         table.resize(span, NO_ID);
     }
-    // Statistics guide eligibility only. Verify strict key order and
-    // bound values across chunk boundaries before returning any rows.
+    // The distinct count already equals the scan length. When exact, it
+    // proves strict key order in this sorted slice. The opposite predicate
+    // order puts any unbound payload first. Keep the full check on small
+    // builds, on reopened indexes and when filling the direct table.
+    let mut verify = keys.rows.as_ref();
+    if sparse && verify.len() >= BATCH && store.has_exact_pred_stats() {
+        let by_value = if probe_subject { Perm::Pso } else { Perm::Pos };
+        if store.scan_perm(&build.id_pat, by_value)?.rows.first()?[1] == NO_ID {
+            return None;
+        }
+        verify = &[];
+    }
     let mut previous = NO_ID;
-    for chunk in keys.rows.chunks(BATCH) {
+    for chunk in verify.chunks(BATCH) {
         if budget::exhausted(0) {
             return Some(Bindings::unsorted(vars, Vec::new()));
         }
@@ -1994,7 +2004,7 @@ fn project_unique_chain(
         }
     }
     #[cfg(test)]
-    wcoj_tests::CHAIN_SLOTS.set(table.len());
+    wcoj_tests::CHAIN_BUILD.set((table.len(), verify.len()));
     if budget::exhausted(0) {
         return Some(Bindings::unsorted(vars, Vec::new()));
     }

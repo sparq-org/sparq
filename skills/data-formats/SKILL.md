@@ -234,6 +234,12 @@ can scan in predicate, subject, object order without issuing a scan. A full buil
 open a compact store that lacks this order. The pattern supplied to `scan_perm` must
 also bind a leading prefix of the requested order.
 
+Check `graph.store().has_exact_pred_stats()` before relying on the counts from
+`pred_stat(predicate_id)` to establish uniqueness. A fresh base with both predicate
+orders and no pending updates has exact counts. Forks inherit the base's guarantee.
+Reopened indexes, including those decompressed into memory, and compact indexes
+only offer planner estimates. Check for unbound IDs separately.
+
 To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
 Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
 Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.

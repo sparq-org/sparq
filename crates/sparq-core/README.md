@@ -90,8 +90,8 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   point lookups for an id that is ABSENT from the permutation (result-equivalent, never
   serialised; for a PRESENT id the zone map already narrows the candidate window to about one
   block, so there is little left to skip).
-  Persisted predicate statistics have deterministic record order across builds and
-  re-saves; older unordered statistics files remain readable.
+  Predicate statistics save in deterministic order. Older unordered files remain readable.
+  Check `graph.store().has_exact_pred_stats()` before using `pred_stat` counts to prove uniqueness.
 - **Compressed-seek column codecs (prototype)** — the opt-in `elias-fano` feature adds
   Elias-Fano and Partitioned-Elias-Fano codecs whose `next_geq(target)` answers a successor
   query *directly on the compressed data*, without the whole-block decode the varint block codec
