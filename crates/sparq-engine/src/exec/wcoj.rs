@@ -738,6 +738,8 @@ pub(super) fn hash_join_with_parallelism(
     // One distinct key per build row bounds output by input. With narrow
     // bindings, a batch bounds both misses and row copies between polls.
     // Keep per-row accounting for any working-set or capacity limit.
+    // Batch only serial work. On multiple workers keep Rayon's row-level
+    // splitting so sparse matches needn't be scheduled in fixed chunks.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if _parallel
         && probe.rows.len() >= PROBE_BATCH
@@ -748,6 +750,7 @@ pub(super) fn hash_join_with_parallelism(
         && budget::active()
         && !budget::working_set_limited()
         && !budget::evaluation_capacity_active()
+        && (probe.rows.len() < PAR_THRESHOLD || rayon::current_num_threads() == 1)
     {
         let rows = probe_unique_batches(&build.rows, &probe.rows, &keys, &tables);
         return Bindings::unsorted(out_vars, rows);
@@ -831,18 +834,19 @@ fn probe_unique_batches(
     keys: &sjoin::JoinKeys,
     tables: &[sjoin::JoinTable],
 ) -> Vec<Row> {
-    use rayon::prelude::*;
-
     #[cfg(test)]
     indexed_probe_tests::BATCHED_PROBE.set(true);
     if budget::exhausted(0) {
         return Vec::new();
     }
     let limits = budget::snapshot();
-    let batch = |mut rows: Vec<Row>, chunk: &[Row]| {
+    let mut rows = Vec::new();
+    for chunk in probe.chunks(PROBE_BATCH) {
         #[cfg(test)]
         bind_join_run_grouping::observe_poll(rows.len());
-        limits.worker_check(rows.len())?;
+        if let Err(cause) = limits.worker_check(rows.len()) {
+            return budget::failed_worker_rows(cause);
+        }
         sjoin::hash_probe_serial(
             chunk,
             keys,
@@ -852,20 +856,7 @@ fn probe_unique_batches(
             &sjoin::NoBudget,
             &mut rows,
         );
-        Ok(rows)
-    };
-    let rows = if probe.len() >= PAR_THRESHOLD {
-        probe
-            .par_chunks(PROBE_BATCH)
-            .try_fold(Vec::new, batch)
-            .try_reduce(Vec::new, |mut a, mut b| {
-                a.append(&mut b);
-                Ok(a)
-            })
-    } else {
-        probe.chunks(PROBE_BATCH).try_fold(Vec::new(), batch)
     }
-    .unwrap_or_else(budget::failed_worker_rows);
     if budget::exhausted(rows.len()) {
         Vec::new()
     } else {
@@ -1923,6 +1914,58 @@ mod indexed_probe_tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn assert_probe_matches_serial(
+        build: &Bindings,
+        probe: &Bindings,
+        limits: &QueryBudget,
+        batched: bool,
+    ) {
+        let expected = hash_join_with_parallelism(build, probe, false);
+        assert!(!expected.rows.is_empty());
+        budget::with_budget(limits, || {
+            BATCHED_PROBE.set(false);
+            let actual = hash_join_ref(probe, build);
+            assert_eq!(BATCHED_PROBE.get(), batched);
+            assert_eq!(budget::failure(), None);
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert_eq!(actual.rows, expected.rows);
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sparse_unique_probe_keeps_parallel_row_splitting() {
+        let vars = |a, b| ["k", a, b].map(|v| Variable::new(v).unwrap()).to_vec();
+        let build = Bindings::unsorted(
+            vars("a", "b"),
+            (1..=PROBE_BATCH as Id)
+                .map(|k| Row::from_slice(&[k, k + 1, k + 2]))
+                .collect(),
+        );
+        let timed = QueryBudget {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..Default::default()
+        };
+        // A three-column chain feeds a join on the leading key. Most
+        // probes miss, but repeated hits must retain both payloads in order.
+        for (n, workers, batched) in [
+            (PAR_THRESHOLD - 1, 2, true),
+            (PAR_THRESHOLD, 1, true),
+            (PAR_THRESHOLD, 2, false),
+            (3 * PAR_THRESHOLD, 2, false),
+        ] {
+            let probe = Bindings::unsorted(
+                vars("x", "y"),
+                (1..=n as Id)
+                    .map(|i| Row::from_slice(&[i % (PAR_THRESHOLD as Id / 2), i, i + 1]))
+                    .collect(),
+            );
+            pool(workers).install(|| assert_probe_matches_serial(&build, &probe, &timed, batched));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn unique_probe_batches_match_serial_and_decline_unbounded_work() {
         let timed = QueryBudget {
@@ -1944,7 +1987,7 @@ mod indexed_probe_tests {
                 (PROBE_BATCH - 1, false, false, &timed, false),
                 (PROBE_BATCH, false, false, &timed, true),
                 (PAR_THRESHOLD - 1, false, false, &timed, true),
-                (PAR_THRESHOLD + 1, false, false, &timed, true),
+                (PAR_THRESHOLD + 1, false, false, &timed, false),
                 (PAR_THRESHOLD, true, false, &timed, false),
                 (PROBE_BATCH, false, true, &timed, false),
                 (PROBE_BATCH, false, false, &capped, false),
@@ -1977,16 +2020,7 @@ mod indexed_probe_tests {
                         row[0] = row[2] + 1;
                     }
                 }
-                let expected = hash_join_with_parallelism(&build, &probe, false);
-                budget::with_budget(limits, || {
-                    BATCHED_PROBE.set(false);
-                    let actual = hash_join_ref(&probe, &build);
-                    assert_eq!(BATCHED_PROBE.get(), batched);
-                    assert_eq!(budget::failure(), None);
-                    assert_eq!(actual.vars, expected.vars);
-                    assert_eq!(actual.sorted_by, expected.sorted_by);
-                    assert_eq!(actual.rows, expected.rows);
-                });
+                assert_probe_matches_serial(&build, &probe, limits, batched);
             }
         });
     }
