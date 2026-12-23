@@ -192,41 +192,48 @@ jobs:
           SPARQ_EXPECT_EXACT_PROVER: ${{ matrix.backend }}
         run: |
           case ${{ matrix.group }} in
-            domains) filter=(tests::bags::domains::) ;;
-            bags) filter=(tests::bags:: --skip tests::bags::domains::) ;;
-            other) filter=(--skip tests::bags::) ;;
+            domains)
+              filter=(tests::bags::domains::)
+              required=(tests::bags::domains::admission_precedes_selection)
+              ;;
+            bags)
+              filter=(tests::bags:: --skip tests::bags::domains::)
+              required=(tests::bags::admission_and_shape)
+              ;;
+            other)
+              filter=(--skip tests::bags::)
+              required=(
+                artifacts::matrix::tests::compacted_rows_release_duplicate_storage
+                artifacts::matrix::tests::real_rows_match_arkworks
+                artifacts::matrix::tests::random_symbolic_systems_match_arkworks
+                artifacts::matrix::tests::shared_rows_and_coefficient_cache_boundary
+                artifacts::matrix::tests::unused_nested_lc_changes_duplicate_handling
+                artifacts::tests::approval_checks_both_dimensions_before_inlining
+                artifacts::tests::generation_refuses_before_inlining_but_finalizes_at_the_limit
+                artifacts::tests::synthesis_rejects_outlining_before_extraction
+                artifacts::tests::preview_includes_outlined_witnesses_and_rows
+                artifacts::tests::preview_keeps_symbolic_rows_and_matches_final_domains
+                artifacts::tests::setup_domain_rounding_crosses_the_budget
+                artifacts::tests::small_artifact_with_a_different_program_stops_before_extraction
+                artifacts::tests::owner_registration_and_witness_independent_prefetch
+                artifacts::tests::rotation::rotated_keys_share_only_identical_local_templates
+                tests::e2e
+                oversized_setup_reports_the_size_before_refusing_admission_and_generation
+              )
+              ;;
             *) exit 1 ;;
           esac
           cargo test --locked -p sparq-zk-exact ${{ matrix.profile }} ${{ matrix.features }} \
             -- --test-threads=2 "${filter[@]}" | tee exact-tests.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed' exact-tests.log
-          # The integration target alone can satisfy the nonzero check.
-          # Keep the setup and matrix oracles in both backend jobs.
-          if [[ ${{ matrix.group }} == other ]]; then
-            for name in \
-              artifacts::matrix::tests::compacted_rows_release_duplicate_storage \
-              artifacts::matrix::tests::real_rows_match_arkworks \
-              artifacts::matrix::tests::random_symbolic_systems_match_arkworks \
-              artifacts::matrix::tests::shared_rows_and_coefficient_cache_boundary \
-              artifacts::matrix::tests::unused_nested_lc_changes_duplicate_handling \
-              artifacts::tests::approval_checks_both_dimensions_before_inlining \
-              artifacts::tests::generation_refuses_before_inlining_but_finalizes_at_the_limit \
-              artifacts::tests::synthesis_rejects_outlining_before_extraction \
-              artifacts::tests::preview_includes_outlined_witnesses_and_rows \
-              artifacts::tests::preview_keeps_symbolic_rows_and_matches_final_domains \
-              artifacts::tests::setup_domain_rounding_crosses_the_budget \
-              artifacts::tests::small_artifact_with_a_different_program_stops_before_extraction \
-              artifacts::tests::owner_registration_and_witness_independent_prefetch \
-              artifacts::tests::rotation::rotated_keys_share_only_identical_local_templates \
-              tests::e2e \
-              oversized_setup_reports_the_size_before_refusing_admission_and_generation
-            do
-              if [[ $(grep -Fxc "test $name ... ok" exact-tests.log) != 1 ]]; then
-                echo "Expected one passing result for $name" >&2
-                exit 1
-              fi
-            done
-          fi
+          # Each group checks its own compiled backend. A passing integration
+          # target alone must not stand in for the setup and matrix tests.
+          for name in "${required[@]}"; do
+            if [[ $(grep -Fxc "test $name ... ok" exact-tests.log) != 1 ]]; then
+              echo "Expected one passing result for $name" >&2
+              exit 1
+            fi
+          done
       - name: Recompute the exact blinding vector independently
         if: matrix.group == 'routing'
         run: python3 scripts/tests/test_exact_blinding.py

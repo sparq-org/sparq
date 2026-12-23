@@ -351,6 +351,7 @@ fn table_and_multiplicity() {
 
 #[test]
 fn admission_and_shape() {
+    assert_expected_prover();
     for (q, ok) in [
         ("ASK { ?s ?p ?o }", true),
         ("SELECT ?s ?p { ?s ?p ?o }", true),

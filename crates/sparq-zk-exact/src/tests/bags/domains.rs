@@ -549,6 +549,7 @@ fn equal_shapes_have_identical_local_matrices() {
 
 #[test]
 fn admission_precedes_selection() {
+    assert_expected_prover();
     let mut r = req("SELECT ?v { ?s :amount ?v }", 1);
     r.max_results = 1;
     assert_eq!(

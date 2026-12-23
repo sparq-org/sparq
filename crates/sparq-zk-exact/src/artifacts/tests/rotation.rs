@@ -44,8 +44,7 @@ fn rotated_keys_share_only_identical_local_templates() {
         before + cache.entries[2].key_bytes + second.prover.bytes(false)
     );
 
-    // Neither a wrong pin, a dimension mismatch nor incorrect prover
-    // queries under the right pin may refresh or insert an approval.
+    // Sharing the template must not refresh the older artifact.
     let order = |c: &HolderCache| {
         c.entries
             .iter()
@@ -53,6 +52,17 @@ fn rotated_keys_share_only_identical_local_templates() {
             .collect::<Vec<_>>()
     };
     let saved = order(&cache);
+    assert_eq!(
+        saved,
+        [
+            first.artifact_digest,
+            separate.artifact_digest,
+            second.artifact_digest
+        ]
+    );
+
+    // Neither a wrong pin, a dimension mismatch nor incorrect prover
+    // queries under the right pin may refresh or insert an approval.
     let small = Setup(fixture().0, rotated.1.clone());
     let small_pin = small.verifier().unwrap().digest();
     rotated.0.pk.l_query[0] = (rotated.0.pk.l_query[0] + G1Affine::generator()).into();
@@ -88,6 +98,11 @@ fn rotated_keys_share_only_identical_local_templates() {
             .unwrap();
         assert_eq!(response.answer, plain);
         verifier.verify(&req, &response).unwrap();
-        assert!(wrong.verify(&req, &response).is_err());
+        assert_eq!(wrong.verify(&req, &response), Err(Error::Key));
+
+        // Keep the statement and matching pin fixed so verification reaches the proof.
+        let mut mismatched = verifier.clone();
+        mismatched.prepared = wrong.prepared.clone();
+        assert_eq!(mismatched.verify(&req, &response), Err(Error::Proof));
     }
 }
