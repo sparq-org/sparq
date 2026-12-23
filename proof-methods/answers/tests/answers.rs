@@ -2230,6 +2230,141 @@ fn zk_detached_public_constants_do_not_require_a_second_range_proof() {
     }
 }
 
+// Derive the cap from a restricted query with the same public answer.
+// This includes multibase expansion, method identifiers and outer JSON.
+fn check_matches_at_control_size(claims: &str, control: &str, queries: &[String], separate: bool) {
+    let secret = sparq_zkrdf::bbs::SecretKey::from_bytes(&[1; 32]).unwrap();
+    let doc = format!(
+        "<urn:vc:0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <urn:vc:0> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:0> .\n{claims}"
+    );
+    let graph = sparq_core::Graph::load_str(&doc, "nt").unwrap();
+    let masks = ZkRdfMatches.separate_masks();
+    let typed_masks = ZkRdfTypedMatches.separate_masks();
+    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _, _); 2] = [
+        (
+            &ZkRdfMatches,
+            &masks,
+            sparq_zkrdf::Profile::Matches,
+            Key::BbsMatches(secret.public_key()),
+        ),
+        (
+            &ZkRdfTypedMatches,
+            &typed_masks,
+            sparq_zkrdf::Profile::TypedMatches,
+            Key::BbsTypedMatches(secret.public_key()),
+        ),
+    ];
+    for (method, masks, profile, key) in methods {
+        let keys = [IssuerKey {
+            issuer: "urn:issuer:0".into(),
+            verification_method: "urn:issuer:0#key".into(),
+            key,
+        }];
+        let wallet = Wallet {
+            zkrdf: vec![profile.issue(&secret, &doc).unwrap()],
+            ..Wallet::default()
+        };
+        let holder = if separate { masks } else { method };
+        let mut req = request(control, &keys, &[method]);
+        req.max_result_size = 6;
+        let reference = prove(holder, &req, &wallet, &options()).unwrap();
+        let cap = reference.encode().len();
+        for query in queries {
+            let plain = sparq_engine::query(&graph, query).unwrap();
+            let mut rows: Vec<Vec<Option<String>>> = plain
+                .rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|term| term.map(|t| t.to_string()))
+                        .collect()
+                })
+                .collect();
+            rows.sort();
+            let expected = Answer::Select {
+                variables: plain.vars.iter().map(|v| v.as_str().to_owned()).collect(),
+                rows,
+            };
+            assert_eq!(reference.result, expected);
+            req.query.clone_from(query);
+            req.max_presentation_bytes = cap.try_into().unwrap();
+            let p = prove(holder, &req, &wallet, &options()).unwrap();
+            let wire = p.encode();
+            assert_eq!(p.result, expected);
+            assert_eq!(wire.len(), cap);
+            assert_eq!(
+                verify(method, &req, &wire, &verifier(&Store::default())),
+                Ok(p)
+            );
+            req.max_presentation_bytes -= 1;
+            assert_eq!(
+                verify(method, &req, &wire, &verifier(&Store::default())),
+                Err(Rejection::PresentationSize)
+            );
+            assert_eq!(
+                prove(holder, &req, &wallet, &options()),
+                Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+            );
+        }
+    }
+}
+
+#[test]
+fn separate_masks_keep_the_fitting_detached_frame_in_both_arm_orders() {
+    let claims = "<urn:a> <urn:related> <urn:b> .
+        <urn:a> <urn:related> <urn:c> .
+        <urn:j> <urn:k> <urn:l> .
+        <urn:a> <urn:p> <urn:a> .
+        <urn:a> <urn:q> <urn:o> .";
+    let query = |arms: &str| {
+        format!(
+            "PREFIX : <urn:> SELECT ?x {{ {{ ?x :related ?w . :j :k :l }} UNION {arms} }} LIMIT 2"
+        )
+    };
+    let join = "{ ?x :p ?y . ?y :q ?a }";
+    let direct = "{ ?z :p ?x }";
+    check_matches_at_control_size(
+        claims,
+        &query(direct),
+        &[
+            query(&format!("{join} UNION {direct}")),
+            query(&format!("{direct} UNION {join}")),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn later_shared_cost_keeps_the_fitting_detached_distinct_frame() {
+    let a = format!("<urn:{}>", "a".repeat(224));
+    let b = format!("<urn:{}>", "b".repeat(130));
+    let g = "<urn:j> <urn:k> <urn:l> .";
+    let h = format!(
+        "<urn:{}> <urn:k> <urn:{}> .",
+        "h".repeat(220),
+        "l".repeat(221)
+    );
+    let extra = "<urn:j> <urn:k> <urn:t> .";
+    let mut claims = format!("{g}\n{h}\n{extra}\n");
+    for i in 0..6 {
+        for pred in [&a[..], &b, "<urn:q>"] {
+            claims.push_str(&format!("<urn:s{i}> {pred} <urn:v> .\n"));
+        }
+    }
+    let query = |arm: &str| {
+        format!(
+            "SELECT DISTINCT ?s {{ {{ ?s {b} <urn:v> . {g} }} {arm} UNION {{ ?s <urn:q> <urn:v> . {h} }} }}"
+        )
+    };
+    check_matches_at_control_size(
+        &claims,
+        &query(""),
+        &[query(&format!("UNION {{ ?s {a} <urn:v> . {extra} }}"))],
+        false,
+    );
+}
+
 #[test]
 fn zk_detached_search_keeps_the_short_witness_as_the_budget_grows() {
     let key = sparq_zkrdf::bbs::SecretKey::generate();
