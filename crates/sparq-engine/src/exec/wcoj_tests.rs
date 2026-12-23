@@ -769,6 +769,7 @@ std::thread_local! {
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CHAIN_GROUPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -874,7 +875,7 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     // sibling keys and include a key at the far end of the probe.
     let mut ttl = String::from(
         "@prefix : <urn:> . :start :edge :first ; :via :first . :first :all :value ; :rare :value .
-         :x :pick :s0, :s9, :missing . :y :pick :s0 .
+         :x :batch :early ; :pick :s0, :s9, :missing . :y :pick :s0 .
          :s0 :other :value ; :edge :missing . :x :absent :missing .
          :x :full :wide ; :over :wide, :s0 ; :few :start . :y :full :wide .",
     );
@@ -899,6 +900,16 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
             "\n:s{group} :edge :k{i} . :k{i} :all :value ; :near :value . :{rare}{i} :rare :value ."
         ));
     }
+    // :early puts :k2 out of order and twice in the first group.
+    // :tail has a hole and a scalar tail. :below starts outside the
+    // build range, so it must stay entirely scalar.
+    ttl.push_str(
+        " :early :edge :k2 . :tail :edge :first, :missing, :k0, :k1, :k2, :k3, :k4, :k5, :k6 .
+          :below :edge :start, :k0, :k1, :k2, :k3, :k4, :k5, :k6 . :x :low :below .",
+    );
+    for i in 0..15 {
+        ttl.push_str(&format!(" :owner{i} :batch :tail ."));
+    }
     // Put the final join key well beyond the populated range. A small
     // set of subject runs can then probe the sorted build directly.
     // Use the serial TriG reader so :start stays in the probe prefix.
@@ -921,6 +932,8 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     let chain = Join(Box::new(Leaf(1)), Box::new(Leaf(2)));
     let tree = Join(Box::new(Leaf(0)), Box::new(chain));
     for (left, edge, predicate, project, prune) in [
+        ("?x :batch ?s", "edge", "all", false, true),
+        ("?x :low ?s", "edge", "all", false, true),
         ("?x :few ?s", "edge", "all", false, true),
         ("?x :few ?s", "via", "all", false, true),
         // A short prefix must retain its hits and still find the far key.
@@ -956,6 +969,7 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
         };
         CHAIN_SLOTS.set(usize::MAX);
         CHAIN_PROBES.take();
+        CHAIN_GROUPED.take();
         let actual = eval_join_tree(&graph, &prepared, &tree, &[], projection);
         assert_eq!(actual.vars, expected.vars);
         assert_eq!(actual.sorted_by, expected.sorted_by);
@@ -964,8 +978,19 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
         if BUILT.contains(&Perm::Pso) {
             let scan = prepared[1].est.max(prepared[2].est);
             let slots = CHAIN_SLOTS.take();
-            if left == "?x :few ?s" {
+            let grouped = CHAIN_GROUPED.take();
+            if left == "?x :batch ?s" {
+                // Two groups in the prefix, then one in the retained run.
+                assert_eq!(grouped, 24);
+                assert_eq!(probes, 17 + 9);
+                assert_eq!(actual.rows.len(), 1 + 15 * 8);
+            } else if left == "?x :low ?s" {
+                assert_eq!(grouped, 0);
+                assert_eq!(probes, 1 + 8);
+                assert_eq!(actual.rows.len(), 7);
+            } else if left == "?x :few ?s" {
                 // One matching prefix row and two copies of the far key.
+                assert_eq!(grouped, 0);
                 assert_eq!(actual.rows.len(), 3);
                 if prune {
                     // Both orientations miss once before the third hit.
@@ -976,7 +1001,13 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
                 assert_eq!(actual.rows.len(), 2048);
                 assert_eq!(probes, 1026);
             }
-            if prune && (edge == "via" || matches!(left, "?x :few ?s" | "?x :absent ?s")) {
+            if prune
+                && (edge == "via"
+                    || matches!(
+                        left,
+                        "?x :few ?s" | "?x :absent ?s" | "?x :batch ?s" | "?x :low ?s"
+                    ))
+            {
                 assert_eq!(slots, 0);
             } else {
                 assert!(slots > 0 && slots < usize::MAX, "{left} {edge} {predicate}");

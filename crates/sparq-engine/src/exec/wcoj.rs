@@ -1746,24 +1746,34 @@ fn subject_starts(keys: &[Id], rows: &[[Id; 3]]) -> Option<[usize; 8]> {
     while len < rows.len() && rows[len - 1][1] < keys[7] {
         len *= 2;
     }
-    len = len.min(rows.len());
+    Some(lower_bounds(keys, &rows[..len.min(rows.len())]))
+}
+
+/// Each key has its own interval in the same nonempty, sorted slice.
+/// The queries themselves need not be ordered or distinct.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn lower_bounds(keys: &[Id; 8], rows: &[[Id; 3]]) -> [usize; 8] {
+    let mut len = rows.len();
     // Keep all intervals the same width. On an odd split the halves
     // overlap at the midpoint. Resolve the final element separately.
+    // Avoid a data-dependent branch between consecutive probes.
     let mut starts = [0; 8];
     while len > 1 {
         let half = len / 2;
         for i in 0..8 {
             let mid = starts[i] + half;
-            if rows[mid][1] < keys[i] {
-                starts[i] = mid;
-            }
+            starts[i] = std::hint::select_unpredictable(rows[mid][1] < keys[i], mid, starts[i]);
         }
         len -= half;
     }
     for i in 0..8 {
         starts[i] += usize::from(rows[starts[i]][1] < keys[i]);
     }
-    Some(starts)
+    starts
 }
 
 /// For two predicate scans linked object-to-subject, a unique build key
@@ -1840,7 +1850,44 @@ fn project_unique_chain(
     const BATCH: usize = 1024;
     // A key may repeat on the probe side, but each probe emits at most once.
     let project = |chunk: &[[Id; 3]], rows: &mut Vec<Row>, table: &[Id], limit: usize| {
-        for (i, &[_, s, o]) in chunk.iter().enumerate() {
+        let emit = |rows: &mut Vec<Row>, s, o, value| {
+            let cells = if probe_subject {
+                [value, s, o]
+            } else {
+                [o, value, s]
+            };
+            rows.push(Row::from_slice(&cells));
+        };
+        // Sparse object keys can arrive in any order. Interleave searches
+        // only when the entire group must be visited before the first tie.
+        // Leave out-of-range keys and short tails to the scalar loop.
+        let mut consumed = 0;
+        if table.is_empty() && !probe_subject {
+            for group in chunk.as_chunks::<8>().0 {
+                if limit - rows.len() <= group.len() {
+                    break;
+                }
+                let objects = group.map(|r| r[2]);
+                if objects.iter().any(|o| !(lo..=hi).contains(o)) {
+                    break;
+                }
+                // The last build key is hi, so each lower bound is in the slice.
+                let starts = lower_bounds(&objects, &keys.rows);
+                for (&[_, s, o], pos) in group.iter().zip(starts) {
+                    let [_, key, value] = keys.rows[pos];
+                    if key == o && value != NO_ID {
+                        emit(rows, s, o, value);
+                    }
+                }
+                consumed += group.len();
+            }
+        }
+        #[cfg(test)]
+        {
+            wcoj_tests::CHAIN_PROBES.set(wcoj_tests::CHAIN_PROBES.get() + consumed);
+            wcoj_tests::CHAIN_GROUPED.set(wcoj_tests::CHAIN_GROUPED.get() + consumed);
+        }
+        for (i, &[_, s, o]) in chunk[consumed..].iter().enumerate() {
             #[cfg(test)]
             wcoj_tests::CHAIN_PROBES.set(wcoj_tests::CHAIN_PROBES.get() + 1);
             let key = if probe_subject { s } else { o };
@@ -1856,14 +1903,9 @@ fn project_unique_chain(
                 table[(key - lo) as usize]
             };
             if value != NO_ID {
-                let cells = if probe_subject {
-                    [value, s, o]
-                } else {
-                    [o, value, s]
-                };
-                rows.push(Row::from_slice(&cells));
+                emit(rows, s, o, value);
                 if rows.len() == limit {
-                    return i + 1;
+                    return consumed + i + 1;
                 }
             }
         }
