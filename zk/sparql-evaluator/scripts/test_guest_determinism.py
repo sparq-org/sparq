@@ -5,6 +5,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 import re
@@ -72,12 +73,19 @@ class GuestDeterminismTests(unittest.TestCase):
                 "args = sys.argv[sys.argv.index('--args') + 1:]\n"
                 "raise SystemExit(subprocess.call(args))\n")
 
-    def run_driver(self, driver, env, talk=None):
+    def run_driver(self, driver, env, talk=None, inject=None):
+        """Run the driver against a stand-in SDK. `inject` is Python run first, to inject faults."""
         sdk = socket.socket()
         sdk.bind(("127.0.0.1", 0))
         sdk.listen(1)
         sdk.settimeout(60)
-        process = subprocess.Popen([str(driver), "--port", str(sdk.getsockname()[1])],
+        command = [str(driver)]
+        if inject is not None:
+            command = ["python3", "-c",
+                       "import runpy, sys\n" + inject +
+                       "\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n",
+                       str(driver)]
+        process = subprocess.Popen(command + ["--port", str(sdk.getsockname()[1])],
                                    env=env, stderr=subprocess.PIPE, text=True)
         try:
             connection, _ = sdk.accept()
@@ -222,6 +230,91 @@ class GuestDeterminismTests(unittest.TestCase):
             self.assertNotEqual(code, 0)
             self.assertIn("relay from the SDK failed", stderr)
             self.assertFalse(self.alive(int(pid_file.read_text())))
+
+    def test_driver_fails_when_a_write_to_the_executor_is_lost_after_it_half_closes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver, env = self.driver_fixture(Path(tmp), self.RUN_ARGS, (
+                "import socket, sys, time\n"
+                "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
+                "peer.shutdown(socket.SHUT_WR)\n"
+                "time.sleep(1)\n"
+                "raise SystemExit(0)\n"))
+
+            def talk(connection):
+                def flood():
+                    try:
+                        connection.sendall(b"a" * (32 << 20))
+                    except OSError:
+                        pass
+                sender = threading.Thread(target=flood, daemon=True)
+                sender.start()
+                self.assertEqual(connection.recv(1), b"")
+                sender.join(60)
+
+            code, stderr = self.run_driver(driver, env, talk)
+            self.assertNotEqual(code, 0)
+            self.assertIn("relay from the SDK failed writing", stderr)
+
+    # The executor stays in gdb's group here, so the group kill alone must stop it.
+    SLEEPING_EXECUTOR = ("import os, socket, sys, time\n"
+                         "{connect}"
+                         "open({pid!r} + '.tmp', 'w').write(str(os.getpid()))\n"
+                         "os.replace({pid!r} + '.tmp', {pid!r})\n"
+                         "time.sleep(60)\n")
+
+    def test_driver_still_stops_the_debugger_when_the_process_scan_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            pid_file = directory / "executor.pid"
+            driver, env = self.driver_fixture(directory, self.RUN_ARGS,
+                                              self.SLEEPING_EXECUTOR.format(connect="", pid=str(pid_file)))
+            env["SPARQ_DRIVER_STARTUP_SECONDS"] = "3"
+            inject = ("import os\n"
+                      "listdir = os.listdir\n"
+                      "def failing(path='.'):\n"
+                      "    if path == '/proc':\n"
+                      "        raise OSError(24, 'Too many open files')\n"
+                      "    return listdir(path)\n"
+                      "os.listdir = failing\n")
+            code, stderr = self.run_driver(driver, env, inject=inject)
+            self.assertNotEqual(code, 0)
+            self.assertIn("executor did not connect within", stderr)
+            self.assertIn("could not list the debugger's processes", stderr)
+            self.assertFalse(self.alive(int(pid_file.read_text())))
+
+    def test_driver_fails_and_stops_the_debugger_when_relay_setup_fails(self):
+        faults = {
+            "worker start": ("import threading\n"
+                             "start = threading.Thread.start\n"
+                             "calls = []\n"
+                             "def failing(self):\n"
+                             "    calls.append(self)\n"
+                             "    if len(calls) == 2:\n"
+                             "        raise RuntimeError('cannot start thread')\n"
+                             "    return start(self)\n"
+                             "threading.Thread.start = failing\n"),
+            "listener close": ("import socket\n"
+                               "close = socket.socket.close\n"
+                               "def failing(self):\n"
+                               "    if self.fileno() >= 0 and self.getsockopt(\n"
+                               "            socket.SOL_SOCKET, socket.SO_ACCEPTCONN):\n"
+                               "        close(self)\n"
+                               "        raise OSError(9, 'Bad file descriptor')\n"
+                               "    return close(self)\n"
+                               "socket.socket.close = failing\n"),
+        }
+        for name, inject in faults.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                pid_file = directory / "executor.pid"
+                connect = "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
+                driver, env = self.driver_fixture(directory, self.RUN_ARGS,
+                                                  self.SLEEPING_EXECUTOR.format(connect=connect,
+                                                                                pid=str(pid_file)))
+                code, stderr = self.run_driver(driver, env, inject=inject)
+                self.assertNotEqual(code, 0)
+                self.assertIn("relay setup failed", stderr)
+                self.assertFalse(self.alive(int(pid_file.read_text())))
 
     def test_driver_refuses_an_invalid_startup_deadline_but_still_reports_its_version(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -309,9 +309,16 @@ def descendants(root):
 def stop_debugger():
     if debugger is None:
         return
-    # Kill the inferior explicitly as well as gdb's group, since gdb runs the executor in its
-    # own process group.
-    targets = descendants(debugger.pid) if debugger.returncode is None else []
+    # gdb runs the executor in its own process group, so kill gdb's descendants by PID as well
+    # as gdb's group. The scan is best effort: if it fails, the executor still dies through
+    # gdb's ptrace exit-kill (PTRACE_O_EXITKILL on Linux) or through its closed socket.
+    targets = []
+    if debugger.returncode is None:
+        try:
+            targets = descendants(debugger.pid)
+        except Exception as error:
+            with lock:
+                errors.append(f"could not list the debugger's processes: {error!r}")
     try:
         os.killpg(debugger.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -326,23 +333,36 @@ def stop_debugger():
 def fail(message):
     with lock:
         errors.append(message)
-    stop_debugger()
-    for connection in (upstream, downstream):
-        if connection is not None:
-            try:
-                connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+    try:
+        stop_debugger()
+    finally:
+        for connection in (upstream, downstream):
+            if connection is not None:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
 
 def pump(source, sink, direction):
     try:
-        while data := source.recv(65536):
-            sink.sendall(data)
-    except OSError as error:
-        # Only the driver's own teardown may end a relay direction with an error.
-        if not tearing_down.is_set():
-            fail(f"relay {direction} failed: {error}")
+        while True:
+            try:
+                data = source.recv(65536)
+            except OSError as error:
+                # The driver's teardown shuts down the SDK socket's reads to wake this reader,
+                # which may surface as an error here. Any other read error is a failure.
+                if not tearing_down.is_set():
+                    fail(f"relay {direction} failed reading: {error}")
+                return
+            if not data:
+                return
+            try:
+                sink.sendall(data)
+            except OSError as error:
+                # Nothing in teardown explains a lost write, so it always fails the run.
+                fail(f"relay {direction} failed writing: {error}")
+                return
     finally:
         try:
             sink.shutdown(socket.SHUT_WR)
@@ -371,8 +391,13 @@ def relay():
         fail(f"relay accept failed: {error}")
         return
     finally:
-        listener.close()
+        if downstream is None:
+            try:
+                listener.close()
+            except OSError:
+                pass
     try:
+        listener.close()
         downstream.settimeout(None)
         accepted.set()
         worker = threading.Thread(target=pump, daemon=True,
