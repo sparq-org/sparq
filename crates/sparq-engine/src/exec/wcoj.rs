@@ -941,8 +941,13 @@ fn project_bind_batch(
     let runs = bind_runs(keys, &scan.rows, col);
     #[cfg(test)]
     bind_join_run_grouping::PROJECTED.set(true);
-    collect_indexed_rows(&runs, |&end, remaining| {
-        Row::from_slice(&scan.rows[end - remaining][col..])
+    collect_bind_runs(&runs, &scan.rows, col)
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn collect_bind_runs(runs: &[(usize, usize)], rows: &[[Id; 3]], col: usize) -> Option<Vec<Row>> {
+    collect_indexed_rows(runs, |&end, remaining| {
+        Row::from_slice(&rows[end - remaining][col..])
     })
 }
 
@@ -1543,6 +1548,43 @@ fn can_project_scans() -> bool {
     !budget::working_set_limited() && !budget::evaluation_capacity_active() && !trace::enabled()
 }
 
+/// A sorted left input can discard gaps in the next subject scan. Keep
+/// each matching triple once and let the parent merge expand duplicates.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn project_sibling_subjects(keys: &[Row], data: &[[Id; 3]]) -> Option<Vec<Row>> {
+    let runs = bind_runs(keys, data, 1);
+    let total = runs.last().map_or(0, |&(end, _)| end);
+    if budget::exhausted(0) {
+        return Some(Vec::new());
+    }
+    let rows = if total >= PAR_THRESHOLD {
+        // A dense result is cheaper to project from the contiguous range.
+        if total > data.len() / 2 {
+            return None;
+        }
+        collect_bind_runs(&runs, data, 1)?
+    } else {
+        let mut rows = Vec::with_capacity(total);
+        for (end, cursor) in runs {
+            let start = cursor - (end - rows.len());
+            for row in &data[start..cursor] {
+                if rows.len().is_multiple_of(4096) && budget::exhausted(rows.len()) {
+                    return Some(Vec::new());
+                }
+                rows.push(Row::from_slice(&row[1..]));
+            }
+        }
+        rows
+    };
+    #[cfg(test)]
+    wcoj_tests::SIBLING_ROWS.set(Some(total));
+    Some(rows)
+}
+
 /// Preserve early projection at the root of a wide join. Only subtrees
 /// keeping all their columns may substitute a sparse probe for a hash join.
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -1554,7 +1596,7 @@ pub(super) fn try_project_tree(
     projection: Option<&[Variable]>,
     _sibling: Option<(&Bindings, bool)>,
 ) -> Option<Bindings> {
-    let out = try_project_scans(graph, prepared, tree, filters, None);
+    let out = try_project_scans(graph, prepared, tree, filters, None, _sibling);
     if out.is_some() || projection.is_some() {
         return out;
     }
@@ -3326,6 +3368,7 @@ pub(super) fn try_project_scans(
     tree: &crate::dp::JoinTree,
     filters: &[Option<(usize, ScanCmp)>],
     indexed_merge: Option<bool>,
+    _sibling: Option<(&Bindings, bool)>,
 ) -> Option<Bindings> {
     use crate::dp::JoinTree::{Join, Leaf};
     use sparq_core::store::Perm;
@@ -3366,19 +3409,48 @@ pub(super) fn try_project_scans(
         Leaf(i) => {
             use rayon::prelude::*;
             let p = &prepared[*i];
-            if p.est < PAR_THRESHOLD || filtered(*i) || !distinct_pattern_vars(&p.pos_vars) {
+            let keys = _sibling.and_then(|(left, projected)| {
+                let [Some(subject), None, Some(object)] = &p.pos_vars else {
+                    return None;
+                };
+                // With one shared key and one new column, join_projected
+                // can choose which side to trim by row count only when
+                // the left input is exactly at the inline width.
+                // Nonempty key lists already have an in-place retain merge.
+                if p.est < PROBE_BATCH
+                    || (left.vars.len() == 1 && !left.rows.is_empty())
+                    || left.rows.len() >= PAR_THRESHOLD
+                    || !p.prefer_bind(left.rows.len())
+                    || left.sorted_by.as_ref() != Some(subject)
+                    || left.vars.first() != Some(subject)
+                    || left.col(object).is_some()
+                    || (projected && left.vars.len() == Row::new().inline_size())
+                    || graph.store().is_compressed()
+                    || graph.store().has_overlay()
+                    || left.rows.first().is_some_and(|row| row[0] == NO_ID)
+                {
+                    return None;
+                }
+                Some(left.rows.as_slice())
+            });
+            if (p.est < PAR_THRESHOLD && keys.is_none())
+                || filtered(*i)
+                || !distinct_pattern_vars(&p.pos_vars)
+            {
                 return None;
             }
             let (scan, col) = ordered(p)?;
             #[cfg(test)]
             wcoj_tests::PROJECTED_SCANS.set(wcoj_tests::PROJECTED_SCANS.get() + 1);
-            // Every row survives. An indexed map writes in scan order
-            // directly into the final vector, without block-local buffers.
-            let rows = scan
-                .rows
-                .par_iter()
-                .map(|row| Row::from_slice(&row[col..]))
-                .collect();
+            let rows = keys
+                .and_then(|keys| project_sibling_subjects(keys, &scan.rows))
+                .unwrap_or_else(|| {
+                    // Reuse the opened range even if the runs were dense.
+                    scan.rows
+                        .par_iter()
+                        .map(|row| Row::from_slice(&row[col..]))
+                        .collect()
+                });
             let vars: Vec<_> = p.pos_vars.iter().flatten().cloned().collect();
             let sorted_by = vars.first().cloned();
             return Some(Bindings::new(vars, rows, sorted_by));

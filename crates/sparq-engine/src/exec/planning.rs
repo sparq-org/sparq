@@ -1142,7 +1142,9 @@ fn eval_plain_tree(
             if budget::active() {
                 let merge = !rhs.prefer_bind_at_cost(p.est, probe_cost);
                 if merge || !graph.store().is_compressed() {
-                    if let Some(out) = try_project_scans(graph, prepared, tree, &[], Some(merge)) {
+                    if let Some(out) =
+                        try_project_scans(graph, prepared, tree, &[], Some(merge), None)
+                    {
                         return Ok(out);
                     }
                 }

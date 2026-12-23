@@ -596,7 +596,7 @@ fn small_key_list_merges_only_with_a_planned_large_scan() {
         let leaf = |i| eval_join_tree(graph, &prepared, &Leaf(i), &filters, None);
         let reference = join_bindings(leaf(0), leaf(1));
         // A selective indexed plan must still be able to use point probes.
-        assert!(try_project_scans(graph, &prepared, &tree, &filters, Some(false)).is_none());
+        assert!(try_project_scans(graph, &prepared, &tree, &filters, Some(false), None).is_none());
         MERGED_SCANS.take();
         BINDING_SCANS.take();
         let actual = eval_join_tree(graph, &prepared, &tree, &filters, None);
@@ -764,11 +764,100 @@ fn merged_scans_match_materialised_leaves_in_order() {
     not(target_arch = "wasm32")
 ))]
 std::thread_local! {
+    pub(super) static SIBLING_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn sorted_sibling_restricts_only_an_ordered_subject_scan() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :a :p 1, 2 ; :q 3 ; :r 4 ; :t 5 .
+         :z :p 7 ; :q 8 . :miss :m 0 ; :q 0 . :a :small 1 ; :both 1 .
+         :hub :q 9 ; :only 1, 2 ; :both 1 .",
+    );
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!(" :n{i} :large {i} . :hub :large {i} ."));
+        if i < 512 {
+            ttl.push_str(&format!(" :n{i} :small {i} ."));
+        }
+    }
+    ttl.push_str(" :a :large 1, 2, 3 . :z :large 4 .");
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let pso = BUILT.contains(&Perm::Pso);
+    let projection = [Variable::new("s").unwrap()];
+    let gt = Some((2, ScanCmp::Num(NumCmp::Gt(2.0))));
+    for (body, predicate, project, filter, kept) in [
+        ("?s :p ?a ; :q ?b", "?s :small ?c", false, None, Some(1)),
+        ("?s :p ?a ; :q ?b", "?s :large ?c", true, None, Some(4)),
+        ("?s :p ?a ; :m ?b", "?s :small ?c", false, None, Some(0)),
+        ("?x :p ?s ; :q ?b", "?s :small ?c", false, None, None),
+        ("?s :m ?a ; :q ?b", "?s :large ?c", true, None, Some(0)),
+        ("?s :p ?a ; :q ?b ; :r ?d", "?s :large ?c", true, None, None),
+        (
+            "?s :p ?a ; :q ?b ; :r ?d ; :t ?e",
+            "?s :large ?c",
+            true,
+            None,
+            Some(3),
+        ),
+        (
+            "?s :only ?a ; :q ?b",
+            "?s :large ?c",
+            true,
+            None,
+            Some(PAR_THRESHOLD),
+        ),
+        ("?s :both ?a ; :q ?b", "?s :large ?c", true, None, None),
+        ("?s :p ?a ; :q ?b", "?s :large ?a", true, None, None),
+        ("?s :p ?a ; :q ?b", "?s :large ?s", true, None, None),
+        ("?s :p ?a ; :q ?b", "?s :large ?c", true, gt, None),
+        ("?s :p ?a ; :q ?b", "?s :r ?c", false, None, None),
+    ] {
+        let query = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} . {predicate} }}");
+        let prepared = prepare_bgp(&graph, &bgp(&query)).unwrap();
+        let last = prepared.len() - 1;
+        let left = (1..last).fold(Leaf(0), |l, i| Join(Box::new(l), Box::new(Leaf(i))));
+        let mut filters = vec![None; last];
+        filters.push(filter);
+        let vars = project.then_some(projection.as_slice());
+        let eval =
+            |tree: &crate::dp::JoinTree| eval_join_tree(&graph, &prepared, tree, &filters, None);
+        let (l, r) = (eval(&left), eval(&Leaf(last)));
+        let reference = match vars {
+            Some(v) => join_projected(l, r, v),
+            None => join_bindings(l, r),
+        };
+        let tree = Join(Box::new(left), Box::new(Leaf(last)));
+        SIBLING_ROWS.take();
+        BINDING_SCANS.take();
+        let actual = eval_join_tree(&graph, &prepared, &tree, &filters, vars);
+        assert_eq!(BINDING_SCANS.take(), prepared.len(), "{query}");
+        assert_eq!(SIBLING_ROWS.take(), kept.filter(|_| pso), "{query}");
+        assert_eq!(actual.vars, reference.vars, "{query}");
+        assert_eq!(actual.sorted_by, reference.sorted_by, "{query}");
+        assert!(actual.rows == reference.rows, "{query}");
+        if kept == Some(1) {
+            let limits = crate::QueryBudget {
+                max_rows: Some(graph.len()),
+                ..Default::default()
+            };
+            let capped = budget::with_budget(&limits, || eval(&tree));
+            assert_eq!(SIBLING_ROWS.take(), None);
+            assert_eq!(capped.rows, reference.rows);
+        }
+    }
 }
 
 #[cfg(all(
