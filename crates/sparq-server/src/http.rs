@@ -5126,7 +5126,9 @@ pub fn harden(routes: Router, config: &ServerConfig) -> Router {
             // panic-catcher, the load-shed 429 mapper and `json_error_bodies`), guaranteeing the
             // headers land on success, streamed, error and panic responses alike. See
             // `security_headers` / `SECURITY_HEADERS`.
-            .layer(axum::middleware::map_response(security_headers))
+            // Neither response transform extracts request parts. Tower can
+            // apply both without cloning the inner route on every request.
+            .map_response(security_headers)
             // Load-shed converts "concurrency limit reached" into an immediate error
             // (mapped to 429) instead of queueing unboundedly.
             .layer(HandleErrorLayer::new(|err: BoxError| async move {
@@ -5149,7 +5151,9 @@ pub fn harden(routes: Router, config: &ServerConfig) -> Router {
             .concurrency_limit(config.max_concurrent)
             // Normalise plain-text error bodies (e.g. extractor rejections like the
             // body-size 413) into the structured JSON shape used everywhere else.
-            .layer(axum::middleware::map_response(json_error_bodies))
+            .and_then(|resp| async move {
+                Ok::<_, std::convert::Infallible>(json_error_bodies(resp).await)
+            })
             .layer(DefaultBodyLimit::max(config.max_body_bytes)),
     );
     // sq-o7o0 (ASVS V14.5.3): OPT-IN first-party CORS. When the allowlist is
@@ -10113,7 +10117,7 @@ pub(crate) fn json_error(status: StatusCode, msg: &str) -> Response {
         .unwrap()
 }
 
-/// `map_response` middleware: rewrites plain-text error bodies produced *inside* the
+/// Rewrites plain-text error bodies produced *inside* the
 /// stack (e.g. axum's body-limit 413 rejection) into the structured JSON error shape.
 /// Non-error responses and already-JSON errors pass through untouched; original headers
 /// (e.g. `Allow` on a 405) are preserved.
@@ -10210,7 +10214,7 @@ fn not_acceptable_response(head_only: bool) -> Response {
 // and the federation descriptors. Query results are not cached by default (no `Cache-Control:
 // public`/`ETag` is ever set), so there is nothing to tighten — see the omission note in
 // `skills/http-server/SKILL.md`. Applied to EVERY response (success, streamed, and error —
-// it runs on the response path of the same map_response stack `json_error_bodies` uses), so an
+// it runs on the response path of the same middleware stack `json_error_bodies` uses), so an
 // error envelope is hardened identically to a 200.
 //
 // Headers are only INSERTED when absent, so a handler that sets a more specific value (e.g. a
@@ -10232,7 +10236,7 @@ pub(crate) const SECURITY_HEADERS: &[(header::HeaderName, &str)] = &[
 /// set onto every response — success, streamed and error alike. Each header is only set when
 /// absent, so a handler may override a specific one without this clobbering it. Header names
 /// and values are all static and pre-validated, so the `from_static` conversions never fail.
-async fn security_headers(mut resp: Response) -> Response {
+fn security_headers(mut resp: Response) -> Response {
     let headers = resp.headers_mut();
     for (name, value) in SECURITY_HEADERS {
         if !headers.contains_key(name) {
@@ -12603,6 +12607,63 @@ mod json_error_bodies_middleware_tests {
     async fn body_str(resp: Response) -> String {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn response_mapping_does_not_clone_the_route() {
+        use axum::{body::Body, error_handling::HandleErrorLayer, routing::get, Router};
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        struct Probe(Arc<AtomicUsize>);
+
+        impl Clone for Probe {
+            fn clone(&self) -> Self {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Self(self.0.clone())
+            }
+        }
+
+        for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+            let clones = Arc::new(AtomicUsize::new(0));
+            let probe = Probe(clones.clone());
+            let route = Router::new().route(
+                "/",
+                get(move || {
+                    let _ = &probe;
+                    async move { (status, [(header::X_FRAME_OPTIONS, "SAMEORIGIN")], "message") }
+                }),
+            );
+            // Compare with the same routing and error-adapter clones, excluding setup.
+            let control = route
+                .clone()
+                .layer(HandleErrorLayer::new(|_: Infallible| async {}));
+            let app = super::harden(route, &super::ServerConfig::default());
+            let request = || axum::http::Request::new(Body::empty());
+            clones.store(0, Ordering::Relaxed);
+            let original = control.oneshot(request()).await.unwrap();
+            let baseline = clones.swap(0, Ordering::Relaxed);
+            let response = app.oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), original.status());
+            assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+            let expected = if status.is_success() {
+                original
+            } else {
+                super::json_error(status, "message")
+            };
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                expected.headers()[header::CONTENT_TYPE]
+            );
+            assert_eq!(body_str(response).await, body_str(expected).await);
+            assert_eq!(clones.load(Ordering::Relaxed), baseline);
+        }
     }
 
     #[tokio::test]
