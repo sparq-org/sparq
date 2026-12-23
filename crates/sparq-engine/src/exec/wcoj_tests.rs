@@ -767,8 +767,9 @@ std::thread_local! {
     pub(super) static SIBLING_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static CHAIN_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CHAIN_BUILD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CHAIN_GROUPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -874,7 +875,7 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     // sibling keys and include a key at the far end of the probe.
     let mut ttl = String::from(
         "@prefix : <urn:> . :start :edge :first ; :via :first . :first :all :value ; :rare :value .
-         :x :pick :s0, :s9, :missing . :y :pick :s0 .
+         :x :batch :early ; :pick :s0, :s9, :missing . :y :pick :s0 .
          :s0 :other :value ; :edge :missing . :x :absent :missing .
          :x :full :wide ; :over :wide, :s0 ; :few :start . :y :full :wide .",
     );
@@ -899,6 +900,16 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
             "\n:s{group} :edge :k{i} . :k{i} :all :value ; :near :value . :{rare}{i} :rare :value ."
         ));
     }
+    // :early puts :k2 out of order and twice in the first group.
+    // :tail has a hole and a scalar tail. :below starts outside the
+    // build range, so it must stay entirely scalar.
+    ttl.push_str(
+        " :early :edge :k2 . :tail :edge :first, :missing, :k0, :k1, :k2, :k3, :k4, :k5, :k6 .
+          :below :edge :start, :k0, :k1, :k2, :k3, :k4, :k5, :k6 . :x :low :below .",
+    );
+    for i in 0..15 {
+        ttl.push_str(&format!(" :owner{i} :batch :tail ."));
+    }
     // Put the final join key well beyond the populated range. A small
     // set of subject runs can then probe the sorted build directly.
     // Use the serial TriG reader so :start stays in the probe prefix.
@@ -917,12 +928,32 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     for owner in ["urn:x", "urn:y"] {
         ids.push([dict.intern_iri(owner), dict.intern_iri("urn:few"), end]);
     }
+    // Keep the same unique keys, but put an unbound payload at the far
+    // end of the build in each orientation.
+    let via = dict.intern_iri("urn:via");
+    let all = dict.intern_iri("urn:all");
+    let bad_via = dict.intern_iri("urn:bad_via");
+    let bad_all = dict.intern_iri("urn:bad_all");
+    let bad = ids.iter().filter_map(|&[s, p, o]| {
+        if p == via {
+            Some([if o == last { NO_ID } else { s }, bad_via, o])
+        } else if p == all {
+            Some([s, bad_all, if s == last { NO_ID } else { o }])
+        } else {
+            None
+        }
+    });
+    ids.extend(bad.collect::<Vec<_>>());
     let graph = Graph::from_parts(dict, ids);
     let chain = Join(Box::new(Leaf(1)), Box::new(Leaf(2)));
     let tree = Join(Box::new(Leaf(0)), Box::new(chain));
     for (left, edge, predicate, project, prune) in [
+        ("?x :batch ?s", "edge", "all", false, true),
+        ("?x :low ?s", "edge", "all", false, true),
         ("?x :few ?s", "edge", "all", false, true),
         ("?x :few ?s", "via", "all", false, true),
+        ("?x :few ?s", "edge", "bad_all", false, false),
+        ("?x :few ?s", "bad_via", "all", false, false),
         // A short prefix must retain its hits and still find the far key.
         ("?x :few ?s", "edge", "rare", false, false),
         ("?x :few ?s", "via", "rare", false, false),
@@ -954,8 +985,9 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
             Some(vars) => join_projected(leaf(0), right, vars),
             None => join_bindings(leaf(0), right),
         };
-        CHAIN_SLOTS.set(usize::MAX);
+        CHAIN_BUILD.set((usize::MAX, usize::MAX));
         CHAIN_PROBES.take();
+        CHAIN_GROUPED.take();
         let actual = eval_join_tree(&graph, &prepared, &tree, &[], projection);
         assert_eq!(actual.vars, expected.vars);
         assert_eq!(actual.sorted_by, expected.sorted_by);
@@ -963,9 +995,37 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
         let probes = CHAIN_PROBES.take();
         if BUILT.contains(&Perm::Pso) {
             let scan = prepared[1].est.max(prepared[2].est);
-            let slots = CHAIN_SLOTS.take();
-            if left == "?x :few ?s" {
+            let (slots, verified) = CHAIN_BUILD.take();
+            let grouped = CHAIN_GROUPED.take();
+            if edge == "bad_via" || predicate == "bad_all" {
+                assert!(probes > 0);
+                assert_eq!(slots, usize::MAX, "unbound payload must decline");
+                continue;
+            }
+            if left == "?x :batch ?s" {
+                // Two groups in the prefix, then one in the retained run.
+                assert_eq!(grouped, 24);
+                assert_eq!(probes, 17 + 9);
+                assert_eq!(actual.rows.len(), 1 + 15 * 8);
+
+                // Even matching saved counts must leave verification on.
+                let root = std::env::temp_dir().join(oxrdf::BlankNode::default().as_str());
+                let dir = root.join("chain");
+                graph.save(&dir).unwrap();
+                let reopened = Graph::open(&dir).unwrap();
+                let result = eval_join_tree(&reopened, &prepared, &tree, &[], projection);
+                assert_eq!(CHAIN_BUILD.take(), (0, prepared[2].est));
+                assert_eq!(result.vars, expected.vars);
+                assert_eq!(result.rows, expected.rows);
+                drop(reopened);
+                std::fs::remove_dir_all(root).unwrap();
+            } else if left == "?x :low ?s" {
+                assert_eq!(grouped, 0);
+                assert_eq!(probes, 1 + 8);
+                assert_eq!(actual.rows.len(), 7);
+            } else if left == "?x :few ?s" {
                 // One matching prefix row and two copies of the far key.
+                assert_eq!(grouped, 0);
                 assert_eq!(actual.rows.len(), 3);
                 if prune {
                     // Both orientations miss once before the third hit.
@@ -976,10 +1036,18 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
                 assert_eq!(actual.rows.len(), 2048);
                 assert_eq!(probes, 1026);
             }
-            if prune && (edge == "via" || matches!(left, "?x :few ?s" | "?x :absent ?s")) {
+            if prune
+                && (edge == "via"
+                    || matches!(
+                        left,
+                        "?x :few ?s" | "?x :absent ?s" | "?x :batch ?s" | "?x :low ?s"
+                    ))
+            {
                 assert_eq!(slots, 0);
+                assert_eq!(verified, 0);
             } else {
                 assert!(slots > 0 && slots < usize::MAX, "{left} {edge} {predicate}");
+                assert_eq!(verified, prepared[1].est.min(prepared[2].est));
             }
             if prune {
                 assert!((1..scan).contains(&probes), "{left} {edge} {predicate}");

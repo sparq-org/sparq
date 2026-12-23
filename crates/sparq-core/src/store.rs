@@ -387,6 +387,10 @@ pub struct TripleStore {
     // Per-predicate stats keyed by predicate id (for the cost-based planner).
     // Arc-shared across forks like the permutations (read-only after build).
     pred_stats: std::sync::Arc<FxHashMap<Id, PredStat>>,
+    // Opened indexes may have separately persisted planner statistics,
+    // even when the rows are owned or later decompressed into RAM.
+    #[cfg(feature = "mmap")]
+    reopened: bool,
     // The delta-overlay of pending updates, `None` when there are none — so the scan
     // hot path pays exactly one (perfectly predicted) branch when no update happened.
     // NOTE: `pred_stats` is not overlay-adjusted (planner estimates only); `estimate`
@@ -1025,6 +1029,8 @@ impl TripleStore {
         TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
+            #[cfg(feature = "mmap")]
+            reopened: false,
             #[cfg(not(target_arch = "wasm32"))]
             string_blocks: Default::default(),
             overlay: None,
@@ -1058,6 +1064,8 @@ impl TripleStore {
         TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
+            #[cfg(feature = "mmap")]
+            reopened: false,
             #[cfg(not(target_arch = "wasm32"))]
             string_blocks: Default::default(),
             overlay: None,
@@ -1507,6 +1515,7 @@ impl TripleStore {
         Ok(TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
+            reopened: true,
             #[cfg(not(target_arch = "wasm32"))]
             string_blocks: Default::default(),
             overlay: None,
@@ -1575,6 +1584,17 @@ impl TripleStore {
     /// Stats for a predicate id (for the cost-based planner), if present.
     pub fn pred_stat(&self, predicate: Id) -> Option<PredStat> {
         self.pred_stats.get(&predicate).copied()
+    }
+
+    /// Whether [`Self::pred_stat`] gives exact triple, subject and object
+    /// counts for the current store. Only a fresh base with both predicate
+    /// orders and no pending changes provides this guarantee.
+    pub fn has_exact_pred_stats(&self) -> bool {
+        #[cfg(feature = "mmap")]
+        if self.reopened {
+            return false;
+        }
+        !self.has_overlay() && self.has_perm(Perm::Pso)
     }
 
     pub fn len(&self) -> usize {
@@ -1707,6 +1727,8 @@ impl TripleStore {
         TripleStore {
             perms: std::sync::Arc::clone(&self.perms),
             pred_stats: std::sync::Arc::clone(&self.pred_stats),
+            #[cfg(feature = "mmap")]
+            reopened: self.reopened,
             #[cfg(not(target_arch = "wasm32"))]
             string_blocks: Default::default(),
             overlay: self.overlay.clone(),
@@ -3403,6 +3425,10 @@ mod tests {
         assert!(lazy.is_compressed());
         assert!(!eager.is_compressed());
         assert!(!raw.is_compressed());
+        for reopened in [&raw, &lazy, &eager] {
+            assert!(!reopened.has_exact_pred_stats());
+            assert!(!reopened.fork().has_exact_pred_stats());
+        }
         assert!(matches!(raw.perms[Perm::Spo as usize], PermData::Mapped(_)), "raw file must stay mmap'd");
         assert!(matches!(eager.perms[Perm::Spo as usize], PermData::Owned(_)), "decompress_to_ram must own the rows");
         assert_eq!(raw.len(), lazy.len());
@@ -3442,6 +3468,32 @@ mod tests {
             assert_eq!(raw.pred_stat(p), refallback.pred_stat(p), "recomputed pred_stat differs for {p}");
         }
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn exact_pred_stats_follow_the_index_generation() {
+        let triples = vec![[1, 2, 3], [1, 2, 3], [1, 2, 4], [5, 2, 4]];
+        for base in [
+            TripleStore::from_triples(triples.clone()),
+            TripleStore::from_triples_compressed(triples),
+        ] {
+            let exact = BUILT.contains(&Perm::Pso);
+            assert_eq!(base.has_exact_pred_stats(), exact);
+            if exact {
+                let stat = base.pred_stat(2).unwrap();
+                assert_eq!((stat.count, stat.ndv_subj, stat.ndv_obj), (3, 2, 2));
+            }
+            let mut fork = base.fork();
+            assert_eq!(fork.has_exact_pred_stats(), exact);
+            // Same count, but now each object occurs only once.
+            fork.apply_delta(&[[6, 2, 7]], &[[5, 2, 4]]);
+            assert_eq!(fork.len(), base.len());
+            assert!(!fork.has_exact_pred_stats());
+            assert!(!fork.fork().has_exact_pred_stats());
+            assert_eq!(base.has_exact_pred_stats(), exact);
+            fork.apply_delta(&[[5, 2, 4]], &[[6, 2, 7]]);
+            assert_eq!(fork.has_exact_pred_stats(), exact);
+        }
     }
 
     /// `load_pred_stats` must actually LOAD the persisted file — not silently return
