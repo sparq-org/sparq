@@ -198,9 +198,12 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   holder keeps a row if each shared position can keep the visibility it
   would have in that row alone. It can reverse projection ties for the
   same answer. If conflicts shorten or change the projected LIMIT slice,
-  the holder tries reversing ties to recover the wallet slice. If that
-  proof fails, the holder can retry a different full slice in the original
-  order with a separate budget. Both orders can contribute distinct bags
+  the holder tries reversing ties together and independently, within
+  the selection and row limits. It prefers the wallet slice. If that
+  slice is unavailable or exceeds the cap, a different full slice can
+  qualify. Each issuer choice can retry even if the merged wallet
+  has no conflict. Smaller covers must supply the chosen answer.
+  The forward and reverse orders can contribute distinct bags
   even when their first bags agree. If the search stops early, a shuffle can add
   one new tied witness with weight one. Reordering a visited bag
   earns no extra vote. This can still omit provable
@@ -230,6 +233,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   midnight compares as the start of the next day in a bound or a VALUES
   or static BIND input absent from signed triples in the active arm.
   Signed timestamp slots still require a spelling that round-trips.
+  Query-only integer inputs likewise use the constant rules. This
+  preserves the RDF spelling and checks each source datatype.
   Variables, nested calls, fractional inputs and cross-family casts
   are refused. Send the original query at both ends. Use the same
   selection functions and limits as for `Profile::Matches`.
@@ -307,10 +312,21 @@ Its holder can also use `.available()` and `.separate_masks()`.
 Original ASK credentials retain their term encoding. The interim shared
 ordered encoding could change integer ranges and unsigned or timestamp
 messages. Reissue those ASK credentials with `issue` and `Key::Bbs`.
-Upgrade matches verifiers before holders. Earlier verifiers under the
+
+For `typed-v1`, upgrade both endpoints together and regenerate affected
+presentations. Earlier holders could skip a public end-of-day timestamp
+or a noncanonical integer in VALUES or BIND. For example, midnight at the
+end of a day and at the start of the next can both contribute the same
+projected row. Both revisions can decode the other presentation and
+then reject it with `WrongAnswer` because their row counts differ.
+The credential encoding is unchanged.
+
+Upgrade ordered matches verifiers first. Earlier verifiers under the
 same ordered identifier may reject a view whose facts recombine into an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
-Conversely, a newer verifier can reject an older `ordered-v1` proof
+Earlier ordered verifiers can also reject a CONSTRUCT view across issuers
+when fully visible columns distinguish rows beyond the pair budget.
+A newer verifier can reject an older `ordered-v1` proof
 even if its CONSTRUCT graph fits. With N = `max_result_size`, all
 groups share N(N − 1)/2 pair checks. Skip these checks if a subset of
 columns distinguishes all the tuples. Each such column must use one

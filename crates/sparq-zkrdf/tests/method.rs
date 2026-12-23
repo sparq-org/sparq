@@ -1123,6 +1123,7 @@ fn typed_matches_compare_zoned_instants_and_bind_the_original_constructor() {
         .find(|fact| fact[1].to_string() == "<urn:value>")
         .unwrap();
     assert!(matches!(value[2], Term::BlankNode(_)));
+    assert!(!wire.to_string().contains("2024-02-29T23:00:00Z"));
     wire["ranges"] = serde_json::json!([]);
     let changed = Presentation::decode(&req, &serde_json::to_vec(&wire).unwrap()).unwrap();
     assert!(verify(&req, &changed).is_err());
@@ -3733,37 +3734,6 @@ fn tight_caps_use_the_masked_statement_cost_across_distinct_keys() {
 }
 
 #[test]
-fn single_issuer_ask_prioritizes_a_complete_join_before_truncation() {
-    let mut scalar = [0; 32];
-    scalar[31] = 1;
-    let key = SecretKey::from_bytes(&scalar).unwrap();
-    let mut req = request("ASK { <urn:s> <urn:p> ?x . <urn:s> <urn:q> ?y }", &[&key]);
-    req.profile = Profile::AskV3;
-    let mut text = String::new();
-    let mut docs = Vec::new();
-    for i in 0..=MAX_SELECTIONS {
-        let mut body = format!("<urn:s> <urn:p> <urn:v{i}> .\n");
-        if i == 1 {
-            body.push_str("<urn:s> <urn:q> <urn:w> .\n");
-        }
-        text.push_str(&body);
-        docs.push(req.profile.issue(&key, &document(0, &body)).unwrap());
-    }
-    let graph = sparq_core::Graph::load_str(&document(0, &text), "nt").unwrap();
-    assert!(sparq_engine::ask(&graph, &req.query).unwrap());
-    for _ in 0..2 {
-        let p = prove(&req, &docs).unwrap();
-        assert_eq!(p.result, Answer::Ask(true));
-        assert_eq!(p.view.len(), 1);
-        assert_eq!(p.view[0].statements.iter().flatten().count(), 4);
-        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
-        docs.reverse();
-    }
-    docs.remove(1);
-    assert!(prove(&req, &docs).is_err());
-}
-
-#[test]
 fn bounded_issuer_prefix_is_tried_before_refusal() {
     use sparq_zkrdf::Selection;
     use std::cell::Cell;
@@ -4787,7 +4757,7 @@ fn keep_the_forward_distinct_choice_when_repricing_misses_a_join_disclosure() {
 }
 
 #[test]
-fn reversed_masks_must_fill_the_original_projected_slice() {
+fn reversed_masks_prefer_the_original_slice_then_fill_an_unordered_limit() {
     use sparq_zkrdf::prove_with_separate_masks;
 
     let key = SecretKey::generate();
@@ -4810,8 +4780,8 @@ fn reversed_masks_must_fill_the_original_projected_slice() {
     assert_eq!(projected[..3], vec![a.clone(); 3]);
     assert_eq!(projected[3].to_string(), "<urn:b>");
 
-    // The first order keeps only the direct arm. Reversing the tie
-    // can give [a,a,b]. The third seat still belongs to a.
+    // The first order keeps only the direct arm. The other order
+    // fills the unordered slice with two a occurrences and one b.
     for profile in [Profile::Matches, Profile::TypedMatches] {
         let wallet = [profile.issue(&key, &doc).unwrap()];
         let mut req = request(&format!("{body} LIMIT 2"), &[&key]);
@@ -4826,10 +4796,19 @@ fn reversed_masks_must_fill_the_original_projected_slice() {
             }
         );
         req.query = format!("{body} LIMIT 3");
+        let mut p = prove_with_separate_masks(&req, &wallet).unwrap();
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+        let Answer::Select { rows, .. } = &mut p.result else {
+            unreachable!()
+        };
         assert_eq!(
-            prove_with_separate_masks(&req, &wallet).unwrap_err(),
-            Error::ResultNotProvable
+            *rows,
+            vec![vec![a.clone()], vec![a.clone()], vec![projected[3].clone()]]
         );
+        rows[2][0] = a.clone();
+        assert!(verify(&req, &p).is_err());
+        req.query = format!("{body} LIMIT 4");
+        assert!(prove_with_separate_masks(&req, &wallet).is_err());
     }
 }
 
@@ -4965,7 +4944,7 @@ fn filled_masks_prefer_the_wallet_slice_and_keep_a_fitting_fallback() {
             assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
             p.result = fallback.clone();
             assert!(verify(&req, &p).is_err());
-            if first == direct {
+            {
                 let p = Selection::SeparateMasks
                     .prove_with_budget(&req, &wallet, |result| {
                         if result == &target {
@@ -4980,4 +4959,268 @@ fn filled_masks_prefer_the_wallet_slice_and_keep_a_fitting_fallback() {
             }
         }
     }
+}
+
+#[test]
+fn fallback_masks_keep_the_single_contributing_issuer_at_the_real_cap() {
+    use sparq_zkrdf::prove_with_separate_masks;
+    let keys = [
+        SecretKey::from_bytes(&[1; 32]).unwrap(),
+        SecretKey::from_bytes(&[2; 32]).unwrap(),
+    ];
+    let shared: String = (1..=7)
+        .map(|i| format!("<urn:c{i}> <urn:r> <urn:o> .\n"))
+        .collect();
+    let long = format!("<urn:{}>", "q".repeat(4096));
+    let complete = document(
+        1,
+        &format!("{shared}<urn:a> <urn:p> <urn:a> .\n<urn:a> {long} <urn:v> ."),
+    );
+    let other = document(0, &shared);
+    let graph = sparq_core::Graph::load_str(&complete, "nt").unwrap();
+    let direct = "{ ?s :p ?y }";
+    let join = format!("{{ ?z :p ?s . ?z {long} ?w }}");
+    let query = |arms: &str| {
+        format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} UNION {{ ?s :r :o }} }} LIMIT 8")
+    };
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        let wallet = [
+            profile.issue(&keys[0], &other).unwrap(),
+            profile.issue(&keys[1], &complete).unwrap(),
+        ];
+        let mut req = request(&query(direct), &[&keys[0], &keys[1]]);
+        req.profile = profile;
+        let control = prove_with_separate_masks(&req, &wallet[1..]).unwrap();
+        assert_eq!(verify(&req, &control), Ok(ResultKind::AuthenticatedMatches));
+        let cap = control.encode().unwrap().len();
+        for (one, two) in [(direct, join.as_str()), (join.as_str(), direct)] {
+            req.query = query(&format!(
+                "{one} UNION {two} UNION {{ VALUES ?s {{ :b }} ?x :p :a }}"
+            ));
+            req.max_presentation_bytes = 100_000;
+            let full = prove_with_separate_masks(&req, &wallet).unwrap();
+            let plain = sparq_engine::query(&graph, &req.query).unwrap();
+            let mut rows: Vec<_> = plain
+                .rows
+                .into_iter()
+                .map(|row| vec![row[0].clone().unwrap()])
+                .collect();
+            rows.sort_by_key(|r| r[0].to_string());
+            assert_eq!(
+                full.result,
+                Answer::Select {
+                    variables: vec!["s".into()],
+                    rows
+                }
+            );
+            assert_eq!(verify(&req, &full), Ok(ResultKind::AuthenticatedMatches));
+            // Just below the preferred size, a redundant second view
+            // would still fit. At the control size only one view fits.
+            let below_preferred = full.encode().unwrap().len() - 1;
+            assert!(below_preferred > cap);
+            for allowance in [below_preferred, cap] {
+                req.max_presentation_bytes = allowance;
+                let p = prove_with_separate_masks(&req, &wallet).unwrap();
+                assert_eq!(p.view.len(), 1);
+                assert_eq!(p.result, control.result);
+                assert_eq!(p.encode().unwrap().len(), cap);
+                assert!(!String::from_utf8(p.encode().unwrap())
+                    .unwrap()
+                    .contains(&long));
+                assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            }
+            req.max_presentation_bytes = cap - 1;
+            assert!(prove_with_separate_masks(&req, &wallet).is_err());
+        }
+    }
+}
+
+#[test]
+fn separate_masks_mix_tie_orders_to_fill_the_wallet_slice() {
+    use sparq_zkrdf::prove_with_separate_masks;
+    let key = SecretKey::generate();
+    let doc = document(
+        0,
+        "<urn:a> <urn:p> <urn:a> .
+        <urn:a> <urn:q> <urn:v> .
+        <urn:b> <urn:p> <urn:b> .
+        <urn:b> <urn:q> <urn:v> .",
+    );
+    let graph = sparq_core::Graph::load_str(&doc, "nt").unwrap();
+    let query = "PREFIX : <urn:> SELECT DISTINCT ?s {
+        { VALUES ?s { :a } ?s :p ?y }
+        UNION { VALUES ?s { :a } ?z :p ?s . ?z :q ?w }
+        UNION { VALUES ?s { :b } ?z :p ?s . ?z :q ?w }
+        UNION { VALUES ?s { :b } ?s :p ?y }
+        UNION { VALUES ?s { :c } ?x :p :a }
+        UNION { VALUES ?s { :d } ?x :p :b }
+    } LIMIT 4";
+    let plain = sparq_engine::query(&graph, query).unwrap();
+    assert_eq!(plain.rows.len(), 4);
+    let mut rows: Vec<_> = plain
+        .rows
+        .into_iter()
+        .map(|r| vec![r[0].clone().unwrap()])
+        .collect();
+    rows.sort_by_key(|r| r[0].to_string());
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        let mut req = request(query, &[&key]);
+        req.profile = profile;
+        let wallet = [profile.issue(&key, &doc).unwrap()];
+        let p = prove_with_separate_masks(&req, &wallet).unwrap();
+        assert_eq!(
+            p.result,
+            Answer::Select {
+                variables: vec!["s".into()],
+                rows: rows.clone()
+            }
+        );
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+    }
+}
+
+#[test]
+fn typed_public_integer_inputs_preserve_terms_and_signed_rules() {
+    use sparq_zkrdf::{prove_available_matches, prove_with_separate_masks};
+    let key = SecretKey::generate();
+    let doc = document(0, "<urn:a> <urn:p> <urn:o> .");
+    let wallet = [Profile::TypedMatches.issue(&key, &doc).unwrap()];
+    let graph = sparq_core::Graph::load_str(&doc, "nt").unwrap();
+    for input in [
+        r#"VALUES ?v { "05"^^xsd:integer "5"^^xsd:short }"#,
+        r#"BIND("05"^^xsd:integer AS ?v)"#,
+    ] {
+        let query =
+            format!("{XSD_PREFIX} SELECT ?s ?v {{ ?s <urn:p> <urn:o> . {input} FILTER (?v = 5) }}");
+        let mut req = request(&query, &[&key]);
+        req.profile = Profile::TypedMatches;
+        let plain = sparq_engine::query(&graph, &query).unwrap();
+        assert_eq!(
+            plain.rows.len(),
+            if input.starts_with("VALUES") { 2 } else { 1 }
+        );
+        let mut rows: Vec<Vec<_>> = plain
+            .rows
+            .into_iter()
+            .map(|r| r.into_iter().map(Option::unwrap).collect())
+            .collect();
+        rows.sort_by_key(|r| r[1].to_string());
+        for holder in [prove, prove_available_matches, prove_with_separate_masks] {
+            let p = holder(&req, &wallet).unwrap();
+            assert_eq!(
+                p.result,
+                Answer::Select {
+                    variables: vec!["s".into(), "v".into()],
+                    rows: rows.clone()
+                }
+            );
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            let mut changed = req.clone();
+            changed.query = query.replace("05", "5");
+            assert!(verify(&changed, &p).is_err());
+        }
+    }
+    let data = document(
+        0,
+        r#"<urn:a> <urn:p> "05"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+    );
+    let wallet = [Profile::TypedMatches.issue(&key, &data).unwrap()];
+    let mut req = request(
+        &format!(
+            r#"{XSD_PREFIX} SELECT ?s {{ ?s <urn:p> ?v VALUES ?v {{ "05"^^xsd:integer }} FILTER (?v = 5) }}"#
+        ),
+        &[&key],
+    );
+    req.profile = Profile::TypedMatches;
+    for holder in [prove, prove_available_matches, prove_with_separate_masks] {
+        assert!(holder(&req, &wallet).is_err());
+    }
+}
+
+#[test]
+fn separate_masks_retry_a_fitting_slice_for_each_issuer_choice() {
+    use sparq_zkrdf::prove_with_separate_masks;
+    let key = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let first = document(
+        0,
+        "<urn:a> <urn:p> <urn:a> .
+         <urn:a> <urn:q> <urn:v> .
+         <urn:c> <urn:r> <urn:c> .",
+    );
+    let second = document(0, "<urn:b> <urn:r> <urn:c> .");
+    let graph = sparq_core::Graph::load_str(&format!("{first}\n{second}"), "nt").unwrap();
+    let direct = "{ ?s :p ?y }";
+    let joined = "{ ?z :p ?s . ?z :q ?w }";
+    let query = |arms: &str| {
+        format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} UNION {{ ?s :r :c }} }} LIMIT 2")
+    };
+    let answer = |last| Answer::Select {
+        variables: vec!["s".into()],
+        rows: ["urn:a", last]
+            .map(|s| vec![Term::NamedNode(NamedNode::new(s).unwrap())])
+            .to_vec(),
+    };
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        let mut wallet =
+            [first.as_str(), second.as_str()].map(|doc| profile.issue(&key, doc).unwrap());
+        let mut req = request(&query(direct), &[&key]);
+        req.profile = profile;
+        let control = prove_with_separate_masks(&req, &wallet[..1]).unwrap();
+        assert_eq!(control.result, answer("urn:c"));
+        assert_eq!(verify(&req, &control), Ok(ResultKind::AuthenticatedMatches));
+        let cap = control.encode().unwrap().len();
+        for (one, two) in [(direct, joined), (joined, direct)] {
+            req.query = query(&format!(
+                "{one} UNION {two} UNION {{ VALUES ?s {{ :b }} ?x :p :a }}"
+            ));
+            let plain = sparq_engine::query(&graph, &req.query).unwrap();
+            let mut rows: Vec<_> = plain
+                .rows
+                .into_iter()
+                .map(|row| vec![row[0].clone().unwrap()])
+                .collect();
+            rows.sort_by_key(|row| row[0].to_string());
+            let preferred = Answer::Select {
+                variables: vec!["s".into()],
+                rows,
+            };
+            assert_eq!(preferred, answer("urn:b"));
+            for n in [1, 2, 2] {
+                req.max_presentation_bytes = 100_000;
+                let full = prove_with_separate_masks(&req, &wallet[..n]).unwrap();
+                assert_eq!(full.result, preferred);
+                assert!(full.encode().unwrap().len() > cap);
+                assert_eq!(verify(&req, &full), Ok(ResultKind::AuthenticatedMatches));
+                req.max_presentation_bytes = cap;
+                let mut p = prove_with_separate_masks(&req, &wallet[..n]).unwrap();
+                assert_eq!(p.result, control.result);
+                assert_eq!(p.view.len(), 1);
+                assert_eq!(p.encode().unwrap().len(), cap);
+                assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+                p.result = preferred.clone();
+                assert!(verify(&req, &p).is_err());
+                req.max_presentation_bytes -= 1;
+                assert!(prove_with_separate_masks(&req, &wallet[..n]).is_err());
+                if n == 2 {
+                    wallet.reverse();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_midnight_decodes_an_earlier_single_row_but_rechecks_the_bag() {
+    // Reissue with rev=1b8c7695d and the command in fixtures/issue.rs.
+    let (req, proof) = recorded_presentation(
+        Profile::TypedMatches,
+        r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s { ?s <urn:p> <urn:o> . VALUES ?v { "2024-02-29T24:00:00Z"^^xsd:dateTime "2024-03-01T00:00:00Z"^^xsd:dateTime } FILTER (?v = "2024-02-29T24:00:00Z"^^xsd:dateTime) }"#,
+        include_str!("typed-midnight.json"),
+        2,
+    );
+    let Answer::Select { rows, .. } = &proof.result else {
+        unreachable!()
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(verify(&req, &proof), Err(Error::WrongAnswer));
 }

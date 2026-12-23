@@ -757,9 +757,9 @@ fn prove_with(
     wallet.dedup_by(|a, b| a.issuer == b.issuer && a.facts == b.facts);
     let initial = plan.wallet_selection(facts(&wallet), policy, true);
     if let Ok((rows, true)) = initial {
-        // The original order filled the slice too. Its providers and
-        // disclosure costs can differ, so keep it as a separate fallback.
-        if let Ok(p) = search_wallet(
+        // A different full slice may fit in either order. Check it
+        // only after trying the preferred answer, with its own providers.
+        let error = match search_wallet(
             request,
             &plan,
             holder,
@@ -768,12 +768,21 @@ fn prove_with(
             true,
             no_match,
         ) {
-            return Ok(p);
-        }
-        let original = plan
-            .wallet_selection(facts(&wallet), policy, false)
-            .map(|(rows, _)| rows);
-        return search_wallet(request, &plan, holder, wallet, original, false, no_match);
+            Ok(presentation) => return Ok(presentation),
+            Err(error) => error,
+        };
+        let (fallback, true) = plan.wallet_selection(facts(&wallet), policy, false)? else {
+            return Err(error);
+        };
+        return search_wallet(
+            request,
+            &plan,
+            holder,
+            wallet,
+            Ok(fallback),
+            false,
+            no_match,
+        );
     }
     search_wallet(
         request,
@@ -856,8 +865,12 @@ fn search_wallet(
     }
     // Positive rows can identify the desired answer even when their
     // union failed strict evaluation. They never authorize a proof.
-    let mut search = Search::default();
+    let mut search = Search {
+        fallback: !prefer_full,
+        ..Search::default()
+    };
     let mut reduced = Search {
+        fallback: !prefer_full,
         reduced: true,
         ..Search::default()
     };
@@ -899,22 +912,48 @@ fn search_wallet(
     // Retain only choice numbers and retry budgets. Keeping the rows of
     // every failed bag would multiply the working set by the issuer limit.
     let mut retries = Vec::new();
+    let mut mask_retries = Vec::new();
     for choice in 0..attempts.unwrap_or(MAX_SELECTIONS) {
         let selection = select(choice);
         let outcome = initial
             .take()
             .map_or_else(
-                || {
-                    plan.wallet_selection(facts(&selection), policy, prefer_full)
-                        .map(|(rows, _)| rows)
-                },
-                Ok,
+                || plan.wallet_selection(facts(&selection), policy, prefer_full),
+                |rows| Ok((rows, false)),
             )
-            .and_then(|rows| search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS));
+            .and_then(|(rows, retryable)| {
+                // The merged wallet can fill a slice without a conflict
+                // even when a single document needs another mask order.
+                if prefer_full && retryable {
+                    mask_retries.push(choice);
+                }
+                search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS)
+            });
         match outcome {
             Ok(Some(remaining)) => retries.push((choice, remaining)),
             Ok(None) => (),
             Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    // Only a filled LIMIT can request a mask retry. It cannot enter
+    // the unbounded bag reduction below. Give all primary choices a
+    // chance before changing the answer, including on smaller covers.
+    if search.best.is_none() && !mask_retries.is_empty() {
+        search.fallback = true;
+        search.checked.clear();
+        for choice in mask_retries {
+            let selection = select(choice);
+            let outcome = plan
+                .wallet_selection(facts(&selection), policy, false)
+                .and_then(|(rows, changed)| {
+                    if !changed {
+                        return Ok(None);
+                    }
+                    search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS)
+                });
+            if let Err(error) = outcome {
                 first_error.get_or_insert(error);
             }
         }
@@ -933,8 +972,10 @@ fn search_wallet(
     for (choice, remaining) in retries {
         let selection = select(choice);
         let outcome = plan
-            .wallet_rows(facts(&selection), policy)
-            .and_then(|rows| reduced.build(request, plan, &selection, rows, holder, remaining));
+            .wallet_selection(facts(&selection), policy, prefer_full)
+            .and_then(|(rows, _)| {
+                reduced.build(request, plan, &selection, rows, holder, remaining)
+            });
         if let Err(error) = outcome {
             reduced_error.get_or_insert(error);
         }
@@ -998,6 +1039,7 @@ struct Checked {
 struct Search<'a> {
     target: Option<Answer>,
     require_target: bool,
+    fallback: bool,
     reduced: bool,
     best: Option<Feasible<'a>>,
     checked: HashMap<Cover, Checked>,
@@ -1155,8 +1197,10 @@ impl<'a> Search<'a> {
                 let cover: Vec<_> = indices.iter().map(|&i| candidates[i]).collect();
                 let mut retries = share - 1;
                 let reduced = self.reduced;
+                let prefer_full = !self.fallback;
                 let success = self.check_cover(&cover, target, &mut retries, |budget| {
-                    let matches = plan.wallet_rows(facts(&cover), holder.policy)?;
+                    let (matches, _) =
+                        plan.wallet_selection(facts(&cover), holder.policy, prefer_full)?;
                     let choices = plan.witnesses(matches);
                     let choices = if reduced {
                         plan.bag_representatives(choices).expect("reducible bag")

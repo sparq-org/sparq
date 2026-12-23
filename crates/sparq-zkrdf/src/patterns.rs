@@ -37,7 +37,7 @@ pub(crate) struct Patterns {
     pub scopes: Vec<Scope>,
     pub choices: Vec<Variable>,
     variables: Vec<Variable>,
-    profile: Profile,
+    pub profile: Profile,
     keep_filters: bool,
     pub optional: bool,
 }
@@ -270,20 +270,23 @@ impl Patterns {
             })
     }
 
-    // A constant in another UNION arm cannot supply this mapping.
-    // A public equality on a triple variable still needs a signed term.
-    pub fn typed_query_input(&self, row: &Row, var: &Variable) -> bool {
-        self.profile == Profile::TypedMatches
-            && !self
-                .triples(row)
-                .flatten()
-                .any(|part| matches!(part, TermPattern::Variable(v) if v == var))
-            && self.inputs(row).is_ok_and(|inputs| inputs.contains(var))
+    pub fn signed_variables<'a>(&'a self, row: &'a Row) -> HashSet<&'a Variable> {
+        #[cfg(test)]
+        crate::tests::SIGNED_SCANS.set(crate::tests::SIGNED_SCANS.get() + 1);
+        self.triples(row)
+            .flatten()
+            .filter_map(|part| match part {
+                TermPattern::Variable(v) => Some(v),
+                _ => None,
+            })
+            .collect()
     }
 
     // Validate external bindings before they can stand in for a signed
     // position. Only a bound VALUES cell imposes a public term constraint.
     pub fn inputs<'a>(&'a self, row: &Row) -> Result<HashSet<&'a Variable>> {
+        #[cfg(test)]
+        crate::tests::INPUT_CHECKS.set(crate::tests::INPUT_CHECKS.get() + 1);
         let mut public = HashSet::new();
         for scope in self.scopes.iter().filter(|s| s.active(row)) {
             let mut check = |bindings: &'a Bindings| -> Result<()> {

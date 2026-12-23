@@ -2450,6 +2450,86 @@ fn forward_distinct_choice_keeps_the_fitting_detached_frame() {
 }
 
 #[test]
+fn issuer_choices_retain_a_fitting_detached_slice() {
+    let secret = sparq_zkrdf::bbs::SecretKey::from_bytes(&[1; 32]).unwrap();
+    let first = format!(
+        "{DOCUMENT}<urn:a> <urn:p> <urn:a> .
+         <urn:a> <urn:q> <urn:v> .
+         <urn:c> <urn:r> <urn:c> ."
+    );
+    let other = format!("{DOCUMENT}<urn:b> <urn:r> <urn:c> .");
+    let direct = "{ ?s :p ?y }";
+    let joined = "{ ?z :p ?s . ?z :q ?w }";
+    let query = |arms: &str| {
+        format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} UNION {{ ?s :r :c }} }} LIMIT 2")
+    };
+    let masks = ZkRdfMatches.separate_masks();
+    let typed_masks = ZkRdfTypedMatches.separate_masks();
+    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _, _); 2] = [
+        (
+            &ZkRdfMatches,
+            &masks,
+            sparq_zkrdf::Profile::Matches,
+            Key::BbsMatches(secret.public_key()),
+        ),
+        (
+            &ZkRdfTypedMatches,
+            &typed_masks,
+            sparq_zkrdf::Profile::TypedMatches,
+            Key::BbsTypedMatches(secret.public_key()),
+        ),
+    ];
+    let answer = |last: &str| Answer::Select {
+        variables: vec!["s".into()],
+        rows: vec![vec![Some("<urn:a>".into())], vec![Some(last.into())]],
+    };
+    for (method, holder, profile, key) in methods {
+        let keys = [IssuerKey {
+            issuer: ISSUER.into(),
+            verification_method: "urn:bank:matches".into(),
+            key,
+        }];
+        let mut wallet = Wallet {
+            zkrdf: vec![profile.issue(&secret, &first).unwrap()],
+            ..Wallet::default()
+        };
+        let mut req = request(&query(direct), &keys, &[method]);
+        req.max_result_size = 2;
+        let control = prove(holder, &req, &wallet, &options()).unwrap();
+        let cap = control.encode().len();
+        assert_eq!(control.result, answer("<urn:c>"));
+        wallet.zkrdf.push(profile.issue(&secret, &other).unwrap());
+        for (one, two) in [(direct, joined), (joined, direct)] {
+            req.query = query(&format!(
+                "{one} UNION {two} UNION {{ VALUES ?s {{ :b }} ?x :p :a }}"
+            ));
+            for _ in 0..2 {
+                req.max_presentation_bytes = 100_000;
+                let full = prove(holder, &req, &wallet, &options()).unwrap();
+                assert_eq!(full.result, answer("<urn:b>"));
+                assert!(full.encode().len() > cap);
+                req.max_presentation_bytes = cap.try_into().unwrap();
+                let p = prove(holder, &req, &wallet, &options()).unwrap();
+                let wire = p.encode();
+                assert_eq!(wire.len(), cap);
+                assert_eq!(p.result, control.result);
+                assert_eq!(
+                    verify(method, &req, &wire, &verifier(&Store::default())),
+                    Ok(p)
+                );
+                req.max_presentation_bytes -= 1;
+                assert_eq!(
+                    verify(method, &req, &wire, &verifier(&Store::default())),
+                    Err(Rejection::PresentationSize)
+                );
+                assert!(prove(holder, &req, &wallet, &options()).is_err());
+                wallet.zkrdf.reverse();
+            }
+        }
+    }
+}
+
+#[test]
 fn separate_masks_fill_the_same_slice_in_both_arm_orders() {
     let secret = sparq_zkrdf::bbs::SecretKey::generate();
     let claims = format!(
@@ -3071,6 +3151,8 @@ fn typed_timestamp_matches_hide_the_operand_and_preserve_construct_terms() {
             .unwrap();
         assert_eq!(event[0].to_string(), "<urn:account>");
         assert!(matches!(event[2], oxrdf::Term::BlankNode(_)));
+        assert!(!inner.to_string().contains(time));
+        assert!(!String::from_utf8_lossy(&wire).contains(time));
         assert_eq!(inner["ranges"].as_array().unwrap().len(), 1);
         let store = Store::default();
         let v = verifier(&store);

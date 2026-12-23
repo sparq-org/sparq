@@ -248,12 +248,9 @@ pub(crate) fn satisfies(
     }
     // A typed VALUES cell or static BIND with no signed occurrence
     // compares as a query constant. Keep its original term in the row.
-    if bounds.kind == Kind::DateTime
-        && matches!(lit.datatype(), xsd::DATE_TIME | xsd::DATE_TIME_STAMP)
-        && public()
-    {
-        if let Some((Kind::DateTime, value)) = bound(lit, Profile::TypedMatches) {
-            return Ok((bounds.lo..=bounds.hi).contains(&value));
+    if matches!(bounds.kind, Kind::DateTime | Kind::Integer) && public() {
+        if let Some((kind, value)) = bound(lit, Profile::TypedMatches) {
+            return Ok(kind == bounds.kind && (bounds.lo..=bounds.hi).contains(&value));
         }
     }
     let t = lit.datatype();

@@ -4,6 +4,8 @@ use oxrdf::NamedNode;
 use range::{Bounds, Kind};
 
 thread_local! {
+    pub(super) static INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SIGNED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INDICES: std::cell::Cell<Option<&'static [usize]>> = const { std::cell::Cell::new(None) };
 }
@@ -2654,4 +2656,47 @@ fn priced_witnesses_leave_only_unvisited_ties_in_the_draw() {
         let p = best.finish(&req).unwrap();
         assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
     }
+}
+
+#[test]
+fn single_issuer_ask_prioritizes_a_complete_join_before_truncation() {
+    let mut scalar = [0; 32];
+    scalar[31] = 1;
+    let key = SecretKey::from_bytes(&scalar).unwrap();
+    let keys = [key];
+    let mut req = cover_request("ASK { <urn:s> <urn:p> ?x . <urn:s> <urn:q> ?y }", &keys);
+    req.profile = Profile::AskV3;
+    let document = |body: &str| {
+        format!(
+        "<urn:vc:0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <urn:vc:0> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:0> .\n{body}"
+    )
+    };
+    let mut text = String::new();
+    let mut docs = Vec::new();
+    for i in 0..=MAX_SELECTIONS {
+        let mut body = format!("<urn:s> <urn:p> <urn:v{i}> .\n");
+        if i == 1 {
+            body.push_str("<urn:s> <urn:q> <urn:w> .\n");
+        }
+        text.push_str(&body);
+        docs.push(req.profile.issue(&keys[0], &document(&body)).unwrap());
+    }
+    let complete = docs[1].document_hash();
+    assert_eq!(
+        docs.iter().filter(|d| d.document_hash() < complete).count(),
+        MAX_SELECTIONS
+    );
+    let graph = sparq_core::Graph::load_str(&document(&text), "nt").unwrap();
+    assert!(sparq_engine::ask(&graph, &req.query).unwrap());
+    for _ in 0..2 {
+        let p = prove(&req, &docs).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(p.view[0].statements.iter().flatten().count(), 4);
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+        docs.reverse();
+    }
+    docs.remove(1);
+    assert!(prove(&req, &docs).is_err());
 }

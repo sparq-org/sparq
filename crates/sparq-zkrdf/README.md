@@ -15,7 +15,7 @@ The [adapter](../../proof-methods/answers/README.md#zkrdf) checks offers, audien
 
 ## ✨ Features
 
-- Ground N-Triples only (no source blanks, named graphs, triple terms); per-profile BBS domain and proof transcript.
+- Ground N-Triples only. Each profile has its own BBS domain and proof transcript.
 - `prove` reveals issuer and type objects, predicates, constants and projected
   terms. A projection can reveal its join partners in other rows.
 - `verify` checks signatures, equalities and ranges and recomputes the answer.
@@ -33,10 +33,9 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
 - `Profile::AskV3` uses `ask_v3_iri()`, `zkrdf-bbs-sha256-v2` and
   `Profile::AskV3.issue`. It skips unsupported operands, proves one witness,
   needs a positive result limit and refuses directional query literals. The
-  spec reserves `zkrdf:v2` for listed issuer keys. The old single-witness
-  header from PR #7604 fails under v3. Reissue with `Profile::AskV3.issue`,
-  authorize `Key::BbsAskV3`, replace the offer and regenerate all affected
-  requests and presentations, including mixed offers.
+  spec reserves `zkrdf:v2` for listed issuer keys. The PR #7604 header
+  fails under v3. Reissue, authorize `Key::BbsAskV3`, replace offers and
+  regenerate requests and presentations, including mixed offers.
 - `Profile::Matches` uses `matches_iri()` and `zkrdf-matches-bbs-sha256-ordered-v1`.
 - `Profile::TypedMatches` adds value-preserving integer and timestamp casts
   of typed constants. Issue separately with `Profile::TypedMatches.issue`.
@@ -73,14 +72,13 @@ check visible terms in scope and require ranges for hidden ones.
 Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
 Bind projections and keys. Each row needs a signed triple. `prove` refuses
 missing OPTIONAL witnesses and unprovable comparisons. `prove_available_matches`
-can skip them. `prove_with_separate_masks` also skips visibility conflicts
-and separates hidden bindings, sometimes needing more ranges. If conflicts
-change a LIMIT slice, try reversing ties to recover it. Keep the first
-full slice as a fallback. Matches support `xsd:unsignedInt` and whole-second
-zoned `xsd:dateTime` and `xsd:dateTimeStamp`. Typed bounds and query-only
-VALUES or BIND accept end-of-day midnight. Signed terms must round-trip.
-Query blanks and expanded paths are existential. Refuse absence, aggregates,
-ORDER BY, OFFSET, general paths, named graphs and arbitrary expressions.
+can skip them. `prove_with_separate_masks` skips visibility conflicts and
+separates hidden bindings, sometimes needing more ranges. Each issuer choice can
+reverse ties together or separately and retry another filled LIMIT slice.
+Matches add `xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and
+`xsd:dateTimeStamp`. Typed query constants include end-of-day midnight.
+Signed terms must round-trip. Query blanks and expanded paths are existential.
+Refuse absence, aggregates, ORDER BY, OFFSET, general paths, named graphs and arbitrary expressions.
 
 ### Evidence and trust
 
@@ -102,13 +100,15 @@ hidden order. Ranking can signal that no preferred proof was found.
 Consider asynchronous delivery to limit exposure of wallet search time.
 
 Sort `QueryRequest.trusted_issuers` by unique method IRI. Pin each key once.
-Every signed view must show exactly one `rdf:type cred:VerifiableCredential`
-and one `cred:issuer` with the listed issuer IRI. Their subject must be the same
-IRI or the same placeholder. Every filled type entry must show its object.
-The verifier rejects `vcq:verifiedIssuer` in any filled entry.
+Show exactly one `rdf:type cred:VerifiableCredential` and one `cred:issuer` per view
+with the listed issuer and a shared subject IRI or placeholder. Show every type
+object. The verifier rejects `vcq:verifiedIssuer` in any filled entry.
 
-Use `Presentation::decode(&request, bytes)`. Upgrade verifiers first for
-OPTIONAL and FILTER. Reissue `zkrdf-matches:v1` with `Key::BbsMatches`.
+Use `Presentation::decode(&request, bytes)`. Upgrade ordered verifiers for
+OPTIONAL, FILTER and visible columns exempt from pair checks across issuers.
+Upgrade both `typed-v1` endpoints together. Changed public timestamp or integer
+counts can cause `WrongAnswer` either way. Regenerate affected presentations.
+Reissue `zkrdf-matches:v1` with `Key::BbsMatches`.
 Enforce expiry, consume challenges once and keep refusal details local.
 
 ## 📚 Learn more

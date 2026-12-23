@@ -260,6 +260,8 @@ and whole-second zoned timestamp casts that preserve the instant.
 Typed bounds and query-only VALUES or static BIND inputs accept end-of-day
 midnight. The request keeps the original spelling. A variable in a signed
 triple in the active arm still requires a timestamp that round-trips.
+Query-only integer inputs use the constant rules, including subtype
+checks. The result retains each original RDF spelling.
 Its credentials, key entries and proofs are separate from `ZkRdfMatches`.
 Regenerate requests and presentations when changing the offer.
 
@@ -278,9 +280,11 @@ rows in lexical projection order and skips conflicting uses of a position.
 It separates independent hidden bindings, even when equal. This may cost
 more range proofs. Required joins and credential roots remain linked.
 If mask conflicts shorten or change the projected LIMIT slice, the holder
-tries reversing ties to recover the wallet slice. If that proof fails,
-it can retry a different full slice in the original order within a
-separate budget. A short LIMIT or byte cap can still cause refusal.
+tries reversing ties together and independently to recover the wallet
+slice. If unavailable or too costly, it can use a different full slice.
+Each issuer choice can retry a filled slice even when the combined wallet
+has no conflict. Smaller issuer sets must prove the chosen answer.
+A short LIMIT or byte cap can still cause refusal.
 The verifier slices the
 view in the same lexical projection order. Tied witnesses can differ.
 At a LIMIT boundary the holder may try other occurrences of the same
@@ -303,10 +307,20 @@ Regenerate requests and presentations for any offer that changed,
 even when another method answered. Original ASK and matches credentials
 need no reissuance for this change.
 
-Upgrade matches verifiers first. Earlier verifiers under the same ordered
-identifier can reject positive rows if their signed facts also produce an
+For `typed-v1`, upgrade both endpoints together and regenerate affected
+presentations. Earlier holders could skip a public end-of-day timestamp
+or a noncanonical integer in VALUES or BIND. For example, midnight at the
+end of a day and at the start of the next can both contribute the same
+projected row. Both revisions can decode the other presentation and
+then reject it with `WrongAnswer` because their row counts differ.
+The credential encoding is unchanged.
+
+Upgrade ordered matches verifiers first. Earlier verifiers under the
+same ordered identifier can reject positive rows if their signed facts also produce an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
-Conversely, a newer verifier can reject an older `ordered-v1` proof
+Earlier ordered verifiers can also reject a CONSTRUCT view across issuers
+when fully visible columns distinguish rows beyond the pair budget.
+A newer verifier can reject an older `ordered-v1` proof
 even if its CONSTRUCT graph fits. With N = `max_result_size`, all
 groups share N(N − 1)/2 pair checks. Skip these checks if a subset of
 columns distinguishes all the tuples. Each such column must use one

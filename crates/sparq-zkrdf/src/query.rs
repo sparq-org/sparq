@@ -11,6 +11,7 @@ use spargebra::term::TermPattern;
 use spargebra::{Query, SparqlParser};
 use sparq_core::Graph;
 use sparq_engine::{query_prepared_with_budget, PreparedQuery, QueryBudget};
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) type Row = HashMap<Variable, Term>;
@@ -267,8 +268,8 @@ impl Plan {
             .map(|(rows, _)| rows)
     }
 
-    // Report when recovering the wallet slice displaced another full
-    // answer. Only that case needs a fallback if the preferred proof fails.
+    // For conflicting masks, report whether a full wallet slice can
+    // retry, or whether the retry found a different full slice.
     pub fn wallet_selection(
         &self,
         facts: Vec<Fact>,
@@ -284,9 +285,9 @@ impl Plan {
             Evaluation::StrictWallet
         };
         let mut rows = self.evaluate(facts, &Claims::new(), mode)?;
-        let displaced = policy == Selection::SeparateMasks
+        let retryable = policy == Selection::SeparateMasks
             && self.retain_compatible(&mut rows, true, prefer_full)?;
-        Ok((rows, displaced))
+        Ok((rows, retryable))
     }
 
     // Reverse the input before the stable projection sort to explore
@@ -387,7 +388,7 @@ impl Plan {
     ) -> Result<bool> {
         self.sort_rows(rows, |row| row);
         let mut kept = self.compatible_indices(rows, 0..rows.len())?;
-        let mut displaced = false;
+        let mut retryable = false;
         if let Some(limit) = self
             .limit
             .filter(|&n| retry && rows.len() >= n && kept.len() < rows.len())
@@ -396,24 +397,60 @@ impl Plan {
                 |indices: &[usize]| self.slice_projection(indices.iter().map(|&i| &rows[i]), limit);
             let current = projection(&kept);
             let filled = current.len() == limit;
-            if !filled || prefer_full {
-                let target = self.slice_projection(rows.iter(), limit);
-                if target.len() == limit && current != target {
-                    // Reverse only within projection ties. Keep the rows in
-                    // place until the preferred order is known.
+            let target = self.slice_projection(rows.iter(), limit);
+            if target.len() == limit {
+                let on_target = current == target;
+                if filled && on_target == prefer_full {
+                    // This order already supplies the requested slice.
+                    // Defer checking the alternative until a proof fails.
+                    retryable = true;
+                } else {
+                    // Try the opposite order first, then independently
+                    // reverse projection ties. Bound both the number of
+                    // orders and the total work for large wallets.
                     let mut order: Vec<_> = (0..rows.len()).collect();
-                    for tied in order.chunk_by_mut(|&i, &j| {
+                    let mut start = 0;
+                    let mut ties = Vec::new();
+                    for group in order.chunk_by(|&i, &j| {
                         self.form
                             .projection()
                             .iter()
                             .all(|v| rows[i][v] == rows[j][v])
                     }) {
-                        tied.reverse();
+                        if group.len() > 1 {
+                            ties.push(start..start + group.len());
+                        }
+                        start += group.len();
                     }
-                    let other = self.compatible_indices(rows, order.into_iter())?;
-                    if projection(&other) == target {
+                    let orders = (1usize << ties.len().min(usize::BITS as usize - 1)) - 1;
+                    let budget = crate::MAX_SELECTIONS.min((100_000 / rows.len()).max(1));
+                    let mut alternative = None;
+                    for step in 0..orders.min(budget) {
+                        for (i, range) in ties.iter().enumerate() {
+                            let group = &mut order[range.clone()];
+                            let reverse =
+                                step == 0 || step.checked_shr(i as u32).unwrap_or(0) & 1 == 1;
+                            if reverse != (group[0] > group[1]) {
+                                group.reverse();
+                            }
+                        }
+                        let other = self.compatible_indices(rows, order.iter().copied())?;
+                        let slice = projection(&other);
+                        if slice.len() != limit {
+                            continue;
+                        }
+                        if (slice == target) == prefer_full {
+                            kept = other;
+                            retryable = true;
+                            alternative = None;
+                            break;
+                        }
+                        if !filled && alternative.is_none() {
+                            alternative = Some(other);
+                        }
+                    }
+                    if let Some(other) = alternative {
                         kept = other;
-                        displaced = filled;
                     }
                 }
             }
@@ -422,7 +459,7 @@ impl Plan {
             .into_iter()
             .map(|i| std::mem::take(&mut rows[i]))
             .collect();
-        Ok(displaced)
+        Ok(retryable)
     }
 
     fn evaluate(&self, facts: Vec<Fact>, claims: &Claims, mode: Evaluation) -> Result<Vec<Row>> {
@@ -463,6 +500,10 @@ impl Plan {
                 }
                 continue;
             }
+            // Validate at most once per row. A comparison can consult
+            // the bindings, but only a surviving row requires them.
+            let inputs = LazyCell::new(|| self.patterns.inputs(&row));
+            let signed_vars = LazyCell::new(|| self.patterns.signed_variables(&row));
             let mut matches = true;
             for (index, scope) in self.patterns.active(&row) {
                 for (var, bounds) in &scope.ranges {
@@ -484,9 +525,13 @@ impl Plan {
                             }
                             Ok((bounds.lo..=bounds.hi).contains(&x))
                         }
-                        Some(Term::Literal(lit)) => {
-                            satisfies(lit, *bounds, || self.patterns.typed_query_input(&row, var))
-                        }
+                        Some(Term::Literal(lit)) => satisfies(lit, *bounds, || {
+                            // A public equality on a triple variable still
+                            // needs a signed term in the active UNION arm.
+                            self.patterns.profile == Profile::TypedMatches
+                                && !signed_vars.contains(var)
+                                && inputs.as_ref().is_ok_and(|vars| vars.contains(var))
+                        }),
                         _ if self.v1 => return Err(Error::UnsupportedComparison),
                         _ => Ok(false),
                     };
@@ -502,7 +547,7 @@ impl Plan {
                 }
             }
             if matches {
-                self.patterns.inputs(&row)?;
+                inputs.as_ref().map_err(|&error| error)?;
                 if self
                     .form
                     .projection()
@@ -1778,4 +1823,50 @@ fn limit_reprices_a_shared_losing_cost_once_per_seat() {
     charge.uses.tied = (0..1024).collect();
     choose_tied(&costs[..1024], &mut [charge], 0, 16, &mut repeated);
     assert_eq!(repeated, (0..16).map(|i| (i, 0)).collect::<Vec<_>>());
+}
+
+#[test]
+fn typed_filter_inputs_are_checked_once_per_surviving_row() {
+    use crate::tests::{INPUT_CHECKS, SIGNED_SCANS};
+    let end = r#""2024-02-29T24:00:00Z"^^xsd:dateTime"#;
+    let next = r#""2024-03-01T00:00:00Z"^^xsd:dateTime"#;
+    let query = format!(
+        "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?s {{ ?s <urn:p> <urn:o>
+          VALUES (?a ?b ?c) {{ ({end} {end} {end}) ({end} {end} {end}) }}
+          FILTER(?a = {next} && ?b = {next} && ?c = {next})
+        }}"
+    );
+    let facts =
+        vec![["urn:s", "urn:p", "urn:o"].map(|s| Term::from(oxrdf::NamedNode::new(s).unwrap()))];
+    let plan = Plan::parse(&query, Profile::TypedMatches).unwrap();
+    for mode in [
+        Evaluation::StrictWallet,
+        Evaluation::AvailableWallet,
+        Evaluation::SignedView,
+    ] {
+        INPUT_CHECKS.set(0);
+        SIGNED_SCANS.set(0);
+        assert_eq!(
+            plan.evaluate(facts.clone(), &Claims::new(), mode)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(INPUT_CHECKS.get(), 2);
+        assert_eq!(SIGNED_SCANS.get(), 2);
+    }
+
+    // Canonical operands need no query-only check. A discarded row
+    // must not trigger final public binding validation.
+    let dropped = query.replace(end, next).replace("?a =", "?a >");
+    let plan = Plan::parse(&dropped, Profile::TypedMatches).unwrap();
+    INPUT_CHECKS.set(0);
+    SIGNED_SCANS.set(0);
+    assert!(plan
+        .evaluate(facts, &Claims::new(), Evaluation::SignedView)
+        .unwrap()
+        .is_empty());
+    assert_eq!(INPUT_CHECKS.get(), 0);
+    assert_eq!(SIGNED_SCANS.get(), 0);
 }
