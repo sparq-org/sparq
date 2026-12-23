@@ -1278,9 +1278,13 @@ pub(super) fn join_bindings(left: Bindings, right: Bindings) -> Bindings {
                 return merge_join(left, right, &jv);
             }
         }
+        // Both direct joins need a parallel-sized probe. Keep smaller
+        // inputs on the serial hash path without entering either one.
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        if let Some(out) = try_direct_join(&mut left, &mut right, &shared) {
-            return out;
+        if left.rows.len().max(right.rows.len()) >= PAR_THRESHOLD {
+            if let Some(out) = try_direct_join(&mut left, &mut right, &shared) {
+                return out;
+            }
         }
         return hash_join(left, right);
     }
@@ -1309,6 +1313,8 @@ fn try_direct_join(
 ) -> Option<Bindings> {
     use rayon::prelude::*;
 
+    #[cfg(test)]
+    indexed_probe_tests::TRIED_DIRECT.set(true);
     let [(lc, rc)] = *shared else { return None };
     let (build, probe, bk, pk) = if left.rows.len() <= right.rows.len() {
         (left, right, lc, rc)
@@ -1457,7 +1463,6 @@ fn try_key_filter(build: &Bindings, probe: &mut Bindings, key: usize) -> Option<
     if build.vars.len() != 1
         || build.rows.is_empty()
         || build.rows.len() > PROBE_BATCH
-        || probe.rows.len() < PAR_THRESHOLD
         || probe.vars.len() > Row::new().inline_size()
         || probe.vars[key + 1..].contains(&probe.vars[key])
         || budget::working_set_limited()
@@ -1995,6 +2000,8 @@ mod indexed_probe_tests {
         pub(super) static BUILD_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         #[cfg(not(target_arch = "wasm32"))]
         pub(super) static BATCHED_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(super) static TRIED_DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn repeated_key(n: usize) -> Bindings {
@@ -2154,6 +2161,43 @@ mod indexed_probe_tests {
                 });
             }
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn serial_chain_probes_skip_direct_join_dispatch() {
+        let workers = pool(2);
+        let live = QueryBudget::cancelled_by(Arc::default());
+        // A projected chain probes a small unique build on its last column.
+        // Include a key-only build at the parallel boundary as a positive control.
+        for (width, len, direct) in [(4, 44_733, false), (1, 49_999, false), (1, 50_000, true)] {
+            let vars = ["k", "a", "b", "c"].map(|v| Variable::new(v).unwrap());
+            let build = Bindings::unsorted(
+                vars[..width].to_vec(),
+                (1..=229)
+                    .map(|k| Row::from_slice(&[k, 2, 3, 4][..width]))
+                    .collect(),
+            );
+            let probe = Bindings::unsorted(
+                ["x", "y", "k"].map(|v| Variable::new(v).unwrap()).to_vec(),
+                (1..=len)
+                    .map(|i| Row::from_slice(&[i, 5, 1 + i % 20_000]))
+                    .collect(),
+            );
+            let expected = hash_join_with_parallelism(&build, &probe, false);
+            let actual = workers.install(|| {
+                budget::with_budget(&live, || {
+                    TRIED_DIRECT.set(false);
+                    BATCHED_PROBE.set(false);
+                    let out = join_bindings(build, probe);
+                    assert_eq!(TRIED_DIRECT.get(), direct);
+                    assert_eq!(BATCHED_PROBE.get(), !direct);
+                    out
+                })
+            });
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.rows, expected.rows);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
