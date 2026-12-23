@@ -876,7 +876,7 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
         "@prefix : <urn:> . :start :edge :first ; :via :first . :first :all :value ; :rare :value .
          :x :pick :s0, :s9, :missing . :y :pick :s0 .
          :s0 :other :value ; :edge :missing . :x :absent :missing .
-         :x :full :wide ; :over :wide, :s0 ; :few :start .",
+         :x :full :wide ; :over :wide, :s0 ; :few :start . :y :full :wide .",
     );
     for i in 0..PAR_THRESHOLD {
         let group = i * 10 / PAR_THRESHOLD;
@@ -923,6 +923,9 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     for (left, edge, predicate, project, prune) in [
         ("?x :few ?s", "edge", "all", false, true),
         ("?x :few ?s", "via", "all", false, true),
+        // A short prefix must retain its hits and still find the far key.
+        ("?x :few ?s", "edge", "rare", false, false),
+        ("?x :few ?s", "via", "rare", false, false),
         ("?x :pick ?s", "edge", "near", false, true), // narrow key span
         ("?x :pick ?s", "edge", "all", false, true),
         ("?x :absent ?s", "edge", "all", false, true),
@@ -964,9 +967,16 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
             if left == "?x :few ?s" {
                 // One matching prefix row and two copies of the far key.
                 assert_eq!(actual.rows.len(), 3);
-                assert_eq!(probes, 1025);
-                assert_eq!(slots, 0);
-            } else if matches!(left, "?x :absent ?s" | "?x :full ?s") {
+                if prune {
+                    // Both orientations miss once before the third hit.
+                    assert_eq!(probes, 5);
+                }
+            } else if left == "?x :full ?s" {
+                // Two sibling rows share a single batch of links.
+                assert_eq!(actual.rows.len(), 2048);
+                assert_eq!(probes, 1026);
+            }
+            if prune && (edge == "via" || matches!(left, "?x :few ?s" | "?x :absent ?s")) {
                 assert_eq!(slots, 0);
             } else {
                 assert!(slots > 0 && slots < usize::MAX, "{left} {edge} {predicate}");

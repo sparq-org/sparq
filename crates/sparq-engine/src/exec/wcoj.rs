@@ -1775,10 +1775,10 @@ fn project_unique_chain(
     }
     const BATCH: usize = 1024;
     // A key may repeat on the probe side, but each probe emits at most once.
-    let project = |chunk: &[[Id; 3]], rows: &mut Vec<Row>, table: &[Id]| {
-        #[cfg(test)]
-        wcoj_tests::CHAIN_PROBES.set(wcoj_tests::CHAIN_PROBES.get() + chunk.len());
-        for &[_, s, o] in chunk {
+    let project = |chunk: &[[Id; 3]], rows: &mut Vec<Row>, table: &[Id], limit: usize| {
+        for (i, &[_, s, o]) in chunk.iter().enumerate() {
+            #[cfg(test)]
+            wcoj_tests::CHAIN_PROBES.set(wcoj_tests::CHAIN_PROBES.get() + 1);
             let key = if probe_subject { s } else { o };
             if !(lo..=hi).contains(&key) {
                 continue;
@@ -1798,8 +1798,12 @@ fn project_unique_chain(
                     [o, value, s]
                 };
                 rows.push(Row::from_slice(&cells));
+                if rows.len() == limit {
+                    return i + 1;
+                }
             }
         }
+        chunk.len()
     };
     // Only restrict the chain's starting subject when it is the sole
     // shared variable with the parent and is bound on both sides.
@@ -1816,36 +1820,35 @@ fn project_unique_chain(
         let k = left.col(subject)?;
         (!any_unbound(&left.rows, &[k])).then_some((left, k))
     });
-    let probe_keys = |left: &Bindings, k: usize| {
-        let mut keys = Vec::with_capacity(left.rows.len());
-        for row in &left.rows {
-            if probe_subject {
-                // The sibling binds the build subject. Follow its edges
-                // to the probe subjects, limiting expansion to one batch.
-                let pat = [Some(row[k]), build.id_pat[1], None];
-                let links = store.scan_perm(&pat, Perm::Pso)?;
-                if links.rows.len() > BATCH - keys.len() {
-                    return None;
-                }
-                keys.extend(links.rows.iter().map(|r| Row::from_slice(&[r[2]])));
-            } else {
-                keys.push(Row::from_slice(&[row[k]]));
-            }
-        }
-        Some(keys)
-    };
-    let mut restrict = |table: &[Id], rows: &mut Vec<Row>| {
+    let restrict = |data: &mut &[[Id; 3]], table: &[Id], rows: &mut Vec<Row>| {
         let (left, k) = driver?;
-        // Keep an unconditional prefix. Once the right side is at least
-        // as long as the left, pruning cannot flip the parent's build
-        // side (left wins ties). Otherwise finish the ordinary scan.
-        let (prefix, tail) = data.split_at(BATCH.min(data.len()));
-        project(prefix, rows, table);
-        data = tail;
+        // Stop at the first tie, when the parent must build on the left.
+        // If the batch falls short, resume immediately after it.
+        let prefix = &data[..BATCH.min(data.len())];
+        let consumed = project(prefix, rows, table, left.rows.len());
+        *data = &data[consumed..];
         if rows.len() < left.rows.len() {
             return None;
         }
-        probe_keys(left, k).map(|keys| subject_runs(keys, tail))
+
+        let mut keys = left.rows.iter().map(|r| Row::from_slice(&[r[k]])).collect();
+        if probe_subject {
+            // Follow distinct build subjects through one PSO range. The
+            // parent expands duplicate bindings, so count each link once.
+            let links = store.scan_perm(&build.id_pat, Perm::Pso)?;
+            let runs = subject_runs(keys, &links.rows);
+            let count = runs.last().map_or(0, |&(end, _)| end);
+            if count > BATCH {
+                return None;
+            }
+            keys = Vec::with_capacity(count);
+            for (end, cursor) in runs {
+                let start = cursor - (end - keys.len());
+                let range = &links.rows[start..cursor];
+                keys.extend(range.iter().map(|r| Row::from_slice(&[r[2]])));
+            }
+        }
+        Some(subject_runs(keys, data))
     };
 
     // Charge a binary search for each bit of the ID. Search the prefix
@@ -1856,12 +1859,12 @@ fn project_unique_chain(
     let mut rows = Vec::new();
     let mut runs = if defer {
         rows.reserve(BATCH);
-        restrict(&[], &mut rows)
+        restrict(&mut data, &[], &mut rows)
     } else {
         None
     };
     let selected = runs.as_ref().map(|r| r.last().map_or(0, |&(end, _)| end));
-    let sparse = selected.is_some_and(|count| BATCH + count <= search_limit);
+    let sparse = selected.is_some_and(|count| probe.est - data.len() + count <= search_limit);
     let mut table = Vec::new();
     if !sparse {
         table.try_reserve_exact(span).ok()?;
@@ -1893,7 +1896,7 @@ fn project_unique_chain(
         rows.reserve(selected.unwrap_or(data.len()));
     } else {
         rows.reserve(probe.est);
-        runs = restrict(&table, &mut rows);
+        runs = restrict(&mut data, &table, &mut rows);
     }
     // bind_runs gives cumulative match counts and exclusive source ends.
     let mut previous = 0;
@@ -1905,7 +1908,7 @@ fn project_unique_chain(
             if budget::exhausted(rows.len()) {
                 return Some(Bindings::unsorted(vars, Vec::new()));
             }
-            project(chunk, &mut rows, &table);
+            project(chunk, &mut rows, &table, usize::MAX);
         }
     }
     budget::exhausted(rows.len());
