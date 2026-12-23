@@ -73,7 +73,7 @@ Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
 Bind projections and keys. Each row needs a signed triple. `prove` refuses
 missing OPTIONAL witnesses and unprovable comparisons. `prove_available_matches`
 can skip them. `prove_with_separate_masks` skips visibility conflicts and
-separates hidden bindings. Subsets try preferred local witnesses first.
+separates hidden bindings. Subsets keep both local and wallet orders.
 Order and evaluation limits can leave a smaller presentation undiscovered.
 Matches add `xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and
 `xsd:dateTimeStamp`. Typed query constants include end-of-day midnight.

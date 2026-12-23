@@ -15,7 +15,7 @@ use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod masks;
-pub(crate) use masks::MaskBudget;
+pub(crate) use masks::{MaskBudget, Stage as MaskStage};
 const MAX_ROWS: usize = 100_000;
 
 pub(crate) type Row = HashMap<Variable, Term>;
@@ -53,7 +53,7 @@ pub(crate) struct Plan {
     v1: bool,
     form: Form,
     group: Vec<Variable>,
-    limit: Option<usize>,
+    pub(super) limit: Option<usize>,
     prepared: PreparedQuery,
     plaintext: Option<PreparedQuery>,
     patterns: Patterns,
@@ -268,8 +268,14 @@ impl Plan {
     }
 
     pub fn wallet_rows(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
-        self.wallet_selection(facts, policy, &MaskBudget::default(), true, &[])
-            .map(|(rows, _)| rows)
+        self.wallet_selection(
+            facts,
+            policy,
+            &MaskBudget::default(),
+            MaskStage::Selection,
+            &[],
+        )
+        .map(|(rows, _)| rows)
     }
 
     fn wallet_bindings(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {

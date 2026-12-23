@@ -667,6 +667,10 @@ pub fn prove_available_matches(
 /// In projection order, skip a row if a shared position would have to be
 /// hidden in one match and public in another. Use a separate placeholder
 /// and, if needed, range proof for each independent hidden binding.
+/// For LIMIT, check the local order and reuse compatible wallet rows
+/// when the local slice differs. Single documents, larger covers, issuer
+/// choices after the wallet, reduced bags and alternative mask orders
+/// each have a proof-wide allowance of [`MAX_SELECTIONS`] new evaluations.
 /// This can reduce the answer or increase proof size. No fallback to wider
 /// disclosure is allowed. The verifier checks the original query and limits.
 pub fn prove_with_separate_masks(
@@ -757,7 +761,13 @@ fn prove_with(
     });
     // Equal copies from the same signing key are one document choice.
     wallet.dedup_by(|a, b| a.issuer == b.issuer && a.facts == b.facts);
-    let initial = plan.wallet_selection(facts(&wallet), policy, holder.orders, true, &[]);
+    let initial = plan.wallet_selection(
+        facts(&wallet),
+        policy,
+        holder.orders,
+        query::MaskStage::Selection,
+        &[],
+    );
     if let Ok((rows, Some(others))) = initial {
         // Try the wallet projection first. A later full slice can need
         // different providers, including a different issuer choice.
@@ -858,10 +868,12 @@ fn search_wallet(
     let mut initial = if groups.is_empty() {
         first_error.is_none().then_some(rows)
     } else {
+        if policy == Selection::SeparateMasks && plan.limit.is_some() {
+            preferred_rows.clone_from(&rows);
+        }
         let preferred = plan.witnesses(rows);
-        preferred_rows = preferred.first();
         search.target = plan
-            .answer(&preferred_rows, None, request.max_result_size)
+            .answer(&preferred.first(), None, request.max_result_size)
             .ok();
         if let Some(lower) = plan.bag_representatives(preferred) {
             reduced.target = plan
@@ -903,7 +915,7 @@ fn search_wallet(
                         facts(&selection),
                         policy,
                         holder.orders,
-                        true,
+                        query::MaskStage::Selection,
                         &preferred_rows,
                     )
                 },
@@ -966,7 +978,7 @@ fn search_wallet(
                 facts(&selection),
                 policy,
                 holder.orders,
-                true,
+                query::MaskStage::Reduced,
                 &preferred_rows,
             )
             .and_then(|(rows, _)| {
@@ -1090,6 +1102,14 @@ impl<'a> Search<'a> {
             return Ok(None);
         }
         let candidates = contributors(plan, credentials, &rows);
+        let preferred = if candidates.len() > 1
+            && holder.policy == Selection::SeparateMasks
+            && plan.limit.is_some()
+        {
+            rows.clone()
+        } else {
+            Vec::new()
+        };
         let groups = plan.witnesses(rows);
         let groups = if self.reduced {
             plan.bag_representatives(groups)
@@ -1128,7 +1148,7 @@ impl<'a> Search<'a> {
                     request,
                     plan,
                     &ordered,
-                    (&result, &first),
+                    (&result, &preferred),
                     holder,
                     &mut smaller,
                 ) {
@@ -1208,7 +1228,11 @@ impl<'a> Search<'a> {
                         facts(&cover),
                         holder.policy,
                         holder.orders,
-                        false,
+                        if size == 1 {
+                            query::MaskStage::Singleton
+                        } else {
+                            query::MaskStage::Cover
+                        },
                         preferred,
                     )?;
                     for matches in std::iter::once(first).chain(others.into_iter().flatten()) {

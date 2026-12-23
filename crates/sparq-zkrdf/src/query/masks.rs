@@ -25,13 +25,18 @@ struct Bindings {
 struct Evaluations {
     selections: usize,
     covers: usize,
+    singletons: usize,
+    reductions: usize,
     alternatives: usize,
     retained: usize,
     inputs: HashMap<Vec<Fact>, Result<Rc<Bindings>>>,
 }
 
-enum Stage {
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
     Selection,
+    Reduced,
+    Singleton,
     Cover,
     Alternative,
 }
@@ -48,6 +53,8 @@ impl MaskBudget {
         }
         let (used, limit) = match stage {
             Stage::Selection => (&mut cache.selections, MAX_SELECTIONS + 1),
+            Stage::Reduced => (&mut cache.reductions, MAX_SELECTIONS),
+            Stage::Singleton => (&mut cache.singletons, MAX_SELECTIONS),
             Stage::Cover => (&mut cache.covers, MAX_SELECTIONS),
             Stage::Alternative => (&mut cache.alternatives, MAX_SELECTIONS),
         };
@@ -292,47 +299,25 @@ impl Plan {
         facts: Vec<Fact>,
         policy: Selection,
         budget: &'a MaskBudget,
-        prefer_wallet: bool,
+        stage: Stage,
         preferred: &[Row],
     ) -> Result<(Vec<Row>, Option<Alternatives<'a>>)> {
         if policy != Selection::SeparateMasks {
             return Ok((self.wallet_bindings(facts, policy)?, None));
         }
-        let stage = if prefer_wallet {
-            Stage::Selection
-        } else {
-            Stage::Cover
-        };
+        let prefer_wallet = matches!(stage, Stage::Selection | Stage::Reduced);
         let bindings = budget.bindings(self, facts, stage)?;
         let rows = &bindings.rows;
         let masks = &bindings.masks;
-        let mut order: Vec<_> = (0..rows.len()).collect();
-        // The wallet may have spent its last trial finding this slice.
-        // Reuse its witness order for the ordinary pass on a subset.
-        // Only local bindings participate, with all occurrences intact.
-        if self.limit.is_some() && !preferred.is_empty() {
-            let key = |row: &Row| {
-                row.iter()
-                    .map(|(v, t)| (v.clone(), t.clone()))
-                    .collect::<BTreeMap<_, _>>()
-            };
-            let wanted: HashSet<_> = preferred.iter().map(key).collect();
-            for group in order.chunk_by_mut(|&i, &j| self.same_projection(&rows[i], &rows[j])) {
-                if group.len() > 1 && masks.conflicts(group[0]..group[0] + group.len()) {
-                    group.sort_by_cached_key(|&i| !wanted.contains(&key(&rows[i])));
-                }
-            }
-        }
+        let order: Vec<_> = (0..rows.len()).collect();
         let forward = masks.compatible(&order);
-        for (i, slot) in order.iter_mut().enumerate() {
-            *slot = i;
-        }
         let just_forward =
             |kept: Vec<usize>| (kept.into_iter().map(|i| rows[i].clone()).collect(), None);
-        let Some(limit) = self
-            .limit
-            .filter(|&n| rows.len() >= n && forward.len() < rows.len() && budget.fits(rows.len()))
-        else {
+        let Some(limit) = self.limit.filter(|&n| {
+            rows.len() >= n
+                && forward.len() < rows.len()
+                && (!preferred.is_empty() || budget.fits(rows.len()))
+        }) else {
             return Ok(just_forward(forward));
         };
         let mut ties = Vec::new();
@@ -349,7 +334,7 @@ impl Plan {
                 ties.push(Tie { range, interior });
             }
         }
-        if ties.is_empty() {
+        if ties.is_empty() && preferred.is_empty() {
             return Ok(just_forward(forward));
         }
         let mut keys = Vec::new();
@@ -381,14 +366,42 @@ impl Plan {
         if target.len() != limit {
             return Ok(just_forward(forward));
         }
+        // Always keep the local forward pass. A subset can need a
+        // different order to obtain the same answer as the wallet.
         let current = choices.slice(&forward);
         let mut first = forward;
         if current.len() == limit {
             choices.seen.insert(current.clone());
         }
-        if prefer_wallet && current != target {
-            if current.len() == limit {
-                choices.pending.push_back(first.clone());
+        // Reserve an independent pass for the complete compatible set.
+        // First admit the rows present locally across all ties, then try
+        // the rest. Restore projection order before grouping or slicing.
+        if !preferred.is_empty() && current != target {
+            let key = |row: &Row| {
+                row.iter()
+                    .map(|(v, t)| (v.clone(), t.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let wanted: HashSet<_> = preferred.iter().map(key).collect();
+            let mut seeded = choices.order.clone();
+            seeded.sort_by_cached_key(|&i| !wanted.contains(&key(&rows[i])));
+            let mut other = masks.compatible(&seeded);
+            other.sort_unstable();
+            let slice = choices.slice(&other);
+            if slice.len() == limit && choices.seen.insert(slice.clone()) {
+                if current.len() < limit || (prefer_wallet && slice == target) {
+                    if current.len() == limit {
+                        choices.pending.push_back(first);
+                    }
+                    first = other;
+                } else {
+                    choices.pending.push_back(other);
+                }
+            }
+        }
+        if prefer_wallet && !choices.seen.contains(&target) {
+            if choices.slice(&first).len() == limit {
+                choices.pending.push_front(first.clone());
             }
             while let Some(other) = choices.advance() {
                 if choices.seen.contains(&target) {
@@ -510,10 +523,16 @@ mod tests {
             vec![["urn:a", "urn:p", "urn:a"].map(|s| oxrdf::NamedNode::new(s).unwrap().into())];
         let budget = MaskBudget::default();
         let choose = || {
-            plan.wallet_selection(facts.clone(), Selection::SeparateMasks, &budget, true, &[])
-                .unwrap()
-                .0
-                .len()
+            plan.wallet_selection(
+                facts.clone(),
+                Selection::SeparateMasks,
+                &budget,
+                Stage::Selection,
+                &[],
+            )
+            .unwrap()
+            .0
+            .len()
         };
         assert_eq!(choose(), 2);
         assert_eq!(budget.orders.get(), 1);
@@ -558,7 +577,13 @@ mod tests {
             let budget = MaskBudget::default();
             DISCLOSURES.set(0);
             let (first, _) = plan
-                .wallet_selection(facts.clone(), Selection::SeparateMasks, &budget, true, &[])
+                .wallet_selection(
+                    facts.clone(),
+                    Selection::SeparateMasks,
+                    &budget,
+                    Stage::Selection,
+                    &[],
+                )
                 .unwrap();
             assert_eq!(DISCLOSURES.get(), 18);
             assert_eq!(budget.orders.get(), 2);
@@ -632,15 +657,45 @@ mod tests {
         assert_eq!(DISCLOSURES.get(), MAX_SELECTIONS + 1);
         let next = facts(MAX_SELECTIONS + 1);
         budget
+            .bindings(&plan, next.clone(), Stage::Singleton)
+            .unwrap();
+        budget
             .bindings(&plan, next.clone(), Stage::Selection)
             .unwrap();
         budget.bindings(&plan, next, Stage::Alternative).unwrap();
         let cache = budget.cache.borrow();
         assert_eq!(
-            (cache.selections, cache.covers, cache.alternatives),
-            (2, MAX_SELECTIONS, 0)
+            (
+                cache.selections,
+                cache.singletons,
+                cache.covers,
+                cache.alternatives
+            ),
+            (1, 1, MAX_SELECTIONS, 0)
         );
         assert_eq!(DISCLOSURES.get(), MAX_SELECTIONS + 2);
+    }
+
+    #[test]
+    fn uncached_selections_reserve_a_reduced_pass() {
+        let plan = Plan::parse("SELECT ?s { ?s <urn:p> ?o }", Profile::Matches).unwrap();
+        let facts =
+            vec![["urn:s", "urn:p", "urn:o"].map(|t| oxrdf::NamedNode::new(t).unwrap().into())];
+        let budget = MaskBudget::default();
+        budget.cache.borrow_mut().retained = super::super::MAX_ROWS;
+        for _ in 0..=MAX_SELECTIONS {
+            budget
+                .bindings(&plan, facts.clone(), Stage::Selection)
+                .unwrap();
+        }
+        assert!(matches!(
+            budget.bindings(&plan, facts.clone(), Stage::Selection),
+            Err(crate::Error::Capacity)
+        ));
+        let result = budget.bindings(&plan, facts, Stage::Reduced).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(budget.cache.borrow().reductions, 1);
+        assert!(budget.cache.borrow().inputs.is_empty());
     }
 
     #[test]
@@ -681,8 +736,13 @@ mod tests {
         // The wallet, each issuer choice and each single document. The
         // competing orders on those same inputs must use cached masks.
         assert_eq!(
-            (cache.selections, cache.covers, cache.alternatives),
-            (3, 3, 0)
+            (
+                cache.selections,
+                cache.singletons,
+                cache.covers,
+                cache.alternatives
+            ),
+            (3, 3, 0, 0)
         );
         assert_eq!(cache.inputs.len(), 6);
         assert!(orders.orders.get() > 1 && orders.orders.get() <= MAX_SELECTIONS);

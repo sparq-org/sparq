@@ -2735,3 +2735,50 @@ fn single_issuer_ask_prioritizes_a_complete_join_before_truncation() {
     docs.remove(1);
     assert!(prove(&req, &docs).is_err());
 }
+
+#[test]
+fn a_late_single_document_uses_its_own_cover_allowance() {
+    for n in [8, 12] {
+        let keys: Vec<_> = (1..=n)
+            .map(|i| SecretKey::from_bytes(&[i as u8; 32]).unwrap())
+            .collect();
+        let mut req = cover_request("SELECT DISTINCT ?s { ?s <urn:r> <urn:o> }", &keys);
+        req.max_result_size = n;
+        for (i, key) in req.trusted_issuers.iter_mut().enumerate() {
+            key.verification_method = format!("urn:key:{i:02}");
+        }
+        let issuer = n.min(10) - 1;
+        let fact = |i| format!("<urn:c{i}> <urn:r> <urn:o> .\n");
+        let body: String = (0..n).map(fact).collect();
+        let mut wallet: Vec<_> = (0..n)
+            .filter(|&i| i != issuer)
+            .map(|i| cover_document(&keys, i, &fact(i)))
+            .collect();
+        let full = cover_document(&keys, issuer, &body);
+        // Force the incomplete document to be considered first.
+        let other = (0..256)
+            .map(|i| {
+                cover_document(
+                    &keys,
+                    issuer,
+                    &format!("{}<urn:k> <urn:irrelevant> <urn:v{i}> .", fact(issuer)),
+                )
+            })
+            .find(|c| c.document_hash() < full.document_hash())
+            .unwrap();
+        let control = prove_with_separate_masks(&req, std::slice::from_ref(&full)).unwrap();
+        assert_eq!(verify(&req, &control), Ok(ResultKind::AuthenticatedMatches));
+        wallet.extend([other, full]);
+        for _ in 0..2 {
+            let mut p = prove_with_separate_masks(&req, &wallet).unwrap();
+            assert_eq!(p.view.len(), 1);
+            assert_eq!(p.view[0].issuer, issuer);
+            assert_eq!(p.result, control.result);
+            assert_eq!(p.encode().unwrap().len(), control.encode().unwrap().len());
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            p.view[0].issuer = 0;
+            assert!(verify(&req, &p).is_err());
+            wallet.reverse();
+        }
+    }
+}

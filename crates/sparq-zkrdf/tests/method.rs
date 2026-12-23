@@ -5802,7 +5802,7 @@ fn equal_unsliced_answer_can_mix_mask_orders_at_the_control_cap() {
     );
 }
 
-fn check_six_mask_ties(same_issuer: bool) {
+fn check_six_mask_ties(same_issuer: bool, extra_witness: bool) {
     use sparq_zkrdf::prove_with_separate_masks;
     let keys = [1, 2].map(|n| SecretKey::from_bytes(&[n; 32]).unwrap());
     let mut arms = Vec::new();
@@ -5815,7 +5815,17 @@ fn check_six_mask_ties(same_issuer: bool) {
         if i == 6 {
             pair.reverse();
         }
+        if extra_witness && i == 6 {
+            let long = format!("<urn:{}>", "z".repeat(512));
+            pair[1] = format!("{{ VALUES ?s {{ :m6 }} ?z :p ?s . ?z {long} ?w }}");
+            facts.push_str(&format!(
+                "<urn:m6> {long} <urn:v> .\n<urn:x> <urn:u> <urn:v> .\n"
+            ));
+        }
         arms.extend(pair);
+        if extra_witness && i == 6 {
+            arms.push("{ VALUES ?s { :m6 } ?x :u ?v }".into());
+        }
         arms.push(format!("{{ VALUES ?s {{ :n{i} }} ?x :p :m{i} }}"));
         facts.push_str(&format!(
             "<urn:m{i}> <urn:p> <urn:m{i}> .\n<urn:m{i}> <urn:q> <urn:v> .\n"
@@ -5882,12 +5892,12 @@ fn check_six_mask_ties(same_issuer: bool) {
 
 #[test]
 fn smaller_cover_reuses_the_wallet_order_across_six_mask_ties() {
-    check_six_mask_ties(false);
+    check_six_mask_ties(false, false);
 }
 
 #[test]
 fn issuer_choice_reuses_the_wallet_order_across_six_mask_ties() {
-    check_six_mask_ties(true);
+    check_six_mask_ties(true, false);
 }
 
 #[test]
@@ -5910,4 +5920,97 @@ fn equal_slice_can_use_a_joined_interior_mask_across_shared_facts() {
             query(&format!("{right} UNION {middle} UNION {left}")),
         ],
     );
+}
+
+fn check_natural_subset(same_issuer: bool, costly: bool) {
+    use sparq_zkrdf::prove_with_separate_masks;
+    let keys = [1, 2].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let o = format!(
+        "<urn:{}>",
+        if costly { "v".repeat(777) } else { "o1".into() }
+    );
+    let second = if costly { "?x :u :v" } else { ":f1 :p ?y" };
+    let query = format!(
+        "PREFIX : <urn:> SELECT DISTINCT ?s {{
+        {{ VALUES ?s {{ :g1 }} :f1 :p ?y }} UNION {{ VALUES ?s {{ :g1 }} ?x :p {o} }}
+        UNION {{ VALUES ?s {{ :g2 }} {second} }}
+        UNION {{ VALUES ?s {{ :g2 }} ?x :p :o2 . ?b :t ?c }}
+        UNION {{ VALUES ?s {{ :g3 }} :f2 :p ?y }}
+        UNION {{ VALUES ?s {{ :g3 }} ?x :p {o} }}
+    }} LIMIT 3"
+    );
+    let extra = if costly {
+        "<urn:e> <urn:u> <urn:v> ."
+    } else {
+        ""
+    };
+    let a = document(
+        0,
+        &format!("<urn:f1> <urn:p> {o} .\n<urn:f2> <urn:p> <urn:o2> .\n{extra}"),
+    );
+    let issuer = usize::from(!same_issuer);
+    let b = document(issuer, "<urn:b> <urn:t> <urn:c> .");
+    let graph = sparq_core::Graph::load_str(&format!("{a}\n{b}"), "nt").unwrap();
+    let mut rows: Vec<_> = sparq_engine::query(&graph, &query)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| vec![r[0].clone().unwrap()])
+        .collect();
+    rows.sort_by_key(|r| r[0].to_string());
+    assert_eq!(rows.len(), 3);
+    let expected = Answer::Select {
+        variables: vec!["s".into()],
+        rows,
+    };
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        let mut req = request(&query, &[&keys[0], &keys[1]]);
+        req.profile = profile;
+        let mut wallet = [
+            profile.issue(&keys[0], &a).unwrap(),
+            profile.issue(&keys[issuer], &b).unwrap(),
+        ];
+        let control = prove_with_separate_masks(&req, &wallet[..1]).unwrap();
+        let cap = control.encode().unwrap().len();
+        assert_eq!(control.result, expected);
+        assert_eq!(verify(&req, &control), Ok(ResultKind::AuthenticatedMatches));
+        for limit in [100_000, cap] {
+            req.max_presentation_bytes = limit;
+            let mut p = prove_with_separate_masks(&req, &wallet).unwrap();
+            assert_eq!(p.view.len(), 1);
+            assert_eq!(p.view[0].issuer, 0);
+            assert_eq!(p.result, expected);
+            assert_eq!(p.encode().unwrap().len(), cap);
+            assert_eq!(mask_layout(&p), mask_layout(&control));
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            let Answer::Select { rows, .. } = &mut p.result else {
+                unreachable!()
+            };
+            rows.remove(0);
+            assert!(verify(&req, &p).is_err());
+            wallet.reverse();
+        }
+        req.max_presentation_bytes = cap - 1;
+        assert!(prove_with_separate_masks(&req, &wallet).is_err());
+    }
+}
+
+#[test]
+fn natural_subset_order_can_remove_an_issuer() {
+    check_natural_subset(false, false);
+}
+
+#[test]
+fn natural_subset_order_can_restore_an_issuer_choice() {
+    check_natural_subset(true, false);
+}
+
+#[test]
+fn natural_subset_order_competes_on_disclosure_cost() {
+    check_natural_subset(false, true);
+}
+
+#[test]
+fn all_compatible_rows_seed_the_subset_order() {
+    check_six_mask_ties(false, true);
 }
