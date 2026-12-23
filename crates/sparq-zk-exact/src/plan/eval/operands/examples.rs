@@ -361,7 +361,9 @@ mod tests {
             &mut Default::default(),
         )
         .unwrap();
-        let scan = &program.root;
+        let Op::Project(scan) = &program.root.op else {
+            panic!("expected projection");
+        };
         let (page, atoms) = lookup(scan).unwrap();
         assert_eq!(page, 0);
         let [_, Atom::Param(p), Atom::Var(v)] = atoms else {
