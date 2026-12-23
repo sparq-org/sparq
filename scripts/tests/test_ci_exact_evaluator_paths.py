@@ -222,20 +222,34 @@ esac
                                         env=dict(os.environ, DOCS_REQUIRED=output))
                 self.assertEqual(result.returncode, 0 if accepted else 1)
 
-    def test_documentation_result_controls_required_check(self):
+    def test_native_zkrdf_and_published_exchange_run_together_in_parallel(self):
+        jobs = workflow_jobs(CI_FAST)
+        job = jobs["test-zkrdf"]
+        self.assertNotIn("    needs:", job)
+        self.assertNotIn("continue-on-error:", job)
+        self.assertNotRegex(job, r"(?m)^ +if:")
+        self.assertIn("run: cargo test --locked -p sparq-zkrdf\n", job)
+        self.assertIn("test_name=published_ask_exchange_checks_acceptance_and_refusal_codes", job)
+        self.assertIn('--ignored --exact "$test_name"', job)
+        self.assertIn("grep -E '^test result: ok\\. 1 passed; 0 failed; 0 ignored;'", job)
+        self.assertNotIn("sparq-zkrdf", jobs["test"])
+
+    def test_documentation_and_zkrdf_results_control_required_check(self):
         aggregate = workflow_jobs(CI_FAST)["ci-fast"]
         self.assertIn("    name: ci-fast\n", aggregate)
         self.assertEqual(re.findall(r"^    if: .+$", aggregate, re.M), ["    if: always()"])
         self.assertIn("          NEEDS: ${{ toJSON(needs) }}\n", aggregate)
         needs = re.search(r"^    needs: \[(.+)\]$", aggregate, re.M).group(1).split(", ")
         script = textwrap.dedent(aggregate.split("        run: |\n", 1)[1])
-        for status in ("success", "failure", "cancelled", "skipped"):
-            with self.subTest(status=status):
-                results = {job: {"result": status if job == "evaluator-docs" else "success"} for job in needs}
-                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
-                                        env=dict(os.environ, NEEDS=json.dumps(results)))
-                self.assertEqual(result.returncode, 0 if status == "success" else 1, result.stderr)
-                self.assertIn(f"evaluator-docs: {status}", result.stdout)
+        for required in ("evaluator-docs", "test-zkrdf"):
+            self.assertIn(required, needs)
+            for status in ("success", "failure", "cancelled", "skipped"):
+                with self.subTest(job=required, status=status):
+                    results = {job: {"result": status if job == required else "success"} for job in needs}
+                    result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+                                            env=dict(os.environ, NEEDS=json.dumps(results)))
+                    self.assertEqual(result.returncode, 0 if status == "success" else 1, result.stderr)
+                    self.assertIn(f"{required}: {status}", result.stdout)
 
 
 class ExactEvaluatorSelection(unittest.TestCase):

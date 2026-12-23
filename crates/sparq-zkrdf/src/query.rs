@@ -15,7 +15,7 @@ use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod masks;
-pub(crate) use masks::{MaskBudget, Stage as MaskStage};
+pub(crate) use masks::{LocalOrders, MaskBudget, Preferred, Stage as MaskStage, WalletRows};
 const MAX_ROWS: usize = 100_000;
 
 pub(crate) type Row = HashMap<Variable, Term>;
@@ -273,9 +273,9 @@ impl Plan {
             policy,
             &MaskBudget::default(),
             MaskStage::Selection,
-            &[],
+            &Preferred::default(),
         )
-        .map(|(rows, _)| rows)
+        .map(|rows| rows.first)
     }
 
     fn wallet_bindings(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
@@ -486,15 +486,11 @@ impl Plan {
     // credential. Only the complete frame can account for cross-row reuse,
     // mandatory roots and the eventual choice of providers.
     fn witness_cost(&self, row: &Row) -> (i128, usize) {
-        self.disclosure_cost(row, self.row_disclosure(row))
-    }
-
-    fn disclosure_cost(
-        &self,
-        row: &Row,
-        disclosure: Result<(Vec<Fact>, Disclosure)>,
-    ) -> (i128, usize) {
-        let Ok(terms) = disclosure.and_then(|(facts, local)| self.cost_terms(row, facts, local))
+        #[cfg(test)]
+        masks::COSTS.set(masks::COSTS.get() + 1);
+        let Ok(terms) = self
+            .row_disclosure(row)
+            .and_then(|(facts, local)| self.cost_terms(row, facts, local))
         else {
             return (i128::MAX, usize::MAX);
         };
@@ -588,24 +584,35 @@ impl Plan {
         rows: Vec<Row>,
         keys: Option<&[Variable]>,
         price: impl Fn(&Row) -> K,
-        mut tie: impl FnMut() -> u64,
+        tie: impl FnMut() -> u64,
     ) -> Witnesses {
-        let mut groups: Vec<Vec<Row>> = Vec::new();
+        self.grouped(rows, keys, |row| row, price, tie)
+    }
+
+    // The holder can pass indexed references and reuse the estimates
+    // already computed for conflicting rows. The signed view still
+    // uses its own rank and the original rows.
+    fn grouped<T, K: Ord>(
+        &self,
+        rows: Vec<T>,
+        keys: Option<&[Variable]>,
+        binding: impl Fn(&T) -> &Row,
+        price: impl Fn(&T) -> K,
+        mut tie: impl FnMut() -> u64,
+    ) -> Witnesses<T> {
+        let mut groups: Vec<Vec<T>> = Vec::new();
         if let Some(keys) = keys {
             let mut positions = HashMap::new();
             for row in rows {
-                let key = keys.iter().map(|v| row[v].clone()).collect::<Vec<_>>();
+                let key = keys
+                    .iter()
+                    .map(|v| binding(&row)[v].clone())
+                    .collect::<Vec<_>>();
                 let index = *positions.entry(key).or_insert_with(|| {
                     groups.push(Vec::new());
                     groups.len() - 1
                 });
                 groups[index].push(row);
-            }
-            // Try the inexpensive combination first across all keys,
-            // before the bounded search starts enumerating alternatives.
-            // Final cost and random ties use the exact candidate frame.
-            for group in groups.iter_mut().filter(|g| g.len() > 1) {
-                group.sort_by_cached_key(|row| (price(row), tie()));
             }
         } else {
             groups = rows.into_iter().map(|row| vec![row]).collect();
@@ -613,25 +620,28 @@ impl Plan {
         let count = self.limit.unwrap_or(groups.len()).min(groups.len());
         let mut tied_from = count;
         if self.limit.is_some() {
-            // Keep the entire run straddling the slice. Each of its
-            // occurrences can be used at most once in a filled LIMIT.
-            self.sort_rows(&mut groups, |group| &group[0]);
+            // Every group agrees on the projection. Keep all candidates
+            // tied at the boundary before pricing the surviving groups.
+            self.sort_rows(&mut groups, |group| binding(&group[0]));
             if count > 0 && count < groups.len() {
-                let same = |g: &Vec<Row>| {
+                let same = |g: &Vec<T>| {
                     self.form
                         .projection()
                         .iter()
-                        .all(|v| g[0][v] == groups[count - 1][0][v])
+                        .all(|v| binding(&g[0])[v] == binding(&groups[count - 1][0])[v])
                 };
                 let extra = groups[count..].iter().take_while(|g| same(g)).count();
                 if extra > 0 {
                     tied_from -= groups[..count].iter().rev().take_while(|g| same(g)).count();
                 }
                 groups.truncate(count + extra);
-                if extra > 0 {
-                    groups[tied_from..].sort_by_cached_key(|g| price(&g[0]));
-                }
             }
+        }
+        for group in groups.iter_mut().filter(|g| g.len() > 1) {
+            group.sort_by_cached_key(|row| (price(row), tie()));
+        }
+        if tied_from < count {
+            groups[tied_from..].sort_by_cached_key(|g| price(&g[0]));
         }
         Witnesses {
             groups,
@@ -1268,8 +1278,8 @@ fn choose_tied(
     }
 }
 
-pub(crate) struct Witnesses {
-    pub groups: Vec<Vec<Row>>,
+pub(crate) struct Witnesses<T = Row> {
+    pub groups: Vec<Vec<T>>,
     pub count: usize,
     tied_from: usize,
 }

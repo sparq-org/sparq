@@ -22,7 +22,7 @@ pub(super) fn scripted_index(len: usize) -> Option<usize> {
     Some(i)
 }
 
-fn with_indices<T>(indices: &'static [usize], run: impl FnOnce() -> T) -> T {
+pub(super) fn with_indices<T>(indices: &'static [usize], run: impl FnOnce() -> T) -> T {
     assert!(INDICES.replace(Some(indices)).is_none());
     let result = run();
     assert_eq!(INDICES.take(), Some(&[][..]));
@@ -1482,6 +1482,7 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
         let expected = plan.answer(&choices.first(), None, 1).unwrap();
         let holder = Holder {
             choice: 0,
+            pricing: crate::Pricing::Search(None),
             orders: &query::MaskBudget::default(),
             policy,
             budget: &|_| usize::MAX,
@@ -1518,6 +1519,7 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
     let expected = plan.answer(&plan.witnesses(rows).first(), None, 1).unwrap();
     let holder = Holder {
         choice: 0,
+        pricing: crate::Pricing::Search(None),
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
@@ -1530,7 +1532,7 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
             &req,
             &plan,
             &cover,
-            (&expected, &[]),
+            (&expected, &query::Preferred::default()),
             holder,
             &mut remaining,
         ));
@@ -1584,6 +1586,7 @@ fn large_witness_sets_share_the_cover_budget() {
     let expected = plan.answer(&choices.first(), None, 7).unwrap();
     let holder = Holder {
         choice: 0,
+        pricing: crate::Pricing::Search(None),
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
@@ -1596,7 +1599,7 @@ fn large_witness_sets_share_the_cover_budget() {
             &req,
             &plan,
             &cover,
-            (&expected, &[]),
+            (&expected, &query::Preferred::default()),
             holder,
             &mut remaining,
         ));
@@ -1717,6 +1720,7 @@ fn equal_framing_prefers_fewer_disclosed_statements_before_sampling() {
                 .collect(),
         }],
         contributors: vec![],
+        seed: Vec::new(),
         result: Answer::Ask(true),
         openings: vec![],
         predicted: 100,
@@ -1810,6 +1814,7 @@ fn alternative_masks_compete_only_when_their_answer_and_size_fit() {
         let mut remaining = MAX_SELECTIONS;
         let holder = Holder {
             choice: 0,
+            pricing: crate::Pricing::Search(None),
             orders: &query::MaskBudget::default(),
             policy: Selection::SeparateMasks,
             budget: &|_| usize::MAX,
@@ -2255,6 +2260,7 @@ fn repeated_pairs_enter_the_draw_once_even_with_a_different_quota() {
     let checks = std::cell::Cell::new(0);
     let holder = Holder {
         choice: 0,
+        pricing: crate::Pricing::Search(None),
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|answer| {
@@ -2273,7 +2279,7 @@ fn repeated_pairs_enter_the_draw_once_even_with_a_different_quota() {
                 &req,
                 &plan,
                 &[&a, &b, tail],
-                (&result, &[]),
+                (&result, &query::Preferred::default()),
                 holder,
                 &mut budget
             ));
@@ -2349,6 +2355,7 @@ fn reduction_charges_one_retry_and_only_the_winning_view_starts_a_proof() {
     let rows = plan.wallet_rows(facts(&cover), Selection::Strict).unwrap();
     let holder = Holder {
         choice: 0,
+        pricing: crate::Pricing::Search(None),
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
@@ -2430,6 +2437,7 @@ fn overlapping_mask_orders_credit_only_the_new_sample() {
     let cover = [&doc];
     let holder = Holder {
         choice: 0,
+        pricing: crate::Pricing::Search(None),
         orders: &query::MaskBudget::default(),
         policy: Selection::SeparateMasks,
         budget: &|_| usize::MAX,
@@ -2443,11 +2451,11 @@ fn overlapping_mask_orders_credit_only_the_new_sample() {
         .next()
         .unwrap();
     assert_eq!(reverse.selections().count(), 4);
-    // Four combinations per order. An exhaustive search must take no
-    // sample. After five visits, keep the input order and draw the first
+    // Four combinations for each of the four distinct mask pairs.
+    // After five visits, keep the input order and draw the first
     // pair (visited), then reverse it and draw the last pair (new).
     for (quota, visited, indices, votes) in [
-        (MAX_SELECTIONS, 8, &[][..], 8),
+        (MAX_SELECTIONS, 16, &[][..], 16),
         (4, 5, &[7, 6, 5, 4, 3, 2, 1, 0, 0], 5),
         (4, 5, &[0, 1, 2, 3, 3, 2, 1, 1, 1], 6),
     ] {
@@ -2488,6 +2496,7 @@ fn shuffled_limit_pairs_count_each_witness_bag_once() {
     let cover = [&doc];
     let holder = Holder {
         choice: 0,
+        pricing: crate::Pricing::Search(None),
         orders: &query::MaskBudget::default(),
         policy: Selection::SeparateMasks,
         budget: &|_| usize::MAX,
@@ -2588,6 +2597,7 @@ fn reverse_mask_search_keeps_later_choices_after_the_same_first_pair() {
         let plan = req.plan().unwrap();
         let holder = Holder {
             choice: 0,
+            pricing: crate::Pricing::Search(None),
             orders: &query::MaskBudget::default(),
             policy: Selection::SeparateMasks,
             budget: &|_| usize::MAX,
@@ -2663,6 +2673,7 @@ fn priced_witnesses_leave_only_unvisited_ties_in_the_draw() {
     let cover = [&doc];
     let holder = Holder {
         choice: 0,
+        pricing: crate::Pricing::Search(None),
         orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
@@ -2839,25 +2850,70 @@ fn a_late_issuer_choice_can_still_supply_a_pair() {
     let mut bounded = req.clone();
     bounded.max_presentation_bytes = control.encode().unwrap().len();
     for request in [&req, &bounded] {
-        let mut p = prove_with_separate_masks(request, &wallet).unwrap();
-        assert_eq!(p.view.len(), 2);
-        assert_eq!(p.result, control.result);
-        assert_eq!(p.encode().unwrap().len(), bounded.max_presentation_bytes);
-        assert_eq!(verify(request, &p), Ok(ResultKind::AuthenticatedMatches));
-        p.view.pop();
-        assert!(verify(request, &p).is_err());
-        wallet.reverse();
+        for _ in 0..2 {
+            let mut p = prove_with_separate_masks(request, &wallet).unwrap();
+            assert_eq!(p.view.len(), 2);
+            assert_eq!(p.result, control.result);
+            assert_eq!(p.encode().unwrap().len(), bounded.max_presentation_bytes);
+            assert_eq!(verify(request, &p), Ok(ResultKind::AuthenticatedMatches));
+            p.view.pop();
+            assert!(verify(request, &p).is_err());
+            wallet.reverse();
+        }
     }
     bounded.max_presentation_bytes -= 1;
-    assert!(prove_with_separate_masks(&bounded, &wallet).is_err());
+    for _ in 0..2 {
+        assert!(prove_with_separate_masks(&bounded, &wallet).is_err());
+        wallet.reverse();
+    }
 }
 
-// Independent enumeration for self-loop UNION ties. Each selected
-// projection has one conflicting pair and contributes distinct facts.
-// The image of a fact assignment is precisely its credential cover.
-fn exhaustive_mask_cost(req: &QueryRequest, wallet: &[Credential]) -> (Answer, (usize, usize)) {
+struct MaskCost {
+    mask: usize,
+    suppliers: Vec<usize>,
+    bytes: usize,
+}
+
+impl MaskCost {
+    fn cost(&self) -> (usize, usize) {
+        (self.suppliers.len(), self.bytes)
+    }
+}
+
+// Each projection is a self-loop with two conflicting witnesses.
+// Enumerate suppliers independently of the holder's choice traversal.
+fn exhaustive_mask_cost(
+    case: &str,
+    req: &QueryRequest,
+    wallet: &[Credential],
+) -> (Answer, Vec<MaskCost>) {
     let plan = req.plan().unwrap();
     let docs: Vec<_> = wallet.iter().collect();
+    let (unsliced, limit) = req.query.rsplit_once(" LIMIT ").unwrap();
+    assert_eq!(limit, req.max_result_size.to_string());
+    let expected: Vec<_> = (0..req.max_result_size)
+        .map(|i| vec![iri_term(&format!("urn:c{i}"))])
+        .collect();
+    // An unordered engine LIMIT need not pick the holder's lexical
+    // slice. Sort the unsliced DISTINCT terms before taking the prefix.
+    let data: String = facts(&docs)
+        .into_iter()
+        .map(|[s, p, o]| format!("{s} {p} {o} .\n"))
+        .collect();
+    let graph = sparq_core::Graph::load_str(&data, "nt").unwrap();
+    let mut plain: Vec<_> = sparq_engine::query(&graph, unsliced)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| vec![row[0].clone().unwrap()])
+        .collect();
+    plain.sort_by_cached_key(|row| row[0].to_string());
+    plain.truncate(req.max_result_size);
+    assert_eq!(plain, expected, "{case}");
+    let answer = Answer::Select {
+        variables: vec!["s".into()],
+        rows: expected,
+    };
     let bindings = plan
         .wallet_rows(facts(&docs), Selection::Available)
         .unwrap();
@@ -2866,11 +2922,16 @@ fn exhaustive_mask_cost(req: &QueryRequest, wallet: &[Credential]) -> (Answer, (
     for row in bindings {
         groups.entry(row[&s].to_string()).or_default().push(row);
     }
-    let groups: Vec<_> = groups.into_values().take(req.max_result_size).collect();
+    let mut groups: Vec<_> = groups.into_values().take(req.max_result_size).collect();
     assert_eq!(groups.len(), req.max_result_size);
-    assert!(groups.iter().all(|g| g.len() == 2));
-    let mut best = None;
-    let mut answer = None;
+    let y = oxrdf::Variable::new("y").unwrap();
+    for group in &mut groups {
+        assert_eq!(group.len(), 2);
+        // A clear bit selects the arm with the visible subject.
+        group.sort_by_key(|row| !row.contains_key(&y));
+        assert!(group[0].contains_key(&y) && !group[1].contains_key(&y));
+    }
+    let mut costs = Vec::new();
     for order in 0..(1 << groups.len()) {
         let rows: Vec<_> = groups
             .iter()
@@ -2878,7 +2939,7 @@ fn exhaustive_mask_cost(req: &QueryRequest, wallet: &[Credential]) -> (Answer, (
             .map(|(i, g)| g[(order >> i) & 1usize].clone())
             .collect();
         let result = plan.answer(&rows, None, req.max_result_size).unwrap();
-        assert_eq!(&result, answer.get_or_insert_with(|| result.clone()));
+        assert_eq!(result, answer, "{case}, mask {order:b}");
         let origins = plan.origins(&rows);
         let mut assignments = vec![HashMap::new()];
         for fact in &origins {
@@ -2894,22 +2955,64 @@ fn exhaustive_mask_cost(req: &QueryRequest, wallet: &[Credential]) -> (Answer, (
             }
             assignments = next;
         }
+        assert!(!assignments.is_empty(), "{case}, mask {order:b}");
         for assignment in assignments {
+            let mut suppliers: Vec<_> = assignment.values().copied().collect();
+            suppliers.sort_unstable();
+            suppliers.dedup();
+            // Each fixture uses one signing key per issuer. Distinct
+            // documents from the same issuer cannot form a cover.
+            let mut issuers = HashSet::new();
+            if !suppliers
+                .iter()
+                .all(|&i| issuers.insert(docs[i].issuer.to_bytes()))
+            {
+                continue;
+            }
             let holder = Holder {
                 choice: 0,
+                pricing: crate::Pricing::Search(None),
                 policy: Selection::SeparateMasks,
                 budget: &|_| usize::MAX,
                 orders: &query::MaskBudget::default(),
             };
-            if let Ok(candidate) =
+            let candidate =
                 prepare_candidate(req, &plan, &docs, &rows, result.clone(), assignment, holder)
-            {
-                let (views, bytes, _) = candidate.cost();
-                best = Some(best.map_or((views, bytes), |old| std::cmp::min(old, (views, bytes))));
-            }
+                    .unwrap_or_else(|error| {
+                        panic!("{case}, mask {order:b}, suppliers {suppliers:?}: {error:?}")
+                    });
+            let (views, bytes, _) = candidate.cost();
+            assert_eq!(views, suppliers.len());
+            costs.push(MaskCost {
+                mask: order,
+                suppliers,
+                bytes,
+            });
         }
     }
-    (answer.unwrap(), best.unwrap())
+    (answer, costs)
+}
+
+fn check_mask_optimum(
+    case: &str,
+    mut req: QueryRequest,
+    mut wallet: Vec<Credential>,
+    slack: usize,
+) -> Vec<MaskCost> {
+    let (answer, costs) = exhaustive_mask_cost(case, &req, &wallet);
+    let (views, bytes) = costs.iter().map(MaskCost::cost).min().unwrap();
+    for cap in [req.max_presentation_bytes, bytes + slack, bytes] {
+        req.max_presentation_bytes = cap;
+        for _ in 0..2 {
+            let p = prove_with_separate_masks(&req, &wallet).unwrap();
+            assert_eq!(p.result, answer, "{case}");
+            assert_eq!(p.view.len(), views, "{case}");
+            assert_eq!(p.encode().unwrap().len(), bytes, "{case}");
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+            wallet.reverse();
+        }
+    }
+    costs
 }
 
 #[test]
@@ -2934,7 +3037,7 @@ fn seeded_small_wallets_match_exhaustive_mask_and_provider_choices() {
             let duplicate = draw(body.len());
             body[duplicate].push_str(&fact);
         }
-        let mut wallet: Vec<_> = body
+        let wallet: Vec<_> = body
             .iter()
             .enumerate()
             .filter(|(_, b)| !b.is_empty())
@@ -2952,16 +3055,100 @@ fn seeded_small_wallets_match_exhaustive_mask_and_provider_choices() {
             &keys,
         );
         req.max_result_size = limit;
-        let (answer, (views, bytes)) = exhaustive_mask_cost(&req, &wallet);
-        req.max_presentation_bytes = bytes + draw(128);
-        for _ in 0..2 {
-            let p = prove_with_separate_masks(&req, &wallet).unwrap();
-            assert_eq!(p.result, answer, "case {case}");
-            assert_eq!(p.view.len(), views, "case {case}");
-            assert_eq!(p.encode().unwrap().len(), bytes, "case {case}");
-            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
-            req.max_presentation_bytes = bytes;
-            wallet.reverse();
+        check_mask_optimum(&format!("seed {case}"), req, wallet, draw(128));
+    }
+}
+
+#[test]
+fn exhaustive_masks_compare_a_cheaper_second_document_at_both_caps() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let p = "<urn:c0> <urn:p> <urn:c0> .\n";
+    let cheap = cover_document(&keys, 0, p);
+    let first = (0..64)
+        .map(|i| {
+            cover_document(
+                &keys,
+                0,
+                &format!("{p}<urn:c0> <urn:q> <urn:v> .\n<urn:x> <urn:unused> <urn:f{i}> ."),
+            )
+        })
+        .find(|doc| doc.document_hash() < cheap.document_hash())
+        .unwrap();
+    let mut req = cover_request(
+        "PREFIX : <urn:> SELECT DISTINCT ?s { { ?z :p ?s . ?z :q ?w } UNION { ?s :p ?y } } LIMIT 1",
+        &keys,
+    );
+    req.max_result_size = 1;
+    let loose = req.max_presentation_bytes;
+    let docs = [&first, &cheap];
+    let plan = req.plan().unwrap();
+    let rows = plan
+        .wallet_rows(facts(&docs), Selection::SeparateMasks)
+        .unwrap();
+    let choices = provider_choices(&req, &docs, &plan.origins(&rows), None);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].len(), 2);
+    assert!(std::ptr::eq(choices[0][0][0], &first));
+    let observed = docs.map(|doc| {
+        let proof = prove_with_separate_masks(&req, std::slice::from_ref(doc)).unwrap();
+        assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
+        proof.encode().unwrap().len()
+    });
+    let costs = check_mask_optimum("contested", req, vec![first, cheap], 32);
+    let minimum = |id| {
+        costs
+            .iter()
+            .filter(|c| c.suppliers == [id])
+            .map(|c| c.bytes)
+            .min()
+            .unwrap()
+    };
+    assert_eq!(observed, [minimum(0), minimum(1)]);
+    assert!(observed[1] < observed[0] && observed[0] <= loose);
+}
+
+#[test]
+fn exhaustive_masks_need_alternating_arms_for_one_view() {
+    let keys = [1, 2, 3].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut body = [const { String::new() }; 4];
+    for i in 0..4 {
+        let (chosen, other) = if i % 2 == 0 {
+            ("left", "right")
+        } else {
+            ("right", "left")
+        };
+        let pair = |pred| {
+            format!("<urn:c{i}> <urn:p> <urn:c{i}> .\n<urn:c{i}> <urn:{pred}> <urn:v{i}> .\n")
+        };
+        body[0].push_str(&pair(chosen));
+        body[1 + i % 2].push_str(&pair(other));
+        if i == 1 {
+            body[3].push_str(&pair(other));
+        }
+    }
+    let wallet = body
+        .iter()
+        .enumerate()
+        .map(|(i, b)| cover_document(&keys, i % 3, b))
+        .collect();
+    let mut req = cover_request(
+        "PREFIX : <urn:> SELECT DISTINCT ?s {
+            { ?s :p ?y . ?s :left ?m } UNION { ?z :p ?s . ?z :right ?w }
+        } LIMIT 4",
+        &keys,
+    );
+    req.max_result_size = 4;
+    let costs = check_mask_optimum("alternating", req, wallet, 32);
+    assert_eq!(
+        costs.iter().map(|c| c.mask).collect::<HashSet<_>>().len(),
+        16
+    );
+    assert!(costs.iter().any(|c| c.suppliers == [0]));
+    assert!(costs.iter().any(|c| c.suppliers.contains(&3)));
+    for c in costs {
+        if c.suppliers.len() == 1 {
+            assert_eq!(c.suppliers, [0]);
+            assert_eq!(c.mask, 0b1010);
         }
     }
 }

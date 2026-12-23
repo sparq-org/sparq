@@ -7,6 +7,7 @@ name: ci-fast
 #   * lint        — clippy -D warnings + path-filtered unsafe register/count checks
 #                   (fmt is informational: see below)
 #   * test        — nextest + doctests on the core crates, default features
+#   * test-zkrdf — full native zkRDF tests and published ASK exchange
 #   * test-reason — nextest + doctests on sparq-reason, default features
 #   * conformance — the W3C SPARQL conformance ratchet, the same command + floor as ci.yml
 #   * evaluator-docs — strict detached evaluator rustdoc and HTML links on relevant diffs
@@ -146,6 +147,20 @@ jobs:
         run: cargo test $CORE_CRATES --doc
       - name: Frozen SHA Merkle suite compatibility
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
+
+  # The complete native suite and historical exchange share a build
+  # and run independently of the core and LWS test time budget.
+  test-zkrdf:
+    name: test (zkRDF and published ASK exchange)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Rust (pinned by rust-toolchain.toml)
+        run: cargo --version
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the zkRDF unit, integration and documentation tests
         run: cargo test --locked -p sparq-zkrdf
       - name: Exchange zkRDF ASK proofs with the published verifier
@@ -325,7 +340,7 @@ jobs:
     # need failed or was cancelled (a skipped required check would otherwise read as
     # "pending" forever, or worse, as satisfied).
     name: ci-fast
-    needs: [lint, test, test-reason, conformance, evaluator-docs]
+    needs: [lint, test, test-zkrdf, test-reason, conformance, evaluator-docs]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -202,23 +202,50 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   an interior witness first. It prefers the wallet slice. If that
   slice is unavailable or exceeds the cap, the holder can try other
   distinct full slices. Each issuer choice can retry even if the
-  merged wallet has no conflict. A smaller cover must prove the
-  chosen answer even when its own preferred answer differs.
-  Each issuer choice and smaller cover checks its own LIMIT order.
-  When the slice differs, it can first admit all compatible wallet
-  rows that are also in its own graph, then try the remaining rows.
-  These local passes are independent of the extra orders. For the same answer
+  merged wallet has no conflict. A fitting fallback remains provisional.
+  A later order can still supply the original wallet answer even when
+  the subset prefers another slice. Other choices can compete for the
+  same fallback. A smaller cover must prove the chosen answer even
+  when its own preferred answer differs.
+  Each issuer choice and smaller cover retains its ordinary local
+  order, even without LIMIT. When the parent supplied compatible
+  rows, another pass first admits all those present locally across
+  ties, then tries the remaining rows in order. It restores projection
+  order before slicing.
+  For equal answers, distinct witness bags from both passes compete
+  on encoded cost even when the first fits. The holder checks these
+  alternatives while their bindings are live. Neither pass spends a
+  speculative order. Only previously evaluated extra orders can
+  be queued. The queue counts each retained input in full against
+  the working row limit, including rows past LIMIT. When the input
+  would exceed that limit the holder checks it immediately.
+  For the same answer
   the holder can try a further order ranked by estimated disclosure
   cost within each conflicting tie, including without LIMIT.
-  The complete encoded frames decide which candidates fit.
+  A cheap row can miss a statement shared by several groups. For
+  small products of conflicting choices the holder also tries mixed
+  orders, preserving each occurrence. Complete frames decide which
+  candidates fit. An evaluated order can supply a different filled
+  slice for a later retry without another pass. Compatible ties alone
+  require no speculative pricing.
   Across the proof, extra mask orders share `MAX_SELECTIONS` trials
-  and the working row limit. The holder caches evaluated rows and masks
-  for repeated inputs within that proof. After the initial wallet,
+  and the working row limit. The proof cache counts input facts,
+  evaluated rows and per-row mask entries against the working row
+  limit. Reuse requires identical ordered facts. A live iterator can
+  share its evaluation even when the cache is full. After release,
+  repeating an uncached input costs another evaluation.
+  After the initial wallet,
   issuer choices, reduced bags and alternative orders each have their
   own proof-wide allowance of `MAX_SELECTIONS` new evaluations.
   Each issuer choice separately reserves up to `MAX_SELECTIONS` cover
   evaluations for full bags and the same allowance for reduced bags.
-  Repeated slices share these reservations. Equal projected slices can still
+  Repeated slices share these reservations. The holder reserves up to
+  twice the view limit in additional evaluations to try removing
+  each contributor before proving. On each smaller set, both orders
+  share an evaluation and must reproduce the chosen answer.
+  Verifiers should keep binary conflicts to six ties or fewer.
+  The issuer combinations, covers, extra orders and witness assignments
+  must also fit their limits. Equal projected slices can still
   conceal a cheaper set of witnesses missed by the price order.
   A search can miss fitting witnesses or show an avoidable issuer.
   Different orders can contribute distinct bags even when their first

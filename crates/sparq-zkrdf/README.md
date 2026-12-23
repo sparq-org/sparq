@@ -56,12 +56,10 @@ modifiers or unique graph triples. It also bounds pairwise witness checks.
 
 ASK v3 and matches group providers by used facts, including possible
 inputs to rejected rows on strict retries. Try up to `MAX_SELECTIONS`
-issuer choices. Original ASK rejects excess choices up front. For one
-issuer ASK v3 prioritizes complete witnesses. Prefer the wallet answer,
-then issuer and document hash order. Try larger covers as needed. Check
-up to two extra choices per cover, before and after repricing shared costs.
-Rank by views, bytes, then facts. Exclude priced choices from the draw
-and its weight. Search can miss solutions and bias ties.
+issuer choices. Original ASK rejects excess choices. Single-issuer ASK v3
+prioritizes complete witnesses. Prefer the wallet answer, then issuer and
+document hash order. Rank by views, bytes, then facts. Exclude priced
+choices from the draw and its weight. Bounded search can bias ties.
 Use up to four views from distinct issuers, two hundred and fifty-six
 statements per view and one hundred thousand working rows.
 
@@ -73,8 +71,10 @@ Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
 Bind projections and keys. Each row needs a signed triple. `prove` refuses
 missing OPTIONAL witnesses and unprovable comparisons. `prove_available_matches`
 can skip them. `prove_with_separate_masks` skips visibility conflicts and
-separates hidden bindings. Subsets keep both local and wallet orders.
-Order and evaluation limits can leave a smaller presentation undiscovered.
+separates hidden bindings. The wallet answer takes priority over a fallback.
+Local and parent orders compete on frame cost for that answer. Each issuer
+choice reserves covers per bag phase. Extra orders and queued rows have
+[limits](../../skills/zkrdf/SKILL.md) that can cause refusal or extra views.
 Matches add `xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and
 `xsd:dateTimeStamp`. Typed query constants include end-of-day midnight.
 Signed terms must round-trip. Query blanks and expanded paths are existential.

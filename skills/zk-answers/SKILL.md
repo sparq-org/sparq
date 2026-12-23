@@ -259,17 +259,27 @@ The holder prefers the wallet LIMIT slice. It can reverse conflicting
 ties together or independently, then put an interior witness first.
 If a slice is unavailable or too costly, it can try other full slices.
 Each issuer choice can retry even when the combined wallet has no conflict.
-Issuer choices and smaller sets keep their local order. For a different
-LIMIT slice they can also prioritize all compatible wallet rows that
-their graphs supply. Smaller sets must prove the chosen answer.
-For the same answer the holder can also rank conflicting witnesses
-by estimated cost and compare the resulting complete frames.
+A fitting fallback remains provisional while a pending order can
+supply the preferred wallet answer. Other choices can also compete
+for that same fallback. Each subset tries its local order and can
+prioritize compatible parent rows. When both give the same answer,
+their witness bags compete on complete frame cost.
+The holder checks ordinary alternatives while their rows are live.
+Only extra orders can keep rows queued, up to the working row limit.
+For the same answer the holder can rank conflicting witnesses by
+estimated cost. It also compares complete frames for small combinations
+of conflicting choices to account for shared statements. It can reuse
+a different filled slice found during this search for a later retry.
 Extra orders share the selection and working row limits across the proof.
-The holder caches rows and masks within a proof. Each issuer choice
-reserves its own smaller-set evaluations for full and reduced bags.
-Repeated slices share those reservations. Other mask orders share a
-proof-wide evaluation limit.
-The search can miss a fitting frame or show an avoidable issuer.
+The [native cache rules](../zkrdf/SKILL.md) apply within a proof.
+Each issuer choice reserves smaller-set evaluations separately for
+full and reduced bags. Repeated slices share those reservations.
+Only cache misses without a live evaluation spend them. Other mask
+orders share a proof-wide evaluation limit. Before proving, the holder reserves
+evaluations to try dropping each contributing credential and checks
+both orders on the remainder. Only the chosen answer can qualify.
+Keep binary conflicts to six ties or fewer. The search can miss a
+fitting frame or show an avoidable issuer when limits apply.
 The verifier slices the
 view in the same lexical projection order. Tied witnesses can differ.
 At a LIMIT boundary the holder may try other occurrences of the same

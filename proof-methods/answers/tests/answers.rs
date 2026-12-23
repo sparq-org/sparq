@@ -2231,7 +2231,7 @@ fn zk_detached_public_constants_do_not_require_a_second_range_proof() {
 }
 
 enum FrameControl<'a> {
-    Interior,
+    Interior(&'a [(&'a str, usize)]),
     SeparateMasks {
         conflicting_slice: &'a str,
     },
@@ -2296,7 +2296,7 @@ fn check_matches_at_control_size(
             ..Wallet::default()
         };
         let holder = match fixture {
-            FrameControl::Interior => masks,
+            FrameControl::Interior(_) => masks,
             FrameControl::SeparateMasks { conflicting_slice } => {
                 // Filling the larger slice needs both uses of :p. Ordinary
                 // disclosure permits them to share a visible position.
@@ -2338,7 +2338,9 @@ fn check_matches_at_control_size(
             .try_into()
             .unwrap();
         let reference = prove(holder, &req, &wallet, &options()).unwrap();
-        if let FrameControl::Distinct { predicate_counts } = fixture {
+        if let FrameControl::Distinct { predicate_counts }
+        | FrameControl::Interior(predicate_counts) = fixture
+        {
             check_disclosed_predicates(&reference, predicate_counts);
         }
         let cap = reference.encode().len();
@@ -2364,7 +2366,9 @@ fn check_matches_at_control_size(
             let p = prove(holder, &req, &wallet, &options()).unwrap();
             let wire = p.encode();
             assert_eq!(p.result, expected);
-            if let FrameControl::Distinct { predicate_counts } = fixture {
+            if let FrameControl::Distinct { predicate_counts }
+            | FrameControl::Interior(predicate_counts) = fixture
+            {
                 check_disclosed_predicates(&p, predicate_counts);
             }
             assert_eq!(wire.len(), cap);
@@ -2436,7 +2440,7 @@ fn interior_mask_witness_fits_the_same_detached_frame() {
             query(&format!("{left} UNION {middle} UNION {right}")),
             query(&format!("{right} UNION {middle} UNION {left}")),
         ],
-        FrameControl::Interior,
+        FrameControl::Interior(&[]),
     );
 }
 
@@ -2621,36 +2625,41 @@ fn detached_wallet_fallback_uses_the_preferred_slice_of_one_issuer() {
         assert!(below > cap);
         for allowance in [below, cap] {
             req.max_presentation_bytes = allowance.try_into().unwrap();
-            let p = prove(holder, &req, &wallet, &options()).unwrap();
-            let wire = p.encode();
-            assert_eq!(p.result, control.result);
-            assert_eq!(wire.len(), cap);
-            check_disclosed_predicates(
-                &p,
-                &[
-                    ("<urn:p>", 1),
-                    ("<urn:q>", 1),
-                    ("<urn:r>", 0),
-                    ("<urn:x>", 0),
-                ],
-            );
-            let mut wrong = p.clone();
-            wrong.result = full.result.clone();
-            let store = Store::default();
-            let verifier = verifier(&store);
-            assert_eq!(
-                verify(method, &req, &wrong.encode(), &verifier),
-                Err(Rejection::ResultMismatch)
-            );
-            assert_eq!(verify(method, &req, &wire, &verifier), Ok(p));
-            assert_eq!(
-                verify(method, &req, &wire, &verifier),
-                Err(Rejection::Replay)
-            );
-            wallet.zkrdf.reverse();
+            for _ in 0..2 {
+                let p = prove(holder, &req, &wallet, &options()).unwrap();
+                let wire = p.encode();
+                assert_eq!(p.result, control.result);
+                assert_eq!(wire.len(), cap);
+                check_disclosed_predicates(
+                    &p,
+                    &[
+                        ("<urn:p>", 1),
+                        ("<urn:q>", 1),
+                        ("<urn:r>", 0),
+                        ("<urn:x>", 0),
+                    ],
+                );
+                let mut wrong = p.clone();
+                wrong.result = full.result.clone();
+                let store = Store::default();
+                let verifier = verifier(&store);
+                assert_eq!(
+                    verify(method, &req, &wrong.encode(), &verifier),
+                    Err(Rejection::ResultMismatch)
+                );
+                assert_eq!(verify(method, &req, &wire, &verifier), Ok(p));
+                assert_eq!(
+                    verify(method, &req, &wire, &verifier),
+                    Err(Rejection::Replay)
+                );
+                wallet.zkrdf.reverse();
+            }
         }
         req.max_presentation_bytes -= 1;
-        assert!(prove(holder, &req, &wallet, &options()).is_err());
+        for _ in 0..2 {
+            assert!(prove(holder, &req, &wallet, &options()).is_err());
+            wallet.zkrdf.reverse();
+        }
     }
 }
 
@@ -3322,6 +3331,125 @@ fn equal_slice_interior_mask_fits_the_same_detached_frame() {
             query(&format!("{left} UNION {middle} UNION {right}")),
             query(&format!("{right} UNION {middle} UNION {left}")),
         ],
-        FrameControl::Interior,
+        FrameControl::Interior(&[]),
     );
+}
+
+#[test]
+fn detached_masks_can_share_a_statement_across_two_ties() {
+    let claims = "<urn:a> <urn:p> <urn:a> .\n<urn:b> <urn:p> <urn:b> .\n<urn:k> <urn:shared> <urn:v> .\n<urn:k> <urn:ownA> <urn:v> .\n<urn:k> <urn:ownB> <urn:v> .";
+    let arms = "{ VALUES ?s { :a } ?s :p ?y . ?k :shared ?v }
+        UNION { VALUES ?s { :a } ?z :p ?s . ?k :ownA ?v }
+        UNION { VALUES ?s { :b } ?z :p ?s . ?k :ownB ?v }
+        UNION { VALUES ?s { :b } ?s :p ?y . ?k :shared ?v }";
+    check_matches_at_control_size(
+        claims,
+        "PREFIX : <urn:> SELECT DISTINCT ?s { ?s :p ?y . ?k :shared ?v }",
+        &[
+            format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} }} LIMIT 2"),
+            format!("PREFIX : <urn:> SELECT ?s {{ {arms} }} GROUP BY ?s"),
+        ],
+        FrameControl::Interior(&[
+            ("<urn:p>", 2),
+            ("<urn:shared>", 1),
+            ("<urn:ownA>", 0),
+            ("<urn:ownB>", 0),
+        ]),
+    );
+}
+
+#[test]
+fn detached_wallet_answer_has_priority_while_its_envelope_fits() {
+    let secret = sparq_zkrdf::bbs::SecretKey::from_bytes(&[1; 32]).unwrap();
+    // Make the wallet's answer more expensive than the first local
+    // fallback. Both answers are legal for an unordered LIMIT.
+    let extra = format!("<urn:{}>", "cost".repeat(96));
+    let a = format!(
+        "{DOCUMENT}<urn:a> <urn:p> <urn:a> .
+        <urn:k> <urn:q> <urn:o> .
+        <urn:d> <urn:r> <urn:o> .
+        <urn:k> <urn:extra> {extra} ."
+    );
+    let b = format!("{DOCUMENT}<urn:k> <urn:walletMarker> <urn:m> .");
+    let query = format!(
+        "PREFIX : <urn:> SELECT DISTINCT ?s {{
+        {{ VALUES ?s {{ :a }} ?x :p ?s . ?k :q :o . ?u :walletMarker ?v }}
+        UNION {{ VALUES ?s {{ :a }} ?s :p ?y . ?k :q :o }}
+        UNION {{ VALUES ?s {{ :a }} ?x :p ?s . ?k :q :o }}
+        UNION {{ VALUES ?s {{ :c }} ?x :p :a . :k :extra {extra} }}
+        UNION {{ VALUES ?s {{ :b }} :k :q ?y }}
+        UNION {{ VALUES ?s {{ :d }} ?z :r :o }}
+    }} LIMIT 2"
+    );
+    let graph = sparq_core::Graph::load_str(&format!("{a}\n{b}"), "nt").unwrap();
+    let plain = sparq_engine::query(&graph, &query).unwrap();
+    let preferred = Answer::Select {
+        variables: vec!["s".into()],
+        rows: plain
+            .rows
+            .into_iter()
+            .map(|row| vec![row[0].as_ref().map(ToString::to_string)])
+            .collect(),
+    };
+    let masks = ZkRdfMatches.separate_masks();
+    let typed_masks = ZkRdfTypedMatches.separate_masks();
+    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _, _); 2] = [
+        (
+            &ZkRdfMatches,
+            &masks,
+            sparq_zkrdf::Profile::Matches,
+            Key::BbsMatches(secret.public_key()),
+        ),
+        (
+            &ZkRdfTypedMatches,
+            &typed_masks,
+            sparq_zkrdf::Profile::TypedMatches,
+            Key::BbsTypedMatches(secret.public_key()),
+        ),
+    ];
+    let answer = |last: &str| Answer::Select {
+        variables: vec!["s".into()],
+        rows: vec![vec![Some("<urn:a>".into())], vec![Some(last.into())]],
+    };
+    assert_eq!(preferred, answer("<urn:c>"));
+    let fallback = answer("<urn:d>");
+    for (method, holder, profile, key) in methods {
+        let keys = [IssuerKey {
+            issuer: ISSUER.into(),
+            verification_method: "urn:bank:matches".into(),
+            key,
+        }];
+        let mut wallet = Wallet {
+            zkrdf: vec![
+                profile.issue(&secret, &a).unwrap(),
+                profile.issue(&secret, &b).unwrap(),
+            ],
+            ..Wallet::default()
+        };
+        let mut req = request(&query, &keys, &[method]);
+        req.max_result_size = 2;
+        let full = prove(holder, &req, &wallet, &options()).unwrap();
+        assert_eq!(full.result, preferred);
+        let cap = full.encode().len();
+        for _ in 0..2 {
+            for (limit, expected) in [(cap, &preferred), (cap - 1, &fallback)] {
+                req.max_presentation_bytes = limit.try_into().unwrap();
+                let mut p = prove(holder, &req, &wallet, &options()).unwrap();
+                assert_eq!(&p.result, expected);
+                let wire = p.encode();
+                assert_eq!(wire.len() == cap, limit == cap);
+                assert_eq!(
+                    verify(method, &req, &wire, &verifier(&Store::default())),
+                    Ok(p.clone())
+                );
+                p.result = if limit == cap {
+                    fallback.clone()
+                } else {
+                    preferred.clone()
+                };
+                assert!(verify(method, &req, &p.encode(), &verifier(&Store::default())).is_err());
+            }
+            wallet.zkrdf.reverse();
+        }
+    }
 }
