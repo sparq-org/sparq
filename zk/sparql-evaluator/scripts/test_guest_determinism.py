@@ -2,9 +2,9 @@ import copy
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
-import time
 from pathlib import Path
 import re
 import tempfile
@@ -53,59 +53,120 @@ class GuestDeterminismTests(unittest.TestCase):
             'python3 zk/sparql-evaluator/scripts/guest_determinism.py --output "$RUNNER_TEMP/sparq-guest-determinism"',
         ])
 
-    def test_driver_connects_at_once_and_relays_a_late_executor(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            tools = directory / "bin"
-            tools.mkdir()
-            fake_gdb = tools / "gdb"
-            fake_gdb.write_text(
-                "#!" + sys.executable + "\nimport subprocess, sys\n"
+    def driver_fixture(self, directory, gdb_body, runtime_body):
+        """A driver whose `gdb` and executor are small Python stand-ins."""
+        tools = directory / "bin"
+        tools.mkdir()
+        (tools / "python3").symlink_to(sys.executable)
+        if gdb_body is not None:
+            (tools / "gdb").write_text("#!" + sys.executable + "\n" + gdb_body)
+            (tools / "gdb").chmod(0o755)
+        runtime = directory / "r0vm"
+        runtime.write_text("#!" + sys.executable + "\n" + runtime_body)
+        runtime.chmod(0o755)
+        driver = gate.wrapper(directory, runtime, 0, directory / "counters.jsonl")
+        return driver, dict(os.environ, PATH=str(tools))
+
+    RUN_ARGS = ("import subprocess, sys\n"
                 "args = sys.argv[sys.argv.index('--args') + 1:]\n"
                 "raise SystemExit(subprocess.call(args))\n")
-            runtime = directory / "r0vm"
-            runtime.write_text(
-                "#!" + sys.executable + "\nimport socket, sys, time\n"
-                "time.sleep(2)\n"
-                "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
-                "data = b''\n"
-                "while not data.endswith(b'\\n'):\n"
-                "    data += peer.recv(1)\n"
-                "peer.sendall(data.upper())\n"
-                "peer.close()\n")
-            for tool in (fake_gdb, runtime):
-                tool.chmod(0o755)
-            driver = gate.wrapper(directory, runtime, 0, directory / "counters.jsonl")
-            sdk = socket.socket()
-            sdk.bind(("127.0.0.1", 0))
-            sdk.listen(1)
-            sdk.settimeout(10)
-            env = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}")
-            started = time.monotonic()
-            process = subprocess.Popen([str(driver), "--port", str(sdk.getsockname()[1])],
-                                       env=env)
-            try:
-                connection, _ = sdk.accept()
-                self.assertLess(time.monotonic() - started, 1.5)
-                connection.settimeout(10)
-                connection.sendall(b"ping\n")
-                reply = b""
-                while chunk := connection.recv(64):
-                    reply += chunk
-                self.assertEqual(reply, b"PING\n")
-                self.assertEqual(process.wait(timeout=10), 0)
-            finally:
-                process.kill()
-                process.wait()
-                sdk.close()
 
-    def test_driver_refuses_unexpected_executor_arguments(self):
+    def run_driver(self, driver, env, talk=None):
+        sdk = socket.socket()
+        sdk.bind(("127.0.0.1", 0))
+        sdk.listen(1)
+        sdk.settimeout(10)
+        process = subprocess.Popen([str(driver), "--port", str(sdk.getsockname()[1])],
+                                   env=env, stderr=subprocess.PIPE, text=True)
+        try:
+            connection, _ = sdk.accept()
+            with connection:
+                connection.settimeout(10)
+                if talk is not None:
+                    talk(connection)
+                code = process.wait(timeout=20)
+            return code, process.stderr.read()
+        finally:
+            process.kill()
+            process.wait()
+            process.stderr.close()
+            sdk.close()
+
+    def test_driver_connects_before_the_executor_and_relays_large_messages(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            driver = gate.wrapper(directory, directory / "r0vm", 0, directory / "counters.jsonl")
-            result = subprocess.run([str(driver), "--listen"], capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("unexpected executor arguments", result.stderr)
+            ready = directory / "sdk-connected"
+            driver, env = self.driver_fixture(directory, self.RUN_ARGS, (
+                "import os, socket, struct, sys, time\n"
+                f"while not os.path.exists({str(ready)!r}):\n"
+                "    time.sleep(0.05)\n"
+                "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
+                "def exact(n):\n"
+                "    data = b''\n"
+                "    while len(data) < n:\n"
+                "        chunk = peer.recv(n - len(data))\n"
+                "        if not chunk:\n"
+                "            raise SystemExit(4)\n"
+                "        data += chunk\n"
+                "    return data\n"
+                "body = exact(struct.unpack('<I', exact(4))[0])\n"
+                "peer.sendall(struct.pack('<I', len(body)) + body[::-1])\n"
+                "peer.close()\n"))
+            payload = os.urandom(1 << 20)
+
+            def talk(connection):
+                # The executor waits for this file, so the old driver (which
+                # connected only through the executor) could never reach here.
+                ready.touch()
+                connection.sendall(struct.pack("<I", len(payload)) + payload)
+                reply = b""
+                while chunk := connection.recv(65536):
+                    reply += chunk
+                self.assertEqual(reply, struct.pack("<I", len(payload)) + payload[::-1])
+
+            code, _ = self.run_driver(driver, env, talk)
+            self.assertEqual(code, 0)
+
+    def test_driver_fails_when_gdb_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver, env = self.driver_fixture(Path(tmp), None, "raise SystemExit(0)\n")
+            code, stderr = self.run_driver(driver, env)
+            self.assertNotEqual(code, 0)
+            self.assertIn("FileNotFoundError", stderr)
+
+    def test_driver_returns_the_debugger_exit_code_without_an_executor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver, env = self.driver_fixture(Path(tmp), "raise SystemExit(3)\n",
+                                              "raise SystemExit(0)\n")
+            code, _ = self.run_driver(driver, env)
+            self.assertEqual(code, 3)
+
+    def test_driver_reports_an_executor_that_dies_before_replying(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver, env = self.driver_fixture(Path(tmp), self.RUN_ARGS, (
+                "import socket, sys\n"
+                "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
+                "peer.recv(1)\n"
+                "raise SystemExit(5)\n"))
+
+            def talk(connection):
+                connection.sendall(b"x")
+                self.assertEqual(connection.recv(1), b"")
+
+            code, _ = self.run_driver(driver, env, talk)
+            self.assertEqual(code, 5)
+
+    def test_driver_passes_version_through_and_refuses_other_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver, env = self.driver_fixture(Path(tmp), None,
+                                              "print('risc0-r0vm 3.0.6')\n")
+            version = subprocess.run([str(driver), "--version"], env=env,
+                                     capture_output=True, text=True, timeout=20)
+            self.assertEqual((version.returncode, version.stdout), (0, "risc0-r0vm 3.0.6\n"))
+            refused = subprocess.run([str(driver), "--listen"], env=env,
+                                     capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("unexpected executor arguments", refused.stderr)
 
     def test_canon_host_and_guest_share_the_bounded_profile(self):
         guest = (gate.ROOT / "zk/sparql-evaluator/methods/guest-canon/src/main.rs").read_text()

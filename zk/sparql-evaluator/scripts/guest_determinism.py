@@ -250,8 +250,11 @@ def finish():
 # The SDK spawns the executor and waits only ten seconds for it to connect back.
 # Under gdb, startup (symbol loading, breakpoint setup) can exceed that on a busy
 # runner. The driver connects to the SDK at once, then relays the connection to
-# the observed executor whenever it is ready. Bytes pass through unchanged.
-DRIVER = r'''import os, socket, subprocess, sys, threading
+# the observed executor when it is ready, within its own startup deadline. Bytes
+# pass through unchanged; any relay failure makes the driver exit non-zero.
+DRIVER = r'''import os, socket, subprocess, sys, threading, time
+
+STARTUP_SECONDS = 300
 
 if sys.argv[1:] == ['--version']:
     raise SystemExit(subprocess.call([RUNTIME, '--version']))
@@ -263,38 +266,77 @@ listener.bind(('127.0.0.1', 0))
 listener.listen(1)
 listener.settimeout(0.5)
 stopped = threading.Event()
+errors = []
+debugger = None
 
-def pump(source, sink):
+
+def stop_debugger(message):
+    errors.append(message)
+    if debugger is not None and debugger.poll() is None:
+        debugger.kill()
+
+
+def pump(source, sink, report):
     try:
         while data := source.recv(65536):
             sink.sendall(data)
-    except OSError:
-        pass
+    except OSError as error:
+        if report:
+            errors.append(f"relay from the executor failed: {error}")
     finally:
         try:
             sink.shutdown(socket.SHUT_WR)
         except OSError:
             pass
 
-def relay():
-    while not stopped.is_set():
-        try:
-            downstream, _ = listener.accept()
-        except socket.timeout:
-            continue
-        threading.Thread(target=pump, args=(upstream, downstream), daemon=True).start()
-        pump(downstream, upstream)
-        return
 
-relaying = threading.Thread(target=relay)
-relaying.start()
-with open(LOG, 'a') as log:
-    result = subprocess.call(['gdb', '--nx', '--quiet', '--batch', '-x', COMMANDS, '--args',
-                              RUNTIME, '--port', str(listener.getsockname()[1])],
-                             stdout=log, stderr=log, env=dict(os.environ, DEBUGINFOD_URLS=''))
-stopped.set()
-relaying.join()
-upstream.close()
+def relay():
+    deadline = time.monotonic() + STARTUP_SECONDS
+    try:
+        while True:
+            if stopped.is_set():
+                return
+            try:
+                downstream, _ = listener.accept()
+                break
+            except socket.timeout:
+                if time.monotonic() > deadline:
+                    stop_debugger(f"executor did not connect within {STARTUP_SECONDS} s")
+                    return
+    except OSError as error:
+        stop_debugger(f"relay accept failed: {error}")
+        return
+    finally:
+        listener.close()
+    # The SDK-to-executor direction may fail harmlessly once the executor has exited.
+    threading.Thread(target=pump, args=(upstream, downstream, False), daemon=True).start()
+    pump(downstream, upstream, True)
+
+
+relaying = threading.Thread(target=relay, daemon=True)
+result = 1
+try:
+    with open(LOG, 'a') as log:
+        debugger = subprocess.Popen(
+            ['gdb', '--nx', '--quiet', '--batch', '-x', COMMANDS, '--args',
+             RUNTIME, '--port', str(listener.getsockname()[1])],
+            stdout=log, stderr=log, env=dict(os.environ, DEBUGINFOD_URLS=''))
+        relaying.start()
+        result = debugger.wait()
+finally:
+    stopped.set()
+    if debugger is not None and debugger.poll() is None:
+        debugger.kill()
+        debugger.wait()
+    if relaying.ident is not None:
+        relaying.join(30)
+        if relaying.is_alive():
+            errors.append("relay did not finish after the debugger exited")
+    upstream.close()
+if errors:
+    print(errors[0], file=sys.stderr)
+    if result == 0:
+        result = 1
 raise SystemExit(result)
 '''
 
