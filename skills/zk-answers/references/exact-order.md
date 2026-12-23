@@ -73,15 +73,37 @@ supply an unbound value that enables a COALESCE fallback. An empty
 `COALESCE()` produces an expression error if evaluated. It can leave a
 BIND unbound, fail a FILTER or allow another fallback to run.
 
-**Admission guarantee for an observable private page.** With all other
-request, resource and tie-order checks satisfied, the planner admits
-a VALUES table or a single signed predicate scan under FILTER, BIND
-and projection exactly when its bounded search finds two live rows
-in the same example that pass every filter and differ on an effective
-order key. Both the request and the schema used to decode the setup
-must pass within the shared row limit. The candidate lists and lookup
-attempts below define the search. A pair outside those lists or beyond
-the row limit gives no admission guarantee.
+**Examples of admitted private pages.** Use `NUMERIC4`, one credential,
+a result bound of 64, `PREFIX : <urn:payments:>` and the default checks.
+Both `LIMIT 1` and `OFFSET 1` work after each query below. For the scan,
+the two required triples can supply distinct ranks even with the extra
+values in the list. For VALUES, the last two rows can meet both required
+lookups. The [admission cases](../../../crates/sparq-zk-exact/src/tests/bags/windows/canonical.rs)
+include both cuts, the corresponding refusals for tied or filtered rows,
+and examples on either side of the shared row limit.
+
+```sparql
+SELECT ?s {
+  ?s :p ?x
+  BIND(EXISTS { <urn:a> :p 6 } AS ?b)
+  FILTER(?b && EXISTS { <urn:b> :p 0 } && ?x IN (0,3,4,5,6))
+} ORDER BY ?x
+```
+
+```sparql
+SELECT ?x {
+  VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 }
+  BIND(EXISTS { <urn:a> :q ?x } AS ?b)
+  BIND(EXISTS { <urn:a> :amount ?x } AS ?c)
+  FILTER(?b && ?c && ?x >= 11 && (EXISTS { <urn:a> :category ?x } || ?x > 0))
+} ORDER BY ?x
+```
+
+For other queries a legal pair can go untried even when both rows are
+on the lists and the planner has rows left to spend. The planner needs
+different final keys on two rows of the same example that satisfy the
+original filters. Complete tie order, request checks and resource bounds
+still apply. Use `Request::explain()` to check a particular query.
 
 Only VALUES and scans on the signed predicate pages can supply this
 evidence. A scan of a predicate outside that table refuses an observable
@@ -109,12 +131,11 @@ on either side and IN with a single Boolean literal. Conflicting
 requirements give neither outcome priority. A binding used by both
 arms stays live.
 
-The planner skips known exclusions before counting examples. It tries
-live quantities and the two closest fixed-point values on either side
-of each bound before fallback quantities. The live group and the
-fallback group each have four places, counting their neighbors.
-Fallbacks include constants from a skipped IF arm and endpoints
-of excluded patterns. For example, the neighbors of `99` can use
+The planner skips known exclusions before counting examples. Live
+quantities, skipped IF arms and excluded lookup endpoints each get
+four places, in that order. Within each group try written values first,
+then the two closest fixed-point values on either side of each bound
+as space permits. For example, the neighbors of `99` can use
 every remaining live place without satisfying `ROUND(?x)>99`.
 A skipped arm mentioning `3`, `100` and `101` can still supply a pair. The shared row limit applies
 to all attempts. Quantity-only pages use the quantity budget. Name objects
@@ -125,13 +146,19 @@ IRI key elsewhere remains limited to 30 bytes.
 Repeated RDF terms count once. An integer and a decimal can supply
 separate examples even when their numeric ranks tie. The predicate and
 schema can rule out any of these examples. Two schema-valid rows must
-yield different final keys in the same example. For a correlated lookup
-such as `FILTER EXISTS { ?s :p 5 }` on the p page, try the written
-object on two subjects early. When neither key is known, retry each
-row with the next legal candidate. Charge both rows and recompute
-both keys on each new source page because EXISTS can observe either member.
-When one retry ties and another needs an unavailable lookup, keep the
-new candidate alongside the known row for the next comparison.
+yield different final keys in the same example.
+
+For a scan, first try the first two distinct required ground triples
+on its own page together. A correlated lookup such as
+`FILTER EXISTS { ?s :p 5 }` can also put the same written object
+on the first two subjects early. Then visit the live objects of each
+live subject in turn. Try rows that need fallback terms afterwards.
+Keep at most two earlier rows for comparison with the next candidate.
+If no comparison has a surviving row, keep the two most recent rows.
+If only the new row survives, keep it. Prefer an earlier surviving row
+on a tie. Keep the new row too if it qualified in one comparison and
+another comparison was inconclusive. Charge both rows and recompute
+both keys for every pair because EXISTS can observe either member.
 
 A FILTER can fix an operand. For example,
 `FILTER(sameTerm(?x,5)) ORDER BY ?x LIMIT 1` cannot use `?x` to
@@ -191,7 +218,9 @@ predicates. Two credentials can therefore supply nine different facts
 for the same IRI in the merged default graph. For one pattern, also
 try each candidate alone. For several, also try the first two separately.
 When exactly one of several patterns is required, its individual trial
-already ran as the required set and counts only once.
+already ran as the required set and counts only once. If required
+lookups need different auxiliary pages, a single pattern would leave
+at least one required page empty. Skip those individual trials.
 
 `Plan::explain()` uses the schema and public bounds. For an actual
 request, `Request::explain()` checks the credential policy too.
@@ -210,6 +239,8 @@ including those from failed keys, is independent of policy and all
 proposed triples fit alongside the required facts. For example,
 `EXISTS { ?d a ?type }` with fresh variables already holds under the
 schema. A policy can add a specific type such as a status entry.
+An integer cannot be a triple subject, so a `vc:validFrom` lookup
+with an integer subject always fails, even under an explicit start policy.
 An unexecuted lookup in a skipped branch consumes no document facts.
 When a lookup or the remaining capacity can change, repeat the search
 under the schema alone. The two searches

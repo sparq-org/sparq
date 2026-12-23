@@ -192,12 +192,6 @@ impl Database {
         let Some(&predicate) = self.required_predicates.get(p) else {
             return Ok(None);
         };
-        // Only live lookups get here. A predicate absent from the schema
-        // can change even an inconclusive match. For a shared predicate
-        // (notably rdf:type), only an additional fixed object can matter.
-        if !BASE.iter().any(|&(p, _)| p == predicate) {
-            self.policy_read.set(true);
-        }
         let subject = self.atom(s, row);
         let object = self.atom(o, row);
         let free_subject = subject.bound()? == Bit::FALSE;
@@ -206,6 +200,13 @@ impl Database {
             || (predicate == ISSUER && !free_object && object.is(IRI)? == Bit::FALSE)
         {
             return Ok(Some(Bit::FALSE));
+        }
+        // A literal subject cannot match under either policy. Beyond
+        // these term checks even an unknown guard may need a schema
+        // replay. A shared predicate such as rdf:type matters only for
+        // an additional fixed object.
+        if !BASE.iter().any(|&(p, _)| p == predicate) {
+            self.policy_read.set(true);
         }
         if let Op::Filter(Test::Bound(v), _) = &n.op {
             if !atoms.iter().any(|a| a.variable() == Some(*v)) {
@@ -412,6 +413,48 @@ mod tests {
             db.required_match(scan, atoms, &row),
             Err(AssignmentMissing)
         ));
+    }
+
+    #[test]
+    fn impossible_subjects_and_unknown_guards_have_different_policy_costs() {
+        let program = Program::compile(
+            &format!("ASK {{ ?d <{}> ?v }}", VALID_FROM.0),
+            1,
+            1,
+            SCHEMA,
+            &mut Default::default(),
+        )
+        .unwrap();
+        let Op::Project(scan) = &program.root.op else {
+            panic!("expected projection");
+        };
+        let (_, atoms) = lookup(scan).unwrap();
+        let [Atom::Var(s), Atom::Param(p), _] = atoms else {
+            panic!("expected start time lookup");
+        };
+        let mut db = Database::default();
+        db.required_predicates.insert(*p, VALID_FROM.0);
+        let mut literal = Row::unit();
+        literal
+            .cells
+            .insert(*s, cell(&Literal::from(1).into()).unwrap());
+        assert_eq!(
+            db.required_match(scan, atoms, &literal).unwrap(),
+            Some(Bit::FALSE)
+        );
+        assert!(!db.policy_read.get());
+
+        // A computed outer binding can remain unknown to the example
+        // evaluator. An empty schema page would skip the guard entirely.
+        let guard = scan.schema.iter().max().unwrap() + 1;
+        let mut guarded = scan.clone();
+        guarded.op = Op::Filter(Test::Bound(guard), scan.clone());
+        db.unknown = Some([guard].into_iter().collect());
+        assert!(matches!(
+            db.required_match(&guarded, atoms, &Row::unit()),
+            Err(AssignmentMissing)
+        ));
+        assert!(db.policy_read.get());
     }
 
     #[test]

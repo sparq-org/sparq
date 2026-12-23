@@ -33,6 +33,7 @@ struct Inputs<'a> {
     params: BTreeSet<usize>,
     lookup_params: BTreeSet<usize>,
     deferred: BTreeSet<usize>,
+    excluded: BTreeSet<usize>,
     deferred_vars: Scope,
     pages: BTreeSet<usize>,
     scans: Vec<Proposal>,
@@ -93,7 +94,7 @@ impl Inputs<'_> {
                         if required == Some(false) {
                             // The pattern must be absent. Its endpoints can
                             // still occur in other triples on this page.
-                            self.deferred.extend(proposal.endpoints());
+                            self.excluded.extend(proposal.endpoints());
                         } else {
                             self.scans.push(proposal);
                         }
@@ -240,6 +241,23 @@ fn add_examples(cells: &mut Vec<Example>, candidates: impl Iterator<Item = Examp
             break;
         }
     }
+}
+
+// IRIs and plain text share their existing per-column allowance across
+// both passes. Save the boundary so fallback rows can be visited last.
+fn add_terms(
+    cells: &mut Vec<Example>,
+    live: impl Iterator<Item = Example>,
+    fallback: impl Iterator<Item = Example>,
+) -> usize {
+    let limit = cells.len() + 4;
+    add_examples(cells, live);
+    let split = cells.len();
+    if split < limit {
+        add_examples(cells, fallback);
+        cells.truncate(limit);
+    }
+    split
 }
 
 // Try the nearest representable quantities on either side of a
@@ -562,7 +580,14 @@ impl<'a> Key<'a> {
             // A speculative branch can propose a triple forbidden by a
             // negative conjunct. Try required facts alone first when the
             // two sets differ. Retain the combined and individual trials.
-            let mixed = scans[0].required && !scans.last().unwrap().required;
+            let required = scans.partition_point(|scan| scan.required);
+            let mixed = required > 0 && required < scans.len();
+            // A single proposal leaves another required page empty.
+            // On the same page, one triple can satisfy several patterns.
+            let separate = scans[..required]
+                .iter()
+                .any(|scan| scan.page != scans[0].page);
+            let attempts = usize::from(!mixed)..if separate { 2 } else { 4 };
             for (i, a) in keys.iter().enumerate() {
                 let Some(a) = a else { continue };
                 for (j, b) in keys.iter().enumerate().skip(i + 1) {
@@ -572,11 +597,11 @@ impl<'a> Key<'a> {
                     if a == b && (primary.is_none() || tied) {
                         continue;
                     }
-                    for attempt in usize::from(!mixed)..4 {
+                    for attempt in attempts.clone() {
                         // Required scans come first. With exactly one in
                         // a mixed set, the first individual trial would
                         // repeat the required-only pair on identical pages.
-                        if mixed && attempt == 2 && !scans[1].required {
+                        if mixed && attempt == 2 && required == 1 {
                             continue;
                         }
                         if !trials.charge(2) {
@@ -657,7 +682,7 @@ impl<'a> Key<'a> {
                     .params
                     .iter()
                     .copied()
-                    .chain(key.chain(required).flat_map(Proposal::endpoints))
+                    .chain(key.chain(required.clone()).flat_map(Proposal::endpoints))
                     .chain(self.masks.params.iter().copied())
                     .chain(others.flat_map(Proposal::endpoints))
                     .map(|i| &params[i]);
@@ -666,7 +691,8 @@ impl<'a> Key<'a> {
                     .deferred
                     .union(&self.masks.deferred)
                     .map(|&i| &params[i]);
-                let terms = live.clone().chain(deferred.clone());
+                let excluded = self.masks.excluded.iter().map(|&i| &params[i]);
+                let fallback = deferred.clone().chain(excluded.clone());
                 let sample = Page {
                     index: *page,
                     profile,
@@ -689,64 +715,74 @@ impl<'a> Key<'a> {
                         .into_iter()
                         .filter_map(|s| iri(&NamedNode::new_unchecked(s).into()))
                         .collect();
-                    add_examples(&mut examples, terms.clone().filter_map(iri));
-                    examples
+                    let split = add_terms(
+                        &mut examples,
+                        live.clone().filter_map(iri),
+                        fallback.clone().filter_map(iri),
+                    );
+                    (examples, split)
                 };
-                let subjects = match fixed(s) {
-                    Some(i) => sample.subject(&params[i]).into_iter().collect(),
+                let (subjects, live_subjects) = match fixed(s) {
+                    Some(i) => {
+                        let subjects = sample.subject(&params[i]).into_iter().collect::<Vec<_>>();
+                        let count = subjects.len();
+                        (subjects, count)
+                    }
                     None => {
-                        let mut subjects = iris(s);
+                        let (mut subjects, mut count) = iris(s);
                         if !ground(predicate) && !ordered_subject(*page, profile) {
                             let blank = BlankNode::new("example").unwrap();
-                            subjects.push(Example::new(&blank.into()).unwrap());
+                            subjects.insert(count, Example::new(&blank.into()).unwrap());
+                            count += 1;
                         }
-                        subjects
+                        (subjects, count)
                     }
                 };
-                let mut objects = if let Some(pin) = pin(o).filter(|p| p.fixed().is_some()) {
-                    pin.examples(params, db, terms.clone(), |t| sample.object(t))
+                let (objects, live_objects) = if let Some(pin) =
+                    pin(o).filter(|p| p.fixed().is_some())
+                {
+                    let objects =
+                        pin.examples(params, db, live.clone().chain(fallback.clone()), |t| {
+                            sample.object(t)
+                        });
+                    let count = objects.len();
+                    (objects, count)
                 } else if let Atom::Param(i) = o {
-                    object(&params[*i]).into_iter().collect()
+                    let objects = object(&params[*i]).into_iter().collect::<Vec<_>>();
+                    let count = objects.len();
+                    (objects, count)
                 } else if account_iri(predicate, profile) {
                     iris(o)
-                } else if predicate == NAME {
-                    ["", "a"]
-                        .into_iter()
-                        .filter_map(|s| object(&Literal::new_simple_literal(s).into()))
-                        .collect()
                 } else {
-                    let decimal = |s| Literal::new_typed_literal(s, oxrdf::vocab::xsd::DECIMAL);
-                    let mut examples = vec![
-                        Literal::from(0),
-                        Literal::from(1),
-                        Literal::from(-1),
-                        decimal("1.0"),
-                        decimal("1.5"),
-                    ];
-                    if !quantity(predicate, profile) {
-                        examples.push(Literal::new_simple_literal(""));
-                    }
-                    let mut objects = examples
-                        .into_iter()
-                        .filter_map(|l| object(&l.into()))
-                        .collect::<Vec<_>>();
-                    add_examples(&mut objects, quantities(live, object));
-                    // Neighbors of a live bound can fill the first group.
-                    // Give fallback terms an independent allowance.
-                    add_examples(&mut objects, quantities(deferred, object));
-                    objects
-                };
-                if fixed(o).is_none()
-                    && !account_iri(predicate, profile)
-                    && !quantity(predicate, profile)
-                {
-                    // Keep the quantity examples independent of this budget.
-                    // The row check below also enforces the compact text and
-                    // IRI widths and the object family of the predicate.
-                    add_examples(
-                        &mut objects,
-                        terms
-                            .filter(|t| match t {
+                    let mut objects = if predicate == NAME {
+                        ["", "a"]
+                            .into_iter()
+                            .filter_map(|s| object(&Literal::new_simple_literal(s).into()))
+                            .collect()
+                    } else {
+                        let decimal = |s| Literal::new_typed_literal(s, oxrdf::vocab::xsd::DECIMAL);
+                        let mut examples = vec![
+                            Literal::from(0),
+                            Literal::from(1),
+                            Literal::from(-1),
+                            decimal("1.0"),
+                            decimal("1.5"),
+                        ];
+                        if !quantity(predicate, profile) {
+                            examples.push(Literal::new_simple_literal(""));
+                        }
+                        let mut objects = examples
+                            .into_iter()
+                            .filter_map(|l| object(&l.into()))
+                            .collect::<Vec<_>>();
+                        add_examples(&mut objects, quantities(live.clone(), object));
+                        objects
+                    };
+                    let split = if quantity(predicate, profile) {
+                        objects.len()
+                    } else {
+                        let text = |t: &Term| {
+                            let fits = match t {
                                 Term::NamedNode(i) => {
                                     predicate != NAME && i.as_str().len() <= WIDE_IRI_BYTES
                                 }
@@ -755,15 +791,52 @@ impl<'a> Key<'a> {
                                         && l.value().len() <= WIDE_TEXT_BYTES
                                 }
                                 _ => false,
-                            })
-                            .filter_map(object),
-                    );
-                }
+                            };
+                            if fits {
+                                object(t)
+                            } else {
+                                None
+                            }
+                        };
+                        add_terms(
+                            &mut objects,
+                            live.filter_map(text),
+                            fallback.filter_map(text),
+                        )
+                    };
+                    if predicate != NAME {
+                        // Neighbors of a live bound must not displace skipped
+                        // literals. Exclusions get the final allowance.
+                        add_examples(&mut objects, quantities(deferred, object));
+                        add_examples(&mut objects, quantities(excluded, object));
+                    }
+                    (objects, split)
+                };
                 let mut compare = |pair: [(&Example, &Example); 2]| {
                     let rows = pair.map(|row| sample.triple(row));
                     db.pages.insert(*page, rows.into());
                     self.varies(db, params, profile, trials, &pair)
                 };
+                // A required pair can be far apart in subject order. Test
+                // it together before either row can fall out of the window.
+                // The trace already deduplicated these patterns by RDF term.
+                let mut ground = required.filter_map(|scan| {
+                    let [Atom::Param(s), _, Atom::Param(o)] = scan.atoms else {
+                        return None;
+                    };
+                    let subject = sample.subject(&params[s])?;
+                    let object = sample.object(&params[o])?;
+                    sample
+                        .valid(&subject.cell, &object.cell)
+                        .then_some((subject, object))
+                });
+                if let (Some((s1, o1)), Some((s2, o2))) = (ground.next(), ground.next()) {
+                    match compare([(&s1, &o1), (&s2, &o2)]) {
+                        Ok(Variation::Different) => return true,
+                        Err(_) => return false,
+                        _ => {}
+                    }
+                }
                 // Both subjects may need the same written object. Try that
                 // pair before a tie can discard one of its members.
                 if let [left, right, ..] = subjects.as_slice() {
@@ -785,48 +858,55 @@ impl<'a> Key<'a> {
                     }
                 }
                 let mut anchors = Vec::with_capacity(2);
-                // Subjects and objects of a scan vary independently. Validate
-                // each row and run the real scan, including repeated variables.
-                for subject in &subjects {
-                    for object in &objects {
-                        if !sample.valid(&subject.cell, &object.cell) {
-                            continue;
+                // Visit the complete live sequence before adding any
+                // fallback row. Otherwise a skipped object for the first
+                // subject can evict both anchors for the next subject.
+                let pairs = subjects.iter().enumerate().flat_map(|(i, s)| {
+                    objects
+                        .iter()
+                        .enumerate()
+                        .map(move |(j, o)| (i < live_subjects && j < live_objects, s, o))
+                });
+                for (_, subject, object) in
+                    pairs.clone().filter(|p| p.0).chain(pairs.filter(|p| !p.0))
+                {
+                    if !sample.valid(&subject.cell, &object.cell) {
+                        continue;
+                    }
+                    let cells = (subject, object);
+                    // If neither key is known, retry *both* rows with
+                    // the next legal candidate. Never reuse an evaluated
+                    // key across pages, even when a row is unchanged.
+                    let mut keep = None;
+                    let mut known = false;
+                    let mut incomplete = false;
+                    for anchor in &anchors {
+                        let Ok(outcome) = compare([*anchor, cells]) else {
+                            return false;
+                        };
+                        incomplete |= !matches!(outcome, Variation::Tied);
+                        known |= matches!(outcome, Variation::Tied | Variation::KeepSecond);
+                        match outcome {
+                            Variation::Different => return true,
+                            Variation::Tied | Variation::KeepFirst => keep = Some(*anchor),
+                            Variation::KeepSecond | Variation::Neither => {}
                         }
-                        let cells = (subject, object);
-                        // If neither key is known, retry *both* rows with
-                        // the next legal candidate. Never reuse an evaluated
-                        // key across pages, even when a row is unchanged.
-                        let mut keep = None;
-                        let mut known = false;
-                        let mut incomplete = false;
-                        for anchor in &anchors {
-                            let Ok(outcome) = compare([*anchor, cells]) else {
-                                return false;
-                            };
-                            incomplete |= !matches!(outcome, Variation::Tied);
-                            known |= matches!(outcome, Variation::Tied | Variation::KeepSecond);
-                            match outcome {
-                                Variation::Different => return true,
-                                Variation::Tied | Variation::KeepFirst => keep = Some(*anchor),
-                                Variation::KeepSecond | Variation::Neither => {}
-                            }
-                        }
-                        // A tie on one page and an inconclusive retry on
-                        // another give two candidates for the next page.
-                        if let Some(row) = keep {
-                            anchors.clear();
-                            anchors.push(row);
-                            if incomplete && known {
-                                anchors.push(cells);
-                            }
-                        } else {
-                            if known {
-                                anchors.clear();
-                            } else if anchors.len() == 2 {
-                                anchors.remove(0);
-                            }
+                    }
+                    // A tie on one page and an inconclusive retry on
+                    // another give two candidates for the next page.
+                    if let Some(row) = keep {
+                        anchors.clear();
+                        anchors.push(row);
+                        if incomplete && known {
                             anchors.push(cells);
                         }
+                    } else {
+                        if known {
+                            anchors.clear();
+                        } else if anchors.len() == 2 {
+                            anchors.remove(0);
+                        }
+                        anchors.push(cells);
                     }
                 }
                 false
@@ -1029,5 +1109,63 @@ fn a_nullable_guard_keeps_the_lookup_optional() {
         assert_eq!(inputs.scans.len(), 1);
         assert_eq!(inputs.scans[0].required, required);
         assert_eq!(inputs.deferred.is_empty(), !required);
+    }
+}
+
+#[test]
+fn ordered_lookups_charge_distinct_trials() {
+    let schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
+    // The last of the 66 pairs is the first to survive. Each trial
+    // charges both rows, in addition to the original VALUES table.
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for (guard, failed, last) in [
+            (
+                "FILTER(IF(BOUND(?x), EXISTS { <urn:a> :q ?x }, false) && ?x >= 11 &&
+              (EXISTS { <urn:a> :p ?x } || ?x = 11))",
+                3,
+                2,
+            ),
+            (
+                "BIND(EXISTS { <urn:a> :q ?x } AS ?b)
+              FILTER(?b && ?x>=11 && (EXISTS { <urn:a> :category ?x } || ?x>0))",
+                3,
+                1,
+            ),
+            (
+                "BIND(EXISTS { <urn:a> :q ?x } AS ?b) BIND(EXISTS { <urn:a> :amount ?x } AS ?c)
+              FILTER(?b && ?c && ?x>=11 && (EXISTS { <urn:a> :category ?x } || ?x>0))",
+                2,
+                1,
+            ),
+        ] {
+            let q = format!(
+                "PREFIX : <urn:payments:> SELECT ?x {{
+                VALUES ?x {{ 1 2 3 4 5 6 7 8 9 10 11 12 }} {guard} }} ORDER BY ?x {cut}"
+            );
+            let p = Program::compile(&q, 1, 64, schema, &mut Default::default()).unwrap();
+            let Op::Slice(_, _, _, input) = &p.root.op else {
+                panic!("expected slice")
+            };
+            let mut trials = Trials {
+                examples: OrderExamples::new(1, None),
+                ..Default::default()
+            };
+            input.check_order(&p.params, schema, &mut trials).unwrap();
+            assert_eq!(trials.rows, 12 + 2 * (65 * failed + last), "{q}");
+        }
+    }
+}
+
+#[test]
+fn conflicting_filter_requirements_remove_priority() {
+    let variable = Expr::Term(Atom::Var(0));
+    for first in [false, true] {
+        let mut inputs = Inputs::default();
+        inputs.outcome(&variable, None, Some(first));
+        assert_eq!(inputs.outcomes.get(&0), Some(&Some(first)));
+        for next in [!first, first, !first] {
+            inputs.outcome(&variable, None, Some(next));
+            assert_eq!(inputs.outcomes.get(&0), Some(&None));
+        }
     }
 }

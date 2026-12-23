@@ -261,6 +261,13 @@ esac
             "count_discards_ranks_but_keeps_distinct_membership",
             "object_copies_use_one_public_tie_or_one_signed_key",
             "error_and_zero_are_distinct_sort_keys",
+            "ordered_page_admission_examples",
+            "ordered_page_lookup_pairs_use_one_document",
+            "ordered_filters_keep_boolean_requirements_in_scope",
+            "ordered_values_try_the_last_pair_with_a_required_lookup",
+            "ordered_examples_follow_only_live_binding_consumers",
+            "independent_type_lookups_share_the_order_search",
+            "ordered_pages_enforce_signed_times_and_issuer_selection",
         ]
         expected = [f"test tests::bags::windows::canonical::{name} ... ok" for name in canonical]
         expected.append("test tests::bags::windows::extrema::"
@@ -269,6 +276,8 @@ esac
             "test tests::bags::windows::aggregates::sum_and_avg_follow_the_engines_missing_variable_rule ... ok",
             "test plan::eval::operands::order_checks_only_referenced_parameters ... ok",
             "test plan::eval::operands::repeated_aliases_share_example_work ... ok",
+            "test plan::eval::operands::ordered_lookups_charge_distinct_trials ... ok",
+            "test plan::eval::operands::conflicting_filter_requirements_remove_priority ... ok",
             "test plan::bounds::a_missing_domain_cannot_establish_tie_order ... ok",
         ])
         with tempfile.TemporaryDirectory() as tmp:
