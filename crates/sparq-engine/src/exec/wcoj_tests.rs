@@ -707,6 +707,7 @@ fn merged_scans_match_materialised_leaves_in_order() {
 std::thread_local! {
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CHAIN_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -724,9 +725,10 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     // A long subject run crosses the prefix boundary. Keep duplicate
     // sibling keys and include a key at the far end of the probe.
     let mut ttl = String::from(
-        "@prefix : <urn:> . :x :pick :s0, :s9, :missing . :y :pick :s0 .
+        "@prefix : <urn:> . :start :edge :first ; :via :first . :first :all :value ; :rare :value .
+         :x :pick :s0, :s9, :missing . :y :pick :s0 .
          :s0 :other :value ; :edge :missing . :x :absent :missing .
-         :x :full :wide ; :over :wide, :s0 .",
+         :x :full :wide ; :over :wide, :s0 ; :few :start .",
     );
     for i in 0..PAR_THRESHOLD {
         let group = i * 10 / PAR_THRESHOLD;
@@ -746,13 +748,34 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
             ttl.push_str(&format!(" :missing :many :k{i} ."));
         }
         ttl.push_str(&format!(
-            "\n:s{group} :edge :k{i} . :k{i} :all :value . :{rare}{i} :rare :value ."
+            "\n:s{group} :edge :k{i} . :k{i} :all :value ; :near :value . :{rare}{i} :rare :value ."
         ));
     }
-    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    // Put the final join key well beyond the populated range. A small
+    // set of subject runs can then probe the sorted build directly.
+    // Use the serial TriG reader so :start stays in the probe prefix.
+    let (mut dict, mut ids) = Graph::parse_to_triples(&ttl, "trig").unwrap();
+    for i in dict.len()..300_000 {
+        dict.intern_blank(&i.to_string());
+    }
+    let last = dict.intern_iri("urn:last");
+    let end = dict.intern_iri("urn:end");
+    for predicate in ["urn:edge", "urn:via"] {
+        ids.push([end, dict.intern_iri(predicate), last]);
+    }
+    for predicate in ["urn:all", "urn:rare"] {
+        ids.push([last, dict.intern_iri(predicate), end]);
+    }
+    for owner in ["urn:x", "urn:y"] {
+        ids.push([dict.intern_iri(owner), dict.intern_iri("urn:few"), end]);
+    }
+    let graph = Graph::from_parts(dict, ids);
     let chain = Join(Box::new(Leaf(1)), Box::new(Leaf(2)));
     let tree = Join(Box::new(Leaf(0)), Box::new(chain));
     for (left, edge, predicate, project, prune) in [
+        ("?x :few ?s", "edge", "all", false, true),
+        ("?x :few ?s", "via", "all", false, true),
+        ("?x :pick ?s", "edge", "near", false, true), // narrow key span
         ("?x :pick ?s", "edge", "all", false, true),
         ("?x :absent ?s", "edge", "all", false, true),
         // The chain is shorter than the sibling, so it must build first.
@@ -780,6 +803,7 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
             Some(vars) => join_projected(leaf(0), right, vars),
             None => join_bindings(leaf(0), right),
         };
+        CHAIN_SLOTS.set(usize::MAX);
         CHAIN_PROBES.take();
         let actual = eval_join_tree(&graph, &prepared, &tree, &[], projection);
         assert_eq!(actual.vars, expected.vars);
@@ -788,6 +812,17 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
         let probes = CHAIN_PROBES.take();
         if BUILT.contains(&Perm::Pso) {
             let scan = prepared[1].est.max(prepared[2].est);
+            let slots = CHAIN_SLOTS.take();
+            if left == "?x :few ?s" {
+                // One matching prefix row and two copies of the far key.
+                assert_eq!(actual.rows.len(), 3);
+                assert_eq!(probes, 1025);
+                assert_eq!(slots, 0);
+            } else if matches!(left, "?x :absent ?s" | "?x :full ?s") {
+                assert_eq!(slots, 0);
+            } else {
+                assert!(slots > 0 && slots < usize::MAX, "{left} {edge} {predicate}");
+            }
             if prune {
                 assert!((1..scan).contains(&probes), "{left} {edge} {predicate}");
             } else {

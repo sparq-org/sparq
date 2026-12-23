@@ -1707,26 +1707,9 @@ fn project_unique_chain(
     if budget::exhausted(0) {
         return Some(Bindings::unsorted(vars, Vec::new()));
     }
-    let mut table = Vec::new();
-    table.try_reserve_exact(span).ok()?;
-    table.resize(span, NO_ID);
     const BATCH: usize = 1024;
-    for chunk in keys.rows.chunks(BATCH) {
-        if budget::exhausted(0) {
-            return Some(Bindings::unsorted(vars, Vec::new()));
-        }
-        for &[_, key, value] in chunk {
-            let slot = &mut table[(key - lo) as usize];
-            // Statistics guide eligibility only. Verify before emitting.
-            if *slot != NO_ID || value == NO_ID {
-                return None;
-            }
-            *slot = value;
-        }
-    }
     // A key may repeat on the probe side, but each probe emits at most once.
-    let mut rows = Vec::with_capacity(probe.est);
-    let project = |chunk: &[[Id; 3]], rows: &mut Vec<Row>| {
+    let project = |chunk: &[[Id; 3]], rows: &mut Vec<Row>, table: &[Id]| {
         #[cfg(test)]
         wcoj_tests::CHAIN_PROBES.set(wcoj_tests::CHAIN_PROBES.get() + chunk.len());
         for &[_, s, o] in chunk {
@@ -1734,7 +1717,14 @@ fn project_unique_chain(
             if !(lo..=hi).contains(&key) {
                 continue;
             }
-            let value = table[(key - lo) as usize];
+            let value = if table.is_empty() {
+                let Ok(i) = keys.rows.binary_search_by_key(&key, |r| r[1]) else {
+                    continue;
+                };
+                keys.rows[i][2]
+            } else {
+                table[(key - lo) as usize]
+            };
             if value != NO_ID {
                 let cells = if probe_subject {
                     [value, s, o]
@@ -1778,20 +1768,66 @@ fn project_unique_chain(
         }
         Some(keys)
     };
-    let mut runs = None;
-    if let Some((left, k)) = driver {
+    let mut restrict = |table: &[Id], rows: &mut Vec<Row>| {
+        let (left, k) = driver?;
         // Keep an unconditional prefix. Once the right side is at least
         // as long as the left, pruning cannot flip the parent's build
         // side (left wins ties). Otherwise finish the ordinary scan.
+        let (prefix, tail) = data.split_at(BATCH.min(data.len()));
+        project(prefix, rows, table);
+        data = tail;
+        if rows.len() < left.rows.len() {
+            return None;
+        }
+        probe_keys(left, k).map(|keys| subject_runs(keys, tail))
+    };
+
+    // Charge a binary search for each bit of the ID. Search the prefix
+    // before allocating a wide table only when that work is small relative
+    // to filling it. Keep the prefix even if the suffix needs the table.
+    let search_limit = span / (BIND_PROBE_COST * Id::BITS as usize);
+    let defer = driver.is_some() && BATCH <= search_limit;
+    let mut rows = Vec::new();
+    let mut runs = if defer {
+        rows.reserve(BATCH);
+        restrict(&[], &mut rows)
+    } else {
+        None
+    };
+    let selected = runs.as_ref().map(|r| r.last().map_or(0, |&(end, _)| end));
+    let sparse = selected.is_some_and(|count| BATCH + count <= search_limit);
+    let mut table = Vec::new();
+    if !sparse {
+        table.try_reserve_exact(span).ok()?;
+        table.resize(span, NO_ID);
+    }
+    // Statistics guide eligibility only. Verify strict key order and
+    // bound values across chunk boundaries before returning any rows.
+    let mut previous = NO_ID;
+    for chunk in keys.rows.chunks(BATCH) {
         if budget::exhausted(0) {
             return Some(Bindings::unsorted(vars, Vec::new()));
         }
-        let (prefix, tail) = data.split_at(BATCH.min(data.len()));
-        project(prefix, &mut rows);
-        data = tail;
-        if rows.len() >= left.rows.len() {
-            runs = probe_keys(left, k).map(|keys| subject_runs(keys, data));
+        for &[_, key, value] in chunk {
+            if key <= previous || value == NO_ID {
+                return None;
+            }
+            previous = key;
+            if !sparse {
+                table[(key - lo) as usize] = value;
+            }
         }
+    }
+    #[cfg(test)]
+    wcoj_tests::CHAIN_SLOTS.set(table.len());
+    if budget::exhausted(0) {
+        return Some(Bindings::unsorted(vars, Vec::new()));
+    }
+    if defer {
+        rows.reserve(selected.unwrap_or(data.len()));
+    } else {
+        rows.reserve(probe.est);
+        runs = restrict(&table, &mut rows);
     }
     // bind_runs gives cumulative match counts and exclusive source ends.
     let mut previous = 0;
@@ -1803,7 +1839,7 @@ fn project_unique_chain(
             if budget::exhausted(rows.len()) {
                 return Some(Bindings::unsorted(vars, Vec::new()));
             }
-            project(chunk, &mut rows);
+            project(chunk, &mut rows, &table);
         }
     }
     budget::exhausted(rows.len());
