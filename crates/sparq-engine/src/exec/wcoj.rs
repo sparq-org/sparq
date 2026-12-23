@@ -2263,8 +2263,12 @@ fn project_object_matches(
     // Bound cancellation latency both on long stretches of misses and
     // within a single high-fanout posting. Preserve build order on ties.
     let limits = budget::snapshot();
+    // After pruning, keep two small chunks in one fold only if each
+    // probe emits at most one row. Still poll at each chunk boundary.
+    let paired = restricted.is_some() && next.is_empty() && data.len() <= 2 * BATCH;
     let rows = data
         .par_chunks(BATCH)
+        .with_min_len(if paired { 2 } else { 1 })
         .try_fold(Vec::new, |mut rows, chunk| {
             limits.worker_check(0)?;
             for &[_, s, o] in chunk {
@@ -2988,6 +2992,76 @@ mod indexed_probe_tests {
                 assert_eq!(hashed, 3);
             }
         }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn restricted_unique_probes_share_a_fold_only_for_two_batches() {
+        use crate::dp::JoinTree::Leaf;
+        use crate::{BudgetExceeded, QueryFailure};
+        use sparq_core::store::{Perm, BUILT};
+        use std::fmt::Write;
+
+        // Put one subject first. Each build hits a suffix of its objects
+        // and nothing else, so the unrestricted join is an exact oracle.
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for i in 0..PAR_THRESHOLD {
+            let s = if i < 2049 { "first" } else { "rest" };
+            writeln!(ttl, ":{s} :p {i} .").unwrap();
+        }
+        let graph = Graph::load_str(&ttl, "trig").unwrap();
+        let patterns = wcoj_tests::bgp("SELECT * WHERE { ?s <urn:p> ?o }");
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let scan = eval_join_tree(&graph, &prepared, &Leaf(0), &[], None);
+        pool(2).install(|| {
+            for (n, duplicate, together) in [
+                (1025, false, true),
+                (2048, false, true),
+                (2049, false, false),
+                (1025, true, false),
+            ] {
+                let hits = &scan.rows[2049 - n..2049];
+                let left = Bindings::unsorted(
+                    vec![scan.vars[0].clone()],
+                    vec![Row::from_slice(&[hits[0][0]])],
+                );
+                let mut input = Bindings::unsorted(
+                    vec![scan.vars[1].clone()],
+                    hits.iter().map(|r| Row::from_slice(&[r[1]])).collect(),
+                );
+                if duplicate {
+                    input.rows.push(input.rows.last().unwrap().clone());
+                }
+                let run = || project_object_matches(&graph, &prepared[0], &input, Some(&left));
+                if !BUILT.contains(&Perm::Pso) {
+                    assert!(run().is_none());
+                    continue;
+                }
+                let expected = hash_join_with_parallelism(&input, &scan, false);
+                let actual = run().unwrap();
+                assert_eq!(OBJECT_PROBES.take(), n);
+                assert_eq!(actual.vars, expected.vars);
+                assert_eq!(actual.rows, expected.rows);
+
+                // Only a shared fold carries the output count into the
+                // second batch. Cancellation there must discard both.
+                bind_join_run_grouping::cancel_at(1024..1025, 0, |limits| {
+                    budget::with_budget(limits, || {
+                        let out = run().unwrap();
+                        if together {
+                            assert_eq!(
+                                budget::failure(),
+                                Some(QueryFailure::Budget(BudgetExceeded::Cancelled))
+                            );
+                            assert!(out.rows.is_empty());
+                        } else {
+                            assert_eq!(budget::failure(), None);
+                            assert_eq!(out.rows, expected.rows);
+                        }
+                    });
+                });
+            }
+        });
     }
 
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
