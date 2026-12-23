@@ -1971,20 +1971,53 @@ fn project_object_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
     // The build limit bounds both row offsets and posting lengths. Store
     // just (head, length) per key and allocate links only on a duplicate.
     const { assert!(PAR_THRESHOLD <= u16::MAX as usize) };
+    // For a sparse probe, keep one exact posting per low-bit bucket.
+    // Empty and nonmatching single-key buckets need no hash lookup.
+    // The build limit leaves a posting length free to mark collisions.
+    const SPILLED: u16 = u16::MAX;
+    let direct = p.prefer_bind(n)
+        && store
+            .pred_stat(p.id_pat[1]?)
+            .is_some_and(|s| n < s.ndv_obj / 2);
+    // Bound space by the build size even for widely separated IDs.
+    let buckets = 2 * n.next_power_of_two();
+    let slot = |id: Id| id as usize & (buckets - 1);
+    let mut slots = vec![(NO_ID, (0u16, 0u16)); if direct { buckets } else { 0 }];
     let mut table = FxHashMap::<Id, (u16, u16)>::with_capacity_and_hasher(n, Default::default());
+    let mut distinct = 0;
     let mut next = Vec::new();
     const BATCH: usize = 1024;
     for (offset, row) in input.rows.iter().rev().enumerate() {
         if offset.is_multiple_of(BATCH) && budget::exhausted(0) {
             return Some(Bindings::unsorted(vars, Vec::new()));
         }
-        if row[key] == NO_ID {
+        let id = row[key];
+        if id == NO_ID {
             return None;
         }
         // Prepend in reverse so even interleaved duplicates retain build order.
         let i = n - 1 - offset;
-        let (head, len) = table.entry(row[key]).or_default();
-        if *len != 0 {
+        let (head, len) = if direct {
+            let (stored, posting) = &mut slots[slot(id)];
+            if posting.1 == 0 || *stored == id {
+                *stored = id;
+                posting
+            } else {
+                // Move the entire list on the first collision. All later
+                // keys in this bucket use the ordinary full-ID table.
+                if posting.1 != SPILLED {
+                    table.insert(*stored, *posting);
+                    *stored = NO_ID;
+                    posting.1 = SPILLED;
+                }
+                table.entry(id).or_default()
+            }
+        } else {
+            table.entry(id).or_default()
+        };
+        if *len == 0 {
+            distinct += 1;
+        } else {
             if next.is_empty() {
                 next.resize(n, 0);
             }
@@ -1993,12 +2026,17 @@ fn project_object_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
         *head = i as u16;
         *len += 1;
     }
-    if prefer_indexed_probe(n, table.len()) {
+    if prefer_indexed_probe(n, distinct) {
         return None;
     }
     #[cfg(test)]
     {
-        let heads = table.values().map(std::mem::size_of_val).sum::<usize>();
+        indexed_probe_tests::OBJECT_BUCKETS.set((slots.len(), table.len()));
+        let heads = table
+            .values()
+            .chain(slots.iter().filter(|(id, _)| *id != NO_ID).map(|(_, p)| p))
+            .map(std::mem::size_of_val)
+            .sum::<usize>();
         wcoj_tests::OBJECT_POSTING_BYTES.set(heads + std::mem::size_of_val(next.as_slice()));
         wcoj_tests::observe_scan(p.id_pat);
         wcoj_tests::PROBED_SCANS.set(wcoj_tests::PROBED_SCANS.get() + 1);
@@ -2015,7 +2053,19 @@ fn project_object_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
         .try_fold(Vec::new, |mut rows, chunk| {
             limits.worker_check(0)?;
             for &[_, s, o] in chunk {
-                if let Some(&(mut i, len)) = table.get(&o) {
+                let posting = if direct {
+                    let (stored, posting) = &slots[slot(o)];
+                    if *stored == o {
+                        Some(posting)
+                    } else if posting.1 == SPILLED {
+                        table.get(&o)
+                    } else {
+                        None
+                    }
+                } else {
+                    table.get(&o)
+                };
+                if let Some(&(mut i, len)) = posting {
                     rows.reserve(len as usize);
                     for j in 0..len {
                         if j != 0 {
@@ -2131,6 +2181,8 @@ mod indexed_probe_tests {
     }
 
     thread_local! {
+        #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+        pub(super) static OBJECT_BUCKETS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
         pub(super) static SUBJECT_RUNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static INDEXED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2611,6 +2663,68 @@ mod indexed_probe_tests {
                     );
                 });
             });
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn object_buckets_preserve_colliding_postings_and_decline_dense_inputs() {
+        use crate::dp::JoinTree::Leaf;
+        use sparq_core::store::{Perm, BUILT};
+        use std::fmt::Write;
+
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for i in 0..PAR_THRESHOLD {
+            writeln!(ttl, ":s{i} :p {} ; :q {i} .", i % 4096).unwrap();
+        }
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        for (predicate, n, direct) in [
+            ("p", 7, true),
+            ("p", 257, true),
+            ("p", 2048, false), // too few distinct objects
+            ("q", PAR_THRESHOLD / BIND_PROBE_COST, false), // too few probes
+        ] {
+            let patterns =
+                wcoj_tests::bgp(&format!("SELECT * WHERE {{ ?s <urn:{predicate}> ?o }}"));
+            let prepared = prepare_bgp(&graph, &patterns).unwrap();
+            let scan = eval_join_tree(&graph, &prepared, &Leaf(0), &[], None);
+            let mut ids: Vec<_> = scan.rows.iter().map(|row| row[1]).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if n == 7 {
+                // Two duplicates already linked before a collision, another
+                // after it, a second colliding key and a private bucket.
+                let a = ids[0];
+                let mut collisions = ids.iter().copied().filter(|id| id & 15 == a & 15);
+                let b = collisions.nth(1).unwrap();
+                let c = collisions.next().unwrap();
+                let other = ids.iter().copied().find(|id| id & 15 != a & 15).unwrap();
+                ids = vec![a, c, b, other, b, a, a];
+            }
+            let input = Bindings::unsorted(
+                vec![Variable::new("v").unwrap(), Variable::new("o").unwrap()],
+                ids[..n]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| Row::from_slice(&[i as Id + 1, id]))
+                    .collect(),
+            );
+            let expected = hash_join_with_parallelism(&input, &scan, false);
+            OBJECT_BUCKETS.take();
+            let out = project_object_matches(&graph, &prepared[0], &input);
+            if !BUILT.contains(&Perm::Pso) {
+                assert!(out.is_none());
+                continue;
+            }
+            let actual = out.unwrap();
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert!(actual.rows == expected.rows);
+            let (buckets, hashed) = OBJECT_BUCKETS.take();
+            assert_eq!(buckets > 0, direct, "{predicate} {n}");
+            if n == 7 {
+                assert_eq!(hashed, 3);
+            }
         }
     }
 
