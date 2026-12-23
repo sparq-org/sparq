@@ -555,6 +555,65 @@ pub(super) fn observe_scan(_pattern: IdPattern) {
     not(target_arch = "wasm32")
 ))]
 #[test]
+fn small_key_list_merges_only_with_a_planned_large_scan() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :s0 :key 1 ; :p 2, 3 . :missing :key 2 . :root :want :s0 .",
+    );
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!("\n:s{i} :p {i} ."));
+        if i % 11 == 0 {
+            ttl.push_str(&format!(" :s{i} :key 3 ."));
+        }
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+    let pso = BUILT.contains(&Perm::Pso);
+    let mut updated = graph.fork();
+    updated
+        .apply_delta_nquads("<urn:s0> <urn:p> <urn:added> .", "")
+        .unwrap();
+    assert!(updated.store().has_overlay());
+    let compressed = graph.fork().into_compressed();
+    let gt = Some((2, ScanCmp::Num(NumCmp::Gt(2.0))));
+    for (graph, keys, data, filter, direct) in [
+        (&graph, "?s :key 1", "?s :p ?o", None, pso),
+        (&graph, "?s :key 2", "?s :p ?o", None, pso),
+        (&graph, "?s :key 3", "?s :p ?o", None, pso),
+        (&graph, ":root :want ?s", "?s :p ?o", None, pso),
+        (&graph, "?s :key 1", "?s :key ?o", None, false),
+        (&graph, "?s :key 1", "?s :p ?s", None, false),
+        (&graph, "?s :key 1", "?x :p ?s", None, false),
+        (&graph, "?s :key 1", "?s :p ?o", gt, false),
+        (&updated, "?s :key 1", "?s :p ?o", None, false),
+        (&compressed, "?s :key 1", "?s :p ?o", None, false),
+    ] {
+        let body = format!("PREFIX : <urn:> SELECT * WHERE {{ {keys} . {data} }}");
+        let prepared = prepare_bgp(graph, &bgp(&body)).unwrap();
+        let filters = [None, filter];
+        let leaf = |i| eval_join_tree(graph, &prepared, &Leaf(i), &filters, None);
+        let reference = join_bindings(leaf(0), leaf(1));
+        // A selective indexed plan must still be able to use point probes.
+        assert!(try_project_scans(graph, &prepared, &tree, &filters, Some(false), None).is_none());
+        MERGED_SCANS.take();
+        BINDING_SCANS.take();
+        let actual = eval_join_tree(graph, &prepared, &tree, &filters, None);
+        assert_eq!(MERGED_SCANS.take(), usize::from(direct), "{body}");
+        assert_eq!(BINDING_SCANS.take(), 2, "{body}");
+        assert_eq!(actual.vars, reference.vars, "{body}");
+        assert_eq!(actual.sorted_by, reference.sorted_by, "{body}");
+        assert_eq!(actual.rows, reference.rows, "{body}");
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
 fn compact_compressed_fallback_scans_each_leaf_once() {
     use crate::dp::JoinTree::{Join, Leaf};
     use sparq_core::store::Perm;
@@ -705,10 +764,100 @@ fn merged_scans_match_materialised_leaves_in_order() {
     not(target_arch = "wasm32")
 ))]
 std::thread_local! {
+    pub(super) static SIBLING_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CHAIN_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn sorted_sibling_restricts_only_an_ordered_subject_scan() {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :a :p 1, 2 ; :q 3 ; :r 4 ; :t 5 .
+         :z :p 7 ; :q 8 . :miss :m 0 ; :q 0 . :a :small 1 ; :both 1 .
+         :hub :q 9 ; :only 1, 2 ; :both 1 .",
+    );
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!(" :n{i} :large {i} . :hub :large {i} ."));
+        if i < 512 {
+            ttl.push_str(&format!(" :n{i} :small {i} ."));
+        }
+    }
+    ttl.push_str(" :a :large 1, 2, 3 . :z :large 4 .");
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let pso = BUILT.contains(&Perm::Pso);
+    let projection = [Variable::new("s").unwrap()];
+    let gt = Some((2, ScanCmp::Num(NumCmp::Gt(2.0))));
+    for (body, predicate, project, filter, kept) in [
+        ("?s :p ?a ; :q ?b", "?s :small ?c", false, None, Some(1)),
+        ("?s :p ?a ; :q ?b", "?s :large ?c", true, None, Some(4)),
+        ("?s :p ?a ; :m ?b", "?s :small ?c", false, None, Some(0)),
+        ("?x :p ?s ; :q ?b", "?s :small ?c", false, None, None),
+        ("?s :m ?a ; :q ?b", "?s :large ?c", true, None, Some(0)),
+        ("?s :p ?a ; :q ?b ; :r ?d", "?s :large ?c", true, None, None),
+        (
+            "?s :p ?a ; :q ?b ; :r ?d ; :t ?e",
+            "?s :large ?c",
+            true,
+            None,
+            Some(3),
+        ),
+        (
+            "?s :only ?a ; :q ?b",
+            "?s :large ?c",
+            true,
+            None,
+            Some(PAR_THRESHOLD),
+        ),
+        ("?s :both ?a ; :q ?b", "?s :large ?c", true, None, None),
+        ("?s :p ?a ; :q ?b", "?s :large ?a", true, None, None),
+        ("?s :p ?a ; :q ?b", "?s :large ?s", true, None, None),
+        ("?s :p ?a ; :q ?b", "?s :large ?c", true, gt, None),
+        ("?s :p ?a ; :q ?b", "?s :r ?c", false, None, None),
+    ] {
+        let query = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} . {predicate} }}");
+        let prepared = prepare_bgp(&graph, &bgp(&query)).unwrap();
+        let last = prepared.len() - 1;
+        let left = (1..last).fold(Leaf(0), |l, i| Join(Box::new(l), Box::new(Leaf(i))));
+        let mut filters = vec![None; last];
+        filters.push(filter);
+        let vars = project.then_some(projection.as_slice());
+        let eval =
+            |tree: &crate::dp::JoinTree| eval_join_tree(&graph, &prepared, tree, &filters, None);
+        let (l, r) = (eval(&left), eval(&Leaf(last)));
+        let reference = match vars {
+            Some(v) => join_projected(l, r, v),
+            None => join_bindings(l, r),
+        };
+        let tree = Join(Box::new(left), Box::new(Leaf(last)));
+        SIBLING_ROWS.take();
+        BINDING_SCANS.take();
+        let actual = eval_join_tree(&graph, &prepared, &tree, &filters, vars);
+        assert_eq!(BINDING_SCANS.take(), prepared.len(), "{query}");
+        assert_eq!(SIBLING_ROWS.take(), kept.filter(|_| pso), "{query}");
+        assert_eq!(actual.vars, reference.vars, "{query}");
+        assert_eq!(actual.sorted_by, reference.sorted_by, "{query}");
+        assert!(actual.rows == reference.rows, "{query}");
+        if kept == Some(1) {
+            let limits = crate::QueryBudget {
+                max_rows: Some(graph.len()),
+                ..Default::default()
+            };
+            let capped = budget::with_budget(&limits, || eval(&tree));
+            assert_eq!(SIBLING_ROWS.take(), None);
+            assert_eq!(capped.rows, reference.rows);
+        }
+    }
 }
 
 #[cfg(all(
@@ -724,9 +873,10 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
     // A long subject run crosses the prefix boundary. Keep duplicate
     // sibling keys and include a key at the far end of the probe.
     let mut ttl = String::from(
-        "@prefix : <urn:> . :x :pick :s0, :s9, :missing . :y :pick :s0 .
+        "@prefix : <urn:> . :start :edge :first ; :via :first . :first :all :value ; :rare :value .
+         :x :pick :s0, :s9, :missing . :y :pick :s0 .
          :s0 :other :value ; :edge :missing . :x :absent :missing .
-         :x :full :wide ; :over :wide, :s0 .",
+         :x :full :wide ; :over :wide, :s0 ; :few :start .",
     );
     for i in 0..PAR_THRESHOLD {
         let group = i * 10 / PAR_THRESHOLD;
@@ -746,13 +896,34 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
             ttl.push_str(&format!(" :missing :many :k{i} ."));
         }
         ttl.push_str(&format!(
-            "\n:s{group} :edge :k{i} . :k{i} :all :value . :{rare}{i} :rare :value ."
+            "\n:s{group} :edge :k{i} . :k{i} :all :value ; :near :value . :{rare}{i} :rare :value ."
         ));
     }
-    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    // Put the final join key well beyond the populated range. A small
+    // set of subject runs can then probe the sorted build directly.
+    // Use the serial TriG reader so :start stays in the probe prefix.
+    let (mut dict, mut ids) = Graph::parse_to_triples(&ttl, "trig").unwrap();
+    for i in dict.len()..300_000 {
+        dict.intern_blank(&i.to_string());
+    }
+    let last = dict.intern_iri("urn:last");
+    let end = dict.intern_iri("urn:end");
+    for predicate in ["urn:edge", "urn:via"] {
+        ids.push([end, dict.intern_iri(predicate), last]);
+    }
+    for predicate in ["urn:all", "urn:rare"] {
+        ids.push([last, dict.intern_iri(predicate), end]);
+    }
+    for owner in ["urn:x", "urn:y"] {
+        ids.push([dict.intern_iri(owner), dict.intern_iri("urn:few"), end]);
+    }
+    let graph = Graph::from_parts(dict, ids);
     let chain = Join(Box::new(Leaf(1)), Box::new(Leaf(2)));
     let tree = Join(Box::new(Leaf(0)), Box::new(chain));
     for (left, edge, predicate, project, prune) in [
+        ("?x :few ?s", "edge", "all", false, true),
+        ("?x :few ?s", "via", "all", false, true),
+        ("?x :pick ?s", "edge", "near", false, true), // narrow key span
         ("?x :pick ?s", "edge", "all", false, true),
         ("?x :absent ?s", "edge", "all", false, true),
         // The chain is shorter than the sibling, so it must build first.
@@ -780,6 +951,7 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
             Some(vars) => join_projected(leaf(0), right, vars),
             None => join_bindings(leaf(0), right),
         };
+        CHAIN_SLOTS.set(usize::MAX);
         CHAIN_PROBES.take();
         let actual = eval_join_tree(&graph, &prepared, &tree, &[], projection);
         assert_eq!(actual.vars, expected.vars);
@@ -788,6 +960,17 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
         let probes = CHAIN_PROBES.take();
         if BUILT.contains(&Perm::Pso) {
             let scan = prepared[1].est.max(prepared[2].est);
+            let slots = CHAIN_SLOTS.take();
+            if left == "?x :few ?s" {
+                // One matching prefix row and two copies of the far key.
+                assert_eq!(actual.rows.len(), 3);
+                assert_eq!(probes, 1025);
+                assert_eq!(slots, 0);
+            } else if matches!(left, "?x :absent ?s" | "?x :full ?s") {
+                assert_eq!(slots, 0);
+            } else {
+                assert!(slots > 0 && slots < usize::MAX, "{left} {edge} {predicate}");
+            }
             if prune {
                 assert!((1..scan).contains(&probes), "{left} {edge} {predicate}");
             } else {
