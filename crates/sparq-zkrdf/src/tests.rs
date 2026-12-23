@@ -1481,6 +1481,7 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
         let choices = plan.witnesses(rows);
         let expected = plan.answer(&choices.first(), None, 1).unwrap();
         let holder = Holder {
+            orders: &query::MaskBudget::default(),
             policy,
             budget: &|_| usize::MAX,
         };
@@ -1515,6 +1516,7 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
     let rows = plan.wallet_rows(facts(&cover), Selection::Strict).unwrap();
     let expected = plan.answer(&plan.witnesses(rows).first(), None, 1).unwrap();
     let holder = Holder {
+        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };
@@ -1572,6 +1574,7 @@ fn large_witness_sets_share_the_cover_budget() {
     assert_eq!(choices.selections().count(), 128);
     let expected = plan.answer(&choices.first(), None, 7).unwrap();
     let holder = Holder {
+        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };
@@ -1748,9 +1751,11 @@ fn mask_draw_reaches_the_middle_of_three_conflicting_rows() {
     let mut seen = HashSet::new();
     // Fisher-Yates draws that put each of the three arms first.
     for indices in [&[2, 1], &[2, 0], &[0, 1]] {
-        let chosen = with_indices(indices, || plan.alternate_masks(facts.clone(), true))
-            .unwrap()
-            .first();
+        let chosen = with_indices(indices, || {
+            plan.alternate_masks(facts.clone(), true, &query::MaskBudget::default())
+        })
+        .unwrap()
+        .first();
         assert_eq!(chosen.len(), 1);
         seen.insert(rows.iter().position(|r| r == &chosen[0]).unwrap());
     }
@@ -1786,6 +1791,7 @@ fn alternative_masks_compete_only_when_their_answer_and_size_fit() {
     for _ in 0..80 {
         let mut remaining = MAX_SELECTIONS;
         let holder = Holder {
+            orders: &query::MaskBudget::default(),
             policy: Selection::SeparateMasks,
             budget: &|_| usize::MAX,
         };
@@ -2229,6 +2235,7 @@ fn repeated_pairs_enter_the_draw_once_even_with_a_different_quota() {
     };
     let checks = std::cell::Cell::new(0);
     let holder = Holder {
+        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|answer| {
             assert_eq!(answer, &result);
@@ -2321,6 +2328,7 @@ fn reduction_charges_one_retry_and_only_the_winning_view_starts_a_proof() {
     let cover = [&wallet[0], &wallet[2]];
     let rows = plan.wallet_rows(facts(&cover), Selection::Strict).unwrap();
     let holder = Holder {
+        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };
@@ -2400,13 +2408,16 @@ fn overlapping_mask_orders_credit_only_the_new_sample() {
     let doc = cover_document(&keys, 0, &body);
     let cover = [&doc];
     let holder = Holder {
+        orders: &query::MaskBudget::default(),
         policy: Selection::SeparateMasks,
         budget: &|_| usize::MAX,
     };
     let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
     let result = plan.answer(&choices.first(), None, 2).unwrap();
     assert_eq!(choices.selections().count(), 4);
-    let reverse = plan.alternate_masks(facts(&cover), false).unwrap();
+    let reverse = plan
+        .alternate_masks(facts(&cover), false, holder.orders)
+        .unwrap();
     assert_eq!(reverse.selections().count(), 4);
     // Four combinations per order. An exhaustive search must take no
     // sample. After five visits, keep the input order and draw the first
@@ -2452,13 +2463,16 @@ fn shuffled_limit_pairs_count_each_witness_bag_once() {
     let doc = cover_document(&keys, 0, &body);
     let cover = [&doc];
     let holder = Holder {
+        orders: &query::MaskBudget::default(),
         policy: Selection::SeparateMasks,
         budget: &|_| usize::MAX,
     };
     let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
     let result = plan.answer(&choices.first(), None, 2).unwrap();
     assert_eq!(choices.selections().count(), 66);
-    let reverse = plan.alternate_masks(facts(&cover), false).unwrap();
+    let reverse = plan
+        .alternate_masks(facts(&cover), false, holder.orders)
+        .unwrap();
     assert_eq!(reverse.selections().count(), 66);
     // Swap only the first two elements. Sample those in reverse order,
     // then the last (unvisited) pair from the same arm.
@@ -2546,6 +2560,7 @@ fn reverse_mask_search_keeps_later_choices_after_the_same_first_pair() {
         assert_eq!(result.rows, vec![vec![Some(iri_term("urn:a"))]; 2]);
         let plan = req.plan().unwrap();
         let holder = Holder {
+            orders: &query::MaskBudget::default(),
             policy: Selection::SeparateMasks,
             budget: &|_| usize::MAX,
         };
@@ -2619,6 +2634,7 @@ fn priced_witnesses_leave_only_unvisited_ties_in_the_draw() {
     );
     let cover = [&doc];
     let holder = Holder {
+        orders: &query::MaskBudget::default(),
         policy: Selection::Strict,
         budget: &|_| usize::MAX,
     };

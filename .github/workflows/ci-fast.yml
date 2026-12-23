@@ -146,46 +146,8 @@ jobs:
         run: cargo test $CORE_CRATES --doc
       - name: Frozen SHA Merkle suite compatibility
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
-      - name: Check zkRDF witness selection, bounds and disclosures
-        shell: bash
-        run: |
-          set -euo pipefail
-          cases=(
-            tests::single_issuer_ask_prioritizes_a_complete_join_before_truncation
-            tests::witness_bags_preserve_union_choices_and_duplicate_counts
-            tests::unvisited_tie_weights_exclude_the_prefix_exactly
-            tests::reverse_mask_search_keeps_later_choices_after_the_same_first_pair
-            tests::shuffled_limit_pairs_count_each_witness_bag_once
-            tests::priced_witnesses_leave_only_unvisited_ties_in_the_draw
-            tests::visible_key_column_exempts_a_join_with_a_masked_object
-            tests::construct_reserves_all_pairs_before_comparing_masked_groups
-            tests::construct_pair_budget_counts_the_whole_view_and_keeps_filled_slices
-            query::limit_reprices_a_shared_losing_cost_once_per_seat
-            query::typed_filter_inputs_are_checked_once_per_surviving_row
-            revisit_earlier_choices_when_a_later_group_pays_the_shared_charge
-            keep_the_forward_distinct_choice_when_repricing_misses_a_join_disclosure
-            typed_midnight_bounds_preserve_the_query_and_signed_term_rules
-            typed_midnight_decodes_an_earlier_single_row_but_rechecks_the_bag
-            typed_public_midnight_keeps_values_occurrences_and_static_bindings
-            typed_public_integer_inputs_preserve_terms_and_signed_rules
-            reversed_masks_prefer_the_original_slice_then_fill_an_unordered_limit
-            fallback_masks_keep_the_single_contributing_issuer_at_the_real_cap
-            separate_masks_mix_tie_orders_to_fill_the_wallet_slice
-            separate_masks_retry_a_fitting_slice_for_each_issuer_choice
-            filled_masks_prefer_the_wallet_slice_and_keep_a_fitting_fallback
-            a_skipped_arm_cannot_discount_an_unpaid_statement
-            limit_reprices_each_shared_arm_after_its_first_selection
-            visible_type_matches_fill_a_collapsed_slice_across_issuers
-            reduced_bag_reserves_the_last_trial_for_a_complete_document
-            typed_matches_validate_the_input_before_widening_a_filter_constant
-            typed_matches_compare_zoned_instants_and_bind_the_original_constructor
-            typed_matches_require_their_own_declaration_credentials_and_proofs
-          )
-          cargo test --locked -p sparq-zkrdf --lib --test method -- \
-            --exact "${cases[@]}" --format pretty --color never | tee "$RUNNER_TEMP/zkrdf-native.log"
-          for name in "${cases[@]}"; do
-            grep -Fxq "test $name ... ok" "$RUNNER_TEMP/zkrdf-native.log"
-          done
+      - name: Run the zkRDF unit, integration and documentation tests
+        run: cargo test --locked -p sparq-zkrdf
       - name: Exchange zkRDF ASK proofs with the published verifier
         shell: bash
         run: |

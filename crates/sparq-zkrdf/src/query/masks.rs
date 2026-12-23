@@ -1,0 +1,453 @@
+//! Holder-only selection of rows that agree on each signed position.
+use super::{Plan, Row};
+use crate::{Fact, Result, Selection, MAX_SELECTIONS};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+
+// One allowance for extra orders across the wallet, issuer choices and
+// smaller covers. Each evaluation still gets its ordinary forward pass.
+#[derive(Default)]
+pub(crate) struct MaskBudget {
+    orders: Cell<usize>,
+    rows: Cell<usize>,
+}
+
+impl MaskBudget {
+    pub(super) fn fits(&self, count: usize) -> bool {
+        self.orders.get() < MAX_SELECTIONS && count <= super::MAX_ROWS - self.rows.get()
+    }
+
+    pub(super) fn take(&self, count: usize) -> bool {
+        if !self.fits(count) {
+            return false;
+        }
+        self.orders.set(self.orders.get() + 1);
+        self.rows.set(self.rows.get() + count);
+        true
+    }
+}
+
+type Mask = [bool; 3];
+
+struct Masks {
+    slots: usize,
+    rows: Vec<Vec<(usize, Mask)>>,
+}
+
+impl Masks {
+    // Intern the signed positions once. The mandatory statements have
+    // public predicates and objects and share their root subject.
+    fn new(plan: &Plan, rows: &[Row]) -> Result<Self> {
+        let mut ids = HashMap::<Vec<oxrdf::Term>, usize>::new();
+        let mut requirements = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (facts, local) = plan.row_disclosure(row)?;
+            let mut slots = Vec::with_capacity(facts.len());
+            for (i, fact) in facts.iter().enumerate() {
+                let key = if crate::rdf::required(fact) {
+                    &fact[..1]
+                } else {
+                    &fact[..]
+                };
+                let id = ids.get(key).copied().unwrap_or_else(|| {
+                    let next = ids.len();
+                    ids.insert(key.to_vec(), next);
+                    next
+                });
+                let mask = std::array::from_fn(|j| local.classes[3 * i + j].is_some());
+                slots.push((id, mask));
+            }
+            slots.sort_unstable();
+            slots.dedup();
+            requirements.push(slots);
+        }
+        Ok(Self {
+            slots: ids.len(),
+            rows: requirements,
+        })
+    }
+
+    // Check every requirement before reserving any slot for the row.
+    fn compatible(&self, order: &[usize]) -> Vec<usize> {
+        let mut visible = vec![None; self.slots];
+        let mut kept = Vec::new();
+        for &i in order {
+            let required = &self.rows[i];
+            if required
+                .iter()
+                .any(|&(id, mask)| visible[id].is_some_and(|m| m != mask))
+            {
+                continue;
+            }
+            for &(id, mask) in required {
+                visible[id] = Some(mask);
+            }
+            kept.push(i);
+        }
+        kept
+    }
+
+    // Mutually compatible rows cannot change each other's admission,
+    // even if earlier projections have already occupied some positions.
+    fn conflicts(&self, group: Range<usize>) -> bool {
+        let mut seen = HashMap::new();
+        self.rows[group]
+            .iter()
+            .flatten()
+            .any(|&(id, mask)| seen.insert(id, mask).is_some_and(|old| old != mask))
+    }
+}
+
+struct Tie {
+    range: Range<usize>,
+    interior: Vec<usize>,
+}
+
+// Preserve the forward, reverse and mixed reversal prefix. Then try
+// placing an interior witness first, including across independent ties.
+struct Orders {
+    ties: Vec<Tie>,
+    reversed: usize,
+    digits: Vec<usize>,
+}
+
+impl Orders {
+    fn next(&mut self, order: &mut [usize]) -> bool {
+        let end = (1usize << self.ties.len().min(usize::BITS as usize - 1)) - 1;
+        if self.reversed < end {
+            for (i, digit) in self.digits.iter_mut().enumerate() {
+                *digit = usize::from(
+                    self.reversed == 0 || self.reversed.checked_shr(i as u32).unwrap_or(0) & 1 != 0,
+                );
+            }
+            self.reversed += 1;
+        } else {
+            if self.reversed == end {
+                self.digits.fill(0);
+                self.reversed += 1;
+            }
+            // Reaching this phase means all binary orders already fit
+            // the allowance. Skip those few repeated combinations.
+            loop {
+                let advanced = self.digits.iter_mut().zip(&self.ties).any(|(digit, tie)| {
+                    *digit = (*digit + 1) % (tie.interior.len() + 2);
+                    *digit != 0
+                });
+                if !advanced {
+                    return false;
+                }
+                if self.digits.iter().any(|&d| d > 1) {
+                    break;
+                }
+            }
+        }
+        for (tie, &digit) in self.ties.iter().zip(&self.digits) {
+            let group = &mut order[tie.range.clone()];
+            for (index, slot) in tie.range.clone().zip(group.iter_mut()) {
+                *slot = index;
+            }
+            match digit {
+                0 => (),
+                1 => group.reverse(),
+                i => group[..=tie.interior[i - 2]].rotate_right(1),
+            }
+        }
+        true
+    }
+}
+
+pub(crate) struct Alternatives<'a> {
+    rows: Vec<Row>,
+    masks: Masks,
+    orders: Orders,
+    order: Vec<usize>,
+    // Encode the same grouping and projection as witnesses() with
+    // integer IDs. A bag keeps every occurrence, even for equal masks.
+    keys: Vec<usize>,
+    projections: Vec<usize>,
+    limit: usize,
+    seen: HashSet<Vec<usize>>,
+    pending: VecDeque<Vec<usize>>,
+    budget: &'a MaskBudget,
+}
+
+impl Alternatives<'_> {
+    fn slice(&self, indices: &[usize]) -> Vec<usize> {
+        let mut seen = HashSet::new();
+        indices
+            .iter()
+            .copied()
+            .filter(|&i| self.keys.is_empty() || seen.insert(self.keys[i]))
+            .take(self.limit)
+            .map(|i| self.projections[i])
+            .collect()
+    }
+
+    fn advance(&mut self) -> Option<Vec<usize>> {
+        while self.budget.fits(self.rows.len()) && self.orders.next(&mut self.order) {
+            self.budget.take(self.rows.len());
+            let kept = self.masks.compatible(&self.order);
+            let slice = self.slice(&kept);
+            if slice.len() == self.limit && self.seen.insert(slice) {
+                return Some(kept);
+            }
+        }
+        None
+    }
+
+    fn materialize(&self, indices: Vec<usize>) -> Vec<Row> {
+        indices.into_iter().map(|i| self.rows[i].clone()).collect()
+    }
+}
+
+impl Iterator for Alternatives<'_> {
+    type Item = Vec<Row>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let indices = self.pending.pop_front().or_else(|| self.advance())?;
+        Some(self.materialize(indices))
+    }
+}
+
+impl Plan {
+    pub(crate) fn wallet_selection<'a>(
+        &self,
+        facts: Vec<Fact>,
+        policy: Selection,
+        budget: &'a MaskBudget,
+        prefer_wallet: bool,
+    ) -> Result<(Vec<Row>, Option<Alternatives<'a>>)> {
+        let mut rows = self.wallet_bindings(facts, policy)?;
+        if policy != Selection::SeparateMasks {
+            return Ok((rows, None));
+        }
+        self.sort_rows(&mut rows, |row| row);
+        let masks = Masks::new(self, &rows)?;
+        let order: Vec<_> = (0..rows.len()).collect();
+        let forward = masks.compatible(&order);
+        let just_forward = |mut rows: Vec<Row>, kept: Vec<usize>| {
+            (
+                kept.into_iter()
+                    .map(|i| std::mem::take(&mut rows[i]))
+                    .collect(),
+                None,
+            )
+        };
+        let Some(limit) = self
+            .limit
+            .filter(|&n| rows.len() >= n && forward.len() < rows.len() && budget.fits(rows.len()))
+        else {
+            return Ok(just_forward(rows, forward));
+        };
+        let mut ties = Vec::new();
+        let mut projections = vec![0; rows.len()];
+        for group in order.chunk_by(|&i, &j| {
+            self.form
+                .projection()
+                .iter()
+                .all(|v| rows[i][v] == rows[j][v])
+        }) {
+            let start = group[0];
+            let range = start..start + group.len();
+            projections[range.clone()].fill(start);
+            if group.len() > 1 && masks.conflicts(range.clone()) {
+                let mut seen = HashSet::from([&masks.rows[start], &masks.rows[range.end - 1]]);
+                let interior = (1..group.len() - 1)
+                    .filter(|&i| seen.insert(&masks.rows[start + i]))
+                    .collect();
+                ties.push(Tie { range, interior });
+            }
+        }
+        if ties.is_empty() {
+            return Ok(just_forward(rows, forward));
+        }
+        let mut keys = Vec::new();
+        if let Some(vars) = self.witness_keys() {
+            let mut ids = HashMap::new();
+            for row in &rows {
+                let key = vars.iter().map(|v| &row[v]).collect::<Vec<_>>();
+                let id = ids.len();
+                keys.push(*ids.entry(key).or_insert(id));
+            }
+        }
+        let orders = Orders {
+            digits: vec![0; ties.len()],
+            ties,
+            reversed: 0,
+        };
+        let mut choices = Alternatives {
+            rows,
+            masks,
+            orders,
+            order,
+            keys,
+            projections,
+            limit,
+            seen: HashSet::new(),
+            pending: VecDeque::new(),
+            budget,
+        };
+        let target = choices.slice(&choices.order);
+        if target.len() != limit {
+            return Ok(just_forward(choices.rows, forward));
+        }
+        let current = choices.slice(&forward);
+        let mut first = forward;
+        if current.len() == limit {
+            choices.seen.insert(current.clone());
+        }
+        if prefer_wallet && current != target {
+            if current.len() == limit {
+                choices.pending.push_back(first.clone());
+            }
+            while let Some(other) = choices.advance() {
+                if choices.seen.contains(&target) {
+                    return Ok((choices.materialize(other), Some(choices)));
+                }
+                choices.pending.push_back(other);
+            }
+            if let Some(other) = choices.pending.pop_front() {
+                first = other;
+            }
+            if choices.pending.is_empty() {
+                return Ok(just_forward(choices.rows, first));
+            }
+        }
+        Ok((choices.materialize(first), Some(choices)))
+    }
+
+    pub(super) fn ordered_masks(&self, mut rows: Vec<Row>) -> Result<Vec<Row>> {
+        self.sort_rows(&mut rows, |row| row);
+        let masks = Masks::new(self, &rows)?;
+        Ok(masks
+            .compatible(&(0..rows.len()).collect::<Vec<_>>())
+            .into_iter()
+            .map(|i| std::mem::take(&mut rows[i]))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISCLOSURES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Profile;
+
+    #[test]
+    fn all_mask_orders_share_one_proof_allowance() {
+        let plan = Plan::parse(
+            "PREFIX : <urn:> SELECT DISTINCT ?s {
+            { ?s :p ?y } UNION { ?z :p ?s }
+            UNION { VALUES ?s { :b } ?x :p :a }
+        } LIMIT 2",
+            Profile::Matches,
+        )
+        .unwrap();
+        let facts =
+            vec![["urn:a", "urn:p", "urn:a"].map(|s| oxrdf::NamedNode::new(s).unwrap().into())];
+        let budget = MaskBudget::default();
+        let choose = || {
+            plan.wallet_selection(facts.clone(), Selection::SeparateMasks, &budget, true)
+                .unwrap()
+                .0
+                .len()
+        };
+        assert_eq!(choose(), 2);
+        assert_eq!(budget.orders.get(), 1);
+        assert_eq!(budget.rows.get(), 3);
+        for _ in 1..MAX_SELECTIONS {
+            assert!(budget.take(1));
+        }
+        assert_eq!(choose(), 1);
+        assert!(plan
+            .alternate_masks(facts.clone(), false, &budget)
+            .is_none());
+        assert_eq!(budget.orders.get(), MAX_SELECTIONS);
+        let fresh = MaskBudget::default();
+        assert!(fresh.take(super::super::MAX_ROWS - 3));
+        assert!(plan.alternate_masks(facts.clone(), false, &fresh).is_some());
+        assert!(plan.alternate_masks(facts, true, &fresh).is_none());
+        assert_eq!(fresh.orders.get(), 2);
+    }
+
+    #[test]
+    fn identical_value_rows_do_not_consume_the_mask_order_budget() {
+        let query = "PREFIX : <urn:> SELECT DISTINCT ?s {
+            { VALUES ?s { :j1 :j2 :j3 :j4 :j5 :j6 :j1 :j2 :j3 :j4 :j5 :j6 } :s :r :o }
+            UNION { VALUES ?s { :ma } ?s :p ?y }
+            UNION { VALUES ?s { :ma } ?z :p ?s . ?z :q ?w }
+            UNION { VALUES ?s { :mb } ?z :p ?s . ?z :q ?w }
+            UNION { VALUES ?s { :mb } ?s :p ?y }
+            UNION { VALUES ?s { :mc } ?x :p :ma }
+            UNION { VALUES ?s { :md } ?x :p :mb }
+        } LIMIT 10";
+        let facts: Vec<Fact> = [
+            ["s", "r", "o"],
+            ["ma", "p", "ma"],
+            ["ma", "q", "v"],
+            ["mb", "p", "mb"],
+            ["mb", "q", "v"],
+        ]
+        .map(|fact| fact.map(|term| oxrdf::NamedNode::new(format!("urn:{term}")).unwrap().into()))
+        .into();
+        for profile in [Profile::Matches, Profile::TypedMatches] {
+            let plan = Plan::parse(query, profile).unwrap();
+            let budget = MaskBudget::default();
+            DISCLOSURES.set(0);
+            let (first, _) = plan
+                .wallet_selection(facts.clone(), Selection::SeparateMasks, &budget, true)
+                .unwrap();
+            assert_eq!(DISCLOSURES.get(), 18);
+            assert_eq!(budget.orders.get(), 2);
+            assert_eq!(budget.rows.get(), 36);
+            // Both copies stay available to the ordinary witness search.
+            assert_eq!(first.len(), 16);
+            assert_eq!(plan.witnesses(first).count, 10);
+        }
+    }
+
+    #[test]
+    fn mixed_reversals_precede_interior_leaders_and_preserve_occurrences() {
+        let mut orders = Orders {
+            ties: vec![
+                Tie {
+                    range: 0..3,
+                    interior: vec![1],
+                },
+                Tie {
+                    range: 4..7,
+                    interior: vec![1],
+                },
+            ],
+            reversed: 0,
+            digits: vec![0; 2],
+        };
+        let mut order = [0, 1, 2, 3, 4, 5, 6];
+        let mut heads = vec![];
+        while orders.next(&mut order) {
+            assert_eq!(order[3], 3);
+            let mut sorted = order;
+            sorted.sort_unstable();
+            assert_eq!(sorted, [0, 1, 2, 3, 4, 5, 6]);
+            heads.push((order[0], order[4]));
+        }
+        assert_eq!(
+            heads,
+            [
+                (2, 6),
+                (2, 4),
+                (0, 6),
+                (1, 4),
+                (1, 6),
+                (0, 5),
+                (2, 5),
+                (1, 5)
+            ]
+        );
+    }
+}

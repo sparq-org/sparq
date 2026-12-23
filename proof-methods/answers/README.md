@@ -279,11 +279,12 @@ to `prove` only. This also allows the omissions above. The holder considers
 rows in lexical projection order and skips conflicting uses of a position.
 It separates independent hidden bindings, even when equal. This may cost
 more range proofs. Required joins and credential roots remain linked.
-If mask conflicts shorten or change the projected LIMIT slice, the holder
-tries reversing ties together and independently to recover the wallet
-slice. If unavailable or too costly, it can use a different full slice.
-Each issuer choice can retry a filled slice even when the combined wallet
-has no conflict. Smaller issuer sets must prove the chosen answer.
+The holder prefers the wallet LIMIT slice. It can reverse conflicting
+ties together or independently, then put an interior witness first.
+If a slice is unavailable or too costly, it can try other full slices.
+Each issuer choice can retry even when the combined wallet has no conflict.
+Smaller issuer sets must prove the chosen answer. Extra mask orders share
+the selection and working row limits across the proof.
 A short LIMIT or byte cap can still cause refusal.
 The verifier slices the
 view in the same lexical projection order. Tied witnesses can differ.

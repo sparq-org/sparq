@@ -12,6 +12,7 @@
 // afedbf89a  incomparable-ask.json
 // dccaf8870  previous-matches.json
 // 1b8c7695d  typed-midnight.json
+// f209eb77d  typed-integer.json
 // SHA256SUMS pins all archived bytes. From the repository root, run
 // python3 crates/sparq-zkrdf/tests/fixtures/compat.py for a fresh exchange.
 
@@ -44,7 +45,7 @@ fn main() {
             profile: Profile::Ask,
             #[cfg(issuer_dccaf8870)]
             profile: Profile::Matches,
-            #[cfg(issuer_1b8c7695d)]
+            #[cfg(any(issuer_1b8c7695d, issuer_f209eb77d))]
             profile: Profile::TypedMatches,
             query: query.into(),
             domain: "urn:v".into(),
@@ -146,9 +147,9 @@ fn main() {
             println!("verified {name} and checked request, answer and decoding errors");
             return;
         }
-        #[cfg(issuer_1b8c7695d)]
+        #[cfg(any(issuer_1b8c7695d, issuer_f209eb77d))]
         let mut wallet = vec![request.profile.issue(&key, doc).unwrap()];
-        #[cfg(not(issuer_1b8c7695d))]
+        #[cfg(not(any(issuer_1b8c7695d, issuer_f209eb77d)))]
         let mut wallet = vec![issue(&key, doc).unwrap()];
         if joined {
             let other = format!(
@@ -166,9 +167,9 @@ fn main() {
             );
         }
         for _ in 0..128 {
-            #[cfg(issuer_1b8c7695d)]
+            #[cfg(any(issuer_1b8c7695d, issuer_f209eb77d))]
             let result = prove_with_separate_masks(&request, &wallet);
-            #[cfg(not(issuer_1b8c7695d))]
+            #[cfg(not(any(issuer_1b8c7695d, issuer_f209eb77d)))]
             let result = prove(&request, &wallet);
             let p = match result {
                 Err(Error::Capacity) if name == "compact-ask" => continue,
@@ -192,7 +193,15 @@ fn main() {
         }
         panic!("no compact frame fit the signed budget");
     };
-    if cfg!(issuer_1b8c7695d) {
+    if cfg!(issuer_f209eb77d) {
+        emit(
+            "typed-integer",
+            &format!("{root}\n<urn:a> <urn:p> <urn:o> ."),
+            r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s { ?s <urn:p> <urn:o> VALUES ?v { 5 "05"^^xsd:integer "5"^^xsd:short } FILTER (?v = 5) }"#,
+            3,
+            100_000,
+        );
+    } else if cfg!(issuer_1b8c7695d) {
         emit(
             "typed-midnight",
             &format!("{root}\n<urn:a> <urn:p> <urn:o> ."),

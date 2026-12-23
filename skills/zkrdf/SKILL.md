@@ -198,11 +198,14 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   holder keeps a row if each shared position can keep the visibility it
   would have in that row alone. It can reverse projection ties for the
   same answer. If conflicts shorten or change the projected LIMIT slice,
-  the holder tries reversing ties together and independently, within
-  the selection and row limits. It prefers the wallet slice. If that
-  slice is unavailable or exceeds the cap, a different full slice can
-  qualify. Each issuer choice can retry even if the merged wallet
-  has no conflict. Smaller covers must supply the chosen answer.
+  the holder can reverse ties together or independently, then put
+  an interior witness first. It prefers the wallet slice. If that
+  slice is unavailable or exceeds the cap, the holder can try other
+  distinct full slices. Each issuer choice can retry even if the
+  merged wallet has no conflict. A smaller cover must prove the
+  chosen answer even when its own preferred answer differs.
+  Across the proof, extra mask orders share `MAX_SELECTIONS` trials
+  and the working row limit. The search can miss fitting slices.
   The forward and reverse orders can contribute distinct bags
   even when their first bags agree. If the search stops early, a shuffle can add
   one new tied witness with weight one. Reordering a visited bag

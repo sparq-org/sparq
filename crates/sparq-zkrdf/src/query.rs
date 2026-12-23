@@ -14,6 +14,10 @@ use sparq_engine::{query_prepared_with_budget, PreparedQuery, QueryBudget};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod masks;
+pub(crate) use masks::MaskBudget;
+const MAX_ROWS: usize = 100_000;
+
 pub(crate) type Row = HashMap<Variable, Term>;
 pub(crate) type Claims = HashSet<(BlankNode, Variable, usize)>;
 
@@ -264,18 +268,11 @@ impl Plan {
     }
 
     pub fn wallet_rows(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
-        self.wallet_selection(facts, policy, true)
+        self.wallet_selection(facts, policy, &MaskBudget::default(), true)
             .map(|(rows, _)| rows)
     }
 
-    // For conflicting masks, report whether a full wallet slice can
-    // retry, or whether the retry found a different full slice.
-    pub fn wallet_selection(
-        &self,
-        facts: Vec<Fact>,
-        policy: Selection,
-        prefer_full: bool,
-    ) -> Result<(Vec<Row>, bool)> {
+    fn wallet_bindings(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
         // Only single-witness ASK can skip an unprovable candidate in
         // both the wallet and signed view. The original ASK checks all.
         let omit = (self.is_ask() && !self.v1) || policy != Selection::Strict;
@@ -284,18 +281,26 @@ impl Plan {
         } else {
             Evaluation::StrictWallet
         };
-        let mut rows = self.evaluate(facts, &Claims::new(), mode)?;
-        let retryable = policy == Selection::SeparateMasks
-            && self.retain_compatible(&mut rows, true, prefer_full)?;
-        Ok((rows, retryable))
+        self.evaluate(facts, &Claims::new(), mode)
     }
 
     // Reverse the input before the stable projection sort to explore
     // the opposite order within ties. With no discarded row all these
     // alternatives are already available to the ordinary witness search.
-    pub fn alternate_masks(&self, facts: Vec<Fact>, shuffle: bool) -> Option<Witnesses> {
-        let mut rows = self.wallet_rows(facts, Selection::Available).ok()?;
+    pub fn alternate_masks(
+        &self,
+        facts: Vec<Fact>,
+        shuffle: bool,
+        budget: &MaskBudget,
+    ) -> Option<Witnesses> {
+        if !budget.fits(1) {
+            return None;
+        }
+        let mut rows = self.wallet_bindings(facts, Selection::Available).ok()?;
         let count = rows.len();
+        if !budget.take(count) {
+            return None;
+        }
         if shuffle {
             for i in (1..count).rev() {
                 rows.swap(i, draw_index(i + 1));
@@ -303,13 +308,15 @@ impl Plan {
         } else {
             rows.reverse();
         }
-        self.retain_compatible(&mut rows, false, false).ok()?;
+        let rows = self.ordered_masks(rows).ok()?;
         (rows.len() < count).then(|| self.witnesses(rows))
     }
 
     // Price alternatives with the same per-position visibility used for
     // mask compatibility. Repeated patterns may use one signed position.
     fn row_disclosure(&self, row: &Row) -> Result<(Vec<Fact>, Disclosure)> {
+        #[cfg(test)]
+        masks::DISCLOSURES.set(masks::DISCLOSURES.get() + 1);
         let single = std::slice::from_ref(row);
         let facts: Vec<_> = self.origins(single).into_iter().collect();
         let origins = facts.iter().enumerate().map(|(i, f)| (f, 3 * i)).collect();
@@ -326,142 +333,6 @@ impl Plan {
         Ok((facts, local))
     }
 
-    // Rows are already in projection order. Collapse the same keys as
-    // witnesses() before counting seats, without building a result graph.
-    fn slice_projection<'a>(
-        &self,
-        rows: impl Iterator<Item = &'a Row>,
-        limit: usize,
-    ) -> Vec<Vec<&'a Term>> {
-        let keys = self.witness_keys();
-        let mut seen = HashSet::new();
-        rows.filter(|row| {
-            keys.is_none_or(|vars| seen.insert(vars.iter().map(|v| &row[v]).collect::<Vec<_>>()))
-        })
-        .take(limit)
-        .map(|row| self.form.projection().iter().map(|v| &row[v]).collect())
-        .collect()
-    }
-
-    // A signed slot has one visibility in a view. Compare the visibility
-    // needed by each match alone, before combining their join equalities.
-    // Ignoring a conflicting row must not reserve any of its other slots.
-    fn compatible_indices(
-        &self,
-        rows: &[Row],
-        order: impl Iterator<Item = usize>,
-    ) -> Result<Vec<usize>> {
-        let mut masks = HashMap::new();
-        let mut kept = Vec::new();
-        for index in order {
-            let (facts, local) = self.row_disclosure(&rows[index])?;
-            let required = facts.iter().enumerate().map(|(i, fact)| {
-                // Both mandatory statements share the root subject, and their
-                // predicates and objects are always public.
-                let key = if crate::rdf::required(fact) {
-                    &fact[..1]
-                } else {
-                    &fact[..]
-                };
-                let mask: [bool; 3] = std::array::from_fn(|j| local.classes[3 * i + j].is_some());
-                (key, mask)
-            });
-            if required
-                .clone()
-                .any(|(key, mask)| masks.get(key).is_some_and(|m| *m != mask))
-            {
-                continue;
-            }
-            for (key, mask) in required {
-                masks.entry(key.to_vec()).or_insert(mask);
-            }
-            kept.push(index);
-        }
-        Ok(kept)
-    }
-
-    fn retain_compatible(
-        &self,
-        rows: &mut Vec<Row>,
-        retry: bool,
-        prefer_full: bool,
-    ) -> Result<bool> {
-        self.sort_rows(rows, |row| row);
-        let mut kept = self.compatible_indices(rows, 0..rows.len())?;
-        let mut retryable = false;
-        if let Some(limit) = self
-            .limit
-            .filter(|&n| retry && rows.len() >= n && kept.len() < rows.len())
-        {
-            let projection =
-                |indices: &[usize]| self.slice_projection(indices.iter().map(|&i| &rows[i]), limit);
-            let current = projection(&kept);
-            let filled = current.len() == limit;
-            let target = self.slice_projection(rows.iter(), limit);
-            if target.len() == limit {
-                let on_target = current == target;
-                if filled && on_target == prefer_full {
-                    // This order already supplies the requested slice.
-                    // Defer checking the alternative until a proof fails.
-                    retryable = true;
-                } else {
-                    // Try the opposite order first, then independently
-                    // reverse projection ties. Bound both the number of
-                    // orders and the total work for large wallets.
-                    let mut order: Vec<_> = (0..rows.len()).collect();
-                    let mut start = 0;
-                    let mut ties = Vec::new();
-                    for group in order.chunk_by(|&i, &j| {
-                        self.form
-                            .projection()
-                            .iter()
-                            .all(|v| rows[i][v] == rows[j][v])
-                    }) {
-                        if group.len() > 1 {
-                            ties.push(start..start + group.len());
-                        }
-                        start += group.len();
-                    }
-                    let orders = (1usize << ties.len().min(usize::BITS as usize - 1)) - 1;
-                    let budget = crate::MAX_SELECTIONS.min((100_000 / rows.len()).max(1));
-                    let mut alternative = None;
-                    for step in 0..orders.min(budget) {
-                        for (i, range) in ties.iter().enumerate() {
-                            let group = &mut order[range.clone()];
-                            let reverse =
-                                step == 0 || step.checked_shr(i as u32).unwrap_or(0) & 1 == 1;
-                            if reverse != (group[0] > group[1]) {
-                                group.reverse();
-                            }
-                        }
-                        let other = self.compatible_indices(rows, order.iter().copied())?;
-                        let slice = projection(&other);
-                        if slice.len() != limit {
-                            continue;
-                        }
-                        if (slice == target) == prefer_full {
-                            kept = other;
-                            retryable = true;
-                            alternative = None;
-                            break;
-                        }
-                        if !filled && alternative.is_none() {
-                            alternative = Some(other);
-                        }
-                    }
-                    if let Some(other) = alternative {
-                        kept = other;
-                    }
-                }
-            }
-        }
-        *rows = kept
-            .into_iter()
-            .map(|i| std::mem::take(&mut rows[i]))
-            .collect();
-        Ok(retryable)
-    }
-
     fn evaluate(&self, facts: Vec<Fact>, claims: &Claims, mode: Evaluation) -> Result<Vec<Row>> {
         let mut graph = Graph::new();
         graph
@@ -469,7 +340,7 @@ impl Plan {
             .map_err(|_| Error::Evaluation)?;
         let signed: HashSet<_> = facts.into_iter().collect();
         let budget = QueryBudget {
-            max_rows: Some(100_000),
+            max_rows: Some(MAX_ROWS),
             ..QueryBudget::unlimited()
         };
         // Keep the plaintext engine's original scope for a strict holder.

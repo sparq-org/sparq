@@ -2231,6 +2231,7 @@ fn zk_detached_public_constants_do_not_require_a_second_range_proof() {
 }
 
 enum FrameControl<'a> {
+    Interior,
     SeparateMasks {
         conflicting_slice: &'a str,
     },
@@ -2295,6 +2296,7 @@ fn check_matches_at_control_size(
             ..Wallet::default()
         };
         let holder = match fixture {
+            FrameControl::Interior => masks,
             FrameControl::SeparateMasks { conflicting_slice } => {
                 // Filling the larger slice needs both uses of :p. Ordinary
                 // disclosure permits them to share a visible position.
@@ -2418,6 +2420,27 @@ fn separate_masks_keep_the_fitting_detached_frame_in_both_arm_orders() {
 }
 
 #[test]
+fn interior_mask_witness_fits_the_same_detached_frame() {
+    let query = |arms: &str| {
+        format!(
+            "PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} UNION {{ VALUES ?s {{ :b }} ?x :p :a }} }} LIMIT 2"
+        )
+    };
+    let left = "{ VALUES ?s { :a } :a :p ?y }";
+    let middle = "{ ?z :p ?s }";
+    let right = "{ VALUES ?s { :a } :a :p :a }";
+    check_matches_at_control_size(
+        "<urn:a> <urn:p> <urn:a> .",
+        &query(middle),
+        &[
+            query(&format!("{left} UNION {middle} UNION {right}")),
+            query(&format!("{right} UNION {middle} UNION {left}")),
+        ],
+        FrameControl::Interior,
+    );
+}
+
+#[test]
 fn forward_distinct_choice_keeps_the_fitting_detached_frame() {
     let h = format!(
         "<urn:{}> <urn:k> <urn:{}>",
@@ -2526,6 +2549,108 @@ fn issuer_choices_retain_a_fitting_detached_slice() {
                 wallet.zkrdf.reverse();
             }
         }
+    }
+}
+
+#[test]
+fn detached_wallet_fallback_uses_the_preferred_slice_of_one_issuer() {
+    let secrets = [
+        sparq_zkrdf::bbs::SecretKey::from_bytes(&[1; 32]).unwrap(),
+        sparq_zkrdf::bbs::SecretKey::from_bytes(&[2; 32]).unwrap(),
+    ];
+    let doc = |i, claims: &str| {
+        format!(
+            "<urn:vc:{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <urn:vc:{i}> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n{claims}"
+        )
+    };
+    let extra = doc(0, "<urn:c> <urn:r> <urn:o> .\n<urn:z> <urn:x> <urn:k> .");
+    let complete = doc(
+        1,
+        "<urn:a> <urn:p> <urn:a> .
+        <urn:a> <urn:q> <urn:v> .
+        <urn:d1> <urn:r> <urn:o> .",
+    );
+    let query = "PREFIX : <urn:> SELECT DISTINCT ?s {
+        { VALUES ?s { :a } ?t :p ?y . :z :x :k }
+        UNION { ?z :p ?s . ?z :q ?w }
+        UNION { ?s :p ?y }
+        UNION { VALUES ?s { :b } :a :p ?y . :z :x :k }
+        UNION { VALUES ?s { :c } ?x :p :a }
+        UNION { ?s :r :o }
+    } LIMIT 2";
+    let answer = |last: &str| Answer::Select {
+        variables: vec!["s".into()],
+        rows: vec![vec![Some("<urn:a>".into())], vec![Some(last.into())]],
+    };
+    let masks = ZkRdfMatches.separate_masks();
+    let typed_masks = ZkRdfTypedMatches.separate_masks();
+    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _); 2] = [
+        (&ZkRdfMatches, &masks, sparq_zkrdf::Profile::Matches),
+        (
+            &ZkRdfTypedMatches,
+            &typed_masks,
+            sparq_zkrdf::Profile::TypedMatches,
+        ),
+    ];
+    for (method, holder, profile) in methods {
+        let keys = [0, 1].map(|i| IssuerKey {
+            issuer: format!("urn:issuer:{i}"),
+            verification_method: format!("urn:issuer:{i}#key"),
+            key: if profile == sparq_zkrdf::Profile::Matches {
+                Key::BbsMatches(secrets[i].public_key())
+            } else {
+                Key::BbsTypedMatches(secrets[i].public_key())
+            },
+        });
+        let mut wallet = Wallet {
+            zkrdf: vec![profile.issue(&secrets[1], &complete).unwrap()],
+            ..Wallet::default()
+        };
+        let mut req = request(query, &keys, &[method]);
+        req.max_result_size = 2;
+        let control = prove(holder, &req, &wallet, &options()).unwrap();
+        assert_eq!(control.result, answer("<urn:c>"));
+        let cap = control.encode().len();
+        wallet
+            .zkrdf
+            .push(profile.issue(&secrets[0], &extra).unwrap());
+        let full = prove(holder, &req, &wallet, &options()).unwrap();
+        assert_eq!(full.result, answer("<urn:b>"));
+        let below = full.encode().len() - 1;
+        assert!(below > cap);
+        for allowance in [below, cap] {
+            req.max_presentation_bytes = allowance.try_into().unwrap();
+            let p = prove(holder, &req, &wallet, &options()).unwrap();
+            let wire = p.encode();
+            assert_eq!(p.result, control.result);
+            assert_eq!(wire.len(), cap);
+            check_disclosed_predicates(
+                &p,
+                &[
+                    ("<urn:p>", 1),
+                    ("<urn:q>", 1),
+                    ("<urn:r>", 0),
+                    ("<urn:x>", 0),
+                ],
+            );
+            let mut wrong = p.clone();
+            wrong.result = full.result.clone();
+            let store = Store::default();
+            let verifier = verifier(&store);
+            assert_eq!(
+                verify(method, &req, &wrong.encode(), &verifier),
+                Err(Rejection::ResultMismatch)
+            );
+            assert_eq!(verify(method, &req, &wire, &verifier), Ok(p));
+            assert_eq!(
+                verify(method, &req, &wire, &verifier),
+                Err(Rejection::Replay)
+            );
+            wallet.zkrdf.reverse();
+        }
+        req.max_presentation_bytes -= 1;
+        assert!(prove(holder, &req, &wallet, &options()).is_err());
     }
 }
 
