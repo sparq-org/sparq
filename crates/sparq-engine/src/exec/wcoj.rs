@@ -1001,6 +1001,8 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
         impl Fn(&Variable) -> bool,
     ),
 ) -> Result<Option<Bindings>, String> {
+    use sparq_core::store::Perm;
+
     // Stale metadata must never split a key across runs. The input is owned,
     // so sorting it in place needs neither per-key postings nor a row index.
     let presorted = result
@@ -1040,7 +1042,9 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
     }
 
     let mut batch: Option<sparq_core::store::Scan<'_>> = None;
-    let mut col = id_pat.iter().flatten().count();
+    let col = id_pat.iter().flatten().count();
+    #[cfg(feature = "algebra-rewrite")]
+    let mut col = col;
     let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
     // The join key occupies one triple slot. Reuse the other two slots
@@ -1072,6 +1076,21 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             usize::MAX
         };
         let val = run[0][rk];
+        let widen = i == 0 && run.len() < result.rows.len() && !store.has_overlay();
+        // A trial with several subjects can seek the first key in the
+        // same predicate range as the rest. One run keeps its point lookup.
+        if TRIAL && widen && pp == 0 && id_pat[1].is_some() && !store.is_compressed() {
+            let perm = if id_pat[2].is_some() {
+                Perm::Pos
+            } else {
+                Perm::Pso
+            };
+            batch = store.scan_perm(id_pat, perm);
+            #[cfg(test)]
+            if batch.is_some() {
+                bind_join_run_grouping::observe_scan(perm);
+            }
+        }
         let scan = if let Some(source) = &batch {
             cursor += bind_seek(&source.rows[cursor..], col, val);
             let start = cursor;
@@ -1111,30 +1130,15 @@ pub(super) fn bind_join_bounded<const TRIAL: bool>(
             }
             // Widen the first probe only if the constants still form a
             // prefix and the key is the next column.
-            if i == 0
-                && run.len() < result.rows.len()
-                && !store.has_overlay()
-                && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
-            {
-                // A bound subject picks SPO. Fixing the predicate lets us
-                // seek subjects within one range without reordering objects.
-                // A pushed predicate equality fixes the same prefix but the
-                // predicate still belongs in the output and the filter.
-                let prefix = match (pp, *id_pat, filt) {
-                    (0, [None, Some(_), _], _) if TRIAL => Some(*id_pat),
-                    #[cfg(feature = "algebra-rewrite")]
-                    (0, [None, None, None], Some((1, ScanCmp::Predicate(p)))) => {
-                        Some([None, Some(p), None])
-                    }
-                    _ => None,
-                };
-                if let Some(pattern) = prefix.filter(|_| !store.is_compressed()) {
-                    let source = store.scan_sorted(&pattern, pp);
-                    let key = pattern.iter().flatten().count();
-                    // A compact index may fall back to object order.
-                    if source.perm.order()[key] == pp {
-                        col = key;
-                        batch = Some(source);
+            if widen && matches!(probe.rows, std::borrow::Cow::Borrowed(_)) {
+                // A pushed equality fixes the PSO prefix but the predicate
+                // still belongs in the output and the filter.
+                #[cfg(feature = "algebra-rewrite")]
+                if let (0, [None, None, None], Some((1, ScanCmp::Predicate(p)))) = (pp, *id_pat, filt)
+                {
+                    if !store.is_compressed() && store.has_perm(Perm::Pso) {
+                        batch = store.scan_perm(&[None, Some(p), None], Perm::Pso);
+                        col = 1;
                     }
                 }
                 if batch.is_none() {

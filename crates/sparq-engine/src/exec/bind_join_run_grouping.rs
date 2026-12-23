@@ -972,7 +972,7 @@ fn subject_probes_reuse_only_key_ordered_ranges() {
             // Compact indexes lack PSO. POS can group subjects only
             // when the object is fixed as well.
             let scans = if raw && g.store().has_perm(perm) {
-                vec![Perm::Spo, perm]
+                vec![perm]
             } else {
                 vec![Perm::Spo; 5]
             };
@@ -1834,7 +1834,9 @@ fn dp_sparse_chain_starts_from_active_subjects_under_object_skew() {
     use std::fmt::Write;
     // Starting from names hits the popular object and exhausts the
     // next driver's allowance. Only one active subject has edges.
-    let mut ttl = String::from("@prefix : <urn:> . :s0 :active true .\n");
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :s0 :active true . :s10 :active false . :s11 :active false .\n",
+    );
     for i in 0..6250 {
         for j in 0..16 {
             let key = if i < 2000 && j == 0 { 0 } else { i * 16 + j };
@@ -1842,22 +1844,32 @@ fn dp_sparse_chain_starts_from_active_subjects_under_object_skew() {
         }
     }
     for i in 1..100 {
-        writeln!(ttl, ":other{i} :active true .").unwrap();
+        writeln!(ttl, ":other{i} :active true, false .").unwrap();
     }
     for i in 0..150 {
         writeln!(ttl, ":b{i} :name {i} .").unwrap();
     }
     ttl.push_str(":b149 :name 150 .");
     let g = Graph::load_str(&ttl, "turtle").unwrap();
-    let q = "PREFIX : <urn:> SELECT ?s ?n WHERE { ?s :active true . ?s :edge ?i . ?i :name ?n }";
-    let expected = crate::without_dp_planner(|| crate::query(&g, q).unwrap());
-    assert_eq!(expected.rows.len(), 16);
-    SPARSE_USED.take();
     let live = crate::QueryBudget::cancelled_by(Arc::default());
-    let actual = crate::query_with_budget(&g, q, &live).unwrap();
-    assert_eq!(actual.vars, expected.vars);
-    assert_eq!(query_bag(actual), query_bag(expected));
-    assert!(SPARSE_USED.take());
+    // Both inactive subjects reach the same named endpoint. Their
+    // duplicate key still needs only a point lookup on the second hop.
+    for (active, rows, last) in [(true, 16, Perm::Pso), (false, 2, Perm::Spo)] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?s ?n WHERE {{ ?s :active {active} . ?s :edge ?i . ?i :name ?n }}"
+        );
+        let expected = crate::without_dp_planner(|| crate::query(&g, &q).unwrap());
+        assert_eq!(expected.rows.len(), rows);
+        SPARSE_USED.take();
+        take_observed();
+        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(query_bag(actual), query_bag(expected));
+        assert!(SPARSE_USED.take());
+        if g.store().has_perm(Perm::Pso) {
+            assert_eq!(OBSERVED.take().1, [Perm::Pso, last]);
+        }
+    }
 }
 
 #[cfg(all(
@@ -1969,6 +1981,7 @@ fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let pair_probes = if g.store().has_perm(Perm::Pso) { 1 } else { 2 };
     for (body, rows, probes, scans) in [
         ("?s :edge ?i . ?s :active true . ?i :name ?n", 1, 1, 0),
         ("?s :name ?n . ?s :tag 2 . :root :pick ?s", 0, 0, 0),
@@ -1990,8 +2003,8 @@ fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
         ("?s :tag 6 . :root :pick ?s . ?s :name ?n", 60_000, 1, 1),
         // Either key fits alone. The second overflows, so the full scan
         // must join the original sibling once and drop the partial rows.
-        ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000, 2, 1),
-        ("?s :name ?n . ?s :tag 4 . :root :pick ?s", 60_000, 2, 1),
+        ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000, pair_probes, 1),
+        ("?s :name ?n . ?s :tag 4 . :root :pick ?s", 60_000, pair_probes, 1),
     ] {
         let q = format!("PREFIX : <urn:> SELECT ?n ?s WHERE {{ {body} }}");
         let expected = crate::without_dp_planner(|| crate::query(&g, &q).unwrap());
