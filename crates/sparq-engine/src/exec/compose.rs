@@ -168,7 +168,9 @@ fn left_outer_join_impl(
                 _witness.is_some_and(|v| prepare_unmatched_merge(&left, &mut right, v, expr));
             #[cfg(target_arch = "wasm32")]
             let unmatched_only = false;
-            return left_outer_merge(left, right, lk, rk, join, unmatched_only);
+            let mut out = left_outer_merge(left, right, lk, rk, join, unmatched_only)?;
+            out.sorted_by = out.vars.get(lk).cloned();
+            return Ok(out);
         }
     }
 
@@ -233,6 +235,12 @@ impl LeftJoin<'_> {
         i
     }
 
+    fn emit_unmatched(&mut self, mut row: Row) {
+        row.extend(std::iter::repeat_n(NO_ID, self.right_only.len()));
+        self.prepare_candidate();
+        self.output.rows.push(row);
+    }
+
     /// Emit solutions for one left row, stopping only on a full output.
     /// An unmatched row requires exhausting every compatible candidate.
     fn emit<'r>(
@@ -263,10 +271,7 @@ impl LeftJoin<'_> {
             }
         }
         if self.output.rows.len() == before {
-            let mut combined = lrow.clone();
-            combined.extend(std::iter::repeat_n(NO_ID, self.right_only.len()));
-            self.prepare_candidate();
-            self.output.rows.push(combined);
+            self.emit_unmatched(lrow.clone());
         }
         Ok(self.output.rows.len() == self.cap)
     }
@@ -284,6 +289,44 @@ fn left_outer_merge(
     // Both sides come from index scans that are usually already key-sorted, so
     // these sorts are near-linear (pattern-defeating quicksort detects sortedness).
     left.rows.sort_unstable_by_key(|r| r[lk]);
+    #[cfg(not(target_arch = "wasm32"))]
+    if unmatched_only && right.vars.len() > Row::new().inline_size() {
+        // The condition has already been applied. Only membership matters,
+        // so avoid sorting rows whose keys live in separate allocations.
+        // Spend at most the pending output reservation on keys, then drop
+        // the right rows before reserving the output.
+        let capacity = left.rows.len().min(join.cap);
+        let mut keys = Vec::new();
+        if right.rows.len() <= capacity.saturating_mul(size_of::<Row>() / size_of::<Id>())
+            && keys.try_reserve_exact(right.rows.len()).is_ok()
+        {
+            keys.extend(right.rows.iter().map(|row| row[rk]));
+            drop(right);
+            keys.sort_unstable();
+            join.output.rows.reserve(capacity);
+            let mut keys = keys.as_slice();
+            let mut last = NO_ID;
+            for row in left.rows {
+                let key = row[lk];
+                if key != last {
+                    if budget::exhausted(join.output.rows.len()) {
+                        break;
+                    }
+                    last = key;
+                    while keys.first().is_some_and(|&k| k < key) {
+                        keys = &keys[1..];
+                    }
+                }
+                if keys.first() != Some(&key) {
+                    join.emit_unmatched(row);
+                    if join.output.rows.len() == join.cap {
+                        break;
+                    }
+                }
+            }
+            return Ok(join.output);
+        }
+    }
     right.rows.sort_unstable_by_key(|r| r[rk]);
     let (l, r) = (&left.rows, &right.rows);
     join.output.rows.reserve(l.len().min(join.cap));
@@ -318,8 +361,6 @@ fn left_outer_merge(
         i = i2;
         j = j2;
     }
-    // Output is ordered by the join variable (at column lk of out_vars).
-    join.output.sorted_by = join.output.vars.get(lk).cloned();
     Ok(join.output)
 }
 
@@ -331,6 +372,75 @@ mod unmatched_tests {
 
     std::thread_local! {
         pub(super) static COMBINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn unmatched_merge_moves_survivors_for_bounded_spilled_inputs() {
+        let graph = Graph::new();
+        let local = LocalVocab::default();
+        let vars = |names: &[&str]| names.iter().map(|&v| Variable::new(v).unwrap()).collect();
+        let witness = Variable::new("w").unwrap();
+        let filter = Expression::Not(Box::new(Expression::Bound(witness.clone())));
+        let test = Expression::Bound(Variable::new("test").unwrap());
+        let not_test = Expression::Not(Box::new(test.clone()));
+        let keys = [5, 3, 1, 3, 7, 1, 9];
+        let limit = keys.len() * (size_of::<Row>() / size_of::<Id>());
+        for (n, width, missing, expr, reuse) in [
+            (limit, 5, false, None, true),
+            (limit, 5, false, Some(&test), true),
+            (limit, 5, false, Some(&not_test), true),
+            (0, 5, false, None, true),
+            (limit + 1, 5, false, None, false),
+            (limit, 4, false, None, false),
+            (limit, 5, true, None, false),
+        ] {
+            let run = |fast: bool| {
+                let left = Bindings::unsorted(
+                    vars(&["a", "k", "b", "c", "d"]),
+                    keys.iter()
+                        .enumerate()
+                        .map(|(i, &key)| {
+                            let mut row = Row::with_capacity(9);
+                            row.extend_from_slice(&[i as Id + 1, key, 2, 3, 4]);
+                            row
+                        })
+                        .collect(),
+                );
+                let survivor = left.rows[0].as_ptr();
+                let scope = left.bnode_solution(0);
+                let right = Bindings::unsorted(
+                    vars(&["w", "test", "k", "x", "y"][..width]),
+                    (0..n)
+                        .map(|i| {
+                            let key = [Id::MAX, 3, 2, 7][i % 4];
+                            let w = if missing && i == 1 { NO_ID } else { 1 };
+                            let t = if key == 3 { NO_ID } else { 2 };
+                            Row::from_slice(&[w, t, key, 4, 5][..width])
+                        })
+                        .collect(),
+                );
+                let mut out = left_outer_join_impl(
+                    &graph,
+                    &local,
+                    left,
+                    right,
+                    expr,
+                    usize::MAX,
+                    fast.then_some(&witness),
+                )
+                .unwrap();
+                apply_filter(&graph, &local, &mut out, &filter).unwrap();
+                assert_ne!(out.bnode_solution(0), scope);
+                let row = out.rows.iter().find(|row| row[1] == 5).unwrap();
+                assert_eq!(row.as_ptr() == survivor, fast && reuse);
+                out
+            };
+            let expected = run(false);
+            let actual = run(true);
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert_eq!(actual.rows, expected.rows);
+        }
     }
 
     #[test]
