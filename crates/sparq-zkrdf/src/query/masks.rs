@@ -1,5 +1,5 @@
 //! Holder-only selection of rows that agree on each signed position.
-use super::{Plan, Row};
+use super::{draw_index, Plan, Row, Witnesses};
 use crate::{Fact, Result, Selection, MAX_SELECTIONS};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -38,7 +38,7 @@ struct Masks {
 impl Masks {
     // Intern the signed positions once. The mandatory statements have
     // public predicates and objects and share their root subject.
-    fn new(plan: &Plan, rows: &[Row]) -> Result<Self> {
+    fn new(plan: &Plan, rows: &[Row], mut prices: Option<&mut Vec<(i128, usize)>>) -> Result<Self> {
         let mut ids = HashMap::<Vec<oxrdf::Term>, usize>::new();
         let mut requirements = Vec::with_capacity(rows.len());
         for row in rows {
@@ -61,6 +61,9 @@ impl Masks {
             slots.sort_unstable();
             slots.dedup();
             requirements.push(slots);
+            if let Some(prices) = prices.as_mut() {
+                prices.push(plan.disclosure_cost(row, Ok((facts, local))));
+            }
         }
         Ok(Self {
             slots: ids.len(),
@@ -223,7 +226,7 @@ impl Plan {
             return Ok((rows, None));
         }
         self.sort_rows(&mut rows, |row| row);
-        let masks = Masks::new(self, &rows)?;
+        let masks = Masks::new(self, &rows, None)?;
         let order: Vec<_> = (0..rows.len()).collect();
         let forward = masks.compatible(&order);
         let just_forward = |mut rows: Vec<Row>, kept: Vec<usize>| {
@@ -242,12 +245,7 @@ impl Plan {
         };
         let mut ties = Vec::new();
         let mut projections = vec![0; rows.len()];
-        for group in order.chunk_by(|&i, &j| {
-            self.form
-                .projection()
-                .iter()
-                .all(|v| rows[i][v] == rows[j][v])
-        }) {
+        for group in order.chunk_by(|&i, &j| self.same_projection(&rows[i], &rows[j])) {
             let start = group[0];
             let range = start..start + group.len();
             projections[range.clone()].fill(start);
@@ -317,14 +315,86 @@ impl Plan {
         Ok((choices.materialize(first), Some(choices)))
     }
 
-    pub(super) fn ordered_masks(&self, mut rows: Vec<Row>) -> Result<Vec<Row>> {
+    fn same_projection(&self, a: &Row, b: &Row) -> bool {
+        self.form.projection().iter().all(|v| a[v] == b[v])
+    }
+
+    // A projection can stay identical for every order even though only
+    // one of the compatible witness sets fits the presentation. Retain
+    // the opposite order, then try one independent price order across
+    // ties. The caller checks the answer and measures the actual frame.
+    pub(crate) fn alternate_masks(
+        &self,
+        facts: Vec<Fact>,
+        shuffle: bool,
+        budget: &MaskBudget,
+    ) -> Vec<Witnesses> {
+        if !budget.fits(1) {
+            return Vec::new();
+        }
+        let Ok(mut rows) = self.wallet_bindings(facts, Selection::Available) else {
+            return Vec::new();
+        };
+        let count = rows.len();
+        if !budget.take(count) {
+            return Vec::new();
+        }
+        if shuffle {
+            for i in (1..count).rev() {
+                rows.swap(i, draw_index(i + 1));
+            }
+        }
         self.sort_rows(&mut rows, |row| row);
-        let masks = Masks::new(self, &rows)?;
-        Ok(masks
-            .compatible(&(0..rows.len()).collect::<Vec<_>>())
-            .into_iter()
-            .map(|i| std::mem::take(&mut rows[i]))
-            .collect())
+        // A single tied pair has only the forward and reverse orders.
+        let price = !shuffle
+            && budget.fits(count)
+            && rows
+                .windows(2)
+                .filter(|p| self.same_projection(&p[0], &p[1]))
+                .nth(1)
+                .is_some();
+        let mut prices = Vec::new();
+        let Ok(masks) = Masks::new(self, &rows, price.then_some(&mut prices)) else {
+            return Vec::new();
+        };
+        let mut order: Vec<_> = (0..count).collect();
+        if !shuffle {
+            for group in order.chunk_by_mut(|&i, &j| self.same_projection(&rows[i], &rows[j])) {
+                group.reverse();
+            }
+        }
+        let reverse = masks.compatible(&order);
+        if reverse.len() == count {
+            return Vec::new();
+        }
+        let mut alternatives = Vec::new();
+        if price {
+            let mut ranked: Vec<_> = (0..count).collect();
+            for group in ranked.chunk_by_mut(|&i, &j| self.same_projection(&rows[i], &rows[j])) {
+                let start = group[0];
+                if group.len() > 1 && masks.conflicts(start..start + group.len()) {
+                    group.sort_by_key(|&i| prices[i]);
+                }
+            }
+            if ranked != order && !ranked.is_sorted() && budget.take(count) {
+                let indices = masks.compatible(&ranked);
+                if indices != reverse {
+                    alternatives.push(
+                        self.witnesses(indices.into_iter().map(|i| rows[i].clone()).collect()),
+                    );
+                }
+            }
+        }
+        alternatives.insert(
+            0,
+            self.witnesses(
+                reverse
+                    .into_iter()
+                    .map(|i| std::mem::take(&mut rows[i]))
+                    .collect(),
+            ),
+        );
+        alternatives
     }
 }
 
@@ -366,12 +436,12 @@ mod tests {
         assert_eq!(choose(), 1);
         assert!(plan
             .alternate_masks(facts.clone(), false, &budget)
-            .is_none());
+            .is_empty());
         assert_eq!(budget.orders.get(), MAX_SELECTIONS);
         let fresh = MaskBudget::default();
         assert!(fresh.take(super::super::MAX_ROWS - 3));
-        assert!(plan.alternate_masks(facts.clone(), false, &fresh).is_some());
-        assert!(plan.alternate_masks(facts, true, &fresh).is_none());
+        assert_eq!(plan.alternate_masks(facts.clone(), false, &fresh).len(), 1);
+        assert!(plan.alternate_masks(facts, true, &fresh).is_empty());
         assert_eq!(fresh.orders.get(), 2);
     }
 

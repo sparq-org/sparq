@@ -284,34 +284,6 @@ impl Plan {
         self.evaluate(facts, &Claims::new(), mode)
     }
 
-    // Reverse the input before the stable projection sort to explore
-    // the opposite order within ties. With no discarded row all these
-    // alternatives are already available to the ordinary witness search.
-    pub fn alternate_masks(
-        &self,
-        facts: Vec<Fact>,
-        shuffle: bool,
-        budget: &MaskBudget,
-    ) -> Option<Witnesses> {
-        if !budget.fits(1) {
-            return None;
-        }
-        let mut rows = self.wallet_bindings(facts, Selection::Available).ok()?;
-        let count = rows.len();
-        if !budget.take(count) {
-            return None;
-        }
-        if shuffle {
-            for i in (1..count).rev() {
-                rows.swap(i, draw_index(i + 1));
-            }
-        } else {
-            rows.reverse();
-        }
-        let rows = self.ordered_masks(rows).ok()?;
-        (rows.len() < count).then(|| self.witnesses(rows))
-    }
-
     // Price alternatives with the same per-position visibility used for
     // mask compatibility. Repeated patterns may use one signed position.
     fn row_disclosure(&self, row: &Row) -> Result<(Vec<Fact>, Disclosure)> {
@@ -508,7 +480,16 @@ impl Plan {
     // credential. Only the complete frame can account for cross-row reuse,
     // mandatory roots and the eventual choice of providers.
     fn witness_cost(&self, row: &Row) -> (i128, usize) {
-        let Ok(terms) = self.cost_terms(row) else {
+        self.disclosure_cost(row, self.row_disclosure(row))
+    }
+
+    fn disclosure_cost(
+        &self,
+        row: &Row,
+        disclosure: Result<(Vec<Fact>, Disclosure)>,
+    ) -> (i128, usize) {
+        let Ok(terms) = disclosure.and_then(|(facts, local)| self.cost_terms(row, facts, local))
+        else {
             return (i128::MAX, usize::MAX);
         };
         terms.iter().fold((0, 0), |(bytes, count), (term, mask)| {
@@ -519,8 +500,12 @@ impl Plan {
         })
     }
 
-    fn cost_terms<'r>(&self, row: &'r Row) -> Result<Vec<(Expense<'r>, usize)>> {
-        let (facts, local) = self.row_disclosure(row)?;
+    fn cost_terms<'r>(
+        &self,
+        row: &'r Row,
+        facts: Vec<Fact>,
+        local: Disclosure,
+    ) -> Result<Vec<(Expense<'r>, usize)>> {
         let mut terms = Vec::with_capacity(facts.len() + local.ranges.len());
         for (fact, slots) in facts.into_iter().zip(local.classes.chunks_exact(3)) {
             if !crate::rdf::required(&fact) {
@@ -1333,7 +1318,8 @@ impl Witnesses {
             let mut alternatives = Vec::with_capacity(group.len());
             for row in group {
                 let mut cost = RowCost::default();
-                for (item, mask) in plan.cost_terms(row).ok()? {
+                let (facts, local) = plan.row_disclosure(row).ok()?;
+                for (item, mask) in plan.cost_terms(row, facts, local).ok()? {
                     if !item.is_fact() && policy == Selection::SeparateMasks {
                         cost.fixed.0 += item.bytes(mask);
                         continue;

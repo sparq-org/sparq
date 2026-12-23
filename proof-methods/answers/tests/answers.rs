@@ -3307,3 +3307,21 @@ fn typed_timestamp_matches_hide_the_operand_and_preserve_construct_terms() {
         assert_eq!(verify(method, &req, &p.encode(), &v), Ok(p));
     }
 }
+
+#[test]
+fn equal_slice_interior_mask_fits_the_same_detached_frame() {
+    let long = format!("<urn:{}>", "t".repeat(512));
+    let left = format!("{{ VALUES ?s {{ :a }} :a :p ?y . ?k {long} ?m }}");
+    let middle = "{ ?z :p ?s }";
+    let right = format!("{{ VALUES ?s {{ :a }} :a :p :a . ?k {long} ?m }}");
+    let query = |arms: &str| format!("PREFIX : <urn:> SELECT DISTINCT ?s {{ {arms} }} LIMIT 1");
+    check_matches_at_control_size(
+        &format!("<urn:a> <urn:p> <urn:a> .\n<urn:k> {long} <urn:m> ."),
+        &query(middle),
+        &[
+            query(&format!("{left} UNION {middle} UNION {right}")),
+            query(&format!("{right} UNION {middle} UNION {left}")),
+        ],
+        FrameControl::Interior,
+    );
+}

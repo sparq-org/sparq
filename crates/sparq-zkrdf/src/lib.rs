@@ -1259,15 +1259,14 @@ fn try_cover<'a>(
 ) -> Result<Feasible<'a>> {
     let mut best = None;
     let mut error = None;
-    // The opposite mask order may yield a different subset. It can
-    // compete only for the very same public answer and uses the same
-    // budget, after all the primary candidates.
-    let alternate = if holder.policy == Selection::SeparateMasks {
+    // Other mask orders can compete only for the same public answer.
+    // Preserve the primary prefix and charge every new bag as usual.
+    let alternatives = if holder.policy == Selection::SeparateMasks {
         plan.alternate_masks(facts(credentials), false, holder.orders)
     } else {
-        None
+        Vec::new()
     };
-    let compatible = alternate.as_ref().filter(|other| {
+    let compatible = alternatives.iter().filter(|other| {
         plan.answer(&other.first(), None, request.max_result_size)
             .as_ref()
             == Ok(expected)
@@ -1312,7 +1311,8 @@ fn try_cover<'a>(
             truncated = true;
             break;
         }
-        let bag = (alternate.is_some() || marginal.is_some()).then(|| witness_bag(&rows, &mut ids));
+        let bag =
+            (!alternatives.is_empty() || marginal.is_some()).then(|| witness_bag(&rows, &mut ids));
         if bag.as_ref().is_some_and(|key| visited.contains(key)) {
             continue;
         }
@@ -1377,10 +1377,11 @@ fn try_cover<'a>(
     // outside the deterministic prefix. It never overrides the draw.
     let sample = if !truncated {
         None
-    } else if alternate.is_some() {
-        // A shuffled mask order overlaps both deterministic orders.
+    } else if !alternatives.is_empty() {
+        // A shuffled mask order can overlap deterministic orders.
         // Credit only the observed combination, and only if it is new.
         plan.alternate_masks(facts(credentials), true, holder.orders)
+            .pop()
             .and_then(|other| other.draw(plan, 0, &[], query::draw_index))
             .filter(|(rows, _)| !visited.contains(&witness_bag(rows, &mut ids)))
             .map(|(rows, _)| (rows, 1))

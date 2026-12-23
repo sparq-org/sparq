@@ -1753,6 +1753,7 @@ fn mask_draw_reaches_the_middle_of_three_conflicting_rows() {
     for indices in [&[2, 1], &[2, 0], &[0, 1]] {
         let chosen = with_indices(indices, || {
             plan.alternate_masks(facts.clone(), true, &query::MaskBudget::default())
+                .pop()
         })
         .unwrap()
         .first();
@@ -2417,6 +2418,8 @@ fn overlapping_mask_orders_credit_only_the_new_sample() {
     assert_eq!(choices.selections().count(), 4);
     let reverse = plan
         .alternate_masks(facts(&cover), false, holder.orders)
+        .into_iter()
+        .next()
         .unwrap();
     assert_eq!(reverse.selections().count(), 4);
     // Four combinations per order. An exhaustive search must take no
@@ -2472,6 +2475,8 @@ fn shuffled_limit_pairs_count_each_witness_bag_once() {
     assert_eq!(choices.selections().count(), 66);
     let reverse = plan
         .alternate_masks(facts(&cover), false, holder.orders)
+        .into_iter()
+        .next()
         .unwrap();
     assert_eq!(reverse.selections().count(), 66);
     // Swap only the first two elements. Sample those in reverse order,

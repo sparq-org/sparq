@@ -5660,3 +5660,122 @@ fn separate_masks_try_all_four_orders_before_refusing_a_full_slice() {
         }
     }
 }
+
+fn check_equal_mask_answers(claims: &str, control: &str, alternatives: &[String]) {
+    use sparq_zkrdf::prove_with_separate_masks;
+    let key = SecretKey::from_bytes(&[1; 32]).unwrap();
+    let doc = document(0, claims);
+    let graph = sparq_core::Graph::load_str(&doc, "nt").unwrap();
+    for profile in [Profile::Matches, Profile::TypedMatches] {
+        let wallet = [profile.issue(&key, &doc).unwrap()];
+        let mut req = request(control, &[&key]);
+        req.profile = profile;
+        let reference = prove_with_separate_masks(&req, &wallet).unwrap();
+        let cap = reference.encode().unwrap().len();
+        assert_eq!(
+            verify(&req, &reference),
+            Ok(ResultKind::AuthenticatedMatches)
+        );
+        for query in alternatives {
+            let plain = sparq_engine::query(&graph, query).unwrap();
+            let mut rows: Vec<_> = plain
+                .rows
+                .into_iter()
+                .map(|r| vec![r[0].clone().unwrap()])
+                .collect();
+            rows.sort_by_key(|r| r[0].to_string());
+            assert_eq!(
+                reference.result,
+                Answer::Select {
+                    variables: vec!["s".into()],
+                    rows
+                }
+            );
+            req.query.clone_from(query);
+            for allowance in [cap, 100_000] {
+                req.max_presentation_bytes = allowance;
+                let mut p = prove_with_separate_masks(&req, &wallet).unwrap();
+                assert_eq!(p.result, reference.result);
+                assert_eq!(p.encode().unwrap().len(), cap);
+                assert_eq!(p.view.len(), 1);
+                assert_eq!(p.view[0].statements, reference.view[0].statements);
+                assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+                let answer = p.result.clone();
+                p.result = Answer::Select {
+                    variables: vec!["s".into()],
+                    rows: vec![vec![NamedNode::new("urn:other").unwrap().into()]],
+                };
+                assert!(verify(&req, &p).is_err());
+                p.result = answer;
+                let fact = p.view[0]
+                    .statements
+                    .iter_mut()
+                    .flatten()
+                    .find(|f| f[1].to_string() == "<urn:p>")
+                    .unwrap();
+                fact.swap(0, 2);
+                assert!(verify(&req, &p).is_err());
+            }
+            req.max_presentation_bytes = cap - 1;
+            assert!(prove_with_separate_masks(&req, &wallet).is_err());
+        }
+    }
+}
+
+#[test]
+fn equal_slice_can_use_an_interior_mask_at_the_control_cap() {
+    let long = format!("<urn:{}>", "t".repeat(512));
+    let claims = format!("<urn:a> <urn:p> <urn:a> .\n<urn:k> {long} <urn:m> .");
+    let arms = [
+        format!("{{ VALUES ?s {{ :a }} :a :p ?y . ?k {long} ?m }}"),
+        "{ ?z :p ?s }".into(),
+        format!("{{ VALUES ?s {{ :a }} :a :p :a . ?k {long} ?m }}"),
+    ];
+    let queries = [
+        [0, 1, 2],
+        [2, 1, 0],
+        [0, 2, 1],
+        [1, 2, 0],
+        [1, 0, 2],
+        [2, 0, 1],
+    ]
+    .map(|[i, j, k]| {
+        format!(
+            "PREFIX : <urn:> SELECT DISTINCT ?s {{ {} UNION {} UNION {} }} LIMIT 1",
+            arms[i], arms[j], arms[k]
+        )
+    });
+    check_equal_mask_answers(
+        &claims,
+        "PREFIX : <urn:> SELECT DISTINCT ?s { ?z :p ?s } LIMIT 1",
+        &queries,
+    );
+}
+
+#[test]
+fn equal_unsliced_answer_can_mix_mask_orders_at_the_control_cap() {
+    let long = format!("<urn:{}>", "p".repeat(512));
+    let claims = format!("<urn:a> <urn:p> <urn:a> .\n<urn:b> <urn:p> <urn:b> .\n<urn:a> {long} <urn:v> .\n<urn:b> {long} <urn:v> .");
+    let pair = |s: &str, reverse| {
+        let mut arms = [
+            format!("{{ VALUES ?s {{ :{s} }} ?s :p ?y }}"),
+            format!("{{ VALUES ?s {{ :{s} }} ?z :p ?s . ?z {long} ?w }}"),
+        ];
+        if reverse {
+            arms.reverse();
+        }
+        arms.join(" UNION ")
+    };
+    let queries = [(false, true), (true, false), (true, true), (false, false)].map(|(a, b)| {
+        format!(
+            "PREFIX : <urn:> SELECT ?s {{ {} UNION {} }} GROUP BY ?s",
+            pair("a", a),
+            pair("b", b)
+        )
+    });
+    check_equal_mask_answers(
+        &claims,
+        "PREFIX : <urn:> SELECT ?s { ?s :p ?y } GROUP BY ?s",
+        &queries,
+    );
+}
