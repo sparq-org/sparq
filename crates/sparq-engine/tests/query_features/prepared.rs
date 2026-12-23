@@ -36,6 +36,41 @@ fn prepared_select_matches_string_path_across_graphs_and_runs() {
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn prepared_optional_chain_on_worker() {
+    // Keep parsing outside the worker. Debug builds use larger executor frames.
+    let depth = if cfg!(debug_assertions) { 48 } else { 900 };
+    let mut text = String::from("SELECT * WHERE { ?item a <urn:Product> .");
+    for i in 1..=depth {
+        text.push_str(&format!(" OPTIONAL {{ ?item <urn:p{i}> ?v{i} }}"));
+    }
+    text.push('}');
+    let prepared = PreparedQuery::parse(&text).unwrap();
+    let graph = Graph::load_str(
+        &format!("<urn:a> a <urn:Product> ; <urn:p1> <urn:b> ; <urn:p{depth}> <urn:c> ."),
+        "turtle",
+    )
+    .unwrap();
+    let result = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || query_prepared(&graph, &prepared).unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(result.vars.len(), depth + 1);
+    assert_eq!(result.rows.len(), 1);
+    let row = &result.rows[0];
+    assert_eq!(row.iter().flatten().count(), 3);
+    let value = |name: &str| {
+        let col = result.vars.iter().position(|v| v.as_str() == name).unwrap();
+        row[col].as_ref().unwrap().to_string()
+    };
+    assert_eq!(value("item"), "<urn:a>");
+    assert_eq!(value("v1"), "<urn:b>");
+    assert_eq!(value(&format!("v{depth}")), "<urn:c>");
+}
+
+#[test]
 fn prepared_ask_construct_describe() {
     let graph = g(4);
     let ask_q = PreparedQuery::parse("PREFIX : <http://ex/> ASK { :s1 :p ?o }").unwrap();
