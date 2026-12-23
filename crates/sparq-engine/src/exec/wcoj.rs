@@ -723,6 +723,45 @@ pub(super) fn hash_join_with_parallelism(
         key_cols: shared,
         right_only: probe_only,
     };
+    // One distinct key per build row bounds output by input. With narrow
+    // bindings, a batch bounds both misses and row copies between polls.
+    // Keep per-row accounting for any working-set or capacity limit.
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    let batched = _parallel
+        && probe.rows.len() >= PROBE_BATCH
+        && build.vars.len() <= Row::new().inline_size()
+        && probe.vars.len() <= Row::new().inline_size()
+        && budget::active()
+        && !budget::working_set_limited()
+        && !budget::evaluation_capacity_active();
+    // For a serial probe with strictly increasing build IDs, one row
+    // offset per ID replaces the tuple keys and posting lists. The
+    // smaller side fits in u32 because both inputs are below PAR_THRESHOLD.
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if batched && probe.rows.len() < PAR_THRESHOLD && keys.key_cols.len() == 1 {
+        let (bk, pk) = keys.key_cols[0];
+        if build.rows.is_sorted_by(|a, b| a[bk] < b[bk]) {
+            let offsets: FxHashMap<_, _> = build
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (row[bk], i as u32))
+                .collect();
+            let rows = probe_unique_batches(&probe.rows, |chunk, out| {
+                for row in chunk {
+                    if let Some(&i) = offsets.get(&row[pk]) {
+                        out.push(merge_rows(
+                            &build.rows[i as usize],
+                            row,
+                            &[],
+                            &keys.right_only,
+                        ));
+                    }
+                }
+            });
+            return Bindings::unsorted(out_vars, rows);
+        }
+    }
     #[cfg(feature = "parallel")]
     let tables = if _parallel {
         try_partitioned_build(&build.rows, &keys)
@@ -735,21 +774,19 @@ pub(super) fn hash_join_with_parallelism(
     let tables = vec![sjoin::build_table(&build.rows, &keys)];
     #[cfg(all(test, feature = "parallel"))]
     indexed_probe_tests::BUILD_TABLES.set(tables.len());
-    // One distinct key per build row bounds output by input. With narrow
-    // bindings, a batch bounds both misses and row copies between polls.
-    // Keep per-row accounting for any working-set or capacity limit.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if _parallel
-        && probe.rows.len() >= PROBE_BATCH
-        && tables.len() == 1
-        && tables[0].len() == build.rows.len()
-        && build.vars.len() <= Row::new().inline_size()
-        && probe.vars.len() <= Row::new().inline_size()
-        && budget::active()
-        && !budget::working_set_limited()
-        && !budget::evaluation_capacity_active()
-    {
-        let rows = probe_unique_batches(&build.rows, &probe.rows, &keys, &tables);
+    if batched && tables.len() == 1 && tables[0].len() == build.rows.len() {
+        let rows = probe_unique_batches(&probe.rows, |chunk, out| {
+            sjoin::hash_probe_serial(
+                chunk,
+                &keys,
+                &build.rows,
+                &tables,
+                &keys.right_only,
+                &sjoin::NoBudget,
+                out,
+            );
+        });
         return Bindings::unsorted(out_vars, rows);
     }
     // The probe is read-only over the (partitioned) table, so for a large probe side build the
@@ -825,12 +862,7 @@ pub(super) fn hash_join_with_parallelism(
 const PROBE_BATCH: usize = 256;
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn probe_unique_batches(
-    build: &[Row],
-    probe: &[Row],
-    keys: &sjoin::JoinKeys,
-    tables: &[sjoin::JoinTable],
-) -> Vec<Row> {
+fn probe_unique_batches(probe: &[Row], emit: impl Fn(&[Row], &mut Vec<Row>) + Sync) -> Vec<Row> {
     use rayon::prelude::*;
 
     #[cfg(test)]
@@ -843,15 +875,7 @@ fn probe_unique_batches(
         #[cfg(test)]
         bind_join_run_grouping::observe_poll(rows.len());
         limits.worker_check(rows.len())?;
-        sjoin::hash_probe_serial(
-            chunk,
-            keys,
-            build,
-            tables,
-            &keys.right_only,
-            &sjoin::NoBudget,
-            &mut rows,
-        );
+        emit(chunk, &mut rows);
         Ok(rows)
     };
     let rows = if probe.len() >= PAR_THRESHOLD {
@@ -2444,6 +2468,63 @@ mod indexed_probe_tests {
                 });
             }
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ordered_id_build_skips_postings_only_for_unique_serial_probes() {
+        let active = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        let capped = QueryBudget {
+            max_rows: Some(2 * PAR_THRESHOLD),
+            ..active.clone()
+        };
+        let n = PROBE_BATCH;
+        let vars = |names: [&str; 2]| names.map(|v| Variable::new(v).unwrap()).to_vec();
+        for (len, reverse, duplicate, composite, limits, compact) in [
+            (n, false, false, false, &active, true),
+            (3 * n, true, false, false, &active, true),
+            (3 * n, false, true, false, &active, false),
+            (3 * n, false, false, true, &active, false),
+            (3 * n, false, false, false, &capped, false),
+            (n - 1, false, false, false, &active, false),
+            (PAR_THRESHOLD, false, false, false, &active, false),
+        ] {
+            // The final key may duplicate its predecessor. Probe both
+            // extremes repeatedly with misses and a different column order.
+            let mut build = Bindings::unsorted(
+                vars(["v", "k"]),
+                (0..n.min(len) as Id)
+                    .map(|i| Row::from_slice(&[i + 1, i * 65537]))
+                    .collect(),
+            );
+            let last = build.rows.len() - 1;
+            let high = if duplicate {
+                build.rows[last - 1][1]
+            } else {
+                Id::MAX
+            };
+            build.rows[last][1] = high;
+            let keys = [high, NO_ID, 65537, 7];
+            let probe = Bindings::unsorted(
+                vars(["k", if composite { "v" } else { "p" }]),
+                (0..len)
+                    .rev()
+                    .map(|i| Row::from_slice(&[keys[i % keys.len()], i as Id + 1]))
+                    .collect(),
+            );
+            let (l, r) = if reverse {
+                (probe, build)
+            } else {
+                (build, probe)
+            };
+            let expected = hash_join_with_parallelism(&l, &r, false);
+            BUILD_TABLES.set(0);
+            let actual = budget::with_budget(limits, || hash_join_ref(&l, &r));
+            assert_eq!(BUILD_TABLES.take() == 0, compact);
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert_eq!(actual.rows, expected.rows);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
