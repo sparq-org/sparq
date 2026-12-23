@@ -918,6 +918,14 @@ fn positive_conjuncts_share_a_page_without_the_excluded_object() {
                 let test = parts.join(" && ");
                 let query = format!("SELECT ?s {{ {source} FILTER({test}) }} ORDER BY ?s {cut}");
                 check_cut(&query, None);
+                for dead in [
+                    "(BOUND(?s) || EXISTS { ?s :category 3 })",
+                    "(BOUND(?s) || EXISTS { ?s :q 2 })",
+                ] {
+                    for combined in [format!("{dead} && {test}"), format!("{test} && {dead}")] {
+                        check_cut(&query.replace(&test, &combined), None);
+                    }
+                }
                 let impossible = query.replace("category 3", "category 1");
                 let q = format!("{PREFIX}{impossible}");
                 let report = Plan::explain(&q, 1, 64, NUMERIC_SCHEMA);
@@ -961,6 +969,8 @@ fn indexed_example_groups_include_every_predicate() {
                         expected.is_none(),
                         "{q}"
                     );
+                    assert_eq!(Plan::explain(&q, 2, 64, schema).first_failure, None, "{q}");
+                    assert!(Plan::with_schema(&q, 2, 64, schema).is_ok(), "{q}");
                 }
             }
         }
@@ -982,5 +992,53 @@ fn inactive_lookups_leave_room_for_source_restrictions() {
                 check_cut(&q.replace("urn:d", "urn:c"), FIXED);
             }
         }
+    }
+}
+
+#[test]
+fn source_lookup_terms_survive_crowded_membership_lists() {
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for list in ["1,3,4,5,6,2", "1,2,3,4,5,6"] {
+            let q = format!("SELECT ?s {{ ?s :p ?x FILTER(?x IN ({list})) }} ORDER BY (EXISTS {{ ?s :p 2 }}) {cut}");
+            check_cut(&q, None);
+            check_cut(&q.replace(":p 2", ":p 7"), FIXED);
+        }
+        for list in ["2,3,4,5,6", "6,5,4,3,2"] {
+            let q = format!("SELECT ?s {{ ?s :p ?x FILTER(EXISTS {{ ?s :p 6 }} && ?x IN ({list})) }} ORDER BY ?s {cut}");
+            check_cut(&q, None);
+            check_cut(&q.replace(":p 6", ":p 7"), FIXED);
+        }
+    }
+}
+
+#[test]
+fn mandatory_lookups_respect_term_kinds_and_bound_guards() {
+    let vc = "https://www.w3.org/2018/credentials#";
+    for cut in ["LIMIT 1", "OFFSET 1"] {
+        for pattern in [
+            format!("?d <{vc}issuer> ?x"),
+            format!("?x <{vc}issuer> ?v"),
+            format!("?x <{vc}credentialSubject> ?v"),
+        ] {
+            let q = format!(
+                "SELECT ?s {{ ?s :p ?x FILTER NOT EXISTS {{ {pattern} }} }} ORDER BY ?s {cut}"
+            );
+            check_cut(&q, None);
+            check_cut(&q.replace("NOT EXISTS", "EXISTS"), FIXED);
+        }
+        for class in [
+            format!("{vc}VerifiableCredential"),
+            sparq_merkle_suite::columns::LICENCE.into(),
+        ] {
+            for guard in ["", "FILTER BOUND(?d)", "FILTER BOUND(?s)"] {
+                let q = format!("SELECT ?s {{ ?s :p ?x FILTER EXISTS {{ ?d a <{class}> {guard} }} }} ORDER BY ?s {cut}");
+                check_cut(&q, None);
+                check_cut(&q.replace("FILTER EXISTS", "FILTER NOT EXISTS"), FIXED);
+                check_cut(&q.replace(&class, "urn:unknown"), FIXED);
+            }
+        }
+        let guard = format!("SELECT ?s {{ ?s :p ?x FILTER EXISTS {{ ?d <{vc}issuer> ?v FILTER BOUND(?v) }} }} ORDER BY ?s {cut}");
+        check_cut(&guard, None);
+        check_cut(&guard.replace("?d <", "?s <"), FIXED);
     }
 }

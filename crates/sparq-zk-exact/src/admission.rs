@@ -274,7 +274,7 @@ impl Plan {
         slots: u8,
         max: u32,
         schema: u64,
-        minimum: Option<u8>,
+        request: Option<&Request>,
         report: &mut ResourceReport,
     ) -> Result<Self> {
         report.profile(schema, slots)?;
@@ -288,7 +288,7 @@ impl Plan {
         // Preview has no minimum. On an actual request reject any cut
         // before preparing a constant SELECT. Lowering can still impose
         // additional selection requirements on an unsliced request.
-        if minimum == Some(0) && parsed.sliced {
+        if request.is_some_and(|r| r.min_credentials == 0) && parsed.sliced {
             return Err(Error::InvalidRequest);
         }
         if let Ok(plan) = Self::age_query(parsed.query()) {
@@ -296,7 +296,7 @@ impl Plan {
         }
         Ok(Self {
             program: Some(Arc::new(Program::compile_parsed(
-                parsed, slots, max, schema, report,
+                parsed, slots, max, schema, report, request,
             )?)),
             cutoff: 10101,
             view: View::Default,
@@ -720,7 +720,7 @@ impl Request {
             self.max_credentials,
             self.max_results,
             self.schema(),
-            Some(self.min_credentials),
+            Some(self),
             report,
         )?;
         if matches!(plan.view, View::Subject)

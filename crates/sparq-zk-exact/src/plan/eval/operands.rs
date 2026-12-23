@@ -2,11 +2,26 @@
 //! Keep complete cells through expression evaluation. Only the final sort
 //! key collapses numeric peers. The examples contain no wallet data.
 use super::*;
-use crate::plan::{Comparison, Expr, Scope};
+use crate::plan::{Comparison, Expr, OrderExamples, Scope};
 use ark_relations::gr1cs::SynthesisError::AssignmentMissing;
 use oxrdf::{BlankNode, Literal, Term};
 use sparq_merkle_suite::columns::{WIDE_IRI_BYTES, WIDE_TEXT_BYTES};
 use std::collections::BTreeSet;
+
+struct Proposal {
+    page: usize,
+    atoms: [Atom; 3],
+    required: bool,
+}
+
+impl Proposal {
+    fn endpoints(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        [0, 2].into_iter().filter_map(|j| match self.atoms[j] {
+            Atom::Param(i) => Some(i),
+            Atom::Var(_) => None,
+        })
+    }
+}
 
 #[derive(Default)]
 struct Inputs {
@@ -14,7 +29,7 @@ struct Inputs {
     params: BTreeSet<usize>,
     lookup_params: BTreeSet<usize>,
     pages: BTreeSet<usize>,
-    scans: Vec<(usize, [Atom; 3])>,
+    scans: Vec<Proposal>,
 }
 
 impl Inputs {
@@ -47,7 +62,11 @@ impl Inputs {
                         self.test(t, None);
                     }
                     if page != 0 && required != Some(false) {
-                        self.scans.push((page, atoms.clone()));
+                        self.scans.push(Proposal {
+                            page,
+                            atoms: atoms.clone(),
+                            required: required == Some(true),
+                        });
                     }
                 }
             }
@@ -170,6 +189,7 @@ const DISTINCT_KEYS: usize = 32;
 #[derive(Default)]
 struct Trials {
     rows: usize,
+    examples: OrderExamples,
 }
 
 impl Trials {
@@ -213,8 +233,8 @@ impl<'a> Key<'a> {
                         // Propose a correlated triple using the source of a
                         // direct copy. Evaluation still uses the bound name.
                         if let Expr::Term(origin) = e {
-                            for (_, atoms) in &mut masks.scans {
-                                for atom in atoms {
+                            for proposal in &mut masks.scans {
+                                for atom in &mut proposal.atoms {
                                     if atom.variable() == Some(*v) {
                                         *atom = origin.clone();
                                     }
@@ -240,8 +260,10 @@ impl<'a> Key<'a> {
         }
         // Repeated references to the same pattern can have different
         // parameter slots. Seed that pattern once, even across IF arms.
+        // A speculative occurrence must not hide a required one.
+        masks.scans.sort_by_key(|scan| !scan.required);
         let mut patterns = BTreeSet::new();
-        masks.scans.retain(|(page, atoms)| {
+        masks.scans.retain(|Proposal { page, atoms, .. }| {
             let pattern = atoms.each_ref().map(|atom| match atom {
                 Atom::Var(v) => (false, *v),
                 Atom::Param(i) => (true, trace.ids[*i]),
@@ -263,7 +285,7 @@ impl<'a> Key<'a> {
 
     // Evaluate the source, its row masks and the selected key together.
     // Keep source parameters separate from the examples drawn from the key.
-    fn database(&self, params: &[Term]) -> Option<Database> {
+    fn database(&self, params: &[Term], examples: OrderExamples) -> Option<Database> {
         let mut source = Inputs::default();
         match &self.source.op {
             Op::Values(rows) => {
@@ -284,17 +306,19 @@ impl<'a> Key<'a> {
         source.params.extend(&self.masks.params);
         source.params.extend(&self.inputs.lookup_params);
         source.params.extend(&self.masks.lookup_params);
-        let mut required_predicates = BTreeSet::new();
+        let mut required_predicates = BTreeMap::new();
         let mut cells = vec![Cell::empty(); params.len()];
         for &i in self.inputs.params.union(&source.params) {
             cells[i] = cell(params.get(i)?)?;
-            if matches!(&params[i], Term::NamedNode(p) if examples::REQUIRED.contains(&p.as_str()))
-            {
-                required_predicates.insert(i);
+            if let Term::NamedNode(p) = &params[i] {
+                if let Some((name, _)) = examples.facts().find(|(name, _)| *name == p.as_str()) {
+                    required_predicates.insert(i, name);
+                }
             }
         }
         Some(Database {
             params: cells,
+            examples,
             required_predicates,
             ..Default::default()
         })
@@ -396,7 +420,7 @@ impl<'a> Key<'a> {
             .masks
             .scans
             .iter()
-            .filter(|(page, _)| Some(*page) != primary)
+            .filter(|scan| Some(scan.page) != primary)
             .collect();
 
         // First try empty auxiliary pages. Each eligible row must pass
@@ -413,9 +437,10 @@ impl<'a> Key<'a> {
             }
         }
         if !scans.is_empty() {
-            // Try the combined page, then the first two patterns alone
-            // (or each row alone for a single pattern). All occurrences
-            // of a predicate see exactly the same triples in each trial.
+            // A speculative branch can propose a triple forbidden by a
+            // negative conjunct. Try required facts alone first when the
+            // two sets differ. Retain the combined and individual trials.
+            let mixed = scans[0].required && !scans.last().unwrap().required;
             for (i, a) in keys.iter().enumerate() {
                 let Some(a) = a else { continue };
                 for (j, b) in keys.iter().enumerate().skip(i + 1) {
@@ -425,17 +450,20 @@ impl<'a> Key<'a> {
                     if a == b && (primary.is_none() || tied) {
                         continue;
                     }
-                    for attempt in 0..3 {
+                    for attempt in usize::from(!mixed)..4 {
                         if !trials.charge(2) {
                             return Err(AssignmentMissing);
                         }
-                        for (page, _) in &scans {
-                            db.pages.get_mut(page).unwrap().clear();
+                        for scan in &scans {
+                            db.pages.get_mut(&scan.page).unwrap().clear();
                         }
                         for (k, scan) in scans.iter().enumerate() {
                             for (r, index) in [i, j].into_iter().enumerate() {
                                 let seed = if scans.len() == 1 { r } else { k };
-                                if attempt == 0 || attempt == seed + 1 {
+                                if (attempt == 0 && scan.required)
+                                    || attempt == 1
+                                    || attempt == seed + 2
+                                {
                                     examples::propose(
                                         db,
                                         profile,
@@ -484,26 +512,27 @@ impl<'a> Key<'a> {
             ),
             Op::Scan(page, [s, Atom::Param(p), o]) if *page != 0 && *page < PAGES.len() => {
                 let predicate = PAGES[*page].0;
-                // Reserve the bounded examples for direct terms first.
-                // Pattern constants are still encoded for evaluation. Only
-                // listed proposals can contribute additional source terms.
-                let lookups = self
-                    .inputs
+                // Key lookups and required same-page matches can constrain
+                // a source term as strongly as a direct expression. Keep
+                // their endpoints ahead of unrelated filter constants.
+                let primary = |scan: &&Proposal| scan.page == *page;
+                let key = self.inputs.scans.iter().filter(primary);
+                let required = self
+                    .masks
                     .scans
                     .iter()
-                    .chain(&self.masks.scans)
-                    .flat_map(|(_, atoms)| atoms)
-                    .filter_map(|a| match a {
-                        Atom::Param(i) => Some(i),
-                        Atom::Var(_) => None,
-                    });
+                    .filter(primary)
+                    .filter(|s| s.required);
+                let others = self.inputs.scans.iter().chain(&self.masks.scans);
                 let terms = self
                     .inputs
                     .params
                     .iter()
-                    .chain(self.masks.params.difference(&self.inputs.params))
-                    .chain(lookups)
-                    .map(|&i| &params[i]);
+                    .copied()
+                    .chain(key.chain(required).flat_map(Proposal::endpoints))
+                    .chain(self.masks.params.iter().copied())
+                    .chain(others.flat_map(Proposal::endpoints))
+                    .map(|i| &params[i]);
                 let sample = Page {
                     index: *page,
                     profile,
@@ -615,9 +644,9 @@ impl<'a> Key<'a> {
                 // pair before a tie can discard one of its members.
                 if let [left, right, ..] = subjects.as_slice() {
                     for object in &objects {
-                        let requested = self.masks.scans.iter().any(|(i, atoms)| {
-                            i == page
-                                && matches!(atoms, [_, _, Atom::Param(j)] if params[*j] == object.term)
+                        let requested = self.masks.scans.iter().any(|scan| {
+                            scan.page == *page
+                                && matches!(scan.atoms[2], Atom::Param(j) if params[j] == object.term)
                         });
                         if requested
                             && sample.valid(&left.cell, &object.cell)
@@ -688,8 +717,21 @@ impl Node {
         &self,
         params: &[Term],
         profile: u64,
+        examples: OrderExamples,
     ) -> std::result::Result<(), &'static str> {
-        self.check_order(params, profile, &mut Trials::default())
+        let mut trials = Trials {
+            examples,
+            ..Default::default()
+        };
+        self.check_order(params, profile, &mut trials)?;
+        if examples.status || examples.holder {
+            // Setup decoding only knows the schema and slot bound. Never
+            // admit a request whose query could not be reconstructed there.
+            // Both checks share the same per-cut row budget.
+            trials.examples = OrderExamples::new(examples.slots, None);
+            self.check_order(params, profile, &mut trials)?;
+        }
+        Ok(())
     }
 
     fn check_order(
@@ -733,7 +775,7 @@ impl Node {
         checks.sort_by_key(|key| !key.direct);
         for key in checks {
             if key
-                .database(params)
+                .database(params, trials.examples)
                 .is_some_and(|mut db| key.prove(&mut db, params, profile, trials))
             {
                 return Ok(());
@@ -767,11 +809,15 @@ fn order_checks_only_referenced_parameters() {
     assert!(cell(&invalid).is_none());
     assert_eq!(plan.params.len(), 2);
     plan.params.push(invalid.clone());
-    assert!(input.row_order(&plan.params, schema).is_ok());
+    assert!(input
+        .row_order(&plan.params, schema, OrderExamples::default())
+        .is_ok());
     for i in 0..2 {
         let mut params = plan.params.clone();
         params[i] = invalid.clone();
-        assert!(input.row_order(&params, schema).is_err());
+        assert!(input
+            .row_order(&params, schema, OrderExamples::default())
+            .is_err());
     }
 }
 

@@ -267,7 +267,8 @@ pub(crate) struct Database {
     // example is unknown, distinct from a SPARQL error or UNDEF.
     unknown: Option<super::Scope>,
     // Parameter slots for the predicates required in every example.
-    required_predicates: std::collections::BTreeSet<usize>,
+    examples: super::OrderExamples,
+    required_predicates: BTreeMap<usize, &'static str>,
     pages: BTreeMap<usize, Vec<Triple>>,
     subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
@@ -536,22 +537,8 @@ impl Database {
                     if page == 0 {
                         // The planner assigns a fixed predicate to page zero
                         // only when no listed page carries that predicate.
-                        let [s, Atom::Param(p), o] = atoms else {
-                            return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
-                        };
-                        if self.required_predicates.contains(p) {
-                            // Every credential matches this unconstrained
-                            // pattern. Its specific identities are unknown.
-                            if let (Atom::Var(a), Atom::Var(b)) = (s, o) {
-                                if a != b
-                                    && matches!(n.op, Op::Scan(..))
-                                    && row.get(*a).bound()? == Bit::FALSE
-                                    && row.get(*b).bound()? == Bit::FALSE
-                                {
-                                    return Ok(Truth(Bit::TRUE, Bit::TRUE));
-                                }
-                            }
-                            return Err(ark_relations::gr1cs::SynthesisError::AssignmentMissing);
+                        if let Some(answer) = self.required_match(n, atoms, row)? {
+                            return Ok(Truth(Bit::TRUE, answer));
                         }
                     }
                 }

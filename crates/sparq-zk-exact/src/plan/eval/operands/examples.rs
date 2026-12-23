@@ -114,14 +114,102 @@ fn term(
         .map(|v| v.term.clone())
 }
 
-// The issuer requires both types, an issuer and a credential subject.
-// Their root can be distinct from every subject on the listed pages.
-pub(super) const REQUIRED: [&str; 4] = [
-    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-    "https://www.w3.org/2018/credentials#issuer",
-    "https://www.w3.org/2018/credentials#credentialSubject",
+// Minimum default-graph facts of an issued document. A fixed object
+// witnesses that particular type, without identifying its subject.
+type Fact = (&'static str, Option<&'static str>);
+const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
+const BASE: [Fact; 4] = [
+    (
+        TYPE,
+        Some("https://www.w3.org/2018/credentials#VerifiableCredential"),
+    ),
+    (TYPE, Some(sparq_merkle_suite::columns::LICENCE)),
+    (ISSUER, None),
+    (
+        "https://www.w3.org/2018/credentials#credentialSubject",
+        None,
+    ),
 ];
+const STATUS: [Fact; 5] = [
+    ("https://www.w3.org/2018/credentials#credentialStatus", None),
+    (
+        TYPE,
+        Some("https://www.w3.org/ns/credentials/status#BitstringStatusListEntry"),
+    ),
+    (
+        "https://www.w3.org/ns/credentials/status#statusListCredential",
+        None,
+    ),
+    (
+        "https://www.w3.org/ns/credentials/status#statusListIndex",
+        None,
+    ),
+    (
+        "https://www.w3.org/ns/credentials/status#statusPurpose",
+        None,
+    ),
+];
+const HOLDER: [Fact; 3] = [
+    ("https://www.w3.org/2018/credentials#confidenceMethod", None),
+    (TYPE, Some("https://w3id.org/security#Multikey")),
+    ("https://w3id.org/security#publicKeyMultibase", None),
+];
+
+impl OrderExamples {
+    pub(super) fn facts(self) -> impl Iterator<Item = Fact> {
+        BASE.into_iter()
+            .chain(self.status.then_some(STATUS).into_iter().flatten())
+            .chain(self.holder.then_some(HOLDER).into_iter().flatten())
+    }
+}
+
+impl Database {
+    // Only the public example evaluator calls this. Keep constrained
+    // identities unknown unless the term kinds rule out every match.
+    pub(in crate::plan::eval) fn required_match(
+        &self,
+        n: &Node,
+        atoms: &[Atom; 3],
+        row: &Row,
+    ) -> Result<Option<Bit>> {
+        let [s, Atom::Param(p), o] = atoms else {
+            return Err(AssignmentMissing);
+        };
+        let Some(&predicate) = self.required_predicates.get(p) else {
+            return Ok(None);
+        };
+        let subject = self.atom(s, row);
+        let object = self.atom(o, row);
+        let free_subject = subject.bound()? == Bit::FALSE;
+        let free_object = object.bound()? == Bit::FALSE;
+        if (!free_subject && subject.is(IRI)? == Bit::FALSE && subject.is(BLANK)? == Bit::FALSE)
+            || (predicate == ISSUER && !free_object && object.is(IRI)? == Bit::FALSE)
+        {
+            return Ok(Some(Bit::FALSE));
+        }
+        if let Op::Filter(Test::Bound(v), _) = &n.op {
+            if !atoms.iter().any(|a| a.variable() == Some(*v)) {
+                self.check_binding(*v, row)?;
+                if row.get(*v).bound()? == Bit::FALSE {
+                    return Ok(Some(Bit::FALSE));
+                }
+            }
+        }
+        if !free_subject || s.variable() == o.variable() {
+            return Err(AssignmentMissing);
+        }
+        let object_id = object.id.value()?;
+        if free_object
+            || self.examples.facts().any(|(p, fixed)| {
+                p == predicate && fixed.is_some_and(|name| iri(name).id.value() == Ok(object_id))
+            })
+        {
+            return Ok(Some(Bit::TRUE));
+        }
+        Err(AssignmentMissing)
+    }
+}
 
 pub(super) fn propose(
     db: &mut Database,
@@ -129,7 +217,9 @@ pub(super) fn propose(
     params: &[Term],
     source: &[(&Example, &Example)],
     row: &Row,
-    (index, atoms): &(usize, [Atom; 3]),
+    Proposal {
+        page: index, atoms, ..
+    }: &Proposal,
 ) -> Option<()> {
     let [s, p, o] = atoms;
     let page = Page {
@@ -160,23 +250,23 @@ pub(super) fn propose(
     {
         return Some(());
     }
-    // The source and all auxiliary pages share one document. An indexed
-    // subject group also spans predicates. Never charge duplicate triples.
-    let listed = || db.pages.range(1..).map(|(_, rows)| rows);
-    if rows.len() >= page_capacity(*index, profile)
-        || REQUIRED.len() + listed().map(Vec::len).sum::<usize>() >= page_capacity(0, profile)
-        || (profile == sparq_merkle_suite::columns::INDEXED_SCHEMA
-            && listed()
-                .flatten()
-                .filter(|t| t.cells[0].id.value() == Ok(sid))
-                .count()
-                >= sparq_merkle_suite::columns::directory::GROUP)
-    {
-        return None;
-    }
-    db.pages
-        .get_mut(index)?
-        .push(page.triple((&subject, &object)));
+    // The default graph merges distinct triples. Limits apply to each
+    // issuing document, including any source rows in its first slot.
+    let reserved = db.examples.facts().count();
+    let slot = (0..db.examples.slots).find(|&i| {
+        let here = |t: &&Triple| t.slot == i;
+        let listed = || db.pages.range(1..).flat_map(|(_, page)| page).filter(here);
+        rows.iter().filter(here).count() < page_capacity(*index, profile)
+            && reserved + listed().count() < page_capacity(0, profile)
+            && (profile != sparq_merkle_suite::columns::INDEXED_SCHEMA
+                || listed()
+                    .filter(|t| t.cells[0].id.value() == Ok(sid))
+                    .count()
+                    < sparq_merkle_suite::columns::directory::GROUP)
+    })?;
+    let mut triple = page.triple((&subject, &object));
+    triple.slot = slot;
+    db.pages.get_mut(index)?.push(triple);
     Some(())
 }
 
@@ -195,7 +285,11 @@ mod tests {
             Term::from(Literal::from(n)),
         ];
         db.params = params.iter().map(|t| cell(t).unwrap()).collect();
-        let scan = (page, [0, 1, 2].map(Atom::Param));
+        let scan = Proposal {
+            page,
+            atoms: [0, 1, 2].map(Atom::Param),
+            required: true,
+        };
         db.pages.entry(page).or_default();
         propose(db, profile, &params, &[], &Row::unit(), &scan).is_some()
     }
@@ -206,11 +300,11 @@ mod tests {
                  <urn:vc> <{}> <{}> .\n\
                  <urn:vc> <{}> <urn:authority> .\n\
                  <urn:vc> <{}> <urn:driver> .\n",
-            REQUIRED[0],
-            REQUIRED[1],
+            BASE[0].0,
+            BASE[1].0,
             columns::LICENCE,
-            REQUIRED[2],
-            REQUIRED[3]
+            BASE[2].0,
+            BASE[3].0
         )
     }
 
@@ -255,6 +349,86 @@ mod tests {
         assert!(!issues(SCHEMA, &doc));
         db.pages.get_mut(&6).unwrap().clear();
         assert!(add(&mut db, SCHEMA, 10, 0, 1));
+    }
+
+    #[test]
+    fn issuer_matches_distinguish_nonmatches_from_unknown_identities() {
+        let program = Program::compile(
+            &format!("SELECT ?d ?v {{ ?d <{ISSUER}> ?v }}"),
+            1,
+            64,
+            SCHEMA,
+            &mut Default::default(),
+        )
+        .unwrap();
+        let Op::Project(scan) = &program.root.op else {
+            panic!("expected projection");
+        };
+        let (page, atoms) = lookup(scan).unwrap();
+        assert_eq!(page, 0);
+        let [_, Atom::Param(p), Atom::Var(v)] = atoms else {
+            panic!("expected issuer lookup");
+        };
+        let mut db = Database::default();
+        db.required_predicates.insert(*p, ISSUER);
+        let mut row = Row::unit();
+        assert_eq!(
+            db.required_match(scan, atoms, &row).unwrap(),
+            Some(Bit::TRUE)
+        );
+        row.cells
+            .insert(*v, cell(&Literal::from(1).into()).unwrap());
+        assert_eq!(
+            db.required_match(scan, atoms, &row).unwrap(),
+            Some(Bit::FALSE)
+        );
+        row.cells.insert(*v, iri("urn:authority"));
+        assert!(matches!(
+            db.required_match(scan, atoms, &row),
+            Err(AssignmentMissing)
+        ));
+    }
+
+    #[test]
+    fn document_and_page_limits_restart_at_each_slot() {
+        for (status, holder, reserved) in [
+            (false, false, 4),
+            (false, true, 7),
+            (true, false, 9),
+            (true, true, 12),
+        ] {
+            let mut db = Database {
+                examples: OrderExamples {
+                    slots: 1,
+                    status,
+                    holder,
+                },
+                ..Database::default()
+            };
+            let mut left = columns::CAPACITY - reserved;
+            for page in [2, 3, 4, 6, 7, 8, 9] {
+                for s in 0..left.min(page_capacity(page, SCHEMA)) {
+                    assert!(add(&mut db, SCHEMA, page, s, 1));
+                    left -= 1;
+                }
+            }
+            assert_eq!(left, 0);
+            assert!(!add(&mut db, SCHEMA, 10, 0, 1));
+            db.examples.slots = 2;
+            assert!(add(&mut db, SCHEMA, 10, 0, 1));
+            assert_eq!(db.pages[&10][0].slot, 1);
+            assert!(add(&mut db, SCHEMA, 10, 0, 1));
+            assert_eq!(db.pages[&10].len(), 1);
+        }
+
+        let mut db = Database::default();
+        db.examples.slots = 2;
+        let cap = page_capacity(6, columns::NUMERIC_SCHEMA);
+        for s in 0..2 * cap {
+            assert!(add(&mut db, columns::NUMERIC_SCHEMA, 6, s, 1));
+            assert_eq!(db.pages[&6][s].slot, s / cap);
+        }
+        assert!(!add(&mut db, columns::NUMERIC_SCHEMA, 6, 2 * cap, 1));
     }
 
     #[test]

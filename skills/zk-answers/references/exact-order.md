@@ -82,7 +82,11 @@ where permitted and nonintegral decimals. In addition to the built-in
 examples it tries up to four query IRIs for subjects and for IRI-only
 account objects. Generic objects have two independent budgets of four
 terms each, one for quantities and one for IRIs and plain strings together.
-Key constants precede constants needed only by filters. The planner
+The planner gives key constants and same-page key lookups priority,
+then required same-page lookups, then direct filter constants.
+Other lookup terms come last. For example, the lookup in
+`ORDER BY (EXISTS { ?s :p 2 })` on `?s :p ?x` can use the object
+`2` even if a long `FILTER(?x IN (...))` mentions it last. The planner
 skips known exclusions before counting examples and tries the two
 closest fixed-point values on either side of numeric bounds within the
 same budget. Quantity-only pages use the quantity budget. Name objects
@@ -140,26 +144,41 @@ For filter membership the planner models one triple pattern with a
 fixed predicate in the default graph, optionally guarded by BOUND.
 GRAPH, directory lookups and other active forms outside this fragment
 can prevent admission. Start with empty pages outside the source.
-The planner first draws candidate terms from direct expressions.
-It keeps lookup parameters available to evaluate the original filter.
+The planner keeps lookup parameters available to evaluate the original filter.
 A required negative condition does not seed the pattern it excludes.
 For example, the planner can propose both category 1 and q 2 while
 leaving category 3 absent. It still tests all three conditions on both rows.
-Alternatives and computed expressions retain bounded trials.
+When an alternative could add an excluded triple, the planner tries
+the required positive patterns together before adding optional ones.
+Repeating a required pattern inside an alternative preserves its priority.
 
 Each distinct listed proposal can add one triple per candidate.
-Repeated triples count once. The document budget reserves two type
-triples, the issuer and the credential subject. Each signed predicate
-has its own limit. Under INDEXED3, at most eight triples can share a
-subject across the source and auxiliary pages. For one pattern, also
+Repeated triples count once. The planner places each distinct triple
+in the first available credential up to the public slot bound. Each
+credential needs room for its two type triples, issuer and credential
+subject. Each signed predicate has a separate limit. Under INDEXED3,
+at most eight triples per credential can share a subject across all
+predicates. Two credentials can therefore supply nine different facts
+for the same IRI in the merged default graph. For one pattern, also
 try each candidate alone. For several, also try the first two separately.
+
+`Plan::explain()` uses the schema and public bounds. For an actual
+request, `Request::explain()` checks the credential policy too.
+Requiring a status entry reserves its link, type, list, index and purpose.
+When every allowed issuer requires holder binding, reserve the confidence
+method link, Multikey type and public key. With partial scope the example
+can use an issuer outside that scope. A request must also pass the
+schema check used when decoding a setup. The checks share the row budget.
 
 All lookups read the same pages within an attempt. A fixed predicate
 assigned to the document page cannot occur on a listed predicate page.
-An unguarded pattern with distinct, unbound subject and object variables
-always matches `rdf:type`, `vc:issuer` or `vc:credentialSubject`, where
-`vc:` denotes `https://www.w3.org/2018/credentials#`. More specific
-active lookups on those predicates remain unresolved. An optional
+A required predicate always matches a pattern with distinct, unbound
+subject and object variables. A BOUND guard on either variable or
+an already bound outer name preserves that match. The two required
+credential types also match as fixed objects with a free subject.
+No literal can match a subject or a `vc:issuer` object, where
+`vc:` denotes `https://www.w3.org/2018/credentials#`. Other constrained
+identities on required predicates can remain unresolved. An optional
 predicate can be absent from an example, so
 `NOT EXISTS { ?s <urn:other> ?v }` can pass. A real credential can
 contain this predicate and exclude the row. For example, `EXISTS { ?s :q 1 }` and

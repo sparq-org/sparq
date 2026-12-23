@@ -298,6 +298,7 @@ struct Analysis<'a>(
     &'a Node,
     u64,
     std::cell::RefCell<&'a mut ResourceReport>,
+    OrderExamples,
 );
 // What the consumer of this node needs. A projection can hide a sort
 // operand without erasing its rank. A predicate can observe its input
@@ -313,6 +314,7 @@ pub(super) fn check(
     program: &Program,
     report: &mut ResourceReport,
     folded: bool,
+    examples: OrderExamples,
 ) -> Result<(usize, Option<usize>)> {
     let need = if program.names.is_none() && !program.construct() {
         Need::Cardinality
@@ -326,6 +328,7 @@ pub(super) fn check(
         &program.root,
         program.profile,
         std::cell::RefCell::new(report),
+        examples,
     );
     let vars = if folded {
         Domains::new()
@@ -881,7 +884,7 @@ impl Analysis<'_> {
                             ..
                         }
                     ) {
-                        if let Err(reason) = a.row_order(self.0, self.2) {
+                        if let Err(reason) = a.row_order(self.0, self.2, self.4) {
                             self.guard(false, reason)?;
                         }
                     }
@@ -1053,6 +1056,7 @@ fn divisor_at_the_remainder_boundary() {
         &program.root,
         program.profile,
         std::cell::RefCell::new(&mut report),
+        OrderExamples::default(),
     );
     assert!(analysis.average_divisor(8192).is_ok());
     assert!(analysis.average_divisor(8193).is_err());
@@ -1078,6 +1082,7 @@ fn a_missing_domain_cannot_establish_tie_order() {
         &program.root,
         program.profile,
         std::cell::RefCell::new(&mut report),
+        OrderExamples::default(),
     );
     assert!(!program.output.is_empty());
     assert!(analysis
