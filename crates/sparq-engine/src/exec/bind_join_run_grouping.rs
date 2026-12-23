@@ -896,6 +896,40 @@ fn filtered_object_runs_decline_compression_and_pending_updates() {
 }
 
 #[test]
+fn sparse_subject_keys_start_with_a_point_probe() {
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..256 {
+        ttl.push_str(&format!(":s{i} :value :a, :b .\n"));
+    }
+    ttl.push_str(":s128 :key :selected . :s255 :key :selected .");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s ?v WHERE { ?s :value ?v . ?s :key :selected }";
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    take_observed();
+    let result = crate::query_with_budget(&g, q, &live).unwrap();
+    assert_eq!(result.rows.len(), 4);
+    assert_eq!(OBSERVED.take().1, [Perm::Spo; 2]);
+
+    // The same keys can also drive a bounded step in a longer chain.
+    // Reject excess fanout before opening the predicate range.
+    let [s, v] = ["s", "v"].map(|name| Variable::new(name).unwrap());
+    let keys = ["urn:s128", "urn:s255"].map(|iri| Row::from_slice(&[id(&g, iri)]));
+    let mut limit = 1;
+    let trial = bind_join_bounded::<true>(
+        (&g, g.store()),
+        Bindings::unsorted(vec![s.clone()], keys.into()),
+        &[None, Some(id(&g, "urn:value")), None],
+        &[Some(s), None, Some(v)],
+        (0, 0),
+        None,
+        (&mut limit, |_| true, |_| true),
+    )
+    .unwrap();
+    assert!(trial.is_none());
+    assert_eq!(OBSERVED.take().1, [Perm::Spo]);
+}
+
+#[test]
 fn subject_probes_reuse_only_key_ordered_ranges() {
     let ttl = format!("{TTL} ex:n1 ex:name 'A' . ex:n3 ex:name 'B' .");
     let g = Graph::load_str(&ttl, "turtle").unwrap();
@@ -972,7 +1006,7 @@ fn subject_probes_reuse_only_key_ordered_ranges() {
             // Compact indexes lack PSO. POS can group subjects only
             // when the object is fixed as well.
             let scans = if raw && g.store().has_perm(perm) {
-                vec![perm]
+                vec![Perm::Spo, perm]
             } else {
                 vec![Perm::Spo; 5]
             };
@@ -1854,7 +1888,8 @@ fn dp_sparse_chain_starts_from_active_subjects_under_object_skew() {
     let live = crate::QueryBudget::cancelled_by(Arc::default());
     // Both inactive subjects reach the same named endpoint. Their
     // duplicate key still needs only a point lookup on the second hop.
-    for (active, rows, last) in [(true, 16, Perm::Pso), (false, 2, Perm::Spo)] {
+    let scans = [Perm::Spo, Perm::Pso, Perm::Spo, Perm::Pso];
+    for (active, rows, probes) in [(true, 16, 4), (false, 2, 3)] {
         let q = format!(
             "PREFIX : <urn:> SELECT ?s ?n WHERE {{ ?s :active {active} . ?s :edge ?i . ?i :name ?n }}"
         );
@@ -1867,7 +1902,7 @@ fn dp_sparse_chain_starts_from_active_subjects_under_object_skew() {
         assert_eq!(query_bag(actual), query_bag(expected));
         assert!(SPARSE_USED.take());
         if g.store().has_perm(Perm::Pso) {
-            assert_eq!(OBSERVED.take().1, [Perm::Pso, last]);
+            assert_eq!(OBSERVED.take().1, &scans[..probes]);
         }
     }
 }
@@ -1981,7 +2016,6 @@ fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let live = crate::QueryBudget::cancelled_by(Arc::default());
-    let pair_probes = if g.store().has_perm(Perm::Pso) { 1 } else { 2 };
     for (body, rows, probes, scans) in [
         ("?s :edge ?i . ?s :active true . ?i :name ?n", 1, 1, 0),
         ("?s :name ?n . ?s :tag 2 . :root :pick ?s", 0, 0, 0),
@@ -2003,8 +2037,8 @@ fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
         ("?s :tag 6 . :root :pick ?s . ?s :name ?n", 60_000, 1, 1),
         // Either key fits alone. The second overflows, so the full scan
         // must join the original sibling once and drop the partial rows.
-        ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000, pair_probes, 1),
-        ("?s :name ?n . ?s :tag 4 . :root :pick ?s", 60_000, pair_probes, 1),
+        ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000, 2, 1),
+        ("?s :name ?n . ?s :tag 4 . :root :pick ?s", 60_000, 2, 1),
     ] {
         let q = format!("PREFIX : <urn:> SELECT ?n ?s WHERE {{ {body} }}");
         let expected = crate::without_dp_planner(|| crate::query(&g, &q).unwrap());
