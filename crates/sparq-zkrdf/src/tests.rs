@@ -1645,7 +1645,7 @@ fn tied_witnesses_can_vary_every_key_after_the_budget_is_spent() {
     for mask in 0..512usize {
         let mut bits = mask;
         let (rows, all) = choices
-            .draw(&plan, 0, |n| {
+            .draw(&plan, 0, &[], |n| {
                 assert_eq!(n, 2);
                 let next = bits & 1;
                 bits >>= 1;
@@ -1942,7 +1942,7 @@ fn hidden_term_width_and_repeated_patterns_do_not_break_ties() {
         assert_eq!(choices.count, 1);
         for i in [0, 1] {
             let (selected, all) = choices
-                .draw(&plan, 0, |n| {
+                .draw(&plan, 0, &[], |n| {
                     assert_eq!(n, 2);
                     i
                 })
@@ -1979,7 +1979,7 @@ fn repeated_union_positions_stay_reachable_across_the_retry_boundary() {
         assert_eq!(choices.selections().count(), 1 << n);
         for mut bits in 0..(1 << n) {
             let (rows, all) = choices
-                .draw(&plan, 0, |k| {
+                .draw(&plan, 0, &[], |k| {
                     assert_eq!(k, 2);
                     let next = bits & 1;
                     bits >>= 1;
@@ -2140,7 +2140,7 @@ fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() 
         let candidates = choices(2, repeated_last);
         let mut proposals = candidates.marginal(&plan, Selection::Strict).unwrap();
         assert_eq!(proposals.len(), 1);
-        let shared = proposals.pop().unwrap();
+        let shared = candidates.rows(proposals.pop().unwrap());
         // The short arm also contains 2, but uses a different FILTER.
         assert_eq!(
             plan.origins(&shared),
@@ -2345,7 +2345,7 @@ fn unvisited_tie_weights_exclude_the_prefix_exactly() {
     let all: Vec<_> = choices.selections().collect();
     for (index, expected) in all.iter().skip(65).enumerate() {
         let (picked, weight) = choices
-            .draw(&plan, 65, |n| {
+            .draw(&plan, 65, &[], |n| {
                 assert_eq!(n, 63);
                 index
             })
@@ -2353,10 +2353,32 @@ fn unvisited_tie_weights_exclude_the_prefix_exactly() {
         assert_eq!(weight, 63);
         assert_eq!(picked, *expected);
     }
-    assert!(choices.draw(&plan, 128, |_| panic!("exhausted")).is_none());
-    let (last, weight) = choices.draw(&plan, 32, |n| n - 1).unwrap();
+    assert!(choices
+        .draw(&plan, 128, &[], |_| panic!("exhausted"))
+        .is_none());
+    let (last, weight) = choices.draw(&plan, 32, &[], |n| n - 1).unwrap();
     assert_eq!(last, all[127]);
     assert_eq!(weight, 96);
+
+    // One price overlaps the prefix. The other removes the last
+    // choice in both the indexed and rejection-sampling branches.
+    let priced = [
+        ((0..7).collect(), vec![0; 7]),
+        ((0..7).collect(), vec![1; 7]),
+    ];
+    let (pick, weight) = choices.draw(&plan, 65, &priced, |n| n - 1).unwrap();
+    assert_eq!((pick, weight), (all[126].clone(), 62));
+    let mut draws = [1; 14];
+    draws[13] = 0;
+    let mut draws = draws.into_iter();
+    let (pick, weight) = choices
+        .draw(&plan, 32, &priced, |_| draws.next().unwrap())
+        .unwrap();
+    assert_eq!((pick, weight), (all[126].clone(), 95));
+    assert!(draws.next().is_none());
+    assert!(choices
+        .draw(&plan, 127, &priced, |_| panic!("exhausted"))
+        .is_none());
 }
 
 #[test]
@@ -2580,5 +2602,56 @@ fn visible_key_column_exempts_a_join_with_a_masked_object() {
                 .all(|f| f[2].is_blank_node()));
         }
         assert!(prove(&req, &wallet[..1]).is_err());
+    }
+}
+
+#[test]
+fn priced_witnesses_leave_only_unvisited_ties_in_the_draw() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let doc = cover_document(
+        &keys,
+        0,
+        "<urn:a> <urn:p> <urn:o> .
+        <urn:b> <urn:p> <urn:o> .
+        <urn:c> <urn:p> <urn:o> .",
+    );
+    let cover = [&doc];
+    let holder = Holder {
+        policy: Selection::Strict,
+        budget: &|_| usize::MAX,
+    };
+    for (first, second) in [(":b", ":c"), (":c", ":b")] {
+        let req = cover_request(
+            &format!(
+                "PREFIX : <urn:> SELECT DISTINCT ?s {{
+              {{ VALUES ?s {{ :x }} :a :p :o }}
+              UNION {{ VALUES ?s {{ {} }} :a :p :o }}
+              UNION {{ VALUES ?s {{ :y }} {first} :p :o }}
+              UNION {{ VALUES ?s {{ :y }} {second} :p :o }} }}",
+                ":y ".repeat(65)
+            ),
+            &keys,
+        );
+        let plan = req.plan().unwrap();
+        let choices = plan.witnesses(plan.wallet_rows(facts(&cover), holder.policy).unwrap());
+        let result = plan.answer(&choices.first(), None, 2).unwrap();
+        assert_eq!(choices.selections().count(), 67);
+        let mut remaining = 64;
+        let best = with_indices(&[0], || {
+            try_cover(
+                &req,
+                &plan,
+                &cover,
+                &choices,
+                &result,
+                holder,
+                &mut remaining,
+            )
+        })
+        .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(best.ties, 2);
+        let p = best.finish(&req).unwrap();
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
     }
 }

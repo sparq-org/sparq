@@ -61,26 +61,26 @@ issuer choices. Original ASK rejects excess choices up front. For one
 issuer ASK v3 prioritizes complete witnesses. Prefer the wallet answer,
 then issuer and document hash order. Try larger covers as needed. Check
 up to two extra choices per cover, before and after repricing shared costs.
-Rank by views, bytes, then facts. Count each successful set once.
-Search can miss solutions and bias ties.
+Rank by views, bytes, then facts. Exclude priced choices from the draw
+and its weight. Search can miss solutions and bias ties.
 Use up to four views from distinct issuers, two hundred and fifty-six
 statements per view and one hundred thousand working rows.
 
-All profiles allow conjunctive variable-constant FILTERs (`<`, `<=`, `=`,
-`>=`, `>`) on canonical signed 64-bit `xsd:integer` and unzoned `YYYY-MM-DD`.
-Matches check visible terms in scope and require ranges for hidden ones.
+Conjunctive FILTERs compare variables with constants (`<`, `<=`, `=`, `>=`, `>`)
+on canonical signed 64-bit `xsd:integer` and unzoned `YYYY-MM-DD`. Matches
+check visible terms in scope and require ranges for hidden ones.
 
 Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
 Bind projections and keys. Each row needs a signed triple. `prove` refuses
 missing OPTIONAL witnesses and unprovable comparisons. `prove_available_matches`
 can skip them. `prove_with_separate_masks` also skips visibility conflicts
-and separates hidden bindings, sometimes needing more ranges. For a short
-LIMIT it tries reversed ties for the same projected slice. Matches support
-`xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and `xsd:dateTimeStamp`.
-Typed bounds accept end-of-day midnight. Signed terms must round-trip.
-Query blanks and fixed paths lowered to triples are existential. Absence,
-aggregates, ORDER BY, OFFSET, general paths, named graphs and arbitrary
-expressions are refused.
+and separates hidden bindings, sometimes needing more ranges. If conflicts
+change a LIMIT slice, try reversing ties to recover it. Keep the first
+full slice as a fallback. Matches support `xsd:unsignedInt` and whole-second
+zoned `xsd:dateTime` and `xsd:dateTimeStamp`. Typed bounds and query-only
+VALUES or BIND accept end-of-day midnight. Signed terms must round-trip.
+Query blanks and expanded paths are existential. Refuse absence, aggregates,
+ORDER BY, OFFSET, general paths, named graphs and arbitrary expressions.
 
 ### Evidence and trust
 

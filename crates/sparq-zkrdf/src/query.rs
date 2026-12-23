@@ -263,6 +263,18 @@ impl Plan {
     }
 
     pub fn wallet_rows(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
+        self.wallet_selection(facts, policy, true)
+            .map(|(rows, _)| rows)
+    }
+
+    // Report when recovering the wallet slice displaced another full
+    // answer. Only that case needs a fallback if the preferred proof fails.
+    pub fn wallet_selection(
+        &self,
+        facts: Vec<Fact>,
+        policy: Selection,
+        prefer_full: bool,
+    ) -> Result<(Vec<Row>, bool)> {
         // Only single-witness ASK can skip an unprovable candidate in
         // both the wallet and signed view. The original ASK checks all.
         let omit = (self.is_ask() && !self.v1) || policy != Selection::Strict;
@@ -272,10 +284,9 @@ impl Plan {
             Evaluation::StrictWallet
         };
         let mut rows = self.evaluate(facts, &Claims::new(), mode)?;
-        if policy == Selection::SeparateMasks {
-            self.retain_compatible(&mut rows, true)?;
-        }
-        Ok(rows)
+        let displaced = policy == Selection::SeparateMasks
+            && self.retain_compatible(&mut rows, true, prefer_full)?;
+        Ok((rows, displaced))
     }
 
     // Reverse the input before the stable projection sort to explore
@@ -291,7 +302,7 @@ impl Plan {
         } else {
             rows.reverse();
         }
-        self.retain_compatible(&mut rows, false).ok()?;
+        self.retain_compatible(&mut rows, false, false).ok()?;
         (rows.len() < count).then(|| self.witnesses(rows))
     }
 
@@ -334,12 +345,15 @@ impl Plan {
     // A signed slot has one visibility in a view. Compare the visibility
     // needed by each match alone, before combining their join equalities.
     // Ignoring a conflicting row must not reserve any of its other slots.
-    fn retain_compatible(&self, rows: &mut Vec<Row>, retry_short: bool) -> Result<()> {
-        self.sort_rows(rows, |row| row);
+    fn compatible_indices(
+        &self,
+        rows: &[Row],
+        order: impl Iterator<Item = usize>,
+    ) -> Result<Vec<usize>> {
         let mut masks = HashMap::new();
         let mut kept = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
-            let (facts, local) = self.row_disclosure(row)?;
+        for index in order {
+            let (facts, local) = self.row_disclosure(&rows[index])?;
             let required = facts.iter().enumerate().map(|(i, fact)| {
                 // Both mandatory statements share the root subject, and their
                 // predicates and objects are always public.
@@ -362,25 +376,44 @@ impl Plan {
             }
             kept.push(index);
         }
-        // A short slice never reaches cover selection. Try the opposite
-        // order within ties here, but only for the original projected bag.
+        Ok(kept)
+    }
+
+    fn retain_compatible(
+        &self,
+        rows: &mut Vec<Row>,
+        retry: bool,
+        prefer_full: bool,
+    ) -> Result<bool> {
+        self.sort_rows(rows, |row| row);
+        let mut kept = self.compatible_indices(rows, 0..rows.len())?;
+        let mut displaced = false;
         if let Some(limit) = self
             .limit
-            .filter(|&n| retry_short && rows.len() >= n && kept.len() < rows.len())
+            .filter(|&n| retry && rows.len() >= n && kept.len() < rows.len())
         {
-            if self
-                .slice_projection(kept.iter().map(|&i| &rows[i]), limit)
-                .len()
-                < limit
-            {
+            let projection =
+                |indices: &[usize]| self.slice_projection(indices.iter().map(|&i| &rows[i]), limit);
+            let current = projection(&kept);
+            let filled = current.len() == limit;
+            if !filled || prefer_full {
                 let target = self.slice_projection(rows.iter(), limit);
-                if target.len() == limit {
-                    let mut other = rows.clone();
-                    other.reverse();
-                    self.retain_compatible(&mut other, false)?;
-                    if self.slice_projection(other.iter(), limit) == target {
-                        *rows = other;
-                        return Ok(());
+                if target.len() == limit && current != target {
+                    // Reverse only within projection ties. Keep the rows in
+                    // place until the preferred order is known.
+                    let mut order: Vec<_> = (0..rows.len()).collect();
+                    for tied in order.chunk_by_mut(|&i, &j| {
+                        self.form
+                            .projection()
+                            .iter()
+                            .all(|v| rows[i][v] == rows[j][v])
+                    }) {
+                        tied.reverse();
+                    }
+                    let other = self.compatible_indices(rows, order.into_iter())?;
+                    if projection(&other) == target {
+                        kept = other;
+                        displaced = filled;
                     }
                 }
             }
@@ -389,7 +422,7 @@ impl Plan {
             .into_iter()
             .map(|i| std::mem::take(&mut rows[i]))
             .collect();
-        Ok(())
+        Ok(displaced)
     }
 
     fn evaluate(&self, facts: Vec<Fact>, claims: &Claims, mode: Evaluation) -> Result<Vec<Row>> {
@@ -451,7 +484,9 @@ impl Plan {
                             }
                             Ok((bounds.lo..=bounds.hi).contains(&x))
                         }
-                        Some(Term::Literal(lit)) => satisfies(lit, *bounds),
+                        Some(Term::Literal(lit)) => {
+                            satisfies(lit, *bounds, || self.patterns.typed_query_input(&row, var))
+                        }
                         _ if self.v1 => return Err(Error::UnsupportedComparison),
                         _ => Ok(false),
                     };
@@ -1371,7 +1406,7 @@ impl Witnesses {
     // Price a combination across the answer. A short ground fact
     // saves hidden responses only the first time it is disclosed.
     // A range can be cheaper across many groups than in any one row.
-    pub fn marginal(&self, plan: &Plan, policy: Selection) -> Option<Vec<Vec<Row>>> {
+    pub fn marginal(&self, plan: &Plan, policy: Selection) -> Option<Vec<Picks>> {
         if self.count < 2 {
             return None;
         }
@@ -1442,27 +1477,25 @@ impl Witnesses {
             group[*j].select(&mut charges, true, None);
         }
         let mut proposals = Vec::new();
-        for choice in [&forward, &picks] {
+        for mut choice in [forward, picks] {
+            // Align tied LIMIT seats with the enumeration order. Keep
+            // indices so a priced choice can be removed before sampling.
+            choice[self.tied_from..].sort_unstable();
             if choice
                 .iter()
                 .enumerate()
                 .any(|(at, &(i, j))| i != at || j != 0)
             {
-                proposals.push(
-                    choice
-                        .iter()
-                        .map(|&(i, j)| self.groups[i][j].clone())
-                        .collect(),
-                );
-            }
-            if forward == picks {
-                break;
+                let pick = choice.into_iter().unzip();
+                if !proposals.contains(&pick) {
+                    proposals.push(pick);
+                }
             }
         }
         (!proposals.is_empty()).then_some(proposals)
     }
 
-    fn rows(&self, (seats, indices): Picks) -> Vec<Row> {
+    pub fn rows(&self, (seats, indices): Picks) -> Vec<Row> {
         seats
             .into_iter()
             .zip(indices)
@@ -1493,6 +1526,7 @@ impl Witnesses {
         &self,
         plan: &Plan,
         tried: usize,
+        priced: &[Picks],
         mut choose: impl FnMut(usize) -> usize,
     ) -> Option<(Vec<Row>, u64)> {
         let mut ties = self.combinations();
@@ -1526,19 +1560,30 @@ impl Witnesses {
                 last = Some(pick);
             }
         }
-        let size = ties.size();
-        let remaining = size.checked_sub(visited).filter(|&n| n > 0)?;
-        // Both iterators use the same lexicographic order. An exhausted
-        // prefix in the full search is also a prefix among the ties.
-        if remaining <= visited {
-            let at = visited as usize + choose(remaining as usize);
-            return Some((self.rows(ties.picks().nth(at)?), remaining));
+        // The tied part of the prefix is also a prefix among the ties.
+        // Extra prices are unique, but can fall inside that prefix or
+        // outside the tied domain. Only remove the remaining ones.
+        let after_prefix = |pick: &Picks| last.as_ref().is_none_or(|prefix| pick > prefix);
+        let extras = priced
+            .iter()
+            .filter(|p| after_prefix(p) && ties.contains(p))
+            .count();
+        let omitted = visited + extras as u64;
+        let remaining = ties.size().checked_sub(omitted).filter(|&n| n > 0)?;
+        if remaining <= omitted {
+            let at = choose(remaining as usize);
+            let pick = ties
+                .picks()
+                .skip(visited as usize)
+                .filter(|p| !priced.contains(p))
+                .nth(at)?;
+            return Some((self.rows(pick), remaining));
         }
         // More than half of all draws qualify. Bound rejection sampling
         // even for a broken source of randomness.
         for _ in 0..128 {
             let pick = ties.sample(&mut choose);
-            if last.as_ref().is_none_or(|prefix| &pick > prefix) {
+            if after_prefix(&pick) && !priced.contains(&pick) {
                 return Some((self.rows(pick), remaining));
             }
         }
@@ -1547,7 +1592,7 @@ impl Witnesses {
 }
 
 // First choose the output occurrences, then a witness for each of them.
-type Picks = (Vec<usize>, Vec<usize>);
+pub(crate) type Picks = (Vec<usize>, Vec<usize>);
 
 struct Combinations {
     widths: Vec<usize>,

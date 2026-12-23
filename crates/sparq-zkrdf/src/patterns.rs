@@ -270,6 +270,17 @@ impl Patterns {
             })
     }
 
+    // A constant in another UNION arm cannot supply this mapping.
+    // A public equality on a triple variable still needs a signed term.
+    pub fn typed_query_input(&self, row: &Row, var: &Variable) -> bool {
+        self.profile == Profile::TypedMatches
+            && !self
+                .triples(row)
+                .flatten()
+                .any(|part| matches!(part, TermPattern::Variable(v) if v == var))
+            && self.inputs(row).is_ok_and(|inputs| inputs.contains(var))
+    }
+
     // Validate external bindings before they can stand in for a signed
     // position. Only a bound VALUES cell imposes a public term constraint.
     pub fn inputs<'a>(&'a self, row: &Row) -> Result<HashSet<&'a Variable>> {

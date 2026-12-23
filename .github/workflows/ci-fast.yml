@@ -153,6 +153,7 @@ jobs:
           cases=(
             tests::reverse_mask_search_keeps_later_choices_after_the_same_first_pair
             tests::shuffled_limit_pairs_count_each_witness_bag_once
+            tests::priced_witnesses_leave_only_unvisited_ties_in_the_draw
             tests::visible_key_column_exempts_a_join_with_a_masked_object
             tests::construct_reserves_all_pairs_before_comparing_masked_groups
             tests::construct_pair_budget_counts_the_whole_view_and_keeps_filled_slices
@@ -160,6 +161,9 @@ jobs:
             revisit_earlier_choices_when_a_later_group_pays_the_shared_charge
             keep_the_forward_distinct_choice_when_repricing_misses_a_join_disclosure
             typed_midnight_bounds_preserve_the_query_and_signed_term_rules
+            typed_public_midnight_keeps_values_occurrences_and_static_bindings
+            reversed_masks_must_fill_the_original_projected_slice
+            filled_masks_prefer_the_wallet_slice_and_keep_a_fitting_fallback
             a_skipped_arm_cannot_discount_an_unpaid_statement
             limit_reprices_each_shared_arm_after_its_first_selection
             visible_type_matches_fill_a_collapsed_slice_across_issuers

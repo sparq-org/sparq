@@ -131,7 +131,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   frame, then fewest disclosed facts. A draw from an unvisited group
   enters the sample only after checking the full signed view, answer
   and exact cost. Each visited provider assignment has one vote. A
-  sample from the remaining group uses its first providers and carries
+  previously priced choice contributes no weight to the remaining group.
+  A sample from that group uses its first providers and carries
   the estimated group size, capped at `u64::MAX`. Shuffled masks are an
   exception described below. Estimated ties can differ in cost or feasibility.
   Sampling need not be uniform across all feasible combinations.
@@ -196,10 +197,11 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   This also allows the omissions above. In lexical projection order the
   holder keeps a row if each shared position can keep the visibility it
   would have in that row alone. It can reverse projection ties for the
-  same answer. If masks leave a LIMIT short, the reverse order must
-  fill the original projected slice. Both orders can contribute
-  distinct bags even when
-  their first bags agree. If the search stops early, a shuffle can add
+  same answer. If conflicts shorten or change the projected LIMIT slice,
+  the holder tries reversing ties to recover the wallet slice. If that
+  proof fails, the holder can retry a different full slice in the original
+  order with a separate budget. Both orders can contribute distinct bags
+  even when their first bags agree. If the search stops early, a shuffle can add
   one new tied witness with weight one. Reordering a visited bag
   earns no extra vote. This can still omit provable
   rows. Each independent hidden binding gets its own placeholder,
@@ -225,8 +227,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   `xsd:integer` accepts integer constants from the list above after
   checking the source datatype. `xsd:dateTime` accepts a whole-second
   zoned `xsd:dateTime` or `xsd:dateTimeStamp`. A public end-of-day
-  midnight compares as the start of the next day. Signed timestamp
-  slots still require a spelling that round-trips.
+  midnight compares as the start of the next day in a bound or a VALUES
+  or static BIND input absent from signed triples in the active arm.
+  Signed timestamp slots still require a spelling that round-trips.
   Variables, nested calls, fractional inputs and cross-family casts
   are refused. Send the original query at both ends. Use the same
   selection functions and limits as for `Profile::Matches`.

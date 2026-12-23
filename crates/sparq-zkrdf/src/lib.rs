@@ -755,8 +755,49 @@ fn prove_with(
     });
     // Equal copies from the same signing key are one document choice.
     wallet.dedup_by(|a, b| a.issuer == b.issuer && a.facts == b.facts);
+    let initial = plan.wallet_selection(facts(&wallet), policy, true);
+    if let Ok((rows, true)) = initial {
+        // The original order filled the slice too. Its providers and
+        // disclosure costs can differ, so keep it as a separate fallback.
+        if let Ok(p) = search_wallet(
+            request,
+            &plan,
+            holder,
+            wallet.clone(),
+            Ok(rows),
+            true,
+            no_match,
+        ) {
+            return Ok(p);
+        }
+        let original = plan
+            .wallet_selection(facts(&wallet), policy, false)
+            .map(|(rows, _)| rows);
+        return search_wallet(request, &plan, holder, wallet, original, false, no_match);
+    }
+    search_wallet(
+        request,
+        &plan,
+        holder,
+        wallet,
+        initial.map(|(rows, _)| rows),
+        true,
+        no_match,
+    )
+}
+
+fn search_wallet(
+    request: &QueryRequest,
+    plan: &Plan,
+    holder: Holder<'_>,
+    mut wallet: Vec<&Credential>,
+    initial: Result<Vec<Row>>,
+    prefer_full: bool,
+    no_match: Error,
+) -> Result<Presentation> {
+    let policy = holder.policy;
     let mut first_error = None;
-    let rows = match plan.wallet_rows(facts(&wallet), policy) {
+    let rows = match initial {
         Ok(rows) => rows,
         Err(e @ (Error::UnsupportedComparison | Error::ResultNotProvable))
             if policy == Selection::Strict
@@ -777,12 +818,12 @@ fn prove_with(
     if rows.is_empty() {
         return Err(first_error.unwrap_or(no_match));
     }
-    let candidates = contributors(&plan, &wallet, &rows);
+    let candidates = contributors(plan, &wallet, &rows);
     let mut groups = provider_choices(
         request,
         &candidates,
         &plan.origins(&rows),
-        first_error.map(|_| &plan),
+        first_error.map(|_| plan),
     );
     if let Some(error) = first_error {
         // Replace only issuers with a candidate. An unsupported row from
@@ -810,7 +851,7 @@ fn prove_with(
         // A single issuer cannot combine two documents. Prioritize a
         // complete join before truncation, preserving hash order within
         // each class. Each bucket has an identical set of used facts.
-        let complete = complete_documents(&plan, &candidates, [rows.as_slice()]);
+        let complete = complete_documents(plan, &candidates, [rows.as_slice()]);
         groups[0].sort_by_key(|bucket| !complete.contains(&std::ptr::from_ref(bucket[0])));
     }
     // Positive rows can identify the desired answer even when their
@@ -862,10 +903,14 @@ fn prove_with(
         let selection = select(choice);
         let outcome = initial
             .take()
-            .map_or_else(|| plan.wallet_rows(facts(&selection), policy), Ok)
-            .and_then(|rows| {
-                search.build(request, &plan, &selection, rows, holder, MAX_SELECTIONS)
-            });
+            .map_or_else(
+                || {
+                    plan.wallet_selection(facts(&selection), policy, prefer_full)
+                        .map(|(rows, _)| rows)
+                },
+                Ok,
+            )
+            .and_then(|rows| search.build(request, plan, &selection, rows, holder, MAX_SELECTIONS));
         match outcome {
             Ok(Some(remaining)) => retries.push((choice, remaining)),
             Ok(None) => (),
@@ -889,7 +934,7 @@ fn prove_with(
         let selection = select(choice);
         let outcome = plan
             .wallet_rows(facts(&selection), policy)
-            .and_then(|rows| reduced.build(request, &plan, &selection, rows, holder, remaining));
+            .and_then(|rows| reduced.build(request, plan, &selection, rows, holder, remaining));
         if let Err(error) = outcome {
             reduced_error.get_or_insert(error);
         }
@@ -1279,7 +1324,8 @@ fn try_cover<'a>(
     }
     // The forward and revised choices can overlap the prefix or each
     // other. Size each new bag once, including the actual join disclosure.
-    for rows in marginal.into_iter().flatten() {
+    for pick in marginal.iter().flatten() {
+        let rows = choices.rows(pick.clone());
         if visited.insert(witness_bag(&rows, &mut ids)) {
             if let Ok(candidate) = check(&rows) {
                 Feasible::consider(&mut best, candidate);
@@ -1299,12 +1345,17 @@ fn try_cover<'a>(
         // A shuffled mask order overlaps both deterministic orders.
         // Credit only the observed combination, and only if it is new.
         plan.alternate_masks(facts(credentials), true)
-            .and_then(|other| other.draw(plan, 0, query::draw_index))
+            .and_then(|other| other.draw(plan, 0, &[], query::draw_index))
             .filter(|(rows, _)| !visited.contains(&witness_bag(rows, &mut ids)))
             .map(|(rows, _)| (rows, 1))
     } else {
         choices
-            .draw(plan, tried, query::draw_index)
+            .draw(
+                plan,
+                tried,
+                marginal.as_deref().unwrap_or_default(),
+                query::draw_index,
+            )
             .filter(|(rows, _)| {
                 visited.is_empty() || !visited.contains(&witness_bag(rows, &mut ids))
             })

@@ -508,8 +508,26 @@ class ExactEvaluatorSelection(unittest.TestCase):
         for event in ("pull_request", "push"):
             with self.subTest(event=event):
                 paths = trigger_paths(workflow, event)
+                # A later exclusion can cancel either required inclusion.
+                self.assertEqual([path for path in paths if path.startswith("!")], [])
                 self.assertIn(f"{native.relative_to(ROOT).as_posix()}/**", paths)
                 self.assertIn("proof-methods/**", paths)
+
+    def test_trigger_paths_never_returns_a_partial_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow = Path(tmp) / "workflow.yml"
+            prefix = ("on:\n  push:\n    paths:\n      - 'proof-methods/**'\n"
+                      "\n      # Keep reading after comments and blank lines.\n")
+            workflow.write_text(prefix + '      - "!proof-methods/subdir/**"  # excluded\n'
+                                "    branches:\n      - 'main'\n")
+            self.assertEqual(trigger_paths(workflow, "push"),
+                             ["proof-methods/**", "!proof-methods/subdir/**"])
+            workflow.write_text(prefix + "      - crates/sparq-zkrdf/**\n")
+            with self.assertRaisesRegex(ValueError, "unsupported push path entry"):
+                trigger_paths(workflow, "push")
+            workflow.write_text("on:\n  push:\n    paths: ['proof-methods/**']\n")
+            with self.assertRaisesRegex(ValueError, "unsupported push paths list"):
+                trigger_paths(workflow, "push")
 
     def test_every_execution_input_is_relevant(self):
         for path in EXACT_INPUTS:

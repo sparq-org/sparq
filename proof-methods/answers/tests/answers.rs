@@ -2230,9 +2230,38 @@ fn zk_detached_public_constants_do_not_require_a_second_range_proof() {
     }
 }
 
+enum FrameControl<'a> {
+    SeparateMasks {
+        conflicting_slice: &'a str,
+    },
+    Distinct {
+        predicate_counts: &'a [(&'a str, usize)],
+    },
+}
+
+fn check_disclosed_predicates(p: &AnswerPresentation, expected: &[(&str, usize)]) {
+    let inner: serde_json::Value = serde_json::from_slice(&proof_bytes(p)).unwrap();
+    let views: Vec<sparq_zkrdf::View> = serde_json::from_value(inner["view"].clone()).unwrap();
+    assert_eq!(views.len(), 1);
+    for &(predicate, count) in expected {
+        let actual = views[0]
+            .statements
+            .iter()
+            .flatten()
+            .filter(|fact| fact[1].to_string() == predicate)
+            .count();
+        assert_eq!(actual, count, "{predicate}");
+    }
+}
+
 // Derive the cap from a restricted query with the same public answer.
 // This includes multibase expansion, method identifiers and outer JSON.
-fn check_matches_at_control_size(claims: &str, control: &str, queries: &[String], separate: bool) {
+fn check_matches_at_control_size(
+    claims: &str,
+    control: &str,
+    queries: &[String],
+    fixture: FrameControl<'_>,
+) {
     let secret = sparq_zkrdf::bbs::SecretKey::from_bytes(&[1; 32]).unwrap();
     let doc = format!(
         "<urn:vc:0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
@@ -2265,7 +2294,40 @@ fn check_matches_at_control_size(claims: &str, control: &str, queries: &[String]
             zkrdf: vec![profile.issue(&secret, &doc).unwrap()],
             ..Wallet::default()
         };
-        let holder = if separate { masks } else { method };
+        let holder = match fixture {
+            FrameControl::SeparateMasks { conflicting_slice } => {
+                // Filling the larger slice needs both uses of :p. Ordinary
+                // disclosure permits them to share a visible position.
+                let mut full = request(conflicting_slice, &keys, &[method]);
+                full.max_result_size = 4;
+                let plain = sparq_engine::query(&graph, conflicting_slice).unwrap();
+                assert_eq!(plain.rows.len(), 4);
+                assert!(
+                    plain
+                        .rows
+                        .iter()
+                        .all(|row| row[0].as_ref().unwrap().to_string() == "<urn:a>")
+                );
+                let p = prove(method, &full, &wallet, &options()).unwrap();
+                assert_eq!(
+                    p.result,
+                    Answer::Select {
+                        variables: vec!["x".into()],
+                        rows: vec![vec![Some("<urn:a>".into())]; 4],
+                    }
+                );
+                assert_eq!(
+                    verify(method, &full, &p.encode(), &verifier(&Store::default())),
+                    Ok(p)
+                );
+                assert_eq!(
+                    prove(masks, &full, &wallet, &options()),
+                    Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+                );
+                masks
+            }
+            FrameControl::Distinct { .. } => method,
+        };
         let mut req = request(control, &keys, &[method]);
         req.max_result_size = sparq_engine::query(&graph, control)
             .unwrap()
@@ -2274,6 +2336,9 @@ fn check_matches_at_control_size(claims: &str, control: &str, queries: &[String]
             .try_into()
             .unwrap();
         let reference = prove(holder, &req, &wallet, &options()).unwrap();
+        if let FrameControl::Distinct { predicate_counts } = fixture {
+            check_disclosed_predicates(&reference, predicate_counts);
+        }
         let cap = reference.encode().len();
         for query in queries {
             let plain = sparq_engine::query(&graph, query).unwrap();
@@ -2297,6 +2362,9 @@ fn check_matches_at_control_size(claims: &str, control: &str, queries: &[String]
             let p = prove(holder, &req, &wallet, &options()).unwrap();
             let wire = p.encode();
             assert_eq!(p.result, expected);
+            if let FrameControl::Distinct { predicate_counts } = fixture {
+                check_disclosed_predicates(&p, predicate_counts);
+            }
             assert_eq!(wire.len(), cap);
             assert_eq!(
                 verify(method, &req, &wire, &verifier(&Store::default())),
@@ -2311,6 +2379,15 @@ fn check_matches_at_control_size(claims: &str, control: &str, queries: &[String]
                 prove(holder, &req, &wallet, &options()),
                 Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
             );
+            // Check the adapter before the outer size guard can return
+            // the same refusal for an already completed presentation.
+            let digest = req.digest().unwrap();
+            assert_eq!(
+                holder
+                    .make_evidence(&req, digest, &wallet, [0; 32], options().now)
+                    .err(),
+                Some(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+            );
         }
     }
 }
@@ -2322,21 +2399,21 @@ fn separate_masks_keep_the_fitting_detached_frame_in_both_arm_orders() {
         <urn:j> <urn:k> <urn:l> .
         <urn:a> <urn:p> <urn:a> .
         <urn:a> <urn:q> <urn:o> .";
-    let query = |arms: &str| {
+    let query = |arms: &str, limit| {
         format!(
-            "PREFIX : <urn:> SELECT ?x {{ {{ ?x :related ?w . :j :k :l }} UNION {arms} }} LIMIT 2"
+            "PREFIX : <urn:> SELECT ?x {{ {{ ?x :related ?w . :j :k :l }} UNION {arms} }} LIMIT {limit}"
         )
     };
     let join = "{ ?x :p ?y . ?y :q ?a }";
     let direct = "{ ?z :p ?x }";
+    let both = format!("{join} UNION {direct}");
     check_matches_at_control_size(
         claims,
-        &query(direct),
-        &[
-            query(&format!("{join} UNION {direct}")),
-            query(&format!("{direct} UNION {join}")),
-        ],
-        true,
+        &query(direct, 2),
+        &[query(&both, 2), query(&format!("{direct} UNION {join}"), 2)],
+        FrameControl::SeparateMasks {
+            conflicting_slice: &query(&both, 4),
+        },
     );
 }
 
@@ -2362,7 +2439,14 @@ fn forward_distinct_choice_keeps_the_fitting_detached_frame() {
         "{head} {{ {x} UNION {{ VALUES ?s {{ :x }} ?t :p :o . ?t :q :o }} \
          UNION {y} UNION {{ VALUES ?s {{ {keys} }} {h} }} }}"
     );
-    check_matches_at_control_size(&claims, &control, &[query], false);
+    check_matches_at_control_size(
+        &claims,
+        &control,
+        &[query],
+        FrameControl::Distinct {
+            predicate_counts: &[("<urn:p>", 1), ("<urn:q>", 0)],
+        },
+    );
 }
 
 #[test]
@@ -2450,7 +2534,9 @@ fn later_shared_cost_keeps_the_fitting_detached_distinct_frame() {
         &claims,
         &query(""),
         &[query(&format!("UNION {{ ?s {a} <urn:v> . {extra} }}"))],
-        false,
+        FrameControl::Distinct {
+            predicate_counts: &[(&b, 1), ("<urn:q>", 5), (&a, 0)],
+        },
     );
 }
 

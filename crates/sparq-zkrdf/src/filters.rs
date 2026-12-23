@@ -232,7 +232,11 @@ pub(crate) fn filters(
 
 // A type error discards only its mapping. Refuse a comparable numeric or
 // temporal domain for which we cannot prove the requested bounds.
-pub(crate) fn satisfies(lit: &Literal, bounds: Bounds) -> Result<bool> {
+pub(crate) fn satisfies(
+    lit: &Literal,
+    bounds: Bounds,
+    public: impl FnOnce() -> bool,
+) -> Result<bool> {
     if let Some((kind, value)) = number(lit) {
         if bounds.kind == Kind::LegacyInteger {
             if kind == Kind::UnsignedInt {
@@ -241,6 +245,16 @@ pub(crate) fn satisfies(lit: &Literal, bounds: Bounds) -> Result<bool> {
             return Ok(kind == Kind::Integer && (bounds.lo..=bounds.hi).contains(&value));
         }
         return Ok(kind.family() == bounds.kind && (bounds.lo..=bounds.hi).contains(&value));
+    }
+    // A typed VALUES cell or static BIND with no signed occurrence
+    // compares as a query constant. Keep its original term in the row.
+    if bounds.kind == Kind::DateTime
+        && matches!(lit.datatype(), xsd::DATE_TIME | xsd::DATE_TIME_STAMP)
+        && public()
+    {
+        if let Some((Kind::DateTime, value)) = bound(lit, Profile::TypedMatches) {
+            return Ok((bounds.lo..=bounds.hi).contains(&value));
+        }
     }
     let t = lit.datatype();
     let comparable = match bounds.kind {
