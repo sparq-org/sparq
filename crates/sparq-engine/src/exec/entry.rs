@@ -423,12 +423,7 @@ pub(super) fn single_pattern_scan_json_emit(
         GraphPattern::Project { inner, variables } => (Some(variables), inner),
         other => (None, other),
     };
-    if !is_conjunctive(inner) {
-        return None;
-    }
-    let mut patterns = Vec::new();
-    let mut filters = Vec::new();
-    flatten_conjunction(inner, &mut patterns, &mut filters);
+    let (patterns, filters) = scan_conjunction(inner)?;
     if patterns.len() != 1 {
         return None;
     }

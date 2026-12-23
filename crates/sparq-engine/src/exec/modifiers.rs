@@ -1046,6 +1046,106 @@ fn string_blocks_match_stable_slices_and_do_not_retry_a_late_miss() {
     assert_eq!(check(&g.into_compressed(), "p", "DESC", 0, 3), 0);
 }
 
+#[cfg(all(test, feature = "parallel", not(target_arch = "wasm32")))]
+mod string_block_mutations {
+    use super::*;
+    use sparq_core::store::Perm;
+
+    const BEST: usize = PAR_THRESHOLD;
+
+    fn graph(best: usize) -> Graph {
+        let mut dict = dict::Dict::new();
+        let p = dict.intern_iri("urn:p");
+        let triples = (0..=PAR_THRESHOLD)
+            .map(|i| {
+                let s = dict.intern_iri(&format!("urn:s{i}"));
+                let value = match i {
+                    0 => "b",
+                    _ if i == best => "a",
+                    _ => "z",
+                };
+                [s, p, dict.intern_lit(value, xsd::STRING.as_str(), None)]
+            })
+            .collect();
+        Graph::from_parts(dict, triples)
+    }
+
+    fn update(op: &str) -> String {
+        format!(r#"{op} DATA {{ <urn:s{BEST}> <urn:p> "a" }}"#)
+    }
+
+    fn first(g: &Graph, expected: usize) -> usize {
+        let q = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+        let live = crate::QueryBudget::cancelled_by(Default::default());
+        STRING_SCAN_VISITS.take();
+        let result = crate::query_with_budget(g, q, &live).unwrap();
+        let s = oxrdf::NamedNode::new(format!("urn:s{expected}")).unwrap();
+        assert_eq!(result.rows, [[Some(Term::NamedNode(s))]]);
+        STRING_SCAN_VISITS.take()
+    }
+
+    fn check_warm(g: &Graph, best: usize) {
+        let visits = first(g, best);
+        assert_eq!(
+            visits > 0 && visits < g.len(),
+            g.store().has_perm(Perm::Pso)
+        );
+    }
+
+    fn warm(g: &Graph, best: usize) {
+        let pso = g.store().has_perm(Perm::Pso);
+        assert_eq!(first(g, best), if pso { g.len() } else { 0 });
+        check_warm(g, best);
+    }
+
+    #[test]
+    fn deletion_reversal_and_named_replacement_keep_bounds_local() {
+        let mut g = graph(BEST);
+        warm(&g, BEST);
+        let snapshot = g.snapshot();
+        warm(&snapshot, BEST);
+        crate::update_in_place(&mut g, &update("DELETE")).unwrap();
+        assert_eq!(first(&g, 0), 0);
+        check_warm(&snapshot, BEST);
+        crate::update_in_place(&mut g, &update("INSERT")).unwrap();
+        assert!(!g.store().has_overlay());
+        check_warm(&g, BEST);
+
+        // Same predicate ID and range length, but the winning block moves.
+        let name = Term::NamedNode(oxrdf::NamedNode::new("urn:g").unwrap());
+        let mut dataset = Graph::new();
+        dataset.add_named(name.clone(), g).unwrap();
+        let old = dataset
+            .set_named(name.clone(), graph(BEST / 2))
+            .unwrap()
+            .unwrap();
+        warm(dataset.named_graph(&name).unwrap(), BEST / 2);
+        check_warm(&old, BEST);
+    }
+
+    #[cfg(feature = "txn")]
+    #[test]
+    fn transaction_commit_and_rollback_preserve_reader_bounds() {
+        let manager = crate::txn::TransactionManager::new(graph(BEST));
+        let reader = manager.begin_read();
+        warm(&reader, BEST);
+        for commit in [false, true] {
+            let mut tx = manager.begin_write();
+            warm(tx.graph(), BEST);
+            tx.update(&update("DELETE")).unwrap();
+            assert_eq!(first(tx.graph(), 0), 0);
+            if commit {
+                tx.commit().unwrap();
+                assert_eq!(first(&manager.begin_read(), 0), 0);
+            } else {
+                tx.rollback();
+                warm(&manager.begin_read(), BEST);
+            }
+            check_warm(&reader, BEST);
+        }
+    }
+}
+
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[test]
 fn string_slice_prepares_its_input_once() {

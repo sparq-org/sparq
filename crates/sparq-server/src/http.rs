@@ -7080,7 +7080,10 @@ pub(crate) fn query_worker_error(error: tokio::task::JoinError) -> Response {
     if error.is_panic() {
         query_worker_panic()
     } else {
-        json_error(StatusCode::INTERNAL_SERVER_ERROR, "query worker was cancelled")
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "query worker was cancelled",
+        )
     }
 }
 
