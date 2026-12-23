@@ -557,6 +557,30 @@ mod worker_cancel_tests {
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unique_probe_polls_for_cancellation_during_consecutive_misses() {
+        for n in [PAR_THRESHOLD - 1, PAR_THRESHOLD] {
+            let mut build = rows(1);
+            build.rows[0][0] = 2;
+            let mut probe = rows(n);
+            probe.rows.last_mut().unwrap()[0] = 2;
+
+            // Only the second batch sees cancellation. The flag is clear
+            // by the final check, and only the last probe would match.
+            pulse(1, |budget| {
+                with_budget(budget, || {
+                    let joined = hash_join(build, probe);
+                    assert_eq!(
+                        failure(),
+                        Some(QueryFailure::Budget(BudgetExceeded::Cancelled))
+                    );
+                    assert!(joined.rows.is_empty());
+                });
+            });
+        }
+    }
+
     #[test]
     fn hash_probe_checks_all_emitted_rows_before_a_later_interrupt() {
         use BudgetExceeded::{Bytes, Cancelled, Rows};

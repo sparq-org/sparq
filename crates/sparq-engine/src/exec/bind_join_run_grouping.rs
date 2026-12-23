@@ -1953,8 +1953,9 @@ fn dp_wide_star_bounds_all_probes_and_replays_on_overflow() {
 #[test]
 fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
     let mut ttl = String::from(
-        "@prefix : <urn:> . :a :tag 1, 3 . :b :tag 2, 3 .
-         :root :pick :a, :c, :d, :e . :a :name 'A' . :b :tag 4, 5 . :c :tag 4 . :d :tag 4 . :e :tag 5 .",
+        "@prefix : <urn:> . :a :tag 1, 3, 7 . :b :tag 2, 3 .
+         :root :pick :a, :c, :d, :e, :f . :a :name 'A' . :b :tag 4, 5 ; :name :s0 .
+         :c :tag 4 . :d :tag 4 . :e :tag 5, 6 . :f :tag 7, 8 . :s0 :tag 9 .",
     );
     // Only one active subject has an edge. Intersect before deciding
     // whether to probe the large name range with the surviving key.
@@ -1972,11 +1973,21 @@ fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
         ("?s :edge ?i . ?s :active true . ?i :name ?n", 1, 1, 0),
         ("?s :name ?n . ?s :tag 2 . :root :pick ?s", 0, 0, 0),
         ("?s :tag 2 . :root :pick ?s . ?s :name ?n", 0, 0, 0),
-        ("?s :name ?n . ?s :tag 1 . :root :pick ?s", 1, 0, 1),
+        // The intersection ties the smallest input. A lone key needs
+        // one probe, but a tie on multiple keys keeps the original scan.
+        ("?s :name ?n . ?s :tag 1 . :root :pick ?s", 1, 1, 0),
+        ("?s :tag 1 . :root :pick ?s . ?s :name ?n", 1, 1, 0),
+        // The smaller edge range cannot save a parallel scan.
+        ("?s :tag 1 . :root :pick ?s . ?s :edge ?n", 0, 0, 0),
+        ("?s :tag 7 . :root :pick ?s . ?s :name ?n", 1, 0, 1),
+        ("?s :tag 8 . :root :pick ?s . ?s :name ?n", 0, 1, 0),
+        // Binding the object still emits both matching subjects.
+        ("?s :active true . ?s :tag 9 . ?n :name ?s", 2, 1, 0),
         ("?s :name ?n . ?s :tag 3 . :root :pick ?s", 1, 1, 0),
         ("?s :tag 3 . :root :pick ?s . ?s :name ?n", 1, 1, 0),
         // A single surviving key can also exceed the allowance.
         ("?s :tag 5 . :root :pick ?s . ?s :name ?n", 60_000, 1, 1),
+        ("?s :tag 6 . :root :pick ?s . ?s :name ?n", 60_000, 1, 1),
         // Either key fits alone. The second overflows, so the full scan
         // must join the original sibling once and drop the partial rows.
         ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000, 2, 1),
@@ -1984,7 +1995,7 @@ fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
     ] {
         let q = format!("PREFIX : <urn:> SELECT ?n ?s WHERE {{ {body} }}");
         let expected = crate::without_dp_planner(|| crate::query(&g, &q).unwrap());
-        assert_eq!(expected.rows.len(), rows);
+        assert_eq!(expected.rows.len(), rows, "{body}");
         DP_JOINS.take();
         wcoj_tests::PROJECTED_SCANS.take();
         take_observed();
@@ -2395,12 +2406,14 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
         }
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let active = subjects.div_ceil(16);
+    let members = subjects.div_ceil(128);
     // In the first two cases Cout intersects :rank with the sole key-only
     // range first. Neither functional arm is worth probing from that range.
     for (middle, rows) in [
         (":kind :odd", 0),
-        (":active true", subjects.div_ceil(16)),
-        (":member true", subjects.div_ceil(128)), // only :value is worth probing
+        (":active true", active),
+        (":member true", members), // only :value is worth probing
         (":kind :odd ; :active true ; :kind :even", 0),
         (":rare ?a ; :kind :even", 1), // the smallest leaf also binds ?a
         (":rare ?a", 1),               // no key-only range
@@ -2418,15 +2431,20 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
     };
     // Cout joins the two key-only ranges first. Repricing can instead
     // pair :active with :value, which cannot merge in that order.
-    for (first, second, rows, probes) in [
-        (":kind :odd", ":active true", 0, 0),
-        (":kind :even", ":active true", subjects.div_ceil(16), 0),
+    let pso = BUILT.contains(&Perm::Pso);
+    for (first, second, rows, probes, indexed) in [
+        (":kind :odd", ":active true", 0, 0, false),
+        (":kind :even", ":active true", active, 0, false),
         // :member can probe :value, but :kind :even still needs a parallel scan.
-        (":kind :even", ":member true", subjects.div_ceil(128), 0),
-        (":kind :even", ":rare true", 1, 0),
-        (":rank 0", ":rare true", 1, 0),
+        (":kind :even", ":member true", members, 0, false),
+        (":kind :even", ":rare true", 1, 0, false),
+        // A singleton intersection can probe :value without repricing.
+        (":rank 0", ":rare true", 1, 1, false),
+        // A row carrying a payload keeps the scan. Without PSO the
+        // first pair cannot merge and the indexed plan runs instead.
+        (":rare ?a", ":rank 0", 1, usize::from(!pso), !pso),
         // A key-only leaf on the left cannot merge directly with :rank.
-        (":rare true", ":rank ?r", 1, 2),
+        (":rare true", ":rank ?r", 1, 2, true),
     ] {
         let q = format!("PREFIX : <urn:> SELECT * WHERE {{ ?s {first} ; {second} ; :value ?v }}");
         let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
@@ -2438,16 +2456,16 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
         take_observed();
         let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
         assert_eq!(got, expected);
-        if probes > 0 {
+        assert_eq!(take_observed().1, probes, "{q}");
+        if indexed {
             assert_eq!(DP_JOINS.take(), (2, 0));
-            assert_eq!(take_observed().1, probes);
         } else {
             assert_eq!(DP_PLAN.take(), Some(cout));
             assert_eq!(DP_JOINS.take(), (0, 2));
             assert_eq!(wcoj_tests::MERGED_SCANS.take(), 1);
             assert_eq!(
                 wcoj_tests::PROJECTED_SCANS.take(),
-                usize::from(BUILT.contains(&Perm::Pso))
+                usize::from(probes == 0 && pso)
             );
         }
     }
