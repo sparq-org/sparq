@@ -597,16 +597,11 @@ impl<'a> Key<'a> {
                     if a == b && (primary.is_none() || tied) {
                         continue;
                     }
+                    // Distinct patterns can propose the same facts after
+                    // substitution, deduplication and capacity checks.
+                    // Reuse a trial only for this pair of source rows.
+                    let mut tried = BTreeSet::new();
                     for attempt in attempts.clone() {
-                        // Required scans come first. With exactly one in
-                        // a mixed set, the first individual trial would
-                        // repeat the required-only pair on identical pages.
-                        if mixed && attempt == 2 && required == 1 {
-                            continue;
-                        }
-                        if !trials.charge(2) {
-                            return Err(AssignmentMissing);
-                        }
                         for scan in &scans {
                             db.pages.get_mut(&scan.page).unwrap().clear();
                         }
@@ -627,6 +622,12 @@ impl<'a> Key<'a> {
                                     );
                                 }
                             }
+                        }
+                        if !tried.insert(examples::auxiliary(db, primary)?) {
+                            continue;
+                        }
+                        if !trials.charge(2) {
+                            return Err(AssignmentMissing);
                         }
                         let left = self.passes(db, &rows[i]);
                         let right = self.passes(db, &rows[j]);
@@ -686,13 +687,12 @@ impl<'a> Key<'a> {
                     .chain(self.masks.params.iter().copied())
                     .chain(others.flat_map(Proposal::endpoints))
                     .map(|i| &params[i]);
-                let deferred = self
-                    .inputs
-                    .deferred
-                    .union(&self.masks.deferred)
-                    .map(|&i| &params[i]);
-                let excluded = self.masks.excluded.iter().map(|&i| &params[i]);
-                let fallback = deferred.clone().chain(excluded.clone());
+                // IRIs and strings have a shared fallback allowance.
+                // Merge their parameter positions before taking that prefix.
+                let mut fallback = self.masks.excluded.clone();
+                fallback.extend(&self.inputs.deferred);
+                fallback.extend(&self.masks.deferred);
+                let fallback = fallback.iter().map(|&i| &params[i]);
                 let sample = Page {
                     index: *page,
                     profile,
@@ -807,11 +807,18 @@ impl<'a> Key<'a> {
                     if predicate != NAME {
                         // Neighbors of a live bound must not displace skipped
                         // literals. Exclusions get the final allowance.
+                        let deferred = self
+                            .inputs
+                            .deferred
+                            .union(&self.masks.deferred)
+                            .map(|&i| &params[i]);
+                        let excluded = self.masks.excluded.iter().map(|&i| &params[i]);
                         add_examples(&mut objects, quantities(deferred, object));
                         add_examples(&mut objects, quantities(excluded, object));
                     }
                     (objects, split)
                 };
+                let full_pair = trials.examples.slots == 1 && page_capacity(*page, profile) == 2;
                 let mut compare = |pair: [(&Example, &Example); 2]| {
                     let rows = pair.map(|row| sample.triple(row));
                     db.pages.insert(*page, rows.into());
@@ -820,7 +827,7 @@ impl<'a> Key<'a> {
                 // A required pair can be far apart in subject order. Test
                 // it together before either row can fall out of the window.
                 // The trace already deduplicated these patterns by RDF term.
-                let mut ground = required.filter_map(|scan| {
+                let mut ground = required.clone().filter_map(|scan| {
                     let [Atom::Param(s), _, Atom::Param(o)] = scan.atoms else {
                         return None;
                     };
@@ -833,8 +840,50 @@ impl<'a> Key<'a> {
                 if let (Some((s1, o1)), Some((s2, o2))) = (ground.next(), ground.next()) {
                     match compare([(&s1, &o1), (&s2, &o2)]) {
                         Ok(Variation::Different) => return true,
+                        // No other page can contain both facts. On a tie
+                        // leave the remaining budget for the next key.
                         Err(_) => return false,
+                        _ if full_pair => return false,
                         _ => {}
+                    }
+                }
+                if full_pair {
+                    // If both subjects must appear, each has just one row.
+                    // Include pairs across the live and fallback lists. A
+                    // ground lookup also fixes that subject's object.
+                    let mut needed = subjects.iter().filter(|subject| {
+                        required.clone().any(|scan| {
+                            matches!(scan.atoms[0], Atom::Param(i) if params[i] == subject.term)
+                        })
+                    });
+                    if let (Some(left), Some(right)) = (needed.next(), needed.next()) {
+                        let possible = |subject: &Example, object: &Example| {
+                            required.clone().all(|scan| match scan.atoms {
+                                [Atom::Param(i), _, Atom::Param(j)]
+                                    if params[i] == subject.term =>
+                                {
+                                    params[j] == object.term
+                                }
+                                _ => true,
+                            }) && sample.valid(&subject.cell, &object.cell)
+                        };
+                        let candidates = |s: &Example| {
+                            objects
+                                .iter()
+                                .filter(|o| possible(s, o))
+                                .collect::<Vec<_>>()
+                        };
+                        let right_objects = candidates(right);
+                        for a in candidates(left) {
+                            for b in &right_objects {
+                                match compare([(left, a), (right, b)]) {
+                                    Ok(Variation::Different) => return true,
+                                    Err(_) => return false,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        return false;
                     }
                 }
                 // Both subjects may need the same written object. Try that
@@ -1115,6 +1164,18 @@ fn a_nullable_guard_keeps_the_lookup_optional() {
 #[test]
 fn ordered_lookups_charge_distinct_trials() {
     let schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
+    let cost = |q: &str| {
+        let p = Program::compile(q, 1, 64, schema, &mut Default::default()).unwrap();
+        let Op::Slice(_, _, _, input) = &p.root.op else {
+            panic!("expected slice")
+        };
+        let mut trials = Trials {
+            examples: OrderExamples::new(1, None),
+            ..Default::default()
+        };
+        input.check_order(&p.params, schema, &mut trials).unwrap();
+        trials.rows
+    };
     // The last of the 66 pairs is the first to survive. Each trial
     // charges both rows, in addition to the original VALUES table.
     for cut in ["LIMIT 1", "OFFSET 1"] {
@@ -1137,21 +1198,44 @@ fn ordered_lookups_charge_distinct_trials() {
                 2,
                 1,
             ),
+            // An unbound subject and the explicit default give the
+            // same page. The optional category still adds new facts.
+            (
+                "BIND(EXISTS { <urn:a> :q ?x } AS ?b) BIND(EXISTS { ?s :q ?x } AS ?c)
+              FILTER(?b=true && ?c=true && ?x>=11 && (EXISTS { <urn:a> :category ?x } || ?x>0))",
+                2,
+                1,
+            ),
+            // The required facts fill q. Trying b alone still gives
+            // a different page, even though adding b to a does not.
+            (
+                "FILTER(?x>=11 && EXISTS { <urn:a> :q ?x } &&
+                    (EXISTS { <urn:b> :q ?x } || ?x>0))",
+                2,
+                1,
+            ),
         ] {
             let q = format!(
                 "PREFIX : <urn:payments:> SELECT ?x {{
                 VALUES ?x {{ 1 2 3 4 5 6 7 8 9 10 11 12 }} {guard} }} ORDER BY ?x {cut}"
             );
-            let p = Program::compile(&q, 1, 64, schema, &mut Default::default()).unwrap();
-            let Op::Slice(_, _, _, input) = &p.root.op else {
-                panic!("expected slice")
-            };
-            let mut trials = Trials {
-                examples: OrderExamples::new(1, None),
-                ..Default::default()
-            };
-            input.check_order(&p.params, schema, &mut trials).unwrap();
-            assert_eq!(trials.rows, 12 + 2 * (65 * failed + last), "{q}");
+            assert_eq!(cost(&q), 12 + 2 * (65 * failed + last), "{q}");
+        }
+        let one = format!(
+            "PREFIX : <urn:payments:> SELECT ?x {{
+             VALUES ?x {{ 1 2 3 4 5 6 7 8 9 10 11 12 13 14 }}
+             FILTER(?x>=13 && EXISTS {{ <urn:a> :q 1 }}) }} ORDER BY ?x {cut}"
+        );
+        assert_eq!(cost(&one), 14 + 2 * 91);
+        for (keys, expected) in [("?x ?s", 8), ("?s ?x", 4)] {
+            let tied = format!(
+                "PREFIX : <urn:payments:> SELECT ?s {{ ?s :p ?x
+                 FILTER(EXISTS {{ <urn:a> :p 0 }} && EXISTS {{ <urn:b> :p 0 }} &&
+                        NOT EXISTS {{ <urn:b> :p 3 }} &&
+                        IF(BOUND(?s), EXISTS {{ ?s :q ?x }}, ?x=2))
+                 }} ORDER BY {keys} {cut}"
+            );
+            assert_eq!(cost(&tied), expected, "{tied}");
         }
     }
 }

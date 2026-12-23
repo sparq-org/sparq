@@ -237,6 +237,27 @@ impl Database {
     }
 }
 
+// The source pair stays fixed for all these trials. The default
+// graph sees a set of triples regardless of insertion order or slot.
+// Page numbers identify the predicates. Use RDF identities for both
+// endpoints so equal numeric ranks cannot merge distinct spellings.
+pub(super) fn auxiliary(db: &Database, primary: Option<usize>) -> Result<Vec<(usize, Fr, Fr)>> {
+    let mut facts = Vec::new();
+    for (&page, triples) in &db.pages {
+        if Some(page) != primary {
+            for triple in triples {
+                facts.push((
+                    page,
+                    triple.cells[0].id.value()?,
+                    triple.cells[2].id.value()?,
+                ));
+            }
+        }
+    }
+    facts.sort_unstable();
+    Ok(facts)
+}
+
 pub(super) fn propose(
     db: &mut Database,
     profile: u64,

@@ -2808,6 +2808,69 @@ const ORDERED_PAGES: &[(&str, &str, Option<&str>)] = &[
          && EXISTS { ?d <https://www.w3.org/2018/credentials#validFrom> ?v }) } ORDER BY ?x",
         OVER_BUDGET,
     ),
+    (
+        "mixed-subjects",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && (?x=0
+         || ROUND(?x)>9) && NOT EXISTS { <urn:b> :p 10 }) } ORDER BY (ROUND(?x))",
+        None,
+    ),
+    (
+        "neighbors-between-subjects",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x IN
+         (0,3,4,5,6,7,8) && (?x=0 || ?x>6)) } ORDER BY (IF(BOUND(?s),?x,IF(?x=7,8,7)))",
+        None,
+    ),
+    (
+        "primary-tie",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p 0 } && EXISTS { <urn:b> :p 0 } && NOT
+         EXISTS { <urn:b> :p 3 } && IF(BOUND(?s), EXISTS { ?s :q ?x }, ?x=2)) } ORDER BY ?x ?s",
+        None,
+    ),
+    (
+        "subject-first",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p 0 } && EXISTS { <urn:b> :p 0 } && NOT
+         EXISTS { <urn:b> :p 3 } && IF(BOUND(?s), EXISTS { ?s :q ?x }, ?x=2)) } ORDER BY ?s ?x",
+        None,
+    ),
+    (
+        "primary-only",
+        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p 0 } && EXISTS { <urn:b> :p 0 } && NOT
+         EXISTS { <urn:b> :p 3 } && IF(BOUND(?s), EXISTS { ?s :q ?x }, ?x=2)) } ORDER BY ?x",
+        NO_VARIATION,
+    ),
+    (
+        "iri-fallback",
+        "SELECT ?s { ?s :p 1 FILTER(?s != <urn:a> && NOT EXISTS { <urn:z> :p 2 } && IF(BOUND(?s),
+         ?s NOT IN (<urn:c>,<urn:d>,<urn:e>), ?s=<urn:f>) && NOT EXISTS { <urn:f> :p 1 }) } ORDER
+         BY ?s",
+        None,
+    ),
+    (
+        "iri-no-fallback",
+        "SELECT ?s { ?s :p 1 FILTER(?s != <urn:a> && NOT EXISTS { <urn:z> :p 2 } && IF(BOUND(?s),
+         ?s NOT IN (<urn:c>,<urn:d>,<urn:e>), false) && NOT EXISTS { <urn:f> :p 1 }) } ORDER BY ?s",
+        None,
+    ),
+    (
+        "constant-lookup",
+        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 13 14 } FILTER(?x>=13 && EXISTS {
+         <urn:a> :q 1 }) } ORDER BY ?x",
+        None,
+    ),
+    (
+        "substituted-lookup",
+        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 } BIND(EXISTS { <urn:a> :q ?x } AS ?b)
+         BIND(EXISTS { ?s :q ?x } AS ?c) FILTER(?b=true && ?c=true && ?x>=11 && (EXISTS { <urn:a>
+         :category ?x } || ?x>0)) } ORDER BY ?x",
+        None,
+    ),
+    (
+        "different-lookup",
+        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 } BIND(EXISTS { <urn:a> :q ?x } AS ?b)
+         BIND(EXISTS { <urn:b> :q ?x } AS ?c) FILTER(?b=true && ?c=true && ?x>=11 && (EXISTS {
+         <urn:a> :category ?x } || ?x>0)) } ORDER BY ?x",
+        NO_VARIATION,
+    ),
 ];
 
 #[test]
@@ -2848,6 +2911,17 @@ fn ordered_page_lookup_pairs_use_one_document() {
     }
     let joined = numeric_facts(&facts);
     let just_q = issue_page("q", 7, &[("a", "11", "integer"), ("a", "12", "integer")]);
+    let mixed = issue(8, &[("a", "10", "integer"), ("b", "0", "integer")]);
+    let neighbors = issue(9, &[("a", "7", "integer"), ("b", "0", "integer")]);
+    let just_ten = issue(10, &[("a", "10", "integer")]);
+    let iris = issue(11, &[("b", "1", "integer"), ("z", "1", "integer")]);
+    let tied = numeric_facts(
+        "<urn:a> <urn:payments:p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
+         <urn:b> <urn:payments:p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
+         <urn:a> <urn:payments:q> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
+         <urn:b> <urn:payments:q> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+    );
+    let one = issue_page("q", 12, &[("a", "1", "integer")]);
     for (cut, first, second, last, n) in [
         ("LIMIT 1", "urn:b", "urn:a", "urn:b", 11),
         ("OFFSET 1", "urn:a", "urn:b", "urn:z", 12),
@@ -2879,5 +2953,25 @@ fn ordered_page_lookup_pairs_use_one_document() {
         let r = request("two-required");
         checked_ordered_rows(&r, &joined, &[Some(Term::from(oxrdf::Literal::from(n)))]);
         checked_ordered_rows(&r, &just_q, &[]);
+        let mixed_request = request("mixed-subjects");
+        checked_ordered_rows(&mixed_request, &mixed, &iri(first));
+        for missing in [&just_ten, &only_b] {
+            checked_ordered_rows(&mixed_request, missing, &[]);
+        }
+        checked_ordered_rows(
+            &request("neighbors-between-subjects"),
+            &neighbors,
+            &iri(first),
+        );
+        for name in ["primary-tie", "subject-first"] {
+            checked_ordered_rows(&request(name), &tied, &iri(second));
+        }
+        for name in ["iri-fallback", "iri-no-fallback"] {
+            checked_ordered_rows(&request(name), &iris, &iri(last));
+        }
+        let number = |value: i32| [Some(Term::from(oxrdf::Literal::from(value)))];
+        checked_ordered_rows(&request("constant-lookup"), &one, &number(n + 2));
+        checked_ordered_rows(&request("constant-lookup"), &just_q, &[]);
+        checked_ordered_rows(&request("substituted-lookup"), &just_q, &number(n));
     }
 }
