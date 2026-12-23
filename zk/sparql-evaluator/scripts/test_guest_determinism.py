@@ -234,8 +234,8 @@ class GuestDeterminismTests(unittest.TestCase):
     def test_driver_fails_when_a_write_to_the_executor_fails_after_the_debugger_exits(self):
         # The executor half-closes and exits 0, but a child that has left gdb's session keeps the
         # socket open without reading, so the SDK's write stalls until after gdb exits. The hold
-        # starts once the executor has exited: 2 s makes the write fail during teardown, and 8 s
-        # outlasts the driver's 5 s join.
+        # starts once gdb has exited: 2 s makes the write fail during teardown, and 8 s outlasts
+        # the driver's 5 s join.
         for hold, message in ((2, "relay from the SDK failed writing"),
                               (8, "relay from the SDK did not finish")):
             with self.subTest(hold=hold), tempfile.TemporaryDirectory() as tmp:
@@ -244,15 +244,25 @@ class GuestDeterminismTests(unittest.TestCase):
                     "peer = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
                     "peer.shutdown(socket.SHUT_WR)\n"
                     "ready, detached = os.pipe()\n"
-                    "parent = os.getpid()\n"
+                    "debugger = os.getppid()\n"
                     "if os.fork() == 0:\n"
+                    "    os.close(ready)\n"
                     "    os.setsid()\n"
                     "    os.write(detached, b'x')\n"
-                    "    while os.getppid() == parent:\n"
+                    "    os.close(detached)\n"
+                    "    def running(pid):\n"
+                    "        try:\n"
+                    "            with open(f'/proc/{pid}/stat') as stat:\n"
+                    "                return stat.read().rsplit(')', 1)[1].split()[0] != 'Z'\n"
+                    "        except OSError:\n"
+                    "            return False\n"
+                    "    while running(debugger):\n"
                     "        time.sleep(0.01)\n"
                     f"    time.sleep({hold})\n"
                     "    os._exit(0)\n"
-                    "os.read(ready, 1)\n"
+                    "os.close(detached)\n"
+                    "if os.read(ready, 1) != b'x':\n"
+                    "    raise SystemExit(7)\n"
                     "raise SystemExit(0)\n"))
 
                 def talk(connection):
