@@ -21,6 +21,7 @@ fn compare(cs: ConstraintSystemRef<Fr>) {
 
 #[test]
 fn real_rows_match_arkworks() {
+    use crate::{IssuerKey, StatusPolicy};
     use sparq_merkle_suite::columns;
 
     for shape in [
@@ -61,10 +62,38 @@ fn real_rows_match_arkworks() {
         req.max_results = 256;
         req.max_bytes = 1 << 20;
         let shape = req.shape_for_generation().unwrap();
-        assert!(shape.program.is_some());
+        let program = shape.program.as_ref().unwrap();
         assert_eq!(shape.schema, schema);
+        assert_eq!(program.has_text_transform(), schema == columns::TEXT_SCHEMA);
+        assert_eq!(program.has_reference_resolver(), schema == columns::REFERENCE_SCHEMA);
         compare(synthesize(shape).unwrap());
     }
+
+    // Exercise program rows together with the slot and policy checks.
+    let mut req = crate::tests::request([1; 32]);
+    req.query = "SELECT ?v { ?s <urn:payments:amount> ?v }".into();
+    req.max_results = 16;
+    req.max_bytes = 1 << 18;
+    let mut checked = req.clone();
+    checked.max_credentials = 2;
+    checked.checks.holder_binding = Some(vec![]);
+    checked.checks.status = Some(StatusPolicy {
+        accepted: vec![[1; 32]],
+        allow_missing: false,
+    });
+    checked.check_fields(checked.verification_key).unwrap();
+    let shape = checked.shape_for_generation().unwrap();
+    assert_eq!(shape.slots, 2);
+    assert!(shape.holder && shape.status && shape.program.is_some());
+    compare(synthesize(shape).unwrap());
+
+    req.issuers.truncate(1);
+    let key = columns::link::SigningKey::ed25519([7; 32]);
+    req.issuers[0].key = IssuerKey::Linkable(key.public_key());
+    req.check_fields(req.verification_key).unwrap();
+    let shape = req.shape_for_generation().unwrap();
+    assert!(shape.linkable && shape.program.is_some());
+    compare(synthesize(shape).unwrap());
 }
 
 #[test]

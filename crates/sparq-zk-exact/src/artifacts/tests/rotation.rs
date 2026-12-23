@@ -46,6 +46,50 @@ fn check_shape_misses(cache: &mut HolderCache, first: &Approved, req: &Request) 
     }
 }
 
+#[test]
+fn subject_binding_requires_a_separate_template() {
+    let mut age = request([1; 32]);
+    let subject = age
+        .clone()
+        .subject_age("2009-05-23", 1_767_225_600_000, vec![[1; 32]])
+        .unwrap();
+    age.checks = subject.checks.clone();
+    let shape = Shape {
+        holder: true,
+        status: true,
+        ..Shape::BASE
+    };
+    assert_eq!(age.shape_for_generation().unwrap(), shape);
+    assert_eq!(
+        subject.shape_for_generation().unwrap(),
+        Shape {
+            subject: true,
+            ..shape
+        }
+    );
+
+    let mut cache = HolderCache::default();
+    let mut approve = |req: &Request| {
+        req.check_fields(req.verification_key).unwrap();
+        let setup = Setup::generate_for(req).unwrap();
+        let pin = setup.verifier().unwrap().digest();
+        let bytes = setup.encode();
+        drop(setup);
+        let (approved, sources) = observe_local(|| cache.prefetch(pin, &bytes).unwrap());
+        assert_eq!(sources, [None]);
+        assert_eq!(approved.digest(), pin);
+        approved
+    };
+    let first = approve(&age);
+    let second = approve(&subject);
+    assert!(!Arc::ptr_eq(&first.template, &second.template));
+    assert_eq!(cache.entries.len(), 2);
+    assert_eq!(
+        cache.entries[0].approved.artifact_digest,
+        first.artifact_digest
+    );
+}
+
 // max_results caps admission. The canonical header records the compiled
 // result width even when the caller allows more rows.
 fn check_result_limit() {
@@ -60,9 +104,22 @@ fn check_result_limit() {
     let mut cache = HolderCache::default();
     let first = cache.prefetch(pin, &bytes).unwrap();
     req.verification_key = pin;
-    req.max_results = 7;
-    assert_eq!(req.shape_for_generation().unwrap_err(), Error::Capacity);
-    req.max_results = 9;
+    let comparisons = || first.comparisons.load(std::sync::atomic::Ordering::Relaxed);
+    let ((), sources) = observe_local(|| {
+        let plan = first.validated(&req).unwrap();
+        assert_eq!(comparisons(), 1);
+        req.max_results = 7;
+        assert_eq!(req.shape_for_generation().unwrap_err(), Error::Capacity);
+        assert_eq!(first.validated(&req).unwrap_err(), Error::Refused);
+        assert_eq!(comparisons(), 1);
+        req.max_results = 9;
+        let fresh = first.validated(&req).unwrap();
+        assert!(!Arc::ptr_eq(&plan, &fresh));
+        assert_eq!(comparisons(), 2);
+        assert!(Arc::ptr_eq(&fresh, &first.validated(&req).unwrap()));
+        assert_eq!(comparisons(), 2);
+    });
+    assert!(sources.is_empty());
     let shape = req.shape_for_generation().unwrap();
     assert!(first.verifier.shape.same_template(&shape));
 

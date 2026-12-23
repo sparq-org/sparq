@@ -194,6 +194,17 @@ impl Program {
     }
 }
 
+#[cfg(test)]
+impl Program {
+    pub(crate) fn has_text_transform(&self) -> bool {
+        self.text.is_some()
+    }
+
+    pub(crate) fn has_reference_resolver(&self) -> bool {
+        self.resolver.is_some()
+    }
+}
+
 #[test]
 fn structurally_equal_programs_can_have_different_parameters() {
     fn check(a: &Program, b: &Program) {

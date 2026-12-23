@@ -201,6 +201,7 @@ jobs:
               required=(
                 tests::bags::domains::admission_precedes_selection
                 tests::bags::domains::indexed_proofs_cover_padded_and_full_selections
+                tests::bags::domains::indexed_count_proofs_match_engine
               )
               ;;
             bags)
@@ -208,6 +209,7 @@ jobs:
               required=(
                 tests::bags::admission_and_shape
                 tests::bags::exchange_and_layout
+                tests::bags::duplicate_select_exchange_matches_engine
               )
               ;;
             other)
@@ -227,6 +229,23 @@ jobs:
                 artifacts::tests::small_artifact_with_a_different_program_stops_before_extraction
                 artifacts::tests::owner_registration_and_witness_independent_prefetch
                 artifacts::tests::rotation::rotated_keys_share_only_identical_local_templates
+                artifacts::tests::canonical_key_and_owner_sanity
+                artifacts::tests::every_extended_key_element
+                artifacts::tests::mutations::accepted_body_edits_including_length_prefixes_are_canonical
+                artifacts::tests::mutations::cold_pin_mismatch_stops_before_point_decoding
+                artifacts::tests::mutations::coordinated_domain_lengths_still_require_the_local_template
+                artifacts::tests::mutations::coordinated_query_lengths_still_require_the_local_template
+                artifacts::tests::mutations::every_prefix_bit_and_neighbor_requires_matching_payload
+                artifacts::tests::mutations::matching_pin_still_requires_the_complete_body_and_local_shape
+                artifacts::tests::mutations::point_bytes_match_checked_canonical_decoding
+                artifacts::tests::mutations::program_header_edits_require_a_canonical_compilable_ask
+                artifacts::tests::mutations::single_bit_header_changes_require_a_canonical_shape
+                artifacts::tests::production_key_perturbations
+                artifacts::tests::rotation::subject_binding_requires_a_separate_template
+                artifacts::tests::template_identity_includes_source_and_parameters
+                prover::coins::tests::independent_os_masks_reject_without_reducing
+                prover::coins::tests::repeated_entropy_is_bound_to_every_input
+                prover::tests::fresh_blinding_and_wrong_witness
                 tests::e2e
                 oversized_setup_reports_the_size_before_refusing_admission_and_generation
               )

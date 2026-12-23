@@ -867,6 +867,9 @@ impl Artifact {
         {
             return Err(Error::Key);
         }
+        // Release each batch before allocating the next. Shadowing a
+        // vector would keep its allocation until the end of this scope.
+        drop(r);
 
         // Interpolate the local row sums, including LibsnarkReduction's
         // input-consistency rows. Both provers use this monomial basis.
@@ -893,6 +896,7 @@ impl Artifact {
         if Bn254::pairing(msm(&p.b_g1_query, &r)?, q) != Bn254::pairing(g, b2(&r)?) {
             return Err(Error::Key);
         }
+        drop(r);
         for (range, query, divisor) in [
             (2..t.variables, &p.l_query, v.delta_g2),
             (0..2, &v.gamma_abc_g1, v.gamma_g2),

@@ -927,6 +927,15 @@ fn directory_lookup_covers_absent_and_present_groups() {
 
 #[test]
 fn indexed_proofs_cover_padded_and_full_selections() {
+    check_indexed_proofs("SELECT ?v {<urn:s> !:amount ?v}", false);
+}
+
+#[test]
+fn indexed_count_proofs_match_engine() {
+    check_indexed_proofs("SELECT (COUNT(*) AS ?n) {?s :absent ?x}", true);
+}
+
+fn check_indexed_proofs(query: &str, count: bool) {
     let snapshots = [checks::snapshot()];
     let inputs = Inputs {
         keys: &[keypair_from_seed(&[9; 32])],
@@ -975,68 +984,64 @@ fn indexed_proofs_cover_padded_and_full_selections() {
             })
             .collect::<Vec<_>>()
     };
-    let wallets = [
+    let mut wallets = vec![
         (documents(false, None), 0),
         (documents(true, Some("urn:item")), 31),
-        (documents(true, None), 32),
-        (documents(true, Some("urn:other")), 32),
     ];
-    for (query, count) in [
-        ("SELECT ?v {<urn:s> !:amount ?v}", false),
-        ("SELECT (COUNT(*) AS ?n) {?s :absent ?x}", true),
-    ] {
-        let mut r = req(query, 4);
-        r.issuers.truncate(1);
-        r.issuers[0].schema = columns::INDEXED_SCHEMA;
-        r.checks = checks::policy(&snapshots[0]).checks;
-        r.max_results = 64;
-        let setup = Setup::generate_for(&r).unwrap();
-        let owner = setup.verifier().unwrap();
-        r.verification_key = owner.digest();
-        let key = HolderCache::default()
-            .prefetch(owner.digest(), &setup.encode())
+    if count {
+        // These variants only change the COUNT input.
+        wallets.push((documents(true, None), 32));
+        wallets.push((documents(true, Some("urn:other")), 32));
+    }
+    let mut r = req(query, 4);
+    r.issuers.truncate(1);
+    r.issuers[0].schema = columns::INDEXED_SCHEMA;
+    r.checks = checks::policy(&snapshots[0]).checks;
+    r.max_results = 64;
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let key = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    drop(setup);
+    for (index, (docs, n)) in wallets.iter().enumerate() {
+        r.challenge[0] = index as u8 + 1;
+        let wallet = docs
+            .iter()
+            .map(|c| Imported::import(c).unwrap())
+            .collect::<Vec<_>>();
+        crate::prover::cross_verify(&key, &r, &wallet.iter().collect::<Vec<_>>(), &inputs);
+        let mut e = key
+            .prove_many(
+                &r,
+                &r.domain,
+                &wallet,
+                &inputs,
+                |_| Some((0..wallet.len()).collect()),
+                |_, _| true,
+            )
             .unwrap();
-        drop(setup);
-        // The last two variants only change the COUNT input.
-        let cases = if count { &wallets[..] } else { &wallets[..2] };
-        for (index, (docs, n)) in cases.iter().enumerate() {
-            r.challenge[0] = index as u8 + 1;
-            let wallet = docs
-                .iter()
-                .map(|c| Imported::import(c).unwrap())
-                .collect::<Vec<_>>();
-            crate::prover::cross_verify(&key, &r, &wallet.iter().collect::<Vec<_>>(), &inputs);
-            let mut e = key
-                .prove_many(
-                    &r,
-                    &r.domain,
-                    &wallet,
-                    &inputs,
-                    |_| Some((0..wallet.len()).collect()),
-                    |_, _| true,
-                )
-                .unwrap();
-            owner.verify(&r, &e).unwrap();
-            assert_eq!(e.proof.len(), 128);
-            let ds = columns::dataset(&docs.iter().collect::<Vec<_>>(), &r.digest, METHOD).unwrap();
-            let nq = ds.iter().map(|q| format!("{q} .\n")).collect::<String>();
-            let graph = sparq_core::Graph::load_dataset(&nq, "nquads").unwrap();
-            let plain = sparq_engine::query(&graph, &r.query).unwrap();
-            let s = e.select.as_mut().unwrap();
-            assert_eq!(
-                s.variables,
-                plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
-            );
-            assert_eq!(bag(&s.rows), bag(&plain.rows));
-            if count {
-                assert_eq!(s.rows, vec![vec![Some(oxrdf::Literal::from(*n).into())]]);
-                s.rows[0][0] = Some(oxrdf::Literal::from(n + 1).into());
-            } else {
-                assert_eq!(s.rows.len(), if docs.len() == 1 { 1 } else { 29 });
-                s.rows.push(s.rows[0].clone());
-            }
-            assert!(owner.verify(&r, &e).is_err());
+        owner.verify(&r, &e).unwrap();
+        assert_eq!(e.proof.len(), 128);
+        let ds = columns::dataset(&docs.iter().collect::<Vec<_>>(), &r.digest, METHOD).unwrap();
+        let nq = ds.iter().map(|q| format!("{q} .\n")).collect::<String>();
+        let graph = sparq_core::Graph::load_dataset(&nq, "nquads").unwrap();
+        let plain = sparq_engine::query(&graph, &r.query).unwrap();
+        let s = e.select.as_mut().unwrap();
+        assert_eq!(
+            s.variables,
+            plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(bag(&s.rows), bag(&plain.rows));
+        if count {
+            assert_eq!(s.rows, vec![vec![Some(oxrdf::Literal::from(*n).into())]]);
+            s.rows[0][0] = Some(oxrdf::Literal::from(n + 1).into());
+        } else {
+            assert_eq!(s.rows.len(), if docs.len() == 1 { 1 } else { 29 });
+            s.rows.push(s.rows[0].clone());
         }
+        assert!(owner.verify(&r, &e).is_err());
     }
 }
 
