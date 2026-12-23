@@ -252,9 +252,17 @@ def finish():
 # runner. The driver connects to the SDK at once, then relays the connection to
 # the observed executor when it is ready, within its own startup deadline. Bytes
 # pass through unchanged; any relay failure makes the driver exit non-zero.
-DRIVER = r'''import os, socket, subprocess, sys, threading, time
+DRIVER = r'''import os, signal, socket, subprocess, sys, threading, time
 
-STARTUP_SECONDS = 300
+# The executor must connect within this many seconds; tests shorten it.
+STARTUP_SECONDS = float(os.environ.get('SPARQ_DRIVER_STARTUP_SECONDS', '300'))
+
+
+def terminated(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, terminated)
 
 if sys.argv[1:] == ['--version']:
     raise SystemExit(subprocess.call([RUNTIME, '--version']))
@@ -322,7 +330,10 @@ try:
              RUNTIME, '--port', str(listener.getsockname()[1])],
             stdout=log, stderr=log, env=dict(os.environ, DEBUGINFOD_URLS=''))
         relaying.start()
+        # After the executor connects, the run itself is bounded by the CI step timeout.
         result = debugger.wait()
+except KeyboardInterrupt:
+    result = 130
 finally:
     stopped.set()
     if debugger is not None and debugger.poll() is None:
@@ -334,7 +345,8 @@ finally:
             errors.append("relay did not finish after the debugger exited")
     upstream.close()
 if errors:
-    print(errors[0], file=sys.stderr)
+    for error in errors:
+        print(error, file=sys.stderr)
     if result == 0:
         result = 1
 raise SystemExit(result)

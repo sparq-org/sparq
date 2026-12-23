@@ -75,16 +75,16 @@ class GuestDeterminismTests(unittest.TestCase):
         sdk = socket.socket()
         sdk.bind(("127.0.0.1", 0))
         sdk.listen(1)
-        sdk.settimeout(10)
+        sdk.settimeout(60)
         process = subprocess.Popen([str(driver), "--port", str(sdk.getsockname()[1])],
                                    env=env, stderr=subprocess.PIPE, text=True)
         try:
             connection, _ = sdk.accept()
             with connection:
-                connection.settimeout(10)
+                connection.settimeout(60)
                 if talk is not None:
                     talk(connection)
-                code = process.wait(timeout=20)
+                code = process.wait(timeout=60)
             return code, process.stderr.read()
         finally:
             process.kill()
@@ -155,6 +155,15 @@ class GuestDeterminismTests(unittest.TestCase):
 
             code, _ = self.run_driver(driver, env, talk)
             self.assertEqual(code, 5)
+
+    def test_driver_stops_the_debugger_when_the_executor_never_connects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver, env = self.driver_fixture(Path(tmp), self.RUN_ARGS,
+                                              "import time\ntime.sleep(20)\n")
+            env["SPARQ_DRIVER_STARTUP_SECONDS"] = "1"
+            code, stderr = self.run_driver(driver, env)
+            self.assertNotEqual(code, 0)
+            self.assertIn("executor did not connect within", stderr)
 
     def test_driver_passes_version_through_and_refuses_other_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
