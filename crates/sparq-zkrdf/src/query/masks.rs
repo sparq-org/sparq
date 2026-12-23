@@ -1,9 +1,10 @@
 //! Holder-only selection of rows that agree on each signed position.
 use super::{draw_index, Plan, Row, Witnesses};
 use crate::{Fact, Result, Selection, MAX_SELECTIONS};
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::rc::Rc;
 
 // One allowance for extra orders across the wallet, issuer choices and
 // smaller covers. Each evaluation still gets its ordinary forward pass.
@@ -11,9 +12,61 @@ use std::ops::Range;
 pub(crate) struct MaskBudget {
     orders: Cell<usize>,
     rows: Cell<usize>,
+    cache: RefCell<Evaluations>,
+}
+
+struct Bindings {
+    rows: Vec<Row>,
+    masks: Masks,
+    prices: Vec<(i128, usize)>,
+}
+
+#[derive(Default)]
+struct Evaluations {
+    selections: usize,
+    covers: usize,
+    alternatives: usize,
+    retained: usize,
+    inputs: HashMap<Vec<Fact>, Result<Rc<Bindings>>>,
+}
+
+enum Stage {
+    Selection,
+    Cover,
+    Alternative,
 }
 
 impl MaskBudget {
+    // One plan per proof. Key by the actual ordered inputs so reusing a
+    // selection never changes the engine's order within a projection tie.
+    // Cache failures as well. Reserve the initial wallet and issuer choices
+    // separately from smaller covers and optional witness orders.
+    fn bindings(&self, plan: &Plan, facts: Vec<Fact>, stage: Stage) -> Result<Rc<Bindings>> {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(hit) = cache.inputs.get(&facts) {
+            return hit.clone();
+        }
+        let (used, limit) = match stage {
+            Stage::Selection => (&mut cache.selections, MAX_SELECTIONS + 1),
+            Stage::Cover => (&mut cache.covers, MAX_SELECTIONS),
+            Stage::Alternative => (&mut cache.alternatives, MAX_SELECTIONS),
+        };
+        if *used >= limit {
+            return Err(crate::Error::Capacity);
+        }
+        *used += 1;
+        let result = plan.prepare_masks(facts.clone()).map(Rc::new);
+        let size = facts.len()
+            + result.as_ref().map_or(0, |b| {
+                b.rows.len() + b.masks.rows.iter().map(Vec::len).sum::<usize>()
+            });
+        if size <= super::MAX_ROWS - cache.retained {
+            cache.retained += size;
+            cache.inputs.insert(facts, result.clone());
+        }
+        result
+    }
+
     pub(super) fn fits(&self, count: usize) -> bool {
         self.orders.get() < MAX_SELECTIONS && count <= super::MAX_ROWS - self.rows.get()
     }
@@ -161,8 +214,7 @@ impl Orders {
 }
 
 pub(crate) struct Alternatives<'a> {
-    rows: Vec<Row>,
-    masks: Masks,
+    bindings: Rc<Bindings>,
     orders: Orders,
     order: Vec<usize>,
     // Encode the same grouping and projection as witnesses() with
@@ -188,9 +240,9 @@ impl Alternatives<'_> {
     }
 
     fn advance(&mut self) -> Option<Vec<usize>> {
-        while self.budget.fits(self.rows.len()) && self.orders.next(&mut self.order) {
-            self.budget.take(self.rows.len());
-            let kept = self.masks.compatible(&self.order);
+        while self.budget.fits(self.bindings.rows.len()) && self.orders.next(&mut self.order) {
+            self.budget.take(self.bindings.rows.len());
+            let kept = self.bindings.masks.compatible(&self.order);
             let slice = self.slice(&kept);
             if slice.len() == self.limit && self.seen.insert(slice) {
                 return Some(kept);
@@ -200,7 +252,10 @@ impl Alternatives<'_> {
     }
 
     fn materialize(&self, indices: Vec<usize>) -> Vec<Row> {
-        indices.into_iter().map(|i| self.rows[i].clone()).collect()
+        indices
+            .into_iter()
+            .map(|i| self.bindings.rows[i].clone())
+            .collect()
     }
 }
 
@@ -214,34 +269,71 @@ impl Iterator for Alternatives<'_> {
 }
 
 impl Plan {
+    fn prepare_masks(&self, facts: Vec<Fact>) -> Result<Bindings> {
+        let mut rows = self.wallet_bindings(facts, Selection::Available)?;
+        self.sort_rows(&mut rows, |row| row);
+        // A single tied pair has only the forward and reverse orders.
+        let price = rows
+            .windows(2)
+            .filter(|p| self.same_projection(&p[0], &p[1]))
+            .nth(1)
+            .is_some();
+        let mut prices = Vec::new();
+        let masks = Masks::new(self, &rows, price.then_some(&mut prices))?;
+        Ok(Bindings {
+            rows,
+            masks,
+            prices,
+        })
+    }
+
     pub(crate) fn wallet_selection<'a>(
         &self,
         facts: Vec<Fact>,
         policy: Selection,
         budget: &'a MaskBudget,
         prefer_wallet: bool,
+        preferred: &[Row],
     ) -> Result<(Vec<Row>, Option<Alternatives<'a>>)> {
-        let mut rows = self.wallet_bindings(facts, policy)?;
         if policy != Selection::SeparateMasks {
-            return Ok((rows, None));
+            return Ok((self.wallet_bindings(facts, policy)?, None));
         }
-        self.sort_rows(&mut rows, |row| row);
-        let masks = Masks::new(self, &rows, None)?;
-        let order: Vec<_> = (0..rows.len()).collect();
-        let forward = masks.compatible(&order);
-        let just_forward = |mut rows: Vec<Row>, kept: Vec<usize>| {
-            (
-                kept.into_iter()
-                    .map(|i| std::mem::take(&mut rows[i]))
-                    .collect(),
-                None,
-            )
+        let stage = if prefer_wallet {
+            Stage::Selection
+        } else {
+            Stage::Cover
         };
+        let bindings = budget.bindings(self, facts, stage)?;
+        let rows = &bindings.rows;
+        let masks = &bindings.masks;
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        // The wallet may have spent its last trial finding this slice.
+        // Reuse its witness order for the ordinary pass on a subset.
+        // Only local bindings participate, with all occurrences intact.
+        if self.limit.is_some() && !preferred.is_empty() {
+            let key = |row: &Row| {
+                row.iter()
+                    .map(|(v, t)| (v.clone(), t.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let wanted: HashSet<_> = preferred.iter().map(key).collect();
+            for group in order.chunk_by_mut(|&i, &j| self.same_projection(&rows[i], &rows[j])) {
+                if group.len() > 1 && masks.conflicts(group[0]..group[0] + group.len()) {
+                    group.sort_by_cached_key(|&i| !wanted.contains(&key(&rows[i])));
+                }
+            }
+        }
+        let forward = masks.compatible(&order);
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = i;
+        }
+        let just_forward =
+            |kept: Vec<usize>| (kept.into_iter().map(|i| rows[i].clone()).collect(), None);
         let Some(limit) = self
             .limit
             .filter(|&n| rows.len() >= n && forward.len() < rows.len() && budget.fits(rows.len()))
         else {
-            return Ok(just_forward(rows, forward));
+            return Ok(just_forward(forward));
         };
         let mut ties = Vec::new();
         let mut projections = vec![0; rows.len()];
@@ -258,12 +350,12 @@ impl Plan {
             }
         }
         if ties.is_empty() {
-            return Ok(just_forward(rows, forward));
+            return Ok(just_forward(forward));
         }
         let mut keys = Vec::new();
         if let Some(vars) = self.witness_keys() {
             let mut ids = HashMap::new();
-            for row in &rows {
+            for row in rows {
                 let key = vars.iter().map(|v| &row[v]).collect::<Vec<_>>();
                 let id = ids.len();
                 keys.push(*ids.entry(key).or_insert(id));
@@ -275,8 +367,7 @@ impl Plan {
             reversed: 0,
         };
         let mut choices = Alternatives {
-            rows,
-            masks,
+            bindings: Rc::clone(&bindings),
             orders,
             order,
             keys,
@@ -288,7 +379,7 @@ impl Plan {
         };
         let target = choices.slice(&choices.order);
         if target.len() != limit {
-            return Ok(just_forward(choices.rows, forward));
+            return Ok(just_forward(forward));
         }
         let current = choices.slice(&forward);
         let mut first = forward;
@@ -309,7 +400,7 @@ impl Plan {
                 first = other;
             }
             if choices.pending.is_empty() {
-                return Ok(just_forward(choices.rows, first));
+                return Ok(just_forward(first));
             }
         }
         Ok((choices.materialize(first), Some(choices)))
@@ -332,33 +423,35 @@ impl Plan {
         if !budget.fits(1) {
             return Vec::new();
         }
-        let Ok(mut rows) = self.wallet_bindings(facts, Selection::Available) else {
+        let Ok(bindings) = budget.bindings(self, facts, Stage::Alternative) else {
             return Vec::new();
         };
+        let Bindings {
+            rows,
+            masks,
+            prices,
+        } = &*bindings;
         let count = rows.len();
         if !budget.take(count) {
             return Vec::new();
         }
+        let mut order: Vec<_> = (0..count).collect();
         if shuffle {
             for i in (1..count).rev() {
-                rows.swap(i, draw_index(i + 1));
+                order.swap(i, draw_index(i + 1));
             }
-        }
-        self.sort_rows(&mut rows, |row| row);
-        // A single tied pair has only the forward and reverse orders.
-        let price = !shuffle
-            && budget.fits(count)
-            && rows
-                .windows(2)
-                .filter(|p| self.same_projection(&p[0], &p[1]))
-                .nth(1)
-                .is_some();
-        let mut prices = Vec::new();
-        let Ok(masks) = Masks::new(self, &rows, price.then_some(&mut prices)) else {
-            return Vec::new();
-        };
-        let mut order: Vec<_> = (0..count).collect();
-        if !shuffle {
+            // The stable sort restores projection order and keeps each
+            // random permutation inside its tie.
+            let mut group = 0;
+            let mut projections = vec![0; count];
+            for i in 1..count {
+                if !self.same_projection(&rows[i - 1], &rows[i]) {
+                    group += 1;
+                }
+                projections[i] = group;
+            }
+            order.sort_by_key(|&i| projections[i]);
+        } else {
             for group in order.chunk_by_mut(|&i, &j| self.same_projection(&rows[i], &rows[j])) {
                 group.reverse();
             }
@@ -368,7 +461,7 @@ impl Plan {
             return Vec::new();
         }
         let mut alternatives = Vec::new();
-        if price {
+        if !shuffle && !prices.is_empty() && budget.fits(count) {
             let mut ranked: Vec<_> = (0..count).collect();
             for group in ranked.chunk_by_mut(|&i, &j| self.same_projection(&rows[i], &rows[j])) {
                 let start = group[0];
@@ -387,12 +480,7 @@ impl Plan {
         }
         alternatives.insert(
             0,
-            self.witnesses(
-                reverse
-                    .into_iter()
-                    .map(|i| std::mem::take(&mut rows[i]))
-                    .collect(),
-            ),
+            self.witnesses(reverse.into_iter().map(|i| rows[i].clone()).collect()),
         );
         alternatives
     }
@@ -422,7 +510,7 @@ mod tests {
             vec![["urn:a", "urn:p", "urn:a"].map(|s| oxrdf::NamedNode::new(s).unwrap().into())];
         let budget = MaskBudget::default();
         let choose = || {
-            plan.wallet_selection(facts.clone(), Selection::SeparateMasks, &budget, true)
+            plan.wallet_selection(facts.clone(), Selection::SeparateMasks, &budget, true, &[])
                 .unwrap()
                 .0
                 .len()
@@ -470,7 +558,7 @@ mod tests {
             let budget = MaskBudget::default();
             DISCLOSURES.set(0);
             let (first, _) = plan
-                .wallet_selection(facts.clone(), Selection::SeparateMasks, &budget, true)
+                .wallet_selection(facts.clone(), Selection::SeparateMasks, &budget, true, &[])
                 .unwrap();
             assert_eq!(DISCLOSURES.get(), 18);
             assert_eq!(budget.orders.get(), 2);

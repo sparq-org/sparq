@@ -1524,7 +1524,14 @@ fn only_feasible_witnesses_and_covers_enter_the_random_draw() {
     for _ in 0..80 {
         let mut remaining = MAX_SELECTIONS;
         let mut search = Search::default();
-        assert!(search.smaller_cover(&req, &plan, &cover, &expected, holder, &mut remaining,));
+        assert!(search.smaller_cover(
+            &req,
+            &plan,
+            &cover,
+            (&expected, &[]),
+            holder,
+            &mut remaining,
+        ));
         let sample = search.best.unwrap();
         assert_eq!(sample.ties, 4);
         assert_eq!(sample.view.len(), 1);
@@ -1582,7 +1589,14 @@ fn large_witness_sets_share_the_cover_budget() {
     for _ in 0..40 {
         let mut remaining = MAX_SELECTIONS;
         let mut search = Search::default();
-        assert!(search.smaller_cover(&req, &plan, &cover, &expected, holder, &mut remaining,));
+        assert!(search.smaller_cover(
+            &req,
+            &plan,
+            &cover,
+            (&expected, &[]),
+            holder,
+            &mut remaining,
+        ));
         let sample = search.best.unwrap();
         assert_eq!(remaining, 0);
         // Both covers represent every combination, independent of quota.
@@ -2254,7 +2268,7 @@ fn repeated_pairs_enter_the_draw_once_even_with_a_different_quota() {
                 &req,
                 &plan,
                 &[&a, &b, tail],
-                &result,
+                (&result, &[]),
                 holder,
                 &mut budget
             ));

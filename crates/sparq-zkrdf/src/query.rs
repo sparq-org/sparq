@@ -268,7 +268,7 @@ impl Plan {
     }
 
     pub fn wallet_rows(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
-        self.wallet_selection(facts, policy, &MaskBudget::default(), true)
+        self.wallet_selection(facts, policy, &MaskBudget::default(), true, &[])
             .map(|(rows, _)| rows)
     }
 

@@ -757,7 +757,7 @@ fn prove_with(
     });
     // Equal copies from the same signing key are one document choice.
     wallet.dedup_by(|a, b| a.issuer == b.issuer && a.facts == b.facts);
-    let initial = plan.wallet_selection(facts(&wallet), policy, holder.orders, true);
+    let initial = plan.wallet_selection(facts(&wallet), policy, holder.orders, true, &[]);
     if let Ok((rows, Some(others))) = initial {
         // Try the wallet projection first. A later full slice can need
         // different providers, including a different issuer choice.
@@ -854,12 +854,14 @@ fn search_wallet(
         reduced: true,
         ..Search::default()
     };
+    let mut preferred_rows = Vec::new();
     let mut initial = if groups.is_empty() {
         first_error.is_none().then_some(rows)
     } else {
         let preferred = plan.witnesses(rows);
+        preferred_rows = preferred.first();
         search.target = plan
-            .answer(&preferred.first(), None, request.max_result_size)
+            .answer(&preferred_rows, None, request.max_result_size)
             .ok();
         if let Some(lower) = plan.bag_representatives(preferred) {
             reduced.target = plan
@@ -896,7 +898,15 @@ fn search_wallet(
         let outcome = initial
             .take()
             .map_or_else(
-                || plan.wallet_selection(facts(&selection), policy, holder.orders, true),
+                || {
+                    plan.wallet_selection(
+                        facts(&selection),
+                        policy,
+                        holder.orders,
+                        true,
+                        &preferred_rows,
+                    )
+                },
                 |rows| Ok((rows, None)),
             )
             .and_then(|(rows, others)| {
@@ -952,7 +962,13 @@ fn search_wallet(
     for (choice, remaining) in retries {
         let selection = select(choice);
         let outcome = plan
-            .wallet_selection(facts(&selection), policy, holder.orders, true)
+            .wallet_selection(
+                facts(&selection),
+                policy,
+                holder.orders,
+                true,
+                &preferred_rows,
+            )
             .and_then(|(rows, _)| {
                 reduced.build(request, plan, &selection, rows, holder, remaining)
             });
@@ -1081,8 +1097,9 @@ impl<'a> Search<'a> {
         } else {
             groups
         };
+        let first = groups.first();
         let attempt = plan
-            .answer(&groups.first(), None, request.max_result_size)
+            .answer(&first, None, request.max_result_size)
             .and_then(|result| {
                 plan.check_result(&result, request.max_result_size)?;
                 if self.require_target && self.target.as_ref() != Some(&result) {
@@ -1107,7 +1124,14 @@ impl<'a> Search<'a> {
                         )
                     });
                 }
-                if self.smaller_cover(request, plan, &ordered, &result, holder, &mut smaller) {
+                if self.smaller_cover(
+                    request,
+                    plan,
+                    &ordered,
+                    (&result, &first),
+                    holder,
+                    &mut smaller,
+                ) {
                     return Ok(());
                 }
                 // Full answers have an independent cover allowance. A
@@ -1150,7 +1174,7 @@ impl<'a> Search<'a> {
         request: &QueryRequest,
         plan: &Plan,
         credentials: &[&'a Credential],
-        result: &Answer,
+        (result, preferred): (&Answer, &[Row]),
         holder: Holder<'_>,
         remaining: &mut usize,
     ) -> bool {
@@ -1180,8 +1204,13 @@ impl<'a> Search<'a> {
                     // The wallet's fallback can be the smaller cover's
                     // preferred answer or vice versa. Match the answer
                     // itself, independently of the wallet's search order.
-                    let (first, others) =
-                        plan.wallet_selection(facts(&cover), holder.policy, holder.orders, false)?;
+                    let (first, others) = plan.wallet_selection(
+                        facts(&cover),
+                        holder.policy,
+                        holder.orders,
+                        false,
+                        preferred,
+                    )?;
                     for matches in std::iter::once(first).chain(others.into_iter().flatten()) {
                         let choices = plan.witnesses(matches);
                         let choices = if reduced {
