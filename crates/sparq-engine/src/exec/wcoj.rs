@@ -723,6 +723,47 @@ pub(super) fn hash_join_with_parallelism(
         key_cols: shared,
         right_only: probe_only,
     };
+    // One distinct key per build row bounds output by input. With narrow
+    // bindings, a batch bounds both misses and row copies between polls.
+    // Keep per-row accounting for any working-set or capacity limit.
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    let batched = _parallel
+        && probe.rows.len() >= PROBE_BATCH
+        && build.vars.len() <= Row::new().inline_size()
+        && probe.vars.len() <= Row::new().inline_size()
+        && budget::active()
+        && !budget::working_set_limited()
+        && !budget::evaluation_capacity_active()
+        // Keep Rayon's row-level splitting for large multi-worker probes.
+        && (probe.rows.len() < PAR_THRESHOLD || rayon::current_num_threads() == 1);
+    // For a serial probe with strictly increasing build IDs, one row
+    // offset per ID replaces the tuple keys and posting lists. The
+    // smaller side fits in u32 because both inputs are below PAR_THRESHOLD.
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if batched && probe.rows.len() < PAR_THRESHOLD && keys.key_cols.len() == 1 {
+        let (bk, pk) = keys.key_cols[0];
+        if build.rows.is_sorted_by(|a, b| a[bk] < b[bk]) {
+            let offsets: FxHashMap<_, _> = build
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (row[bk], i as u32))
+                .collect();
+            let rows = probe_unique_batches(&probe.rows, |chunk, out| {
+                for row in chunk {
+                    if let Some(&i) = offsets.get(&row[pk]) {
+                        out.push(merge_rows(
+                            &build.rows[i as usize],
+                            row,
+                            &[],
+                            &keys.right_only,
+                        ));
+                    }
+                }
+            });
+            return Bindings::unsorted(out_vars, rows);
+        }
+    }
     #[cfg(feature = "parallel")]
     let tables = if _parallel {
         try_partitioned_build(&build.rows, &keys)
@@ -735,24 +776,19 @@ pub(super) fn hash_join_with_parallelism(
     let tables = vec![sjoin::build_table(&build.rows, &keys)];
     #[cfg(all(test, feature = "parallel"))]
     indexed_probe_tests::BUILD_TABLES.set(tables.len());
-    // One distinct key per build row bounds output by input. With narrow
-    // bindings, a batch bounds both misses and row copies between polls.
-    // Keep per-row accounting for any working-set or capacity limit.
-    // Batch only serial work. On multiple workers keep Rayon's row-level
-    // splitting so sparse matches needn't be scheduled in fixed chunks.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if _parallel
-        && probe.rows.len() >= PROBE_BATCH
-        && tables.len() == 1
-        && tables[0].len() == build.rows.len()
-        && build.vars.len() <= Row::new().inline_size()
-        && probe.vars.len() <= Row::new().inline_size()
-        && budget::active()
-        && !budget::working_set_limited()
-        && !budget::evaluation_capacity_active()
-        && (probe.rows.len() < PAR_THRESHOLD || rayon::current_num_threads() == 1)
-    {
-        let rows = probe_unique_batches(&build.rows, &probe.rows, &keys, &tables);
+    if batched && tables.len() == 1 && tables[0].len() == build.rows.len() {
+        let rows = probe_unique_batches(&probe.rows, |chunk, out| {
+            sjoin::hash_probe_serial(
+                chunk,
+                &keys,
+                &build.rows,
+                &tables,
+                &keys.right_only,
+                &sjoin::NoBudget,
+                out,
+            );
+        });
         return Bindings::unsorted(out_vars, rows);
     }
     // The probe is read-only over the (partitioned) table, so for a large probe side build the
@@ -828,12 +864,7 @@ pub(super) fn hash_join_with_parallelism(
 const PROBE_BATCH: usize = 256;
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn probe_unique_batches(
-    build: &[Row],
-    probe: &[Row],
-    keys: &sjoin::JoinKeys,
-    tables: &[sjoin::JoinTable],
-) -> Vec<Row> {
+fn probe_unique_batches(probe: &[Row], emit: impl Fn(&[Row], &mut Vec<Row>)) -> Vec<Row> {
     #[cfg(test)]
     indexed_probe_tests::BATCHED_PROBE.set(true);
     if budget::exhausted(0) {
@@ -842,20 +873,10 @@ fn probe_unique_batches(
     let limits = budget::snapshot();
     let mut rows = Vec::new();
     for chunk in probe.chunks(PROBE_BATCH) {
-        #[cfg(test)]
-        bind_join_run_grouping::observe_poll(rows.len());
         if let Err(cause) = limits.worker_check(rows.len()) {
             return budget::failed_worker_rows(cause);
         }
-        sjoin::hash_probe_serial(
-            chunk,
-            keys,
-            build,
-            tables,
-            &keys.right_only,
-            &sjoin::NoBudget,
-            &mut rows,
-        );
+        emit(chunk, &mut rows);
     }
     if budget::exhausted(rows.len()) {
         Vec::new()
@@ -882,23 +903,36 @@ pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 fn bind_runs(keys: &[Row], rows: &[[Id; 3]], col: usize) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
-    let (mut total, mut cursor) = (0, 0);
+    let mut cursor = 0;
     for row in keys {
-        let id = row[0];
-        cursor += bind_seek(&rows[cursor..], col, id);
-        let rest = &rows[cursor..];
-        let Some(first) = rest.first() else { break };
-        if first[col] == id {
-            let size = equal_run_len(rest, |r| r[col] == id);
-            if matches!(runs.last(), Some(&(_, end)) if end == cursor) {
-                runs.pop();
-            }
-            total += size;
-            cursor += size;
-            runs.push((total, cursor));
+        cursor += bind_seek(&rows[cursor..], col, row[0]);
+        if cursor == rows.len() {
+            break;
         }
+        cursor = record_run(&mut runs, rows, col, cursor, row[0]);
     }
     runs
+}
+
+/// Consume the equal run at a lower bound and return the next unread offset.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn record_run(
+    runs: &mut Vec<(usize, usize)>,
+    rows: &[[Id; 3]],
+    col: usize,
+    start: usize,
+    id: Id,
+) -> usize {
+    if rows[start][col] != id {
+        return start;
+    }
+    let size = equal_run_len(&rows[start..], |r| r[col] == id);
+    let total = runs.last().map_or(0, |&(n, _)| n);
+    if matches!(runs.last(), Some(&(_, end)) if end == start) {
+        runs.pop();
+    }
+    runs.push((total + size, start + size));
+    start + size
 }
 
 /// When each input is just a unique key and the index suffix is already
@@ -1670,10 +1704,66 @@ fn try_scan_join(
     feature = "parallel",
     not(target_arch = "wasm32")
 ))]
-fn subject_runs(mut keys: Vec<Row>, data: &[[Id; 3]]) -> Vec<(usize, usize)> {
-    keys.sort_unstable_by_key(|r| r[0]);
+fn subject_runs(mut keys: Vec<Id>, data: &[[Id; 3]]) -> Vec<(usize, usize)> {
+    keys.sort_unstable();
     keys.dedup();
-    bind_runs(&keys, data, 1)
+    let mut runs = Vec::new();
+    let mut cursor = 0;
+    for group in keys.chunks(8) {
+        let base = cursor;
+        let starts = subject_starts(group, &data[base..]);
+        for (i, &id) in group.iter().enumerate() {
+            cursor = match starts {
+                Some(offsets) => base + offsets[i],
+                None => cursor + bind_seek(&data[cursor..], 1, id),
+            };
+            if cursor == data.len() {
+                return runs;
+            }
+            cursor = record_run(&mut runs, data, 1, cursor, id);
+        }
+    }
+    runs
+}
+
+/// Interleave independent lower bounds so a cache miss on one subject
+/// need not stall the others. Keep clustered keys on the ordinary cursor.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn subject_starts(keys: &[Id], rows: &[[Id; 3]]) -> Option<[usize; 8]> {
+    let keys: &[Id; 8] = keys.try_into().ok()?;
+    let mut len = PROBE_BATCH;
+    if rows.get(len - 1)?[1] >= keys[7] {
+        return None;
+    }
+    #[cfg(test)]
+    indexed_probe_tests::GROUPED_SEEKS.set(true);
+    // Grow only to cover this group. The last key advances the cursor
+    // past at least half the window, even when every lookup misses.
+    while len < rows.len() && rows[len - 1][1] < keys[7] {
+        len *= 2;
+    }
+    len = len.min(rows.len());
+    // Keep all intervals the same width. On an odd split the halves
+    // overlap at the midpoint. Resolve the final element separately.
+    let mut starts = [0; 8];
+    while len > 1 {
+        let half = len / 2;
+        for i in 0..8 {
+            let mid = starts[i] + half;
+            if rows[mid][1] < keys[i] {
+                starts[i] = mid;
+            }
+        }
+        len -= half;
+    }
+    for i in 0..8 {
+        starts[i] += usize::from(rows[starts[i]][1] < keys[i]);
+    }
+    Some(starts)
 }
 
 /// For two predicate scans linked object-to-subject, a unique build key
@@ -1749,10 +1839,10 @@ fn project_unique_chain(
     }
     const BATCH: usize = 1024;
     // A key may repeat on the probe side, but each probe emits at most once.
-    let project = |chunk: &[[Id; 3]], rows: &mut Vec<Row>, table: &[Id]| {
-        #[cfg(test)]
-        wcoj_tests::CHAIN_PROBES.set(wcoj_tests::CHAIN_PROBES.get() + chunk.len());
-        for &[_, s, o] in chunk {
+    let project = |chunk: &[[Id; 3]], rows: &mut Vec<Row>, table: &[Id], limit: usize| {
+        for (i, &[_, s, o]) in chunk.iter().enumerate() {
+            #[cfg(test)]
+            wcoj_tests::CHAIN_PROBES.set(wcoj_tests::CHAIN_PROBES.get() + 1);
             let key = if probe_subject { s } else { o };
             if !(lo..=hi).contains(&key) {
                 continue;
@@ -1772,8 +1862,12 @@ fn project_unique_chain(
                     [o, value, s]
                 };
                 rows.push(Row::from_slice(&cells));
+                if rows.len() == limit {
+                    return i + 1;
+                }
             }
         }
+        chunk.len()
     };
     // Only restrict the chain's starting subject when it is the sole
     // shared variable with the parent and is bound on both sides.
@@ -1790,36 +1884,35 @@ fn project_unique_chain(
         let k = left.col(subject)?;
         (!any_unbound(&left.rows, &[k])).then_some((left, k))
     });
-    let probe_keys = |left: &Bindings, k: usize| {
-        let mut keys = Vec::with_capacity(left.rows.len());
-        for row in &left.rows {
-            if probe_subject {
-                // The sibling binds the build subject. Follow its edges
-                // to the probe subjects, limiting expansion to one batch.
-                let pat = [Some(row[k]), build.id_pat[1], None];
-                let links = store.scan_perm(&pat, Perm::Pso)?;
-                if links.rows.len() > BATCH - keys.len() {
-                    return None;
-                }
-                keys.extend(links.rows.iter().map(|r| Row::from_slice(&[r[2]])));
-            } else {
-                keys.push(Row::from_slice(&[row[k]]));
-            }
-        }
-        Some(keys)
-    };
-    let mut restrict = |table: &[Id], rows: &mut Vec<Row>| {
+    let restrict = |data: &mut &[[Id; 3]], table: &[Id], rows: &mut Vec<Row>| {
         let (left, k) = driver?;
-        // Keep an unconditional prefix. Once the right side is at least
-        // as long as the left, pruning cannot flip the parent's build
-        // side (left wins ties). Otherwise finish the ordinary scan.
-        let (prefix, tail) = data.split_at(BATCH.min(data.len()));
-        project(prefix, rows, table);
-        data = tail;
+        // Stop at the first tie, when the parent must build on the left.
+        // If the batch falls short, resume immediately after it.
+        let prefix = &data[..BATCH.min(data.len())];
+        let consumed = project(prefix, rows, table, left.rows.len());
+        *data = &data[consumed..];
         if rows.len() < left.rows.len() {
             return None;
         }
-        probe_keys(left, k).map(|keys| subject_runs(keys, tail))
+
+        let mut keys = left.rows.iter().map(|r| r[k]).collect();
+        if probe_subject {
+            // Follow distinct build subjects through one PSO range. The
+            // parent expands duplicate bindings, so count each link once.
+            let links = store.scan_perm(&build.id_pat, Perm::Pso)?;
+            let runs = subject_runs(keys, &links.rows);
+            let count = runs.last().map_or(0, |&(end, _)| end);
+            if count > BATCH {
+                return None;
+            }
+            keys = Vec::with_capacity(count);
+            for (end, cursor) in runs {
+                let start = cursor - (end - keys.len());
+                let range = &links.rows[start..cursor];
+                keys.extend(range.iter().map(|r| r[2]));
+            }
+        }
+        Some(subject_runs(keys, data))
     };
 
     // Charge a binary search for each bit of the ID. Search the prefix
@@ -1830,12 +1923,12 @@ fn project_unique_chain(
     let mut rows = Vec::new();
     let mut runs = if defer {
         rows.reserve(BATCH);
-        restrict(&[], &mut rows)
+        restrict(&mut data, &[], &mut rows)
     } else {
         None
     };
     let selected = runs.as_ref().map(|r| r.last().map_or(0, |&(end, _)| end));
-    let sparse = selected.is_some_and(|count| BATCH + count <= search_limit);
+    let sparse = selected.is_some_and(|count| probe.est - data.len() + count <= search_limit);
     let mut table = Vec::new();
     if !sparse {
         table.try_reserve_exact(span).ok()?;
@@ -1867,7 +1960,7 @@ fn project_unique_chain(
         rows.reserve(selected.unwrap_or(data.len()));
     } else {
         rows.reserve(probe.est);
-        runs = restrict(&table, &mut rows);
+        runs = restrict(&mut data, &table, &mut rows);
     }
     // bind_runs gives cumulative match counts and exclusive source ends.
     let mut previous = 0;
@@ -1879,7 +1972,7 @@ fn project_unique_chain(
             if budget::exhausted(rows.len()) {
                 return Some(Bindings::unsorted(vars, Vec::new()));
             }
-            project(chunk, &mut rows, &table);
+            project(chunk, &mut rows, &table, usize::MAX);
         }
     }
     budget::exhausted(rows.len());
@@ -2208,11 +2301,7 @@ fn project_object_matches(
         // Seek only in the suffix, including when a subject straddles
         // the split. Duplicate subjects still participate in the parent.
         let tail = data.as_slice();
-        let subjects = left
-            .rows
-            .iter()
-            .map(|row| Row::from_slice(&[row[k]]))
-            .collect();
+        let subjects = left.rows.iter().map(|row| row[k]).collect();
         let runs = subject_runs(subjects, tail);
         if budget::exhausted(0) {
             return Some(Vec::new());
@@ -2235,8 +2324,12 @@ fn project_object_matches(
     // Bound cancellation latency both on long stretches of misses and
     // within a single high-fanout posting. Preserve build order on ties.
     let limits = budget::snapshot();
+    // After pruning, keep two small chunks in one fold only if each
+    // probe emits at most one row. Still poll at each chunk boundary.
+    let paired = restricted.is_some() && next.is_empty() && data.len() <= 2 * BATCH;
     let rows = data
         .par_chunks(BATCH)
+        .with_min_len(if paired { 2 } else { 1 })
         .try_fold(Vec::new, |mut rows, chunk| {
             limits.worker_check(0)?;
             let emit = |(s, &(mut i, len)): (Id, &(u16, u16))| {
@@ -2366,6 +2459,8 @@ mod indexed_probe_tests {
     }
 
     thread_local! {
+        #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+        pub(super) static GROUPED_SEEKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
         pub(super) static OBJECT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -2502,7 +2597,64 @@ mod indexed_probe_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn unique_probe_batches_poll_through_misses() {
+    fn ordered_id_build_skips_postings_only_for_unique_serial_probes() {
+        let active = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(false)));
+        let capped = QueryBudget {
+            max_rows: Some(2 * PAR_THRESHOLD),
+            ..active.clone()
+        };
+        let n = PROBE_BATCH;
+        let vars = |names: [&str; 2]| names.map(|v| Variable::new(v).unwrap()).to_vec();
+        for (len, reverse, duplicate, composite, limits, compact) in [
+            (n, false, false, false, &active, true),
+            (3 * n, true, false, false, &active, true),
+            (3 * n, false, true, false, &active, false),
+            (3 * n, false, false, true, &active, false),
+            (3 * n, false, false, false, &capped, false),
+            (n - 1, false, false, false, &active, false),
+            (PAR_THRESHOLD, false, false, false, &active, false),
+        ] {
+            // The final key may duplicate its predecessor. Probe both
+            // extremes repeatedly with misses and a different column order.
+            let mut build = Bindings::unsorted(
+                vars(["v", "k"]),
+                (0..n.min(len) as Id)
+                    .map(|i| Row::from_slice(&[i + 1, i * 65537]))
+                    .collect(),
+            );
+            let last = build.rows.len() - 1;
+            let high = if duplicate {
+                build.rows[last - 1][1]
+            } else {
+                Id::MAX
+            };
+            build.rows[last][1] = high;
+            let keys = [high, NO_ID, 65537, 7];
+            let probe = Bindings::unsorted(
+                vars(["k", if composite { "v" } else { "p" }]),
+                (0..len)
+                    .rev()
+                    .map(|i| Row::from_slice(&[keys[i % keys.len()], i as Id + 1]))
+                    .collect(),
+            );
+            let (l, r) = if reverse {
+                (probe, build)
+            } else {
+                (build, probe)
+            };
+            let expected = hash_join_with_parallelism(&l, &r, false);
+            BUILD_TABLES.set(0);
+            let actual = budget::with_budget(limits, || hash_join_ref(&l, &r));
+            assert_eq!(BUILD_TABLES.take() == 0, compact);
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert_eq!(actual.rows, expected.rows);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unique_probe_batches_discard_rows_at_final_check() {
         use crate::{BudgetExceeded, QueryFailure};
 
         pool(1).install(|| {
@@ -2511,20 +2663,17 @@ mod indexed_probe_tests {
                 probe.rows.last_mut().unwrap()[0] = 2;
                 let mut build = repeated_key(1);
                 build.rows[0][0] = 2;
-                // Cancel during a run of misses or at the final check
-                // after the only match, discarding that row too.
-                for (rows, skip) in [(0..1, 2), (1..2, 0)] {
-                    bind_join_run_grouping::cancel_at(rows, skip, |limits| {
-                        budget::with_budget(limits, || {
-                            let joined = hash_join_ref(&build, &probe);
-                            assert_eq!(
-                                budget::failure(),
-                                Some(QueryFailure::Budget(BudgetExceeded::Cancelled))
-                            );
-                            assert!(joined.rows.is_empty());
-                        });
+                // Cancellation after the sole match must discard it.
+                bind_join_run_grouping::cancel_at(1..2, 0, |limits| {
+                    budget::with_budget(limits, || {
+                        let joined = hash_join_ref(&build, &probe);
+                        assert_eq!(
+                            budget::failure(),
+                            Some(QueryFailure::Budget(BudgetExceeded::Cancelled))
+                        );
+                        assert!(joined.rows.is_empty());
                     });
-                }
+                });
                 let expired = QueryBudget {
                     deadline: Some(std::time::Instant::now()),
                     ..Default::default()
@@ -2808,8 +2957,8 @@ mod indexed_probe_tests {
             let mut build = repeated_key(1);
             build.rows[0][0] = 2;
             let mut probe = repeated_key(PAR_THRESHOLD);
-            // The flag clears inside the worker poll, before the exit check.
-            budget::with_worker_pulse(0, |limits| {
+            // Cancel on the second batch. The flag clears before the exit check.
+            budget::with_worker_pulse(1, |limits| {
                 assert_interrupted_join(&mut build, &mut probe, limits);
             });
         });
@@ -3014,6 +3163,103 @@ mod indexed_probe_tests {
                 assert_eq!(hashed, 3);
             }
         }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn sparse_subject_windows_match_individual_seeks() {
+        // Repeated subjects straddle window boundaries. Odd keys miss,
+        // and distinct keys can land on the same insertion point.
+        let rows: Vec<_> = (0..4099).map(|i| [1, 2 * (i / 3 + 1), i]).collect();
+        let check = |ids: Vec<Id>, grouped: bool| {
+            let mut keys: Vec<_> = ids.iter().map(|&id| Row::from_slice(&[id])).collect();
+            keys.sort_unstable_by_key(|r| r[0]);
+            keys.dedup();
+            GROUPED_SEEKS.take();
+            assert_eq!(subject_runs(ids, &rows), bind_runs(&keys, &rows, 1));
+            assert_eq!(GROUPED_SEEKS.take(), grouped);
+        };
+        check(vec![], false);
+        check(vec![2, 4, 6, 8, 10, 12, 14, 172], false);
+        check(vec![2, 4, 6, 8, 10, 12, 14, 173], true);
+        check(vec![2, 4, 6, 8, 10, 12, 14, 14], false);
+        check(vec![1, 2, 3, 4, 339, 340, 341, 342, 344], true);
+        check(vec![1, 2, 3, 4, 341, 342, 343, 344, Id::MAX], true);
+        for n in 1..=32 {
+            let mut ids: Vec<_> = (0..n).rev().map(|i| 97 * i + 2).collect();
+            ids.extend_from_within(..);
+            check(ids, n >= 8);
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn restricted_unique_probes_share_a_fold_only_for_two_batches() {
+        use crate::dp::JoinTree::Leaf;
+        use crate::{BudgetExceeded, QueryFailure};
+        use sparq_core::store::{Perm, BUILT};
+        use std::fmt::Write;
+
+        // Put one subject first. Each build hits a suffix of its objects
+        // and nothing else, so the unrestricted join is an exact oracle.
+        let mut ttl = String::from("@prefix : <urn:> .\n");
+        for i in 0..PAR_THRESHOLD {
+            let s = if i < 2049 { "first" } else { "rest" };
+            writeln!(ttl, ":{s} :p {i} .").unwrap();
+        }
+        let graph = Graph::load_str(&ttl, "trig").unwrap();
+        let patterns = wcoj_tests::bgp("SELECT * WHERE { ?s <urn:p> ?o }");
+        let prepared = prepare_bgp(&graph, &patterns).unwrap();
+        let scan = eval_join_tree(&graph, &prepared, &Leaf(0), &[], None);
+        pool(2).install(|| {
+            for (n, duplicate, together) in [
+                (1025, false, true),
+                (2048, false, true),
+                (2049, false, false),
+                (1025, true, false),
+            ] {
+                let hits = &scan.rows[2049 - n..2049];
+                let left = Bindings::unsorted(
+                    vec![scan.vars[0].clone()],
+                    vec![Row::from_slice(&[hits[0][0]])],
+                );
+                let mut input = Bindings::unsorted(
+                    vec![scan.vars[1].clone()],
+                    hits.iter().map(|r| Row::from_slice(&[r[1]])).collect(),
+                );
+                if duplicate {
+                    input.rows.push(input.rows.last().unwrap().clone());
+                }
+                let run = || project_object_matches(&graph, &prepared[0], &input, Some(&left));
+                if !BUILT.contains(&Perm::Pso) {
+                    assert!(run().is_none());
+                    continue;
+                }
+                let expected = hash_join_with_parallelism(&input, &scan, false);
+                let actual = run().unwrap();
+                assert_eq!(OBJECT_PROBES.take(), n);
+                assert_eq!(actual.vars, expected.vars);
+                assert_eq!(actual.rows, expected.rows);
+
+                // Only a shared fold carries the output count into the
+                // second batch. Cancellation there must discard both.
+                bind_join_run_grouping::cancel_at(1024..1025, 0, |limits| {
+                    budget::with_budget(limits, || {
+                        let out = run().unwrap();
+                        if together {
+                            assert_eq!(
+                                budget::failure(),
+                                Some(QueryFailure::Budget(BudgetExceeded::Cancelled))
+                            );
+                            assert!(out.rows.is_empty());
+                        } else {
+                            assert_eq!(budget::failure(), None);
+                            assert_eq!(out.rows, expected.rows);
+                        }
+                    });
+                });
+            }
+        });
     }
 
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
