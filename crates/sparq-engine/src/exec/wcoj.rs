@@ -1326,11 +1326,10 @@ fn try_direct_join(
         (right, left, rc, lc)
     };
     let n = build.rows.len();
-    if n < PAR_THRESHOLD
-        || n > u32::MAX as usize
-        || budget::working_set_limited()
-        || budget::evaluation_capacity_active()
-    {
+    if n < PAR_THRESHOLD {
+        return try_key_filter(build, probe, pk);
+    }
+    if n > u32::MAX as usize || budget::working_set_limited() || budget::evaluation_capacity_active() {
         return None;
     }
     // join_layout finds the first occurrence, but the hash join keys on
@@ -1400,12 +1399,7 @@ fn try_direct_join(
                 }
             })
             .try_reduce(|| true, |a, b| Ok(a && b));
-        all_matched.map(|all| {
-            if !all {
-                rows.retain(|row| !row.is_empty());
-            }
-            trim_join_rows(rows)
-        })
+        all_matched.map(|all| compact_probe_rows(rows, all))
     } else {
         probe
             .rows
@@ -1432,6 +1426,73 @@ fn try_direct_join(
         Err(cause) => budget::failed_worker_rows(cause),
     };
     Some(Bindings::unsorted(vars, rows))
+}
+
+/// A small unique set of bound keys only filters the probe. Its IDs
+/// can be far apart, so keep a set whose size depends on the key count.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn try_key_filter(build: &Bindings, probe: &mut Bindings, key: usize) -> Option<Bindings> {
+    use rayon::prelude::*;
+
+    if build.vars.len() != 1
+        || build.rows.is_empty()
+        || build.rows.len() > PROBE_BATCH
+        || probe.rows.len() < PAR_THRESHOLD
+        || probe.vars.len() > Row::new().inline_size()
+        || probe.vars[key + 1..].contains(&probe.vars[key])
+        || budget::working_set_limited()
+        || budget::evaluation_capacity_active()
+    {
+        return None;
+    }
+    let keys: FxHashSet<_> = build.rows.iter().map(|row| row[0]).collect();
+    if keys.len() != build.rows.len() {
+        return None;
+    }
+
+    // Put the key first as in the hash join. Moving it within the row
+    // preserves the order of all remaining columns.
+    let mut vars = std::mem::take(&mut probe.vars);
+    vars[..=key].rotate_right(1);
+    if budget::exhausted(0) {
+        return Some(Bindings::unsorted(vars, Vec::new()));
+    }
+    let mut rows = std::mem::take(&mut probe.rows);
+    let limits = budget::snapshot();
+    let rows = rows
+        .par_chunks_mut(PROBE_BATCH)
+        .map(|chunk| {
+            #[cfg(test)]
+            bind_join_run_grouping::observe_poll(0);
+            limits.worker_check(0)?;
+            let mut all = true;
+            for row in chunk {
+                if keys.contains(&row[key]) {
+                    row[..=key].rotate_right(1);
+                } else {
+                    row.clear();
+                    all = false;
+                }
+            }
+            Ok(all)
+        })
+        .try_reduce(|| true, |a, b| Ok(a && b))
+        .map(|all| compact_probe_rows(rows, all))
+        .unwrap_or_else(budget::failed_worker_rows);
+    let rows = if budget::exhausted(rows.len()) {
+        Vec::new()
+    } else {
+        rows
+    };
+    Some(Bindings::unsorted(vars, rows))
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn compact_probe_rows(mut rows: Vec<Row>, all_matched: bool) -> Vec<Row> {
+    if !all_matched {
+        rows.retain(|row| !row.is_empty());
+    }
+    trim_join_rows(rows)
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -2028,6 +2089,99 @@ mod indexed_probe_tests {
                     );
                 });
             }
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn direct_join_filters_large_probes_with_small_key_sets() {
+        let n = PAR_THRESHOLD;
+        let keys = [7, Id::MAX, 8];
+        let large: Vec<_> = (1..=(PROBE_BATCH + 1) as Id).collect();
+        let live = QueryBudget::cancelled_by(Arc::default());
+        let capped = QueryBudget {
+            max_rows: Some(2 * n),
+            ..live.clone()
+        };
+        // Vary the key order and density. A repeated build key must still
+        // multiply every matching probe, even when the repeats are separated.
+        for (ids, len, width, misses, limits, reuse) in [
+            (&keys[..], n, 3, false, &live, true),
+            (&keys, n + 1, 4, true, &live, true),
+            (&[7, 10, 7], n, 3, false, &live, false),
+            (&large, n, 3, true, &live, false),
+            (&[], n, 3, true, &live, false),
+            (&keys, n - 1, 3, false, &live, false),
+            (&keys, n, 5, false, &live, false),
+            (&keys, n, 2, false, &live, false), // repeated probe column
+            (&keys, n, 3, true, &capped, false),
+        ] {
+            for reverse in [false, true] {
+                let mut vars = ["a", "k", "b", "c", "d"].map(|v| Variable::new(v).unwrap());
+                let key = vars[1].clone();
+                if width == 2 {
+                    vars[0] = key.clone();
+                } else if reverse {
+                    vars.swap(1, 2);
+                }
+                let build = Bindings::unsorted(
+                    vec![key],
+                    ids.iter().map(|&id| Row::from_slice(&[id])).collect(),
+                );
+                let probe = Bindings::unsorted(
+                    vars[..width].to_vec(),
+                    (0..len)
+                        .rev()
+                        .map(|i| {
+                            let k = if misses && i % 4 == 0 {
+                                [1, 9, Id::MAX - 1][i % 3]
+                            } else {
+                                keys[i % 3]
+                            };
+                            let mut cells = [i as Id + 1, k, 3, 4, 5];
+                            if reverse && width != 2 {
+                                cells.swap(1, 2);
+                            }
+                            Row::from_slice(&cells[..width])
+                        })
+                        .collect(),
+                );
+                let ptr = probe.rows.as_ptr();
+                let (l, r) = if reverse {
+                    (probe, build)
+                } else {
+                    (build, probe)
+                };
+                let expected = hash_join_with_parallelism(&l, &r, false);
+                let actual = budget::with_budget(limits, || join_bindings(l, r));
+                assert_eq!(actual.vars, expected.vars);
+                assert_eq!(actual.sorted_by, expected.sorted_by);
+                assert!(actual.rows == expected.rows);
+                assert_eq!(actual.rows.as_ptr() == ptr, reuse);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn direct_join_key_filter_polls_on_misses() {
+        pool(1).install(|| {
+            let mut build = repeated_key(1);
+            let mut probe = repeated_key(PAR_THRESHOLD);
+            for row in &mut probe.rows {
+                row[0] = 2;
+            }
+            // An exit poll alone would miss cancellation during the scan.
+            bind_join_run_grouping::cancel_at(0..1, 3, |limits| {
+                budget::with_budget(limits, || {
+                    let out = try_direct_join(&mut build, &mut probe, &[(0, 0)]).unwrap();
+                    assert!(out.rows.is_empty());
+                    assert_eq!(
+                        budget::check(0).unwrap_err(),
+                        "query budget exceeded (cancelled)"
+                    );
+                });
+            });
         });
     }
 
