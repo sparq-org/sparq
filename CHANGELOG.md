@@ -22,7 +22,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accommodates the existing rule/credential and certification boundaries, while
   the original pairing allowance remains independently enforced.
 
+- **sparq-solid:** on a directory-backed store, a request with several operations can
+  include a `DELETE`/`INSERT … WHERE` with a variable `GRAPH` target. It commits as one
+  journal frame, so a crash leaves all of it or none. It is still refused, before
+  anything is written, when the default graph is in memory over directory-backed named
+  graphs, or when the request drops a graph name the dataset stores more than once.
+
+- **sparq-core / sparq-engine:** while a committed journal frame is not fully applied,
+  `Graph::check_writable`, `commit_txn_ops` and the update entry points return an error
+  until the store is reopened, which recovers the frame. A caller that commits a frame
+  itself must call `finish_txn` before the next commit or update.
+
+- **sparq-core:** a journaled commit that creates named graphs is refused before it is
+  written when the store has almost no graph slot ids left; `save` renumbers them.
+
+- **sparq-solid:** `PodStore::new` over a directory-backed store that must be reopened
+  first keeps that store and refuses every request, instead of serving an in-memory fork.
+
 ### Fixed
+
+- **sparq-core:** saving or building a store over an earlier one removes its write-ahead
+  logs, so the next open does not replay old records over the new data.
 
 - **sparq-server:** code-built configurations that set only the existing trust
   pair limit retain its legacy signature/pair meaning. Explicit combined limits

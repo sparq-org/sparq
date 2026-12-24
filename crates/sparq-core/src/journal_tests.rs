@@ -1390,7 +1390,7 @@ fn inventory(graph: &Graph) -> Vec<(String, Vec<String>)> {
     all
 }
 
-/// A store in `dir` for the request below.
+/// A store in `dir` for the frames below.
 fn multi_operation_store(dir: &Path) {
     let mut seed = Graph::new();
     for (name_id, value) in [(1, 0), (2, 0), (3, 0)] {
@@ -1399,6 +1399,11 @@ fn multi_operation_store(dir: &Path) {
         seed.add_named(name(name_id), child).unwrap();
     }
     seed.save(dir).unwrap();
+}
+
+/// A frame that is still in the journal when the request below commits.
+fn earlier_frame() -> [TxnOp; 2] {
+    [1, 4].map(|i| TxnOp::Insert { slot: slot(i), triple: triple(1) })
 }
 
 /// A request that empties a graph, replaces another, removes and creates others,
@@ -1442,9 +1447,7 @@ fn multi_operation_request_is_atomic_at_every_storage_step() {
         let dir = tmp.0.join("store");
         tests::copy_tree(base, &dir).unwrap();
         let mut graph = Graph::open(&dir).unwrap();
-        // An earlier frame that is still in the journal when the request commits.
-        let earlier = [1, 4].map(|i| TxnOp::Insert { slot: slot(i), triple: triple(1) });
-        commit(&mut graph, &earlier);
+        commit(&mut graph, &earlier_frame());
         let request = multi_operation_request();
         crash::start(&dir);
         stop_after(step);
@@ -1485,7 +1488,13 @@ fn multi_operation_request_is_atomic_at_every_storage_step() {
     let tmp = TempDir::new();
     let base = tmp.0.join("base");
     multi_operation_store(&base);
-    let before = stopped(&base, 0, None, 1).recovered;
+    let before = {
+        let dir = tmp.0.join("before");
+        tests::copy_tree(&base, &dir).unwrap();
+        let mut graph = Graph::open(&dir).unwrap();
+        commit(&mut graph, &earlier_frame());
+        inventory(&graph)
+    };
     let after = stopped(&base, usize::MAX, None, 1).recovered;
     let rows = |i: u8, values: &[u8]| {
         let rows = values.iter().map(|v| triple(*v).map(|t| t.to_string()).join(" "));
@@ -1510,22 +1519,32 @@ fn multi_operation_request_is_atomic_at_every_storage_step() {
         }
     };
     let mut committed_from = None;
+    // Whether the unsynced frame was lost and kept, across the tail patterns.
+    let mut unsynced = (false, false);
     let mut step = 0;
     loop {
         let mut done = false;
-        for tails in 1..=2 {
+        for tails in 1..=6 {
             let outcome = stopped(&base, step, None, tails);
             check(&outcome, &format!("step {step}, tails {tails}"));
             if outcome.committed {
                 committed_from.get_or_insert(step);
+            } else {
+                unsynced.0 |= outcome.recovered == before;
+                unsynced.1 |= outcome.recovered == after;
             }
             done = outcome.ran.0;
+            // Only an unsynced frame needs the further patterns.
+            if outcome.committed && tails == 2 {
+                break;
+            }
         }
         if done {
             break;
         }
         step += 1;
     }
+    assert_eq!(unsynced, (true, true), "the tail patterns lose and keep the frame");
     // Recover from the frame alone, from a partial checkpoint, and from a complete one
     // whose journal is still there.
     let first = committed_from.expect("the request commits");
