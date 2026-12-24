@@ -96,6 +96,8 @@
 //!   FILTER-binding / #8/#9 attribution / #12 revocation) and on Q1.
 //! - [`signed_outcome`] — each holder signs a commitment to its private inputs before
 //!   the run, and all holders sign the outcome. Evidence for an audit, not a proof.
+//! - [`wan`] — picks a comparison protocol by network. [`low_round`] has the ones with few
+//!   rounds, and [`text_match`] uses them for prefix and equality tests of a secret text.
 //! - [`partial`] — shared value types crossing module boundaries
 //!   ([`PartialResult`], [`HolderId`], [`MpcError`]). No crypto.
 //!
@@ -303,6 +305,10 @@ pub mod dp;
 // wasm-exclusion invariant is preserved (only std::net / std::io / std::process).
 pub mod netprofiles;
 pub mod transport;
+// Comparisons in few rounds, the choice between them by network, and text tests on top.
+pub mod low_round;
+pub mod text_match;
+pub mod wan;
 
 // sq-nuok: adversarial-share negative suite + 'no fake crypto' stub
 // gate. Test-only; compiled only under `cfg(test)` so it can drive the seedable
@@ -431,7 +437,7 @@ pub use term_encode::{encode_term, Collision, EncodeError, KeyEncoder, DOMAIN_TA
 // sq-6y92: the federated-pipeline driver surface (architecture §4.3).
 pub use pipeline::{
     audit_signed_response, federation_holder_id, run_federated, run_federated_signed,
-    signed_run_terms, verify_signed_response, FederatedQuery, FederatedResponse, Flatmate,
+    run_federated_with, signed_run_terms, verify_signed_response, FederatedQuery, FederatedResponse, Flatmate,
     OperatorRouting, Routing, SignedFederatedResponse,
 };
 // #7380: signed input commitments. Evidence for an audit, not a proof (module docs).
@@ -473,6 +479,7 @@ pub use shamir::{MacSession, ShamirBackend, Share};
 // sq-tg6b: the network-tier surface — the real loopback transport
 // (Tier 2) and the tc/netem LAN/WAN profiles (Tier 3, privilege-gated).
 pub use netprofiles::NetemProfile;
+pub use wan::{ComparisonFamily, ThresholdProtocol};
 pub use transport::{
     run_cell_networked, Channel, Coordinator, Message, NetworkCell, PublicPermutation, StepCode,
 };

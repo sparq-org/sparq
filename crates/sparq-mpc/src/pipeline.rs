@@ -78,7 +78,6 @@
 //! [`FederatedResponse::statement`] / [`crate::proof`].
 
 use crate::backend::{MpcBackend, OperatorClass};
-use crate::compare;
 use crate::federated_binding::{SeenChallenges, VerifierChallenge};
 use crate::field::Fp;
 use crate::holder::Holder;
@@ -90,6 +89,7 @@ use crate::signed_outcome::{
     accept_commitments, commit_inputs, query_digest, result_digest, statement_digest,
     HolderPublicKey, HolderSigningKey, InputOpening, RunTerms, SignedOutcome,
 };
+use crate::wan::{self, ThresholdProtocol};
 use oxrdf::Variable;
 use zeroize::Zeroizing;
 
@@ -182,7 +182,7 @@ pub struct FederatedResponse {
     /// (the differential correctness anchor).
     pub disclosed_result: PartialResult,
     /// The £100k threshold verdict: `cumulative_salary > threshold`. Computed via
-    /// the secure comparison ([`compare::disclose_threshold_verdict`]) opening
+    /// the secure comparison ([`crate::compare::disclose_threshold_verdict`]) opening
     /// ONLY this bit — the exact cumulative salary is NEVER reconstructed across
     /// the API boundary.
     pub over_threshold: bool,
@@ -219,7 +219,7 @@ impl FederatedResponse {
 /// 2. **join** — the disclosed-key membership join folds over the global IRI
 ///    (`Disclosed` routing); the salary aggregate is routed `Hidden`.
 /// 3. **secure aggregate** — [`MpcBackend::run_secure`] sums the hidden salary
-///    shares; [`compare::disclose_threshold_verdict`] opens ONLY the `> threshold`
+///    shares; [`crate::compare::disclose_threshold_verdict`] opens ONLY the `> threshold`
 ///    bit.
 /// 4. **reconstruct** — the disclosed join result + the verdict bit.
 /// 5. **ProofStatement** — assembled with the real disclosed result; the proof
@@ -234,7 +234,7 @@ impl FederatedResponse {
 ///   fewer than three, is a descriptive [`MpcError::Protocol`], not a silent wrong
 ///   answer.
 /// - The secure comparison needs `n >= 2t+1` (a multiplication chain); the
-///   honest-majority constructor guarantees it, and [`compare`] re-checks
+///   honest-majority constructor guarantees it, and [`crate::compare`] re-checks
 ///   fail-closed.
 ///
 /// ## Security tier
@@ -245,9 +245,26 @@ pub fn run_federated(
     flatmates: &[Flatmate<'_>],
     query: &FederatedQuery<'_>,
 ) -> Result<FederatedResponse, MpcError> {
+    run_federated_with(backend, flatmates, query, &ThresholdProtocol::Default)
+}
+
+/// [`run_federated`] with a chosen protocol for the threshold verdict. The answer is the same
+/// for every choice; the rounds and the messages differ. See [`crate::wan`].
+pub fn run_federated_with(
+    backend: &ShamirBackend,
+    flatmates: &[Flatmate<'_>],
+    query: &FederatedQuery<'_>,
+    threshold_protocol: &ThresholdProtocol,
+) -> Result<FederatedResponse, MpcError> {
     require_enough_parties(backend, flatmates)?;
     let private_inputs = private_inputs(backend, flatmates)?;
-    evaluate(backend, flatmates, &private_inputs, query)
+    evaluate(
+        backend,
+        flatmates,
+        &private_inputs,
+        query,
+        threshold_protocol,
+    )
 }
 
 /// A non-empty federation in which every flatmate can be a compute party, and enough
@@ -298,6 +315,7 @@ fn evaluate(
     flatmates: &[Flatmate<'_>],
     private_inputs: &[u64],
     query: &FederatedQuery<'_>,
+    threshold_protocol: &ThresholdProtocol,
 ) -> Result<FederatedResponse, MpcError> {
     // === Steps 1–2 (DISCLOSED operator): each holder evaluates its membership ===
     // fragment LOCALLY over its OWN graph and discloses only the projected row
@@ -332,8 +350,12 @@ fn evaluate(
     let sum_sharing = summed.first().ok_or_else(|| {
         MpcError::Protocol("run_federated: run_secure returned no result sharing".into())
     })?;
-    let verdict_partial =
-        compare::disclose_threshold_verdict(backend, sum_sharing, query.threshold)?;
+    let verdict_partial = wan::disclose_threshold_verdict_with(
+        backend,
+        sum_sharing,
+        query.threshold,
+        threshold_protocol,
+    )?;
     let over_threshold = verdict_from_partial(&verdict_partial)?;
 
     // === Step 5 (reconstruct): the disclosed result + the verdict bit are the ===
@@ -471,7 +493,13 @@ pub fn run_federated_signed(
         .map(|(opening, key)| accept_commitments(&terms, &commitments, opening, key))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut response = evaluate(backend, flatmates, &private_inputs, query)?;
+    let mut response = evaluate(
+        backend,
+        flatmates,
+        &private_inputs,
+        query,
+        &ThresholdProtocol::Default,
+    )?;
     response.statement.challenge = challenge.as_word().as_be_bytes().to_vec();
 
     let statement = response_digest(&response, &terms);
@@ -591,7 +619,7 @@ fn require_consistent(
 }
 
 /// Read the boolean verdict out of the one-cell `?over_threshold` partial
-/// produced by [`compare::disclose_threshold_verdict`]. Anything other than the
+/// produced by [`crate::compare::disclose_threshold_verdict`]. Anything other than the
 /// expected single boolean literal is a protocol error (we never guess a verdict).
 fn verdict_from_partial(p: &PartialResult) -> Result<bool, MpcError> {
     p.check_shape()?;
@@ -877,6 +905,40 @@ mod tests {
     /// Two holders run with a third compute party that has no input, and so do two holders
     /// with three of them. The answer is the plaintext one.
     #[test]
+    fn the_threshold_protocol_is_the_callers_choice() {
+        use crate::ComparisonFamily;
+        let backend = ShamirBackend::new_seeded(4, 0xC401).unwrap();
+        let protocols = ComparisonFamily::ALL
+            .map(ThresholdProtocol::Family)
+            .into_iter()
+            .chain([
+                ThresholdProtocol::Default,
+                ThresholdProtocol::ForNetwork(crate::NetemProfile::wan()),
+            ]);
+        for protocol in protocols {
+            let run = |salaries| {
+                run_federated_with(
+                    &backend,
+                    &four_flatmates(salaries),
+                    &fed_query(100_000),
+                    &protocol,
+                )
+            };
+            assert!(run([30_000, 28_000, 26_000, 24_000]).unwrap().verdict());
+            assert!(!run([25_000; 4]).unwrap().verdict());
+            // This sum is above 2^60, and each protocol says so in its own words.
+            let largest = crate::field::P / 4;
+            let refusal = run([largest, largest, largest, 0]).unwrap_err().to_string();
+            let default = matches!(
+                protocol,
+                ThresholdProtocol::Default
+                    | ThresholdProtocol::Family(ComparisonFamily::BitDecomposition)
+            );
+            assert_eq!(refusal.contains("(Rabbit)"), default, "{protocol:?}: {refusal}");
+        }
+    }
+
+    #[test]
     fn two_holders_can_run_with_compute_parties_that_have_no_input() {
         let query = "PREFIX ex: <http://ex/> SELECT ?flat ?rent ?city \
                      WHERE { ?flat ex:rent ?rent . ?flat ex:city ?city }";
@@ -1096,7 +1158,8 @@ mod tests {
         let (signed, terms, q) = signed_run(committed, 1);
         let backend = ShamirBackend::new_seeded(4, 0x7380).unwrap();
         let mut response =
-            evaluate(&backend, &four_flatmates(committed), &[0, 0, 0, 0], &q).unwrap();
+            evaluate(&backend, &four_flatmates(committed), &[0; 4], &q, &Default::default())
+                .unwrap();
         response.statement.challenge = signed.response.statement.challenge.clone();
         assert!(!response.over_threshold);
         let commitments = signed.outcome.commitments.clone();

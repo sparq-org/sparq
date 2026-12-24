@@ -176,7 +176,8 @@ scoped to the entry point above:
    `#[cfg(test)]` regions.
 3. **Keep only what the call graph rooted at `pipeline::run_federated` reaches.** That root reaches
    `holder::evaluate_local`, `DisclosedKeyJoin::join`, `share_private_input`, `run_secure`,
-   `compare::disclose_threshold_verdict` (→ `deal_full_field_solved_bits` →
+   `compare::disclose_threshold_verdict` (through `wan::disclose_threshold_verdict_with` with the
+   default protocol; → `deal_full_field_solved_bits` →
    `square_protocol_random_bit`; `secure_bit_decompose_rabbit`; `verify_value_in_range_rabbit` →
    `secret_is_zero`; `greater_than_public_bits_with`; `open_verdict`) and `verdict_from_partial`
    (which only parses an already-opened literal). The surviving sites are exactly A–D.
@@ -206,6 +207,8 @@ false. **Each carries its own unfilled simulation obligation; none is analyzed h
   **`oblivious.rs`**'s robust compare-exchange opens.
 - **`transport.rs`** — several degree-`t` / degree-`2t` opens in the star-coordinator measurement
   harness, which §1.3 and §5 O4 already exclude as not a distributed realization.
+- **`low_round.rs`** — the degree-`t` masked openings of the comparisons with few rounds and of
+  `text_match.rs`. `pipeline::run_federated_with` reaches them when its caller asks for them.
 - **`auth_compare.rs` / `auth_disclose.rs` / `auth_join.rs`** — the IT-MAC twins (§5 O5). A different
   adversary model with a different (check-then-open) discipline; out of the semi-honest scope.
 

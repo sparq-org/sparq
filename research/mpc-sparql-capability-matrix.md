@@ -358,7 +358,9 @@ now BUILT** — the £100k verdict's `>` can keep the sum secret (open only the 
 comparator is available for every range FILTER, MIN/MAX, GROUP BY's is-new-group bit, top-k.
 **The trade-off** carried forward: bit-decomposition is O(log p) rounds (bad on WAN), Rabbit/DGK
 are ~constant-round (WAN-friendly) but heavier per-round; the landed path is bit-decomposition
-(LAN-first). A constant-round/edaBits WAN variant remains future work (`sq-38zk`).
+(LAN-first). A log-depth and a constant-round variant are in `low_round.rs`, and `wan.rs` picks by
+network profile (`sq-38zk`); both take their masks from the trusted dealer, and the default route is
+unchanged.
 
 **[OPUS-4.8] `sq-mnv5` — deployment-grade in-MPC bit-decomposition (random-bit slice landed).**
 `disclose_threshold_verdict`'s masked-open decomposition no longer relies on the in-process
@@ -418,7 +420,8 @@ in the trusted-dealer model and without external review
 | `× var` (single) | **BUILT** | one product | `mul_shares_raw` |
 | `× var` (chained), comparisons | **[RECONCILED 2026-06-16] BUILT** | degree reduction (P4) for products; comparisons P5 | `degree_reduce` (`sq-dvuc` CLOSED) + `compare.rs` (`sq-rrz4` CLOSED) |
 | `/` (secure division) | **OPEN** | secure division via Newton/Goldschmidt over shares (composes the BUILT P4 mult-chain) | composable over the landed `degree_reduce`; the division operator itself not yet wired |
-| string ops, hashing, regex | **OPEN/KNOWN** | Boolean circuit via **GMW** (round-per-AND-depth) or **garbled/BMR** (constant-round, WAN winner) — the worst case for Shamir SS | wrong family for sparq's Shamir core; would need a Boolean backend |
+| `STRSTARTS` / equality of a secret text, public pattern | **BUILT** (semi-honest, dealer masks) | packed differences, one equality test in two rounds | `text_match.rs` |
+| other string ops, hashing, regex | **OPEN/KNOWN** | Boolean circuit via **GMW** (round-per-AND-depth) or **garbled/BMR** (constant-round, WAN winner) — the worst case for Shamir SS | wrong family for sparq's Shamir core; would need a Boolean backend |
 
 #### AVG
 
