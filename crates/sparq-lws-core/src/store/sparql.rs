@@ -212,6 +212,30 @@ pub fn update_begin_reclaim(blob_key: &str) -> String {
     )
 }
 
+/// UPDATE: name `blob_key` as being reclaimed, unconditionally. Only for a caller that has just
+/// found no record naming it ([`ask_blob_referenced`]) in the same indivisible job, so the
+/// [`update_begin_reclaim`] check would find none either.
+#[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+pub(super) fn update_mark_reclaiming(blob_key: &str) -> String {
+    format!(
+        "INSERT DATA {{ GRAPH {r} {{ {r} {pr} {k} }} }}",
+        r = iri_const(RECLAIMING),
+        pr = iri_const(&p_reclaiming()),
+        k = literal(blob_key),
+    )
+}
+
+/// SELECT the graphs (`?g`) holding a record that names any of `blob_keys` as its bytes.
+#[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+pub(super) fn select_blob_referencing_graphs(blob_keys: &[String]) -> String {
+    let keys: Vec<String> = blob_keys.iter().map(|k| literal(k)).collect();
+    format!(
+        "SELECT DISTINCT ?g WHERE {{ VALUES ?k {{ {keys} }} GRAPH ?g {{ ?s {pbk} ?k }} }}",
+        keys = keys.join(" "),
+        pbk = iri_const(&p_blob_key()),
+    )
+}
+
 /// ASK whether any record in any graph names `blob_key` as its bytes.
 pub fn ask_blob_referenced(blob_key: &str) -> String {
     format!(
@@ -2215,6 +2239,38 @@ mod tests {
         assert_eq!(rows, 1);
         run(&mut g, &update_end_reclaim("k2")).unwrap();
         assert!(!ask(&g, &ask_reclaiming("k2")));
+    }
+
+    /// The referencing graphs are those whose records name a key, held or not.
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    #[test]
+    fn referencing_graphs_are_found_and_a_mark_names_the_bytes() {
+        let mut g = sparq_core::Graph::load_str("", "ntriples").unwrap();
+        let run = |g: &mut sparq_core::Graph, u: &str| sparq_engine::update_in_place_atomic(g, u);
+        let (a, held) = ("https://pod.example/a", "urn:x-sparq-lws:held/a/b");
+        run(
+            &mut g,
+            &update_put_meta(a, "x", "k1", "\"a\"", None).unwrap(),
+        )
+        .unwrap();
+        run(
+            &mut g,
+            &update_put_meta(held, "x", "k2", "\"h\"", None).unwrap(),
+        )
+        .unwrap();
+        let keys = ["k1".to_owned(), "k2".to_owned(), "k3".to_owned()];
+        let r = sparq_engine::query(&g, &select_blob_referencing_graphs(&keys)).unwrap();
+        let mut names: Vec<String> = r
+            .rows
+            .iter()
+            .flatten()
+            .flatten()
+            .map(ToString::to_string)
+            .collect();
+        names.sort();
+        assert_eq!(names, [format!("<{a}>"), format!("<{held}>")]);
+        run(&mut g, &update_mark_reclaiming("k3")).unwrap();
+        assert!(sparq_engine::ask(&g, &ask_reclaiming("k3")).unwrap());
     }
 
     #[cfg(all(

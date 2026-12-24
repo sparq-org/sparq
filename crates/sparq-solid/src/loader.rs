@@ -742,7 +742,7 @@ pub(crate) fn graph_triples(g: &Graph) -> Vec<[Term; 3]> {
         .collect()
 }
 
-fn graph_iri(name: &Term) -> Option<&str> {
+pub(crate) fn graph_iri(name: &Term) -> Option<&str> {
     match name {
         Term::NamedNode(n) => Some(n.as_str()),
         _ => None,
@@ -848,11 +848,7 @@ pub(crate) fn assemble_facts(
         FxHashSet::default()
     };
     // A blocked resource, or one below a blocked container.
-    let is_blocked = |r: &str| {
-        !blocked.is_empty()
-            && (blocked.contains(r)
-                || r.match_indices('/').any(|(i, _)| blocked.contains(&r[..=i])))
-    };
+    let is_blocked = |r: &str| !blocked.is_empty() && at_or_below(r, |c| blocked.contains(c));
     macro_rules! generated {
         ($triple:expr) => {{
             meter.reserve(&mut out, 1, Dim::Facts)?;
@@ -1159,8 +1155,47 @@ pub(crate) fn assemble_input(
 /// truth for the mapping — [`collect_agents`] uses it to decide which named graphs the
 /// materializer merges in, and [`referenced_group_docs`] uses it to tell the write path
 /// which graphs are auth-view inputs.
-fn group_doc_of(group_iri: &str) -> &str {
+pub(crate) fn group_doc_of(group_iri: &str) -> &str {
     group_iri.split('#').next().unwrap_or(group_iri)
+}
+
+#[cfg(test)]
+std::thread_local! {static INPUT_GROUP_SCANS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+
+/// Group documents named by accepted WAC controls. Unlike update invalidation,
+/// ingestion follows only the documents the WAC input assembler actually reads.
+pub(crate) fn accepted_group_docs(graph: &Graph) -> FxHashSet<String> {
+    #[cfg(test)]
+    INPUT_GROUP_SCANS.with(|count| count.set(count.get() + 1));
+    let controls: Vec<_> = graph
+        .named()
+        .iter()
+        .filter_map(|(name, sub)| {
+            let iri = graph_iri(name)?;
+            (!iri.starts_with(RESERVED_PREFIX)
+                && !iri.starts_with(SKOLEM_PREFIX)
+                && iri.ends_with(ACL_SUFFIX)
+                && !is_authority_less(control_target(iri)))
+            .then(|| (iri, graph_triples(sub)))
+        })
+        .collect();
+    let view = document_view_metered(&controls, System::Wac, None)
+        .expect("document analysis without an allowance cannot refuse");
+    let mut docs = FxHashSet::default();
+    for (iri, triples) in &controls {
+        if view.rejected.contains(iri) {
+            continue;
+        }
+        for triple in triples {
+            if let (Term::NamedNode(p), Term::NamedNode(o)) = (&triple[1], &triple[2]) {
+                let doc = group_doc_of(o.as_str());
+                if p.as_str() == ACL_AGENT_GROUP && !doc.starts_with(RESERVED_PREFIX) {
+                    docs.insert(doc.to_owned());
+                }
+            }
+        }
+    }
+    docs
 }
 
 /// Every graph IRI referenced as an `acl:agentGroup` group document by an access-control
@@ -1345,7 +1380,7 @@ pub(crate) fn controlled_resources(graph: &Graph) -> FxHashSet<&str> {
 }
 
 /// The resource an access-control document `iri` governs.
-fn control_target(iri: &str) -> &str {
+pub(crate) fn control_target(iri: &str) -> &str {
     iri.strip_suffix(ACL_SUFFIX)
         .or_else(|| iri.strip_suffix(ACR_SUFFIX))
         .unwrap_or(iri)
@@ -1353,10 +1388,10 @@ fn control_target(iri: &str) -> &str {
 
 /// Whether the stored graph `iri` is a resource of the auth view by itself: outside the
 /// reserved and skolem spaces, not an access-control document, and below an authority. A bare
-/// `scheme://` names no authority, so it is not a container of any pod root, and neither it
-/// nor its control document takes part in the auth view. (The parent rule's textual scrape
-/// of `https://pod.ex/` yields `https://`; [`parent_iri`] already stops at the authority
-/// root.)
+/// `scheme://` or `scheme:/` names no authority, so it is not a container of any pod root,
+/// and neither it nor its control document takes part in the auth view. (The parent rule's
+/// textual scrape of `https://pod.ex/` yields `https://`; [`parent_iri`] already stops at the
+/// authority root.)
 fn is_resource_graph(iri: &str) -> bool {
     !iri.starts_with(RESERVED_PREFIX)
         && !iri.starts_with(SKOLEM_PREFIX)
@@ -1575,11 +1610,13 @@ pub(crate) fn resources(
     Ok(enumerate(graph, ACR_SUFFIX, Some(meter))?.0)
 }
 
-/// Whether `iri` is exactly a bare `scheme://` with no authority — above every authority
-/// root. The `://` must follow the scheme itself (an opaque IRI such as
+/// Whether `iri` is exactly a bare `scheme://` or `scheme:/` with no authority — above
+/// every authority root. The slashes must follow the scheme itself (an opaque IRI such as
 /// `urn:example:x://` does not match).
 fn is_authority_less(iri: &str) -> bool {
-    let Some(scheme) = iri.strip_suffix("://") else { return false };
+    let Some(scheme) = iri.strip_suffix("://").or_else(|| iri.strip_suffix(":/")) else {
+        return false;
+    };
     let mut chars = scheme.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
@@ -1590,6 +1627,13 @@ fn is_authority_less(iri: &str) -> bool {
 /// containment all use.
 pub fn parent_iri(iri: &str) -> Option<&str> {
     parent_iris(iri).next()
+}
+
+/// Whether `iri` is, or is below, a container `held` names: `iri` itself or one of its
+/// [`parent_iris`], so the walk follows the container hierarchy and stops at the authority
+/// root, as inheritance does.
+pub(crate) fn at_or_below(iri: &str, held: impl Fn(&str) -> bool) -> bool {
+    held(iri) || parent_iris(iri).any(held)
 }
 
 /// Walk borrowed ancestors, finding the authority boundary once and scanning each
@@ -2005,6 +2049,9 @@ mod tests {
         assert!(!super::is_authority_less("urn:x:y"));
         assert!(!super::is_authority_less("urn:example:resource://"));
         assert!(super::is_authority_less("HTTPS://"));
+        assert!(super::is_authority_less("https:/"));
+        assert!(!super::is_authority_less("urn:x/"));
+        assert!(!super::is_authority_less("https:/x/"));
     }
 
     #[test]
@@ -2718,5 +2765,68 @@ mod tests {
         store.put_acl("https://pod.ex/n1.acl", body, "turtle").unwrap();
         let s = Session { agent: Some("https://alice.ex/me"), client: None, issuer: None, now: None };
         assert!(store.accessible(&s, Mode::Read).iter().any(|r| r.as_str() == doc));
+    }
+}
+
+#[cfg(test)]
+mod accepted_group_tests {
+    use super::*;
+    #[test]
+    fn accepted_group_selection_is_cached_and_invalidated_with_the_view() {
+        let source="<https://pod.ex/.acl#r> <http://www.w3.org/ns/auth/acl#agentGroup> <https://pod.ex/first#t> <https://pod.ex/.acl> .\n";
+        let mut store = crate::PodStore::new(Graph::load_dataset(source, "nquads").unwrap());
+        store.materialize_wac().unwrap();
+        INPUT_GROUP_SCANS.with(|count| count.set(0));
+        assert!(store.input_group_docs().contains("https://pod.ex/first"));
+        assert!(store.input_group_docs().contains("https://pod.ex/first"));
+        INPUT_GROUP_SCANS.with(|count| assert_eq!(count.get(), 1));
+        let replacement=Graph::load_str("<https://pod.ex/.acl#r> <http://www.w3.org/ns/auth/acl#agentGroup> <https://pod.ex/second#t> .","ntriples").unwrap();
+        store
+            .graph_unchecked_mut()
+            .set_named(
+                Term::NamedNode(oxrdf::NamedNode::new("https://pod.ex/.acl").unwrap()),
+                replacement,
+            )
+            .unwrap();
+        store.materialize_wac().unwrap();
+        assert!(!store.input_group_docs().contains("https://pod.ex/first"));
+        assert!(store.input_group_docs().contains("https://pod.ex/second"));
+        INPUT_GROUP_SCANS.with(|count| assert_eq!(count.get(), 2));
+    }
+
+    #[test]
+    fn dependency_rejections_follow_the_selected_model() {
+        let source=concat!(
+            "<https://pod.ex/a.acl#r> <http://www.w3.org/ns/solid/acp#apply> <https://pod.ex/b.acl#p> <https://pod.ex/a.acl> .\n",
+            "<https://pod.ex/a.acl#r> <http://www.w3.org/ns/auth/acl#agentGroup> <https://pod.ex/group#t> <https://pod.ex/a.acl> .\n",
+            "<https://outside.ex/s> <urn:p> <urn:o> <https://pod.ex/b.acl> .\n");
+        let graph = Graph::load_dataset(source, "nquads").unwrap();
+        let controls = graph
+            .named()
+            .iter()
+            .map(|(name, part)| (graph_iri(name).unwrap(), graph_triples(part)))
+            .collect::<Vec<_>>();
+        let acp = document_view_metered(&controls, System::Acp, None).unwrap();
+        assert!(acp.rejected.contains("https://pod.ex/a.acl"));
+        let wac = document_view_metered(&controls, System::Wac, None).unwrap();
+        assert!(!wac.rejected.contains("https://pod.ex/a.acl"));
+        assert!(accepted_group_docs(&graph).contains("https://pod.ex/group"));
+    }
+
+    #[test]
+    fn input_groups_only_follow_accepted_wac_controls() {
+        let mut graph = Graph::load_dataset(concat!(
+            "<https://pod.ex/.acl#r> <http://www.w3.org/ns/auth/acl#agentGroup> <https://pod.ex/accepted#team> <https://pod.ex/.acl> .\n",
+            "<https://pod.ex/bad.acl#r> <http://www.w3.org/ns/auth/acl#agentGroup> <https://pod.ex/rejected#team> <https://pod.ex/bad.acl> .\n",
+            "<https://outside.ex/s> <urn:p> <urn:o> <https://pod.ex/bad.acl> .\n",
+            "<https://pod.ex/x.acr#r> <http://www.w3.org/ns/auth/acl#agentGroup> <https://pod.ex/acp#team> <https://pod.ex/x.acr> .\n"),"nquads").unwrap();
+        assert_eq!(
+            accepted_group_docs(&graph),
+            ["https://pod.ex/accepted".to_owned()].into_iter().collect()
+        );
+        assert_eq!(referenced_group_docs(&graph).len(), 3);
+        let mut store = crate::PodStore::new(std::mem::take(&mut graph));
+        store.materialize_acp().unwrap();
+        assert!(store.input_group_docs().is_empty());
     }
 }
