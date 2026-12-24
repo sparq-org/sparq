@@ -98,6 +98,10 @@ pub(crate) type TopicKey = (Epoch, TopicId);
 /// they may be fetched twice.
 const MAX_REMEMBERED: usize = 1 << 20;
 
+/// The most announced commits to look for at once, per topic. An honest broker sends
+/// them soon after it lists them, so only invented ones add up.
+const MAX_ANNOUNCED: usize = 1 << 16;
+
 pub(crate) fn remember<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, item: T) {
     if set.len() < MAX_REMEMBERED {
         set.insert(item);
@@ -119,10 +123,29 @@ pub(crate) struct Topic {
 }
 
 impl Topic {
+    fn new(k_read: Secret32, grant: PublicGrant, inbox: Inbox) -> Self {
+        Topic {
+            k_read,
+            grant,
+            writer: None,
+            inbox,
+            wanted: BTreeMap::new(),
+            settled: HashSet::new(),
+            seen: HashSet::new(),
+        }
+    }
+
     pub(crate) fn want(&mut self, id: CommitId) -> &mut BTreeSet<[u8; PUBLIC_KEY_LEN]> {
         self.settled.remove(&id);
         self.inbox.want(id);
         self.wanted.entry(id).or_default()
+    }
+
+    /// Look for a commit because `publisher` announced it.
+    pub(crate) fn announce(&mut self, id: CommitId, publisher: [u8; PUBLIC_KEY_LEN]) {
+        if self.wanted.len() < MAX_ANNOUNCED || self.wanted.contains_key(&id) {
+            self.want(id).insert(publisher);
+        }
     }
 }
 
@@ -360,18 +383,11 @@ impl<S: Store> Client<S> {
         writer: Option<Writer>,
     ) -> Result<(), Error> {
         let BranchTrust { repo, branch, .. } = self.branch.trust;
+        let bytes = self.settings.max_inbox_bytes;
         let topic = self.topics.entry(key).or_insert_with(|| {
-            let mut inbox = Inbox::new(repo, branch, self.settings.max_inbox_bytes);
+            let mut inbox = Inbox::new(repo, branch, bytes);
             inbox.add_read_secret(key.0, k_read.clone());
-            Topic {
-                k_read: k_read.clone(),
-                grant: grant.clone(),
-                writer: None,
-                inbox,
-                wanted: BTreeMap::new(),
-                settled: HashSet::new(),
-                seen: HashSet::new(),
-            }
+            Topic::new(k_read.clone(), grant.clone(), inbox)
         });
         if topic.k_read.expose() != k_read.expose() {
             return Err(schema("another read secret is known for this topic"));
@@ -819,4 +835,30 @@ pub(crate) fn random_replica() -> ReplicaId {
     let mut bytes = [0; 16];
     OsRng.fill_bytes(&mut bytes);
     ReplicaId::new(bytes).expect("16 bytes are a valid replica id")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparq_e2ee_ng::capability::{base_grant, Validity};
+    use sparq_e2ee_ng::ids::{BranchId, RepoId};
+
+    #[test]
+    fn invented_announcements_do_not_fill_the_memory() {
+        let (repo, branch, k_read) = (RepoId::random(), BranchId::random(), Secret32::random());
+        let validity = Validity {
+            not_before: 0,
+            not_after: 1,
+        };
+        let grant = base_grant(repo, branch, Epoch(0), TopicId::random(), validity, vec![]);
+        let mut topic = Topic::new(k_read, grant, Inbox::new(repo, branch, 1 << 20));
+        let first = CommitId::random();
+        topic.announce(first, [0; 32]);
+        for _ in 0..MAX_ANNOUNCED + 9 {
+            topic.announce(CommitId::random(), [0; 32]);
+        }
+        topic.announce(first, [1; 32]);
+        assert_eq!(topic.wanted.len(), MAX_ANNOUNCED);
+        assert_eq!(topic.wanted[&first].len(), 2);
+    }
 }

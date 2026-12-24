@@ -254,7 +254,7 @@ impl<S: Store> Client<S> {
                 let id = event.commit;
                 remember(&mut remote.announced, id);
                 if !self.kept.contains_key(&id) && !topic.settled.contains(&id) {
-                    topic.want(id).insert(event.publisher);
+                    topic.announce(id, event.publisher);
                 }
             }
             let new = |id: &BlockId| !self.kept_blocks.contains(id) && !topic.seen.contains(id);
