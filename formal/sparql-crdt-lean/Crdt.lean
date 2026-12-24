@@ -15,6 +15,7 @@ import Lean
 #print axioms Crdt.update_replace
 #print axioms Crdt.add_wins
 #print axioms Crdt.observed_remove
+#print axioms Crdt.removals
 #print axioms Crdt.add_keeps
 #print axioms Crdt.observed_remove_causal
 #print axioms Crdt.convergence
@@ -22,6 +23,7 @@ import Lean
 #print axioms Crdt.convergence_visible
 #print axioms Crdt.Sys.Reachable.agree
 #print axioms Crdt.Sys.Reachable.next_unused
+#print axioms Crdt.Sys.Reachable.operate_live
 #print axioms Crdt.Sys.Reachable.converged
 #print axioms Crdt.Sys.Reachable.quiescent
 #print axioms Crdt.Sys.Reachable.visible_iff
@@ -30,16 +32,20 @@ import Lean
 #print axioms Crdt.Ctx.normal_unique
 #print axioms Crdt.Rep.denote_join
 #print axioms Crdt.Rep.join_canonical
+#print axioms Crdt.Rep.join_unique
 #print axioms Crdt.Rep.canonical_unique
 #print axioms Crdt.Rep.fold_refines
 #print axioms Crdt.Rep.convergence
 #print axioms Crdt.Rep.envelope_update
 
-/-! The build fails if any declaration of the project uses another axiom. -/
+/-! The build fails if any declaration in the modules of this project, private
+or not, uses another axiom. An `example` leaves no declaration to check. -/
 open Lean in
 run_cmd
-  for (n, _) in (← getEnv).constants.map₁ do
-    if (`Crdt).isPrefixOf n then
+  let env ← getEnv
+  for (n, _) in env.constants.map₁ do
+    let some i := env.getModuleIdxFor? n | continue
+    if (`Crdt).isPrefixOf env.header.moduleNames[i.toNat]! then
       for a in ← collectAxioms n do
         unless [``propext, ``Classical.choice, ``Quot.sound].contains a do
           throwError "{n} depends on {a}"

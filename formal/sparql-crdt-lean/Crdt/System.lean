@@ -66,9 +66,14 @@ namespace Sys
 
 def init : Sys Q R := ⟨fun _ => bot, fun _ => 0, fun _ _ => False, fun _ => False, fun _ _ => False⟩
 
-/-- The delta of an operation at `r` with removed quads `del` and inserted quads `ins`. -/
-def delta (s : Sys Q R) (r : R) (del : Q → Prop) (ins : List Q) : State Q (Dot R) :=
-  update (s.state r) del (mint r (s.count r) ins)
+/-- The states against which `r` may evaluate an operation: its current state,
+    or any state sent before, such as an earlier one of its own. -/
+def Basis (s : Sys Q R) (r : R) (x : State Q (Dot R)) : Prop := x = s.state r ∨ ∃ p, s.mail x p
+
+/-- The delta of an operation at `r` that was evaluated against `x`, with removed
+    quads `del` and inserted quads `ins`. The dots are minted when it commits. -/
+def delta (s : Sys Q R) (r : R) (x : State Q (Dot R)) (del : Q → Prop) (ins : List Q) : State Q (Dot R) :=
+  update x del (mint r (s.count r) ins)
 
 variable [DecidableEq R]
 
@@ -81,17 +86,22 @@ def merge (s : Sys Q R) (r : R) (x : State Q (Dot R)) (p : State Q (Dot R) → P
 def post (s : Sys Q R) (x : State Q (Dot R)) (p : State Q (Dot R) → Prop) : Sys Q R :=
   { s with mail := fun y p' => s.mail y p' ∨ (y = x ∧ p' = p) }
 
+/-- Replica `r` reserves `n` counters that it may never use. -/
+def skip (s : Sys Q R) (r : R) (n : Nat) : Sys Q R :=
+  { s with count := fun r' => if r' = r then s.count r + n else s.count r' }
+
 /-- One local operation: mint, join locally and publish the delta. -/
-def operate (s : Sys Q R) (r : R) (del : Q → Prop) (ins : List Q) : Sys Q R :=
-  let x := s.delta r del ins
-  let t := (s.merge r x (· = x)).post x (· = x)
-  { t with
-    count := fun r' => if r' = r then s.count r + ins.length else s.count r'
-    made := fun y => s.made y ∨ y = x }
+def operate (s : Sys Q R) (r : R) (x : State Q (Dot R)) (del : Q → Prop) (ins : List Q) :
+    Sys Q R :=
+  let y := s.delta r x del ins
+  let t := ((s.skip r ins.length).merge r y (· = y)).post y (· = y)
+  { t with made := fun z => s.made z ∨ z = y }
 
 /-- Fragments stay in `mail`, so they can arrive late, repeatedly or never. -/
 inductive Step : Sys Q R → Sys Q R → Prop
-  | operate (s) (r : R) (del : Q → Prop) (ins : List Q) : Step s (s.operate r del ins)
+  | operate (s : Sys Q R) (r : R) {x} (b : s.Basis r x) (del : Q → Prop) (ins : List Q) :
+      Step s (s.operate r x del ins)
+  | skip (s : Sys Q R) (r : R) (n : Nat) : Step s (s.skip r n)
   | snapshot (s : Sys Q R) (r : R) : Step s (s.post (s.state r) (s.seen r))
   | group (s : Sys Q R) {x y p p'} : s.mail x p → s.mail y p' →
       Step s (s.post (x ⊔ y) fun t => p t ∨ p' t)
@@ -155,33 +165,49 @@ theorem Inv.post {s : Sys Q R} (h : Inv s) {x p}
     · exact h.mail y p' m
     · exact ⟨k, e⟩
 
+omit [DecidableEq R] in
+/-- Whatever a replica evaluates against is itself a join of made deltas. -/
+theorem Inv.basis {s : Sys Q R} (h : Inv s) {r : R} {x} (b : s.Basis r x) :
+    ∃ p, (∀ y, p y → s.made y) ∧ x = sup p := by
+  rcases b with rfl | ⟨p, m⟩
+  · exact ⟨_, h.state r⟩
+  · exact ⟨p, h.mail x p m⟩
+
+theorem grow (s : Sys Q R) (r r' : R) (n : Nat) : s.count r' ≤ (s.skip r n).count r' := by
+  simp only [Sys.skip]
+  split <;> simp_all
+
+theorem Inv.skip {s : Sys Q R} (h : Inv s) (r : R) (n : Nat) : Inv (s.skip r n) where
+  wf := h.wf
+  bound x m d c := Nat.le_trans (h.bound x m d c) (s.grow r _ n)
+  owner := h.owner
+  state := h.state
+  mail := h.mail
+
 /-- The new delta fits the log: counters move on and the new dots are unused. -/
-theorem Inv.log {s : Sys Q R} (h : Inv s) (r : R) (del : Q → Prop) (ins : List Q) :
-    Inv { s with
-      count := fun r' => if r' = r then s.count r + ins.length else s.count r'
-      made := fun y => s.made y ∨ y = s.delta r del ins } := by
-  have grow r' : s.count r' ≤ if r' = r then s.count r + ins.length else s.count r' := by
-    split <;> simp_all
-  have old {x q q' d} (m : s.made x) (l : (s.delta r del ins).live q d) (l' : x.live q' d) :
+theorem Inv.log {s : Sys Q R} (h : Inv s) (r : R) {x} (b : s.Basis r x) (del : Q → Prop)
+    (ins : List Q) :
+    Inv { s.skip r ins.length with made := fun y => s.made y ∨ y = s.delta r x del ins } := by
+  have old {y q q' d} (m : s.made y) (l : (s.delta r x del ins).live q d) (l' : y.live q' d) :
       False := by
     obtain ⟨i, _, rfl, c⟩ := l
-    have := h.bound x m d (h.wf x m q' d l')
+    have := h.bound y m d (h.wf y m q' d l')
     omega
   constructor
-  · rintro x (m | rfl)
-    · exact h.wf x m
+  · rintro y (m | rfl)
+    · exact h.wf y m
     · exact fun q _ l => .inl ⟨q, l⟩
-  · rintro x (m | rfl) d c
-    · exact Nat.le_trans (h.bound x m d c) (grow _)
+  · rintro y (m | rfl) d c
+    · exact Nat.le_trans (h.bound y m d c) (s.grow r _ _)
     · rcases c with ⟨q, i, e, rfl, c⟩ | ⟨q, _, l⟩
       · have := (List.getElem?_eq_some_iff.1 e).1
-        simp only [if_true]
+        simp only [Sys.skip, if_true]
         omega
-      · rw [(h.state r).2] at l
-        exact Nat.le_trans (h.sup_bound (h.state r).1 d
-          (sup_wf (fun y m => h.wf y ((h.state r).1 y m)) q d l)) (grow _)
-  · rintro x y (m | rfl) (m' | rfl) q q' d l l'
-    · exact h.owner x y m m' q q' d l l'
+      · obtain ⟨p, k, rfl⟩ := h.basis b
+        exact Nat.le_trans (h.sup_bound k d (sup_wf (fun y m => h.wf y (k y m)) q d l))
+          (s.grow r _ _)
+  · rintro y z (m | rfl) (m' | rfl) q q' d l l'
+    · exact h.owner y z m m' q q' d l l'
     · exact (old m l' l).elim
     · exact (old m' l l').elim
     · exact mint_one l l'
@@ -193,10 +219,11 @@ theorem Reachable.inv {s : Sys Q R} (h : Reachable s) : Inv s := by
   | init => constructor <;> simp [Sys.init, sup_none]
   | @step s _ _ t ih =>
     cases t with
-    | operate r del ins =>
-      have k y (e : y = s.delta r del ins) : s.made y ∨ y = s.delta r del ins := .inr e
-      have e : s.delta r del ins = sup (· = s.delta r del ins) := (sup_one _).symm
-      exact ((ih.log r del ins).merge r k e).post (fun y m => .inr m) e
+    | @operate r x b del ins =>
+      have k y (e : y = s.delta r x del ins) : s.made y ∨ y = s.delta r x del ins := .inr e
+      have e : s.delta r x del ins = sup (· = s.delta r x del ins) := (sup_one _).symm
+      exact ((ih.log r b del ins).merge r k e).post (fun y m => .inr m) e
+    | skip r n => exact ih.skip r n
     | snapshot r => exact ih.post (ih.state r).1 (ih.state r).2
     | group m m' =>
       have ⟨k, e⟩ := ih.mail _ _ m
@@ -223,7 +250,8 @@ theorem Reachable.agree (r r' : R) : Agree (s.state r) (s.state r') := by
 
 theorem Reachable.unique (r : R) : (s.state r).Unique := h.agree r r
 
-/-- The same holds against every fragment that a replica may still receive. -/
+/-- The same holds against every fragment that a replica may still receive, so
+    the rejection of a dot that is live under another quad never applies. -/
 theorem Reachable.agree_mail (r : R) {x p} (m : s.mail x p) : Agree (s.state r) x := by
   rw [(h.inv.state r).2, (h.inv.mail x p m).2]
   exact h.inv.sup_agree (h.inv.state r).1 (h.inv.mail x p m).1
@@ -240,12 +268,31 @@ theorem Reachable.next_unused (r : R) {d : Dot R} (e : d.replica = r) (c : s.cou
     rw [(h.inv.mail x p m).2] at l
     exact Nat.not_lt.2 (h.inv.sup_bound (h.inv.mail x p m).1 d l) c
 
-/-- The visible effect of an operation at its origin, with no side condition. -/
+theorem Reachable.agree_basis {r : R} {x} (b : s.Basis r x) : Agree x (s.state r) := by
+  obtain ⟨p, k, rfl⟩ := h.inv.basis b
+  rw [(h.inv.state r).2]
+  exact h.inv.sup_agree k (h.inv.state r).1
+
+omit h in
+theorem operate_state (s : Sys Q R) (r : R) (x) (del : Q → Prop) (ins : List Q) :
+    (s.operate r x del ins).state r = s.state r ⊔ s.delta r x del ins := by
+  simp [Sys.operate, Sys.merge, Sys.post, Sys.skip]
+
+/-- The effect of an operation on the dots at its origin. Dots that arrived
+    after its basis `x` stay live: those additions are concurrent with it. -/
+theorem Reachable.operate_live {r : R} {x} (b : s.Basis r x) (del : Q → Prop) (ins : List Q)
+    (q : Q) (d : Dot R) : ((s.operate r x del ins).state r).live q d ↔
+      ((s.state r).live q d ∧ ¬((del q ∨ q ∈ ins) ∧ x.live q d)) ∨
+        mint r (s.count r) ins q d := by
+  rw [operate_state, Sys.delta, update,
+    apply_live (h.wf r) (h.agree_basis b) (h.inv.fresh r ins), mint_inserted]
+
+/-- The visible effect of an operation on the current state of its origin. -/
 theorem Reachable.operate_visible (r : R) (del : Q → Prop) (ins : List Q) (q : Q) :
-    ((s.operate r del ins).state r).visible q ↔ ((s.state r).visible q ∧ ¬del q) ∨ q ∈ ins := by
-  have e : (s.operate r del ins).state r = s.state r ⊔ s.delta r del ins := by
-    simp [Sys.operate, Sys.merge, Sys.post]
-  rw [e, Sys.delta, visible_update (h.wf r) (h.unique r) (h.inv.fresh r ins), mint_inserted]
+    ((s.operate r (s.state r) del ins).state r).visible q ↔
+      ((s.state r).visible q ∧ ¬del q) ∨ q ∈ ins := by
+  rw [operate_state, Sys.delta, visible_update (h.wf r) (h.unique r) (h.inv.fresh r ins),
+    mint_inserted]
 
 /-- `CRDT-SEC-2` for a running system: replicas that have incorporated the same
     deltas, by any route, are in the same state. -/
@@ -276,11 +323,11 @@ theorem Reachable.visible_iff (r : R) (q : Q) :
 end
 
 omit [DecidableEq R] in
-/-- The dots that an operation suppresses are the ones live at its origin under
+/-- The dots that an operation suppresses are the ones live in its basis under
     the quads that it deletes or inserts. -/
-theorem delta_removes (s : Sys Q R) (r : R) (del : Q → Prop) (ins : List Q) (d : Dot R)
-    (n : ∀ q, ¬(s.delta r del ins).live q d) :
-    (s.delta r del ins).ctx d ↔ ∃ q, (del q ∨ q ∈ ins) ∧ (s.state r).live q d := by
+theorem delta_removes (s : Sys Q R) (r : R) (x) (del : Q → Prop) (ins : List Q) (d : Dot R)
+    (n : ∀ q, ¬(s.delta r x del ins).live q d) :
+    (s.delta r x del ins).ctx d ↔ ∃ q, (del q ∨ q ∈ ins) ∧ x.live q d := by
   have e q : Inserted (mint r (s.count r) ins) q ↔ q ∈ ins := mint_inserted r _ ins q
   constructor
   · rintro (⟨q, l⟩ | ⟨q, m, l⟩)

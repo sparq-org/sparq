@@ -97,23 +97,25 @@ theorem update_eq_sup {x : State Q D} {del : Q → Prop} {new : Q → D → Prop
 
 /-! ## Local effect -/
 
-/-- Joining a delta at its origin drops every dot of the quads in `old`, keeps
-    the others and adds the new ones. -/
-theorem apply_live {x : State Q D} {old : Q → Prop} {new : Q → D → Prop}
-    (hx : x.WF) (ux : x.Unique) (f : Fresh x new) (q : Q) (d : D) :
-    (x ⊔ effect x old new).live q d ↔ (x.live q d ∧ ¬old q) ∨ new q d := by
+/-- Joining at `z` a delta that was prepared against `x` drops the dots that `x`
+    has for the quads in `old`, keeps the others and adds the new ones. Usually
+    `z` is `x`, but `z` may have received other deltas in between. -/
+theorem apply_live {x z : State Q D} {old : Q → Prop} {new : Q → D → Prop}
+    (hz : z.WF) (g : Agree x z) (f : Fresh z new) (q : Q) (d : D) :
+    (z ⊔ effect x old new).live q d ↔ (z.live q d ∧ ¬(old q ∧ x.live q d)) ∨ new q d := by
   rw [join_live]
   constructor
   · rintro ⟨h | h, _, k⟩
-    · by_cases m : old q
-      · exact .inr (k (.inr ⟨q, m, h⟩))
+    · by_cases m : old q ∧ x.live q d
+      · exact .inr (k (.inr ⟨q, m⟩))
       · exact .inl ⟨h, m⟩
     · exact .inr h
   · rintro (⟨h, m⟩ | h)
     · refine ⟨.inl h, fun _ => h, ?_⟩
       rintro (⟨p, n⟩ | ⟨p, n, l⟩)
-      · exact (f.unseen p d n (hx q d h)).elim
-      · exact (m (ux p q d l h ▸ n)).elim
+      · exact (f.unseen p d n (hz q d h)).elim
+      · cases g p q d l h
+        exact (m ⟨n, l⟩).elim
     · exact ⟨.inr h, fun c => (f.unseen q d h c).elim, fun _ => h⟩
 
 /-- The context only grows by the new dots. -/
@@ -155,7 +157,8 @@ theorem update_plain :
     only, whether or not the operation also deletes it. -/
 theorem insert_replaces {q : Q} (h : Inserted new q) (d : D) :
     (x ⊔ update x del new).live q d ↔ new q d := by
-  simp [update, apply_live hx ux f, h]
+  simp only [update, apply_live hx ux f]
+  grind
 
 end
 
@@ -196,6 +199,12 @@ theorem add_wins {x y : State Q D} (hy : y.WF) {q : Q} {d : D} (h : ¬y.ctx d) :
     (add x q d ⊔ remove y q).live q d ∧ (remove y q ⊔ add x q d).live q d := by
   have : ¬y.live q d := fun l => h (hy q d l)
   simp [join, add, remove, this]
+
+/-- `CRDT-INTENT-1`, concurrent removals: together they suppress the dots of
+    both, and nothing else. By `join_idem` a repeated removal adds nothing. -/
+theorem removals (x y : State Q D) (q : Q) :
+    remove x q ⊔ remove y q = ⟨fun _ _ => False, fun d => x.live q d ∨ y.live q d⟩ := by
+  ext <;> simp [join, remove]
 
 /-- An addition leaves every dot live that its origin had not observed, so
     concurrent additions of one quad are both kept. -/

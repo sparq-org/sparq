@@ -685,10 +685,11 @@ the clock-plus-cloud context, and replicas that mint dots as `CRDT-DOT-1` requir
 human review of the model and its correspondence to this document is pending. The proof does not
 cover RDF processing, the wire format, delivery protocols, or any implementation.
 
-In the model, convergence does not depend on dot uniqueness. If two deltas use one dot for
-different quads, the join drops that dot from both. Replicas still converge, but both additions
-are lost. The uniqueness rules in `CRDT-DOT-1` and `CRDT-WIRE-4` therefore protect the claims
-in `CRDT-INTENT-1`.
+The join alone gives equal states even if two deltas use one dot for different quads: it drops
+that dot from both. A conforming receiver instead rejects an envelope whose dot it knows under
+another quad (`CRDT-WIRE-4`), so its state would depend on which delta arrived first. `CRDT-SEC-2`
+therefore needs the dot uniqueness that `CRDT-SEC-1` assumes. The proof derives from
+`CRDT-DOT-1` that replicas never disagree about the quad of a live dot.
 
 == Add-wins scope
 
@@ -699,10 +700,10 @@ in `CRDT-INTENT-1`.
   are the complete intention-preservation claims of this proposal.
 ]
 
-An origin may have observed an addition that an earlier removal had already suppressed there.
-By `CRDT-MUT-2`, its next removal of the quad carries no dot for that addition. The addition is
-absent wherever the earlier removal has been merged too. A replica that has the addition and
-only the next removal can show the quad until the earlier one arrives.
+An origin may have observed an addition that an earlier removal or insertion had already
+suppressed there. By `CRDT-MUT-2`, its next removal of the quad carries no dot for that addition.
+The addition is absent wherever the earlier operation has been merged too. A replica that has the
+addition and only the next removal can show the quad until the earlier operation arrives.
 
 #proposal("CRDT-INTENT-2")[
   An implementation #strong[MUST NOT] describe dataset SEC as preservation of the source

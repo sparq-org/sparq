@@ -70,8 +70,9 @@ def live (a b : Rep Q R) (q : Q) : List (Dot R) :=
 def join (a b : Rep Q R) : Rep Q R :=
   ⟨tabulate ((a.store ++ b.store).map (·.1)) (live a b), a.ctx.union b.ctx⟩
 
-/-- `CRDT-STATE-1` for representations: a map with distinct keys, no empty
-    entry, dot sets without repetition and a normalised context that covers them. -/
+/-- A map with distinct keys, no empty entry, dot sets without repetition and a
+    normalised context that covers them. The remaining invariant of
+    `CRDT-STATE-1`, one quad per dot, is `denote.Unique`. -/
 structure Canonical (s : Rep Q R) : Prop where
   keys : (s.store.map (·.1)).Nodup
   nonempty : ∀ e ∈ s.store, e.2 ≠ []
@@ -144,7 +145,7 @@ theorem dots_nodup {s : Rep Q R} (h : s.Canonical) (q : Q) : (s.dots q).Nodup :=
     exact h.sets _ n
   · rw [dots_absent m]; exact .nil
 
-/-- The computed join preserves every invariant. -/
+/-- The computed join preserves canonical form. -/
 theorem join_canonical {a b : Rep Q R} (ha : a.Canonical) (hb : b.Canonical) :
     (a.join b).Canonical where
   keys := tabulate_keys ..
@@ -172,6 +173,12 @@ theorem join_canonical {a b : Rep Q R} (ha : a.Canonical) (hb : b.Canonical) :
       grind
   ctx := Ctx.union_normal ha.ctx hb.ctx
   wf := by rw [denote_join ha.ctx hb.ctx]; exact State.join_wf ha.wf hb.wf
+
+/-- The computed join keeps each dot under at most one quad. -/
+theorem join_unique {a b : Rep Q R} (ha : a.Canonical) (hb : b.Canonical)
+    (ua : a.denote.Unique) (ub : b.denote.Unique) : (a.join b).denote.Unique := by
+  rw [denote_join ha.ctx hb.ctx]
+  exact State.join_unique ha.wf hb.wf ua ub
 
 /-- The same map, set by set, and the same context. -/
 structure Same (a b : Rep Q R) : Prop where

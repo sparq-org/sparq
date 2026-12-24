@@ -56,7 +56,7 @@ example : let s := run [first, other]
     (s.join (Rep.ofEnvelope [(9, dot 1 1)] [])).visible.Perm [7, 8, 9] ∧
     (s.join ⟨[(9, [dot 1 1])], s.ctx.union ⟨[(1, 1)], []⟩⟩).visible = [9] := by decide
 
-/-- A dot reused for a second quad loses both. -/
+/-- The join drops a dot that is used for two quads. -/
 example : (run [first, Rep.ofEnvelope [(8, dot 0 1)] []]).visible = [] := by decide
 
 /-- A gap stays in the cloud until the missing dots arrive. -/
@@ -80,31 +80,31 @@ open Sys in
     again. Both end with every delta and with 7 visible. -/
 example : ∃ s : Sys Nat Bool, Reachable s ∧ (∀ r x, s.made x → s.seen r x) ∧
     s.state false = s.state true ∧ ∀ r, (s.state r).visible 7 := by
-  let s₁ := (init : Sys Nat Bool).operate false (fun _ => False) [7]
-  let x₁ := (init : Sys Nat Bool).delta false (fun _ => False) [7]
+  let s₁ := (init : Sys Nat Bool).operate false State.bot (fun _ => False) [7]
+  let x₁ := (init : Sys Nat Bool).delta false State.bot (fun _ => False) [7]
   let s₂ := s₁.merge true x₁ (· = x₁)
-  let x₃ := s₂.delta true (· = 7) []
-  let s₃ := s₂.operate true (· = 7) []
-  let x₄ := s₃.delta false (fun _ => False) [7]
-  let s₄ := s₃.operate false (fun _ => False) [7]
+  let x₃ := s₂.delta true (s₂.state true) (· = 7) []
+  let s₃ := s₂.operate true (s₂.state true) (· = 7) []
+  let x₄ := s₃.delta false (s₃.state false) (fun _ => False) [7]
+  let s₄ := s₃.operate false (s₃.state false) (fun _ => False) [7]
   let s₅ := s₄.merge false x₃ (· = x₃)
   let s₆ := s₅.merge true x₄ (· = x₄)
-  have r₁ : Reachable s₁ := .step .init (.operate ..)
+  have r₁ : Reachable s₁ := .step .init (.operate _ _ (.inl rfl) _ _)
   have r₂ : Reachable s₂ := .step r₁ (.receive _ _ (.inr ⟨rfl, rfl⟩))
-  have r₃ : Reachable s₃ := .step r₂ (.operate ..)
-  have r₄ : Reachable s₄ := .step r₃ (.operate ..)
+  have r₃ : Reachable s₃ := .step r₂ (.operate _ _ (.inl rfl) _ _)
+  have r₄ : Reachable s₄ := .step r₃ (.operate _ _ (.inl rfl) _ _)
   have r₅ : Reachable s₅ := .step r₄ (.receive _ _ (.inl (.inr ⟨rfl, rfl⟩)))
   have r₆ : Reachable s₆ := .step r₅ (.receive _ _ (.inr ⟨rfl, rfl⟩))
   have all : ∀ r x, s₆.made x → s₆.seen r x := by
     rintro r x (((h | h) | h) | h)
     · exact h.elim
     all_goals
-      cases r <;> simp [s₆, s₅, s₄, s₃, s₂, s₁, merge, operate, post, x₁, x₃, x₄, h]
+      cases r <;> simp [s₆, s₅, s₄, s₃, s₂, s₁, merge, operate, post, skip, x₁, x₃, x₄, h]
   have eq := r₆.quiescent all false true
   have vis : (s₆.state false).visible 7 := by
     refine (r₆.visible_iff false 7).2 ⟨⟨false, 2, by decide⟩, ⟨x₄, ?_, 0, rfl, rfl, ?_⟩, ?_⟩
     · exact all false x₄ (.inr rfl)
-    · simp [s₃, s₂, s₁, operate, merge, post, init]
+    · simp [s₃, s₂, s₁, operate, merge, post, skip, init]
     · rintro x m ⟨c, n⟩
       rcases (r₆.inv.state false).1 x m with ((h | h) | h) | h
       · exact h
@@ -116,12 +116,12 @@ example : ∃ s : Sys Nat Bool, Reachable s ∧ (∀ r x, s.made x → s.seen r 
         rcases c with ⟨q, i, e, _⟩ | ⟨q, _, l⟩
         · simp at e
         · refine (r₂.next_unused false rfl ?_).1 true (r₂.wf true q _ l)
-          simp [s₂, s₁, operate, merge, post, init]
+          simp [s₂, s₁, operate, merge, post, skip, init]
       · subst h
         rcases c with ⟨q, l⟩ | ⟨q, _, l⟩
         · exact n q l
         · refine (r₃.next_unused false rfl ?_).1 false (r₃.wf false q _ l)
-          simp [s₃, s₂, s₁, operate, merge, post, init]
+          simp [s₃, s₂, s₁, operate, merge, post, skip, init]
   exact ⟨s₆, r₆, all, eq, fun | false => vis | true => eq ▸ vis⟩
 
 end Crdt.Examples

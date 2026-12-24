@@ -59,8 +59,9 @@ theorem join_unique {a b : State Q D} (ha : a.WF) (hb : b.WF)
   simp only [join] at *
   grind
 
-/-- A dot reused for a second quad is lost from both. Convergence survives, but
-    neither addition does, so reuse must be excluded rather than merged. -/
+/-- The join drops a dot reused for a second quad from both. A receiver that
+    follows `CRDT-WIRE-4` rejects the second use instead, and then its state
+    depends on the order of arrival. So `CRDT-SEC-2` does need unique dots. -/
 theorem collision {a b : State Q D} (ha : a.WF) (hb : b.WF) (ua : a.Unique) (ub : b.Unique)
     {q q' : Q} {d : D} (h : a.live q d) (h' : b.live q' d) (ne : q ≠ q') :
     ∀ p, ¬(a ⊔ b).live p d := by
