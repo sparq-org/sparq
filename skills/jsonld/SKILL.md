@@ -50,7 +50,8 @@ link. Compaction can still reuse matching scopes within a call. The existing
 root context cache works with either setting.
 
 The value type is the crate's own tiny `Json` AST (no `serde_json`). Parse with
-`Json::parse(&str)`, render with `value.write(&mut String)`. `Json::parse` rejects arrays
+`Json::parse(&str)`, render with `value.write(&mut String)`; `json::write_string(&str, &mut String)`
+appends one quoted JSON string without building a value. `Json::parse` rejects arrays
 and objects nested deeper than `json::MAX_DEPTH` with a `JsonParseError`, so the recursive
 walks over a parsed value stay within the stack.
 

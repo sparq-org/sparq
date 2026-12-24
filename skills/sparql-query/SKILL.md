@@ -137,8 +137,9 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
 - `sparq_core::hex::{encode, encode_into, decode}` are the shared base16 helpers (lowercase
   `encode`, either case via `encode_into`, case-insensitive `decode` returning `None` on bad input).
 - `sparq_core::json::escape_into(&mut String, &str)` appends JSON string escaping (no quotes) and
-  `sparq_core::json::push_string(&mut String, &str)` appends a quoted JSON string literal; every
-  hand-written JSON serialiser in the workspace (results, reports, explain, change streams) uses them.
+  `sparq_core::json::push_string(&mut String, &str)` appends a quoted JSON string literal; the
+  hand-written JSON serialisers for results, reports, explain and change streams use them. The
+  JSON-LD writers use `sparq_jsonld::json::write_string`.
 - `sparq_core::civil::{days_from_civil, civil_from_days, format_utc}` convert proleptic-Gregorian
   dates to and from days since 1970-01-01 and format epoch seconds as a UTC `xsd:dateTime`
   (`YYYY-MM-DDTHH:MM:SSZ`), dependency-free.

@@ -126,11 +126,7 @@ impl Json {
     /// Serialises this value as canonical minified JSON into `out`.
     pub fn write(&self, out: &mut String) {
         match self {
-            Json::Str(s) => {
-                out.push('"');
-                json_escape(s, out);
-                out.push('"');
-            }
+            Json::Str(s) => write_string(s, out),
             Json::Raw(r) => out.push_str(r),
             Json::Arr(items) => {
                 out.push('[');
@@ -148,9 +144,8 @@ impl Json {
                     if i > 0 {
                         out.push(',');
                     }
-                    out.push('"');
-                    json_escape(k, out);
-                    out.push_str("\":");
+                    write_string(k, out);
+                    out.push(':');
                     v.write(out);
                 }
                 out.push('}');
@@ -509,11 +504,14 @@ pub(crate) fn position(
     positions.get(key).copied()
 }
 
-/// Escapes a string as a JSON string body (without the surrounding quotes) per RFC 8259:
-/// the two mandatory escapes (`"`, `\`), the short escapes for the common control chars,
-/// and `\u00XX` for the remaining C0 controls. Everything else (including non-ASCII, which
-/// JSON permits raw in UTF-8) passes through verbatim.
-fn json_escape(s: &str, out: &mut String) {
+/// Appends `s` to `out` as a quoted JSON string literal: the two mandatory escapes (`"`, `\`),
+/// the short escapes `\b` `\t` `\n` `\f` `\r`, and `\u00xx` (lowercase hex) for the remaining
+/// C0 controls. Everything else, including non-ASCII, passes through verbatim.
+///
+/// `sparq_core::json` is the workspace's general escaper. This one is separate because this
+/// crate has no mandatory dependencies, and it differs in using `\b` and `\f`.
+pub fn write_string(s: &str, out: &mut String) {
+    out.push('"');
     // Copy runs of bytes that need no escaping in one go; only `"`, `\\` and control
     // characters (all ASCII, so never inside a multi-byte sequence) are rewritten.
     let bytes = s.as_bytes();
@@ -539,6 +537,7 @@ fn json_escape(s: &str, out: &mut String) {
         start = i + 1;
     }
     out.push_str(&s[start..]);
+    out.push('"');
 }
 
 #[cfg(test)]
@@ -651,6 +650,17 @@ mod tests {
         Json::Str("\u{01}\u{1f}".into()).write(&mut out);
         // A quote, the two C0 controls as `\u00XX` lower-hex, then a quote.
         assert_eq!(out, "\"\\u0001\\u001f\"");
+    }
+
+    #[test]
+    fn write_uses_the_short_escapes_in_keys_and_values() {
+        let s = "\u{8}\t\n\u{b}\u{c}\r\"\\/\u{7f}é";
+        let mut o = Json::obj();
+        o.set(s, Json::Str(s.into()));
+        let mut out = String::new();
+        o.write(&mut out);
+        let literal = "\"\\b\\t\\n\\u000b\\f\\r\\\"\\\\/\u{7f}é\"";
+        assert_eq!(out, format!("{{{literal}:{literal}}}"));
     }
 
     #[test]

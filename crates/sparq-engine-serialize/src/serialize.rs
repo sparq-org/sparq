@@ -49,6 +49,7 @@
 
 use oxrdf::{NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
+use sparq_jsonld::json::write_string as json_str;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -1821,35 +1822,6 @@ pub enum JsonLdForm {
     Flattened,
     /// Compacted: a prefix-based `@context` abbreviating IRIs (best-effort, lossless).
     Compacted,
-}
-
-/// Escapes a string as a JSON string body (without the surrounding quotes) per RFC 8259:
-/// the two mandatory escapes (`"`, `\`), the short escapes for the common control chars,
-/// and `\u00XX` for the remaining C0 controls. Everything else (including non-ASCII, which
-/// JSON permits raw in UTF-8) passes through verbatim.
-fn json_escape(s: &str, out: &mut String) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-}
-
-/// Writes a JSON string literal (quoted, escaped).
-fn json_str(s: &str, out: &mut String) {
-    out.push('"');
-    json_escape(s, out);
-    out.push('"');
 }
 
 /// If a literal can be represented as a *canonical, lossless* native JSON scalar, returns
@@ -5915,7 +5887,7 @@ ex:bob
             parse_context_json(r#"{"q":"say \"hi\""}"#).expect("escaped-quote parse");
         let mut out = String::new();
         Jv::write(&ctx_q, &mut out);
-        // json_escape re-encodes the embedded quote as \".
+        // write_string re-encodes the embedded quote as \".
         assert!(
             out.contains(r#"say \"hi\""#),
             "quote escape round-trip: {}",
@@ -5946,7 +5918,7 @@ ex:bob
                 .expect("whitespace-escape parse");
         let mut out_ws = String::new();
         Jv::write(&ctx_ws, &mut out_ws);
-        // json_escape re-encodes them; just confirm the object serialises without panic.
+        // write_string re-encodes them; just confirm the object serialises without panic.
         assert!(out_ws.contains("\"t\":"), "tab-escape key present: {}", out_ws);
 
         // Multi-byte UTF-8 (é = U+00E9, 2 bytes) travels through the `_` arm that
@@ -5955,7 +5927,7 @@ ex:bob
             parse_context_json(r#"{"k":"café"}"#).expect("multi-byte via \\uXXXX");
         let mut out_mb = String::new();
         Jv::write(&ctx_mb, &mut out_mb);
-        // U+00E9 = 'é'; json_escape keeps it verbatim (> 0x1F, non-special).
+        // U+00E9 = 'é'; write_string keeps it verbatim (> 0x1F, non-special).
         assert!(
             out_mb.contains('\u{00E9}'),
             "multi-byte code-point preserved: {}",
