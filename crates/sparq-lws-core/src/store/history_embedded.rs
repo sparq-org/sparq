@@ -475,14 +475,13 @@ pub(super) fn change_subtree(
 ///
 /// The checks read every graph, but only a graph that names one of the keys now, or that
 /// `updates` names, can name one once `updates` has run. A fork of those graphs (every slot of
-/// each name) gives the checks the answer the whole dataset would. An in-memory graph updates in
-/// place and takes no fork, so it gets no scope.
+/// each name) gives the checks the answer the whole dataset would.
 fn reclaim_scope(
-    graph: &ActorGraph,
+    graph: &mut ActorGraph,
     updates: &[String],
     retired: &[String],
 ) -> Result<Option<Vec<oxrdf::Term>>, SparqError> {
-    if retired.is_empty() || !graph.is_directory_backed() {
+    if retired.is_empty() {
         return Ok(None);
     }
     let request = sparq_engine::parse_update_rec2013(&updates.join(";\n"))
@@ -490,14 +489,16 @@ fn reclaim_scope(
     let Some(written) = sparq_engine::update_graph_scope(&request) else {
         return Ok(None);
     };
-    let r = sparq_engine::query(graph, &sparql::select_blob_referencing_graphs(retired))
-        .map_err(|e| engine_err("subtree/references", e))?;
+    let mut referencing = Vec::new();
+    for key in retired {
+        referencing.extend(graph.blob_references.graphs(&graph.graph, key).cloned());
+    }
     let reclaiming = oxrdf::NamedNode::new_unchecked(sparql::RECLAIMING).into();
     let mut seen = HashSet::new();
     Ok(Some(
         written
             .into_iter()
-            .chain(r.rows.into_iter().flatten().flatten())
+            .chain(referencing)
             .chain([reclaiming])
             .filter(|name| seen.insert(name.clone()))
             .collect(),
