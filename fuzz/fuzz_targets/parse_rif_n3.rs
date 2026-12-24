@@ -29,9 +29,7 @@ use sparq_reason::{rif_xml, ClosureLimits, NegationCycles};
 use std::time::{Duration, Instant};
 
 /// Small enough that a refused document costs little time and memory, large enough that
-/// the seed corpus still reaches a fixpoint. Distinct backward proof nodes are capped at
-/// `max_rounds` times `max_join_rows`, so both are low; the deadline stops a run that keeps
-/// visiting the same ones.
+/// the seed corpus still reaches a fixpoint. The deadline keeps a slow run short.
 fn limits() -> ClosureLimits {
     let mut limits = ClosureLimits::default();
     limits.max_rounds = 32;
