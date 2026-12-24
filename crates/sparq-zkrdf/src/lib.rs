@@ -84,7 +84,7 @@ pub enum ResultKind {
     AuthenticatedMatches,
 }
 
-/// Fixed version of the proof method. Its only signature mode is disclosed.
+/// Fixed version of the proof method. Its declaration names the disclosed mode.
 pub fn iri() -> &'static str {
     "urn:sparq:vcq:method:zkrdf:v1"
 }
@@ -135,6 +135,7 @@ impl Profile {
             },
             Self::TypedMatches => Declaration {
                 method: typed_matches_iri(),
+                signature_mode: "hidden",
                 cryptosuite: "zkrdf-matches-bbs-sha256-typed-v1",
                 result_kind: ResultKind::AuthenticatedMatches,
                 ..declaration()
@@ -667,19 +668,24 @@ pub fn prove_available_matches(
     Selection::Available.prove_with_budget(request, credentials, |_| usize::MAX)
 }
 
-/// Keep independent hidden positions separate in either matches profile.
+/// Give each signed position one visibility in either matches profile.
 /// As in [`prove_available_matches`], the holder may omit unprovable rows.
-/// In projection order, skip a row if a shared position would have to be
-/// hidden in one match and public in another. Use a separate placeholder
-/// and, if needed, range proof for each independent hidden binding.
-/// For LIMIT, check the local order and reuse compatible wallet rows
-/// when the local slice differs. Each issuer choice reserves up to
-/// [`MAX_SELECTIONS`] smaller-cover evaluations for each of its full
-/// and reduced searches. Repeated slices share these reservations.
-/// The holder compares complete frames for small combinations of
-/// conflicting masks and keeps alternative filled slices for retries.
-/// This can reduce the answer or increase proof size. No fallback to wider
-/// disclosure is allowed. The verifier checks the original query and limits.
+/// Two rows share a signed statement only if they agree which of its terms
+/// are public. Independent hidden bindings get separate placeholders and,
+/// if needed, separate range proofs.
+///
+/// Without LIMIT the holder adds tuples in projection order and skips one
+/// that conflicts with every choice of witnesses for the earlier ones. With
+/// LIMIT it proves the first slice in projection order that fits. For that
+/// answer it minimises the views, then the encoded bytes, then the shown
+/// statements, and samples among the best candidates that remain. A
+/// CONSTRUCT shows one solution per triple unless only more solutions fit.
+/// If no issuer choice proves the full answer, an ungrouped SELECT bag can
+/// lose repeated rows.
+///
+/// The search has a fixed work allowance. Past it the holder uses the best
+/// candidate found so far or refuses. It never falls back to shared masks.
+/// The verifier checks the original query and limits.
 pub fn prove_with_separate_masks(
     request: &QueryRequest,
     credentials: &[Credential],
@@ -703,7 +709,8 @@ impl Selection {
     /// Reserve room for a local carrier without modifying the signed request.
     /// The callback returns the maximum native evidence length in bytes for
     /// a candidate answer. Keep trial answers local. The request cap always
-    /// applies, even when the callback returns a larger budget.
+    /// applies, even when the callback returns a larger budget. A larger
+    /// answer must not get more room than the answers it contains.
     pub fn prove_with_budget(
         self,
         request: &QueryRequest,

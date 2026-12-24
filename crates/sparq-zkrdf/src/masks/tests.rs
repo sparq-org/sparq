@@ -54,7 +54,7 @@ impl<'a> Oracle<'a> {
 
     // The fewest views, then bytes, over every bag of rows and every choice
     // of a supplier for each statement.
-    fn cheapest(&self, answer: &Answer) -> Option<(usize, usize)> {
+    fn cheapest(&self, answer: &Answer, every: bool) -> Option<(usize, usize)> {
         let mut best = None;
         for (docs, rows) in &self.sets {
             for bag in 1..(1usize << rows.len()) {
@@ -66,6 +66,7 @@ impl<'a> Oracle<'a> {
                 let size = self.req.max_result_size;
                 if self.plan.answer(&owned, None, size).as_ref() == Ok(answer)
                     && compatible(&self.plan, &bag)
+                    && (every || !self.is_redundant(&owned, answer))
                 {
                     let cost = self.suppliers(docs, &owned, answer);
                     best = best.into_iter().chain(cost).min();
@@ -73,6 +74,17 @@ impl<'a> Oracle<'a> {
             }
         }
         best
+    }
+
+    // Whether some row of a CONSTRUCT adds nothing to the graph.
+    fn is_redundant(&self, rows: &[Row], answer: &Answer) -> bool {
+        matches!(answer, Answer::Construct { .. })
+            && (0..rows.len()).any(|skip| {
+                let mut rest = rows.to_vec();
+                rest.remove(skip);
+                let size = self.req.max_result_size;
+                self.plan.answer(&rest, None, size).as_ref() == Ok(answer)
+            })
     }
 
     fn suppliers(
@@ -149,30 +161,63 @@ impl<'a> Oracle<'a> {
         found
     }
 
-    // The tuples admitted in order while some choice of rows is compatible.
-    fn greedy(&self, wallet: &[&Credential]) -> Option<Answer> {
-        let mut rows = self
+    // Take each tuple in order, as often as some choice of rows allows.
+    fn greedy(&self, wallet: &[&Credential], single: bool) -> Option<Answer> {
+        let selected = self
             .plan
             .wallet_rows(facts(wallet), Selection::Available)
             .unwrap();
+        let mut rows = selected;
         self.plan.sort_rows(&mut rows, |row| row);
         let mut bags: Vec<Vec<&Row>> = vec![Vec::new()];
         for group in rows.chunk_by(|a, b| self.plan.tuple(a) == self.plan.tuple(b)) {
-            let next: Vec<_> = bags
-                .iter()
-                .flat_map(|bag| {
-                    group
-                        .iter()
-                        .map(move |row| bag.iter().copied().chain([row]).collect::<Vec<_>>())
-                })
-                .filter(|bag| compatible(&self.plan, bag))
-                .collect();
-            if !next.is_empty() {
-                bags = next;
+            let mut next: Vec<Vec<&Row>> = Vec::new();
+            for part in 0..(1usize << group.len()) {
+                let part: Vec<_> = (0..group.len())
+                    .filter(|i| part >> i & 1 != 0)
+                    .map(|i| &group[i])
+                    .collect();
+                let mut keys = HashSet::new();
+                let distinct = self.plan.witness_keys().is_none_or(|vars| {
+                    part.iter()
+                        .all(|row| keys.insert(vars.iter().map(|v| &row[v]).collect::<Vec<_>>()))
+                });
+                if distinct && (!single || part.len() < 2) {
+                    next.extend(bags.iter().map(|bag| [&bag[..], &part[..]].concat()));
+                }
             }
+            next.retain(|bag| compatible(&self.plan, bag));
+            let most = next.iter().map(Vec::len).max().unwrap();
+            next.retain(|bag| bag.len() == most);
+            bags = next;
         }
         let bag: Vec<_> = bags[0].iter().map(|&row| row.clone()).collect();
         self.plan.answer(&bag, None, self.req.max_result_size).ok()
+    }
+
+    // Every choice of one document per issuer that supplies the wallet's rows.
+    fn choices(&self, wallet: &[&'a Credential]) -> Vec<Vec<&'a Credential>> {
+        let mut groups = BTreeMap::<&str, Vec<&Credential>>::new();
+        let rows = self.plan.wallet_rows(facts(wallet), Selection::Available);
+        let used = self.plan.origins(&rows.unwrap());
+        for &doc in wallet
+            .iter()
+            .filter(|doc| doc.facts.iter().any(|f| used.contains(f)))
+        {
+            groups
+                .entry(issuer_iri(self.req, doc).unwrap())
+                .or_default()
+                .push(doc);
+        }
+        groups.into_values().fold(vec![Vec::new()], |sets, group| {
+            let extend = |set: &Vec<_>| {
+                let set = set.clone();
+                let docs = group.iter();
+                docs.map(move |&doc| [&set[..], &[doc]].concat())
+                    .collect::<Vec<_>>()
+            };
+            sets.iter().flat_map(extend).collect()
+        })
     }
 }
 
@@ -193,7 +238,9 @@ impl Random {
 }
 
 fn random_wallet(random: &mut Random, keys: &[SecretKey]) -> Vec<Credential> {
-    let mut bodies = vec![String::new(); 2 + random.draw(3)];
+    // Sometimes more issuers than one presentation can hold.
+    let count = [2, 3, 4, 6][random.draw(4)];
+    let mut bodies = vec![String::new(); count];
     let mut facts = Vec::new();
     for i in 0..3 {
         facts.push(format!("<urn:g{i}> <urn:p> <urn:g{i}> .\n"));
@@ -216,7 +263,7 @@ fn random_wallet(random: &mut Random, keys: &[SecretKey]) -> Vec<Credential> {
         .iter()
         .enumerate()
         .filter(|(_, body)| !body.is_empty())
-        .map(|(i, body)| cover_document(keys, i % 3, body))
+        .map(|(i, body)| cover_document(keys, i % if count == 6 { 5 } else { 3 }, body))
         .collect();
     wallet.sort_by_key(|c| (c.issuer.to_bytes(), c.document_hash()));
     wallet.dedup_by(|a, b| a.issuer == b.issuer && a.facts == b.facts);
@@ -250,7 +297,12 @@ fn random_query(random: &mut Random) -> String {
         2 => format!("SELECT ?s {{ {arms} }}"),
         3 => format!("SELECT ?s {{ {arms} }} LIMIT {limit}"),
         4 => format!("CONSTRUCT {{ ?s :is :seen }} {{ SELECT DISTINCT ?s {{ {arms} }} }}"),
-        5 => "CONSTRUCT { ?s :is :seen } { ?s :p ?o }".to_owned(),
+        5 => [
+            "CONSTRUCT { ?s :is ?p } { ?s ?p ?o }",
+            "CONSTRUCT { :x :seen ?o } { ?s :p ?o }",
+            "CONSTRUCT { ?s :is :seen . :x :seen ?o } { ?s :p ?o }",
+        ][random.draw(3)]
+        .to_owned(),
         _ => format!("SELECT DISTINCT ?s {{ {arms} }} LIMIT {limit}"),
     };
     format!("PREFIX : <urn:> {query}")
@@ -261,10 +313,11 @@ struct Tally {
     cases: usize,
     proved: usize,
     refused: usize,
+    wider: usize,
 }
 
-fn compare(cases: Range<u32>) -> Tally {
-    let keys = [1, 2, 3].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+fn compare(cases: std::ops::Range<u32>) -> Tally {
+    let keys = [1, 2, 3, 4, 5].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
     let mut tally = Tally::default();
     for case in cases {
         let mut random = Random(0x9e37_79b9_u32.wrapping_mul(case + 1) | 1);
@@ -284,11 +337,11 @@ fn compare(cases: Range<u32>) -> Tally {
             let oracle = Oracle::new(&req, &wallet);
             let targets = match plan.limit {
                 Some(limit) => oracle.slices(&wallet, limit),
-                None => oracle.greedy(&wallet).into_iter().collect(),
+                None => oracle.greedy(&wallet, false).into_iter().collect(),
             };
             let expected = targets
                 .iter()
-                .find_map(|t| oracle.cheapest(t).map(|cost| (t, cost)));
+                .find_map(|t| oracle.cheapest(t, false).map(|cost| (t, cost)));
             let found = select(&req, &plan, &wallet, HOLDER, Error::ResultNotProvable);
             let context = || {
                 format!(
@@ -304,9 +357,8 @@ fn compare(cases: Range<u32>) -> Tally {
                 )
             };
             tally.cases += 1;
-            let whole = plan.limit.is_some() || !plan.is_reducible();
             match (&found, expected) {
-                (Ok(candidate), Some((answer, cost))) if whole => {
+                (Ok(candidate), Some((answer, cost))) => {
                     assert_eq!(&candidate.result, answer, "{}", context());
                     assert_eq!(
                         (candidate.cost().0, candidate.cost().1),
@@ -315,18 +367,30 @@ fn compare(cases: Range<u32>) -> Tally {
                         context()
                     );
                 }
-                (Ok(candidate), _) => {
+                (Ok(candidate), None) => {
                     assert!(plan.limit.is_none(), "{}", context());
-                    let cost = oracle.cheapest(&candidate.result);
-                    assert_eq!(
-                        Some((candidate.cost().0, candidate.cost().1)),
-                        cost,
-                        "{}",
-                        context()
-                    );
+                    let cost = Some((candidate.cost().0, candidate.cost().1));
+                    match oracle.cheapest(&candidate.result, false) {
+                        // More solutions of a CONSTRUCT than it needs.
+                        None => {
+                            assert!(cost >= oracle.cheapest(&candidate.result, true));
+                            tally.wider += 1;
+                        }
+                        best => assert_eq!(cost, best, "{}", context()),
+                    }
                 }
                 (Err(e), None) => {
                     tally.refused += 1;
+                    if plan.limit.is_none() {
+                        let forms = [Some(false), plan.is_reducible().then_some(true)];
+                        for documents in oracle.choices(&wallet) {
+                            for single in forms.into_iter().flatten() {
+                                let answer = oracle.greedy(&documents, single);
+                                let cost = answer.and_then(|t| oracle.cheapest(&t, false));
+                                assert_eq!(cost, None, "{}", context());
+                            }
+                        }
+                    }
                     assert!(
                         matches!(e, Error::Capacity | Error::ResultNotProvable),
                         "{}",
@@ -349,30 +413,112 @@ fn compare(cases: Range<u32>) -> Tally {
     tally
 }
 
-use std::ops::Range;
+// The cases are fixed. Widen the range to look for new ones.
+fn check_cases(part: u32) {
+    let tally = compare(60 * part..60 * (part + 1));
+    assert!(tally.proved > 20 && tally.refused > 5, "{tally:?}");
+}
 
 #[test]
-fn explore() {
-    let env = |name: &str, or: u32| std::env::var(name).map_or(or, |n| n.parse().unwrap());
-    let from = env("FROM", 0);
-    let mut bad = 0;
-    let mut sum = (0, 0, 0);
-    for case in from..from + env("N", 100) {
-        let begun = std::time::Instant::now();
-        match std::panic::catch_unwind(|| compare(case..case + 1)) {
-            Err(e) => {
-                bad += 1;
-                println!("BAD {case} {:?}", e.downcast_ref::<String>());
+fn search_matches_the_oracle_on_random_wallets_1() {
+    check_cases(0);
+}
+
+#[test]
+fn search_matches_the_oracle_on_random_wallets_2() {
+    check_cases(1);
+}
+
+#[test]
+fn search_matches_the_oracle_on_random_wallets_3() {
+    check_cases(2);
+}
+
+#[test]
+fn a_repeated_row_can_replace_its_first_witness_to_fill_a_limit() {
+    // The first match of `:g0` hides a statement that every other one shows.
+    // The random comparison found these case numbers.
+    for case in [101_638, 120_849, 121_242] {
+        assert_eq!(compare(case..case + 1).proved, 1);
+    }
+}
+
+#[test]
+fn a_construct_shows_more_solutions_only_if_the_smallest_set_does_not_fit() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let body: String = (0..12)
+        .map(|i| {
+            format!(
+                "<urn:s{i}> <urn:n> <urn:v{i}> .\n<urn:s{i}> <urn:g> <urn:g{}> .\n",
+                i % 2
+            )
+        })
+        .collect();
+    let wallet = [cover_document(&keys, 0, &body)];
+    let wallet: Vec<_> = wallet.iter().collect();
+    let query = "PREFIX : <urn:> CONSTRUCT { ?g :has :member } { ?s :n ?n . ?s :g ?g }";
+    let mut req = cover_request(query, &keys);
+    let find = |req: &QueryRequest| {
+        let plan = req.plan().unwrap();
+        select(req, &plan, &wallet, HOLDER, Error::ResultNotProvable)
+            .map(|found| (found.result.clone(), found.cost()))
+    };
+    let (graph, small) = find(&req).unwrap();
+    // Two solutions of two statements, with the two of the credential root.
+    assert_eq!(small.2, 6);
+    req.max_presentation_bytes = small.1 - 1;
+    let (same, wide) = find(&req).unwrap();
+    assert_eq!(same, graph);
+    assert_eq!(wide.2, 26);
+    req.max_presentation_bytes = wide.1 - 1;
+    assert_eq!(find(&req).unwrap_err(), Error::Capacity);
+}
+
+#[test]
+fn many_documents_and_conflicts_stay_within_the_work_allowance() {
+    let keys = [1, 2, 3, 4].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let lines: Vec<_> = (0..180)
+        .map(|n| {
+            let (i, j) = (n / 3, n % 3);
+            format!("<urn:s{i}> <urn:p{}> <urn:x{}> .\n", i * j % 7, (i + j) % 9)
+        })
+        .collect();
+    let part = |k: usize| -> String {
+        let lines = lines.iter().enumerate();
+        lines
+            .filter(|(i, _)| (i * 31 + k * 17) % 13 < 5)
+            .map(|(_, line)| line.as_str())
+            .collect()
+    };
+    let split: Vec<_> = (0..64)
+        .map(|k| cover_document(&keys, k % 4, &part(k)))
+        .collect();
+    let single = [cover_document(&keys, 0, &lines.concat())];
+    // Sixty subjects and the credential root.
+    let conflicts = "SELECT DISTINCT ?s { { ?s ?p ?x } UNION { ?s ?p ?x . ?t ?q ?x }
+        UNION { VALUES ?s { :s1 :s2 :s3 :s4 } ?t ?q ?x . ?t :p1 ?y } }";
+    for (query, wallet, cap) in [
+        (conflicts, &single[..], 1_000_000),
+        ("SELECT DISTINCT ?s { ?s ?p ?x }", &split[..], 1_000_000),
+        (
+            "SELECT DISTINCT ?s { ?s ?p ?x } LIMIT 30",
+            &single[..],
+            50_000,
+        ),
+    ] {
+        let mut req = cover_request(&format!("PREFIX : <urn:> {query}"), &keys);
+        req.max_result_size = 100;
+        req.max_presentation_bytes = cap;
+        let plan = req.plan().unwrap();
+        let wallet: Vec<_> = wallet.iter().collect();
+        match select(&req, &plan, &wallet, HOLDER, Error::ResultNotProvable) {
+            Ok(found) => {
+                let Answer::Select { rows, .. } = &found.result else {
+                    unreachable!()
+                };
+                assert_eq!((found.cost().0, rows.len()), (1, 61), "{query}");
             }
-            Ok(t) => {
-                sum.0 += t.cases;
-                sum.1 += t.proved;
-                sum.2 += t.refused;
-            }
-        }
-        if begun.elapsed().as_secs() > 5 {
-            println!("slow {case} {:?}", begun.elapsed());
+            Err(e) => assert_eq!((e, cap), (Error::Capacity, 50_000), "{query}"),
         }
     }
-    println!("total bad {bad} {sum:?}");
 }

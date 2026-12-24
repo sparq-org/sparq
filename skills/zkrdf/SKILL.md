@@ -60,7 +60,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   Decode cached JSON the same way. `Presentation` no longer implements
   `Deserialize`. Framing comes from the pinned request alone.
   Keep the verifier's request and public keys independent. Import a compressed
-  G2 key with `bbs::PublicKey::from_bytes`. All profiles use disclosed mode.
+  G2 key with `bbs::PublicKey::from_bytes`. The typed
+  matches declaration names the hidden mode and the others name disclosed.
 - The example uses `iri()`, `urn:sparq:vcq:method:zkrdf:v1` and `issue`.
   This original ASK profile sends all matching witnesses over its chosen
   credentials. It uses the first owner of each shared fact in wallet order.
@@ -194,68 +195,26 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   respect the original limits and use the ordinary `verify`.
 - To limit disclosure across matches, call
   `sparq_zkrdf::prove_with_separate_masks(&request, &credentials)`.
-  This also allows the omissions above. In lexical projection order the
-  holder keeps a row if each shared position can keep the visibility it
-  would have in that row alone. It can reverse projection ties for the
-  same answer. If conflicts shorten or change the projected LIMIT slice,
-  the holder can reverse ties together or independently, then put
-  an interior witness first. It prefers the wallet slice. If that
-  slice is unavailable or exceeds the cap, the holder can try other
-  distinct full slices. Each issuer choice can retry even if the
-  merged wallet has no conflict. A fitting fallback remains provisional.
-  A later order can still supply the original wallet answer even when
-  the subset prefers another slice. Other choices can compete for the
-  same fallback. A smaller cover must prove the chosen answer even
-  when its own preferred answer differs.
-  Each issuer choice and smaller cover retains its ordinary local
-  order, even without LIMIT. When the parent supplied compatible
-  rows, another pass first admits all those present locally across
-  ties, then tries the remaining rows in order. It restores projection
-  order before slicing.
-  For equal answers, distinct witness bags from both passes compete
-  on encoded cost even when the first fits. The holder checks these
-  alternatives while their bindings are live. Neither pass spends a
-  speculative order. Only previously evaluated extra orders can
-  be queued. The queue counts each retained input in full against
-  the working row limit, including rows past LIMIT. When the input
-  would exceed that limit the holder checks it immediately.
-  For the same answer
-  the holder can try a further order ranked by estimated disclosure
-  cost within each conflicting tie, including without LIMIT.
-  A cheap row can miss a statement shared by several groups. For
-  small products of conflicting choices the holder also tries mixed
-  orders, preserving each occurrence. Complete frames decide which
-  candidates fit. An evaluated order can supply a different filled
-  slice for a later retry without another pass. Compatible ties alone
-  require no speculative pricing.
-  Across the proof, extra mask orders share `MAX_SELECTIONS` trials
-  and the working row limit. The proof cache counts input facts,
-  evaluated rows and per-row mask entries against the working row
-  limit. Reuse requires identical ordered facts. A live iterator can
-  share its evaluation even when the cache is full. After release,
-  repeating an uncached input costs another evaluation.
-  After the initial wallet,
-  issuer choices, reduced bags and alternative orders each have their
-  own proof-wide allowance of `MAX_SELECTIONS` new evaluations.
-  Each issuer choice separately reserves up to `MAX_SELECTIONS` cover
-  evaluations for full bags and the same allowance for reduced bags.
-  Repeated slices share these reservations. The holder reserves up to
-  twice the view limit in additional evaluations to try removing
-  each contributor before proving. On each smaller set, both orders
-  share an evaluation and must reproduce the chosen answer.
-  Verifiers should keep binary conflicts to six ties or fewer.
-  The issuer combinations, covers, extra orders and witness assignments
-  must also fit their limits. Equal projected slices can still
-  conceal a cheaper set of witnesses missed by the price order.
-  A search can miss fitting witnesses or show an avoidable issuer.
-  Different orders can contribute distinct bags even when their first
-  bags agree. If the search stops early, a shuffle can add
-  one new tied witness with weight one. Reordering a visited bag
-  earns no extra vote. This can still omit provable
-  rows. Each independent hidden binding gets its own placeholder,
-  even for equal terms. Required joins and credential roots remain linked.
-  Repeated comparisons may need more range proofs. A short LIMIT or a byte
-  cap can cause refusal. The holder never retries with shared masks.
+  This also allows the omissions above. Two rows can use the same signed
+  statement only if they agree which of its terms are public. Each
+  independent hidden binding gets its own placeholder, even for equal
+  terms, so repeated comparisons may need more range proofs. Required joins
+  and credential roots remain linked.
+  - Without LIMIT the holder adds tuples in projection order. It skips a
+    tuple only when it conflicts with every choice of witnesses for the
+    earlier ones. If one issuer choice cannot prove that answer it tries
+    the others, then an ungrouped SELECT bag with fewer repeated rows.
+  - With LIMIT it proves the first full slice in projection order that has
+    compatible witnesses and fits the byte cap.
+  - For the chosen answer it minimises the views, then the encoded bytes,
+    then the shown statements. Ties are drawn at random but not uniformly.
+  - A CONSTRUCT shows one solution for each triple. Public statements can
+    take fewer bytes than hidden ones, so if that view exceeds the cap the
+    holder tries every solution of the answer as well.
+  - The search is exact within a fixed work allowance and tries at most
+    `MAX_SELECTIONS` answers. Past either limit the holder uses the best
+    candidate so far or refuses with `Error::Capacity`. It never retries
+    with shared masks.
   Signed facts can recombine into a left-only OPTIONAL row. The verifier
   skips such rows. They cannot contribute to the answer or fill a limit.
 - For matches combine triples with joins, UNION, VALUES, a static term in
@@ -327,6 +286,7 @@ Use [`sparq_zk_answers::ZkRdf`](../zk-answers/SKILL.md) in the detached
 `proof-methods` workspace to offer zkRDF alongside other methods. Put issued
 credentials in `Wallet::zkrdf`, pin `Key::Bbs(issuer.public_key())` in an
 `IssuerKey` and include `ZkRdf.declaration()` and `Mode::Disclosed` in the request.
+Offer `Mode::Hidden` for `ZkRdfTypedMatches`.
 Call `sparq_zk_answers::prove` and `sparq_zk_answers::verify` with `&ZkRdf`.
 The adapter orders BBS keys by verification method IRI, uses the audience as
 the domain and binds the full request digest as the inner challenge. The common

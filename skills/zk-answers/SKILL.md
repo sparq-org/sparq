@@ -228,8 +228,8 @@ For typed FILTER constants such as
 `xsd:integer("18"^^xsd:unsignedByte)`, bind the `xsd:` prefix and use
 `sparq_zkrdf::Profile::TypedMatches.issue(&issuer, triples)?`.
 Authorize `Key::BbsTypedMatches(issuer.public_key())`, offer
-`ZkRdfTypedMatches.declaration()` and pass `&ZkRdfTypedMatches` at both
-ends. Check `ResultKind::AuthenticatedMatches`. The holder can also use
+`ZkRdfTypedMatches.declaration()` with `Mode::Hidden` and pass
+`&ZkRdfTypedMatches` at both ends. Check `ResultKind::AuthenticatedMatches`. The holder can also use
 `ZkRdfTypedMatches.available()` or `ZkRdfTypedMatches.separate_masks()`.
 Keep the verifier and offer fixed. This method accepts integer widening
 and whole-second zoned timestamp casts that preserve the instant.
@@ -251,40 +251,19 @@ may try one match per tuple for queries without GROUP BY or LIMIT.
 With ordinary or available matches, projecting a signed position can
 reveal its join partners in another row. Equal hidden terms share a
 placeholder. To limit both disclosures, pass `&ZkRdfMatches.separate_masks()`
-to `prove` only. This also allows the omissions above. The holder considers
-rows in lexical projection order and skips conflicting uses of a position.
-It separates independent hidden bindings, even when equal. This may cost
+to `prove` only. This also allows the omissions above. Two rows can use the
+same signed statement only if they agree which of its terms are public.
+Independent hidden bindings stay separate, even when equal. This may cost
 more range proofs. Required joins and credential roots remain linked.
-The holder prefers the wallet LIMIT slice. It can reverse conflicting
-ties together or independently, then put an interior witness first.
-If a slice is unavailable or too costly, it can try other full slices.
-Each issuer choice can retry even when the combined wallet has no conflict.
-A fitting fallback remains provisional while a pending order can
-supply the preferred wallet answer. Other choices can also compete
-for that same fallback. Each subset tries its local order and can
-prioritize compatible parent rows. When both give the same answer,
-their witness bags compete on complete frame cost.
-The holder checks ordinary alternatives while their rows are live.
-Only extra orders can keep rows queued, up to the working row limit.
-For the same answer the holder can rank conflicting witnesses by
-estimated cost. It also compares complete frames for small combinations
-of conflicting choices to account for shared statements. It can reuse
-a different filled slice found during this search for a later retry.
-Extra orders share the selection and working row limits across the proof.
-The [native cache rules](../zkrdf/SKILL.md) apply within a proof.
-Each issuer choice reserves smaller-set evaluations separately for
-full and reduced bags. Repeated slices share those reservations.
-Only cache misses without a live evaluation spend them. Other mask
-orders share a proof-wide evaluation limit. Before proving, the holder reserves
-evaluations to try dropping each contributing credential and checks
-both orders on the remainder. Only the chosen answer can qualify.
-Keep binary conflicts to six ties or fewer. The search can miss a
-fitting frame or show an avoidable issuer when limits apply.
-The verifier slices the
-view in the same lexical projection order. Tied witnesses can differ.
-At a LIMIT boundary the holder may try other occurrences of the same
-tuple without replacement. Left-only OPTIONAL combinations of signed
-facts never contribute to a verified result.
+Without LIMIT the holder adds tuples in projection order and skips one that
+conflicts with every choice of witnesses for the earlier ones. With LIMIT it
+proves the first full slice in projection order that fits the byte cap. For
+that answer it minimises the views, then the encoded bytes, then the shown
+statements. The [search limits](../zkrdf/SKILL.md) apply within a proof.
+The verifier slices the view in the same lexical projection order. Tied
+witnesses can differ. At a LIMIT boundary the holder may use other
+occurrences of the same tuple without replacement. Left-only OPTIONAL
+combinations of signed facts never contribute to a verified result.
 
 Original `ZkRdf` uses compact JSON, allows a zero result limit, presents
 all matching witnesses in its chosen credentials and refuses incomparable

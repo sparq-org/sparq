@@ -314,11 +314,12 @@ pub fn request(query: &str, keys: &[IssuerKey], method: Method) -> Request {
     let mut challenge = [0; 32];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut challenge);
     let start = now();
+    let declaration = method.proof_method().declaration();
     Request {
         query: query.into(),
         keys: keys.to_vec(),
-        methods: vec![method.proof_method().declaration()],
-        modes: vec![Mode::Disclosed],
+        modes: vec![declaration.mode],
+        methods: vec![declaration],
         challenge,
         audience: AUDIENCE.into(),
         valid_from: start,

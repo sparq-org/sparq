@@ -5,7 +5,7 @@
 //! three layers:
 //!
 //! 1. [`Search::select`] fixes the answer. It admits tuples in projection order
-//!    and skips a tuple that no choice of masks can add to the earlier ones.
+//!    as often as some choice of masks can add them to the earlier ones.
 //! 2. [`Search::cover`] fixes the documents. It tries sets of one document per
 //!    issuer IRI in increasing size and stops at the first size that works.
 //! 3. [`Solver`] fixes a witness for each tuple by branch and bound on the
@@ -827,8 +827,9 @@ impl<'a> Search<'a, '_> {
         Err(error.unwrap_or(Error::ResultNotProvable))
     }
 
-    // Admit units in projection order. Revise the earlier witnesses before
-    // skipping a unit, so a skipped one conflicts with every choice of them.
+    // Admit as many units of each tuple as possible, in projection order.
+    // Revise the earlier witnesses before leaving a unit out, so a tuple
+    // that is short of units conflicts with every choice for the earlier ones.
     fn admit(&mut self, units: &[Unit], documents: &[&Credential], limit: usize) -> Target {
         let mut held = vec![false; self.model.slots.len()];
         for document in &self.model.documents {
@@ -841,95 +842,115 @@ impl<'a> Search<'a, '_> {
                 }
             }
         }
-        let mut seats: Vec<Seat> = Vec::new();
         let mut shown: HashMap<usize, usize> = HashMap::new();
         let mut target = Target::new();
-        for unit in units {
-            if seats.len() == limit {
-                break;
+        let mut left = limit;
+        for units_of_tuple in units.chunk_by(|a, b| a.tuple == b.tuple) {
+            let tuple = units_of_tuple[0].tuple;
+            let mut open: Vec<Vec<usize>> = Vec::new();
+            for unit in units_of_tuple {
+                self.work += unit.matches.len();
+                let matches = unit.matches.iter().copied();
+                let matches: Vec<_> = matches
+                    .filter(|&m| self.model.matches[m].facts.iter().all(|&f| held[f]))
+                    .collect();
+                if !matches.is_empty() {
+                    open.push(matches);
+                }
             }
-            let options: Vec<Pick> = unit
-                .matches
-                .iter()
-                .filter(|&&m| self.model.matches[m].facts.iter().all(|&f| held[f]))
-                .map(|&m| (m, 0))
-                .collect();
-            self.work += unit.matches.len();
-            if options.is_empty() {
-                continue;
-            }
-            let ready = options.iter().find(|&&(m, _)| {
-                let mut needs = self.model.matches[m].needs.iter();
-                needs.all(|(slot, mask)| shown.get(slot).is_none_or(|old| old == mask))
-            });
-            let ready = ready.map(|&(m, _)| m);
-            seats.push(Seat {
-                options,
-                group: None,
-            });
-            if let Some(m) = ready {
-                shown.extend(self.model.matches[m].needs.iter().copied());
-            } else {
-                let found = if self.exhausted() {
-                    None
-                } else {
-                    let mut solver = Solver::new(&self.model, &seats, &[], Goal::Compatible);
-                    let open = seats.iter().map(|s| s.options.clone()).enumerate();
-                    let found = solver.solve(open.collect(), UNBOUNDED);
-                    self.work += solver.work;
-                    found
+            let most = open.len().min(left);
+            let mut count = 0;
+            while count < most {
+                // Take every unit that agrees with the statements shown.
+                open.retain(|matches| {
+                    if count == most {
+                        return true;
+                    }
+                    self.work += matches.len();
+                    let ready = matches.iter().find(|&&m| {
+                        let mut needs = self.model.matches[m].needs.iter();
+                        needs.all(|(slot, mask)| shown.get(slot).is_none_or(|old| old == mask))
+                    });
+                    if let Some(&m) = ready {
+                        shown.extend(self.model.matches[m].needs.iter().copied());
+                        count += 1;
+                    }
+                    ready.is_none()
+                });
+                if count == most || self.exhausted() {
+                    break;
+                }
+                // Look for other witnesses with room for one more unit.
+                target.push((tuple, count + 1));
+                let seats = self.row_seats(units, &target);
+                target.pop();
+                let Some(options) = self.available(&seats, &held) else {
+                    break;
                 };
+                let mut solver = Solver::new(&self.model, &seats, &[], Goal::Compatible);
+                let found = solver.solve(options, UNBOUNDED);
+                self.work += solver.work;
                 let Some((_, picks)) = found else {
-                    seats.pop();
-                    continue;
+                    break;
                 };
-                let chosen = picks.iter().map(|&(_, (m, _))| &self.model.matches[m]);
-                shown = chosen.flat_map(|m| m.needs.iter().copied()).collect();
+                count += 1;
+                let chosen: HashSet<_> = picks.iter().map(|&(_, (m, _))| m).collect();
+                let matches = chosen.iter().map(|&m| &self.model.matches[m]);
+                shown = matches.flat_map(|m| m.needs.iter().copied()).collect();
+                open.clear();
+                for unit in units_of_tuple {
+                    let matches = unit.matches.iter().copied();
+                    let matches: Vec<_> = matches
+                        .filter(|&m| self.model.matches[m].facts.iter().all(|&f| held[f]))
+                        .collect();
+                    if !matches.is_empty() && !matches.iter().any(|m| chosen.contains(m)) {
+                        open.push(matches);
+                    }
+                }
             }
-            match target.last_mut() {
-                Some((tuple, count)) if *tuple == unit.tuple => *count += 1,
-                _ => target.push((unit.tuple, 1)),
+            if count > 0 {
+                target.push((tuple, count));
+                left -= count;
+            }
+            if left == 0 {
+                break;
             }
         }
         target
     }
 
-    fn seats(&self, units: &[Unit], target: &Target) -> Vec<Seat> {
+    // Each triple of the graph needs one solution that adds it. A solution can
+    // only take part if it adds nothing else.
+    fn graph_seats(&self, units: &[Unit], target: &Target) -> Option<Vec<Seat>> {
+        let model = &self.model;
+        let lines = |tuple: usize| model.plan.output(&model.tuples[tuple]);
+        let mut graph = HashSet::new();
+        for &(tuple, _) in target {
+            graph.extend(lines(tuple)?);
+        }
+        let mut suppliers = BTreeMap::<String, Vec<Pick>>::new();
+        for unit in units {
+            let lines = lines(unit.tuple)?;
+            if lines.iter().all(|line| graph.contains(line)) {
+                for line in lines {
+                    let options = suppliers.entry(line).or_default();
+                    options.extend(unit.matches.iter().map(|&m| (m, 0)));
+                }
+            }
+        }
+        let distinct: HashSet<_> = suppliers.into_values().collect();
+        let seats = distinct.into_iter().map(|options| Seat {
+            options,
+            group: None,
+        });
+        Some(seats.collect())
+    }
+
+    fn row_seats(&self, units: &[Unit], target: &Target) -> Vec<Seat> {
         let chosen: HashMap<_, _> = target.iter().copied().collect();
         let mut by_tuple = BTreeMap::<usize, Vec<&Unit>>::new();
         for unit in units {
             by_tuple.entry(unit.tuple).or_default().push(unit);
-        }
-        let output = |tuple: usize| self.model.plan.output(&self.model.tuples[tuple]);
-        if target.first().is_some_and(|&(t, _)| output(t).is_some()) {
-            // Each triple of the graph needs one solution that adds it. A
-            // solution can only take part if it adds nothing else.
-            let outputs: Vec<_> = by_tuple
-                .iter()
-                .map(|(&t, units)| (t, units, output(t).unwrap_or_default()))
-                .collect();
-            let graph: HashSet<_> = outputs
-                .iter()
-                .filter(|(t, ..)| chosen.contains_key(t))
-                .flat_map(|(.., lines)| lines)
-                .collect();
-            let mut suppliers = BTreeMap::<&String, Vec<usize>>::new();
-            for (_, units, lines) in &outputs {
-                if lines.iter().all(|line| graph.contains(line)) {
-                    for line in lines {
-                        let matches = units.iter().flat_map(|u| &u.matches);
-                        suppliers.entry(line).or_default().extend(matches);
-                    }
-                }
-            }
-            let distinct: HashSet<_> = suppliers.into_values().collect();
-            return distinct
-                .into_iter()
-                .map(|matches| Seat {
-                    options: matches.into_iter().map(|m| (m, 0)).collect(),
-                    group: None,
-                })
-                .collect();
         }
         let mut seats = Vec::new();
         for (tuple, units) in by_tuple {
@@ -978,20 +999,39 @@ impl<'a> Search<'a, '_> {
         Ok(answer)
     }
 
-    // Find the fewest views that prove the target, then the smallest frame.
+    // Prove the target with one solution for each triple of a graph. Public
+    // statements can take fewer bytes than hidden ones, so if that does not
+    // fit, show a solution for each row as well.
     fn cover(&mut self, units: &[Unit], target: &Target) -> Result<Feasible<'a>> {
         let answer = self.answer(units, target)?;
-        let seats = self.seats(units, target);
+        let Some(seats) = self.graph_seats(units, target) else {
+            return self.fewest_views(&self.row_seats(units, target), target, &answer);
+        };
+        match self.fewest_views(&seats, target, &answer) {
+            Err(Error::Capacity) => {
+                self.fewest_views(&self.row_seats(units, target), target, &answer)
+            }
+            outcome => outcome,
+        }
+    }
+
+    // Find the fewest views that fill the seats, then the smallest frame.
+    fn fewest_views(
+        &mut self,
+        seats: &[Seat],
+        target: &Target,
+        answer: &Answer,
+    ) -> Result<Feasible<'a>> {
         let mut error = None;
         for size in 1..=MAX_CREDENTIALS {
             let mut best: Option<(Cost, Feasible<'a>)> = None;
-            for documents in self.document_sets(&seats, size) {
+            for documents in self.document_sets(seats, size) {
                 if self.exhausted() {
                     break;
                 }
                 let frame = self.frame(&documents);
                 let limit = best.as_ref().map_or(UNBOUNDED, |(cost, _)| *cost) - frame;
-                match self.witnesses(&seats, target, &answer, &documents, limit) {
+                match self.witnesses(seats, target, answer, &documents, limit) {
                     Ok(Some((cost, candidate))) => best = Some((cost + frame, candidate)),
                     Ok(None) => (),
                     Err(e) => {
@@ -1004,7 +1044,7 @@ impl<'a> Search<'a, '_> {
             }
         }
         // More issuers than a presentation can hold is a matter of size.
-        if error.is_none() && self.any_documents(&seats) {
+        if error.is_none() && self.any_documents(seats) {
             error = Some(Error::Capacity);
         }
         Err(error.unwrap_or(Error::ResultNotProvable))
@@ -1429,7 +1469,7 @@ impl<'a> Search<'a, '_> {
     // Whether some documents hold compatible witnesses for these tuples and
     // leave room for them. The bound holds for every longer slice.
     fn supports(&mut self, units: &[Unit], target: &Target) -> bool {
-        let seats = self.seats(units, target);
+        let seats = self.row_seats(units, target);
         let rows = target
             .iter()
             .flat_map(|&(t, count)| std::iter::repeat_n(self.model.tuples[t].clone(), count))

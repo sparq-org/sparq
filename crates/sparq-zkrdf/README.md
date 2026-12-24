@@ -40,6 +40,7 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
 - `Profile::TypedMatches` adds value-preserving integer and timestamp casts
   of typed constants. Issue separately with `Profile::TypedMatches.issue`.
   Pin `typed_matches_iri()` and `zkrdf-matches-bbs-sha256-typed-v1`.
+  This declaration names the hidden signature mode. The others name disclosed.
 
 Both return `ResultKind::AuthenticatedMatches` for nonempty SELECT or
 CONSTRUCT. Only SELECT supports GROUP BY, with bound keys. CONSTRUCT shows
@@ -70,11 +71,10 @@ check visible terms in scope and require ranges for hidden ones.
 Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
 Bind projections and keys. Each row needs a signed triple. `prove` refuses
 missing OPTIONAL witnesses and unprovable comparisons. `prove_available_matches`
-can skip them. `prove_with_separate_masks` skips visibility conflicts and
-separates hidden bindings. The wallet answer takes priority over a fallback.
-Local and parent orders compete on frame cost for that answer. Each issuer
-choice reserves covers per bag phase. Extra orders and queued rows have
-[limits](../../skills/zkrdf/SKILL.md) that can cause refusal or extra views.
+can skip them. `prove_with_separate_masks` gives each signed position one
+visibility and separates hidden bindings. It searches exactly for the
+smallest view of the chosen answer within its
+[limits](../../skills/zkrdf/SKILL.md).
 Matches add `xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and
 `xsd:dateTimeStamp`. Typed query constants include end-of-day midnight.
 Signed terms must round-trip. Query blanks and expanded paths are existential.

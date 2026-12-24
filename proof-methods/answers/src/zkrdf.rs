@@ -176,7 +176,10 @@ impl<T: MaskedMethod> ProofMethod for T {
             suite: native.cryptosuite,
             profile: QueryProfile::PositiveDisclosed,
             result_kind: native.result_kind,
-            mode: Mode::Disclosed,
+            mode: match native.signature_mode {
+                "hidden" => Mode::Hidden,
+                _ => Mode::Disclosed,
+            },
             disclosure: Disclosure::MaskedStatements,
             verification_key: vec![],
             parameters: BTreeMap::new(),

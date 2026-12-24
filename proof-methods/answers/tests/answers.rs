@@ -2655,11 +2655,17 @@ fn detached_wallet_fallback_uses_the_preferred_slice_of_one_issuer() {
                 wallet.zkrdf.reverse();
             }
         }
+        // A later slice still fits once this one does not.
         req.max_presentation_bytes -= 1;
         for _ in 0..2 {
-            assert!(prove(holder, &req, &wallet, &options()).is_err());
+            let p = prove(holder, &req, &wallet, &options()).unwrap();
+            assert_eq!(p.result, answer("<urn:d1>"));
+            let store = Store::default();
+            assert_eq!(verify(method, &req, &p.encode(), &verifier(&store)), Ok(p));
             wallet.zkrdf.reverse();
         }
+        req.max_presentation_bytes = 1000;
+        assert!(prove(holder, &req, &wallet, &options()).is_err());
     }
 }
 
@@ -2984,6 +2990,7 @@ fn typed_matches_pin_the_suite_and_check_casts_at_both_endpoints() {
         ZkRdfTypedMatches.declaration().suite,
         "zkrdf-matches-bbs-sha256-typed-v1"
     );
+    assert_eq!(ZkRdfTypedMatches.declaration().mode, Mode::Hidden);
     let methods: [&dyn ProofMethod; 2] = [&ZkRdfMatches, &ZkRdfTypedMatches];
     let query = SELECT.replace("1300", "<http://www.w3.org/2001/XMLSchema#integer>(1300)");
     let req = request(&query, &keys, &methods);
