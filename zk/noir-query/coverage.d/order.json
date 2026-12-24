@@ -519,7 +519,7 @@
           "order_slice"
         ],
         "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
-        "dataset": "<urn:a> <urn:amount> \"0000-02-29T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:b> <urn:amount> \"-0001-12-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:c> <urn:amount> \"10000-12-31T23:59:59-14:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:d> <urn:amount> \"9999999999999999999999-12-31T23:59:59-14:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n",
+        "dataset": "<urn:a> <urn:amount> \"0000-02-29T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:b> <urn:amount> \"-0001-12-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:c> <urn:amount> \"10000-12-31T23:59:59-14:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:d> <urn:amount> \"292277026595-12-31T23:59:59-14:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n",
         "rows": 4,
         "quads": 4,
         "expected": {
@@ -3243,6 +3243,12 @@
               ],
               "order": "Bag",
               "rows": [
+                [
+                  "\"340282366920938463464\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"340282366920938463464.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                ]
+              ],
+              "engine_rows": [
                 [
                   "\"340282366920938463464\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                   "\"340282366920938463464.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"

@@ -785,7 +785,7 @@
                 "\"123456790.123456789\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ],
               [
-                "\"8.507059173023462E37\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"85070591730234615828950163710522949636\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"9223372036854775807\"^^<http://www.w3.org/2001/XMLSchema#integer>"
               ],
               [
@@ -796,6 +796,24 @@
             "variables": [
               "p",
               "inc"
+            ],
+            "engine_rows": [
+              [
+                "\"0.000000000000000000000000000000000001\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"1.000000000000000001\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "\"15241578780673678.515622620750190521\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"123456790.123456789\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "\"8.507059173023462E37\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"9223372036854775807\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ],
+              [
+                null,
+                null
+              ]
             ]
           }
         }
@@ -902,15 +920,22 @@
             "order": "Bag",
             "rows": [
               [
-                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>",
-                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
-                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"18446744073709551614\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"9223372036854775807.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"18446744073709551614\"^^<http://www.w3.org/2001/XMLSchema#integer>"
               ]
             ],
             "variables": [
               "sum",
               "avg",
               "computed"
+            ],
+            "engine_rows": [
+              [
+                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -2895,12 +2920,30 @@
               ],
               [
                 "<urn:c>",
-                "\"8.507059173023462E37\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"85070591730234615847396907784232501249\"^^<http://www.w3.org/2001/XMLSchema#integer>"
               ]
             ],
             "variables": [
               "s",
               "square"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                null
+              ],
+              [
+                "<urn:a>",
+                "\"0.00000000000000000000000000000000000001\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "<urn:b>",
+                "\"0.25\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "<urn:c>",
+                "\"8.507059173023462E37\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -3125,13 +3168,19 @@
             "order": "Bag",
             "rows": [
               [
-                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
-                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4611686018427387904.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ]
             ],
             "variables": [
               "sum",
               "avg"
+            ],
+            "engine_rows": [
+              [
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -3954,8 +4003,8 @@
             "order": "Bag",
             "rows": [
               [
-                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
-                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4611686018427387904.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
               ]
             ],
@@ -3963,6 +4012,13 @@
               "s",
               "a",
               "n"
+            ],
+            "engine_rows": [
+              [
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ]
             ]
           }
         }
@@ -3990,14 +4046,21 @@
             "rows": [
               [
                 "<urn:p>",
-                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
-                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4611686018427387904.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ]
             ],
             "variables": [
               "g",
               "s",
               "a"
+            ],
+            "engine_rows": [
+              [
+                "<urn:p>",
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -4024,13 +4087,19 @@
             "order": "Bag",
             "rows": [
               [
-                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
-                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4611686018427387904.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ]
             ],
             "variables": [
               "s",
               "a"
+            ],
+            "engine_rows": [
+              [
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -4655,13 +4724,19 @@
             "order": "Bag",
             "rows": [
               [
-                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>",
-                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"18446744073709551614\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"9223372036854775807.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ]
             ],
             "variables": [
               "s",
               "a"
+            ],
+            "engine_rows": [
+              [
+                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -4721,13 +4796,19 @@
             "order": "Bag",
             "rows": [
               [
-                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>",
-                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"18446744073709551614\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"9223372036854775807.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ]
             ],
             "variables": [
               "s",
               "a"
+            ],
+            "engine_rows": [
+              [
+                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -4754,13 +4835,19 @@
             "order": "Bag",
             "rows": [
               [
-                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
-                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4611686018427387904.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ]
             ],
             "variables": [
               "s",
               "a"
+            ],
+            "engine_rows": [
+              [
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"4.611686018427388E18\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -5891,7 +5978,7 @@
             "rows": [
               [
                 "<urn:a>",
-                null
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
               ],
               [
                 "<urn:b>",
@@ -5901,6 +5988,16 @@
             "variables": [
               "s",
               "y"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                null
+              ],
+              [
+                "<urn:b>",
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ]
             ]
           }
         }

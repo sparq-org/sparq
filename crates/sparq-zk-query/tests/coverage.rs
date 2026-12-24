@@ -1714,6 +1714,38 @@ fn graph_trace(plan: &Plan, cells: &[CredentialCells], digest: u8) -> Trace {
     .unwrap()
 }
 
+/// The prover keeps an integer exact where the engine rounds it. Such a
+/// fixture records both answers.
+fn assert_engine_deviation(query: &str, rdf: &str, rows: &[Value], fixture: &Value) {
+    let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
+    let mut engine: Vec<Vec<_>> = sparq_engine::query(&graph, query)
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|t| t.as_ref().map(ToString::to_string))
+                .collect()
+        })
+        .collect();
+    let mut expected: Vec<Vec<_>> = rows
+        .iter()
+        .map(|row| {
+            let terms = row.as_array().unwrap().iter();
+            terms.map(|t| t.as_str().map(str::to_owned)).collect()
+        })
+        .collect();
+    engine.sort();
+    expected.sort();
+    assert_eq!(engine, expected, "{}", fixture["id"]);
+    assert_ne!(
+        fixture["expected"]["result"]["Select"]["rows"],
+        fixture["expected"]["result"]["Select"]["engine_rows"],
+        "{} needs no engine_rows",
+        fixture["id"]
+    );
+}
+
 fn host_fixture(
     fixture: &Value,
     plan: &sparq_zk_query::plan::Plan,
@@ -1801,7 +1833,9 @@ fn host_fixture(
             let mut released = trace.clone();
             released.result = answer.encode(&FixtureEncoder).unwrap();
             assert_expected(&released, fixture);
-            fixture_support::assert_engine_sequence(query, &rdf, &answer);
+            if fixture["expected"]["result"]["Select"]["engine_rows"].is_null() {
+                fixture_support::assert_engine_sequence(query, &rdf, &answer);
+            }
         }
     }
     if !sequence {
@@ -1816,6 +1850,8 @@ fn host_fixture(
         }
         let graph = sparq_core::Graph::load_dataset(&quads, "nquads").unwrap();
         fixture_support::assert_engine_on_graph(query, &graph, &trace.result, &FixtureEncoder);
+    } else if let Some(rows) = fixture["expected"]["result"]["Select"]["engine_rows"].as_array() {
+        assert_engine_deviation(query, &rdf, rows, fixture);
     } else {
         fixture_support::assert_engine(query, &rdf, &trace.result);
     }
