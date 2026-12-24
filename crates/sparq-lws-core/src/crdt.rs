@@ -17,7 +17,7 @@ use sparq_lws_ysync::{Access, Agent, Authorizer, Fault, Limits, LogFile, Relay, 
 
 use crate::auth::VerifiedToken;
 use crate::authz::wac::{Decision, WacAuthorizer};
-use crate::authz::{mode_for_operation, AccessMode};
+use crate::authz::AccessMode;
 use crate::error::ServerError;
 use crate::ldp::handler::{delete_handler, post_handler, LdpState};
 use crate::lws::{self, access::Action, LwsRequest, LwsState};
@@ -125,78 +125,62 @@ fn request(method: Method, path: String, body: Bytes) -> LwsRequest {
     }
 }
 
+/// Stands for any log file of `room` in an access check: it is governed by the ACL the room's
+/// members inherit. No request path carries a `?`, so no resource, and no ACL of its own, can have
+/// this name.
+fn any_member(room: &str) -> String {
+    format!("{room}?member")
+}
+
+/// Whether `agent` holds `mode` on `target`, which is `room` or a member of it. An attached policy
+/// gate is asked about the room, whose verdict covers every room capability.
+#[cfg_attr(not(feature = "odrl-authz"), allow(unused_variables))]
+async fn solid_allows<S: Store>(
+    state: &LdpState<S>,
+    room: &str,
+    target: &str,
+    mode: AccessMode,
+    agent: &Agent,
+) -> Result<bool, Fault> {
+    let allowed = matches!(
+        WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache)
+            .authorize(target, mode, Some(&agent.subject), agent.origin.as_deref())
+            .await
+            .map_err(|_| Fault::Store)?,
+        Decision::Allow(_)
+    );
+    #[cfg(feature = "odrl-authz")]
+    let allowed = crate::authz::odrl::compose(
+        state.odrl_gate.as_deref(),
+        room,
+        Some(&agent.subject),
+        mode,
+        allowed,
+    );
+    Ok(allowed)
+}
+
 #[async_trait]
 impl<S: Store + 'static> Authorizer for Backend<S> {
     async fn access(&self, room: &str, agent: &Agent) -> Result<Access, Fault> {
         match self {
             Self::Solid(state) => {
                 room_path(state.base_url(), room)?;
-                let auth =
-                    WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache);
-                let read = matches!(
-                    auth.authorize(
-                        room,
-                        AccessMode::Read,
-                        Some(&agent.subject),
-                        agent.origin.as_deref()
-                    )
-                    .await
-                    .map_err(|_| Fault::Store)?,
-                    Decision::Allow(_)
-                );
-                #[cfg(feature = "odrl-authz")]
-                let read = crate::authz::odrl::compose(
-                    state.odrl_gate.as_deref(),
-                    room,
-                    Some(&agent.subject),
-                    AccessMode::Read,
-                    read,
-                );
-                if !read {
+                if !solid_allows(state, room, room, AccessMode::Read, agent).await? {
                     return Ok(Access {
                         read: false,
                         write: false,
                         delete: false,
                     });
                 }
-                let write = matches!(
-                    auth.authorize(
-                        room,
-                        AccessMode::Append,
-                        Some(&agent.subject),
-                        agent.origin.as_deref()
-                    )
-                    .await
-                    .map_err(|_| Fault::Store)?,
-                    Decision::Allow(_)
-                );
-                #[cfg(feature = "odrl-authz")]
-                let write = crate::authz::odrl::compose(
-                    state.odrl_gate.as_deref(),
-                    room,
-                    Some(&agent.subject),
-                    AccessMode::Append,
-                    write,
-                );
-                let delete = matches!(
-                    auth.authorize(
-                        room,
-                        mode_for_operation("DELETE", room, false),
-                        Some(&agent.subject),
-                        agent.origin.as_deref(),
-                    )
-                    .await
-                    .map_err(|_| Fault::Store)?,
-                    Decision::Allow(_)
-                );
-                #[cfg(feature = "odrl-authz")]
-                let delete = crate::authz::odrl::compose(
-                    state.odrl_gate.as_deref(),
-                    room,
-                    Some(&agent.subject),
-                    AccessMode::Write,
-                    delete,
-                );
+                // Each bit repeats what the ordinary handler checks: `post_handler` asks for
+                // Append on the container; `delete_handler` asks for Write on the member and on
+                // its container. An ACL's `accessTo` and `default` rules can differ, so neither
+                // half of the delete check stands in for the other.
+                let write = solid_allows(state, room, room, AccessMode::Append, agent).await?;
+                let member = any_member(room);
+                let delete = solid_allows(state, room, room, AccessMode::Write, agent).await?
+                    && solid_allows(state, room, &member, AccessMode::Write, agent).await?;
                 Ok(Access {
                     read: state.store.exists(room).await.map_err(|_| Fault::Store)?,
                     write,

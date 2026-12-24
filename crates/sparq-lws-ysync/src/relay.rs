@@ -23,8 +23,10 @@ pub struct Agent {
 #[derive(Clone, Copy, Debug)]
 pub struct Access {
     pub read: bool,
+    /// Authority required by ordinary creation of a room member.
     pub write: bool,
-    /// Authority required by ordinary deletion of a room member.
+    /// Authority required by ordinary deletion of a room member. Judge it for a member, not for
+    /// the room alone: a rule can cover the room and not what is in it.
     pub delete: bool,
 }
 
