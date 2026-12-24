@@ -96,6 +96,14 @@ let yes = sparq_engine::ask(&g, "PREFIX ex: <http://ex/> ASK { ex:alice ex:knows
 `Graph::load_str` ignores graph names in TriG/N-Quads (folds into the default graph). To keep named
 graphs (so `GRAPH <g> {…}` / `GRAPH ?g {…}` work), use `Graph::load_dataset(text, "nquads"|"trig")`.
 
+`g.has_raw_memory_indexes()` checks whether the default graph uses raw in-memory
+indexes and an in-memory dictionary, including after reopening a store with
+all these sections loaded into memory. Check `g.store().has_overlay()` separately
+when scheduling point lookups against the base alone.
+For a uniqueness check, use the counts from `g.store().pred_stat(predicate_id)`
+only when `g.store().has_exact_pred_stats()` is true. Otherwise verify the keys
+in the scan. Exact counts alone do not rule out an unbound ID.
+
 ## Key APIs
 
 The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_, String>` (parse + eval errors are
@@ -1206,6 +1214,14 @@ SPARQL Update `USING` identity behavior.
   the cache holds at most B × P predicate ids and B entries. It is dropped after the pushdown.
   Non-predicate projections, pending updates and missing index orders use exact evaluation.
   See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.
+- **Bounded string ordering** keeps input order for ties in both directions.
+  On native parallel builds a single `?s <urn:p> ?value` pattern with
+  `ORDER BY ?value` or `ORDER BY DESC(?value)` and a small LIMIT plus OFFSET
+  can select directly from a large raw PSO range. A complete plain-string
+  scan can record [block bounds](../data-formats/SKILL.md#plain-string-object-scans)
+  for later scans. Inconclusive blocks still use full lexical comparisons.
+  Mixed objects use general selection. Working-set limits retain the original
+  intermediate row and byte checks.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
@@ -1286,9 +1302,19 @@ SPARQL Update `USING` identity behavior.
 - **DP join-order enumerator (DPccp)** is the `dp-planner` cargo feature (bead `sq-iywur`;
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
   The library leaves the feature off by default. When compiled, DP is active on
-  eligible binary groups with at least three patterns. It chooses a bushy tree
-  minimizing estimated intermediate cardinalities (`Cout`) within the planning
-  budget. Use these helpers to change the planner for the calling thread.
+  eligible binary groups with at least three patterns. It minimizes the sum
+  of estimated intermediate cardinalities (`Cout`) by default. For a star with a
+  deadline or cancellation flag, the planner can also price leaf scans
+  and index lookups. This requires a common key, a pattern whose only
+  variable is that key, and no pending updates. At most one arm may lack
+  evidence of uniqueness on the key. The planner treats distinct subject
+  counts as evidence only if the store has the PSO index. In parallel
+  builds, an interruptible star with a leaf large enough for a parallel
+  scan keeps `Cout` and the generic executor unless the smallest key-only
+  range has at least one other parallel-sized leaf to probe and probing
+  each such leaf costs less than scanning it.
+  The planner compares range estimates before executing any joins.
+  Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
   // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
@@ -1302,13 +1328,51 @@ SPARQL Update `USING` identity behavior.
   winning splits with ordered scans and index bind joins. Each split must
   share exactly one variable, and each pattern must have distinct variable
   slots. A selective subtree can drive a leaf lookup. Other scans can use
-  the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
-  merge join. Other connected inputs use a hash join.
+  the optional `semijoin-bitmap` prefilter. Under a deadline or cancellation
+  flag, the executor accounts for block decoding when choosing between
+  compressed lookups and an ordered scan. In parallel builds, a selective
+  non-star BGP with fixed predicates on raw indexes can also try a chain
+  of bind joins when the estimated savings justify avoiding a parallel scan.
+  A pair of leaves that `Cout` can merge directly contributes no scan savings.
+  The chain adds one leaf at each join. The estimated cost of probing with
+  the actual driver must stay below the cost of scanning that leaf or
+  the smallest parallel scan, whichever is larger. The original `Cout` tree
+  takes over if this limit is reached or the seed and intermediate results
+  exceed their shared row allowance. The executor counts matching pairs
+  before filtering. It can check a new key against the next leaf's ordered
+  range before copying a row, then join all matches to preserve duplicates.
+  It can reuse columns once neither the projection nor any pending leaf
+  needs them. A deadline or cancellation still stops the query.
+  When the largest range is a leaf at the projected root and all other
+  leaves are small, the executor can skip it for an empty sibling.
+  If the sibling produces fewer rows than every input and probes save a
+  parallel scan, the executor can probe that leaf within the same row
+  allowance. If the probe exceeds the allowance, the executor scans the
+  leaf and joins it with the completed sibling.
+  For a wide interruptible SELECT on native parallel builds, a subject
+  star can start from a small, exact key-only range on raw indexes.
+  Each other arm must have a fixed predicate and cost less to probe
+  than to scan. The executor requires a large scan beside a pair of
+  ordered payload scans in the original tree. It bounds the total seed,
+  intermediate and final rows by the scan savings and a fixed cap.
+  Exceeding either bound discards the trial and runs the original tree.
+  An interruptible join tries to merge compatible ordered ranges directly,
+  skipping gaps in the keys. On compressed indexes it does so only when
+  both leaves need scans.
+  Other connected inputs use a merge or hash join.
 
-  Any active query limit or capacity check, FILTER, expression projection,
-  VALUES, LIMIT or OFFSET keeps the ordinary execution path. Nested groups
-  and tracing also keep their existing plans. A declined optimization leaves
-  the original generic DP executor available. DP falls back to greedy GOO
+  A deadline or cancellation flag alone allows indexed joins. The executor
+  checks the budget before choosing a fallback and before projection.
+  Bind joins and merges of materialized rows can also poll during large
+  groups. A worker that observes cancellation during
+  parallel hash probing or JSON serialization reports it even if the flag is
+  later cleared. Row or byte limits, evaluation-capacity checks,
+  FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
+  execution path. With row or byte limits, merge and bind joins keep their
+  group boundary checks. At each check a row or byte failure takes priority
+  over a concurrent interruption. Nested groups and tracing also keep their
+  existing plans. A declined optimization leaves the original generic DP
+  executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
   in the DP table remain unimplemented.
@@ -1355,8 +1419,10 @@ SPARQL Update `USING` identity behavior.
   not exactly meet a rewrite's conditions is left **verbatim** (conservative). `From<Query>` and
   `from_query_with_versions` retain the supplied algebra. For a plain projection over
   `?s <urn:kind> <urn:T> . ?s ?p ?o FILTER(?p = <urn:property>)`, the executor can
-  test the predicate ID during the original grouped lookups. All variables remain available
-  for projection and the executor keeps the original join key and index. Prepared execution under
+  compare the cost of grouped subject lookups with scanning the filtered predicate
+  range. When a scan is cheaper, it walks both ranges in subject order without
+  materialising the anchor subjects. Each matching object contributes a row
+  even when only the subject is projected. Prepared execution under
   `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
   bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
   Prepared parameter binding retains both plans; `with_query` evaluates its replacement algebra
@@ -1394,17 +1460,19 @@ SPARQL Update `USING` identity behavior.
   EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
   temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
   join, and the join polls it. Literal seeding declines correlated evaluation and constants
-  without a safe key, including floats and dates. ASK can check for equal IDs among the bound endpoints
-  of two anchored paths. The equality must hold under SPARQL value comparison. A miss
-  uses the same component results for the value join, since distinct RDF terms can
-  denote equal values. LIMIT retains the value join.
+  without a safe key, including floats and dates. ASK can probe from one anchor through a
+  shared endpoint to the other anchor before evaluating both components. A candidate
+  must pass SPARQL value comparison. A miss resumes the component plan because distinct
+  RDF terms can denote equal values. LIMIT retains the value join.
   With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
   in filtered UNION arms. Two constant tests on one subject must supply a single key.
   Ordinary sideways information passing binds the IRI before the arm checks a mandatory
   inequality against it. Right-nested conjunctions use the ordinary plan.
   With `id-filter-fastpath`, each inequality must also involve the key or a subject
-  so object-only comparisons retain the ordinary plan. Each eligible arm keeps its
-  planned join tree and index ranges and evaluates the complete FILTER on surviving rows.
+  so object-only comparisons retain the ordinary plan. ASK can stop after a short arm
+  yields a complete match that passes its FILTER. The arms share one probe allowance.
+  Small ranges and inconclusive probes keep the planned join trees. SELECT evaluates
+  both arms for multiplicity.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK

@@ -512,6 +512,24 @@ pub(super) fn cmp_strid_val(graph: &Graph, a: Id, vclass: u8, vkind: u8, vkey: O
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn string_sample<T>(rows: &[T], mut plain: impl FnMut(&T) -> bool) -> bool {
+    let stride = rows.len().div_ceil(8).max(1);
+    rows.iter()
+        .step_by(stride)
+        .chain(rows.last())
+        .all(&mut plain)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_best<K: Ord>(heap: &mut std::collections::BinaryHeap<K>, k: usize, entry: K) {
+    if heap.len() < k {
+        heap.push(entry);
+    } else if heap.peek().is_some_and(|worst| entry < *worst) {
+        *heap.peek_mut().expect("full heap") = entry;
+    }
+}
+
 /// A plain string's lexical bytes are its complete sort key. Retain only
 /// the best k borrowed keys, breaking ties by original position even for
 /// DESC. Leave the rows untouched on the first non-string or computed ID.
@@ -533,9 +551,7 @@ fn string_top_k<'a, K: Ord>(
     // A later UNION arm can change the key type. Sample across the input
     // and always check the tail before allocating a heap. Still check every
     // key below, since an isolated non-string can fall between samples.
-    let stride = b.rows.len().div_ceil(8).max(1);
-    let mut sample = b.rows.iter().step_by(stride).chain(b.rows.last());
-    if sample.any(|row| string_value(row).is_none()) {
+    if !string_sample(&b.rows, |row| string_value(row).is_some()) {
         budget::check(0)?;
         return Ok(false);
     }
@@ -549,15 +565,159 @@ fn string_top_k<'a, K: Ord>(
         let Some(value) = string_value(row) else {
             return Ok(false);
         };
-        let entry = (key(value), i);
-        if heap.len() < k {
-            heap.push(entry);
-        } else if heap.peek().is_some_and(|worst| entry < *worst) {
-            *heap.peek_mut().expect("full heap") = entry;
-        }
+        keep_best(&mut heap, k, (key(value), i));
     }
     reorder_rows(b, heap.into_sorted_vec());
     Ok(true)
+}
+
+/// A single open predicate range is already in the ordinary scan's row
+/// order. Select on it directly, retaining the same position tiebreaker.
+/// Only a strictly losing block can be skipped: none of its entries would
+/// change the heap. All other comparisons (including long ties and every
+/// replacement) therefore follow the ordinary heap in exactly the same order.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+pub(super) fn try_string_scan(
+    graph: &Graph,
+    local: &LocalVocab,
+    inner: &GraphPattern,
+    order: &[OrderExpression],
+    k: usize,
+) -> Result<Option<Bindings>, String> {
+    use sparq_core::store::Perm;
+
+    let GraphPattern::Bgp { patterns } = inner else {
+        return Ok(None);
+    };
+    let [tp] = patterns.as_slice() else {
+        return Ok(None);
+    };
+    let (TermPattern::Variable(s), NamedNodePattern::NamedNode(_), TermPattern::Variable(o)) =
+        (&tp.subject, &tp.predicate, &tp.object)
+    else {
+        return Ok(None);
+    };
+    let desc = match order {
+        [OrderExpression::Asc(Expression::Variable(v))] if v == o => false,
+        [OrderExpression::Desc(Expression::Variable(v))] if v == o => true,
+        _ => return Ok(None),
+    };
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return Ok(None);
+    }
+    let store = graph.store();
+    if k == 0
+        || s == o
+        || local.substitute_exists_domains
+        || !local.correlation.is_empty()
+        || trace::enabled()
+        || view::default_is_empty()
+        || budget::working_set_limited()
+        || budget::evaluation_capacity_active()
+        || store.has_overlay()
+        || store.is_compressed()
+        || !store.has_perm(Perm::Pso)
+    {
+        return Ok(None);
+    }
+    budget::check(0)?;
+    let (pat, vars, _) = prepare_pattern(graph, tp)?;
+    let Some(p) = pat[1] else {
+        return Ok(Some(Bindings::unsorted(vec![s.clone(), o.clone()], vec![])));
+    };
+    let scan = store.scan(&pat);
+    let n = scan.rows.len();
+    let trial = n >= PAR_THRESHOLD && n > k && scan.perm == Perm::Pso;
+    if trial
+        && string_sample(&scan.rows, |row| {
+            graph.dict().plain_string_value(row[2]).is_some()
+        })
+    {
+        let rows = if desc {
+            string_rows(
+                graph,
+                p,
+                &scan.rows,
+                k,
+                std::cmp::Reverse,
+                |block, worst| block.compare(worst.0) == Ordering::Less,
+            )?
+        } else {
+            string_rows(
+                graph,
+                p,
+                &scan.rows,
+                k,
+                std::convert::identity,
+                |block, worst| block.compare(worst) == Ordering::Greater,
+            )?
+        };
+        if let Some(rows) = rows {
+            #[cfg(test)]
+            STRING_HEAP_USED.set(true);
+            return Ok(Some(Bindings::unsorted(vec![s.clone(), o.clone()], rows)));
+        }
+    }
+    // Reuse the prepared pattern. An unsampled non-string has already
+    // ended the ordinary string trial, so enter general selection directly.
+    budget::check(0)?;
+    let mut b = scan_to_bindings(
+        graph,
+        &pat,
+        &vars,
+        None,
+        None,
+        None,
+        #[cfg(feature = "semijoin-bitmap")]
+        None,
+    );
+    budget::check(0)?;
+    if trial {
+        order_general(
+            graph,
+            local,
+            &mut b,
+            &[(desc, CompiledExpr::Var(Some(1)))],
+            Some(k),
+        )?;
+    } else {
+        order_bindings(graph, local, &mut b, order, (k < n).then_some(k))?;
+    }
+    Ok(Some(b))
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn string_rows<'a, K: Ord + Copy>(
+    graph: &'a Graph,
+    predicate: Id,
+    rows: &[[Id; 3]],
+    k: usize,
+    key: impl Fn(&'a str) -> K,
+    loses: impl Fn(&sparq_core::store::StringBounds, K) -> bool,
+) -> Result<Option<Vec<Row>>, String> {
+    let mut heap = std::collections::BinaryHeap::<(K, usize)>::with_capacity(k);
+    let complete = graph.scan_string_objects(
+        predicate,
+        &mut heap,
+        |heap, bounds| {
+            budget::check(0)?;
+            Ok::<_, String>(
+                heap.len() == k && bounds.is_some_and(|b| loses(b, heap.peek().unwrap().0)),
+            )
+        },
+        |heap, i, v| {
+            #[cfg(test)]
+            STRING_SCAN_VISITS.set(STRING_SCAN_VISITS.get() + 1);
+            keep_best(heap, k, (key(v), i));
+        },
+    )?;
+    Ok(complete.then(|| {
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|(_, i)| Row::from_slice(&rows[i][1..]))
+            .collect()
+    }))
 }
 
 fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
@@ -601,8 +761,6 @@ pub(super) fn order_bindings(
         })
         .collect();
 
-    let n = b.rows.len();
-
     if row_budget == Some(0) {
         b.rows.clear();
         b.sorted_by = None;
@@ -613,7 +771,7 @@ pub(super) fn order_bindings(
     if let (Some(k), [(desc, CompiledExpr::Var(Some(col)))]) =
         (row_budget, compiled_order.as_slice())
     {
-        if k < n && !budget::evaluation_capacity_active() {
+        if k < b.rows.len() && !budget::evaluation_capacity_active() {
             let sorted = if *desc {
                 string_top_k(graph, b, *col, k, std::cmp::Reverse)?
             } else {
@@ -627,6 +785,17 @@ pub(super) fn order_bindings(
         }
     }
 
+    order_general(graph, local, b, &compiled_order, row_budget)
+}
+
+fn order_general(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    compiled_order: &[(bool, CompiledExpr)],
+    row_budget: Option<usize>,
+) -> Result<(), String> {
+    let n = b.rows.len();
     // The sort key cell for one compiled ORDER expression of one row. Numeric keys use the
     // numerics cache; temporal keys borrow prevalidated exact cache entries. IRI
     // terms precompute the IRI string once (SortCell::Iri) — eliminating per-comparison
@@ -685,7 +854,7 @@ pub(super) fn order_bindings(
     let key_of = |(i, row): (usize, &Row)| -> Result<_, String> {
         let _row = RowIndex::enter(i);
         let mut key = Vec::with_capacity(compiled_order.len());
-        for (desc, ce) in &compiled_order {
+        for (desc, ce) in compiled_order {
             key.push((*desc, cell_of(row, ce)?));
         }
         Ok((key, i))
@@ -763,6 +932,8 @@ pub(super) fn order_bindings(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
+    #[cfg(feature = "parallel")]
+    static STRING_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STRING_HEAP_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STRING_HEAP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -799,6 +970,245 @@ fn string_heap_checks_mixed_union_samples_and_unsampled_keys() {
         assert_eq!(STRING_HEAP_STARTED.take(), starts, "{q}");
         assert!(!STRING_HEAP_USED.take(), "{q}");
     }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn string_blocks_match_stable_slices_and_do_not_retry_a_late_miss() {
+    use sparq_core::store::Perm;
+
+    let mut dict = dict::Dict::new();
+    let p = dict.intern_iri("urn:p");
+    let mixed = dict.intern_iri("urn:mixed");
+    let non_string = dict.intern_iri("urn:value");
+    let mut triples = Vec::new();
+    // Partial final block. The best keys share truncated prefixes, including
+    // a split UTF-8 code point and NUL padding. Show ties via the subject.
+    let n = 50_037;
+    let mut seed = 99_u32;
+    for i in 0..n {
+        let s = dict.intern_iri(&format!("urn:s{i}"));
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let value = match i % 709 {
+            0 => "".to_string(),
+            1 => "\0".to_string(),
+            2 => format!("zzzzzzzzzzzzzzzé{}", seed % 3),
+            3 => format!("zzzzzzzzzzzzzzzè{}", seed % 3),
+            _ => format!("k{}", seed % 1000),
+        };
+        let v = dict.intern_lit(&value, xsd::STRING.as_str(), None);
+        triples.push([s, p, v]);
+        triples.push([s, mixed, if i == n - 2 { non_string } else { v }]);
+    }
+    let mut g = Graph::from_parts(dict, triples);
+    let pso = g.store().has_perm(Perm::Pso);
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let check = |g: &Graph, pred: &str, dir: &str, offset, len| {
+        let text = format!("SELECT ?s ?v WHERE {{ ?s <urn:{pred}> ?v }} ORDER BY {dir}(?v)");
+        let full = crate::query(g, &text).unwrap();
+        let q = format!("{text} OFFSET {offset} LIMIT {len}");
+        STRING_SCAN_VISITS.take();
+        STRING_HEAP_STARTED.take();
+        let got = crate::query_with_budget(g, &q, &live).unwrap();
+        assert_eq!(got.vars, full.vars);
+        assert_eq!(got.rows, full.rows[offset..offset + len], "{q}");
+        let visits = STRING_SCAN_VISITS.take();
+        if visits != 0 {
+            assert!(!STRING_HEAP_STARTED.take(), "repeated the string trial");
+        }
+        visits
+    };
+    assert_eq!(check(&g, "p", "DESC", 53, 17), if pso { n } else { 0 });
+    for (dir, offset, len) in [("ASC", 60, 70), ("DESC", 75, 25), ("ASC", 0, 1)] {
+        let visits = check(&g, "p", dir, offset, len);
+        assert_eq!(visits > 0 && visits < n, pso);
+    }
+    assert_eq!(check(&g, "mixed", "ASC", 0, 3), if pso { n - 2 } else { 0 });
+    let q = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+    let limited = crate::QueryBudget {
+        max_rows: Some(10),
+        ..Default::default()
+    };
+    assert!(crate::query_with_budget(&g, q, &limited)
+        .unwrap_err()
+        .contains("max-rows"));
+    assert_eq!(STRING_SCAN_VISITS.take(), 0);
+    g.insert_triple(
+        oxrdf::NamedNode::new("urn:extra").unwrap(),
+        oxrdf::NamedNode::new("urn:p").unwrap(),
+        Literal::new_simple_literal("zzz〜"),
+    )
+    .unwrap();
+    assert!(g.store().has_overlay());
+    assert_eq!(check(&g, "p", "DESC", 0, 1), 0);
+    g.compact().unwrap();
+    assert_eq!(check(&g, "p", "DESC", 0, 1), if pso { n + 1 } else { 0 });
+    assert_eq!(check(&g.into_compressed(), "p", "DESC", 0, 3), 0);
+}
+
+#[cfg(all(test, feature = "parallel", not(target_arch = "wasm32")))]
+mod string_block_mutations {
+    use super::*;
+    use sparq_core::store::Perm;
+
+    const BEST: usize = PAR_THRESHOLD;
+
+    fn graph(best: usize) -> Graph {
+        let mut dict = dict::Dict::new();
+        let p = dict.intern_iri("urn:p");
+        let triples = (0..=PAR_THRESHOLD)
+            .map(|i| {
+                let s = dict.intern_iri(&format!("urn:s{i}"));
+                let value = match i {
+                    0 => "b",
+                    _ if i == best => "a",
+                    _ => "z",
+                };
+                [s, p, dict.intern_lit(value, xsd::STRING.as_str(), None)]
+            })
+            .collect();
+        Graph::from_parts(dict, triples)
+    }
+
+    fn update(op: &str) -> String {
+        format!(r#"{op} DATA {{ <urn:s{BEST}> <urn:p> "a" }}"#)
+    }
+
+    fn first(g: &Graph, expected: usize) -> usize {
+        let q = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+        let live = crate::QueryBudget::cancelled_by(Default::default());
+        STRING_SCAN_VISITS.take();
+        let result = crate::query_with_budget(g, q, &live).unwrap();
+        let s = oxrdf::NamedNode::new(format!("urn:s{expected}")).unwrap();
+        assert_eq!(result.rows, [[Some(Term::NamedNode(s))]]);
+        STRING_SCAN_VISITS.take()
+    }
+
+    fn check_warm(g: &Graph, best: usize) {
+        let visits = first(g, best);
+        assert_eq!(
+            visits > 0 && visits < g.len(),
+            g.store().has_perm(Perm::Pso)
+        );
+    }
+
+    fn warm(g: &Graph, best: usize) {
+        let pso = g.store().has_perm(Perm::Pso);
+        assert_eq!(first(g, best), if pso { g.len() } else { 0 });
+        check_warm(g, best);
+    }
+
+    #[test]
+    fn deletion_reversal_and_named_replacement_keep_bounds_local() {
+        let mut g = graph(BEST);
+        warm(&g, BEST);
+        let snapshot = g.snapshot();
+        warm(&snapshot, BEST);
+        crate::update_in_place(&mut g, &update("DELETE")).unwrap();
+        assert_eq!(first(&g, 0), 0);
+        check_warm(&snapshot, BEST);
+        crate::update_in_place(&mut g, &update("INSERT")).unwrap();
+        assert!(!g.store().has_overlay());
+        check_warm(&g, BEST);
+
+        // Same predicate ID and range length, but the winning block moves.
+        let name = Term::NamedNode(oxrdf::NamedNode::new("urn:g").unwrap());
+        let mut dataset = Graph::new();
+        dataset.add_named(name.clone(), g).unwrap();
+        let old = dataset
+            .set_named(name.clone(), graph(BEST / 2))
+            .unwrap()
+            .unwrap();
+        warm(dataset.named_graph(&name).unwrap(), BEST / 2);
+        check_warm(&old, BEST);
+    }
+
+    #[cfg(feature = "txn")]
+    #[test]
+    fn transaction_commit_and_rollback_preserve_reader_bounds() {
+        let manager = crate::txn::TransactionManager::new(graph(BEST));
+        let reader = manager.begin_read();
+        warm(&reader, BEST);
+        for commit in [false, true] {
+            let mut tx = manager.begin_write();
+            warm(tx.graph(), BEST);
+            tx.update(&update("DELETE")).unwrap();
+            assert_eq!(first(tx.graph(), 0), 0);
+            if commit {
+                tx.commit().unwrap();
+                assert_eq!(first(&manager.begin_read(), 0), 0);
+            } else {
+                tx.rollback();
+                warm(&manager.begin_read(), BEST);
+            }
+            check_warm(&reader, BEST);
+        }
+    }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[test]
+fn string_slice_prepares_its_input_once() {
+    let mut dict = dict::Dict::new();
+    let [early, late, mixed, single] =
+        ["urn:early", "urn:late", "urn:mixed", "urn:single"].map(|p| dict.intern_iri(p));
+    let long = dict.intern_lit(&"z".repeat(300), xsd::STRING.as_str(), None);
+    let longer = dict.intern_lit(&"z".repeat(301), xsd::STRING.as_str(), None);
+    let number = dict.intern_lit("1", xsd::INTEGER.as_str(), None);
+    let losers = [4096, 4097].map(|n| dict.intern_lit(&"a".repeat(n), xsd::STRING.as_str(), None));
+    let mut triples = Vec::new();
+    for i in 0..60_000 {
+        let s = dict.intern_blank(&format!("s{i}"));
+        let label = dict.intern_lit(&format!("item{i:05}"), xsd::STRING.as_str(), None);
+        // Subject order makes each successive label a better DESC candidate.
+        // Each run starts with long, nearly identical losers. A separate
+        // heap per partition would needlessly compare them to one another.
+        let loser = losers[i % 2];
+        let early_value = match i {
+            1 => long,
+            _ if i % 2048 < 256 => loser,
+            _ => label,
+        };
+        triples.push([s, early, early_value]);
+        triples.push([s, single, if i % 2 == 0 { loser } else { label }]);
+        triples.push([s, late, if i == 55_000 { long } else { label }]);
+        let value = match i {
+            0..7_500 => [long, longer][i % 2],
+            59_999 => label,
+            _ => number,
+        };
+        triples.push([s, mixed, value]);
+    }
+    let graph = Graph::from_parts(dict, triples);
+    // An interruptible query skips the integer-only index probe.
+    let budget = crate::QueryBudget::cancelled_by(Default::default());
+    let preparations =
+        [("late", 4), ("early", 4), ("mixed", 1), ("single", 1)].map(|(pred, workers)| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let q = format!("SELECT ?v WHERE {{ ?s <urn:{pred}> ?v }} ORDER BY DESC(?v)");
+                let full = crate::query_with_budget(&graph, &q, &budget).unwrap();
+                PATTERN_PREPARATIONS.take();
+                STRING_SCAN_VISITS.take();
+                STRING_HEAP_USED.take();
+                let actual =
+                    crate::query_with_budget(&graph, &format!("{q} LIMIT 100"), &budget).unwrap();
+                assert_eq!(actual.rows, full.rows[..100], "{q}");
+                assert_eq!(STRING_HEAP_USED.take(), pred != "mixed", "{q}");
+                let direct =
+                    pred != "mixed" && graph.store().has_perm(sparq_core::store::Perm::Pso);
+                assert_eq!(
+                    STRING_SCAN_VISITS.take(),
+                    if direct { 60_000 } else { 0 },
+                    "{q}"
+                );
+                PATTERN_PREPARATIONS.take()
+            })
+        });
+    assert_eq!(preparations, [1, 1, 1, 1], "late, early, mixed, single");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -16,11 +16,53 @@ pub(crate) struct Prepared {
     pub(crate) unsatisfiable: bool,
 }
 
+/// Index lookup cost in scan rows for greedy plans and unlimited DP joins.
+pub(super) const BIND_PROBE_COST: usize = 8;
+
+/// Interruptible joins budget for both range boundaries per driver row.
+/// Unlimited joins keep the fixed crossover even when updates are pending
+/// or multiple keys can share an ordered range.
+#[cfg(feature = "dp-planner")]
+fn bind_probe_cost(graph: &Graph) -> usize {
+    if !budget::active() {
+        return BIND_PROBE_COST;
+    }
+    let store = graph.store();
+    let depth = (usize::BITS - store.len().leading_zeros()) as usize;
+    let floor = if store.is_compressed() {
+        sparq_core::compress::BLOCK / 2 // a seek also decodes a block
+    } else {
+        BIND_PROBE_COST
+    };
+    floor.max(2 * depth)
+}
+
 impl Prepared {
     /// The bind crossover for a pattern with one shared variable.
     #[inline]
     pub(super) fn prefer_bind(&self, rows: usize) -> bool {
-        rows.saturating_mul(8) < self.est
+        self.prefer_bind_at_cost(rows, BIND_PROBE_COST)
+    }
+
+    #[inline]
+    fn prefer_bind_at_cost(&self, rows: usize, probe_cost: usize) -> bool {
+        rows.saturating_mul(probe_cost) < self.est
+    }
+
+    #[cfg(all(feature = "dp-planner", feature = "parallel"))]
+    pub(super) fn saves_parallel_scan(&self, rows: usize, cost: usize) -> bool {
+        self.est > PAR_THRESHOLD.saturating_add(rows.saturating_mul(cost))
+    }
+
+    /// The shared key of a connected, single-key DP split.
+    #[cfg(feature = "dp-planner")]
+    fn driver_key(&self, driver: &Bindings) -> (usize, usize) {
+        driver
+            .vars
+            .iter()
+            .enumerate()
+            .find_map(|(col, v)| self.var_pos(v).map(|pos| (col, pos)))
+            .expect("connected split")
     }
 
     /// Canonical position (0=s, 1=p, 2=o) of `v` in this pattern, if present.
@@ -371,8 +413,59 @@ pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est
 
 // ---- (sq-iywur) DP join-order planner bridge -----------------------
 //
-// DPccp chooses the same tree for both executors. Only an unrestricted
-// top-level projection over a plain BGP can opt into indexed execution.
+// Only a top-level projection over a plain BGP can opt into indexed execution.
+
+/// A single row with one free slot fixes its key in every solution.
+/// Test just the next smallest range before planning. Leave large
+/// scans to the parallel planner and never decode or sort a range here.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn singleton_misses(graph: &Graph, prepared: &[Prepared]) -> bool {
+    use sparq_core::store::Perm;
+
+    let Some(i) = prepared.iter().position(|p| p.est == 1) else {
+        return false;
+    };
+    let seed = &prepared[i];
+    let key = match &seed.pos_vars {
+        [Some(key), None, None] | [None, Some(key), None] | [None, None, Some(key)] => key,
+        _ => return false,
+    };
+    let Some((_, other)) = prepared
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != i)
+        .min_by_key(|(_, p)| p.est)
+    else {
+        return false;
+    };
+    if other.est >= PAR_THRESHOLD
+        || !matches!(other.id_pat, [None, Some(_), None])
+        || !graph.has_raw_memory_indexes()
+        || !graph.store().has_exact_pred_stats()
+    {
+        return false;
+    }
+    let order = match other.var_pos(key) {
+        Some(0) => Perm::Pso,
+        Some(2) => Perm::Pos,
+        _ => return false,
+    };
+    let seed = graph.store().scan(&seed.id_pat);
+    let [[_, _, id]] = seed.rows.as_ref() else {
+        return false;
+    };
+    let Some(scan) = graph.store().scan_perm(&other.id_pat, order) else {
+        return false;
+    };
+    // An unbound key needs compatibility matching. It sorts first.
+    *id != NO_ID
+        && scan.rows.first().is_none_or(|row| row[1] != NO_ID)
+        && scan.rows.binary_search_by_key(id, |row| row[1]).is_err()
+}
 
 /// Plans and evaluates a BGP with the DP enumerator, or returns `None` to fall back
 /// to greedy GOO (see `crate::dp::plan` for the fall-back conditions). The prepared
@@ -386,32 +479,118 @@ pub(super) fn eval_bgp_dp(
     cfg: crate::dp::DpConfig,
     output: BgpOutput,
 ) -> Option<Result<Bindings, String>> {
-    let plain_select = matches!(output, BgpOutput::PlainSelect);
-    let (tree, single_key) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
-    if single_key {
-        Some(eval_plain_tree(graph, prepared, &tree))
+    let plain_select = match output {
+        BgpOutput::PlainSelect(vars) => {
+            // Only this root has all required ranges and restores the header
+            // itself. Reuse their counts without building input columns.
+            if budget::active() {
+                #[cfg(test)]
+                bind_join_run_grouping::RANGE_CHECKED.set(true);
+                let empty = prepared.iter().any(|p| p.est == 0);
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                let empty = empty || singleton_misses(graph, prepared);
+                if empty {
+                    return Some(Ok(Bindings::unsorted(Vec::new(), Vec::new())));
+                }
+            }
+            Some(vars)
+        }
+        BgpOutput::General(_) => None,
+    };
+    let (tree, single_key, access) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
+    let result = if let DpAccess::Indexed(cost) = access {
+        let result = eval_plain_tree(graph, prepared, &tree, cost);
+        #[cfg(test)]
+        if let Ok(b) = &result {
+            bind_join_run_grouping::observe_dp_work(b.rows.len());
+        }
+        result
     } else {
         let projection = match output {
             BgpOutput::General(vars) => vars,
-            BgpOutput::PlainSelect => None,
+            // Restore the generic root projection for interruptible SELECT.
+            BgpOutput::PlainSelect(vars)
+                if budget::active()
+                    && (single_key || !cfg!(feature = "yannakakis"))
+                    && vars.len() <= Row::new().inline_size() =>
+            {
+                Some(vars)
+            }
+            BgpOutput::PlainSelect(_) => None,
         };
-        Some(Ok(eval_join_tree(
-            graph,
-            prepared,
-            &tree,
-            pat_filters,
-            projection,
-        )))
+        let generic = || {
+            Ok(eval_join_tree(
+                graph,
+                prepared,
+                &tree,
+                pat_filters,
+                projection,
+            ))
+        };
+        #[cfg(feature = "parallel")]
+        if single_key && budget::active() && !graph.store().is_compressed() {
+            let trial = match (&access, plain_select) {
+                (DpAccess::Sparse(candidate), Some(vars)) => {
+                    let mut projection = SparseProjection {
+                        selected: vars,
+                        pending: Vec::with_capacity(prepared.len()),
+                    };
+                    let mut remaining = PAR_THRESHOLD;
+                    try_sparse_chain(graph, prepared, candidate, &mut projection, &mut remaining)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                (DpAccess::Generic, Some(_)) if projection.is_none() => {
+                    try_seeded_star(graph, prepared, &tree)
+                }
+                _ => try_root_leaf(graph, prepared, &tree, projection),
+            };
+            #[cfg(test)]
+            bind_join_run_grouping::SPARSE_USED
+                .set(matches!(access, DpAccess::Sparse(_)) && matches!(trial, Ok(Some(_))));
+            match trial {
+                Ok(Some(rows)) => Ok(rows),
+                Err(e) => Err(e),
+                Ok(None) => budget::check(0).and_then(|_| generic()),
+            }
+        } else {
+            generic()
+        }
+        #[cfg(not(feature = "parallel"))]
+        generic()
+    };
+    #[cfg(test)]
+    {
+        #[cfg(feature = "parallel")]
+        let tree = match access {
+            DpAccess::Sparse(candidate) if bind_join_run_grouping::SPARSE_USED.get() => candidate,
+            _ => tree,
+        };
+        bind_join_run_grouping::DP_PLAN.set(Some(tree));
+        if let Ok(b) = &result {
+            bind_join_run_grouping::DP_SPILLS.set(b.rows.iter().filter(|r| r.spilled()).count());
+        }
     }
+    Some(result)
 }
 
+#[cfg(feature = "dp-planner")]
+pub(super) enum DpAccess {
+    Generic,
+    Indexed(usize),
+    /// Try a chain of probes, keeping the original tree for fallback.
+    #[cfg(feature = "parallel")]
+    Sparse(crate::dp::JoinTree),
+}
+
+/// Filtered UNION arms pass no plain projection and retain the ordinary DP tree.
+/// A single-key plan can still decline probes to preserve projection pruning.
 #[cfg(feature = "dp-planner")]
 pub(super) fn plan_bgp_dp(
     graph: &Graph,
     prepared: &[Prepared],
     cfg: crate::dp::DpConfig,
-    plain_select: bool,
-) -> Option<(crate::dp::JoinTree, bool)> {
+    plain_select: Option<&[Variable]>,
+) -> Option<(crate::dp::JoinTree, bool, DpAccess)> {
     let n = prepared.len();
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
         return None;
@@ -444,7 +623,7 @@ pub(super) fn plan_bgp_dp(
     // A variable present in k leaves crosses exactly k - 1 splits of
     // any binary tree. A connected DP tree has n - 1 splits, each sharing
     // at least one variable. Equality rules out every multi-key split.
-    let single_key = plain_select
+    let single_key = plain_select.is_some()
         && var_pats
             .iter()
             .map(|m| m.count_ones() as usize - 1)
@@ -452,9 +631,508 @@ pub(super) fn plan_bgp_dp(
             == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
-    let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    Some((tree, single_key))
+    let mut probe_cost = single_key.then(|| bind_probe_cost(graph));
+    let mut pricing = None;
+    let star = var_pats.iter().any(|m| m.count_ones() as usize == n);
+    let interruptible = single_key && budget::active();
+    #[cfg(feature = "parallel")]
+    let parallel_scan = interruptible && prepared.iter().any(|p| p.est >= PAR_THRESHOLD);
+    if let (true, Some(vars)) = (interruptible, plain_select) {
+        // A subtree is unique on its boundary key if every leaf is unique
+        // on all its join keys. With at most one exception, each split has
+        // a functional side, even when successive joins use different keys.
+        let may_multiply = prepared
+            .iter()
+            .filter(|p| {
+                p.pos_vars
+                    .iter()
+                    .flatten()
+                    .any(|v| var_pats[var_idx[v]].count_ones() > 1 && !unique_on(graph, p, v))
+            })
+            .nth(1)
+            .is_some();
+        if may_multiply && var_idx.keys().any(|v| !vars.contains(v)) {
+            // Keep the generic planner's projection before a product.
+            probe_cost = None;
+        } else if star {
+            let seed = prepared
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.pos_vars.iter().flatten().count() == 1)
+                .min_by_key(|(_, p)| p.est);
+            // Keep Cout and parallel scans unless the smallest key-only range
+            // can probe every other large leaf. The cheapest scan decides,
+            // and a lone large seed has no parallel scan to save.
+            #[cfg(feature = "parallel")]
+            if parallel_scan
+                && !seed.zip(probe_cost).is_some_and(|((i, seed), cost)| {
+                    prepared
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, p)| *j != i && p.est >= PAR_THRESHOLD)
+                        .min_by_key(|(_, p)| p.est)
+                        .is_some_and(|(_, p)| p.prefer_bind_at_cost(seed.est, cost))
+                })
+            {
+                probe_cost = None;
+            }
+            if !may_multiply {
+                pricing = seed.and(probe_cost);
+            }
+        }
+    }
+    let mut qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
+    // Inspect Cout before repricing can discard independent intersections.
+    // Indexed scans run on the caller, so retain a parallel fallback.
+    #[cfg(feature = "parallel")]
+    let parallel_chain = !star && parallel_scan;
+    #[cfg(not(feature = "parallel"))]
+    let parallel_chain = false;
+    #[cfg(feature = "parallel")]
+    let (mut tree, splits) = if parallel_chain {
+        let splits = crate::dp::ProbeSplits::new(&qg, cfg.max_subgraphs)?;
+        (splits.plan(&qg)?, Some(splits))
+    } else {
+        (crate::dp::plan(&qg, cfg.max_subgraphs)?, None)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let mut tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    if (pricing.is_some() || parallel_chain)
+        && probe_cost
+            .is_some_and(|cost| preserve_cout(graph, prepared, &tree, parallel_chain, cost))
+    {
+        probe_cost = None;
+    } else if let Some(cost) = pricing {
+        qg.price_probes(cost);
+        tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    }
+    // Require a potential saving of at least one parallel-sized range
+    // after pricing the smallest input's probes. Retain the original
+    // splits for fallback if an actual key produces too many matches.
+    #[cfg(feature = "parallel")]
+    if let Some(splits) = splits.filter(|_| probe_cost.is_none() && !graph.store().is_compressed())
+    {
+        let seed = prepared[goo_seed(prepared)].est;
+        let cost = bind_probe_cost(graph);
+        if prepared.iter().all(|p| p.id_pat[1].is_some())
+            && saves_scan(graph, prepared, &tree, seed, cost)
+        {
+            qg.price_probes(cost);
+            if let Some(priced) = splits.chain(&qg) {
+                return Some((tree, single_key, DpAccess::Sparse(priced)));
+            }
+        }
+    }
+    Some((
+        tree,
+        single_key,
+        probe_cost.map_or(DpAccess::Generic, DpAccess::Indexed),
+    ))
+}
+
+/// An ordered leaf pair skips gaps directly. Neither range in that
+/// pair represents a full scan that sparse execution could save.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn saves_scan(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    seed: usize,
+    cost: usize,
+) -> bool {
+    use crate::dp::JoinTree::{Join, Leaf};
+    match tree {
+        Leaf(i) => prepared[*i].saves_parallel_scan(seed, cost),
+        Join(l, r) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Leaf(i), Leaf(j)) = (l.as_ref(), r.as_ref()) {
+                if ordered_scan_pair(graph, &prepared[*i], &prepared[*j]) {
+                    return false;
+                }
+            }
+            saves_scan(graph, prepared, l, seed, cost) || saves_scan(graph, prepared, r, seed, cost)
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+fn preserve_cout(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    parallel_chain: bool,
+    cost: usize,
+) -> bool {
+    use crate::dp::JoinTree::{Join, Leaf};
+    let Join(l, r) = tree else { return false };
+    let keep = |child| preserve_cout(graph, prepared, child, parallel_chain, cost);
+    match (l.as_ref(), r.as_ref()) {
+        (Leaf(i), Leaf(j)) => {
+            let (left, right) = (&prepared[*i], &prepared[*j]);
+            #[cfg(not(target_arch = "wasm32"))]
+            if ordered_scan_pair(graph, left, right) {
+                return true;
+            }
+            let (seed, rhs) = leaf_pair(left, right);
+            parallel_chain && !rhs.prefer_bind_at_cost(seed.est, cost)
+        }
+        // The first pair can fan out before the join key changes. Its
+        // smaller input does not bound the cost of probing a later leaf.
+        #[cfg(feature = "parallel")]
+        (Leaf(i), child) | (child, Leaf(i)) => {
+            (parallel_chain && prepared[*i].est >= PAR_THRESHOLD) || keep(child)
+        }
+        (left, right) => keep(left) || keep(right),
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+fn leaf_pair<'a>(a: &'a Prepared, b: &'a Prepared) -> (&'a Prepared, &'a Prepared) {
+    if a.est <= b.est { (a, b) } else { (b, a) }
+}
+
+/// A wide, single-key SELECT can start from an exact key-only range.
+/// Only bypass the generic tree when it must materialize a large leaf.
+/// Charge the seed and every product, including the final wide rows,
+/// against one small allowance. A decline discards the entire trial.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+fn try_seeded_star(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+) -> Result<Option<Bindings>, String> {
+    use crate::dp::JoinTree::{self, Join, Leaf};
+
+    // A pair of payload scans merges in subject order. Its sorted output
+    // rules out a sparse hash probe of the sibling (project_sparse_matches).
+    fn scan_size(tree: &JoinTree, prepared: &[Prepared], seed: usize) -> usize {
+        let Join(l, r) = tree else { return 0 };
+        let payload = |t: &JoinTree| matches!(t, Leaf(j) if *j != seed);
+        match (l.as_ref(), r.as_ref()) {
+            (Leaf(i), Join(a, b)) | (Join(a, b), Leaf(i)) if payload(a) && payload(b) => {
+                prepared[*i].est
+            }
+            _ => scan_size(l, prepared, seed).max(scan_size(r, prepared, seed)),
+        }
+    }
+
+    let i = goo_seed(prepared);
+    let seed = &prepared[i];
+    if !matches!(
+        seed.id_pat,
+        [Some(_), Some(_), None] | [None, Some(_), Some(_)]
+    ) || seed.est > CAPPED_SEED_BLOCK
+        || !graph.store().has_perm(sparq_core::store::Perm::Pso)
+    {
+        return Ok(None);
+    }
+    let key = seed.pos_vars.iter().flatten().next();
+    let cost = bind_probe_cost(graph);
+    // Price every intermediate row as a probe, leaving at least one
+    // parallel-sized range of savings even if the trial fills its quota.
+    let limit =
+        (scan_size(tree, prepared, i).saturating_sub(PAR_THRESHOLD) / cost).min(CAPPED_SEED_BLOCK);
+    if seed.est >= limit {
+        return Ok(None);
+    }
+    let mut arms = Vec::with_capacity(prepared.len() - 1);
+    for (j, p) in prepared.iter().enumerate() {
+        if j == i {
+            continue;
+        }
+        if !matches!(p.id_pat, [None, Some(_), None])
+            || p.pos_vars[0].as_ref() != key
+            || !p.prefer_bind_at_cost(seed.est, cost)
+        {
+            return Ok(None);
+        }
+        arms.push(p);
+    }
+
+    budget::check(0)?;
+    arms.sort_unstable_by_key(|p| p.est);
+    let mut driver = eval_join_tree(graph, prepared, &Leaf(i), &[], None);
+    let mut remaining = limit - seed.est;
+    for p in arms {
+        budget::check(0)?;
+        if driver.rows.is_empty() {
+            break;
+        }
+        let Some(rows) = probe_leaf(graph, p, driver, None, &mut remaining)? else {
+            return Ok(None);
+        };
+        driver = rows;
+    }
+    Ok(Some(driver))
+}
+
+/// Keep the selected splits. If the final leaf is the largest range and
+/// the other leaves are small, the actual sibling may rule it out or
+/// justify a few bound probes. Otherwise keep the original input layout.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn try_root_leaf(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    projection: Option<&[Variable]>,
+) -> Result<Option<Bindings>, String> {
+    use crate::dp::JoinTree::{Join, Leaf};
+    let (Join(l, r), Some(vars)) = (tree, projection) else {
+        return Ok(None);
+    };
+    let (i, child, leaf) = match (l.as_ref(), r.as_ref()) {
+        (Leaf(i), child) => (*i, child, l),
+        (child, Leaf(i)) => (*i, child, r),
+        #[cfg(not(target_arch = "wasm32"))]
+        _ => return Ok(try_keyed_star(graph, prepared, tree)),
+        #[cfg(target_arch = "wasm32")]
+        _ => return Ok(None),
+    };
+    let p = &prepared[i];
+    if prepared.iter().enumerate().any(|(j, other)| {
+        other.id_pat[1].is_none() || (j != i && (other.est >= PAR_THRESHOLD || other.est > p.est))
+    }) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    bind_join_run_grouping::observe_dp_join(false);
+    #[cfg(not(target_arch = "wasm32"))]
+    let keyed = try_keyed_star(graph, prepared, child);
+    #[cfg(target_arch = "wasm32")]
+    let keyed = None;
+    let driver = keyed.unwrap_or_else(|| eval_join_tree(graph, prepared, child, &[], None));
+    budget::check(0)?;
+    let n = driver.rows.len();
+    if n == 0 {
+        return Ok(Some(driver));
+    }
+    // A single key needs just one range lookup even when it ties the
+    // smallest input. The bounded probe checks fanout before copying rows.
+    // Otherwise require the intersection to improve on the smallest input.
+    let lone_key = n == 1 && driver.vars.len() == 1;
+    if (lone_key || n < prepared[goo_seed(prepared)].est)
+        && p.saves_parallel_scan(n, bind_probe_cost(graph))
+    {
+        // Probing can sort its input. Keep the completed sibling in its
+        // original order for the projected join if a key fans out.
+        let trial = Bindings::new(
+            driver.vars.clone(),
+            driver.rows.clone(),
+            driver.sorted_by.clone(),
+        );
+        if let Some(rows) = probe_leaf(graph, p, trial, None, &mut (PAR_THRESHOLD - n))? {
+            return Ok(Some(rows));
+        }
+        budget::check(0)?;
+    }
+    let other = eval_join_tree(graph, prepared, leaf, &[], None);
+    let out = if matches!(l.as_ref(), Leaf(_)) {
+        join_projected(other, driver, vars)
+    } else {
+        join_projected(driver, other, vars)
+    };
+    #[cfg(test)]
+    bind_join_run_grouping::observe_dp_work(out.rows.len());
+    Ok(Some(out))
+}
+
+/// Pending leaves are stacked from the root down. Their variables and
+/// the SELECT list must survive each probe, even if the next key changes.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+struct SparseProjection<'a> {
+    selected: &'a [Variable],
+    pending: Vec<&'a Prepared>,
+}
+
+/// Follow a linear tree from its smallest initial range. Each split has
+/// exactly one shared variable and all slots in a leaf are distinct.
+/// Discard the trial if its intermediates together grow to scan size.
+/// No partial result may escape a decline.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn try_sparse_chain<'a>(
+    graph: &Graph,
+    prepared: &'a [Prepared],
+    tree: &crate::dp::JoinTree,
+    projection: &mut SparseProjection<'a>,
+    remaining: &mut usize,
+) -> Result<Option<Bindings>, String> {
+    use crate::dp::JoinTree::{Join, Leaf};
+    let Join(l, r) = tree else { unreachable!() };
+    budget::check(0)?;
+    // A small leaf can still be worth probing to avoid a parallel scan
+    // elsewhere in the chain. Bound that work by the smallest such scan.
+    let driver_limit = |p: &Prepared| (p.est.max(PAR_THRESHOLD) - 1) / bind_probe_cost(graph);
+    let (driver, p) = match (l.as_ref(), r.as_ref()) {
+        (Leaf(i), Leaf(j)) => {
+            let (seed, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
+            if seed.est > *remaining {
+                return Ok(None);
+            }
+            let rows = scan_to_bindings(
+                graph,
+                &seed.id_pat,
+                &seed.pos_vars,
+                None,
+                None,
+                Some(usize::MAX),
+                #[cfg(feature = "semijoin-bitmap")]
+                None,
+            );
+            if rows.rows.len() > (*remaining).min(driver_limit(rhs)) {
+                return Ok(None);
+            }
+            *remaining -= rows.rows.len();
+            (rows, rhs)
+        }
+        (Leaf(i), child) | (child, Leaf(i)) => {
+            let p = &prepared[*i];
+            projection.pending.push(p);
+            let Some(rows) = try_sparse_chain(graph, prepared, child, projection, remaining)?
+            else {
+                return Ok(None);
+            };
+            projection.pending.pop();
+            (rows, p)
+        }
+        _ => return Ok(None),
+    };
+    budget::check(0)?;
+    if driver.rows.is_empty() {
+        return Ok(Some(driver));
+    }
+    // The next leaf caps this step only. Charge the shared allowance
+    // for every pair examined, including keys rejected by lookahead.
+    let limit = projection
+        .pending
+        .last()
+        .map_or(*remaining, |next| (*remaining).min(driver_limit(next)));
+    let mut available = limit;
+    let out = probe_leaf(graph, p, driver, Some(projection), &mut available)?;
+    *remaining -= limit - available;
+    Ok(out)
+}
+
+/// A new endpoint must also occur in the next leaf if it is the next
+/// join key. Check a selective range before copying and sorting the
+/// product. The next join still emits all matching payloads and duplicates.
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn next_keys<'a>(
+    graph: &'a Graph,
+    p: &Prepared,
+    bound: usize,
+    next: &Prepared,
+) -> Option<impl FnMut(&[Id; 3]) -> bool + 'a> {
+    // Sparse chains have fixed predicates. Only consider large ranges
+    // where the next leaf can cover at most half the estimated distinct keys.
+    let pos = 2 - bound;
+    let key = next.var_pos(p.pos_vars[pos].as_ref()?)?;
+    if p.est < PAR_THRESHOLD
+        || next.est > PAR_THRESHOLD
+        || 2.0 * next.est as f64 > pattern_var_ndv(graph, &p.id_pat, pos, p.est)
+    {
+        return None;
+    }
+    let scan = graph.store().scan_sorted(&next.id_pat, key);
+    let col = next.id_pat.iter().flatten().count();
+    // A compact store can return a different order.
+    if scan.perm.order()[col] != key {
+        return None;
+    }
+    let std::borrow::Cow::Borrowed(rows) = scan.rows else {
+        return None;
+    };
+    // Wait until binary searches have done roughly a scan's worth of
+    // comparisons. Count actual probes, since repeated drivers share a run.
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut until_build = match rows.len() {
+        0 | 1 => 0,
+        n => 1 + n.div_ceil(n.ilog2() as usize),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut bitmap = None;
+    // Keep the adaptive lookup out of the bind loop when no filter applies.
+    Some(
+        #[inline(never)]
+        move |row: &[Id; 3]| {
+            let id = row[pos];
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if until_build > 0 {
+                    until_build -= 1;
+                    if until_build == 0 {
+                        // Spend at most one binding row per input triple.
+                        bitmap = crate::semijoin::KeyFilter::bounded_bitmap(
+                            rows[0][col],
+                            rows[rows.len() - 1][col],
+                            rows.iter().map(|r| r[col]),
+                            (rows.len() * size_of::<Row>() * 8) as u64,
+                        );
+                    }
+                }
+                if let Some(keys) = &bitmap {
+                    #[cfg(test)]
+                    bind_join_run_grouping::SPARSE_BITMAP.set(true);
+                    return keys.contains(id);
+                }
+            }
+            rows.binary_search_by_key(&id, |r| r[col]).is_ok()
+        },
+    )
+}
+
+#[cfg(all(feature = "dp-planner", feature = "parallel"))]
+fn probe_leaf(
+    graph: &Graph,
+    p: &Prepared,
+    driver: Bindings,
+    projection: Option<&SparseProjection<'_>>,
+    remaining: &mut usize,
+) -> Result<Option<Bindings>, String> {
+    let key = p.driver_key(&driver);
+    let mut filter = projection
+        .and_then(|project| project.pending.last())
+        .and_then(|next| next_keys(graph, p, key.1, next));
+    let needed = |v: &Variable| {
+        projection.is_none_or(|project| {
+            project.selected.contains(v)
+                || project.pending.iter().any(|leaf| leaf.var_pos(v).is_some())
+        })
+    };
+    bind_join_bounded::<true>(
+        (graph, graph.store()),
+        driver,
+        &p.id_pat,
+        &p.pos_vars,
+        key,
+        None,
+        (
+            remaining,
+            |row| filter.as_mut().is_none_or(|keep| keep(row)),
+            needed,
+        ),
+    )
+}
+
+/// A key-only pattern is unique by triple identity. For open predicate
+/// ranges use base statistics only when the index counts that column.
+#[cfg(feature = "dp-planner")]
+fn unique_on(graph: &Graph, p: &Prepared, key: &Variable) -> bool {
+    use sparq_core::store::Perm;
+    if p.pos_vars.iter().flatten().count() == 1 {
+        return true;
+    }
+    let Some(stats) = p.id_pat[1].and_then(|id| graph.store().pred_stat(id)) else {
+        return false;
+    };
+    match p.var_pos(key) {
+        Some(0) if graph.store().has_perm(Perm::Pso) => stats.ndv_subj == stats.count,
+        Some(2) => stats.ndv_obj == stats.count,
+        _ => false,
+    }
 }
 
 // ---- (sq-7d3dj.30.14) membership-cluster pre-materialisation ---------
@@ -509,6 +1187,7 @@ fn eval_plain_tree(
     graph: &Graph,
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
+    probe_cost: usize,
 ) -> Result<Bindings, String> {
     use crate::dp::JoinTree::{Join, Leaf};
     let Join(l, r) = tree else {
@@ -516,11 +1195,33 @@ fn eval_plain_tree(
     };
     #[cfg(test)]
     bind_join_run_grouping::observe_dp_join(true);
-    let eval = |child| eval_plain_tree(graph, prepared, child);
+    budget::check(0)?;
+    let eval = |child| {
+        let rows = eval_plain_tree(graph, prepared, child, probe_cost)?;
+        #[cfg(test)]
+        bind_join_run_grouping::observe_dp_work(rows.rows.len());
+        Ok::<_, String>(rows)
+    };
+    // The bounded scanner polls on the caller. Use its full range for
+    // interruptible plans so a busy worker pool cannot stall a scan.
+    let scan_limit = budget::active().then_some(usize::MAX);
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
-            let (a, b) = (&prepared[*i], &prepared[*j]);
-            let (p, rhs) = if a.est <= b.est { (a, b) } else { (b, a) };
+            let (p, rhs) = leaf_pair(&prepared[*i], &prepared[*j]);
+            // A raw ordered merge can skip gaps without reading either
+            // range in full. Compressed scans decode the ranges up front,
+            // so keep selective probes there.
+            #[cfg(not(target_arch = "wasm32"))]
+            if budget::active() {
+                let merge = !rhs.prefer_bind_at_cost(p.est, probe_cost);
+                if merge || !graph.store().is_compressed() {
+                    if let Some(out) =
+                        try_project_scans(graph, prepared, tree, &[], Some(merge), None)
+                    {
+                        return Ok(out);
+                    }
+                }
+            }
             let sort = p
                 .pos_vars
                 .iter()
@@ -531,22 +1232,19 @@ fn eval_plain_tree(
                 &p.pos_vars,
                 sort,
                 None,
-                None,
+                scan_limit,
                 #[cfg(feature = "semijoin-bitmap")]
                 None,
             );
             (seed, rhs)
         }
         (Leaf(i), child) | (child, Leaf(i)) => (eval(child)?, &prepared[*i]),
-        (left, right) => return Ok(join_dp_inputs(eval(left)?, eval(right)?)),
+        (left, right) => return join_dp_inputs(eval(left)?, eval(right)?),
     };
-    let (col, pos) = driver
-        .vars
-        .iter()
-        .enumerate()
-        .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
-        .expect("connected split");
-    if p.prefer_bind(driver.rows.len()) {
+    // A scan or a completed subtree can outlive the deadline.
+    budget::check(driver.rows.len())?;
+    let (col, pos) = p.driver_key(&driver);
+    if p.prefer_bind_at_cost(driver.rows.len(), probe_cost) {
         return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
     }
     let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);
@@ -567,26 +1265,25 @@ fn eval_plain_tree(
         &p.pos_vars,
         ordered.then_some(pos),
         None,
-        None,
+        scan_limit,
         #[cfg(feature = "semijoin-bitmap")]
         keys.as_ref().map(|k| (pos, k)),
     );
-    Ok(join_dp_inputs(driver, other))
+    join_dp_inputs(driver, other)
 }
 
 #[cfg(feature = "dp-planner")]
-fn join_dp_inputs(driver: Bindings, other: Bindings) -> Bindings {
+fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String> {
+    budget::check(0)?;
     // Compact indexes can decline a requested scan order.
-    match driver.sorted_by.as_ref() {
+    Ok(match driver.sorted_by.as_ref() {
         Some(key) if other.sorted_by.as_ref() == Some(key) => merge_join_ref(&driver, &other, key),
-        _ => hash_join(driver, other),
-    }
+        _ => hash_join_with_parallelism(&driver, &other, !budget::active()),
+    })
 }
 
-/// Evaluates a DP `JoinTree`: a `Leaf` scans its pattern (applying any pushed-down
-/// sargable filter, exactly like the greedy seed scan), a `Join` natural-joins the
-/// two sub-results with the shared `join_bindings` (merge / hash / compatibility
-/// nested-loop). The tree is bushy; `join_bindings` builds on the smaller side.
+/// Evaluate the chosen join tree. Project matching rows directly for ordered
+/// sibling scans or a large ordered probe with sparse build keys.
 #[cfg(feature = "dp-planner")]
 pub(super) fn eval_join_tree(
     graph: &Graph,
@@ -595,6 +1292,27 @@ pub(super) fn eval_join_tree(
     pat_filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
 ) -> Bindings {
+    eval_subtree(graph, prepared, tree, pat_filters, projection, None)
+}
+
+#[cfg(feature = "dp-planner")]
+fn eval_subtree(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    projection: Option<&[Variable]>,
+    _sibling: Option<(&Bindings, bool)>,
+) -> Bindings {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(out) = try_project_tree(graph, prepared, tree, pat_filters, projection, _sibling) {
+        #[cfg(test)]
+        if matches!(tree, crate::dp::JoinTree::Join(..)) {
+            bind_join_run_grouping::observe_dp_join(false);
+            bind_join_run_grouping::observe_dp_work(out.rows.len());
+        }
+        return out;
+    }
     match tree {
         crate::dp::JoinTree::Leaf(i) => {
             let p = &prepared[*i];
@@ -613,11 +1331,16 @@ pub(super) fn eval_join_tree(
             #[cfg(test)]
             bind_join_run_grouping::observe_dp_join(false);
             let left = eval_join_tree(graph, prepared, l, pat_filters, None);
-            let right = eval_join_tree(graph, prepared, r, pat_filters, None);
-            if let Some(vars) = projection {
-                return join_projected(left, right, vars);
-            }
-            join_bindings(left, right)
+            // Only the immediate parent can restrict the right subtree.
+            let sibling = Some((&left, projection.is_some()));
+            let right = eval_subtree(graph, prepared, r, pat_filters, None, sibling);
+            let result = match projection {
+                Some(vars) => join_projected(left, right, vars),
+                None => join_bindings(left, right),
+            };
+            #[cfg(test)]
+            bind_join_run_grouping::observe_dp_work(result.rows.len());
+            result
         }
     }
 }
@@ -634,10 +1357,8 @@ pub(crate) fn collect_vars(patterns: &[TriplePattern]) -> Vec<Variable> {
     vars
 }
 
-/// Connected components of the pattern set under the "shares a variable" relation:
-/// returns (component index per pattern, component count). Component indices are
-/// dense and ordered by first appearance. Seeded variables become constants
-/// and no longer connect patterns.
+/// Group patterns connected by unseeded variables. Return the dense component
+/// index of each pattern in first-appearance order and the component count.
 pub(super) fn pattern_components(
     patterns: &[TriplePattern],
     seeded: impl Fn(&Variable) -> bool,

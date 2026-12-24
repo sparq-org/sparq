@@ -19,9 +19,9 @@
 //! result is unchanged — only fewer rows are scanned.
 //!
 //! **Correctness contract (load-bearing).** This is an OPT-IN performance feature
-//! (`semijoin-bitmap`, OFF by default). Native DISTINCT scans share the membership
-//! structure independently of the binary join prefilter. With the prefilter ON the result is
-//! identical to OFF (the prefilter is membership-exact and only drops rows that would
+//! (`semijoin-bitmap`, OFF by default). Native DISTINCT scans and sparse probe chains
+//! share this structure independently of the binary join prefilter. With the
+//! prefilter ON the result is identical to OFF (it only drops rows that would
 //! fail the join), proven by the feature-on-vs-off differential
 //! (`tests/semijoin_differential.rs`).
 
@@ -103,8 +103,20 @@ impl KeyFilter {
     }
 
     fn bitmap(min: Id, max: Id, keys: impl ExactSizeIterator<Item = Id>) -> Option<Self> {
+        let max_span = keys.len() as u64 * MIN_KEY_DENSITY_INV;
+        Self::bounded_bitmap(min, max, keys, max_span)
+    }
+
+    /// Build an exact bitmap when the inclusive key range fits the caller's
+    /// bit budget. All keys must lie within the supplied bounds.
+    pub(crate) fn bounded_bitmap(
+        min: Id,
+        max: Id,
+        keys: impl Iterator<Item = Id>,
+        max_span: u64,
+    ) -> Option<Self> {
         let span = u64::from(max) - u64::from(min) + 1;
-        if span > MAX_BITMAP_SPAN || span > keys.len() as u64 * MIN_KEY_DENSITY_INV {
+        if span > MAX_BITMAP_SPAN || span > max_span {
             return None;
         }
         let mut bits = vec![0u64; span.div_ceil(64) as usize];

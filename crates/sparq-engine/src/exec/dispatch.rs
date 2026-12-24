@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // ---- Algebra dispatch ---------------------------------------------------------
 
@@ -173,6 +174,10 @@ pub(super) fn try_topk_orderby(
             // which case the existing materialize-then-select path below runs
             // unchanged.
             if let Some(b) = try_topk_orderby_indexed(graph, local, ord_inner, expression, row_budget)? {
+                return Ok(Some(b));
+            }
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            if let Some(b) = try_string_scan(graph, local, ord_inner, expression, row_budget)? {
                 return Ok(Some(b));
             }
             let mut b = eval_modified(graph, local, ord_inner)?;
@@ -787,7 +792,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
         let mut out: Vec<Id> = Vec::new();
         let mut i = 0usize;
         while i < rows.len() {
-            if budget::exhausted(out.len()) {
+            if distinct_scan_exhausted(out.len()) {
                 return None;
             }
             let v = rows[i][k];
@@ -801,7 +806,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
     // Not sorted by `target_pos`: collect then sort+dedup.
     let mut out: Vec<Id> = Vec::with_capacity(rows.len());
     for (n, r) in rows.iter().enumerate() {
-        if n & 4095 == 0 && budget::exhausted(out.len()) {
+        if n & DISTINCT_POLL_MASK == 0 && budget::exhausted(out.len()) {
             return None;
         }
         out.push(r[k]);
@@ -888,7 +893,7 @@ fn skipscan_rows(
     let mut out: Vec<Id> = Vec::new();
     let mut i = 0usize;
     while i < rows.len() {
-        if budget::exhausted(out.len()) {
+        if distinct_scan_exhausted(out.len()) {
             return None;
         }
         let v = key(&rows[i]);
@@ -1165,7 +1170,7 @@ pub(super) fn anchor_probe_incidence(
     let window = &rows[lo..hi];
     let mut inc: FxHashSet<Id> = FxHashSet::default();
     for (n, r) in window.iter().enumerate() {
-        if n & 4095 == 0 && budget::exhausted(inc.len()) {
+        if n & DISTINCT_POLL_MASK == 0 && budget::exhausted(inc.len()) {
             return None;
         }
         // Only rows whose join value is an ACTUAL anchor member contribute (the window can
@@ -2311,12 +2316,7 @@ pub(super) fn count_single_filtered(
 /// streamed from the sorted indexes. Returns `None` (fall back to full evaluation)
 /// for non-star shapes (e.g. 3+-pattern chains, where the product formula overcounts).
 pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usize> {
-    if !is_conjunctive(inner) {
-        return None;
-    }
-    let mut patterns = Vec::new();
-    let mut filters = Vec::new();
-    flatten_conjunction(inner, &mut patterns, &mut filters);
+    let (patterns, filters) = scan_conjunction(inner)?;
 
     if patterns.len() == 1 {
         let (id_pat, pos_vars, unsat) = prepare_pattern(graph, &patterns[0]).ok()?;
@@ -2344,7 +2344,7 @@ pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usiz
     // Prepare every pattern; each must have distinct in-pattern vars (no repeated var,
     // so a group-count per value is well defined).
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
-    for p in &patterns {
+    for p in patterns.iter() {
         let (ip, pv, unsat) = prepare_pattern(graph, p).ok()?;
         if unsat {
             return Some(0);
@@ -2859,7 +2859,7 @@ fn eval_graph_pattern_unsubstituted(
             if let Some(b) = try_theta_antijoin(graph, local, expr, inner)? {
                 return Ok(b);
             }
-            let mut b = eval_graph_pattern(graph, local, inner)?;
+            let mut b = eval_filter_input(graph, local, inner, expr)?;
             #[cfg(feature = "id-filter-fastpath")]
             {
                 let cols = nonliteral_filter_cols(graph, inner, &b);
@@ -2912,18 +2912,7 @@ fn eval_graph_pattern_unsubstituted(
             // NOT recorded as a FilterObligation (see zk module docs).
             #[cfg(feature = "zk")]
             let _zk = crate::zk::op_scope(crate::zk::Op::Optional);
-            let l = eval_graph_pattern(graph, local, left)?;
-            // Bind-join pushdown for `… OPTIONAL { SERVICE { … } }`: the SERVICE may
-            // only be the RIGHT (preserved) side of a left join — pushing the left's
-            // bound join vars restricts the remote relation, then the SAME
-            // `left_outer_join` reattaches it, so OPTIONAL semantics are unchanged
-            // (a left row with no remote match still survives, unbound). (sq-sjkj)
-            #[cfg(feature = "service")]
-            if let Some(r) = try_bound_join_service(graph, local, &l, right)? {
-                return left_outer_join(graph, local, l, r, expression.as_ref());
-            }
-            let r = eval_graph_pattern(graph, local, right)?;
-            left_outer_join(graph, local, l, r, expression.as_ref())
+            eval_optional(graph, local, left, right, expression.as_ref(), None)
         }
         GraphPattern::Union { left, right } => {
             #[cfg(feature = "zk")]
@@ -3804,7 +3793,31 @@ pub(super) fn filter_scope_ok(e: &Expression, bound: &FxHashSet<Variable>) -> bo
     }
 }
 
+/// Count and streaming scan checks only read the patterns. Borrow a flat BGP
+/// so the single-pattern scan can decline a join without copying its triples.
+pub(super) fn scan_conjunction(
+    p: &GraphPattern,
+) -> Option<(Cow<'_, [TriplePattern]>, Vec<Expression>)> {
+    if let GraphPattern::Bgp { patterns } = p {
+        return Some((Cow::Borrowed(patterns), Vec::new()));
+    }
+    if !is_conjunctive(p) {
+        return None;
+    }
+    let mut patterns = Vec::new();
+    let mut filters = Vec::new();
+    flatten_conjunction(p, &mut patterns, &mut filters);
+    Some((Cow::Owned(patterns), filters))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FLATTENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn flatten_conjunction(p: &GraphPattern, patterns: &mut Vec<TriplePattern>, filters: &mut Vec<Expression>) {
+    #[cfg(test)]
+    FLATTENED.set(true);
     match p {
         GraphPattern::Bgp { patterns: tps } => patterns.extend(tps.iter().cloned()),
         GraphPattern::Join { left, right } => {
@@ -3816,6 +3829,56 @@ pub(crate) fn flatten_conjunction(p: &GraphPattern, patterns: &mut Vec<TriplePat
             filters.push(expr.clone());
         }
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn flat_ask_counts_without_flattening() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1, 2 ; <urn:q> 3 .", "turtle").unwrap();
+    for (body, answer, flattened) in [
+        ("<urn:a> <urn:p> 1", true, false),
+        ("<urn:b> <urn:p> 1", false, false),
+        ("?s <urn:p> ?x . ?s <urn:q> ?y", true, false),
+        ("?s <urn:p> ?x FILTER(?x > 2)", false, true),
+    ] {
+        FLATTENED.take();
+        assert_eq!(
+            crate::ask(&g, &format!("ASK {{ {body} }}")).unwrap(),
+            answer
+        );
+        assert_eq!(FLATTENED.take(), flattened, "{body}");
+    }
+}
+
+#[test]
+fn flat_json_scan_declines_joins_without_flattening() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1, 2 ; <urn:q> 3 .", "turtle").unwrap();
+    for (body, handled, flattened, rows) in [
+        ("?s <urn:p> ?n", true, false, 2),
+        ("?s <urn:p> ?n . ?s <urn:q> ?x", false, false, 2),
+        ("?s <urn:p> ?n FILTER(?n > 1)", true, true, 1),
+        ("?s <urn:p> ?n OPTIONAL { ?s <urn:r> ?x }", false, false, 2),
+    ] {
+        let text = format!("SELECT ?s WHERE {{ {body} }}");
+        let q = crate::PreparedQuery::parse(&text).unwrap();
+        let spargebra::Query::Select { pattern, .. } = q.query() else {
+            unreachable!()
+        };
+        let mut json = String::new();
+        FLATTENED.take();
+        let result = single_pattern_scan_json_emit(&g, pattern, None, &mut |chunk| {
+            json.push_str(&chunk);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(result.is_some(), handled, "{body}");
+        assert_eq!(FLATTENED.take(), flattened, "{body}");
+        if !handled {
+            assert!(json.is_empty());
+            json = crate::query_json(&g, &text).unwrap();
+        }
+        let expected = crate::query(&g, &text).unwrap();
+        assert_eq!(expected.len(), rows, "{body}");
+        assert_eq!(json, crate::json::to_sparql_json(&expected));
     }
 }
 
@@ -3834,6 +3897,9 @@ fn projected_join_respects_filter_scope_and_budget() {
     .unwrap();
     for (filter, limited, narrow, count) in [
         ("", false, true, 9),
+        // A split sharing both ?s and ?a declines indexed execution.
+        // The generic root join must still receive the projection.
+        ("?s x:a ?a", false, true, 9),
         ("FILTER(?a < ?b)", false, true, 7),
         ("FILTER(?a < ?b && ?c = 6)", false, false, 4),
         ("FILTER(?a < ?b)", true, false, 7),
@@ -3850,7 +3916,7 @@ fn projected_join_respects_filter_scope_and_budget() {
         };
         let budget = QueryBudget {
             max_bytes: limited.then_some(1 << 20),
-            // Exercise the general SELECT plan even for a plain BGP.
+            // Also exercise the interruptible plain SELECT path.
             ..QueryBudget::cancelled_by(Default::default())
         };
         budget::with_budget(&budget, || {
@@ -3883,15 +3949,33 @@ impl AnchorSet {
     }
 }
 
+const DISTINCT_POLL_MASK: usize = 4095;
+
+/// Preserve every working-set check. With just a deadline or cancellation
+/// flag, poll in batches as in the unsorted scan.
+#[inline]
+fn distinct_scan_exhausted(rows: usize) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if rows & DISTINCT_POLL_MASK != 0 && !budget::working_set_limited() {
+        return false;
+    }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    distinct_scan_tests::POLLS.set(distinct_scan_tests::POLLS.get() + 1);
+    budget::exhausted(rows)
+}
+
 /// Length of the first equal-key run in a nonempty sorted slice. Check
 /// the next row first, then double the search window to bracket the end
 /// and binary search just the remaining gap.
 #[inline]
-fn equal_run_len(rows: &[[Id; 3]], same: impl FnMut(&[Id; 3]) -> bool) -> usize {
+pub(super) fn equal_run_len(rows: &[[Id; 3]], same: impl FnMut(&[Id; 3]) -> bool) -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut same = same;
-        let mut hi = 1;
+        if rows.len() == 1 || !same(&rows[1]) {
+            return 1;
+        }
+        let mut hi = 2;
         while hi < rows.len() && same(&rows[hi]) {
             hi *= 2;
         }
@@ -3948,9 +4032,100 @@ mod distinct_scan_tests {
         }
     }
 
+    fn assert_same_rows(
+        graph: &Graph,
+        query: &str,
+        eligible: bool,
+        limits: &crate::QueryBudget,
+    ) -> Vec<String> {
+        use crate::distinct_pushdown_testing as pushdown;
+
+        let run = |enabled| {
+            let prev = pushdown::set_enabled(enabled);
+            pushdown::reset_stats();
+            POLLS.set(0);
+            let result = crate::query_with_budget(graph, query, limits);
+            pushdown::set_enabled(prev);
+            assert_eq!(pushdown::stats().0, enabled && eligible);
+            let mut rows: Vec<_> = result
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_ref().unwrap().to_string())
+                .collect();
+            rows.sort();
+            rows
+        };
+        let expected = run(false);
+        assert_eq!(run(true), expected);
+        expected
+    }
+
+    thread_local! {
+        pub(super) static POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn distinct_scans_batch_deadline_checks_and_match_full_evaluation() {
+        use std::fmt::Write;
+        use std::time::{Duration, Instant};
+
+        let limits = crate::QueryBudget {
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
+            ..Default::default()
+        };
+        // Pin the polling boundary independently of the implementation's mask.
+        for (distinct, polls) in [(4096, 1), (4097, 2)] {
+            let mut data = String::new();
+            for i in 0..distinct {
+                writeln!(data, "<urn:s{i}> <urn:p> {i} .").unwrap();
+                writeln!(data, "<urn:t> <urn:q> {i} .").unwrap();
+            }
+            let graph = Graph::load_str(&data, "turtle").unwrap();
+            for query in [
+                "SELECT DISTINCT ?v WHERE { ?s ?p ?v }",
+                "SELECT DISTINCT ?p WHERE { ?s <urn:p> ?v . ?t ?p ?v }",
+            ] {
+                assert_same_rows(&graph, query, true, &limits);
+                assert_eq!(POLLS.get(), polls, "{distinct} distinct keys in {query}");
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_scans_keep_working_set_checks_and_honor_cancellation() {
+        use crate::QueryBudget;
+
+        let graph = Graph::load_str("<urn:s> <urn:p> 1, 2, 3, 4 .", "turtle").unwrap();
+        for (max_rows, max_bytes, cancel, polls) in [
+            (Some(1), None, None, 3),
+            (None, Some(budget::BYTES_PER_ID), None, 3),
+            (None, None, Some(std::sync::Arc::new(true.into())), 1),
+        ] {
+            let limits = QueryBudget {
+                max_rows,
+                max_bytes,
+                cancel,
+                ..Default::default()
+            };
+            for anchor in [false, true] {
+                budget::with_budget(&limits, || {
+                    POLLS.set(0);
+                    let pattern = &[None; 3];
+                    if anchor {
+                        assert!(collect_var_ids_sorted(&graph, pattern, 2).is_none());
+                    } else {
+                        assert!(skipscan_distinct(&graph, pattern, 2).is_none());
+                    }
+                    assert_eq!(POLLS.get(), polls);
+                    assert!(budget::exhausted(0));
+                });
+            }
+        }
+    }
+
     #[test]
     fn distinct_anchor_membership_matches_full_join_for_dense_and_sparse_ids() {
-        use crate::distinct_pushdown_testing as pushdown;
         use std::fmt::Write;
 
         for sparse in [false, true] {
@@ -3988,23 +4163,8 @@ mod distinct_scan_tests {
                 let query = format!(
                     "SELECT DISTINCT ?p WHERE {{ ?s <urn:member> ?v . ?t ?p ?v . {extra} }}"
                 );
-                let run = |enabled| {
-                    let prev = pushdown::set_enabled(enabled);
-                    pushdown::reset_stats();
-                    let result = crate::query(&g, &query);
-                    pushdown::set_enabled(prev);
-                    assert_eq!(pushdown::stats().0, enabled && eligible);
-                    let mut rows: Vec<_> = result
-                        .unwrap()
-                        .rows
-                        .iter()
-                        .map(|r| r[0].as_ref().unwrap().to_string())
-                        .collect();
-                    rows.sort();
-                    rows
-                };
-                let expected = run(false);
-                assert_eq!(run(true), expected);
+                let expected =
+                    assert_same_rows(&g, &query, eligible, &crate::QueryBudget::unlimited());
                 assert!(!expected.iter().any(|p| p == "<urn:miss>"));
                 assert!(expected.iter().any(|p| p == "<urn:hit>"));
             }

@@ -9979,6 +9979,16 @@ struct TurtleBlock {
     statements: usize,
 }
 
+/// Delimit a unit and distinguish directives from statements.
+#[cfg(feature = "parallel")]
+fn turtle_unit_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    if is_sparql_directive_start(bytes, start) {
+        Some((next_sparql_directive_end(bytes, start)?, true))
+    } else {
+        Some((next_terminator(bytes, start)?, bytes[start] == b'@'))
+    }
+}
+
 /// Scan from a proposed statement boundary up to the end of `bytes`.
 /// Offsets stay relative to the document so a parse chunk can span blocks.
 #[cfg(feature = "parallel")]
@@ -9992,13 +10002,8 @@ fn scan_turtle_block(bytes: &[u8], start: usize) -> Option<TurtleBlock> {
     };
     let mut j = skip_ws_comments(bytes, start);
     while j < bytes.len() {
-        let sparql = is_sparql_directive_start(bytes, j);
-        let end = if sparql {
-            next_sparql_directive_end(bytes, j)?
-        } else {
-            next_terminator(bytes, j)?
-        };
-        if sparql || bytes[j] == b'@' {
+        let (end, directive) = turtle_unit_end(bytes, j)?;
+        if directive {
             block.units.push(TurtleUnit::Directive(j..end));
         } else {
             block.units.push(TurtleUnit::Statement(j..end));
@@ -10009,9 +10014,16 @@ fn scan_turtle_block(bytes: &[u8], start: usize) -> Option<TurtleBlock> {
     Some(block)
 }
 
+#[cfg(all(test, feature = "parallel", not(feature = "native-ttl")))]
+thread_local! {
+    static TURTLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "parallel")]
 fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
     use rayon::prelude::*;
+    #[cfg(all(test, not(feature = "native-ttl")))]
+    TURTLE_SCANS.set(TURTLE_SCANS.get() + 1);
 
     // A newline is only a candidate cut. Each non-final block includes
     // its trailing LF, so a successful scan from a known boundary ends in
@@ -10038,6 +10050,13 @@ fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
 #[cfg(all(feature = "parallel", not(feature = "native-ttl")))]
 mod turtle_lines;
 
+// All partial dictionaries live through routing. Size them from the body
+// alone, excluding replayed directives.
+#[cfg(feature = "parallel")]
+fn turtle_chunk_capacity(body: &[u8]) -> usize {
+    estimate_turtle_triples(body.len()) / 4
+}
+
 #[cfg(feature = "parallel")]
 struct TurtleChunks<'a> {
     // Each snapshot is a prefix of the same ordered directive history.
@@ -10053,28 +10072,41 @@ impl TurtleChunks<'_> {
     }
 
     fn parse(&self, index: usize) -> Result<(Dict, Vec<[Id; 3]>), String> {
-        // All partial dictionaries live through routing. Start smaller than the
-        // serial dictionary and count only statements, excluding replayed directives.
-        let body = self.bodies[index].1;
-        let capacity = estimate_turtle_triples(body.len()) / 4;
+        let (end, body) = self.bodies[index];
+        let directives = &self.directives[..end];
         #[cfg(not(feature = "native-ttl"))]
-        if let Some(partial) =
-            turtle_lines::parse(&self.directives[..self.bodies[index].0], body, capacity)
-        {
+        if let Some(partial) = turtle_lines::parse(directives, body, None) {
             return Ok(partial);
         }
-        let mut dict = Dict::with_capacity(capacity);
-        parse_turtle_chunk(&self.input(index), &mut dict).map(|rows| (dict, rows))
+        parse_turtle_body(directives, body)
     }
 
-    /// Assemble only on the worker about to parse this chunk.
+    #[cfg(test)]
     fn input(&self, index: usize) -> std::borrow::Cow<'_, [u8]> {
         let (end, body) = self.bodies[index];
-        if end == 0 {
-            return std::borrow::Cow::Borrowed(body);
-        }
-        std::borrow::Cow::Owned([&self.directives[..end], body].concat())
+        turtle_chunk_input(&self.directives[..end], body)
     }
+}
+
+/// Assemble only on the worker about to parse this chunk.
+#[cfg(feature = "parallel")]
+fn turtle_chunk_input<'a>(directives: &[u8], body: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    if directives.is_empty() {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    std::borrow::Cow::Owned([directives, body].concat())
+}
+
+#[cfg(feature = "parallel")]
+fn parse_turtle_body(directives: &[u8], body: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let mut dict = Dict::with_capacity(turtle_chunk_capacity(body));
+    parse_turtle_chunk(&turtle_chunk_input(directives, body), &mut dict).map(|rows| (dict, rows))
+}
+
+/// Keep group boundaries independent of the scans used to count statements.
+#[cfg(feature = "parallel")]
+fn turtle_group_size(statements: usize, target: usize) -> Option<usize> {
+    (statements >= 2).then(|| (statements / target.max(1)).max(1))
 }
 
 /// Split Turtle `bytes` into independently-parseable chunks for parallel parsing, or `None` to
@@ -10126,13 +10158,9 @@ impl TurtleChunks<'_> {
 fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
     let blocks = turtle_blocks(bytes, target)?;
     let statements: usize = blocks.iter().map(|b| b.statements).sum();
-    if statements < 2 {
-        return None;
-    }
+    let per = turtle_group_size(statements, target)?;
 
-    // Keep the same grouping regardless of scan boundaries. Replay all
-    // directives in document order, including redefinitions and relative bases.
-    let per = (statements / target.max(1)).max(1);
+    // Replay directives in document order, including redefinitions and relative bases.
     let mut directives = Vec::new();
     let mut bodies = Vec::new();
     let mut units = blocks.into_iter().flat_map(|b| b.units).peekable();
@@ -10182,6 +10210,24 @@ fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>)
     parse_turtle_chunked(input, target)
 }
 
+#[cfg(feature = "parallel")]
+fn turtle_partials(bytes: &[u8], target: usize) -> Option<ChunkPartials> {
+    use rayon::prelude::*;
+    #[cfg(not(feature = "native-ttl"))]
+    if let Some(partials) = turtle_lines::parse_document(bytes, target) {
+        return Some(partials);
+    }
+    let chunks = turtle_chunks(bytes, target)?;
+    if chunks.len() < 2 {
+        return None;
+    }
+    let partials: Result<ChunkPartials, String> = (0..chunks.len())
+        .into_par_iter()
+        .map(|i| chunks.parse(i))
+        .collect();
+    partials.ok()
+}
+
 /// [`parse_turtle_parallel`] with an explicit chunk-count target — separated so the
 /// differential tests can force small documents to fan out.
 #[cfg(feature = "parallel")]
@@ -10189,24 +10235,10 @@ fn parse_turtle_chunked(
     input: impl AsRef<[u8]>,
     target: usize,
 ) -> Result<(Dict, Vec<[Id; 3]>), String> {
-    use rayon::prelude::*;
     let bytes = input.as_ref();
-    let serial = || {
+    let Some(partials) = turtle_partials(bytes, target) else {
         let mut dict = Dict::new();
-        parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t))
-    };
-    let chunks = match turtle_chunks(bytes, target) {
-        Some(c) if c.len() > 1 => c,
-        _ => return serial(),
-    };
-    let partials: Result<ChunkPartials, String> = (0..chunks.len())
-        .into_par_iter()
-        .map(|i| chunks.parse(i))
-        .collect();
-    drop(chunks);
-    let partials = match partials {
-        Ok(p) => p,
-        Err(_) => return serial(), // an over-eager split produced invalid Turtle — redo serially
+        return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
     };
     drop(input);
     // (sq-eq26, T4) Consolidate the per-chunk partial dicts through the SHARED

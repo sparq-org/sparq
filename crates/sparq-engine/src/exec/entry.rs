@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
     eval_select_inner(graph, pattern, None)
@@ -90,6 +91,29 @@ fn select_bindings(
     local: &mut LocalVocab,
     pattern: &GraphPattern,
 ) -> Result<Bindings, String> {
+    // A flat BGP cannot have a predicate FILTER or a seeded UNION.
+    #[cfg(feature = "dp-planner")]
+    if let GraphPattern::Project { inner, variables } = pattern {
+        if let GraphPattern::Bgp { patterns } = inner.as_ref() {
+            if patterns.len() >= 3
+                // Deadlines and cancellation allow indexed joins. Keep the
+                // original intermediates for working-set and capacity checks.
+                && !budget::working_set_limited()
+                && !budget::evaluation_capacity_active()
+                // An ordered scan can sort the entire overlay even for a
+                // narrow range. Keep interruptible reads on the ordinary plan.
+                && (!budget::active() || !graph.store().has_overlay())
+                && flat_dp_candidate(patterns)
+                && bgp_uses_binary(patterns)
+            {
+                // The flat path can still fall back to an ordinary parallel scan.
+                budget::check(0)?;
+                let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect(variables))?;
+                budget::check(b.rows.len())?;
+                return Ok(project_bindings(b, variables));
+            }
+        }
+    }
     #[cfg(feature = "algebra-rewrite")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let Some(b) = predicate_bind_filter(graph, inner)? {
@@ -99,28 +123,150 @@ fn select_bindings(
         }
     }
     #[cfg(all(feature = "value-join", feature = "dp-planner"))]
-    if let Some(b) = filter_probe::try_root(graph, local, pattern)? {
+    if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
         return Ok(b);
-    }
-    #[cfg(feature = "dp-planner")]
-    if let GraphPattern::Project { inner, variables } = pattern {
-        if let GraphPattern::Bgp { patterns } = inner.as_ref() {
-            if patterns.len() >= 3
-                && !budget::active()
-                && flat_dp_candidate(patterns)
-                && bgp_uses_binary(patterns)
-            {
-                let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect)?;
-                return Ok(project_bindings(b, variables));
-            }
-        }
     }
     eval_query_root(graph, local, pattern)
 }
 
-/// A one-column subject range drives grouped lookups in an all-variable
-/// pattern. Test the predicate inside those lookups without replacing a
-/// variable or changing the planner's cardinalities.
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+fn select_deadline() -> crate::QueryBudget {
+    crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    }
+}
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn empty_range_leaves_wide_projection_to_select() {
+    // All terms exist, but the last predicate never has :s as its object.
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :s :p :t . :t :q :u . :u :r :v .",
+        "turtle",
+    )
+    .unwrap();
+    let extra = (0..256).map(|i| format!(" ?v{i}")).collect::<String>();
+    let q = crate::PreparedQuery::parse(&format!(
+        "PREFIX : <urn:> SELECT ?s{extra} WHERE {{ ?s :p ?t . ?t :q ?u . ?u :r :s }}"
+    ))
+    .unwrap();
+    let spargebra::Query::Select {
+        pattern: GraphPattern::Project { inner, variables },
+        ..
+    } = q.query()
+    else {
+        panic!()
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        panic!()
+    };
+    let deadline = select_deadline();
+    let input = budget::with_budget(&deadline, || {
+        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables))
+    })
+    .unwrap();
+    assert!(input.rows.is_empty());
+    assert!(
+        input.vars.is_empty(),
+        "projection would search these columns"
+    );
+    let result = crate::query_prepared_with_budget(&g, &q, &deadline).unwrap();
+    assert_eq!(&result.vars, variables);
+    assert!(result.is_empty());
+    assert_eq!(
+        crate::count_prepared_with_budget(&g, &q, &deadline).unwrap(),
+        0
+    );
+}
+
+#[cfg(all(
+    test,
+    feature = "dp-planner",
+    feature = "algebra-rewrite",
+    feature = "value-join",
+    not(target_arch = "wasm32"),
+    not(feature = "yannakakis")
+))]
+#[test]
+fn deadline_keeps_single_pattern_scans_and_ask_probes() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a a :T ; :p :b . :b :p :c . :x :member :a, :b .",
+        "turtle",
+    )
+    .unwrap();
+    let deadline = select_deadline();
+    let prepare = |q: &str| prepare_without_rewrite(&format!("PREFIX : <urn:> {q}"));
+    // A missing term, a missing combination of known terms and a hit.
+    for (subject, hit) in [(":missing", false), (":b", false), (":a", true)] {
+        let ask = prepare(&format!("ASK {{ {subject} a :T }}"));
+        let select = prepare(&format!("SELECT ?t WHERE {{ {subject} a ?t }}"));
+        BGP_PREPARATIONS.set(0);
+        filter_probe::ROOT_CHECKED.set(false);
+        let answer = crate::ask_prepared_with_budget(&g, &ask, &deadline).unwrap();
+        assert_eq!(answer, hit, "{subject}");
+        let json = crate::query_json_prepared_with_budget(&g, &select, &deadline).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(result["head"]["vars"], serde_json::json!(["t"]));
+        let expected = if hit {
+            serde_json::json!([{"t": {"type": "uri", "value": "urn:T"}}])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(result["results"]["bindings"], expected, "{subject}");
+        // The index count and direct JSON scan need no join preparation.
+        assert_eq!(BGP_PREPARATIONS.take(), 0, "{subject}");
+        assert!(!filter_probe::ROOT_CHECKED.take(), "{subject}");
+    }
+
+    let union = prepare(
+        "ASK { ?s a :T ; :p :b .
+           { ?x :member ?s, ?o . ?o a ?t FILTER(?o != ?s) } UNION
+           { ?x :member ?s, ?o . ?o :p ?v FILTER(?o != ?s) } }",
+    );
+    assert!(crate::ask_prepared_with_budget(&g, &union, &deadline).unwrap());
+    assert!(filter_probe::ROOT_CHECKED.take());
+    assert_eq!(BGP_PREPARATIONS.take(), 3, "prefix and both arms");
+}
+
+#[cfg(all(test, feature = "dp-planner"))]
+#[test]
+fn cancelled_merge_stops_before_projection() {
+    let mut ttl = String::from("@prefix : <http://ex/> . :a :r :warm, :hot .\n");
+    // Complete one group before the larger product. Merge polls report
+    // completed groups even while expanding the next group.
+    for i in 0..32 {
+        ttl.push_str(&format!(":x{i} :p :warm . :y{i} :q :warm .\n"));
+    }
+    for i in 0..128 {
+        ttl.push_str(&format!(":x{i} :p :hot . :y{i} :q :hot . :a :r :k{i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = crate::PreparedQuery::parse(
+        "PREFIX : <http://ex/> SELECT ?x ?y ?k WHERE { ?x :p ?k . ?y :q ?k . :a :r ?k }",
+    )
+    .unwrap();
+    let spargebra::Query::Select { pattern, .. } = q.query() else {
+        unreachable!()
+    };
+    let run = || select_bindings(&g, &mut LocalVocab::for_dataset(&g), pattern);
+    // Only the final merge can reach this range. Exercise the binding
+    // boundary directly so the materialiser's final check cannot mask it.
+    let result = bind_join_run_grouping::cancel_at(1024..2048, 0, |b| budget::with_budget(b, run));
+    assert_eq!(
+        result.err().as_deref(),
+        Some("query budget exceeded (cancelled)")
+    );
+    // The same plan with the flag left clear must preserve merge order.
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let projected = budget::with_budget(&live, run).unwrap();
+    assert_eq!(projected.sorted_by, Some(Variable::new("k").unwrap()));
+    assert_eq!(projected.rows.len(), 32 * 32 + 128 * 128);
+    assert!(projected.rows.iter().all(|row| row.len() == 3));
+}
+
+/// Join a one-column subject range with an all-variable pattern whose
+/// predicate is fixed by an IRI equality. Keep the predicate column.
 #[cfg(feature = "algebra-rewrite")]
 fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<Bindings>, String> {
     let GraphPattern::Filter { expr, inner } = inner else {
@@ -171,9 +317,81 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
         return Ok(None);
     }
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
+    let store = graph.store();
+    let scan_limit = prepared[seed].est.saturating_mul(BIND_PROBE_COST);
+    // The grouped bind join opens its own predicate range. Decline common
+    // predicates from the stored count before touching that index. Check
+    // the actual range below too, since statistics are only a planning hint.
+    if !store.is_compressed()
+        && prepared[seed].est >= CAPPED_SEED_BLOCK
+        && store
+            .pred_stat(id)
+            .is_none_or(|stat| stat.count <= scan_limit)
+    {
+        if let Some(rows) = seek_predicate(graph, id, &prepared[seed], scan_limit)? {
+            let vars = collect_vars(std::slice::from_ref(lookup));
+            return Ok(Some(Bindings::unsorted(vars, rows)));
+        }
+    }
     let mut filters = [None; 2];
     filters[i] = Some((1, ScanCmp::Predicate(id)));
     eval_bgp_binary(graph, patterns, &filters).map(Some)
+}
+
+/// Seek the filtered predicate's subjects in the unique anchor range. Both
+/// scans are subject-ordered. Keep their buffers off the ordinary SELECT path.
+#[cfg(feature = "algebra-rewrite")]
+#[inline(never)]
+fn seek_predicate(
+    graph: &Graph,
+    id: Id,
+    anchor: &Prepared,
+    scan_limit: usize,
+) -> Result<Option<Vec<Row>>, String> {
+    use sparq_core::store::Perm;
+    let Some(matches) = graph.store().scan_perm(&[None, Some(id), None], Perm::Pso) else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    bind_join_run_grouping::observe_scan(matches.perm);
+    if matches.rows.len() > scan_limit {
+        return Ok(None);
+    }
+    let subjects = graph.store().scan(&anchor.id_pat);
+    let mut rest = subjects.rows.as_ref();
+    let mut rows = Vec::new();
+    'blocks: for block in matches.rows.chunks(1024) {
+        budget::check(0)?;
+        #[cfg(all(
+            feature = "dp-planner",
+            feature = "parallel",
+            not(target_arch = "wasm32")
+        ))]
+        let block = {
+            let mut probes = block;
+            if matches.rows.len() <= subjects.rows.len() / BIND_PROBE_COST {
+                while let Some(batch) = sparse_subjects::<1>(&mut probes, &mut rest) {
+                    for (&[p, s, o], found) in batch {
+                        if found {
+                            rows.push(smallvec::smallvec![s, p, o]);
+                        }
+                    }
+                }
+            }
+            probes
+        };
+        for &[p, s, o] in block {
+            // Two bound slots leave the subject last in either index.
+            rest = &rest[bind_seek(rest, 2, s)..];
+            let Some(first) = rest.first() else {
+                break 'blocks;
+            };
+            if first[2] == s {
+                rows.push(smallvec::smallvec![s, p, o]);
+            }
+        }
+    }
+    Ok(Some(rows))
 }
 
 #[cfg(feature = "dp-planner")]
@@ -326,12 +544,7 @@ pub(super) fn single_pattern_scan_json_emit(
         GraphPattern::Project { inner, variables } => (Some(variables), inner),
         other => (None, other),
     };
-    if !is_conjunctive(inner) {
-        return None;
-    }
-    let mut patterns = Vec::new();
-    let mut filters = Vec::new();
-    flatten_conjunction(inner, &mut patterns, &mut filters);
+    let (patterns, filters) = scan_conjunction(inner)?;
     if patterns.len() != 1 {
         return None;
     }
@@ -420,22 +633,20 @@ pub(super) fn single_pattern_scan_json_emit(
                 let frags: Vec<_> = rows
                     .par_chunks(chunk)
                     .map(|part| {
-                        // Row and byte caps stay serial. A deadline is checked by
-                        // each worker and again on the installing thread below.
+                        limits.worker_check(0)?;
                         let mut n = 0;
                         let mut fragment = String::new();
-                        if !limits.hit(0) {
-                            for spo in part.iter().filter_map(matching) {
-                                if n != 0 {
-                                    fragment.push(',');
-                                }
-                                write_row(spo, &mut fragment, &mut []);
-                                n += 1;
+                        for spo in part.iter().filter_map(matching) {
+                            if n != 0 {
+                                fragment.push(',');
                             }
+                            write_row(spo, &mut fragment, &mut []);
+                            n += 1;
                         }
-                        (n, fragment)
+                        Ok((n, fragment))
                     })
-                    .collect();
+                    .collect::<Result<_, _>>()
+                    .unwrap_or_else(budget::failed_worker_rows);
                 if budget::exhausted(0) {
                     return ControlFlow::Break(());
                 }
@@ -621,15 +832,7 @@ pub fn eval_select_json_emit(
             .rows
             .par_chunks(chunk)
             .map(|rows| {
-                // Coarse deadline/cancel re-check at the chunk boundary: once the budget is
-                // past, every later chunk produces nothing, so at most the chunks already in
-                // flight (~one per worker) run to completion. The post-fan-out gate below
-                // turns that into the budget error and discards this (now partial) result —
-                // a skipped chunk never escapes as a truncated body. Under no budget this is
-                // one non-tripping read per chunk.
-                if limits.hit(0) {
-                    return String::new();
-                }
+                limits.worker_check(0)?;
                 let mut f = String::new();
                 // Offsets belong to this fragment and never cross a flush boundary.
                 let mut recent = [None; RECENT_TERMS];
@@ -639,23 +842,17 @@ pub fn eval_select_json_emit(
                     }
                     write_row(row, &mut f, &mut recent);
                 }
-                f
+                Ok(f)
             })
-            .collect();
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(budget::failed_worker_rows);
         // Accumulate into `s` (which already holds the head) and hand a chunk to `emit` at
         // each flush boundary. The concatenation is byte-identical to the old `emit_chunk`
-        // Vec layout; only the chunk boundaries differ. A skipped (empty) fragment is
-        // dropped rather than separated by a comma; every non-skipped chunk holds at least
-        // one row object, so on the untripped path the `wrote` flag is exactly `i > 0`.
-        let mut wrote = false;
-        for f in frags {
-            if f.is_empty() {
-                continue;
-            }
-            if wrote {
+        // Vec layout. Every successful chunk contains at least one row.
+        for (i, f) in frags.into_iter().enumerate() {
+            if i != 0 {
                 s.push(',');
             }
-            wrote = true;
             s.push_str(&f);
             if flush.is_some_and(|n| s.len() >= n) {
                 // The previous sink call may have cancelled the query.
@@ -693,13 +890,15 @@ pub fn eval_select_json_emit(
 }
 
 /// The modifier spine used by both ASK execution and plan replay.
-pub(crate) fn ask_plan(pattern: &GraphPattern) -> GraphPattern {
+/// Borrow an unchanged plan so index counts and existence probes can finish
+/// without copying the query tree.
+pub(crate) fn ask_plan(pattern: &GraphPattern) -> Cow<'_, GraphPattern> {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         // Proof markers reference the original tree.
-        return pattern.clone();
+        return Cow::Borrowed(pattern);
     }
-    ask_simplify(pattern)
+    ask_simplify(pattern).map_or(Cow::Borrowed(pattern), Cow::Owned)
 }
 
 /// ASK evaluation: `true` iff `pattern` has at least one solution. ASK observes only
@@ -724,12 +923,12 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
         return Ok(answer);
     }
     #[cfg(all(feature = "value-join", feature = "dp-planner"))]
-    if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified)? {
+    if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified, true)? {
         budget::check(b.rows.len())?;
         return Ok(!b.rows.is_empty());
     }
     let sliced = GraphPattern::Slice {
-        inner: Box::new(simplified),
+        inner: Box::new(simplified.into_owned()),
         start: 0,
         length: Some(1),
     };
@@ -755,20 +954,92 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
 ///   depends on the actual rows. In particular aggregation / HAVING is NEVER
 ///   touched: an empty-group aggregate still yields a solution, so `Group` must
 ///   evaluate as-is.
-pub(super) fn ask_simplify(p: &GraphPattern) -> GraphPattern {
+///
+/// Return `None` when the whole subtree can be reused.
+fn ask_simplify(p: &GraphPattern) -> Option<GraphPattern> {
     match p {
         GraphPattern::OrderBy { inner, .. }
         | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner } => ask_simplify(inner),
-        GraphPattern::Project { inner, variables } => GraphPattern::Project {
-            inner: Box::new(ask_simplify(inner)),
+        | GraphPattern::Reduced { inner } => {
+            Some(ask_simplify(inner).unwrap_or_else(|| inner.as_ref().clone()))
+        }
+        GraphPattern::Project { inner, variables } => Some(GraphPattern::Project {
+            inner: Box::new(ask_simplify(inner)?),
             variables: variables.clone(),
-        },
-        GraphPattern::Union { left, right } => GraphPattern::Union {
-            left: Box::new(ask_simplify(left)),
-            right: Box::new(ask_simplify(right)),
-        },
-        other => other.clone(),
+        }),
+        GraphPattern::Union { left, right } => {
+            let new_left = ask_simplify(left);
+            let new_right = ask_simplify(right);
+            if new_left.is_none() && new_right.is_none() {
+                return None;
+            }
+            Some(GraphPattern::Union {
+                left: new_left.map(Box::new).unwrap_or_else(|| left.clone()),
+                right: new_right.map(Box::new).unwrap_or_else(|| right.clone()),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIRST_COUNT_PATTERN: std::cell::Cell<*const GraphPattern> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+#[test]
+fn ground_ask_passes_the_prepared_pattern_to_try_count() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1 .", "turtle").unwrap();
+    let ask = crate::PreparedQuery::parse("ASK { <urn:a> <urn:p> 1 }").unwrap();
+    let spargebra::Query::Ask { pattern, .. } = ask.query() else {
+        unreachable!()
+    };
+    FIRST_COUNT_PATTERN.take();
+    assert!(crate::ask_prepared(&g, &ask).unwrap());
+    assert!(std::ptr::eq(FIRST_COUNT_PATTERN.take(), pattern));
+}
+
+#[test]
+fn ask_borrows_unchanged_plans_and_preserves_modifier_scope() {
+    let g = Graph::load_str("<urn:a> <urn:p> 1, 2 .", "turtle").unwrap();
+    for (body, borrowed, answer) in [
+        ("{ <urn:a> <urn:p> 1 }", true, true),
+        ("{ <urn:b> <urn:p> 1 }", true, false),
+        ("{ ?s <urn:p> ?n FILTER(?n > 2) }", true, false),
+        ("{ { ?s <urn:p> 3 } UNION { ?s <urn:p> 2 } }", true, true),
+        ("{ ?s <urn:p> ?n } ORDER BY ?n", false, true),
+        (
+            "{ SELECT DISTINCT ?s WHERE { ?s <urn:p> ?n } OFFSET 1 }",
+            true,
+            false,
+        ),
+        (
+            "{ { SELECT DISTINCT ?s WHERE { ?s <urn:p> 1 } }
+               UNION { SELECT REDUCED ?s WHERE { ?s <urn:p> 3 } } }",
+            false,
+            true,
+        ),
+        (
+            "{ { SELECT DISTINCT ?s WHERE { ?s <urn:p> 3 } } UNION { ?s <urn:p> 2 } }",
+            false,
+            true,
+        ),
+        (
+            "{ { ?s <urn:p> 2 } UNION { SELECT REDUCED ?s WHERE { ?s <urn:p> 3 } } }",
+            false,
+            true,
+        ),
+    ] {
+        let ask = crate::PreparedQuery::parse(&format!("ASK {body}")).unwrap();
+        let spargebra::Query::Ask { pattern, .. } = ask.query() else {
+            unreachable!()
+        };
+        let (_, plan) = crate::explain::query_form_pattern(ask.query());
+        assert_eq!(std::ptr::eq(plan.as_ref(), pattern), borrowed, "{body}");
+        let rows = eval_select(&g, pattern).unwrap();
+        assert_eq!(!rows.rows.is_empty(), answer, "{body}");
+        assert_eq!(crate::ask_prepared(&g, &ask).unwrap(), answer, "{body}");
     }
 }
 
@@ -790,6 +1061,11 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
 /// The solution count without materialising, for shapes whose count is exact from
 /// the index: a single-pattern BGP (range size) under projection / OFFSET-LIMIT.
 pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
+    // Recursive calls under a projection must not replace the caller's pattern.
+    #[cfg(test)]
+    if FIRST_COUNT_PATTERN.get().is_null() {
+        FIRST_COUNT_PATTERN.set(p);
+    }
     // zk-trace: a count/ASK answered from the index range consumes NO
     // attributable input triples, so an armed recorder would capture an
     // empty (insufficient) witness set. Disable the pushdown while recording
@@ -1245,6 +1521,115 @@ fn missing_filter_anchors_prepare_the_bgp_once() {
                 {{ ?p :reviewer ?s, ?o . ?o :role ?r FILTER(?o != ?s) }}
             }}"#
         ));
+    }
+}
+
+#[cfg(all(test, feature = "dp-planner", feature = "value-join"))]
+#[test]
+fn flat_projection_skips_filtered_root_checks() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a :p :b . :b :q :c . :c :r :d, :e .",
+        "turtle",
+    )
+    .unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?x . ?x :q ?y . ?y :r ?z }";
+    let limited = crate::QueryBudget {
+        max_rows: Some(100),
+        ..Default::default()
+    };
+    let expected = crate::query_with_budget(&g, q, &limited).unwrap();
+    filter_probe::ROOT_CHECKED.take();
+    bind_join_run_grouping::DP_PLAN.take();
+    let live = crate::QueryBudget::cancelled_by(Default::default());
+    let actual = crate::query_with_budget(&g, q, &live).unwrap();
+    assert!(bind_join_run_grouping::DP_PLAN.take().is_some());
+    assert_eq!(actual.len(), 2);
+    assert_eq!(actual.rows, expected.rows);
+    assert!(!filter_probe::ROOT_CHECKED.take());
+}
+
+#[cfg(all(test, feature = "algebra-rewrite", not(feature = "yannakakis")))]
+#[test]
+fn indexed_predicate_preserves_duplicate_subjects_and_bound_predicates() {
+    // The two widest predicates straddle the bind crossover by one
+    // non-matching triple. Both must preserve the same subject multiplicities.
+    let mut data = String::from("@prefix : <urn:> . :outside :rare 0 ; :wide 0 .");
+    for i in 0..1100 {
+        data.push_str(&format!(
+            " :s{i} a :T ; :common 0,1,2,3,4,5,6,7 ; :wide 0,1,2,3,4,5,6,7 ."
+        ));
+        data.push_str(&format!(" :x{i} :disjoint 0 ; :mixed 0 ."));
+        if i % 2 == 0 {
+            data.push_str(&format!(" :s{i} :mixed 1,2,3 ."));
+        }
+    }
+    data.push_str(" :s1 :rare 1, 2 . :s1099 :rare 3 . :other :rare 4 .");
+    // Retain both sides of the former rare-predicate threshold on one subject.
+    for i in 0..137 {
+        data.push_str(&format!(" :s2 :below {i} ; :above {i} ."));
+    }
+    data.push_str(" :s2 :above 137 .");
+    let g = Graph::load_str(&data, "turtle").unwrap();
+    let general = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    for (filter, n, indexed) in [
+        ("?p = :rare", 3, true),
+        ("sameTerm(:rare, ?p)", 3, true),
+        ("?p = :mixed", 1650, true),
+        ("?p = :disjoint", 0, true),
+        ("?p = :common", 8800, true),
+        ("?p = :wide", 8800, false),
+        ("?p = :below", 137, true),
+        ("?p = :above", 138, true),
+        ("?p = :outside", 0, true),
+    ] {
+        for (projection, bgp) in [
+            ("?s", "?s a :T . ?s ?p ?v"),
+            ("?s", "?s ?p ?v . ?s a :T"),
+            ("?v ?s ?p", "?s ?p ?v . ?s a :T"),
+        ] {
+            let q =
+                format!("PREFIX : <urn:> SELECT {projection} WHERE {{ {bgp} FILTER({filter}) }}");
+            let prepared = prepare_without_rewrite(&q);
+            let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+            bind_join_run_grouping::take_observed();
+            IRI_FILTER_USED.take();
+            #[cfg(feature = "dp-planner")]
+            bind_join_run_grouping::DP_PLAN.take();
+            let actual = crate::query_prepared(&g, &prepared).unwrap();
+            // The protocol retains the predicate equality. Even when only
+            // the subject is projected this must bypass the star planner.
+            assert!(IRI_FILTER_USED.take(), "{q}");
+            #[cfg(feature = "dp-planner")]
+            assert!(bind_join_run_grouping::DP_PLAN.take().is_none(), "{q}");
+            let probes = bind_join_run_grouping::take_observed().1;
+            // A subject intersection opens just PSO. The grouped join opens the
+            // first subject and its batch, without a speculative PSO scan.
+            let indexed = indexed && g.store().has_perm(sparq_core::store::Perm::Pso);
+            assert_eq!(probes, if indexed { 1 } else { 2 }, "{q}");
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.len(), n);
+            assert_eq!(actual.rows, expected.rows, "{q}");
+
+            // The server supplies the original predicate FILTER and a live deadline.
+            #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+            {
+                IRI_FILTER_USED.set(false);
+                wcoj_tests::KEYED_STAR_STEPS.take();
+                BGP_PREPARATIONS.set(0);
+                let live =
+                    crate::query_prepared_with_budget(&g, &prepared, &select_deadline()).unwrap();
+                assert!(IRI_FILTER_USED.take(), "{q}");
+                if indexed {
+                    assert_eq!(BGP_PREPARATIONS.take(), 1, "{q}");
+                }
+                assert!(wcoj_tests::KEYED_STAR_STEPS.take().is_none(), "{q}");
+                assert_eq!(live.vars, expected.vars);
+                assert_eq!(live.rows, expected.rows, "{q}");
+            }
+        }
     }
 }
 
