@@ -802,6 +802,22 @@ mod indexed_ids_tests {
     }
 
     #[test]
+    fn indexed_ids_for_leaves_out_the_ids_of_named_graphs() {
+        // A named graph's ids belong to its own dictionary, not to the default graph's.
+        let g = Graph::load_dataset(
+            r#"@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+               @prefix ex:  <http://ex/> .
+               ex:g { ex:a geo:asWKT "POINT(0 0)"^^geo:wktLiteral . }"#,
+            "trig",
+        )
+        .unwrap();
+        let idx = GeoIndex::build(&g);
+        assert_eq!(idx.entries().count(), 1);
+        let dict_ptr = std::ptr::from_ref(g.dict()) as usize;
+        assert!(idx.indexed_ids_for(dict_ptr).unwrap().is_empty());
+    }
+
+    #[test]
     fn indexed_ids_for_returns_the_live_literal_ids_on_a_fresh_dict_match() {
         let g = graph();
         let idx = GeoIndex::build(&g);

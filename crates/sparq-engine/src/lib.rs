@@ -609,6 +609,9 @@ pub enum SpatialQuery<'a> {
     /// between the variable and a constant, in EITHER operand order — a window/range
     /// scan. `arg_wkt` is the constant geometry's lexical form. The candidates must
     /// cover every indexed geometry that intersects it, not only those within it.
+    /// Two EMPTY geometries are `sfEquals` without intersecting, so a provider must not
+    /// report an empty geometry as [indexed](SpatialProvider::is_indexed), or must return
+    /// it as a candidate when the constant is empty.
     BboxIntersects { arg_wkt: &'a str },
 }
 
@@ -734,6 +737,9 @@ pub trait SpatialProvider: Send + Sync {
 /// uninstalled when the closure returns. Composes with [`with_functions`] (you
 /// want BOTH: the registry does the exact refinement, the index the pushdown) in
 /// either nesting order. [OPUS-4.8]
+///
+/// If the `geof:` function is not registered, a query that evaluates its FILTER fails.
+/// When the index leaves no row to evaluate, the result is empty instead.
 pub fn with_spatial_index<T>(idx: std::sync::Arc<dyn SpatialProvider>, f: impl FnOnce() -> T) -> T {
     let _guard = exec::spatial::install(idx);
     f()
