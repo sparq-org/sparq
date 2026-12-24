@@ -2,8 +2,9 @@
 //! sign/verify, capability separation + delegation, and epoch transitions.
 
 use sparq_e2ee_ng::capability::{
-    base_grant, delegate, unwrap_capability, wrap_capability, Authority, Capability, Delegation,
-    PublicGrant, ScopedBranch, Validity, CAPABILITY_WRAP_AAD,
+    base_grant, delegate, delegate_capability, unwrap_capability, wrap_capability, Authority,
+    BranchReadSecret, Capability, Delegation, PublicGrant, ScopedBranch, Validity,
+    CAPABILITY_WRAP_AAD,
 };
 use sparq_e2ee_ng::cbor::{enc_bytes, enc_map, enc_uint, Limits, Reader, Writer};
 use sparq_e2ee_ng::envelope::{
@@ -306,6 +307,7 @@ fn publisher_and_admin_keys_never_combined() {
     let mut cap = Capability {
         grant: sample_grant(),
         read_secret: None,
+        extra_read_secrets: Vec::new(),
         publisher_sk: Some([1u8; 32]),
         admin_sk: Some([2u8; 32]),
     };
@@ -463,6 +465,7 @@ fn wrap_capability_rejects_a_capability_that_violates_separation() {
     let mut cap = Capability {
         grant: sample_grant(),
         read_secret: None,
+        extra_read_secrets: Vec::new(),
         publisher_sk: Some([1u8; 32]),
         admin_sk: Some([2u8; 32]),
     };
@@ -838,6 +841,190 @@ fn delegation_narrows_branch_set() {
     ));
     // ...and inheriting from the child inherits only what the child still has.
     assert_eq!(narrow(&child, None).unwrap().branch_scope(), child.branch_scope());
+}
+
+// --- per-branch read secrets (design §8.2 field 19) --------------------------
+
+fn b(branch: u8) -> BranchId {
+    BranchId::from_bytes([branch; 32])
+}
+
+fn secret(branch: u8, s: u8) -> BranchReadSecret {
+    BranchReadSecret { branch: b(branch), secret: Secret32([s; 32]) }
+}
+
+/// The read secrets of [`branch_set_grant`], out of order like its scope.
+fn branch_set_secrets() -> Vec<BranchReadSecret> {
+    vec![secret(0x30, 0x73), secret(0x10, 0x71), secret(0x20, 0x72)]
+}
+
+fn secret_of(cap: &Capability, branch: u8) -> Option<[u8; 32]> {
+    cap.read_secret_for(&b(branch)).map(|s| *s.expose())
+}
+
+/// A wrapped multi-branch read capability is self-contained: the recipient can
+/// open every granted branch, and each secret opens only its own branch.
+#[test]
+fn multi_branch_capability_opens_every_granted_branch() {
+    let admin = SecretSigningKey::from_seed([1u8; 32]);
+    let mut cap = Capability::new_read_set(branch_set_grant(), branch_set_secrets()).unwrap();
+    cap.grant.sign(&admin);
+
+    let recipient = RecipientSecretKey::from_bytes([5u8; 32]);
+    let wrapped = wrap_capability(&cap, &recipient.public()).unwrap();
+    let wire = wrapped.encode();
+    let public = cap.grant.encode();
+    for s in [0x71, 0x72, 0x73] {
+        assert!(!wire.windows(32).any(|w| w == [s; 32]), "secret in the wrapping");
+        assert!(!public.windows(32).any(|w| w == [s; 32]), "secret in the public grant");
+    }
+
+    let opened = unwrap_capability(&recipient, &wrapped, lim()).unwrap();
+    opened.grant.verify(&admin.public()).unwrap();
+    assert_eq!(opened.grant, cap.grant);
+    for scoped in opened.grant.branch_scope() {
+        let ctx = BlockContext { branch: scoped.branch, ..sample_ctx() };
+        let written_under = Secret32([scoped.branch.0[0] / 0x10 + 0x70; 32]);
+        let env =
+            seal_block_random(&written_under, &ctx, &ObjectId::random(), 0, 1, b"q").unwrap();
+        for held in opened.grant.branch_scope() {
+            let got = open_block(opened.read_secret_for(&held.branch).unwrap(), &ctx, &env);
+            assert_eq!(got.is_ok(), held.branch == scoped.branch);
+        }
+    }
+    assert!(opened.read_secret_for(&b(0x40)).is_none());
+}
+
+/// The secrets are not part of the grant: they change neither its bytes nor its
+/// `cap_id`, and a broker rejects an encoding that contains them.
+#[test]
+fn read_secrets_stay_out_of_the_public_grant() {
+    let grant = branch_set_grant();
+    let a = Capability::new_read_set(grant.clone(), branch_set_secrets()).unwrap();
+    let other = vec![secret(0x10, 1), secret(0x20, 2), secret(0x30, 3)];
+    let c = Capability::new_read_set(grant, other).unwrap();
+    assert_eq!(a.grant.encode(), c.grant.encode());
+    assert_eq!(a.grant.cap_id(), c.grant.cap_id());
+
+    // Field 19 alone, without the other secret fields, is refused too.
+    let mut only_19 = a.grant.encode();
+    only_19[0] += 1; // one more map entry (still a one-byte head)
+    only_19.extend_from_slice(&[0x13, 0x80]);
+    assert!(matches!(PublicGrant::decode(&only_19, lim()), Err(Error::Schema(_))));
+}
+
+/// Read authority over a branch set needs a secret for exactly every branch.
+#[test]
+fn read_secrets_must_match_the_branch_set() {
+    let publisher = SecretSigningKey::from_seed([2u8; 32]);
+    let with = |secrets| Capability::new_read_set(branch_set_grant(), secrets);
+    for bad in [
+        vec![],
+        vec![secret(0x10, 1), secret(0x20, 2)],
+        vec![secret(0x10, 1), secret(0x20, 2), secret(0x40, 3)],
+        vec![secret(0x10, 1), secret(0x20, 2), secret(0x20, 3)],
+        vec![secret(0x10, 1), secret(0x20, 2), secret(0x30, 3), secret(0x40, 4)],
+        // One secret for two branches: dropping one of them would drop nothing.
+        vec![secret(0x10, 1), secret(0x20, 2), secret(0x30, 1)],
+        vec![secret(0x10, 1), secret(0x20, 2), secret(0x30, 2)],
+    ] {
+        let got = with(bad.clone());
+        assert!(matches!(got, Err(Error::Separation(_))), "{bad:?}: {got:?}");
+    }
+
+    // The single-secret constructors do not build a half-usable capability.
+    let k = || Secret32([1; 32]);
+    assert!(matches!(
+        Capability::new_read(branch_set_grant(), k()),
+        Err(Error::Separation(_))
+    ));
+    assert!(matches!(
+        Capability::new_write(branch_set_grant(), k(), &publisher),
+        Err(Error::Separation(_))
+    ));
+
+    // Fields are public: validate() catches what a caller mutated in place, in
+    // both directions of the read-authority rule.
+    let mut cap = with(branch_set_secrets()).unwrap();
+    cap.extra_read_secrets.swap(0, 1);
+    assert!(matches!(cap.validate(), Err(Error::Separation(_))));
+    let mut adm =
+        Capability::new_admin(branch_set_grant(), &SecretSigningKey::from_seed([1; 32])).unwrap();
+    adm.extra_read_secrets = vec![secret(0x20, 2), secret(0x30, 3)];
+    assert!(matches!(adm.validate(), Err(Error::Separation(_))));
+    let recipient = RecipientSecretKey::from_bytes([5u8; 32]);
+    assert!(matches!(
+        wrap_capability(&adm, &recipient.public()),
+        Err(Error::Separation(_))
+    ));
+}
+
+/// Delegating a capability to a subset leaves the dropped branches' secrets out
+/// of the child entirely, including when the primary branch is what was dropped.
+#[test]
+fn capability_delegation_drops_secrets_of_dropped_branches() {
+    let admin = SecretSigningKey::from_seed([1u8; 32]);
+    let publisher = SecretSigningKey::from_seed([2u8; 32]);
+    let mut parent =
+        Capability::new_write_set(branch_set_grant(), branch_set_secrets(), &publisher).unwrap();
+    parent.grant.sign(&admin);
+    let narrow = |from: &Capability, branches: Option<Vec<BranchId>>, authority: &[Authority]| {
+        delegate_capability(
+            from,
+            &admin,
+            Delegation {
+                branches,
+                authority: authority.to_vec(),
+                validity: Validity { not_before: 120, not_after: 180 },
+                max_epoch: None,
+            },
+        )
+    };
+    use Authority::{Admin, Publish, Read};
+
+    let child = narrow(&parent, Some(vec![b(0x30), b(0x20)]), &[Read]).unwrap();
+    child.grant.verify(&admin.public()).unwrap();
+    assert_eq!(child.grant.branch_scope(), vec![sb(0x20, 0xA2), sb(0x30, 0xA3)]);
+    assert_eq!(child.grant.parent_grant_id, Some(parent.grant.cap_id()));
+    assert_eq!(secret_of(&child, 0x20), Some([0x72; 32]));
+    assert_eq!(secret_of(&child, 0x30), Some([0x73; 32]));
+    assert_eq!(secret_of(&child, 0x10), None);
+    let bytes = child.encode_secret();
+    assert!(!bytes.windows(32).any(|w| w == [0x71; 32]), "dropped branch's secret");
+    assert!(!bytes.windows(32).any(|w| w == publisher.to_seed()), "dropped publisher key");
+    assert_eq!(Capability::decode_secret(&bytes, lim()).unwrap().grant, child.grant);
+
+    // Down to one branch: an ordinary single-branch capability.
+    let single = narrow(&child, Some(vec![b(0x30)]), &[Read]).unwrap();
+    assert!(single.extra_read_secrets.is_empty());
+    assert_eq!(secret_of(&single, 0x30), Some([0x73; 32]));
+    // A dropped branch cannot be recovered from the child.
+    assert!(matches!(
+        narrow(&single, Some(vec![b(0x20)]), &[Read]),
+        Err(Error::Delegation(_))
+    ));
+
+    // Inheriting keeps everything; dropping `read` drops every read secret.
+    let same = narrow(&parent, None, &[Read, Publish]).unwrap();
+    assert_eq!(same.extra_read_secrets.len(), 2);
+    assert_eq!(same.publisher_sk, Some(publisher.to_seed()));
+    let publish_only = narrow(&parent, None, &[Publish]).unwrap();
+    assert!(publish_only.read_secret.is_none() && publish_only.extra_read_secrets.is_empty());
+
+    // Authority the parent lacks, an admin key, and an inconsistent parent.
+    assert!(matches!(narrow(&child, None, &[Publish]), Err(Error::Delegation(_))));
+    let adm = Capability::new_admin(branch_set_grant(), &admin).unwrap();
+    assert!(matches!(narrow(&adm, None, &[Admin]), Err(Error::Delegation(_))));
+    // The parent is validated as a whole, not just the part the child keeps.
+    let kept = || Some(vec![b(0x20)]);
+    parent.extra_read_secrets[1].secret = parent.extra_read_secrets[0].secret.clone();
+    assert!(matches!(narrow(&parent, kept(), &[Read]), Err(Error::Separation(_))));
+    parent.extra_read_secrets.pop();
+    assert!(matches!(narrow(&parent, kept(), &[Read]), Err(Error::Separation(_))));
+    let mut bad_suite =
+        Capability::new_read_set(branch_set_grant(), branch_set_secrets()).unwrap();
+    bad_suite.grant.suite = "urn:example:not-a-suite".to_string();
+    assert!(matches!(narrow(&bad_suite, kept(), &[Read]), Err(Error::UnknownSuite)));
 }
 
 /// Every `PublicGrant` field is public, so a parent can be hand-built (or
