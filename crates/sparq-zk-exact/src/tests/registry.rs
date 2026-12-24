@@ -791,7 +791,72 @@ fn registry_bench() {
             prove_ms[2],
             verify_ms[2]
         );
+        classic_bench(name, schema, &docs, &query, slots);
     }
+}
+
+/// The same documents and query under the Groth16 method, for comparison.
+fn classic_bench(name: &str, schema: u64, docs: &[(u8, String)], query: &str, slots: u8) {
+    use std::time::Instant;
+    let mut r = request([1; 32]);
+    r.query = query.into();
+    r.max_credentials = slots;
+    r.issuers = docs
+        .iter()
+        .map(|(i, _)| Issuer {
+            schema,
+            ..issuer(*i)
+        })
+        .collect();
+    let wallet: Vec<_> = docs
+        .iter()
+        .map(|(i, text)| {
+            let key = keypair_from_seed(&[*i; 32]);
+            let method = issuer(*i).method;
+            let c = columns::issue_for(schema, text, &method, &key, [5; 32], Default::default());
+            Imported::import(&c.unwrap()).unwrap()
+        })
+        .collect();
+    let t = Instant::now();
+    let setup = crate::Setup::generate_for(&r).unwrap();
+    let setup_ms = t.elapsed().as_secs_f64() * 1e3;
+    let verifier = setup.verifier().unwrap();
+    r.verification_key = verifier.digest();
+    let t = Instant::now();
+    let holder = HolderCache::default()
+        .prefetch(verifier.digest(), &setup.encode())
+        .unwrap();
+    let prefetch_ms = t.elapsed().as_secs_f64() * 1e3;
+    let all: Vec<usize> = (0..wallet.len()).collect();
+    let (mut prove_ms, mut verify_ms) = (vec![], vec![]);
+    let mut bytes = 0;
+    for _ in 0..5 {
+        let t = Instant::now();
+        let select = |_: &Request| Some(all.clone());
+        let e = holder
+            .prove_many(
+                &r,
+                &r.domain,
+                &wallet,
+                &Inputs::default(),
+                select,
+                |_, _| true,
+            )
+            .unwrap();
+        prove_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        verifier.verify(&r, &e).unwrap();
+        verify_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        bytes = e.proof.len();
+    }
+    prove_ms.sort_by(f64::total_cmp);
+    verify_ms.sort_by(f64::total_cmp);
+    println!(
+        "G16BENCH\t{name}\tsetup_ms={setup_ms:.0}\tsetup_bytes={}\tprefetch_ms={prefetch_ms:.0}\tprove_ms={:.1}\tverify_ms={:.1}\tproof_bytes={bytes}",
+        setup.encode().len(),
+        prove_ms[2],
+        verify_ms[2]
+    );
 }
 
 #[test]
