@@ -34,6 +34,9 @@ mod owl;
 #[cfg(feature = "profile")]
 pub mod profile;
 mod rdfs;
+mod trace;
+#[cfg(feature = "profile")]
+use trace::Trace;
 // [Kern] kern/quoted-triple-infer — opt-in QUOTED-TRIPLE (RDF 1.2 reifier) inference
 // for the OWL 2 RL profile: the reif-dtr destructure / reif-ctr construct rules, with
 // reif-ctr restricted to EXISTING triples and leaf-component terms so the Herbrand
@@ -129,7 +132,8 @@ pub fn materialize(profile: Profile, dict: &mut Dict, triples: &mut Vec<[Id; 3]>
     }
 }
 
-/// Materialize a closure and return opt-in rule instrumentation.
+/// [`materialize`], also reporting what each rule cost. The closure is the same; the run is
+/// slower because the rules are evaluated one at a time (see [`profile`](mod@profile)).
 #[cfg(feature = "profile")]
 pub fn materialize_profiled(
     profile: Profile,
@@ -147,21 +151,17 @@ pub fn materialize_profiled_with(
     dict: &mut Dict,
     triples: &mut Vec<[Id; 3]>,
 ) -> (usize, profile::Report) {
+    let mut trace = Trace::new(&mut profiler);
     let added = match profile {
-        Profile::Rdfs => {
-            profiler.observe("RDFS rules", |ts| rdfs::materialize_rdfs(dict, ts), triples)
-        }
-        Profile::OwlRl => profiler.observe(
-            "OWL RL fixpoint rules",
-            |ts| owl::materialize_owl_rl(dict, ts),
-            triples,
-        ),
+        Profile::Rdfs => rdfs::materialize_rdfs_traced(dict, triples, &mut trace),
+        Profile::OwlRl => owl::materialize_owl_rl_traced(dict, triples, &mut trace),
         #[cfg(feature = "d-entail")]
-        Profile::D => profiler.observe(
-            "rdfD1",
-            |ts| dtype::materialize_d(&dtype::Recognized::standard(), dict, ts),
-            triples,
-        ),
+        Profile::D => {
+            let n = dtype::materialize_d(&dtype::Recognized::standard(), dict, triples);
+            trace.record("rdfD1", n, n);
+            trace.round(n);
+            n
+        }
     };
     (added, profiler.finish())
 }

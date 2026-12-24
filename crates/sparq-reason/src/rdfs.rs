@@ -25,6 +25,7 @@
 //! until nothing new appears (#5090). Materialization is an opt-in build-time step, never on
 //! the query hot path.
 
+use crate::trace::{DeltaRule, Trace, SCM_DOM_RNG};
 use crate::Vocab;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -70,55 +71,77 @@ impl RdfsIndex {
 
     /// All immediate RDFS consequences of `[s,p,o]` joining against the current index, pushed
     /// into `out`. Each rule appears in BOTH delta directions (this triple as either premise).
-    pub(crate) fn derive(&self, [s, p, o]: [Id; 3], v: &Vocab, out: &mut Vec<[Id; 3]>) {
+    #[cfg(test)]
+    pub(crate) fn derive(&self, t: [Id; 3], v: &Vocab, out: &mut Vec<[Id; 3]>) {
+        self.derive_where(t, v, |_| true, out)
+    }
+
+    /// The same, restricted to the rules `fires` accepts.
+    #[inline]
+    pub(crate) fn derive_where(
+        &self,
+        [s, p, o]: [Id; 3],
+        v: &Vocab,
+        fires: impl Fn(DeltaRule) -> bool,
+        out: &mut Vec<[Id; 3]>,
+    ) {
+        let (rdfs2, rdfs3, rdfs7) = (
+            fires(DeltaRule::Rdfs2),
+            fires(DeltaRule::Rdfs3),
+            fires(DeltaRule::Rdfs7),
+        );
         if p == v.sub_class {
-            // rdfs11 (s sc o)(o sc x)⊢(s sc x) and (c sc s)(s sc o)⊢(c sc o)
-            if let Some(xs) = self.sc_super.get(&o) {
-                out.extend(xs.iter().map(|&x| [s, v.sub_class, x]));
-            }
-            if let Some(cs) = self.sc_sub.get(&s) {
-                out.extend(cs.iter().map(|&c| [c, v.sub_class, o]));
+            if fires(DeltaRule::Rdfs11) {
+                // rdfs11 (s sc o)(o sc x)⊢(s sc x) and (c sc s)(s sc o)⊢(c sc o)
+                if let Some(xs) = self.sc_super.get(&o) {
+                    out.extend(xs.iter().map(|&x| [s, v.sub_class, x]));
+                }
+                if let Some(cs) = self.sc_sub.get(&s) {
+                    out.extend(cs.iter().map(|&c| [c, v.sub_class, o]));
+                }
             }
             // rdfs9 (y type s)(s sc o)⊢(y type o)
-            if let Some(ys) = self.type_sub.get(&s) {
+            if let Some(ys) = self.type_sub.get(&s).filter(|_| fires(DeltaRule::Rdfs9)) {
                 out.extend(ys.iter().map(|&y| [y, v.ty, o]));
             }
         } else if p == v.sub_prop {
-            // rdfs5 transitivity (both directions)
-            if let Some(xs) = self.sp_super.get(&o) {
-                out.extend(xs.iter().map(|&x| [s, v.sub_prop, x]));
-            }
-            if let Some(cs) = self.sp_sub.get(&s) {
-                out.extend(cs.iter().map(|&c| [c, v.sub_prop, o]));
+            if fires(DeltaRule::Rdfs5) {
+                // rdfs5 transitivity (both directions)
+                if let Some(xs) = self.sp_super.get(&o) {
+                    out.extend(xs.iter().map(|&x| [s, v.sub_prop, x]));
+                }
+                if let Some(cs) = self.sp_sub.get(&s) {
+                    out.extend(cs.iter().map(|&c| [c, v.sub_prop, o]));
+                }
             }
             // rdfs7 (x s y)(s sp o)⊢(x o y)
-            if let Some(pairs) = self.po.get(&s) {
+            if let Some(pairs) = self.po.get(&s).filter(|_| rdfs7) {
                 out.extend(pairs.iter().map(|&(x, y)| [x, o, y]));
             }
         } else if p == v.ty {
             // rdfs9 (s type o)(o sc d)⊢(s type d)
-            if let Some(ds) = self.sc_super.get(&o) {
+            if let Some(ds) = self.sc_super.get(&o).filter(|_| fires(DeltaRule::Rdfs9)) {
                 out.extend(ds.iter().map(|&d| [s, v.ty, d]));
             }
         } else if p == v.domain {
             // rdfs2 (x s y)(s domain o)⊢(x type o)
-            if let Some(pairs) = self.po.get(&s) {
+            if let Some(pairs) = self.po.get(&s).filter(|_| rdfs2) {
                 out.extend(pairs.iter().map(|&(x, _)| [x, v.ty, o]));
             }
         } else if p == v.range {
             // rdfs3 (x s y)(s range o)⊢(y type o)
-            if let Some(pairs) = self.po.get(&s) {
+            if let Some(pairs) = self.po.get(&s).filter(|_| rdfs3) {
                 out.extend(pairs.iter().map(|&(_, y)| [y, v.ty, o]));
             }
         }
         // For the OTHER delta direction of rdfs7/2/3: this (s p o) as the data triple.
-        if let Some(qs) = self.sp_super.get(&p) {
+        if let Some(qs) = self.sp_super.get(&p).filter(|_| rdfs7) {
             out.extend(qs.iter().map(|&q| [s, q, o]));
         }
-        if let Some(cs) = self.domain.get(&p) {
+        if let Some(cs) = self.domain.get(&p).filter(|_| rdfs2) {
             out.extend(cs.iter().map(|&c| [s, v.ty, c]));
         }
-        if let Some(cs) = self.range.get(&p) {
+        if let Some(cs) = self.range.get(&p).filter(|_| rdfs3) {
             out.extend(cs.iter().map(|&c| [o, v.ty, c]));
         }
     }
@@ -454,6 +477,62 @@ pub(crate) fn sweep(
     out
 }
 
+/// [`sweep`], evaluated one rule at a time so that `trace` can charge each of them.
+#[allow(clippy::too_many_arguments)]
+fn traced_sweep(
+    triples: &[[Id; 3]],
+    v: &Vocab,
+    sc: &FxHashMap<Id, Vec<Id>>,
+    sp: &FxHashMap<Id, Vec<Id>>,
+    dom: &FxHashMap<Id, Vec<Id>>,
+    rng: &FxHashMap<Id, Vec<Id>>,
+    px: Option<&PropExpand>,
+    trace: &mut Trace,
+) -> Vec<[Id; 3]> {
+    let mut out = Vec::new();
+    trace.start();
+    for &[s, _, o] in triples.iter().filter(|t| t[1] == v.ty) {
+        if let Some(ds) = sc.get(&o) {
+            out.extend(ds.iter().map(|&d| [s, v.ty, d]));
+        }
+    }
+    trace.mark(DeltaRule::Rdfs9.name(), out.len());
+
+    // Rewritten edges are typed through their derived predicate, the others through their own.
+    let mut typed_by_predicate = Vec::new();
+    for &[s, p, o] in triples.iter().filter(|t| t[1] != v.ty) {
+        if let Some(rewrites) = px.and_then(|px| px.map.get(&p)) {
+            for &(r, swapped) in rewrites {
+                let edge = if swapped { [o, r, s] } else { [s, r, o] };
+                out.push(edge);
+                typed_by_predicate.push(edge);
+            }
+        } else {
+            typed_by_predicate.push([s, p, o]);
+            if let Some(qs) = sp.get(&p) {
+                out.extend(qs.iter().map(|&q| [s, q, o]));
+            }
+        }
+    }
+    trace.mark(
+        if px.is_some() {
+            "rdfs7, prp-inv, prp-symp, prp-eqp"
+        } else {
+            DeltaRule::Rdfs7.name()
+        },
+        out.len(),
+    );
+    for (rule, classes, at) in [(DeltaRule::Rdfs2, dom, 0), (DeltaRule::Rdfs3, rng, 2)] {
+        for t in &typed_by_predicate {
+            if let Some(cs) = classes.get(&t[1]) {
+                out.extend(cs.iter().map(|&c| [t[at], v.ty, c]));
+            }
+        }
+        trace.mark(rule.name(), out.len());
+    }
+    out
+}
+
 /// Drop the candidates already asserted, de-duplicate the rest, and return them sorted (so the
 /// materialized output is deterministic). With the `parallel` feature the filter + sort run on
 /// rayon — a one-shot dedup, unlike the per-round HashSet churn of the old fixpoint.
@@ -589,7 +668,16 @@ pub(crate) fn prop_orientation_closure(
 
 /// Expand `triples` in place with the RDFS closure. Returns the number of NEW triples added.
 pub fn materialize_rdfs(dict: &mut Dict, triples: &mut Vec<[Id; 3]>) -> usize {
-    rdfs_closure(dict, triples, false, &MonoOwl::default())
+    materialize_rdfs_traced(dict, triples, &mut Trace::off())
+}
+
+/// [`materialize_rdfs`], reporting each rule's cost to `trace`.
+pub(crate) fn materialize_rdfs_traced(
+    dict: &mut Dict,
+    triples: &mut Vec<[Id; 3]>,
+    trace: &mut Trace,
+) -> usize {
+    rdfs_closure(dict, triples, false, &MonoOwl::default(), trace)
 }
 
 /// The RDFS closure, plus — when `emit_dr_closure` — the OWL-RL `scm-dom1/2` / `scm-rng1/2`
@@ -612,10 +700,11 @@ pub(crate) fn rdfs_closure(
     triples: &mut Vec<[Id; 3]>,
     emit_dr_closure: bool,
     mono: &MonoOwl,
+    trace: &mut Trace,
 ) -> usize {
     let v = Vocab::intern(dict);
     let original: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
-    let derived = closure_derived(&original, &v, emit_dr_closure, mono);
+    let derived = closure_derived(&original, &v, emit_dr_closure, mono, trace);
 
     let added = derived.len();
     triples.clear();
@@ -635,7 +724,9 @@ pub(crate) fn closure_derived(
     v: &Vocab,
     emit_dr_closure: bool,
     mono: &MonoOwl,
+    trace: &mut Trace,
 ) -> Vec<[Id; 3]> {
+    trace.start();
     // Plain RDFS (no OWL axioms, no scm-dom/rng output) on a meta schema: the semi-naive
     // fixpoint, which is linear in the joins it performs. Deciding "meta" needs only the
     // subPropertyOf closure and the raw domains/ranges, so no single-pass round runs first.
@@ -652,9 +743,11 @@ pub(crate) fn closure_derived(
         rayon::slice::ParallelSliceMut::par_sort_unstable(&mut d[..]);
         #[cfg(not(feature = "parallel"))]
         d.sort_unstable();
+        trace.record("rdfs2/3/5/7/9/11 (meta-schema fixpoint)", d.len(), d.len());
+        trace.round(d.len());
         return d;
     }
-    let first = closure_round(original, None, v, emit_dr_closure, mono);
+    let first = closure_round(original, None, v, emit_dr_closure, mono, trace);
     if !first.meta || first.derived.is_empty() {
         return first.derived;
     }
@@ -674,7 +767,14 @@ pub(crate) fn closure_derived(
     let mut fresh = first.derived;
     while !fresh.is_empty() {
         current.extend(fresh);
-        let round = closure_round(&current, Some(&schema_edges), v, emit_dr_closure, mono);
+        let round = closure_round(
+            &current,
+            Some(&schema_edges),
+            v,
+            emit_dr_closure,
+            mono,
+            trace,
+        );
         schema_edges.extend(round.swept_schema);
         fresh = round.derived;
     }
@@ -747,7 +847,9 @@ fn closure_round(
     v: &Vocab,
     emit_dr_closure: bool,
     mono: &MonoOwl,
+    trace: &mut Trace,
 ) -> ClosureRound {
+    trace.start();
     // 1. Raw schema maps from the input.
     let mut sc: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
     let mut sp: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
@@ -779,9 +881,13 @@ fn closure_round(
 
     // 2. Saturate the schema (small, serial).
     let sc_closure = transitive_closure(&sc);
+    trace.record(DeltaRule::Rdfs11.name(), 0, 0);
     let sp_closure = transitive_closure(&sp);
+    trace.record(DeltaRule::Rdfs5.name(), 0, 0);
     let dom_full = close_dr(&dom, &sp_closure, &sc_closure);
+    trace.record(DeltaRule::Rdfs2.name(), 0, 0);
     let rng_full = close_dr(&rng, &sp_closure, &sc_closure);
+    trace.record(DeltaRule::Rdfs3.name(), 0, 0);
 
     // Property-orientation closure for inverseOf/SymmetricProperty (only when needed).
     let prop_expand = if mono.needs_prop_expand() {
@@ -794,15 +900,29 @@ fn closure_round(
 
     // 3. Single parallel ABox sweep + the schema-closure triples (rdfs11 / rdfs5).
     let asserted: Vec<[Id; 3]> = original.iter().copied().collect();
-    let mut emitted = sweep(
-        &asserted,
-        v,
-        &sc_closure,
-        &sp_closure,
-        &dom_full,
-        &rng_full,
-        prop_expand.as_ref(),
-    );
+    let px = prop_expand.as_ref();
+    let mut emitted = if trace.on() {
+        traced_sweep(
+            &asserted,
+            v,
+            &sc_closure,
+            &sp_closure,
+            &dom_full,
+            &rng_full,
+            px,
+            trace,
+        )
+    } else {
+        sweep(
+            &asserted,
+            v,
+            &sc_closure,
+            &sp_closure,
+            &dom_full,
+            &rng_full,
+            px,
+        )
+    };
     // The sweep routes `rdf:type` assertions to rdfs9 only. When `rdf:type` is itself a
     // sub-property or carries a domain/range, rdfs2/3/7 (and the OWL property rewrite) must
     // also fire on them.
@@ -821,6 +941,7 @@ fn closure_round(
                 ),
             }
         }
+        trace.mark("rdfs2/3/7, prp-* (on rdf:type)", emitted.len());
     }
     let swept_schema: Vec<[Id; 3]> = if meta {
         let is_schema =
@@ -836,9 +957,11 @@ fn closure_round(
     for (&c, ds) in &sc_closure {
         emitted.extend(ds.iter().map(|&d| [c, v.sub_class, d]));
     }
+    trace.mark(DeltaRule::Rdfs11.name(), emitted.len());
     for (&p, qs) in &sp_closure {
         emitted.extend(qs.iter().map(|&q| [p, v.sub_prop, q]));
     }
+    trace.mark(DeltaRule::Rdfs5.name(), emitted.len());
     // OWL-RL scm-dom1/2 + scm-rng1/2: the saturated domain/range sets ARE their closure.
     if emit_dr_closure {
         for (&p, cs) in &dom_full {
@@ -847,9 +970,21 @@ fn closure_round(
         for (&p, cs) in &rng_full {
             emitted.extend(cs.iter().map(|&c| [p, v.range, c]));
         }
+        trace.mark(SCM_DOM_RNG, emitted.len());
     }
 
     // 4. De-duplicate the derived facts, drop those already asserted, sort for determinism.
+    if trace.on() {
+        let mut seen: FxHashSet<[Id; 3]> = FxHashSet::default();
+        trace.start();
+        for (rule, range) in trace.take_marks() {
+            let before = seen.len();
+            seen.extend(emitted[range].iter().filter(|t| !original.contains(*t)));
+            trace.record(rule, 0, seen.len() - before);
+        }
+        trace.round(seen.len());
+        emitted = seen.into_iter().collect();
+    }
     ClosureRound {
         derived: dedup_derived(emitted, original),
         meta,
@@ -986,7 +1121,7 @@ mod tests {
                 .collect();
             let no_dr = |t: &[Id; 3]| t[1] != v.domain && t[1] != v.range;
             let mut rounds: FxHashSet<[Id; 3]> =
-                closure_derived(&orig, &v, true, &MonoOwl::default())
+                closure_derived(&orig, &v, true, &MonoOwl::default(), &mut Trace::off())
                     .into_iter()
                     .collect();
             rounds.extend(orig.iter().copied());
@@ -1077,7 +1212,7 @@ mod tests {
             ..MonoOwl::default()
         };
         let mut triples = vec![[p, dom, c], [p, rng, d], [a, p, b]];
-        rdfs_closure(&mut dict, &mut triples, false, &mono);
+        rdfs_closure(&mut dict, &mut triples, false, &mono, &mut Trace::off());
         let set: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
         assert!(set.contains(&[a, ty, c]), "rdfs2 domain typing must survive active PropExpand");
         assert!(set.contains(&[b, ty, d]), "rdfs3 range typing must survive active PropExpand");
@@ -1209,7 +1344,7 @@ mod tests {
             ..MonoOwl::default()
         };
         let mut triples = vec![[x, v.ty, a], [m, p, n]];
-        rdfs_closure(&mut dict, &mut triples, false, &mono);
+        rdfs_closure(&mut dict, &mut triples, false, &mono, &mut Trace::off());
         let set: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
         assert!(set.contains(&[x, v.ty, b]), "equivalentClass: x type A ⊢ x type B");
         assert!(set.contains(&[a, v.sub_class, b]), "equivalentClass emits A sc B");
@@ -1227,7 +1362,7 @@ mod tests {
         let (knows, m, n) = (ex(&mut dict, "knows"), ex(&mut dict, "m"), ex(&mut dict, "n"));
         let mono = MonoOwl { symmetric: [knows].into_iter().collect(), ..MonoOwl::default() };
         let mut triples = vec![[m, knows, n]];
-        rdfs_closure(&mut dict, &mut triples, false, &mono);
+        rdfs_closure(&mut dict, &mut triples, false, &mono, &mut Trace::off());
         let set: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
         assert!(set.contains(&[n, knows, m]), "prp-symp: symmetric edge is swapped");
     }
@@ -1245,7 +1380,7 @@ mod tests {
             ..MonoOwl::default()
         };
         let mut triples = vec![[a, hp, b]];
-        rdfs_closure(&mut dict, &mut triples, false, &mono);
+        rdfs_closure(&mut dict, &mut triples, false, &mono, &mut Trace::off());
         let set: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
         assert!(set.contains(&[b, hc, a]), "prp-inv: inverse predicate with swapped s/o");
     }
@@ -1261,12 +1396,24 @@ mod tests {
         let base = vec![[p, v.sub_prop, q], [q, v.domain, d]];
         // Default RDFS: scm-dom NOT emitted.
         let mut off = base.clone();
-        rdfs_closure(&mut dict, &mut off, false, &MonoOwl::default());
+        rdfs_closure(
+            &mut dict,
+            &mut off,
+            false,
+            &MonoOwl::default(),
+            &mut Trace::off(),
+        );
         let off_set: FxHashSet<[Id; 3]> = off.iter().copied().collect();
         assert!(!off_set.contains(&[p, v.domain, d]), "scm-dom is off in plain RDFS");
         // emit_dr_closure: p inherits q's domain as an explicit (p domain D) triple.
         let mut on = base;
-        rdfs_closure(&mut dict, &mut on, true, &MonoOwl::default());
+        rdfs_closure(
+            &mut dict,
+            &mut on,
+            true,
+            &MonoOwl::default(),
+            &mut Trace::off(),
+        );
         let on_set: FxHashSet<[Id; 3]> = on.iter().copied().collect();
         assert!(on_set.contains(&[p, v.domain, d]), "scm-dom: subproperty inherits domain triple");
         assert!(on_set.contains(&[q, v.domain, d]), "scm-dom: q's own domain re-emitted");
@@ -1476,7 +1623,7 @@ mod tests {
             ..MonoOwl::default()
         };
         let mut triples = vec![[hc, v.domain, child], [a, hp, b]];
-        rdfs_closure(&mut dict, &mut triples, false, &mono);
+        rdfs_closure(&mut dict, &mut triples, false, &mono, &mut Trace::off());
         let set: FxHashSet<[Id; 3]> = triples.iter().copied().collect();
         assert!(set.contains(&[b, hc, a]), "prp-inv: derived edge is oriented (b hasChild a)");
         assert!(
@@ -1524,7 +1671,7 @@ mod tests {
             [x, v.ty, c],
         ];
         let mut triples = asserted.clone();
-        rdfs_closure(&mut dict, &mut triples, false, &mono);
+        rdfs_closure(&mut dict, &mut triples, false, &mono, &mut Trace::off());
         // Expected output layout (documented `rdfs_closure` contract): sorted originals, then
         // the sorted derived set — (s q o) by rdfs7/prp-eqp composition, (s type C/D) by the
         // inherited-domain typing closed up the subclass graph, (y sym x) by prp-symp, and
