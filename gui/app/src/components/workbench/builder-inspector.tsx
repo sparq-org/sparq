@@ -32,6 +32,7 @@ import {
   addFilter,
   addLink,
   addNode,
+  classesOf,
   freeName,
   moveToNewGroup,
   nameFromIri,
@@ -208,6 +209,10 @@ function NodeEditor({ node, model, source, edit, select }: EditorProps & { node:
   const caption = React.useMemo(() => modelCaptions(model), [model]);
   const { term } = node;
   const variable = term.kind === "variable" ? term.name : null;
+  // What comes next is usually a link for a resource, and a filter for a value.
+  const isResource = classesOf(model, node.id).length > 0;
+  const filters =
+    variable === null ? null : <Filters variable={variable} node={node} model={model} source={source} edit={edit} />;
   return (
     <div className="space-y-3" data-builder-node>
       <PanelHead
@@ -264,7 +269,7 @@ function NodeEditor({ node, model, source, edit, select }: EditorProps & { node:
           onChange={(value) => edit((m) => setNodeTerm(m, node.id, value), `value ${node.id}`)}
         />
       )}
-      {variable === null ? null : <Filters variable={variable} node={node} model={model} source={source} edit={edit} />}
+      {isResource ? null : filters}
       {term.kind === "literal" ? null : (
         <>
           <Classes node={node} model={model} source={source} edit={edit} />
@@ -272,6 +277,7 @@ function NodeEditor({ node, model, source, edit, select }: EditorProps & { node:
           <Links node={node} model={model} select={select} caption={caption} />
         </>
       )}
+      {isResource ? filters : null}
     </div>
   );
 }

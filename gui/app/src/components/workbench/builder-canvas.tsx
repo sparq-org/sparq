@@ -227,7 +227,7 @@ export function BuilderCanvas({
         }}
       >
         <defs>
-          <marker id={arrowId} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <marker id={arrowId} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
             <path d="M0 1 L9 5 L0 9 Z" className="fill-muted-foreground" />
           </marker>
         </defs>

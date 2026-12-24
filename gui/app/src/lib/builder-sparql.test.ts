@@ -159,6 +159,9 @@ test("whatever cannot be written is left out and named, once", () => {
   assert.equal(messages(hostile).length, 1);
   assert.deepEqual(lines(hostile), ["  ?person a foaf:Person ."]);
 
+  const unlinked = addNode(model, iri("no scheme"));
+  assert.deepEqual(messages(unlinked.model), ["no scheme: SPARQL cannot name the IRI “no scheme”."]);
+
   const said = addLink(addNode(model, { kind: "literal", value: "x" }).model, "i5", person, iri(`${EX}p`));
   assert.deepEqual(messages(said.model), ["“x” is a literal value, so nothing can be said about it."]);
 
