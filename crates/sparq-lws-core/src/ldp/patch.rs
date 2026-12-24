@@ -1,212 +1,42 @@
 // AUTHORED-BY Claude Opus 4.8
-//! The Solid **N3 Patch** engine (`text/n3`).
+//! The Solid **N3 Patch** (`text/n3`) and the supported subset of SPARQL Update, applied to the
+//! triples of one resource.
 //!
-//! Implements the Solid Protocol N3 Patch document shape
-//! (<https://solidproject.org/TR/protocol#n3-patch>): a single `solid:InsertDeletePatch` resource
-//! with `solid:inserts`, `solid:deletes`, and `solid:where` formula objects (each a `{ … }` graph).
-//! The patch is applied to the target resource's existing graph and the result re-serialised.
-//!
-//! ## What this implements
-//!
-//! - **`solid:inserts` + `solid:deletes`** (concrete triples, no variables): the delete-then-insert
-//!   set operations over the target graph, with the spec's preconditions (every `deletes` triple
-//!   must be present; an `InsertDeletePatch` must carry at least one of inserts/deletes).
-//! - **`solid:where`** (the templated/conditional form): the variable solver. The `where` formula is
-//!   a basic graph pattern (BGP) of triple *patterns* (terms may be SPARQL variables **or
-//!   blank-node existentials** — see below). It is matched against the target's graph by conjunctive
-//!   unification; the **single** resulting binding substitutes into the `inserts`/`deletes`
-//!   templates, which are then applied. See the precise spec-faithful solution-count rule below.
-//!
-//! ## Spec-faithful solution-count semantics (the load-bearing call)
-//!
-//! The Solid Protocol §N3 Patch is explicit and unambiguous: *"If `?conditions` is non-empty, find
-//! all (possibly empty) variable mappings such that all of the resulting triples occur in the
-//! dataset. **If no such mapping exists, or if multiple mappings exist, the server MUST respond with
-//! a `409` status code.**"* So a non-empty `where` requires **exactly one** solution — **zero** and
-//! **more-than-one** are *both* a `409 Conflict`, NOT a no-op and NOT a per-solution fan-out. (This
-//! differs from a SPARQL `DELETE/INSERT … WHERE`, which fans out over every solution; the Solid N3
-//! Patch deliberately does not.) The where's templates therefore apply exactly once, with the unique
-//! binding. An *empty* `where { }` constrains nothing and the patch must be fully concrete.
-//!
-//! ## Static (parse-time) constraints, per spec
-//!
-//! - The `inserts`/`deletes` formulae **MUST NOT contain variables that do not occur in the
-//!   `where` formula** — a free (unbound) variable in a template is a structural error (`422`), never
-//!   silently left as a variable in the output graph.
-//! - The `inserts`/`deletes` formulae **MUST NOT contain blank nodes** (`422`). A blank node in the
-//!   `where` pattern is fine, but it is an **existential variable** scoped to that formula — `_:x`
-//!   means "there exists some term", matches like a variable, and two `_:x` occurrences in the same
-//!   `where` must bind to the same term (a join). It does NOT match only its parser-generated id.
-//!   (Concrete blank nodes in the *target* graph are matched as usual when a pattern names them via
-//!   a variable/existential.)
-//!
-//! Per the house rule, the patch document is parsed with the vetted `oxttl` N3 parser (formulas →
-//! blank-node-named graphs), never hand-parsed.
+//! What an N3 Patch may look like and what its `solid:where` means live in [`sparq_n3_patch`],
+//! which `sparq-server` uses too (<https://solidproject.org/TR/protocol#n3-patch>). This module maps
+//! its outcomes to this server's errors: a document that is not one valid patch is a `422`, and a
+//! patch that does not fit the resource (no variable mapping or several, or a delete of an absent
+//! triple) is a `409`. Applying the changes is done here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use oxrdf::{GraphName, NamedOrBlankNode, Term, Triple, Variable};
-use oxttl::n3::{N3Parser, N3Quad, N3Term};
+use oxrdf::{NamedOrBlankNode, Term, Triple};
+use sparq_n3_patch::{Changes, PatchError, ResolveError};
+pub use sparq_n3_patch::{N3Patch, PatTerm, PatTriple};
 
 use crate::error::ServerError;
 
-/// The Solid terms vocabulary IRIs used by an N3 Patch.
-const SOLID_INSERTS: &str = "http://www.w3.org/ns/solid/terms#inserts";
-const SOLID_DELETES: &str = "http://www.w3.org/ns/solid/terms#deletes";
-const SOLID_WHERE: &str = "http://www.w3.org/ns/solid/terms#where";
-const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-const SOLID_INSERT_DELETE_PATCH: &str = "http://www.w3.org/ns/solid/terms#InsertDeletePatch";
-
-/// A term in a triple pattern: a concrete RDF term, a (named) SPARQL variable, or a `where`-scoped
-/// existential (a blank node in the `solid:where` formula).
-///
-/// Used uniformly for the `where`, `inserts`, and `deletes` formulae. A formula with no variables
-/// collapses to all-`Term` patterns, which is exactly the concrete (un-templated) patch case.
-///
-/// ## Why blank nodes in `where` are existentials, not concrete terms
-///
-/// In N3-Patch (and SPARQL) a blank node in a graph PATTERN is an existential variable: `_:x`
-/// means "there exists some term", scoped to that formula, and repeated occurrences of the same
-/// label within the formula must bind to the **same** term (a join). It must NOT match only the
-/// parser-generated concrete blank-node id. We therefore lift each `where`-clause blank node into a
-/// dedicated [`PatTerm::WhereBlank`] existential, keyed by its (formula-local) label, so the BGP
-/// solver treats it like a variable. Blank nodes in the `inserts`/`deletes` templates remain
-/// forbidden (a parse-time `422`), so this variant only ever originates from a `where` formula.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PatTerm {
-    /// A concrete RDF term (named node, blank node, or literal).
-    Term(Term),
-    /// A SPARQL variable (`?x`) — to be bound by the `where` solver.
-    Var(Variable),
-    /// A `where`-scoped existential, from a blank node in the `solid:where` formula. The held
-    /// string is the blank node's label (e.g. `x` for `_:x`); two occurrences of the same label in
-    /// one `where` formula are the same existential and must unify to the same term.
-    WhereBlank(String),
-}
-
-/// A triple pattern (subject/predicate/object, each possibly a variable).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PatTriple {
-    pub subject: PatTerm,
-    pub predicate: PatTerm,
-    pub object: PatTerm,
-}
-
-/// A parsed N3 Patch: the `where` basic graph pattern plus the delete/insert templates.
-///
-/// When `where` is empty, `deletes`/`inserts` are guaranteed (by parse-time validation) to be
-/// variable-free, i.e. concrete triples.
-#[derive(Debug, Default, Clone)]
-pub struct N3Patch {
-    /// The `solid:where` basic graph pattern (empty ⇒ an unconditional, fully-concrete patch).
-    pub conditions: Vec<PatTriple>,
-    /// The `solid:deletes` template.
-    pub deletes: Vec<PatTriple>,
-    /// The `solid:inserts` template.
-    pub inserts: Vec<PatTriple>,
-}
-
 /// Parse a `text/n3` Solid N3 Patch document, resolving relative IRIs against `base_iri`.
-///
-/// Returns the where/delete/insert templates. A document that is not a well-formed single
-/// `InsertDeletePatch`, or that violates a static spec constraint (an unbound template variable, a
-/// blank node in a template), is an error (4xx) — never silently dropped.
 pub fn parse_n3_patch(body: &[u8], base_iri: &str) -> Result<N3Patch, ServerError> {
-    let parser = N3Parser::new()
-        .with_base_iri(base_iri)
-        .map_err(|e| ServerError::BadRequest(format!("invalid base IRI: {e}")))?;
+    sparq_n3_patch::parse(body, Some(base_iri)).map_err(|e| match e {
+        PatchError::BaseIri(_) => ServerError::BadRequest(e.to_string()),
+        _ => ServerError::UnprocessablePatch(e.to_string()),
+    })
+}
 
-    let mut quads: Vec<N3Quad> = Vec::new();
-    for q in parser.for_slice(body) {
-        let q = q.map_err(|e| ServerError::UnprocessablePatch(format!("invalid N3: {e}")))?;
-        quads.push(q);
-    }
+/// The most work a patch's `solid:where` may be, in the steps of [`N3Patch::resolve`]. Its first
+/// condition reads the whole resource, and each later one may again for every candidate so far.
+const MAX_STEPS: usize = 2_000_000;
 
-    // Partition into the default graph (the patch description) and the formula graphs (the `{ … }`
-    // blocks, each a distinct blank-node graph name).
-    let mut description: Vec<&N3Quad> = Vec::new();
-    for q in &quads {
-        if q.graph_name == GraphName::DefaultGraph {
-            description.push(q);
+/// The concrete triples `patch` deletes from and inserts into `graph`.
+fn resolve(patch: &N3Patch, graph: &HashSet<&Triple>) -> Result<Changes, ServerError> {
+    patch.resolve(graph, MAX_STEPS).map_err(|e| match e {
+        ResolveError::Conflict(conflict) => ServerError::Conflict(conflict.to_string()),
+        ResolveError::Invalid(rule) => ServerError::UnprocessablePatch(rule.into()),
+        ResolveError::TooMuchWork => {
+            ServerError::UnprocessablePatch("the solid:where clause takes too much work to solve".into())
         }
-    }
-
-    // Find the patch resource's formula references: subject patch -> solid:inserts/deletes/where ->
-    // a formula (blank-node graph name). Reject a patch that names an unknown predicate shape.
-    let mut inserts_formula: Option<GraphName> = None;
-    let mut deletes_formula: Option<GraphName> = None;
-    let mut where_formula: Option<GraphName> = None;
-    let mut declared_patch_type = false;
-
-    for q in &description {
-        let pred_iri = match &q.predicate {
-            N3Term::NamedNode(n) => n.as_str(),
-            // A variable/blank predicate in the patch description is not a valid patch shape.
-            _ => {
-                return Err(ServerError::UnprocessablePatch(
-                    "patch description predicate must be an IRI".into(),
-                ))
-            }
-        };
-        match pred_iri {
-            SOLID_INSERTS => inserts_formula = Some(formula_graph(&q.object)?),
-            SOLID_DELETES => deletes_formula = Some(formula_graph(&q.object)?),
-            SOLID_WHERE => where_formula = Some(formula_graph(&q.object)?),
-            RDF_TYPE => {
-                if matches!(&q.object, N3Term::NamedNode(n) if n.as_str() == SOLID_INSERT_DELETE_PATCH)
-                {
-                    declared_patch_type = true;
-                }
-            }
-            // Any other predicate on the patch description is ignored (forward-compat), but we do not
-            // accept a patch that declares NONE of inserts/deletes (checked below).
-            _ => {}
-        }
-    }
-
-    // The type triple is conventional; we do not hard-require it (some clients omit it), but if NO
-    // patch operation is present at all the document is not an actionable patch.
-    let _ = declared_patch_type;
-
-    // The `where` BGP: triple patterns, variables allowed (blank nodes allowed here per spec).
-    let conditions = match where_formula {
-        Some(g) => pattern_triples(&quads, &g, FormulaKind::Where)?,
-        None => Vec::new(),
-    };
-    // The deletes/inserts TEMPLATES: triple patterns, variables allowed but blank nodes forbidden.
-    let deletes = match deletes_formula {
-        Some(g) => pattern_triples(&quads, &g, FormulaKind::Template)?,
-        None => Vec::new(),
-    };
-    let inserts = match inserts_formula {
-        Some(g) => pattern_triples(&quads, &g, FormulaKind::Template)?,
-        None => Vec::new(),
-    };
-
-    if deletes.is_empty() && inserts.is_empty() {
-        return Err(ServerError::UnprocessablePatch(
-            "an N3 patch must specify at least one of solid:inserts / solid:deletes".into(),
-        ));
-    }
-
-    // Spec: the inserts/deletes formulae MUST NOT contain variables that do not occur in `where`.
-    // A free template variable can never be bound ⇒ a 422 structural error, not a runtime surprise.
-    let where_vars = collect_vars(&conditions);
-    for t in deletes.iter().chain(inserts.iter()) {
-        for v in pat_triple_vars(t) {
-            if !where_vars.contains(v.as_str()) {
-                return Err(ServerError::UnprocessablePatch(format!(
-                    "variable ?{} appears in solid:inserts/deletes but not in solid:where",
-                    v.as_str()
-                )));
-            }
-        }
-    }
-
-    Ok(N3Patch {
-        conditions,
-        deletes,
-        inserts,
+        ResolveError::Graph(never) => match never {},
     })
 }
 
@@ -219,17 +49,15 @@ pub fn appended_ntriples(patch: &N3Patch) -> Option<Result<String, ServerError>>
     if !patch.conditions.is_empty() || !patch.deletes.is_empty() {
         return None;
     }
-    Some(
-        instantiate_all(&patch.inserts, &Binding::default()).map(|inserts| {
-            let mut fresh = HashMap::new();
-            let mut text = String::new();
-            for t in inserts {
-                text.push_str(&relabeled(&t, &mut fresh).to_string());
-                text.push_str(" .\n");
-            }
-            text
-        }),
-    )
+    Some(resolve(patch, &HashSet::new()).map(|changes| {
+        let mut fresh = HashMap::new();
+        let mut text = String::new();
+        for t in changes.inserts {
+            text.push_str(&relabeled(&t, &mut fresh).to_string());
+            text.push_str(" .\n");
+        }
+        text
+    }))
 }
 
 /// `t` with each blank node in it, triple terms included, replaced by the fresh one `fresh` holds
@@ -251,368 +79,21 @@ fn relabeled(t: &Triple, fresh: &mut HashMap<oxrdf::BlankNode, oxrdf::BlankNode>
 
 /// Apply a parsed patch to the target's existing triples, returning the new triple set.
 ///
-/// Semantics (Solid-Protocol-aligned):
-///
-/// 1. If `where` (conditions) is non-empty, solve the BGP against `existing`. Per spec, there MUST be
-///    **exactly one** solution: **zero** or **multiple** solutions ⇒ `409 Conflict`.
-/// 2. Substitute the unique binding into the `deletes`/`inserts` templates. (An empty `where` ⇒ the
-///    templates are already concrete, used as-is with the empty binding.)
-/// 3. Every resulting `deletes` triple MUST be present in `existing` (else `409 Conflict` — a
-///    precondition violation, not a silent no-op); they are removed, then `inserts` are added.
-///
-/// The result preserves the surviving triples' relative order and appends new inserts, de-duplicated;
-/// the set semantics make a repeated apply idempotent.
-///
-/// `oxrdf::Triple` is `Eq + Hash` but NOT `Ord`, so set membership is a linear scan over the (small)
-/// graph rather than a `BTreeSet`; for a single resource's triples this is correct and adequate.
+/// The result keeps the order of the triples that stay and appends the new ones, with no triple
+/// twice, so inserting a triple the target has changes nothing.
 pub fn apply_patch(existing: &[Triple], patch: &N3Patch) -> Result<Vec<Triple>, ServerError> {
-    // 1+2: resolve the (single) binding and instantiate the templates into concrete triples.
-    let binding = if patch.conditions.is_empty() {
-        // No conditions: the templates are already concrete (validated at parse time). Use the empty
-        // binding; instantiation is then a 1:1 conversion of every PatTerm::Term.
-        Binding::default()
-    } else {
-        let solutions = solve_bgp(&patch.conditions, existing);
-        match solutions.len() {
-            1 => solutions.into_iter().next().unwrap(),
-            // Spec: zero OR multiple mappings ⇒ 409 (NOT a no-op, NOT a per-solution fan-out).
-            0 => {
-                return Err(ServerError::Conflict(
-                    "the solid:where clause has no solution against the target graph".into(),
-                ))
-            }
-            _ => {
-                return Err(ServerError::Conflict(
-                    "the solid:where clause has multiple solutions; exactly one is required".into(),
-                ))
-            }
+    let mut graph = HashSet::with_capacity(existing.len() + patch.inserts.len());
+    let mut result: Vec<&Triple> = Vec::with_capacity(existing.len() + patch.inserts.len());
+    result.extend(existing.iter().filter(|t| graph.insert(*t)));
+    let changes = resolve(patch, &graph)?;
+    if !changes.deletes.is_empty() {
+        for t in &changes.deletes {
+            graph.remove(t);
         }
-    };
-
-    let deletes = instantiate_all(&patch.deletes, &binding)?;
-    let inserts = instantiate_all(&patch.inserts, &binding)?;
-
-    // 3: every delete must be present (a missing one is a 409, not a silent no-op).
-    for d in &deletes {
-        if !existing.contains(d) {
-            return Err(ServerError::Conflict(
-                "a solid:deletes triple is not present in the resource".into(),
-            ));
-        }
+        result.retain(|t| graph.contains(t));
     }
-
-    // Keep the survivors (everything not in `deletes`), preserving order + de-duplicating.
-    let mut result: Vec<Triple> = Vec::with_capacity(existing.len() + inserts.len());
-    for t in existing {
-        if deletes.contains(t) {
-            continue;
-        }
-        if !result.contains(t) {
-            result.push(t.clone());
-        }
-    }
-    // Append inserts that are not already present (set union).
-    for i in &inserts {
-        if !result.contains(i) {
-            result.push(i.clone());
-        }
-    }
-    Ok(result)
-}
-
-// --- the BGP solver ----------------------------------------------------------------------------
-
-/// A variable binding: variable-name → concrete RDF term.
-type Binding = HashMap<String, Term>;
-
-/// Solve a basic graph pattern (conjunction of triple patterns) against the graph, returning every
-/// distinct, complete variable mapping under which all pattern triples occur in `graph`.
-///
-/// This is a straight backtracking join: for each pattern in turn, scan the graph for triples that
-/// unify with the pattern under the partial binding so far, extend the binding, and recurse. The
-/// graph for one resource is small, so the naive nested scan is correct and adequate (no index).
-fn solve_bgp(patterns: &[PatTriple], graph: &[Triple]) -> Vec<Binding> {
-    let mut solutions: Vec<Binding> = Vec::new();
-    solve_from(patterns, 0, Binding::default(), graph, &mut solutions);
-    solutions
-}
-
-/// Recursive backtracking step over the pattern list from index `idx`.
-fn solve_from(
-    patterns: &[PatTriple],
-    idx: usize,
-    binding: Binding,
-    graph: &[Triple],
-    out: &mut Vec<Binding>,
-) {
-    if idx == patterns.len() {
-        // A complete mapping. De-duplicate (two patterns can bind identically) so the spec's
-        // "multiple mappings" count is over DISTINCT solutions, not repeated identical ones.
-        if !out.contains(&binding) {
-            out.push(binding);
-        }
-        return;
-    }
-    let pat = &patterns[idx];
-    for t in graph {
-        if let Some(extended) = unify_triple(pat, t, &binding) {
-            solve_from(patterns, idx + 1, extended, graph, out);
-        }
-    }
-}
-
-/// Try to unify a single triple pattern against a concrete triple under the current binding.
-/// Returns the extended binding on success, `None` on a clash.
-fn unify_triple(pat: &PatTriple, t: &Triple, binding: &Binding) -> Option<Binding> {
-    let mut b = binding.clone();
-    unify_term(&pat.subject, &subject_as_term(&t.subject), &mut b)?;
-    unify_term(
-        &pat.predicate,
-        &Term::NamedNode(t.predicate.clone()),
-        &mut b,
-    )?;
-    unify_term(&pat.object, &t.object, &mut b)?;
-    Some(b)
-}
-
-/// Unify one pattern term against a concrete term, mutating the binding. Returns `None` on a clash
-/// (a concrete-term mismatch, or a variable already bound to a different term).
-fn unify_term(pat: &PatTerm, concrete: &Term, binding: &mut Binding) -> Option<()> {
-    match pat {
-        PatTerm::Term(expected) => {
-            if expected == concrete {
-                Some(())
-            } else {
-                None
-            }
-        }
-        // A SPARQL variable and a `where`-scoped blank-node existential unify identically — bind on
-        // first sight, clash on a re-bind to a different term. They live in DISJOINT binding-key
-        // namespaces (see `binding_key`) so `?x` and `_:x` never alias each other.
-        PatTerm::Var(_) | PatTerm::WhereBlank(_) => {
-            let key = binding_key(pat);
-            match binding.get(&key) {
-                Some(already) if already == concrete => Some(()),
-                Some(_) => None, // bound to a different term ⇒ clash
-                None => {
-                    binding.insert(key, concrete.clone());
-                    Some(())
-                }
-            }
-        }
-    }
-}
-
-/// The binding-map key for a unifiable pattern term (a variable or a `where`-blank existential).
-///
-/// Real SPARQL variable names cannot contain a space (oxrdf's `Variable` validation excludes it), so
-/// prefixing the blank-node existential key with `"_: "` (note the space) guarantees a `where`-blank
-/// `_:x` and a SPARQL variable `?x` occupy DISJOINT key namespaces and can never collide. Returns an
-/// empty string for a concrete term, which never reaches the binding map.
-fn binding_key(pat: &PatTerm) -> String {
-    match pat {
-        PatTerm::Var(v) => v.as_str().to_string(),
-        PatTerm::WhereBlank(label) => format!("_: {label}"),
-        PatTerm::Term(_) => String::new(),
-    }
-}
-
-/// Lift an `oxrdf` subject (named/blank node) into a `Term` so it unifies uniformly with an object.
-fn subject_as_term(s: &NamedOrBlankNode) -> Term {
-    match s {
-        NamedOrBlankNode::NamedNode(n) => Term::NamedNode(n.clone()),
-        NamedOrBlankNode::BlankNode(b) => Term::BlankNode(b.clone()),
-    }
-}
-
-// --- template instantiation --------------------------------------------------------------------
-
-/// Instantiate every template triple pattern under the binding into a concrete triple.
-fn instantiate_all(template: &[PatTriple], binding: &Binding) -> Result<Vec<Triple>, ServerError> {
-    template.iter().map(|t| instantiate(t, binding)).collect()
-}
-
-/// Instantiate a single template triple under the binding. Every variable in a template is
-/// guaranteed (by parse-time validation) to occur in `where`; if the where matched it is therefore
-/// bound. A missing binding here would be an internal invariant break, surfaced as a 422 rather than
-/// a panic.
-fn instantiate(pat: &PatTriple, binding: &Binding) -> Result<Triple, ServerError> {
-    let subject = match resolve(&pat.subject, binding)? {
-        Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
-        Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-        Term::Literal(_) => {
-            return Err(ServerError::UnprocessablePatch(
-                "a patch triple subject cannot be a literal".into(),
-            ))
-        }
-        // `oxrdf`'s `Term::Triple` (RDF 1.2 quoted triples). In the sparq workspace this crate
-        // depends on oxrdf WITH `rdf-12` (the workspace-wide dep set), so the variant is always
-        // present regardless of feature unification. Quoted triples are NOT part of N3 Patch, so a
-        // subject that is a quoted triple is rejected as an unprocessable patch (422), fail-closed.
-        Term::Triple(_) => {
-            return Err(ServerError::UnprocessablePatch(
-                "a patch triple subject cannot be a quoted triple".into(),
-            ))
-        }
-    };
-    let predicate = match resolve(&pat.predicate, binding)? {
-        Term::NamedNode(n) => n,
-        _ => {
-            return Err(ServerError::UnprocessablePatch(
-                "a patch triple predicate must be an IRI".into(),
-            ))
-        }
-    };
-    let object = resolve(&pat.object, binding)?;
-    Ok(Triple::new(subject, predicate, object))
-}
-
-/// Resolve a pattern term to a concrete term under the binding.
-fn resolve(pat: &PatTerm, binding: &Binding) -> Result<Term, ServerError> {
-    match pat {
-        PatTerm::Term(t) => Ok(t.clone()),
-        PatTerm::Var(v) => binding.get(v.as_str()).cloned().ok_or_else(|| {
-            // Should be unreachable given parse-time validation, but never silently drop a variable.
-            ServerError::UnprocessablePatch(format!(
-                "variable ?{} in a template was not bound by solid:where",
-                v.as_str()
-            ))
-        }),
-        // A `where`-scoped existential can only originate from a `where` formula — blank nodes are
-        // rejected in inserts/deletes templates at parse time — so it can never reach template
-        // instantiation. Surface the invariant break as a 422 rather than panicking.
-        PatTerm::WhereBlank(label) => Err(ServerError::UnprocessablePatch(format!(
-            "blank node _:{label} unexpectedly reached a template (internal invariant)"
-        ))),
-    }
-}
-
-// --- formula parsing ---------------------------------------------------------------------------
-
-/// Whether a formula is the `where` BGP (blank nodes allowed) or an inserts/deletes template
-/// (blank nodes forbidden per spec).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FormulaKind {
-    Where,
-    Template,
-}
-
-/// Extract the blank-node graph name a formula object refers to. In oxttl's N3 model a `{ … }`
-/// formula is encoded as a blank node whose triples live in the graph of that name.
-fn formula_graph(object: &N3Term) -> Result<GraphName, ServerError> {
-    match object {
-        N3Term::BlankNode(b) => Ok(GraphName::BlankNode(b.clone())),
-        N3Term::NamedNode(n) => Ok(GraphName::NamedNode(n.clone())),
-        _ => Err(ServerError::UnprocessablePatch(
-            "solid:inserts/deletes/where object must be a formula".into(),
-        )),
-    }
-}
-
-/// Collect the triple PATTERNS in a formula graph (terms may be variables), converting each N3 term.
-/// For a `Template` formula a blank node is a spec violation (422); for a `Where` formula it is fine.
-fn pattern_triples(
-    quads: &[N3Quad],
-    graph: &GraphName,
-    kind: FormulaKind,
-) -> Result<Vec<PatTriple>, ServerError> {
-    let mut out = Vec::new();
-    for q in quads.iter().filter(|q| &q.graph_name == graph) {
-        let subject = pat_term(&q.subject, kind, Position::Subject)?;
-        let predicate = pat_term(&q.predicate, kind, Position::Predicate)?;
-        let object = pat_term(&q.object, kind, Position::Object)?;
-        out.push(PatTriple {
-            subject,
-            predicate,
-            object,
-        });
-    }
-    Ok(out)
-}
-
-/// Triple position, used to reject a literal/blank in an illegal slot.
-#[derive(Clone, Copy)]
-enum Position {
-    Subject,
-    Predicate,
-    Object,
-}
-
-/// Convert an N3 term to a pattern term, enforcing position + formula-kind constraints.
-///
-/// NB: oxttl's `N3Term::Triple` (RDF 1.2 quoted triples) is present (this crate takes the sparq
-/// workspace's `rdf-12` oxttl dep) and rejected below — quoted triples are not part of N3 Patch.
-fn pat_term(t: &N3Term, kind: FormulaKind, pos: Position) -> Result<PatTerm, ServerError> {
-    match t {
-        N3Term::NamedNode(n) => Ok(PatTerm::Term(Term::NamedNode(n.clone()))),
-        N3Term::Literal(l) => match pos {
-            Position::Object => Ok(PatTerm::Term(Term::Literal(l.clone()))),
-            Position::Subject => Err(ServerError::UnprocessablePatch(
-                "a patch triple subject cannot be a literal".into(),
-            )),
-            Position::Predicate => Err(ServerError::UnprocessablePatch(
-                "a patch triple predicate must be an IRI".into(),
-            )),
-        },
-        N3Term::BlankNode(b) => {
-            if kind == FormulaKind::Template {
-                // Spec: the inserts/deletes formulae MUST NOT contain blank nodes.
-                return Err(ServerError::UnprocessablePatch(
-                    "blank nodes are not allowed in solid:inserts / solid:deletes".into(),
-                ));
-            }
-            match pos {
-                Position::Predicate => Err(ServerError::UnprocessablePatch(
-                    "a patch triple predicate must be an IRI".into(),
-                )),
-                // A blank node in the `where` formula is an existential variable (scoped to this
-                // formula), NOT a concrete term: it must match like a variable and repeated labels
-                // must unify. Lift it into a `WhereBlank` keyed by its label so the BGP solver
-                // binds it. (Forbidden in templates, handled above, so this is only ever a `where`.)
-                _ => Ok(PatTerm::WhereBlank(b.as_str().to_string())),
-            }
-        }
-        N3Term::Variable(v) => {
-            // A variable predicate is permitted in a BGP pattern; on a real graph the predicate is
-            // always an IRI, so a predicate variable simply binds to an IRI during the join.
-            Ok(PatTerm::Var(v.clone()))
-        }
-        // `oxttl`'s `N3Term::Triple` (RDF 1.2 quoted triples). In the sparq workspace this crate
-        // depends on oxttl WITH `rdf-12` (the workspace-wide dep set), so the variant is always
-        // present regardless of feature unification. Quoted triples are NOT part of N3 Patch, so
-        // any position is rejected, fail-closed.
-        N3Term::Triple(_) => Err(ServerError::UnprocessablePatch(
-            "quoted triples are not allowed in an N3 Patch".into(),
-        )),
-    }
-}
-
-// --- variable bookkeeping ----------------------------------------------------------------------
-
-/// The set of variable names occurring anywhere in a set of triple patterns.
-fn collect_vars(patterns: &[PatTriple]) -> std::collections::HashSet<String> {
-    let mut s = std::collections::HashSet::new();
-    for t in patterns {
-        for v in pat_triple_vars(t) {
-            s.insert(v.as_str().to_string());
-        }
-    }
-    s
-}
-
-/// The named SPARQL variables (`?x`) occurring in a single triple pattern.
-///
-/// Deliberately excludes `where`-scoped blank-node existentials ([`PatTerm::WhereBlank`]): the only
-/// caller is the parse-time "no free template variable" check, and a template can NEVER reference a
-/// `where`-blank (blank nodes are forbidden in templates), so a `where`-blank is irrelevant to that
-/// check and must not be conflated with a named variable name.
-fn pat_triple_vars(t: &PatTriple) -> impl Iterator<Item = &Variable> {
-    [&t.subject, &t.predicate, &t.object]
-        .into_iter()
-        .filter_map(|term| match term {
-            PatTerm::Var(v) => Some(v),
-            PatTerm::Term(_) | PatTerm::WhereBlank(_) => None,
-        })
+    result.extend(changes.inserts.iter().filter(|t| graph.insert(t)));
+    Ok(result.into_iter().cloned().collect())
 }
 
 /// The PATCH document language, selected from the request `Content-Type`.
@@ -978,7 +459,7 @@ mod tests {
     fn insert_only_patch_is_valid() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:inserts {{ <#me> foaf:name \"Alice\" . }}.\n"
+            _:patch a solid:InsertDeletePatch; solid:inserts {{ <#me> foaf:name \"Alice\" . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
         assert!(patch.deletes.is_empty());
@@ -1000,7 +481,7 @@ mod tests {
         // The classic "rename" patch: bind ?name to the current value, delete it, insert the new one.
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where   {{ <#me> foaf:name ?name . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where   {{ <#me> foaf:name ?name . }};\n\
               solid:deletes {{ <#me> foaf:name ?name . }};\n\
               solid:inserts {{ <#me> foaf:name \"New\" . }}.\n"
         );
@@ -1032,7 +513,7 @@ mod tests {
         // where { <#me> foaf:knows ?p . ?p foaf:name ?n } — join ?p across two patterns.
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where {{ <#me> foaf:knows ?p . ?p foaf:name ?n . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where {{ <#me> foaf:knows ?p . ?p foaf:name ?n . }};\n\
               solid:inserts {{ <#me> foaf:name ?n . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
@@ -1062,7 +543,7 @@ mod tests {
     fn where_zero_solutions_is_409() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where   {{ <#me> foaf:name ?name . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where   {{ <#me> foaf:name ?name . }};\n\
               solid:deletes {{ <#me> foaf:name ?name . }};\n\
               solid:inserts {{ <#me> foaf:name \"New\" . }}.\n"
         );
@@ -1083,7 +564,7 @@ mod tests {
     fn where_multiple_solutions_is_409() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where   {{ <#me> foaf:name ?name . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where   {{ <#me> foaf:name ?name . }};\n\
               solid:deletes {{ <#me> foaf:name ?name . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
@@ -1112,7 +593,7 @@ mod tests {
         // only THAT person's name. A second person's name (different subject) is untouched.
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where   {{ ?s foaf:age \"30\" . ?s foaf:name ?n . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where   {{ ?s foaf:age \"30\" . ?s foaf:name ?n . }};\n\
               solid:deletes {{ ?s foaf:name ?n . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
@@ -1151,7 +632,7 @@ mod tests {
     fn unbound_template_variable_is_422() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where   {{ <#me> foaf:name ?name . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where   {{ <#me> foaf:name ?name . }};\n\
               solid:inserts {{ <#me> foaf:nick ?missing . }}.\n"
         );
         let err = parse_n3_patch(doc.as_bytes(), BASE).unwrap_err();
@@ -1164,7 +645,7 @@ mod tests {
     fn variable_in_template_without_where_is_422() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:inserts {{ ?s foaf:name \"x\" . }}.\n"
+            _:patch a solid:InsertDeletePatch; solid:inserts {{ ?s foaf:name \"x\" . }}.\n"
         );
         let err = parse_n3_patch(doc.as_bytes(), BASE).unwrap_err();
         assert_eq!(err.status().as_u16(), 422);
@@ -1175,7 +656,7 @@ mod tests {
     fn blank_node_in_template_is_422() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:inserts {{ <#me> foaf:knows _:someone . }}.\n"
+            _:patch a solid:InsertDeletePatch; solid:inserts {{ <#me> foaf:knows _:someone . }}.\n"
         );
         let err = parse_n3_patch(doc.as_bytes(), BASE).unwrap_err();
         assert_eq!(err.status().as_u16(), 422);
@@ -1187,7 +668,7 @@ mod tests {
     fn empty_where_is_unconditional() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where {{ }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where {{ }};\n\
               solid:inserts {{ <#me> foaf:name \"Alice\" . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
@@ -1208,7 +689,7 @@ mod tests {
         // subject; ?n captures that subject's name; insert it onto <#me>.
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where {{ _:x foaf:age \"30\" . _:x foaf:name ?n . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where {{ _:x foaf:age \"30\" . _:x foaf:name ?n . }};\n\
               solid:inserts {{ <#me> foaf:name ?n . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
@@ -1244,7 +725,7 @@ mod tests {
         // knows Bob; ?n is their name. Only Alice both knows Bob AND has a name here.
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where {{ _:x foaf:knows <#bob> . _:x foaf:name ?n . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where {{ _:x foaf:knows <#bob> . _:x foaf:name ?n . }};\n\
               solid:inserts {{ <#out> foaf:name ?n . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
@@ -1289,7 +770,7 @@ mod tests {
     fn where_blank_var_multiple_solutions_is_409() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where {{ _:x foaf:name ?n . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where {{ _:x foaf:name ?n . }};\n\
               solid:inserts {{ <#out> foaf:name ?n . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
@@ -1315,7 +796,7 @@ mod tests {
     fn where_blank_var_zero_solutions_is_409() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where {{ _:x foaf:name ?n . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where {{ _:x foaf:name ?n . }};\n\
               solid:inserts {{ <#out> foaf:name ?n . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
@@ -1338,7 +819,7 @@ mod tests {
         // collide but the namespaces don't, so this has exactly one solution.
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where {{ ?x foaf:knows _:x . _:x foaf:name ?n . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where {{ ?x foaf:knows _:x . _:x foaf:name ?n . }};\n\
               solid:inserts {{ <#out> foaf:name ?n . }}.\n"
         );
         let patch = parse_n3_patch(doc.as_bytes(), BASE).unwrap();
@@ -1369,7 +850,7 @@ mod tests {
     fn blank_node_in_delete_template_is_422() {
         let doc = format!(
             "{PREFIXES}\
-            _:patch solid:where   {{ <#me> foaf:name ?n . }};\n\
+            _:patch a solid:InsertDeletePatch; solid:where   {{ <#me> foaf:name ?n . }};\n\
               solid:deletes {{ <#me> foaf:knows _:someone . }}.\n"
         );
         let err = parse_n3_patch(doc.as_bytes(), BASE).unwrap_err();
@@ -1465,58 +946,6 @@ mod tests {
         assert_eq!(result.len(), 1);
     }
 
-    // --- RDF 1.2 quoted triples (rdf-12) are rejected fail-closed sq-gg0qq.2 ----------
-    // In the sparq workspace this crate takes oxrdf/oxttl WITH `rdf-12`, so `Term::Triple` /
-    // `N3Term::Triple` are real inhabitants. N3 Patch has no quoted triples: both entry points
-    // must refuse them with UnprocessablePatch (422), never accept or panic.
-
-    /// `pat_term` refuses a quoted triple in every position and both formula kinds.
-    #[test]
-    fn pat_term_rejects_quoted_triple_in_every_position() {
-        let qt = N3Term::Triple(Box::new(triple(
-            "https://s.example/s",
-            "https://p.example/p",
-            "o",
-        )));
-        for kind in [FormulaKind::Where, FormulaKind::Template] {
-            for pos in [Position::Subject, Position::Predicate, Position::Object] {
-                match pat_term(&qt, kind, pos) {
-                    Err(ServerError::UnprocessablePatch(msg)) => {
-                        assert!(msg.contains("quoted triples"), "unexpected message: {msg}");
-                    }
-                    other => panic!("expected UnprocessablePatch, got {other:?}"),
-                }
-            }
-        }
-    }
-
-    /// `instantiate` refuses a template subject variable that resolved to a quoted triple.
-    #[test]
-    fn instantiate_rejects_quoted_triple_subject_binding() {
-        let pat = PatTriple {
-            subject: PatTerm::Var(Variable::new("s").unwrap()),
-            predicate: PatTerm::Term(Term::NamedNode(
-                oxrdf::NamedNode::new("https://p.example/p").unwrap(),
-            )),
-            object: PatTerm::Term(Term::Literal(oxrdf::Literal::new_simple_literal("o"))),
-        };
-        let mut binding = Binding::new();
-        binding.insert(
-            "s".to_string(),
-            Term::Triple(Box::new(triple(
-                "https://s.example/s",
-                "https://p.example/p",
-                "o",
-            ))),
-        );
-        match instantiate(&pat, &binding) {
-            Err(ServerError::UnprocessablePatch(msg)) => {
-                assert!(msg.contains("quoted triple"), "unexpected message: {msg}");
-            }
-            other => panic!("expected UnprocessablePatch, got {other:?}"),
-        }
-    }
-
     /// The appended text joins the stored document's graph: the union, whatever prefixes, base
     /// and final comment the document has.
     #[test]
@@ -1527,7 +956,7 @@ mod tests {
 <#a> ex:p \"x\"@en . # no newline after this comment";
         let patch = parse_n3_patch(
             b"@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-_:p solid:inserts { <#b> <https://e.example/q> \"v\\n\" , 3 . }.",
+_:p a solid:InsertDeletePatch; solid:inserts { <#b> <https://e.example/q> \"v\\n\" , 3 . }.",
             base,
         )
         .unwrap();

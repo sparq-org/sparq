@@ -250,6 +250,15 @@
   features: "query-registry"
   test: true
 
+# sq-hj4n: the default-OFF Solid N3 Patch dialect (`text/n3` bodies on the Graph Store `PATCH`).
+# The dispatch, the writer operation and the `sparq-n3-patch` dependency are cfg-gated, and
+# `tests/gsp_patch.rs` runs the corpus sparq-lws-core also answers. `query-registry` is on so the
+# running-query text of a patch compiles too.
+- name: "sparq-server (n3-patch — Solid text/n3 PATCH dialect)"
+  crate: "sparq-server"
+  features: "n3-patch,query-registry"
+  test: true
+
 # sq-37f1a (issue #2718): the COMBINED `odrl-authz,solid-authz-trust` state — the
 # feature INTERACTION the two single-feature legs above never exercise. Cargo feature
 # unification makes `odrl-authz` turn on `sparq-solid/odrl-bridge`, which changes the

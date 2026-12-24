@@ -1,0 +1,47 @@
+# sparq-n3-patch
+
+The [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch) (`text/n3`) in one small
+crate: parse and validate a patch document, then resolve it against a graph the caller supplies.
+`sparq-server` (feature `n3-patch`) and `sparq-lws-core` (native and wasm) both use it, so one
+document means the same thing on both servers.
+
+```rust
+use std::collections::HashSet;
+use oxrdf::{Literal, NamedNode, Triple};
+
+let old = Triple::new(
+    NamedNode::new("https://pod.example/card#me")?,
+    NamedNode::new("http://xmlns.com/foaf/0.1/name")?,
+    Literal::new_simple_literal("Old"),
+);
+let patch = sparq_n3_patch::parse(
+    br#"@prefix solid: <http://www.w3.org/ns/solid/terms#>.
+        @prefix foaf: <http://xmlns.com/foaf/0.1/>.
+        _:rename a solid:InsertDeletePatch;
+          solid:where   { ?who foaf:name "Old". };
+          solid:deletes { ?who foaf:name "Old". };
+          solid:inserts { ?who foaf:name "New". }."#,
+    Some("https://pod.example/card"),
+)?;
+let changes = patch.resolve(&HashSet::from([&old]), 1_000).unwrap();
+assert_eq!(changes.deletes, [old]);
+assert_eq!(changes.inserts.len(), 1);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- **`parse`** refuses, with a `PatchError`, every document the protocol answers with `422`: not N3,
+  not exactly one patch resource typed `solid:InsertDeletePatch`, a repeated `solid:inserts` /
+  `deletes` / `where`, a nested formula, or a blank node or an unbound variable in the inserts or
+  deletes. A patch with nothing to insert or delete is refused too.
+- **`resolve`** finds the variable mapping and returns the ground triples to delete and insert. No
+  mapping, several mappings, or a delete that is not in the graph is a `Conflict`, the protocol's
+  `409`. The caller limits the work, in steps of about one triple each, and more is
+  `TooMuchWork`. It reads the graph and changes nothing: applying the result atomically is the caller's job.
+- **`GraphView`** is how a store plugs in: it lists the triples that fit a pattern and says how many
+  there are, so the search starts from the narrowest one. A `HashSet<&Triple>` is a view already.
+
+A blank node in `solid:where` stands for any term; the same label in one formula is the same term.
+
+> **Internal crate, not on crates.io** (`publish = false`).
+
+Contributing: [`AGENTS.md`](../../AGENTS.md). License: [MIT](../../LICENSE).

@@ -3237,7 +3237,7 @@ mod tests {
         let patch_body = AxBytes::from(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
              @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-             _:p solid:inserts { <https://pod.example/alice/data#me> foaf:name \"X\" . }.\n",
+             _:p a solid:InsertDeletePatch; solid:inserts { <https://pod.example/alice/data#me> foaf:name \"X\" . }.\n",
         );
         let err = patch_handler(State(state), Extension(token), uri, headers, patch_body)
             .await
@@ -3379,7 +3379,7 @@ mod tests {
         AxBytes::from(format!(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
              @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-             _:p solid:inserts {{ <{subject}> foaf:name \"X\" . }}.\n",
+             _:p a solid:InsertDeletePatch; solid:inserts {{ <{subject}> foaf:name \"X\" . }}.\n",
         ))
     }
 
@@ -3657,7 +3657,7 @@ mod tests {
         let patch_body = AxBytes::from(format!(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
              @prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\
-             _:p solid:inserts {{ <#o> a acl:Authorization; acl:agent <{OWNER}>; \
+             _:p a solid:InsertDeletePatch; solid:inserts {{ <#o> a acl:Authorization; acl:agent <{OWNER}>; \
              acl:accessTo <https://pod.example/alice/doc2>; acl:mode acl:Read . }}.\n",
         ));
         let resp = patch_handler(
@@ -5555,7 +5555,7 @@ mod tests {
             headers.append(precondition.clone(), HeaderValue::from_bytes(line).unwrap());
         }
         let patch = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
-                     _:p solid:inserts { <#it> <http://p> \"v\" . }.\n";
+                     _:p a solid:InsertDeletePatch; solid:inserts { <#it> <http://p> \"v\" . }.\n";
         match verb {
             "PUT" => put_handler(s, t, uri, headers, AxBytes::new()).await,
             "PATCH" => patch_handler(s, t, uri, headers, AxBytes::from(patch)).await,
@@ -7596,7 +7596,7 @@ mod tests {
         AxBytes::from(format!(
             "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
              @prefix foaf: <http://xmlns.com/foaf/0.1/> .\n\
-             _:p solid:where   {{ <{subject}> foaf:name ?n . }} ;\n\
+             _:p a solid:InsertDeletePatch; solid:where   {{ <{subject}> foaf:name ?n . }} ;\n\
                  solid:inserts {{ <{subject}> foaf:nick ?n . }} .\n",
         ))
     }

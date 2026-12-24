@@ -21,6 +21,10 @@ use sparq_core::Graph;
 use sparq_server::{router, AppState, ServerConfig};
 use tokio::net::TcpListener;
 
+#[cfg(feature = "n3-patch")]
+#[path = "../../sparq-n3-patch/tests/corpus/mod.rs"]
+mod n3_corpus;
+
 const DATA: &str = r#"
     @prefix ex: <http://ex/> .
     ex:alice ex:age 30 ; ex:name "Alice" .
@@ -365,8 +369,8 @@ _:patch a solid:InsertDeletePatch;
     assert!(bob.contains("25"), "bob must be untouched: {bob}");
 }
 
-/// An N3-Patch on a NAMED graph is graph-scoped: every block is wrapped in `GRAPH <g> { … }`, so
-/// the patch only touches that graph and is invisible to the default graph.
+/// An N3-Patch on a NAMED graph is graph-scoped: the
+/// patch only touches that graph and is invisible to the default graph.
 #[cfg(feature = "n3-patch")]
 #[tokio::test]
 async fn n3_patch_named_graph_scoped() {
@@ -407,41 +411,187 @@ _:p a solid:InsertDeletePatch;
     );
 }
 
-/// A malformed N3-Patch body (feature on, flag on) is a 400 — and the response does not echo the
-/// offending body token verbatim (sanitized).
+/// A server with N3 Patch turned on.
 #[cfg(feature = "n3-patch")]
-#[tokio::test]
-async fn n3_patch_malformed_is_400() {
-    let base = spawn_with(ServerConfig {
+async fn spawn_n3() -> String {
+    spawn_with(ServerConfig {
         n3_patch: true,
         ..ServerConfig::default()
     })
-    .await;
-    let resp = client()
-        .patch(format!("{base}/sparql/graph?default"))
-        .header("content-type", "text/n3")
-        .body("@prefix solid: <http://www.w3.org/ns/solid/terms#>. _:p a solid:InsertDeletePatch; solid:inserts { not valid n3 ")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
+    .await
 }
 
-/// An N3-Patch with no `solid:InsertDeletePatch` resource is a 400 (structural validation).
+/// Sends an N3 patch with these properties to the default graph.
 #[cfg(feature = "n3-patch")]
-#[tokio::test]
-async fn n3_patch_no_patch_resource_is_400() {
-    let base = spawn_with(ServerConfig {
-        n3_patch: true,
-        ..ServerConfig::default()
-    })
-    .await;
+async fn n3_patch(base: &str, properties: &str) -> (u16, String) {
     let resp = client()
         .patch(format!("{base}/sparql/graph?default"))
         .header("content-type", "text/n3")
-        .body("@prefix ex: <http://ex/>. ex:s ex:p ex:o .")
+        .body(format!(
+            "@prefix solid: <http://www.w3.org/ns/solid/terms#>. @prefix ex: <http://ex/>.
+             _:p a solid:InsertDeletePatch; {properties}."
+        ))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400);
+    (resp.status().as_u16(), resp.text().await.unwrap())
+}
+
+/// The other half is `sparq-lws-core/tests/ldp_http.rs`: both servers answer the shared corpus
+/// alike, here once for the named graph the patch addresses and once for the default graph.
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn n3_patch_agrees_with_the_solid_server() {
+    for case in n3_corpus::CASES {
+        for graph in ["graph=https://pod.example/alice/data", "default"] {
+            if graph == "default" && case.body().contains("<>") {
+                continue; // no base IRI
+            }
+            let url = format!("{}/sparql/graph?{graph}", spawn_n3().await);
+            let absolute = |doc: String| {
+                doc.replace("<#>", &format!("<{}#>", n3_corpus::TARGET))
+            };
+            let put = client()
+                .put(&url)
+                .header("content-type", "text/turtle")
+                .body(absolute(case.stored()))
+                .send()
+                .await
+                .unwrap();
+            assert!(put.status().is_success(), "{}", case.name);
+            let patch = client()
+                .patch(&url)
+                .header("content-type", "text/n3")
+                .body(absolute(case.body()))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            let get = client()
+                .get(&url)
+                .header("accept", "application/n-triples")
+                .send()
+                .await
+                .unwrap();
+            // An empty named graph is not there.
+            let served = match get.status().as_u16() {
+                404 => String::new(),
+                _ => get.text().await.unwrap(),
+            };
+            case.check(patch.as_u16(), &served);
+        }
+    }
+}
+
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn n3_patch_with_an_endless_where_is_422() {
+    let url = format!("{}/sparql/graph?graph={}", spawn_n3().await, n3_corpus::TARGET);
+    let (stored, patch) = n3_corpus::too_much_work();
+    let put = client()
+        .put(&url)
+        .header("content-type", "text/turtle")
+        .body(stored)
+        .send()
+        .await
+        .unwrap();
+    assert!(put.status().is_success());
+    let resp = client()
+        .patch(&url)
+        .header("content-type", "text/n3")
+        .body(patch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 422);
+}
+
+/// The conditions, the deletes and the inserts of a named-graph patch are all about that graph.
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn n3_patch_reads_only_the_addressed_graph() {
+    let base = spawn_n3().await;
+    // `ex:alice ex:age 30` is in the default graph alone.
+    for properties in [
+        "solid:where { ?x <http://ex/age> 30 }; solid:inserts { ?x <http://ex/seen> true }",
+        "solid:deletes { <http://ex/alice> <http://ex/age> 30 }",
+    ] {
+        let resp = client()
+            .patch(format!("{base}/sparql/graph?graph=http://ex/other"))
+            .header("content-type", "text/n3")
+            .body(format!(
+                "@prefix solid: <http://www.w3.org/ns/solid/terms#>.
+                 _:p a solid:InsertDeletePatch; {properties}."
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409, "{properties}");
+    }
+    let alice = select(&base, "SELECT ?a { <http://ex/alice> <http://ex/age> ?a }").await;
+    assert!(alice.contains("30"), "{alice}");
+}
+
+/// Solving and applying are one step of the writer: of many patches that each replace the same
+/// value, exactly one finds it.
+#[cfg(feature = "n3-patch")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n3_patch_concurrent_replacements_have_one_winner() {
+    let base = spawn_n3().await;
+    let racers: Vec<_> = (100..132)
+        .map(|age| {
+            let base = base.clone();
+            tokio::spawn(async move {
+                let properties = format!(
+                    "solid:where {{ ex:alice ex:age 30 }}; solid:deletes {{ ex:alice ex:age 30 }};
+                     solid:inserts {{ ex:alice ex:age {age} }}"
+                );
+                (age, n3_patch(&base, &properties).await.0)
+            })
+        })
+        .collect();
+    let mut winners = Vec::new();
+    for racer in racers {
+        match racer.await.unwrap() {
+            (age, 204) => winners.push(age),
+            (_, status) => assert_eq!(status, 409),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let ages = select(&base, "SELECT ?a { <http://ex/alice> <http://ex/age> ?a }").await;
+    assert_eq!(ages.matches("\"value\"").count(), 1, "{ages}");
+    assert!(ages.contains(&format!("\"{}\"", winners[0])), "{ages}");
+}
+
+/// What a refused patch says, without its text: the log has that.
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn n3_patch_errors_do_not_quote_the_document() {
+    let base = spawn_n3().await;
+    for properties in [
+        "solid:inserts { ex:s ex:p \"SECRETTOKEN\" ",
+        "solid:inserts { ex:s ex:p ?SECRETTOKEN }",
+        "solid:inserts { ex:s ex:p _:SECRETTOKEN }",
+        "solid:deletes { ex:s ex:p \"SECRETTOKEN\" }",
+        "solid:where { ?x ex:p \"SECRETTOKEN\" }; solid:inserts { ?x ex:p 1 }",
+    ] {
+        let (status, body) = n3_patch(&base, properties).await;
+        assert!(status == 422 || status == 409, "{properties}: {status}");
+        assert!(!body.contains("SECRETTOKEN"), "{body}");
+        assert!(!body.contains('\u{1}'), "{body}");
+    }
+}
+
+/// The work of a patch is within the server's update budget.
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn n3_patch_has_the_update_budget() {
+    let base = spawn_with(ServerConfig {
+        n3_patch: true,
+        query_timeout: Some(std::time::Duration::ZERO),
+        ..ServerConfig::default()
+    })
+    .await;
+    let patch = "solid:where { ?x ex:age 25 }; solid:inserts { ?x ex:seen true }";
+    assert_eq!(n3_patch(&base, patch).await.0, 503);
 }

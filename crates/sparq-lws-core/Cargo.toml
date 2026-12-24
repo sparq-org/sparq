@@ -115,9 +115,12 @@ tower = "0.5"
 # RDF parse/serialise: oxttl (Turtle/N-Triples) + oxjsonld (JSON-LD ↔ RDF), via oxrdf model (spike §4).
 # The WORKSPACE dep set (which enables `rdf-12`): the sparq workspace unifies `rdf-12` into oxrdf/
 # oxttl in any `--workspace` build anyway, so this crate takes it unconditionally and handles the
-# quoted-triple variants explicitly (rejected fail-closed in the N3 Patch surface — `ldp::patch`).
+# quoted-triple variants explicitly (rejected fail-closed in the N3 Patch surface, `sparq-n3-patch`).
 oxrdf.workspace = true
 oxttl.workspace = true
+# The Solid N3 Patch parser and `solid:where` solver sparq-server also uses. It depends on nothing
+# but the two crates above, so it adds no new crate to the native or the wasm graph.
+sparq-n3-patch = { path = "../sparq-n3-patch" }
 oxjsonld.workspace = true
 # Async trait support for the Store / SparqClient / BlobStore seams.
 async-trait = "0.1"

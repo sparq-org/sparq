@@ -3269,7 +3269,7 @@ jobs:
           # nobody has ever executed could cost the crate its run.
           # DELIBERATELY OUT, each with a reason. The ceiling therefore still carries
           # trivially-surviving mutants from these, and must be re-tightened as they gain legs:
-          #   • shacl / backup / n3-patch — NO CI executor runs their suites (shacl + backup
+          #   • shacl / backup — NO CI executor runs their suites (both
           #     are explicit entries in scripts/check-feature-test-execution.allowlist.json).
           #     They COMPILE (the gating workspace `--all-features` clippy proves that much),
           #     but "compiles" is not "passes", and this lane cannot risk the baseline run.
@@ -3283,7 +3283,7 @@ jobs:
           # this entry from the first run that completes (raise timeout_minutes, or move it to the
           # SUB-SHARDS idiom below), using that run's own timings as the evidence of record.
           - crate: sparq-server
-            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets,complete,service,time-travel,geo,terse,response-compression
+            features: audit-log,access-audit,change-stream,federation-descriptors,solid-authz,odrl-authz,solid-authz-trust,templates,tpf,brtpf,query-registry,facets,complete,service,time-travel,geo,terse,response-compression,n3-patch
             timeout_minutes: 360
           - crate: sparq-mpc
             timeout_minutes: 360
