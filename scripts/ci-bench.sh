@@ -1079,8 +1079,9 @@ fi
 # (sq-7d3dj.14) wasm_opt_bundle_bytes — TREND-ONLY shipped size after wasm-opt -Oz.
 # The raw wasm_bundle_bytes above is the HARD-GATED deterministic ratchet (scripts/perf-gate.py,
 # 2% band). This companion series emits the size after a fixed -Oz pass, kept for a continuous
-# trend. The published npm bundles take their level from `[package.metadata.wasm-pack.profile.custom]`
-# in each wasm crate's Cargo.toml, so this is a proxy for the shipped size, not the artifact itself.
+# trend. The published npm bundles take their level from the wasm-pack metadata in each wasm crate's
+# Cargo.toml (`profile.custom` for `--profile release-wasm`, `profile.release` for `--release`), so
+# this is a proxy for the shipped size, not the artifact itself.
 # The ~10% gap between the two is name-section and producer metadata that browsers strip at load
 # time — real bundle-size wins from the optimisation program show up here while the raw gate stays
 # bit-identical. TREND-ONLY: scripts/perf-gate.py is intentionally UNTOUCHED. The wasm-opt version
