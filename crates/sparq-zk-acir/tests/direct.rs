@@ -1733,6 +1733,7 @@ fn exact_average_and_canonical_sample_match_the_shared_trace() {
         "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 1 4 } }",
         "SELECT (AVG(DISTINCT ?x) AS ?a) WHERE { VALUES ?x { -3 -3 4 } }",
         "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { UNDEF } }",
+        "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 1 UNDEF } }",
         "SELECT (SAMPLE(?x) AS ?s) WHERE { VALUES (?i ?x) { (1 <urn:a>) (2 <urn:b>) (3 UNDEF) } }",
         "SELECT (SAMPLE(?x) AS ?s) WHERE { VALUES (?i ?x) { (1 <urn:b>) (2 <urn:a>) (3 UNDEF) } }",
     ] {

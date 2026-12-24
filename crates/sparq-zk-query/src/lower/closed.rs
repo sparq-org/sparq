@@ -1,6 +1,9 @@
 //! Closed-world lowering; correlated scans implement substitution before evaluation.
 
-use super::{scalar::Consumer, Builder};
+use super::{
+    scalar::{Consumer, Site},
+    Builder,
+};
 use crate::{
     plan::*,
     plan_closed::{ClosedOperator as C, Predicate},
@@ -22,6 +25,43 @@ pub(super) fn handles(pattern: &GraphPattern, outer: bool) -> bool {
         G::Filter { expr, .. } => has_exists(expr) || super::closed_arith::has_arithmetic(expr),
         G::Project { .. } => !outer,
         _ => false,
+    }
+}
+
+/// The value is a number, or an error.
+fn numeric_result(e: &Expression) -> bool {
+    use Expression as E;
+    matches!(
+        e,
+        E::Add(..)
+            | E::Subtract(..)
+            | E::Multiply(..)
+            | E::Divide(..)
+            | E::UnaryMinus(_)
+            | E::UnaryPlus(_)
+    )
+}
+
+/// Every value of the predicate is a Boolean, or an error.
+fn boolean_predicate(predicate: &Predicate, plan: &Plan) -> bool {
+    fn boolean(e: &Expr, plan: &Plan) -> bool {
+        match e {
+            Expr::Term(Slot::Parameter(p)) => matches!(
+                &plan.parameters[*p as usize],
+                Parameter::Term(oxrdf::Term::Literal(l))
+                    if l.datatype() == oxrdf::vocab::xsd::BOOLEAN
+            ),
+            Expr::Term(Slot::Variable(v)) => {
+                plan.variable_names[*v as usize] == "#expression-error"
+            }
+            Expr::Call(TermOp::If, args) => args[1..].iter().all(|e| boolean(e, plan)),
+            Expr::Call(op, _) => op.boolean(),
+            _ => true,
+        }
+    }
+    match predicate {
+        Predicate::Expression(e) => boolean(e, plan),
+        _ => true,
     }
 }
 
@@ -416,7 +456,7 @@ impl Builder {
             })
         {
             let (prepared, condition) =
-                self.prepare_columns(left, context, expr, true, Consumer::Boolean)?;
+                self.prepare_columns(left, context, expr, Site::Merge, Consumer::Boolean)?;
             if matches!(condition, Expression::Variable(_)) {
                 let flag = self.expression(&condition)?;
                 let joined = self.left_join(prepared, right, Some(flag), context)?;
@@ -618,6 +658,28 @@ impl Builder {
                 // and a failed conversion is a missing slot, even in BIND.
                 let (input, prepared) = if matches!(expression, Expression::Variable(_)) {
                     (input, expression.clone())
+                } else if context.is_some()
+                    && (numeric_result(expression)
+                        || matches!(expression, Expression::If(..) | Expression::Coalesce(..)))
+                {
+                    // Without variables the value is a constant of the plan.
+                    if let Some(Expr::Term(value)) = self.constant_scalar(expression)? {
+                        return self.closed_push(
+                            C::Extend {
+                                input,
+                                variable: var,
+                                value,
+                                context,
+                            },
+                            vars,
+                        );
+                    }
+                    if numeric_result(expression) {
+                        return Err(Error::Unsupported(format!(
+                            "arithmetic expression {expression}"
+                        )));
+                    }
+                    self.predicate_columns(input, context, expression, Consumer::Term)?
                 } else {
                     self.predicate_columns(input, context, expression, Consumer::Term)?
                 };
@@ -639,6 +701,13 @@ impl Builder {
                         },
                         vars,
                     );
+                }
+                // BindBoolean stores an effective Boolean value. Any other
+                // value would be replaced by it.
+                if !boolean_predicate(&predicate, &self.plan) {
+                    return Err(Error::Unsupported(format!(
+                        "captured BIND of a value {expression}"
+                    )));
                 }
                 if super::closed_arith::has_arithmetic(expression) {
                     crate::disclosure::fold_closed(&mut predicate, &mut self.plan);
@@ -753,7 +822,6 @@ impl Builder {
                 }
             }
             G::Join { .. } => self.closed_join(pattern, context, graph),
-            G::Reduced { inner } => self.closed_in(inner, context, graph),
             G::Distinct { inner } if context.is_some() => {
                 let a = self.closed_in(inner, context, graph)?;
                 self.push(Operator::Distinct(a), self.schema(a))
@@ -847,17 +915,24 @@ pub(super) fn visit_variables(
     visit: &mut impl FnMut(&mut spargebra::term::Variable),
 ) -> bool {
     use Expression as E;
-    match e {
-        E::Variable(v) => {
-            visit(v);
-            true
-        }
+    let mut local = true;
+    visit_leaves(e, &mut |leaf| match leaf {
+        E::Variable(v) => visit(v),
         E::Bound(v) => {
             visit(v);
-            false
+            local = false;
         }
-        E::Exists(_) => false,
-        E::NamedNode(_) | E::Literal(_) => true,
+        E::Exists(_) => local = false,
+        _ => (),
+    });
+    local
+}
+
+/// Visit each variable, constant, BOUND and EXISTS of the expression.
+pub(super) fn visit_leaves(e: &mut Expression, visit: &mut impl FnMut(&mut Expression)) {
+    use Expression as E;
+    match e {
+        E::Variable(_) | E::Bound(_) | E::Exists(_) | E::NamedNode(_) | E::Literal(_) => visit(e),
         E::Or(a, b)
         | E::And(a, b)
         | E::Equal(a, b)
@@ -869,17 +944,23 @@ pub(super) fn visit_variables(
         | E::Add(a, b)
         | E::Subtract(a, b)
         | E::Multiply(a, b)
-        | E::Divide(a, b) => visit_variables(a, visit) & visit_variables(b, visit),
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => visit_variables(a, visit),
-        E::In(a, bs) => bs.iter_mut().fold(visit_variables(a, visit), |local, b| {
-            local & visit_variables(b, visit)
-        }),
-        E::If(a, b, c) => {
-            visit_variables(a, visit) & visit_variables(b, visit) & visit_variables(c, visit)
+        | E::Divide(a, b) => {
+            visit_leaves(a, visit);
+            visit_leaves(b, visit);
         }
-        E::Coalesce(args) | E::FunctionCall(_, args) => args
-            .iter_mut()
-            .fold(true, |local, a| local & visit_variables(a, visit)),
+        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => visit_leaves(a, visit),
+        E::In(a, list) => {
+            visit_leaves(a, visit);
+            list.iter_mut().for_each(|b| visit_leaves(b, visit));
+        }
+        E::If(a, b, c) => {
+            visit_leaves(a, visit);
+            visit_leaves(b, visit);
+            visit_leaves(c, visit);
+        }
+        E::Coalesce(args) | E::FunctionCall(_, args) => {
+            args.iter_mut().for_each(|a| visit_leaves(a, visit));
+        }
     }
 }
 fn has_membership(e: &Expression) -> bool {

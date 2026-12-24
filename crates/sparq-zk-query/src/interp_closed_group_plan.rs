@@ -1,5 +1,5 @@
 //! Complete grouping over checked RDF operands. Every generated group
-//! uses the same membership, DISTINCT and missing-expression rules.
+//! uses the same membership, DISTINCT and failed-operand rules.
 use crate::{
     credential::SuiteEncoder,
     interp::{Cell, EncodeTerm, Table},
@@ -25,9 +25,7 @@ pub(crate) fn evaluate(
             aggregates
                 .iter()
                 .map(|a| {
-                    a.evaluated
-                        && a.operand.as_ref().is_some_and(|v| !row[column(v)].bound)
-                        && a.missing.as_ref().is_none_or(|v| !row[column(v)].bound)
+                    a.fails_unbound() && a.operand.as_ref().is_some_and(|v| !row[column(v)].bound)
                 })
                 .collect()
         })

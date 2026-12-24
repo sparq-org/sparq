@@ -180,3 +180,7 @@ live tests/solid_paths.rs::pq_checks_released_key
 live tests/solid_paths.rs::pq_checks_signed_holder_literal
 live tests/solid_paths.rs::pq_checks_issuer_membership
 live tests/execution.rs::term_test_on_four_full_credentials_releases_sixty_four_rows
+live tests/plan_rules.rs::captured_bind_witness_controls
+live tests/plan_rules.rs::unbound_total_and_reduced_witness_controls
+live tests/plan_rules.rs::released_window_witness_controls
+live tests/plan_rules.rs::text_column_witness_controls

@@ -4,7 +4,7 @@ use crate::{
     credential::SuiteEncoder,
     interp::{self, released_cell, row_key, Cell, EncodeTerm, ResultValue, Row},
     interp_closed_order::OrderKey,
-    plan::{Plan, Var},
+    plan::{CanonicalOrder, Plan, Var},
     statement::number,
     Error,
 };
@@ -52,7 +52,7 @@ impl Answer {
             crate::construct::check_rows(plan, rows)?;
             return Ok(value);
         }
-        if !plan.released_set()
+        if !plan.released_distinct()
             && plan.disclosure.bindings.is_empty()
             && plan.disclosure.order.is_empty()
         {
@@ -77,13 +77,16 @@ impl Answer {
                 }
             }
         }
-        if plan.released_set() {
+        if plan.released_distinct() {
             let mut seen = std::collections::BTreeSet::new();
             if !rows.iter().all(|r| seen.insert(row_key(r))) {
                 return Err(Error::Invalid("duplicate released binding".into()));
             }
         }
-        let ordered = if plan.disclosure.order.is_empty() {
+        let ordered = if plan.result_schema().order == CanonicalOrder::Sequence {
+            // The circuit proves the whole sequence.
+            true
+        } else if plan.disclosure.order.is_empty() {
             rows.windows(2).all(|r| row_key(&r[0]) <= row_key(&r[1]))
         } else {
             let order = self.release_order(rows, &plan.disclosure.order)?;

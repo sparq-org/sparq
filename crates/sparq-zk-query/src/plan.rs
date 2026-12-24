@@ -546,6 +546,8 @@ pub struct Plan {
     // Domains exceeding a requested bucket use a dataset bound check.
     // Ordered indices make this part of the program identity deterministic.
     pub(crate) member_scans: std::collections::BTreeMap<usize, u32>,
+    // The verifier chose buckets other than those of the lowered plan.
+    pub(crate) row_buckets: bool,
     pub(crate) nodes: Vec<Node>,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) variable_names: Vec<String>,
@@ -612,7 +614,10 @@ impl Plan {
             for index in old.keys() {
                 self.reserve_members(*index as NodeId);
             }
-            self.size_member_scans(false)?;
+            self.size_member_scans()?;
+            if self.row_buckets {
+                self.capacity.rows_per_table = self.result_schema().capacity;
+            }
         }
         self.check_final_shape()?;
         Ok(self)
@@ -1101,7 +1106,7 @@ impl Plan {
         (rows, private)
     }
 
-    pub(crate) fn size_member_scans(&mut self, table_buckets: bool) -> Result<(), crate::Error> {
+    pub(crate) fn size_member_scans(&mut self) -> Result<(), crate::Error> {
         use crate::plan_closed::ClosedOperator as C;
         for i in 0..self.nodes.len() {
             let input = match &self.nodes[i].operator {
@@ -1137,20 +1142,27 @@ impl Plan {
             self.reserve_members(self.result);
         }
         self.apply_member_bounds()?;
+        // Plan versions 6 and 7 with buckets of their own also use the
+        // pairwise join for each capacity above 4. Their bytes are published.
+        let published = self.row_buckets && self.capabilities() == 0;
         for i in 0..self.nodes.len() {
-            if let Operator::Join(left, right) = self.nodes[i].operator {
+            if let Operator::Join(left, right) | Operator::Closed(C::Join { left, right }) =
+                self.nodes[i].operator
+            {
                 let a = self.nodes[left as usize].output.capacity;
                 let b = self.nodes[right as usize].output.capacity;
                 let rows = self.nodes[i].output.capacity;
                 // When a private bag can outgrow both sources, avoid
                 // rescanning the expanded output once for every pair.
                 let expanded = self.member_scans.contains_key(&i) && rows > a.max(b);
-                if expanded
-                    || (table_buckets && a.max(b).max(rows) > 4)
+                self.nodes[i].operator = if expanded
+                    || (published && a.max(b).max(rows) > 4)
                     || !Self::fits_join(a, b, rows)
                 {
-                    self.nodes[i].operator = Operator::Closed(C::Join { left, right });
-                }
+                    Operator::Closed(C::Join { left, right })
+                } else {
+                    Operator::Join(left, right)
+                };
             }
         }
         crate::plan_closed::check_capture_rows(self)
@@ -2145,6 +2157,138 @@ mod tests {
         assert!(CommitmentHash::Poseidon2
             .commit(&[[0xff; 32]], salt)
             .is_err());
+    }
+
+    // The buckets that lowering chose, before any private reservation.
+    fn lowered_rows(plan: &Plan) -> Vec<u32> {
+        let bucket = |(i, node): (usize, &Node)| {
+            plan.member_domains
+                .get(&i)
+                .map_or(node.output.capacity, |&(_, original)| original)
+        };
+        plan.nodes.iter().enumerate().map(bucket).collect()
+    }
+
+    const ROW_BOUND_QUERIES: [&str; 12] = [
+        "SELECT ?x ?z { ?x <urn:p> ?y . ?y <urn:q> ?z }",
+        "SELECT ?x { ?x <urn:p> ?y . ?y <urn:q> ?z } ORDER BY ?z LIMIT 2",
+        "SELECT ?x ?z { ?x <urn:p> ?y . ?y <urn:q> ?z FILTER(?z + 1 = 2) }",
+        "SELECT (COUNT(*) AS ?n) { ?x <urn:p> ?y . ?y <urn:q> ?z }",
+        "SELECT (SUM(?z) AS ?n) { ?x <urn:p> ?y . ?y <urn:q> ?z } GROUP BY ?x",
+        "SELECT ?x { ?x <urn:p> ?y OPTIONAL { ?x <urn:q> ?z FILTER(?y < ?z) } }",
+        "SELECT ?x { ?x <urn:p> ?y FILTER NOT EXISTS { ?y <urn:q> ?x } }",
+        "SELECT DISTINCT ?x { { ?x <urn:p> ?y } UNION { ?x <urn:q> ?y } }",
+        "SELECT ?x ?y { ?x <urn:p>+ ?y }",
+        "SELECT ?x ?y { ?x <urn:p>/<urn:q>* ?y . ?x <urn:r> ?z }",
+        "SELECT ?x { VALUES ?x { <urn:a> <urn:b> } }",
+        "ASK { _:b <urn:p> ?y . ?y <urn:q> _:b }",
+    ];
+
+    #[test]
+    fn row_bounds_of_the_lowered_plan_change_no_byte() {
+        for query in ROW_BOUND_QUERIES {
+            for (quads_per_credential, rows_per_table) in [(4, 8), (8, 8), (8, 4), (16, 16)] {
+                let bounds = Bounds {
+                    credentials: 1,
+                    quads_per_credential,
+                    rows_per_table,
+                };
+                let plan = lower(query, bounds).unwrap();
+                let rows = lowered_rows(&plan);
+                let sized = with_row_bounds(plan.clone(), bounds, &rows).unwrap();
+                assert_eq!(sized.canonical_bytes(), plan.canonical_bytes(), "{query}");
+                let direct =
+                    crate::lower::lower_with_table_rows(query, bounds, Some(&rows)).unwrap();
+                assert_eq!(direct.canonical_bytes(), plan.canonical_bytes(), "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn row_bounds_give_one_plan_before_and_after_the_default_sizing() {
+        use crate::plan_closed::ClosedOperator as C;
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 8,
+            rows_per_table: 16,
+        };
+        for query in ROW_BOUND_QUERIES {
+            let plan = lower(query, bounds).unwrap();
+            for bucket in [2, 4, 8] {
+                let rows = vec![bucket; plan.nodes.len()];
+                let sized = with_row_bounds(plan.clone(), bounds, &rows);
+                let direct = crate::lower::lower_with_table_rows(query, bounds, Some(&rows));
+                let (Ok(sized), Ok(direct)) = (&sized, &direct) else {
+                    assert_eq!(sized.is_err(), direct.is_err(), "{query} {bucket}");
+                    continue;
+                };
+                assert_eq!(sized.canonical_bytes(), direct.canonical_bytes(), "{query}");
+                assert_eq!(
+                    sized.capacity().rows_per_table,
+                    sized.result_schema().capacity
+                );
+                if sized.capabilities() == 0 {
+                    continue;
+                }
+                // The kind of a join follows from its three capacities.
+                for (i, node) in sized.nodes.iter().enumerate() {
+                    let (left, right, pairwise) = match node.operator {
+                        Operator::Join(a, b) => (a, b, false),
+                        Operator::Closed(C::Join { left, right }) => (left, right, true),
+                        _ => continue,
+                    };
+                    let [a, b] = [left, right].map(|n| sized.nodes[n as usize].output.capacity);
+                    let rows = node.output.capacity;
+                    let expanded = sized.member_scans.contains_key(&i) && rows > a.max(b);
+                    assert_eq!(
+                        pairwise,
+                        expanded || !Plan::fits_join(a, b, rows),
+                        "{query}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_result_bucket_follows_later_quad_bounds() {
+        let bounds = Bounds {
+            credentials: 2,
+            quads_per_credential: 8,
+            rows_per_table: 16,
+        };
+        let query = "SELECT ?x ?y { ?x <urn:p>+ ?y } ORDER BY ?y";
+        let plan = lower(query, bounds).unwrap();
+        let rows = vec![2; plan.nodes.len()];
+        let wide = with_row_bounds(plan, bounds, &rows).unwrap();
+        let narrow = wide.clone().with_credential_quad_bounds(&[1, 1]).unwrap();
+        for plan in [&wide, &narrow] {
+            assert_eq!(
+                plan.capacity().rows_per_table,
+                plan.result_schema().capacity
+            );
+        }
+        assert_ne!(wide.canonical_bytes(), narrow.canonical_bytes());
+    }
+
+    #[test]
+    fn path_origins_and_computed_columns_have_different_tags() {
+        use crate::plan_closed::{ClosedOperator as C, PathQuantifier};
+        let path = C::PathReach {
+            edges: 1,
+            seed: None,
+            origins: Some((0, 1)),
+            quantifier: PathQuantifier::OneOrMore,
+            scope: None,
+        };
+        let compute = C::Compute {
+            input: 0,
+            bindings: vec![],
+        };
+        assert_ne!(
+            path.canonical_bytes(&[])[0],
+            compute.canonical_bytes(&[])[0]
+        );
     }
 
     #[test]

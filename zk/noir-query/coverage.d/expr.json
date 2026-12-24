@@ -4056,7 +4056,7 @@
             "order": "Bag",
             "rows": [
               [
-                "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                null
               ]
             ],
             "variables": [
@@ -4077,7 +4077,8 @@
       "query": "SELECT (SUM(IF(true,?x,0)) AS ?v) { VALUES ?s { <urn:a> <urn:b> } OPTIONAL { ?s <urn:p> ?x } }",
       "signed_profile": "solid",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
-      "rows_per_table": 2
+      "rows_per_table": 2,
+      "engine_query": "SELECT (SUM(IF(isNumeric(IF(true,?x,0)), IF(true,?x,0), \"\")) AS ?v) { VALUES ?s { <urn:a> <urn:b> } OPTIONAL { ?s <urn:p> ?x } }"
     },
     {
       "dataset": "<urn:a> <urn:p> \"7\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
@@ -5605,8 +5606,8 @@
             "order": "Bag",
             "rows": [
               [
-                "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "\"7.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                null,
+                null
               ]
             ],
             "variables": [
@@ -5629,7 +5630,8 @@
       ],
       "query": "SELECT (SUM(COALESCE(?x,?x)) AS ?s) (AVG(COALESCE(?x,?x)) AS ?a) WHERE { ?s <urn:p> ?n OPTIONAL { ?s <urn:q> ?x } }",
       "signed_profile": "solid",
-      "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
+      "engine_query": "SELECT (SUM(IF(isNumeric(COALESCE(?x,?x)), COALESCE(?x,?x), \"\")) AS ?s) (AVG(IF(isNumeric(COALESCE(?x,?x)), COALESCE(?x,?x), \"\")) AS ?a) WHERE { ?s <urn:p> ?n OPTIONAL { ?s <urn:q> ?x } }"
     },
     {
       "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:a> <urn:q> \"7\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
@@ -5640,8 +5642,8 @@
             "order": "Bag",
             "rows": [
               [
-                "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "\"7.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                "\"9\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ]
             ],
             "variables": [
@@ -5663,7 +5665,7 @@
         "COALESCE",
         "IF"
       ],
-      "query": "SELECT (SUM(IF(BOUND(?x),?x,COALESCE(?x,?x))) AS ?s) (AVG(IF(BOUND(?x),?x,COALESCE(?x,?x))) AS ?a) WHERE { ?s <urn:p> ?n OPTIONAL { ?s <urn:q> ?x } }",
+      "query": "SELECT (SUM(IF(BOUND(?x),?x,COALESCE(?x,?n))) AS ?s) (AVG(IF(BOUND(?x),?x,COALESCE(?x,?n))) AS ?a) WHERE { ?s <urn:p> ?n OPTIONAL { ?s <urn:q> ?x } }",
       "signed_profile": "solid",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
     },

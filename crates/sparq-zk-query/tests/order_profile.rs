@@ -128,7 +128,10 @@ fn evaluated_group_operands_keep_expression_errors_separate_from_missing_variabl
         let plan = lower(&query, SMALL).unwrap();
         let data = fixture::dataset("").0;
         let trace = evaluate(&plan, &data, &fixture::FixtureEncoder).unwrap();
-        fixture::assert_engine(&query, "", &trace.result);
+        // An unbound variable of SUM is an error in this method.
+        let zero = "IF(isNumeric(?missing), ?missing, \"\")";
+        let expected = query.replace("SUM(?missing)", &format!("SUM({zero})"));
+        fixture::assert_engine(&expected, "", &trace.result);
         generate(&plan).unwrap();
     }
 }
@@ -761,7 +764,12 @@ fn integer_values_groups_open_the_same_operands_as_private_groups() {
         );
         let plan = lower(&query, SMALL).unwrap();
         let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
-        fixture::assert_engine(&query, "", &trace.result);
+        // An unbound variable of SUM and AVG is an error in this method.
+        let number = "(IF(isNumeric(?x), ?x, \"\"))";
+        let expected = query
+            .replace("SUM(?x)", &format!("SUM{number}"))
+            .replace("AVG(?x)", &format!("AVG{number}"));
+        fixture::assert_engine(&expected, "", &trace.result);
         let witness = prover_toml(&plan, &[], &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
         let mut columns = witness.lines().filter(|line| line.starts_with("lexical_"));
         assert!(columns.next().is_some(), "{query}");

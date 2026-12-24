@@ -182,14 +182,12 @@ impl Program {
             self.starts, self.classes, self.edges, self.valid
         )
     }
-
-    fn commitment(&self) -> Term {
-        let hash = blake3::hash(self.source().as_bytes());
-        Literal::new_simple_literal(hash.to_hex().as_str()).into()
-    }
 }
 
-pub(crate) fn bind(op: TermOp, args: &[Term]) -> Result<Term, Error> {
+/// Refuse a pattern whose automaton is not supported. The plan holds the
+/// pattern and the flags as folded terms, and [`generate`] writes the automaton
+/// of those terms into the program as constants.
+pub(crate) fn check(op: TermOp, args: &[Term]) -> Result<(), Error> {
     let text = args
         .iter()
         .map(|term| match term {
@@ -200,11 +198,11 @@ pub(crate) fn bind(op: TermOp, args: &[Term]) -> Result<Term, Error> {
         .ok_or_else(|| Error::Unsupported("regular expression literal".into()))?;
     let args = arguments(op, &text)
         .ok_or_else(|| Error::Unsupported("regular expression arguments".into()))?;
-    Ok(Program::compile(op, args.regex.as_ref())?.commitment())
+    Program::compile(op, args.regex.as_ref()).map(drop)
 }
 
 fn fixed<'a>(op: TermOp, extra: &[Expr], plan: &'a Plan) -> Arguments<'a> {
-    let text = extra[..extra.len() - 1]
+    let text = extra
         .iter()
         .map(|arg| {
             let Term::Literal(l) = constant(arg, plan) else {
@@ -226,7 +224,6 @@ pub(crate) fn replacement<'a>(extra: &[Expr], plan: &'a Plan) -> &'a str {
 pub(crate) fn generate(op: TermOp, input: &str, extra: &[Expr], plan: &Plan) -> String {
     let args = fixed(op, extra, plan);
     let program = Program::compile(op, args.regex.as_ref()).expect("lowered regex DFA");
-    assert_eq!(constant(extra.last().unwrap(), plan), &program.commitment());
     let dfa = program.source();
     if op == TermOp::Regex {
         format!("core::ops_pattern::test_pattern({input}, {dfa})")
