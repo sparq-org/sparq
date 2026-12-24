@@ -727,6 +727,10 @@ fn merged_scans_match_materialised_leaves_in_order() {
             }
             payload_seeks
         };
+        // :b has only :q and :n1 has only :p. Each merge must seek exactly
+        // one side to exhaustion, and reversing the scans swaps that side.
+        let seeks = compare(":b ?k ?a . :n1 ?k ?b", &[], [true; 2]);
+        assert_eq!(seeks, [true; 2]);
         // The two payloads have gaps and duplicate subjects. Check the
         // ordinary seek in both orientations as well as the full product.
         let seeks = compare("?k :p ?a . ?k :q ?b", &[], [pso; 2]);
