@@ -2,7 +2,7 @@
 //! The oracle shares only the final check of a view with the search.
 use super::*;
 use crate::bbs::SecretKey;
-use crate::tests::{cover_document, cover_document_at, cover_request};
+use crate::tests::{cover_document, cover_request, document_at};
 
 type Mask = Vec<bool>;
 
@@ -232,7 +232,12 @@ impl Random {
     }
 }
 
-fn random_wallet(random: &mut Random, keys: &[SecretKey], one_root: bool) -> Vec<Credential> {
+fn random_wallet(
+    random: &mut Random,
+    keys: &[SecretKey],
+    one_root: bool,
+    profile: Profile,
+) -> Vec<Credential> {
     // Sometimes more issuers than one presentation can hold.
     let count = [2, 3, 4, 6][random.draw(4)];
     let mut bodies = vec![String::new(); count];
@@ -260,8 +265,8 @@ fn random_wallet(random: &mut Random, keys: &[SecretKey], one_root: bool) -> Vec
         .filter(|(_, body)| !body.is_empty())
         .map(|(i, body)| (i, i % if count == 6 { 5 } else { 3 }, body))
         .map(|(i, issuer, body)| match one_root {
-            true => cover_document(keys, issuer, body),
-            false => cover_document_at(&format!("urn:r{i}"), keys, issuer, body),
+            true => document_at(profile, "urn:r", keys, issuer, body),
+            false => document_at(profile, &format!("urn:r{i}"), keys, issuer, body),
         })
         .collect();
     wallet.sort_by_key(|c| (c.issuer.to_bytes(), c.document_hash()));
@@ -365,22 +370,26 @@ fn linking_query(random: &mut Random) -> String {
 }
 
 fn compare(cases: std::ops::Range<u32>) -> Tally {
-    compare_queries(cases, random_query, true)
+    compare_queries(cases, random_query, true, Profile::Matches)
 }
 
+// The compact profile prices its range proofs differently. The draws
+// of the wallets and queries are those of the other profiles.
 fn compare_queries(
     cases: std::ops::Range<u32>,
     random_query: fn(&mut Random) -> String,
     one_root: bool,
+    profile: Profile,
 ) -> Tally {
     let keys = [1, 2, 3, 4, 5].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
     let mut tally = Tally::default();
     for case in cases {
         let mut random = Random(0x9e37_79b9_u32.wrapping_mul(case + 1) | 1);
-        let wallet = random_wallet(&mut random, &keys, one_root);
+        let wallet = random_wallet(&mut random, &keys, one_root, profile);
         let wallet: Vec<_> = wallet.iter().collect();
         let query = random_query(&mut random);
         let mut req = cover_request(&query, &keys);
+        req.profile = profile;
         let plan = match req.plan() {
             Ok(plan) => plan,
             Err(_) => continue,
@@ -507,13 +516,25 @@ fn search_matches_the_oracle_on_random_wallets_3() {
 
 #[test]
 fn search_matches_the_oracle_on_rows_that_differ_in_links_1() {
-    let tally = compare_queries(0..120, linking_query, false);
+    let tally = compare_queries(0..120, linking_query, false, Profile::Matches);
     assert!(tally.proved > 20 && tally.refused > 5, "{tally:?}");
 }
 
 #[test]
 fn search_matches_the_oracle_on_rows_that_differ_in_links_2() {
-    let tally = compare_queries(120..240, linking_query, false);
+    let tally = compare_queries(120..240, linking_query, false, Profile::Matches);
+    assert!(tally.proved > 20 && tally.refused > 5, "{tally:?}");
+}
+
+#[test]
+fn search_matches_the_oracle_with_one_aggregate_range_proof() {
+    let tally = compare_queries(0..120, random_query, true, Profile::CompactMatches);
+    assert!(tally.proved > 40 && tally.refused > 10, "{tally:?}");
+}
+
+#[test]
+fn search_matches_the_oracle_with_one_aggregate_for_linked_rows() {
+    let tally = compare_queries(0..160, linking_query, false, Profile::CompactMatches);
     assert!(tally.proved > 20 && tally.refused > 5, "{tally:?}");
 }
 
@@ -655,6 +676,12 @@ fn witnesses_with_equal_statements_can_differ_in_their_links() {
 
 #[test]
 fn a_later_row_can_join_two_range_proofs() {
+    for profile in [Profile::Matches, Profile::CompactMatches] {
+        later_row_joins_two_range_proofs(profile);
+    }
+}
+
+fn later_row_joins_two_range_proofs(profile: Profile) {
     let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
     let five = "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>";
     let mut body = format!("<urn:a> <urn:n> {five} .\n<urn:b> <urn:n> {five} .\n");
@@ -668,11 +695,12 @@ fn a_later_row_can_join_two_range_proofs() {
             "<urn:z{i}> <urn:k> <urn:{key}> .\n<urn:z{i}> <urn:x> <urn:{x}> .\n<urn:z{i}> <urn:y> <urn:{y}> .\n"
         );
     }
-    let wallet = [cover_document(&keys, 0, &body)];
+    let wallet = [document_at(profile, "urn:r", &keys, 0, &body)];
     let wallet: Vec<_> = wallet.iter().collect();
     let query = "PREFIX : <urn:> SELECT DISTINCT ?k {
         ?z :k ?k . ?z :x ?x . ?z :y ?y . ?x :n ?m . ?y :n ?m FILTER(?m >= 1) } LIMIT 3";
     let mut req = cover_request(query, &keys);
+    req.profile = profile;
     // Reduce the cap until only the three short names fit. One proof covers
     // the joined operands of these rows, but the first two alone need two.
     req.max_presentation_bytes = 200_000;
@@ -823,4 +851,162 @@ fn many_equal_rows_leave_a_quick_choice() {
             assert_eq!(outcome.is_ok(), found, "{query} {limit}");
         }
     }
+}
+
+// Two range proofs that share no position still share the tail of one
+// aggregate, so the solver cannot price their places apart.
+#[test]
+fn independent_range_proofs_share_the_tail_of_one_aggregate() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let five = "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let body = format!("<urn:a> <urn:n> {five} .\n<urn:b> <urn:m> {five} .\n");
+    let query = "PREFIX : <urn:> SELECT ?s {
+        { VALUES ?s { :x } ?a :n ?v FILTER (?v >= 1) } UNION
+        { VALUES ?s { :y } ?b :m ?w FILTER (?w >= 1) } }";
+    let mut statements = Vec::new();
+    for (profile, parts) in [(Profile::Matches, 2), (Profile::CompactMatches, 1)] {
+        let wallet = [document_at(profile, "urn:r", &keys, 0, &body)];
+        let wallet: Vec<_> = wallet.iter().collect();
+        let mut req = cover_request(query, &keys);
+        req.profile = profile;
+        let plan = req.plan().unwrap();
+        let rows = plan.wallet_rows(facts(&wallet), HOLDER.policy).unwrap();
+        let (model, units) = Model::new(&req, &plan, &wallet, rows).unwrap();
+        let mut search = Search {
+            request: &req,
+            holder: HOLDER,
+            model,
+            relevant: vec![0],
+            work: 0,
+            checks: 0,
+            cut: false,
+            recent: Vec::new(),
+        };
+        let target = search.admit(&units, &wallet, usize::MAX);
+        assert_eq!(target.len(), 2);
+        let demands = search.row_demands(&units, &target);
+        let held = search.held(&[0]);
+        let (seats, open) = search.available(&demands, &held).unwrap();
+        let mut solver = Solver::new(&search.model, seats, &[0], Goal::Smallest);
+        assert_eq!(solver.split(open.clone()).len(), parts, "{profile:?}");
+        // Both profiles show the same statements, and the compact one
+        // pays the tail of two proofs once.
+        let (cost, _) = solver.solve(open, UNBOUNDED).unwrap();
+        let ranges: Cost = search.model.ranges.iter().sum();
+        statements.push(cost - ranges - search.model.tail(2));
+    }
+    assert_eq!(statements[0], statements[1]);
+}
+
+// After any part of the best assignment, the bound of the remaining places
+// stays below what the best assignment still pays. Rows that each prove the
+// value of one object leave two proofs of one range until the last row links
+// them, so the bound must count the smaller tail of the aggregate as well.
+#[test]
+fn the_bound_of_the_open_places_never_exceeds_the_best_remainder() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let five = "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let mut body = format!("<urn:a> <urn:n> {five} .\n<urn:b> <urn:n> {five} .\n");
+    for (i, (x, y)) in [("a", "a"), ("b", "b"), ("a", "b")].into_iter().enumerate() {
+        body += &format!("<urn:z{i}> <urn:x> <urn:{x}> .\n<urn:z{i}> <urn:y> <urn:{y}> .\n");
+    }
+    let query = "PREFIX : <urn:> SELECT ?z {
+        ?z :x ?x . ?z :y ?y . ?x :n ?m . ?y :n ?m FILTER(?m >= 1) }";
+    for profile in [Profile::Matches, Profile::CompactMatches] {
+        let wallet = [document_at(profile, "urn:r", &keys, 0, &body)];
+        let wallet: Vec<_> = wallet.iter().collect();
+        let mut req = cover_request(query, &keys);
+        req.profile = profile;
+        let plan = req.plan().unwrap();
+        let rows = plan.wallet_rows(facts(&wallet), HOLDER.policy).unwrap();
+        let (model, units) = Model::new(&req, &plan, &wallet, rows).unwrap();
+        let mut search = Search {
+            request: &req,
+            holder: HOLDER,
+            model,
+            relevant: vec![0],
+            work: 0,
+            checks: 0,
+            cut: false,
+            recent: Vec::new(),
+        };
+        let target = search.admit(&units, &wallet, usize::MAX);
+        let demands = search.row_demands(&units, &target);
+        let held = search.held(&[0]);
+        let (seats, open) = search.available(&demands, &held).unwrap();
+        let mut solver = Solver::new(&search.model, seats, &[0], Goal::Smallest);
+        let (best, picks) = solver.solve(open.clone(), UNBOUNDED).unwrap();
+        assert!(picks.len() >= 3, "{profile:?}");
+        for subset in 0..1u32 << picks.len() {
+            let mark = solver.trail.len();
+            let mut paid = 0;
+            for (i, &(seat, pick)) in picks.iter().enumerate() {
+                if subset >> i & 1 == 1 {
+                    paid += solver.assign(seat, pick);
+                }
+            }
+            let rest: Vec<_> = open
+                .iter()
+                .filter(|(seat, _)| {
+                    let i = picks.iter().position(|p| p.0 == *seat).unwrap();
+                    subset >> i & 1 == 0
+                })
+                .cloned()
+                .collect();
+            let low: Cost = solver.split(rest).iter().map(|part| part.low).sum();
+            assert!(low <= best - paid, "{profile:?} {subset:b}");
+            solver.undo(mark);
+        }
+    }
+}
+
+// Places that share nothing but the aggregate form one part, so the bound
+// must count the tail that their new proofs will add, or the search tries
+// every combination of their options.
+#[test]
+fn the_tail_of_new_proofs_keeps_independent_places_cheap_to_search() {
+    let keys = [SecretKey::from_bytes(&[1; 32]).unwrap()];
+    let five = "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let rows = 16;
+    let long = "m".repeat(40);
+    let mut body = String::new();
+    for i in 0..rows {
+        body += &format!("<urn:a{i}> <urn:n> {five} .\n<urn:a{i}> <urn:{long}> {five} .\n");
+    }
+    let query = "PREFIX : <urn:> SELECT DISTINCT ?a { ?a ?p ?v FILTER(?v >= 1) }";
+    let mut work = Vec::new();
+    for profile in [Profile::Matches, Profile::CompactMatches] {
+        let wallet = [document_at(profile, "urn:r", &keys, 0, &body)];
+        let wallet: Vec<_> = wallet.iter().collect();
+        let mut req = cover_request(query, &keys);
+        req.profile = profile;
+        let plan = req.plan().unwrap();
+        let found = plan.wallet_rows(facts(&wallet), HOLDER.policy).unwrap();
+        let (model, units) = Model::new(&req, &plan, &wallet, found).unwrap();
+        let mut search = Search {
+            request: &req,
+            holder: HOLDER,
+            model,
+            relevant: vec![0],
+            work: 0,
+            checks: 0,
+            cut: false,
+            recent: Vec::new(),
+        };
+        let target = search.admit(&units, &wallet, usize::MAX);
+        let demands = search.row_demands(&units, &target);
+        let held = search.held(&[0]);
+        let (seats, open) = search.available(&demands, &held).unwrap();
+        assert_eq!(open.len(), rows, "{profile:?}");
+        assert!(open.iter().all(|(_, options)| options.len() == 2));
+        let mut solver = Solver::new(&search.model, seats, &[0], Goal::Smallest);
+        let (cost, picks) = solver.solve(open, UNBOUNDED).unwrap();
+        assert_eq!(picks.len(), rows);
+        work.push((cost, solver.work));
+    }
+    // Without the tail in the bound the joined part takes thousands of
+    // times the work of the separate parts.
+    let (_, apart) = work[0];
+    let (_, joined) = work[1];
+    assert!(joined < 50 * apart, "{work:?}");
 }

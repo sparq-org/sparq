@@ -2208,16 +2208,7 @@ fn cover_document_for(profile: Profile, keys: &[SecretKey], i: usize, body: &str
     document_at(profile, "urn:r", keys, i, body)
 }
 
-pub(crate) fn cover_document_at(
-    root: &str,
-    keys: &[SecretKey],
-    i: usize,
-    body: &str,
-) -> Credential {
-    document_at(Profile::Matches, root, keys, i, body)
-}
-
-fn document_at(
+pub(crate) fn document_at(
     profile: Profile,
     root: &str,
     keys: &[SecretKey],
