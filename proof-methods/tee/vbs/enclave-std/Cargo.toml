@@ -1,0 +1,25 @@
+# The VBS enclave DLL for platform `azure-vbs`, rung 1: the guest relation
+# (credential verification, SPARQL evaluation, statement digest, `rp_data`
+# binding) runs inside the enclave. A Rust `std` cdylib whose Windows imports
+# are redirected to vertdll.dll; built and test-signed by `../build-std.ps1`.
+# Windows x64 only; an empty library elsewhere.
+[package]
+name = "sparq-vcq-tee-vbs-enclave-std"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Sets IMAGE_ENCLAVE_POLICY_DEBUGGABLE. Never for measurements of record.
+debuggable = []
+
+[dependencies]
+sparq-vcq-disclosed = { path = "../../../disclosed" }
+sparq-proved-evaluator-model = { path = "../../../../zk/sparql-evaluator/model", features = ["authenticated-rdf"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

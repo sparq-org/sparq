@@ -46,6 +46,7 @@ use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Journal, Req
 
 pub use sparq_proved_evaluator_model::Rejected;
 
+pub mod azure_vbs;
 pub mod confidential_space;
 pub mod http;
 pub mod nitro;
@@ -70,11 +71,11 @@ pub type Statement = Journal;
 pub struct TeeProof {
     /// [`METHOD_VERSION`].
     pub version: u32,
-    /// [`PLATFORM`] or [`confidential_space::PLATFORM`].
+    /// [`PLATFORM`], [`confidential_space::PLATFORM`] or [`azure_vbs::PLATFORM`].
     pub platform: String,
     /// On `aws-nitro`, the Nitro attestation document: a CBOR-encoded
-    /// COSE_Sign1. On `gcp-confidential-space`, the compact JWT attestation
-    /// token, as ASCII bytes.
+    /// COSE_Sign1. On `gcp-confidential-space` and `azure-vbs`, the compact
+    /// JWT attestation token, as ASCII bytes.
     pub attestation: Vec<u8>,
 }
 

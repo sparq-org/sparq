@@ -1,0 +1,31 @@
+# The VBS enclave DLL for platform `azure-vbs` (rung 2: the enclave binds the
+# statement and request nonce into its attestation report; evaluation runs in
+# the host). Windows x64 only; built and test-signed by `../build.ps1`. Detached workspace: it links against the enclave CRT and
+# vertdll.lib, never the normal Windows libraries.
+[package]
+name = "sparq-vcq-tee-vbs-enclave"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Sets IMAGE_ENCLAVE_POLICY_DEBUGGABLE. Never for measurements of record.
+debuggable = []
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = 0
+lto = true
+codegen-units = 1
