@@ -168,8 +168,14 @@ fn reduced(r: &RationalKey) -> bool {
 }
 
 fn one_of(vs: &[Value]) -> Result<Region, Unknown> {
-    vs.iter().try_fold(Region::empty(), |a, v| {
-        Ok(a.or(&Region::value(&canonical(v)?)))
+    Ok(match vs {
+        [] => Region::empty(),
+        [v] => Region::value(&canonical(v)?),
+        // In halves: a union costs as much as both of its sides.
+        _ => {
+            let (a, b) = vs.split_at(vs.len() / 2);
+            one_of(a)?.or(&one_of(b)?)
+        }
     })
 }
 

@@ -59,8 +59,9 @@
 //!    individuals apart in the same way, so punned input is ordinary input to it. Only the RL
 //!    rules, which work on triples, mix the uses. What OWL 2 DL does forbid (class/datatype
 //!    and property-kind overlaps, Structural Specification §5.8.1, and reserved vocabulary as
-//!    an entity) passes the L1 mapping unnoticed, so punned input goes to the tableau only
-//!    when the full mapping of [`crate::owl2dl`] reads it and finds none of these.
+//!    an entity) passes the L1 mapping unnoticed, so what this guard withholds goes to the
+//!    tableau only when the full mapping of [`crate::owl2dl`] reads it and finds none of these.
+//!    The other branches do not look for them (#7691).
 //! 4. With `dl_transitive` a transitivity-bearing ontology never gets here — it short-
 //!    circuits to the ALCH+S tableau BEFORE the profile dispatch, so the fall-through has
 //!    nothing to add for it.

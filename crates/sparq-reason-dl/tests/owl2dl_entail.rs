@@ -5,7 +5,9 @@
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
 use sparq_reason_dl::owl2dl::model::{Axiom, ClassExpression as C, Individual, ObjectProperty};
-use sparq_reason_dl::owl2dl::{entails, extract, Budget, Entailment, EntailmentUnknown, Ontology};
+use sparq_reason_dl::owl2dl::{
+    entails, extract, Budget, Entailment, EntailmentUnknown, Ontology, UnknownReason,
+};
 use std::collections::BTreeMap;
 
 const PRE: &str = r#"
@@ -616,6 +618,134 @@ fn the_budget_covers_the_preparation() {
             Entailment::Unknown(EntailmentUnknown::Reasoner(_))
         ));
         assert_eq!(run(1_000_000), want);
+    }
+}
+
+/// A premise that settles the answer by itself is not refuted once per pair of the conclusion.
+#[test]
+fn a_premise_that_settles_the_answer_is_tried_once() {
+    let members: String = (0..400).map(|i| format!(":i{i} ")).collect();
+    let conclusion = format!("[ a owl:AllDifferent ; owl:members ( {members} ) ] .");
+    let budget = Budget {
+        max_steps: 20_000,
+        ..Budget::default()
+    };
+    for (premise, settled) in [
+        // Ill-typed: no model.
+        (
+            ":d a owl:DatatypeProperty . :a :d \"x\"^^xsd:integer .",
+            true,
+        ),
+        // A datatype outside the map: refused.
+        (":d a owl:DatatypeProperty . :a :d \"1\"^^:foo .", false),
+    ] {
+        let mut dict = Dict::new();
+        let premise = read(&mut dict, premise);
+        let conclusion = read(&mut dict, &conclusion);
+        let verdict = entails(&mut dict, &premise, &conclusion, budget);
+        match settled {
+            true => assert_eq!(verdict, Entailment::Entailed),
+            false => assert!(
+                matches!(
+                    &verdict,
+                    Entailment::Unknown(EntailmentUnknown::Reasoner(why))
+                        if *why != UnknownReason::ResourceBudget
+                ),
+                "{verdict:?}"
+            ),
+        }
+    }
+}
+
+/// Every refutation is charged for the whole premise, however few axioms hold it.
+#[test]
+fn a_wide_premise_is_charged_for_each_refutation() {
+    let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let different = |n| {
+        let members = list(n, &|i| format!(":i{i} "));
+        format!("[ a owl:AllDifferent ; owl:members ( {members} ) ] .")
+    };
+    let values = list(300, &|i| format!("{i} "));
+    let range = format!(
+        ":d a owl:DatatypeProperty ; rdfs:range [ a rdfs:Datatype ; owl:oneOf ( {values} ) ] ."
+    );
+    let ask = |premise: &str, max_steps| {
+        let mut dict = Dict::new();
+        let premise = read(&mut dict, premise);
+        let conclusion = read(
+            &mut dict,
+            ":i0 owl:differentFrom :i1 . :i1 owl:differentFrom :i2 . :i2 owl:differentFrom :i3 .",
+        );
+        let budget = Budget {
+            max_steps,
+            ..Budget::default()
+        };
+        entails(&mut dict, &premise, &conclusion, budget)
+    };
+    for premise in [different(300), format!("{range} {}", different(4))] {
+        assert!(matches!(
+            ask(&premise, 700),
+            Entailment::Unknown(EntailmentUnknown::Reasoner(_))
+        ));
+        assert_eq!(ask(&premise, 1_000_000), Entailment::Entailed);
+    }
+}
+
+/// The refutations of a call share its budget: ten cost more than one, and one cannot exceed it.
+#[test]
+fn the_steps_of_the_reasoner_are_charged() {
+    let each = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    // Every `:A0` starts a chain in which each element has two successors.
+    let some = |p: &str, i: usize| {
+        format!("[ a owl:Restriction ; owl:onProperty {p} ; owl:someValuesFrom :A{i} ]")
+    };
+    let premise = [
+        ":p a owl:ObjectProperty ; rdfs:domain :D . :q a owl:ObjectProperty . ".to_string(),
+        each(12, &|i| {
+            let (p, q) = (some(":p", i + 1), some(":q", i + 1));
+            format!(":A{i} rdfs:subClassOf {p} , {q} . ")
+        }),
+        each(10, &|i| format!(":x{i} a :A0 . ")),
+    ]
+    .concat();
+    let ask = |conclusion: &str, max_steps| {
+        let mut dict = Dict::new();
+        let premise = read(&mut dict, &premise);
+        let conclusion = read(&mut dict, conclusion);
+        let budget = Budget {
+            max_steps,
+            ..Budget::default()
+        };
+        entails(&mut dict, &premise, &conclusion, budget)
+    };
+    let all = each(10, &|i| format!(":x{i} a :D . "));
+    for (conclusion, few, many, want) in [
+        (&all[..], 2_500, 100_000, Entailment::Entailed),
+        (":x0 a :E .", 1_000, 100_000, Entailment::NotEntailed),
+    ] {
+        assert!(matches!(
+            ask(conclusion, few),
+            Entailment::Unknown(EntailmentUnknown::Reasoner(_))
+        ));
+        assert_eq!(ask(conclusion, many), want);
+    }
+}
+
+/// Two properties below the same operand of a disjointness axiom are not disjoint by it.
+#[test]
+fn siblings_below_one_operand_are_not_disjoint() {
+    let premise = ":d a owl:DatatypeProperty . :e a owl:DatatypeProperty . \
+        :f a owl:DatatypeProperty . :g a owl:DatatypeProperty . :d rdfs:subPropertyOf :f . \
+        :e rdfs:subPropertyOf :f . :f owl:propertyDisjointWith :g .";
+    let mut dict = Dict::new();
+    let premise = read(&mut dict, premise);
+    for (conclusion, want) in [
+        (":d owl:propertyDisjointWith :e .", Entailment::NotEntailed),
+        (":d owl:propertyDisjointWith :g .", Entailment::Entailed),
+    ] {
+        let conclusion = read(&mut dict, conclusion);
+        let verdict = entails(&mut dict, &premise, &conclusion, Budget::default());
+        assert_eq!(verdict, want);
     }
 }
 

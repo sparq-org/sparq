@@ -151,12 +151,17 @@ fn decide(
                 unknown.get_or_insert(e);
             }
         }
+        if let Some(settled) = r.settled() {
+            return settled;
+        }
     }
     match unknown {
         None => Ok(true),
         // An inconsistent premise entails even what no refutation expresses.
-        Some(_) if r.sat(Vec::new()) == Ok(false) => Ok(true),
-        Some(e) => Err(e),
+        Some(e) => match r.try_premise().map(|()| r.settled()) {
+            Ok(Some(Ok(true))) => Ok(true),
+            _ => Err(e),
+        },
     }
 }
 
@@ -394,6 +399,13 @@ struct Refuter<'a> {
     stated: FxHashSet<&'a Axiom>,
     /// For each data property, those the premise puts directly above it.
     above: FxHashMap<Id, Vec<Id>>,
+    /// What the axioms of the premise cost each time they are read.
+    premise_size: usize,
+    /// Whether [`Self::sat`] has been asked, and whether the premise alone has been tried.
+    asked: Cell<bool>,
+    premise_tried: Cell<bool>,
+    /// The answer to every claim, when the premise alone settles it.
+    settled: RefCell<Option<Result<bool, EntailmentUnknown>>>,
     /// The operands of the `DisjointDataProperties` axioms of the premise.
     disjoint: Vec<&'a [Id]>,
     max_nodes: usize,
@@ -471,6 +483,10 @@ impl<'a> Refuter<'a> {
             incomplete: incomplete(premise),
             stated: premise.logical_axioms().map(|r| &r.axiom).collect(),
             above,
+            premise_size: premise.axioms.iter().map(|r| size(&r.axiom)).sum(),
+            asked: Cell::new(false),
+            premise_tried: Cell::new(false),
+            settled: RefCell::new(None),
             disjoint,
             max_nodes: budget.max_nodes,
             left: Cell::new(budget.max_steps),
@@ -493,29 +509,14 @@ impl<'a> Refuter<'a> {
 
     /// Whether the premise and `extra` have a common model.
     fn sat(&self, extra: Vec<Axiom>) -> Result<bool, EntailmentUnknown> {
-        let mut onto = self.work.borrow_mut();
-        let premise = onto.axioms.len();
-        self.charge(premise + extra.iter().map(size).sum::<usize>())?;
-        onto.axioms
-            .extend(extra.into_iter().map(|axiom| AxiomRecord {
-                axiom,
-                source: Vec::new(),
-            }));
-        let budget = Budget {
-            max_steps: self.left.get(),
-            max_nodes: self.max_nodes,
-        };
-        let reasoner = Reasoner::new(self.dict, &onto, budget);
-        onto.axioms.truncate(premise);
-        let consistency = reasoner.map(|r| {
-            let consistency = r.consistency();
-            self.left.set(self.left.get().saturating_sub(r.work()));
-            consistency
-        });
-        if consistency == Err(UnknownReason::ResourceBudget) {
-            self.left.set(0);
+        // A call with one refutation is spared the check of the premise alone.
+        if self.asked.replace(true) {
+            self.try_premise()?;
         }
-        match (consistency, &self.incomplete) {
+        if let Some(entailed) = self.settled() {
+            return entailed.map(|entailed| !entailed);
+        }
+        match (self.consistency(extra, self.left.get())?, &self.incomplete) {
             (Ok(Consistency::Inconsistent), _) => Ok(false),
             (Ok(Consistency::Consistent), None) => Ok(true),
             (Ok(Consistency::Consistent), Some(why)) => {
@@ -523,6 +524,59 @@ impl<'a> Refuter<'a> {
             }
             (Ok(Consistency::Unknown(why)) | Err(why), _) => Err(EntailmentUnknown::Reasoner(why)),
         }
+    }
+
+    /// Settles every claim if the premise has no model, or is one the reasoner refuses: it
+    /// would refuse the premise with any axioms added too. It gets a part of the budget only,
+    /// since a refutation can be decided where the premise alone is not.
+    fn try_premise(&self) -> Result<(), EntailmentUnknown> {
+        if self.premise_tried.replace(true) {
+            return Ok(());
+        }
+        let part = self.left.get() / 8;
+        let settled = match self.consistency(Vec::new(), part)? {
+            Ok(Consistency::Inconsistent) => Ok(true),
+            Err(UnknownReason::ResourceBudget) => return Ok(()),
+            Err(why) => Err(EntailmentUnknown::Reasoner(why)),
+            Ok(_) => return Ok(()),
+        };
+        *self.settled.borrow_mut() = Some(settled);
+        Ok(())
+    }
+
+    fn settled(&self) -> Option<Result<bool, EntailmentUnknown>> {
+        self.settled.borrow().clone()
+    }
+
+    /// The reasoner's answer for the premise with `extra` in at most `steps`, and `Err` inside
+    /// when it refuses to read them.
+    fn consistency(
+        &self,
+        extra: Vec<Axiom>,
+        steps: u64,
+    ) -> Result<Result<Consistency, UnknownReason>, EntailmentUnknown> {
+        self.charge(self.premise_size + extra.iter().map(size).sum::<usize>())?;
+        let mut onto = self.work.borrow_mut();
+        let premise = onto.axioms.len();
+        onto.axioms
+            .extend(extra.into_iter().map(|axiom| AxiomRecord {
+                axiom,
+                source: Vec::new(),
+            }));
+        let budget = Budget {
+            max_steps: steps.min(self.left.get()),
+            max_nodes: self.max_nodes,
+        };
+        let reasoner = Reasoner::new(self.dict, &onto, budget);
+        onto.axioms.truncate(premise);
+        let answer = reasoner.map(|r| (r.consistency(), r.work()));
+        let used = match &answer {
+            Ok((_, work)) => *work,
+            Err(UnknownReason::ResourceBudget) => budget.max_steps,
+            Err(_) => 0,
+        };
+        self.left.set(self.left.get().saturating_sub(used));
+        Ok(answer.map(|(consistency, _)| consistency))
     }
 
     /// Whether every one of these negations is refuted.
@@ -533,7 +587,7 @@ impl<'a> Refuter<'a> {
     }
 
     /// `Ok(false)` if the answer for some item is, else the first error, else `Ok(true)`.
-    /// Stops when the budget runs out.
+    /// Stops when the budget runs out or the premise settles every claim.
     fn all<T>(
         &self,
         items: impl Iterator<Item = T>,
@@ -548,6 +602,9 @@ impl<'a> Refuter<'a> {
                 Err(e) => {
                     unknown.get_or_insert(e);
                 }
+            }
+            if let Some(settled) = self.settled() {
+                return settled;
             }
         }
         unknown.map_or(Ok(true), Err)
@@ -793,15 +850,11 @@ fn some_data(d: Id) -> C {
 /// The negations of one axiom.
 type Negations<'n> = Box<dyn Iterator<Item = Vec<Axiom>> + 'n>;
 
-/// What a refutation is charged for an axiom it adds: roughly the nodes of the axiom.
+/// What reading an axiom is charged: roughly its entities, class expressions and literals.
 fn size(ax: &Axiom) -> usize {
     let mut n = 1;
-    for_each_class_in_axiom(ax, &mut |c| {
-        n += match c {
-            C::OneOf(is) => is.len(),
-            _ => 1,
-        }
-    });
+    collect_axiom(ax, &mut |_, _| n += 1);
+    for_each_class_in_axiom(ax, &mut |_| n += 1);
     for_each_literal_in_axiom(ax, &mut |_| n += 1);
     n
 }

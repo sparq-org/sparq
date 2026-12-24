@@ -778,9 +778,9 @@ hypertableau (`Branch::OwlDlHypertableau`; the caller's budget times ten), which
 inverses, cardinalities, nominals, data properties, chains and the top and bottom properties,
 and rolls up shared or named-successor blank nodes. The original abstention comes back when it
 gives no verdict either. **Punned IRIs** (class, object property and individual at once, legal
-in OWL 2 DL) are decided with each use on its own (#4588). Reserved vocabulary used as an
-entity, and the puns OWL 2 DL forbids, get no verdict. **`owl:imports`** is never followed: an
-importing premise gets only `Inconsistent` and `Entailed`, an importing conclusion only
+in OWL 2 DL) are decided with each use on its own (#4588). `owl2dl` gives no verdict on reserved
+vocabulary used as an entity or on the puns OWL 2 DL forbids; the ALCH layers do not detect them
+everywhere (#7691). **`owl:imports`** is never followed: an importing premise gets only `Inconsistent` and `Entailed`, an importing conclusion only
 `NotEntailed`, and the rest is `Unknown(ImportsNotLoaded)`.
 
 **L5 — the conformance DIRECT-arm (`sparq-conformance`, opt-in `dl-direct` feature, bead
@@ -1007,8 +1007,9 @@ the standard OWL 2 map. For standalone datatype queries, `DatatypeMap::builtin` 
 
 `owl2dl::entails(&mut dict, &premise, &conclusion, budget)` decides whether one graph entails
 another under the Direct Semantics: `Entailed`, `NotEntailed` or `Unknown(reason)`. It refutes
-each conclusion axiom in turn (every axiom kind; one budget covers the whole call), so one failing
-axiom settles the answer. Properties and datatypes the premise declares need not be declared in
+each conclusion axiom in turn (every axiom kind), so one failing
+axiom settles the answer. One budget covers the whole call, so a conclusion of many axioms may
+need a larger one. Properties and datatypes the premise declares need not be declared in
 the conclusion, and annotations are not compared. Blank nodes of the conclusion are existential:
 a tree of them, with any number of named neighbours, becomes one class expression. `Unknown` is
 the answer for cycles and equality of blank nodes, a `HasKey` or `DatatypeDefinition` the premise
