@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the LWS.net conformance harness (https://github.com/langsamu/LWS.net) with the YAML-LD
+# Run the LWS.net conformance harness (https://github.com/lws-contrib/LWS.net) with the YAML-LD
 # suite definition from elf-pavlik/lws-test-suite (branch yaml), as lws-contrib/dagger-workspace
 # does, against sparq-lws-core in LWS open mode (the harness sends no credentials).
 #
