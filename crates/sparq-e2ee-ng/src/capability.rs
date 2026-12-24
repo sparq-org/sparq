@@ -1362,7 +1362,8 @@ pub fn delegate_capability(
     } else {
         (None, Vec::new())
     };
-    let publisher_sk = parent.publisher_sk.filter(|_| grant.authority.contains(&Authority::Publish));
+    let publish = grant.authority.contains(&Authority::Publish);
+    let publisher_sk = parent.publisher_sk.filter(|_| publish);
     let child = Capability { grant, read_secret, extra_read_secrets, publisher_sk, admin_sk: None };
     child.validate()?;
     Ok(child)

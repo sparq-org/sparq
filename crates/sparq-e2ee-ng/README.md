@@ -3,9 +3,10 @@
 
 Opt-in **E2EE-NG profile primitives** for sparq: the *capability / envelope /
 epoch* layer of the NextGraph-style E2EE-queryable design — deterministic
-capability encoding with strict read/publish/admin separation, recipient-wrapped
-secrets, randomized padded block/commit envelopes, a Merkle-linked object
-chunker, a domain-separated key schedule, Ed25519 signatures, epoch transitions,
+capability encoding with strict read/publish/admin separation and per-branch read
+secrets, recipient-wrapped secrets, randomized padded block/commit envelopes, a
+Merkle-linked object chunker that can open an object from an on-demand block
+store, a domain-separated key schedule, Ed25519 signatures, epoch transitions,
 a fail-closed deterministic-CBOR codec with explicit parser limits, and golden
 test vectors. The public-API surface and honest disclosure ledger live in
 [`skills/e2ee-ng/SKILL.md`](../../skills/e2ee-ng/SKILL.md); the design is

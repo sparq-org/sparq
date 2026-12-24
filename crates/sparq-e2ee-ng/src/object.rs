@@ -563,6 +563,11 @@ pub fn open_object(
 /// of other objects: what must be exact is the set *reachable from the root*,
 /// `chunk_count` blocks, each referenced once.
 ///
+/// `root` itself has no parent to vouch for it: opening it shows only that a
+/// holder of `k_read` sealed it in this context. A caller that got it from an
+/// untrusted store and knows which object it wants compares
+/// [`BlockEnvelope::commit_id`] with the expected value first.
+///
 /// # Bytes already written when this fails
 ///
 /// Each leaf is authenticated before it is written, but whether the object is
@@ -579,7 +584,8 @@ pub fn open_object(
 /// Working copies of one block, the child lists of one root-to-leaf path (at
 /// most `limits.max_level` lists of `limits.cbor.max_array_len` entries), and a
 /// fixed-size record per block, of which there are at most `limits.max_blocks`.
-/// Neither the block set nor the plaintext is held.
+/// Neither the block set nor the plaintext is held, so raising
+/// `limits.max_plaintext_len` for a large object costs no memory here.
 ///
 /// ```
 /// use sparq_e2ee_ng::envelope::{BlockContext, BlockEnvelope, ObjectKind};

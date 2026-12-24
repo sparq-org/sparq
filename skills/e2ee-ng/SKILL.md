@@ -101,12 +101,14 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
 - **`capability`** — `PublicGrant` (deterministic encode/decode, `cap_id`,
   admin `sign`/`verify`, exercise-time `check_epoch`, and a **branch set**: `ScopedBranch` +
   `branch_scope`/`set_branch_scope`/`covers_branch`), `Capability`
-  (`new_read`/`new_write`/`new_admin`, `validate`,
+  (`new_read`/`new_write`/`new_admin`, `new_read_set`/`new_write_set` for a branch set with
+  one `BranchReadSecret` each, `read_secret_for(&BranchId)`, `validate`,
   `encode_secret` → `Zeroizing<Vec<u8>>`/`decode_secret`),
   `wrap_capability`/`unwrap_capability` (the
   typed §4.2 secret-transfer path: encode-secret + recipient-wrap under the fixed
-  `CAPABILITY_WRAP_AAD`, plaintext never handed to the caller), and `delegate`
-  (narrow-only).
+  `CAPABILITY_WRAP_AAD`, plaintext never handed to the caller), `delegate`
+  (narrow-only, on a grant), and `delegate_capability` (the same on a whole capability,
+  leaving out the secrets of dropped branches and authorities).
 - **`envelope`** — `BlockEnvelope` (`seal_block`/`seal_block_random`/`open_block`,
   padded to `PAD_CLASSES`, `digest`/`commit_id`) and `Commit` (author `sign`/`verify`,
   `encode`/`decode`).
@@ -115,8 +117,11 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
   and link them with internal **Merkle node** blocks whose child links
   (`{block id, chunk index, SHA-256(child envelope)}`) are authenticated *inside*
   the encrypted parent; `open_object` / `SealedObject::open` verify the whole tree
-  and reassemble. `ObjectLayout` shapes it (`chunk_size`/`arity`), `ObjectLimits`
-  bounds an untrusted block set, and `SealedObject::merkle_root`/`commit_id` is
+  and reassemble. `open_object_to(k_read, ctx, root, &mut store, sink, limits)` opens
+  against a `BlockStore` (`get(&mut self, &BlockId) -> Result<Option<BlockEnvelope>>`,
+  implemented for `BTreeMap<BlockId, _>`): it fetches each block once, when the walk
+  reaches it, and writes leaf plaintext to any `std::io::Write`. `ObjectLayout` shapes
+  it (`chunk_size`/`arity`), `ObjectLimits` bounds an untrusted block set, and `SealedObject::merkle_root`/`commit_id` is
   the root block's digest. For reproducible wire vectors,
   `seal_object_deterministic(k_read, ctx, object, plaintext, layout, block_material)`
   accepts a callback `FnMut(u64) -> (BlockId, [u8; 24])`: it receives each chunk
@@ -155,6 +160,14 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
   with `Error::Integrity` *before* its plaintext is used. Chunking is deliberately
   **not** content-defined: boundaries and block ids never derive from plaintext, so
   cross-object deduplication is intentionally sacrificed (design §2).
+- **Streamed plaintext counts only after `Ok`.** `open_object_to` authenticates each leaf
+  before writing it, but a later block may still be missing or wrong, so on an error the
+  sink may already hold a truncated object. It takes the sink by value and returns it only
+  on success; on failure the sink is dropped. Pass one that discards its content on drop,
+  or, if you pass `&mut sink`, discard the content yourself on `Err`. The store is
+  untrusted; one that receives bytes from a peer must decode them with `Limits`. The
+  root you pass is only known to be sealed under the read secret: if you know which
+  object you want, compare `root.commit_id()` first.
 - **Revocation is not retroactive.** An `EpochTransition` mints a fresh topic/key
   set and re-keys *future* writes; it cannot erase plaintext or keys a former member
   already obtained. `HistoryPolicy` is an honest disclosure of that, not a secrecy
@@ -170,16 +183,23 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
   (the broker/sync tier) must also call `PublicGrant::check_epoch(current)`,
   which accepts the inclusive range `epoch ..= max_epoch` (unbounded above when
   `max_epoch` is `None`) and otherwise fails with `Error::EpochOutOfRange`.
-- **A branch set is authorization, not key distribution.** A grant is scoped to one
+- **A branch set needs one read secret per branch.** A grant is scoped to one
   or more branches (`Delegation::branches` selects a subset out of the parent's set;
   `None` inherits it), and each branch in scope carries its own epoch-specific topic,
   so delegation never invents routing material and re-delegation can never recover a
-  branch an ancestor dropped. But a `Capability` still bears exactly **one** branch
-  read secret (design §8.2 field 10), so a multi-branch grant needs the other
-  branches' key material delivered separately — per §4.2, "cryptographic key
-  possession remains necessary; the signed grant alone is not a decryption key". The
-  set is canonical (ascending, primary = lowest, topics distinct) and is admin-signed;
-  a single-branch grant omits the field and encodes exactly as it always did.
+  branch an ancestor dropped. The set is canonical (ascending, primary = lowest, topics
+  distinct) and admin-signed. The signed grant alone is still not a decryption key: a
+  `Capability` with `read` authority must bear a read secret for **exactly every** branch
+  in scope, all different. Build one with `new_read_set`/`new_write_set`; `new_read`/
+  `new_write` take one secret and fail with `Error::Separation` on a multi-branch grant,
+  as does decoding one that lacks secrets. The secrets are only in `encode_secret`
+  output, never in the public grant or `cap_id`. A single-branch capability omits both
+  fields and encodes as it always did.
+- **Delegate capabilities with `delegate_capability`.** `delegate` returns only a public
+  grant; pairing it with the parent's secrets by hand risks handing over a dropped
+  branch's secret. `admin` cannot be delegated this way: the child would hold the
+  parent's unconstrained admin key. Narrowing limits the child, not someone who also
+  holds the parent capability.
 - **Determinism is load-bearing.** `cap_id` and `CommitId` are hashes of canonical
   bytes; the golden vectors in `tests/vectors.rs` pin the exact wire format. A
   change to those bytes is a wire-format break, not a refactor. Set-valued fields

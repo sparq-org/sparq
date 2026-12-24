@@ -2,7 +2,10 @@
 
 # E2EE-queryable RDF, variant NG: encrypted local-first repositories
 
-**Status:** design and embedded specification draft; no implementation. **Date:** 2026-07-11.
+**Status:** design and embedded specification draft, implemented as an opt-in,
+research-grade crate, `crates/sparq-e2ee-ng`: `capability`, `envelope`, `object` and `epoch`
+(§4, §8.2, §8.3), `repo` (commit graph and causal replay, §4, §6), `broker_protocol` (§8.4)
+and `sync` (§6). None of it has been externally reviewed (`sq-qhy4`). **Date:** 2026-07-11.
 **Program:** `sq-tag1q`. This is a complementary design to the client-only survey in
 [`e2ee-queryable-options.md`](./e2ee-queryable-options.md), not a claim about shipped
 sparq or NextGraph compatibility.
@@ -138,7 +141,8 @@ this way:
 
 - A branch **read capability** contains `RepoId`, `BranchId`, `Epoch`, `TopicId`, a
   branch read secret `K_read`, broker locators, and constraints. It permits intended
-  decryption of blocks for that branch/epoch and subscription to its topic.
+  decryption of blocks for that branch/epoch and subscription to its topic. One scoped to
+  several branches carries a topic and a distinct `K_read` for each of them.
 - A branch **write capability** contains the read capability plus a private publishing
   key `sk_publish`. The broker registers the corresponding `pk_publish` for the topic;
   commits additionally carry an author signature. Possession is intended to permit
@@ -151,13 +155,16 @@ this way:
 Capabilities are bearer secrets. They MUST be transferred inside a separately protected
 channel or recipient wrapping envelope; they MUST NOT appear in RDF, broker requests,
 logs, URLs, or topic messages. A capability has a canonical CBOR representation and a
-`cap_id = SHA-256(canonical-public-fields || random_cap_nonce)` for local lookup. The
-secret-bearing serialization is never used as an identifier.
+`cap_id` for local lookup: SHA-256 over the canonical public grant without its signature,
+which includes the random capability nonce (§8.2). The secret-bearing serialization is never
+used as an identifier.
 
 Delegation creates a new capability wrapper with constraints no broader than its parent:
 branch set, operations (`read`, `publish`, `admin`), `not_before`, `not_after`, and an
 optional maximum epoch. The admin signature authenticates the public grant. Cryptographic
-key possession remains necessary; the signed grant alone is not a decryption key.
+key possession remains necessary; the signed grant alone is not a decryption key. A
+capability delegated to fewer branches or operations MUST NOT contain the secrets of what it
+dropped.
 
 Revocation cannot erase plaintext or keys already obtained. An epoch transition creates
 a fresh topic, `K_read`, and publisher key set, distributes new capabilities only to
@@ -255,7 +262,10 @@ matching usage skills.
 
 The crate boundary matters: encryption and networking must not enter `sparq-core`,
 `sparq-engine`, or `sparq-substrate`; local materialization uses their existing public
-ingestion surfaces. This is a design target, not evidence that such a crate exists.
+ingestion surfaces. The crate now exists as `crates/sparq-e2ee-ng`, outside the default
+members, with the modules named in the status line above; its module documentation says what
+each one covers. That the code exists is not evidence that it has the security properties
+designed here: those remain unproven and unaudited.
 
 ## 8. Embedded draft specification (not published)
 
@@ -294,14 +304,58 @@ MUST NOT silently substitute algorithms.
   11: h'<publisher private key>', / optional; never sent to broker /
   12: h'<admin private key>',   / optional; never combined with 11 /
   13: h'<32-byte random capability nonce>',
-  14: h'<admin signature over public grant>'
+  14: h'<admin signature over public grant>',
+  15: h'<publisher public key>',        / optional; with "publish" only /
+  16: h'<32-byte parent cap_id>',       / optional; delegated grant /
+  17: uint,                             / optional; last usable epoch /
+  18: [{1: h'<branch id>', 2: h'<topic id>'}, ...],     / optional; more branches /
+  19: [{1: h'<branch id>', 2: h'<read secret>'}, ...]   / secret; one per entry of 18 /
 }
 ```
 
-Public grants include keys 1–9, 13, the publisher public key when applicable, parent
-grant ID, and signature. Secret keys 10–12 MUST be recipient-wrapped or transferred by
-an out-of-band protected channel. A broker receives `topic_id`, public publisher/admin
-verification keys, grant bounds necessary for admission, and signatures—never 10–12.
+**Public and secret fields.** The public grant is fields 1–9, 13 and 14, plus 15–18 when
+they apply. Fields 10, 11, 12 and 19 are secret: they MUST be recipient-wrapped or
+transferred by an out-of-band protected channel, and a decoder of a public grant MUST reject
+them. A broker receives `topic_id`, public publisher/admin verification keys, grant bounds
+necessary for admission, and signatures—never a secret field.
+
+**What is signed.** The admin signature (14) covers, and `cap_id` is the SHA-256 of, the
+canonical encoding of the map holding exactly the public fields other than 14 that are
+present. Fields 15–18 are therefore authenticated and part of the grant's identity; the
+secret fields are in neither. An extension (negative) key is ignored on decode and is not
+authenticated.
+
+**Canonicality.** Ignored extension keys aside, one logical grant has one encoding, or
+`cap_id` would not be a function of the grant. A decoder rejects any other form instead of
+normalizing it.
+
+- Field 6 is in the order `read`, `publish`, `admin`, without repeats.
+- Field 7 has `not_before <= not_after`.
+- Field 15 is present exactly when field 6 contains `publish`.
+- A delegated grant carries field 16, its parent's `cap_id`; a root grant omits it.
+- Field 17, when present, is not less than field 4; when absent the grant has no epoch
+  ceiling. It bounds how long the grant may be exercised and does not change the epoch of
+  the topics and secrets.
+- Field 18 is **omitted, never empty**, for a grant scoped to one branch. The whole branch
+  set (field 3 followed by the branches of field 18) is strictly ascending by branch ID, so
+  field 3 is always the lowest, and no two branches share a topic.
+- Field 19 is likewise omitted, never empty, and its branch IDs are strictly ascending.
+
+**Secrets match authority.** A full capability is valid only if:
+
+- field 10, the read secret of the branch in field 3, is present exactly when field 6
+  contains `read`;
+- field 19 then holds a read secret for exactly the branches of field 18, and is absent when
+  there is no field 18 or no `read` authority. A read capability thus has a secret for every
+  branch it grants and for no other;
+- no two branches have the same read secret. Otherwise a delegate narrowed to one of them
+  could still read the other;
+- field 11 is present exactly when field 6 contains `publish`, and is the private key of
+  field 15; and
+- field 12 is present exactly when field 6 contains `admin`; 11 and 12 never occur together.
+
+All read secrets are for the epoch in field 4. A single-branch capability has neither field
+18 nor 19 and encodes as it did before they were allocated.
 
 ### 8.3 Encrypted block and commit envelope
 
