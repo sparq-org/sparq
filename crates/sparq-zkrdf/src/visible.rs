@@ -273,3 +273,6 @@ fn is_simple_class(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool
     }
     chars.next() == Some(']') && !empty
 }
+
+#[cfg(test)]
+mod tests;

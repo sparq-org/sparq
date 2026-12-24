@@ -221,10 +221,10 @@ const HOLDER: Holder<'static> = Holder {
     budget: &|_| usize::MAX,
 };
 
-struct Random(u32);
+pub(crate) struct Random(pub u32);
 
 impl Random {
-    fn draw(&mut self, n: usize) -> usize {
+    pub(crate) fn draw(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
