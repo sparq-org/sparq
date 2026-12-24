@@ -501,9 +501,9 @@ that may read the container can obtain the names with `resource_get`.
   Without `if_match`, `resource_put` #strong[MUST] create the resource, and #strong[MUST] fail with
   `conflict` if it exists. A caller that may create resources in the container receives `conflict` even
   if it may not read the existing resource. A caller that may not create them receives `not_found`,
-  or `forbidden` if the resource exists and the caller may read it. With `if_match`, `resource_put` #strong[MUST] replace the
-  resource only if the value equals its current etag, and #strong[MUST] fail with
-  `precondition_failed` otherwise.
+  or `forbidden` if the resource exists and the caller may read it. With `if_match`, `resource_put`
+  #strong[MUST] replace the resource only if the value equals its current etag, and #strong[MUST]
+  fail with `precondition_failed` otherwise.
 ]
 
 #req("WRITE-3", "Proposal")[
@@ -672,8 +672,8 @@ of the storage. The requirements of this section apply to what it forwards.
 = Requirements for clients <sec-client>
 
 #req("CLIENT-1", "Proposal")[
-  A client of a server on HTTP #strong[MUST] request its access token with the endpoint as the `resource` parameter
-  #cite("RFC8707"). It #strong[MUST NOT] send a Solid-OIDC ID token, or a token issued for another
+  A client of a server on HTTP #strong[MUST] request its access token with the endpoint as
+  the `resource` parameter #cite("RFC8707"). It #strong[MUST NOT] send a Solid-OIDC ID token, or a token issued for another
   resource, to an endpoint.
 ]
 
@@ -777,8 +777,8 @@ complicating each schema.
 
 This section is not normative. The sparq repository implements parts of this document in the crate
 `sparq-mcp`, as the type `SolidMcpServer` behind the Cargo feature `solid`, which is off by default.
-Access decisions come from the crate `sparq-solid`. #strong[No conformance to any class is claimed],
-because the crate does not yet speak MCP revision 2026-07-28. The implementation has not had an
+Access decisions come from the crate `sparq-solid`. #strong[No conformance to any class is claimed]
+(CONF-1), because the crate does not yet speak MCP revision 2026-07-28. The implementation has not had an
 external security audit.
 
 #table(
@@ -786,17 +786,17 @@ external security audit.
   align: left,
   table.header([Area], [Present in `sparq-mcp`], [Missing]),
   [Protocol], [Revisions 2024-11-05 to 2025-11-25, with the `initialize` handshake], [Revision 2026-07-28, `server/discover` and the extension object (CONF-2, CONF-3)],
-  [Transport], [Message handling, for an application to embed. The stdio loop and the `sparq-mcp` program serve a plain RDF graph, not a storage.], [A stdio or HTTP transport for `SolidMcpServer`],
+  [Transport], [Message handling, for an application to embed. The stdio loop and the `sparq-mcp` program serve a plain RDF graph, not a storage.], [A stdio or HTTP transport for `SolidMcpServer` (LOCAL-1, TOKEN-1)],
   [Discovery], [Tool names as in this document, with input schemas], [The service entry in the storage description (DISC-1), output schemas and annotations (DISC-4), the arguments `if_match` and `cursor`],
   [Caller], [One caller with WebID, client identifier and issuer, fixed when the server is created; WAC and ACP], [Access tokens, scopes and protected resource metadata. For WAC, the embedding application supplies the origin (AUTH-4).],
-  [Results], [Text results; `isError` for failures; the same message for unreadable and missing resources on reads], [`structuredContent`, error codes, and -32602 for unknown and disabled tools, which return -32601 (RESULT-1, ERR-1)],
+  [Results], [Text results; `isError` for failures; the same message for unreadable and missing resources on reads], [`structuredContent` (RESULT-1); error codes (ERR-1, ERR-3, WRITE-6); -32602 for unknown and disabled tools, which return -32601 (ERR-1)],
   [Limits], [A deadline and a cap on rows, for queries and for the patterns of an update. `SERVICE` and `LOAD` are refused, unless the embedding application enables them in the query engine.], [A limit on request size and on result bytes in `SolidMcpServer` (LIMIT-1), and a refusal of `SERVICE` and `LOAD` that does not depend on how the engine was built (ISOLATE-1)],
-  [`resource_get`], [N-Triples by default, and Turtle], [Etags, JSON-LD output, and resources that do not hold RDF (READ-1 to READ-3)],
+  [`resource_get`], [N-Triples by default, and Turtle], [Etags, JSON-LD output, and resources that do not hold RDF (READ-1, READ-2, READ-3)],
   [`container_list`], [Recorded members that the caller may read], [Etags and pages. A large container fails with an error (READ-4).],
   [`Write` tools], [Create, replace and delete with containment; atomic changes to access rules], [`if_match`: `resource_put` replaces and `resource_delete` deletes without it (WRITE-2, WRITE-3, WRITE-5). Every write also requires read access (WRITE-1). These tools are refused for a store kept in a directory.],
   [`query`], [As specified], [Structured results],
-  [`update`], [As specified for access and atomicity], [A setting separate from `Write` (UPDATE-1), and protection of containment triples (UPDATE-4)],
-  [`Notify`], [Listing, reading, and notifications for changes made through the same server, with the check before delivery], [`subscriptions/listen`, for which the crate has the earlier `resources/subscribe`; changes made through other interfaces; `cacheScope`. The activity type is sent outside `_meta`.],
+  [`update`], [As specified for access and atomicity], [A setting separate from `Write` (DISC-3, UPDATE-1), and protection of containment triples (UPDATE-4)],
+  [`Notify`], [Listing, reading, and notifications for changes made through the same server, with the check before delivery], [`subscriptions/listen`, for which the crate has the earlier `resources/subscribe`; changes made through other interfaces (NOTIFY-4); `cacheScope`; the error -32602 for a missing resource, for which the crate returns -32002 (NOTIFY-1). The activity type is sent outside `_meta`.],
   [Client], [Nothing], [All of @sec-client],
 )
 

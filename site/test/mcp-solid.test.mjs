@@ -38,6 +38,13 @@ test("mcp-solid: every requirement that the text or the crate cites exists", () 
   }
 });
 
+test("mcp-solid: the status section says what each partial requirement lacks", () => {
+  const status = spec.slice(spec.indexOf("<sec-status>"));
+  for (const { id, standing } of requirements) {
+    if (standing === "Partial") assert.match(status, new RegExp(`\\b${id}\\b`), id);
+  }
+});
+
 test("mcp-solid: the contract is well formed and the specification renders every tool", () => {
   for (const { class: cls, definition } of contract.tools) {
     const { name, inputSchema, outputSchema, annotations } = definition;
