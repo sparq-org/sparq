@@ -22,7 +22,9 @@ name: ci-fast
 # sparq-reason is named on its own (lint and `test-reason`): it is not a core crate.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Not ready_for_review: drafts run this workflow too, so marking one ready would only
+    # repeat the run for the same head.
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   merge_group:
@@ -31,13 +33,14 @@ on:
 permissions:
   contents: read
 
-# One run per PR (a new push cancels the stale run) and one per pushed branch: a newer
-# push to main cancels the superseded main run, since the newest commit's run covers it
-# and shared runners otherwise queue a run per merge. merge_group / dispatch runs are
-# never cancelled (the run id is in their group).
+# A new push to a PR replaces the PR's older jobs. Those groups are PER JOB, and the
+# aggregator is in none: it is `if: always()`, so it still needs a runner after its run is
+# superseded, and with one group for the whole run the replacement could not even queue its
+# jobs until then. On main the running run finishes and only the newest waiting one is kept,
+# so main always gets a complete result. merge_group / dispatch runs are never replaced.
 concurrency:
-  group: ci-fast-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref || format('{0}-{1}', github.ref, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  group: ci-fast-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: false
 
 # Same build env as ci.yml (copied verbatim, see the sq-6vshe.1 note there): no
 # incremental, thin debuginfo, lld. Keeping it IDENTICAL also keeps Swatinem/rust-cache's
@@ -60,6 +63,9 @@ jobs:
   lint:
     name: lint (clippy core crates; fmt non-blocking)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-lint-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     timeout-minutes: 25
     permissions:
       contents: read
@@ -116,10 +122,13 @@ jobs:
   test:
     name: test (core crates, default features)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-test-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      # The core crates' test binaries are large; a stock runner has ~14 GB free.
+      # The core crates' test binaries are large; some runner images start nearly full.
       - name: Free runner disk
         run: ./scripts/ci-free-disk.sh
       - name: Rust (pinned by rust-toolchain.toml)
@@ -162,6 +171,9 @@ jobs:
   test-backing:
     name: storage backing (${{ matrix.backing }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-test-backing-${{ matrix.backing }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -187,6 +199,9 @@ jobs:
   test-reason:
     name: test (sparq-reason, default features)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-test-reason-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -209,6 +224,9 @@ jobs:
   conformance:
     name: W3C SPARQL conformance (ratchet >= 1229 pass+divergence)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-conformance-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -262,6 +280,9 @@ jobs:
   evaluator-docs:
     name: Detached evaluator documentation
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-evaluator-docs-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 2

@@ -153,7 +153,7 @@ class TestWorkflow(unittest.TestCase):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/docs-quality.yml").read_text())
         trigger = workflow.get("on", workflow.get(True))
         self.assertEqual(trigger["pull_request"], {
-            "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+            "types": ["opened", "synchronize", "reopened"],
         })
         job = workflow["jobs"]["quick-gates"]
         self.assertNotIn("if", job)

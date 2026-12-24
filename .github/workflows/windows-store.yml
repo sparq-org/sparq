@@ -18,7 +18,7 @@ name: windows-store
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
     # Duplicated under `push` below (Actions has no YAML anchors): keep the two identical.
     paths:
       - "crates/sparq-core/**"

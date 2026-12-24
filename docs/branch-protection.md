@@ -55,7 +55,8 @@ Lightweight path-filtered PR workflows (docs-quality, js, python, gui, actionlin
 still run on pull requests where their paths change; they report but do not block.
 The heavier ones (js, python, gui, the zk lanes, site e2e/visual, lws, notation3tests,
 xpath-differential, vectors-aarch64) skip draft PR heads and run when the PR is marked
-ready for review; `ci-fast` runs on drafts as before.
+ready for review. `ci-fast`, docs-quality, windows-store and site-preview run on drafts, so
+marking a pull request ready does not run them again for the same commit.
 Jobs whose name carries an `advisory`/`informational` token must be declared in
 [`.github/advisory-registry.json`](../.github/advisory-registry.json)
 (`scripts/check-advisory-registry.py` keeps names and declarations in sync).

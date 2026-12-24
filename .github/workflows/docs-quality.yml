@@ -140,8 +140,8 @@ name: docs-quality
 
 on:
   pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Drafts run this lane too, so ready_for_review would only repeat it for the same head.
+    types: [opened, synchronize, reopened]
   # Merge queue (if enabled): docs-quality also runs on the queue's merge_group ref. The concurrency group below uses
   # `github.event.pull_request.number || github.ref`, which falls back to the unique
   # merge_group ref — no cross-event collision.
@@ -915,6 +915,8 @@ jobs:
         run: python3 scripts/tests/test_ci_select.py
       - name: Self-test path-ownership map + out-of-crate-input audit (sq-fmx4u.2)
         run: python3 scripts/tests/test_path_ownership.py
+      - name: ci-fast replaces superseded runs without waiting for them
+        run: python3 scripts/tests/test_ci_fast_concurrency.py
       # sq-6vshe.15 / #5213 / #5214: cache + artifact posture — single-line YAML
       # properties that are INVISIBLE when absent: `save-if` (main only) on every
       # rust-cache step in a workflow that runs on branch refs, explicit `shared-key`s
