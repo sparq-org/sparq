@@ -22,7 +22,6 @@ test vectors. The public-API surface and honest disclosure ledger live in
 > `sparq-engine` / `sparq-substrate` do not depend on it, and the default + wasm
 > builds are byte-identical with or without it.
 
-Design: [`research/e2ee-nextgraph-variant-gpt56-2026-07.md`](../../research/e2ee-nextgraph-variant-gpt56-2026-07.md).
 How-to: [`skills/e2ee-ng/SKILL.md`](../../skills/e2ee-ng/SKILL.md).
 Contributing: [`AGENTS.md`](../../AGENTS.md).
 

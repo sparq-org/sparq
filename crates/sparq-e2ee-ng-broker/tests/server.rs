@@ -82,7 +82,7 @@ fn silent_and_trickling_clients_are_disconnected() {
     let start = Instant::now();
     s.write_all(&100u32.to_be_bytes()).unwrap();
     while s.write_all(&[0]).is_ok() {
-        assert!(start.elapsed() < Duration::from_secs(3), "still open");
+        assert!(start.elapsed() < PATIENCE, "still open");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
