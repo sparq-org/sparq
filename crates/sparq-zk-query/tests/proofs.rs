@@ -2547,7 +2547,8 @@ fn issuer_policy_binds_reference_and_preserves_listed_bytes() {
         canonical_policy(),
     )
     .unwrap();
-    // Captured from the listed-only implementation.
+    // Captured from the listed-only implementation. The request digests cover
+    // the method identifier.
     assert_eq!(listed.issuer_policy(), &IssuerPolicy::Listed);
     assert_eq!(
         hex(listed.plan().unwrap().hash()),
@@ -2555,7 +2556,7 @@ fn issuer_policy_binds_reference_and_preserves_listed_bytes() {
     );
     assert_eq!(
         hex(listed.digest()),
-        "0x32011923f00696583c5971e300fdd582dde806a2377eaf4e0569d312e170c520"
+        "0x31d2b5fd2526256ee4ad91666f4d86326058290e525700e9cb44a4659381e6a7"
     );
     let revealed = listed
         .clone()
@@ -2563,7 +2564,7 @@ fn issuer_policy_binds_reference_and_preserves_listed_bytes() {
         .unwrap();
     assert_eq!(
         hex(revealed.digest()),
-        "0x9a8d2dee9bffcd8488d77c88dece722c7e9fbe5722162266d6c205c7cfa5c8bb"
+        "0xadb09d87f2528377e038c27a74db7e0544fb635d28a75129e6e44c50a5f4fd8f"
     );
     let content = encode_trust_list(&canonical_policy().trust_members);
     let url = "https://example.org/keys";

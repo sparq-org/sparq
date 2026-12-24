@@ -18,7 +18,7 @@ use crate::{
     Error,
 };
 
-pub const METHOD: &str = "urn:sparq:vcq:method:noir-query:v1";
+pub const METHOD: &str = "urn:sparq:vcq:method:noir-query:v2";
 pub const DIALECT: &str = "urn:sparq:sparql11";
 pub const PROFILE: &str = "urn:sparq:vcq:noir-query:poseidon2-cells:v1";
 pub const SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-2026";
