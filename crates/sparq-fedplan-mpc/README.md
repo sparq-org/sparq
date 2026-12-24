@@ -90,7 +90,7 @@ assert!(sparq_fedplan_mpc::bind_plan_to_proof(&claimed, &statement).is_err()); /
     planner/verifier disagreement, a truncating transport).
   - The **soundness half — `bind_plan_to_proof`, which would discharge C-A — is DEFERRED**, returning `SeamError::Deferred` naming its gates: no
     collaborative proof exists (`sparq-mpc::proof` is an honest `NotYetImplemented` stub), `sq-qhy4` + `sq-9hrn` are pending, and the attachment point is
-    design-record **§9 Q3, still open** (the `FederatedStatement` parameter is a *proposal*, not a decision).
+    decided but not built: design-record **§9.1** puts the plan digest into the signed run terms, as a parameter of the query digest.
 
 > **Internal crate — not published** (`publish = false`). **No soundness or privacy claim.** Phases 2–6 are **plumbing — source-selection + result-aware combination pruning + disclosed/hidden routing +
 > leakage-accounting/ratification + a canonical plan encoding, not a cryptographic guarantee**: they perform **no** MPC, run **no** privacy-bearing cryptographic logic, open nothing, and verify nothing

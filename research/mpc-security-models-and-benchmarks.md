@@ -162,10 +162,11 @@ robust vs degree-`2t` no-redundancy distinction is legible, parameterised by `(n
 representable under honest majority. The API must *never* be able to advertise a
 guarantee Cleve forbids.
 
-**(e) Honesty-anchor (do not over-claim).** Malicious-secure correctness for query eval
-(Senate/ORQ) AND authenticated inputs (Dutta) BOTH exist ONLY honest-majority;
-dishonest-majority malicious correctness for SPARQL/graph query eval has **zero**
-published instances. So the API must let a federation REQUEST dishonest-majority-malicious
+**(e) Honesty-anchor (do not over-claim).** For SQL, malicious security
+exists with an honest majority (ORQ, four parties) and with a dishonest one (Senate, up to
+`m − 1` of `m` parties, eprint 2020/1350). Authenticated inputs (Dutta) are honest-majority.
+For SPARQL/graph query eval we know of **no** published dishonest-majority malicious
+instance. So the API must let a federation REQUEST dishonest-majority-malicious
 but truthfully report that NO backend satisfies it for the SPARQL operator pipeline. The
 shipped envelope remains honest-majority/semi-honest among cooperating holders, with the
 RS-checked detect-and-abort hardening the one real active-security step taken so far.
@@ -666,7 +667,7 @@ Baum et al. IA (CRYPTO'20, eprint 2020/767); pairwise-MAC IA (CRYPTO'24, eprint
 2023/1548); Goyal-Song-Liu GOD-free (CRYPTO'20, eprint 2020/189); Goyal-Song
 malicious-free (eprint 2020/134); Damgård-Nielsen DN07 (CRYPTO'07); ATLAS (eprint
 2021/833); ABY3 (CCS'18); Falcon (PETS'21); SPDZ (CRYPTO'12); MASCOT (eprint 2016/505);
-Overdrive (eprint 2017/1230); Le Mans (eprint 2021/1639); GMW'87; HSS17 (Asiacrypt'17);
+Overdrive (eprint 2017/1230); Le Mans (eprint 2021/1579); GMW'87; HSS17 (Asiacrypt'17);
 n-party garbling row-reduction (eprint 2025/829); DPF (EUROCRYPT'14; eprint 2018/707);
 Rabbit (eprint 2021/119); edaBits (Crypto'20); Pinkas circuit-PSI (EUROCRYPT'18);
 VOLE-PSI (eprint 2021/266); structure-aware FSS-PSI (eprint 2025/907); Hamada oblivious

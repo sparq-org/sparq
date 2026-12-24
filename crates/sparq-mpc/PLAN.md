@@ -239,8 +239,10 @@ not a silent hole (architecture §4.2 guarantee (D), §5.2 Q2; sq-uu0u DESIGN
    the `BackendInfo` preprocessing/PQ/trusted-setup fields), `sq-km34` (the IT-MAC
    on the degree-`2t` equality/mult open at the minimal `n = 2t+1`, promoting
    `secure_equal` `SemiHonestOnly → Abort`), and `sq-4i39` (the
-   `BackendInfo.requires_preprocessing` offline-cost field). Design record:
-   `research/mpc-malicious-security-design.md`.
+   `BackendInfo.requires_preprocessing` offline-cost field). Design records:
+   `research/mpc-malicious-security-design.md` and, for the dishonest-majority backend,
+   `research/mpc-dishonest-majority-design.md`, which corrects "all callers stay put": the
+   operators take Shamir types, so they need a port first.
 
 2. **Poseidon2 / Schnorr share-commitments for the M4 attestation layer.**
    Binding a *reconstructed* (or shared) value to an issuer-signed commitment
