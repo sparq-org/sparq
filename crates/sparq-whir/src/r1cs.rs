@@ -248,10 +248,15 @@ impl Gates {
     }
 }
 
+/// Fresh random entries committed after the blinding polynomial. No linear form
+/// reads them. Merkle leaves are hashed without a salt, so these make every leaf
+/// unpredictable even to someone who can guess the whole assignment.
+pub(crate) const SALT_LEN: usize = 4;
+
 /// Sumcheck rounds and log2 committed length for a rewritten system.
 pub(crate) fn layout(gates: Gates, cols: usize, rows: usize) -> (usize, usize) {
     let rounds = log2_ceil(rows + gates.mask_rows()).max(1);
-    let committed = cols + gates.num_masks() + gates.blinding_len(rounds);
+    let committed = cols + gates.num_masks() + gates.blinding_len(rounds) + SALT_LEN;
     (rounds, log2_ceil(committed).max(MIN_WHIR_NUM_VARIABLES))
 }
 

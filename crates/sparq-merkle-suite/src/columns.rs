@@ -147,7 +147,15 @@ pub fn date_code(l: &Literal) -> Result<u32, Error> {
         .fold(0, |v, c| v * 10 + u32::from(c - b'0')))
 }
 
+/// A holder key in the encoding of one suite.
+type ParseHolder = fn(&str) -> Result<sig::PublicKey, Error>;
+
 fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Result<Opening, Error> {
+    let holder: ParseHolder = if suite == registry::SUITE {
+        registry::parse_holder
+    } else {
+        parse_multikey
+    };
     let cap = capacity(schema).ok_or(INVALID)?;
     let rows = oxttl::NQuadsParser::new()
         .for_slice(document.as_bytes())
@@ -244,7 +252,7 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
         frame(&mut h, term.as_bytes())
     }
     let mut opening = Opening {
-        table: table::Table::new(&rows, schema)?,
+        table: table::Table::new(&rows, schema, holder)?,
         graph_digest: limbs(&Sha256::digest(document).into()),
         times: [None; 4],
         holder: None,
@@ -256,7 +264,7 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
         dates,
         subject_date,
     };
-    checks::project(&rows, root, times, &mut opening)?;
+    checks::project(&rows, root, times, holder, &mut opening)?;
     Ok(opening)
 }
 

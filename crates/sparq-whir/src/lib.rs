@@ -43,7 +43,9 @@
 //! `e_1·e_2·e_3`, so the whole tuple is uniform whenever every `e_i ≠ 0` (all but a
 //! negligible fraction of `α`). [`Key::prove`] fills the mask columns with fresh
 //! randomness. The blinding polynomial `G = g₀ + Σ g̃_i(x_i)` has degree 6 per
-//! variable, matching the sumcheck. Callers see only their own rows and columns.
+//! variable, matching the sumcheck. Merkle leaves carry no salt, so four random
+//! entries that no linear form reads are committed as well and make every leaf
+//! unpredictable. Callers see only their own rows and columns.
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -96,12 +98,9 @@ type WhirConfig = whir::ProtocolConfig<Identity<Fr>>;
 /// SHA-256 duplex sponge for Fiat–Shamir (the instantiation ProveKit uses).
 type TranscriptSponge = spongefish::instantiations::Hash<sha2::Sha256>;
 
-/// Version label bound into every key digest and transcript.
-const VERSION_LABEL: &str = concat!(
-    "sparq-whir/",
-    env!("CARGO_PKG_VERSION"),
-    "/gates-d5-e4/provekit-r1cs-1.2.1/provekit-whir-0.3.0"
-);
+/// Proof-system label bound into every key digest and transcript. It names the
+/// protocol, not the crate release: change it only with the proof format.
+const VERSION_LABEL: &str = "sparq-whir/v1/gates-d5-e4/provekit-r1cs-1.2.1/provekit-whir-0.3.0";
 
 /// Smallest WHIR witness size (log2), as in ProveKit's scheme builder.
 pub(crate) const MIN_WHIR_NUM_VARIABLES: usize = 14;

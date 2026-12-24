@@ -281,6 +281,35 @@ _:method <https://w3id.org/security#publicKeyMultibase> "{pk}"^^<https://w3id.or
     )
 }
 
+/// Each holder key encoding is an issuable literal in its own suite only.
+#[test]
+fn holder_keys_stay_in_their_suite() {
+    let hash = age(1, &["2009-05-23"]) + &pq_binding(9);
+    let curve = {
+        let old = registry::holder_multikey(&registry::HolderSecret::from_seed([9; 32]));
+        let new = sparq_merkle_suite::metadata::multikey(&keypair_from_seed(&[9; 32]).public_key())
+            .unwrap();
+        assert!(hash.contains(&old));
+        hash.replace(&old, &new)
+    };
+    let native = |doc: &str| {
+        let key = SigningKey::from_seed([1; 32]);
+        registry::issue(
+            columns::SCHEMA,
+            doc,
+            "urn:key:1",
+            &key,
+            [3; 32],
+            Default::default(),
+        )
+        .is_ok()
+    };
+    let classic =
+        |doc: &str| columns::issue(doc, "urn:key:1", &keypair_from_seed(&[1; 32]), [3; 32]).is_ok();
+    assert!(native(&hash) && !native(&curve));
+    assert!(classic(&curve) && !classic(&hash));
+}
+
 #[test]
 fn registry_holder_binding() {
     let doc = age(1, &["2009-05-23"]) + &pq_binding(9);
@@ -377,6 +406,23 @@ pub(crate) fn parity(
     });
 }
 
+/// The document with each Baby Jubjub holder key replaced by a hash holder key.
+fn with_hash_holder(document: &str) -> String {
+    let mark = "<https://w3id.org/security#publicKeyMultibase> \"";
+    let mut out = String::new();
+    let mut rest = document;
+    while let Some(at) = rest.find(mark) {
+        let (head, tail) = rest.split_at(at + mark.len());
+        let (key, tail) = tail.split_once('"').unwrap();
+        let secret = registry::HolderSecret::from_seed(sha2::Sha256::digest(key).into());
+        out += head;
+        out += &registry::holder_multikey(&secret);
+        out.push('"');
+        rest = tail;
+    }
+    out + rest
+}
+
 fn replay(
     req: &Request,
     selected: &[&Imported],
@@ -397,8 +443,9 @@ fn replay(
     for c in selected {
         let s = c.source.as_ref().unwrap();
         let sk = authority_for(&s.method);
+        let document = with_hash_holder(&s.document);
         let (cred, m) =
-            registry::issue(s.schema, &s.document, &s.method, &sk, s.salt, s.times).unwrap();
+            registry::issue(s.schema, &document, &s.method, &sk, s.salt, s.times).unwrap();
         issued.push((cred, m));
     }
     let mut twin = req.clone();

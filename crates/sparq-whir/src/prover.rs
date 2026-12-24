@@ -27,7 +27,7 @@ use crate::{
         blinding_weights, build_row_covector, compute_public_eval, make_public_weight,
         OffsetCovector,
     },
-    r1cs::Gates,
+    r1cs::{Gates, SALT_LEN},
     reduce::{digit_poly, pow5},
     sumcheck::{eq_evaluations, eval_poly, half, interpolate},
     Error, Fr, Key, TranscriptSponge,
@@ -48,7 +48,7 @@ pub(crate) fn prove(
     let w1_size = circuit.internal_variables();
     let target_len = key.whir.params().size;
     let blinding_len = gates.blinding_len(key.m_0);
-    if w1_size + blinding_len > target_len {
+    if w1_size + blinding_len + SALT_LEN > target_len {
         return Err(Error::Internal("witness does not fit the WHIR domain"));
     }
 
@@ -73,11 +73,12 @@ pub(crate) fn prove(
     }
     debug_assert_eq!(zext.len(), w1_size);
 
-    // Committed vector: zext, the blinding polynomial coefficients, zero padding.
+    // Committed vector: zext, the blinding polynomial coefficients, salt, zero padding.
     let blinding = Blinding::random(gates.degree(), key.m_0, &mut merlin);
     let mut padded = Vec::with_capacity(target_len);
     padded.extend_from_slice(&zext);
     padded.extend_from_slice(&blinding.coeffs);
+    padded.extend((0..SALT_LEN).map(|_| Fr::rand(&mut merlin.rng())));
     padded.resize(target_len, Fr::zero());
     let committed = key.whir.commit(&mut merlin, Buffer::from(padded));
 

@@ -756,6 +756,11 @@ notes = "Detached proof-methods workspace (publish=false research crates: TEE at
 version = "0.5.8"
 criteria = "safe-to-deploy"
 
+[[exemptions.derive-where]]
+version = "1.7.0"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
+
 [[exemptions.derive_builder]]
 version = "0.20.2"
 criteria = "safe-to-deploy"
@@ -1689,6 +1694,11 @@ criteria = "safe-to-deploy"
 version = "3.9.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.ordered-float]]
+version = "5.5.1"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
+
 [[exemptions.oxigraph]]
 version = "0.5.9"
 criteria = "safe-to-deploy"
@@ -1943,6 +1953,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.13.5"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d. Generated protobuf codecs define runtime decoding behavior for SDK IPC. Review emitted bounds/error semantics as well as build-host macro execution. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.provekit-whir]]
+version = "0.3.0"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
 
 [[exemptions.pyo3]]
 version = "0.30.1"
@@ -2412,6 +2427,11 @@ criteria = "safe-to-deploy"
 version = "0.11.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.sha2-asm]]
+version = "0.6.4"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Its build script only compiles assembly. Screened for network and process use; not a source audit."
+
 [[exemptions.sha3]]
 version = "0.10.9"
 criteria = "safe-to-deploy"
@@ -2530,6 +2550,11 @@ notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384)
 version = "0.1.0"
 criteria = "safe-to-deploy"
 notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), sponge state. No imported source audit. Reassess on upgrade."
+
+[[exemptions.spongefish]]
+version = "0.9.0"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
 
 [[exemptions.stability]]
 version = "0.2.1"
@@ -2779,6 +2804,11 @@ criteria = "safe-to-deploy"
 [[exemptions.tungstenite]]
 version = "0.29.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.turboshake]]
+version = "0.7.1"
+criteria = "safe-to-deploy"
+notes = "Dependency of sparq-whir, the opt-in post-quantum proof backend. Screened for build scripts, network and process use; not a source audit."
 
 [[exemptions.twox-hash]]
 version = "2.1.2"

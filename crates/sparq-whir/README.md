@@ -49,6 +49,9 @@ Run `examples/bench.rs` on a circuit file for timings and sizes.
   shift of `(Az, Bz, Cz)(α)` is an invertible linear map of `(R_A, R_B, R_C)`, so the
   revealed tuple is uniform except for a negligible set of `α`. `Key::prove` fills the
   mask columns with fresh randomness.
+- **Salted leaves.** `provekit-whir` hashes Merkle leaves without a salt. Four fresh
+  random entries, read by no linear form, follow the blinding polynomial in the
+  committed vector, so no leaf is predictable even from a guess of the whole assignment.
 - **Sumcheck.** Degree 6 per variable when `D` or `E` is used, else 3; the blinding
   polynomial `g₀ + Σ g̃_i(x_i)` has the same degree and one shared constant (only the
   sum of constants enters the transcript). Each round omits its linear coefficient,
@@ -83,6 +86,10 @@ parameters to catch it).
 
 ## Notes
 
+- Security basis. Soundness uses proved list-decoding bounds up to the Johnson radius;
+  the mutual correlated agreement that WHIR needs there is proved in ePrint 2025/2051,
+  not in the WHIR paper. The zero knowledge of the masked WHIR variant follows the
+  library's own analysis; we know of no published proof, so treat it as an assumption.
 - Field arithmetic dominates both sides. arkworks only uses its x86-64 assembly
   multiplication when the build enables the `bmi2` and `adx` target features (for
   example `-C target-cpu=native`); the crate cannot set this itself.
