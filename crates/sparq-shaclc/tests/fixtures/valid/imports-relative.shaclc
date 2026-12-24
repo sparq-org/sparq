@@ -1,0 +1,4 @@
+BASE <http://example.org/shapes/main#top>
+
+IMPORTS <common>
+IMPORTS </other#shapes>

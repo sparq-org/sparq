@@ -8,10 +8,9 @@
 //! parsing on the generated term model; use the crate root's [`crate::parse`]
 //! family for the `oxrdf`-typed convenience API.
 //!
-//! Both artifacts are PARSE-ONLY today: the print direction (serializer with
-//! the residual-based "not compact-expressible" verdict) is derived in
-//! rdf-shuttle's gen-js backend and lands here once gen-rs grows the same
-//! derivation (tracked in bead sq-tonhr.6 / upstream).
+//! Each module also carries the derived printer (`write_triples`). It prints
+//! what it is given; [`crate::write()`] adds the checks that make a returned
+//! document re-parse to the same graph.
 
 /// Strict SHACL Compact Syntax 1.2 (`--profile rdf12`): the W3C CG surface
 /// plus the RDF 1.2 layer. The four shaclc-js extensions are ABSENT from this

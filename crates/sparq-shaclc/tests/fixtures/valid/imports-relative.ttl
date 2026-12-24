@@ -1,0 +1,4 @@
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+
+<http://example.org/shapes/main> a owl:Ontology ;
+	owl:imports <http://example.org/shapes/common> , <http://example.org/other#shapes> .

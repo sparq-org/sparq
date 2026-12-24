@@ -15,6 +15,9 @@
 //!   lists, `% … %` property-shape escapes, trailing arbitrary Turtle
 //!   statements, the `a` keyword).
 //!
+//! The language is specified in `site/specs/shacl-compact-extended.typ`;
+//! `tests/spec_examples.rs` runs every example of that document.
+//!
 //! The crate-root API converts the generated term model into
 //! [`oxrdf::Triple`] shapes triples — the same model `sparq-shacl` consumes
 //! — so an SCS document feeds SHACL validation exactly like a Turtle shapes
@@ -38,12 +41,19 @@
 pub mod provenance;
 pub mod raw;
 
-use oxrdf::Triple;
+use std::collections::{HashMap, VecDeque};
+
+use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
 
 /// The default base IRI when an SCS document declares no `BASE` directive,
 /// matching the shaclc-js / W3C-corpus convention (and `sparq-shacl`'s
 /// `scs::DEFAULT_BASE`).
 pub const DEFAULT_BASE: &str = "urn:x-base:default";
+
+/// The bracket nesting every parse accepts: `{`, `(`, `[` and `<<(`, open at one
+/// point of a document. Deeper input can end in a [`ShaclcError`] with code
+/// `"MAXDEPTH"`, and [`write()`] refuses a graph that would need more.
+pub const MAX_NESTING: usize = 64;
 
 /// Which generated parser to use. See the crate docs for the exact split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -273,9 +283,9 @@ pub struct ShaclcWriteError {
     pub message: String,
     /// The triples no printable construct could consume.
     pub residual: Vec<Triple>,
-    /// True when the required `<base> rdf:type owl:Ontology` pattern is
-    /// absent (the document clause re-emits it, so no faithful print
-    /// exists without it).
+    /// True when no IRI without a fragment is typed `owl:Ontology` (the
+    /// document clause re-emits that triple from the base IRI, so no
+    /// faithful print exists without it).
     pub missing_ontology: bool,
 }
 
@@ -289,21 +299,153 @@ impl std::error::Error for ShaclcWriteError {}
 
 /// Prints shapes triples as a SHACL Compact Syntax document with the chosen
 /// [`Profile`] — the residual-consumption print mode: the document IRI is
-/// read off the graph (the IRI typed `owl:Ontology`; `base_iri` is a
+/// read off the graph (an IRI typed `owl:Ontology`; `base_iri` is a
 /// preference among candidates), `prefixes` come from an [`Outcome`] or the
 /// caller (predeclared ones are implicit), and a graph the profile cannot
 /// express returns the typed [`ShaclcWriteError`] verdict instead of a
-/// lossy document. `write(parse(doc))` re-parses to an isomorphic graph.
+/// lossy document. A returned document re-parses to a graph isomorphic to
+/// `triples`.
+///
+/// Refused in both profiles, besides what the profile's syntax lacks: an IRI
+/// that reference resolution would change (`http://e/a/../b`), and blank nodes
+/// or triple terms nested deeper than [`MAX_NESTING`].
 pub fn write(
     triples: &[Triple],
     base_iri: Option<&str>,
     prefixes: &[(String, String)],
     profile: Profile,
 ) -> Result<String, ShaclcWriteError> {
-    match profile {
-        Profile::Strict => bridge_strict::write(triples, base_iri, prefixes),
-        Profile::Extended => bridge_ext::write(triples, base_iri, prefixes),
+    let levels = blank_node_levels(triples);
+    let (kept, held): (Vec<Triple>, Vec<Triple>) = triples
+        .iter()
+        .cloned()
+        .partition(|t| survives_parsing(t, &levels));
+    let Some(document) = document_iri(&kept, base_iri) else {
+        return Err(ShaclcWriteError {
+            message: "not printable: no IRI without a fragment is typed owl:Ontology".into(),
+            residual: triples.to_vec(),
+            missing_ontology: true,
+        });
+    };
+    let prefixes: Vec<(String, String)> = prefixes
+        .iter()
+        .filter(|(_, iri)| iri_is_resolved(iri))
+        .cloned()
+        .collect();
+    let written = match profile {
+        Profile::Strict => bridge_strict::write(&kept, Some(document), &prefixes),
+        Profile::Extended => bridge_ext::write(&kept, Some(document), &prefixes),
+    };
+    match written {
+        Ok(_) if !held.is_empty() => Err(ShaclcWriteError {
+            message: format!(
+                "graph is not compact-expressible: {} triple(s) with an unresolved IRI or nested deeper than {MAX_NESTING}",
+                held.len()
+            ),
+            residual: held,
+            missing_ontology: false,
+        }),
+        Err(mut e) => {
+            e.residual.extend(held);
+            Err(e)
+        }
+        written => written,
     }
+}
+
+/// The base IRI to print: a base with a fragment would name the ontology without it.
+fn document_iri<'a>(triples: &'a [Triple], preferred: Option<&str>) -> Option<&'a str> {
+    let mut candidates = triples
+        .iter()
+        .filter_map(|t| match (&t.subject, &t.object) {
+            (NamedOrBlankNode::NamedNode(s), Term::NamedNode(o))
+                if t.predicate == oxrdf::vocab::rdf::TYPE
+                    && o.as_str() == "http://www.w3.org/2002/07/owl#Ontology"
+                    && !s.as_str().contains('#') =>
+            {
+                Some(s.as_str())
+            }
+            _ => None,
+        });
+    let first = candidates.next()?;
+    let preferred = preferred.map(|p| p.split('#').next().unwrap_or(p));
+    Some(
+        preferred
+            .and_then(|p| std::iter::once(first).chain(candidates).find(|c| *c == p))
+            .unwrap_or(first),
+    )
+}
+
+/// Whether resolving `iri` as a reference (RFC 3986, section 5.2) returns it
+/// unchanged: it has a scheme, and no path segment is `.` or `..`.
+fn iri_is_resolved(iri: &str) -> bool {
+    let hier = &iri[..iri.find(['?', '#']).unwrap_or(iri.len())];
+    let Some((scheme, rest)) = hier.split_once(':') else {
+        return false;
+    };
+    let path = rest
+        .strip_prefix("//")
+        .map_or(rest, |r| r.find('/').map_or("", |i| &r[i..]));
+    !scheme.contains('/') && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+/// Whether every IRI of `t` survives resolution and `t`, printed inside a shape
+/// body, stays within [`MAX_NESTING`] brackets.
+fn survives_parsing(t: &Triple, levels: &HashMap<&BlankNode, usize>) -> bool {
+    let level = match &t.subject {
+        NamedOrBlankNode::NamedNode(_) => 0,
+        NamedOrBlankNode::BlankNode(b) => levels.get(b).copied().unwrap_or(0),
+    };
+    let mut t = t;
+    for _ in level..MAX_NESTING {
+        let subject = match &t.subject {
+            NamedOrBlankNode::NamedNode(n) => iri_is_resolved(n.as_str()),
+            NamedOrBlankNode::BlankNode(_) => true,
+        };
+        if !subject || !iri_is_resolved(t.predicate.as_str()) {
+            return false;
+        }
+        match &t.object {
+            Term::NamedNode(n) => return iri_is_resolved(n.as_str()),
+            Term::BlankNode(_) => return true,
+            Term::Literal(l) => return iri_is_resolved(l.datatype().as_str()),
+            Term::Triple(inner) => t = inner,
+        }
+    }
+    false
+}
+
+/// How many blank nodes lead from an IRI subject to each blank node (list cells
+/// share the level of their list): an upper bound on the brackets around its
+/// description, so that the printer's recursion and its output stay bounded.
+fn blank_node_levels(triples: &[Triple]) -> HashMap<&BlankNode, usize> {
+    let mut by_subject: HashMap<&BlankNode, Vec<&Triple>> = HashMap::new();
+    let mut levels = HashMap::new();
+    let mut queue = VecDeque::new();
+    for t in triples {
+        match &t.subject {
+            NamedOrBlankNode::BlankNode(b) => by_subject.entry(b).or_default().push(t),
+            NamedOrBlankNode::NamedNode(_) => {
+                if let Term::BlankNode(o) = &t.object {
+                    if levels.insert(o, 1).is_none() {
+                        queue.push_back(o);
+                    }
+                }
+            }
+        }
+    }
+    while let Some(b) = queue.pop_front() {
+        for t in by_subject.get(b).into_iter().flatten() {
+            if let Term::BlankNode(o) = &t.object {
+                if !levels.contains_key(o) {
+                    let step = usize::from(t.predicate != oxrdf::vocab::rdf::REST);
+                    levels.insert(o, levels[b] + step);
+                    queue.push_back(o);
+                }
+            }
+        }
+    }
+    levels
 }
 
 #[cfg(test)]

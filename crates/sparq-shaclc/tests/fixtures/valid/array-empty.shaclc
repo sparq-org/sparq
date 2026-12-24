@@ -1,0 +1,8 @@
+BASE <http://example.org/array-empty>
+
+PREFIX ex: <http://example.org/test#>
+
+shape ex:TestShape {
+	closed=true ignoredProperties=[] .
+	ex:property in=[] .
+}

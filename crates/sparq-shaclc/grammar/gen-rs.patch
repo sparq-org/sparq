@@ -1,0 +1,29 @@
+diff --git a/packages/gen-rs/src/residual-serializer-gen.js b/packages/gen-rs/src/residual-serializer-gen.js
+index 1e3e2d5..976d3d1 100644
+--- a/packages/gen-rs/src/residual-serializer-gen.js
++++ b/packages/gen-rs/src/residual-serializer-gen.js
+@@ -604,14 +604,17 @@ impl<'a> RPrinter<'a> {
+                     }
+                 }
+             }
+-            if ok {
+-                *txn = ltxn;
+-                return Some(if elems.is_empty() {
+-                    format!("{K_LIST_OPEN}{K_LIST_CLOSE}")
+-                } else {
+-                    format!("{K_LIST_OPEN} {} {K_LIST_CLOSE}", parts.join(" "))
+-                });
++            // an element that cannot be printed here cannot be printed in the
++            // section form either: no second attempt
++            if !ok {
++                return None;
+             }
++            *txn = ltxn;
++            return Some(if elems.is_empty() {
++                format!("{K_LIST_OPEN}{K_LIST_CLOSE}")
++            } else {
++                format!("{K_LIST_OPEN} {} {K_LIST_CLOSE}", parts.join(" "))
++            });
+         }
+         // bnSection: every triple on the blank must be expressible
+         let idxs: Vec<usize> = self.on(t).into_iter().filter(|&i| self.free(i, txn)).collect();

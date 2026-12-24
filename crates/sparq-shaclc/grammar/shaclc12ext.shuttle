@@ -49,9 +49,8 @@
  *     for shapeClass;
  *   - sh:minCount OMITTED when the lower bound is 0; sh:maxCount
  *     omitted for '*';
- *   - the xsd-datatype-whitelist oracle deciding sh:datatype vs
- *     sh:class for a bare-IRI property atom (the @oracle declaration
- *     below carries shaclc-js's exact 19-entry registry);
+ *   - a datatype oracle deciding sh:datatype vs sh:class for a
+ *     bare-IRI property atom (registry widened, see D6);
  *   - exact sh:or / sh:not / path-algebra RDF-list shapes;
  *   - the five predeclared prefixes (rdf, rdfs, sh, xsd, owl).
  *
@@ -70,6 +69,19 @@
  *      spec §2); shaclc-js lowercases them ('1E5' → '1e5').
  *   D5 directives must precede shapes (as in the jison grammar); the
  *      trailing-turtle section (ext) must follow all shapes.
+ *   D6 the datatype registry is every datatype RDF 1.2 Concepts names
+ *      (its section 5.1 table plus the rdf: datatypes). shaclc-js lists
+ *      19, so 'ex:born xsd:date' asked for instances of a class that no
+ *      literal can have.
+ *   D7 an empty value array is rdf:nil, the empty RDF list; shaclc-js
+ *      emits a cell with rdf:rest and no rdf:first, which is not a
+ *      well-formed list.
+ *   D8 the IMPORTS IRI is resolved like every other IRIREF, and its
+ *      subject is the ontology IRI (base without fragment), so a relative
+ *      import cannot leave a relative IRI in the graph.
+ *   D9 uniqueLang, lessThan, lessThanOrEquals and the qualified*
+ *      parameters are property-level only, as in the W3C grammar: SHACL
+ *      Core forbids them on node shapes.
  *
  * RDF 1.2 surface (invented here — no W3C CG/ED surface exists yet;
  * pinned for coordination with jeswr/shaclc-1.2, tracked there):
@@ -99,6 +111,11 @@
  * parse-side when-guard would not re-emit it), and in a strict build
  * the ext fallback layers do not exist, so their graphs residualize
  * by construction (examples/shacl-compact.md shows all three).
+ *
+ * NESTING: every production that can contain itself carries
+ * @maxdepth(512). The counter is shared by all of them and one bracket
+ * costs at most seven entries, so 64 nested brackets always parse and
+ * deeper input ends in a MAXDEPTH error.
  *
  * Meta-notation: spec/SHUTTLE.md §4 (v0.1 surface), grammar/shuttle.ebnf.
  * =================================================================== */
@@ -133,18 +150,27 @@ env {
 /* -------------------------------------------------------------------
  * The recognized-datatype oracle (spec §4.3 clause 7; declared side
  * condition with an explicit finite decision set so the generated
- * artifact is self-contained). This is shaclc-js's exact registry: a
- * bare-IRI property atom emits sh:datatype iff its IRI is listed,
- * sh:class otherwise. Print reading (future): the consumed quad's
+ * artifact is self-contained): the datatypes named by RDF 1.2 Concepts
+ * (D6). A bare-IRI property atom emits sh:datatype iff its IRI is
+ * listed, sh:class otherwise. Print reading: the consumed quad's
  * predicate discharges the oracle — it never runs backward.
  * ------------------------------------------------------------------- */
 
 @oracle xsdDatatype(iri) =
-    xsd:integer | xsd:decimal | xsd:float | xsd:double | xsd:string
-  | xsd:boolean | xsd:dateTime | xsd:nonPositiveInteger
-  | xsd:negativeInteger | xsd:long | xsd:int | xsd:short | xsd:byte
-  | xsd:nonNegativeInteger | xsd:unsignedLong | xsd:unsignedShort
-  | xsd:unsignedByte | xsd:positiveInteger | rdf:langString ;
+    xsd:string | xsd:boolean | xsd:decimal | xsd:integer
+  | xsd:double | xsd:float
+  | xsd:date | xsd:time | xsd:dateTime | xsd:dateTimeStamp
+  | xsd:gYear | xsd:gMonth | xsd:gDay | xsd:gYearMonth | xsd:gMonthDay
+  | xsd:duration | xsd:yearMonthDuration | xsd:dayTimeDuration
+  | xsd:byte | xsd:short | xsd:int | xsd:long
+  | xsd:unsignedByte | xsd:unsignedShort | xsd:unsignedInt
+  | xsd:unsignedLong | xsd:positiveInteger | xsd:nonNegativeInteger
+  | xsd:negativeInteger | xsd:nonPositiveInteger
+  | xsd:hexBinary | xsd:base64Binary
+  | xsd:anyURI | xsd:language | xsd:normalizedString | xsd:token
+  | xsd:NMTOKEN | xsd:Name | xsd:NCName
+  | rdf:langString | rdf:dirLangString
+  | rdf:HTML | rdf:XMLLiteral | rdf:JSON ;
 
 /* ===================================================================
  * 1. Tokens
@@ -264,11 +290,10 @@ token PN_LOCAL_ESC : string                                        // fragment
 /* ===================================================================
  * 2. Document structure and directives
  *
- * shaclc-js emission detail reproduced exactly: the owl:Ontology quad
- * uses the FINAL base, resolved with an empty relative reference
- * (fragment stripped); each IMPORTS emits immediately, so its subject
- * is the base AT THAT POINT and its object is the written IRI,
- * unresolved.
+ * The owl:Ontology quad uses the FINAL base, resolved with an empty
+ * relative reference (fragment stripped). Each IMPORTS emits
+ * immediately, so its subject is the base AT THAT POINT, resolved the
+ * same way; its object is the resolved import IRI (D8).
  * =================================================================== */
 
 shaclcDoc : graph
@@ -285,7 +310,7 @@ baseDecl : unit [reads env.base, writes env.base]
 
 importsDecl : graph [emits, reads env.base]
   ::= 'IMPORTS' i=IRIREF
-      { emit env.base owl:imports i } ;
+      { emit resolve(env.base, "") owl:imports resolve(env.base, i) } ;
 
 prefixDecl : unit [reads env.base, writes env.prefixes]
   ::= 'PREFIX' ns=PNAME_NS i=IRIREF
@@ -318,11 +343,11 @@ shapeBodyTail(n: subjT) : graph
   ;
 
 nodeShapeBody(n: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '{' constraint(n)* '}' ;
 
 constraint(n: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= ( nodeOrEmit(n) )+ '.'
     | propertyShape(n) '.'
   ;
@@ -368,14 +393,40 @@ nodeValue : pair
   ::= k=nodeParamName '=' v=iriOrLiteralOrArray { value = (k, v) } ;
 
 nodeParamName : term
-  ::= t=targetName { value = t }
-    | p=paramName  { value = p }
+  ::= t=targetName      { value = t }
+    | p=nodeConstraint  { value = p }
   ;
 
 targetName : term
   ::= 'targetNode'       { value = sh:targetNode }
     | 'targetObjectsOf'  { value = sh:targetObjectsOf }
     | 'targetSubjectsOf' { value = sh:targetSubjectsOf }
+  ;
+
+/* The parameters SHACL Core allows on a node shape (D9); paramName below
+ * adds the ones that need a sh:path. */
+nodeConstraint : term
+  ::= 'deactivated'      { value = sh:deactivated }
+    | 'severity'         { value = sh:severity }
+    | 'message'          { value = sh:message }
+    | 'class'            { value = sh:class }
+    | 'datatype'         { value = sh:datatype }
+    | 'nodeKind'         { value = sh:nodeKind }
+    | 'minExclusive'     { value = sh:minExclusive }
+    | 'minInclusive'     { value = sh:minInclusive }
+    | 'maxExclusive'     { value = sh:maxExclusive }
+    | 'maxInclusive'     { value = sh:maxInclusive }
+    | 'minLength'        { value = sh:minLength }
+    | 'maxLength'        { value = sh:maxLength }
+    | 'pattern'          { value = sh:pattern }
+    | 'flags'            { value = sh:flags }
+    | 'languageIn'       { value = sh:languageIn }
+    | 'equals'           { value = sh:equals }
+    | 'disjoint'         { value = sh:disjoint }
+    | 'closed'            { value = sh:closed }
+    | 'ignoredProperties' { value = sh:ignoredProperties }
+    | 'hasValue'          { value = sh:hasValue }
+    | 'in'                { value = sh:in }
   ;
 
 paramName : term
@@ -414,7 +465,7 @@ paramName : term
 /* ---- property shapes ------------------------------------------------ */
 
 propertyShape(n: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=pathAlternative
       { fresh ps ; emit n sh:property ps ; emit ps sh:path p }
       ( propertyCount(ps) | propertyOr(ps) )*
@@ -438,13 +489,13 @@ propertyMaxCount : string
   ;
 
 propertyOr(ps: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=propertyNot t=propOrTail(p)?
       { emit ps fst(p) snd(p) when t == none ;
         emit ps sh:or t when t != none } ;
 
 propOrTail(first: pair) : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '|' q=propertyNot
       { fresh b1 ; emit b1 fst(first) snd(first) ;
         fresh h  ; emit h rdf:first b1 ;
@@ -460,13 +511,13 @@ propOrTail(first: pair) : term!
   ;
 
 propertyNot : pair
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=propertyAtom { value = p }
     | '!' q=propertyAtom { fresh b ; emit b fst(q) snd(q) ; value = (sh:not, b) }
   ;
 
 propertyAtom : pair
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= dt=iri
       { oracle xsdDatatype(dt) -> value = (sh:datatype, dt) ;
         otherwise              -> value = (sh:class, dt) }
@@ -509,11 +560,11 @@ pcSection(ps: subjT) : graph
  * =================================================================== */
 
 pathAlternative : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= e=pathSequence t=pathAltTail(e)? { value = t ?? e } ;
 
 pathAltTail(first: term) : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '|' e2=pathSequence
       { fresh h  ; emit h rdf:first first ;
         fresh c1 ; emit h rdf:rest c1 ; emit c1 rdf:first e2 }
@@ -527,11 +578,11 @@ pathAltTail(first: term) : term!
   ;
 
 pathSequence : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= e=pathEltOrInverse t=pathSeqTail(e)? { value = t ?? e } ;
 
 pathSeqTail(first: term) : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '/' e2=pathEltOrInverse
       { fresh h  ; emit h rdf:first first ;
         fresh c1 ; emit h rdf:rest c1 ; emit c1 rdf:first e2 }
@@ -544,13 +595,13 @@ pathSeqTail(first: term) : term!
   ;
 
 pathEltOrInverse : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= e=pathElt { value = e }
     | '^' e=pathElt { fresh b ; emit b sh:inversePath e ; value = b }
   ;
 
 pathElt : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=pathPrimary
       ( m=pathMod { fresh b ; emit b m p ; value = b }
       |           { value = p }
@@ -564,7 +615,7 @@ pathMod : term
   ;
 
 pathPrimary : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= i=iri { value = i }
     | '(' p=pathAlternative ')' { value = p }
   ;
@@ -576,16 +627,12 @@ pathPrimary : term!
 iriOrLiteralOrArray : term!
   [emits, gen, reads env.base, reads env.prefixes]
   ::= v=iriOrLiteral { value = v }
-    | '[' { fresh h } b=arrayBody(h)? ']'
-      { emit h rdf:rest rdf:nil when b == none ; value = h }
+    | '[' inner=arrayBody? ']' { value = inner ?? rdf:nil }
   ;
-  /* Empty-array shape reproduced from shaclc-js addList([]): a fresh
-   * blank with only rdf:rest rdf:nil (NOT rdf:nil itself — that is
-   * the ttl-list behaviour below). */
 
-arrayBody(h: subjT) : term
+arrayBody : term!
   [emits, gen, reads env.base, reads env.prefixes]
-  ::= o=iriOrLiteral { emit h rdf:first o }
+  ::= o=iriOrLiteral { fresh h ; emit h rdf:first o }
       thread prev : subjT = h in
       ( o2=iriOrLiteral
         { fresh c ; emit prev rdf:rest c ; emit c rdf:first o2 ;
@@ -604,11 +651,11 @@ iriOrLiteral : term!
 /* ---- RDF 1.2 triple terms (R1): object-only nesting --------------- */
 
 tripleTerm : term
-  [gen, reads env.base, reads env.prefixes]
+  [gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '<<(' s=iri p=iri o=ttObject ')>>' { value = tt(s, p, o) } ;
 
 ttObject : term!
-  [gen, reads env.base, reads env.prefixes]
+  [gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= i=iri        { value = i }
     | l=literal    { value = l }
     | t=tripleTerm { value = t }
@@ -682,15 +729,15 @@ annotation(n: subjT) : graph
   ::= ( ';' predicate(n) )+ ;
 
 predicate(s: subjT) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= p=iri objectList(s, p) ;
 
 objectList(s: subjT, p: iri) : graph
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= ( o=object { emit s p o } ) % ',' ;
 
 object : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= v=iriOrLiteral { value = v }
     | b=bnSection    { value = b }
     | l=ttlList      { value = l }
@@ -699,16 +746,16 @@ object : term!
 /* '[ p o ; p2 o2 ]' — a fresh focus node (jison's LB/RB stack, as a
  * typed parameter instead of mutable parser state). */
 bnSection : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '[' { fresh b } predicate(b) ( ';' predicate(b) )* ']' { value = b } ;
 
 /* '( o1 o2 … )' — a turtle collection; empty is rdf:nil. */
 ttlList : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= '(' inner=ttlListBody? ')' { value = inner ?? rdf:nil } ;
 
 ttlListBody : term!
-  [emits, gen, reads env.base, reads env.prefixes]
+  [emits, gen, reads env.base, reads env.prefixes] @maxdepth(512)
   ::= o=object { fresh h ; emit h rdf:first o }
       thread prev : subjT = h in
       ( o2=object

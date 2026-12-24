@@ -1,0 +1,53 @@
+BASE <http://example.org/datatype-registry>
+
+PREFIX ex: <http://example.org/test#>
+
+shape ex:TestShape {
+	ex:xsd-string xsd:string .
+	ex:xsd-boolean xsd:boolean .
+	ex:xsd-decimal xsd:decimal .
+	ex:xsd-integer xsd:integer .
+	ex:xsd-double xsd:double .
+	ex:xsd-float xsd:float .
+	ex:xsd-date xsd:date .
+	ex:xsd-time xsd:time .
+	ex:xsd-dateTime xsd:dateTime .
+	ex:xsd-dateTimeStamp xsd:dateTimeStamp .
+	ex:xsd-gYear xsd:gYear .
+	ex:xsd-gMonth xsd:gMonth .
+	ex:xsd-gDay xsd:gDay .
+	ex:xsd-gYearMonth xsd:gYearMonth .
+	ex:xsd-gMonthDay xsd:gMonthDay .
+	ex:xsd-duration xsd:duration .
+	ex:xsd-yearMonthDuration xsd:yearMonthDuration .
+	ex:xsd-dayTimeDuration xsd:dayTimeDuration .
+	ex:xsd-byte xsd:byte .
+	ex:xsd-short xsd:short .
+	ex:xsd-int xsd:int .
+	ex:xsd-long xsd:long .
+	ex:xsd-unsignedByte xsd:unsignedByte .
+	ex:xsd-unsignedShort xsd:unsignedShort .
+	ex:xsd-unsignedInt xsd:unsignedInt .
+	ex:xsd-unsignedLong xsd:unsignedLong .
+	ex:xsd-positiveInteger xsd:positiveInteger .
+	ex:xsd-nonNegativeInteger xsd:nonNegativeInteger .
+	ex:xsd-negativeInteger xsd:negativeInteger .
+	ex:xsd-nonPositiveInteger xsd:nonPositiveInteger .
+	ex:xsd-hexBinary xsd:hexBinary .
+	ex:xsd-base64Binary xsd:base64Binary .
+	ex:xsd-anyURI xsd:anyURI .
+	ex:xsd-language xsd:language .
+	ex:xsd-normalizedString xsd:normalizedString .
+	ex:xsd-token xsd:token .
+	ex:xsd-NMTOKEN xsd:NMTOKEN .
+	ex:xsd-Name xsd:Name .
+	ex:xsd-NCName xsd:NCName .
+	ex:rdf-langString rdf:langString .
+	ex:rdf-dirLangString rdf:dirLangString .
+	ex:rdf-HTML rdf:HTML .
+	ex:rdf-XMLLiteral rdf:XMLLiteral .
+	ex:rdf-JSON rdf:JSON .
+	ex:xsd-QName xsd:QName .
+	ex:xsd-anyType xsd:anyType .
+	ex:rdf-List rdf:List .
+}

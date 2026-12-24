@@ -62,15 +62,24 @@ let (triples, outcome) = parse(source, DEFAULT_BASE, profile)?;
 ```
 
 - `Profile::Strict` / `parse_strict` accepts the W3C Community Group surface
-  plus the RDF 1.2 layer supported by the crate.
+  plus the RDF 1.2 layer supported by the crate. As in the W3C grammar,
+  `uniqueLang`, `lessThan`, `lessThanOrEquals`, `qualified*`, `reifierShape` and
+  `reificationRequired` are property-level only.
 - `Profile::Extended` / `parse_extended` additionally accepts shaclc-js
   extensions such as annotation lists, `% ... %` property escapes, trailing
   Turtle statements, and the `a` keyword.
 - Do not use extended mode as a fallback for input that must be strict; strict
   mode rejects those extensions by construction.
 
+A bare IRI in a property shape is a datatype when RDF 1.2 Concepts names it as
+one (`xsd:date`, `rdf:JSON`), a class otherwise; write `datatype=ex:Custom` for
+any other datatype. The language is specified in
+`site/specs/shacl-compact-extended.typ`.
+
 `ShaclcError` exposes 1-based `line` and byte-counted `column`, an optional
 stable `code` such as `UNDECLARED_PREFIX`, and a human-readable `message`.
+`MAX_NESTING` is the bracket nesting every parse accepts; deeper input can fail
+with code `MAXDEPTH`.
 
 ## Write compact syntax
 
@@ -90,7 +99,9 @@ let compact = write(
 
 Writing is all-or-nothing. `ShaclcWriteError::residual` contains exact triples
 that the selected profile cannot express; `missing_ontology` identifies a graph
-without the required ontology subject. Never treat the error as partial output.
+without the required ontology subject (an IRI without a fragment). An IRI that
+reference resolution would change and nesting beyond `MAX_NESTING` are refused in
+both profiles. Never treat the error as partial output.
 
 ## Stream generated terms
 
