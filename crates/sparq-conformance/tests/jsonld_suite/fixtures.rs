@@ -54,12 +54,13 @@ struct Contexts(BTreeMap<String, String>);
 impl Contexts {
     fn new() -> Arc<Self> {
         let mut docs = BTreeMap::new();
-        for key in ["cid", "lws"] {
-            let path = Path::new(STORAGE_DIR).join(format!("{key}-context.jsonld"));
-            docs.insert(
-                format!("https://www.w3.org/ns/{key}/v1"),
-                fs::read_to_string(path).unwrap(),
-            );
+        for (url, file) in [
+            ("https://www.w3.org/ns/cid/v1", "cid"),
+            ("https://www.w3.org/ns/lws/v1", "lws"),
+            ("https://jeswr.org/ns/solid-sd/context/v1", "solid-sd"),
+        ] {
+            let path = Path::new(STORAGE_DIR).join(format!("{file}-context.jsonld"));
+            docs.insert(url.into(), fs::read_to_string(path).unwrap());
         }
         // The offline mapping used by storage_description.rs.
         docs.insert("https://www.w3.org/ns/solid/notifications-context/v1".into(), json!({
