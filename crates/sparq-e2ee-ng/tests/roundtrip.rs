@@ -16,7 +16,9 @@ use sparq_e2ee_ng::error::Error;
 use sparq_e2ee_ng::ids::{
     AuthorKeyId, BranchId, CommitId, Epoch, ObjectId, ReadSecretDigest, RepoId, Secret32, TopicId,
 };
-use sparq_e2ee_ng::keyschedule::read_secret_digest;
+use sparq_e2ee_ng::keyschedule::{
+    block_key, block_key_commitment, object_key, read_secret_digest, wrap_key, wrap_key_commitment,
+};
 use sparq_e2ee_ng::sign::SecretSigningKey;
 use sparq_e2ee_ng::suite::AEAD_NONCE_LEN;
 use sparq_e2ee_ng::wrap::{
@@ -271,6 +273,54 @@ fn unwrap_rejects_low_order_ephemeral_key() {
     let good = wrap(&recipient.public(), b"secret", b"aad").unwrap();
     let forged = WrappedSecret { ephemeral_pub: [0u8; 32], ..good };
     assert!(matches!(unwrap(&recipient, &forged, b"aad"), Err(Error::Decrypt)));
+}
+
+/// The commitment of one wrap does not open another, and the field is required.
+#[test]
+fn a_wrap_opens_only_under_the_key_it_commits_to() {
+    let recipient = RecipientSecretKey::from_bytes([5u8; 32]);
+    let make = || wrap(&recipient.public(), b"secret", b"aad").unwrap();
+    let (good, other) = (make(), make());
+    assert_ne!(good.key_commitment, other.key_commitment, "one per wrap");
+    let forged = WrappedSecret { key_commitment: other.key_commitment, ..good.clone() };
+    assert!(matches!(unwrap(&recipient, &forged, b"aad"), Err(Error::Decrypt)));
+
+    let bytes = good.encode();
+    let mut without = bytes[..bytes.len() - 35].to_vec(); // the last entry
+    without[0] -= 1;
+    assert!(matches!(
+        WrappedSecret::decode(&without, lim()),
+        Err(Error::Schema("missing key commitment"))
+    ));
+}
+
+#[test]
+fn key_commitments_are_separate_values_over_the_whole_context() {
+    use sparq_e2ee_ng::ids::BlockId;
+    let object = |k: u8, epoch| {
+        let (repo, branch) = (RepoId::from_bytes([1; 32]), BranchId::from_bytes([2; 32]));
+        object_key(&Secret32([k; 32]), &repo, &branch, Epoch(epoch), &ObjectId::from_bytes([5; 32]))
+    };
+    let block = |b: u8| BlockId::from_bytes([b; 32]);
+    let base = block_key_commitment(&object(4, 7), &block(6), 0);
+    for other in [
+        block_key(&object(4, 7), &block(6), 0),
+        block_key_commitment(&object(9, 7), &block(6), 0),
+        block_key_commitment(&object(4, 8), &block(6), 0),
+        block_key_commitment(&object(4, 7), &block(8), 0),
+        block_key_commitment(&object(4, 7), &block(6), 1),
+    ] {
+        assert_ne!(base, other);
+    }
+    let base = wrap_key_commitment(&[1; 32], &[2; 32], &[3; 32]);
+    for other in [
+        wrap_key(&[1; 32], &[2; 32], &[3; 32]),
+        wrap_key_commitment(&[9; 32], &[2; 32], &[3; 32]),
+        wrap_key_commitment(&[1; 32], &[9; 32], &[3; 32]),
+        wrap_key_commitment(&[1; 32], &[2; 32], &[9; 32]),
+    ] {
+        assert_ne!(base, other);
+    }
 }
 
 #[test]
@@ -1432,6 +1482,14 @@ fn block_envelope_encode_decode_roundtrip() {
     let env2 = BlockEnvelope::decode(&bytes, lim()).unwrap();
     assert_eq!(env, env2);
     assert_eq!(open_block(&k, &ctx, &env2).unwrap(), b"payload");
+
+    // The key commitment is the last entry, and required.
+    let mut without = bytes[..bytes.len() - 35].to_vec();
+    without[0] -= 1;
+    assert!(matches!(
+        BlockEnvelope::decode(&without, lim()),
+        Err(Error::Schema("missing key commitment"))
+    ));
 }
 
 #[test]

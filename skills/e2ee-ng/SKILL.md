@@ -173,12 +173,14 @@ sees them, with sizes, timing and which topic replaces which.
 - **`suite`** — algorithm agility with one bound v0 suite (`SUITE_V0`) and
   `check_suite`; `aead_seal`/`aead_open` (XChaCha20-Poly1305).
 - **`keyschedule`** — domain-separated HKDF-SHA-256: `object_key` (binds K_read to
-  repo/branch/epoch/object), `block_key`, `wrap_key`, and `read_secret_digest`, which names
+  repo/branch/epoch/object), `block_key`, `wrap_key`, their commitments
+  `block_key_commitment` and `wrap_key_commitment`, and `read_secret_digest`, which names
   the read secret of a repo/branch/epoch inside admin-signed records.
 - **`sign`** — `SecretSigningKey` / `PublicVerifyingKey` (Ed25519) for the three
   separated authorities.
 - **`wrap`** — recipient-wrapped secrets: `wrap`/`unwrap` + `WrappedSecret`
-  (X25519 ECDH → wrap key → AEAD; fresh ephemeral key + nonce per wrap). This is
+  (X25519 ECDH → wrap key → AEAD; fresh ephemeral key + nonce per wrap; a stored
+  `key_commitment`). This is
   ephemeral-*static* ECDH: **not forward-secret** — compromise of the recipient's
   long-term private key exposes previously recorded wraps.
 - **`capability`** — `PublicGrant` (deterministic encode/decode, `cap_id`,
@@ -193,7 +195,7 @@ sees them, with sizes, timing and which topic replaces which.
   (narrow-only, on a grant), and `delegate_capability` (the same on a whole capability,
   leaving out the secrets of dropped branches and authorities).
 - **`envelope`** — `BlockEnvelope` (`seal_block`/`seal_block_random`/`open_block`,
-  padded to `PAD_CLASSES`, `digest`/`commit_id`) and `Commit` (author `sign`/`verify`,
+  padded to `PAD_CLASSES`, a stored `key_commitment`, `digest`/`commit_id`) and `Commit` (author `sign`/`verify`,
   `encode`/`decode`).
 - **`object`** — the object chunker for objects too large for one block:
   `seal_object`/`seal_object_with` split a plaintext into randomized leaf blocks
@@ -254,6 +256,10 @@ sees them, with sizes, timing and which topic replaces which.
   `BlockContext` (repo/branch/epoch/kind) used to seal; those fields are
   authenticated but never appear in `BlockEnvelope` (design §5). A wrong context
   fails closed as `Error::Decrypt`.
+- **One envelope, one key.** `open_block` and `unwrap` compare the stored `key_commitment` with
+  the one from your key before decrypting; a mismatch is `Error::Decrypt`. So all readers who can
+  open an envelope hold the same read secret. `suite::aead_open` is the plain cipher without
+  that check; use the envelope and wrap functions.
 - **A chunked object's block set is exact, and chunk 0 is the root.** `open_object`
   wants *exactly* the object's blocks (root included) — an extra, missing, or
   duplicated block is rejected, not ignored, so filter a larger store by

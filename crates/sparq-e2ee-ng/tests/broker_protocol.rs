@@ -161,7 +161,7 @@ fn requests() -> Vec<(Request, &'static str)> {
                 topic: TOPIC,
                 blocks: vec![block(1), block(2)],
             },
-            "098f416056e8bd3f9114973f84e1f2b0305cd224f654f9d0f19bd709d59eec98",
+            "5eab24472c6aeffa4ef7aa671dd7a6883d2805017602dfc3ba2e92e59ec7bebe",
         ),
         (
             Request::CommitGet {
@@ -172,7 +172,7 @@ fn requests() -> Vec<(Request, &'static str)> {
         ),
         (
             Request::PublishEvent(event(1)),
-            "e501fea12cfed5c2b52fc14ce1a55326d4f58ee8a42274c0f86d4b8e1189615a",
+            "7fd0740bf69f322cb12cd5cbb4fd323c1c817bb63b088ad5bbbf25ea85d60a6a",
         ),
         (
             Request::EpochAdvance(advance()),
@@ -217,7 +217,7 @@ fn responses() -> Vec<(Response, &'static str)> {
                 more: true,
                 retired_by: None,
             },
-            "c72168f26d82299aa954f3888241d0d9ba49c80609af52bafb6f3682420b2f8b",
+            "e988ea3d67882d43e31592d7ec2a197ab01763427d718153d1820478070801fd",
         ),
         (
             Response::SyncResp {
@@ -241,7 +241,7 @@ fn responses() -> Vec<(Response, &'static str)> {
                 missing: vec![BlockId([1; 32])],
                 deferred: vec![BlockId([2; 32])],
             },
-            "82416bfc2661074b0b29d16926d038f795821540293fcd8e1f54d09c7852aaa1",
+            "9023dcf0aa9b2d451c47bca775cd2264b1585b3e7358f0b7ad381d7c78ea4268",
         ),
         (
             Response::Commits {
@@ -249,7 +249,7 @@ fn responses() -> Vec<(Response, &'static str)> {
                 missing: vec![CommitId([1; 32])],
                 deferred: vec![],
             },
-            "e878cdc82bc1ffe8a4bd8008a5174f2965280c403f945f2db221b827266dff71",
+            "4a82afdcafc36a55624bc12b65f5ea51d1d1d36516835fb100e1fcb32b2781ef",
         ),
         (
             Response::Stored {
@@ -270,7 +270,7 @@ fn responses() -> Vec<(Response, &'static str)> {
                 announcement: event(1),
                 cursor: cursor(3),
             },
-            "af4af77c8d6beb20b1a13759811991e232defd1af8fb6988c1e9cfd6c2bcd5af",
+            "c12904de4627a38155543a5954fc9f9d556f09a3c7a8b803914c4d9361e2bab7",
         ),
         (
             Response::TopicRetired {

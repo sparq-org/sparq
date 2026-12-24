@@ -196,7 +196,10 @@ closure, epochs, and CRDT rules locally.
   publishes to or fetches from which topic, and which topic replaces which at an epoch advance;
 - message types, timing, ordering, sequence/cursor values, retry behavior, and sizes;
 - ciphertext envelope bytes, opaque block IDs, requested/present/missing block-ID sets,
-  pin/unpin state, retention state, and storage volume;
+  pin/unpin state, retention state, and storage volume. The key commitment in an envelope
+  (§8.3) looks random and is different for every block ID, so it does not show which blocks
+  share a read secret; for two different envelopes with the same object ID, block ID and chunk
+  index it shows whether they have the same key;
 - commit/event IDs, their root block IDs and declared topic/epoch. v0 has one header mode,
   `opaque-header`: parents are inside ciphertext, and only event order and opaque IDs remain
   visible. A clear-header mode would also reveal the commit DAG; and
@@ -390,6 +393,27 @@ secrets through field 20, the publisher key through field 15. The recipient sepa
 that the repository is the one it expects and that the current time and epoch are within
 fields 4, 7 and 17.
 
+**Recipient wrapping.** A capability travels in this structure, sealed for one X25519 key:
+
+```cbor-diag
+{
+  1: 0,
+  2: h'<32-byte ephemeral public key>',
+  3: h'<nonce>',
+  4: h'<ciphertext-and-tag>',
+  5: h'<32-byte key commitment>'
+}
+```
+
+The wrap key and field 5 are both derived with HKDF-SHA-256 from the X25519 shared secret, with
+the recipient's and the ephemeral public key as `info` (each preceded by its length as a
+big-endian `u16`) and the salts
+`urn:jeswr:w3id:e2ee-ng:draft:2026-07 recipient-wrap v0` and
+`urn:jeswr:w3id:e2ee-ng:draft:2026-07 recipient-wrap-commitment v0`. The recipient compares field
+5 before it decrypts, as for a block (§8.3). The associated data is the fixed label
+`urn:jeswr:w3id:e2ee-ng:draft:2026-07 capability-wrap v0`. The ephemeral key is new for every
+wrapping, so field 5 is too, and it does not identify the recipient.
+
 ### 8.3 Encrypted block and commit envelope
 
 ```cbor-diag
@@ -402,7 +426,8 @@ fields 4, 7 and 17.
   6: "suite-id",
   7: h'<nonce>',
   8: h'<ciphertext-and-tag>',
-  9: uint                       / padded plaintext length class /
+  9: uint,                      / padded plaintext length class /
+  10: h'<32-byte key commitment>'
 }
 ```
 
@@ -410,9 +435,37 @@ The client derives a per-object key from `K_read`, repo, branch, epoch, and rand
 object ID using the selected KDF; derives a domain-separated per-block key; chooses a
 fresh nonce as required by the suite; and AEAD-seals padded block plaintext. Associated
 data binds version, suite, repo/branch/epoch (inside the opaque header), object ID,
-block ID, chunk position, and object kind. A block ID MUST be random in v0 and MUST NOT
+block ID, chunk position, object kind, padding class, and the key commitment. A block ID MUST be random in v0 and MUST NOT
 be a plaintext hash. Brokers MAY integrity-check transport hashes outside the envelope,
 but those hashes are not semantic identities.
+
+**Key commitment.** An envelope opens under exactly one read secret. This follows the generic
+composition of Albertini et al., "How to Abuse and Fix Authenticated Encryption Without Key
+Commitment" (USENIX Security 2022): from one input key, derive an encryption key and a
+commitment with two separate functions, and send the commitment with the ciphertext. As in the
+committing suites of the AWS Encryption SDK, both functions are HKDF and differ in a label:
+
+```text
+object_key = HKDF-SHA-256(IKM = K_read, salt = L("object-key"),
+                          info = u16(32) || repo_id || u16(32) || branch_id || u16(8) || u64(epoch)
+                                 || u16(32) || object_id, L = 32)
+context    = u16(32) || block_id || u16(8) || u64(chunk_index)
+block_key  = HKDF-SHA-256(IKM = object_key, salt = L("block-key"),            info = context, L = 32)
+commitment = HKDF-SHA-256(IKM = object_key, salt = L("block-key-commitment"), info = context, L = 32)
+L(name)    = "urn:jeswr:w3id:e2ee-ng:draft:2026-07 " || name || " v0"         (ASCII)
+```
+
+with all integers big-endian. A reader derives the commitment from its own read secret and
+compares it with field 10, in constant time, **before** it decrypts; a mismatch is reported like
+any other wrong key. The block digest and `CommitId` cover field 10, and so does the associated
+data. A second `(K_read, repo, branch, epoch)` for the same envelope would need a SHA-256
+collision, so 32 bytes give about 128 bits of security. The object kind is bound by the
+associated data and not by the commitment; under one key an envelope has one plaintext whatever
+the kind.
+
+Everything else that is encrypted under a read secret is made of such blocks: commits, with the
+epoch-transition record they carry, operations, snapshots, and the nodes that link a chunked
+object.
 
 The decrypted root object is:
 
@@ -430,7 +483,8 @@ The decrypted root object is:
 
 `CommitId = SHA-256(canonical encrypted root envelope)`. Signatures bind the plaintext
 commit fields and the root block ID. Implementations reject nonce reuse, duplicate
-`(object, chunk)` positions, a chunk index not below the chunk count, wrong associated data,
+`(object, chunk)` positions, a chunk index not below the chunk count, a key commitment that is
+not the reader's, wrong associated data,
 invalid signatures, unknown epochs, missing causal parents after repair, or invalid CRDT
 operations.
 

@@ -6,8 +6,19 @@
 //!
 //! The context fields are concatenated with an unambiguous 2-byte big-endian
 //! length prefix per field, so `("ab","c")` and `("a","bc")` never collide.
+//!
+//! **Key commitment.** The two AEAD keys, [`block_key`] and [`wrap_key`], each
+//! have a commitment: 32 bytes from the same input key and context under a label
+//! of their own, stored next to the ciphertext and compared before it is
+//! decrypted. This is the generic composition of Albertini et al., "How to Abuse
+//! and Fix Authenticated Encryption Without Key Commitment" (USENIX Security
+//! 2022), with HKDF for both functions as in the committing suites of the AWS
+//! Encryption SDK. A second input key with the same commitment would be a SHA-256
+//! collision.
 
+use crate::error::{Error, Result};
 use crate::ids::{BlockId, BranchId, Epoch, ObjectId, ReadSecretDigest, RepoId, Secret32};
+use hmac::digest::CtOutput;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -17,6 +28,10 @@ type HmacSha256 = Hmac<Sha256>;
 const LABEL_OBJECT_KEY: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 object-key v0";
 const LABEL_BLOCK_KEY: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 block-key v0";
 const LABEL_WRAP_KEY: &[u8] = b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 recipient-wrap v0";
+const LABEL_BLOCK_KEY_COMMITMENT: &[u8] =
+    b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 block-key-commitment v0";
+const LABEL_WRAP_KEY_COMMITMENT: &[u8] =
+    b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 recipient-wrap-commitment v0";
 const LABEL_READ_SECRET_DIGEST: &[u8] =
     b"urn:jeswr:w3id:e2ee-ng:draft:2026-07 read-secret-digest v0";
 
@@ -104,9 +119,50 @@ pub fn block_key(object_key: &[u8; 32], block: &BlockId, chunk_index: u64) -> [u
     )
 }
 
+/// Commitment to the key that seals a block
+/// `= HKDF(object_key; block_id || chunk_index)`: the input and context of
+/// [`block_key`] under another label. As `object_key` is itself derived from the
+/// read secret and its scope, it fixes those too.
+///
+/// It depends on the block id, so no two blocks share one and it does not show
+/// which blocks have a read secret in common.
+pub fn block_key_commitment(
+    object_key: &[u8; 32],
+    block: &BlockId,
+    chunk_index: u64,
+) -> [u8; 32] {
+    derive(
+        LABEL_BLOCK_KEY_COMMITMENT,
+        object_key,
+        &[block.as_bytes(), &chunk_index.to_be_bytes()],
+    )
+}
+
 /// Recipient-wrap key `= HKDF(ecdh_shared; recipient_pub || ephemeral_pub)`
 /// (used by [`crate::wrap`]). Binding both public keys thwarts key-reuse /
 /// unknown-key-share confusion.
 pub fn wrap_key(shared: &[u8; 32], recipient_pub: &[u8; 32], ephemeral_pub: &[u8; 32]) -> [u8; 32] {
     derive(LABEL_WRAP_KEY, shared, &[recipient_pub, ephemeral_pub])
+}
+
+/// Commitment to a recipient-wrap key
+/// `= HKDF(ecdh_shared; recipient_pub || ephemeral_pub)`: the input and context of
+/// [`wrap_key`] under another label. The shared secret is fresh for every wrap.
+pub fn wrap_key_commitment(
+    shared: &[u8; 32],
+    recipient_pub: &[u8; 32],
+    ephemeral_pub: &[u8; 32],
+) -> [u8; 32] {
+    derive(LABEL_WRAP_KEY_COMMITMENT, shared, &[recipient_pub, ephemeral_pub])
+}
+
+/// Compare a received key commitment with the one derived from the reader's key,
+/// in constant time. A mismatch is [`Error::Decrypt`], like any other wrong key.
+pub(crate) fn check_key_commitment(received: &[u8; 32], derived: &[u8; 32]) -> Result<()> {
+    let tag = |b: &[u8; 32]| CtOutput::<HmacSha256>::new((*b).into());
+    if tag(received) == tag(derived) {
+        Ok(())
+    } else {
+        Err(Error::Decrypt)
+    }
 }
