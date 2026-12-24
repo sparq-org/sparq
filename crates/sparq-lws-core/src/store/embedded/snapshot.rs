@@ -113,7 +113,7 @@ fn image_blob_keys(graph: &Graph) -> Result<HashSet<String>, SparqError> {
     for base in graph_reclaiming(graph)? {
         let dir = append_dir(&base);
         let name = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(&dir));
-        if graph.named_graph(&name).is_none() {
+        if graph.named_graph_index(&name).is_none() {
             continue;
         }
         for insert in

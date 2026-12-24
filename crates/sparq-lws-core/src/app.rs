@@ -647,8 +647,8 @@ where
 /// (a probe carries no credentials) and expose no state. They are kept distinct so an operator can map
 /// them to a k8s `livenessProbe` vs `readinessProbe`: `/livez` says the process is up, and `/readyz`
 /// also that the store still serves. Once the store has stopped for good (`lifecycle`, the embedded
-/// graph actor after a panic or an indeterminate commit) `/readyz` answers 503, so the instance is
-/// taken out of service. It does not probe a remote backend.
+/// graph actor after a panic, an indeterminate commit or a failed directory swap that froze the
+/// graph) `/readyz` answers 503, so the instance is taken out of service. It does not probe a remote backend.
 fn health_routes(lifecycle: Arc<Lifecycle>) -> Router {
     Router::new()
         .route(LIVEZ_PATH, get(|| async { (StatusCode::OK, "live\n") }))

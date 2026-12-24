@@ -361,7 +361,8 @@ impl Drop for SaveDirectories {
 /// left the `Graph` half-mutated, so the fail-closed posture is to serve nothing further rather than
 /// hand out reads of a torn index. An indeterminate commit stops the actor the same way.
 /// The stop is recorded in `lifecycle` before any caller hears of it, so readiness fails with
-/// them ([`GraphActor::stopped`] covers the caller of the panicking job).
+/// them ([`GraphActor::stopped`] covers the caller of the panicking job). So is a graph frozen
+/// by a failed directory swap: the actor goes on, but refuses every job ([`refuse_frozen`]).
 fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>, lifecycle: &super::Lifecycle) {
     let mut graph = ActorGraph {
         version_members: graph
@@ -382,6 +383,9 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>, lifecycle: &su
         #[cfg(test)]
         read_plan_query: None,
     };
+    if graph.is_frozen() {
+        lifecycle.stop();
+    }
     let mut pending = None;
     while let Some(first) = pending.take().or_else(|| rx.blocking_recv()) {
         let barrier = first.barrier;
@@ -441,7 +445,7 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>, lifecycle: &su
         if error.is_some() {
             graph.poison_txn();
         }
-        if error.is_some() || graph.stopped {
+        if error.is_some() || graph.stopped || graph.is_frozen() {
             lifecycle.stop();
         }
         for reply in first_reply.into_iter().chain(replies) {

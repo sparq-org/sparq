@@ -1814,8 +1814,8 @@ reconstructed from the code and cites it line by line; it also maps the source-r
 ## Operational checks and boundaries
 
 - `GET /livez` and `GET /readyz` are unauthenticated probes. `/readyz` answers `503` once the
-  embedded store has stopped (a failed durable write freezes it until the process restarts);
-  `/livez` still answers `200`. A resource whose graph cannot be opened from disk fails only
+  embedded store has stopped serving until the process restarts (a failed durable write, or a
+  compaction whose directory swap could not be recovered); `/livez` still answers `200`. A resource whose graph cannot be opened from disk fails only
   the requests that need it, with a `5xx`, and does not change readiness.
 - Do not expose the development seed modes or loopback auth escape hatch in
   production.

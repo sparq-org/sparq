@@ -2767,11 +2767,51 @@ async fn a_graph_that_cannot_be_opened_fails_only_the_requests_that_need_it() {
 
 #[tokio::test]
 async fn readiness_fails_once_the_graph_actor_has_stopped() {
+    let c = EmbeddedSparqClient::in_memory().unwrap();
+    assert_readiness_fails_after(&c, async {
+        let error = c
+            .dispatch(|_| -> Result<(), SparqError> { panic!("a job panicked") })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SparqError::Backend(ref e) if e == ACTOR_STOPPED));
+    })
+    .await;
+}
+
+/// A failed directory swap in `save` or `compact` freezes the graph. The actor still answers,
+/// but every request then fails until a restart, so the instance is not ready.
+#[tokio::test]
+async fn readiness_fails_once_the_graph_is_frozen() {
+    let c = EmbeddedSparqClient::in_memory().unwrap();
+    assert_readiness_fails_after(&c, async {
+        c.actor
+            .call_barrier(|graph| {
+                graph.freeze_for_test("injected swap failure");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await;
+    let error = c.get_meta(CHILD).await.unwrap_err();
+    assert!(matches!(error, SparqError::Backend(ref e) if e.contains("frozen")));
+
+    let mut frozen = Graph::new();
+    frozen.freeze_for_test("frozen before it was served");
+    let c = EmbeddedSparqClient::over(frozen).unwrap();
+    assert!(c.get_meta(CHILD).await.is_err());
+    assert!(c.lifecycle().has_stopped());
+}
+
+/// Both probe routes over `c` answer ready, and not ready once `failure` has run.
+async fn assert_readiness_fails_after(
+    c: &EmbeddedSparqClient,
+    failure: impl std::future::Future<Output = ()>,
+) {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    let c = EmbeddedSparqClient::in_memory().unwrap();
     let store = CompositeStore::new(c.clone(), InMemoryBlobStore::new());
     let lifecycle = Store::lifecycle(&store);
     let mut cfg = crate::lws::LwsConfig::new("http://h");
@@ -2791,11 +2831,7 @@ async fn readiness_fails_once_the_graph_actor_has_stopped() {
     for app in [&lws, &layered] {
         assert_eq!(probe(app, "/readyz").await, StatusCode::OK);
     }
-    let error = c
-        .dispatch(|_| -> Result<(), SparqError> { panic!("a job panicked") })
-        .await
-        .unwrap_err();
-    assert!(matches!(error, SparqError::Backend(ref e) if e == ACTOR_STOPPED));
+    failure.await;
     for app in [&lws, &layered] {
         assert_eq!(probe(app, "/readyz").await, StatusCode::SERVICE_UNAVAILABLE);
         // The process is up: it is not for the liveness probe to say it cannot serve.
