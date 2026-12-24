@@ -19,7 +19,8 @@ def bot : State Q D := ⟨fun _ _ => False, fun _ => False⟩
 
 /-- `both`, `only_a_new` and `only_b_new`, in the order of the specification. -/
 def join (a b : State Q D) : State Q D where
-  live q d := (a.live q d ∧ b.live q d) ∨ (a.live q d ∧ ¬b.ctx d) ∨ (b.live q d ∧ ¬a.ctx d)
+  live q d :=
+    (a.live q d ∧ b.live q d) ∨ (a.live q d ∧ ¬b.ctx d) ∨ (b.live q d ∧ ¬a.ctx d)
   ctx d := a.ctx d ∨ b.ctx d
 
 @[inherit_doc] infixl:65 " ⊔ " => join
@@ -76,9 +77,18 @@ theorem join_shared {a b : State Q D} (g : Agree a b) {q q' : Q} {d : D}
 
 /-! ## Semilattice laws
 
-These hold for all states. For one quad and one dot, a state is absent, live or
-observed without being live, and the join is the maximum in that order. An
-ill-formed state adds a live but unobserved case between the first two. -/
+These hold for all states, because the join is a maximum for each quad and dot. -/
+
+open Classical in
+/-- For one quad and dot: unknown, live, then observed without being live. Only
+    an ill-formed state is live and unobserved, with rank 1. -/
+noncomputable def rank (s : State Q D) (q : Q) (d : D) : Nat :=
+  if s.live q d then if s.ctx d then 2 else 1 else if s.ctx d then 3 else 0
+
+theorem join_rank (a b : State Q D) (q : Q) (d : D) :
+    (a ⊔ b).rank q d = max (a.rank q d) (b.rank q d) := by
+  simp only [rank, join]
+  grind
 
 /-- A dot is retained exactly when a side carries it and no side has observed
     it without carrying it. -/

@@ -40,7 +40,7 @@ are lists up to permutation.
 ### Which invariants matter for what
 
 The semilattice laws and `convergence` hold for all states, valid or not. For one
-quad and one dot the join is a maximum in a linear order.
+quad and one dot the join is a maximum in a linear order (`join_rank`).
 
 Dot uniqueness is also preserved without a side condition linking the operands.
 If they disagree about the quad of a shared live dot, the join drops the dot from

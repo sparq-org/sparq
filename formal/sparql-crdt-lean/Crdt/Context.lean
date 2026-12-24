@@ -122,7 +122,8 @@ def contains (c : Ctx R) (d : Dot R) : Bool :=
   d.counter ≤ c.clock.get d.replica || c.cloud.contains d
 
 /-- The set of dots that a context stands for. -/
-def denote (c : Ctx R) (d : Dot R) : Prop := (∃ n, (d.replica, n) ∈ c.clock ∧ d.counter ≤ n) ∨ d ∈ c.cloud
+def denote (c : Ctx R) (d : Dot R) : Prop :=
+  (∃ n, (d.replica, n) ∈ c.clock ∧ d.counter ≤ n) ∨ d ∈ c.cloud
 
 theorem contains_iff {c : Ctx R} (h : c.clock.Valid) (d : Dot R) :
     c.contains d = true ↔ c.denote d := by
