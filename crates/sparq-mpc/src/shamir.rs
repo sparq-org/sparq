@@ -683,6 +683,8 @@ impl ShamirDealer {
             shared: 0,
             #[cfg(test)]
             multiplied: 0,
+            #[cfg(test)]
+            most_pending: 0,
         }
     }
 }
@@ -756,6 +758,9 @@ pub struct MacSession<'a> {
     /// **Test-only.** How many multiplications this session has run.
     #[cfg(test)]
     pub(crate) multiplied: usize,
+    /// **Test-only.** The most multiplication operands that ever waited for a check.
+    #[cfg(test)]
+    pub(crate) most_pending: usize,
 }
 
 /// **Test-only.** One deviation by a corrupted party.
@@ -938,6 +943,10 @@ impl MacSession<'_> {
         // A square has one operand; recording it twice would only cost a coefficient.
         if !std::ptr::eq(x, y) {
             self.pending.push(y.clone());
+        }
+        #[cfg(test)]
+        {
+            self.most_pending = self.most_pending.max(self.pending.len());
         }
         #[cfg(test)]
         let (z, mac) = self.fault_product(z, mac);
@@ -1671,8 +1680,8 @@ pub fn mul_shares_raw(a: &[Share], b: &[Share]) -> Result<Vec<Share>, MpcError> 
 /// The honest-majority constructor fixes `t = ⌊(n−1)/2⌋`, so `n = 2t + 1` for odd
 /// `n` (e.g. n=3,5,7,9): there is **zero** RS redundancy at degree `2t` and
 /// tampering one product share is undetectable — pinned by a boundary test. A
-/// true fix at `n = 2t + 1` needs an information-theoretic MAC (the deferred WI-4
-/// seam, bead sq-6d6g), not RS redundancy. Even `n` (n=4,6,8) yields exactly one
+/// fix at `n = 2t + 1` needs an information-theoretic MAC, not RS redundancy;
+/// [`crate::auth_join`] has the checked equality test. Even `n` (n=4,6,8) yields exactly one
 /// redundant share at degree `2t` (`e_max = 0`), so tampering is DETECT-only
 /// there; correction (`e_max ≥ 1`) at degree `2t` needs `n ≥ 2t + 3`.
 pub fn reconstruct_degree(shares: &[Share], degree: usize) -> Result<Fp, MpcError> {

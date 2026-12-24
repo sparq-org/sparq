@@ -76,7 +76,10 @@ use crate::partial::{MpcError, PartialResult};
 use crate::shamir::{MacSession, ShamirBackend};
 use oxrdf::Term;
 
-/// How many recorded multiplication operands may wait for a check before one is run.
+/// How many recorded multiplication operands may wait for a check before one is run. The
+/// joins test this after every multiplication of the output stage and of the zero tests, and
+/// after every secret match bit, so the number waiting exceeds it by at most one match bit's
+/// operands.
 const MAX_PENDING_OPERANDS: usize = 1 << 14;
 
 /// **Tamper-evident equality of two secret values.** Returns whether `a == b` and opens
@@ -167,7 +170,7 @@ fn join_in_session(
     bound: usize,
     match_bits: MatchBits,
 ) -> Result<Vec<OutputSlot>, MpcError> {
-    // Every refusal comes before the first sharing.
+    // Every refusal of the inputs comes before any of them is shared.
     let arity = left
         .payload_vars
         .len()
@@ -307,8 +310,8 @@ fn output_stage(
                     let shifted = auth_add_constant(&x, pad.neg(), &key)?;
                     let selected = session.auth_mul(bit, &shifted)?;
                     slot.push(auth_add_constant(&selected, pad, &key)?);
+                    session.mac_check_when_pending_exceeds(MAX_PENDING_OPERANDS)?;
                 }
-                session.mac_check_when_pending_exceeds(MAX_PENDING_OPERANDS)?;
             }
         }
         slots.push(slot);
@@ -474,7 +477,7 @@ mod tests {
             ),
             input(
                 "b",
-                &[(2, "s"), (2, "t"), (3, "u")],
+                &[(2, "s"), (1, "t"), (3, "u")],
                 keyed(&["g", "g", "i"]),
             ),
         );
@@ -668,6 +671,44 @@ mod tests {
         assert!(checks[..checks.len() - 2].iter().all(|c| *c == (0, 0)));
     }
 
+    /// Every loop that multiplies keeps the number of waiting operands bounded: the zero
+    /// tests, the secret match bits, and the limbs of a single wide slot.
+    #[test]
+    fn the_operands_that_wait_for_a_check_are_bounded() {
+        let backend = backend(3);
+        let one_bit = {
+            let mut dealer = backend.dealer();
+            let mut session = dealer.new_mac_session();
+            let (key, x) = (session.mac_key(), session.authenticated_share(Fp::one()));
+            is_zero_bit(&mut session, &x, &key).unwrap();
+            session.most_pending
+        };
+        let most_pending = |inputs: &(BatchedHiddenInput, BatchedHiddenInput), mode| {
+            let mut dealer = backend.dealer();
+            let mut session = dealer.new_mac_session();
+            let bound = inputs.0.len();
+            join_in_session(&mut session, &backend, &inputs.0, &inputs.1, bound, mode).unwrap();
+            session.most_pending
+        };
+
+        let many: Vec<(u64, &str)> = (0..MAX_PENDING_OPERANDS as u64 / 2 + 100)
+            .map(|i| (i, ""))
+            .collect();
+        let side = |name| input(name, &many, RowBinding::Positional);
+        let opened = most_pending(&(side("a"), side("b")), MatchBits::Opened);
+        assert_eq!(opened, MAX_PENDING_OPERANDS + 2);
+
+        let some: Vec<(u64, &str)> = (0..300).map(|i| (i, "")).collect();
+        let side = |name| input(name, &some, RowBinding::Positional);
+        let secret = most_pending(&(side("a"), side("b")), MatchBits::Secret);
+        assert!(secret > MAX_PENDING_OPERANDS && secret <= MAX_PENDING_OPERANDS + one_bit);
+
+        let wide = "x".repeat(100_000);
+        let side = |name| input(name, &[(1, wide.as_str())], RowBinding::Positional);
+        let limbs = most_pending(&(side("a"), side("b")), MatchBits::Secret);
+        assert_eq!(limbs, MAX_PENDING_OPERANDS + 2);
+    }
+
     /// The check that runs along the way waits for more than `limit` operands, and it is a
     /// full check: a wrong gate before it aborts there.
     #[test]
@@ -690,9 +731,9 @@ mod tests {
         }
     }
 
-    /// A refused join deals nothing.
+    /// A refused join shares none of its inputs.
     #[test]
-    fn refusals_come_before_the_first_sharing() {
+    fn refusals_come_before_the_first_input_is_shared() {
         let (left, right) = one_match_one_miss();
         let mixed = (left.clone(), input("b", &[(7, "u")], keyed(&["g"])));
         for mode in MODES {
@@ -701,6 +742,30 @@ mod tests {
                 assert!(matches!(result, Err(MpcError::Protocol(_))));
                 assert_eq!(shared, 0);
             }
+        }
+    }
+
+    /// The shuffle refuses a row with an inconsistent sharing, and that ends the session. An
+    /// aborted session does not shuffle either.
+    #[test]
+    fn a_refused_shuffle_ends_the_session_and_an_ended_session_does_not_shuffle() {
+        let backend = backend(3);
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        session.fault = Some(Fault::InconsistentShare(1));
+        let rows: Vec<Vec<AuthenticatedShare>> = (0..2)
+            .map(|i| vec![session.authenticated_share(Fp::new(i))])
+            .collect();
+        let intact = vec![rows[0].clone()];
+        assert!(is_abort(&session.shuffle_rows(rows)));
+        for after in [
+            session.shuffle_rows(intact.clone()).map(drop),
+            session.mac_check_and_open(&intact[0]).map(drop),
+        ] {
+            assert!(
+                matches!(&after, Err(MpcError::Protocol(m)) if m.contains("aborted on an earlier")),
+                "{after:?}"
+            );
         }
     }
 

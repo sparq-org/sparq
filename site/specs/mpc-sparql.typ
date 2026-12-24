@@ -680,10 +680,11 @@ For resilience against tampered shares and cheating parties:
 
 #impl-status("partially implemented — default tier is semi-honest")[
   Robust reconstruction, the IT-MAC authenticated-sharing foundation, authenticated
-  comparison, and MAC-checked-before-open disclosure are implemented, and they verify every
+  comparison, MAC-checked-before-open disclosure, and authenticated twins of the hidden-value
+  joins are implemented, and they verify every
   multiplication gate on both operands. They are not claimed to be maliciously secure, because  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not maliciously secure
   a trusted dealer supplies their inputs, MAC key and randomness, and they have not been
-  externally audited (sq-qhy4). The hidden join does not use this tier. The #emph[full]
+  externally audited (sq-qhy4). The default hidden-value joins do not use this tier. The #emph[full]
   honest-majority malicious-with-abort protocol suite is incomplete (open work items in the
   reference estate, sq-km34 series), and the default operating tier of the reference pipeline is
   #strong[semi-honest honest-majority]. Deployments MUST NOT describe the default tier as

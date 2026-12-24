@@ -7,7 +7,7 @@
 // (sq-km34.7) is a SEPARATE bead that has NOT landed.
 //! Authenticated (IT-MAC) secret sharing over the honest-majority Shamir backend
 //! — the carrier that the checked paths ([`crate::auth_compare`],
-//! [`crate::auth_disclose`]) are built on.
+//! [`crate::auth_disclose`], [`crate::auth_join`]) are built on.
 //!
 //! Design (authoritative): `research/mpc-malicious-security-design.md` §2.1–2.2
 //! (the construction) and §2.3 (free linear ops). Skill `mpc-protocols`:

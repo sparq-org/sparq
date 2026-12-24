@@ -121,9 +121,10 @@ entirely on internal single-model (Opus 4.8) self-audits.
   (blocks sq-f7bu); today `reconstruct_public_inputs` and `bind_issuer_attestations` are
   single-prover / single-manifest.
 
-- **Full honest-majority IT-MAC malicious-with-abort** — the equality join and the registry
-  wiring remain (sq-km34.*), and so does the removal of the trusted dealer (sq-yyro). Gate
-  verification, the checked comparison and the checked threshold disclosure are built.
+- **Full honest-majority IT-MAC malicious-with-abort** — the registry wiring remains
+  (sq-km34.*), and so does the removal of the trusted dealer (sq-yyro), which also needs a
+  verified shuffle. Gate verification, the checked comparison, the checked threshold
+  disclosure and the checked hidden joins are built.
   Design `research/mpc-malicious-security-design.md`.
 
 - **ORQ-style O(n log n) oblivious sort-merge / linear circuit-PSI join** to replace the

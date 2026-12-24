@@ -172,9 +172,9 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
     at exactly `t+1` shares (no redundancy) tampering is information-theoretically
     undetectable; and the degree-`2t` equality/mult open has zero redundancy at
     the honest-majority minimum `n = 2t+1` (odd `n`), so a forged product share is
-    undetectable there. A true fix at those no-redundancy points needs an
-    information-theoretic MAC (the deferred SPDZ-style seam below, bead sq-6d6g),
-    not RS redundancy. **Cheater *attribution* in the abort message is best-effort
+    undetectable there. A fix at those no-redundancy points needs an
+    information-theoretic MAC, not RS redundancy: `auth_join.rs` has it for the
+    equality test, and `auth_disclose.rs` for the threshold verdict. **Cheater *attribution* in the abort message is best-effort
     (heuristic) when correction is impossible — detection is sound; sharpening
     blame is bead sq-6u6b.**
   - Robust *with guaranteed output* still assumes an honest majority; a

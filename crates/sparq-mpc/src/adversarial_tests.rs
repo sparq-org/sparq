@@ -254,8 +254,8 @@ mod tamper {
     /// 0 flips the match verdict, with NO inconsistency to detect. WI-2 must NOT
     /// fake a guarantee here — the open must return the (flipped, wrong) value,
     /// never a false-positive [`MpcError::Tampered`]. This mirrors WI-1's exact-
-    /// `t+1` non-detection pin. A true fix at `n = 2t+1` needs a MAC (deferred
-    /// WI-4 / bead sq-6d6g).
+    /// `t+1` non-detection pin. A fix at `n = 2t+1` needs a MAC, which the
+    /// checked twin in `auth_join` has.
     #[test]
     fn tampered_share_in_secure_equality_open_is_undetectable_at_n_eq_2t_plus_1() {
         // n = 5, t = 2 → equality opens at degree 2t = 4 with all n=5 shares:
@@ -289,7 +289,7 @@ mod tamper {
 
         // Tamper ONE product share at n = 2t+1: NO redundancy ⇒ the open must NOT
         // report Tampered (no false positive) and the verdict silently flips. This
-        // is the honest boundary — RS cannot help; a MAC is required (WI-4).
+        // is the honest boundary — RS cannot help; a MAC is required (`auth_join`).
         let mut tampered = m_shares.clone();
         tampered[0].y = tampered[0].y.add(fp(1));
         match reconstruct_degree(&tampered, 2 * t) {
@@ -302,7 +302,7 @@ mod tamper {
             Err(MpcError::Tampered { .. }) => panic!(
                 "sq-7q9i boundary FALSE POSITIVE: degree-2t open at n = 2t+1 has no RS \
                  redundancy, so tampering is undetectable and must NOT report Tampered \
-                 (a MAC is the deferred WI-4 fix, not RS)"
+                 (the MACs of `auth_join` are the fix, not RS)"
             ),
             Err(other) => panic!("unexpected error at the n=2t+1 boundary: {other:?}"),
         }
@@ -774,7 +774,7 @@ mod robust_props {
     /// false positive) and simply interpolates to a different (wrong) value. This
     /// is the degree-`2t` analogue of `exact_threshold_set_never_reports_tampered`
     /// and pins the honest WI-2 boundary across the honest-majority odd-`n` counts
-    /// (where `2t+1 = n`). A MAC is the deferred WI-4 fix here, not RS.
+    /// (where `2t+1 = n`). The MACs of `auth_join` are the fix here, not RS.
     #[test]
     fn degree_2t_open_never_reports_tampered_at_n_eq_2t_plus_1() {
         let mut rng = Lcg(0x2717_B0DE);
@@ -850,7 +850,7 @@ mod robust_props {
                 assert_eq!(
                     redundancy, 0,
                     "odd honest-majority n={n}: n = 2t+1, zero redundancy at degree 2t \
-                     (tampering undetectable — MAC is the deferred WI-4 fix, sq-6d6g)"
+                     (tampering undetectable; the MACs of `auth_join` are the fix)"
                 );
             } else {
                 assert_eq!(
