@@ -92,9 +92,9 @@ ephemeral bytes.
 
 By default SIGTERM or Ctrl-C stops accepting and gives open requests ten seconds to finish. A
 connection still busy then, such as a client that has stopped reading its response, is
-abandoned so that it cannot hold up the steps below. Allow more than that, plus time for
-compaction, in an orchestrator's stop timeout. The periodic reconciler is
-stopped and awaited before `EmbeddedSparqClient::compact()` runs on the embedded
+abandoned so that it cannot hold up the steps below. The [time limits](#time-limits) also bound
+writes in progress. Allow for them, plus time for compaction, in an orchestrator's stop
+timeout. The periodic reconciler is stopped and awaited before `EmbeddedSparqClient::compact()` runs on the embedded
 actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
@@ -121,18 +121,38 @@ mutations before dispatch with `503`, `Content-Type: application/problem+json`,
 the enabled query-only SPARQL POST continue through normal authorization.
 New WebSocket upgrades get the same 503 as writes. Active collaboration
 sockets finish the current frame and disconnect. Edits the relay accepted are
-stored before the checkpoint; a store that keeps failing for 30 seconds ends
-that wait. Keep unacknowledged edits locally for
+stored before the checkpoint, within the limits below. Keep unacknowledged edits locally for
 [resynchronization](collaboration.md) after reconnecting. History sweeps and
 LWS subscription expiry stop at drain start; a notification stream that ends
-during the drain keeps its stored subscription until it expires or the next
-process removes it.
+during the drain keeps its stored subscription until it expires, and a webhook
+that fails then keeps its own. A snapshot in progress completes before the
+checkpoint, and `POST /admin/snapshot` gets the same 503 as other mutations.
 Once admitted requests and their held work finish, collaboration rooms have
 stored their accepted edits and GC has joined, the actor compacts and syncs the
 durable index. Ordinary graceful shutdown waits for the same work after the
 listeners stop. The listeners then shut down
 gracefully. Event streams end so clients can reconnect. The graph keeps its
 locks until the last handle drops. Compaction errors propagate to process exit.
+
+### Time limits
+
+No client can hold the index lock indefinitely. In a drain and in an ordinary
+shutdown, these limits apply in order:
+
+1. Admitted requests get ten seconds. A request whose body is still arriving
+   then is refused with the drain's 503 and writes nothing.
+2. Work that no longer needs a client, such as a write waiting for the blob
+   store, gets ten more seconds. Then the checkpoint goes ahead of it.
+3. Collaboration rooms get 30 seconds to store accepted edits, which matters only
+   when the store keeps failing. A room whose log has no space for its edits
+   does not wait. The server logs each room that still had unstored edits.
+4. Listeners get ten seconds to close their connections: after the checkpoint
+   in a drain, and from the start in an ordinary shutdown.
+
+If admitted work is still running at the end, the process exits at once and logs
+it. It keeps the index locked until it is gone, so that work cannot write after a
+replacement takes over. An index update that reached the journal is recovered by
+the next start. One that did not is lost, as in a crash, and was not acknowledged.
 
 A replacement validates the marker before it waits and again after it acquires
 the lock. It starts the optional reconciler at listener readiness after opening
@@ -148,7 +168,8 @@ Pass the exact read-only SPARQL POST path, including any mount prefix, or
 listener stop and await `drain.run(serving, signal, compact)`. The signal
 future yields `true` for handover and `false` for ordinary shutdown. The serving
 and checkpoint futures return the same result type. A host may also call
-`begin(true)` directly. Drop all router and client clones at shutdown so the
+`begin(true)` directly. If `unfinished()` is true after `run` returns, end the
+process while still holding a client clone. Otherwise drop all router and client clones at shutdown so the
 next owner can take the lock.
 
 ## Online snapshots

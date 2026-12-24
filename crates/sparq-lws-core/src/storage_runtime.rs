@@ -733,7 +733,7 @@ fn validate_format(bytes: &[u8], encrypted: bool, blob_url: Option<&str>) -> io:
 }
 
 /// Own the final embedded handle across listener drain, background-task stop and compaction.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct StorageShutdown {
     #[cfg(feature = "embedded-sparq")]
     client: Option<sparq_lws_core::store::EmbeddedSparqClient>,

@@ -225,6 +225,7 @@ struct Room {
     peers: HashMap<u64, Peer>,
     pending: HashMap<Agent, Pending>,
     flushing: Option<(Agent, u64, usize)>,
+    compacting: bool,
     files: HashMap<String, Retained>,
     retained_bytes: usize,
     cutoff: Option<(u64, u32)>,
@@ -242,6 +243,30 @@ struct Room {
 }
 
 impl Room {
+    // No room left in the log for this update.
+    fn blocked(&self, limits: &Limits, update: &[u8]) -> bool {
+        self.files.len() >= limits.max_log_files
+            || self
+                .retained_bytes
+                .saturating_add(update.len().saturating_add(16))
+                > limits.replay_limit(true)
+    }
+
+    // Waiting cannot store any more of this room's updates. Each one left has never been sent and
+    // has no room in the log, and there are no folded files left to delete.
+    fn settled(&self, limits: &Limits) -> bool {
+        if self.flushing.is_some() || self.compacting {
+            return false;
+        }
+        self.pending.is_empty()
+            || !self.needs_reload
+                && self.cleanup.is_none()
+                && self
+                    .pending
+                    .values()
+                    .all(|batch| batch.attempts.is_none() && self.blocked(limits, &batch.update))
+    }
+
     // Storage reserved in addition to the retained log and the incoming revision.
     fn write_reservations(&self, editing: &Agent) -> (usize, usize) {
         let mut files = 0usize;
@@ -501,6 +526,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             peers: HashMap::new(),
             pending: HashMap::new(),
             flushing: None,
+            compacting: false,
             files: loaded.files,
             retained_bytes: loaded.bytes,
             cutoff: loaded.cutoff,
@@ -747,34 +773,46 @@ impl<B: RoomStore + Authorizer> Relay<B> {
         }
     }
 
-    /// Wait until every loaded room has stored the updates it accepted, and stop compaction.
-    /// Call once no session can submit updates, before a final checkpoint of the store.
-    /// Queued updates are retried at once; later failures keep their usual backoff, so bound
-    /// the wait when the store may keep failing.
-    pub async fn settle(&self) {
+    /// Stop compaction, then wait until every loaded room has stored the updates it accepted and
+    /// writes nothing more. Call once no session can submit updates, before a final checkpoint
+    /// of the store. Queued updates are retried at once; later failures keep their usual
+    /// backoff. Returns the URLs of rooms that still hold unstored updates: after `limit`, or
+    /// sooner when a room's log has no space for them.
+    pub async fn settle(&self, limit: Duration) -> Vec<String> {
         self.0.settling.store(true, Ordering::SeqCst);
-        let rooms: Vec<_> = self.0.rooms.lock().await.values().cloned().collect();
-        let rooms: Vec<_> = rooms
-            .into_iter()
-            .filter_map(|ready| ready.borrow().clone()?.ok())
-            .collect();
-        let now = Instant::now();
-        for room in &rooms {
-            for batch in room.lock().await.pending.values_mut() {
+        let deadline = Instant::now() + limit;
+        let rooms: Vec<_> = {
+            let rooms = self.0.rooms.lock().await;
+            rooms
+                .iter()
+                .filter_map(|(name, ready)| Some((name.clone(), ready.borrow().clone()?.ok()?)))
+                .collect()
+        };
+        for (_, room) in &rooms {
+            let mut room = room.lock().await;
+            let now = Instant::now();
+            room.compact_retry = room.compact_retry.min(now);
+            for batch in room.pending.values_mut() {
                 batch.retry = batch.retry.min(now);
             }
         }
-        for room in rooms {
+        let mut unstored = Vec::new();
+        for (name, room) in rooms {
             loop {
                 {
-                    let guard = room.lock().await;
-                    if guard.pending.is_empty() && guard.flushing.is_none() {
+                    let room = room.lock().await;
+                    if room.settled(&self.0.limits) || Instant::now() >= deadline {
+                        if !room.pending.is_empty() {
+                            unstored.push(name);
+                        }
                         break;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+        unstored.sort();
+        unstored
     }
 
     fn spawn(
@@ -847,20 +885,29 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                     }
                 }
                 let compact = {
-                    let guard = room.lock().await;
-                    !guard.needs_reload
-                        && !relay.0.settling.load(Ordering::SeqCst)
-                        && Instant::now() >= guard.compact_retry
+                    let mut guard = room.lock().await;
+                    let limits = &relay.0.limits;
+                    let due = !relay.0.settling.load(Ordering::SeqCst)
                         && guard.pending.is_empty()
-                        && (guard.update_files >= relay.0.limits.compact_after
-                            || guard.retained_bytes
-                                >= relay.0.limits.document_bytes.saturating_mul(2))
-                        && guard.update_files > 0
+                        && (guard.update_files >= limits.compact_after
+                            || guard.retained_bytes >= limits.document_bytes.saturating_mul(2))
+                        && guard.update_files > 0;
+                    // An interrupted cleanup can hold the space that a queued update needs.
+                    let relieve = guard.cleanup.is_some()
+                        && guard
+                            .pending
+                            .values()
+                            .any(|batch| guard.blocked(limits, &batch.update));
+                    guard.compacting = !guard.needs_reload
+                        && Instant::now() >= guard.compact_retry
+                        && (due || relieve);
+                    guard.compacting
                 };
                 if compact {
                     let revision = room.lock().await.writers_revision;
                     let progressed = relay.compact(&name, &room).await.unwrap_or(false);
                     let mut guard = room.lock().await;
+                    guard.compacting = false;
                     // A newly remembered writer may now be eligible; preserve its reset.
                     if guard.writers_revision == revision {
                         if progressed {
@@ -932,7 +979,10 @@ impl<B: RoomStore + Authorizer> Relay<B> {
         }
         let (snapshot, folded) = {
             let guard = room.lock().await;
-            if !guard.pending.is_empty() || guard.needs_reload {
+            if !guard.pending.is_empty()
+                || guard.needs_reload
+                || self.0.settling.load(Ordering::SeqCst)
+            {
                 return Ok(false);
             }
             if let Some((name, state)) = lone_snapshot {
@@ -1033,7 +1083,15 @@ impl<B: RoomStore + Authorizer> Relay<B> {
         // Delete folded snapshots first so a failure there preserves all folded updates.
         for kind in [LogKind::Snapshot, LogKind::Update] {
             for (file, _) in folded.iter().filter(|(_, k)| *k == kind) {
-                if room.lock().await.files.contains_key(file) {
+                let held = {
+                    let guard = room.lock().await;
+                    if self.0.settling.load(Ordering::SeqCst) && guard.pending.is_empty() {
+                        // Replay tolerates the rest, and a later start folds them again.
+                        return Ok(());
+                    }
+                    guard.files.contains_key(file)
+                };
+                if held {
                     match self.0.backend.delete(name, agent, file).await {
                         Ok(()) | Err(Fault::NotFound) => {}
                         Err(error) => return Err(error),
@@ -1089,6 +1147,10 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             }
             let (file, revision, status) = {
                 let guard = &mut *room.lock().await;
+                let blocked = guard
+                    .pending
+                    .get(&agent)
+                    .is_some_and(|batch| guard.blocked(&self.0.limits, &batch.update));
                 let Some(batch) = guard.pending.get_mut(&agent) else {
                     continue;
                 };
@@ -1103,9 +1165,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                     AttemptStatus::default()
                 };
                 let bytes = batch.update.len().saturating_add(16);
-                if guard.files.len() >= self.0.limits.max_log_files
-                    || guard.retained_bytes.saturating_add(bytes) > self.0.limits.replay_limit(true)
-                {
+                if blocked {
                     // A listing may lag the create. Keep its keys until we can retry.
                     if reconcile {
                         batch.back_off();

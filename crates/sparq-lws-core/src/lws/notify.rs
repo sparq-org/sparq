@@ -2185,6 +2185,11 @@ impl Notifier {
                 return;
             }
             if status == Some(StatusCode::GONE) || failures >= MAX_DELIVERY_FAILURES {
+                // The drain waits for a removal begun before it, and none begins after it: the
+                // stored subscription then stays until it expires or a later delivery fails.
+                let Some(_hold) = crate::drain::background(state.cfg.drain.as_ref()) else {
+                    return;
+                };
                 // A store failure keeps the subscription (and its failure count), so the next
                 // failed delivery tries to deactivate it again.
                 let by = super::records::Remover::Request(principal);

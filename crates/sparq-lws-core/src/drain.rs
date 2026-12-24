@@ -1,21 +1,31 @@
 //! Native single-writer handover. One lifecycle is shared by all listeners of a process.
 
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use futures_util::future::BoxFuture;
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::app::READYZ_PATH;
 use crate::ldp::cors::CorsPolicy;
+use crate::operator::OperatorToken;
+
+/// How long clients may take to finish once a drain or shutdown begins, on every listener. Long
+/// enough for a normal request, and short enough to leave time for the checkpoint inside a usual
+/// orchestrator grace period. Without a limit, one client that stops sending its request or
+/// reading its response would keep the process and its index lock forever.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The shortest operator token accepted.
 const MIN_TOKEN: usize = 32;
@@ -44,8 +54,10 @@ pub(crate) struct InFlight {
 pub struct Drain {
     state: watch::Sender<Lifecycle>,
     requests: watch::Sender<()>,
+    /// True once request bodies still arriving are cut off.
+    cut: watch::Sender<bool>,
     settles: Arc<std::sync::Mutex<Vec<BoxFuture<'static, ()>>>>,
-    token_hash: Option<[u8; 32]>,
+    token: Option<OperatorToken>,
 }
 
 impl std::fmt::Debug for Drain {
@@ -71,8 +83,9 @@ impl Drain {
             })
             .0,
             requests: watch::channel(()).0,
+            cut: watch::channel(false).0,
             settles: Default::default(),
-            token_hash: token.map(|s| Sha256::digest(s.as_bytes()).into()),
+            token: token.map(OperatorToken::new),
         })
     }
 
@@ -154,8 +167,10 @@ impl Drain {
 
     /// Drive the listeners while draining. An ordinary shutdown stops accepting immediately
     /// and compacts after graceful listener shutdown. Handover keeps serving reads during the
-    /// barrier and compaction. Either path joins GC, waits for admitted and detached work,
-    /// settles buffered state, and runs the checkpoint exactly once.
+    /// barrier and compaction. Either path joins GC, waits for admitted and detached work within
+    /// a limit, settles buffered state, and runs the checkpoint exactly once.
+    ///
+    /// Check [`Drain::unfinished`] afterwards.
     pub async fn run<E>(
         &self,
         serving: impl Future<Output = Result<(), E>>,
@@ -180,8 +195,12 @@ impl Drain {
             if let Some(task) = task {
                 let _ = task.await;
             }
+            self.barrier().await;
+            let settles =
+                std::mem::take(&mut *self.settles.lock().unwrap_or_else(|e| e.into_inner()));
+            futures_util::future::join_all(settles).await;
             if self.state.borrow().phase == Phase::Draining {
-                let result = self.checkpoint(compact.as_mut()).await;
+                let result = compact.as_mut().await;
                 self.state.send_modify(|s| s.phase = Phase::Stopping);
                 Some(result)
             } else {
@@ -191,38 +210,47 @@ impl Drain {
         let (served, checkpoint) = tokio::join!(server, shutdown);
         match checkpoint {
             Some(result) => result?,
-            None => self.checkpoint(compact).await?,
+            None => compact.await?,
         }
         served
     }
 
-    async fn checkpoint<T>(&self, compact: impl Future<Output = T>) -> T {
-        self.requests.closed().await;
-        let settles = std::mem::take(&mut *self.settles.lock().unwrap_or_else(|e| e.into_inner()));
-        futures_util::future::join_all(settles).await;
-        compact.await
+    /// Wait for admitted and detached work, but never on a client for longer than
+    /// [`DRAIN_TIMEOUT`]. Request bodies still arriving then are cut off, so those requests are
+    /// refused before they write. What remains needs no client and gets the same time again.
+    async fn barrier(&self) {
+        let finished = self.requests.closed();
+        tokio::pin!(finished);
+        if tokio::time::timeout(DRAIN_TIMEOUT, &mut finished)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        eprintln!(
+            "  DRAIN: requests still open after {}s; refusing those still sending a body.",
+            DRAIN_TIMEOUT.as_secs()
+        );
+        self.cut.send_replace(true);
+        if tokio::time::timeout(DRAIN_TIMEOUT, finished).await.is_err() {
+            eprintln!("  DRAIN: admitted work is still running; the checkpoint goes ahead of it.");
+        }
+    }
+
+    /// Whether admitted work is still running once [`Drain::run`] has returned. The host must
+    /// then end the process while it holds a store handle of its own. The handle keeps the index
+    /// locked, and the operating system releases the lock only after every thread has stopped,
+    /// so that work cannot write once another process may take over.
+    pub fn unfinished(&self) -> bool {
+        self.requests.receiver_count() > 0
     }
 
     fn authorize(&self, headers: &HeaderMap) -> Response {
-        let Some(expected) = &self.token_hash else {
+        let Some(token) = &self.token else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let mut auth = headers.get_all(header::AUTHORIZATION).iter();
-        let bearer = auth
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"));
-        if auth.next().is_some()
-            || !bearer.is_some_and(|(_, value)| {
-                bool::from(expected.ct_eq(&Sha256::digest(value.as_bytes())))
-            })
-        {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Bearer")],
-            )
-                .into_response();
+        if let Err(refused) = token.authorize(headers) {
+            return refused;
         }
         self.begin(true);
         StatusCode::ACCEPTED.into_response()
@@ -246,6 +274,40 @@ pub(crate) fn background(drain: Option<&Drain>) -> Option<Option<InFlight>> {
     }
 }
 
+/// An admitted request's body, which fails once the drain cuts off clients that are still sending.
+/// The handler sees the same error as for a lost connection and stops before it writes.
+struct CutBody {
+    inner: Body,
+    cut: BoxFuture<'static, ()>,
+    hit: Arc<AtomicBool>,
+}
+
+impl HttpBody for CutBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        // Checked first, so a client that keeps sending slowly or without end is cut off too.
+        // A cut body never reports a clean end.
+        if self.hit.load(Ordering::Relaxed) || self.cut.as_mut().poll(cx).is_ready() {
+            self.hit.store(true, Ordering::Relaxed);
+            return Poll::Ready(Some(Err(axum::Error::new("server is draining"))));
+        }
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// Resolve once a drain or shutdown has begun; never without a lifecycle.
 pub(crate) async fn begun(drain: Option<Drain>) {
     match drain {
@@ -265,8 +327,25 @@ async fn gate(
     }
 
     let hold = drain.admit();
+    let mut body_cut = None;
     if let Some(guard) = &hold {
         req.extensions_mut().insert(guard.clone());
+        if !req.body().is_end_stream() {
+            let hit = Arc::new(AtomicBool::new(false));
+            let mut cut = drain.cut.subscribe();
+            body_cut = Some((hit.clone(), req.headers().get(header::ORIGIN).cloned()));
+            req = req.map(|inner| {
+                Body::new(CutBody {
+                    inner,
+                    cut: Box::pin(async move {
+                        if cut.wait_for(|cut| *cut).await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }),
+                    hit,
+                })
+            });
+        }
     } else {
         if path == READYZ_PATH && matches!(*req.method(), Method::GET | Method::HEAD) {
             return (StatusCode::SERVICE_UNAVAILABLE, "not ready\n").into_response();
@@ -278,16 +357,22 @@ async fn gate(
             .get(header::UPGRADE)
             .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
         if !read || websocket {
-            return retry(req.headers(), &cors);
+            return retry(req.headers().get(header::ORIGIN), &cors);
         }
     }
     if matches!(*req.method(), Method::GET | Method::CONNECT) {
         req.extensions_mut().insert(drain);
     }
-    next.run(req).await
+    let response = next.run(req).await;
+    match body_cut {
+        Some((hit, origin)) if hit.load(Ordering::Relaxed) && !response.status().is_success() => {
+            retry(origin.as_ref(), &cors)
+        }
+        _ => response,
+    }
 }
 
-fn retry(headers: &HeaderMap, cors: &CorsPolicy) -> Response {
+fn retry(origin: Option<&HeaderValue>, cors: &CorsPolicy) -> Response {
     let mut response = (
         StatusCode::SERVICE_UNAVAILABLE,
         [
@@ -297,7 +382,7 @@ fn retry(headers: &HeaderMap, cors: &CorsPolicy) -> Response {
         ],
         r#"{"type":"about:blank","title":"Service Unavailable","status":503,"detail":"Server is draining. Retry the request."}"#,
     ).into_response();
-    crate::ldp::cors::decorate_common(response.headers_mut(), headers.get(header::ORIGIN), cors);
+    crate::ldp::cors::decorate_common(response.headers_mut(), origin, cors);
     response
 }
 

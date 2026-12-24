@@ -490,3 +490,75 @@ async fn snapshot_only_base_allows_orphan_append_cleanup_after_restart() {
     drop((index, blobs));
     cfg.restore_snapshot(&id).await.unwrap();
 }
+
+/// A snapshot already started completes before the checkpoint. One requested during the drain is
+/// refused as any other mutation, ahead of its credential check.
+#[tokio::test]
+async fn drain_waits_for_a_snapshot_in_progress_and_refuses_later_ones() {
+    let dir = Directory::new();
+    let cfg = config(&[
+        (ENV_DATA_DIR, dir.0.to_str().unwrap()),
+        (ENV_SNAPSHOT_TOKEN, TOKEN),
+    ])
+    .unwrap();
+    let (index, _blobs) = cfg.open_embedded().await.unwrap();
+    let mut shutdown = StorageShutdown::default();
+    shutdown.retain(&cfg, &index);
+    let drain = sparq_lws_core::drain::Drain::new(None).unwrap();
+    let app = drain.wrap(
+        cfg.with_snapshot_route(Router::new(), index),
+        Default::default(),
+        None,
+    );
+    drain.ready(|| None);
+
+    let progress = take(app.clone());
+    tokio::pin!(progress);
+    // The first poll queues the job on the index actor.
+    assert!(futures_util::poll!(&mut progress).is_pending());
+    let snapshots = dir.0.join("snapshots");
+    let checkpoint = async {
+        let published = fs::read_dir(&snapshots)?.all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')
+        });
+        assert!(published, "the checkpoint must follow the snapshot");
+        shutdown.compact().await
+    };
+    let serving = async {
+        while app
+            .clone()
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+            != StatusCode::SERVICE_UNAVAILABLE
+        {
+            tokio::task::yield_now().await;
+        }
+        for auth in [None, Some("Bearer snapshot-test")] {
+            let refused = app.clone().oneshot(request(auth)).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(refused.headers()[header::RETRY_AFTER], "2");
+            assert_eq!(
+                refused.headers()[header::CONTENT_TYPE],
+                "application/problem+json"
+            );
+        }
+        drain.clone().stopped().await;
+        Ok(())
+    };
+    let (run, id) = tokio::join!(
+        drain.run(serving, async { true }, checkpoint),
+        &mut progress
+    );
+    run.unwrap();
+    let names: Vec<_> = fs::read_dir(&snapshots)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, [id]);
+}

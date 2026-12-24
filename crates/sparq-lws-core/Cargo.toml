@@ -281,6 +281,7 @@ sparq-zk = { path = "../sparq-zk", version = "0.1.9", optional = true }
 pin-project-lite = "0.2"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio", "server-auto", "server-graceful"] }
+http-body = "1"
 http-body-util = "0.1"
 sha2 = "0.10"
 base64 = "0.22"

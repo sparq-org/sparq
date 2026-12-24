@@ -244,7 +244,8 @@ to the old instance or use opt-in SIGTERM. A 202 means accepted. Readiness
 becomes 503, reconciliation stops and new mutations receive
 `503 application/problem+json` with `Retry-After: 2`. Retry on the new ready
 instance. See the [Kubernetes and ECS recipes](../../deploy/lws-handover.md)
-and the native storage guide for the Rust `drain::Drain` API.
+and the native storage guide for the Rust `drain::Drain` API. Clients that never
+finish a request cannot hold the lock beyond the [time limits](references/native-storage.md#time-limits).
 
 ### How to run the P0-9 measurement
 

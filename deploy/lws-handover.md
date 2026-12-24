@@ -39,6 +39,7 @@ does not change this rule.
    blue through the scheduler. Prevent it from relaunching the old writer.
 4. Blue stops periodic blob reconciliation immediately and fails readiness.
    It still serves reads while admitted requests finish and the actor compacts.
+   A client that never finishes its request is cut off after ten seconds.
    New mutations receive `503 application/problem+json` with `Retry-After: 2`.
    Honor the delay and retry on green with the original preconditions and fresh
    request proofs. Never blindly replay a write with an unknown outcome.
@@ -59,7 +60,11 @@ semantics. Keep one replica per Deployment. The [Helm chart](helm/README.md)
 uses `Recreate` with persistence. It stops blue before launching green, so test
 compatibility on a restored copy beforehand and allow for volume attach time.
 Set the startup probe budget to cover lock wait and recovery and
-`terminationGracePeriodSeconds` to cover preStop and shutdown together.
+`terminationGracePeriodSeconds` to cover preStop and shutdown together. Add
+the [drain time limits](../skills/solid-lws-server/references/native-storage.md#time-limits)
+to the time compaction takes. With collaboration enabled this needs more than
+the default grace period, because storing accepted edits alone can take 30
+seconds when the store keeps failing.
 
 The following **pod spec fragment** is an overlay for a rendered LWS Deployment.
 Merge the environment entries with the existing configuration. For an explicit
@@ -116,8 +121,9 @@ reattaching it and starting green.
 
 Use separate task revisions and target groups, an HTTPS listener and private
 targets with health checks on `/readyz` matching 200. Use Secrets Manager for
-the optional drain token, and send it only over TLS or loopback. Set the task stop timeout to allow compaction and the
-health check grace period to cover the wait. Associate both target groups with
+the optional drain token, and send it only over TLS or loopback. Set the task stop
+timeout to allow the same drain time limits plus compaction, and the health check
+grace period to cover the wait. Associate both target groups with
 the listener, giving green zero weight while it waits. Confirm lock contention
 on green. Deregister blue with a delay covering
 in-flight responses, then scale its service to zero with SIGTERM drain enabled
