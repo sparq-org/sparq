@@ -7,7 +7,7 @@ use crate::store::{
 const PARENT: &str = "https://pod.example/c/";
 const CHILD: &str = "https://pod.example/c/item";
 
-fn meta(key: &str) -> ResourceMeta {
+pub(super) fn meta(key: &str) -> ResourceMeta {
     ResourceMeta {
         content_type: "text/plain".into(),
         blob_key: key.into(),
@@ -17,14 +17,14 @@ fn meta(key: &str) -> ResourceMeta {
     }
 }
 
-struct Directory(std::path::PathBuf);
+pub(super) struct Directory(pub(super) std::path::PathBuf);
 
 impl Directory {
     fn empty() -> Self {
         Self::saved(&Graph::load_str("", "ntriples").unwrap())
     }
 
-    fn saved(graph: &Graph) -> Self {
+    pub(super) fn saved(graph: &Graph) -> Self {
         let dir = Self(std::env::temp_dir().join(format!(
             "lws-journal-{}-{}",
             std::process::id(),
@@ -34,7 +34,7 @@ impl Directory {
         dir
     }
 
-    fn open(&self) -> EmbeddedSparqClient {
+    pub(super) fn open(&self) -> EmbeddedSparqClient {
         EmbeddedSparqClient::open(&self.0)
             .unwrap_or_else(|error| panic!("graph reopen({}) failed: {error}", self.0.display()))
     }
@@ -245,9 +245,8 @@ fn every_embedded_update_uses_the_commit_helper() {
         .lines()
         .filter(|line| line.contains("sparq_engine::update_in_place"))
         .collect();
-    assert_eq!(calls.len(), 2, "only the commit helper may execute updates");
-    assert!(calls[0].contains("sparq_engine::update_in_place_atomic("));
-    assert!(calls[1].contains("sparq_engine::update_in_place_algebra_capturing("));
+    assert_eq!(calls.len(), 1, "only the commit helper may execute updates");
+    assert!(calls[0].contains("sparq_engine::update_in_place_algebra_capturing("));
     let helper = source
         .split("fn commit(")
         .nth(1)
@@ -2429,7 +2428,7 @@ async fn subtree_parent_date_survives_reopen_at_full_quota() {
 }
 
 /// A saved store with `count` unrelated resource graphs, each naming its own bytes.
-fn with_unrelated_graphs(count: usize) -> Directory {
+pub(super) fn with_unrelated_graphs(count: usize) -> Directory {
     let mut data = String::new();
     for i in 0..count {
         data.push_str(&format!(

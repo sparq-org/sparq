@@ -69,10 +69,11 @@
 //! Constructed over a FRESH in-memory graph ([`EmbeddedSparqClient::in_memory`]), or over a
 //! directory-backed graph loaded with [`Graph::open`] ([`EmbeddedSparqClient::open`]); the optional
 //! on-disk snapshot is taken with [`EmbeddedSparqClient::save`] — itself an actor job, so a snapshot
-//! is consistent by construction (it cannot interleave with a write). Directory-backed writes
-//! capture effects on a disposable fork and commit them to the authoritative graph through one
-//! journal group. Already-queued jobs share one sync; their replies, including reads,
-//! are withheld until it succeeds. Save and compaction jobs form queue barriers.
+//! is consistent by construction (it cannot interleave with a write). Writes capture their effects
+//! on a disposable fork of the graphs they name and apply them to the authoritative graph, through
+//! one journal group when it is directory-backed. Already-queued jobs share one sync; their
+//! replies, including reads, are withheld until it succeeds. Save and compaction jobs form queue
+//! barriers.
 //! An indeterminate commit stops the actor;
 //! callers must restart to recover before serving any further operations.
 
@@ -89,6 +90,7 @@ use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqErro
 use super::sparql;
 use super::timestamp;
 
+mod references;
 mod snapshot;
 pub(super) use snapshot::Snapshots;
 
@@ -181,6 +183,7 @@ struct ActorGraph {
     graph: Graph,
     // Only names are indexed. Read the metadata from the authoritative graphs.
     version_members: std::collections::BTreeSet<String>,
+    blob_references: references::BlobReferences,
     stopped: bool,
     stop_reason: Option<String>,
     #[cfg(test)]
@@ -190,6 +193,14 @@ struct ActorGraph {
 }
 
 impl ActorGraph {
+    /// Whether a record in any named graph names `key` as its bytes.
+    fn blob_referenced(&mut self, key: &str) -> bool {
+        self.blob_references
+            .graphs(&self.graph, key)
+            .next()
+            .is_some()
+    }
+
     // A saved dataset can have several slots for one name. A drop removes only
     // the first, so derive membership from the committed graph after each change.
     fn refresh_version_member(&mut self, member: &str) {
@@ -366,6 +377,7 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
             })
             .collect(),
         graph,
+        blob_references: Default::default(),
         stopped: false,
         stop_reason: None,
         #[cfg(test)]
@@ -645,15 +657,14 @@ fn graph_blob_keys(graph: &Graph) -> Result<std::collections::HashSet<String>, S
 /// hold on them: a snapshot between that job and the holder's own check then never names bytes
 /// already reclaimed. `dir` selects the hold directory, whose etag is the held resource. That
 /// resource answers in one lookup, and only once it moved on are all records asked.
-fn hold_names_live_bytes(graph: &Graph, dir: &str, key: &str) -> Result<bool, SparqError> {
+fn hold_names_live_bytes(graph: &mut ActorGraph, dir: &str, key: &str) -> Result<bool, SparqError> {
     let held = graph_meta(graph, dir)?.etag;
     match graph_meta(graph, &sparql::select_meta(&held)?) {
         Ok(now) if now.blob_key == key => return Ok(true),
         Ok(_) | Err(SparqError::NotFound) => {}
         Err(e) => return Err(e),
     }
-    sparq_engine::ask(graph, &sparql::ask_blob_referenced(key))
-        .map_err(|e| engine_err("create_child/held", e))
+    Ok(graph.blob_referenced(key))
 }
 
 /// Every key whose bytes are being reclaimed.
@@ -724,8 +735,9 @@ thread_local! {
     static NAMED_GRAPH_FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Preserve atomic in-memory updates; journal captured effects for directory-backed graphs.
-/// Never publish a durable graph's fork: it carries neither WAL nor transaction journal.
+/// Evaluate a whole request on a fork of the graphs it names, then apply its captured effects
+/// to the graph itself (through the journal when directory-backed), so a failed request changes
+/// nothing. Never publish the fork: it carries neither WAL nor transaction journal.
 fn commit(graph: &mut ActorGraph, sparql: &str, op: &str) -> Result<(), SparqError> {
     commit_in(graph, sparql, op, None)
 }
@@ -740,10 +752,6 @@ fn commit_in(
 ) -> Result<(), SparqError> {
     if graph.stopped {
         return Err(SparqError::Backend(ACTOR_STOPPED.into()));
-    }
-    if !graph.is_directory_backed() {
-        return sparq_engine::update_in_place_atomic(&mut graph.graph, sparql)
-            .map_err(|e| engine_err(op, e));
     }
     let budget = sparq_engine::QueryBudget::unlimited();
     let update = sparq_engine::parse_update_rec2013(sparql).map_err(|e| engine_err(op, e))?;
@@ -762,6 +770,7 @@ fn commit_in(
                 .map_err(|e| engine_err(op, e))?
         }
     };
+    let changed = graph.blob_references.before(&graph.graph, &effects);
     #[cfg(test)]
     let result = match graph.apply_failure.take() {
         Some(error) => Err(error),
@@ -769,6 +778,9 @@ fn commit_in(
     };
     #[cfg(not(test))]
     let result = sparq_engine::apply_effects_checked(&mut graph.graph, &effects);
+    graph
+        .blob_references
+        .after(&graph.graph, changed.filter(|_| result.is_ok()));
     result.map_err(|error| {
         if error.applied {
             graph.stopped = true;
@@ -1147,7 +1159,8 @@ impl SparqClient for EmbeddedSparqClient {
     async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
         super::limits::refuse_marker_operands(&[Some(iri)])?;
         let q = sparql::select_meta(iri)?;
-        let directory_q = sparql::select_meta(&super::append_dir(key))?;
+        let dir = super::append_dir(key);
+        let directory_q = sparql::select_meta(&dir)?;
         let iri = iri.to_string();
         let key = key.to_string();
         let blob_key = blob_key.to_string();
@@ -1172,9 +1185,14 @@ impl SparqClient for EmbeddedSparqClient {
                 .and_then(timestamp::to_xsd_datetime)
                 .ok_or_else(|| SparqError::Backend("invalid append timestamp".into()))?;
             let u = sparql::update_publish_append(&iri, &key, &blob_key, &nonce, &modified, None)?;
-            let cleanup =
-                sparql::update_delete_resource(&format!("urn:x-sparq-lws:append-results/{nonce}"))?;
-            commit(graph, &format!("{u}; {cleanup}"), "publish_append")
+            let receipt = format!("urn:x-sparq-lws:append-results/{nonce}");
+            let cleanup = sparql::update_delete_resource(&receipt)?;
+            // The insert's own graph is the one it names by variable, and it only adds to that.
+            let scope = [&iri, &dir, &receipt]
+                .map(|name| oxrdf::NamedNode::new_unchecked(name).into())
+                .into();
+            let update = format!("{u}; {cleanup}");
+            commit_in(graph, &update, "publish_append", Some(scope))
         })
         .await
     }
@@ -1218,14 +1236,12 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
-        let referenced = sparql::ask_blob_referenced(blob_key);
-        // The ask just found no reference, and nothing commits in between.
+        let key = blob_key.to_owned();
+        // The job has just found no reference, and nothing commits in between.
         let update = sparql::update_mark_reclaiming(blob_key);
         let appends = sparql::ask_exists(&super::append_dir(blob_key))?;
         self.dispatch(move |graph| {
-            if sparq_engine::ask(graph, &referenced)
-                .map_err(|e| engine_err("reclaim/referenced", e))?
-            {
+            if graph.blob_referenced(&key) {
                 return Ok((false, false));
             }
             commit(graph, &update, "begin_reclaim")?;
@@ -1238,10 +1254,10 @@ impl SparqClient for EmbeddedSparqClient {
 
     async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
         // Asked and named in ONE actor job: nothing commits in between.
-        let referenced = sparql::ask_blob_referenced(blob_key);
+        let key = blob_key.to_owned();
         let u = sparql::update_mark_reclaiming(blob_key);
         self.dispatch(move |graph| {
-            if sparq_engine::ask(graph, &referenced).map_err(|e| engine_err("referenced", e))? {
+            if graph.blob_referenced(&key) {
                 return Ok(false);
             }
             commit(graph, &u, "begin_reclaim")?;
