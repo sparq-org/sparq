@@ -9837,7 +9837,15 @@ impl GraphOutput {
         if let Some(output) = document.clone().filter(JsonLdOutput::has_template) {
             // Processing a large context is CPU-bound, so off the async workers.
             let checked = tokio::task::spawn_blocking(move || output.check()).await;
-            checked.map_err(query_worker_error)?.map_err(refused)?;
+            checked
+                .map_err(query_worker_error)?
+                .map_err(|_| {
+                    json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the server has no thread to spare for the JSON-LD document; retry later",
+                    )
+                })?
+                .map_err(refused)?;
         }
         Ok(GraphOutput { format, document })
     }
@@ -9867,7 +9875,7 @@ impl GraphOutput {
         #[cfg(feature = "jsonld")]
         if let Some(document) = &self.document {
             let text = document
-                .write(triples)
+                .write(triples)?
                 .map_err(|e| std::io::Error::other(format!("{JSONLD_FORM_PREFIX}{e}")))?;
             return w.write_all(text.as_bytes());
         }
@@ -9879,6 +9887,7 @@ impl GraphOutput {
         if let Some(document) = &self.document {
             return document
                 .write(triples)
+                .map_err(|e| format!("starting a thread to write the result: {e}"))?
                 .map_err(|e| format!("serialising the result: {JSONLD_FORM_PREFIX}{e}"));
         }
         serialise_graph_triples(triples, self.format)

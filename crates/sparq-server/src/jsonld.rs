@@ -231,9 +231,9 @@ impl JsonLdOutput {
     }
 
     /// Whether the context or frame is one the processor accepts, so a bad one is a client
-    /// error before the query runs.
-    pub fn check(&self) -> Result<(), JsonLdError> {
-        self.write(&[]).map(drop)
+    /// error before the query runs. The outer error is as in [`write`](Self::write).
+    pub fn check(&self) -> std::io::Result<Result<(), JsonLdError>> {
+        Ok(self.write(&[])?.map(drop))
     }
 
     /// The response `Content-Type`, naming the profile.
@@ -255,10 +255,10 @@ impl JsonLdOutput {
         }
     }
 
-    /// The whole document for `triples`.
-    pub fn write(&self, triples: &[Triple]) -> Result<String, JsonLdError> {
+    /// The whole document for `triples`. The outer error is the host's: it has no thread to spare.
+    pub fn write(&self, triples: &[Triple]) -> std::io::Result<Result<String, JsonLdError>> {
         let view: [NamedGraph<'_>; 1] = [(None, triples)];
-        let plain = |form| Ok(write_jsonld(&view, form, &default_prefixes()));
+        let plain = |form| Ok(Ok(write_jsonld(&view, form, &default_prefixes())));
         let document = match &self.document {
             Document::Expanded => return plain(JsonLdForm::Expanded),
             Document::Flattened => return plain(JsonLdForm::Flattened),
@@ -266,21 +266,25 @@ impl JsonLdOutput {
             Document::Compacted(Some(context)) => JsonLdDocument::Compacted(context),
             Document::Framed(frame) => JsonLdDocument::Framed(frame),
         };
-        let write =
-            || write_jsonld_document(&view, document, &JsonLdOptions::default(), &self.documents);
         // The processor recurses up to its nesting limit, which an unoptimised build does not
         // fit in the stack of a blocking worker.
-        std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .stack_size(STACK_BYTES)
-                .spawn_scoped(scope, write)
-                // Like `thread::spawn`: a host out of threads is a server error, not a client's.
-                .expect("the thread that writes a JSON-LD document starts");
-            worker
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        on_own_stack(STACK_BYTES, || {
+            write_jsonld_document(&view, document, &JsonLdOptions::default(), &self.documents)
         })
     }
+}
+
+/// Runs `work` on a new thread with a stack of `bytes`. A thread that does not start is an
+/// error and never a panic, because release builds abort the process on a panic.
+fn on_own_stack<T: Send>(bytes: usize, work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .stack_size(bytes)
+            .spawn_scoped(scope, work)?;
+        Ok(worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
 }
 
 #[cfg(test)]
@@ -321,6 +325,13 @@ mod tests {
         ] {
             assert_eq!(requested_form(&accept), form, "{accept}");
         }
+    }
+
+    #[test]
+    fn a_thread_that_does_not_start_is_an_error() {
+        assert_eq!(on_own_stack(STACK_BYTES, || 1).unwrap(), 1);
+        // No host has this much address space.
+        assert!(on_own_stack(1 << (usize::BITS - 2), || 1).is_err());
     }
 
     #[test]
