@@ -516,7 +516,7 @@ Materialize the authorization view from the access-control documents, then enfor
   LANDED: `"source":"server"` authorises over the server's OWN loaded store instead of a body
   dataset, materialising this same `PodStore` once per ring generation (so an `.acl` write
   re-materialises by construction) and refusing — never silently un-enforcing — an ODRL-carrying
-  store or a `trust` block. See the `http-server` skill. That HTTP layer
+  store. A `trust` block composes with it through a per-request overlay. See the `http-server` skill. That HTTP layer
   does NOT authenticate — it takes an already-resolved session, exactly as this library does. The
   `decide` `scope` is the ACL-*document* discovery scope, while whether a grant within that ACL
   applies is the verdict the oracle computes.
@@ -612,7 +612,9 @@ successful results carrying `BridgeOutcome.refused`; they are distinct from I/O 
   lapsed time window, a re-evaluation that now Denies) while preserving static WAC/ACP grants
   and still-valid bridged grants. Bridged triples are tracked in a ledger and mirrored into a
   provenance graph `<urn:sparq:auth-bridged>` (`AUTH_BRIDGED_GRAPH`) so they are structurally
-  distinguishable from static grants; refresh rebuilds the view as `static_baseline ∪
+  distinguishable from static grants, and an origin record beside each names the ODRL rule and
+  policy that produced it (`auth:odrlRule` / `auth:odrlPolicy`, queryable with SPARQL; see the
+  `usage-control-policy` skill); refresh rebuilds the view as `static_baseline ∪
   replay(valid bridged entries)`. **Fail-closed**: any ambiguous re-eval of an *allow grant*
   retracts (access never left stale); a static grant is never re-evaluated or dropped. A
   wholesale static re-materialization (`materialize_wac`/`materialize_acp`) auto-reconciles —
@@ -1164,7 +1166,7 @@ worked example (a trusted-government VC `<Jesse> age 25` + a trust policy + the 
 
 It is wired into `sparq-solid` behind the **default-OFF `trust-graph` cargo feature**. With the
 feature off, `sparq-solid` is byte-identical to WAC/ACP today (**strict additivity**); with it
-on, `PodStore` gains two install methods. The admission gate is the §6.0 algorithm:
+on, `PodStore` gains a trust policy and the install methods below. The admission gate is the §6.0 algorithm:
 RDFC-1.0 canonicalise (`sparq-canon`) → a **checked** issuer signature over the commitment
 (`sparq-zk`, never a self-asserted triple) → statement-type scoping via a real SHACL shape
 (`sparq-shacl`) → freshness (a per-request check) → the clear-WebID holder binding.
@@ -1188,20 +1190,39 @@ SAME `Vec<TrustRule>` the gate consumes:
   reserved-predicate guard) is identical to the reified form — the claim-level form is NOT a weaker
   admission path.
 
-- **`admit_trust_credential_static(credential, rules, target, abac_rule_n3)`** — the
+- **`admit_trust_credential(credential, target, abac_rule_n3, now_unix_secs)`** — the
+  materialise-time path under the **store's own trust policy**. Load the policy once with
+  `set_trust_store(TrustStore)` or one document at a time with `put_trust_document` /
+  `revoke_trust_document`. The call derives the effective (narrowed) rules for `target` and
+  installs the grants as the static path below does; with no document covering `target` nothing
+  is admitted. A repeat of the same admission is answered from the remembered verdict
+  (`TrustStaticOutcome::cached`), without re-checking the signature or rebuilding the view. A
+  verdict is remembered under the auth-view epoch and `AdmissionCacheKey`, and is reused only
+  while the credential, the effective rules, the target and the ABAC rule are unchanged and its
+  grants are still in the view.
+  - **What takes a grant away.** Changing or revoking a trust document retracts the grants of
+    every remembered admission whose effective rules it changed, before the call returns.
+    `revoke_trust_credential(credential)` retracts one credential's grants, and so does
+    presenting it again with `revoked` set. A lapsed grant already denies at the next request,
+    whether or not anything retracts it. Each of these calls returns how many verdicts it
+    retracted. Rebuilding the auth view (`materialize_wac`/`_acp`, an ODRL refresh) drops trust
+    grants: present the credential again.
+- **`admit_trust_credential_static(credential, rules, target, abac_rule_n3)`** — the same path
+  under rules the caller passes, for a policy kept elsewhere. A policy change in the store does
+  not touch these grants. It is the
   **materialise-time** path (the `sq-xc4y` static/dynamic split). It runs only the
   session-INDEPENDENT class (signature, type-scope, scope) and installs each derived grant as an
   `auth:ConditionalGrant` whose holder (`auth:agent`) and freshness (`auth:notAfter`) are
   re-checked **per request** by the shipped sq-0q7n `cond_applies` path — so holder/freshness are
   never frozen into the materialise-once view (a stale or wrong-holder request is denied at query
-  time). **Use this for a long-lived view.**
+  time). **Use this, or `admit_trust_credential`, for a long-lived view.**
 - **`admit_trust_credential_with_rule(credential, rules, session, target, abac_rule_n3)`** — the
   single-request **snapshot** path: it runs the COMBINED gate against one live `Session` and
   installs an UNCONDITIONAL grant valid for that request only (do not use it to populate a
   long-lived view).
 
 Both install on top of the unchanged auth view (the ODRL-bridge precedent). The
-public surface is `sparq_trust::{vocab, policy, admit, wire, delegation}` (+ the opt-in
+`sparq-trust` surface is `sparq_trust::{vocab, policy, admit, wire, delegation}` (+ the opt-in
 `delegation_prov` / `did` / `store` / `secprop` / `framework_vocab` modules) — see
 [`crates/sparq-trust/README.md`](../../crates/sparq-trust/README.md) and the design record
 `research/solid-trust-graph-authz-design.md` §6.0 (tracked in
@@ -1218,8 +1239,8 @@ scope, but can NOT trust a `(source, statement-type)` the server default did not
 Control-gated (same `TrustDocument::new`-requires-`ControlGate` channel as `.acl`/`.acr`),
 **monotonically versioned** (a stale `put` is rejected), and revoked by removal. The
 `AdmissionCacheKey` = (evidence hash + policy version) composes with the sparq-solid epoch
-cache: a re-materialise bumps the epoch, a trust-document edit/revoke bumps the
-`policy_version` for affected targets — so a cached admission verdict is never served stale.
+cache in `PodStore::admit_trust_credential` (above): a re-materialise bumps the epoch, a
+trust-document edit/revoke bumps the `policy_version` for affected targets.
 Pure-Rust, no new dependency; OFF in the default build.
 
 **Honest scope (read first).** This is a RESEARCH prototype, **NOT a security guarantee**. It

@@ -11,112 +11,16 @@
 //! sq-pfae PoC (issue #940). 🤖 SPARQ agent — trust-graph authorisation PoC.
 #![cfg(feature = "trust-graph")]
 
-use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
+#[path = "support/trust_fixture.rs"]
+mod trust_fixture;
+
 use sparq_core::Graph;
-use sparq_solid::{Mode, PodStore, Session};
+use sparq_solid::{AclStatus, Mode, PodStore, Session};
 use sparq_trust::admit::{PresentedCredential, Session as TrustSession};
-use sparq_trust::policy::{parse_policy, ControlGate, TrustRule};
-use sparq_trust::vocab;
-use sparq_zk::commit::commit_triples;
-use sparq_zk::encode::salt_from_bytes;
-use sparq_zk::sig::{public_key_to_hex, PublicKey, SecretKey};
-
-const JESSE: &str = "https://jesse.ex/card#me";
-const GOV_ISSUER: &str = "https://gov.example/issuer";
-const SCHEMA_AGE: &str = "http://schema.org/age";
-const RESOURCE_X: &str = "https://pod.ex/resourceX";
-const SALT: [u8; 32] = [9u8; 32];
-const NOW: i64 = 1_700_000_000;
-
-const ACR_ABAC_RULE: &str = r#"@prefix schema: <http://schema.org/> .
-@prefix math:   <http://www.w3.org/2000/10/swap/math#> .
-@prefix auth:   <https://sparq.dev/ns/auth#> .
-{ ?x schema:age ?y . ?y math:greaterThan 18 } => { ?x auth:read <https://pod.ex/resourceX> } .
-"#;
-
-fn iri(s: &str) -> NamedNode {
-    NamedNode::new(s).unwrap()
-}
-
-/// A minimal pod: one private resource `resourceX` (a document graph), and an `.acl`
-/// granting Alice (NOT Jesse) Read — so the baseline auth view is well-formed but
-/// gives Jesse nothing without the trust admission.
-fn pod_nquads() -> String {
-    format!(
-        "<{RESOURCE_X}#it> <https://ex.dev/ns#title> \"x\" <{RESOURCE_X}> .\n\
-         <https://pod.ex/.acl#a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/.acl> .\n\
-         <https://pod.ex/.acl#a> <http://www.w3.org/ns/auth/acl#default> <https://pod.ex/> <https://pod.ex/.acl> .\n\
-         <https://pod.ex/.acl#a> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/.acl> .\n\
-         <https://pod.ex/.acl#a> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/.acl> .\n"
-    )
-}
-
-fn age_credential_graph(value: &str) -> Vec<Triple> {
-    vec![Triple::new(
-        NamedOrBlankNode::NamedNode(iri(JESSE)),
-        iri(SCHEMA_AGE),
-        Term::Literal(Literal::new_typed_literal(
-            value,
-            iri("http://www.w3.org/2001/XMLSchema#integer"),
-        )),
-    )]
-}
-
-fn gov_key() -> (SecretKey, PublicKey) {
-    let sk = SecretKey::from_seed(0xABCDEF);
-    let pk = sk.public_key();
-    (sk, pk)
-}
-
-fn signed_cred(sk: &SecretKey, value: &str) -> PresentedCredential {
-    let graph = age_credential_graph(value);
-    let salt = salt_from_bytes(&SALT);
-    let commitment = commit_triples(&graph, salt).unwrap();
-    PresentedCredential {
-        graph,
-        issuer_signature_hex: sk.sign_commitment(&commitment.commitment),
-        salt: SALT,
-        issued_at_unix_secs: NOW - 86_400,
-        revoked: false,
-    }
-}
-
-fn gov_age_rules(issuer: &str, key: &PublicKey) -> Vec<TrustRule> {
-    let rule = iri("https://pod.ex/.acr#trustrule");
-    let policy = vec![
-        Triple::new(
-            NamedOrBlankNode::NamedNode(rule.clone()),
-            iri(vocab::RDF_TYPE),
-            Term::NamedNode(iri(vocab::TRUST_RULE)),
-        ),
-        Triple::new(
-            NamedOrBlankNode::NamedNode(rule.clone()),
-            iri(vocab::SOURCE),
-            Term::NamedNode(iri(issuer)),
-        ),
-        Triple::new(
-            NamedOrBlankNode::NamedNode(rule.clone()),
-            iri(vocab::ISSUER_KEY),
-            Term::Literal(Literal::new_simple_literal(public_key_to_hex(key))),
-        ),
-        Triple::new(
-            NamedOrBlankNode::NamedNode(rule.clone()),
-            iri(vocab::FOR_PREDICATE),
-            Term::NamedNode(iri(SCHEMA_AGE)),
-        ),
-        Triple::new(
-            NamedOrBlankNode::NamedNode(rule.clone()),
-            iri(vocab::SCOPE),
-            Term::NamedNode(iri(RESOURCE_X)),
-        ),
-        Triple::new(
-            NamedOrBlankNode::NamedNode(rule),
-            iri(vocab::FRESH_WITHIN),
-            Term::Literal(Literal::new_simple_literal("P30D")),
-        ),
-    ];
-    parse_policy(&policy, ControlGate::assert_control_gated()).unwrap()
-}
+use sparq_trust::policy::{ControlGate, TrustRule};
+use sparq_trust::store::{TrustDocument, TrustLayer, TrustStore};
+use sparq_zk::sig::SecretKey;
+use trust_fixture::*;
 
 fn jesse_can_read_resource_x(store: &mut PodStore) -> bool {
     let jesse = Session {
@@ -233,34 +137,9 @@ fn age_16_admitted_but_no_grant_through_podstore() {
 
 // --- the static/dynamic admission split (sq-xc4y) ---------------------------
 
-/// `now` as an `xsd:dateTime` lexical, for a per-request `Session.now`.
-fn at(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    let (h, mi, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
-    // Hinnant civil_from_days, inline for the test (matches trust_wire's formatter).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let (yy, mm) = if m <= 2 { (y + 1, m) } else { (y, m) };
-    format!("{yy:04}-{mm:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-}
-
 fn read_at(store: &mut PodStore, agent: &str, now: &str) -> bool {
-    let s = Session {
-        agent: Some(agent),
-        client: None,
-        issuer: None,
-        now: Some(now),
-    };
     store
-        .accessible(&s, Mode::Read)
+        .accessible(&session(agent, now), Mode::Read)
         .iter()
         .any(|n| n.as_str() == RESOURCE_X)
 }
@@ -373,4 +252,248 @@ fn trust_grants_do_not_apply_to_a_withheld_resource() {
         .unwrap();
     assert_eq!(outcome.installed_count, 1, "the grant is installed");
     assert!(!read_at(&mut store, JESSE, &at(NOW)), "the withheld resource stays closed");
+}
+
+// --- the store's own trust policy (`PodStore::admit_trust_credential`) -------
+
+fn document(layer: TrustLayer, version: u64, rules: Vec<TrustRule>) -> TrustDocument {
+    TrustDocument::new(layer, version, rules, ControlGate::assert_control_gated())
+}
+
+fn container(path: &str) -> TrustLayer {
+    TrustLayer::Container(iri(path))
+}
+
+/// A WAC pod whose server-wide policy trusts the government for ages across the pod, and
+/// the credential for Jesse's age.
+fn policy_store() -> (PodStore, PresentedCredential) {
+    let (sk, pk) = gov_key();
+    let mut store = wac_store();
+    store
+        .put_trust_document(document(
+            TrustLayer::ServerWide,
+            1,
+            age_rules(GOV_ISSUER, &pk, POD, "P30D"),
+        ))
+        .unwrap();
+    (store, signed_cred(&sk, "25"))
+}
+
+/// Present `cred` for resourceX at `now`; `(installed, answered from the cache)`.
+fn present(store: &mut PodStore, cred: &PresentedCredential, now: i64) -> (usize, bool) {
+    let out = store
+        .admit_trust_credential(cred, &iri(RESOURCE_X), ACR_ABAC_RULE, now)
+        .unwrap();
+    (out.installed_count, out.cached)
+}
+
+#[test]
+fn store_policy_admits_and_a_repeat_is_answered_from_the_cache() {
+    let (mut store, cred) = policy_store();
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(present(&mut store, &cred, NOW), (1, false));
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+    assert!(!reads(&store, "https://mallory.ex/card#me", RESOURCE_X, NOW));
+
+    let generation = store.auth_generation();
+    assert_eq!(present(&mut store, &cred, NOW + 5), (1, true));
+    assert_eq!(store.auth_generation(), generation, "a cached verdict rebuilds nothing");
+
+    // Every other input makes it a different admission: evidence, target and ABAC rule.
+    let mut later = cred.clone();
+    later.issued_at_unix_secs += 60;
+    assert_eq!(present(&mut store, &later, NOW), (1, false));
+    let (sk, _) = gov_key();
+    assert_eq!(present(&mut store, &signed_cred(&sk, "16"), NOW), (0, false));
+    let deny_rule = ACR_ABAC_RULE.replace("18", "30");
+    let out = store.admit_trust_credential(&cred, &iri(RESOURCE_X), &deny_rule, NOW).unwrap();
+    assert_eq!((out.installed_count, out.cached), (0, false));
+    let out = store.admit_trust_credential(&cred, &iri(RESOURCE_Y), ACR_ABAC_RULE, NOW).unwrap();
+    assert_eq!((out.installed_count, out.cached), (0, false), "the rule grants resourceX only");
+    assert!(!reads(&store, JESSE, RESOURCE_Y, NOW));
+}
+
+#[test]
+fn no_server_wide_policy_admits_nothing() {
+    let (sk, pk) = gov_key();
+    let mut store = wac_store();
+    let cred = signed_cred(&sk, "25");
+    assert_eq!(present(&mut store, &cred, NOW), (0, false));
+    // A per-`.acr` document alone has no ceiling to narrow.
+    store
+        .put_trust_document(document(container(POD), 1, age_rules(GOV_ISSUER, &pk, POD, "P30D")))
+        .unwrap();
+    assert_eq!(present(&mut store, &cred, NOW), (0, false));
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+}
+
+#[test]
+fn a_covering_document_narrows_and_cannot_broaden() {
+    let (_, pk) = gov_key();
+    let (mut store, cred) = policy_store();
+    assert_eq!(present(&mut store, &cred, NOW), (1, false));
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW + 5 * DAY));
+
+    // Two days of freshness instead of thirty: the thirty-day grant goes with the document
+    // that shortened it, before anyone presents the credential again.
+    let narrowed = document(container(POD), 1, age_rules(GOV_ISSUER, &pk, POD, "P2D"));
+    assert_eq!(store.put_trust_document(narrowed).unwrap(), 1);
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(present(&mut store, &cred, NOW), (1, false));
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW + 5 * DAY));
+
+    // An issuer only the container document names is not trusted.
+    let other = SecretKey::from_seed(0x111222);
+    let mut rules = age_rules("https://other.example/issuer", &other.public_key(), POD, "P30D");
+    rules.extend(age_rules(GOV_ISSUER, &pk, POD, "P2D"));
+    store.put_trust_document(document(container(POD), 2, rules)).unwrap();
+    assert_eq!(present(&mut store, &signed_cred(&other, "25"), NOW), (0, false));
+}
+
+#[test]
+fn a_policy_change_retracts_only_what_it_covers() {
+    let (_, pk) = gov_key();
+    let rules = |fresh| age_rules(GOV_ISSUER, &pk, POD, fresh);
+    let (mut store, cred) = policy_store();
+    present(&mut store, &cred, NOW);
+
+    // A document elsewhere changes nothing here.
+    let elsewhere = document(container("https://pod.ex/other/"), 1, rules("P1D"));
+    assert_eq!(store.put_trust_document(elsewhere).unwrap(), 0);
+    assert_eq!(present(&mut store, &cred, NOW), (1, true));
+
+    // A replayed version is refused and changes nothing.
+    assert!(store
+        .put_trust_document(document(TrustLayer::ServerWide, 1, rules("P1D")))
+        .is_err());
+    assert_eq!(present(&mut store, &cred, NOW), (1, true));
+
+    // Revoking the server-wide document withdraws the grant at once and for good, also when
+    // a document with the version of the revoked one takes its place.
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(store.revoke_trust_document(&TrustLayer::ServerWide).unwrap(), 1);
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(present(&mut store, &cred, NOW), (0, false));
+    let other = SecretKey::from_seed(0x111222);
+    let untrusting = age_rules(GOV_ISSUER, &other.public_key(), POD, "P30D");
+    store.put_trust_document(document(TrustLayer::ServerWide, 1, untrusting)).unwrap();
+    assert_eq!(present(&mut store, &cred, NOW), (0, false));
+    assert!(reads(&store, ALICE, RESOURCE_X, NOW), "the static grant stands throughout");
+}
+
+/// Replacing the whole policy retracts everything admitted under the previous one, even
+/// when every version number matches.
+#[test]
+fn replacing_the_policy_retracts_its_grants() {
+    let (mut store, cred) = policy_store();
+    present(&mut store, &cred, NOW);
+    let same_versions = store.trust_store().clone();
+    assert_eq!(store.set_trust_store(same_versions).unwrap(), 1);
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(present(&mut store, &cred, NOW), (1, false));
+    assert_eq!(store.set_trust_store(TrustStore::new()).unwrap(), 1);
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+}
+
+#[test]
+fn a_revoked_credential_loses_its_grant_and_a_forged_copy_revokes_nothing() {
+    let (mut store, cred) = policy_store();
+    present(&mut store, &cred, NOW);
+
+    // The same claims without the issuer's signature: refused, and Jesse keeps the grant.
+    let mut forged = cred.clone();
+    forged.issuer_signature_hex = SecretKey::from_seed(7).sign_commitment(
+        &sparq_zk::commit::commit_triples(
+            &forged.graph,
+            sparq_zk::encode::salt_from_bytes(&forged.salt),
+        )
+        .unwrap()
+        .commitment,
+    );
+    assert_eq!(present(&mut store, &forged, NOW), (0, false));
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+
+    // Presented as revoked, whatever the presentation says about its age.
+    let mut revoked = cred.clone();
+    revoked.revoked = true;
+    revoked.issued_at_unix_secs += 60;
+    assert_eq!(present(&mut store, &revoked, NOW), (0, false));
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+
+    // Withdrawn by a status check, for the explicit-rules path as well.
+    let (_, pk) = gov_key();
+    assert_eq!(present(&mut store, &cred, NOW), (1, false));
+    store
+        .admit_trust_credential_static(&cred, &gov_age_rules(GOV_ISSUER, &pk), &iri(RESOURCE_X), ACR_ABAC_RULE)
+        .unwrap();
+    assert_eq!(store.revoke_trust_credential(&cred).unwrap(), 2);
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(store.revoke_trust_credential(&cred).unwrap(), 0);
+}
+
+#[test]
+fn a_lapsed_credential_is_neither_installed_nor_kept() {
+    let (mut store, cred) = policy_store();
+    present(&mut store, &cred, NOW);
+    let deadline = cred.issued_at_unix_secs + 30 * DAY;
+    assert_eq!(present(&mut store, &cred, deadline), (1, true), "the deadline is inclusive");
+    assert!(reads(&store, JESSE, RESOURCE_X, deadline));
+    assert_eq!(present(&mut store, &cred, deadline + 1), (0, false));
+    // Not even a session whose clock is behind finds the grant.
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+}
+
+/// A static re-materialization rebuilds the view without trust grants, so a verdict from
+/// before it is not reused: the credential must be presented, and checked, again.
+#[test]
+fn a_rebuilt_view_forgets_every_verdict() {
+    let (mut store, cred) = policy_store();
+    present(&mut store, &cred, NOW);
+    store.materialize_wac().unwrap();
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(present(&mut store, &cred, NOW), (1, false));
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+}
+
+/// The explicit-rules entry point runs the same path, and a policy change leaves what it
+/// installed alone, also where the two rest on one conditional grant.
+#[test]
+fn explicit_rules_are_cached_and_outlive_a_policy_change() {
+    let (_, pk) = gov_key();
+    let (mut store, cred) = policy_store();
+    present(&mut store, &cred, NOW);
+    let rules = gov_age_rules(GOV_ISSUER, &pk);
+    let mut explicit = |rules: &[TrustRule]| {
+        let out = store
+            .admit_trust_credential_static(&cred, rules, &iri(RESOURCE_X), ACR_ABAC_RULE)
+            .unwrap();
+        (out.installed_count, out.cached)
+    };
+    assert_eq!(explicit(&rules), (1, false));
+    assert_eq!(explicit(&rules), (1, true));
+    assert_eq!(explicit(&[]), (0, false), "no rules, no verdict, whatever others admitted");
+    assert_eq!(store.revoke_trust_document(&TrustLayer::ServerWide).unwrap(), 1);
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(present(&mut store, &cred, NOW), (0, false));
+}
+
+/// Retracting the only grant of a materialized view leaves "nothing granted", not
+/// "never materialized".
+#[test]
+fn retracting_the_last_grant_keeps_the_view_materialized() {
+    let (sk, pk) = gov_key();
+    let nq = format!(
+        "<{RESOURCE_X}#it> <https://ex.dev/ns#title> \"x\" <{RESOURCE_X}> .\n\
+         <{POD}.acl#a> <https://ex.dev/ns#note> \"no authorization\" <{POD}.acl> .\n"
+    );
+    let mut store = PodStore::new(Graph::load_dataset(&nq, "nquads").unwrap());
+    store.materialize_wac().unwrap();
+    let server = document(TrustLayer::ServerWide, 1, age_rules(GOV_ISSUER, &pk, POD, "P30D"));
+    store.put_trust_document(server).unwrap();
+    assert_eq!(present(&mut store, &signed_cred(&sk, "25"), NOW), (1, false));
+    store.revoke_trust_document(&TrustLayer::ServerWide).unwrap();
+    let now = at(NOW);
+    let decision = store.decide(&session(JESSE, &now), RESOURCE_X, Mode::Read);
+    assert_eq!((decision.allow, decision.status), (false, AclStatus::Resolved));
 }

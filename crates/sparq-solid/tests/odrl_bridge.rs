@@ -20,6 +20,7 @@ const ALICE: &str = "https://alice.ex/card#me";
 const BOB: &str = "https://bob.ex/card#me";
 const CAROL: &str = "https://carol.ex/card#me";
 const N1: &str = "https://pod.ex/notes/n1";
+const AUTH: &str = "https://sparq.dev/ns/auth#";
 
 fn odrl(local: &str) -> String {
     format!("{ODRL}{local}")
@@ -931,6 +932,158 @@ fn provenance_distinguishes_bridged_from_static() {
         <https://bob.ex/card#me> ?p ?o } }";
     assert_eq!(sparq_engine::query(store.graph(), bob_prov).unwrap().rows.len(), 0,
         "bob's STATIC grant is NOT in provenance");
+}
+
+/// The `(rule, policy)` pairs the store records for the bridged triple `<s> <p> <o>`,
+/// read with plain SPARQL.
+fn origins(store: &PodStore, s: &str, p: &str, o: &str) -> Vec<(String, String)> {
+    let q = format!(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
+         PREFIX auth: <https://sparq.dev/ns/auth#> \
+         SELECT ?rule ?policy WHERE {{ GRAPH <urn:sparq:auth-bridged> {{ \
+           ?origin rdf:subject <{s}> ; rdf:predicate <{p}> ; rdf:object <{o}> ; \
+                   auth:odrlRule ?rule ; auth:odrlPolicy ?policy }} }} ORDER BY ?rule ?policy"
+    );
+    sparq_engine::query(store.graph(), &q)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| (r[0].as_ref().unwrap().to_string(), r[1].as_ref().unwrap().to_string()))
+        .collect()
+}
+
+fn pairs(want: &[(&str, &str)]) -> Vec<(String, String)> {
+    want.iter().map(|(r, p)| (format!("<{r}>"), format!("<{p}>"))).collect()
+}
+
+/// `policy` with one rule per `(iri, force, action, party)` on n1.
+fn policy_of(policy: &str, rules: &[(&str, &str, &str, &str)]) -> sparq_policy::ValidatedPolicy {
+    let mut ttl = format!("@prefix o: <http://www.w3.org/ns/odrl/2/> . <{policy}> a o:Set .\n");
+    for (rule, force, action, party) in rules {
+        ttl.push_str(&format!(
+            "<{policy}> o:{force} <{rule}> . \
+             <{rule}> o:action o:{action} ; o:target <{N1}> ; o:assignee <{party}> .\n"
+        ));
+    }
+    parse_policy_str(&ttl, "turtle").unwrap()
+}
+
+// 25a. WHICH RULE granted a bridged right is a SPARQL question: the record names the
+//      granting rule and policy, once per policy, and never enters the enforced view.
+#[test]
+fn the_granting_rule_is_queryable() {
+    let mut store = PodStore::new(pod());
+    let read = format!("{AUTH}read");
+    let req = Request::new(odrl("read")).on(N1).by(ALICE);
+    let one = policy_of(
+        "urn:pol/1",
+        &[("urn:rule/bob", "permission", "read", BOB), ("urn:rule/alice", "permission", "read", ALICE)],
+    );
+    assert!(store.materialize_odrl_permission(&one, &req).unwrap().granted);
+    assert_eq!(origins(&store, ALICE, &read, N1), pairs(&[("urn:rule/alice", "urn:pol/1")]));
+    assert!(origins(&store, BOB, &read, N1).is_empty(), "bob's rule granted nothing here");
+
+    // A second policy granting the same right adds its own record; storing the first
+    // again replaces its record.
+    let two = policy_of("urn:pol/2", &[("urn:rule/other", "permission", "read", ALICE)]);
+    assert!(store.materialize_odrl_permission(&two, &req).unwrap().granted);
+    let renamed = policy_of("urn:pol/1", &[("urn:rule/renamed", "permission", "read", ALICE)]);
+    assert!(store.materialize_odrl_permission(&renamed, &req).unwrap().granted);
+    assert_eq!(
+        origins(&store, ALICE, &read, N1),
+        pairs(&[("urn:rule/other", "urn:pol/2"), ("urn:rule/renamed", "urn:pol/1")])
+    );
+
+    let enforced = "SELECT ?s WHERE { GRAPH <urn:sparq:auth> { ?s ?p ?o \
+        FILTER(STRSTARTS(STR(?p), 'http://www.w3.org/1999/02/22-rdf-syntax-ns#') \
+            || STRSTARTS(STR(?p), 'https://sparq.dev/ns/auth#odrl')) } }";
+    assert!(sparq_engine::query(store.graph(), enforced).unwrap().rows.is_empty());
+}
+
+// 25b. A deny names its prohibition. The conditional deny, which covers every session,
+//      names every prohibition on the asset, since it stands until all are withdrawn.
+#[test]
+fn the_denying_rule_is_queryable() {
+    let pol = policy_of(
+        "urn:pol/d",
+        &[("urn:rule/x", "prohibition", "read", ALICE), ("urn:rule/y", "prohibition", "read", BOB)],
+    );
+    let req = Request::new(odrl("read")).on(N1).by(BOB);
+    let mut one_shot = PodStore::new(pod());
+    assert!(one_shot.materialize_odrl_prohibition(&pol, &req).unwrap().prohibited);
+    assert_eq!(
+        origins(&one_shot, BOB, &format!("{AUTH}denyRead"), N1),
+        pairs(&[("urn:rule/y", "urn:pol/d")])
+    );
+
+    let mut conditional = PodStore::new(pod());
+    assert!(conditional.materialize_odrl_prohibition_conditional(&pol, &req).unwrap().prohibited);
+    let q = format!(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> \
+         PREFIX auth: <{AUTH}> \
+         SELECT ?rule WHERE {{ GRAPH <urn:sparq:auth-bridged> {{ \
+           ?head auth:graph <{N1}> ; auth:effect auth:Deny . \
+           ?origin rdf:subject ?head ; auth:odrlRule ?rule }} }} ORDER BY ?rule"
+    );
+    let rules: Vec<String> = sparq_engine::query(conditional.graph(), &q)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(rules, ["<urn:rule/x>", "<urn:rule/y>"]);
+}
+
+// 25c. The record follows the grant: a changed policy re-attributes it on refresh, a
+//      withdrawn one takes it away, and a static re-materialization replays it.
+#[test]
+fn rule_records_follow_refresh_and_retraction() {
+    let mut store = PodStore::new(pod());
+    let read = format!("{AUTH}read");
+    let req = Request::new(odrl("read")).on(N1).by(ALICE);
+    let before = policy_of("urn:pol/1", &[("urn:rule/a", "permission", "read", ALICE)]);
+    let after = policy_of("urn:pol/9", &[("urn:rule/b", "permission", "read", ALICE)]);
+    assert!(store.materialize_odrl_permission(&before, &req).unwrap().granted);
+    store.materialize_wac().unwrap();
+    assert_eq!(origins(&store, ALICE, &read, N1), pairs(&[("urn:rule/a", "urn:pol/1")]));
+    store.refresh_odrl_grant(&after, &req, BridgeKind::Permission).unwrap();
+    assert_eq!(origins(&store, ALICE, &read, N1), pairs(&[("urn:rule/b", "urn:pol/9")]));
+    let (_, retracted) =
+        store.refresh_odrl_grant(&empty_policy(), &req, BridgeKind::Permission).unwrap();
+    assert_eq!(retracted, 1);
+    let any = "SELECT ?s WHERE { GRAPH <urn:sparq:auth-bridged> { ?s ?p ?o } }";
+    assert!(sparq_engine::query(store.graph(), any).unwrap().rows.is_empty());
+}
+
+// 25d. An unnamed rule is recorded by the id the decision reports, as a string, and
+//      storing a re-parsed copy of its policy does not pile up records.
+#[test]
+fn an_unnamed_rule_is_recorded_once() {
+    let mut store = PodStore::new(pod());
+    let req = Request::new(odrl("read")).on(N1).by(ALICE);
+    let q = "SELECT ?rule WHERE { GRAPH <urn:sparq:auth-bridged> { \
+        ?origin <https://sparq.dev/ns/auth#odrlRule> ?rule } }";
+    for _ in 0..3 {
+        let policy = read_policy();
+        let decided = sparq_policy::evaluate(&policy, &req);
+        assert!(store.materialize_odrl_permission(&policy, &req).unwrap().granted);
+        let rows = sparq_engine::query(store.graph(), q).unwrap().rows;
+        assert_eq!(rows.len(), 1, "one record");
+        let rule = rows[0][0].as_ref().unwrap().to_string();
+        assert_eq!(rule, format!("\"{}\"", decided.permit.unwrap().rule()));
+    }
+}
+
+// 25e. A loaded dataset cannot plant a record: the whole graph is stripped at load.
+#[test]
+fn a_loaded_rule_record_is_stripped() {
+    let forged = format!(
+        "<urn:sparq:odrl-origin?x> <http://www.w3.org/1999/02/22-rdf-syntax-ns#subject> <{ALICE}> <urn:sparq:auth-bridged> .\n\
+         <urn:sparq:odrl-origin?x> <{AUTH}odrlRule> <urn:rule/forged> <urn:sparq:auth-bridged> .\n"
+    );
+    let store = PodStore::new(Graph::load_dataset(&forged, "nquads").unwrap());
+    let any = "SELECT ?s WHERE { GRAPH <urn:sparq:auth-bridged> { ?s ?p ?o } }";
+    assert!(sparq_engine::query(store.graph(), any).unwrap().rows.is_empty());
 }
 
 // 26. A STATIC RE-MATERIALIZATION re-applies still-valid bridged grants (reconcile):

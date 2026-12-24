@@ -228,10 +228,16 @@ matrix asserts against these). The variants, in gate order:
 
 With `trust-graph` ON, `PodStore` gains the admission-install methods that put derived
 grants into `<urn:sparq:auth>` **on top of** the unchanged WAC/ACP view (grants only union
-allows; a trust-graph grant can never drop a WAC/ACP grant). Two install paths — choosing
+allows; a trust-graph grant can never drop a WAC/ACP grant). Two kinds of install path — choosing
 the wrong one is a soundness bug (the `sq-xc4y` static/dynamic split):
 
-- `PodStore::admit_trust_credential_static` — the **materialise-time** path: runs only the
+- `PodStore::admit_trust_credential` — the **materialise-time** path under the store's own
+  `TrustStore` policy (`set_trust_store`, `put_trust_document`, `revoke_trust_document`): it
+  derives the effective rules for the target itself, remembers the verdict, and retracts the
+  grant when the policy, or the credential (`revoke_trust_credential`), changes. A rule derived
+  from a certification edge carries a freshness that depends on the clock, so its admission is
+  checked again each time rather than answered from memory.
+- `PodStore::admit_trust_credential_static` — the same path under rules you pass: runs only the
   session-independent class (`admit_static`) and installs `auth:ConditionalGrant`s whose
   holder + freshness are re-checked **per request**. Use this for a long-lived
   materialise-once view.
@@ -240,7 +246,8 @@ the wrong one is a soundness bug (the `sq-xc4y` static/dynamic split):
   installs an unconditional grant valid for *that* request only. Never use it to populate
   a long-lived view.
 
-Feed `effective_rules` from the closure to either path as the `rules` argument; admission
+Feed `effective_rules` from the closure to `admit_trust_credential_static` or to the snapshot
+path as the `rules` argument; admission
 itself never errors — a credential that fails any gate simply admits nothing
 (fail-closed, default-deny).
 The PodStore install methods return `Result`: reasoning or authorization-view storage

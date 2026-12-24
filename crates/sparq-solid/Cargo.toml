@@ -52,8 +52,8 @@ sparq-policy = { path = "../sparq-policy", version = "0.1.9", default-features =
 # research-only feature and is not part of sparq-solid's published feature set.
 sparq-trust = { path = "../sparq-trust", version = "0.1.9", optional = true }
 # Behind `trust-graph` only (already a transitive dep of sparq-trust, so it adds no crate to
-# that graph): gives tests/trust_graph.rs the ZK signing primitives without an unconditional
-# dev-dependency on the research estate. Path-only, like sparq-trust.
+# that graph): the graph commitment a credential revocation matches on, and the signing
+# primitives of tests/trust_graph.rs without an unconditional dev-dependency. Path-only, like sparq-trust.
 sparq-zk = { path = "../sparq-zk", version = "0.1.9", optional = true }
 # sq-ysv3u (issue #2935): the TRUST-THE-ISSUER backend for ACP `acp:vc` —
 # W3C Data Integrity (`eddsa-rdfc-2022`) verification of a presented credential. OPTIONAL +
@@ -90,10 +90,11 @@ count-enforcement = ["odrl-bridge", "sparq-policy/count-enforcement"]
 # the `sparq-trust` admission gate over a presented credential and injects the
 # issuer-tagged admitted-fact-derived `auth:*` grants into `<urn:sparq:auth>` AHEAD of
 # (on top of) the unchanged materialiser — exactly the ODRL-bridge grant-injection
-# pattern. RESEARCH prototype, NOT a security guarantee; no privacy/unlinkability (the
+# pattern. `sparq-trust/store` is the policy side: `PodStore` holds a `TrustStore` and
+# admits under the rules it derives for the target. RESEARCH prototype, NOT a security guarantee; no privacy/unlinkability (the
 # ZK estate is externally unaudited, sq-qhy4). See the crate README + the access-control
 # SKILL for the honest scope.
-trust-graph = ["dep:sparq-trust", "dep:sparq-zk"]
+trust-graph = ["dep:sparq-trust", "dep:sparq-zk", "sparq-trust/store"]
 
 # sq-pfae.3 (issue #940): forward `sparq-trust`'s OPT-IN `did` feature so a
 # sparq-solid integrator can bind a trust rule's issuer key from a `trust:issuerDid`

@@ -110,7 +110,7 @@ pub struct Session {
 /// produces (`sparq-zk` commits per-named-graph over RDFC-1.0-canonicalised leaves).
 /// The signature is over the **checked** RDFC-1.0 commitment, NOT a self-asserted "I
 /// am signed" triple (the load-bearing soundness condition, §3.3 item 1).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentedCredential {
     /// The credential claim graph `G` (e.g. `<Jesse> schema:age 25`).
     pub graph: Vec<Triple>,

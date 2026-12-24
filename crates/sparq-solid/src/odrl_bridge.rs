@@ -399,7 +399,7 @@ pub fn materialize_permission(
     //    emitted only from the decision's Permit.
     let decision = evaluate(policy, request);
     match &decision.permit {
-        Some(permit) => emit_allow(graph, permit),
+        Some(permit) => emit_allow(graph, policy, permit),
         // Deny / ambiguous → materialize NOTHING (fail-closed).
         None => Ok(BridgeOutcome::denied(decision.unmet_constraints)),
     }
@@ -409,14 +409,15 @@ pub fn materialize_permission(
 /// triple comes from the permit, so no allow reaches the auth view without a granting
 /// [`sparq_policy::decide`]. An unmapped action (incl. the `use` umbrella), or a permit
 /// with no concrete party or target, emits nothing: such a grant would widen access.
-fn emit_allow(graph: &mut Graph, permit: &Permit) -> Result<BridgeOutcome, String> {
+fn emit_allow(graph: &mut Graph, policy: &ValidatedPolicy, permit: &Permit) -> Result<BridgeOutcome, String> {
     let (mode, party, target) = match allow_binding(permit) {
         Ok(binding) => binding,
         Err(why) => return Ok(BridgeOutcome::denied(why)),
     };
     let pred = format!("{AUTH_NS}{}", mode_predicate(mode));
     let triple = triple_of(party, &pred, target);
-    append_bridged_triples(graph, std::slice::from_ref(&triple))?;
+    let origin = rule_origin(&triple, policy, &[permit.rule()]);
+    append_bridged_triples(graph, std::slice::from_ref(&triple), &origin)?;
     Ok(BridgeOutcome {
         granted: true,
         mode: Some(mode),
@@ -551,11 +552,11 @@ pub fn materialize_prohibition(
     // 1. Does a prohibition CARVE THIS REQUEST OUT? (Same match test the evaluator's
     //    conflict step uses — not `!decision.allow`, which over-fires on a plain
     //    no-permission deny.)
-    if matched_prohibition(policy, request).is_none() {
+    let Some(rule) = matched_prohibition(policy, request) else {
         return Ok(BridgeOutcome::denied(vec![
             "no ODRL prohibition matches the request; no deny materialized".to_owned(),
         ]));
-    }
+    };
 
     // 2. Action → Mode. An unmapped action (incl. the `use` umbrella) → no deny.
     //    Fail-closed: we do NOT widen the deny to a default mode, but we also must
@@ -574,24 +575,23 @@ pub fn materialize_prohibition(
             "ODRL prohibition has no concrete target graph IRI; no deny materialized".to_owned(),
         ]));
     };
-    freeze_deny(graph, request.party.as_deref(), mode, target)
+    freeze_deny(graph, policy, &[&rule.id], request.party.as_deref(), mode, target)
 }
 
 /// Store the one-shot deny for `party` on `target` in `mode`: `party auth:deny<Mode>
 /// target`. An anonymous request (`None`) has no party to freeze the deny to, and a
 /// session carries nothing else that tells anonymous callers apart, so its deny is an
 /// unconditional deny for every session.
-fn freeze_deny(graph: &mut Graph, party: Option<&str>, mode: Mode, target: &str) -> Result<BridgeOutcome, String> {
+fn freeze_deny(
+    graph: &mut Graph,
+    policy: &ValidatedPolicy,
+    rules: &[&str],
+    party: Option<&str>,
+    mode: Mode,
+    target: &str,
+) -> Result<BridgeOutcome, String> {
     let Some(party) = party else {
-        let (head, emitted) = append_conditional_grants(
-            graph,
-            &[PUBLIC.to_owned()],
-            &[],
-            &TimeWindow::default(),
-            mode,
-            target,
-            GrantEffect::Deny,
-        )?;
+        let (head, emitted) = append_public_deny(graph, policy, rules, mode, target)?;
         return Ok(BridgeOutcome {
             prohibited: true,
             mode: Some(mode),
@@ -600,7 +600,7 @@ fn freeze_deny(graph: &mut Graph, party: Option<&str>, mode: Mode, target: &str)
             ..BridgeOutcome::default()
         });
     };
-    let (pred, triple) = append_deny(graph, party, mode, target)?;
+    let (pred, triple) = append_deny(graph, policy, rules, party, mode, target)?;
     Ok(BridgeOutcome {
         prohibited: true,
         mode: Some(mode),
@@ -621,16 +621,21 @@ pub(crate) fn materialize_policy_for_each(
     requests: &[Request],
 ) -> Result<Vec<BridgeOutcome>, String> {
     let mut emitted: Vec<[Term; 3]> = Vec::new();
+    let mut origins: Vec<[Term; 3]> = Vec::new();
     let outcomes = requests
         .iter()
         .map(|request| {
-            let outcome = materialize_policy(&mut Graph::default(), policy, request)?;
+            let mut scratch = Graph::default();
+            let outcome = materialize_policy(&mut scratch, policy, request)?;
             emitted.extend(outcome.emitted.iter().cloned());
+            origins.extend(
+                named_graph_triples(&scratch, AUTH_BRIDGED_GRAPH).into_iter().filter(is_rule_origin),
+            );
             Ok(outcome)
         })
         .collect::<Result<Vec<_>, String>>()?;
     if !emitted.is_empty() {
-        append_bridged_triples(graph, &emitted)?;
+        append_bridged_triples(graph, &emitted, &origins)?;
     }
     Ok(outcomes)
 }
@@ -692,10 +697,18 @@ pub fn materialize_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: 
 /// triple is structurally marked as bridged (vs static) — see [`mirror_bridged`].
 /// Returns the emitted triple so the caller can record it in its bridge ledger
 /// (sq-dpk4). Idempotent: an identical grant is not duplicated.
-fn append_deny(graph: &mut Graph, party: &str, mode: Mode, target: &str) -> Result<(String, [Term; 3]), String> {
+fn append_deny(
+    graph: &mut Graph,
+    policy: &ValidatedPolicy,
+    rules: &[&str],
+    party: &str,
+    mode: Mode,
+    target: &str,
+) -> Result<(String, [Term; 3]), String> {
     let pred = format!("{AUTH_NS}{}", deny_predicate(mode));
     let triple = triple_of(party, &pred, target);
-    append_bridged_triples(graph, std::slice::from_ref(&triple))?;
+    let origin = rule_origin(&triple, policy, rules);
+    append_bridged_triples(graph, std::slice::from_ref(&triple), &origin)?;
     Ok((pred, triple))
 }
 
@@ -712,19 +725,91 @@ fn triple_of(subject: &str, predicate: &str, object: &str) -> [Term; 3] {
 /// and skipping duplicates (idempotent). Mirroring into the provenance graph is what
 /// lets a later refresh/static-re-materialization tell bridged triples apart from
 /// static WAC/ACP grants without ever inspecting predicate shape. sq-dpk4.
-fn append_bridged_triples(graph: &mut Graph, new_triples: &[[Term; 3]]) -> Result<(), String> {
-    extend_named_graph(graph, AUTH_GRAPH, new_triples)?;
-    extend_named_graph(graph, AUTH_BRIDGED_GRAPH, new_triples)
+///
+/// `origins` ([`rule_origin`]) go to the provenance graph only, so enforcement never
+/// reads them. Each replaces the record its subject held before.
+fn append_bridged_triples(
+    graph: &mut Graph,
+    new_triples: &[[Term; 3]],
+    origins: &[[Term; 3]],
+) -> Result<(), String> {
+    extend_named_graph(graph, AUTH_GRAPH, new_triples, &[])?;
+    extend_named_graph(graph, AUTH_BRIDGED_GRAPH, new_triples, origins)
+}
+
+/// Prefix of the reserved IRIs that name a [`rule_origin`] record.
+const ORIGIN_PREFIX: &str = "urn:sparq:odrl-origin?";
+
+fn is_rule_origin(triple: &[Term; 3]) -> bool {
+    matches!(&triple[0], Term::NamedNode(n) if n.as_str().starts_with(ORIGIN_PREFIX))
+}
+
+/// The record of which `rules` of `policy` produced the bridged `statement`:
+///
+/// ```text
+/// <urn:sparq:odrl-origin?…> rdf:subject S ; rdf:predicate P ; rdf:object O ;
+///     auth:odrlRule RULE ; auth:odrlPolicy POLICY .
+/// ```
+///
+/// There is one record per statement and policy, so storing the same decision again
+/// replaces its record rather than adding to it, even when the policy was parsed afresh
+/// and its blank nodes were renamed. The subject is in the reserved `urn:sparq:` space.
+/// The policy author chooses only the objects.
+///
+/// A rule or policy with no IRI is a blank node, whose label means nothing outside the
+/// parse it came from. Its id is written as a string (what [`Permit::rule`] returns), so
+/// it can still be matched in process. Policies with no IRI share one record.
+fn rule_origin(statement: &[Term; 3], policy: &ValidatedPolicy, rules: &[&str]) -> Vec<[Term; 3]> {
+    let reference = |id: &str| match NamedNode::new(id) {
+        Ok(iri) => Term::NamedNode(iri),
+        Err(_) => Term::Literal(Literal::new_simple_literal(id)),
+    };
+    let policy_ref = policy.iri.as_deref().map(reference);
+    let key = |term: &Term| match term {
+        Term::NamedNode(n) => sparq_reason::n3::encode_for_uri(n.as_str()),
+        _ => String::new(),
+    };
+    let [s, p, o] = statement;
+    let node = Term::NamedNode(NamedNode::new_unchecked(format!(
+        "{ORIGIN_PREFIX}policy={}&subject={}&predicate={}&object={}",
+        policy_ref.as_ref().map(key).unwrap_or_default(),
+        key(s),
+        key(p),
+        key(o),
+    )));
+    let fact = |predicate: String, object: Term| {
+        [node.clone(), Term::NamedNode(NamedNode::new_unchecked(predicate)), object]
+    };
+    let mut out = vec![
+        fact(format!("{RDF_NS}subject"), s.clone()),
+        fact(format!("{RDF_NS}predicate"), p.clone()),
+        fact(format!("{RDF_NS}object"), o.clone()),
+    ];
+    out.extend(policy_ref.map(|iri| fact(format!("{AUTH_NS}odrlPolicy"), iri)));
+    out.extend(rules.iter().map(|rule| fact(format!("{AUTH_NS}odrlRule"), reference(rule))));
+    out
 }
 
 /// Re-intern `name`'s existing triples plus `additions` (deduplicated) into a fresh
 /// sub-graph dictionary and swap it in (matches `install_auth_view`'s rebuild shape).
-fn extend_named_graph(graph: &mut Graph, name: &str, additions: &[[Term; 3]]) -> Result<(), String> {
+/// Every triple about a subject of `records` is replaced by `records` itself.
+fn extend_named_graph(
+    graph: &mut Graph,
+    name: &str,
+    additions: &[[Term; 3]],
+    records: &[[Term; 3]],
+) -> Result<(), String> {
     let g_name = Term::NamedNode(NamedNode::new_unchecked(name));
     let mut terms: Vec<[Term; 3]> = match graph.named_graph(&g_name) {
         Some(sub) => crate::loader::graph_triples(sub),
         None => Vec::new(),
     };
+    if !records.is_empty() {
+        let replaced: rustc_hash::FxHashSet<&Term> = records.iter().map(|t| &t[0]).collect();
+        terms.retain(|t| !replaced.contains(&t[0]));
+        let mut seen: rustc_hash::FxHashSet<&[Term; 3]> = rustc_hash::FxHashSet::default();
+        terms.extend(records.iter().filter(|t| seen.insert(t)).cloned());
+    }
     // A one-shot materialization adds a triple or two: a linear scan beats hashing the
     // whole view. A batch hashes it once instead of scanning it per addition.
     if additions.len() <= 8 {
@@ -921,27 +1006,17 @@ pub fn materialize_prohibition_conditional(
     //    frozen deny, which also honours request context a session cannot carry.
     let reference = materialize_prohibition(graph, policy, request)?;
 
-    // 3. One unconditional deny per prohibition covering this action and target, for
-    //    every agent and anonymous, whoever asked and whatever its conditions.
-    let mut emitted = Vec::new();
-    let mut first = None;
-    for rule in &policy.prohibitions {
-        if !rule_action_target_match(rule, request, mode, target) {
-            continue;
-        }
-        let (head, triples) = append_conditional_grants(
-            graph,
-            &[PUBLIC.to_owned()],
-            &[],
-            &TimeWindow::default(),
-            mode,
-            target,
-            GrantEffect::Deny,
-        )?;
-        first.get_or_insert(head);
-        emitted.extend(triples);
-    }
-    if let Some(first) = first {
+    // 3. One unconditional deny if any prohibition covers this action and target, for
+    //    every agent and anonymous, whoever asked and whatever its conditions. Its origin
+    //    names every such prohibition: the deny stands until all of them are withdrawn.
+    let covering: Vec<&str> = policy
+        .prohibitions
+        .iter()
+        .filter(|rule| rule_action_target_match(rule, request, mode, target))
+        .map(|rule| rule.id.as_str())
+        .collect();
+    if !covering.is_empty() {
+        let (first, mut emitted) = append_public_deny(graph, policy, &covering, mode, target)?;
         emitted.extend(reference.emitted);
         return Ok(BridgeOutcome {
             prohibited: true,
@@ -971,7 +1046,7 @@ fn rule_action_target_match(rule: &Rule, request: &Request, _mode: Mode, target:
 }
 
 /// The deontic force of a materialized `auth:ConditionalGrant` — selects the
-/// `auth:effect` object emitted by [`append_conditional_grants`]. sq-4r70.
+/// `auth:effect` object emitted by [`conditional_grants`]. sq-4r70.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GrantEffect {
     /// A conditional **deny** (`auth:effect auth:Deny`) — the dual: the matched
@@ -991,9 +1066,36 @@ impl GrantEffect {
 
 type GrantEmission = ((String, String, String), Vec<[Term; 3]>);
 
-/// Append `auth:ConditionalGrant` triples (allow OR deny — see `effect`) for each agent
-/// head onto BOTH the `<urn:sparq:auth>` view and the bridged-provenance graph,
-/// preserving existing triples. Returns the `(agent, auth:effect, graph)` audit anchor
+/// Append an unconditional deny of `mode` on `target` for every session, anonymous
+/// included, on behalf of `policy`'s `rules`.
+fn append_public_deny(
+    graph: &mut Graph,
+    policy: &ValidatedPolicy,
+    rules: &[&str],
+    mode: Mode,
+    target: &str,
+) -> Result<GrantEmission, String> {
+    let (first, emitted) = conditional_grants(
+        &[PUBLIC.to_owned()],
+        &[],
+        &TimeWindow::default(),
+        mode,
+        target,
+        GrantEffect::Deny,
+    );
+    // The origin of a conditional head is stated of its effect triple.
+    let effect = format!("{AUTH_NS}effect");
+    let origins: Vec<[Term; 3]> = emitted
+        .iter()
+        .filter(|t| matches!(&t[1], Term::NamedNode(p) if p.as_str() == effect))
+        .flat_map(|t| rule_origin(t, policy, rules))
+        .collect();
+    append_bridged_triples(graph, &emitted, &origins)?;
+    Ok((first, emitted))
+}
+
+/// The `auth:ConditionalGrant` triples (allow OR deny — see `effect`) for each agent
+/// head. Returns the `(agent, auth:effect, graph)` audit anchor
 /// of the first grant AND the full set of emitted head triples (for the bridge ledger).
 /// sq-dpk4 / sq-4r70.
 ///
@@ -1013,15 +1115,14 @@ type GrantEmission = ((String, String, String), Vec<[Term; 3]>);
 /// adds the graph to the `denied` set, which is subtracted from `allowed`
 /// (deny-overrides). The deny's grant IRI carries an `&effect=deny` key so it never
 /// collides with an allow grant for the same `(agent, mode, graph, excepts)`.
-fn append_conditional_grants(
-    graph: &mut Graph,
+fn conditional_grants(
     agents: &[String],
     excepts: &[String],
     window: &TimeWindow,
     mode: Mode,
     target: &str,
     effect: GrantEffect,
-) -> Result<GrantEmission, String> {
+) -> GrantEmission {
     let mut emitted: Vec<[Term; 3]> = Vec::new();
 
     let type_p = NamedNode::new_unchecked(RDF_TYPE);
@@ -1144,12 +1245,14 @@ fn append_conditional_grants(
         }
     }
 
-    append_bridged_triples(graph, &emitted)?;
-    Ok((first.expect("at least one agent head emitted"), emitted))
+    (first.expect("at least one agent head emitted"), emitted)
 }
 
 /// `rdf:type` IRI, for the conditional-grant class triple.
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+
+/// The RDF namespace, for the reification terms of a [`rule_origin`].
+const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 /// `xsd:dateTime` datatype IRI, for the live-clock window bound literals.
 /// sq-0q7n.
@@ -1499,7 +1602,7 @@ fn refresh_prohibition(graph: &mut Graph, policy: &ValidatedPolicy, request: &Re
         // Still applies → re-emit through the normal match path.
         ProhibitionStatus::Applies => materialize_prohibition(graph, policy, request),
         // Unprovable → KEEP the deny by re-emitting it directly (fail-closed).
-        ProhibitionStatus::Ambiguous => reemit_deny(graph, request),
+        ProhibitionStatus::Ambiguous => reemit_deny(graph, policy, request),
     }
 }
 
@@ -1539,7 +1642,7 @@ fn refresh_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request
 /// reconstructed; that emits nothing (and so retracts) — but such an entry could never
 /// have been materialized in the first place (those are the exact fail-closed gates in
 /// [`materialize_prohibition`]), so this branch is unreachable for a tracked deny.
-fn reemit_deny(graph: &mut Graph, request: &Request) -> Result<BridgeOutcome, String> {
+fn reemit_deny(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request) -> Result<BridgeOutcome, String> {
     let Some(mode) = action_to_mode(&request.action) else {
         return Ok(BridgeOutcome::denied(vec![
             "ambiguous prohibition re-eval but action no longer maps; deny not re-emitted"
@@ -1552,7 +1655,10 @@ fn reemit_deny(graph: &mut Graph, request: &Request) -> Result<BridgeOutcome, St
                 .to_owned(),
         ]));
     };
-    freeze_deny(graph, request.party.as_deref(), mode, target)
+    // An ambiguous status means some prohibition still names the request, and
+    // `matched_prohibition` finds the same one.
+    let rule = matched_prohibition(policy, request).map(|rule| rule.id.as_str());
+    freeze_deny(graph, policy, rule.as_slice(), request.party.as_deref(), mode, target)
 }
 
 // ============================================================================
@@ -1654,7 +1760,7 @@ pub(crate) mod count {
 
         // 2. Materialize the permit's one-shot allow (the count was consumed in step 1,
         //    and is re-checked read-only on refresh).
-        Ok(BridgeOutcome { consumed: exercise.consumed, ..emit_allow(graph, permit)? })
+        Ok(BridgeOutcome { consumed: exercise.consumed, ..emit_allow(graph, policy, permit)? })
     }
 
     /// Re-check a tracked counted grant on refresh and re-emit it **iff** it still holds —
@@ -1709,7 +1815,7 @@ pub(crate) mod count {
             // A base grant with no identifiable rule (should not happen for a permission):
             // its permit is not lasting, so nothing is stored.
             return match &decision.permit {
-                Some(permit) => emit_allow(graph, permit),
+                Some(permit) => emit_allow(graph, policy, permit),
                 None => Ok(BridgeOutcome::denied(decision.unmet_constraints)),
             };
         };
@@ -1718,7 +1824,7 @@ pub(crate) mod count {
         match count_status(rule, request, store) {
             // Budget remains, or the rule has no count limit → re-emit the allow grant.
             CountStatus::Satisfied { .. } | CountStatus::NotConstrained => match &decision.permit {
-                Some(permit) => emit_allow(graph, permit),
+                Some(permit) => emit_allow(graph, policy, permit),
                 None => Ok(BridgeOutcome::denied(decision.unmet_constraints.clone())),
             },
             // Exhausted, or unprovable (store outage / malformed) → retract (fail-closed).
@@ -2119,7 +2225,7 @@ fn materialize_odrl_n3_limited(
 
     ledger.checkpoint()?;
     if !deny_triples.is_empty() {
-        append_bridged_triples(graph, &deny_triples).map_err(N3BridgeError::Write)?;
+        append_bridged_triples(graph, &deny_triples, &[]).map_err(N3BridgeError::Write)?;
     }
     // The rules read a prohibition whose constraint has no evidence (no clock, no
     // purpose) as not applying, so they derive no deny for it. The reference path keeps
@@ -2136,7 +2242,7 @@ fn materialize_odrl_n3_limited(
     }
     let mut out = match permitted {
         Some((permit, _)) if derived_grant => {
-            emit_allow(graph, permit).map_err(N3BridgeError::Write)?
+            emit_allow(graph, &parsed_policy, permit).map_err(N3BridgeError::Write)?
         }
         _ => BridgeOutcome::default(),
     };

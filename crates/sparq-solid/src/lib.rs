@@ -309,6 +309,9 @@ pub struct PodStore {
     /// cached static view, so attaching or detaching needs no cache invalidation.
     #[cfg(feature = "odrl-bridge")]
     odrl: odrl_enforce::OdrlEnforcement,
+    /// The trust policy credentials are admitted under and the verdicts installed in the view.
+    #[cfg(feature = "trust-graph")]
+    trust: trust_wire::TrustState,
     /// The graphs the last successful static WAC/ACP materialization covered: every deny
     /// that applies to one of them is in the auth view. Emptied when the view is dropped.
     /// Only these can be granted by an attached ODRL permission.
@@ -531,6 +534,8 @@ impl PodStore {
             last_rebuild: None,
             #[cfg(feature = "odrl-bridge")]
             odrl: odrl_enforce::OdrlEnforcement::default(),
+            #[cfg(feature = "trust-graph")]
+            trust: trust_wire::TrustState::default(),
             #[cfg(feature = "odrl-bridge")]
             statically_covered: Arc::default(),
             acp_context: Default::default(),

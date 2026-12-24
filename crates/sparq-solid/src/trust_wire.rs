@@ -34,6 +34,24 @@
 //!   re-run per request, or used only for an ephemeral, request-scoped view. **Do NOT
 //!   use it to populate a long-lived materialise-once view.**
 //!
+//! ## Where the rules come from, and what is remembered
+//!
+//! [`PodStore::admit_trust_credential`] takes no rules: it derives the effective (narrowed)
+//! ones for the target from the store's own [`TrustStore`]. `admit_trust_credential_static`
+//! takes an explicit rule list and runs the same path. Both remember each verdict that
+//! installed a grant, keyed by `(auth-view epoch, `[`AdmissionCacheKey`]`)`, so presenting the
+//! same credential again neither re-runs the gate nor rebuilds the authorization index.
+//!
+//! The key only selects a candidate. A verdict is reused only when every input it was
+//! derived from (credential, effective rules, target, ABAC rule) is unchanged, and only
+//! while its grants are still in the view. It is retracted, together with those grants,
+//! when a trust document covering its target changes ([`PodStore::put_trust_document`],
+//! [`PodStore::revoke_trust_document`]), when the policy is replaced
+//! ([`PodStore::set_trust_store`]), when its credential is presented as revoked or
+//! withdrawn ([`PodStore::revoke_trust_credential`]), and when it has lapsed. A static
+//! re-materialization or an ODRL refresh rebuilds the view without trust grants; the
+//! credential must then be presented again. Refusals are not remembered.
+//!
 //! ## Honest scope (load-bearing — RESEARCH, NOT a security guarantee)
 //!
 //! The gate verifies a CHECKED issuer signature, but it does **NOT** deliver privacy,
@@ -46,13 +64,16 @@
 
 use crate::authindex::{ANY_CLIENT, ANY_ISSUER};
 use crate::{PodStore, AUTH_GRAPH, AUTH_NS};
-use oxrdf::{Literal, NamedNode, Term, Triple};
+use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
+use sparq_engine::FxHashSet;
 use sparq_trust::admit::{
     admit, admit_static, AdmittedFact, PresentedCredential, Session as TrustSession,
 };
 use sparq_trust::policy::TrustRule;
+use sparq_trust::store::{AdmissionCacheKey, PolicyVersion, TrustDocument, TrustLayer, TrustStore};
 use sparq_trust::wire::{derive_conditional_grants, derive_grants, ConditionalGrant};
+use sparq_zk::field::Fr;
 
 /// What the trust-graph admission pass decided and installed.
 #[derive(Debug, Clone, Default)]
@@ -74,9 +95,48 @@ pub struct TrustStaticOutcome {
     /// the bound holder + the freshness deadline as DYNAMIC conditions re-checked per
     /// request (NOT a frozen unconditional allow).
     pub conditional_grants: Vec<ConditionalGrant>,
-    /// The number of distinct `auth:ConditionalGrant` head-triple sets installed into
-    /// `<urn:sparq:auth>` (one per derived conditional grant).
+    /// The number of distinct `auth:ConditionalGrant` nodes this admission has in
+    /// `<urn:sparq:auth>`, whether it installed them now or found them installed.
     pub installed_count: usize,
+    /// Whether a remembered verdict answered: the admission gate did not run and the view
+    /// did not change.
+    pub cached: bool,
+}
+
+/// A verdict that installed grants, with every input it was derived from.
+#[derive(Debug)]
+struct TrustVerdict {
+    /// Selects candidates; the other fields decide whether one is reused.
+    key: AdmissionCacheKey,
+    /// The commitment to the credential's graph, which a revocation matches on.
+    evidence: Fr,
+    credential: PresentedCredential,
+    /// The rules in force when it was derived.
+    rules: Vec<TrustRule>,
+    /// Whether `rules` came from the store's policy, so a policy change can retract it.
+    from_store: bool,
+    target: NamedNode,
+    abac_rule_n3: String,
+    grants: Vec<ConditionalGrant>,
+    /// The IRIs of the conditional-grant nodes it has in the view.
+    heads: Vec<String>,
+}
+
+impl TrustVerdict {
+    /// Whether every grant has passed its freshness deadline at `now`.
+    fn lapsed(&self, now: i64) -> bool {
+        self.grants.iter().all(|g| g.not_after_unix_secs < now)
+    }
+}
+
+/// The trust policy a [`PodStore`] admits credentials under and the verdicts it has
+/// installed.
+#[derive(Debug, Default)]
+pub(crate) struct TrustState {
+    policy: TrustStore,
+    /// The auth-view epoch at which every verdict was last known to be in the view.
+    epoch: u64,
+    verdicts: Vec<TrustVerdict>,
 }
 
 impl PodStore {
@@ -197,25 +257,280 @@ impl PodStore {
         target: &NamedNode,
         abac_rule_n3: &str,
     ) -> Result<TrustStaticOutcome, String> {
-        let statics = admit_static(credential, rules, target);
-        let conditional_grants = derive_conditional_grants(&statics, abac_rule_n3)?;
-        let mut installed_count = 0usize;
-        // A dropped view is not rebuilt by trust grants (see `PodStore::grant_view`).
-        if let Some(view) = self.grant_view() {
-            let result = conditional_grants.iter().try_for_each(|cg| {
-                install_conditional_grant(view, target, cg)?;
-                installed_count += 1;
-                Ok(())
+        self.admit_static_verdict(credential, rules.to_vec(), None, target, abac_rule_n3)
+    }
+
+    /// Admit a presented `credential` for `target` under the store's own trust policy: the
+    /// effective rules are the server-wide document narrowed by every per-`.acr` document
+    /// covering `target` ([`TrustStore::effective_rules_at`]), so a caller cannot admit under
+    /// rules the policy does not hold. With no server-wide document nothing is admitted.
+    ///
+    /// The derived grants are installed as [`PodStore::admit_trust_credential_static`]
+    /// installs them, holder and freshness re-checked per request, and are limited to
+    /// `target` whatever else `abac_rule_n3` names. Presenting the same credential again
+    /// answers from the remembered verdict ([`TrustStaticOutcome::cached`]) until something
+    /// it rests on changes; see the module docs for what retracts one.
+    ///
+    /// `now_unix_secs` is the trusted current time. It decides which certification windows
+    /// are open, and a grant already past its deadline is not installed.
+    ///
+    /// # Errors
+    ///
+    /// As [`PodStore::admit_trust_credential_static`].
+    pub fn admit_trust_credential(
+        &mut self,
+        credential: &PresentedCredential,
+        target: &NamedNode,
+        abac_rule_n3: &str,
+        now_unix_secs: i64,
+    ) -> Result<TrustStaticOutcome, String> {
+        let rules = self.trust.policy.effective_rules_at(target, now_unix_secs);
+        self.admit_static_verdict(credential, rules, Some(now_unix_secs), target, abac_rule_n3)
+    }
+
+    /// The trust policy [`PodStore::admit_trust_credential`] admits under.
+    pub fn trust_store(&self) -> &TrustStore {
+        &self.trust.policy
+    }
+
+    /// Replace the whole trust policy, retracting every grant admitted under the previous
+    /// one. Returns the number of verdicts retracted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the authorization view cannot be written; the view is then
+    /// dropped, so every request is denied until it is re-materialized.
+    pub fn set_trust_store(&mut self, policy: TrustStore) -> Result<usize, String> {
+        self.trust.policy = policy;
+        self.change_trust_grants(|v| v.from_store, None)
+    }
+
+    /// Install or update one trust document, retracting every grant admitted for a target
+    /// it covers. Returns the number of verdicts retracted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, changing nothing, if the document's version is not newer than the
+    /// one stored at its layer. A failed view write is reported as
+    /// [`PodStore::set_trust_store`] reports it.
+    pub fn put_trust_document(&mut self, document: TrustDocument) -> Result<usize, String> {
+        self.trust.policy.put(document).map_err(|e| e.to_string())?;
+        self.retract_superseded_trust_grants()
+    }
+
+    /// Remove the trust document at `layer`, retracting every grant admitted for a target
+    /// it covered. Returns the number of verdicts retracted.
+    ///
+    /// # Errors
+    ///
+    /// As [`PodStore::set_trust_store`].
+    pub fn revoke_trust_document(&mut self, layer: &TrustLayer) -> Result<usize, String> {
+        self.trust.policy.revoke(layer);
+        self.retract_superseded_trust_grants()
+    }
+
+    /// Retract every grant a presentation of `credential` installed, for any target and
+    /// under any rules: the entry point for a status check that finds it revoked. The match
+    /// is on the credential's committed graph, so neither its asserted issuance time nor
+    /// the encoding of its signature matters. Presenting a credential with
+    /// [`PresentedCredential::revoked`] set does the same. Returns the number of verdicts
+    /// retracted.
+    ///
+    /// Grants from [`PodStore::admit_trust_credential_with_rule`] are per-request snapshots
+    /// and are not tracked.
+    ///
+    /// # Errors
+    ///
+    /// As [`PodStore::set_trust_store`].
+    pub fn revoke_trust_credential(&mut self, credential: &PresentedCredential) -> Result<usize, String> {
+        match evidence_commitment(credential) {
+            Some(evidence) => self.change_trust_grants(|v| v.evidence == evidence, None),
+            None => Ok(0), // never admitted
+        }
+    }
+
+    /// Retract the verdicts whose target is under a different policy version than the one
+    /// they were derived from.
+    fn retract_superseded_trust_grants(&mut self) -> Result<usize, String> {
+        let policy = std::mem::take(&mut self.trust.policy);
+        let retracted = self.change_trust_grants(
+            |v| v.from_store && policy.policy_version(&v.target) != v.key.policy_version,
+            None,
+        );
+        self.trust.policy = policy;
+        retracted
+    }
+
+    /// The one static admission path. `now` is `Some` when `rules` were derived from the
+    /// store's policy.
+    fn admit_static_verdict(
+        &mut self,
+        credential: &PresentedCredential,
+        rules: Vec<TrustRule>,
+        now: Option<i64>,
+        target: &NamedNode,
+        abac_rule_n3: &str,
+    ) -> Result<TrustStaticOutcome, String> {
+        if credential.revoked {
+            self.revoke_trust_credential(credential)?;
+            return Ok(TrustStaticOutcome::default());
+        }
+        let Some(key) = self.admission_key(credential, target, now.is_some()) else {
+            return Ok(TrustStaticOutcome::default()); // no claim is bound to a holder
+        };
+        self.forget_dropped_trust_verdicts();
+        // The same admission, but for the credential.
+        let same_request = |v: &TrustVerdict| {
+            v.from_store == now.is_some()
+                && v.target == *target
+                && v.abac_rule_n3 == abac_rule_n3
+                // Two explicit rule lists are two admissions; a policy has one at a time.
+                && (v.from_store || v.rules == rules)
+        };
+        let lapsed = |v: &TrustVerdict| now.is_some_and(|now| v.lapsed(now));
+        if self.may_install_grants() {
+            let known = self
+                .trust
+                .verdicts
+                .iter()
+                .find(|v| {
+                    v.key == key
+                        && same_request(v)
+                        && v.credential == *credential
+                        && v.rules == rules
+                        && !lapsed(v)
+                });
+            if let Some(v) = known {
+                return Ok(TrustStaticOutcome {
+                    conditional_grants: v.grants.clone(),
+                    installed_count: v.heads.len(),
+                    cached: true,
+                });
+            }
+        }
+        let mut grants =
+            derive_conditional_grants(&admit_static(credential, &rules, target), abac_rule_n3)?;
+        if let Some(now) = now {
+            // The policy was consulted for `target` alone, so a rule naming other resources
+            // grants nothing on them here; and a lapsed grant could never apply.
+            grants.retain(|g| {
+                g.not_after_unix_secs >= now
+                    && matches!(&g.grant.object, Term::NamedNode(o) if o == target)
             });
+        }
+        let mut heads: Vec<String> = grants.iter().filter_map(|g| grant_iri(target, g)).collect();
+        heads.sort_unstable();
+        heads.dedup();
+        let installed_count = if self.may_install_grants() { heads.len() } else { 0 };
+        let verdict = match evidence_commitment(credential) {
+            Some(evidence) if installed_count > 0 => Some(TrustVerdict {
+                key,
+                evidence,
+                credential: credential.clone(),
+                rules: rules.clone(),
+                from_store: now.is_some(),
+                target: target.clone(),
+                abac_rule_n3: abac_rule_n3.to_owned(),
+                grants: grants.clone(),
+                heads,
+            }),
+            _ => None,
+        };
+        // What this admission supersedes. A refusal supersedes only the verdict on the very
+        // same credential: one that copies another's claims without its signature must not
+        // retract that other's grant. An admitted credential is signed, so it also replaces
+        // a verdict on a re-encoding of itself, and the ledger holds one per credential.
+        let admitted = verdict.as_ref().map(|v| (v.evidence, v.credential.issued_at_unix_secs));
+        let superseded = |v: &TrustVerdict| {
+            same_request(v)
+                && (v.credential == *credential
+                    || admitted == Some((v.evidence, v.credential.issued_at_unix_secs)))
+        };
+        self.change_trust_grants(|v| lapsed(v) || superseded(v), verdict)?;
+        Ok(TrustStaticOutcome { conditional_grants: grants, installed_count, cached: false })
+    }
+
+    /// The cache key of admitting `credential` for `target`, or `None` when no claim has an
+    /// IRI subject to bind a grant to. The holder is the least of those subjects, so it does
+    /// not depend on the order the claims were listed in.
+    fn admission_key(
+        &self,
+        credential: &PresentedCredential,
+        target: &NamedNode,
+        from_store: bool,
+    ) -> Option<AdmissionCacheKey> {
+        let holder = credential
+            .graph
+            .iter()
+            .filter_map(|t| match &t.subject {
+                NamedOrBlankNode::NamedNode(n) => Some(n),
+                NamedOrBlankNode::BlankNode(_) => None,
+            })
+            .min_by_key(|n| n.as_str())?;
+        let mut key = self.trust.policy.admission_cache_key(credential, holder, target);
+        if !from_store {
+            key.policy_version = PolicyVersion(0); // an explicit rule list has no version
+        }
+        Some(key)
+    }
+
+    /// Forget the verdicts whose grants are no longer in the view. Every rebuild of the
+    /// view bumps the epoch, so this looks only when something else has changed it.
+    fn forget_dropped_trust_verdicts(&mut self) {
+        if self.trust.epoch == self.epoch {
+            return;
+        }
+        let present: FxHashSet<String> = match self.graph.named_graph(&auth_graph_name()) {
+            Some(view) if !self.trust.verdicts.is_empty() => crate::loader::graph_triples(view)
+                .into_iter()
+                .filter_map(|[s, _, _]| match s {
+                    Term::NamedNode(n) => Some(n.into_string()),
+                    _ => None,
+                })
+                .collect(),
+            _ => FxHashSet::default(),
+        };
+        self.trust.verdicts.retain(|v| v.heads.iter().any(|h| present.contains(h)));
+        self.trust.epoch = self.epoch;
+    }
+
+    /// Remove the verdicts `gone` selects, add `new`, and bring the view in line: a grant
+    /// leaves it only when no remaining verdict rests on it. Returns the number removed.
+    fn change_trust_grants(
+        &mut self,
+        gone: impl Fn(&TrustVerdict) -> bool,
+        new: Option<TrustVerdict>,
+    ) -> Result<usize, String> {
+        self.forget_dropped_trust_verdicts();
+        let (gone, mut kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.trust.verdicts).into_iter().partition(gone);
+        let added: Vec<[Term; 3]> = new
+            .iter()
+            .flat_map(|v| v.grants.iter().filter_map(|g| conditional_grant_head(&v.target, g)))
+            .flatten()
+            .collect();
+        kept.extend(new);
+        let held: FxHashSet<&String> = kept.iter().flat_map(|v| &v.heads).collect();
+        let stale: FxHashSet<String> = gone
+            .iter()
+            .flat_map(|v| &v.heads)
+            .filter(|h| !held.contains(h))
+            .cloned()
+            .collect();
+        self.trust.verdicts = kept;
+        if added.is_empty() && stale.is_empty() {
+            return Ok(gone.len());
+        }
+        // An empty view means "materialized, nothing granted" once a static materialization
+        // has produced one, and must not be left behind otherwise.
+        let keep_empty = self.installed_acp.is_some();
+        if let Some(view) = self.grant_view() {
+            let result = rewrite_auth_view(view, &stale, added, keep_empty);
             self.grant_write_result(result)?;
-        }
-        if installed_count > 0 {
             self.reindex_with(crate::ReindexScope::Full);
+            self.trust.epoch = self.epoch;
         }
-        Ok(TrustStaticOutcome {
-            conditional_grants,
-            installed_count,
-        })
+        Ok(gone.len())
     }
 }
 
@@ -227,34 +542,71 @@ fn abac_rule_n3_for(_store: &PodStore) -> &'static str {
     ""
 }
 
+/// The commitment identifying a credential's claims, or `None` for a graph that has none
+/// (which the gate never admits).
+fn evidence_commitment(credential: &PresentedCredential) -> Option<Fr> {
+    let salt = sparq_zk::encode::salt_from_bytes(&credential.salt);
+    sparq_zk::commit::commit_triples(&credential.graph, salt).ok().map(|c| c.commitment)
+}
+
+fn auth_graph_name() -> Term {
+    Term::NamedNode(NamedNode::new_unchecked(AUTH_GRAPH))
+}
+
 /// Append `auth:*` grant triples into `<urn:sparq:auth>` (creating it if absent),
 /// de-duplicated — the same install discipline the ODRL bridge uses, kept local to
 /// the `trust-graph` feature so it composes with the unchanged materialiser without
 /// touching the ODRL path.
 fn install_auth_grants(graph: &mut Graph, grants: &[Triple]) -> Result<(), String> {
-    let g_name = Term::NamedNode(NamedNode::new_unchecked(AUTH_GRAPH));
-    let mut terms: Vec<[Term; 3]> = match graph.named_graph(&g_name) {
-        Some(sub) => crate::loader::graph_triples(sub),
-        None => Vec::new(),
-    };
-    for t in grants {
-        let subj = match &t.subject {
-            oxrdf::NamedOrBlankNode::NamedNode(n) => Term::NamedNode(n.clone()),
-            oxrdf::NamedOrBlankNode::BlankNode(b) => Term::BlankNode(b.clone()),
-        };
-        let triple = [subj, Term::NamedNode(t.predicate.clone()), t.object.clone()];
-        if !terms.contains(&triple) {
-            terms.push(triple);
-        }
-    }
-    write_back_auth_terms(graph, &g_name, terms)
+    let added = grants
+        .iter()
+        .map(|t| {
+            let subject = match &t.subject {
+                NamedOrBlankNode::NamedNode(n) => Term::NamedNode(n.clone()),
+                NamedOrBlankNode::BlankNode(b) => Term::BlankNode(b.clone()),
+            };
+            [subject, Term::NamedNode(t.predicate.clone()), t.object.clone()]
+        })
+        .collect();
+    rewrite_auth_view(graph, &FxHashSet::default(), added, true)
 }
 
-/// Install one `auth:ConditionalGrant` for a derived trust-graph grant, with its DYNAMIC
+/// Rewrite `<urn:sparq:auth>` without the triples about a `stale` conditional grant and
+/// with `added`, de-duplicated. A result with no triples is installed as an empty view only
+/// when `keep_empty`, and otherwise removes it.
+fn rewrite_auth_view(
+    graph: &mut Graph,
+    stale: &FxHashSet<String>,
+    added: Vec<[Term; 3]>,
+    keep_empty: bool,
+) -> Result<(), String> {
+    let g_name = auth_graph_name();
+    let mut terms: Vec<[Term; 3]> = match graph.named_graph(&g_name) {
+        Some(view) => crate::loader::graph_triples(view),
+        None => Vec::new(),
+    };
+    terms.retain(|[s, _, _]| !matches!(s, Term::NamedNode(n) if stale.contains(n.as_str())));
+    for t in added {
+        if !terms.contains(&t) {
+            terms.push(t);
+        }
+    }
+    if terms.is_empty() && !keep_empty {
+        return crate::loader::drop_named_view(graph, &g_name);
+    }
+    let mut dict = sparq_core::dict::Dict::new();
+    let ids: Vec<[sparq_core::dict::Id; 3]> = terms
+        .iter()
+        .map(|t| [dict.intern(&t[0]), dict.intern(&t[1]), dict.intern(&t[2])])
+        .collect();
+    crate::loader::install_named_view(graph, g_name, Graph::from_parts(dict, ids))
+}
+
+/// The triples of one `auth:ConditionalGrant` for a derived trust-graph grant, with its DYNAMIC
 /// conditions (holder + freshness) carried as data the shipped sq-0q7n
 /// `AuthIndex::cond_applies` path re-checks **per request** — the materialise-time half
 /// of the `sq-xc4y` split. The head is the SAME shape the ODRL bridge emits
-/// (`append_conditional_grants`), so it is honoured by the unchanged session-scoped
+/// (`conditional_grants`), so it is honoured by the unchanged session-scoped
 /// evaluator:
 ///
 /// - `auth:effect auth:Allow` — a conditional allow;
@@ -268,30 +620,15 @@ fn install_auth_grants(graph: &mut Graph, grants: &[Triple]) -> Result<(), Strin
 /// - `auth:notAfter "<issued_at+freshWithin>"^^xsd:dateTime` — the freshness deadline,
 ///   re-checked against `Session.now` per request (the deferred DYNAMIC freshness check;
 ///   a lapsed credential denies *that request* without a re-materialise).
-fn install_conditional_grant(graph: &mut Graph, target: &NamedNode, cg: &ConditionalGrant) -> Result<(), String> {
-    let Some(mode_iri) = mode_iri_for_auth_pred(cg.grant.predicate.as_str()) else {
-        return Ok(()); // not an auth:read|write|append|control grant → nothing to install
-    };
-    let g_name = Term::NamedNode(NamedNode::new_unchecked(AUTH_GRAPH));
-    let mut terms: Vec<[Term; 3]> = match graph.named_graph(&g_name) {
-        Some(sub) => crate::loader::graph_triples(sub),
-        None => Vec::new(),
-    };
-
+///
+/// `None` for a derived predicate that is not one of the four access modes.
+fn conditional_grant_head(target: &NamedNode, cg: &ConditionalGrant) -> Option<Vec<[Term; 3]>> {
+    let mode_iri = mode_iri_for_auth_pred(cg.grant.predicate.as_str())?;
     let not_after = unix_to_xsd_datetime(cg.not_after_unix_secs);
-    // A deterministic grant IRI keyed on (holder, mode, graph, notAfter) so re-running
-    // static admission for the same credential is idempotent (no duplicate heads) and a
-    // different freshness deadline does not silently overwrite an earlier one.
-    let grant_iri = format!(
-        "urn:sparq:trust-cond?agent={}&mode={}&graph={}&notAfter={}",
-        sparq_reason::n3::encode_for_uri(cg.holder.as_str()),
-        sparq_reason::n3::encode_for_uri(mode_iri),
-        sparq_reason::n3::encode_for_uri(target.as_str()),
-        sparq_reason::n3::encode_for_uri(&not_after),
-    );
+    let grant_iri = grant_iri(target, cg)?;
     let g = Term::NamedNode(NamedNode::new_unchecked(&grant_iri));
     let xsd_datetime = NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#dateTime");
-    let head: Vec<[Term; 3]> = vec![
+    Some(vec![
         [
             g.clone(),
             Term::NamedNode(NamedNode::new_unchecked(
@@ -336,25 +673,21 @@ fn install_conditional_grant(graph: &mut Graph, target: &NamedNode, cg: &Conditi
             Term::NamedNode(NamedNode::new_unchecked(format!("{AUTH_NS}notAfter"))),
             Term::Literal(Literal::new_typed_literal(not_after, xsd_datetime)),
         ],
-    ];
-    for t in head {
-        if !terms.contains(&t) {
-            terms.push(t);
-        }
-    }
-    write_back_auth_terms(graph, &g_name, terms)
+    ])
 }
 
-/// Re-intern the `<urn:sparq:auth>` sub-graph from a flat term list and write it back
-/// (mirrors `install_auth_view`). Shared by the unconditional + conditional installers.
-fn write_back_auth_terms(graph: &mut Graph, g_name: &Term, terms: Vec<[Term; 3]>) -> Result<(), String> {
-    let mut dict = sparq_core::dict::Dict::new();
-    let ids: Vec<[sparq_core::dict::Id; 3]> = terms
-        .iter()
-        .map(|t| [dict.intern(&t[0]), dict.intern(&t[1]), dict.intern(&t[2])])
-        .collect();
-    let sub = Graph::from_parts(dict, ids);
-    crate::loader::install_named_view(graph, g_name.clone(), sub)
+/// The IRI of the conditional grant for `cg` on `target`, deterministic in everything the
+/// grant says (holder, mode, graph, deadline): re-running an admission is idempotent, and a
+/// different deadline does not overwrite an earlier one.
+fn grant_iri(target: &NamedNode, cg: &ConditionalGrant) -> Option<String> {
+    let mode_iri = mode_iri_for_auth_pred(cg.grant.predicate.as_str())?;
+    Some(format!(
+        "urn:sparq:trust-cond?agent={}&mode={}&graph={}&notAfter={}",
+        sparq_reason::n3::encode_for_uri(cg.holder.as_str()),
+        sparq_reason::n3::encode_for_uri(mode_iri),
+        sparq_reason::n3::encode_for_uri(target.as_str()),
+        sparq_reason::n3::encode_for_uri(&unix_to_xsd_datetime(cg.not_after_unix_secs)),
+    ))
 }
 
 /// Map a derived `auth:read|write|append|control` predicate IRI to its `acl:` mode IRI

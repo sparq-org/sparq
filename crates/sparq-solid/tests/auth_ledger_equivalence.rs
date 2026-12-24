@@ -161,7 +161,7 @@ fn views(graph: &Graph) -> BTreeMap<String, Value> {
             continue;
         }
         let scan = graph.store().scan(&[None, None, None]);
-        let mut triples: Vec<_> = scan
+        let mut triples: Vec<String> = scan
             .rows
             .iter()
             .map(|row| {
@@ -173,6 +173,8 @@ fn views(graph: &Graph) -> BTreeMap<String, Value> {
                     graph.dict().term(o)
                 )
             })
+            // Rule-origin records came after the baseline; tests/odrl_bridge.rs covers them.
+            .filter(|triple| !triple.starts_with("<urn:sparq:odrl-origin?"))
             .collect();
         triples.sort();
         views.insert(name.as_str().into(), compact_view(&triples));
