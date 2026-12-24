@@ -1,0 +1,75 @@
+{
+  "id": "replica/snapshot-join",
+  "families": ["state and snapshot join"],
+  "requirements": ["CRDT-JOIN-1", "CRDT-JOURNAL-2"],
+  "why": "A holds an add and its removal, B holds a concurrent add and the first add only. Joining B's state into A and A's into B gives the same state: (a,1) is in both contexts and live only at B, so it goes; (c,1) is unknown to A, so it stays. The frontiers unite. Delivering an envelope a snapshot already covered changes nothing.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "add": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "remove": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    },
+    "other": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["Yw", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "add", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "remove", "outcome": "applied"}},
+    {"receive": {"at": "Y", "envelope": "add", "outcome": "applied"}},
+    {"receive": {"at": "Y", "envelope": "other", "outcome": "applied"}},
+    {"join": {"from": "X", "into": "Y"}},
+    {
+      "state": {
+        "at": ["Y"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["Yw", "1"]]},
+        "context": {"clock": {"YQ": "1", "Yw": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1", "Yg": "1", "Yw": "1"}, "cloud": []}
+      }
+    },
+    {"join": {"from": "Y", "into": "X"}},
+    {
+      "state": {
+        "at": ["X", "Y"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["Yw", "1"]]},
+        "context": {"clock": {"YQ": "1", "Yw": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1", "Yg": "1", "Yw": "1"}, "cloud": []}
+      }
+    },
+    {"receive": {"at": "Y", "envelope": "remove", "outcome": "duplicate"}},
+    {"restart": "Y"},
+    {
+      "state": {
+        "at": ["X", "Y"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["Yw", "1"]]},
+        "context": {"clock": {"YQ": "1", "Yw": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1", "Yg": "1", "Yw": "1"}, "cloud": []}
+      }
+    }
+  ]
+}

@@ -297,7 +297,7 @@ impl OriginEvaluator {
             let (deleted, inserted) = self.concrete(effects, &mut terms)?;
             if done + 1 < operations.len() {
                 let working = working.get_or_insert_with(|| self.graph.fork());
-                apply(working, &inserted, deleted.difference(&inserted));
+                apply(working, &inserted, &deleted);
             }
             inserts.retain(|quad| !deleted.contains(quad));
             inserts.extend(inserted);
@@ -411,9 +411,6 @@ impl OriginEvaluator {
         let Some(id) = self.skolem.parse(iri) else {
             return Ok(false);
         };
-        if id.dataset != self.replica.admission().dataset {
-            return Ok(false);
-        }
         let Some(bytes) = self.replica.envelope_bytes(&id.envelope)? else {
             return Ok(false);
         };
@@ -483,8 +480,8 @@ fn materialise(state: &DatasetState) -> Graph {
     Graph::load_dataset(&text, "nquads").expect("canonical quads are N-Quads")
 }
 
-/// Makes `inserts` present and `deletes` absent; the two are disjoint. A named
-/// graph exists exactly while it holds a quad.
+/// Removes `deletes`, then adds `inserts`. A named graph exists exactly while it
+/// holds a quad.
 fn apply<'q>(
     graph: &mut Graph,
     inserts: impl IntoIterator<Item = &'q CanonicalQuad>,

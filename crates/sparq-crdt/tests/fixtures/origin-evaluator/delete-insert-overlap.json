@@ -1,0 +1,83 @@
+{
+  "id": "origin-evaluator/delete-insert-overlap",
+  "families": ["DELETE/INSERT WHERE overlap"],
+  "requirements": ["CRDT-UPD-WHERE-1", "CRDT-UPD-WHERE-2", "CRDT-MUT-3"],
+  "why": "D is {s p 1, s p 2} and I is {s p 1, s q 1, s q 2}. s p 1 is in both: its old dot goes and it has a fresh one. s p 2 is only in D. Both sets come from the same two solutions, so the deletion does not hide anything from the insertion.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg"},
+  "steps": [
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :s :p 1 , 2 }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d1}}"
+            },
+            {
+              "quad": "<http://e/s> <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d2}}"
+            }
+          ],
+          "removes": []
+        },
+        "as": "base"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> DELETE { ?s :p ?o } INSERT { ?s :p 1 . ?s :q ?o } WHERE { ?s :p ?o }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d3}}"
+            },
+            {
+              "quad": "<http://e/s> <http://e/q> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d4}}"
+            },
+            {
+              "quad": "<http://e/s> <http://e/q> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d5}}"
+            }
+          ],
+          "removes": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dots": ["{{d1}}"]
+            },
+            {
+              "quad": "<http://e/s> <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dots": ["{{d2}}"]
+            }
+          ]
+        },
+        "as": "change"
+      }
+    },
+    {"receive": {"at": "B", "envelope": "change", "outcome": "applied"}},
+    {"receive": {"at": "B", "envelope": "base", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["A", "B"],
+        "store": {
+          "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .": [
+            "{{d3}}"
+          ],
+          "<http://e/s> <http://e/q> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .": [
+            "{{d4}}"
+          ],
+          "<http://e/s> <http://e/q> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .": [
+            "{{d5}}"
+          ]
+        }
+      }
+    }
+  ]
+}

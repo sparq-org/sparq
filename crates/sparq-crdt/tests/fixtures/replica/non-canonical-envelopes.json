@@ -1,0 +1,240 @@
+{
+  "id": "replica/non-canonical-envelopes",
+  "families": ["canonical envelope rejection"],
+  "requirements": ["CRDT-WIRE-2", "CRDT-WIRE-3", "CRDT-WIRE-4"],
+  "why": "`good` is accepted in its RFC 8785 form, given here as bytes. Every other input is that text with one deviation, or is not an envelope at all. One identity has one byte form, so nothing is normalised.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "good": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    }
+  },
+  "steps": [
+    {
+      "receive": {
+        "at": "X",
+        "bytes": " {\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "leading white space"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}\n",
+        "outcome": "rejected",
+        "because": "trailing line break"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{ \"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "white space inside"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"origin\":\"YQ\",\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "members out of order"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\",\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "a member twice"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"request\":\"DELETE WHERE { ?s ?p ?o }\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "an unknown member"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}]}",
+        "outcome": "rejected",
+        "because": "a member missing"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":2}",
+        "outcome": "rejected",
+        "because": "a JSON number"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"02\"}",
+        "outcome": "rejected",
+        "because": "a leading zero"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"0\"}",
+        "outcome": "rejected",
+        "because": "sequence zero"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"0\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "dot counter zero"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"+3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "a sign"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ==\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "base64 padding"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YR\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "base64 with stray low bits"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/\\u0073\\u0032> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "needless JSON escapes"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2>  <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "two spaces in a quad"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\"^^<http://www.w3.org/2001/XMLSchema#string> .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "xsd:string written out"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\\n\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "a line break in a quad"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"},{\"dot\":[\"YQ\",\"3\"],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[],\"sequence\":\"2\"}",
+        "outcome": "rejected",
+        "because": "adds out of order"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[],\"basis\":{\"clock\":{\"YQ\":\"2\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"Yw\",\"removes\":[{\"dots\":[[\"YQ\",\"2\"],[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"1\"}",
+        "outcome": "rejected",
+        "because": "dots out of order"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"Yw\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"],[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"1\"}",
+        "outcome": "rejected",
+        "because": "a dot listed twice"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"Yw\",\"removes\":[{\"dots\":[],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"1\"}",
+        "outcome": "rejected",
+        "because": "a removal without dots"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[[\"YQ\",\"2\"]]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"Yw\",\"removes\":[],\"sequence\":\"1\"}",
+        "outcome": "rejected",
+        "because": "a basis whose cloud continues its clock"
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "INSERT DATA { <http://e/s> <http://e/p> 1 }",
+        "outcome": "rejected",
+        "because": "a SPARQL request"
+      }
+    },
+    {"receive": {"at": "X", "bytes": "", "outcome": "rejected", "because": "nothing"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {}, "cloud": []},
+        "frontier": {"clock": {}, "cloud": []}
+      }
+    },
+    {
+      "receive": {
+        "at": "X",
+        "bytes": "{\"adds\":[{\"dot\":[\"YQ\",\"2\"],\"quad\":\"<http://e/s2> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{\"YQ\":\"1\"},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[{\"dots\":[[\"YQ\",\"1\"]],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"sequence\":\"2\"}",
+        "outcome": "applied"
+      }
+    },
+    {"receive": {"at": "X", "envelope": "good", "outcome": "duplicate"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {"<http://e/s2> <http://e/p> \"1\" .": [["YQ", "2"]]},
+        "context": {"clock": {"YQ": "2"}, "cloud": []},
+        "frontier": {"clock": {}, "cloud": [["YQ", "2"]]}
+      }
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "id": "replica/concurrent-adds-of-one-quad",
+  "families": ["permutations"],
+  "requirements": ["CRDT-DATA-1", "CRDT-STATE-2"],
+  "why": "Two origins add one quad without seeing each other. Both dots live under it and it is one visible quad. A removal that saw only (a,1) leaves (b,1); a removal that saw both removes the quad.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "a": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "b": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+      "removes": []
+    },
+    "removeA": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    },
+    "removeBoth": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [
+        {"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"], ["Yg", "1"]]}
+      ]
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "envelopes": ["a", "b", "removeA"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["Yg", "1"]]},
+        "context": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []}
+      }
+    },
+    {"receive": {"at": "X", "envelope": "a", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "b", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"], ["Yg", "1"]]},
+        "context": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []}
+      }
+    },
+    {"receive": {"at": "X", "envelope": "removeBoth", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []}
+      }
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "id": "origin-evaluator/insert-data-blank-nodes",
+  "families": ["INSERT DATA with blank nodes", "skolem IRIs"],
+  "requirements": ["CRDT-BNODE-1", "CRDT-BNODE-2", "CRDT-BNODE-3", "CRDT-UPD-INSERT-DATA-1"],
+  "why": "In one operation _:x is one node wherever it occurs and _:y is another. The next operation, and the same request sent again, use new nodes. So there are five IRIs under the skolem base, all different, and no blank node.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg"},
+  "steps": [
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { _:x :p _:y . GRAPH :g { _:x :p 1 } } ; INSERT DATA { _:z :p 1 }",
+        "envelope": {
+          "adds": [
+            {"quad": "{{x}} <http://e/p> {{y}} .", "dot": "{{d1}}"},
+            {
+              "quad": "{{x}} <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dot": "{{d2}}"
+            },
+            {
+              "quad": "{{z}} <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d3}}"
+            }
+          ],
+          "removes": []
+        },
+        "as": "one"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { _:x :p _:y }",
+        "envelope": {
+          "adds": [{"quad": "{{x2}} <http://e/p> {{y2}} .", "dot": "{{d4}}"}],
+          "removes": []
+        },
+        "as": "two"
+      }
+    },
+    {"receive": {"at": "B", "envelope": "one", "outcome": "applied"}},
+    {"receive": {"at": "B", "envelope": "two", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["A", "B"],
+        "store": {
+          "{{x}} <http://e/p> {{y}} .": ["{{d1}}"],
+          "{{x}} <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .": [
+            "{{d2}}"
+          ],
+          "{{z}} <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .": ["{{d3}}"],
+          "{{x2}} <http://e/p> {{y2}} .": ["{{d4}}"]
+        }
+      }
+    }
+  ]
+}

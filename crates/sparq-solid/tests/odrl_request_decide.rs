@@ -336,6 +336,38 @@ fn membership_and_clock_are_read_per_request() {
     );
 }
 
+/// Leaving one collection restores static rights and exposes any independent
+/// permissions, while other assets in that collection remain subject to its rules.
+#[test]
+fn withdrawing_membership_changes_only_the_selected_edge() {
+    const SHARED: &str = "urn:collection:shared";
+    let mut s = store();
+    s.add_odrl_asset_membership(N2, SHARED);
+    s.attach_odrl_policy(policy("prohibition", "use", "", None, Some(NOTES)).unwrap())
+        .unwrap();
+    s.attach_odrl_policy(policy("permission", "append", "", Some(BOB), Some(SHARED)).unwrap())
+        .unwrap();
+    let alice = session(Some(ALICE), None);
+    let bob = session(Some(BOB), None);
+    assert!(!holds(&s, &alice, N2, Mode::Read));
+    assert!(!holds(&s, &alice, N2, Mode::Write));
+    assert!(!holds(&s, &bob, N2, Mode::Append));
+    assert!(!s.decide_removal(&alice, N2).allow);
+
+    s.remove_odrl_asset_membership(N2, NOTES);
+    assert!(holds(&s, &alice, N2, Mode::Read));
+    assert!(holds(&s, &alice, N2, Mode::Write));
+    s.remove_odrl_asset_membership(N2, NOTES); // already absent
+    assert!(holds(&s, &bob, N2, Mode::Append));
+    assert!(!holds(&s, &bob, N1, Mode::Read));
+    assert!(s.decide_removal(&alice, N2).allow);
+
+    s.remove_odrl_asset_membership(N2, SHARED);
+    assert!(!holds(&s, &bob, N2, Mode::Append));
+    s.add_odrl_asset_membership(N2, NOTES);
+    assert!(!holds(&s, &alice, N2, Mode::Read));
+}
+
 /// A policy whose conflict strategy `decide` cannot honour is refused at attach time.
 #[test]
 fn unhonourable_conflict_strategy_is_refused() {

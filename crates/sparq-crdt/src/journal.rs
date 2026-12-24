@@ -537,12 +537,25 @@ impl Journal {
 
     /// Marks the journal failed until the caller's write is known durable.
     fn begin_write(&mut self) -> Result<(), CrdtError> {
-        if std::mem::replace(&mut self.failed, true) {
+        self.writable()?;
+        self.failed = true;
+        Ok(())
+    }
+
+    /// An error if an earlier write failed, so that what is on disk is unknown.
+    pub(crate) fn writable(&self) -> Result<(), CrdtError> {
+        if self.failed {
             return Err(CrdtError::Io(std::io::Error::other(
                 "an earlier journal write failed; reopen the journal to recover",
             )));
         }
         Ok(())
+    }
+
+    /// Leaves the journal as a failed write would.
+    #[cfg(test)]
+    pub(crate) fn simulate_failed_write(&mut self) {
+        self.failed = true;
     }
 
     /// True iff the identity is in the frontier (present or pruned).
@@ -1042,7 +1055,7 @@ mod tests {
             3,
             rid(b"peer-b"),
             sequence,
-            CausalSummary::new(),
+            CausalSummary::from_parts(BTreeMap::from([(rid(b"peer-a"), 1)]), Vec::new()).unwrap(),
             Vec::new(),
             vec![ObservedRemove {
                 quad: quad("<https://ex/s1> <https://ex/p> \"v\" ."),

@@ -166,8 +166,13 @@ impl DeltaEnvelope {
     /// Builds a well-formed envelope, sorting `adds`/`removes`/`dots` into
     /// canonical order and enforcing the `CRDT-WIRE-4` invariants: non-zero
     /// sequence; every add dot minted by the origin; dot uniqueness across all
-    /// adds and all removes; no add dot inside the remove set; at most one
-    /// remove entry per quad; non-empty dot sets per remove.
+    /// adds and all removes; every removed dot inside `basis` and every add dot
+    /// outside it, so no dot is both; at most one remove entry per quad;
+    /// non-empty dot sets per remove.
+    ///
+    /// The `basis` rules catch a faulty origin, which would remove dots it never
+    /// observed. A malicious one can forge the basis to match; see
+    /// [`DeltaEnvelope::removes_are_within`].
     ///
     /// An envelope with empty `adds` **and** empty `removes` is permitted: it
     /// is the idempotency record of a semantic no-op (`CRDT-WIRE-2`).
@@ -221,6 +226,13 @@ impl DeltaEnvelope {
             }
         }
         for dot in removes.iter().flat_map(|remove| &remove.dots) {
+            if !basis.contains(dot) {
+                return Err(CrdtError::Invalid {
+                    what: "envelope remove",
+                    reason: "a removed dot is not in the basis, so its origin did not observe it"
+                        .into(),
+                });
+            }
             // One dot asserts one quad, so it cannot be observed under two.
             if !removed_dots.insert(dot) {
                 return Err(CrdtError::DuplicateDot {
@@ -237,7 +249,13 @@ impl DeltaEnvelope {
                     reason: "an origin mints dots only in its own counter lineage".into(),
                 });
             }
-            if !add_dots.insert(&add.dot) || removed_dots.contains(&add.dot) {
+            if basis.contains(&add.dot) {
+                return Err(CrdtError::Invalid {
+                    what: "envelope add",
+                    reason: "an add dot is in the basis, so it is not fresh".into(),
+                });
+            }
+            if !add_dots.insert(&add.dot) {
                 return Err(CrdtError::DuplicateDot {
                     replica: add.dot.replica().to_base64url(),
                     counter: add.dot.counter(),
@@ -289,6 +307,20 @@ impl DeltaEnvelope {
     /// The observed removes, in canonical quad order.
     pub fn removes(&self) -> &[ObservedRemove] {
         &self.removes
+    }
+
+    /// True iff `context` contains every dot this envelope removes.
+    ///
+    /// A relay or service that tracks a data context can require this before
+    /// it accepts an envelope. Unlike the check against the origin's own
+    /// [`DeltaEnvelope::basis`], a forged basis cannot satisfy it, so an origin
+    /// cannot suppress additions the service has not yet seen. It is not part
+    /// of [`crate::Replica::receive`]: envelopes may arrive in any order, so an
+    /// honest removal can precede the addition it observed. Whoever applies it
+    /// must defer such an envelope, not drop it.
+    pub fn removes_are_within(&self, context: &CausalSummary) -> bool {
+        let mut removed = self.removes.iter().flat_map(|remove| &remove.dots);
+        removed.all(|dot| context.contains(dot))
     }
 
     /// The envelope identity `(origin, sequence)` (`CRDT-UPD-RETRY-1`).
@@ -490,6 +522,14 @@ mod tests {
         Admission::new(DatasetId::new("https://example.test/datasets/team").unwrap(), 3)
     }
 
+    fn observed(dots: &[Dot]) -> CausalSummary {
+        let mut summary = CausalSummary::new();
+        for dot in dots {
+            summary.insert(dot.clone());
+        }
+        summary
+    }
+
     fn sample() -> DeltaEnvelope {
         let mut basis = CausalSummary::new();
         basis.insert(dot(b"peer-a", 1));
@@ -506,10 +546,20 @@ mod tests {
             }],
             vec![ObservedRemove {
                 quad: quad("<https://ex/s> <https://ex/p> \"old\" <https://ex/g> ."),
-                dots: vec![dot(b"peer-b", 1)],
+                dots: vec![dot(b"peer-b", 2)],
             }],
         )
         .expect("well-formed sample envelope")
+    }
+
+    #[test]
+    fn check_recorded_admits_earlier_epochs_of_the_same_dataset_only() {
+        let here = admission();
+        for (epoch, admitted) in [(0, true), (3, true), (4, false), (u64::MAX, false)] {
+            assert_eq!(here.check_recorded(&here.dataset, epoch).is_ok(), admitted);
+        }
+        let other = DatasetId::new("https://example.test/datasets/other").unwrap();
+        assert!(here.check_recorded(&other, 0).is_err());
     }
 
     #[test]
@@ -521,7 +571,7 @@ mod tests {
             3,
             rid(b"peer-a"),
             1,
-            CausalSummary::new(),
+            observed(&[dot(b"peer-b", 1), dot(b"peer-b", 2)]),
             vec![
                 DottedAdd { quad: q2.clone(), dot: dot(b"peer-a", 3) },
                 DottedAdd { quad: q1.clone(), dot: dot(b"peer-a", 2) },
@@ -586,7 +636,7 @@ mod tests {
                 3,
                 rid(b"peer-a"),
                 1,
-                CausalSummary::new(),
+                observed(&[dot(b"peer-a", 2)]),
                 Vec::new(),
                 vec![
                     ObservedRemove { quad: q.clone(), dots: vec![dot(b"peer-a", 2)] },
@@ -628,7 +678,7 @@ mod tests {
             3,
             rid(b"peer-a"),
             1,
-            CausalSummary::new(),
+            observed(&[dot(b"peer-a", 1), dot(b"peer-b", 1)]),
             Vec::new(),
             vec![
                 ObservedRemove { quad: q.clone(), dots: vec![dot(b"peer-a", 1)] },
@@ -636,6 +686,60 @@ mod tests {
             ]
         )
         .is_err());
+    }
+
+    #[test]
+    fn removed_dots_must_be_in_the_basis_and_add_dots_must_not() {
+        let build = |basis: &[Dot], add: Dot, removed: Dot| {
+            DeltaEnvelope::new(
+                admission().dataset,
+                3,
+                rid(b"peer-a"),
+                1,
+                observed(basis),
+                vec![DottedAdd {
+                    quad: quad("<https://ex/s> <https://ex/p> \"x\" ."),
+                    dot: add,
+                }],
+                vec![ObservedRemove {
+                    quad: quad("<https://ex/t> <https://ex/p> \"y\" ."),
+                    dots: vec![removed],
+                }],
+            )
+        };
+        let (a, b) = (|c| dot(b"peer-a", c), |c| dot(b"peer-b", c));
+        assert!(build(&[a(1), b(1)], a(2), b(1)).is_ok());
+        // A dot its origin has not observed: a peer's next one, for example.
+        let unobserved = build(&[a(1), b(1)], a(2), b(2));
+        assert!(matches!(unobserved, Err(CrdtError::Invalid { what: "envelope remove", .. })));
+        // An add dot the origin had already observed, directly or by prefix.
+        for stale in [a(1), a(2)] {
+            let reused = build(&[a(1), a(2), b(1)], stale, b(1));
+            assert!(matches!(reused, Err(CrdtError::Invalid { what: "envelope add", .. })));
+        }
+        // The decoder enforces both.
+        let bytes = String::from_utf8(sample().encode()).unwrap();
+        for (basis, what) in [
+            ("{\"clock\":{\"cGVlci1h\":\"1\"},\"cloud\":[[\"cGVlci1i\",\"3\"]]}", "envelope remove"),
+            ("{\"clock\":{\"cGVlci1h\":\"2\"},\"cloud\":[[\"cGVlci1i\",\"2\"]]}", "envelope add"),
+        ] {
+            let honest = "{\"clock\":{\"cGVlci1h\":\"1\"},\"cloud\":[[\"cGVlci1i\",\"2\"]]}";
+            let forged = bytes.replace(honest, basis);
+            assert_ne!(forged, bytes);
+            match DeltaEnvelope::decode(forged.as_bytes(), &admission(), &Limits::default()) {
+                Err(CrdtError::Invalid { what: found, .. }) => assert_eq!(found, what),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn removes_are_within_asks_the_given_context_not_the_basis() {
+        let env = sample();
+        assert!(env.removes_are_within(env.basis()));
+        assert!(env.removes_are_within(&observed(&[dot(b"peer-b", 1), dot(b"peer-b", 2)])));
+        assert!(!env.removes_are_within(&observed(&[dot(b"peer-a", 1), dot(b"peer-b", 1)])));
+        assert!(!env.removes_are_within(&CausalSummary::new()));
     }
 
     #[test]
@@ -666,7 +770,7 @@ mod tests {
             "\"epoch\":\"3\",",
             "\"format\":\"sparq-crdt-delta/1\",",
             "\"origin\":\"cGVlci1h\",",
-            "\"removes\":[{\"dots\":[[\"cGVlci1i\",\"1\"]],",
+            "\"removes\":[{\"dots\":[[\"cGVlci1i\",\"2\"]],",
             "\"quad\":\"<https://ex/s> <https://ex/p> \\\"old\\\" <https://ex/g> .\"}],",
             "\"sequence\":\"42\"}",
         );

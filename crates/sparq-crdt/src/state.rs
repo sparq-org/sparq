@@ -254,8 +254,10 @@ mod tests {
 
     /// An envelope from `replica` adding and removing the given `(quad, dot)`s.
     fn envelope(replica: u8, adds: &[(u64, Dot)], removes: &[(u64, Dot)]) -> DeltaEnvelope {
+        let mut basis = CausalSummary::new();
         let mut grouped: BTreeMap<CanonicalQuad, Vec<Dot>> = BTreeMap::new();
         for (q, d) in removes {
+            basis.insert(d.clone());
             grouped.entry(quad(*q)).or_default().push(d.clone());
         }
         DeltaEnvelope::new(
@@ -263,7 +265,7 @@ mod tests {
             0,
             ReplicaId::new([replica]).unwrap(),
             1,
-            CausalSummary::new(),
+            basis,
             adds.iter()
                 .map(|(q, d)| DottedAdd {
                     quad: quad(*q),

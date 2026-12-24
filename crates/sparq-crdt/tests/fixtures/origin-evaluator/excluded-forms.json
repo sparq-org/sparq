@@ -1,0 +1,114 @@
+{
+  "id": "origin-evaluator/excluded-forms",
+  "families": ["clear and drop", "excluded forms"],
+  "requirements": ["CRDT-SCOPE-1", "CRDT-SCOPE-2", "CRDT-UPD-1"],
+  "why": "Graph management and LOAD have no mapping to quad deltas, also when they would do nothing, and RDF 1.2 terms are outside the model. Each request is refused before any effect, including the effects of operations before the excluded one.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg"},
+  "steps": [
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { GRAPH :g { :s :p 1 } }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dot": "{{d1}}"
+            }
+          ],
+          "removes": []
+        }
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> LOAD <http://e/doc>",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> LOAD SILENT <http://e/doc> INTO GRAPH :g",
+        "outcome": "refused"
+      }
+    },
+    {"update": {"at": "A", "request": "PREFIX : <http://e/> CLEAR GRAPH :g", "outcome": "refused"}},
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> CLEAR SILENT ALL",
+        "outcome": "refused"
+      }
+    },
+    {"update": {"at": "A", "request": "PREFIX : <http://e/> DROP GRAPH :g", "outcome": "refused"}},
+    {"update": {"at": "A", "request": "PREFIX : <http://e/> DROP DEFAULT", "outcome": "refused"}},
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> CREATE GRAPH :h",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> CREATE SILENT GRAPH :g",
+        "outcome": "refused"
+      }
+    },
+    {"update": {"at": "A", "request": "PREFIX : <http://e/> COPY :g TO :h", "outcome": "refused"}},
+    {"update": {"at": "A", "request": "PREFIX : <http://e/> COPY :g TO :g", "outcome": "refused"}},
+    {"update": {"at": "A", "request": "PREFIX : <http://e/> MOVE :g TO :h", "outcome": "refused"}},
+    {"update": {"at": "A", "request": "PREFIX : <http://e/> ADD :g TO :h", "outcome": "refused"}},
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> ADD DEFAULT TO DEFAULT",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :t :p 1 } ; ADD :g TO DEFAULT",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :t :p <<( :a :b :c )>> }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :t :p \"x\"@en--ltr }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT { :t :p <<( ?s ?p ?o )>> } WHERE { ?s ?p ?o }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "state": {
+        "at": ["A"],
+        "store": {
+          "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .": [
+            "{{d1}}"
+          ]
+        }
+      }
+    }
+  ]
+}

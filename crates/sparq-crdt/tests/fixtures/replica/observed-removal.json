@@ -1,0 +1,52 @@
+{
+  "id": "replica/observed-removal",
+  "families": ["observed removal"],
+  "requirements": ["CRDT-MUT-2", "CRDT-INTENT-1", "CRDT-CTX-1"],
+  "why": "B's removal observed (a,1), so its context holds that dot and its store does not: the join drops the dot. The dot stays in the context, which is how a late copy of the add stays suppressed.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "add": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "remove": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "add", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "remove", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {"YQ": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []}
+      }
+    },
+    {"receive": {"at": "X", "envelope": "add", "outcome": "duplicate"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {"YQ": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []}
+      }
+    }
+  ]
+}

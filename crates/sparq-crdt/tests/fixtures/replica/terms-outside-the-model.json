@@ -1,0 +1,81 @@
+{
+  "id": "replica/terms-outside-the-model",
+  "families": ["canonical envelope rejection"],
+  "requirements": ["CRDT-SCOPE-1", "CRDT-BNODE-1", "CRDT-STATE-1"],
+  "why": "Blank node labels mean nothing at another replica, and triple terms and directional strings are RDF 1.2. None may enter the dataset.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA"},
+  "envelopes": {
+    "blankSubject": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "_:b <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "blankObject": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s> <http://e/p> _:b .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "blankGraph": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s> <http://e/p> \"1\" _:g .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "tripleTerm": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [
+        {
+          "quad": "<http://e/s> <http://e/p> <<( <http://e/a> <http://e/b> <http://e/c> )>> .",
+          "dot": ["YQ", "1"]
+        }
+      ],
+      "removes": []
+    },
+    "directional": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s> <http://e/p> \"x\"@en--ltr .", "dot": ["YQ", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "blankSubject", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "blankObject", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "blankGraph", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "tripleTerm", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "directional", "outcome": "rejected"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {}, "cloud": []},
+        "frontier": {"clock": {}, "cloud": []}
+      }
+    }
+  ]
+}
