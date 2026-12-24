@@ -59,21 +59,19 @@ let _public_only = store.query_as(&Session::default(), Mode::Read, q)?.rows.len(
 
 ## ODRL policies (opt-in `odrl-bridge`)
 
-**Per request.** After WAC or ACP materialization, call `PodStore::attach_odrl_policy(policy)` with a
-trusted validated policy. Each request uses the accessing session's agent and clock (`Session::at`).
-Permissions can add Read, Write or Append on eligible existing graphs. Explicit denies take precedence.
-Use `add_odrl_asset_membership(asset, collection)` when an asset joins a collection and
-`remove_odrl_asset_membership(asset, collection)` when it leaves. The next decision uses the updated
-evidence without a ledger refresh. An attached policy supplies no usage count, so a permission
-requiring one cannot grant access here.
+**Per request.** After WAC or ACP materialization, call `PodStore::attach_odrl_policy(policy)` with a trusted
+validated policy. Each request uses the accessing session's agent and clock (`Session::at`). Permissions can add Read,
+Write or Append on eligible existing graphs. Explicit denies take precedence. Use `add_odrl_asset_membership(asset,
+collection)` when an asset joins a collection and `remove_odrl_asset_membership(asset, collection)` when it leaves.
+The next decision uses the updated evidence without a ledger refresh. An attached policy supplies no usage count, so a
+permission requiring one cannot grant access here.
 
 **SPARQL-query action contract (sq-lrtc3.2).** Represent a query request with standard `odrl:read`, which maps exactly to `Mode::Read`; sparq does not mint a profile-specific query action IRI. A request carrying only the `odrl:use` umbrella remains unmapped and grants no `query_as` visibility. Although ODRL defines `read` below `use`, hierarchy matching is the policy evaluator's concern: the bridge maps the concrete request action and will not guess that the broader `use` request meant read rather than one of the mutation actions it also covers.
 
-**Stored decisions.** The separate `materialize_odrl_*` methods, including
-`materialize_odrl_permission_conditional`, store a `party auth:<mode> target` grant only for a
-single agent with a lasting permit. `refresh_odrl_grants()` replays the ledger using its recorded
-requests and retracts a stored `auth:deny*` only on a definite withdrawal. Use attached policies
-for recipient sets, time windows and changing collection membership.
+**Stored decisions.** The separate `materialize_odrl_*` methods, including `materialize_odrl_permission_conditional`,
+store a `party auth:<mode> target` grant only for a single agent with a lasting permit. `refresh_odrl_grants()`
+replays the ledger using its recorded requests and retracts a stored `auth:deny*` only on a definite withdrawal. Use
+attached policies for recipient sets, time windows and changing collection membership.
 
 ## WASM support
 
