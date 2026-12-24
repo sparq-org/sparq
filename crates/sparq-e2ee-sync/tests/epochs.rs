@@ -315,3 +315,26 @@ fn members_agree_on_one_of_two_competing_epochs() {
         assert_eq!(a.conflicting_transitions().len(), 1);
     }
 }
+
+/// More edits than a plain replica would accept as a gap: in causal order, how
+/// many of them stopped counting does not matter.
+#[test]
+fn an_edit_after_a_long_lost_history_still_counts() {
+    let mut world = World::new(2);
+    let broker = broker();
+    let (mut a, mut b) = (world.client(0), world.client(1));
+    for i in 0..sparq_crdt::MAX_SEQUENCE_GAP + 2 {
+        insert(&mut b, i % 7, i);
+    }
+    let keys = world.add_epoch(1);
+    world.begin(&mut a, keys, &[0, 1], REKEYED).unwrap();
+    sync(&mut a, &broker);
+    b.import(&world.publisher(keys, 1)).unwrap();
+    sync(&mut b, &broker);
+    assert!(rows(&b).is_empty());
+    insert(&mut b, 1, 1);
+    sync(&mut b, &broker);
+    sync(&mut a, &broker);
+    assert_eq!(rows(&a).len(), 1);
+    assert!(a.gaps().is_empty());
+}
