@@ -695,6 +695,11 @@ jobs:
       - name: Headless wasm tests (wasm-pack test --node, explain-json feature)
         working-directory: crates/sparq-wasm
         run: wasm-pack test --node --features explain-json
+      # The other opt-in bindings (canon, forms, regex, scs, serialize-rdf, bytes-ingest) in one
+      # combined state: each has tests in crates/sparq-wasm/tests/web.rs that no other step runs.
+      - name: Headless wasm tests (wasm-pack test --node, all features)
+        working-directory: crates/sparq-wasm
+        run: wasm-pack test --node --all-features
       # sq-nzcb (W-rsp): drive the REAL #[wasm_bindgen] Rsp exports
       # (crates/sparq-rsp-wasm/tests/web.rs) in a genuine wasm runtime — windowed continuous
       # SELECT + SPARQL-1.1-JSON serialisation across the JS boundary, which `cargo build

@@ -25,13 +25,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import json
 import os
 import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DETECTOR = REPO_ROOT / "scripts" / "feature-matrix-tiers.py"
@@ -990,6 +994,143 @@ class TestFeaturesFromLeg(unittest.TestCase):
     def test_empty_features(self):
         leg = {"features": ""}
         self.assertEqual(det._features_from_leg(leg), [])
+
+
+# ---------------------------------------------------------------------------
+# Invariant (3): a declared feature no leg names
+# ---------------------------------------------------------------------------
+
+class TestDeclaredFeatureNothingTests(unittest.TestCase):
+    """`alpha` declares `gated`, which gates a test file, and `bundle`, which implies it.
+
+    The state issue #5138 found: with no leg naming `gated`, invariants (1) and (2) never
+    look at it.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.crates = self.root / "crates"
+        self.workflows = self.root / "workflows"
+        self.workflows.mkdir()
+        self._crate("alpha", 'gated = []\nplain = []\nbundle = ["gated"]\n')
+        tests = self.crates / "alpha" / "tests"
+        tests.mkdir()
+        (tests / "gated.rs").write_text(
+            '#![cfg(feature = "gated")]\n#[test]\nfn t() {}\n', encoding="utf-8"
+        )
+        self._crate("beta", "gated = []\n")
+        self.reasons = self.root / "allowlist.json"
+        self._reasons([])
+        coverage = self.root / "coverage.sh"
+        coverage.write_text("", encoding="utf-8")
+        for name, value in {
+            "CRATES_DIR": self.crates,
+            "WORKFLOW_DIR": self.workflows,
+            "COVERAGE_SH": coverage,
+            "REASONS_PATH": self.reasons,
+        }.items():
+            patcher = mock.patch.object(det, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _crate(self, name: str, features: str):
+        src = self.crates / name / "src"
+        src.mkdir(parents=True)
+        (src / "lib.rs").write_text("", encoding="utf-8")
+        (self.crates / name / "Cargo.toml").write_text(
+            '[package]\nname = "{}"\n[features]\n{}'.format(name, features), encoding="utf-8"
+        )
+
+    def _reasons(self, entries):
+        self.reasons.write_text(
+            json.dumps({"schema": "sparq-check-fte-allowlist/v1", "allowlist": entries}),
+            encoding="utf-8",
+        )
+
+    def _workflow(self, run: str, **step):
+        (self.workflows / "ci.yml").write_text(
+            json.dumps({"jobs": {"t": {"steps": [{"run": run, **step}]}}}), encoding="utf-8"
+        )
+
+    def _violations(self, legs=()) -> int:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = det.cmd_enforce_declared(list(legs))
+        count = err.getvalue().count("VIOLATION(3)")
+        self.assertEqual(code, 1 if count else 0)
+        return count
+
+    def test_a_gated_test_no_leg_enables_is_a_violation(self):
+        # `bundle` gates nothing itself, so only `gated` is reported.
+        self.assertEqual(self._violations(), 1)
+
+    def test_a_leg_naming_or_implying_the_feature_satisfies_it(self):
+        for features in ("gated", "plain,gated", "bundle"):
+            with self.subTest(features=features):
+                self.assertEqual(
+                    self._violations([{"crate": "alpha", "features": features, "test": True}]), 0
+                )
+
+    def test_other_legs_do_not_satisfy_it(self):
+        for leg in (
+            {"crate": "beta", "features": "gated", "test": True},
+            {"crate": "alpha", "features": "plain", "test": True},
+            {"crate": "alpha", "features": "bundle", "test": False},
+        ):
+            with self.subTest(leg=leg):
+                self.assertEqual(self._violations([leg]), 1)
+
+    def test_a_workflow_test_command_satisfies_it(self):
+        in_crate = {"working-directory": "crates/alpha"}
+        for run, step in (
+            ("cargo test -p alpha --features gated", {}),
+            ("cargo nextest run --package=alpha --features=plain,gated", {}),
+            ("cargo nextest archive --workspace --features alpha/gated --archive-file a", {}),
+            ("cargo test \\\n  -p alpha \\\n  --all-features", {}),
+            ("wasm-pack test --node --features gated", in_crate),
+            ("wasm-pack test --node crates/alpha --all-features", {}),
+        ):
+            with self.subTest(run=run):
+                self._workflow(run, **step)
+                self.assertEqual(self._violations(), 0)
+
+    def test_a_command_that_does_not_test_it_is_not_counted(self):
+        in_crate = {"working-directory": "crates/alpha"}
+        for run, step in (
+            ("cargo clippy -p alpha --all-targets --all-features", {}),
+            ("cargo build -p alpha --features gated", {}),
+            ("# cargo test -p alpha --features gated", {}),
+            ("cargo test -p alpha", {}),
+            ("cargo test -p beta --features gated", {}),
+            ("cargo test -p alpha -- --features gated", {}),
+            ('cargo test -p "${{ matrix.crate }}" --features gated', {}),
+            ("cargo test --features gated", {}),
+            ("cargo test --features gated", {**in_crate, "if": False}),
+        ):
+            with self.subTest(run=run):
+                self._workflow(run, **step)
+                self.assertEqual(self._violations(), 1)
+
+    def test_a_written_reason_covers_exactly_its_feature(self):
+        self._reasons([{"crate": "alpha", "features": ["gated"], "reason": "needs a network"}])
+        self.assertEqual(self._violations(), 0)
+        self._reasons([{"crate": "beta", "features": ["gated"], "reason": "needs a network"}])
+        self.assertEqual(self._violations(), 1)
+
+    def test_an_unreadable_manifest_is_an_error(self):
+        (self.crates / "alpha" / "Cargo.toml").write_text("[features\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self._violations()
+
+    def test_enforce_runs_it(self):
+        with mock.patch.object(det, "load_fragments", return_value=[]), mock.patch.object(
+            sys, "argv", ["feature-matrix-tiers.py", "--enforce"]
+        ), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as exit_:
+                det.main()
+        self.assertEqual(exit_.exception.code, 1)
 
 
 # ---------------------------------------------------------------------------

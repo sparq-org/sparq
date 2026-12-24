@@ -122,3 +122,10 @@
   crate: "sparq-cli"
   features: "datalog"
   test: true
+
+# Writing the version 2 compressed store format (tests/emit_format_v2.rs). Without the feature the
+# same flags are a hard error, which the default build tests.
+- name: "sparq-cli (spqcprm2)"
+  crate: "sparq-cli"
+  features: "spqcprm2"
+  test: true

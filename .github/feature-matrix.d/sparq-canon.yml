@@ -29,3 +29,10 @@
   crate: "sparq-canon"
   features: "concept"
   test: true
+
+# The single-buffer N-Quads bridge and the non-standard triple-term suite run only with these
+# features on. They do not interact, so one leg covers both.
+- name: "sparq-canon (bridge-lowcopy + rdf12-triple-terms)"
+  crate: "sparq-canon"
+  features: "bridge-lowcopy,rdf12-triple-terms"
+  test: true

@@ -88,14 +88,6 @@
 # graph granularity, and unattached-gate ⇒ behaviour-identical) ran NOWHERE. That is the
 # sq-vya1 silent gap this lane exists to close.
 #
-# The gap survived `feature-matrix-tiers.py --enforce` because invariant (2) only classifies
-# (crate, feature) pairs that ALREADY APPEAR IN A LEG: a declared cargo feature with ZERO legs
-# is never handed to the detector, so it is invisible to the guard rather than sensitive-and-
-# uncovered. Closing that hole repo-wide is a separate change: 23 OTHER crates still declare at
-# least one feature with no leg. Not all of those are gaps — ci.yml's
-# `cargo clippy --workspace --all-targets --all-features` keeps every feature COMPILING; what a
-# missing leg costs is test EXECUTION, which is only lost when a suite is cfg-gated on it.
-#
 # The seam composes at the decision layer, not the store backend, so the leg needs no
 # `embedded-sparq` addition — the suite runs on the in-memory store doubles with the crate's
 # default features on.

@@ -128,3 +128,10 @@
   crate: "sparq-solid"
   features: "odrl-bridge,count-enforcement,trust-graph,trust-graph-did,pattern-scope,legacy-union-default-graph,acp-vc"
   test: true
+
+# The trust-graph stratum alone, without the ODRL bridge. The combined leg above runs the same
+# suite with the bridge on, and tests/trust_odrl_compose.rs, which needs both.
+- name: "sparq-solid (trust-graph)"
+  crate: "sparq-solid"
+  features: "trust-graph"
+  test: true

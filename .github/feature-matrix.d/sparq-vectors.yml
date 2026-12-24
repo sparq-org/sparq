@@ -119,3 +119,9 @@
   crate: "sparq-vectors"
   features: "metadata-sidecar,spqv-provenance"
   test: true
+
+# The in-RAM delta sidecar and the persisted delta format (tests/delta.rs, delta_persist.rs).
+- name: "sparq-vectors (delta)"
+  crate: "sparq-vectors"
+  features: "delta"
+  test: true

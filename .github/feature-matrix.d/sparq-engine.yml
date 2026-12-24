@@ -401,3 +401,10 @@
   crate: "sparq-engine"
   features: "spatial-exact-pushdown"
   test: true
+
+# Top-k ORDER BY that reads string keys from the dictionary on demand: the path and its
+# differential tests compile only with this feature.
+- name: "sparq-engine (topk-lazy-strkey)"
+  crate: "sparq-engine"
+  features: "topk-lazy-strkey"
+  test: true

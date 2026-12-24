@@ -29,25 +29,50 @@
 #             CRATE and no written test-reason: override (sq-vya1 guard).
 #             Cargo feature names are crate-local, so both invariants key on
 #             the (crate, feature) PAIR — a test:true leg for feature F in
-#             crate A must never satisfy a sensitive F in crate B.
+#             crate A must never satisfy a sensitive F in crate B; OR
+#         (3) any sensitive feature a crate's Cargo.toml DECLARES is tested by no
+#             executor at all (test:true leg, coverage.sh, a workflow `cargo test` /
+#             `wasm-pack test`, or the default build) and has no written reason in
+#             check-feature-test-execution.allowlist.json. A feature with no leg is
+#             never seen by (1) and (2), which start from the legs.
 #   python3 scripts/feature-matrix-tiers.py --report-unlegged
-#       Advisory: features with no leg, against the SCOPE allowlist.
+#       Advisory: every declared feature no executor tests, sensitive or not,
+#       against the SCOPE allowlist.
 #
-# Stdlib only (no new Python deps beyond stdlib). Runs under Python 3.10+.
+# Stdlib only (no new Python deps beyond stdlib). Runs under Python 3.11+ (tomllib).
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
+import shlex
 import sys
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FRAGMENT_DIR = REPO_ROOT / ".github" / "feature-matrix.d"
 CRATES_DIR = REPO_ROOT / "crates"
+WORKFLOW_DIR = REPO_ROOT / ".github" / "workflows"
+
+
+def _load_execution_guard():
+    """The C1 guard's module: the executor model and the written-reason allowlist are
+    its, and this script asks the same questions of them per feature."""
+    path = Path(__file__).resolve().parent / "check-feature-test-execution.py"
+    spec = importlib.util.spec_from_file_location("check_feature_test_execution", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_cfte = _load_execution_guard()
+COVERAGE_SH = _cfte.COVERAGE_SH
+REASONS_PATH = _cfte.ALLOWLIST_PATH
 
 # Allowlist: features explicitly excluded from the unlegged completeness check.
 # These are known to have no per-PR leg by design (design record §4.3).
@@ -758,6 +783,126 @@ def load_fragments() -> List[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Declared features no executor tests
+# ---------------------------------------------------------------------------
+
+Executors = Dict[str, List[FrozenSet[str]]]
+
+_TEST_COMMAND = re.compile(
+    r"\bcargo\s+(?:nextest\s+(?:run|archive)|test)\b[^\n;&|]*"
+    r"|\bwasm-pack\s+test\b[^\n;&|]*"
+)
+
+
+def _workflow_steps(workflow_dir: Path) -> Iterator[dict]:
+    """Every step of every workflow job, unless it or its job is `if: false`."""
+    import yaml
+
+    for path in sorted(workflow_dir.glob("*.yml")):
+        with open(path, encoding="utf-8") as fh:
+            workflow = yaml.safe_load(fh) or {}
+        for job in (workflow.get("jobs") or {}).values():
+            if job.get("if") is False:
+                continue
+            for step in job.get("steps") or []:
+                if step.get("run") and step.get("if") is not False:
+                    yield step
+
+
+def workflow_executors(workflow_dir: Path, crates_dir: Path) -> Executors:
+    """The feature set each `cargo test`, `cargo nextest` or `wasm-pack test` command in a
+    workflow activates, per crate.
+
+    Says that a command tests a crate with a feature on, not which suites it selects
+    (`--test X`): the C1 guard answers that per gated test file. An argument holding a
+    shell or workflow expression names nothing that can be read here and is skipped.
+    """
+    executors: Executors = {}
+    crates = [d.name for d in crates_dir.iterdir() if (d / "Cargo.toml").is_file()]
+    for step in _workflow_steps(workflow_dir):
+        script = "\n".join(
+            line
+            for line in str(step["run"]).replace("\\\n", " ").splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        for command in _TEST_COMMAND.findall(script):
+            try:
+                args = shlex.split(command)
+            except ValueError:
+                continue  # half of a quoted string split at a separator
+            if "--" in args:
+                args = args[: args.index("--")]
+            named, features, everything, default = [], [], False, True
+            for i, arg in enumerate(args):
+                flag, _, value = arg.partition("=")
+                value = value or (args[i + 1] if i + 1 < len(args) else "")
+                if flag in ("-p", "--package"):
+                    named.append(value)
+                elif flag in ("-F", "--features"):
+                    features += re.split(r"[,\s]+", value)
+                elif flag == "--all-features":
+                    everything = True
+                elif flag == "--no-default-features":
+                    default = False
+                elif flag in ("--workspace", "--all"):
+                    named = crates
+                elif arg.startswith("crates/"):
+                    named.append(Path(arg).name)
+            if not named:
+                named = [Path(str(step.get("working-directory", ""))).name]
+            for crate in named:
+                if crate not in crates:
+                    continue
+                table = declared_features(crates_dir / crate)
+                on = {f.removeprefix(crate + "/") for f in features} & set(table)
+                if everything:
+                    on = set(table)
+                elif default:
+                    on.add("default")
+                executors.setdefault(crate, []).append(
+                    _cfte._compute_closure(frozenset(on), table)
+                )
+    return executors
+
+
+def declared_features(crate_dir: Path) -> Dict[str, List[str]]:
+    """The crate's `[features]` table. Raises on an unreadable manifest: a feature that
+    cannot be listed cannot be shown to be tested."""
+    with open(crate_dir / "Cargo.toml", "rb") as fh:
+        return tomllib.load(fh).get("features", {})
+
+
+def untested_features(legs: List[dict]) -> List[Tuple[str, str]]:
+    """Every (crate, feature) declared in a Cargo.toml that no executor turns on, by name or
+    by implication."""
+    executors: Executors = {}
+    for leg in legs:
+        if bool(leg.get("test", True)):
+            crate = str(leg.get("crate", ""))
+            executors.setdefault(crate, []).append(
+                _cfte.executor_feature_set(crate, str(leg.get("features", "")), CRATES_DIR)
+            )
+    for source in (
+        _cfte.load_coverage_executors(COVERAGE_SH, CRATES_DIR),
+        workflow_executors(WORKFLOW_DIR, CRATES_DIR),
+    ):
+        for crate, activated in source.items():
+            executors.setdefault(crate, []).extend(activated)
+    untested = []
+    for crate_dir in sorted(CRATES_DIR.iterdir()):
+        if not (crate_dir / "Cargo.toml").is_file():
+            continue
+        crate = crate_dir.name
+        tested = frozenset().union(*executors.get(crate, []))
+        untested += [
+            (crate, f)
+            for f in sorted(declared_features(crate_dir))
+            if f != "default" and f not in tested
+        ]
+    return untested
+
+
+# ---------------------------------------------------------------------------
 # Classify mode
 # ---------------------------------------------------------------------------
 
@@ -899,69 +1044,62 @@ def cmd_enforce(legs: List[dict]) -> int:
     return 0
 
 
+def cmd_enforce_declared(legs: List[dict]) -> int:
+    """Enforce invariant (3): a sensitive feature that a Cargo.toml declares is tested by
+    something in CI, or check-feature-test-execution.allowlist.json gives a written reason
+    for exactly that feature.
+
+    :func:`cmd_enforce` starts from the legs, so it never sees a feature no leg names.
+    Returns an exit code as it does.
+    """
+    # A feature some leg names is invariant (2)'s to judge, `test-reason:` included.
+    legged = {(leg.get("crate", ""), f) for leg in legs for f in _features_from_leg(leg)}
+    reasons = _cfte.load_allowlist(REASONS_PATH)
+    violations = 0
+    for crate, f in untested_features(legs):
+        if (crate, f) in legged:
+            continue
+        clf = classify_leg(CRATES_DIR / crate, [f])
+        if not clf.sensitive or any(
+            _cfte._allowlist_covers(r, crate, frozenset({f})) for r in reasons
+        ):
+            continue
+        violations += 1
+        sys.stderr.write(
+            "VIOLATION(3) feature {!r} of crate {!r} is sensitive ({}) but nothing in CI "
+            "tests the crate with it on. Add a test:true leg to "
+            ".github/feature-matrix.d/{}.yml, or a written reason to "
+            "scripts/check-feature-test-execution.allowlist.json.\n".format(
+                f, crate, "; ".join(clf.reasons), crate
+            )
+        )
+    if not violations:
+        print("OK: every sensitive declared feature is tested or has a written reason.")
+    return 1 if violations else 0
+
+
 # ---------------------------------------------------------------------------
 # Report-unlegged mode
 # ---------------------------------------------------------------------------
 
 def cmd_report_unlegged(legs: List[dict]) -> None:
-    """Advisory: report Cargo.toml opt-in features with no leg.
-
-    Compares the set of [features] in each crate's Cargo.toml against the
-    legs declared in the fragment files, excluding the SCOPE_ALLOWLIST.
-    Output is purely informational (exit 0 always).
+    """Advisory: report every declared feature no executor tests, sensitive or not,
+    excluding the SCOPE_ALLOWLIST. Purely informational (exit 0 always).
     """
-    # Collect all features covered by any leg
-    legged: set = set()
-    for leg in legs:
-        for f in _features_from_leg(leg):
-            legged.add(f)
-
-    # Scan Cargo.tomls for declared features
-    if not CRATES_DIR.is_dir():
-        sys.stderr.write(
-            "warning: crates directory not found: {}\n".format(CRATES_DIR)
-        )
+    untested = [
+        "{}/{}".format(crate, f)
+        for crate, f in untested_features(legs)
+        if f not in SCOPE_ALLOWLIST
+    ]
+    if not untested:
+        print("Advisory: every declared feature is tested or in the SCOPE allowlist.")
         return
-
-    unlegged: List[str] = []
-    for cargo_toml in CRATES_DIR.glob("*/Cargo.toml"):
-        try:
-            text = cargo_toml.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        in_features = False
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped == "[features]":
-                in_features = True
-                continue
-            if stripped.startswith("[") and stripped != "[features]":
-                in_features = False
-            if not in_features:
-                continue
-            # Feature declaration: name = [...]  or  name = []
-            m = re.match(r"^([a-zA-Z][a-zA-Z0-9_\-]*)\s*=", stripped)
-            if m:
-                fname = m.group(1)
-                if fname == "default":
-                    continue
-                if fname in legged:
-                    continue
-                if fname in SCOPE_ALLOWLIST:
-                    continue
-                unlegged.append("{}/{}".format(cargo_toml.parent.name, fname))
-
-    if unlegged:
-        print(
-            "Advisory: {} feature(s) declared in Cargo.toml but have no "
-            "feature-matrix leg (and are not in the SCOPE allowlist):".format(
-                len(unlegged)
-            )
-        )
-        for item in sorted(unlegged):
-            print("  {}".format(item))
-    else:
-        print("Advisory: all declared features are legged or in the SCOPE allowlist.")
+    print(
+        "Advisory: {} feature(s) declared in a Cargo.toml that nothing in CI tests "
+        "(and not in the SCOPE allowlist):".format(len(untested))
+    )
+    for item in untested:
+        print("  {}".format(item))
 
 
 # ---------------------------------------------------------------------------
@@ -987,15 +1125,16 @@ def main() -> None:
         action="store_true",
         help=(
             "Exit non-zero if any tier:check leg is sensitive (no tier-reason "
-            "override), or if any sensitive (crate, feature) has no test:true "
-            "leg in that crate and no test-reason override (sq-vya1 guard)."
+            "override), if any sensitive (crate, feature) has no test:true leg in "
+            "that crate and no test-reason override (sq-vya1 guard), or if a "
+            "sensitive declared feature is tested nowhere and has no written reason."
         ),
     )
     group.add_argument(
         "--report-unlegged",
         action="store_true",
         help=(
-            "Advisory: report features declared in Cargo.tomls but with no leg "
+            "Advisory: report features declared in Cargo.tomls that nothing tests "
             "(excluding SCOPE allowlist). Always exits 0."
         ),
     )
@@ -1007,7 +1146,7 @@ def main() -> None:
         cmd_classify(legs)
         sys.exit(0)
     elif args.enforce:
-        sys.exit(cmd_enforce(legs))
+        sys.exit(max(cmd_enforce(legs), cmd_enforce_declared(legs)))
     else:
         cmd_report_unlegged(legs)
         sys.exit(0)

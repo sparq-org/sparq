@@ -31,3 +31,9 @@
   crate: "sparq-fedplan"
   features: "adaptive-replan"
   test: true
+
+# Runs the planner suite with the alternative hasher behind the descriptor maps.
+- name: "sparq-fedplan (foldhash-maps)"
+  crate: "sparq-fedplan"
+  features: "foldhash-maps"
+  test: true

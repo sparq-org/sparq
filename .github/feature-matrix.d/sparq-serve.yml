@@ -80,3 +80,9 @@
   crate: "sparq-serve"
   features: "params"
   test: true
+
+# The backup and result-cache modules and their suites compile only with these features on.
+- name: "sparq-serve (backup + result-cache)"
+  crate: "sparq-serve"
+  features: "backup,result-cache"
+  test: true

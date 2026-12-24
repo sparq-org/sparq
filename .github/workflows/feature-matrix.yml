@@ -207,7 +207,9 @@ jobs:
         # sq-ldg8c (design §4): mechanizes the sq-vya1 GUARD as a HARD gate.
         # Reds THIS gating job if a leg carries `tier: check` while the detector still finds
         # feature-gated test code / a `cfg(not(feature))` brace (and no reviewed
-        # `tier-reason:` override), OR if any sensitive feature has no `test: true` leg. So a
+        # `tier-reason:` override), OR if any sensitive feature has no `test: true` leg, OR if a
+        # declared feature has tests of its own but nothing in CI runs them and the C1 allowlist
+        # below gives no reason. So a
         # future feature-gated test added under a demoted feature re-promotes it at the next
         # run — the ratchet. Fail-closed: a detector/IO error classifies a leg SENSITIVE (keep
         # the full leg), never a silent demotion. Stdlib + the PyYAML installed above; it
