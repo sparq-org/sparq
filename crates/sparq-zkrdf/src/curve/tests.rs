@@ -102,19 +102,30 @@ fn both_backends_produce_the_same_bytes() {
 #[test]
 fn both_backends_check_the_same_pairing_equation() {
     use guest as other;
-    let secret = Scalar::random(OsRng);
-    let [a, wrong] = [(); 2].map(|_| Point::random(OsRng));
-    let b = a * secret;
-    let key = Key::of(&secret);
+    let secrets = [(); 2].map(|_| Scalar::random(OsRng));
+    let [a, d, wrong] = [(); 3].map(|_| Point::random(OsRng));
     let guest = |p: &Point| {
         bls12_381::G1Affine::from_compressed(&compress(p))
             .unwrap()
             .into()
     };
-    let guest_key = other::Key::from_bytes(&key.to_bytes()).unwrap();
-    for (a, b, expected) in [(a, b, true), (a, wrong, false), (a, -b, false)] {
-        assert_eq!(key.pairs(&a, &b), expected);
-        assert_eq!(guest_key.pairs(&guest(&a), &guest(&b)), expected);
+    let one = |a, b| (vec![(0, a)], b);
+    let two = |b| (vec![(0, a), (1, d)], b);
+    let b = a * secrets[0] + d * secrets[1];
+    for ((terms, b), expected) in [
+        (one(a, a * secrets[0]), true),
+        (one(a, wrong), false),
+        (one(a, a * -secrets[0]), false),
+        (two(b), true),
+        (two(a * secrets[1] + d * secrets[0]), false),
+        (two(b + wrong), false),
+    ] {
+        let key = |i: usize| Key::of(&secrets[i]);
+        let own: Vec<_> = terms.iter().map(|(i, p)| (key(*i), *p)).collect();
+        assert_eq!(pairings(&own, &b), expected);
+        let key = |i| other::Key::from_bytes(&key(i).to_bytes()).unwrap();
+        let terms: Vec<_> = terms.iter().map(|(i, p)| (key(*i), guest(p))).collect();
+        assert_eq!(other::pairings(&terms, &guest(&b)), expected);
     }
 }
 

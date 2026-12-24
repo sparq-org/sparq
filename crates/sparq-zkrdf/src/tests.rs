@@ -7,6 +7,8 @@ thread_local! {
     pub(super) static INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SIGNED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // The credential of `present` that gets the signature of another one.
+    pub(super) static FORGED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static INDICES: std::cell::Cell<Option<&'static [usize]>> = const { std::cell::Cell::new(None) };
 }
 
@@ -101,7 +103,7 @@ fn present_range(
          <urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> ."
     )
     };
-    let credentials = [
+    let mut credentials = [
         profile
             .issue(
                 &registry,
@@ -122,6 +124,9 @@ fn present_range(
             )
             .unwrap(),
     ];
+    if let Some(i) = FORGED.get() {
+        credentials[i].signature = credentials[1 - i].signature.clone();
+    }
     let subject = Term::BlankNode(BlankNode::default());
     let node = BlankNode::default();
     let mut view = vec![
@@ -208,6 +213,21 @@ fn each_signed_root_must_name_the_issuer_of_its_own_key() {
         };
         assert_eq!(verify(&req, &p), expected);
     }
+}
+
+// Everything but the pairing equation holds in these presentations.
+#[test]
+fn a_view_without_a_signature_of_its_issuer_is_refused() {
+    for forged in [None, Some(0), Some(1)] {
+        FORGED.set(forged);
+        let (req, p) = present("urn:alice", 21, Answer::Ask(true));
+        let expected = match forged {
+            None => Ok(ResultKind::Contained),
+            Some(_) => Err(Error::InvalidProof),
+        };
+        assert_eq!(verify(&req, &p), expected);
+    }
+    FORGED.set(None);
 }
 
 #[test]
@@ -383,9 +403,12 @@ fn proof_initializations_require_exact_response_and_bit_counts() {
         .unwrap();
     let mut proof = p.signatures[0].clone();
     let check = |proof: &Proof| {
-        layout
-            .params
-            .verify_init(proof, &layout.disclosed, p.challenge)
+        layout.params.verify_init(
+            proof,
+            &layout.disclosed,
+            p.challenge,
+            &mut Default::default(),
+        )
     };
     assert!(check(&proof).is_ok());
     proof.hidden.push(bbs::random());

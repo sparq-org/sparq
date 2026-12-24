@@ -85,3 +85,41 @@ fn the_guest_table_lists_the_generators_of_the_draft_interface() {
     }
     assert!(message_generator(COUNT).is_none());
 }
+
+#[test]
+fn collected_pairs_are_valid_only_if_each_pair_is() {
+    let secrets = [(); 2].map(|_| SecretKey::generate());
+    let pair = |i: usize| {
+        let key = &secrets[i];
+        let a = Point::random(OsRng);
+        (key.public_key(), a, a * key.0)
+    };
+    let check = |pairs: &[(PublicKey, Point, Point)]| {
+        let mut pairings = Pairings::default();
+        for (key, a, b) in pairs {
+            pairings.add(*key, *a, *b).unwrap();
+        }
+        pairings.finish().is_ok()
+    };
+    let error = Point::random(OsRng);
+    for keys in [[0, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0]] {
+        let pairs = keys.map(pair);
+        assert!((0..=3).all(|n| check(&pairs[..n])));
+        for i in 0..3 {
+            let mut wrong = pairs;
+            wrong[i].2 += error;
+            assert!(!check(&wrong));
+            // Errors that cancel in a sum without weights.
+            wrong[(i + 1) % 3].2 -= error;
+            assert!(!check(&wrong));
+            // The same sums from other pairs.
+            let mut moved = pairs;
+            (moved[i].2, moved[(i + 1) % 3].2) = (moved[(i + 1) % 3].2, moved[i].2);
+            assert!(!check(&moved));
+        }
+        let key = pairs[0].0;
+        for (a, b) in [(Point::identity(), error), (error, Point::identity())] {
+            assert!(Pairings::default().add(key, a, b).is_none());
+        }
+    }
+}

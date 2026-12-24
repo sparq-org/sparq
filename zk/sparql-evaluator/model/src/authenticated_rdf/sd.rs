@@ -8,6 +8,7 @@ use hmac::{Hmac, Mac};
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple, vocab::rdf};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use sha2::{Digest as _, Sha256};
+pub use sparq_zkrdf::bbs::Pairings;
 use sparq_zkrdf::bbs::{self, PublicKey};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -306,6 +307,7 @@ pub fn verify_bbs_view(
     issuer: PublicKey,
     presentation_header: &[u8],
     require_all: bool,
+    pairings: &mut Pairings,
 ) -> Outcome<()> {
     let [proof, map, required, selected, ph] = components(derived, BBS_DERIVED)?;
     if ph.as_bytes().ok_or(INVALID)? != presentation_header {
@@ -336,7 +338,13 @@ pub fn verify_bbs_view(
         }
     }
     let header = signed_data(config_hash, &[], mandatory_lines.as_bytes());
-    bbs::proof_verify(issuer, &header, presentation_header, &messages, proof).map_err(|_| INVALID)
+    let ph = presentation_header;
+    bbs::proof_verify_with(issuer, &header, ph, &messages, proof, pairings).map_err(|_| INVALID)
+}
+
+/// Check the pairing equations of all BBS signatures of a request at once.
+pub fn finish(pairings: Pairings) -> Outcome<()> {
+    pairings.finish().map_err(|_| INVALID)
 }
 
 pub(super) fn verify(
@@ -346,13 +354,14 @@ pub(super) fn verify(
     key: &IssuerKey<'_>,
     root: (NamedOrBlankNode, NamedNode),
     disclosure: Option<&[u8; 32]>,
+    pairings: &mut Pairings,
 ) -> Outcome<Digest> {
     let doc: Vec<_> = document.quads.iter().cloned().map(Triple::from).collect();
     let hash = &config.signature_hash;
     let scoped = match (key, disclosure) {
         (IssuerKey::P256(issuer), Some(_)) => verify_ecdsa_view(&doc, hash, proof, issuer)?,
         (IssuerKey::Bbs(issuer), Some(ph)) => {
-            verify_bbs_view(&doc, hash, proof, *issuer, ph, true)?;
+            verify_bbs_view(&doc, hash, proof, *issuer, ph, true, pairings)?;
             return Ok(document.commitment_hash);
         }
         (_, None) => {
@@ -392,7 +401,8 @@ pub(super) fn verify(
                         .as_slice()
                         .try_into()
                         .map_err(|_| INVALID)?;
-                    bbs::verify(*issuer, &expected, &messages, signature).map_err(|_| INVALID)?;
+                    bbs::verify_with(*issuer, &expected, &messages, signature, pairings)
+                        .map_err(|_| INVALID)?;
                     return Ok(document.commitment_hash);
                 }
                 _ => return Err(INVALID),

@@ -96,14 +96,19 @@ impl Key {
     pub(crate) fn to_bytes(self) -> [u8; 96] {
         self.0.to_compressed()
     }
+}
 
-    /// Whether e(a, key) equals e(b, generator).
-    pub(crate) fn pairs(self, a: &Point, b: &Point) -> bool {
-        static GENERATOR: LazyLock<G2Prepared> =
-            LazyLock::new(|| G2Prepared::from(G2Affine::generator()));
-        let key = G2Prepared::from(self.0);
-        let (a, b) = (a.to_affine(), (-b).to_affine());
-        let product = Bls12::multi_miller_loop(&[(&a, &key), (&b, &GENERATOR)]);
-        product.final_exponentiation().is_identity().into()
-    }
+/// Whether the product of e(a, key) over all pairs equals e(b, generator).
+pub(crate) fn pairings(pairs: &[(Key, Point)], b: &Point) -> bool {
+    static GENERATOR: LazyLock<G2Prepared> =
+        LazyLock::new(|| G2Prepared::from(G2Affine::generator()));
+    let points = pairs.iter().map(|(_, a)| a.to_affine());
+    let points: Vec<_> = points.chain([(-b).to_affine()]).collect();
+    let keys: Vec<_> = pairs.iter().map(|(key, _)| key.0.into()).collect();
+    let terms: Vec<_> = points
+        .iter()
+        .zip(keys.iter().chain([&*GENERATOR]))
+        .collect();
+    let product = Bls12::multi_miller_loop(&terms);
+    product.final_exponentiation().is_identity().into()
 }

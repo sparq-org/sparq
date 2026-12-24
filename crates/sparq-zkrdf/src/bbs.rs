@@ -8,7 +8,7 @@ use ff::Field;
 use group::Group;
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize, Serializer};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
@@ -91,9 +91,75 @@ impl PublicKey {
     pub fn to_bytes(self) -> [u8; 96] {
         self.0.to_bytes()
     }
+}
 
-    fn check(self, a: &Point, b: &Point) -> bool {
-        *a != Point::identity() && *b != Point::identity() && self.0.pairs(a, b)
+/// Signatures and proofs that passed every check except the pairing equation.
+///
+/// Give one value to all checks of a request, then call [`Pairings::finish`].
+/// Nothing is verified before `finish` returns `Ok`.
+#[derive(Default)]
+#[must_use = "nothing is verified before `finish` returns `Ok`"]
+pub struct Pairings(Vec<(PublicKey, Point, Point)>);
+
+impl Pairings {
+    fn add(&mut self, key: PublicKey, a: Point, b: Point) -> Option<()> {
+        let valid = a != Point::identity() && b != Point::identity();
+        valid.then(|| self.0.push((key, a, b)))
+    }
+
+    /// Check e(A, key) = e(B, generator) for every collected pair.
+    ///
+    /// This is one equation over sums with 128-bit weights. The weights are a
+    /// hash of all pairs, so nobody can choose a pair after its weight. Every
+    /// point is in the subgroup of prime order, so a wrong pair passes with a
+    /// probability of 2^-128 for each hash that its author computes.
+    pub fn finish(self) -> Result<()> {
+        let (first, rest) = match self.0.split_first() {
+            None => return Ok(()),
+            Some(split) => split,
+        };
+        let mut seed = Sha256::new_with_prefix(b"SPARQ_ZKRDF_PAIRINGS_V1_");
+        // One pair needs no weight.
+        if !rest.is_empty() {
+            seed.update(size(self.0.len()));
+            for (key, ..) in &self.0 {
+                seed.update(key.to_bytes());
+            }
+            let points: Vec<_> = self.0.iter().flat_map(|(_, a, b)| [*a, *b]).collect();
+            let mut bytes = vec![];
+            curve::append(&points, &mut bytes);
+            seed.update(bytes);
+        }
+        let weight = |i: usize| {
+            let hash = seed.clone().chain_update(size(i)).finalize();
+            let mut wide = [0; 48];
+            wide[32..].copy_from_slice(&hash[..16]);
+            curve::scalar_from_wide(&wide)
+        };
+        let weights: Vec<_> = (1..self.0.len()).map(weight).collect();
+        let mut keys: Vec<PublicKey> = vec![];
+        for (key, ..) in &self.0 {
+            if !keys.contains(key) {
+                keys.push(*key);
+            }
+        }
+        // The first pair has the weight one.
+        let sum = |start: Option<Point>, terms: Vec<(Point, Scalar)>| {
+            let (points, scalars): (Vec<_>, Vec<_>) = terms.into_iter().unzip();
+            start.unwrap_or_else(Point::identity) + curve::sum(&points, &scalars)
+        };
+        let weighted = || rest.iter().zip(&weights);
+        let pairs: Vec<_> = keys
+            .into_iter()
+            .map(|key| {
+                let terms = weighted().filter(|((k, ..), _)| *k == key);
+                let terms = terms.map(|((_, a, _), w)| (*a, *w)).collect();
+                (key.0, sum((first.0 == key).then_some(first.1), terms))
+            })
+            .collect();
+        let b = weighted().map(|((_, _, b), w)| (*b, *w)).collect();
+        let valid = curve::pairings(&pairs, &sum(Some(first.2), b));
+        valid.then_some(()).ok_or(Error::InvalidSignature)
     }
 }
 
@@ -232,16 +298,24 @@ impl Parameters {
 
     fn verify(&self, sig: &Signature, messages: &[Scalar]) -> Result<Point> {
         let b = self.b(messages);
-        if !self.key.check(&sig.0, &(b - sig.0 * sig.1)) {
-            return Err(Error::InvalidSignature);
+        #[cfg(test)]
+        if crate::tests::FORGED.get().is_some() {
+            return Ok(b);
         }
+        let mut pairings = Pairings::default();
+        pairings
+            .add(self.key, sig.0, b - sig.0 * sig.1)
+            .ok_or(Error::InvalidSignature)?;
+        pairings.finish()?;
         Ok(b)
     }
 
     // Check a signature without other use of its messages.
-    fn accepts(&self, sig: &Signature, messages: &[Scalar]) -> Result<()> {
+    fn accepts(&self, sig: &Signature, messages: &[Scalar], pairings: &mut Pairings) -> Result<()> {
+        let mut add = |b| pairings.add(self.key, sig.0, b);
         if !cfg!(target_os = "zkvm") {
-            return self.verify(sig, messages).map(|_| ());
+            let b = self.b(messages) - sig.0 * sig.1;
+            return add(b).ok_or(Error::InvalidSignature);
         }
         // Nobody can time single steps of a zkVM run, and its length depends
         // on the private input in any case. Use one sum in variable time.
@@ -249,9 +323,7 @@ impl Parameters {
         let scalars = [self.domain].into_iter().chain(messages.iter().copied());
         let points: Vec<_> = points.collect();
         let scalars: Vec<_> = scalars.chain([sig.1]).collect();
-        let b = *BASE + curve::sum(&points, &scalars);
-        let valid = self.key.check(&sig.0, &b);
-        valid.then_some(()).ok_or(Error::InvalidSignature)
+        add(*BASE + curve::sum(&points, &scalars)).ok_or(Error::InvalidSignature)
     }
 
     // Draft ProofChallengeCalculate input, before the presentation header.
@@ -315,6 +387,7 @@ impl Parameters {
         proof: &Proof,
         disclosed: &[Option<Scalar>],
         c: Scalar,
+        pairings: &mut Pairings,
     ) -> Result<Vec<u8>> {
         let Proof {
             a,
@@ -327,7 +400,7 @@ impl Parameters {
         } = proof;
         if *d == Point::identity()
             || c == curve::ZERO
-            || !self.key.check(a, b)
+            || pairings.add(self.key, *a, *b).is_none()
             || [e, r1, r3]
                 .into_iter()
                 .chain(hidden)
@@ -438,7 +511,21 @@ pub fn sign(key: &SecretKey, header: &[u8], messages: &[&[u8]]) -> Result<[u8; 8
 
 /// Check a draft signature over the entire message list.
 pub fn verify(key: PublicKey, header: &[u8], messages: &[&[u8]], sig: &[u8; 80]) -> Result<()> {
-    Parameters::new(API, key, header, messages.len()).accepts(&signature(sig)?, &map(messages))
+    let mut pairings = Pairings::default();
+    verify_with(key, header, messages, sig, &mut pairings)?;
+    pairings.finish()
+}
+
+/// Like [`verify`], but leaves the pairing equation to [`Pairings::finish`].
+pub fn verify_with(
+    key: PublicKey,
+    header: &[u8],
+    messages: &[&[u8]],
+    sig: &[u8; 80],
+    pairings: &mut Pairings,
+) -> Result<()> {
+    let params = Parameters::new(API, key, header, messages.len());
+    params.accepts(&signature(sig)?, &map(messages), pairings)
 }
 
 fn challenge(mut bytes: Vec<u8>, ph: &[u8]) -> Scalar {
@@ -501,6 +588,21 @@ pub fn proof_verify(
     messages: &[Option<&[u8]>],
     bytes: &[u8],
 ) -> Result<()> {
+    let mut pairings = Pairings::default();
+    proof_verify_with(key, header, ph, messages, bytes, &mut pairings)?;
+    pairings.finish().map_err(|_| Error::InvalidProof)
+}
+
+/// Like [`proof_verify`], but leaves the pairing equation to
+/// [`Pairings::finish`].
+pub fn proof_verify_with(
+    key: PublicKey,
+    header: &[u8],
+    ph: &[u8],
+    messages: &[Option<&[u8]>],
+    bytes: &[u8],
+    pairings: &mut Pairings,
+) -> Result<()> {
     if bytes.len() != 272 + 32 * messages.iter().filter(|m| m.is_none()).count() {
         return Err(Error::InvalidProof);
     }
@@ -519,8 +621,8 @@ pub fn proof_verify(
         .iter()
         .map(|m| m.map(|m| message(API, m)))
         .collect();
-    let input =
-        Parameters::new(API, key, header, messages.len()).verify_init(&proof, &disclosed, c)?;
+    let params = Parameters::new(API, key, header, messages.len());
+    let input = params.verify_init(&proof, &disclosed, c, pairings)?;
     if c != challenge(input, ph) {
         return Err(Error::InvalidProof);
     }

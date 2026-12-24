@@ -75,12 +75,14 @@ impl Key {
     pub(crate) fn to_bytes(self) -> [u8; 96] {
         self.0.to_compressed()
     }
+}
 
-    /// Whether e(a, key) equals e(b, generator).
-    pub(crate) fn pairs(self, a: &Point, b: &Point) -> bool {
-        let [a, b] = [G1Affine::from(a), G1Affine::from(-b)];
-        let [key, generator] = [self.0, G2Affine::generator()].map(G2Prepared::from);
-        let product = multi_miller_loop(&[(&a, &key), (&b, &generator)]);
-        product.final_exponentiation() == Gt::identity()
-    }
+/// Whether the product of e(a, key) over all pairs equals e(b, generator).
+pub(crate) fn pairings(pairs: &[(Key, Point)], b: &Point) -> bool {
+    let points: Vec<_> = pairs.iter().map(|(_, a)| *a).chain([-b]).collect();
+    let keys = pairs.iter().map(|(key, _)| key.0);
+    let keys = keys.chain([G2Affine::generator()]).map(G2Prepared::from);
+    let (points, keys): (_, Vec<_>) = (normalize(&points), keys.collect());
+    let terms: Vec<_> = points.iter().zip(&keys).collect();
+    multi_miller_loop(&terms).final_exponentiation() == Gt::identity()
 }

@@ -935,6 +935,7 @@ fn authenticate_checked(
         policy.signature_mode,
     )?;
     observe(Phase::Request);
+    let mut pairings = sd::Pairings::default();
     let mut verified = dataset
         .credentials
         .iter()
@@ -945,10 +946,12 @@ fn authenticate_checked(
                 policy.cryptosuite,
                 policy.signature_mode,
                 disclosure,
+                &mut pairings,
                 observe,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    sd::finish(pairings)?;
     if verified.iter().map(|v| v.quads.len()).sum::<usize>() > MAX_TOTAL_QUADS {
         return Err(Rejected("expanded document statement capacity"));
     }
@@ -1180,6 +1183,7 @@ fn verify(
     suite: Cryptosuite,
     mode: SignatureMode,
     disclosure: Option<&[u8; 32]>,
+    pairings: &mut sd::Pairings,
     observe: &mut dyn FnMut(Phase),
 ) -> Result<Verified, Rejected> {
     if suite == Cryptosuite::VcJwtEs256 {
@@ -1203,6 +1207,7 @@ fn verify(
                 key,
                 root,
                 disclosure,
+                pairings,
             )?;
             observe(Phase::Signature);
             return Ok(Verified {

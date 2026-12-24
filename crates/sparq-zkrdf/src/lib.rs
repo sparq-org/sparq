@@ -1762,12 +1762,12 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     let mut commitments = vec![];
     let mut responses = HashMap::new();
     let mut issuers = HashSet::new();
+    let mut pairings = bbs::Pairings::default();
     for (graph, proof) in p.view.iter().zip(&p.signatures) {
         let key = request.view_key(graph.issuer, &mut issuers)?;
         let layout = graph.layout(request.profile, key.key)?;
-        let input = layout
-            .params
-            .verify_init(proof, &layout.disclosed, p.challenge)?;
+        let params = &layout.params;
+        let input = params.verify_init(proof, &layout.disclosed, p.challenge, &mut pairings)?;
         graph.check_issuer(&key.issuer)?;
         frame(&mut commitments, &input);
         for (node, response) in layout.links.into_iter().zip(&proof.hidden) {
@@ -1807,6 +1807,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     {
         return Err(Error::InvalidProof);
     }
+    pairings.finish().map_err(|_| Error::InvalidProof)?;
     if plan.view_answer(&p.view, &claims, request.max_result_size, &p.result)? != p.result {
         return Err(Error::WrongAnswer);
     }

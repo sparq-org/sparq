@@ -7,7 +7,7 @@
 //! Functions named `secret` take scalars that the holder or the issuer keeps
 //! private. Their memory accesses and branches do not depend on a scalar, and
 //! a test counts their instructions. All other functions run in variable time
-//! and take public values. Only `Key::pairs` also takes the signature of a
+//! and take public values. Only `pairings` also takes the signature of a
 //! holder, and it branches on nothing but exceptional points there.
 use group::{prime::PrimeCurveAffine, Curve, Group, GroupEncoding};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -23,7 +23,9 @@ use guest as backend;
 #[cfg(not(target_os = "zkvm"))]
 use native as backend;
 
-pub(crate) use backend::{hash_to_curve, message_generator, scalar_from_bytes, Key, Scalar};
+pub(crate) use backend::{
+    hash_to_curve, message_generator, pairings, scalar_from_bytes, Key, Scalar,
+};
 pub(crate) type Point = backend::Point;
 pub(crate) const ZERO: Scalar = <Scalar as ff::Field>::ZERO;
 #[cfg(test)]
