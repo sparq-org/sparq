@@ -400,13 +400,18 @@ fetch. A person removed from access control alone can still decrypt any copy the
 
 #req("BR-4", ng)[
   #strong[Check of a read secret.] The administrator signs a digest of the read secret of each branch, in
-  every read grant and in every transition record (@sec-annex-a). A client that receives a capability #must
-  check the signature in field 14 with the administrator key it expects, each read secret against its
-  digest in field 20, and the other rules of @sec-annex-a for capabilities. A client that learns the read
-  secret of a new epoch #must check the signature of the transition record with the same key and the secret
-  against field 11. If a check fails, the client #mustnot use the secret or any other part of the
-  capability.
+  every read grant and in every transition record (@sec-annex-a). A client #must check a received
+  capability before it opens or seals anything with a secret from it: the signature in field 14 with the
+  administrator key it expects, each read secret against its digest in field 20, and the other rules of
+  @sec-annex-a for capabilities. The transition record of a new epoch is itself sealed under the new read
+  secret. Once the client has opened it, and before it seals anything with that secret, the client #must also
+  check the signature of the record with the same key and the secret against field 11. If a check fails, the
+  client #mustnot use the secret or any other part of the capability.
 ]
+
+The first check comes before anything is opened because of `ED-5`. Under a made-up secret, someone could
+seal another member's signed commit again. That copy would open, its operation object would not, and the
+client would skip an object that other clients apply.
 
 There is no capability for part of a branch. To share a part of a dataset, a client creates another
 branch.
@@ -423,9 +428,11 @@ branch.
 #req("BR-6", "proposal")[
   #strong[Synchronisation.] A client #must hold a commit back until it holds all of the commit's
   parents and all blocks of its operation object, unless `ED-5` skips that object. A rejected or
-  incomplete commit #mustnot change the dataset. The amount of data that is fetched for one object or held
-  back #must be bounded, since anyone who can publish can send large objects and incomplete commits. The
-  client #should show rejected commits to the user, since a silent rejection looks like missing data.
+  incomplete commit #mustnot change the dataset. A rejection #must apply to the rejected commit
+  identifier only, because the same signed commit can be sealed again under another identifier. The amount
+  of data that is fetched for one object or held back #must be bounded, since anyone who can publish can
+  send large objects and incomplete commits. The client #should show rejected commits to the user, since a
+  silent rejection looks like missing data.
 ]
 
 #req("BR-7", "proposal")[
@@ -468,8 +475,7 @@ branch.
   capability, as `BR-11` requires. The client #must also check that the capability is for the expected
   repository, that the time is within field 7, that the current epoch is not before field 4 or after field
   17, and that the epoch and topic for each branch are those of the transition record, if the epoch has
-  one. If a transition commit opens with a read secret that does not match its
-  field 11, the client #must treat that copy of the commit as not received.
+  one.
 ]
 
 == Relay <sec-relay>

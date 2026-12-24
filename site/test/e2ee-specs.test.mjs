@@ -56,9 +56,11 @@ test("the encryption spec fixes what decides which commits count", () => {
   assert.match(e2ee, /the root block declares more plaintext octets than the limit for an envelope/);
   assert.match(e2ee, /the root block declares more blocks than the limit for an operation object/);
   assert.match(e2ee, /A commit with any other content token is invalid/);
+  assert.match(e2ee, /A rejection #must apply to the rejected commit\s+identifier only/);
 });
 
 test("a read secret is accepted only if the administrator signed its digest", () => {
+  assert.match(e2ee, /before it opens or seals anything with a secret from it/);
   assert.match(e2ee, /each read secret against its digest in field 20/);
   assert.match(e2ee, /the secret against field 11/);
   assert.match(e2ee, /#must come from a source other than the capability/);
