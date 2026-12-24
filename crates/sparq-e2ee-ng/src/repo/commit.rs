@@ -514,6 +514,8 @@ impl OpenedCommit {
         Ok((scope.context(ObjectKind::Snapshot), root))
     }
 
+    /// Decode a snapshot object, which has to fit the commit that names it.
+    // preflight-allow: guard-untested — private; tested through `open_snapshot`
     pub(super) fn check_snapshot(&self, plaintext: &[u8]) -> Result<Snapshot> {
         let commit = self.commit().ok_or(Error::Schema("commit is invalid"))?;
         let snapshot = Snapshot::decode(plaintext)?;
