@@ -788,6 +788,11 @@ jobs:
           fi
       - name: clippy (wasm32 target, sparq-vectors, deny warnings)
         run: cargo clippy -p sparq-vectors --target wasm32-unknown-unknown -- -D warnings
+      # The client of encrypted repositories keeps compiling for the browser. There is no
+      # bundle: its store and transport traits block, which only a worker may do. No clippy,
+      # as it needs the engine's default features, and those are not warning-free here.
+      - name: Check sparq-e2ee-sync for the browser target (browser feature)
+        run: cargo check -p sparq-e2ee-sync --target wasm32-unknown-unknown --features browser
 
   # NOTE: sparq-py's pytest suite (incl. the new test_parity.py result-parity +
   # panic-surface tests) is run by the dedicated `python.yml` workflow ("Python

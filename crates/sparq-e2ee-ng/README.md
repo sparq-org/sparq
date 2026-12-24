@@ -15,8 +15,8 @@ API and disclosure ledger: [`skills/e2ee-ng/SKILL.md`](../../skills/e2ee-ng/SKIL
 > **No security guarantee — research-grade and externally unaudited (`sq-qhy4`).**
 > Every confidentiality / integrity / authorization / revocation property is
 > **designed/intended, not proven**; the v0 suite name is a placeholder pending
-> external review; the sync client is NOT in this crate. The client/broker
-> protocol is; the broker is [`sparq-e2ee-ng-broker`](../sparq-e2ee-ng-broker/README.md).
+> external review. See also the [broker](../sparq-e2ee-ng-broker/README.md) and the
+> [client](../sparq-e2ee-sync/README.md) that syncs and queries a branch.
 > <!-- privacy-claims-allow: NEGATIVE/scoped — explicitly denies any proven soundness/privacy claim; sq-qhy4 pending -->
 > Encryption + key material live ONLY behind this crate: `sparq-core` /
 > `sparq-engine` / `sparq-substrate` do not depend on it, and the default + wasm

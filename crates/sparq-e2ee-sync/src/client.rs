@@ -383,6 +383,7 @@ impl<S: Store> Client<S> {
         Ok(())
     }
 
+    // preflight-allow: guard-untested — tests/crash.rs fails without it, by behaviour
     pub(crate) fn check_usable(&self) -> Result<(), Error> {
         if self.failed {
             let why = "an earlier write failed; open the client again";

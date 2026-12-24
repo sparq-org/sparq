@@ -179,6 +179,7 @@ impl<S: Store> Client<S> {
     }
 
     /// Whether this client is a publisher of the current epoch.
+    // preflight-allow: guard-untested — tests/epochs.rs fails without it, by behaviour
     pub(crate) fn check_author(&self) -> Result<(), Error> {
         self.check_usable()?;
         let authority = self.repo.as_ref().ok_or(Error::NotReady)?.authority();

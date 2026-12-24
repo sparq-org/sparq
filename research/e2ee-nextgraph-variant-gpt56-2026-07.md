@@ -4,8 +4,9 @@
 
 **Status:** design and embedded specification draft, partly implemented as an opt-in,
 research-grade crate, `crates/sparq-e2ee-ng`: the `capability`, `envelope`, `object`,
-`epoch` and `broker_protocol` modules (§4, §8.2–§8.4), with the broker itself in
-`crates/sparq-e2ee-ng-broker`. None of it has been externally reviewed (`sq-qhy4`).
+`epoch`, `repo`, `crdt` and `broker_protocol` modules (§4, §8.2–§8.4), with the broker in
+`crates/sparq-e2ee-ng-broker` and the client of §6 and §8.5 in `crates/sparq-e2ee-sync`.
+None of it has been externally reviewed (`sq-qhy4`).
 **Date:** 2026-07-11.
 **Program:** `sq-tag1q`. This is a complementary design to the client-only survey in
 [`e2ee-queryable-options.md`](./e2ee-queryable-options.md), not a claim about shipped
@@ -269,7 +270,8 @@ matching usage skills.
 The crate boundary matters: encryption and networking must not enter `sparq-core`,
 `sparq-engine`, or `sparq-substrate`; local materialization uses their existing public
 ingestion surfaces. The crate now exists as `crates/sparq-e2ee-ng`, outside the default
-members, and implements the parts named in the status line above. That the code exists is not evidence that it has the security properties
+members, and the client that joins it to the engine as `crates/sparq-e2ee-sync`, on which
+nothing depends. They implement the parts named in the status line above. That the code exists is not evidence that it has the security properties
 designed here: those remain unproven and unaudited.
 
 ## 8. Embedded draft specification (not published)
@@ -561,24 +563,27 @@ holds; a clear header mode; and negotiation of padding classes, which §8.3 fixe
 
 ### 8.5 Sync API exposed to applications
 
-The client library surface is:
+Implemented by `crates/sparq-e2ee-sync`. One `Client` is one member's replica of one branch:
 
 ```text
-import_capability(secret_bytes) -> CapabilityHandle
-open(handle, BrokerPolicy) -> RepositorySession
-sync(session, FrontierPolicy) -> SyncReport
-materialize(session, branch, frontier) -> SparqDataset
-query(dataset, sparql, QueryOptions) -> (Results, FrontierLabel)
-apply(session, QuadOps) -> PendingCommit
-publish(session, PendingCommit) -> CommitId
-rotate(session, Membership, HistoryPolicy) -> EpochTransition
+open(store, branch, access, settings) -> Client     import(access)
+sync(connection, now) -> SyncReport
+query(sparql, budget) -> Answer { result, at: FrontierLabel, gaps }
+edit(insert, delete) -> CommitId                    update(sparql, budget) -> CommitId
+lost_writes() -> [LostWrite]                        reissue_lost() / discard_lost()
+begin_epoch(access, publishers, HistoryPolicy) -> CommitId
 ```
 
-`sync` verifies and persists opaque blocks before replay, repairs parent closure, and
-returns accepted/rejected/quarantined commit IDs plus the accepted frontier.
-`materialize` MUST be deterministic for the same valid commit closure. `query` MUST be
+`sync` verifies commits before it stores or replays them, repairs parent closure, publishes
+what the broker lacks, and returns the accepted, superseded and rejected commit IDs and what is
+known to be missing. The dataset MUST be the same for the same valid commit closure. `query` MUST be
 purely local and MUST NOT contact a broker implicitly. Applications choose whether to
-call `sync` first; the result label makes that choice observable.
+call `sync` first; the result label makes that choice observable. An edit is durable
+before it is published, and an edit that a transition did not count is made again only when
+the application asks for it.
+
+The client keeps sealed commits, never read secrets or private keys: the application passes its
+capabilities each time it opens a replica.
 
 ### 8.6 RDF vocabulary sketch
 

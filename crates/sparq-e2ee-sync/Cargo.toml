@@ -33,3 +33,14 @@ fs4.workspace = true
 [dev-dependencies]
 sparq-e2ee-ng-broker = { path = "../sparq-e2ee-ng-broker" }
 tempfile = "3"
+
+# The random numbers and the clock of a browser. There is no other source on
+# wasm32-unknown-unknown, but which one to use is up to whoever builds the bundle.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"], optional = true }
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"], optional = true }
+
+[features]
+default = []
+# For wasm32-unknown-unknown in a browser; no effect elsewhere.
+browser = ["dep:getrandom", "dep:getrandom02", "sparq-engine/wasm-volatile-builtins"]

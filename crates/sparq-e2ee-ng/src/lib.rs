@@ -40,8 +40,8 @@
 //! over decrypted, materialized state.
 //!
 //! The broker messages move opaque blocks, and [`repo`] works on commits that
-//! the caller moves. A sync client that connects the two (§6, §8.5) is **not**
-//! implemented in this crate.
+//! the caller moves. The client that connects the two (§6, §8.5) and queries the
+//! result is the separate crate `sparq-e2ee-sync`.
 //!
 //! ## Crate-boundary invariant
 //!

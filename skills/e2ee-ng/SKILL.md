@@ -1,6 +1,6 @@
 ---
 name: e2ee-ng
-description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, authoring epoch transitions, or admitting, replaying and snapshotting the signed commits of a branch for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. Also covers the client/broker protocol (broker_protocol module) and the opaque broker crate sparq-e2ee-ng-broker with its daemon sparq-e2ee-ng-brokerd. The sync client is NOT implemented here, and it does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
+description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, authoring epoch transitions, or admitting, replaying and snapshotting the signed commits of a branch for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. Also covers the client/broker protocol (broker_protocol module) and the opaque broker crate sparq-e2ee-ng-broker with its daemon sparq-e2ee-ng-brokerd. Also covers the client crate sparq-e2ee-sync, which syncs a replica through an untrusted broker, edits it with SPARQL Update and queries it. It does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
 ---
 
 # sparq-e2ee-ng — E2EE-NG profile primitives (capability / envelope / epoch)
@@ -25,8 +25,8 @@ else is built on.
 > **not** claim cryptographic soundness or zero-knowledge, and it does **not**
 > turn SPARQL into ciphertext-side evaluation: the profile keeps querying *local*
 > over decrypted, materialized state. It has the primitives, the client/broker
-> protocol (design §8.4) and the commit DAG of a branch; the sync client (design §6,
-> §8.5) is **not** in this crate. Encryption + key material live **only** behind
+> protocol (design §8.4) and the commit DAG of a branch; the client that syncs and queries a
+> branch is `sparq-e2ee-sync` ([below](#sync-a-branch-and-query-it)). Encryption + key material live **only** behind
 > this crate: `sparq-core` / `sparq-engine` / `sparq-substrate` never link a cipher.
 
 ## Quickstart
@@ -240,7 +240,44 @@ repository's admin key; a reused publisher key and an epoch advance show the sam
 - **`crdt`** (feature `crdt`, off by default) — `CrdtDataset`, an `Apply` that
   replays a branch into a `sparq-crdt` dataset; `dataset_id`.
 
+## Sync a branch and query it
+
+`sparq-e2ee-sync` (opt-in, `publish = false`) is a member's replica of one branch: durable
+sealed commits, a local dataset, and SPARQL over it. Its
+[README](../../crates/sparq-e2ee-sync/README.md) has a complete example and its limits.
+
+```rust,ignore
+use sparq_e2ee_sync::{Access, Branch, Client, Connection, ConnectionLimits, FileStore, Settings};
+
+// `branch` and the access of every epoch come from the admin and are yours to keep: the
+// store holds no keys. `first: None` if you have no access to epoch 0.
+let branch = Branch { trust, first: Some(epoch_0_authority) };
+let access = [Access { capability, admission: Some(admission_grant) }];
+let mut client = Client::open(FileStore::open("./replica")?, branch, &access, Settings::default())?;
+
+client.update("INSERT DATA { <urn:a> <urn:p> 1 }", &budget)?;     // stored, not yet published
+let mut connection = Connection::open(transport, ConnectionLimits::default())?;
+let report = client.sync(&mut connection, unix_now)?;              // fetch, then publish
+let answer = client.query("SELECT * { ?s ?p ?o }", &budget)?;      // local, never waits
+println!("at {:?}, missing {:?}", answer.at, answer.gaps);
+```
+
+- Show `gaps`. If they are empty, nothing is *known* to be missing; the broker can still have
+  hidden a commit that nobody refers to.
+- `report.complete` is false if the broker refused or rate-limited something: see `refused`, wait,
+  and call `sync` again. After an error, open a new `Connection`; nothing is lost.
+- To follow a branch, call `connection.wait()` and `sync` when it returns true, and `sync` from
+  time to time anyway.
+- To remove a member, `sync`, then `client.begin_epoch(&next_access, publishers, policy)` with a
+  fresh topic and read secret, `sync`, and give the others access to the new epoch, which they
+  `import`. Keep `next_access` first: without it the store does not open again.
+- `lost_writes()` lists own edits that the new epoch does not count. Ask the user, then call
+  `reissue_lost()` or `discard_lost()`.
+- Never open two copies of one store.
+
 ## Replicating a branch
+
+This is what `sparq-e2ee-sync` does for you.
 
 `Repo` decides which signed commits count and in which order they are replayed. It
 does no networking: move the blocks yourself.
