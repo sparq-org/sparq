@@ -17,7 +17,8 @@
 //! staging record written or removed; the path is the directory), `create` (a staging
 //! directory about to be made; its staging path), `remove-entry` (one entry of a staging
 //! directory being removed), `remove-record` and `remove-dir` (the record, then the directory,
-//! last; the path is the staging directory).
+//! last; the path is the staging directory), `open-slot` (a deferred named-graph slot about to
+//! open; its directory).
 
 use std::cell::RefCell;
 use std::path::Path;

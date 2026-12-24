@@ -872,9 +872,13 @@ pub fn ask_view_with_budget(v: &DatasetView, sparql: &str, budget: &QueryBudget)
 /// dataset it describes — built from the store's named graphs; see
 /// [`dataset::build_active`]. `None` (the common case) means: evaluate against
 /// the store itself. Every query entry point calls this once after parsing, so
-/// the no-clause path costs exactly one `Option` check.
-pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Option<Graph> {
-    q.dataset().map(|ds| dataset::build_active(graph, ds))
+/// the no-clause path costs exactly one `Option` check. `Err` when a graph the
+/// clause lists cannot be opened from its store. Boxed so that `None` moves a pointer through the
+/// `Result` rather than a whole `Graph`.
+pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Result<Option<Box<Graph>>, String> {
+    q.dataset()
+        .map(|ds| dataset::build_active(graph, ds).map(Box::new))
+        .transpose()
 }
 
 /// Suspends an installed [`DatasetView`] while a dataset-clause query evaluates:
@@ -883,7 +887,7 @@ pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Option<Graph> {
 /// non-visible `FROM NAMED` graph distinguishable from an absent one (both must
 /// be the empty active graph, with its unit-row `GRAPH <g> {}` semantics). A
 /// no-op when no view is installed or the query has no dataset clause.
-pub(crate) fn view_scope(active: &Option<Graph>) -> Option<exec::view::Guard> {
+pub(crate) fn view_scope(active: &Option<Box<Graph>>) -> Option<exec::view::Guard> {
     active.is_some().then(exec::view::suspend_all)
 }
 
@@ -1274,8 +1278,8 @@ pub fn query_prepared_with_budget_detailed(
 ) -> Result<QueryResult, QueryFailure> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics).map_err(QueryFailure::Evaluation)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q).map_err(QueryFailure::Evaluation)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     exec::budget::with_query_budget(budget, semantics, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
@@ -1349,8 +1353,8 @@ pub fn ask_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<bool, Str
 pub fn ask_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<bool, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     exec::budget::with_query_budget(budget, semantics, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
@@ -1387,8 +1391,8 @@ pub fn query_json_prepared_with_budget(
 ) -> Result<String, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     exec::budget::with_query_budget(budget, semantics, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
@@ -1414,8 +1418,8 @@ pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &Query
     let prepared = PreparedQuery::parse(sparql)?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     exec::budget::with_query_budget(budget, semantics, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
@@ -1471,8 +1475,8 @@ pub fn query_json_stream_prepared_with_budget(
 ) -> Result<(), String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     exec::budget::with_query_budget(budget, semantics, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
@@ -1511,8 +1515,8 @@ pub fn count_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<usize, 
 pub fn count_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<usize, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     exec::budget::with_query_budget(budget, semantics, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));

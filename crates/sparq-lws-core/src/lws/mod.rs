@@ -2717,6 +2717,10 @@ async fn route<S: Store + 'static>(state: &LwsState<S>, req: LwsRequest) -> Resp
     let path = req.path.as_str();
     // Unauthenticated liveness and readiness probes, as the Solid surface serves them.
     if matches!(path, "/livez" | "/readyz") && matches!(req.method, Method::GET | Method::HEAD) {
+        let lifecycle = state.store.lifecycle();
+        if path == crate::app::READYZ_PATH && lifecycle.has_stopped() {
+            return crate::app::readiness(&lifecycle).into_response();
+        }
         return (StatusCode::OK, "ok").into_response();
     }
     // Every route that takes a body, the token endpoint and the service routes included, refuses

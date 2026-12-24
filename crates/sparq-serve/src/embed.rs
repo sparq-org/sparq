@@ -194,10 +194,10 @@ pub fn exists(graph: &Graph) -> bool {
 /// check in a named-graph-per-document deployment, where one Solid resource maps to
 /// one named graph addressed by its IRI.
 ///
-/// Wraps [`Graph::named_graph`]`(name).is_some()`.
+/// Wraps [`Graph::named_graph_index`]`(name).is_some()`: a store's graph is not opened.
 #[inline]
 pub fn named_graph_exists(graph: &Graph, name: &oxrdf::Term) -> bool {
-    graph.named_graph(name).is_some()
+    graph.named_graph_index(name).is_some()
 }
 
 /// The cheap [`Metadata`] probe over `graph` (default-graph triple count + named

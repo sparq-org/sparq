@@ -18,3 +18,5 @@ mod fork_generations;
 mod named_graph_durable_clear_drop;
 #[path = "storage/named_graph_persistence.rs"]
 mod named_graph_persistence;
+#[path = "storage/unopened_named_graphs.rs"]
+mod unopened_named_graphs;

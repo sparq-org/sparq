@@ -163,6 +163,44 @@ fn a_failed_second_rename_rolls_back_and_keeps_writing() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A new base with a named graph that cannot open fails the swap before the old base is
+/// touched, for a compaction, a vacuum and a restore: the graph goes on writing to the old
+/// store, no staging is left, and nothing is lost.
+#[test]
+fn a_new_base_with_an_unopenable_named_graph_never_replaces_the_old_one() {
+    type Rewrite = fn(&mut Graph) -> Result<(), String>;
+    let rewrites: [(&str, Rewrite); 3] = [
+        ("compact", Graph::compact),
+        ("vacuum", Graph::vacuum),
+        ("restore", |g| {
+            let mut fresh = Graph::new();
+            fresh.add_named(iri("g9"), Graph::new())?;
+            fresh.add_named(iri("g8"), Graph::new())?;
+            g.restore_in_place(fresh).map_err(|e| e.to_string())
+        }),
+    ];
+    for (what, rewrite) in rewrites {
+        let root = scratch(&format!("bad-child-{what}"));
+        let dir = root.join("g");
+        let mut g = open_with_logged_update(&dir);
+        let bad = staging_path(&dir, "compact-new").join("named").join("1");
+        fault::fail_every(move |step, p| step == "open-slot" && p == bad);
+        let err = rewrite(&mut g).expect_err(what);
+        assert_eq!(fault::disarm(), 1, "{what}: {err}");
+        assert!(err.contains("open-slot"), "{what}: {err}");
+        assert!(!g.is_frozen(), "{what} froze the graph");
+        assert!(has(&g, "a2") && has(sub(&g, "g0"), "b2") && has(sub(&g, "g1"), "c"));
+        g.apply_delta(&[triple("x")], &[]).unwrap();
+        assert!(!staging_path(&dir, "compact-new").exists());
+        assert!(!staging_path(&dir, "compact-old").exists());
+        drop(g);
+        assert_intact(&dir);
+        // The same rewrite goes through once the image is sound.
+        rewrite(&mut Graph::open(&dir).unwrap()).unwrap();
+        std::fs::remove_dir_all(&root).ok();
+    }
+}
+
 /// M1: the second rename fails and the process dies at each step of the rollback after it:
 /// a half always carries a record (or the store a leftover record), so every reopen recovers.
 #[test]
@@ -444,10 +482,14 @@ fn a_failed_drop_cleanup_preserves_the_survivors() {
     assert!(g.apply_delta(&[triple("refused")], &[]).is_err());
     assert!(has(sub(&g, "g0"), "b2"));
     drop(g);
-    let g = Graph::open(&dir).unwrap();
+    let mut g = Graph::open(&dir).unwrap();
     assert!(has(&g, "a2") && has(sub(&g, "g0"), "b2"));
     assert!(g.named_graph(&iri("g1")).is_none());
+    // The slot's residue stays until a compaction.
+    assert!(dir.join("named/1").exists());
+    g.compact().unwrap();
     assert!(!dir.join("named/1").exists());
+    assert!(has(&g, "a2") && has(sub(&g, "g0"), "b2"));
     drop(g);
     std::fs::remove_dir_all(root).unwrap();
 }

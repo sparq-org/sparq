@@ -1486,8 +1486,8 @@ impl SolidMcpServer {
                 return true;
             }
             let (acl, acr) = (format!("{iri}.acl"), format!("{iri}.acr"));
-            self.store.graph().named_graph(&Term::NamedNode(NamedNode::new_unchecked(acl))).is_some()
-                || self.store.graph().named_graph(&Term::NamedNode(NamedNode::new_unchecked(acr))).is_some()
+            self.slot_index(&Term::NamedNode(NamedNode::new_unchecked(acl))).is_some()
+                || self.slot_index(&Term::NamedNode(NamedNode::new_unchecked(acr))).is_some()
         };
         if known(url) {
             return url.to_string();

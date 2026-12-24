@@ -230,7 +230,7 @@ impl<'g> ControlWrites<'g> {
         self.graph.named().iter().filter_map(move |(n, g)| {
             graph_iri(n)
                 .filter(|iri| Some(*iri) != replaced && reads_as_control(iri, ACR_SUFFIX))
-                .map(|iri| (iri, g))
+                .map(|iri| (iri, &**g))
         })
     }
 
@@ -552,12 +552,12 @@ pub(crate) fn strip_reserved_graphs(graph: &mut Graph) -> Result<(), String> {
 
 /// Remove a view only when its slot exists; a durable drop rewrites surviving slots.
 pub(crate) fn drop_named_view(graph: &mut Graph, name: &Term) -> Result<(), String> {
-    if graph.named_graph(name).is_none() {
+    if graph.named_graph_index(name).is_none() {
         return Ok(());
     }
     view_write_fault()?;
     if graph.is_directory_backed() {
-        while graph.named_graph(name).is_some() {
+        while graph.named_graph_index(name).is_some() {
             graph.drop_named_durable(name)?;
         }
         Ok(())

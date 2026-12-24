@@ -828,7 +828,11 @@ compaction swap + `recover_compaction` healer). **Fail-closed throughout:** the 
 **untouched** and no swap-sibling leftovers. A swap I/O error is recovered at once under the
 store's lock: rolled back, the OLD store is intact and the writer appends to it; completed, the
 restore succeeded. Only if neither works is the durable graph frozen (every later update refused
-until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. A
+until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. If
+the swap completes but a restored named graph cannot be opened, the directory holds the restored
+data while reads keep the data from before it; updates and `/admin/compact` are then `503` until a
+restore succeeds or the server restarts. Every durable-store failure is `503`, and the server log
+says which case it was. A
 store whose parent directory is not writable (no `<dir>.lock` beside it) serves, but its restores
 and compactions are refused: they rename the directory. `?persist=true` on an **in-memory** server is `409` (no durable dir). **Restore-on-start:**
 `--restore <FILE>` / `SPARQ_RESTORE` seeds the in-memory store before binding (bootstrap for
@@ -2039,10 +2043,13 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   entry. Use the durable drop methods to change the persisted set. Public named accessors refuse
   moving durable children and refuse inserting in-memory children into a directory-backed root.
   A stale child may be removed from memory without changing the current directories.
-- **Writable opens validate before cleanup.** The complete declared tree, including nested
-  named graphs, must open before undeclared slots are swept. Cleanup preserves separate root
+- **Startup opens every named graph.** One that cannot be opened is a startup error naming its
+  directory, and the store is left as it was.
+- **Cleanup follows validation.** The complete declared tree, including nested
+  named graphs, must open before undeclared slots are swept, by the open itself when it leaves
+  no named graph unopened and otherwise by `/admin/compact` or `sparq-cli compact`. Cleanup preserves separate root
   stores, unmarked store images and directories containing held locks. Linked `named/`
-  containers are refused before cleanup or a DROP ALL manifest commit. Only a writable opener holding the
+  containers are refused before cleanup or a DROP ALL manifest commit. Only a writable handle holding the
   exclusive store lock cleans undeclared slots. Cleanup failures leave the slot in place and
   emit a warning naming its path. Read-only opens perform no sweep. A whole-store rewrite
   (save, compaction or vacuum) produces a fresh layout.

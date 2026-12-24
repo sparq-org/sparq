@@ -51,7 +51,7 @@ fn snapshot(store: &PodStore) -> Vec<String> {
             .graph()
             .named()
             .iter()
-            .map(|(n, g)| (n.to_string(), g)),
+            .map(|(n, g)| (n.to_string(), &**g)),
     ) {
         out.push(format!("graph {name}"));
         let scan = graph.store().scan(&[None, None, None]);

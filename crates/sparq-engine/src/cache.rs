@@ -312,8 +312,8 @@ fn eval(
     query: &Query,
     budget: &QueryBudget,
 ) -> Result<QueryResult, String> {
-    let active = crate::active_dataset(graph, query);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, query)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     exec::budget::with_budget(budget, || {
         let _query_base = exec::set_query_base(query.base_iri().map(|b| b.as_str()));

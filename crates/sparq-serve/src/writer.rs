@@ -291,8 +291,11 @@ pub trait ApplyUpdates: Send + 'static {
     /// An applier with a `--persist` durable mirror overrides this to perform the crash-safe
     /// on-disk swap (e.g. via `Graph::restore_into_durable`) and adopt the re-opened store.
     ///
-    /// `Err(msg)` is a restore failure that leaves the writer alive and the OLD durable store
-    /// intact (the durable swap is fail-closed); the caller is told and nothing is published.
+    /// `Err(msg)` leaves the writer alive and publishes nothing: readers keep the last published
+    /// snapshot. The swap is fail-closed, so the OLD durable store is normally intact. When the
+    /// swap succeeded but its snapshot could not be built, the durable store and the published
+    /// lineage differ, and the applier must refuse later batches (in [`seal`](Self::seal))
+    /// until a restore succeeds.
     fn restore_durable(&mut self, _fresh: Self::Snapshot) -> Result<Self::Snapshot, String> {
         Err("restore_durable is not supported by this applier (no durable store)".to_string())
     }
@@ -532,8 +535,9 @@ impl<U: Send + 'static, S: Send + Sync + 'static> Writer<U, S> {
     /// owns the durable store — never concurrently with a commit, never reordered across an
     /// in-flight write. UNLIKE [`maintain`](Self::maintain) it CHANGES the live triple set, so a
     /// new generation IS published from the restored snapshot (the ring then serves it). A restore
-    /// failure leaves the writer alive and the OLD durable store intact (the underlying swap is
-    /// fail-closed): `Err(Shutdown)` if the writer is gone, else the inner `Result` is the outcome.
+    /// failure publishes nothing and leaves the writer alive (what it leaves on disk is up to
+    /// [`ApplyUpdates::restore_durable`]): `Err(Shutdown)` if the writer is gone, else the inner
+    /// `Result` is the outcome.
     pub fn restore(&self, fresh: S) -> Result<Result<u64, String>, WriteError> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.tx
@@ -710,8 +714,7 @@ fn run<A: ApplyUpdates, H>(
 /// (sq-ft7u) Run a durable RESTORE on the writer thread and PUBLISH the restored
 /// snapshot as a new generation so the ring serves it. The applier's
 /// [`restore_durable`](ApplyUpdates::restore_durable) performs the crash-safe on-disk swap and
-/// returns the snapshot to publish; on its `Err` nothing is published and the OLD store is intact
-/// (the swap is fail-closed). The publish uses an empty epoch-touched set: a full-store restore
+/// returns the snapshot to publish; on its `Err` nothing is published. The publish uses an empty epoch-touched set: a full-store restore
 /// invalidates everything, and the generation bump alone re-evaluates active subscriptions.
 ///
 /// (sq-bdaw5) A restore publish deliberately does NOT fire the commit hook: the

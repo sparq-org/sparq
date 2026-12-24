@@ -231,6 +231,7 @@ struct GraphActor {
     /// the number of in-flight requests, which the server's own concurrency limits already cap.
     tx: mpsc::UnboundedSender<Job>,
     thread: Option<std::thread::JoinHandle<()>>,
+    lifecycle: Arc<super::Lifecycle>,
 }
 
 impl GraphActor {
@@ -239,11 +240,13 @@ impl GraphActor {
     /// Dropping the last [`EmbeddedSparqClient`] clone drains queued jobs and joins the thread,
     /// dropping the graph and releasing its directory locks before returning, including when a
     /// child retains inherited descriptors. A spawn failure is a backend error.
-    fn spawn(graph: Graph) -> Result<Self, SparqError> {
+    /// `lifecycle` is told when the actor stops serving.
+    fn spawn(graph: Graph, lifecycle: Arc<super::Lifecycle>) -> Result<Self, SparqError> {
         let (tx, rx) = mpsc::unbounded_channel::<Job>();
+        let actor_lifecycle = lifecycle.clone();
         let thread = std::thread::Builder::new()
             .name(ACTOR_THREAD_NAME.to_string())
-            .spawn(move || actor_loop(graph, rx))
+            .spawn(move || actor_loop(graph, rx, &actor_lifecycle))
             .map_err(|e| {
                 SparqError::Backend(format!(
                     "fatal: embedded graph actor thread spawn failed: {}",
@@ -253,7 +256,15 @@ impl GraphActor {
         Ok(Self {
             tx,
             thread: Some(thread),
+            lifecycle,
         })
+    }
+
+    /// The error for a caller the actor can no longer answer. A panicking job drops its reply
+    /// sender before the actor records its stop, so that caller records it too.
+    fn stopped(&self) -> SparqError {
+        self.lifecycle.stop();
+        SparqError::Backend(ACTOR_STOPPED.into())
     }
 
     /// Send one engine closure to the actor and await its result off the reactor.
@@ -291,12 +302,8 @@ impl GraphActor {
             })),
             barrier,
         };
-        self.tx
-            .send(job)
-            .map_err(|_| SparqError::Backend(ACTOR_STOPPED.into()))?;
-        reply_rx
-            .await
-            .map_err(|_| SparqError::Backend(ACTOR_STOPPED.into()))?
+        self.tx.send(job).map_err(|_| self.stopped())?;
+        reply_rx.await.map_err(|_| self.stopped())?
     }
 }
 
@@ -353,7 +360,10 @@ impl Drop for SaveDirectories {
 /// This deliberately reproduces the previous slice's `Mutex` poisoning: a panic mid-update may have
 /// left the `Graph` half-mutated, so the fail-closed posture is to serve nothing further rather than
 /// hand out reads of a torn index. An indeterminate commit stops the actor the same way.
-fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
+/// The stop is recorded in `lifecycle` before any caller hears of it, so readiness fails with
+/// them ([`GraphActor::stopped`] covers the caller of the panicking job). So is a graph frozen
+/// by a failed directory swap: the actor goes on, but refuses every job ([`refuse_frozen`]).
+fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>, lifecycle: &super::Lifecycle) {
     let mut graph = ActorGraph {
         version_members: graph
             .named()
@@ -373,6 +383,9 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
         #[cfg(test)]
         read_plan_query: None,
     };
+    if graph.is_frozen() {
+        lifecycle.stop();
+    }
     let mut pending = None;
     while let Some(first) = pending.take().or_else(|| rx.blocking_recv()) {
         let barrier = first.barrier;
@@ -431,6 +444,9 @@ fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
         };
         if error.is_some() {
             graph.poison_txn();
+        }
+        if error.is_some() || graph.stopped || graph.is_frozen() {
+            lifecycle.stop();
         }
         for reply in first_reply.into_iter().chain(replies) {
             reply.send(error.as_ref().map(|e| SparqError::Backend(e.clone())));
@@ -524,9 +540,10 @@ impl EmbeddedSparqClient {
     }
 
     fn with_lifecycle(graph: Graph, lifecycle: super::Lifecycle) -> Result<Self, SparqError> {
+        let lifecycle = Arc::new(lifecycle);
         Ok(Self {
-            actor: Arc::new(GraphActor::spawn(graph)?),
-            lifecycle: Arc::new(lifecycle),
+            actor: Arc::new(GraphActor::spawn(graph, lifecycle.clone())?),
+            lifecycle,
             round_trips: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -719,6 +736,17 @@ fn engine_err(context: &str, e: String) -> SparqError {
     SparqError::Backend(format!("fatal: embedded engine {context}: {e}"))
 }
 
+/// [`Graph::fork_scoped`], failing the operation when one of the graphs cannot be opened from
+/// its directory: a panic would stop the actor for every other resource too.
+fn fork_scoped(graph: &Graph, names: &[oxrdf::Term], op: &str) -> Result<Graph, SparqError> {
+    for name in names {
+        graph
+            .try_named_graph(name)
+            .map_err(|e| engine_err(op, e.to_string()))?;
+    }
+    Ok(graph.fork_scoped(names))
+}
+
 #[cfg(test)]
 thread_local! {
     static NAMED_GRAPH_FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -753,8 +781,11 @@ fn commit_in(
         Some(effects) => effects,
         None => {
             let mut working = match sparq_engine::update_graph_scope(&update).or(scope) {
-                Some(names) => graph.graph.fork_scoped(&names),
-                None => graph.graph.fork(),
+                Some(names) => fork_scoped(&graph.graph, &names, op)?,
+                None => graph
+                    .graph
+                    .try_fork()
+                    .map_err(|e| engine_err(op, e.to_string()))?,
             };
             #[cfg(test)]
             NAMED_GRAPH_FORKS.with(|count| count.set(count.get() + working.named().len()));
@@ -1438,7 +1469,10 @@ impl SparqClient for EmbeddedSparqClient {
         let name = oxrdf::NamedNode::new(container)
             .map_err(|e| SparqError::Backend(format!("container IRI: {e}")))?;
         self.dispatch(move |graph| {
-            let Some(g) = graph.named_graph(&oxrdf::Term::NamedNode(name)) else {
+            let container = graph
+                .try_named_graph(&oxrdf::Term::NamedNode(name))
+                .map_err(|e| engine_err("list_children", e.to_string()))?;
+            let Some(g) = container else {
                 return Ok(Some(Vec::new()));
             };
             let id = |iri: &str| {

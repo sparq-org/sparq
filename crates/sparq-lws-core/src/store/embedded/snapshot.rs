@@ -95,6 +95,8 @@ impl EmbeddedSparqClient {
         let keys = read_keys(&dir)?;
         check_dir(&dir.join("index"))?;
         let graph = Graph::open_read_only(&dir.join("index"))?;
+        // The whole image is restored, so a named graph that does not open fails here.
+        graph.open_all_named()?;
         if image_blob_keys(&graph).map_err(io::Error::other)? != keys {
             return Err(invalid("snapshot blob keys do not match its index"));
         }
@@ -111,7 +113,7 @@ fn image_blob_keys(graph: &Graph) -> Result<HashSet<String>, SparqError> {
     for base in graph_reclaiming(graph)? {
         let dir = append_dir(&base);
         let name = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(&dir));
-        if graph.named_graph(&name).is_none() {
+        if graph.named_graph_index(&name).is_none() {
             continue;
         }
         for insert in

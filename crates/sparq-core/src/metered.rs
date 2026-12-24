@@ -32,10 +32,13 @@ impl Graph {
     /// Project an already admitted dataset into one metered union graph.
     /// Charges retained terms and auxiliary rows, without charging source bytes or
     /// facts already admitted during ingestion. Named graph labels are omitted, as for a folded load.
+    ///
+    /// # Panics
+    /// When a store's named graph cannot be opened ([`Self::open_all_named`] reports that).
     pub fn union_metered(&self, ledger: &mut Ledger) -> Result<Self, LoadError> {
         let mut dict = Dict::new();
         let mut rows = Vec::new();
-        for graph in std::iter::once(self).chain(self.named().iter().map(|(_, graph)| graph)) {
+        for graph in std::iter::once(self).chain(self.named().iter().map(|(_, graph)| &**graph)) {
             for row in graph.iter_ids() {
                 for id in row {
                     ledger.stored_term(graph.dict(), id)?;
@@ -380,7 +383,7 @@ fn finish_serial(groups: Groups, ledger: &mut Ledger) -> Result<Graph, LoadError
         let part = Graph::from_parts(dict, rows);
         if let Some(name) = name {
             ledger.reserve(&mut named, 1, Dim::Nodes)?;
-            named.push((name, part));
+            named.push((name, part.into()));
         } else {
             graph = Some(part);
         }

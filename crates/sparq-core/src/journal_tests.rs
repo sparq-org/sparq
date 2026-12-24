@@ -32,6 +32,22 @@ fn slot(i: u8) -> Option<Term> {
     (i != 0).then(|| name(i))
 }
 type Model = BTreeMap<u8, BTreeSet<u8>>;
+thread_local! {
+    /// Whether [`seed`] leaves the named graphs unopened, as a store's open does.
+    static LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Runs each test again on a store whose named graphs open on first use.
+macro_rules! also_with_unopened_slots {
+    ($($test:ident),* $(,)?) => {
+        mod with_unopened_slots {
+            $(#[test]
+            fn $test() {
+                super::LAZY.set(true);
+                super::$test();
+            })*
+        }
+    };
+}
 fn seed(dir: &Path) -> (Graph, Model) {
     let mut graph = Graph::new();
     let mut model = Model::new();
@@ -44,7 +60,20 @@ fn seed(dir: &Path) -> (Graph, Model) {
         model.insert(i, BTreeSet::from([0]));
     }
     graph.save(dir).unwrap();
-    (Graph::open(dir).unwrap(), model)
+    let graph = if LAZY.get() {
+        Graph::open(dir)
+    } else {
+        Graph::open_with_slots(dir)
+    };
+    (graph.unwrap(), model)
+}
+/// A log's bytes. An unopened slot may not have one yet, which reads as empty.
+fn wal_bytes(path: &Path) -> Vec<u8> {
+    match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("{}: {e}", path.display()),
+    }
 }
 fn state(graph: &Graph) -> BTreeMap<String, BTreeSet<String>> {
     fn triples(g: &Graph) -> BTreeSet<String> {
@@ -695,7 +724,7 @@ fn compact_child_logs_require_write_access_at_writable_open() {
             let cut = path.clone();
             fault::deny_when(move |step, p| step == "replay-log-open-write" && p == cut);
             assert_eq!(state(&Graph::open_read_only(dir).unwrap()), before);
-            let result = Graph::open(dir);
+            let result = Graph::open_with_slots(dir);
             assert_eq!(
                 fault::disarm(),
                 1,
@@ -703,7 +732,9 @@ fn compact_child_logs_require_write_access_at_writable_open() {
             );
             assert!(matches!(result, Err(e) if e.kind() == PermissionDenied), "{path:?}");
             if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
-                assert!(matches!(Graph::open(dir), Err(e) if e.kind() == PermissionDenied));
+                assert!(
+                    matches!(Graph::open_with_slots(dir), Err(e) if e.kind() == PermissionDenied)
+                );
             }
             assert_eq!(std::fs::read(&path).unwrap(), contents);
             assert_eq!(std::fs::read(TxnJournal::path(dir)).unwrap(), redo);
@@ -769,9 +800,9 @@ fn missing_compact_child_logs_require_a_writable_directory() {
             };
             let path = absent.clone();
             fault::deny_when(move |step, p| step == "replay-log-create-probe" && p == path);
-            let injected = Graph::open(dir);
+            let injected = Graph::open_with_slots(dir);
             let fired = fault::disarm();
-            let actual = real_denial.then(|| Graph::open(dir));
+            let actual = real_denial.then(|| Graph::open_with_slots(dir));
             mode(0o700);
             assert!(
                 matches!(injected, Err(e) if e.kind() == PermissionDenied),
@@ -1136,7 +1167,7 @@ fn queued_updates_share_one_sync_and_keep_wals_in_memory_until_commit() {
                 tmp.0.join(NAMED_SUBDIR).join((i - 1).to_string())
             };
             let path = Wal::path(&dir);
-            let bytes = std::fs::read(&path).unwrap();
+            let bytes = wal_bytes(&path);
             (path, bytes)
         })
         .collect();
@@ -1151,11 +1182,7 @@ fn queued_updates_share_one_sync_and_keep_wals_in_memory_until_commit() {
             0
         );
         for (path, bytes) in &before {
-            assert_eq!(
-                &std::fs::read(path).unwrap(),
-                bytes,
-                "WAL escaped before journal sync"
-            );
+            assert_eq!(&wal_bytes(path), bytes, "WAL escaped before journal sync");
         }
     }
     graph.commit_group().unwrap();
@@ -1278,7 +1305,7 @@ fn torn_group_journal_keeps_only_complete_frames_and_never_writes_wals() {
                 tmp.0.join(NAMED_SUBDIR).join((i - 1).to_string())
             };
             let path = Wal::path(&dir);
-            let bytes = std::fs::read(&path).unwrap();
+            let bytes = wal_bytes(&path);
             (path, bytes)
         })
         .collect();
@@ -1294,7 +1321,7 @@ fn torn_group_journal_keeps_only_complete_frames_and_never_writes_wals() {
     assert!(graph.commit_group().is_err());
     assert!(graph.is_frozen());
     for (path, bytes) in before {
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(wal_bytes(&path), bytes);
     }
     assert!(graph.commit_group().is_err());
     drop(graph);
@@ -1368,4 +1395,33 @@ fn successful_groups_share_the_completed_entry_barrier() {
     fault::disarm();
     graph.close().unwrap();
     assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+}
+
+also_with_unopened_slots! {
+    crash_prefixes_recover_whole_updates,
+    one_sync_per_materialized_update,
+    direct_writes_sync_without_a_journal_frame,
+    checkpoint_triggers_and_direct_write_ordering,
+    checkpoint_sync_failures_freeze_without_retry_and_recover,
+    replay_drop_create_over_a_later_slot_wal,
+    checkpoints_append_layout_changes_and_reopen_wal_only_slots,
+    replay_recovers_before_during_and_after_manifest_append,
+    older_manifest_damage_is_rejected_even_with_redo,
+    manifest_append_repair_requires_the_recorded_redo_range,
+    compaction_keeps_small_children_packed_with_stable_ids,
+    compaction_falls_back_for_large_children_and_fresh_saves_use_full_bases,
+    append_does_not_change_a_hard_linked_manifest,
+    switching_between_parent_and_child_journals_preserves_order,
+    base_rewrites_refuse_an_unmaterialized_frame,
+    refused_compaction_preserves_logs_through_drop,
+    close_preserves_an_unmaterialized_frame,
+    failed_journal_sync_preserves_whole_frames_by_fresh_publication,
+    queued_updates_share_one_sync_and_keep_wals_in_memory_until_commit,
+    failed_group_sync_freezes_without_writing_any_wal_bytes,
+    crash_groups_recover_only_journaled_updates,
+    group_wal_append_failure_recovers_the_entire_synced_group,
+    default_replacement_cannot_discard_an_active_group,
+    torn_group_journal_keeps_only_complete_frames_and_never_writes_wals,
+    grouped_first_entry_sync_failure_stays_pending_and_is_never_retried,
+    successful_groups_share_the_completed_entry_barrier,
 }

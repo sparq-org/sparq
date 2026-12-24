@@ -58,6 +58,12 @@ use spargebra::Query;
 mod arrow_export;
 mod term_render;
 
+/// A store opened with all its named graphs, so that one that cannot be opened raises `OSError`
+/// from the open rather than failing a later call.
+fn with_named_open(graph: CoreGraph) -> std::io::Result<CoreGraph> {
+    graph.open_all_named().map(|()| graph)
+}
+
 /// Map an engine `Err(String)` (parse/eval failure) to a Python `ValueError`.
 fn engine_err(e: String) -> PyErr {
     PyValueError::new_err(e)
@@ -358,7 +364,7 @@ impl Graph {
     #[staticmethod]
     fn open(py: Python<'_>, dir: std::path::PathBuf) -> PyResult<Graph> {
         let inner = py
-            .detach(|| CoreGraph::open(&dir))
+            .detach(|| CoreGraph::open(&dir).and_then(with_named_open))
             .map_err(|e| PyIOError::new_err(format!("cannot open {}: {e}", dir.display())))?;
         Ok(Graph { inner, text: None })
     }
@@ -370,7 +376,7 @@ impl Graph {
     #[staticmethod]
     fn open_read_only(py: Python<'_>, dir: std::path::PathBuf) -> PyResult<Graph> {
         let inner = py
-            .detach(|| CoreGraph::open_read_only(&dir))
+            .detach(|| CoreGraph::open_read_only(&dir).and_then(with_named_open))
             .map_err(|e| PyIOError::new_err(format!("cannot open {}: {e}", dir.display())))?;
         Ok(Graph { inner, text: None })
     }
@@ -704,7 +710,7 @@ impl Graph {
     /// mutated separately — `update` / `reason` / `reason_n3_with` on either the
     /// original or the copy leave the other untouched.
     ///
-    /// Built on the core's structural snapshot (`sparq_core::Graph::snapshot`):
+    /// Built on the core's structural fork (`sparq_core::Graph::try_fork`):
     /// the immutable base storage (the six permutation indexes, the frozen
     /// dictionary base, the numeric caches) is `Arc`-shared, so this is
     /// O(pending delta), NEVER O(triples) — it duplicates neither the indexes nor
@@ -716,13 +722,15 @@ impl Graph {
     /// one and lazily rebuilds on its first `text_search` / `query_text`, exactly
     /// as a freshly loaded graph would (the same lazy-rebuild policy a mutating
     /// swap uses). sq-6h8
-    fn copy(&self, py: Python<'_>) -> Graph {
+    ///
+    /// Raises `OSError` when a named graph cannot be opened from its directory: a `save`
+    /// that compacted the directory leaves its named graphs to be opened again on first use.
+    fn copy(&self, py: Python<'_>) -> PyResult<Graph> {
         let inner = &self.inner;
-        // `snapshot()` yields an immutable point-in-time view; `into_graph()`
-        // drops the read-only wrapper, leaving an independently-mutable `Graph`
-        // that already owns its own Arc-shared base + per-generation delta.
-        let copied = py.detach(|| inner.snapshot().into_graph());
-        Graph { inner: copied, text: None }
+        let copied = py
+            .detach(|| inner.try_fork())
+            .map_err(|e| PyIOError::new_err(format!("cannot copy the graph: {e}")))?;
+        Ok(Graph { inner: copied, text: None })
     }
 
     /// Number of triples in the default graph.

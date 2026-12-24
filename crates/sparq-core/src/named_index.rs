@@ -1,5 +1,5 @@
 //! Exact-name side index. Positions refer only to the in-memory Vec, never durable slot ids.
-use crate::{Graph, Term};
+use crate::{NamedGraph, Term};
 use hashbrown::HashTable;
 // Native builds seed per process. The zkVM guest must execute reproducibly and may not request
 // randomness after start-up, so it uses a fixed hasher; tests use one for reproducible probes.
@@ -26,7 +26,7 @@ pub(super) struct NamedIndex {
 }
 
 impl NamedIndex {
-    pub fn from_named(named: &[(Term, Graph)]) -> Self {
+    pub fn from_named(named: &[(Term, NamedGraph)]) -> Self {
         let mut index = Self::default();
         for end in 1..=named.len() {
             index.append(&named[..end]);
@@ -34,7 +34,7 @@ impl NamedIndex {
         index
     }
 
-    pub fn positions(&self, named: &[(Term, Graph)], name: &Term) -> Option<&Positions> {
+    pub fn positions(&self, named: &[(Term, NamedGraph)], name: &Term) -> Option<&Positions> {
         self.table.find(self.hashes.hash_one(name), |p| {
             #[cfg(any(test, debug_assertions))]
             COMPARISONS.with(|count| count.set(count.get().wrapping_add(1)));
@@ -42,7 +42,7 @@ impl NamedIndex {
         })
     }
 
-    pub fn append(&mut self, named: &[(Term, Graph)]) {
+    pub fn append(&mut self, named: &[(Term, NamedGraph)]) {
         let i = named.len() - 1;
         #[cfg(feature = "mmap")]
         {
@@ -68,7 +68,7 @@ impl NamedIndex {
 
     // Called before Vec::remove, while the old positions still identify their name terms.
     // Changing a position does not change its name's hash, so buckets can stay in place.
-    pub fn remove(&mut self, named: &[(Term, Graph)], i: usize) {
+    pub fn remove(&mut self, named: &[(Term, NamedGraph)], i: usize) {
         let name = &named[i].0;
         #[cfg(feature = "mmap")]
         {

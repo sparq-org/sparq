@@ -66,8 +66,8 @@ pub fn construct_prepared_with_budget_detailed(
 ) -> Result<Vec<Triple>, QueryFailure> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics).map_err(QueryFailure::Evaluation)?;
     let q = prepared.query_for_budget(budget);
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, q).map_err(QueryFailure::Evaluation)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     match q {
@@ -123,8 +123,8 @@ pub fn describe_prepared_with_budget_detailed(
 ) -> Result<Vec<Triple>, QueryFailure> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics).map_err(QueryFailure::Evaluation)?;
     let q = prepared.query_for_budget(budget);
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, q).map_err(QueryFailure::Evaluation)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     match q {
@@ -224,7 +224,7 @@ pub fn triples_to_ntriples(triples: &[Triple]) -> String {
 /// deduplicating the output (set semantics, first-production order).
 fn instantiate(template: &[TriplePattern], solutions: &QueryResult, graph: &Graph) -> Result<Vec<Triple>, String> {
     #[cfg(feature = "deterministic-blank-nodes")]
-    let namespace = template_namespace(graph, solutions);
+    let namespace = template_namespace(graph, solutions)?;
     #[cfg(not(feature = "deterministic-blank-nodes"))]
     let _ = graph;
     let cols: FxHashMap<&Variable, usize> =
@@ -339,14 +339,19 @@ fn fresh<'a>(label: &'a str, row_bnodes: &mut TemplateNodes<'a>) -> BlankNode {
 }
 
 #[cfg(feature = "deterministic-blank-nodes")]
-fn template_namespace(graph: &Graph, solutions: &QueryResult) -> String {
+fn template_namespace(graph: &Graph, solutions: &QueryResult) -> Result<String, String> {
     let mut labels = FxHashSet::default();
     for (name, _) in graph.named() {
         if let Term::BlankNode(node) = name {
             labels.insert(node.as_str().to_owned());
         }
     }
-    for graph in std::iter::once(graph).chain(graph.named().iter().map(|(_, graph)| graph)) {
+    let named = graph
+        .named()
+        .iter()
+        .map(|(_, graph)| crate::exec::view::open(graph));
+    for graph in std::iter::once(Ok(graph)).chain(named) {
+        let graph = graph?;
         let scan = graph.store().scan(&[None, None, None]);
         for row in scan.rows.iter() {
             let [subject, _, object] = scan.to_spo(row);
@@ -361,7 +366,7 @@ fn template_namespace(graph: &Graph, solutions: &QueryResult) -> String {
     for index in 0..=labels.len() {
         let prefix = format!("tc{index}_");
         if labels.iter().all(|label| !label.starts_with(&prefix)) {
-            return prefix;
+            return Ok(prefix);
         }
     }
     unreachable!("N labels cannot occupy N+1 disjoint namespaces")

@@ -511,6 +511,11 @@ impl PodStore {
     /// [`fork`](Graph::fork) of it. A directory-backed input removes reserved slots through
     /// durable drops, retaining its root; if that cannot complete, it uses a fork instead.
     /// Only views materialized by this store are served.
+    ///
+    /// # Panics
+    /// Reading the pod's rules reads every named graph, so this and later calls may panic when
+    /// one of a directory-backed `graph` cannot be opened. Call [`Graph::open_all_named`] first
+    /// to get that as an error.
     pub fn new(mut graph: Graph) -> PodStore {
         if graph.check_writable().is_err() {
             graph = graph.fork();
@@ -1566,7 +1571,7 @@ impl PodStore {
     #[cfg(feature = "odrl-bridge")]
     fn odrl_grants(&self, session: &Session, mode: Mode, target: &str) -> bool {
         self.odrl_grants_present(session, mode, target)
-            && self.graph.named_graph(&Term::NamedNode(NamedNode::new_unchecked(target))).is_some()
+            && self.graph.named_graph_index(&Term::NamedNode(NamedNode::new_unchecked(target))).is_some()
     }
 
     /// [`PodStore::odrl_grants`] for a `target` the caller knows exists now.
@@ -2352,7 +2357,7 @@ impl PodStore {
         // evaluation of the WHERE, before the operation changes anything.
         let mut admission = budget::AuthLedger::new(self.auth_budget);
         let admission_refusal = |e| format!("update denied: {}", loader::write_admission_refusal(e));
-        let mut candidate = self.graph.fork();
+        let mut candidate = self.graph.try_fork().map_err(|e| e.to_string())?;
         let mut auth_input = false;
         let effects = if permit.var_graphs {
             let group_docs = self.group_docs();
