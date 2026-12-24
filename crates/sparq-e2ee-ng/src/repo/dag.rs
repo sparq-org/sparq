@@ -375,9 +375,9 @@ impl Repo {
     /// Commits to fetch: parents of quarantined commits that are not here.
     ///
     /// The first one is an ancestor of the commit quarantined last. If commits get
-    /// [evicted](Report::evicted), admit only the first one and ask again: that ends
-    /// with any limit, while other orders can evict and fetch the same commits
-    /// forever.
+    /// [evicted](Report::evicted), admit only the first one and ask again. Each
+    /// step then settles a commit or goes one commit further back, so this ends with
+    /// any limit.
     pub fn missing(&self) -> impl Iterator<Item = CommitId> + '_ {
         let first = self.first_missing();
         let rest = self.waiters.keys().copied();

@@ -278,7 +278,7 @@ let sealed = draft.seal(&k_read, &publisher)?;
 - **Same commits, same result.** What counts depends on the set of admitted
   commits, not on arrival order. Local limits (`RepoLimits`) only delay a commit.
 - **A full quarantine drops commits** (`Report::evicted`). To repair in little memory,
-  fetch only the first id of `missing()` and ask again; other orders may not end.
+  fetch only the first id of `missing()` and ask again. This ends with any limit.
 - **Epoch 0 needs the same publisher set everywhere.** `EpochAuthority::from_grants`
   must get the grants of *all* publishers, over a channel no relay controls; it
   cannot detect a missing one.

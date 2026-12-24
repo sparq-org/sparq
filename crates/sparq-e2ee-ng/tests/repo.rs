@@ -1091,9 +1091,15 @@ fn an_unusable_object_is_settled_without_its_other_blocks() {
     leaf.blocks = seal_object(&k, &ctx, &leaf.object_id, &payload)
         .unwrap()
         .blocks;
+    // The same tree with a root that announces more blocks than an object may have.
+    let mut many = leaf.clone();
+    let (id, root) = (many.object_id, &leaf.blocks[0]);
+    let node = open_block(&k, &ctx, root).unwrap();
+    let n = MAX_OBJECT_BLOCKS + 1;
+    many.blocks[0] = seal_block(&k, &ctx, &id, &root.block_id, 0, n, [7; 24], &node).unwrap();
     let bad = relink_leaf(&k, &ctx, &mut leaf);
 
-    for (object, enough) in [(large, 0), (leaf, bad)] {
+    for (object, enough) in [(large, 0), (many, 0), (leaf, bad)] {
         let c = with_object(&draft, object, &publisher(0));
         let mut inbox = Inbox::new(REPO, BRANCH, 1 << 30);
         inbox.add_read_secret(Epoch(0), k_read(Epoch(0)));
@@ -1828,6 +1834,19 @@ fn a_state_moves_between_repos_correctly() {
     m.update(&two).unwrap();
     assert_eq!(m.state().0, [b"b".to_vec()]);
     assert!(m.snapshot(&one).is_err(), "not a frontier of that repo");
+}
+
+/// Everything the state applied lies below the base, but not the other way round.
+#[test]
+fn a_state_behind_the_base_starts_over_from_the_snapshot() {
+    let mut repo = new_repo();
+    write(&mut repo, 0, b"a");
+    let mut m = materialize::<Set>(&repo);
+    write(&mut repo, 0, b"b");
+    let (authority, base) = (repo.authority().clone(), snapshot(&repo));
+    let back = Repo::restore(trust(), authority, base, RepoLimits::default()).unwrap();
+    m.update(&back).unwrap();
+    assert_eq!(m.state(), &set(&repo));
 }
 
 // ----- snapshots and pruning --------------------------------------------------------------
