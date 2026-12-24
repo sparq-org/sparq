@@ -447,6 +447,11 @@ impl VectorStore {
     /// On a big-endian host, complete little-endian validation happens first; the file is then
     /// copied into aligned owned storage and only the dense f32 words are byte-swapped for native
     /// reads. The header, provenance/metadata blocks, and index remain canonical little-endian.
+    ///
+    /// **A successful open says the file is well-formed, not who wrote it.** Every byte is the
+    /// author's choice, the vectors and the graph fingerprint alike, so a store written to mislead
+    /// opens and passes [`check_graph`](Self::check_graph). Open only files from a source you
+    /// trust, or use `open_authenticated` (the `authenticated` feature).
     pub fn open<P: AsRef<Path>>(path: P) -> Result<VectorStore, String> {
         let path = path.as_ref();
         let backing = open_backing(path)?;
@@ -458,7 +463,8 @@ impl VectorStore {
     /// by the caller). Validation is identical to [`open`](Self::open); reads borrow the aligned
     /// owned buffer instead of a memory map. On big-endian hosts, only the validated dense f32 words
     /// are byte-swapped for native reads. The handle is read-only (`put`/`finalize` behave as on any
-    /// opened store).
+    /// opened store). As with [`open`](Self::open), success is no evidence of who wrote the bytes;
+    /// see `open_from_bytes_authenticated` (the `authenticated` feature).
     pub fn open_from_bytes(bytes: Vec<u8>) -> Result<VectorStore, String> {
         // Copy into a 4-byte-aligned backing so the read-phase f32 casts are aligned
         // (a plain Vec<u8> is alignment 1 — casting its slices to &[f32] is UB). Review 1874.
@@ -917,6 +923,9 @@ impl VectorStore {
     /// mismatch means a query would silently resolve to the WRONG vectors. A legacy version-1 file
     /// (no stored fingerprint) also errors, as "unverifiable" rather than silently passing.
     ///
+    /// This catches accidents (a stale or mixed-up store), not forgery: the stored fingerprint is a
+    /// plain header field that whoever wrote the file chose.
+    ///
     /// Call this once after [`open`](Self::open) (it is O(dict_len), not per-query) before issuing
     /// `get`/`nearest_term` against `graph`. The term-by-query entry points
     /// ([`crate::ann::nearest_term_exact_checked`], `DiskAnnIndex::nearest_term_checked`) run it.
@@ -1065,6 +1074,9 @@ impl VectorStore {
         unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, self.dim) }
     }
 }
+
+#[cfg(feature = "authenticated")]
+mod authenticated;
 
 // (sq-pi44) The incremental delta layer: add / remove / update against a finalized store
 // plus `compact`. Gated behind the opt-in `delta` feature so the default build carries no delta
@@ -1285,25 +1297,7 @@ impl VectorStore {
             Some(d) => d.to_bytes(self.dim),
             None => crate::delta::VectorDelta::new(self.fingerprint).to_bytes(self.dim),
         };
-        let tmp = {
-            let mut p = path.as_os_str().to_os_string();
-            p.push("-tmp");
-            PathBuf::from(p)
-        };
-        // Write the full sidecar to the tmp path, fsync it, then atomically rename it over the
-        // final path. On any error the partial tmp is removed so a live `.spqd` is never replaced
-        // by a half-written one.
-        let write_tmp = || -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, path)
-        };
-        write_tmp().map_err(|e| {
-            std::fs::remove_file(&tmp).ok();
-            format!("save_delta {}: {e}", path.display())
-        })
+        write_atomically(path, &bytes).map_err(|e| format!("save_delta {}: {e}", path.display()))
     }
 
     /// (sq-7e50) Whether a persisted `.spqd` delta sidecar exists at
@@ -1365,6 +1359,27 @@ impl VectorStore {
             .map_err(|e| format!("{}: {e}", delta_path.display()))?;
         Ok(store)
     }
+}
+
+/// Writes a sidecar in full to `path` + `-tmp`, fsyncs it, then atomically renames it over `path`.
+/// On any error the partial tmp is removed, so a live sidecar is never replaced by a half-written
+/// one.
+#[cfg(any(feature = "authenticated", feature = "delta"))]
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push("-tmp");
+    let tmp = PathBuf::from(tmp);
+    let write_tmp = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        #[allow(clippy::drop_non_drop)] // `File` has no `Drop` impl on wasm32
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write_tmp().inspect_err(|_| {
+        std::fs::remove_file(&tmp).ok();
+    })
 }
 
 /// (sq-pi44) A one-line description of a delta/store generation for the mismatch error.

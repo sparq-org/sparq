@@ -110,6 +110,13 @@ store.fingerprint() -> Option<Fingerprint>;  store.check_graph(&Graph) -> Result
 //   (Graph::open -- mmaps the FROZEN id order) to resolve query terms; NEVER re-parse the source RDF (Graph::load_str etc.).
 //   (Graph::save/open need sparq-core's `mmap` feature.) Round-trip vs re-parse trap pinned in tests/staleness_contract.rs.
 
+// --- authenticity (src/store/authenticated.rs) --- feature = "authenticated" ONLY (adds blake3)
+// open / open_from_bytes / check_graph prove a file WELL-FORMED and catch a stale store; they say nothing about WHO wrote it:
+//   vectors and fingerprint are the author's choice. Files from a source you do not trust need the keyed tag:
+store.write_authentication_tag(&[u8; 32]) -> Result<[u8; 32], String>   // finalized store you BUILT; writes <file>.tag, returns it
+VectorStore::open_authenticated(path, &[u8; 32]) -> Result<VectorStore, String>   // Err unless <file>.tag matches every byte
+VectorStore::open_from_bytes_authenticated(Vec<u8>, tag: &[u8; 32], key: &[u8; 32]) -> Result<VectorStore, String>   // filesystem-less
+
 // --- embedding provenance (.spqv v3) (src/spqv_provenance.rs) --- sq-lhcot.1 (review gap 1; spec sq-rvgr2.4)
 // The v3 header records the EMBEDDING PIPELINE identity so an INCOMPATIBLE query embedder is REJECTED (not silently-wrong
 // neighbours). v3 READ path always compiled; the v3 WRITE path is behind the opt-in `spqv-provenance` feature (LEAN, no new dep).
@@ -1549,6 +1556,32 @@ and untagged vectors can be mixed; an empty string is a present tag (`Some("")`)
 score)` sequence and deterministic tie-break are identical to the undecorated search. The v4 reader
 and writer are both feature-gated; enable `metadata-sidecar` in every process that opens a tagged
 store. A feature-off build continues to support the pre-existing v1/v2/v3 formats only.
+
+### 21a. Authenticate a store file with a key (opt-in, feature = `authenticated`) #4421
+
+Use it when a `.spqv` passes through storage or a network that someone else can write to.
+
+```rust,ignore
+let key: [u8; 32] = load_key()?;            // yours to generate and keep; not in the file
+let mut store = VectorStore::create("graph.spqv", 384)?.with_fingerprint(&graph);
+// … put …
+store.finalize()?;
+store.write_authentication_tag(&key)?;      // graph.spqv.tag: ship it with graph.spqv
+
+let store = VectorStore::open_authenticated("graph.spqv", &key)?;
+store.check_graph(&graph)?;                 // still needed: another graph's store has a valid tag too
+```
+
+- The tag is a keyed BLAKE3 digest of the whole file, header and graph fingerprint included. A missing or
+  wrong tag, a wrong key, and an altered, truncated or extended file are all an `Err`.
+- The `.spqv` bytes do not change, so a tagged store still opens with `open` in any build, unchecked.
+- `open` maps the file and reads only its header and index. `open_authenticated` reads all of it and
+  keeps it in memory, so it needs memory for the whole file and serves exactly what it checked.
+- Rebuilding a file leaves its old tag not matching: tag again after each `finalize` or `compact`. A store
+  with a pending delta cannot be tagged.
+- Tag only what you built: a tag vouches for whatever the handle holds. Everyone with the key can
+  write one, an older file tagged under it still opens (change the key to retire old files), and a
+  `.spqg` index or `.spqd` delta beside the store is not covered.
 
 ### 22. Recall-gated concept dedup + k-NN over raw vectors (opt-in, feature = `approx-ann`) #2251
 

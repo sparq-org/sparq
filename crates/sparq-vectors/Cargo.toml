@@ -118,6 +118,10 @@ spqv-provenance = []
 # Ordinary `put` stores keep writing the existing v2/v3 formats byte-for-byte; the v4 metadata
 # block is selected only after `put_with_meta` records at least one tag.
 metadata-sidecar = []
+# #4421: a keyed tag over a whole `.spqv` file, kept beside it (`<file>.tag`), and an open that
+# requires it. OPT-IN and OFF by default: it is the only feature that pulls `blake3` in. The
+# `.spqv` format and the plain open path are the same with it on or off.
+authenticated = ["dep:blake3"]
 # sq-pi44: incremental add / remove / update of vectors against an already-finalized
 # store via an in-RAM DELTA SIDECAR (+ `compact` to fold it back into a fresh base), so a single
 # graph change no longer forces a full re-embed + file rebuild. OPT-IN and OFF by default; a LEAN
@@ -175,6 +179,8 @@ rustc-hash.workspace = true
 # hand-rolled on-disk Vamana graph need no third-party ANN dependency.
 instant-distance = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
+# #4421: the keyed digest of the `authenticated` feature only.
+blake3 = { version = "1", optional = true }
 # sq-k6ex: the `vec:` magic-predicate rewrite executes through the engine's
 # prepared-query seam (`PreparedQuery: From<spargebra::Query>`). Both deps are OPTIONAL
 # and ONLY pulled in by the `vec-predicate` feature — the default build (and anything

@@ -119,3 +119,10 @@
   crate: "sparq-vectors"
   features: "metadata-sidecar,spqv-provenance"
   test: true
+
+# #4421: the keyed whole-file tag. `delta` is on as well, since tagging refuses a store with a
+# pending delta and the two features share the sidecar writer.
+- name: "sparq-vectors (authenticated — keyed tag over the whole store file)"
+  crate: "sparq-vectors"
+  features: "authenticated,delta"
+  test: true
