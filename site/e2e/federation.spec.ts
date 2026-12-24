@@ -10,8 +10,10 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+import { AxeBuilder } from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
 
+import { WCAG_TAGS } from "./support/a11y";
 import { gotoAppReady } from "./support/app-ready";
 import { SCENARIOS } from "../src/lib/federation";
 
@@ -104,6 +106,16 @@ test.describe("live planner", () => {
     await page.getByRole("button", { name: "Reset" }).click();
     await expect(page.locator("[data-fed-total]")).toHaveAttribute("data-fed-total", "16700");
     await expect(page.getByLabel("pubs dcterms:creator triples")).toHaveValue("12000");
+  });
+
+  test("the demo has no automated accessibility violations", async ({ page }) => {
+    await openDemo(page);
+    await expect(state(page)).toHaveAttribute("data-fed-state", "live");
+    const { violations } = await new AxeBuilder({ page })
+      .include('[data-demo-body="federation"]')
+      .withTags([...WCAG_TAGS])
+      .analyze();
+    expect(violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target).join(" ")}`)).toEqual([]);
   });
 
   test("a value the planner cannot take replaces the plan with the reason", async ({ page }) => {
