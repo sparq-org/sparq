@@ -360,11 +360,8 @@ canonically. **CSV** writes each value's bare lexical string (datatype/lang drop
 spec); **JSON/XML** carry the full term (value + datatype) unchanged.
 
 <!-- sq-7d3dj.34.2 -->
-**SELECT-JSON streams (TTFB).** For a small projected basic graph pattern, an empty
-subject–predicate range in the pinned in-memory graph can prove the join empty. The server
-can then return the projected JSON header and empty bindings inline. Row and byte caps keep
-the original plan. For other `application/sparql-results+json` SELECTs the engine serialises
-on a blocking worker feeding a bounded channel, so the results
+**SELECT-JSON streams (TTFB).** For `application/sparql-results+json` SELECT requests, the
+engine serialises on a blocking worker feeding a bounded channel, so the results
 header + early solutions are written to the socket **before the whole result is serialised**
 (first byte before full materialisation, rather than after it). The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
@@ -444,8 +441,8 @@ the first-read finding.
 the server keeps the parse used to classify the request. After authorization and generation
 selection it applies any protocol dataset override to that algebra, preserving SPARQL
 `VERSION` declarations. GET and HEAD parse after authorization. Ordinary JSON SELECT and ASK
-execution uses `query_json_stream_prepared_with_budget` for streamed SELECT,
-`query_json_prepared_with_budget` for inline SELECT and `ask_prepared_with_budget` for ASK.
+execution uses `query_json_stream_prepared_with_budget` for streamed SELECT and
+`ask_prepared_with_budget` for ASK.
 The parse belongs to one request. EXPLAIN and other renderers can parse the query text again.
 
 ```sh
