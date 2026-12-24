@@ -8,7 +8,7 @@ use crate::visible::{
     is_canonical_integer, meets, size, Need, Reads, ANSWERED, MAX_WORK, SPELLED, TYPED, UNIT,
 };
 use crate::{Error, Profile, Result};
-use oxrdf::{Literal, Term, Variable};
+use oxrdf::{BlankNode, Literal, Term, Variable};
 use spargebra::algebra::{Expression as Expr, Function, GraphPattern as Pattern};
 use spargebra::term::{GroundTerm, TermPattern};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -60,6 +60,7 @@ pub(crate) struct Patterns {
     pub scopes: Vec<Scope>,
     pub choices: Vec<Variable>,
     variables: Vec<Variable>,
+    labels: HashSet<BlankNode>,
     pub profile: Profile,
     keep_filters: bool,
     pub optional: bool,
@@ -100,6 +101,7 @@ impl Patterns {
             profile,
             keep_filters,
             variables,
+            labels: HashSet::new(),
             expressions: false,
             answer: answer.to_vec(),
             work: 0,
@@ -181,6 +183,14 @@ impl Patterns {
                         triple.predicate.clone().into(),
                         triple.object.clone(),
                     ]);
+                }
+                // SPARQL forbids one blank node label in two basic graph
+                // patterns. The parser admits it across BIND and VALUES, and
+                // two variables for it would lose the join it seems to state.
+                for label in anonymous.into_keys() {
+                    if !self.labels.insert(label) {
+                        return Err(Error::UnsupportedQuery);
+                    }
                 }
                 Pattern::Bgp { patterns }
             }
