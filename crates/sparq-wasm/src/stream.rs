@@ -53,8 +53,7 @@ impl StoreLoader {
         base: Option<String>,
         dataset: Option<bool>,
     ) -> Result<StoreLoader, JsError> {
-        Self::start(format, base.as_deref(), dataset.unwrap_or(false))
-            .map_err(|e| JsError::new(&e))
+        Self::start(format, base.as_deref(), dataset.unwrap_or(false)).map_err(|e| JsError::new(&e))
     }
 
     /// Parses the next chunk of the document.
@@ -78,7 +77,9 @@ impl StoreLoader {
 impl StoreLoader {
     fn start(format: &str, base: Option<&str>, dataset: bool) -> Result<Self, String> {
         let ingest = Ingest::new(format, base, dataset)?;
-        Ok(StoreLoader { state: State::Loading(Box::new(ingest)) })
+        Ok(StoreLoader {
+            state: State::Loading(Box::new(ingest)),
+        })
     }
 
     fn advance(&mut self, chunk: &[u8]) -> Result<(), String> {
@@ -152,13 +153,16 @@ impl Ingest {
             "trig" | "application/trig" => {
                 Parser::TriG(with_base!(oxttl::TriGParser::new()).low_level())
             }
-            _ => {
-                return Err(format!(
-                    "StoreLoader cannot stream {format:?} (known: turtle | ntriples | nquads | trig)"
-                ))
-            }
+            _ => return Err(format!(
+                "StoreLoader cannot stream {format:?} (known: turtle | ntriples | nquads | trig)"
+            )),
         };
-        Ok(Ingest { parser, partial_char: Vec::new(), parsed: 0, graphs: Graphs::new(dataset) })
+        Ok(Ingest {
+            parser,
+            partial_char: Vec::new(),
+            parsed: 0,
+            graphs: Graphs::new(dataset),
+        })
     }
 
     fn push(&mut self, chunk: &[u8]) -> Result<(), String> {
@@ -177,8 +181,13 @@ impl Ingest {
             Err(e) => return Err(invalid_utf8(self.parsed + e.valid_up_to())),
         };
         self.partial_char = bytes[complete..].to_vec();
+        let mut text = &bytes[..complete];
+        if self.parsed == 0 {
+            // `Response.text()` drops a byte order mark, so its bytes load the same way.
+            text = text.strip_prefix("\u{feff}".as_bytes()).unwrap_or(text);
+        }
         self.parsed += complete;
-        self.parse(&bytes[..complete])
+        self.parse(text)
     }
 
     /// Feeds valid UTF-8 to the parser and takes the statements it completes.
@@ -300,13 +309,22 @@ impl Graphs {
             Graph::parse_to_triples(text, "ntriples").map_err(|e| at_document_offset(&e, start))?;
         let (dict, triples) = &mut self.parts[0];
         let remap = dict.merge_remap(&partial);
-        let global = |id: Id| if sparq_core::dict::is_inline(id) { id } else { remap[id as usize - 1] };
+        let global = |id: Id| {
+            if sparq_core::dict::is_inline(id) {
+                id
+            } else {
+                remap[id as usize - 1]
+            }
+        };
         triples.extend(lines.into_iter().map(|t| t.map(global)));
         Ok(())
     }
 
     fn build(self) -> Result<Graph, String> {
-        let mut graphs = self.parts.into_iter().map(|(dict, t)| Graph::from_parts(dict, t));
+        let mut graphs = self
+            .parts
+            .into_iter()
+            .map(|(dict, t)| Graph::from_parts(dict, t));
         let mut graph = graphs.next().unwrap_or_default();
         graph.extend_named(self.names.into_iter().zip(graphs))?;
         Ok(graph)
@@ -357,7 +375,9 @@ mod tests {
 
     /// `doc` cut at random byte positions, some chunks empty.
     fn split<'a>(doc: &'a [u8], rng: &mut Rng) -> Vec<&'a [u8]> {
-        let mut cuts: Vec<usize> = (0..rng.below(12)).map(|_| rng.below(doc.len() + 1)).collect();
+        let mut cuts: Vec<usize> = (0..rng.below(12))
+            .map(|_| rng.below(doc.len() + 1))
+            .collect();
         cuts.extend([0, doc.len()]);
         cuts.sort_unstable();
         cuts.windows(2).map(|w| &doc[w[0]..w[1]]).collect()
@@ -370,7 +390,9 @@ mod tests {
         dataset: bool,
     ) -> Result<Store, String> {
         let mut loader = StoreLoader::start(format, base, dataset)?;
-        chunks.into_iter().try_for_each(|chunk| loader.advance(chunk))?;
+        chunks
+            .into_iter()
+            .try_for_each(|chunk| loader.advance(chunk))?;
         loader.end()
     }
 
@@ -398,7 +420,11 @@ mod tests {
             }
         };
         add(&store.graph, None);
-        store.graph.named().iter().for_each(|(name, graph)| add(graph, Some(name)));
+        store
+            .graph
+            .named()
+            .iter()
+            .for_each(|(name, graph)| add(graph, Some(name)));
         dataset.canonicalize(oxrdf::dataset::CanonicalizationAlgorithm::Unstable);
         let mut lines: Vec<String> = dataset.iter().map(|q| q.to_string()).collect();
         lines.sort_unstable();
@@ -414,8 +440,12 @@ mod tests {
             (NTRIPLES, "ntriples", 4),
             (NQUADS, "nquads", 4),
         ] {
-            let folded = canonical(&Store { graph: Graph::load_str(doc, format).unwrap() });
-            let dataset = Store { graph: Graph::load_dataset(doc, format).unwrap() };
+            let folded = canonical(&Store {
+                graph: Graph::load_str(doc, format).unwrap(),
+            });
+            let dataset = Store {
+                graph: Graph::load_dataset(doc, format).unwrap(),
+            };
             let names = |s: &Store| -> Vec<String> {
                 s.graph.named().iter().map(|(n, _)| n.to_string()).collect()
             };
@@ -443,12 +473,41 @@ mod tests {
             assert_eq!(canonical(&got), canonical(&whole));
         }
         assert!(canonical(&whole).contains("<http://ex/dir/a>"));
-        let bad = load([], "turtle", Some("not absolute"), false).err().unwrap();
-        assert_eq!(bad, Graph::load_str_with_base("", "turtle", "not absolute").err().unwrap());
+        let bad = load([], "trig", Some("not absolute"), false).err().unwrap();
+        assert_eq!(
+            bad,
+            Graph::load_str_with_base("", "trig", "not absolute")
+                .err()
+                .unwrap()
+        );
+        assert!(load([], "turtle", Some("not absolute"), false).is_err());
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_skipped() {
+        for (doc, format) in [
+            (TURTLE, "turtle"),
+            (NTRIPLES, "ntriples"),
+            (NQUADS, "nquads"),
+        ] {
+            let plain = canonical(&load([doc.as_bytes()], format, None, false).unwrap());
+            let marked = format!("\u{feff}{doc}");
+            for size in [1, 2, 3, 64] {
+                let got = load(marked.as_bytes().chunks(size), format, None, false).unwrap();
+                assert_eq!(canonical(&got), plain, "{format} {size}");
+            }
+        }
+        // Only the first character is a mark, and offsets count it.
+        let doc = "\u{feff}<http://ex/a> <http://ex/p> \u{feff} .";
+        let error = load(doc.as_bytes().chunks(1), "nt", None, false)
+            .err()
+            .unwrap();
+        assert!(error.ends_with("byte 31"), "{error}");
     }
 
     /// Malformed input fails with the whole-document parser's own message, positions
-    /// included, wherever the chunks end.
+    /// included, wherever the chunks end. Under `native-ttl` another parser reads whole
+    /// Turtle documents, so there the message is compared with the one-chunk load.
     #[test]
     fn malformed_input_reports_the_whole_document_error() {
         let mut rng = Rng(42);
@@ -459,17 +518,26 @@ mod tests {
             ("turtle", "<http://ex/a> <http://ex/p>"),
             ("turtle", "<http://ex/a> <http://ex/p> \"a\nb\" ."),
             ("trig", "<http://ex/g> { <http://ex/a> <http://ex/p> 1"),
-            ("nquads", "<http://ex/a> <http://ex/p> <http://ex/o> \"g\" ."),
+            (
+                "nquads",
+                "<http://ex/a> <http://ex/p> <http://ex/o> \"g\" .",
+            ),
             ("nquads", "<http://ex/a> <http://ex/p>"),
             ("ntriples", "<http://ex/a> <http://ex/p> <rel> ."),
             ("ntriples", "<http://ex/a> <http://ex/p> \"byte 7"),
             ("ntriples", "<http://ex/a> <http://ex/p> \"a\nb\" .\n"),
-            ("ntriples", "<http://ex/a> <http://ex/p> \"x\" . <http://ex/a>\n"),
+            (
+                "ntriples",
+                "<http://ex/a> <http://ex/p> \"x\" . <http://ex/a>\n",
+            ),
             ("ntriples", "<http://ex/a> <http://ex/p>\n<http://ex/o> .\n"),
         ];
         for (format, tail) in bad {
             let doc = format!("{}{tail}", ok.repeat(3));
-            let whole = Graph::load_str(&doc, format).err().unwrap();
+            let mut whole = Graph::load_str(&doc, format).err().unwrap();
+            if cfg!(feature = "native-ttl") && format == "turtle" {
+                whole = load([doc.as_bytes()], format, None, false).err().unwrap();
+            }
             for _ in 0..60 {
                 let chunks = split(doc.as_bytes(), &mut rng);
                 let got = load(chunks.iter().copied(), format, None, false).err();
@@ -488,7 +556,9 @@ mod tests {
             }
         }
         // A character cut off by the end of the document, in a comment no parser would read.
-        let error = load([&b"# \xf0\x9f"[..]], "turtle", None, false).err().unwrap();
+        let error = load([&b"# \xf0\x9f"[..]], "turtle", None, false)
+            .err()
+            .unwrap();
         assert!(error.ends_with("invalid byte at 2"), "{error}");
     }
 
@@ -517,8 +587,12 @@ mod tests {
         let doc = format!("{}<http://ex/a>", line.repeat(1000));
         for chunk in doc.as_bytes().chunks(4096) {
             loader.advance(chunk).unwrap();
-            let State::Loading(ingest) = &loader.state else { unreachable!() };
-            let Parser::NTriples(carry) = &ingest.parser else { unreachable!() };
+            let State::Loading(ingest) = &loader.state else {
+                unreachable!()
+            };
+            let Parser::NTriples(carry) = &ingest.parser else {
+                unreachable!()
+            };
             assert!(carry.len() < line.len() && carry.capacity() < 2 * line.len());
         }
     }

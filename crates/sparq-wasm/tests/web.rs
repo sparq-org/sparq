@@ -1495,7 +1495,7 @@ mod stream_ingest {
     }
 
     #[wasm_bindgen_test]
-    fn malformed_input_throws_as_the_whole_load_does() {
+    fn malformed_input_throws_the_same_error_for_any_chunks() {
         for (doc, format) in [
             ("<http://ex/a> <http://ex/p> \"é\" .\nex:a ex:b ex:c .", "turtle"),
             ("<http://ex/a> <http://ex/p> \"é\" .\n<http://ex/a> <rel> 1", "ntriples"),

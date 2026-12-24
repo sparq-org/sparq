@@ -117,9 +117,10 @@ export class Store {
      * `updateInPlace` and `applyDelta` mask deleted triples and never remove a term, so a
      * store under steady writes grows until it is rebuilt. `compact()` merges the pending
      * changes into fresh indexes and drops every term that no triple uses, in the default
-     * graph and in each named graph. All query results stay the same, blank node labels
-     * included, and a store loaded with `loadCompressed` stays compressed. A store with
-     * nothing to reclaim is left as it is.
+     * graph and in each named graph. Queries keep their solutions, blank node labels
+     * included, though rows without an `ORDER BY` may come in another order. A store
+     * loaded with `loadCompressed` stays compressed, and one with nothing to reclaim is
+     * left as it is.
      *
      * **WebAssembly memory never shrinks.** The freed space goes back to this module's
      * allocator, so later writes reuse it and `heapBytes()` falls, but the tab keeps the

@@ -684,8 +684,9 @@ jobs:
         working-directory: crates/sparq-wasm
         run: wasm-pack test --node --features jsonld-contexts
       # #3083, #3353 and #2806: `StoreLoader`, `Store.compact()` and
-      # `Store.serializeFramed` in a real wasm runtime. The native tests cannot reach the
-      # `JsError` arms or the JS `documentLoader` calls, and wasm32 stores only three index
+      # `Store.serializeFramed` in a real wasm runtime. The native tests (feature-matrix leg
+      # `sparq-wasm (compact, stream-ingest, serialize-rdf)`) cannot reach the `JsError`
+      # arms or the JS `documentLoader` calls, and wasm32 stores only three index
       # permutations.
       - name: Headless wasm tests (wasm-pack test --node, compact + stream-ingest + serialize-rdf features)
         working-directory: crates/sparq-wasm

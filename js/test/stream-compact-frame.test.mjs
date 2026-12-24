@@ -59,9 +59,19 @@ test('fromStream rejects malformed input and cancels the stream', async () => {
   await assert.rejects(SparqStore.fromStream(source, 'turtle'), /ex/);
   assert.ok(cancelled && pulls < 5, 'the rest of the body is not read');
 
+  // The other branch of a cloned response is still open, so this one's cancel never settles.
+  const response = new Response('ex:undeclared ex:p 1 .\n');
+  const clone = response.clone();
+  await assert.rejects(SparqStore.fromStream(response.body, 'turtle'), /ex/);
+  assert.equal(await clone.text(), 'ex:undeclared ex:p 1 .\n');
+
   await assert.rejects(SparqStore.fromStream([encode('<http://ex/a> <http://ex/p>')]));
   await assert.rejects(SparqStore.fromStream([Uint8Array.of(0xff)]), /UTF-8/);
   await assert.rejects(SparqStore.fromStream([], 'jsonld'), /cannot stream "jsonld"/);
+  // Untyped callers: these chunks would otherwise count as empty.
+  const bytes = encode('<http://ex/a> <http://ex/p> 1 .');
+  await assert.rejects(SparqStore.fromStream([bytes, bytes.buffer]), TypeError);
+  await assert.rejects(SparqStore.fromStream(bytes), TypeError);
   const broken = new ReadableStream({
     pull(controller) {
       controller.error(new Error('connection lost'));

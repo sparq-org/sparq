@@ -173,7 +173,9 @@ async function* byteChunks(source: ByteChunks): AsyncGenerator<Uint8Array> {
       yield next.value;
     }
   } finally {
-    if (!done) await reader.cancel().catch(() => {});
+    // Not awaited: one branch of a teed stream (`response.clone()`) settles its cancel only
+    // when the other branch is cancelled too, which would hold back the parse error.
+    if (!done) reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -298,7 +300,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    * Parses an RDF document from byte chunks as they arrive, so that the document is never
    * held whole: `SparqStore.fromStream(response.body, 'turtle', { baseIri: response.url })`.
    * A chunk may end anywhere, also inside a UTF-8 character. The result is the store
-   * {@link fromString} builds from the whole text.
+   * {@link fromString} builds from the whole text; a leading byte order mark is skipped.
    *
    * `format` is `'turtle'`, `'trig'`, `'ntriples'` or `'nquads'`; JSON-LD cannot be
    * streamed. `options.dataset` and `options.baseIri` can be combined here. A syntax error,
@@ -312,7 +314,13 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
     await init();
     const loader = new WasmStoreLoader(format, options.baseIri, options.dataset);
     try {
-      for await (const chunk of byteChunks(source)) loader.push(chunk);
+      for await (const chunk of byteChunks(source)) {
+        // The wasm binding reads anything else, an `ArrayBuffer` included, as no bytes.
+        if (Object.prototype.toString.call(chunk) !== '[object Uint8Array]') {
+          throw new TypeError('fromStream needs Uint8Array chunks');
+        }
+        loader.push(chunk);
+      }
       return new SparqStore(loader.finish());
     } finally {
       loader.free();
@@ -804,8 +812,8 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
 
   /**
    * Rebuilds the store in place without the space that deleted triples still take: `update`
-   * and `applyDelta` mask deleted triples and never remove a term. Query results do not
-   * change. The freed space is reused by later writes and {@link heapBytes} falls, but
+   * and `applyDelta` mask deleted triples and never remove a term. Queries keep their
+   * solutions, though rows without an `ORDER BY` may come in another order. The freed space is reused by later writes and {@link heapBytes} falls, but
    * WebAssembly memory never shrinks, so the tab keeps the pages it has already grown to.
    * Costs O(store): call it after a batch of deletes, not after each write.
    */

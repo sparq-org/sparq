@@ -4,8 +4,8 @@
 //!
 //! `sparq_core::Graph::compact` folds the delta overlay but keeps the dictionary, because
 //! native callers rely on stable ids. No id crosses the wasm boundary, so this rebuild also
-//! drops the terms no live triple uses. Survivors keep their relative id order, so scans,
-//! and queries without `ORDER BY`, return rows in the order they did before.
+//! drops the terms no live triple uses. Survivors keep their relative id order, so an index
+//! scan yields them in the order it did before.
 
 use sparq_core::dict::{is_inline, Id};
 use sparq_core::Graph;
@@ -20,9 +20,10 @@ impl Store {
     /// `updateInPlace` and `applyDelta` mask deleted triples and never remove a term, so a
     /// store under steady writes grows until it is rebuilt. `compact()` merges the pending
     /// changes into fresh indexes and drops every term that no triple uses, in the default
-    /// graph and in each named graph. All query results stay the same, blank node labels
-    /// included, and a store loaded with `loadCompressed` stays compressed. A store with
-    /// nothing to reclaim is left as it is.
+    /// graph and in each named graph. Queries keep their solutions, blank node labels
+    /// included, though rows without an `ORDER BY` may come in another order. A store
+    /// loaded with `loadCompressed` stays compressed, and one with nothing to reclaim is
+    /// left as it is.
     ///
     /// **WebAssembly memory never shrinks.** The freed space goes back to this module's
     /// allocator, so later writes reuse it and `heapBytes()` falls, but the tab keeps the
@@ -116,13 +117,27 @@ mod tests {
 
     fn check(mut store: Store) {
         churn(&mut store, 0..400);
-        let (before, heap, terms) = (answers(&store), dataset_heap(&store), store.graph.dict().len());
-        assert!(before[1].contains("a label for row 390"), "the named graph is probed");
+        let (before, heap, terms) = (
+            answers(&store),
+            dataset_heap(&store),
+            store.graph.dict().len(),
+        );
+        assert!(
+            before[1].contains("a label for row 390"),
+            "the named graph is probed"
+        );
 
         store.compact().unwrap();
         assert_eq!(answers(&store), before);
-        assert!(dataset_heap(&store) < heap, "{} is not below {heap}", dataset_heap(&store));
-        assert!(store.graph.dict().len() < terms / 5, "dead terms are dropped");
+        assert!(
+            dataset_heap(&store) < heap,
+            "{} is not below {heap}",
+            dataset_heap(&store)
+        );
+        assert!(
+            store.graph.dict().len() < terms / 5,
+            "dead terms are dropped"
+        );
         assert!(!store.graph.store().has_overlay());
 
         // The store stays writable, and blank nodes keep their labels.
@@ -181,9 +196,16 @@ mod tests {
         store.compact().unwrap();
         assert_eq!((answers(&store), dataset_heap(&store)), (before, heap));
         // A graph that was created or emptied stays declared.
-        store.update_in_place("CREATE GRAPH <http://ex/e> ; CLEAR GRAPH <http://ex/g>").unwrap();
+        store
+            .update_in_place("CREATE GRAPH <http://ex/e> ; CLEAR GRAPH <http://ex/g>")
+            .unwrap();
         store.compact().unwrap();
-        let names: Vec<_> = store.graph.named().iter().map(|(n, _)| n.to_string()).collect();
+        let names: Vec<_> = store
+            .graph
+            .named()
+            .iter()
+            .map(|(n, _)| n.to_string())
+            .collect();
         assert_eq!(names, ["<http://ex/g>", "<http://ex/e>"]);
     }
 }
