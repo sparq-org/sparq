@@ -315,7 +315,7 @@ jobs:
         with:
           toolchain: nightly-2026-06-11
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Kani uses a distinct instrumented target tree; key the cache per crate so the two
           # matrix jobs do not clobber each other and neither is confused with the stable
