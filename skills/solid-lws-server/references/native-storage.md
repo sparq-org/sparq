@@ -124,10 +124,12 @@ journals stay in use. After each skipped or failed attempt in a row the server w
 twice as long before the next check, up to one hour. A platform that cannot report
 free space relies on that cleanup and delay alone.
 
-SIGTERM or Ctrl-C stops accepting and drains requests. The server stops WAL
+SIGTERM or Ctrl-C stops accepting and gives open requests ten seconds to finish. A
+connection still busy then, such as a client that has stopped reading its response, is
+abandoned so that it cannot hold up the steps below. Allow more than that, plus time for
+compaction, in an orchestrator's stop timeout. The server stops WAL
 monitoring and the periodic reconciler and ends re-encryption before its next body or
-blob cleanup, before
-`EmbeddedSparqClient::compact()` runs on the embedded
+blob cleanup, before `EmbeddedSparqClient::compact()` runs on the embedded
 actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
