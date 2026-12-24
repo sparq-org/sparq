@@ -362,5 +362,9 @@ every profile. Original ASK returned `Evaluation` before.
 For ASK v3 and matches the adapter reserves envelope space and reports
 wallet-dependent failures as `Rejection::ZkRdf(Error::ResultNotProvable)`.
 Original ASK retains the adapter's generic query restrictions and detailed
-errors. For example, the adapter admits `-1` and refuses `- 1` and `+ 1`. The
-native API and the other profiles admit all three. Keep details local.
+errors. It admits `-1` and refuses `- 1` and `+ 1`. The other profiles admit
+all three. Keep details local.
+
+Both ASK methods refuse a query with a solution modifier, also HAVING without
+GROUP BY. Earlier revisions took that HAVING as a filter. Move its condition
+into the pattern as a FILTER.
