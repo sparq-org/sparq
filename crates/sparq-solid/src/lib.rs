@@ -81,9 +81,7 @@ pub use decide::{is_control_document_name, AclScope, AclStatus, EffectiveAcl, Wa
 // /report vocabulary is the shared `conformance::{Decision, Expect, ScenarioReport}`).
 pub use wac_conformance::{AclBuilder, AuthBuilder, WacScenario};
 pub use fixture::{acp_fixture, wac_fixture};
-/// The Solid slash-semantics parent container of an IRI (`None` at or above the authority
-/// root): the one container traversal the auth view and the store's provenance use.
-pub use loader::parent_iri as parent_container;
+pub use budget::{default_auth_budget, AuthBudget};
 pub use materialize::{
     auth_allowance_refusal, default_auth_limits, is_auth_allowance_refusal, materialize_acp,
     materialize_acp_with, materialize_acp_with_credentials, materialize_wac, AuthAllowance,
@@ -93,7 +91,12 @@ pub use materialize::{
 /// ([`PodStore::set_auth_limits`], [`default_auth_limits`]) — the reasoner's own limits
 /// type, re-exported so a caller needs no direct `sparq-reason` dependency to raise one.
 pub use sparq_reason::ClosureLimits;
-pub use wac_conformance::{AclBuilder, AuthBuilder, WacScenario};
+pub use provenance::AccessProvenance;
+pub(crate) use model_checked::ModelChecked;
+pub use scoped::ScopeFallback;
+/// The Solid slash-semantics parent container of an IRI (`None` at or above the authority
+/// root): the one container traversal the auth view and the store's provenance use.
+pub use loader::parent_iri as parent_container;
 // sq-ysv3u: the ACP `acp:vc` trusted verified-credential channel. Always
 // compiled (it adds no dependency); the `acp-vc` feature adds the sparq-vc-backed
 // trust-the-issuer verification that populates it.
