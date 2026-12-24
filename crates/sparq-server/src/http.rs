@@ -11169,6 +11169,21 @@ mod auth_tests {
         }
     }
 
+    #[test]
+    fn classification_and_preparation_use_the_saved_algebra() {
+        let ordered = "SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 2 OFFSET 1";
+        for (text, versions) in [("VERSION '1.2' ASK {}", &["1.2"][..]), (ordered, &[])] {
+            let expected = spargebra::SparqlParser::new().parse_query(text).unwrap();
+            let mut query = ParsedQuery::parse(text);
+            // A direct parser call would bypass QUERY_PARSES. Make any reparse fail.
+            query.text = "invalid SPARQL";
+            assert!(!payload_mutates(&query));
+            let prepared = prepare_parsed(query, &DatasetOverride::default()).unwrap();
+            assert_eq!(prepared.query.query(), &expected);
+            assert_eq!(prepared.query.versions(), versions);
+        }
+    }
+
     #[tokio::test]
     async fn post_reuses_the_classification_parse_after_dataset_selection() {
         use crate::exec::QUERY_PARSES;
@@ -12667,8 +12682,9 @@ mod json_error_bodies_middleware_tests {
     }
 
     #[tokio::test]
-    async fn response_mapping_does_not_clone_the_route() {
-        use axum::{body::Body, error_handling::HandleErrorLayer, routing::get, Router};
+    async fn response_mapping_does_not_clone_the_route_or_copy_success_bytes() {
+        use axum::body::{to_bytes, Body, Bytes};
+        use axum::{error_handling::HandleErrorLayer, routing::get, Router};
         use std::convert::Infallible;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -12686,11 +12702,13 @@ mod json_error_bodies_middleware_tests {
         for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
             let clones = Arc::new(AtomicUsize::new(0));
             let probe = Probe(clones.clone());
+            let message = Bytes::from_static(b"message");
             let route = Router::new().route(
                 "/",
                 get(move || {
                     let _ = &probe;
-                    async move { (status, [(header::X_FRAME_OPTIONS, "SAMEORIGIN")], "message") }
+                    let body = message.clone();
+                    async move { (status, [(header::X_FRAME_OPTIONS, "SAMEORIGIN")], body) }
                 }),
             );
             // Compare with the same routing and error-adapter clones, excluding setup.
@@ -12718,7 +12736,13 @@ mod json_error_bodies_middleware_tests {
                 response.headers()[header::CONTENT_TYPE],
                 expected.headers()[header::CONTENT_TYPE]
             );
-            assert_eq!(body_str(response).await, body_str(expected).await);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let expected = to_bytes(expected.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(body, expected);
+            if status.is_success() {
+                // Both handlers return the same static bytes. A copy loses that identity.
+                assert_eq!(body.as_ptr(), expected.as_ptr());
+            }
             assert_eq!(clones.load(Ordering::Relaxed), baseline);
         }
     }
