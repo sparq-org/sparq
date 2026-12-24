@@ -54,7 +54,7 @@ Safeguard honestly into one of:
 ## The one real technical gap (honest headline)
 
 The `Dockerfile` hardening is genuinely strong and *verified against the actual file* (distroless
-`cc-debian12:nonroot`, both stages SHA-pinned by digest, `cargo auditable build --locked`,
+`cc-debian13:nonroot`, both stages SHA-pinned by digest, `cargo auditable build --locked`,
 no shell/package-manager in the runtime layer, minimal labels-only metadata, `.dockerignore`
 scoping the context). A `docker-smoke` job (`ci.yml`, nightly) builds + runs the image and curls it. **But
 there is no automated container-image vulnerability scan (Trivy/Grype) and no Dockerfile linter

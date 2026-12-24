@@ -69,7 +69,7 @@ values below) so a fork / private registry works without editing the template bo
 | Container port | **3030** | `EXPOSE 3030`, `ENTRYPOINT --addr 0.0.0.0:3030` |
 | Query endpoint | `GET/POST /sparql` | `http.rs` route table |
 | **Health** | `GET /health` → body **`ok`** (200), **ungated** | `http.rs:3236` |
-| Runs as | non-root (`distroless/cc-debian12:nonroot`) | `Dockerfile` runtime stage |
+| Runs as | non-root (`distroless/cc-debian13:nonroot`) | `Dockerfile` runtime stage |
 | Baked env | `SPARQ_ALLOW_REMOTE=1` (permits the `0.0.0.0` bind so it boots) | `Dockerfile` |
 | Auth env | `SPARQ_AUTH_TOKEN` (Bearer for writes), `SPARQ_AUTH_TOKEN_READ=1` (also gate reads) | `ServerConfig::from_env`, `http.rs:1025` |
 | Other env | `SPARQ_CORS_ALLOW_ORIGIN`, `SPARQ_MAX_BODY_BYTES`, `SPARQ_MAX_CONCURRENT`, `SPARQ_QUERY_TIMEOUT`, `SPARQ_SERVICE_ALLOW`, `SPARQ_ACCESS_AUDIT`, `SPARQ_HEALTH_PROBE_ADDR` | `from_env` |

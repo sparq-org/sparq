@@ -3,7 +3,7 @@
 //! CIS Docker Benchmark §4.6 wants a `HEALTHCHECK` baked into the image so the container
 //! runtime can tell an *unhealthy-but-still-running* process apart from a healthy one. The
 //! server already serves `GET /health` (returns the literal body `ok`), but the runtime
-//! stage of the image is **distroless** (`gcr.io/distroless/cc-debian12`): there is NO
+//! stage of the image is **distroless** (`gcr.io/distroless/cc-debian13`): there is NO
 //! shell and NO `curl`/`wget`, so a classic `HEALTHCHECK CMD curl …` cannot run there.
 //!
 //! The portable answer is to make the server binary probe *itself*: the Dockerfile's

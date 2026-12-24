@@ -5,8 +5,9 @@
 #   docker build -f crates/sparq-lws-core/Dockerfile -t sparq-lws-core .
 #
 # The builder and runtime intentionally match the repository's sparq-server image:
-# Debian 12 on both sides keeps glibc compatible, cargo-auditable embeds the Rust
-# dependency manifest, and the final distroless image has no shell or package manager.
+# the builder's Debian 12 glibc is older than the runtime's Debian 13 glibc, so the binary
+# loads; cargo-auditable embeds the Rust dependency manifest; and the final distroless
+# image has no shell or package manager. Never pick a runtime older than the builder.
 
 # -------- builder --------
 # Tag: rust:1.88-slim-bookworm
@@ -41,8 +42,8 @@ RUN --mount=type=secret,id=build_ca \
 RUN mkdir /data
 
 # -------- runtime --------
-# Tag: gcr.io/distroless/cc-debian12:nonroot
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:fccdbb0a547c14e23fcf4ce8ad62ca5d43b4faae8d22cd292f490fef9946c96e
+# Tag: gcr.io/distroless/cc-debian13:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 LABEL org.opencontainers.image.title="sparq-lws-core" \
       org.opencontainers.image.description="Native experimental Solid/LDP server; opt in to single-instance persistence with a /data volume and SOLID_SERVER_DATA_DIR=/data" \

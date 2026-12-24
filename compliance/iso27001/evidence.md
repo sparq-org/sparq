@@ -84,14 +84,14 @@ grep -nE 'uses: .*@[0-9a-f]{40}' .github/workflows/release.yml | head
 grep -nE 'FROM .*@sha256:' Dockerfile
 ```
 → Actions are SHA-pinned (40-hex digest); the runtime base is a pinned distroless digest
-(`gcr.io/distroless/cc-debian12:nonroot@sha256:…`). `Cargo.lock` is committed.
+(`gcr.io/distroless/cc-debian13:nonroot@sha256:…`). `Cargo.lock` is committed.
 
 ## Distroless non-root hardening (A.8.7 / A.8.18 / A.8.19)
 
 ```sh
 grep -nE 'FROM|nonroot|distroless' Dockerfile
 ```
-→ Final stage is `gcr.io/distroless/cc-debian12:nonroot` — **no shell, no package manager,
+→ Final stage is `gcr.io/distroless/cc-debian13:nonroot` — **no shell, no package manager,
 runs as non-root**, so no privileged utility programs (A.8.18) and a reduced malware
 surface (A.8.7). CIS-Docker scan evidence is the `cis` framework (`compliance/cis/`).
 

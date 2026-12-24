@@ -195,7 +195,7 @@ updates:
   # ---- Docker base images ----
   # sq-bqjv: the two Dockerfiles that build from THIRD-PARTY bases (this
   # root one and crates/sparq-lws-core) pin them by DIGEST
-  # (`rust:1.88-slim-bookworm@sha256:…`, `gcr.io/distroless/cc-debian12:nonroot@sha256:…`).
+  # (`rust:1.88-slim-bookworm@sha256:…`, `gcr.io/distroless/cc-debian13:nonroot@sha256:…`).
   # A digest pin is reproducible but FROZEN: a Debian/distroless security rebuild
   # publishes a new digest under the same tag and the pin never moves, so base-image
   # CVEs accumulate silently until someone bumps by hand. container-scan.yml only

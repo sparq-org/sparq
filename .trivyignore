@@ -1,13 +1,13 @@
-# .trivyignore — accepted/triaged container-image findings for the sparq-server image.
+# .trivyignore — accepted/triaged findings for the sparq-server and sparq-lws-core images.
 # [OPUS-4.8] GX-12 / sq-toze.31 (CIS Docker §4.4; CIS v8 7.5/7.6). Authored while Fable
 # unavailable — re-review when Fable returns.
 #
 # The container-scan CI lane (.github/workflows/container-scan.yml) builds the image and
 # runs `trivy image` failing on FIXABLE HIGH/CRITICAL OS+library vulnerabilities. This
 # file is the ALLOWLIST: one CVE id per line suppresses that finding. The base is
-# gcr.io/distroless/cc-debian12:nonroot (glibc + libgcc only, no shell / package manager),
-# so the OS surface is tiny — every entry below is an UNFIXABLE (no Debian-12 fix) glibc/
-# libssl finding, NOT a silenced fixable HIGH/CRITICAL.
+# gcr.io/distroless/cc-debian13:nonroot (C, C++, OpenSSL and compression runtime libraries; no shell or package manager),
+# so the OS surface is tiny — every entry below is an UNFIXABLE (no Debian 13 fix) glibc
+# finding, NOT a silenced fixable HIGH/CRITICAL.
 #
 # POLICY for adding an entry (keep VEX-aligned with the supply-chain slice, GX-2):
 #   * Only add a CVE that is genuinely non-applicable or unfixable (no fixed version yet),
@@ -19,20 +19,13 @@
 #     finding overlaps a Rust-dependency advisory so the SBOM/VEX and the image allowlist agree.
 #
 # ── Accepted findings ────────────────────────────────────────────────────────────────────
-# Every entry below is an OS-package CVE in the distroless cc-debian12 base (glibc / libgcc /
-# libstdc++ / libssl). ALL have NO fixed version for Debian 12 bookworm (verified against the
-# Debian security tracker: each is "no-dsa — minor issue" or has no fixed release), so a base
-# digest bump CANNOT remediate them — the base is already SHA-pinned to the latest
-# cc-debian12:nonroot, and Debian itself has shipped no fix. None is a fixable HIGH/CRITICAL:
-# all are LOW or MEDIUM, and each is additionally non-reachable in sparq-server's actual code
-# path (justified per-line). Re-audit when Debian ships a fixed package — drop the entry and
-# the gate re-flags it. [OPUS-4.8] sq-toze.31 — re-review when Fable returns.
+# Every entry below is a glibc CVE in the distroless cc-debian13 base with NO fixed version for
+# Debian 13, so a base digest bump CANNOT remediate it. All are LOW, and each is additionally
+# non-reachable in sparq-server's and sparq-lws-core's actual code path (justified per-line).
+# Re-audit when Debian ships a fixed package, and drop an entry once the base no longer reports
+# it, so the gate flags it if it comes back.
 
-# --- glibc legacy / long-standing won't-fix (libc6, libgomp1, libgcc-s1, gcc-12-base, libstdc++6) ---
-# CVE-2022-27943: libiberty/cplus-dem.c stack exhaustion via crafted C++ symbol demangling
-#   (binutils/GCC support lib). Debian: no-dsa, no fixed version. sparq-server never demangles
-#   untrusted symbols at runtime; not reachable. Accepted (unfixable, not-affected).
-CVE-2022-27943
+# --- glibc legacy / long-standing won't-fix (libc6) ---
 # CVE-2019-9192: glibc regexec infinite recursion on a crafted extended regex. Debian: no fix;
 #   the upstream position is that this is not a security bug (untrusted regexes are the caller's
 #   risk). sparq compiles no attacker-supplied POSIX regex via glibc. Accepted (unfixable).
@@ -57,39 +50,3 @@ CVE-2018-20796
 # CVE-2010-4756: glibc glob() resource exhaustion via GLOB_BRACE (a 2010 issue, won't-fix).
 #   Debian: no fix. sparq-server runs no untrusted glob() expansion. Accepted (unfixable).
 CVE-2010-4756
-
-# --- glibc 2026 disclosures: deprecated/debug DNS-print + narrow stdio edge cases (libc6) ---
-# All four are Debian bookworm "no-dsa (minor issue)" with NO fixed version, MEDIUM severity.
-# CVE-2026-6238 / CVE-2026-5435: ns_printrrf/ns_printrr/fp_nquery — DEPRECATED (since glibc
-#   2.34, Aug 2021) debug-only DNS record printers that mis-handle RDATA length for LOC/CERT/
-#   TKEY/TSIG records. Not on the standard resolver path; sparq-server does not call these
-#   legacy debug functions. Accepted (unfixable, not-reachable).
-CVE-2026-6238
-CVE-2026-5435
-# CVE-2026-5928: ungetwc() out-of-bounds read for charsets with single/multi-byte encoding
-#   overlap. Debian: no-dsa, no fix. sparq-server does not use wide-char ungetwc on untrusted
-#   multibyte streams. Accepted (unfixable, not-reachable).
-CVE-2026-5928
-# CVE-2026-5450: scanf %mc with an explicit field width >1024 — one-byte heap overflow. Debian:
-#   no-dsa, no fix. sparq-server does not parse untrusted input through the scanf %mc family.
-#   Accepted (unfixable, not-reachable).
-CVE-2026-5450
-
-# --- OpenSSL (libssl3 3.0.20-1~deb12u2 — already the latest Debian 12 release) ---
-# CVE-2026-42767: NULL-pointer deref in the OpenSSL CMP *client* when an attacker-controlled
-#   CMP server returns a crafted response (DoS). Debian: bookworm no-dsa (fix only in upstream
-#   3.0.21, not yet released for bookworm). sparq-server is NOT a CMP client — it never speaks
-#   RFC 4210 CMP. Accepted (unfixable on bookworm today, not-reachable; re-audit on deb12u3).
-CVE-2026-42767
-# CVE-2025-27587: Minerva timing side-channel in ECDSA signing — EXPLOITABLE ONLY ON POWERPC,
-#   and DISPUTED by OpenSSL (the attack needs the attacker's process on the same physical host,
-#   outside OpenSSL's threat model). Debian: no fix. sparq ships on x86_64 / aarch64, not ppc.
-#   Accepted (unfixable, not-affected — wrong architecture + out-of-threat-model).
-CVE-2025-27587
-# CVE-2026-84782: information disclosure via DTLS handshake retransmission in libssl3. Debian
-#   fixes it in 3.0.22-1~deb12u2, but the newest cc-debian12:nonroot digest still ships
-#   3.0.20-1~deb12u2, so a base bump cannot clear it yet. Not reachable: neither sparq-server nor
-#   sparq-lws-core links OpenSSL (TLS is rustls; `cargo tree -i openssl-sys` is empty for both,
-#   all features included), and neither speaks DTLS. Accepted (not-affected); drop this entry
-#   and bump the pinned distroless digests once the base ships 3.0.22.
-CVE-2026-84782
