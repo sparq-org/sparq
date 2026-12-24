@@ -169,6 +169,14 @@ pub struct FederatedQuery<'a> {
     /// The public threshold for the secure cumulative-salary comparison (e.g.
     /// `100_000`). Only the boolean `cumulative > threshold` verdict is disclosed.
     pub threshold: u64,
+    /// Further public values that a signed run binds, such as the digests of a query plan.
+    /// Use `&[]` if there are none.
+    ///
+    /// [`signed_run_terms`] and every signed check add them to the query digest, in this order,
+    /// after the threshold and the join variable. The digest covers the length of each one, so
+    /// two different lists never give the same input to the hash. [`run_federated`] ignores
+    /// them. They change no result: the parties only confirm that they agree on them.
+    pub public_parameters: &'a [&'a [u8]],
 }
 
 /// The one verifiable federated response the driver produces (architecture §4.3
@@ -467,8 +475,9 @@ pub struct SignedFederatedResponse {
     pub openings: Vec<InputOpening>,
 }
 
-/// The terms of a signed run: the challenge, the query text with its threshold and its join
-/// variable, and the roster of holders. The verifier builds them from its own values.
+/// The terms of a signed run: the challenge, the query text with its threshold, its join
+/// variable and its [public parameters](FederatedQuery::public_parameters), and the roster of
+/// holders. The verifier builds them from its own values.
 ///
 /// The terms do not name the private property that is summed. This pipeline always sums the same
 /// one; a pipeline that lets the caller choose has to add it to the query digest.
@@ -480,15 +489,14 @@ pub fn signed_run_terms(
     Ok(RunTerms::new(challenge, run_query_digest(query), roster)?)
 }
 
-/// The query digest with everything in the query that decides the answer.
+/// The query digest with everything in the query that decides the answer, and then the
+/// caller's public parameters. The first two are always there, so a caller's parameter cannot
+/// be taken for one of them.
 fn run_query_digest(query: &FederatedQuery<'_>) -> crate::FieldWord {
-    query_digest(
-        query.federated_query,
-        &[
-            &query.threshold.to_be_bytes(),
-            query.join_var.as_str().as_bytes(),
-        ],
-    )
+    let threshold = query.threshold.to_be_bytes();
+    let mut parameters: Vec<&[u8]> = vec![&threshold, query.join_var.as_str().as_bytes()];
+    parameters.extend(query.public_parameters);
+    query_digest(query.federated_query, &parameters)
 }
 
 /// [`run_federated`] with signed input commitments ([`crate::signed_outcome`]).
@@ -817,6 +825,7 @@ mod tests {
             join_var: Variable::new_unchecked("flat"),
             federated_query: FEDERATED_QUERY,
             threshold,
+            public_parameters: &[],
         }
     }
 
@@ -1123,7 +1132,11 @@ mod tests {
             join_var: Variable::new_unchecked("other"),
             ..fed_query(q.threshold)
         };
-        for other in [fed_query(90_000), other_join] {
+        let more_parameters = FederatedQuery {
+            public_parameters: &[b"plan"],
+            ..fed_query(q.threshold)
+        };
+        for other in [fed_query(90_000), other_join, more_parameters] {
             let other_terms = signed_run_terms(&other, *terms.challenge(), roster()).unwrap();
             for terms in [&terms, &other_terms] {
                 seen = InMemorySeenChallenges::new();
@@ -1139,6 +1152,86 @@ mod tests {
             verify_signed_response(&signed.response, &signed.outcome, &q, &later, &mut seen),
             Err(crate::BindingError::ChallengeMismatch.into())
         );
+    }
+
+    /// The query digest of a run, computed with an independent script from the definition of
+    /// `query_digest`. The first value is the digest from before public parameters existed.
+    #[test]
+    fn public_parameters_extend_the_query_digest_without_ambiguity() {
+        let digest = |public_parameters: &[&[u8]]| {
+            let query = FederatedQuery {
+                join_var: Variable::new_unchecked("flat"),
+                federated_query: "ASK { ?s ?p ?o }",
+                threshold: 100_000,
+                public_parameters,
+            };
+            let terms = signed_run_terms(&query, VerifierChallenge::fresh(), roster()).unwrap();
+            let bytes = terms.query().as_be_bytes().iter();
+            bytes.map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        assert_eq!(
+            digest(&[]),
+            "004f195339587fc8ef809e8953477b623d51628301aaf49afd5725ff50966c0e"
+        );
+        assert_eq!(
+            digest(&[b"ab", b"c"]),
+            "00a8eab84c5d03ab6a88960a3f4b0dc96b63f431357bac97bbb47223850ba1fd"
+        );
+        // Neither moving a boundary, nor an empty parameter, nor another order is the same.
+        let lists: [&[&[u8]]; 8] = [
+            &[],
+            &[b""],
+            &[b"", b""],
+            &[b"abc"],
+            &[b"ab", b"c"],
+            &[b"a", b"bc"],
+            &[b"c", b"ab"],
+            &[b"ab", b"c", b""],
+        ];
+        let digests: std::collections::BTreeSet<_> = lists.iter().map(|l| digest(l)).collect();
+        assert_eq!(digests.len(), lists.len());
+    }
+
+    /// A run with public parameters verifies only for a verifier that has the same ones.
+    #[test]
+    fn a_signed_run_is_bound_to_its_public_parameters() {
+        use crate::InMemorySeenChallenges;
+        let query = |public_parameters| FederatedQuery {
+            public_parameters,
+            ..fed_query(100_000)
+        };
+        let challenge = VerifierChallenge::fresh();
+        let backend = ShamirBackend::new_seeded(4, 0x4853).unwrap();
+        let flatmates = four_flatmates([30_000, 28_000, 26_000, 24_000]);
+        let agreed: &[&[u8]] = &[b"plan", b"descriptors"];
+        let signed = run_federated_signed(
+            &backend,
+            &flatmates,
+            &query(agreed),
+            challenge,
+            &signing_keys(),
+        )
+        .unwrap();
+        let others: [&[&[u8]]; 4] = [
+            &[],
+            &[b"plan"],
+            &[b"descriptors", b"plan"],
+            &[b"plan", b"descriptorz"],
+        ];
+        for (parameters, accepted) in [(agreed, true)]
+            .into_iter()
+            .chain(others.map(|other| (other, false)))
+        {
+            let query = query(parameters);
+            let terms = signed_run_terms(&query, challenge, roster()).unwrap();
+            let (response, outcome) = (&signed.response, &signed.outcome);
+            let mut seen = InMemorySeenChallenges::new();
+            let verified = verify_signed_response(response, outcome, &query, &terms, &mut seen);
+            assert_eq!(verified.is_ok(), accepted, "{parameters:?}: {verified:?}");
+            let audited =
+                audit_signed_response(response, outcome, &query, &terms, &signed.openings);
+            assert_eq!(audited.is_ok(), accepted, "{parameters:?}: {audited:?}");
+        }
     }
 
     /// Every holder signs the response, whether it is right or not.

@@ -5477,6 +5477,7 @@ dependencies = [
 name = "sparq-fedplan-mpc"
 version = "0.1.9"
 dependencies = [
+ "oxrdf 0.3.3",
  "sparq-fedplan",
  "sparq-mpc",
 ]

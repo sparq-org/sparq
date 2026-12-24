@@ -8,7 +8,8 @@ See the decision log under the Status line for what has landed in crates/sparq-f
 **Status:** Deep-research design record — **greenlit and PARTLY IMPLEMENTED** (see the
 decision log below). *Originally* filed as a doc-only proposal for the maintainer, not a
 fait accompli. Date: 2026-06-19; §9 Q3 and Q4 decided 2026-12-24
-([#4853](https://github.com/sparq-org/sparq/issues/4853)), both design only. Parent epics: **sq-pwr** (MPC over federated SPARQL with ZKP of correctness
+([#4853](https://github.com/sparq-org/sparq/issues/4853)); Q3 is implemented up to its proof step, Q4
+is design only. Parent epics: **sq-pwr** (MPC over federated SPARQL with ZKP of correctness
 + attested-source derivation), **sq-0jsc** (MPC research track).
 
 > ## Decision log — [issue #755](https://github.com/sparq-org/sparq/issues/755)
@@ -37,13 +38,13 @@ fait accompli. Date: 2026-06-19; §9 Q3 and Q4 decided 2026-12-24
 >
 > **Landed since** (each its own bead, all opt-in, none in the default build): Phase 1
 > `sq-2q1x`, Phase 2 `sq-fix4`, Phase 3 `sq-i1wh2`, Phase 4 `sq-pwr.2`, Phase 6 `sq-pwr.3` +
-> `sq-xkrt`, and Phase 5 `sq-1fo4` — **its canonicalisation half ONLY** (a canonical plan
-> commitment + a fail-closed re-validation; the *soundness* half, the binding into a collaborative
-> proof, is deferred and makes no soundness claim).
+> `sq-xkrt`, and Phase 5 **without its proof step**: the plan commitment with a fail-closed
+> re-validation (5a, `sq-1fo4`) and the signed binding (5b, #4853). The binding into a collaborative
+> proof (5c) is deferred. Nothing in Phase 5 claims soundness.
 > See §8 for the per-phase status and `crates/sparq-fedplan-mpc/README.md` for the honest
 > boundary.
 >
-> **Decided 2026-12-24, not built** (reasons in §9):
+> **Decided 2026-12-24** (reasons in §9; the signed part of 3 is built, 4 is not):
 >
 > 3. **§9 Q3 — the plan binds in the run terms**, as parameters of the query digest, before any
 >    input is committed. Every holder and the verifier recompute the plan. A later proof makes its
@@ -290,10 +291,10 @@ downstream MPC protocol.
   `NotYetImplemented` stub) binds the result to the query over the graphs of **every holder on the
   roster**, so a run that left a source out has no valid proof. A proof relative to the *plan* would
   not do: it would accept a plan that dropped a source (§9 Q3).
-  **Until that proof lands and is audited, the soundness claim is NOT met** — see §6. `sq-1fo4` has
-  landed the *canonicalisation* half (`commit_plan` / `revalidate_plan`, §8 Phase 5): the plan
-  reduces to one canonical word, and a recomputed plan is checked against it fail-closed. That word
-  is not yet part of any signed or proved statement, so C-A stays *designed, not delivered*.
+  **Until that proof lands and is audited, the soundness claim is NOT met** — see §6. What exists is
+  weaker (§8 Phases 5a and 5b): every holder and the verifier recompute the plan, and its digest is
+  part of what the holders sign. That shows which plan they accepted, not that they followed it, so
+  C-A stays *designed, not delivered*.
 - **C-B (leakage under an untrusted plan).** Discharged by the §4.3-pass-3 dual ratification:
   the disclosure decision belongs to the data owners and the verifier, not the planner. A
   dishonest planner can at most propose an over-disclosing route, which a holder's fail-closed
@@ -393,10 +394,9 @@ four-flatmates pipeline.
 
 > **Status as of 2026-12-24.**
 > **LANDED:** Phases 1 (`sq-2q1x`), 2 (`sq-fix4`), 3 (`sq-i1wh2`), 4 (`sq-pwr.2`), 5a (`sq-1fo4`),
-> 6 (`sq-pwr.3` + `sq-xkrt`), in `crates/sparq-fedplan-mpc/`.
-> **NOT STARTED:** Phase 5b (signed binding) and Phase 7 (holder-side access control). Both are
-> decided and can be built. **BLOCKED:** Phase 5c (proof), on a proof and on the audits `sq-qhy4` /
-> `sq-9hrn`. Nothing in Phase 5 may be presented as sound before 5c. Per-phase annotations below.
+> 5b (#4853), 6 (`sq-pwr.3` + `sq-xkrt`), in `crates/sparq-fedplan-mpc/`.
+> **NOT STARTED:** Phase 7 (holder-side access control). It is decided and can be built.
+> **BLOCKED:** Phase 5c (proof), on a proof and on the audits `sq-qhy4` / `sq-9hrn`. Nothing in Phase 5 may be presented as sound before 5c. Per-phase annotations below.
 
 1. **Phase 1 — `sparq-fedplan-mpc` crate skeleton + privacy descriptor.** **[LANDED — `sq-2q1x`]** Off-by-default opt-in
    crate depending on `sparq-fedplan` + `sparq-mpc`; define `SourcePrivacyDescriptor`
@@ -417,18 +417,21 @@ four-flatmates pipeline.
 5. **Phase 5 — untrusted-plan re-validation.** Three steps. §9 Q3 gives the design.
    - **5a — canonical plan commitment.** **[LANDED — `sq-1fo4`,
      `crates/sparq-fedplan-mpc/src/binding.rs`]** `commit_plan` folds the per-pattern source
-     assignment, the disclosed/hidden route and the participation set into a `PlanCommitment` whose
+     assignment, the disclosed/hidden route, the predicates that each operator reads (those of
+     hidden operators since 5b) and the participation set into a `PlanCommitment` whose
      `plan_digest()` is one `sparq_mpc::FieldWord`. It binds plan *content*, not enumeration order,
      and excludes `estimated_cardinality`. `revalidate_plan` compares it with a recomputed
      commitment and names the dropped source or re-routed operator. **This does not discharge
      C-A.** A planner that drops a source commits to the plan it ran. Only a party that recomputes
      the plan itself notices.
-   - **5b — signed binding.** **[NOT STARTED]** Put the plan digest and the descriptor digest into
-     the run terms; holders and verifier recompute both. Tests: a dropped source, a re-routed
-     operator, a changed descriptor and a changed hidden operand each stop the run before an input
-     is shared; two holders given different plans refuse each other's commitments; a verifier with
-     its own plan rejects a response made under another one; a plan that names a source outside the
-     roster is refused; an unplanned signed run gives the same digests as today. *(P3, depends 5a)*
+   - **5b — signed binding.** **[LANDED — #4853,
+     `crates/sparq-fedplan-mpc/src/signed_plan.rs`]** The plan digest and the descriptor digest are
+     in the run terms; holders and verifier recompute both with `accept_plan`. Tests
+     (`tests/signed_plan.rs` there): a dropped source, a re-routed operator, a changed descriptor
+     and a changed hidden operand are each refused before an input is shared; two holders given
+     different plans refuse each other's commitments; a verifier with its own plan rejects a
+     response made under another one; a plan that names a source outside the roster is refused; an
+     unplanned signed run gives the same digests as before. *(P3, depends 5a)*
    - **5c — binding in the proof.** **[BLOCKED** on `proof.rs` ceasing to be a stub, on the
      external audit (`sq-qhy4`) and on the coZK re-audit (`sq-9hrn`)**]** The proof's statement is
      about the query and all committed graphs of the roster. `bind_plan_to_proof` returns
@@ -466,8 +469,8 @@ four-flatmates pipeline.
 ## 9. Questions and decisions
 
 *Q1 and Q2 were settled with [#755](https://github.com/sparq-org/sparq/issues/755), Q3 and Q4 with
-[#4853](https://github.com/sparq-org/sparq/issues/4853). Q3 and Q4 are decisions about design. No code
-implements them yet.*
+[#4853](https://github.com/sparq-org/sparq/issues/4853). Q3 is implemented except for its proof step
+(§8 Phase 5c). Q4 is a decision about design, and no code implements it yet.*
 
 1. ~~**Crate vs feature granularity.**~~ **RESOLVED (#755): the STANDALONE CRATE.**
    `sparq-fedplan-mpc` is its own `publish = false` workspace member, additionally gated behind
@@ -492,7 +495,7 @@ implements them yet.*
 (`RunTerms`, `sparq-mpc/src/signed_outcome.rs`) are the challenge, the query digest and the roster.
 Every input commitment and every signature covers their digest.
 
-**What a signed run gives today.** `run_federated_signed` signs the query text, the threshold, the
+**What a signed run gives without a plan.** `run_federated_signed` signs the query text, the threshold, the
 join variable, the key-set, the results and one input commitment per holder. A verifier with its own
 roster notices a missing holder (`BindingError::MissingHolder`). The routing, the assignment of
 patterns to sources and the descriptors are not signed (`verify_signed_response` says so for the
@@ -533,7 +536,7 @@ so neither word is meaningful without the other.
 A holder that may not see the others' descriptors can check only its own part. The verifier's check
 then carries the rest.
 
-**What this does and does not give.** After 5b, a planner cannot make honest parties accept
+**What this does and does not give.** With 5b, a planner cannot make honest parties accept
 different plans, or a plan that differs from the one they recompute. The signatures show that the holders
 *accepted* the plan, not that they *followed* it. A source with a false descriptor, or one that omits
 rows, is not detected. Leaving out a source that the descriptors make a candidate is.
@@ -543,15 +546,27 @@ holder on the roster. A source that the plan skips must be shown to contribute n
 part. "The result follows from plan P" is too weak, because P may have dropped a source. The plan
 words stay in the statement for the disclosure check.
 
-**Code changes for 5b.** None in `signed_outcome.rs` or `federated_binding.rs`.
+**How 5b is built.** `signed_outcome.rs` and `federated_binding.rs` have no code change.
 
-- `sparq-mpc/src/pipeline.rs`: a way to pass extra public parameters to `signed_run_terms`,
-  `run_federated_signed` and the checks of `verify_signed_response` and `audit_signed_response`.
-  Without extra parameters the digests stay the same.
-- `sparq-fedplan-mpc`: a canonical encoding of the descriptors, which contain floating-point
-  numbers; the check that descriptors and roster holders match one to one; and one more input to
-  `commit_plan`. It covers the operands of *disclosed* operators only. The operand predicates of a
-  hidden operator must be covered too, under a new version of the domain tag.
+- `sparq-mpc/src/pipeline.rs`: `FederatedQuery` has a field `public_parameters`. `signed_run_terms`,
+  `run_federated_signed`, `verify_signed_response` and `audit_signed_response` all read the query,
+  so none of them can leave the parameters out and no signature changed. Without parameters the
+  digests stay the same.
+- `sparq-fedplan-mpc/src/signed_plan.rs`: `plan_query` computes the plan, and `accept_plan` makes the
+  checks above and returns the two words. The descriptors must match the roster one to one. A
+  holder also passes its *own* two descriptors, which must say the same as the published ones.
+  Otherwise a planner that shows everybody the same changed descriptor could keep that holder out.
+- *Descriptor encoding.* Sorted by source, with every list preceded by its length. The floating-point
+  numbers are average multiplicities, encoded as the bits of the `f64`. NaN and infinities are
+  refused, and `-0.0` counts as `0.0`. Left out are the authorities, which follow from the other
+  fields, and an explicit mark `Private`, which means the same as no mark.
+- *Hidden operands.* `commit_plan` takes the operators and covers the predicates of hidden ones, under
+  version 2 of the domain tag. The leakage envelope does not declare these. So the commitment and its
+  digest are for parties that have the query, not for publication: the digest has no random part, and
+  an outsider could test guesses against it.
+- *Limits.* The pipeline takes no plan and routes its operators in a fixed way, so a caller must check
+  that the accepted plan describes it. The patterns and operators are derived from the query text by
+  the caller, and nothing compares them with it.
 - The combinations that `route_live_combinations` selects are not in the commitment. The pipeline
   does not use them today. Once an executor does, they must be committed or recomputed.
 - `bind_plan_to_proof` stays deferred. In 5c it compares the recomputed query word with the

@@ -584,7 +584,10 @@ The planner's output #strong[MUST NOT] be trusted for soundness. A conformant fe
 
 #impl-status("implemented")[
   Default-deny privacy-aware source selection, disclosed/hidden operator routing, and
-  leakage-envelope dual ratification are implemented in the reference planner-seam crate.
+  leakage-envelope dual ratification are implemented in the reference planner-seam crate. There,
+  each holder and the verifier can also recompute the plan and put its digest, with a digest of the
+  source descriptors, into the terms of a signed run ("Input commitments and signed outcomes"). That shows which plan the holders
+  accepted, not that they followed it.
 ]
 
 Property-level admissibility policies (for example, an ontology-driven pre-check that a given
@@ -940,7 +943,8 @@ statement = H( "sparq-mpc/proof-statement/v1\0", N, query, key_set, result )
 
 - `text` is the query in UTF-8 as written, and `a_1` to `a_j` are its public parameters that the
   text does not contain: a number, such as a threshold, as an unsigned 64-bit big-endian
-  integer, and a name, such as the join variable without its question mark, in UTF-8. The
+  integer, a name, such as the join variable without its question mark, in UTF-8, and a digest,
+  such as that of a query plan, as its 32 bytes. The
   parties #strong[MUST] agree beforehand on which parameters there are and on their order. A
   parameter that can change the answer #strong[MUST NOT] be left out.
 - `k_1` to `k_l` are the identifiers in K, sorted by their bytes and without duplicates (§4.4).
