@@ -188,6 +188,8 @@ pub enum Refusal {
 /// The ontology as DL-clauses plus its ABox and role hierarchy.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Clauses {
+    /// The work of making them that counts against the budget.
+    pub work: u64,
     pub atoms: Vec<AtomKind>,
     pub clauses: Vec<Clause>,
     pub abox: Abox,
@@ -212,9 +214,14 @@ pub(crate) struct Clauses {
     pub keys: Vec<Key>,
 }
 
+/// The index of a role in a table of the roles and their inverses.
+fn role_key(r: Role) -> usize {
+    2 * r.idx as usize + usize::from(r.inv)
+}
+
 impl Clauses {
     pub(crate) fn supers(&self, r: Role) -> &[Role] {
-        &self.supers[(2 * r.idx + u32::from(r.inv)) as usize]
+        &self.supers[role_key(r)]
     }
 
     /// Whether `r` is a data property (its edges end in concrete nodes).
@@ -299,6 +306,8 @@ struct Builder<'a> {
     chains: Vec<(Vec<Role>, Role, usize)>,
     /// The roles with a chain below them (`w ⊑ S ⊑* R`, `|w| ≥ 2`).
     nonsimple: FxHashSet<Role>,
+    /// The least role equivalent to each role, by [`role_key`].
+    representatives: Vec<Role>,
     /// The automaton of each non-simple role, by the least role equivalent to it.
     automata: FxHashMap<Role, Nfa>,
     individuals: FxHashMap<Individual, u32>,
@@ -324,6 +333,8 @@ struct Builder<'a> {
     /// Work done expanding data ranges, against `max_work`.
     work: Cell<u64>,
     max_work: u64,
+    /// Work done on the role hierarchy. It is polynomial, so nothing stops it.
+    hierarchy_work: Cell<u64>,
     /// The encoding of `owl:topObjectProperty`, once a restriction uses it: see
     /// [`Builder::universal`].
     universal: Option<(Role, Atom)>,
@@ -397,6 +408,7 @@ pub(crate) fn clausify(
         inclusions: Vec::new(),
         chains: Vec::new(),
         nonsimple: FxHashSet::default(),
+        representatives: Vec::new(),
         automata: FxHashMap::default(),
         individuals: FxHashMap::default(),
         at_least_atoms: FxHashMap::default(),
@@ -413,6 +425,7 @@ pub(crate) fn clausify(
         annotated_repeats: FxHashSet::default(),
         work: Cell::new(0),
         max_work,
+        hierarchy_work: Cell::new(0),
         universal: None,
     };
     // Each datatype's distinct ranges, compared as the profile check compares them.
@@ -461,6 +474,8 @@ pub(crate) fn clausify(
     let mut classes: Vec<(Id, Atom)> = b.class_atoms.iter().map(|(&c, &a)| (c, a)).collect();
     classes.sort_by_key(|&(_, a)| a);
     b.out.classes = classes;
+    // Copying a role is far cheaper than a step of the tableau.
+    b.out.work = (b.work.get()).saturating_add(b.hierarchy_work.get() / 16);
     Ok(b.out)
 }
 
@@ -907,24 +922,28 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Closes the role inclusions and picks a representative of each set of roles that imply
+    /// each other.
     fn close_hierarchy(&mut self) {
         let n = 2 * self.out.roles.len();
-        let key = |r: Role| (2 * r.idx + u32::from(r.inv)) as usize;
+        let role = |k: usize| Role {
+            idx: (k / 2) as u32,
+            inv: k % 2 == 1,
+        };
         let mut direct: Vec<Vec<Role>> = vec![Vec::new(); n];
         for &(r, s) in &self.inclusions {
-            direct[key(r)].push(s);
+            direct[role_key(r)].push(s);
         }
-        let mut supers = Vec::with_capacity(n);
+        let mut supers: Vec<Vec<Role>> = Vec::with_capacity(n);
+        // The last start that reached each role.
+        let mut reached = vec![usize::MAX; n];
         for k in 0..n {
-            let start = Role {
-                idx: (k / 2) as u32,
-                inv: k % 2 == 1,
-            };
-            let mut seen = vec![start];
+            let mut seen = vec![role(k)];
+            reached[k] = k;
             let mut i = 0;
             while i < seen.len() {
-                for &s in &direct[key(seen[i])] {
-                    if !seen.contains(&s) {
+                for &s in &direct[role_key(seen[i])] {
+                    if std::mem::replace(&mut reached[role_key(s)], k) != k {
                         seen.push(s);
                     }
                 }
@@ -932,7 +951,22 @@ impl Builder<'_> {
             }
             supers.push(seen);
         }
+        // The roles above a super-role are above the role too, so as many means the same.
+        self.representatives = (supers.iter().enumerate())
+            .map(|(k, above)| {
+                let same = |s: &&Role| supers[role_key(**s)].len() == above.len();
+                above.iter().filter(same).min().copied().unwrap_or(role(k))
+            })
+            .collect();
+        let closed: usize = supers.iter().map(Vec::len).sum();
+        self.count(closed);
         self.out.supers = supers;
+    }
+
+    /// Counts `n` units of work on the role hierarchy.
+    fn count(&self, n: usize) {
+        let work = self.hierarchy_work.get().saturating_add(n as u64);
+        self.hierarchy_work.set(work);
     }
 
     /// Records `w ⊑ s` and its inverse.
@@ -944,18 +978,12 @@ impl Builder<'_> {
 
     /// Whether `r` and `s` imply each other (`r ⊑* s ⊑* r`).
     fn equivalent(&self, r: Role, s: Role) -> bool {
-        self.out.supers(r).contains(&s) && self.out.supers(s).contains(&r)
+        self.representative(r) == self.representative(s)
     }
 
     /// The least role equivalent to `r`.
     fn representative(&self, r: Role) -> Role {
-        self.out
-            .supers(r)
-            .iter()
-            .copied()
-            .filter(|&s| self.equivalent(r, s))
-            .min()
-            .unwrap_or(r)
+        self.representatives[role_key(r)]
     }
 
     /// Marks the non-simple roles and builds their automata, on the hierarchy of the role
@@ -995,6 +1023,8 @@ impl Builder<'_> {
                 self.unsupported("a property hierarchy nested deeper than MAX_AUTOMATON_DEPTH")
             );
         }
+        // The axioms read below.
+        self.count(self.inclusions.len() + self.chains.len());
         stack.push(k);
         let mut a = Nfa {
             states: 2,
@@ -1072,6 +1102,7 @@ impl Builder<'_> {
         if a.too_big() {
             return Err(too_big(self));
         }
+        self.count(a.trans.len() + a.eps.len());
         self.automata.insert(k, a.clone());
         Ok(a)
     }

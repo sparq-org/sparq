@@ -390,6 +390,7 @@ fn reason_kind(reason: &UnknownReason) -> String {
         UnknownReason::ConclusionAnonymousIndividual(_) => {
             "conclusion anonymous individual (non-rollable existential shape)"
         }
+        UnknownReason::ImportsNotLoaded => "unloaded owl:imports",
         // `UnknownReason` is #[non_exhaustive]; a future variant is still an abstention.
         _ => "other typed abstention",
     };

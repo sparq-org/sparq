@@ -315,7 +315,13 @@ mod gated {
     /// abstained (the top properties remain refused). No previously-answered row moved: the
     /// rewrite fires only where the unchanged public `extract` refuses, and the fail set is
     /// unchanged.
-    pub const DL_DIRECT_FLOOR: usize = 229;
+    ///
+    /// Re-pinned by #7682 (every abstention is asked of the OWL 2 DL hypertableau): +300
+    /// (229 → 529), composition 268 consistency + 96 inconsistency + 156 positive- + 9
+    /// negative-entailment. Nine of the rows had been graduated earlier by the backjumping of
+    /// #7515, whose rise was not pinned. The fail set is unchanged, row for row: M3, M5 and M6
+    /// are verdicts of the ALCH layers, which the hypertableau never overrides.
+    pub const DL_DIRECT_FLOOR: usize = 529;
 
     /// Abstained (fail-closed OutOfFragment / guard / deferred / budget) row totals,
     /// EXACT-pinned so the tri-state accounting is closed: profile lane, then the four
@@ -373,7 +379,9 @@ mod gated {
     /// is why the two deltas are exactly equal and opposite.
     /// Re-pinned by #4762: −2 (427 → 425) — the two bottom-property inconsistency rows
     /// graduated into [`DL_DIRECT_FLOOR`] (inconsistency abstained 96 → 94).
-    pub const DL_DIRECT_ABSTAINED: usize = 425;
+    /// Re-pinned by #7682: −300 (425 → 125), the rows graduated into [`DL_DIRECT_FLOOR`].
+    /// 62 consistency + 17 inconsistency + 39 positive- + 7 negative-entailment remain.
+    pub const DL_DIRECT_ABSTAINED: usize = 125;
 
     /// Audited, PINNED divergence rows (module docs — mechanisms M3/M5/M6): every row
     /// where a checker verdict contradicts the export expectation, keyed by the

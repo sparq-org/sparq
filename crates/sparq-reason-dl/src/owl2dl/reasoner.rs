@@ -7,7 +7,7 @@
 //! [`Unknown`](Consistency::Unknown) with the reason, and the triples behind it when there are
 //! any.
 //!
-//! The fragment is currently SROIQ(D) without the top and bottom properties, with the ABox:
+//! The fragment is currently SROIQ(D), top and bottom properties included, with the ABox:
 //! classes and all class constructors including nominals (`ObjectOneOf`,
 //! `ObjectHasValue`), object properties with inverses, hierarchies, transitivity and
 //! regular property chains (encoded by automata, see the clausifier),
@@ -20,9 +20,8 @@
 //! `DataUnionOf`, `DataComplementOf` and acyclic `DatatypeDefinition`s), decided by
 //! [`super::data_ranges`], and keys (`HasKey`, over named individuals; a key whose data
 //! values the tableau has not fixed to literals answers `Unknown(Unconfirmed)`). Keys on a
-//! non-simple object property, a property hierarchy the automata cannot encode, the top and
-//! bottom
-//! properties, datatypes outside the map, and number restrictions above
+//! non-simple object property, a property hierarchy the automata cannot encode, datatypes
+//! outside the map, and number restrictions above
 //! [`MAX_CARDINALITY`] answer `Unknown(OutOfFragment)`; a datatype question the oracle cannot
 //! decide answers `Unknown(DatatypeUnknown)`. An ill-typed literal in an assertion,
 //! `DataHasValue` or `DataOneOf` has no value, so the ontology has no model: `Inconsistent`.
@@ -153,6 +152,8 @@ pub struct Reasoner {
     /// Whether deciding that model took the tableau's eager attempt: the tests, over the
     /// same clauses (and the same ABox, with nominals), then start with it.
     eager: Cell<bool>,
+    /// The steps deciding that model took.
+    steps: Cell<u64>,
 }
 
 impl Reasoner {
@@ -203,6 +204,7 @@ impl Reasoner {
                 model: OnceCell::from(Ok(false)),
                 witnesses: OnceCell::new(),
                 eager: Cell::new(false),
+                steps: Cell::new(0),
             });
         }
         let clauses = clausify(dict, onto, budget.max_steps, map).map_err(|u| {
@@ -232,7 +234,15 @@ impl Reasoner {
             model: OnceCell::new(),
             witnesses: OnceCell::new(),
             eager: Cell::new(false),
+            steps: Cell::new(0),
         })
+    }
+
+    /// The budget steps spent on preparing the ontology (one per clause and what the
+    /// clausifier counts) and on deciding its consistency.
+    pub(crate) fn work(&self) -> u64 {
+        let clauses = self.clauses.clauses.len() as u64;
+        (self.clauses.work.saturating_add(self.steps.get())).saturating_add(clauses)
     }
 
     /// Consistency of the whole ontology (TBox and ABox).
@@ -282,6 +292,7 @@ impl Reasoner {
         }
         self.load_abox(&mut t);
         let r = t.run();
+        self.steps.set(t.work());
         self.eager.set(r.is_ok() && t.eager());
         if matches!(r, Ok(true)) {
             let _ = self.witnesses.set(t.element_labels());

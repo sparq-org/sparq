@@ -1117,8 +1117,10 @@ fn rejects_cardinalities_not_written_as_non_negative_integers() {
     for c in [
         "\"0\"^^xsd:positiveInteger",
         "\"40000\"^^xsd:short",
-        "\"2\"^^xsd:byte",
-        "\"2.0\"^^xsd:decimal",
+        "\"2.5\"^^xsd:decimal",
+        "\"2\"^^xsd:string",
+        "\"2\"^^xsd:double",
+        "\"2\"^^:unknown",
         "\"-1\"^^xsd:integer",
         "\"x\"^^xsd:nonNegativeInteger",
     ] {
@@ -1134,7 +1136,15 @@ fn rejects_cardinalities_not_written_as_non_negative_integers() {
         .kind,
         ExtractErrorKind::Unsupported
     );
-    for c in ["2", "\"2\"^^xsd:nonNegativeInteger"] {
+    // `NN_INT(n)`: any literal whose value is a non-negative integer (the W3C test cases write
+    // `xsd:int`, `xsd:short` and `xsd:decimal`).
+    for c in [
+        "2",
+        "\"2\"^^xsd:nonNegativeInteger",
+        "\"2\"^^xsd:int",
+        "\"2\"^^xsd:byte",
+        "\"2.0\"^^xsd:decimal",
+    ] {
         ok(&with_decls(&format!(
             ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:maxCardinality {c} ] ."
         )));

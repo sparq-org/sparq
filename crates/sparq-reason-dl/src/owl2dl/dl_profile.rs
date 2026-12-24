@@ -285,9 +285,6 @@ impl<'a> Checker<'a> {
             if self.is_builtin(id, kind) {
                 continue;
             }
-            let src = self.sources(axioms);
-            let annotation_only =
-                kind == EntityKind::AnnotationProperty && self.annotation_scope(&src);
             // A reserved IRI cannot be defined as a datatype. Merely using one outside the
             // datatype map (`xsd:date`) is reported once, by the datatype pass.
             let reserved = self.is_reserved(id)
@@ -295,6 +292,18 @@ impl<'a> Checker<'a> {
                     || axioms.iter().any(|&ai| {
                         matches!(self.onto.axioms[ai].axiom, Axiom::DatatypeDefinition(d, _) if d == id)
                     }));
+            let has_decl = declared
+                .get(&id)
+                .is_some_and(|ds| ds.iter().any(|(k, _)| *k == kind));
+            // Undeclared datatypes are reported by the datatype pass (UnknownDatatype).
+            let undeclared =
+                !has_decl && kind != EntityKind::NamedIndividual && kind != EntityKind::Datatype;
+            if !reserved && !undeclared {
+                continue;
+            }
+            let src = self.sources(axioms);
+            let annotation_only =
+                kind == EntityKind::AnnotationProperty && self.annotation_scope(&src);
             if reserved {
                 self.report(
                     ViolationKind::ReservedVocabulary,
@@ -308,11 +317,7 @@ impl<'a> Checker<'a> {
                 .annotation_only = annotation_only;
                 // Not declared either (a declaration of it is a violation of its own).
             }
-            let has_decl = declared
-                .get(&id)
-                .is_some_and(|ds| ds.iter().any(|(k, _)| *k == kind));
-            // Undeclared datatypes are reported by the datatype pass (UnknownDatatype).
-            if !has_decl && kind != EntityKind::NamedIndividual && kind != EntityKind::Datatype {
+            if undeclared {
                 self.report(
                     ViolationKind::Undeclared,
                     format!(
