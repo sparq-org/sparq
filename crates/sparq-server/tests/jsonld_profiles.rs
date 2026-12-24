@@ -242,6 +242,14 @@ async fn head_answers_as_get_does() {
         let framed = head.header("Link", &link).send().await.unwrap();
         assert_eq!(framed.status(), StatusCode::OK);
         assert!(content_type(&framed).ends_with("#framed\""));
+        assert_eq!(framed.headers()["vary"], "Accept, Link");
+        let read = get(
+            &format!("{base}{path}"),
+            "framed",
+            &[("http://ex/frame", "frame")],
+        )
+        .await;
+        assert_eq!(read.headers()["vary"], "Accept, Link");
     }
 }
 
@@ -281,9 +289,31 @@ async fn written_forms_are_accepted_as_graph_store_bodies() {
     }
 }
 
+/// Nodes that each hold the next one in a list nest twice as fast as the plain chain below. Up to
+/// the processor's limit the document is written, in a debug build too.
+#[tokio::test]
+async fn nested_lists_are_framed_up_to_the_limit() {
+    let frame = [("http://ex/any", "frame")];
+    for (hops, status) in [(120, StatusCode::OK), (200, StatusCode::BAD_REQUEST)] {
+        let chain: String = (0..hops)
+            .map(|i| {
+                format!(
+                    "<http://ex/{i}> <http://ex/next> (<http://ex/{}>) .\n",
+                    i + 1
+                )
+            })
+            .collect();
+        let base = serve(&chain).await;
+        for path in READS {
+            let response = get(&format!("{base}{path}"), "framed", &frame).await;
+            assert_eq!(response.status(), status, "{hops} {path}");
+        }
+    }
+}
+
 /// A frame that embeds a long chain of nodes ends in an error, and the server lives on.
 #[tokio::test]
-async fn a_long_chain_cannot_exhaust_the_stack() {
+async fn a_long_chain_is_refused() {
     let chain: String = (0..20_000)
         .map(|i| format!("<http://ex/{i}> <http://ex/next> <http://ex/{}> .\n", i + 1))
         .collect();

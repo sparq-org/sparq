@@ -542,8 +542,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > `{"@graph": […]}` node-object document that `toRdf`-round-trips to the same graph), and a GSP
 > `PUT`/`POST` with `Content-Type: application/ld+json` is parsed into the store via the engine's
 > JSON-LD parser. Toggleable off via `--no-default-features --features server`: then
-> `application/ld+json` is unrecognised — an `Accept` for it falls back to a supported graph format
-> (never a 406 — the endpoint always has a representation), and a write body in it is a plain `415`
+> `application/ld+json` is unrecognised — a Graph Store read that accepts only it falls back to a
+> supported graph format, a CONSTRUCT/DESCRIBE is a `406`, and a write body in it is a plain `415`
 > — byte-identical to a JSON-LD-disabled build. The service description lists JSON-LD as a result
 > and input format exactly when the feature is built.
 >
@@ -556,6 +556,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > | `expanded`, `flattened` | that form |
 > | `compacted` | compacted against the context of `Link: <iri>; rel="http://www.w3.org/ns/json-ld#context"`, which the document then references; without the link, compacted with the common prefixes |
 > | `framed` | framed by `Link: <iri>; rel="http://www.w3.org/ns/json-ld#frame"`, which is required |
+>
+> A link with an `anchor` is ignored, and every graph answer carries `Vary: Accept, Link`.
 >
 > The server **never fetches** a context or frame. An IRI resolves only to a file the operator gave
 > with `--jsonld-document IRI PATH` (or `ServerConfig::jsonld_documents`), read once at startup; the

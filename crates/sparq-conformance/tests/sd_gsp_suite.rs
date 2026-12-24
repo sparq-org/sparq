@@ -13,7 +13,7 @@
 //! * **(A) SERVICE DESCRIPTION** — the `sd:Service` document advertises exactly the result/input
 //!   formats (SRJ/SRX/CSV/TSV + Turtle/N-Triples/RDF-XML/JSON-LD), query/update languages
 //!   (`sd:SPARQL11Query`/`Update` + the version-agnostic `sd:SPARQLQuery`/`Update`), SPARQL versions
-//!   (`sd:supportedVersion` 1.0/1.1/1.2) and `sd:BasicFederatedQuery` that the server GENUINELY
+//!   (`sd:supportedVersion` 1.0/1.1) and `sd:BasicFederatedQuery` that the server GENUINELY
 //!   implements — checked positively (each advertised result format is cross-checked against a real
 //!   SELECT or CONSTRUCT request) AND negatively (SPARQL 1.2 must NOT appear).
 //! * **(B) GRAPH STORE PROTOCOL** — a GET/PUT/POST/DELETE round-trip on a named graph (indirect

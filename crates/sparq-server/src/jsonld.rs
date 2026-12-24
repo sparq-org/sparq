@@ -12,6 +12,7 @@
 //! `…#frame`. The server never fetches them: an IRI resolves only through [`JsonLdDocuments`],
 //! which the operator fills at startup and which is empty by default. Pure (no async).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -23,6 +24,9 @@ use sparq_engine::serialize::{
 };
 
 const NS: &str = "http://www.w3.org/ns/json-ld#";
+
+/// The stack of the thread that applies a context or frame.
+const STACK_BYTES: usize = 16 << 20;
 
 /// The contexts and frames a request may name, by IRI. Empty by default.
 #[derive(Clone, Default)]
@@ -110,27 +114,35 @@ fn split_unquoted(text: &str, separator: char) -> (&str, Option<&str>) {
 }
 
 /// The targets of the links with relation `rel` in the given `Link` header values (RFC 8288).
-fn link_targets<'a>(headers: impl IntoIterator<Item = &'a str>, rel: &str) -> Vec<&'a str> {
+/// A link with an `anchor` is about another resource than the request, so it is left out.
+fn link_targets<'a>(headers: &'a [Cow<'a, str>], rel: &str) -> Vec<&'a str> {
     let mut targets = Vec::new();
-    for mut header in headers {
+    for mut header in headers.iter().map(|header| &**header) {
         while let Some((target, link)) = header
             .split_once('<')
             .and_then(|(_, link)| link.split_once('>'))
         {
             let (params, rest) = split_unquoted(link, ',');
-            // The first `rel` counts; later ones are ignored.
-            let mut params = Some(params);
+            let (mut params, mut relation, mut anchored) = (Some(params), None, false);
             while let Some((param, next)) = params.map(|p| split_unquoted(p, ';')) {
                 params = next;
                 if let Some((name, value)) = param.split_once('=') {
-                    if name.trim().eq_ignore_ascii_case("rel") {
-                        let mut relations = value.trim().trim_matches('"').split_whitespace();
-                        if relations.any(|r| r == rel) {
-                            targets.push(target.trim());
-                        }
-                        break;
+                    let name = name.trim();
+                    anchored |= name.eq_ignore_ascii_case("anchor");
+                    if name.eq_ignore_ascii_case("rel") {
+                        // The first `rel` counts; later ones are ignored. A backslash only
+                        // escapes here, since no relation contains one.
+                        relation.get_or_insert_with(|| {
+                            let value = value.trim().trim_matches('"').replace('\\', "");
+                            value
+                                .split_whitespace()
+                                .any(|r| r.eq_ignore_ascii_case(rel))
+                        });
                     }
                 }
+            }
+            if relation == Some(true) && !anchored {
+                targets.push(target.trim());
             }
             header = rest.unwrap_or_default();
         }
@@ -160,9 +172,9 @@ impl JsonLdOutput {
     /// ambiguous or unknown context or frame carries the specification's code.
     ///
     /// Call [`check`](Self::check) before running the query.
-    pub fn negotiate<'a>(
+    pub fn negotiate(
         accept: Option<&str>,
-        links: impl IntoIterator<Item = &'a str>,
+        links: &[Cow<'_, str>],
         documents: &JsonLdDocuments,
     ) -> Result<Option<Self>, JsonLdError> {
         let Some(form) = requested_form(accept.unwrap_or_default()) else {
@@ -254,7 +266,24 @@ impl JsonLdOutput {
             Document::Compacted(Some(context)) => JsonLdDocument::Compacted(context),
             Document::Framed(frame) => JsonLdDocument::Framed(frame),
         };
-        write_jsonld_document(&view, document, &JsonLdOptions::default(), &self.documents)
+        let write =
+            || write_jsonld_document(&view, document, &JsonLdOptions::default(), &self.documents);
+        // The processor recurses up to its nesting limit, which an unoptimised build does not
+        // fit in the stack of a blocking worker.
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, write);
+            let worker = worker.map_err(|e| {
+                JsonLdError::with_detail(
+                    JsonLdErrorCode::ContextOverflow,
+                    format!("no thread to write the document: {e}"),
+                )
+            })?;
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 }
 
@@ -304,15 +333,29 @@ mod tests {
         let header = format!(
             "<http://ex/a,b>; title=\"x, \\\"<y>; rel=z\"; rel=\"next {context}\", </style>;rel=style"
         );
-        assert_eq!(link_targets([header.as_str()], &context), ["http://ex/a,b"]);
-        assert_eq!(link_targets([header.as_str()], "style"), ["/style"]);
-        let two = format!("<c>;REL={context}");
+        let first = [header.into()];
+        assert_eq!(link_targets(&first, &context), ["http://ex/a,b"]);
+        assert_eq!(link_targets(&first, "style"), ["/style"]);
+        // Relations ignore case, and a quoted string may escape any character.
+        let [header] = first;
+        let escaped = context.to_uppercase().replace('/', "\\/");
+        let more = format!("<c>;REL={context}, <d>; rel=\"{escaped}\"").into();
         assert_eq!(
-            link_targets([header.as_str(), two.as_str()], &context),
-            ["http://ex/a,b", "c"]
+            link_targets(&[header, more], &context),
+            ["http://ex/a,b", "c", "d"]
         );
-        for none in ["", "<", "<x", "<x>", "<x>;rel", "x;rel=style"] {
-            assert!(link_targets([none], "style").is_empty(), "{none}");
+        for none in [
+            "",
+            "<",
+            "<x",
+            "<x>",
+            "<x>;rel",
+            "x;rel=style",
+            "<x>; rel=next; rel=style",
+            "<x>; rel=style; anchor=\"http://ex/other\"",
+            "<x>; Anchor=\"#a\"; rel=style",
+        ] {
+            assert!(link_targets(&[none.into()], "style").is_empty(), "{none}");
         }
     }
 

@@ -7115,7 +7115,12 @@ async fn run_query_pinned(
                 }) {
                     Ok(triples) => {
                         match output.render(&triples) {
-                            Ok(body) => text_response(StatusCode::OK, output.content_type(), body, head_only),
+                            Ok(body) => vary_by_negotiation(text_response(
+                                StatusCode::OK,
+                                output.content_type(),
+                                body,
+                                head_only,
+                            )),
                             Err(e) => engine_error_response(&e, &cfg, true),
                         }
                     }
@@ -8186,7 +8191,7 @@ async fn stream_graph_result(
             output.write_to(triples, sink)
         },
     };
-    stream_materialised_result(gen, job, budget, allow, held, config).await
+    vary_by_negotiation(stream_materialised_result(gen, job, budget, allow, held, config).await)
 }
 
 /// #5517: the CSV / TSV / XML SELECT counterpart of [`stream_graph_result`]. The engine
@@ -9769,7 +9774,12 @@ async fn serialise_graph(
     let task = tokio::task::spawn_blocking(move || {
         match graph_dump_triples(gen.snapshot(), &graph, &budget) {
             Ok(triples) => match output.render(&triples) {
-                Ok(body) => text_response(StatusCode::OK, output.content_type(), body, head_only),
+                Ok(body) => vary_by_negotiation(text_response(
+                    StatusCode::OK,
+                    output.content_type(),
+                    body,
+                    head_only,
+                )),
                 Err(e) => engine_error_response(&e, &cfg, false),
             },
             // GSP-read used `make_budget(_, false)` → max_results did NOT apply.
@@ -9777,6 +9787,14 @@ async fn serialise_graph(
         }
     });
     await_worker(task, &config).await
+}
+
+/// Names the request headers that chose the form of a graph read, for shared caches. Appended,
+/// like the CORS layer's `Vary: Origin`.
+fn vary_by_negotiation(mut response: Response) -> Response {
+    let by = if cfg!(feature = "jsonld") { "Accept, Link" } else { "Accept" };
+    response.headers_mut().append(header::VARY, header::HeaderValue::from_static(by));
+    response
 }
 
 /// Marks the serialisation errors that [`engine_error_response`] answers with a `400`: the
@@ -9807,9 +9825,14 @@ impl GraphOutput {
         let mut document = None;
         if format == GraphFormat::JsonLd {
             let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-            let links = headers.get_all(header::LINK).iter().filter_map(|v| v.to_str().ok());
+            // Lossy, so that a non-ASCII title does not hide the link it belongs to.
+            let links: Vec<_> = headers
+                .get_all(header::LINK)
+                .iter()
+                .map(|v| String::from_utf8_lossy(v.as_bytes()))
+                .collect();
             document =
-                JsonLdOutput::negotiate(accept, links, &config.jsonld_documents).map_err(refused)?;
+                JsonLdOutput::negotiate(accept, &links, &config.jsonld_documents).map_err(refused)?;
         }
         if let Some(output) = document.clone().filter(JsonLdOutput::has_template) {
             // Processing a large context is CPU-bound, so off the async workers.

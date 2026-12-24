@@ -18,7 +18,7 @@
 //!   can PARSE (`sd:inputFormat`) — Turtle / N-Triples / RDF-XML;
 //! * the supported query/update languages (`sd:supportedLanguage` — both the legacy
 //!   `sd:SPARQL11Query`/`Update` and the version-agnostic SPARQL-1.2-SD `sd:SPARQLQuery`/`Update`)
-//!   and SPARQL language VERSIONS (`sd:supportedVersion` — `version-1.0`/`1.1`/`1.2`);
+//!   and SPARQL language VERSIONS (`sd:supportedVersion` — `version-1.0`/`1.1`);
 //! * `sd:BasicFederatedQuery` — advertised IFF the server's `service` feature is compiled in (it
 //!   is here: `federation-descriptors` forwards through `service-loopback` → `sparq-server/service`),
 //!   so the advertisement is genuine, not a fiction.
