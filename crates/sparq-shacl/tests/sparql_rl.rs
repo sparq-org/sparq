@@ -11,11 +11,11 @@ PREFIX ex: <vocab/>
 VERSION '1.2'
 IMPORTS <library.srl>
 DATA { ex:a ex:p 1 }
-RULE ex:rule { ?s ex:count ?n } WHERE DATA {
+RULE ex:rule { ?s ex:count ?n } WHERE GROUND {
     ?s ex:p ?o .
     FILTER(?o > 0)
     SET($x := ?o + 1)
-    NOT DATA { ?s ex:excluded true FILTER(isIRI(?s)) }
+    NOT GROUND { ?s ex:excluded true FILTER(isIRI(?s)) }
     GROUP BY ?s { ?s ex:p ?v SET(?w := ?v * 2) }
         [ ?n := COUNT(DISTINCT ?v), $m := SUM(?w) ]
 }
@@ -131,6 +131,7 @@ fn grammar_modes_exclude_broader_sparql_and_data_variables() {
         "SET(?v := RAND())",
         "FILTER(COUNT(?x)>1)",
         "NOT { NOT {} }",
+        "NOT DATA {}",
         "NOT { SET(?v := 1) }",
         "NOT { GROUP {} [] }",
         "GROUP { NOT {} } []",
@@ -166,6 +167,7 @@ fn grammar_modes_exclude_broader_sparql_and_data_variables() {
         );
     }
     assert!(parse("RULE { <urn:s> <urn:p>/<urn:q> ?o } WHERE {}", BASE).is_err());
+    assert!(parse("RULE {} WHERE DATA {}", BASE).is_err());
     // Syntax succeeds even when later stages must reject the rule.
     assert!(parse(
         "RULE { ?unbound <urn:p> 1 } WHERE { SET(?x := ?missing) SET(?x := 2) }",
@@ -237,7 +239,7 @@ fn write_body(elements: &[Element<'_>]) -> String {
             } => format!("SET({variable} := {expression})"),
             Element::Negation { base_only, body } => format!(
                 "NOT {}{{ {} }}",
-                if *base_only { "DATA " } else { "" },
+                if *base_only { "GROUND " } else { "" },
                 write_body(body)
             ),
             Element::Group {
@@ -276,7 +278,7 @@ fn write_document(document: &sparq_shacl::sparql_rl::Document<'_>) -> String {
                 "RULE {}{} WHERE {}{{ {} }}",
                 rule.name.map_or(String::new(), |name| format!("{name} ")),
                 rule.head,
-                if rule.base_only { "DATA " } else { "" },
+                if rule.base_only { "GROUND " } else { "" },
                 write_body(&rule.body)
             ),
         })
@@ -288,8 +290,8 @@ fn write_document(document: &sparq_shacl::sparql_rl::Document<'_>) -> String {
 fn generated_documents_reparse_with_the_same_tree_and_canonical_spelling() {
     for i in 0..64 {
         let text = format!("BASE <../{i}/> PREFIX : <v/> VERSION '1.2' IMPORTS <lib.srl> DATA {{ :s :p {i} }} RULE :r {{ ?s :q ?n }} WHERE {}{{ ?s :p ?v . FILTER(?v >= {i}) SET(?z := ?v+1) NOT {}{{ ?s :blocked true }} GROUP {}{{ ?s :p ?x SET(?y := ?x*2) }} [?n := COUNT(DISTINCT *), ?m := SUM(?y)] }}",
-            if i & 1 != 0 { "DATA " } else { "" },
-            if i & 2 != 0 { "DATA " } else { "" },
+            if i & 1 != 0 { "GROUND " } else { "" },
+            if i & 2 != 0 { "GROUND " } else { "" },
             if i & 4 != 0 { "BY ?s " } else { "" });
         let first = parse(&text, BASE).unwrap();
         let canonical = write_document(&first);

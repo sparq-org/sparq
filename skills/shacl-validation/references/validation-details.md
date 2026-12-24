@@ -111,10 +111,12 @@
   by resolving that import against a vendored, minimal pinned excerpt at
   `crates/sparq-shacl/tests/vendor/dash.ttl`. The `sparql/pre-binding` *rejection*
   channel is `validate_strict` (SHACL 1.2) or `validate_strict_shacl10` (SHACL 1.0).
-- **W3C conformance:** at suite pin `f59986dc`, full SHACL 1.2 Core passes
+- **W3C conformance:** at suite pin `81ce3541`, full SHACL 1.2 Core passes
   173 entries and SHACL-SPARQL passes 100, in both feature states.
   Node-expression evaluation passes 272 entries in both feature states, with four
-  failures comparing decimal lexical forms and no unsupported evaluation entries.
+  failures and no unsupported evaluation entries. The four expect other spellings
+  of integral `xsd:decimal` results than the approved W3C SPARQL tests require
+  (`4.0` for sparq's `4`).
   With `shacl-af`, node-expression constraints pass eight entries. The eight validation
   entries are excluded from evaluation's EARL assertions. See
   [`research/shacl12-conformance-gap.md`](../../../research/shacl12-conformance-gap.md)

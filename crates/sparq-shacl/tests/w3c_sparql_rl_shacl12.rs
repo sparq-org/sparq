@@ -11,12 +11,7 @@ use support::Outcome;
 #[test]
 fn w3c_sparql_rl_shacl12() {
     let reporting = std::env::var_os("SPARQ_EARL_OUT").is_some();
-    let root = if reporting {
-        root("sparql-rl")
-    } else {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/shacl/data-shapes-sparql-rl/shacl12-test-suite/tests/sparql-rl")
-    };
+    let root = root("sparql-rl");
     if !root.exists() {
         eprintln!("SKIP: suite not fetched: {}", root.display());
         return;
@@ -28,52 +23,30 @@ fn w3c_sparql_rl_shacl12() {
         score.finish(None);
         return;
     }
-    for group in [
-        "eval",
-        "eval2",
-        "examples",
-        "stratification",
-        "syntax",
-        "wellformed",
-    ] {
+    const CENSUS: [(&str, usize); 6] = [
+        ("eval", 66),
+        ("eval2", 4),
+        ("examples", 5),
+        ("stratification", 21),
+        ("syntax", 212),
+        ("wellformed", 86),
+    ];
+    for (group, _) in CENSUS {
         score.walk(&root.join(group).join("manifest.ttl"), group, run);
     }
-    #[cfg(feature = "sparql-rl")]
-    {
-        for (group, total, pass, fail) in [
-            ("syntax", 212, 212, 0),
-            ("wellformed", 33, 31, 2),
-            ("stratification", 21, 21, 0),
-            ("eval", 65, 64, 1),
-            ("eval2", 6, 6, 0),
-            ("examples", 5, 5, 0),
-        ] {
-            let counts = score.counts.get(group).expect("Manifest category present");
-            assert_eq!(counts.iter().sum::<usize>(), total, "{group} census");
-            assert!(counts[0] >= pass, "{group} pass floor {pass}");
-            assert!(counts[1] <= fail, "{group} failure ceiling {fail}");
-            assert_eq!(counts[2], 0, "{group} skip ceiling");
-        }
-        score.finish(Some([342, 339, 3, 0]));
-    }
-    #[cfg(not(feature = "sparql-rl"))]
-    {
-        for (group, total) in [
-            ("syntax", 212),
-            ("wellformed", 33),
-            ("stratification", 21),
-            ("eval", 65),
-            ("eval2", 6),
-            ("examples", 5),
-        ] {
-            let counts = score.counts.get(group).expect("Manifest category present");
-            assert_eq!(counts.iter().sum::<usize>(), total, "{group} census");
-            assert_eq!(counts[0], 0, "{group} feature-off pass count");
-            assert!(counts[1] <= total, "{group} failure ceiling {total}");
-            assert_eq!(counts[2], 0, "{group} skip ceiling");
-        }
-        score.finish(Some([342, 0, 342, 0]));
-    }
+    score.report();
+    // The whole map, so entries of a nested manifest cannot go unchecked.
+    let expected = CENSUS
+        .map(|(group, total)| {
+            let counts = if cfg!(feature = "sparql-rl") {
+                [total, 0, 0]
+            } else {
+                [0, total, 0]
+            };
+            (group.to_string(), counts)
+        })
+        .into();
+    assert_eq!(score.counts, expected, "pass/fail/skip per group");
 }
 fn run(_graph: &Graph, view: &GraphView, entry: &Term) -> Result<Outcome, String> {
     let types = view.objects(entry, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");

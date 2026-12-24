@@ -26,7 +26,7 @@ fn objects(data: &Graph, predicate: &str) -> Vec<Term> {
 #[test]
 fn data_seeds_are_visible_to_rules_but_absent_from_base_only_patterns() {
     let data = graph("<urn:a> <urn:p> 1 .");
-    let source="DATA { <urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 } RULE {?s <urn:q> ?o} WHERE {?s <urn:p> ?o} RULE {?s <urn:r> ?o} WHERE DATA {?s <urn:p> ?o}";
+    let source="DATA { <urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 } RULE {?s <urn:q> ?o} WHERE {?s <urn:p> ?o} RULE {?s <urn:r> ?o} WHERE GROUND {?s <urn:p> ?o}";
     let out = infer_graph(&data, source);
     assert_eq!(out.len(), 4);
     assert_eq!(objects(&out, "urn:p"), vec![Literal::from(2).into()]);
@@ -41,7 +41,7 @@ fn data_seeds_are_visible_to_rules_but_absent_from_base_only_patterns() {
 #[test]
 fn negation_uses_the_requested_graph_and_correlates_inner_filters() {
     let data = graph("<urn:a> <urn:p> 1. <urn:b> <urn:p> 2.");
-    let source="DATA { <urn:a> <urn:blocked> true } RULE {?s <urn:ok> ?v} WHERE {?s <urn:p> ?v NOT {?x <urn:blocked> true FILTER(?x=?s)}} RULE {?s <urn:baseok> ?v} WHERE {?s <urn:p> ?v NOT DATA {?s <urn:blocked> true}}";
+    let source="DATA { <urn:a> <urn:blocked> true } RULE {?s <urn:ok> ?v} WHERE {?s <urn:p> ?v NOT {?x <urn:blocked> true FILTER(?x=?s)}} RULE {?s <urn:baseok> ?v} WHERE {?s <urn:p> ?v NOT GROUND {?s <urn:blocked> true}}";
     let out = infer_graph(&data, source);
     assert_eq!(objects(&out, "urn:ok"), vec![Literal::from(2).into()]);
     assert_eq!(
@@ -100,6 +100,34 @@ fn scope_tracks_hidden_names_fresh_targets_and_aggregate_arguments() {
 }
 
 #[test]
+fn a_blank_node_label_stays_within_one_triple_pattern_block() {
+    for body in [
+        "_:b <urn:p> ?s . FILTER(isIRI(?s)) _:b <urn:q> ?o",
+        "_:b <urn:p> ?s . FILTER(isIRI(?s)) ?s <urn:q> <<( _:b <urn:r> 1 )>>",
+        "_:b <urn:p> ?s NOT { _:b <urn:q> ?s }",
+        "?s <urn:p> 1 NOT { _:b <urn:q> ?s } NOT { _:b <urn:r> ?s }",
+        "GROUP BY ?s { ?s <urn:p> _:b } [] _:b <urn:q> ?s",
+        "GROUP BY ?s { _:b <urn:p> ?s SET(?v := 1) _:b <urn:q> ?s } []",
+    ] {
+        let source = format!("RULE {{?s <urn:out> 1}} WHERE {{ {body} }}");
+        for error in [
+            check_well_formed(&source, BASE).unwrap_err(),
+            infer(&graph(""), &source, BASE).unwrap_err(),
+        ] {
+            assert_eq!(error.kind, RuleErrorKind::WellFormedness, "{source}");
+        }
+        assert!(stratify(&source, BASE).is_ok(), "{source}");
+    }
+    // Repeats within a block, a head label and another rule's label are unrelated.
+    let source = "RULE {_:b <urn:out> ?o} WHERE {?s <urn:p> _:b . _:b <urn:p> ?o FILTER(?o = 1) ?s <urn:q> []} \
+        RULE {?s <urn:other> 1} WHERE {_:b <urn:p> ?s FILTER(isIRI(?s)) ?s <urn:p> [] NOT {?s <urn:none> _:c}}";
+    let data = graph("<urn:a> <urn:p> <urn:b>; <urn:q> 2 . <urn:b> <urn:p> 1 .");
+    let out = infer_graph(&data, source);
+    assert_eq!(objects(&out, "urn:out"), vec![Literal::from(1).into()]);
+    assert_eq!(objects(&out, "urn:other"), vec![Literal::from(1).into()]);
+}
+
+#[test]
 fn stratification_rejects_closed_cycles_but_not_distinct_constants() {
     let closed = "RULE {?s <urn:p> 1} WHERE {?s <urn:q> 1 NOT {?s <urn:p> 1}}";
     assert_eq!(
@@ -127,7 +155,7 @@ fn stratification_rejects_closed_cycles_but_not_distinct_constants() {
     )
     .is_ok());
     assert!(stratify(
-        "RULE {?s <urn:p> ?x} WHERE DATA {?s <urn:p> ?o SET(?x := ?o+1)}",
+        "RULE {?s <urn:p> ?x} WHERE GROUND {?s <urn:p> ?o SET(?x := ?o+1)}",
         BASE
     )
     .is_ok());

@@ -264,7 +264,5 @@ validation uses the supplied data as before.
 
 `w3c_inference_rules_shacl12` compares complete inferred graphs by isomorphism
 and separately checks validation reports and expected failures.
-`w3c_sparql_rl_shacl12` reports all listed entries as failures because the
-SPARQL-RL language processor is unavailable; unsupported negative tests do not
-count as successful rejections. This census remains separate from the SHACL 1.2
-EARL report, which excludes `tests/sparql-rl` until a processor exists.
+SPARQL-RL is a separate language behind its own feature; see
+[SPARQL-RL](sparql-rl.md).

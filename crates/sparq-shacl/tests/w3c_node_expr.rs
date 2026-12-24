@@ -29,11 +29,26 @@ const SHT: &str = "http://www.w3.org/ns/shacl-test#";
 /// (`fetch-shacl-tests.sh` PIN). PASS = the result matches by sequence, or by
 /// multiset when the entry sets `sht:ignoreOrder true`. A regression below this
 /// floor fails the build; raising it is a deliberate bump.
-///
-/// Measured at 04ecbb4 (2026-11-12) in both feature states. Four decimal
-/// lexical-form differences retain their failing EARL assertions.
 const BASELINE_PASS: usize = 272;
-const BASELINE_FAIL: usize = 4;
+
+/// The only entries allowed to fail: (entry, fixture's decimal, sparq's decimal).
+/// The runner requires exactly these failures with exactly these terms, so a new
+/// failure, a changed result or a stale row is an error.
+///
+/// Each pair is one `xsd:decimal` value in two spellings, and the suite compares
+/// terms. The node-expression spec defines these functions by the SPARQL functions
+/// of the same name. SPARQL Query defines their values, and writes `CEIL(10.5)` as
+/// `11.0` in an example, but defines no spelling. Its approved tests (w3c/rdf-tests
+/// `sparql11/functions`), which sparq-conformance compares as terms, need sparq's:
+/// `CEIL(2.5)` is `"3"` in ceil01.srx, `FLOOR(2.5)` is `"2"` in floor01.srx,
+/// `ROUND(2.5)` is `"3"` in round01.srx, and zero seconds are `"0"` in
+/// seconds-01.srx. No single spelling satisfies both suites.
+const EXPECTED_FAILURES: &[(&str, &str, &str)] = &[
+    ("shnex-sparql/ceil-example", "4.0", "4"),
+    ("shnex-sparql/floor-example", "3.0", "3"),
+    ("shnex-sparql/round-example", "4.0", "4"),
+    ("shnex-sparql/seconds-example", "00", "0"),
+];
 
 fn suite_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -75,9 +90,24 @@ fn w3c_shacl_node_expr_suite() {
             println!("  {id}: {why}");
         }
     }
+    let suite = format!("{}/", file_iri(&root.canonicalize().unwrap()));
+    let failures: BTreeMap<&str, &str> = score
+        .failures
+        .iter()
+        .map(|(id, why)| (id.strip_prefix(&suite).unwrap_or(id), why.as_str()))
+        .collect();
+    let decimal = |value: &str| -> Term {
+        oxrdf::Literal::new_typed_literal(value, oxrdf::vocab::xsd::DECIMAL).into()
+    };
+    let expected: BTreeMap<&str, String> = EXPECTED_FAILURES
+        .iter()
+        .map(|(id, fixture, ours)| (*id, mismatch(&[decimal(fixture)], &[decimal(ours)])))
+        .collect();
     assert!(
-        fail <= BASELINE_FAIL,
-        "SHACL node-expr: {fail} supported-form entries produced the wrong result set (real eval)"
+        failures.iter().map(|(id, why)| (*id, *why)).eq(expected
+            .iter()
+            .map(|(id, why)| (*id, why.as_str()))),
+        "SHACL node-expr failures differ from EXPECTED_FAILURES:\n got {failures:#?}\n expected {expected:#?}"
     );
     assert!(
         pass >= BASELINE_PASS,
@@ -116,7 +146,6 @@ impl Scoreboard {
         }
     }
 }
-
 
 fn file_iri(path: &FsPath) -> String {
     format!("file://{}", path.display())
@@ -240,8 +269,12 @@ fn run_entry(g: &Graph, view: &GraphView, entry: &Term) -> Outcome {
             "same nodes in a different order, and the entry does not set sht:ignoreOrder: expected {expected:?}, got {actual:?}"
         ))
     } else {
-        Outcome::Fail(format!("expected {expected:?}, got {actual:?}"))
+        Outcome::Fail(mismatch(&expected, &actual))
     }
+}
+
+fn mismatch(expected: &[Term], actual: &[Term]) -> String {
+    format!("expected {expected:?}, got {actual:?}")
 }
 
 /// (sq-u5rxj) Builds the caller-supplied node-expression variable scope
