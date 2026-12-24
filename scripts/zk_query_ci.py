@@ -26,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -635,7 +636,8 @@ class Runner:
         self.package_error = ""
         self.lock = threading.Lock()
         self.running: dict[str, dict] = {}
-        self.work = evidence / "work"
+        # Outside the published records: a killed job leaves its workspaces behind.
+        self.work = Path(tempfile.mkdtemp(prefix="sparq-query-units-"))
         env = os.environ.copy()
         for name in (*CASE_ENV, "SPARQ_NOIR_QUERY_SEED", "SPARQ_NOIR_QUERY_EVIDENCE",
                      "SPARQ_QUERY_AGREEMENT_CACHE", "SPARQ_ZK_LIVE_LEDGER"):

@@ -522,6 +522,7 @@ class ShardExecution(unittest.TestCase):
         units = [profile.Unit(name, "common", 1) for name in scripts]
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as output:
             runner = Fake(ROOT, Path(tmp), "revision", "1/1", timeout, time.monotonic() + deadline)
+            self.addCleanup(profile.shutil.rmtree, runner.work, True)
             runner.run(units, workers)
             self.assertFalse(runner.running)
             records, problems = profile.load_records(Path(tmp))
@@ -579,6 +580,7 @@ class ShardExecution(unittest.TestCase):
              mock.patch.object(profile.Runner, "prepare_package", side_effect=[error, error, None]) as package:
             unit = next(u for u in profile.full_units(ROOT) if u.kind == "js")
             runner = profile.Runner(ROOT, Path(tmp), "revision", "1/1", 1, time.monotonic() + 60)
+            self.addCleanup(profile.shutil.rmtree, runner.work, True)
             runner.prepare([unit])
             self.assertEqual(package.call_count, 2)
             runner.attempt(unit, os.sched_getaffinity(0), True)
