@@ -93,7 +93,7 @@ store.materialize_wac()?;                 // run the N3 rules → install <urn:s
 let q = "SELECT ?title WHERE { ?s <https://ex.dev/ns#title> ?title }";
 
 // WebID / client / issuer are all CALLER-ASSERTED — sparq-solid does NOT authenticate them.
-// `now` is the request clock (xsd:dateTime), used only by time-windowed conditional grants.
+// `now` is the request clock (xsd:dateTime), used by time-windowed grants and attached ODRL policies.
 let alice =
     Session { agent: Some("https://alice.ex/card#me"), client: None, issuer: None, now: None };
 let authorized = store.query_as(&alice, Mode::Read, q)?;            // alice's authorized graphs

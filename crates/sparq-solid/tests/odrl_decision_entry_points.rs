@@ -164,6 +164,7 @@ fn attached_reads_match_decide_as_an_asset_joins_and_leaves() {
     let mut store = governed_pod();
     store.attach_odrl_policy(policy.clone()).unwrap();
     let generation = store.auth_generation();
+    let rebuild = format!("{:?}", store.last_rebuild());
     for member in [true, false] {
         if member {
             store.add_odrl_asset_membership(N1, NOTES);
@@ -196,7 +197,9 @@ fn attached_reads_match_decide_as_an_asset_joins_and_leaves() {
             assert_eq!(attached_read(&store, agent, now), expected, "{req:?}");
         }
     }
+    // Attached evidence never rebuilds the stored view.
     assert_eq!(store.auth_generation(), generation);
+    assert_eq!(format!("{:?}", store.last_rebuild()), rebuild);
     assert!(store.bridge_ledger().entries().is_empty());
 }
 
