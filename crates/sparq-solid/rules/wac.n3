@@ -50,6 +50,7 @@
 => { ?auth solidx:grantsAgent auth:Public . } .
 { ?auth a acl:Authorization . ?auth acl:agentClass acl:AuthenticatedAgent . }
 => { ?auth solidx:grantsAgent auth:Authenticated . } .
+# Direct members only: WAC defines no nested groups, and following them would grant more.
 { ?auth a acl:Authorization . ?auth acl:agentGroup ?g . ?g vcard:hasMember ?a . }
 => { ?auth solidx:grantsAgent ?a . } .
 

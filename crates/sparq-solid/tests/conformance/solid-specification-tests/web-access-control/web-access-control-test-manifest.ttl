@@ -1,0 +1,123 @@
+prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+prefix xsd: <http://www.w3.org/2001/XMLSchema#>
+prefix dcterms: <http://purl.org/dc/terms/>
+prefix td: <http://www.w3.org/2006/03/test-description#>
+prefix spec: <http://www.w3.org/ns/spec#>
+
+# Latest published version
+prefix wac: <https://solidproject.org/TR/wac#>
+
+prefix manifest: <#>
+
+manifest:acl-object-none
+  a td:TestCase ;
+  spec:requirementReference wac:access-objects ;
+  td:reviewStatus td:approved ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/acl-object/container-none.feature> .
+
+manifest:acl-object-access-to
+  a td:TestCase ;
+  spec:requirementReference wac:access-objects ;
+  td:reviewStatus td:approved ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/acl-object/container-access-to.feature> .
+
+manifest:acl-object-default
+  a td:TestCase ;
+  spec:requirementReference wac:access-objects ;
+  td:reviewStatus td:unreviewed ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/acl-object/container-default.feature> .
+
+manifest:acl-object-access-to-default
+  a td:TestCase ;
+  spec:requirementReference wac:access-objects ;
+  td:reviewStatus td:approved ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/acl-object/container-access-to-default.feature> .
+
+manifest:protected-operation-acl-propagation
+  a td:TestCase ;
+  spec:requirementReference wac:authorization-evaluation-context ;
+  td:reviewStatus td:approved ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/protected-operation/acl-propagation.feature> .
+
+manifest:server-wac-allow-header-exists
+  a td:TestCase ;
+  spec:requirementReference wac:server-wac-allow ;
+  td:reviewStatus td:approved ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/wac-allow/header-exists.feature> .
+
+manifest:server-wac-allow-user-access-direct
+  a td:TestCase ;
+  spec:requirementReference wac:server-wac-allow ;
+  td:reviewStatus td:approved ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/wac-allow/user-access-direct.feature> .
+
+manifest:server-wac-allow-user-access-indirect
+  a td:TestCase ;
+  spec:requirementReference wac:server-wac-allow ;
+  td:reviewStatus td:approved ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/wac-allow/user-access-indirect.feature> .
+
+manifest:server-wac-allow-public-access-direct
+  a td:TestCase ;
+  spec:requirementReference wac:server-wac-allow ;
+  td:reviewStatus td:approved ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/wac-allow/public-access-direct.feature> .
+
+manifest:server-wac-allow-public-access-indirect
+  a td:TestCase ;
+  spec:requirementReference wac:server-wac-allow ;
+  td:reviewStatus td:approved ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/wac-allow/public-access-indirect.feature> .
+
+manifest:read-access-bob
+  a td:TestCase ;
+  spec:requirementReference wac:server-read-operation ;
+  td:reviewStatus td:unreviewed ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/protected-operation/read-access-bob.feature> .
+
+manifest:read-access-agent
+  a td:TestCase ;
+  spec:requirementReference wac:server-read-operation ;
+  td:reviewStatus td:unreviewed ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/protected-operation/read-access-agent.feature> .
+
+manifest:read-access-public
+  a td:TestCase ;
+  spec:requirementReference wac:server-read-operation ;
+  td:reviewStatus td:unreviewed ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/protected-operation/read-access-public.feature> .
+
+manifest:write-access-agent
+  a td:TestCase ;
+  spec:requirementReference wac:server-read-operation ;
+  td:reviewStatus td:unreviewed ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/protected-operation/write-access-agent.feature> .
+
+manifest:write-access-bob
+  a td:TestCase ;
+  spec:requirementReference wac:server-read-operation ;
+  td:reviewStatus td:unreviewed ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/protected-operation/write-access-bob.feature> .
+
+manifest:write-access-public
+  a td:TestCase ;
+  spec:requirementReference wac:server-read-operation ;
+  td:reviewStatus td:unreviewed ;
+  spec:testScript
+    <https://github.com/solid-contrib/specification-tests/blob/main/web-access-control/protected-operation/write-access-public.feature> .

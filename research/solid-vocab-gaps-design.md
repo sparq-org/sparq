@@ -13,8 +13,8 @@ covers the four still-open vocabulary gaps after the near-term ones landed
 |---|---|---|---|
 | `acl:accessToClass` | WAC (extension) | missing | **research-open — breaches §2.4** |
 | `acp:vc` | ACP | **implemented** (sq-ysv3u — see §2 *Outcome*) | *(was: research-open — needs VC verification machinery)* — the plaintext/trust-the-issuer principal shipped once `sparq-vc` pinned the verifier interface; ZK still gated on `sq-qhy4` |
-| custom ACP mode IRIs | ACP | partial (4 fixed modes) | **near-term feasible — bounded refactor of the auth-view predicate space** |
-| nested `acl:agentGroup` / `vcard:hasMember` chains | WAC | partial (one hop) | **near-term feasible — but a deliberate spec-conformance decision precedes it** |
+| custom ACP mode IRIs | ACP | 4 fixed modes; any other mode is inert | **decided: stay fail-closed until a deployment defines a mode** (§3 *Outcome*) |
+| nested `acl:agentGroup` / `vcard:hasMember` chains | WAC | one hop | **decided: one hop is what WAC defines** (§4 *Outcome*) |
 
 It does **not** restate the architecture; it builds on, and cross-references:
 
@@ -294,6 +294,25 @@ refactor (generic grant rules + IRI-valued `Mode`) that *simplifies* the rule se
 sequencing: do this **only when a deployment actually defines a custom mode**, because it is pure
 generalization with a public-API cost and no current user.
 
+### Outcome — not refactored; the fail-closed behaviour is pinned (issue #5580)
+
+A mode IRI outside the four is inert: it grants nothing, denies nothing, and leaves the
+policy's effect on the four as it was. `crates/sparq-solid/tests/custom_access_modes.rs` pins
+this for ACP allow, deny and `noneOf` policies and for WAC, with modes of other vocabularies,
+near-miss spellings of the four, and a mode declared as `rdfs:subClassOf` each of the four.
+
+The refactor was looked at again and left out, because it is not small:
+
+- `Mode` is a public `Copy` enum that other crates match exhaustively. An IRI-valued `Mode`
+  changes them all, and the four-mode path that decisions and the session cache use.
+- The auth view's four predicates are read by queries, by the ODRL bridge and by the pinned
+  ledger fixtures, so opening the predicate space changes a stored format too.
+- No known deployment defines a mode.
+
+One limit follows from this: a deny of a custom mode is not reported anywhere. That is safe
+only because no decision about the custom mode can be asked for. If the refactor is done
+later, an unknown mode must stay a separate term, never mapped to one of the four.
+
 ---
 
 ## 4. Nested `acl:agentGroup` / `vcard:hasMember` chains
@@ -376,6 +395,18 @@ over-granting direction, and (2) **bound the transitive expansion to loaded grou
 (a loader-synthesized `solidx:isLoadedGroupDoc` guard) so it cannot follow writer-controlled
 `vcard:hasMember` edges in pod content. Until (1) is answered, the sound default stays **one hop**.
 
+### Outcome — one hop is the behaviour, not a default to revisit (issue #5580)
+
+The WAC Editor's Draft (`solid/web-access-control-spec` at `888ac787`) describes
+`acl:agentGroup` by the direct `vcard:hasMember` values of the group, and its example query
+matches `?agentGroup vcard:hasMember $agent`. It says nothing of nested groups. The Community
+Solid Server's group checker (`CommunitySolidServer/policy-engine` at `13d42a04`,
+`AgentGroupAccessChecker`) also reads one hop. Following nested groups would therefore grant
+access that neither the specification nor that server grants, so the closure above is not
+implemented. `wac_agent_group_membership_is_one_hop` in `crates/sparq-solid/tests/wac.rs` pins
+it for a nested group in the same document, one in another loaded group document, a group
+that lists itself, and a cycle.
+
 ---
 
 ## Summary of verdicts and prerequisites
@@ -384,8 +415,8 @@ over-granting direction, and (2) **bound the transitive expansion to loaded grou
 |---|---|---|
 | `acl:accessToClass` | research-open, lowest priority | a PSS need **and** a commitment to supply class membership as a *trusted* `solidx:ofClass` fact (option B); else stay out-of-scope (A). Reading content (C) is **rejected**. |
 | `acp:vc` | **DONE** ([SONNET-4.6] sq-ysv3u) — was: research-open, large, cross-estate | prerequisites met: `sparq-vc` pinned the verifier interface, and the verify-outside / match-in-rules split shipped as a trusted `VerifiedCredentials` channel + exact-IRI requirement matching. ZK selective-disclosure remains downstream (`sq-qhy4`). See §2 *Outcome*. |
-| custom ACP mode IRIs | near-term feasible (no soundness barrier) | a real deployment defining a custom mode + the G2 public-API/`SKILL.md` migration (`Mode` enum → IRI newtype, generic grant rules) |
-| nested `acl:agentGroup` chains | near-term feasible as a closure | (1) confirm recursive expansion is CSS/ESS reference behaviour (don't over-grant); (2) bound expansion to loaded group docs (`solidx:isLoadedGroupDoc` guard) |
+| custom ACP mode IRIs | decided: inert, pinned fail-closed (§3 *Outcome*); the refactor stays feasible | a real deployment defining a custom mode + the G2 public-API/`SKILL.md` migration (`Mode` enum → IRI newtype, generic grant rules) |
+| nested `acl:agentGroup` chains | **decided: one hop**, as WAC defines it (§4 *Outcome*) | none; a change of the WAC text would reopen it |
 
 **Cross-cutting principle (restated):** three of the four gaps are blocked or constrained by the
 **§2.4 reasoner/content boundary**. The pattern that has worked twice already (creator/owner facts

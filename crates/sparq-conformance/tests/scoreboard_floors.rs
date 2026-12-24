@@ -369,6 +369,9 @@ const SHARED_CRATE_FLOORS: &[&str] = &[
     "OGC GeoSPARQL query-rewrite extension",
     "Solid WAC decision parity",
     "Solid ACP decision parity",
+    "Solid WAC upstream tests",
+    "Solid WAC upstream tests, as ACP",
+    "Solid ACP upstream examples",
     "Solid WAC differential oracle",
     "Solid ACP differential oracle",
     "SolidLab ODRL Test Suite",
@@ -392,6 +395,9 @@ const SHARED_CRATE_EXPECTED: &[(&str, usize)] = &[
     ("OGC GeoSPARQL query-rewrite extension", 48),
     ("Solid WAC decision parity", 13),
     ("Solid ACP decision parity", 13),
+    ("Solid WAC upstream tests", 631),
+    ("Solid WAC upstream tests, as ACP", 607),
+    ("Solid ACP upstream examples", 126),
     // A divergence count, not a rising ratchet: the only acceptable value is 0.
     ("Solid WAC differential oracle", 0),
     ("Solid ACP differential oracle", 0),
@@ -543,6 +549,18 @@ fn shared_crate_floors_are_pinned() {
         (
             "Solid ACP decision parity",
             floors::solid::ACP_SCENARIO_FLOOR,
+        ),
+        (
+            "Solid WAC upstream tests",
+            floors::solid::UPSTREAM_WAC_FLOOR,
+        ),
+        (
+            "Solid WAC upstream tests, as ACP",
+            floors::solid::UPSTREAM_WAC_AS_ACP_FLOOR,
+        ),
+        (
+            "Solid ACP upstream examples",
+            floors::solid::UPSTREAM_ACP_FLOOR,
         ),
         (
             "Solid WAC differential oracle",

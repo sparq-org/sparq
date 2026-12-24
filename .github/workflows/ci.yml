@@ -1458,7 +1458,9 @@ jobs:
     # (WAC_SCENARIO_FLOOR / ACP_SCENARIO_FLOOR) that may only RISE. This job runs
     # both runners with --nocapture and re-checks the printed
     # `<WAC|ACP> scenarios pass N / fail M (floor F)` line as the same
-    # belt-and-braces `>= floor` gate the SHACL/geo jobs use. Never lower the floor
+    # belt-and-braces `>= floor` gate the SHACL/geo jobs use. The job also runs the
+    # upstream Solid cases (conformance_solid_specification_tests.rs +
+    # conformance_solid_acp.rs), which assert exact counts themselves. Never lower the floor
     # (raise WAC_SCENARIO_FLOOR / ACP_SCENARIO_FLOOR as the corpus grows).
     name: Solid WAC/ACP conformance (ratchet — wac >= 13, acp >= 13)
     runs-on: ubuntu-latest
@@ -1496,7 +1498,9 @@ jobs:
           while true; do
             echo "::group::Solid WAC/ACP conformance — attempt $attempt/$MAX_ATTEMPTS"
             rc=0
-            cargo test -p sparq-solid --test conformance_wac --test conformance_acp -- --nocapture \
+            cargo test -p sparq-solid --test conformance_wac --test conformance_acp \
+              --test conformance_solid_specification_tests --test conformance_solid_acp \
+              -- --nocapture \
               | tee solid-conformance.out
             rc=${PIPESTATUS[0]}
             echo "::endgroup::"

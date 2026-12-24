@@ -95,6 +95,19 @@ pub mod solid {
     /// Enforced as `ACP_SCENARIO_FLOOR` in `sparq-solid/tests/common/mod.rs`.
     pub const ACP_SCENARIO_FLOOR: usize = 13;
 
+    /// Upstream Solid WAC test cases decided as WAC. Enforced, as an exact count, by
+    /// `sparq-solid/tests/conformance_solid_specification_tests.rs`, which also records
+    /// the cases that no access decision can answer.
+    pub const UPSTREAM_WAC_FLOOR: usize = 631;
+
+    /// The same upstream cases decided as ACP, with the ACRs the upstream harness writes.
+    pub const UPSTREAM_WAC_AS_ACP_FLOOR: usize = 607;
+
+    /// ACP cases transcribed from the reference implementation's unit tests and the ACP
+    /// draft's examples. Enforced, as an exact count, by
+    /// `sparq-solid/tests/conformance_solid_acp.rs`.
+    pub const UPSTREAM_ACP_FLOOR: usize = 126;
+
     /// Divergence-count floor for the WAC + ACP differential oracles (engine vs
     /// an independent reference evaluator vs the hand `Expect` table). Unlike a
     /// pass count this is NOT a rising ratchet: the only acceptable divergence
@@ -152,6 +165,12 @@ mod tests {
             ("geo::OGC_QUERY_REWRITE_FLOOR", geo::OGC_QUERY_REWRITE_FLOOR),
             ("solid::WAC_SCENARIO_FLOOR", solid::WAC_SCENARIO_FLOOR),
             ("solid::ACP_SCENARIO_FLOOR", solid::ACP_SCENARIO_FLOOR),
+            ("solid::UPSTREAM_WAC_FLOOR", solid::UPSTREAM_WAC_FLOOR),
+            (
+                "solid::UPSTREAM_WAC_AS_ACP_FLOOR",
+                solid::UPSTREAM_WAC_AS_ACP_FLOOR,
+            ),
+            ("solid::UPSTREAM_ACP_FLOOR", solid::UPSTREAM_ACP_FLOOR),
             ("policy::ODRL_SUITE_FLOOR", policy::ODRL_SUITE_FLOOR),
             ("text::BM25_ORACLE_FLOOR", text::BM25_ORACLE_FLOOR),
             ("rsp::EXPRESSIVITY_FLOOR", rsp::EXPRESSIVITY_FLOOR),

@@ -1,0 +1,239 @@
+[
+  {
+    "id": "1.4 Example graphs",
+    "says": "one Policy which allows access mode acl:Read when Alice or Bob are the agent trying to access resource X",
+    "accessControl": [[{"allow": ["acl:Read"], "anyOf": [{"agent": ["Alice", "Bob"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Bob", "client": "clientApplicationY", "issuer": "identityProviderZ"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Carol"}, "grant": []},
+      {"on": "X", "context": {}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.1.1 Example Access Control Resource",
+    "says": "resource X is controlled by both Access Controls B and C; access to members of resource X is controlled by Access Control D; member control is transitive",
+    "filledIn": "each control applies one policy for the public agent, with its own mode",
+    "accessControl": [[{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Read"]}], [{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Append"]}]],
+    "memberAccessControl": [[{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Write"]}]],
+    "checks": [
+      {"on": "X", "context": {}, "grant": ["acl:Read", "acl:Append"]},
+      {"on": "member", "context": {}, "grant": ["acl:Write"]},
+      {"on": "member of a member", "context": {}, "grant": ["acl:Write"]}
+    ]
+  },
+  {
+    "id": "4.2.1 Example Access Control: one policy",
+    "says": "access to resource X is controlled by Policy C",
+    "filledIn": "policy C allows Read to the public agent",
+    "accessControl": [[{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Read"]}]],
+    "checks": [
+      {"on": "X", "context": {}, "grant": ["acl:Read"]}
+    ]
+  },
+  {
+    "id": "4.2.1 Example Access Control: two controls",
+    "says": "access to resource X is controlled by Policy D and Policy E",
+    "filledIn": "policies D and E allow Read and Write to the public agent",
+    "accessControl": [[{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Read"]}], [{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Write"]}]],
+    "checks": [
+      {"on": "X", "context": {}, "grant": ["acl:Read", "acl:Write"]}
+    ]
+  },
+  {
+    "id": "4.2.1 Example Access Control: one control with two policies",
+    "says": "access to resource X is controlled by Policy D and Policy E",
+    "filledIn": "policies D and E allow Read and Write to the public agent",
+    "accessControl": [[{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Read"]}, {"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Write"]}]],
+    "checks": [
+      {"on": "X", "context": {}, "grant": ["acl:Read", "acl:Write"]}
+    ]
+  },
+  {
+    "id": "4.3.1 Example Policy: allOf",
+    "says": "allow acl:Read for instances of resource access satisfying both Matcher B and Matcher C",
+    "filledIn": "matcher B is agent Alice, matcher C is client Y",
+    "accessControl": [[{"allow": ["acl:Read"], "allOf": [{"agent": ["Alice"]}, {"client": ["Y"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "client": "Y"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "client": "Z"}, "grant": []},
+      {"on": "X", "context": {"agent": "Bob", "client": "Y"}, "grant": []},
+      {"on": "X", "context": {"agent": "Bob", "client": "Z"}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.3.1 Example Policy: deny anyOf",
+    "says": "deny acl:Write for instances of resource access satisfying either Matcher B or Matcher C",
+    "filledIn": "matcher B is agent Alice, matcher C is client Y; a second policy allows Write to the public agent, so the deny shows",
+    "accessControl": [[{"deny": ["acl:Write"], "anyOf": [{"agent": ["Alice"]}, {"client": ["Y"]}]}, {"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Write"]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "client": "Y"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice", "client": "Z"}, "grant": []},
+      {"on": "X", "context": {"agent": "Bob", "client": "Y"}, "grant": []},
+      {"on": "X", "context": {"agent": "Bob", "client": "Z"}, "grant": ["acl:Write"]}
+    ]
+  },
+  {
+    "id": "4.3.1 Example Policy: noneOf",
+    "says": "reading and writing resource X will be allowed for instances of resource access satisfying Matcher A and not Matcher B",
+    "filledIn": "matcher A is agent Alice, matcher B is client Y",
+    "accessControl": [[{"allow": ["acl:Read", "acl:Write"], "anyOf": [{"agent": ["Alice"]}], "noneOf": [{"client": ["Y"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "client": "Y"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice", "client": "Z"}, "grant": ["acl:Read", "acl:Write"]},
+      {"on": "X", "context": {"agent": "Bob", "client": "Y"}, "grant": []},
+      {"on": "X", "context": {"agent": "Bob", "client": "Z"}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.4.1 Example Matcher: agent or owner",
+    "says": "satisfied when either Alice or the owner of the access controlled resource are requesting access",
+    "filledIn": "a policy that allows Read with this matcher",
+    "accessControl": [[{"allow": ["acl:Read"], "anyOf": [{"agent": ["Alice", "acp:OwnerAgent"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "owner": ["Bob"]}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Bob", "owner": ["Bob"]}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Carol", "owner": ["Bob"]}, "grant": []},
+      {"on": "X", "context": {"owner": ["Bob"]}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.4.1 Example Matcher: client",
+    "says": "the client used to access the access controlled resource is client B",
+    "filledIn": "a policy that allows Read with this matcher",
+    "accessControl": [[{"allow": ["acl:Read"], "anyOf": [{"client": ["clientB"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "client": "clientB"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "client": "clientC"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice"}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.4.1 Example Matcher: issuer",
+    "says": "the identity provider used to assert the identity of the agent is issuer B",
+    "filledIn": "a policy that allows Read with this matcher",
+    "accessControl": [[{"allow": ["acl:Read"], "anyOf": [{"issuer": ["issuerB"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "issuer": "issuerB"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "issuer": "issuerC"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice"}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.4.1 Example Matcher: vc",
+    "says": "a valid VC of type credential B has been presented by the agent requesting access",
+    "filledIn": "a policy that allows Read with this matcher",
+    "accessControl": [[{"allow": ["acl:Read"], "anyOf": [{"vc": ["credentialB"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "vc": ["credentialB"]}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "vc": ["credentialA"]}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice"}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.4.1 Example Matcher: agent and issuer",
+    "says": "only if either Alice or Bob are the agent and their identity was asserted by Identity Provider B",
+    "filledIn": "a policy that allows Read with this matcher",
+    "accessControl": [[{"allow": ["acl:Read"], "anyOf": [{"agent": ["Bob", "Alice"], "issuer": ["IdentityProviderB"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "issuer": "IdentityProviderB"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Bob", "issuer": "IdentityProviderB"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "issuer": "IdentityProviderC"}, "grant": []},
+      {"on": "X", "context": {"agent": "Carol", "issuer": "IdentityProviderB"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice"}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.4.1 Example Matcher: agent, issuer and vc",
+    "says": "only if Alice, whose identity is asserted by Identity Provider B, is the agent and is presenting a valid instance of credential A",
+    "filledIn": "a policy that allows Read with this matcher",
+    "accessControl": [[{"allow": ["acl:Read"], "anyOf": [{"agent": ["Alice"], "issuer": ["IdentityProviderB"], "vc": ["credentialA"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "issuer": "IdentityProviderB", "vc": ["credentialA"]}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "issuer": "IdentityProviderB"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice", "issuer": "IdentityProviderC", "vc": ["credentialA"]}, "grant": []},
+      {"on": "X", "context": {"agent": "Bob", "issuer": "IdentityProviderB", "vc": ["credentialA"]}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.4.1 Example Matcher: deny all clients but one",
+    "says": "If Policy A and B control access to a resource, then anyone using client C will have Read access to that resource",
+    "accessControl": [[{"deny": ["acl:Read", "acl:Write"], "anyOf": [{"client": ["acp:PublicClient"]}], "noneOf": [{"client": ["clientC"]}]}, {"allow": ["acl:Read"], "anyOf": [{"client": ["acp:PublicClient"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "client": "clientC"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "client": "clientD"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice"}, "grant": []},
+      {"on": "X", "context": {}, "grant": []}
+    ]
+  },
+  {
+    "id": "4.5.1 Example Matcher extension",
+    "says": "Policy 1 allows Read and is satisfied by instances of resource access initiated over a resource that was tagged",
+    "inapplicable": "attribute extension"
+  },
+  {
+    "id": "5.1.1 Example Access Grant",
+    "says": "Access Modes acl:Read and acl:Write have been granted to Alice",
+    "inapplicable": "grant graph only"
+  },
+  {
+    "id": "5.2.1 Example Access Mode",
+    "says": "acl:Read and ex:Delete are Access Modes",
+    "inapplicable": "custom mode"
+  },
+  {
+    "id": "6.2.1 Effective Policies example",
+    "says": "The member Access Controls are not taken into account at this level [...] Policy G will be part of the set of effective Policies controlling access to resource X's members and transitively to further members",
+    "filledIn": "each control applies one policy for the public agent, with its own mode",
+    "accessControl": [[{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Read"]}], [{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Append"]}]],
+    "memberAccessControl": [[{"anyOf": [{"agent": ["acp:PublicAgent"]}], "allow": ["acl:Write"]}]],
+    "checks": [
+      {"on": "X", "context": {}, "grant": ["acl:Read", "acl:Append"]},
+      {"on": "member", "context": {}, "grant": ["acl:Write"]},
+      {"on": "member of a member", "context": {}, "grant": ["acl:Write"]}
+    ]
+  },
+  {
+    "id": "6.3.1 Granted Access Modes example",
+    "says": "If both Policy B and Policy C are satisfied, then only Access Mode acl:Read will be granted",
+    "filledIn": "policy B needs agent Alice, policy C needs client Y",
+    "accessControl": [[{"allow": ["acl:Read", "acl:Write"], "allOf": [{"agent": ["Alice"]}]}, {"deny": ["acl:Write"], "allOf": [{"client": ["Y"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "client": "Y"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "client": "Z"}, "grant": ["acl:Read", "acl:Write"]},
+      {"on": "X", "context": {"agent": "Bob", "client": "Y"}, "grant": []},
+      {"on": "X", "context": {"agent": "Bob", "client": "Z"}, "grant": []}
+    ]
+  },
+  {
+    "id": "6.4.1 Satisfied Policy example",
+    "says": "If both Matcher B and Matcher C are satisfied, and, either Matcher D or Matcher E are satisfied, and, Matcher F and Matcher G are not satisfied, then Policy A will be satisfied",
+    "filledIn": "B is agent Alice, C is issuer i, D and E are clients d and e, F and G are credentials f and g; the policy allows Read",
+    "accessControl": [[{"allow": ["acl:Read"], "allOf": [{"agent": ["Alice"]}, {"issuer": ["i"]}], "anyOf": [{"client": ["d"]}, {"client": ["e"]}], "noneOf": [{"vc": ["f"]}, {"vc": ["g"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "client": "d", "issuer": "i"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "client": "e", "issuer": "i"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Alice", "client": "h", "issuer": "i"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice", "client": "d", "issuer": "j"}, "grant": []},
+      {"on": "X", "context": {"agent": "Bob", "client": "d", "issuer": "i"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice", "client": "d", "issuer": "i", "vc": ["f"]}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice", "client": "d", "issuer": "i", "vc": ["g"]}, "grant": []}
+    ]
+  },
+  {
+    "id": "6.5.1 Satisfied Matcher example",
+    "says": "either Alice or Bob are the requesting agent or if the requesting agent is an owner or creator; and, client 1 is used; and, issuer 2 is used [...] Matcher B will be satisfied if a valid VC of type \"Family Member\" is presented",
+    "accessControl": [[{"allow": ["acl:Read"], "anyOf": [{"agent": ["Alice", "Bob", "acp:CreatorAgent", "acp:OwnerAgent"], "client": ["client1"], "issuer": ["issuer2"]}, {"vc": ["FamilyMember"]}]}]],
+    "checks": [
+      {"on": "X", "context": {"agent": "Alice", "client": "client1", "issuer": "issuer2"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Bob", "client": "client1", "issuer": "issuer2"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Carol", "creator": ["Carol"], "client": "client1", "issuer": "issuer2"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Carol", "owner": ["Carol"], "client": "client1", "issuer": "issuer2"}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {"agent": "Carol", "creator": ["Dan"], "owner": ["Dan"], "client": "client1", "issuer": "issuer2"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice", "client": "client2", "issuer": "issuer2"}, "grant": []},
+      {"on": "X", "context": {"agent": "Alice", "client": "client1", "issuer": "issuer1"}, "grant": []},
+      {"on": "X", "context": {"agent": "Carol", "vc": ["FamilyMember"]}, "grant": ["acl:Read"]},
+      {"on": "X", "context": {}, "grant": []}
+    ]
+  }
+]

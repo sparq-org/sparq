@@ -90,6 +90,13 @@ smoke test (`tests/wasm_materialize.rs`, `wasm-pack test --node`) guards it. Den
   specs at the *library* level (data-declared `(agent, client, mode, resource) → allow|deny`). **Scope
   (honest):** the realistic library-level oracle, **not** the Solid CTH-over-HTTP (no HTTP surface here)
   — see `research/sparq-solid-scope.md` §4.
+- **Upstream Solid tests at the decision level** (`tests/conformance_solid_specification_tests.rs`,
+  `tests/conformance_solid_acp.rs`): the access decisions under the requests of the Solid Community
+  Group's WAC suites, run as WAC and as ACP, and the ACP reference implementation's and draft's examples.
+  Status codes and headers need a server and are not tested; every upstream case left out is listed with its reason.
+- **Embedding contract** for an in-process caller (one named graph per document, containers from the IRI,
+  nothing granted before materialization, the entry points agree): see the
+  [SKILL](../../skills/access-control/SKILL.md#embedding-contract), pinned by `tests/embedding_contract.rs`.
 - **In-repo differential oracle** (`tests/differential_oracle.rs`) runs the shared corpus through THREE
   deciders — the engine (N3 rules), an **independent procedural reference evaluator** (`tests/reference/`,
   no shared code) and the hand `Expect` table — asserting **zero divergence**. A correctness oracle,
