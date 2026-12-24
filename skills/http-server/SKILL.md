@@ -362,8 +362,12 @@ spec); **JSON/XML** carry the full term (value + datatype) unchanged.
 <!-- sq-7d3dj.34.2 -->
 **SELECT-JSON streams (TTFB).** For `application/sparql-results+json` SELECT requests, a
 blocking worker feeds a bounded channel so headers and early solutions can arrive during
-serialisation. After admission, bounded in-memory index lookups can also prove a required
-star join empty and return the same buffered JSON inline. The streamed body is
+serialisation. After admission, a plain `SELECT` or `ASK` over one basic graph pattern whose
+join fits a small fixed work cap skips the worker and is answered from the in-memory indexes with
+the same buffered response. Without `ORDER BY` its rows can come in another order than the
+worker's. Filters, modifiers, datasets, triple terms, pending updates and mapped or compressed
+indexes always use the worker. Row or byte limits do too, except that an `ASK` for one triple of
+IRIs is a plain lookup under any limit. The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
 `query_json_stream_with_budget` shares one emit core with the buffered serialiser. Two response
 shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
@@ -774,6 +778,7 @@ middleware wraps the whole hardening stack, so shed (`429`), body-limit (`413`) 
 | `sparq_active_subscriptions` | gauge | active WebSocket subscriptions (scrape time) |
 | `sparq_graph_triples` | gauge | triples in the published graph (scrape time) |
 | `sparq_updates_total` | counter | successfully applied SPARQL updates |
+| `sparq_slow_queries_total` | counter | queries and updates over `--slow-query-ms`, retained or not (only while that is set) |
 
 **`POST /admin/compact` — WAL compaction / vacuum (erasure-completeness, `sq-x32t`).** A logical
 `DELETE` / `DROP GRAPH` retracts data from the live view but leaves the superseded bytes in earlier
@@ -993,6 +998,45 @@ curl -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/queries
 # Cancel a query by id:
 curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/queries/0000000000000001
 ```
+
+**`GET /admin/slow-queries` — slow-query log (`explain-json` feature, default-on; OFF until
+`--slow-query-ms N` / `SPARQ_SLOW_QUERY_MS` is set, and a 404 until then).** The slowest
+operations since the log was last cleared, slowest first, each with its plan. Both verbs take the
+WRITE token, like `/admin/compact`. `DELETE` empties the log (`204`).
+
+```sh
+sparq-server --slow-query-ms 500 data.ttl
+curl -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/slow-queries
+# {"thresholdMs":500,"capacity":32,"queries":[{"query":"<redacted len=… fp=…>",
+#   "durationMs":…,"recordedUnixMs":…,"plan":{"operator":"Project","estimated":null,…}}]}
+curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/slow-queries
+```
+
+- **What is recorded:** every `/sparql` query form and method, and every update the writer
+  applies (Graph Store writes and update templates included, as the update the server makes of
+  them). A query stopped by its timeout or a cap counts, but after a long wait for a worker its
+  `durationMs` can be under the threshold and it is then left out. An update the writer has to
+  replay, because another one in its batch failed, is recorded once. Not recorded: `EXPLAIN`
+  requests, queries that do not parse, query templates, Graph Store reads, subscriptions and
+  `/authz/query`.
+- **`durationMs`** is evaluation plus serialisation. It leaves out the wait for a worker thread
+  or for the write queue, and the time a streamed response waits for its client, so it can be
+  much shorter than the request. For an update it also leaves out the commit of its batch: with
+  `--persist`, a slow disk does not show here.
+- **`recordedUnixMs`** is when the entry was made, just after the query ended and was planned.
+- **`plan`** is the planning-only tree of `explain=plan`, made after the query from the snapshot it
+  read. Nothing is run again, so `actual`, `nanos` and `qError` are `null`. It can differ from what
+  ran where a query limit (timeout, row or byte cap) changes the plan.
+- **An entry without a plan** has a single operator in its place that says why: `Update`;
+  `Unplanned (dataset clause)` for a query with `FROM` / `FROM NAMED` or a protocol dataset,
+  which would have to be merged again; `Unplanned (planner busy)` when another plan was being
+  made, as there is at most one at a time; `Unplanned (planner error)`.
+- **Redaction:** by default `query` is the `<redacted len=N fp=…>` placeholder (the `fp` of
+  `/queries` and the audit log) and a plan label is only the operator name. `--log-full-requests`
+  gives the query text and the full labels. The choice is made when the entry is recorded: redacted
+  text is not kept in memory.
+- **Library:** `AppState::with_slow_query_log(threshold, capacity)`.
+- **Bounds:** the ring size, 4 KiB of text, and 128 operators of 256 bytes, at most 48 deep, per plan.
 
 GSP **writes** translate into a server-minted SPARQL Update (`DROP`/`CLEAR` + `INSERT
 DATA`) and submit through the SAME sequenced group-commit writer the
@@ -1607,6 +1651,8 @@ env overrides the default.
 | `--max-subscriptions-per-conn N` | `SPARQ_MAX_SUBSCRIPTIONS_PER_CONN` | `16` | per-socket subs |
 | `--verbose` | — | off | TraceLayer request logging (respects `RUST_LOG`); request URIs **redacted by default** — see "Request-log redaction" |
 | `--log-full-requests` | `SPARQ_LOG_FULL_REQUESTS` | off (redaction ON) | (`sq-toze.34`) OPT OUT of log redaction: with `--verbose`, log the raw request URI (incl. the full `?query=` SPARQL text) verbatim; wherever warnings are logged (`--verbose` or `--audit-log`), log error details in full — see "Request-log redaction" |
+| `--slow-query-ms N` | `SPARQ_SLOW_QUERY_MS` | off (`0`=off) | (feature `explain-json`, default-on) record queries and updates that take at least N ms at the write-gated `GET /admin/slow-queries`; see "Slow-query log" |
+| `--slow-query-ring N` | `SPARQ_SLOW_QUERY_RING` | `32` | how many the slow-query log retains, slowest first (clamped to 1 to 1024) |
 | `--auth-token TOKEN` | `SPARQ_AUTH_TOKEN` | off (no auth) | require `Authorization: Bearer TOKEN` on every WRITE (SPARQL Update + GSP PUT/POST/DELETE) → `401` + `WWW-Authenticate: Bearer` otherwise; constant-time compared (QLever's `-a`) |
 | `--auth-token-read` | `SPARQ_AUTH_TOKEN_READ` | off | ALSO gate reads with the same token (only meaningful with a token set) |
 | `--allow-remote` | `SPARQ_ALLOW_REMOTE` | off | opt in to a non-loopback bind; without it a non-loopback `--addr` is **refused** unless the surface is fully authenticated (`--auth-token` AND `--auth-token-read`), with it it warns and proceeds |

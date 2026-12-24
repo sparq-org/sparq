@@ -38,6 +38,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use sparq_core::Graph;
 use spargebra::{Query, SparqlParser};
@@ -420,7 +421,8 @@ pub struct SlowQuery {
 #[derive(Debug, Clone)]
 pub struct SlowQueryRing {
     capacity: usize,
-    entries: VecDeque<SlowQuery>,
+    /// Each query with the Unix time in milliseconds at which it was pushed.
+    entries: VecDeque<(Arc<SlowQuery>, u64)>,
 }
 
 impl SlowQueryRing {
@@ -460,6 +462,7 @@ impl SlowQueryRing {
     /// this when the timing was measured elsewhere (e.g. the server already timed
     /// the request) rather than re-running via [`record`](Self::record).
     pub fn push(&mut self, q: SlowQuery) {
+        let q = (Arc::new(q), unix_ms());
         if self.entries.len() < self.capacity {
             self.entries.push_back(q);
             return;
@@ -469,18 +472,27 @@ impl SlowQueryRing {
             .entries
             .iter()
             .enumerate()
-            .map(|(i, e)| (i, e.total_nanos))
+            .map(|(i, (e, _))| (i, e.total_nanos))
             .min_by_key(|&(_, n)| n)
             .expect("non-empty when full");
-        if q.total_nanos > min_nanos {
+        if q.0.total_nanos > min_nanos {
             self.entries[min_i] = q;
         }
     }
 
     /// The retained queries, slowest first.
     pub fn slowest(&self) -> Vec<&SlowQuery> {
-        let mut v: Vec<&SlowQuery> = self.entries.iter().collect();
-        v.sort_by_key(|e| std::cmp::Reverse(e.total_nanos));
+        let mut v: Vec<_> = self.entries.iter().map(|(q, _)| &**q).collect();
+        v.sort_by_key(|q| std::cmp::Reverse(q.total_nanos));
+        v
+    }
+
+    /// [`slowest`](Self::slowest), each with the time it was pushed, in milliseconds since the
+    /// Unix epoch (0 on `wasm32`). The entries are shared, not copied, so a ring behind a lock
+    /// can be rendered after the lock is released.
+    pub fn slowest_with_time(&self) -> Vec<(Arc<SlowQuery>, u64)> {
+        let mut v: Vec<_> = self.entries.iter().cloned().collect();
+        v.sort_by_key(|(q, _)| std::cmp::Reverse(q.total_nanos));
         v
     }
 
@@ -495,22 +507,33 @@ impl SlowQueryRing {
     }
 
     /// A hand-written JSON array of the retained queries, slowest first, each as
-    /// `{"sparql":…,"totalNanos":…,"totalRows":…,"plan":{…}}` (NO serde dependency).
+    /// `{"sparql":…,"totalNanos":…,"totalRows":…,"recordedUnixMs":…,"plan":{…}}`
+    /// (NO serde dependency).
     pub fn to_json(&self) -> String {
         let mut s = String::from("[");
-        for (i, q) in self.slowest().into_iter().enumerate() {
+        for (i, (q, at)) in self.slowest_with_time().into_iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
             s.push_str("{\"sparql\":");
             write_json_string(&mut s, &q.sparql);
-            let _ = write!(s, ",\"totalNanos\":{},\"totalRows\":{},\"plan\":", q.total_nanos, q.total_rows);
+            let _ = write!(s, ",\"totalNanos\":{},\"totalRows\":{},\"recordedUnixMs\":{at},\"plan\":", q.total_nanos, q.total_rows);
             q.plan.write_json(&mut s);
             s.push('}');
         }
         s.push(']');
         s
     }
+}
+
+/// Now, in milliseconds since the Unix epoch.
+fn unix_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    return 0;
+    #[cfg(not(target_arch = "wasm32"))]
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as u64)
 }
 
 #[cfg(test)]
@@ -916,6 +939,8 @@ mod tests {
         // The ring's JSON is valid JSON.
         let v: serde_json::Value = serde_json::from_str(&ring.to_json()).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["recordedUnixMs"], ring.slowest_with_time()[0].1);
+        assert!(ring.slowest_with_time()[0].1 > 1_700_000_000_000);
         // CONSTRUCT is not analyzable → an honest Err, ring unchanged.
         assert!(ring.record(&g(), "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }").is_err());
         assert_eq!(ring.len(), 1);

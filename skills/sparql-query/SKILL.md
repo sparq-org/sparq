@@ -352,7 +352,7 @@ and the per-operator **q-error** = `max(est/actual, actual/est)`; 1.0 is a perfe
 worse in either direction). `PlanNode::to_json()` emits a hand-written JSON projection (no serde dep);
 `PlanNode::max_q_error()` is the whole-plan worst. `SlowQueryRing::new(n)` is a bounded ring keeping the
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
-view. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
+view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
 q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
