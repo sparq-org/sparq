@@ -113,6 +113,12 @@ pub enum SeamError {
         /// A short human-readable explanation of the inconsistency.
         detail: &'static str,
     },
+    /// More source-combinations are live than the caller allows, or finding them takes too many
+    /// steps. Returned by [`route_live_combinations`](crate::route_live_combinations).
+    TooManyCombinations {
+        /// The caller's limit.
+        limit: usize,
+    },
 }
 
 impl std::fmt::Display for SeamError {
@@ -134,6 +140,11 @@ impl std::fmt::Display for SeamError {
                 phase.label(),
                 source_id,
                 detail
+            ),
+            SeamError::TooManyCombinations { limit } => write!(
+                f,
+                "sparq-fedplan-mpc: more than {limit} live source-combinations, or too long a \
+                 search for them"
             ),
         }
     }

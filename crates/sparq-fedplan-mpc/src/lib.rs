@@ -79,6 +79,10 @@ constraint C-A — and the authenticated-input attestation stay deferred and aud
   **declined** as not recall-safely expressible from the public summary (documented in
   [`combination`]). It is selection plumbing — **not** a cryptographic guarantee; runs NO MPC,
   makes NO privacy/soundness claim. See [`combination`].
+* [`route_live_combinations`] (**Phase 6 into Phase 3**) — enumerates the combinations that the
+  prune does not prove dead, up to a limit, and routes the operators for those. Its
+  [`LiveRouting::live`] list is what an executor has to evaluate; `sparq-mpc`'s pipeline does not
+  take such a list yet. See [`live`].
 * [`commit_plan`] + [`revalidate_plan`] (**Phase 5, CANONICALISATION HALF ONLY**, sq-1fo4) — the
   untrusted-plan binding seam. `commit_plan` reduces the produced plan — the Phase-2 per-pattern
   source assignment, the Phase-3 disclosed/hidden route, and the Phase-4 declared participation set
@@ -174,6 +178,8 @@ pub mod binding;
 #[cfg(feature = "fedplan-mpc")]
 pub mod envelope;
 #[cfg(feature = "fedplan-mpc")]
+pub mod live;
+#[cfg(feature = "fedplan-mpc")]
 mod privacy;
 // sq-i1wh2: Phase 3 disclosed/hidden routing pass lives in its own module (mirroring
 // the Phase-2 `selection` split).
@@ -195,6 +201,8 @@ pub use combination::{
     prune_source_combinations, BgpComponent, CombinationPruneReason, DeadPairing,
     PrunedCombination, PrunedCombinations,
 };
+#[cfg(feature = "fedplan-mpc")]
+pub use live::{route_live_combinations, LiveRouting};
 // sq-1fo4: Phase 5 — the plan commitment + fail-closed re-validation, and the DEFERRED
 // plan→proof binding.
 #[cfg(feature = "fedplan-mpc")]
