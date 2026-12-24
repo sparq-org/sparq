@@ -103,7 +103,7 @@ sparq-engine = { path = "../sparq-engine", version = "0.1.9", optional = true }
 spargebra = { workspace = true, optional = true }
 oxrdf.workspace = true
 # WKT lexical forms <-> geo-types geometries.
-wkt = "0.14"
+wkt = "0.15"
 # Geometry algorithms: DE-9IM relate, convex hull, bounding rect, distances.
 geo = "0.33"
 geo-types = "0.7"
