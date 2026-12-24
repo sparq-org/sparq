@@ -264,7 +264,7 @@ impl Answer {
                     Some(Term::Literal(l)) => l.value(),
                     _ => "",
                 };
-                let term = ReleasedKey::new(cell, lexical, false);
+                let term = ReleasedKey::new(cell, lexical, false)?;
                 column.push(term);
             }
             order.sort_by(|&a, &b| {
@@ -292,13 +292,18 @@ struct ReleasedKey<'a> {
 }
 
 impl<'a> ReleasedKey<'a> {
-    fn new(cell: &'a Cell, lexical: &'a str, absolute: bool) -> Self {
+    fn new(cell: &'a Cell, lexical: &'a str, absolute: bool) -> Result<Self, Error> {
         use key_class::*;
         let dt = cell.opening.parts()[1];
         let number = Num::of_parts(lexical, dt).map(|n| if absolute { n.abs() } else { n });
         // The suite comparison payload can omit valid instants, including
         // timezone-bearing dates and the end-of-day spelling of midnight.
-        let temporal = ExactTemporal::of_lit(lexical, dt);
+        // A value without an instant has no position at all.
+        let temporal = if absolute {
+            None
+        } else {
+            crate::temporal::place(lexical, dt)?
+        };
         let kind = match cell.key_class {
             _ if number.is_some() => LiteralKind::Numeric,
             // A valid exact lexical may exceed the arithmetic tower or the
@@ -323,14 +328,14 @@ impl<'a> ReleasedKey<'a> {
                 _ => LiteralKind::Other,
             },
         };
-        Self {
+        Ok(Self {
             cell,
             kind,
             lexical,
             absolute,
             number,
             temporal,
-        }
+        })
     }
 
     fn exact_lexical(&self) -> Option<String> {
@@ -350,7 +355,7 @@ pub(crate) fn permutation(
     projection: &[Var],
     keys: &[crate::plan::SortKey],
     derived: &crate::lexical::Terms,
-) -> Vec<usize> {
+) -> Result<Vec<usize>, Error> {
     let mut order: Vec<_> = (0..rows.len()).collect();
     order.sort_by_cached_key(|&i| {
         projection
@@ -366,7 +371,7 @@ pub(crate) fn permutation(
                 let cell = &row[column];
                 ReleasedKey::new(cell, cell.lexical(derived), key.absolute)
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         order.sort_by(|&a, &b| {
             let cmp = compare_terms(&values[a], &values[b]).expect("scalar keys");
             if key.descending {
@@ -376,16 +381,24 @@ pub(crate) fn permutation(
             }
         });
     }
-    order
+    Ok(order)
 }
 
-pub(crate) fn aggregate_less(a: Cell, b: Cell, terms: &crate::lexical::Terms) -> bool {
-    compare_terms(
-        &ReleasedKey::new(&a, a.lexical(terms), false),
-        &ReleasedKey::new(&b, b.lexical(terms), false),
-    )
-    .expect("scalar keys")
-    .is_lt()
+/// Refuse a member that has no position in the total order.
+pub(crate) fn check_position(c: Cell, terms: &crate::lexical::Terms) -> Result<(), Error> {
+    ReleasedKey::new(&c, c.lexical(terms), false).map(drop)
+}
+
+pub(crate) fn aggregate_less(
+    a: Cell,
+    b: Cell,
+    terms: &crate::lexical::Terms,
+) -> Result<bool, Error> {
+    let order = compare_terms(
+        &ReleasedKey::new(&a, a.lexical(terms), false)?,
+        &ReleasedKey::new(&b, b.lexical(terms), false)?,
+    );
+    Ok(order.expect("scalar keys").is_lt())
 }
 
 impl CompareTerm for ReleasedKey<'_> {

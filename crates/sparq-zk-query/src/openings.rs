@@ -83,7 +83,7 @@ impl Family {
             .chain([xsd::DOUBLE, xsd::FLOAT, xsd::STRING])
             .any(|known| known == dt)
             || sparq_core::is_integer_datatype(dt.as_str());
-        match sparq_merkle_suite::comparison_key(l)[0] {
+        match crate::temporal::comparison_key(l)[0] {
             0 if !known && dt.as_str().starts_with(XSD) => Self::SCHEMA,
             0x7f if dt == xsd::DATE => Self::WIDE_DATE,
             0x7f if dt == xsd::DATE_TIME => Self::WIDE_DATE_TIME,
@@ -747,7 +747,7 @@ mod tests {
                         continue;
                     }
                     let expr = Expr::Compare(op, term(0), term(1));
-                    let expected = crate::numeric::direct(op, source(a), source(b));
+                    let expected = crate::numeric::direct(op, source(a), source(b)).unwrap();
                     match crate::interp::constant_ebv(&expr, &parameters) {
                         Ok((value, error)) if !needed => {
                             assert_eq!((!error).then_some(value), expected, "{a} {op:?} {b}")

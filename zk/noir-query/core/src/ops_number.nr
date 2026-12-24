@@ -61,6 +61,8 @@ pub(crate) struct Interpreted<let L: u32> {
     pub(crate) digits: crate::term_float::Parts<L>,
     // The spelling is a decimal within the exact tower, with this key.
     pub(crate) decimal: bool,
+    // The spelling is a decimal, but its value is outside that tower.
+    pub(crate) beyond: bool,
     pub(crate) key: Field,
     // The spelling is an IEEE value, including the infinities and NaN.
     pub(crate) real: bool,
@@ -77,11 +79,10 @@ pub(crate) fn interpret<let L: u32, let D: u32, let G: u32>(
     // A credential commits to the key, but its class must also
     // agree with the spelling beyond the arithmetic mantissa.
     let digits = crate::term_float::parts(text);
-    let (number, good, key) = if L <= 72 { fixed::from_parts(digits, form) }
+    let (number, good, key, formed) = if L <= 72 { fixed::from_parts(digits, form) }
         else { fixed::parse_keyed(text, form) };
     assert(!exact | (key == a.cell.key()), "numeric key differs from lexical form");
-    // Reuse this correctly rounded conversion for mixed arithmetic
-    // and for the substrate's promotion after exact overflow.
+    // Reuse this correctly rounded conversion for mixed arithmetic.
     let (mut ieee, valid, position) = parse_float_parts(digits, dt == DT_FLOAT);
     if (dt == DT_FLOAT) | (dt == DT_DOUBLE) {
         let expected = ieee_key(valid, dt == DT_FLOAT, ieee.bits);
@@ -93,7 +94,7 @@ pub(crate) fn interpret<let L: u32, let D: u32, let G: u32>(
         text: a.lexical, number, ieee, exact, position, identity: source.identity_only,
         valid: if exact { good } else { valid & ((dt == DT_FLOAT) | (dt == DT_DOUBLE)) },
     };
-    Interpreted { value, digits, decimal: good, key, real: valid }
+    Interpreted { value, digits, decimal: good, beyond: formed & !good, key, real: valid }
 }
 
 pub(crate) fn ieee_key(valid: bool, single: bool, bits: u64) -> Field {
@@ -147,7 +148,8 @@ fn unary<let L: u32>(input: Parsed<L>, op: u8, scales: Scales) -> TermCell {
     if op == 76 { input.cell }
     else {
         let (value, overflow) = fixed::unary(input.number, op);
-        if input.exact & !overflow { exact_result::<L + 42>(value) }
+        assert(!input.exact | !overflow, "exact number range");
+        if input.exact { exact_result::<L + 42>(value) }
         else {
             let operand = (lane(input.ieee), false);
             let (result, _) = if op == 77 { arithmetic::unary(operand, true) }
@@ -159,11 +161,14 @@ fn unary<let L: u32>(input: Parsed<L>, op: u8, scales: Scales) -> TermCell {
 
 // Intermediate operands in a predicate have no RDF identity. Keep the
 // arithmetic value until the comparison, including the SPARQL error bit.
+// An exact value never becomes a double. beyond marks a number that the
+// exact tower cannot hold: it is not valid, and any use of it is refused.
 pub struct Amount {
     exact: bool,
     number: fixed::Value,
     ieee: Numeric,
     valid: bool,
+    beyond: bool,
     identity: bool,
     intermediate: bool,
     known_single: Option<u64>,
@@ -178,7 +183,7 @@ pub fn known(
     Amount {
         exact: rank < 2,
         number: fixed::Value { integer: rank == 0, negative, magnitude, scale },
-        ieee: value, valid, identity: false, intermediate: false,
+        ieee: value, valid, beyond: false, identity: false, intermediate: false,
         known_single: Option::some(single),
     }
 }
@@ -186,7 +191,8 @@ pub fn known(
 pub fn amount<let L: u32>(input: Parsed<L>) -> Amount {
     Amount {
         exact: input.exact, number: input.number, ieee: input.ieee,
-        valid: input.valid, identity: input.identity, intermediate: false, known_single: Option::none(),
+        valid: input.valid, beyond: plain(input) & !input.valid, identity: input.identity,
+        intermediate: false, known_single: Option::none(),
     }
 }
 
@@ -204,20 +210,18 @@ fn as_float<let L: u32>(a: Amount, single: bool, convert: bool) -> Numeric {
     } else { a.ieee }
 }
 
-// Convert an exact decimal only if the pair can need its IEEE value.
-// Two exact operands promote after an arithmetic overflow, always to
-// double. Otherwise an exact operand promotes against an IEEE one. Test
-// the other operand here, so a public exact literal removes the circuit.
-fn converts(a: Amount, other: Amount, single: bool, overflow: bool) -> bool {
-    a.exact & ((a.intermediate & (overflow | !other.exact)) | (single & !other.exact))
+// Convert an exact decimal only if the pair can need its IEEE value. An
+// exact operand promotes only against an IEEE one. Test the other operand
+// here, so a public exact literal removes the circuit.
+fn converts(a: Amount, other: Amount, single: bool) -> bool {
+    a.exact & !other.exact & (a.intermediate | single)
 }
 
-// overflow states whether the caller can promote two exact operands.
-fn promote_pair<let L: u32>(x: Amount, y: Amount, overflow: bool) -> (Numeric, Numeric) {
+fn promote_pair<let L: u32>(x: Amount, y: Amount) -> (Numeric, Numeric) {
     let single = !(x.exact & y.exact) & (x.exact | (x.ieee.ty == FLOAT))
         & (y.exact | (y.ieee.ty == FLOAT));
-    (as_float::<L>(x, single, converts(x, y, single, overflow)),
-        as_float::<L>(y, single, converts(y, x, single, overflow)))
+    (as_float::<L>(x, single, converts(x, y, single)),
+        as_float::<L>(y, single, converts(y, x, single)))
 }
 
 pub fn calculate(x: Amount, y: Amount, operation: u8) -> Amount {
@@ -227,17 +231,22 @@ pub fn calculate(x: Amount, y: Amount, operation: u8) -> Amount {
 fn calculate_bounded<let L: u32>(x: Amount, y: Amount, operation: u8) -> Amount {
     assert(operation <= arithmetic::DIV);
     let exact = x.exact & y.exact;
-    let zero = exact & (operation == arithmetic::DIV) & (y.number.magnitude == 0);
-    let valid = x.valid & y.valid & !zero;
+    let zero = exact & (operation == arithmetic::DIV) & y.valid & (y.number.magnitude == 0);
     let (number, overflow) = fixed::binary(x.number, y.number, operation);
-    let keep = exact & !overflow;
-    let ieee = if valid & !keep {
-        let (a, b) = promote_pair::<L>(x, y, true);
+    let valid = x.valid & y.valid & !zero & !(exact & overflow);
+    // A type error takes precedence over a number outside the tower.
+    let beyond = numeric(x) & numeric(y) & !zero & !valid;
+    let ieee = if valid & !exact {
+        let (a, b) = promote_pair::<L>(x, y);
         assert((a.ty == b.ty) & ((a.ty == FLOAT) | (a.ty == DOUBLE)), "promoted pair");
         arithmetic::ieee_binary(a.bits, b.bits, a.ty == FLOAT, operation)
     } else { floating(DOUBLE, 0) };
-    Amount { exact: keep, number, ieee, valid, intermediate: true, known_single: Option::none(), identity: false }
+    Amount {
+        exact, number, ieee, valid, beyond, intermediate: true, known_single: Option::none(), identity: false,
+    }
 }
+
+fn numeric(x: Amount) -> bool { x.valid | x.beyond }
 
 pub fn compare(x: Amount, y: Amount, op: u8) -> (crate::expr_core::Lane<bool>, bool) {
     compare_bounded::<0>(x, y, op)
@@ -247,12 +256,21 @@ pub(crate) fn compare_bounded<let L: u32>(
     x: Amount, y: Amount, op: u8,
 ) -> (crate::expr_core::Lane<bool>, bool) {
     let (result, _) = fixed::compare(x.number, y.number, op);
-    if (op == crate::expr_compare::EQ) & ((x.identity & y.valid) | (x.valid & y.identity)) {
+    if (op == crate::expr_compare::EQ) & ((x.identity & numeric(y)) | (numeric(x) & y.identity)) {
         crate::expr_core::truth(false, false)
-    } else if !x.valid | !y.valid { crate::expr_core::truth(false, true) }
-    else if x.exact & y.exact { crate::expr_core::truth(result, false) }
+    } else if !numeric(x) | !numeric(y) { crate::expr_core::truth(false, true) }
     else {
-        let (a, b) = promote_pair::<L>(x, y, false);
+        assert(x.valid & y.valid, "exact number range");
+        compare_valid::<L>(x, y, op, result)
+    }
+}
+
+fn compare_valid<let L: u32>(
+    x: Amount, y: Amount, op: u8, result: bool,
+) -> (crate::expr_core::Lane<bool>, bool) {
+    if x.exact & y.exact { crate::expr_core::truth(result, false) }
+    else {
+        let (a, b) = promote_pair::<L>(x, y);
         // The SPARQL operators return false for every unordered
         // comparison. A NaN operand is distinct from an expression error.
         crate::expr_compare::ieee_compare(a, b, op)
@@ -285,7 +303,7 @@ pub fn folded(
 }
 
 pub fn operand<let L: u32>(input: Parsed<L>) -> Operand<L> {
-    let valid = input.exact & (input.cell.key_class != crate::suite_constants::CLASS_NONE);
+    let valid = plain(input);
     let (decimal, available) = fixed::normalized(input.text, valid);
     Operand {
         short_scale: L <= 72,
@@ -319,6 +337,9 @@ fn promoted<let L: u32, let M: u32>(
         crate::expr_core::truth(fixed::lexical_amount(x.text, y.value.number, false, op), false)
     } else if y.beyond & x.value.valid & x.value.exact {
         crate::expr_core::truth(fixed::lexical_amount(y.text, x.value.number, true, op), false)
+    } else if (x.beyond | y.beyond) & (x.value.valid | y.value.valid) {
+        // Such a literal is not comparable with a float or a double.
+        crate::expr_core::truth(false, true)
     } else if x.short_scale & y.short_scale {
         compare_bounded::<72>(x.value, y.value, op)
     } else { compare(x.value, y.value, op) }
@@ -357,6 +378,7 @@ fn binary_one<let L: u32, let M: u32>(
     let y = if reverse { a } else { b };
     let v = if (L <= 72) & (M <= 72) { calculate_bounded::<72>(x, y, operation) }
         else { calculate(x, y, operation) };
+    assert(!v.beyond, "exact number range");
     if !v.valid { unbound() }
     else if v.exact { exact_result::<L + M + 42>(v.number) }
     else { ieee_result(v.ieee, scales) }
@@ -405,7 +427,10 @@ pub fn project<let R: u32, let L: u32>(
     let mut result = [unbound(); R];
     for i in 0..R {
         if (op == 76) & plain(input[i]) { result[i] = input[i].cell; }
-        else if input[i].valid { result[i] = unary(input[i], op, scales); }
+        else {
+            assert(input[i].valid | !plain(input[i]), "exact number range");
+            if input[i].valid { result[i] = unary(input[i], op, scales); }
+        }
     }
     result
 }
@@ -442,7 +467,7 @@ fn private_numeric_predicate_promotion_and_error() {
     let integer = |m: u128| Amount {
         exact: true,
         number: fixed::Value { integer: true, negative: false, magnitude: m, scale: 0 },
-        ieee: floating(DOUBLE, 0), valid: true, intermediate: true, known_single: Option::none(), identity: false,
+        ieee: floating(DOUBLE, 0), valid: true, beyond: false, intermediate: true, known_single: Option::none(), identity: false,
     };
     let one = integer(1);
     let five = integer(5);
@@ -466,7 +491,23 @@ fn private_numeric_predicate_promotion_and_error() {
     assert(!unordered.value & !error);
     let max = integer(9223372036854775807);
     let large = calculate(max, one, arithmetic::ADD);
-    assert(!large.exact & (large.ieee.bits == 0x43e0000000000000));
+    assert(large.exact & large.valid & large.number.integer & (large.number.magnitude == 9223372036854775808));
+    let last = integer(0x7fffffffffffffffffffffffffffffff);
+    let lost = calculate(last, one, arithmetic::ADD);
+    assert(lost.beyond & !lost.valid);
+    // An error in either operand, or a later zero divisor, remains one.
+    let mut absent = one;
+    absent.valid = false;
+    for v in [calculate(lost, absent, arithmetic::MUL), calculate(lost, integer(0), arithmetic::DIV)] {
+        assert(!v.beyond & !v.valid);
+    }
+    assert(calculate(lost, real, arithmetic::ADD).beyond);
+    // The quotient fits, but its first scaled numerator does not.
+    assert(calculate(last, one, arithmetic::DIV).beyond);
+    let mut resource = absent;
+    resource.identity = true;
+    let (same, error) = compare(resource, lost, crate::expr_compare::EQ);
+    assert(!same.value & !error & compare(absent, lost, crate::expr_compare::EQ).1);
 }
 
 #[test]
@@ -476,13 +517,12 @@ fn promotion_converts_only_a_decimal_without_an_image() {
     let single = known(true, 2, false, 0, 0, 0x3f800000, 0x3ff0000000000000);
     let sum = calculate(one, one, arithmetic::ADD);
     // A computed decimal has no image. A literal and an input have one.
-    assert(converts(sum, single, true, false) & converts(sum, single, false, false));
-    assert(!converts(sum, one, false, false) & converts(sum, one, false, true));
-    assert(!converts(one, sum, false, true) & !converts(single, sum, true, true));
-    // Two exact operands can still overflow, which promotes both to double.
+    assert(converts(sum, single, true) & converts(sum, single, false));
+    assert(!converts(sum, one, false) & converts(one, single, true) & !converts(one, single, false));
+    assert(!converts(one, sum, false) & !converts(single, sum, true));
+    // Two exact operands stay exact beyond 64 bits.
     let big = calculate(calculate(max, one, arithmetic::SUB), max, arithmetic::ADD);
-    assert(!big.exact & (big.ieee.bits == 0x43f0000000000000));
-    // The overflowed double then meets an exact literal on either side.
+    assert(big.exact & big.number.integer & (big.number.magnitude == 18446744073709551613));
     for literal in [one, max] {
         assert(crate::expr_core::filter_accept(compare(big, literal, crate::expr_compare::GT)));
         assert(crate::expr_core::filter_accept(compare(literal, big, crate::expr_compare::LT)));
@@ -501,7 +541,7 @@ fn arithmetic_relation_precedes_integer_promotion() {
         let mut promoted = decimal;
         promoted.integer = true;
         let value = Amount {
-            exact: true, number: promoted, ieee: floating(DOUBLE, 0), valid: true,
+            exact: true, number: promoted, ieee: floating(DOUBLE, 0), valid: true, beyond: false,
             intermediate: true, known_single: Option::none(), identity: false,
         };
         Operand {
@@ -514,9 +554,14 @@ fn arithmetic_relation_precedes_integer_promotion() {
     let b = combine(x, integer(2), arithmetic::ADD);
     let same = relation(a, b, crate::expr_compare::EQ);
     assert(!same.0.value & !same.1);
-    assert(crate::expr_core::filter_accept(member(a, b)));
+    assert(!crate::expr_core::filter_accept(member(a, b)) & crate::expr_core::filter_accept(member(a, a)));
     let divided = combine(a, one, arithmetic::DIV);
-    assert(crate::expr_core::filter_accept(relation(divided, b, crate::expr_compare::EQ)));
+    assert(crate::expr_core::filter_accept(relation(divided, b, crate::expr_compare::LT)));
+    // The complete exact relation needs no promoted value.
+    let mut lost = a;
+    lost.value.valid = false;
+    lost.value.beyond = true;
+    assert(crate::expr_core::filter_accept(relation(lost, b, crate::expr_compare::LT)));
     let text = BoundedVec::<u8, 64>::from_array("10.12000000000000000000000000000000000000000000".as_bytes());
     let (trimmed, ok) = fixed::normalized(text, true);
     assert(ok & (trimmed.scale == 2) & (trimmed.magnitude == 1012));
@@ -524,6 +569,7 @@ fn arithmetic_relation_precedes_integer_promotion() {
 
 // SUM and AVG share their promoted total. An absent variable is
 // skipped. A failed operand expression invalidates the entire aggregate.
+// Without one, a partial sum outside the exact tower is refused.
 pub struct Total {
     value: Amount,
     count: u32,
@@ -531,7 +577,7 @@ pub struct Total {
 
 fn counter(n: u32) -> Amount {
     Amount {
-        exact: true, valid: true, identity: false, intermediate: true, known_single: Option::none(),
+        exact: true, valid: true, beyond: false, identity: false, intermediate: true, known_single: Option::none(),
         number: fixed::Value { integer: true, negative: false, magnitude: n as u128, scale: 0 },
         ieee: floating(DOUBLE, 0),
     }
@@ -554,6 +600,7 @@ pub fn accumulate<let A: u32, let L: u32, let R: u32>(
             total.count = total.count + 1;
         } else if members.selected[i] & members.errors[i] {
             total.value.valid = false;
+            total.value.beyond = false;
         }
         totals[slot] = total;
     }
@@ -564,6 +611,7 @@ pub fn aggregate<let L: u32>(total: Total, average: bool, scales: Scales) -> Ter
     let v = if average & (total.count > 0) {
         calculate_bounded::<L>(total.value, counter(total.count), arithmetic::DIV)
     } else { total.value };
+    assert(!v.beyond, "exact number range");
     if !v.valid { unbound() }
     else if v.exact { exact_result::<L + 42>(v.number) }
     else if average { ieee_result(v.ieee, scales) }
@@ -640,4 +688,54 @@ fn repeated_numeric_read_rejects_an_unrelated_cell() {
     let table = crate::table::Table { rows: [[cell], [different]], len: 2 };
     let opened = crate::ops_lexical::open(table, 0, [raw, other]);
     let _values = joined([opened[0]], table, 0, [[0, 0]; 2], 0);
+}
+
+fn long_integer<let N: u32>(text: [u8; N]) -> [Parsed<65>; 1] {
+    let mut raw = crate::ops_core_reads::integer(1);
+    for i in 0..N { raw.lexical[i] = text[i]; }
+    raw.lexical_len = N;
+    raw.key = decimal(BoundedVec::<u8, N>::from_array(text), DT_INTEGER, true).1.to_be_bytes::<31>();
+    let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
+    read([crate::ops_lexical::constant(cell, raw)])
+}
+
+fn no_scales() -> Scales { [[762939453125, 137438953472, 617]; 2046] }
+
+#[test]
+fn integer_results_keep_their_type_beyond_64_bits() {
+    let one = long_integer("1".as_bytes());
+    let sum = binary(long_integer("9223372036854775807".as_bytes()), one, 70, no_scales())[0];
+    assert(crate::table::equal_cell(sum, crate::ops_lexical::integer(false, 9223372036854775808)));
+    let least = long_integer("-170141183460469231731687303715884105728".as_bytes());
+    let up = binary(least, one, 70, no_scales())[0];
+    assert(crate::table::equal_cell(up, crate::ops_lexical::integer(true, 0x7fffffffffffffffffffffffffffffff)));
+    assert(crate::table::equal_cell(project(least, 81, no_scales())[0], least[0].cell));
+    // Unary plus returns the term itself, whatever its size.
+    let large = long_integer("170141183460469231731687303715884105728".as_bytes());
+    assert(!large[0].valid & crate::table::equal_cell(project(large, 76, no_scales())[0], large[0].cell));
+}
+
+#[test(should_fail_with="exact number range")]
+fn sum_beyond_the_exact_range_is_refused() {
+    let last = long_integer("170141183460469231731687303715884105727".as_bytes());
+    let _sum = binary(last, long_integer("1".as_bytes()), 70, no_scales());
+}
+
+#[test(should_fail_with="exact number range")]
+fn arithmetic_on_a_longer_integer_is_refused() {
+    let large = long_integer("170141183460469231731687303715884105728".as_bytes());
+    let _sum = binary(large, long_integer("1".as_bytes()), 71, no_scales());
+}
+
+#[test(should_fail_with="exact number range")]
+fn absolute_value_of_the_least_integer_is_refused() {
+    let _abs = project(long_integer("-170141183460469231731687303715884105728".as_bytes()), 78, no_scales());
+}
+
+#[test(should_fail_with="exact number range")]
+fn total_beyond_the_exact_range_is_refused() {
+    let last = long_integer("170141183460469231731687303715884105727".as_bytes())[0];
+    let members = crate::ops_closed_group_plan::Members { selected: [true; 2], errors: [false; 2] };
+    let total = accumulate([last, last], members, [[true, true]])[0];
+    let _sum = aggregate::<65>(total, false, no_scales());
 }

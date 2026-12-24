@@ -207,12 +207,8 @@ pub(super) fn signed_constant(e: &Expression) -> Option<SignedConstant> {
     if !negative {
         return Some(SignedConstant::Value(literal));
     }
-    // Use the engine's numeric tower. Refuse a lossy overflow promotion.
-    let number = sparq_substrate::numeric::Num::of_literal(&literal)?.neg();
-    if number.datatype() != literal.datatype() {
-        return None;
-    }
-    let mut lexical = number.lexical();
+    let number = crate::numeric::Number::of(&literal)?.negated().ok()?;
+    let mut lexical = number.num().lexical();
     // Computed decimals retain at least their first fractional digit.
     if local == "decimal" {
         if let Some(point) = lexical.find('.') {

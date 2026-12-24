@@ -116,14 +116,22 @@ fn exponential(n: Shortest) -> BoundedVec<u8, 32> {
     else { render(n.negative, n.mantissa, n.exponent, false, true) }
 }
 
-// The whole part of a finite double below 2^64, and whether it has one.
-fn whole_part(bits: u64) -> (u64, bool) {
+// The whole part of a double below 2^128, and whether it has one.
+fn whole_part(bits: u64) -> (u128, bool) {
     let exp = (bits >> 52) & 2047;
     let mantissa = (bits & 0xfffffffffffff) + 0x10000000000000;
-    let whole = if exp < 1023 { 0 }
-        else if exp < 1075 { mantissa >> (1075 - exp) }
-        else if exp <= 1086 { mantissa << (exp - 1075) } else { 0 };
-    (whole, exp <= 1086)
+    let bounded = exp <= 1150;
+    let small = if exp < 1023 { 0 }
+        else if exp < 1075 { mantissa >> (1075 - exp) } else { mantissa };
+    // The mantissa has 53 bits, so the shifted value has at most 128.
+    let left = if bounded & (exp >= 1075) { exp - 1075 } else { 0 };
+    let mut whole = small as Field;
+    let mut factor = 2;
+    for i in 0..7 {
+        if (left >> i) & 1 == 1 { whole = whole * factor; }
+        factor = factor * factor;
+    }
+    (if bounded { whole as u128 } else { 0 }, bounded)
 }
 
 // W bounds the longest plain spelling and M the digits of either numeric
@@ -136,6 +144,7 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
     let form = input.form;
     let value = form.value;
     let number = value.number;
+    let numeric = wants(ops, DECIMAL) | wants(ops, SINGLE) | wants(ops, DOUBLE);
     let dt = value.cell.dt;
     let string = dt == DT_STRING;
     let (yes, known) = truth_value(input.text);
@@ -143,13 +152,16 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
     let exact = value.valid & value.exact;
     let real = value.valid & !value.exact;
     let float = dt == DT_FLOAT;
-    // Integer syntax within the signed 64-bit range.
-    let whole = string & form.decimal & !form.digits.point & fixed::fits_integer(number);
+    // The engine keeps the spelling of a string within its 64-bit range.
+    let whole = string & form.decimal & !form.digits.point & fixed::short_integer(number);
+    // A valid integer or decimal which the exact tower cannot hold. It is
+    // never zero, and only its Boolean and string casts have a result.
+    let beyond = form.beyond & value.exact;
+    if numeric | wants(ops, INTEGER) { assert(!beyond, "exact number range"); }
     let bits = value.ieee.bits;
     let wide = if value.ieee.ty == FLOAT { widen_float(bits) } else { bits };
 
     let mut out = [unbound(); N];
-    let numeric = wants(ops, DECIMAL) | wants(ops, SINGLE) | wants(ops, DOUBLE);
     // Without a numeric target, the plain spelling is already the string.
     let direct = wants(ops, STRING) & !numeric;
     let plain = numeric | direct;
@@ -179,7 +191,7 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
         let n = if string | direct { least } else { number };
         let (negative, mantissa, exponent, fraction) = if boolean { (false, yes as u128, 0, true) }
             else if real { (long.negative, long.mantissa, long.exponent, long.integral) }
-            else { (n.negative, n.magnitude, -(n.scale as i32), string | (n.integer & (n.magnitude != 0))) };
+            else { (n.negative, n.magnitude, -(n.scale as i32), string | (n.integer & (n.magnitude != 0) & fixed::short_integer(n))) };
         text = render(negative, mantissa, exponent, fraction & !direct, false);
     }
     // The spelling shared by the two IEEE targets, except for a string
@@ -200,12 +212,14 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
         if op == INTEGER {
             let (truncated, bounded) = whole_part(wide);
             let n = if real {
-                fixed::Value { integer: true, negative: wide >> 63 == 1, magnitude: truncated as u128, scale: 0 }
+                fixed::Value { integer: true, negative: wide >> 63 == 1, magnitude: truncated, scale: 0 }
             } else if boolean {
                 fixed::Value { integer: true, negative: false, magnitude: yes as u128, scale: 0 }
             } else { fixed::truncate(number) };
-            let ok = boolean | exact | (real & bounded) | whole;
-            if ok & fixed::fits_integer(n) {
+            let finite = real & ((wide >> 52) & 2047 != 2047);
+            let integral = string & !form.digits.point;
+            assert(!(finite & (!bounded | !fixed::fits(n))) & !(integral & form.beyond), "exact number range");
+            if boolean | exact | finite | (integral & form.decimal) {
                 out[i] = crate::ops_lexical::integer(n.negative, n.magnitude as Field);
             }
         } else if op == DECIMAL {
@@ -213,6 +227,7 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
             let key = if boolean { one }
                 else if real { crate::term_key::shortest_key(long.negative, long.mantissa, long.exponent) }
                 else { form.key };
+            assert(!(string & form.beyond), "exact number range");
             if boolean | exact | (real & !long.special) | (string & form.decimal) {
                 out[i] = literal(text, "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(), key);
             }
@@ -228,8 +243,8 @@ fn row<let L: u32, let N: u32, let W: u32, let M: u32>(
         } else if op == BOOLEAN {
             let nonzero = if value.exact { number.magnitude != 0 }
                 else { ((wide & 0x7fffffffffffffff) != 0) & !long_nan(wide) };
-            if value.valid | ((boolean | string) & known) {
-                out[i] = crate::ops_text::boolean(if value.valid { nonzero } else { yes });
+            if value.valid | beyond | ((boolean | string) & known) {
+                out[i] = crate::ops_text::boolean(if value.valid { nonzero } else { yes | beyond });
             }
         } else {
             assert(op == STRING, "cast operation");
@@ -430,4 +445,58 @@ fn printed_digits_round_like_their_spelling() {
 fn printed_digits_reject_another_image() {
     let long = digits(0x3ff0000010000000, false, one_binade());
     let _position = crate::ops_sequence_numeric::checked_image(printed_parts::<20>(long), 0x3f800000, true);
+}
+
+#[test]
+fn integer_casts_use_the_whole_exact_range() {
+    let ops = [82];
+    let integer = |row| project::<1, 65, 1, 328, 65>(row, ops, one_binade())[0][0];
+    same(integer(checked("9223372036854775809".as_bytes(), XSD_INTEGER)), typed("9223372036854775809".as_bytes(), XSD_INTEGER));
+    same(integer(checked(" -00009223372036854775809".as_bytes(), XSD_STRING)), typed("-9223372036854775809".as_bytes(), XSD_INTEGER));
+    same(integer(checked("1E19".as_bytes(), XSD_DOUBLE)), typed("10000000000000000000".as_bytes(), XSD_INTEGER));
+    same(integer(checked("-170141183460469231731687303715884105728".as_bytes(), XSD_DOUBLE)),
+        typed("-170141183460469231731687303715884105728".as_bytes(), XSD_INTEGER));
+    same(integer(checked("-1.9".as_bytes(), XSD_DOUBLE)), typed("-1".as_bytes(), XSD_INTEGER));
+    same(integer(checked("INF".as_bytes(), XSD_DOUBLE)), unbound());
+    // The engine writes a decimal point only for a 64-bit integer.
+    let decimal = |row| project::<1, 65, 1, 328, 65>(row, [83], one_binade())[0][0];
+    same(decimal(checked("9223372036854775807".as_bytes(), XSD_INTEGER)), typed("9223372036854775807.0".as_bytes(), XSD_DECIMAL));
+    same(decimal(checked("9223372036854775808".as_bytes(), XSD_INTEGER)), typed("9223372036854775808".as_bytes(), XSD_DECIMAL));
+}
+
+#[test]
+fn a_longer_integer_still_has_a_boolean_and_a_string() {
+    let text = "170141183460469231731687303715884105728".as_bytes();
+    let cells = project::<1, 65, 2, 328, 65>(checked(text, XSD_INTEGER), [86, 87], one_binade());
+    same(cells[0][0], crate::ops_text::boolean(true));
+    same(cells[1][0], typed(text, XSD_STRING));
+}
+
+fn refused_cast<let L: u32, let D: u32>(text: [u8; L], datatype: [u8; D], op: u8) {
+    let _cells = project::<1, 65, 1, 328, 65>(checked(text, datatype), [op], one_binade());
+}
+
+#[test(should_fail_with = "exact number range")]
+fn integer_cast_refuses_a_longer_integer() {
+    refused_cast("170141183460469231731687303715884105728".as_bytes(), XSD_INTEGER, 82);
+}
+
+#[test(should_fail_with = "exact number range")]
+fn integer_cast_refuses_a_longer_string() {
+    refused_cast("170141183460469231731687303715884105728".as_bytes(), XSD_STRING, 82);
+}
+
+#[test(should_fail_with = "exact number range")]
+fn integer_cast_refuses_a_large_double() {
+    refused_cast("170141183460469231731687303715884105728".as_bytes(), XSD_DOUBLE, 82);
+}
+
+#[test(should_fail_with = "exact number range")]
+fn decimal_cast_refuses_a_longer_string() {
+    refused_cast("0.1701411834604692317316873037158841057281".as_bytes(), XSD_STRING, 83);
+}
+
+#[test(should_fail_with = "exact number range")]
+fn double_cast_refuses_a_longer_integer() {
+    refused_cast("170141183460469231731687303715884105728".as_bytes(), XSD_INTEGER, 85);
 }

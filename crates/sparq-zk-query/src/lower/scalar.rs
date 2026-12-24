@@ -86,7 +86,7 @@ fn unkeyed_literal(e: &E) -> bool {
             None => return false,
         },
     };
-    let class = sparq_merkle_suite::comparison_key(literal)[0];
+    let class = crate::temporal::comparison_key(literal)[0];
     (temporal(e) && !matches!(class, 3 | 4 | 8))
         || (class == 0x7f && crate::numeric::plain(literal))
 }
@@ -358,7 +358,21 @@ impl Builder {
     pub(super) fn computed_value(&mut self, input: &mut NodeId, e: &E) -> Result<Expr, Error> {
         match self.private_column(e, *input)? {
             Some(expr) => Ok(expr),
-            None => self.scalar(e, input, Consumer::Term),
+            None => match self.scalar(e, input, Consumer::Term) {
+                // A public conditional can leave this operand unused.
+                Err(error) if crate::numeric::is_beyond(&error) && pure(e) => {
+                    let mut reads = vec![];
+                    closed::expression_variables(e, &mut reads);
+                    reads.sort();
+                    reads.dedup();
+                    let vars: Vec<_> = reads.iter().map(|v| self.variable(v)).collect();
+                    match self.domain(*input, &vars) {
+                        Some(cases) => self.specialize(e.clone(), reads, &vars, cases),
+                        None => Err(error),
+                    }
+                }
+                value => value,
+            },
         }
     }
 
@@ -645,7 +659,7 @@ impl Builder {
                     {
                         resource = false;
                         compact &= l.datatype() != oxrdf::vocab::xsd::DATE_TIME_STAMP
-                            && sparq_merkle_suite::comparison_key(l)[0] != 0x7f;
+                            && crate::temporal::comparison_key(l)[0] != 0x7f;
                     }
                 }
             }
@@ -1386,6 +1400,8 @@ impl Builder {
                 return direct
             }
             Ok(_) | Err(Error::Unsupported(_)) => (),
+            // The condition may never select this constant operand.
+            Err(e) if crate::numeric::is_beyond(e) => (),
             Err(_) => return direct,
         }
         self.plan.parameters.truncate(start);
@@ -1597,7 +1613,7 @@ impl Builder {
         let empty = public_graph()?;
         let mut names = variables.clone();
         names.extend(aggregates.iter().map(|(v, _)| v.clone()));
-        let rows = self.public_rows(&empty, names.clone(), group.clone())?;
+        let rows = self.exact_group(&empty, names.clone(), group)?;
         self.plan.scalar_program = true;
         let columns = names.iter().map(|v| self.variable(v.as_str())).collect();
         let values = rows
@@ -1613,7 +1629,7 @@ impl Builder {
         id
     }
 
-    fn public_rows(
+    pub(super) fn public_rows(
         &self,
         empty: &sparq_core::Graph,
         variables: Vec<Variable>,
@@ -1645,8 +1661,7 @@ impl Builder {
         variables: &[Variable],
         keys: &[Option<ParameterId>],
     ) -> Result<Option<oxrdf::Term>, Error> {
-        let target = Variable::new_unchecked("#scalar-result");
-        let values = keys
+        let values: Vec<_> = keys
             .iter()
             .map(|key| {
                 key.map(|p| {
@@ -1657,22 +1672,14 @@ impl Builder {
                 })
             })
             .collect();
-        let mut rows = self.public_rows(
-            empty,
-            vec![target.clone()],
-            G::Extend {
-                variable: target.clone(),
-                expression: expression.clone(),
-                inner: Box::new(G::Values {
-                    variables: variables.to_vec(),
-                    bindings: vec![values],
-                }),
+        self.exact_value(
+            expression,
+            super::public::Row {
+                graph: empty,
+                variables,
+                values: &values,
             },
-        )?;
-        if rows.len() != 1 {
-            return Err(Error::Invalid("public expression shape".into()));
-        }
-        Ok(rows.remove(0).remove(0))
+        )
     }
 
     fn specialize(

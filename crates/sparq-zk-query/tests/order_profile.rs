@@ -789,7 +789,10 @@ fn grouped_promotion_and_private_windows_match_engine() {
     let mut widths = None;
     for (a, b) in [
         (("2147483647", "int"), ("0.125", "decimal")),
-        (("9223372036854775807", "integer"), ("1", "positiveInteger")),
+        (
+            ("9223372036854775806", "integer"),
+            ("1", "positiveInteger"),
+        ),
         (("-0.25", "decimal"), ("3.125", "float")),
         (("1.5", "float"), ("1.25", "double")),
         (("invalid", "integer"), ("4", "long")),

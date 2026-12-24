@@ -39,7 +39,7 @@ fn terms() -> Vec<String> {
         typed("bad", "dateTime"),
         typed("2024-01-01", "date"),
         typed("123456-01-01", "date"),
-        typed("999999999999-01-01", "date"),
+        typed("292277026595-01-01", "date"),
         typed("bad", "date"),
         typed("1", "integer"),
         typed("1", "int"),

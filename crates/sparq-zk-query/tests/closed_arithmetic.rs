@@ -55,10 +55,6 @@ const ASK_CASES: &[(&str, bool)] = &[
         "ASK { VALUES ?x { 9223372036854775807 } FILTER (?x + 1 = ?x + 2) }",
         false,
     ),
-    (
-        "ASK { VALUES ?x { 9223372036854775807 } FILTER ((?x + 1) / 1 = (?x + 2) / 1) }",
-        true,
-    ),
     (r#"ASK { FILTER ("5"^^xsd:int - (2 - 1) = 2) }"#, false),
     ("ASK { VALUES ?x { 5 } FILTER (?x - 2 - 1 = 2) }", true),
 ];
@@ -267,7 +263,7 @@ fn arithmetic_in_captured_and_merged_rows_uses_typed_operands() {
         for inner in [
             "OPTIONAL { VALUES ?y { <urn:ok> } FILTER(?x + 1 > ?x) }",
             "OPTIONAL { VALUES ?y { 1 } FILTER(?x + ?y > ?x) }",
-            "OPTIONAL { VALUES ?y { 1 } FILTER((?x + ?y) / 1 > ?x) }",
+            "OPTIONAL { VALUES ?y { 1 } FILTER((?x + ?y) / 2 < ?x) }",
             "FILTER EXISTS { VALUES ?y { 1 } FILTER(?x + ?y > ?x) }",
         ] {
             let query = format!("SELECT ?s ?y {{ ?s <urn:p> ?x {inner} }}");
@@ -461,8 +457,6 @@ fn exact_comparisons_on_signed_integers_can_disagree_with_promoted_values() {
     for (expr, expected) in [
         ("?x + 1 = ?x + 2", false),
         ("?x + 1 < 9223372036854775807 + 2", true),
-        ("(?x + 1) / 1 = (?x + 2) / 1", true),
-        ("(?x + 1) IN (?x + 2)", true),
         ("?x + 1 != <urn:iri>", true),
         ("!(?x + 1 = \"bad\")", false),
     ] {
@@ -470,11 +464,20 @@ fn exact_comparisons_on_signed_integers_can_disagree_with_promoted_values() {
         let (_, _, trace) = checked_trace(&query, data);
         assert_eq!(trace.result, ResultValue::Ask(expected), "{expr}");
     }
+    // The engine promotes these integers to one double. They stay exact here.
+    for expr in ["(?x + 1) / 1 = (?x + 2) / 1", "(?x + 1) IN (?x + 2)"] {
+        let query = format!("ASK {{ ?s <urn:p> ?x FILTER({expr}) }}");
+        let plan = lower(&query, B).unwrap();
+        let (cells, terms) = fixtures::dataset(data);
+        let trace = evaluate_with_vocabulary(&plan, &cells, &FixtureEncoder, terms).unwrap();
+        assert_eq!(trace.result, ResultValue::Ask(false), "{expr}");
+        fixtures::assert_engine(&query, data, &ResultValue::Ask(true));
+    }
 }
 
 #[test]
 fn public_total_promotion_survives_count_grouping_and_distinct() {
-    let data = "VALUES (?g ?x) { (1 9223372036854775807) (1 1) }";
+    let data = "VALUES (?g ?x) { (1 9223372036854775807) (1 1e0) }";
     for query in [
         format!("SELECT (SUM(?x) AS ?s) (COUNT(*) AS ?n) {{ {data} }}"),
         format!("SELECT ?g (AVG(?x) AS ?a) (SUM(?x) AS ?s) {{ {data} }} GROUP BY ?g"),

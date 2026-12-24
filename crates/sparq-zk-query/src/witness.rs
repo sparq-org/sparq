@@ -245,7 +245,7 @@ fn prover_toml_with_scan_dataset(
                 &node.output.variables,
                 keys,
                 &trace.lexical,
-            );
+            )?;
             permutation.extend(rows.len()..n);
             writeln!(out, "permutation_{i} = {permutation:?}").unwrap();
             let reads = read_array(permutation.iter().map(|&index| {
@@ -287,7 +287,7 @@ fn prover_toml_with_scan_dataset(
                             descending: false,
                         }],
                         &trace.lexical,
-                    );
+                    )?;
                     order.extend(rows.len()..capacity);
                     writeln!(out, "ranks_{i}_{column} = {order:?}").unwrap();
                 }
@@ -1083,7 +1083,7 @@ pub(crate) fn term_opening_fields(
             l.value(),
             l.datatype().as_str(),
             l.language().unwrap_or(""),
-            sparq_merkle_suite::comparison_key(l),
+            crate::temporal::comparison_key(l),
         ),
         Some(oxrdf::Term::Triple(_)) => return Err(Error::Excluded("triple term".into())),
     };

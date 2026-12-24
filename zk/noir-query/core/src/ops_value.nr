@@ -67,6 +67,7 @@ fn temporal<let L: u32>(x: Value<L>) -> bool {
 fn compare_instants<let L: u32, let M: u32>(
     x: BoundedVec<u8, L>, a: Moment, y: BoundedVec<u8, M>, b: Moment, op: u8,
 ) -> (Lane<bool>, bool) {
+    assert(a.valid & b.valid, "calendar range");
     let (equal, before) = fraction_order(x, a.fraction, a.end, y, b.fraction, b.end);
     crate::expr_compare::time_relation(
         a.second, b.second, equal, before, a.zoned != b.zoned, 50400, op,
@@ -77,11 +78,13 @@ fn compare_time<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (La
     let a = moment(x.number.text, x.cell.dt == DT_DATE, x.stamp);
     let b = moment(y.number.text, y.cell.dt == DT_DATE, y.stamp);
     let tagged = (x.cell.dt == DT_LANGSTRING) | (y.cell.dt == DT_LANGSTRING);
-    if (temporal(x) & !a.valid) | (temporal(y) & !b.valid) { truth(false, true) }
+    if (temporal(x) & !formed(a)) | (temporal(y) & !formed(b)) { truth(false, true) }
     else if !temporal(x) | !temporal(y) { truth(false, !tagged | (op != EQ)) }
     else if (x.cell.dt == DT_DATE) != (y.cell.dt == DT_DATE) { truth(false, op != EQ) }
     else { compare_instants(x.number.text, a, y.number.text, b, op) }
 }
+
+fn formed(a: Moment) -> bool { a.valid | a.beyond }
 
 pub fn compare<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (Lane<bool>, bool) {
     let a = x.cell;
@@ -130,7 +133,9 @@ pub(crate) fn read_time<let L: u32, let D: u32, let G: u32>(
     let date = cell.dt == DT_DATE;
     let stamp = cell.dt == crate::suite_constants::DT_DATETIMESTAMP;
     let mut at = moment(text, date, stamp);
-    at.valid = at.valid & (date | stamp | (cell.dt == DT_DATETIME));
+    let typed = date | stamp | (cell.dt == DT_DATETIME);
+    at.valid = at.valid & typed;
+    at.beyond = at.beyond & typed;
     let mut tail = false;
     for i in 0..L {
         tail = tail | (!date & (i >= at.fraction + 3) & (i < at.end)
@@ -141,7 +146,7 @@ pub(crate) fn read_time<let L: u32, let D: u32, let G: u32>(
 
 pub(crate) fn time_equality<let L: u32>(x: TimeOperand<L>, y: TimeOperand<L>) -> (Lane<bool>, bool) {
     if same_term(x.cell, y.cell) { truth(true, false) }
-    else if !x.at.valid | !y.at.valid { truth(false, true) }
+    else if !formed(x.at) | !formed(y.at) { truth(false, true) }
     else if (x.cell.dt == DT_DATE) != (y.cell.dt == DT_DATE) { truth(false, false) }
     else { compare_instants(x.text, x.at, y.text, y.at, EQ) }
 }
@@ -154,11 +159,12 @@ pub(crate) fn time_parameter<let L: u32>(
     if parameter.kind != 3 {
         truth(false, (op != EQ) | !parameter.bound)
     } else if (op == EQ) & same_term(x.cell, parameter) { truth(true, false) }
-    else if !x.at.valid { truth(false, true) }
+    else if !formed(x.at) { truth(false, true) }
     else if !date & !datetime {
         truth(false, (op != EQ) | (parameter.dt != DT_LANGSTRING))
     } else if date != (x.cell.dt == DT_DATE) { truth(false, op != EQ) }
     else {
+        assert(x.at.valid, "calendar range");
         let target = crate::ops_core_expr::temporal_payload_for_class(
             parameter.key, parameter.key_class,
         ) as u64;
@@ -312,4 +318,42 @@ fn ordered_parameters_retain_digits_beyond_the_comparison_key() {
     earlier.lexical_len = 24;
     earlier.lexical[24] = 0;
     assert(compare_parameter(cell, earlier, target, 3, gt).1);
+}
+
+fn date_value<let N: u32>(text: [u8; N], datatype: [u8; 37]) -> Value<65> {
+    let mut raw = crate::ops_core_profile::empty::<65>();
+    raw.bound = true;
+    raw.kind = 3;
+    for i in 0..N { raw.lexical[i] = text[i]; }
+    raw.lexical_len = N;
+    for i in 0..37 { raw.datatype[i] = datatype[i]; }
+    raw.datatype_len = 37;
+    let key = crate::term_key::recompute(BoundedVec::<u8, N>::from_array(text), DT_DATE).1;
+    raw.key = key.to_be_bytes::<31>();
+    let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
+    constant(crate::ops_lexical::constant(cell, raw))
+}
+
+global DATE_NAME: [u8; 37] = "http://www.w3.org/2001/XMLSchema#date".as_bytes();
+
+#[test]
+fn a_date_outside_the_timeline_is_still_well_formed() {
+    let far = date_value("999999999999-01-01".as_bytes(), DATE_NAME);
+    let bad = date_value("999999999999-13-01".as_bytes(), DATE_NAME);
+    let near = date_value("2024-01-01".as_bytes(), DATE_NAME);
+    assert(crate::expr_core::filter_accept(compare(far, far, EQ)));
+    assert(compare(far, bad, EQ).1 & compare(bad, near, EQ).1);
+    let a = moment(far.number.text, true, false);
+    assert(a.beyond & !a.valid);
+    let mut text = far;
+    text.cell.dt = DT_LANGSTRING;
+    text.cell.enc = 1;
+    let (result, error) = compare(text, far, EQ);
+    assert(!result.value & !error & compare(text, far, crate::expr_compare::LT).1);
+}
+
+#[test(should_fail_with="calendar range")]
+fn a_date_outside_the_timeline_has_no_order() {
+    let far = date_value("999999999999-01-01".as_bytes(), DATE_NAME);
+    let _less = compare(date_value("2024-01-01".as_bytes(), DATE_NAME), far, crate::expr_compare::LT);
 }

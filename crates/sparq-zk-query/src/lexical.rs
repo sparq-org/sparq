@@ -504,7 +504,7 @@ impl Terms {
                         _ => unreachable!("numeric constant"),
                     },
                 }
-            });
+            })?;
             return self.store(value.map(|v| Literal::from(v).into()));
         }
         if !cell.bound || cell.kind == 2 {
@@ -522,7 +522,7 @@ impl Terms {
             parameter => Some(constant(parameter, plan)),
         };
         let result = if op.number() {
-            crate::numeric::evaluate(op, input, op.binary_number().then(right).flatten())
+            crate::numeric::evaluate(op, input, op.binary_number().then(right).flatten())?
         } else if op.text_pair() {
             right().and_then(|right| pair(op, input, right))
         } else if op == TermOp::SubStr {
@@ -532,7 +532,7 @@ impl Terms {
         } else if op.pattern() {
             crate::pattern::evaluate(op, input, extra, plan)
         } else {
-            apply(op, input)
+            apply(op, input)?
         };
         self.store(result)
     }
@@ -543,20 +543,24 @@ impl Terms {
         cells: impl Iterator<Item = Cell>,
     ) -> Result<Cell, Error> {
         use crate::interp_closed_group::AggregateKind as K;
-        use sparq_substrate::numeric::{as_numeric, ArithOp, Num};
+        use crate::numeric::{plain, Number};
+        use sparq_substrate::numeric::ArithOp;
         if !spec.total() {
             let mut best = Cell::default();
             for c in cells.filter(|c| c.bound) {
                 self.recover(c)?;
+                crate::answer::check_position(c, self)?;
                 if !best.bound
-                    || crate::answer::aggregate_less(c, best, self) == (spec.kind == K::Min)
+                    || crate::answer::aggregate_less(c, best, self)? == (spec.kind == K::Min)
                 {
                     best = c;
                 }
             }
             return Ok(best);
         }
-        let mut sum = Num::Int(0);
+        // Partial sums follow the row order. One outside the exact tower
+        // refuses the aggregate, unless some member is not a number.
+        let mut sum = Ok(Number::integer(0));
         let mut count = 0;
         for cell in cells {
             if !cell.bound {
@@ -566,15 +570,19 @@ impl Terms {
             let Some(Term::Literal(l)) = self.get(cell) else {
                 return Ok(Cell::default());
             };
-            let Some(n) = as_numeric(l).and_then(|v| sum.binop(v, ArithOp::Add)) else {
-                return Ok(Cell::default());
+            sum = match (sum, Number::of(l)) {
+                (sum, Some(n)) => {
+                    sum.and_then(|s| Ok(s.binop(n, ArithOp::Add)?.expect("numeric sum")))
+                }
+                _ if plain(l) => Err(crate::numeric::beyond()),
+                _ => return Ok(Cell::default()),
             };
-            sum = n;
             count += 1;
         }
+        let sum = sum?;
         let average = spec.kind == K::Avg;
         let value = if average && count != 0 {
-            sum.binop(Num::Int(count), ArithOp::Div)
+            sum.binop(Number::integer(count), ArithOp::Div)?
         } else {
             Some(sum)
         };
@@ -611,7 +619,29 @@ fn resolve_iri(input: &Term, base: &str) -> Option<Term> {
     Some(iri.into())
 }
 
-fn apply(op: TermOp, term: &Term) -> Option<Term> {
+fn apply(op: TermOp, term: &Term) -> Result<Option<Term>, Error> {
+    if let Term::Literal(l) = term {
+        // An accessor needs a value on the timeline.
+        if op.calendar() {
+            let (text, dt) = calendar_source(op, l);
+            if dt != xsd::DATE {
+                crate::temporal::place(text, dt.as_str())?;
+            }
+        }
+    }
+    Ok(apply_total(op, term))
+}
+
+fn calendar_source(op: TermOp, l: &Literal) -> (&str, oxrdf::NamedNodeRef<'_>) {
+    if op == TermOp::DateTime && l.datatype() == xsd::STRING {
+        let text = l.value().trim_matches([' ', '\t', '\r', '\n']);
+        (text, xsd::DATE_TIME)
+    } else {
+        (l.value(), l.datatype())
+    }
+}
+
+fn apply_total(op: TermOp, term: &Term) -> Option<Term> {
     let string = |s: &str| Some(Term::Literal(Literal::new_simple_literal(s)));
     let Term::Literal(literal) = term else {
         if let (TermOp::Str, Term::NamedNode(iri)) = (op, term) {
@@ -790,14 +820,10 @@ fn pair(op: TermOp, left: &Term, right: &Term) -> Option<Term> {
 }
 
 fn calendar(op: TermOp, literal: &Literal) -> Option<Term> {
-    let dt = literal.datatype();
-    let text = if op == TermOp::DateTime && dt == xsd::STRING {
-        literal.value().trim_matches([' ', '\t', '\r', '\n'])
-    } else if dt == xsd::DATE_TIME || dt == xsd::DATE_TIME_STAMP {
-        literal.value()
-    } else {
+    let (text, dt) = calendar_source(op, literal);
+    if dt != xsd::DATE_TIME && dt != xsd::DATE_TIME_STAMP {
         return None;
-    };
+    }
     sparq_core::temporal::ExactTimeline::parse_datetime(text)?;
     let (date, time) = text.split_once('T')?;
     let (time, zone) = time.split_at(time.find(['Z', '+', '-']).unwrap_or(time.len()));

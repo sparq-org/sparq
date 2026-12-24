@@ -25,6 +25,7 @@ mod expr_tests;
 mod n0;
 mod order;
 mod paths;
+mod public;
 mod scalar;
 
 use crate::{capacity::Bounds, plan::*, Error};
@@ -143,6 +144,7 @@ pub(crate) fn lower_with_table_rows(
     builder.plan.check_lexical_sources()?;
     builder.plan.split_disclosure();
     builder.plan.check_openings()?;
+    builder.plan.check_public_arithmetic()?;
     // Existential variables can disappear from the answer even when many
     // distinct source triples match. Their private scans cover the dataset.
     if !builder.blanks.is_empty() {

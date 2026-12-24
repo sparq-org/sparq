@@ -43,8 +43,7 @@ fn fixed_operand(expr: &Expr, plan: &Plan, ids: &[u32], rows: u32) -> Result<Str
 // slots whose RDF spellings are part of the verifier's plan encoding.
 // Compute both rounded images here, avoiding a parser per literal per row.
 fn known_amount(e: &Expr, plan: &Plan) -> Option<String> {
-    use crate::numeric::{amount, Operand};
-    use sparq_substrate::numeric::Num;
+    use crate::numeric::{amount, Number, Operand};
     let mut private = false;
     e.visit_variables(&mut |_| private = true);
     if private {
@@ -62,11 +61,11 @@ fn known_amount(e: &Expr, plan: &Plan) -> Option<String> {
     });
     // A valid literal outside i128 still participates in exact comparisons.
     // Emit its checked lexical operand instead of folding it into an error.
-    if result.beyond.is_some() {
+    if result.beyond.is_some() || result.lost {
         return None;
     }
-    let value = result.number.unwrap_or(Num::Int(0));
-    let (mant, scale) = value.to_dec().map_or((0, 0), |d| (d.mant, d.scale));
+    let value = result.number.unwrap_or(Number::integer(0));
+    let (mant, scale) = value.exact().map_or((0, 0), |d| (d.mant, d.scale));
     let (raw, digits) = result.decimal.map_or((0, 0), |d| (d.mant, d.scale));
     Some(format!(
         "core::ops_number::folded(core::ops_number::known({}, {}, {}, {}, {scale}, {}, {}), {}, {}, {}, {}, {digits})",
@@ -74,8 +73,8 @@ fn known_amount(e: &Expr, plan: &Plan) -> Option<String> {
         value.rank(),
         mant < 0,
         mant.unsigned_abs(),
-        value.f32().to_bits(),
-        value.f64().to_bits(),
+        value.num().f32().to_bits(),
+        value.num().f64().to_bits(),
         result.identity,
         result.decimal.is_some(),
         raw < 0,

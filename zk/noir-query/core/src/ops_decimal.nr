@@ -1,5 +1,7 @@
 //! Mirror the substrate's signed decimal mantissa and lexical scale. A
 //! comparison key can lose low places, even for a one-digit number.
+//! An integer keeps its type over the whole signed 128-bit range. Every
+//! operation reports a result outside that range, and no caller promotes it.
 use crate::expr_arith::{ADD, SUB, MUL};
 use crate::suite_constants::{CLASS_NONE, DT_DECIMAL};
 use crate::term_key::{at, decimal, digit};
@@ -26,25 +28,34 @@ pub(crate) fn ieee<let L: u32>(n: Value, single: bool) -> u64 {
     }
 }
 
-fn limit(integer: bool, negative: bool) -> u128 {
-    (if integer { 0x7fffffffffffffff } else { 0x7fffffffffffffffffffffffffffffff })
-        + negative as u128
+fn limit(negative: bool) -> u128 {
+    0x7fffffffffffffffffffffffffffffff + negative as u128
 }
 
-pub(crate) fn fits_integer(x: Value) -> bool {
-    x.magnitude <= limit(true, x.negative)
+pub(crate) fn fits(x: Value) -> bool {
+    x.magnitude <= limit(x.negative)
+}
+
+// Some cast spellings differ between the engine's 64-bit integers and all
+// other exact values. The value itself never depends on this bound.
+pub(crate) fn short_integer(x: Value) -> bool {
+    x.magnitude <= 0x7fffffffffffffff + x.negative as u128
 }
 
 pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, dt: Field) -> (Value, bool) {
-    let (value, valid, _) = parse_keyed(text, dt);
+    let (value, valid, _, _) = parse_keyed(text, dt);
     (value, valid)
 }
 
-pub(crate) fn parse_keyed<let L: u32>(text: BoundedVec<u8, L>, dt: Field) -> (Value, bool, Field) {
+// The value, whether the spelling is valid and in range, its comparison
+// key, and whether it is valid at all.
+pub(crate) fn parse_keyed<let L: u32>(
+    text: BoundedVec<u8, L>, dt: Field,
+) -> (Value, bool, Field, bool) {
     let integer = dt != DT_DECIMAL;
     let (class, key) = decimal(text, dt, integer);
     let (n, valid) = mantissa(text, text.len(), integer, class != CLASS_NONE);
-    (n, valid, key)
+    (n, valid, key, class != CLASS_NONE)
 }
 
 // For an operand of at most 72 bytes, both its complete mantissa and
@@ -53,7 +64,7 @@ pub(crate) fn parse_keyed<let L: u32>(text: BoundedVec<u8, L>, dt: Field) -> (Va
 // key truncates after 18 fractional places, the arithmetic value never does.
 pub(crate) fn from_parts<let L: u32>(
     p: crate::term_float::Parts<L>, dt: Field,
-) -> (Value, bool, Field) {
+) -> (Value, bool, Field, bool) {
     std::static_assert(L <= 72, "decimal field width");
     let integer = dt != DT_DECIMAL;
     let decimal = p.valid & !p.exponent & (!integer | !p.point);
@@ -81,13 +92,12 @@ pub(crate) fn from_parts<let L: u32>(
     let (class, key) = crate::term_key::finish_decimal(
         dt, p.negative, decimal, full != 0, scaled, overflow,
     ).0;
-    let good = (class != CLASS_NONE) & full.lt(limit(false, p.negative) as Field + 1);
+    let good = (class != CLASS_NONE) & full.lt(limit(p.negative) as Field + 1);
     let magnitude = if good { full as u128 } else { 0 };
     let v = Value {
-        integer: integer & (magnitude <= limit(true, p.negative)),
-        negative: p.negative & (magnitude != 0), magnitude, scale,
+        integer, negative: p.negative & (magnitude != 0), magnitude, scale,
     };
-    (if good { v } else { zero() }, good, key)
+    (if good { v } else { zero() }, good, key, class != CLASS_NONE)
 }
 
 // Dec::parse removes only fractional trailing zeroes. Do this before
@@ -108,7 +118,7 @@ fn mantissa<let L: u32>(
     text: BoundedVec<u8, L>, len: u32, integer: bool, mut valid: bool,
 ) -> (Value, bool) {
     let negative = at(text, 0) == 45;
-    let maximum = limit(false, negative);
+    let maximum = limit(negative);
     let mut magnitude: u128 = 0;
     let mut scale: u32 = 0;
     for i in 0..L {
@@ -121,8 +131,7 @@ fn mantissa<let L: u32>(
         }
     }
     let v = Value {
-        integer: integer & (magnitude <= limit(true, negative)),
-        negative: negative & (magnitude != 0), magnitude, scale,
+        integer, negative: negative & (magnitude != 0), magnitude, scale,
     };
     (if valid { v } else { zero() }, valid)
 }
@@ -154,7 +163,7 @@ pub(crate) fn unary(mut x: Value, op: u8) -> (Value, bool) {
         x.negative = x.negative & (x.magnitude != 0);
         x.scale = 0;
     }
-    (x, x.magnitude > limit(x.integer, x.negative))
+    (x, !fits(x))
 }
 
 global MAX: u128 = 0xffffffffffffffffffffffffffffffff;
@@ -177,7 +186,7 @@ fn align(x: Value, y: Value) -> (u32, u128, u128, bool, bool) {
 // other (signed, unscaled) magnitude. Zero stays zero at every scale.
 pub(crate) fn compare(x: Value, y: Value, op: u8) -> (bool, bool) {
     let (_, a, b, bad_a, bad_b) = align(x, y);
-    let overflow = bad_a | bad_b | (a > limit(false, x.negative)) | (b > limit(false, y.negative));
+    let overflow = bad_a | bad_b | (a > limit(x.negative)) | (b > limit(y.negative));
     let a = if bad_a & (x.magnitude != 0) { MAX } else { a };
     let b = if bad_b & (y.magnitude != 0) { MAX } else { b };
     let eq = (a == b) & (x.negative == y.negative);
@@ -189,7 +198,7 @@ pub(crate) fn compare(x: Value, y: Value, op: u8) -> (bool, bool) {
 #[test]
 fn ordered_decimal_alignment_keeps_exact_digits() {
     let mut a = zero();
-    a.magnitude = limit(false, false);
+    a.magnitude = limit(false);
     a.scale = 1;
     let mut b = zero();
     b.magnitude = a.magnitude / 10 + 1;
@@ -219,7 +228,7 @@ fn sum(x: Value, y: Value, subtract: bool) -> (Value, bool) {
     let mut overflow = (bad_a & (subtract | (x.magnitude != 0)))
         | (bad_b & (subtract | (y.magnitude != 0)));
     if subtract {
-        overflow = overflow | (a > limit(false, x.negative)) | (b > limit(false, y.negative));
+        overflow = overflow | (a > limit(x.negative)) | (b > limit(y.negative));
     }
     let same = x.negative == (y.negative ^ subtract);
     let negative = if a >= b { x.negative } else { y.negative ^ subtract };
@@ -257,7 +266,7 @@ fn divide(x: Value, y: Value) -> (Value, bool) {
                     integer: false, negative: (x.negative ^ y.negative) & (magnitude != 0),
                     magnitude, scale: i,
                 };
-                overflow = overflow | (magnitude > limit(false, false));
+                overflow = overflow | (magnitude > limit(false));
                 finished = true;
             }
         }
@@ -282,7 +291,7 @@ pub(crate) fn binary(x: Value, y: Value, op: u8) -> (Value, bool) {
                 magnitude, scale: x.scale + y.scale,
             }, failed & (y.magnitude != 0))
         } else { divide(x, y) };
-    (v, overflow | (v.magnitude > limit(v.integer, v.negative)))
+    (v, overflow | !fits(v))
 }
 
 // Normalize a *validated* lexical without allocating an unbounded integer.
@@ -378,9 +387,9 @@ fn lexical_amount_handles_sign_scale_and_trailing_digits() {
 #[test]
 fn shared_digits_match_the_full_decimal_read() {
     let check = |text: BoundedVec<u8,72>, dt: Field| {
-        let (old, valid, key) = parse_keyed(text, dt);
-        let (new, good, image) = from_parts(crate::term_float::parts(text), dt);
-        assert((valid == good) & (key == image));
+        let (old, valid, key, old_form) = parse_keyed(text, dt);
+        let (new, good, image, form) = from_parts(crate::term_float::parts(text), dt);
+        assert((valid == good) & (key == image) & (form == old_form));
         assert((old.magnitude == new.magnitude) & (old.scale == new.scale));
         assert((old.negative == new.negative) & (old.integer == new.integer));
     };
@@ -392,7 +401,27 @@ fn shared_digits_match_the_full_decimal_read() {
     check(BoundedVec::from_array("9e-1".as_bytes()), DT_DECIMAL);
     check(BoundedVec::from_array(".".as_bytes()), DT_DECIMAL);
     check(BoundedVec::from_array("1.".as_bytes()), crate::suite_constants::DT_INTEGER);
+    check(BoundedVec::from_array("9223372036854775808".as_bytes()), crate::suite_constants::DT_INTEGER);
     check(BoundedVec::from_array("+128".as_bytes()), crate::suite_constants::DT_BYTE);
     check(BoundedVec::from_array("-0".as_bytes()), crate::suite_constants::DT_POSITIVEINTEGER);
     check(BoundedVec::from_array([57;72]), crate::suite_constants::DT_INTEGER);
+}
+
+#[test]
+fn integers_use_the_whole_signed_range() {
+    let last = 0x7fffffffffffffffffffffffffffffff;
+    let integer = |negative: bool, magnitude: u128| Value { integer: true, negative, magnitude, scale: 0 };
+    let one = integer(false, 1);
+    let (v, failed) = binary(integer(false, 9223372036854775807), one, ADD);
+    assert(!failed & v.integer & (v.magnitude == 9223372036854775808));
+    let (v, failed) = binary(integer(false, last - 1), one, ADD);
+    assert(!failed & v.integer & (v.magnitude == last));
+    assert(binary(integer(false, last), one, ADD).1);
+    let (v, failed) = binary(integer(true, last), one, SUB);
+    assert(!failed & v.negative & (v.magnitude == last + 1));
+    assert(binary(integer(true, last + 1), one, SUB).1);
+    assert(binary(integer(false, 0x100000000000000000), integer(false, 0x1000000000000000), MUL).1);
+    // Only the least value has no negation and no absolute value.
+    assert(unary(integer(true, last + 1), 77).1 & unary(integer(true, last + 1), 78).1);
+    assert(!unary(integer(true, last), 77).1 & !unary(integer(true, last + 1), 80).1);
 }

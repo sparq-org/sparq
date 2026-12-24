@@ -46,6 +46,8 @@ pub(crate) fn scalar<let L: u32, let D: u32, let G: u32, let M: u32>(
     let mut value: Field = 0;
     if temporal {
         let time = crate::ops_calendar::moment(text, date, stamp);
+        // ABS ignores a calendar value. Any other key needs its instant.
+        assert(absolute | !time.beyond, "calendar range");
         valid_time = time.valid;
         value = time.second as Field;
         local = !time.zoned;
@@ -344,7 +346,10 @@ fn order_profile_time_boundaries() {
     let instant = |s: [u8; 28]| crate::ops_calendar::moment(BoundedVec::<u8, 64>::from_array(s), false, false);
     let last = instant("292277026596-12-04T15:30:07Z".as_bytes());
     assert(last.valid & (last.second == 0xffffffffffffffff));
-    assert(!instant("292277026596-12-04T15:30:08Z".as_bytes()).valid);
+    let late = instant("292277026596-12-04T15:30:08Z".as_bytes());
+    assert(!late.valid & late.beyond & !last.beyond);
+    let bad = instant("292277026596-13-04T15:30:08Z".as_bytes());
+    assert(!bad.valid & !bad.beyond);
     // Whole seconds must fit before AND after applying the timezone.
     let overflow = "292277026596-12-04T15:30:07-00:01".as_bytes();
     assert(!crate::ops_calendar::moment(BoundedVec::<u8, 64>::from_array(overflow), false, false).valid);
@@ -392,4 +397,29 @@ fn order_review_extreme_exponents_and_invalid_ieee() {
     assert((huge.rank == 3) & (tiny.rank == 3) & (one.rank == 3) & (bad.rank == 9));
     assert(numeric::compare(tiny.number, one.number).0);
     assert(numeric::compare(one.number, huge.number).0);
+}
+
+fn far_key(absolute: bool) -> Scalar {
+    let dt = "http://www.w3.org/2001/XMLSchema#date".as_bytes();
+    let text = "999999999999-01-01".as_bytes();
+    let mut raw = crate::ops_core_profile::empty::<65>();
+    raw.bound = true;
+    raw.kind = 3;
+    for i in 0..text.len() { raw.lexical[i] = text[i]; }
+    raw.lexical_len = text.len();
+    for i in 0..dt.len() { raw.datatype[i] = dt[i]; }
+    raw.datatype_len = dt.len();
+    raw.key[0] = crate::suite_constants::CLASS_UNREPRESENTABLE;
+    let cell = table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
+    scalar(cell, raw, absolute, [0])
+}
+
+#[test]
+fn absolute_order_ignores_a_date_outside_the_timeline() {
+    assert(far_key(true).rank == 0);
+}
+
+#[test(should_fail_with="calendar range")]
+fn order_refuses_a_date_outside_the_timeline() {
+    let _key = far_key(false);
 }

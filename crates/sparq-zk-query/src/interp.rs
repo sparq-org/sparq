@@ -526,7 +526,7 @@ pub fn evaluate_dataset(
                     &node.output.variables,
                     keys,
                     &lexical,
-                );
+                )?;
                 order
                     .into_iter()
                     .map(|i| {
@@ -967,7 +967,7 @@ fn compare(
             };
         };
         let result =
-            crate::numeric::direct(op, terms.required_source(a)?, terms.required_source(b)?);
+            crate::numeric::direct(op, terms.required_source(a)?, terms.required_source(b)?)?;
         return Ok(Value::Boolean(result.unwrap_or(false), result.is_none()));
     }
     Ok(compare_keys(op, a, b)?.map_or(Value::Boolean(false, true), |v| Value::Boolean(v, false)))

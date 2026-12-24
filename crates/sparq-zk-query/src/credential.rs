@@ -39,7 +39,14 @@ pub(crate) const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUITE/V1\0\0\0\0\0";
 pub struct SuiteEncoder;
 impl EncodeTerm for SuiteEncoder {
     fn encode(&self, term: &Term) -> Result<Cell, Error> {
-        opened_term(term, 0)
+        let mut c = opened_term(term, 0)?;
+        if let Term::Literal(l) = term {
+            if c.key_class != 0 && crate::temporal::comparison_key(l)[0] == 0 {
+                c.key_class = 0;
+                c.key = Default::default();
+            }
+        }
+        Ok(c)
     }
 }
 fn opened_term(term: &Term, scope: u32) -> Result<Cell, Error> {
