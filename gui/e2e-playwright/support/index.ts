@@ -18,3 +18,4 @@ export { test, expect, readIpcLog, type IpcLogEntry } from "./fixtures.ts";
 export { webTest, webExpect } from "./web-fixtures.ts";
 export { waitForEngineReady } from "./gui-ready.ts";
 export { tauriMockScript } from "./tauri-mock.ts";
+export * from "./graph-lens.ts";
