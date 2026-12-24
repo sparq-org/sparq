@@ -75,7 +75,7 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
   [#exact("EXACT-6")],[Trust lists],[Amended],[#rref("PQX-13")],
   [#exact("EXACT-7"), last row],[Agreed k],[Replaced],[#rref("PQX-25")],
   [#exact("EXACT-8")],[Key derivation, registry sizes],[Amended],[#rref("PQX-23")],
-  [#exact("EXACT-12"), Artifact row],[Shape limits],[Replaced],[#rref("PQX-14")],
+  [#exact("EXACT-12"), Artifact row],[Shape limits],[Amended],[#rref("PQX-14")],
   [#exact("EXACT-17")],[Proof bytes],[Replaced],[#rref("PQX-22")],
   [#exact("EXACT-18")–#exact("EXACT-20")],[Constraint system, verification key],[Replaced],[#rref("PQX-15")–#rref("PQX-17"), #rref("PQX-23"), #rref("PQX-30")],
   [#exact("EXACT-21")],[Import],[Replaced],[#rref("PQX-8")],
@@ -128,7 +128,7 @@ Issuer and wallet exchange these parts, registry states and paths through a loca
 
 #table(columns: (26%,1fr),
   table.header([Value],[Rule]),
-  [Leaf i],[m of credential i, nonzero, for `0≤i<size`],
+  [Leaf i],[m of credential i, nonzero and distinct, for `0≤i<size`],
   [Empty leaf],[0],
   [Parent],[`P(REGNODE1,left,right)`],
   [Path],[The 20 sibling values from the leaf level upwards. At level j the running value is the right child exactly when bit j of i is 1.],
@@ -216,9 +216,9 @@ Both parties MUST resolve 1–16 rows in stored order and check for each the can
 #table(columns: (30%,1fr),
   table.header([Input],[Limit]),
   [QR],[131,072 bytes overall. Canonicalization of QR accepts 524,288 bytes each way and 320 quads. #exact("EXACT-4") otherwise applies.],
-  [Constraint system (#rref("PQX-15"))],[2²¹ constraints, 2²¹ variables],
-  [Proof (#rref("PQX-22"))],[524,288 bytes],
-  [`maxPresentationBytes`],[The preflight counts a `proofValue` that encodes 524,288 bytes (699,052 characters with the prefix `u`) and a 32-byte commitment.],
+  [Constraint system (#rref("PQX-15"))],[128 MiB in the encoding of #exact("EXACT-18") that its matrices would have],
+  [Proof (#rref("PQX-22"))],[327,680 bytes],
+  [`maxPresentationBytes`],[The preflight counts a `proofValue` that encodes 327,680 bytes (436,908 characters with the prefix `u`) and a 32-byte commitment.],
 )
 
 = Proof system <sec-pqx-proof>
@@ -270,7 +270,7 @@ A #dfn[private] column is any remaining column except 0, 1 and those that G crea
   [f],[`3+η_D+η_E`, the number of matrices in use],
   [g],[f, plus 1 if δ=6, the number of masks],
   [`m₀`],[`max(1,⌈log₂(n′+3)⌉)`, with 4 in place of 3 if δ=6, the number of sumcheck rounds],
-  [`M₁`],[`max(14,⌈log₂(v′+g+1+δm₀)⌉)`],
+  [`M₁`],[`max(14,⌈log₂(v′+g+5+δm₀)⌉)`],
 )
 
 The candidates are, in this order, no pass, F, FG, FL and FLG. The #dfn[rank] of a candidate is `(M₁,δ,η_E,m₀,η_L)`, where `η_L` is 1 if pass L removed a column and otherwise 0. The #dfn[compiled system] is the first candidate with the lexicographically least rank. After pass F let `n_F` be the number of rows, `v_F` of columns, ℓ of qualifying rows and β of columns with a boolean row. FL and FLG are candidates only if ℓ>0 and the rank for (`n_F−ℓ`, `v_F−ℓ`, `η_E=0`) or for (`n_F−ℓ−β`, `v_F−ℓ−⌊β/2⌋`, `η_E=1`), with `η_L=0` and negative sizes read as 0, is less than the least rank of the first three candidates.
@@ -303,19 +303,20 @@ matrix = le64(rows) ‖ le64(columns) ‖ list(ptr) ‖ list(col) ‖ list(val)
 
 #table(columns: (24%,1fr),
   table.header([Parameter],[Value]),
-  [`label`],[ASCII string `sparq-whir/0.1.9/gates-d5-e4/provekit-r1cs-1.2.1/`#sym.zws`provekit-whir-0.3.0`],
+  [`label`],[ASCII string `sparq-whir/v1/gates-d5-e4/provekit-r1cs-1.2.1/`#sym.zws`provekit-whir-0.3.0`],
   [WHIR `Params`],[mode `ZeroKnowledge`, regime `Johnson`, bits 128, pow 0, hash BLAKE3, size `2^M`, rate 3, folds `[3,3]`, schedule `Adaptive(0.25)`],
   [`params`],[`le32(3)‖le64(3)‖le64(3)‖le64(0x3fd0000000000000)‖0x02`],
   [M],[The least of `M₁,…,min(M₁+3,28)` for which `ProtocolConfig::<Identity<Fr>>::derive(Params)` of #cite("PROVEKIT-WHIR") succeeds. The result is the #dfn[WHIR configuration].],
 )
 
-The #dfn[key digest] is this SHA value, the verification key.
+Let cfg be the CBOR serialization of the WHIR configuration by #cite("PROVEKIT-WHIR") and N and Hmax the lengths of #rref("PQX-22"). The #dfn[key digest] is this SHA value, the verification key.
 
 ```
-SHA("sparq-whir/key" ‖ 0x00 ‖ label ‖ circuit hash ‖ params ‖ le64(M) ‖ le64(m₀))
+SHA("sparq-whir/key" ‖ 0x00 ‖ label ‖ circuit hash ‖ params ‖ le64(M) ‖ le64(m₀)
+    ‖ le64(byte length of cfg) ‖ cfg ‖ le64(N) ‖ le64(Hmax))
 ```
 
-The #dfn[protocol identifier] is the 64-byte value of `DomainSeparator::protocol` of #cite("PROVEKIT-WHIR") on the tuple of `label`, key digest and WHIR configuration (SHA3-512 over its CBOR serialization, with `label` as a text string and the digest as an array of 32 integers).
+The #dfn[protocol identifier] is SHA3-512 of the CBOR array of `label` as a text string, the key digest as an array of 32 integers and cfg (`DomainSeparator::protocol` of #cite("PROVEKIT-WHIR")).
 
 == Transcript <sec-pqx-transcript>
 
@@ -346,10 +347,11 @@ The argument starts as follows.
   [0 to v′−1],[1, u, the other remaining columns, and t+2s for each pair],
   [v′ to v′+g−1],[Masks. If δ=6 the last is `W=R_D⁵+q(R_E)`, with 0 for an absent mask.],
   [v′+g to v′+g+δm₀],[g₀, then `g_{i,1},…,g_{i,δ}` for each i=1,…,m₀],
+  [v′+g+δm₀+1 to v′+g+δm₀+4],[Salts],
   [Rest],[Zero],
 )
 
-The masks except W and the coefficients of `G(x)=g₀+Σᵢ Σₖ g_{i,k}xᵢᵏ` MUST be independent and uniform from a cryptographic random number generator and new for each proof, as MUST the randomness of the WHIR prover.
+The masks except W, the coefficients of `G(x)=g₀+Σᵢ Σₖ g_{i,k}xᵢᵏ` and the salts MUST be independent and uniform from a cryptographic random number generator and new for each proof, as MUST the randomness of the WHIR prover.
 
 For points r and α let `eq(r,α)=∏(rᵢαᵢ+(1−rᵢ)(1−αᵢ))`. Row j corresponds to the bits of j, with the most significant bit as first coordinate.
 
@@ -402,7 +404,7 @@ u32(N) ‖ narg ‖ u32(L) ‖ hints ‖ zero bytes
   [B],[Budget of sibling hashes, defined below],
 )
 
-In a binary tree of depth `⌈log₂ W⌉`, q leaves need as sibling hashes all nodes off their paths whose parent lies on one. Let S be the sum of t times this number over the commitments, for independent uniform leaves below W, and S\* its maximum. For x in 11/8, 3/2, 13/8 and 7/4 let `p=E[x^S]/x^{S*}`. If `p≤2⁻⁴⁰`, x gives the bound `S*−i−1` for the greatest integer `i≤S*` with `xⁱp≤2⁻⁴⁰`. B is the least of S\* and these bounds. The function `merkle_hints_budget` of #cite("ENGINE") fixes the order of the IEEE 754 binary64 operations. Independently of the witness, `L>Hmax` has probability at most 2⁻⁴⁰.
+In a binary tree of depth `⌈log₂ W⌉`, q leaves need as sibling hashes all nodes off their paths whose parent lies on one. Let S be the sum of t times this number over the commitments, for independent uniform leaves below W, and S\* its maximum. For x in 11/8, 3/2, 13/8 and 7/4 let `p=E[x^S]/x^{S*}`. If `p≤2⁻⁴⁰`, x gives the bound `S*−i−1` for the greatest integer `i≤S*` with `xⁱp≤2⁻⁴⁰`. B is the least of S\* and these bounds. The function `merkle_hints_budget` of #cite("ENGINE") fixes the order of the IEEE 754 binary64 operations.
 
 = Algorithms <sec-pqx-algorithms>
 
@@ -410,7 +412,7 @@ In a binary tree of depth `⌈log₂ W⌉`, q leaves need as sibling hashes all 
 
 #rid("PQX-23") Supports MUST follow #exact("EXACT-8"), with EstablishKey in place of the validation of the artifact. EstablishKey MUST derive the key digest from the request alone (#rref("PQX-15")–#rref("PQX-17"), #rref("PQX-30")), take no matrices, parameters or digest from the peer, and compare the result with `verificationKey`.
 
-H MUST refuse, before it reads the wallet, a request in which any row has a `size` below its lowest acceptable registry size. H SHOULD refuse a listed state that it cannot find among the states that the issuer published (#rref("PQX-6")).
+H MUST choose a lowest acceptable registry size and refuse, before it reads the wallet, a request in which any row has a smaller `size`. H SHOULD refuse a listed state that it cannot find among the states that the issuer published (#rref("PQX-6")).
 
 == The proof relation <sec-pqx-relation>
 
@@ -497,7 +499,7 @@ No published proof covers the whole method. The method makes no claim under #mre
   [Commitment, holder key],[None],[P behaves as a random function. Finding b or s then costs a Grover search #cite("GROVER") of about 2¹²⁷ evaluations.],
   [Interactive argument],[Mutual correlated agreement of Reed–Solomon codes up to the Johnson bound #cite("MCA-JOHNSON")],[The error terms that #cite("PROVEKIT-WHIR") takes from #cite("RS-GAPS"), at most 2⁻¹²⁸ per step, and round-by-round knowledge soundness of WHIR with this sumcheck and these batched forms],
   [Fiat–Shamir, Merkle trees],[Soundness from state-restoration soundness in the ROM #cite("IOP") and from round-by-round soundness in the QROM #cite("QROM-ARGS")],[These premises for the composition, SHA-256 and BLAKE3 as random oracles, extraction in the QROM.],
-  [Zero knowledge],[None],[The masks of #rref("PQX-19") and the hiding mode of #cite("PROVEKIT-WHIR") hide the assignment, in the ROM and in the QROM.],
+  [Zero knowledge],[None],[The masks of #rref("PQX-19") and the hiding mode of #cite("PROVEKIT-WHIR") hide the opened values, in the ROM and in the QROM. Unopened leaves need the condition on the salts in #cite("ZKSPARQL-SECURITY").],
 )
 
 = Privacy considerations <sec-pqx-privacy>
@@ -562,8 +564,9 @@ This shape gives these values at the revision of #cite("ENGINE").
   [Compilation],[Candidate F with 4,752 matches, `η_D=1`, `η_E=0`, δ=6, f=4, g=5],
   [`m₀`, M, coefficient table length],[14, 14, 712],
   [Circuit hash],[`7353dad172c12bd64ad33516530d0b73f252c81a9da938cc005f63ef1a79dc55`],
-  [Key digest],[`4a70fc5298247087b93983505cb4883781103417dc3c85b2cf296c7828ff56ab`],
-  [Protocol identifier],[`d4485bc4d620039f6d8d87002f86609632b80d5fda409a159ac20a6052154343` `a6cd2d52da9047d9c67f0a249e878d8ffbe9ef9ab45c3822aca254900a43c6b8`],
+  [cfg (6,168 bytes), SHA of cfg],[`3f81ca27040e685837298687a9db6aed996deba1e783252b321fd7eb687149d1`],
+  [Key digest],[`e7609bb94e933c4e45c1395ea35781187c7cd0118e26c92f6d55bd1938f20a65`],
+  [Protocol identifier],[`005b9c1c9d11471658b760897dbe16243541a875d9113ee91d2b6b544853ad8f` `edf177c181134df0f34729842725c28fdc7ee0f6169e96794fa3738902237509`],
   [q, c, W, t per commitment],[Witness (91, 8, 16384, 1), round 1 (67, 8, 4096, 1), final (54, 1, 8192, 2), masks (65, 2, 24576, 1)],
   [R, Σsⱼ, Σoⱼ, F, K, B],[2, 30, 2, 256, 1,410, 2,287],
   [N, Hmax, total],[57,536, 121,280, 178,824 bytes],
@@ -635,7 +638,7 @@ The initial draft dates from 24 December 2026.
   ("FIPS204", [NIST. FIPS 204, Module-Lattice-Based Digital Signature Standard. 2024.]),
   ("BLAKE3", [J. O'Connor et al. BLAKE3, one function, fast everywhere. 2020.]),
   ("PROVEKIT-WHIR", [World Foundation. `provekit-whir` 0.3.0, revision `c6512dc0643973f8baa87e6509ef9d74013e4343` of https://github.com/worldfnd/whir. Package SHA-256 `aa307557f74f40d83a3bf638f83a1a779ba6a5384eb6d3dad4220f3509f21e80` on crates.io.]),
-  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `abce6d4ff94f8c3d3865697ff577a8c550bdc9f0`.]),
+  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `0169bdd736b5f91b8e5c1a2e8a65b689983364e6`.]),
 ))
 
 == Informative references <sec-pqx-refs-informative>
