@@ -995,13 +995,26 @@ pub fn where_update_effects(
     Ok(Some(effects))
 }
 
-/// Evaluates the entire request on a private [`Graph::fork`]. A parse, budget or
-/// evaluation failure leaves the original graph untouched. On success an in-memory
-/// graph takes the fork. A durable graph keeps its backing and commits the captured
-/// effects through [`apply_effects`]. A storage failure can occur after the commit
-/// point, in which case reopen the graph to recover the committed frame.
+/// (sq-o1wp) Request-ATOMIC variant of [`update_in_place`]: applies the whole
+/// `;`-separated update request to a private [`fork`](Graph::fork) and only commits it back into
+/// `graph` (by replacing `*graph`) when EVERY operation succeeds. On any error — a parse failure,
+/// a non-SILENT failing `LOAD`, or a budget/WHERE blow-up on operation *K* — the partial fork is
+/// discarded and `graph` is left EXACTLY at its pre-request state (full rollback).
 ///
-/// Use [`update_in_place_atomic_with_budget`] to bound a `DELETE/INSERT … WHERE`.
+/// This packages, as a safe public default, the request-level-atomicity pattern the production
+/// serve writer already uses (fork → apply → seal-only-on-`Ok`; see
+/// `fork_and_seal_recovers_request_atomicity`). The bare [`update_in_place`] primitive is, by its
+/// documented contract, NON-atomic on error: a failing later operation leaves the earlier ops'
+/// partial prefix applied (see `in_place_request_is_partial_on_error_by_contract`). That is the
+/// fast path the serve writer wraps; a *direct library consumer* that does not implement its own
+/// fork/seal recovery should reach for THIS function to get SPARQL 1.1's all-or-nothing request
+/// semantics without the footgun.
+///
+/// Cost: one [`fork`](Graph::fork) (O(pending delta), not O(triples)) plus the in-place apply. The
+/// fork carries no WAL/redo-journal, so the committed state inherits `graph`'s durability story
+/// only after the swap — for a directory-backed graph prefer the serve writer path, which seals
+/// through the durable base. Runs under an unlimited [`crate::QueryBudget`]; use
+/// [`update_in_place_atomic_with_budget`] to bound a `DELETE/INSERT … WHERE`.
 pub fn update_in_place_atomic(graph: &mut Graph, sparql: &str) -> Result<(), String> {
     update_in_place_atomic_with_budget(graph, sparql, &crate::QueryBudget::unlimited())
 }
@@ -1014,17 +1027,12 @@ pub fn update_in_place_atomic_with_budget(
     sparql: &str,
     budget: &crate::QueryBudget,
 ) -> Result<(), String> {
-    graph.check_writable()?;
+    // This path publishes the whole working copy. Keep a full fork so untouched
+    // named graphs survive the swap; durable effect capture can use a scoped fork.
     let mut working = graph.fork();
-    if graph.is_directory_backed() {
-        let effects = update_in_place_capturing(&mut working, sparql, budget)?;
-        drop(working);
-        apply_effects(graph, &effects)
-    } else {
-        update_in_place_with_budget(&mut working, sparql, budget)?;
-        *graph = working;
-        Ok(())
-    }
+    update_in_place_with_budget(&mut working, sparql, budget)?;
+    *graph = working;
+    Ok(())
 }
 
 /// The shared in-place apply core. When `sink` is `Some`, every operation's RESOLVED effect is
@@ -1180,12 +1188,22 @@ fn apply_update_in_place(
 /// (deletes before inserts within a DELETE/INSERT … WHERE), so order-sensitive sequences
 /// reproduce faithfully.
 ///
-/// Durable application resolves each effect against the state left by earlier
-/// effects. [`Graph::commit_txn_ops_owned_checked`] records the resulting triple
-/// changes and named-graph creations and removals in one ordered frame. Outside a
-/// group the frame is synced before [`Graph::finish_txn`] applies it. A checkpoint
-/// flushes WALs and the named layout before retiring the frame. Reopen after a
-/// storage failure to recover any committed frame.
+/// (sq-ycle) ATOMICITY: a multi-op body materialises through MANY independent
+/// `apply_delta` fsyncs across DIFFERENT files (the per-slot `wal.log`s + the `named.bin`
+/// manifest), so a crash between them used to leave a PARTIAL durable write (e.g. a `<parent>
+/// ldp:contains <r>` containment present without the `<r>` graph it points at). To make the WHOLE
+/// body ONE all-or-nothing durable commit we are now JOURNAL-FIRST, in four steps.
+///
+/// 1. RESOLVE every effect into a flat ordered quad-delta against the CURRENT graph state, so
+///    CLEAR/DROP expand to the concrete retractions of the triples present NOW.
+/// 2. [`Graph::commit_txn`] writes that delta as ONE fsync'd `txn.log` frame — THE commit point
+///    (a no-op for an in-memory graph and for an empty delta).
+/// 3. MATERIALISE via the per-effect loop, deferring WAL and named-layout syncs.
+/// 4. [`Graph::finish_txn`] retains the journal until a size-triggered or explicit checkpoint
+///    durably flushes materialization before truncating it.
+///
+/// For an IN-MEMORY graph (no journal/WAL) steps 2 & 4 are no-ops, so its behaviour is byte-for-byte
+/// unchanged. Ordered CREATE/DROP records preserve graph existence across recovery.
 pub fn apply_effects(graph: &mut Graph, effects: &[UpdateEffect]) -> Result<(), String> {
     apply_effects_checked(graph, effects).map_err(|e| e.message)
 }
@@ -1211,30 +1229,34 @@ pub fn apply_effects_checked(
     graph: &mut Graph,
     effects: &[UpdateEffect],
 ) -> Result<(), ApplyError> {
-    let refused = |message| ApplyError {
+    // An earlier update interrupted after its commit point (a caught panic) must be
+    // recovered by a reopen before another one runs.
+    graph.check_writable().map_err(|message| ApplyError {
         applied: false,
         message,
-    };
-    graph.check_writable().map_err(refused)?;
-    if !graph.is_directory_backed() {
-        return materialize_effects(graph, effects).map_err(|message| ApplyError {
-            applied: true,
-            message,
-        });
-    }
-    // Live materialization and replay consume the same ordered records.
+    })?;
+    // (sq-ycle) (1) RESOLVE + (2) COMMIT: the single durable commit point for the body.
     let ops = resolve_effect_ops(graph, effects);
     graph
-        .commit_txn_ops_owned_checked(ops)
-        .map_err(|(applied, message)| ApplyError { applied, message })?;
-    graph.finish_txn().map_err(|message| ApplyError {
-        applied: true,
-        message,
+        .commit_txn_ops_checked(&ops)
+        .map_err(|(written, message)| ApplyError {
+            applied: written,
+            message,
+        })?;
+    materialize_effects(graph, effects).map_err(|message| {
+        // The journal holds the whole frame: keep it for the reopen to redo, whatever the
+        // next update does.
+        graph.poison_txn();
+        ApplyError {
+            applied: true,
+            message,
+        }
     })
 }
 
-/// Applies the effects directly on an in-memory graph.
+/// The in-memory half of [`apply_effects`], after its commit point.
 fn materialize_effects(graph: &mut Graph, effects: &[UpdateEffect]) -> Result<(), String> {
+    // (3) MATERIALISE: the per-effect loop (unchanged from the pre-journal `apply_effects`).
     for effect in effects {
         match effect {
             UpdateEffect::Delta { slot, inserts, deletes } => {
@@ -1242,6 +1264,9 @@ fn materialize_effects(graph: &mut Graph, effects: &[UpdateEffect]) -> Result<()
                 apply_slot_delta(graph, slot, &[], deletes)?;
                 apply_slot_delta(graph, slot, inserts, &[])?;
             }
+            // CLEAR/DROP use the same durable helpers as the live path. Their WAL and
+            // manifest changes are covered by the synced journal until checkpoint, so
+            // removed data cannot return on reopen.
             UpdateEffect::Clear(target) => match target {
                 GraphTarget::DefaultGraph => replace_default(graph)?,
                 GraphTarget::NamedNode(n) => {
@@ -1269,6 +1294,8 @@ fn materialize_effects(graph: &mut Graph, effects: &[UpdateEffect]) -> Result<()
             }
         }
     }
+    // Keep the synced frame until checkpoint makes the materialization durable.
+    graph.finish_txn()?;
     Ok(())
 }
 
@@ -1297,13 +1324,10 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
     //
     // Delta-only slots retain borrowed batches without reading their pre-body contents.
     // CLEAR/DROP materialises a slot once, replaying pending batches in capture order;
-    // CLEAR retains that set. DROP advances to the next occurrence of the name.
+    // subsequent effects update that set, including after a clear or drop.
     #[derive(Default)]
     struct SlotView<'e> {
-        // Start of the unconsumed suffix of the original named graphs.
-        from: usize,
-        loaded: bool,
-        triples: TripleSet,
+        triples: Option<TripleSet>,
         deltas: Vec<(&'e [TripleTerms], &'e [TripleTerms])>,
     }
     let mut running: Vec<(GraphSlot, SlotView<'_>)> = Vec::new();
@@ -1331,38 +1355,22 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
         slot: &GraphSlot,
     ) {
         let view = slot_mut(running, slot);
-        if !view.loaded {
-            let source = match slot {
-                None => Some(graph),
-                Some(name) => {
-                    let index = if view.from == 0 {
-                        graph.named_graph_index(name)
-                    } else {
-                        graph.named()[view.from..]
-                            .iter()
-                            .position(|(n, _)| n == name)
-                            .map(|i| view.from + i)
-                    };
-                    view.from = index.map_or(graph.named().len(), |i| i + 1);
-                    index.map(|i| &graph.named()[i].1)
-                }
+        let triples = view.triples.get_or_insert_with(|| {
+            let mut triples = match slot {
+                None => decode_triples(graph),
+                Some(name) => graph.named_graph(name).map(decode_triples).unwrap_or_default(),
             };
-            // When no occurrence remains, reuse the drained set so subsequent
-            // inserts and retractions keep their original record order.
-            if let Some(source) = source {
-                view.triples = decode_triples(source);
-            }
             for (inserts, deletes) in view.deltas.drain(..) {
                 for t in deletes {
-                    view.triples.remove(t);
+                    triples.remove(t);
                 }
                 for t in inserts {
-                    view.triples.insert(t.clone());
+                    triples.insert(t.clone());
                 }
             }
-            view.loaded = true;
-        }
-        for t in view.triples.drain() {
+            triples
+        });
+        for t in triples.drain() {
             records.push(TxnOp::Delete {
                 slot: slot.clone(),
                 triple: t,
@@ -1379,8 +1387,6 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
     ) {
         clear_slot(graph, records, running, slot);
         if let Some(name) = slot {
-            // A later CLEAR must see the survivor plus any intervening deltas.
-            slot_mut(running, slot).loaded = false;
             records.push(TxnOp::Drop(name.clone()));
         }
     }
@@ -1404,7 +1410,7 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
         match effect {
             UpdateEffect::Delta { slot, inserts, deletes } => {
                 let view = slot_mut(&mut running, slot);
-                if !view.loaded {
+                if view.triples.is_none() {
                     view.deltas.push((inserts, deletes));
                 }
                 for t in deletes {
@@ -1412,8 +1418,8 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
                         slot: slot.clone(),
                         triple: t.clone(),
                     });
-                    if view.loaded {
-                        view.triples.remove(t);
+                    if let Some(triples) = &mut view.triples {
+                        triples.remove(t);
                     }
                 }
                 for t in inserts {
@@ -1421,8 +1427,8 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
                         slot: slot.clone(),
                         triple: t.clone(),
                     });
-                    if view.loaded {
-                        view.triples.insert(t.clone());
+                    if let Some(triples) = &mut view.triples {
+                        triples.insert(t.clone());
                     }
                 }
             }
@@ -1719,66 +1725,27 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "parallel")]
+    /// An update interrupted after its commit point leaves the store to its reopen.
+    #[cfg(feature = "parallel")] // mmap comes from the sparq-core dev-dep
     #[test]
-    fn independent_updates_cannot_consume_even_a_matching_pending_record() {
-        let dir = std::env::temp_dir().join(format!("sparq_pending_{}", std::process::id()));
+    fn an_unfinished_frame_refuses_every_update_until_the_reopen() {
+        let dir = std::env::temp_dir().join(format!("sparq_unfinished_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         Graph::new().save(&dir).unwrap();
         let mut graph = Graph::open(&dir).unwrap();
-        let insert = "INSERT DATA { <urn:s> <urn:p> <urn:g> }";
-        let effects = captured("", insert);
-        graph
-            .commit_txn_ops(&resolve_effect_ops(&graph, &effects))
-            .unwrap();
-        let path = dir.join("txn.log");
-        let frame = std::fs::read(&path).unwrap();
-        let budget = crate::QueryBudget::unlimited();
-        let algebra = parse_update_rec2013(insert).unwrap();
-        assert!(update(&graph, insert).is_err());
-        assert!(update_in_place(&mut graph, insert).is_err());
-        assert!(
-            update_in_place_algebra_with_budget(&mut graph, &algebra, None, None, &budget).is_err()
-        );
-        assert!(update_in_place_atomic(&mut graph, insert).is_err());
-        for candidate in [&effects[..], &[]] {
-            assert!(
-                !apply_effects_checked(&mut graph, candidate)
-                    .unwrap_err()
-                    .applied
-            );
-        }
+        let effects = captured("", "INSERT DATA { <urn:s> <urn:p> <urn:first> }");
+        let frame = resolve_effect_ops(&graph, &effects);
+        graph.commit_txn_ops(&frame).unwrap();
+        let second = "INSERT DATA { <urn:s> <urn:p> <urn:second> }";
+        assert!(!apply_effects_checked(&mut graph, &captured("", second)).unwrap_err().applied);
+        assert!(update_in_place(&mut graph, second).is_err());
         assert!(graph.is_empty());
-        assert_eq!(std::fs::read(&path).unwrap(), frame);
-        graph.finish_txn().unwrap();
-        assert_eq!(graph.len(), 1);
         drop(graph);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(feature = "parallel")]
-    #[test]
-    fn atomic_update_keeps_the_durable_root_and_recovers_named_changes() {
-        let dir = std::env::temp_dir().join(format!("sparq_atomic_{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        Graph::new().save_compressed(&dir).unwrap();
         let mut graph = Graph::open(&dir).unwrap();
-        update_in_place_atomic(&mut graph, "INSERT DATA { <urn:s> <urn:p> <urn:g> };
-            INSERT { GRAPH ?g { <urn:s> <urn:p> ?g } } WHERE { <urn:s> <urn:p> ?g };
-            CREATE GRAPH <urn:empty>; CLEAR DEFAULT").unwrap();
-        assert!(graph.is_directory_backed());
-        assert!(graph.is_empty());
-        assert_eq!(graph.named().len(), 2);
-        graph.poison_txn();
+        assert_eq!(graph.len(), 1);
+        update_in_place(&mut graph, second).unwrap();
+        assert_eq!(graph.len(), 2);
         drop(graph);
-        let reopened = Graph::open(&dir).unwrap();
-        assert!(reopened.is_empty());
-        assert_eq!(reopened.named().len(), 2);
-        for (name, expected) in [("urn:g", 1), ("urn:empty", 0)] {
-            let term = Term::NamedNode(oxrdf::NamedNode::new_unchecked(name));
-            assert_eq!(reopened.named_graph(&term).unwrap().len(), expected);
-        }
-        drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

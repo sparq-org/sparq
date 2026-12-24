@@ -109,10 +109,13 @@ proptest! {
                         None => model.push((n, payload(value))),
                     }
                 }
-                3 | 4 => {
-                    if kind == 3 { graph.remove_named(&n).unwrap(); }
-                    else { graph.drop_named_durable(&n).unwrap(); }
+                3 => {
+                    graph.remove_named(&n).unwrap();
                     if let Some(i) = model.iter().position(|(m, _)| *m == n) { model.remove(i); }
+                }
+                4 => {
+                    graph.drop_named_durable(&n).unwrap();
+                    model.retain(|(m, _)| *m != n);
                 }
                 5 => {
                     graph.retain_named(|m, _| *m != n).unwrap();

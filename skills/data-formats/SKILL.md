@@ -112,7 +112,8 @@ updates, and `clear_named_durable`, `drop_named_durable`, or
 `drop_all_named_durable` for durable removal. Frozen and read-only graphs refuse
 mutations. Durable drops check removal safety before publishing the manifest;
 protected residue in the tree being removed leaves the manifest unchanged and
-returns an error naming the residue. Reopen after a refused durable drop before
+returns an error naming the residue. When a dataset holds several graphs of one name,
+`drop_named_durable` removes all of them. Reopen after a refused durable drop before
 writing again. `rebuild_default` and `replace_default` keep named members and mapping
 locks while replacing the default graph with an in-memory view; that view's later
 updates are not logged. See [named accessors and durable layout operations](named-accessors.md)
@@ -126,20 +127,16 @@ commits sync frame data, then sync the file and, on Unix, its parent directory o
 first append before acknowledgement. Journal-covered WAL appends defer that barrier
 until checkpoint. This also covers existing entries left by an interrupted open;
 opening a clean tree without writes does not sync logs or directories.
-For a durable update call `commit_txn_ops(&ops)?` then `finish_txn()?` on the same
-graph. The checked variant `commit_txn_ops_owned_checked(ops)` takes the vector by
-value. Finishing applies the remaining ordered triple and graph operations. While
-a frame is pending, the entire tree refuses independent writes, saves and restores.
-Only the owner can apply a matching prefix manually. A rebuilt in-memory default
-with durable children cannot journal an update for them. Use the durable root.
-Outside a group, the journal is synced before materialization. WALs and named layout
-are synced at checkpoint. Frames that change the named layout reserve slot IDs before
-commit. If there are too few IDs the frame is refused before append. Recovery preserves
-the ordered graph list, including duplicate names, across manifest publication.
-Direct `apply_delta` calls outside a frame still sync before returning and checkpoint earlier
+Atomic updates use `commit_txn_ops(&ops)`, materialize through the durable methods,
+then call `finish_txn()`. Outside a group, the journal frame is synced before
+materialization; per-slot WAL appends and named-layout publication defer their syncs
+to checkpoint. Direct
+`apply_delta` calls outside a frame still sync before returning and checkpoint earlier
 frames first. `finish_txn()` checkpoints when retained journal bytes reach the internal
 `JOURNAL_CHECKPOINT_BYTES` limit (128 KiB), bounding recovery work while amortizing
 checkpoint writes across small updates. A single frame can exceed that limit.
+Until `finish_txn()`, `check_writable()`, a second commit and the engine's update entry
+points all refuse. After an interrupted materialization, reopen the store.
 
 For an actor or other serial writer, call `begin_group()?`, run journaled updates
 with their usual materialization and `finish_txn()`, then `commit_group()?` before
@@ -846,17 +843,14 @@ A guard inherited by a forked child skips explicit unlock on drop, preserving th
 live lock. Independent shared readers and mapped views continue to hold their own locks.
 Rules that follow:
 
-- **Check destination logs.** `save`, `save_compressed` and external builds refuse
-  nonempty `wal.log` or `txn.log` files anywhere in the destination tree. To replace
-  a store with WAL data, resolve pending journals by reopening and closing it, then
-  use `Graph::restore_into_durable` to swap the complete image.
 - **No save into the graph's own directory.** `g.save(dir)` into the directory `g` is open
   from (compared by file identity, so `dir/`, `x/../dir` or a link to it count) is refused
   with `InvalidInput`: `g` still maps and logs into the files a save would truncate. That
   directory already holds `g`'s state: `g.restore_in_place(other)` replaces it with another
   image (the supported in-place rewrite), `g.compact()` folds the log into its base, and
   `g.is_backed_by(dir)` tells the case apart. A fork of `g` cannot save over `g`'s directory
-  either.
+  either. A save or external build over another store's directory replaces it, write-ahead
+  log included; an unreplayed transaction journal there still refuses it.
 - **Ownership is per root, checked when a directory is claimed.** Every store directory
   carries a marker file, `sparq-store` (`root <id>` or `child <id>`, the id a random identity
   kept for the store's life), written before anything else. Opening, saving or building at a

@@ -34,19 +34,6 @@ impl TreeState {
         Ok(())
     }
 
-    pub(super) fn check_group_owner(&self, journal: &TxnJournal) -> Result<(), String> {
-        if self.grouping() {
-            let group = self.group.lock().unwrap_or_else(|e| e.into_inner());
-            if !group
-                .as_ref()
-                .is_some_and(|g| g.owner.parent() == Some(&journal.dir))
-            {
-                return Err("a group must use its owning graph's journal".to_owned());
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn append_journal(
         &self,
         journal: &mut TxnJournal,
@@ -57,6 +44,11 @@ impl TreeState {
         }
         let mut group = self.group.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(group) = group.as_mut() {
+            if group.owner != TxnJournal::path(&journal.dir) {
+                return Err(std::io::Error::other(
+                    "a group must use its owning graph's journal",
+                ));
+            }
             let frame = journal.frame(ops)?;
             if group.frames.is_empty() {
                 group.frames = frame;
@@ -108,7 +100,7 @@ impl TreeState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-            .ok_or_else(|| std::io::Error::other("no group is active on this graph"))?;
+            .ok_or_else(|| std::io::Error::other("no group is active"))?;
         let result = (|| {
             TxnJournal::write_frames(&group.owner, &group.needs_entry_sync, &group.frames)?;
             for (path, bytes) in &group.wals {

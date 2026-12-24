@@ -772,125 +772,137 @@ fn panicking_post_commit_hook_restores_the_request_budget() {
     panicking_rebuild_hook(false);
 }
 
-/// Reconstruct the whole request from its journal alone, with no slot or WAL changes.
+#[cfg(not(target_arch = "wasm32"))]
+fn durable_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sparq-pod-{tag}-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    dir
+}
+
+/// A multi-operation request with variable graph targets, recovered from each stage a crash
+/// can leave: a torn frame, a frame alone, and a frame its checkpoint already covers. One of
+/// the graphs it replaces is stored twice.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn variable_graph_request_recovers_membership_and_contents_together() {
-    let tmp = std::env::temp_dir().join(format!("sparq-pod-redo-{}", std::process::id()));
-    std::fs::remove_dir_all(&tmp).ok();
+fn a_variable_graph_request_recovers_membership_and_contents_together() {
+    const NEW: &str = "https://pod.ex/notes/new";
+    const EMPTY: &str = "https://pod.ex/notes/empty";
+    let tmp = durable_dir("redo");
+    let named = |iri: &str| Term::NamedNode(NamedNode::new_unchecked(iri));
+    let mut memory = pod();
+    for (name, value) in [(NEW, "first"), (EMPTY, "old"), (NEW, "second")] {
+        let old = Graph::load_str(&format!("<urn:s> <urn:p> <urn:{value}> ."), "nt").unwrap();
+        memory.graph_unchecked_mut().add_named(named(name), old).unwrap();
+    }
+    memory.materialize_wac().unwrap();
     let live = tmp.join("live");
-    let base = tmp.join("base");
-    let torn = tmp.join("torn");
-    // Give both destinations a grant in the pre-request view. Their old
-    // contents must not survive the new incarnations.
-    let mut seed = pod();
-    seed.graph_unchecked_mut()
-        .apply_delta_nquads(
-            "<urn:s> <urn:p> <urn:old> <https://pod.ex/notes/new> .\n\
-             <urn:s> <urn:p> <urn:old> <https://pod.ex/notes/empty> .",
-            "",
-        )
-        .unwrap();
-    seed.graph().save(&live).unwrap();
+    memory.graph().save(&live).unwrap();
     let mut store = PodStore::new(Graph::open(&live).unwrap());
     store.materialize_wac().unwrap();
-    store.graph().save(&base).unwrap();
+    let [torn, pending] = ["torn", "pending"].map(|stage| tmp.join(stage));
     store.graph().save_compressed(&torn).unwrap();
+    store.graph().save(&pending).unwrap();
     let before = snapshot(store.graph()).0;
     let request = format!(
-        "DROP GRAPH <https://pod.ex/notes/new> ; DROP GRAPH <https://pod.ex/notes/empty> ; \
-         INSERT DATA {{ GRAPH <{N1}> {{ <urn:s> <urn:next> <https://pod.ex/notes/new> }} }} ; \
+        "DROP GRAPH <{NEW}> ; DROP GRAPH <{EMPTY}> ; \
+         INSERT DATA {{ GRAPH <{N1}> {{ <urn:s> <urn:next> <{NEW}> }} }} ; \
          INSERT {{ GRAPH ?g {{ <urn:s> <{TITLE}> ?title }} }} \
          WHERE {{ GRAPH <{N1}> {{ <urn:s> <urn:next> ?g . <{N1}#it> <{TITLE}> ?title }} }} ; \
-         DROP GRAPH <{N1}> ; CREATE GRAPH <https://pod.ex/notes/empty>"
+         DROP GRAPH <{N1}> ; CREATE GRAPH <{EMPTY}>"
     );
-    store.update_as(&session(ALICE), &request).unwrap();
+    for pod in [&mut memory, &mut store] {
+        pod.update_as(&session(ALICE), &request).unwrap();
+    }
     let after = snapshot(store.graph()).0;
-    let named = |iri| oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(iri));
-    assert!(store.graph().named_graph(&named(N1)).is_none());
-    assert!(store
-        .graph()
-        .named_graph(&named("https://pod.ex/notes/empty"))
-        .unwrap()
-        .is_empty());
+    assert_eq!(after, snapshot(memory.graph()).0, "the durable store differs from the request");
+    let notes: Vec<_> = after
+        .iter()
+        .filter(|line| line.contains("/notes/") && !line.starts_with("<urn:sparq:auth>"))
+        .collect();
     assert_eq!(
-        store
-            .graph()
-            .named_graph(&named("https://pod.ex/notes/new"))
-            .unwrap()
-            .len(),
-        1
+        notes,
+        [
+            &format!("<{NEW}> <urn:s> <{TITLE}> \"old\""),
+            &format!("graph <{EMPTY}>"),
+            &format!("graph <{NEW}>"),
+        ]
     );
-    assert!(after.contains(&format!(
-        "<https://pod.ex/notes/new> <urn:s> <{TITLE}> \"old\""
-    )));
     let frame = std::fs::read(live.join("txn.log")).unwrap();
-    assert!(!frame.is_empty());
-    std::fs::write(base.join("txn.log"), &frame).unwrap();
+    drop(store); // checkpoints and retires the frame
+    assert!(std::fs::read(live.join("txn.log")).unwrap().is_empty());
+    std::fs::write(live.join("txn.log"), &frame).unwrap();
+    std::fs::write(pending.join("txn.log"), &frame).unwrap();
     std::fs::write(torn.join("txn.log"), &frame[..frame.len() - 1]).unwrap();
-    drop(store);
-    for dir in [live, base, torn.clone()] {
-        let expected = if dir == torn { &before } else { &after };
+    for (dir, expected) in [(&live, &after), (&pending, &after), (&torn, &before)] {
+        assert_eq!(&snapshot(&Graph::open_read_only(dir).unwrap()).0, expected, "{dir:?}");
         for _ in 0..2 {
-            let reopened = Graph::open(&dir).unwrap();
-            assert_eq!(&snapshot(&reopened).0, expected);
+            assert_eq!(&snapshot(&Graph::open(dir).unwrap()).0, expected, "{dir:?}");
         }
     }
     std::fs::remove_dir_all(tmp).unwrap();
 }
 
+/// A permission the request itself writes does not cover its later operations.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn drop_then_clear_tracks_the_next_occurrence_of_a_graph_name() {
-    let tmp = std::env::temp_dir().join(format!("sparq-pod-duplicates-{}", std::process::id()));
-    std::fs::remove_dir_all(&tmp).ok();
-    let mut seed = pod().graph().fork();
-    let name = Term::NamedNode(NamedNode::new_unchecked(N1));
-    for value in ["second", "third"] {
-        let child = Graph::load_str(&format!("<urn:s> <urn:p> <urn:{value}> ."), "nt").unwrap();
-        seed.add_named(name.clone(), child).unwrap();
-    }
-    seed.save(&tmp).unwrap();
-    let mut store = PodStore::new(Graph::open(&tmp).unwrap());
+fn a_durable_request_is_authorized_by_the_rules_before_it() {
+    const LOCKED: &str = "https://pod.ex/locked";
+    let dir = durable_dir("prior-rules");
+    let acl = "http://www.w3.org/ns/auth/acl#";
+    let mut seed = pod();
+    seed.graph_unchecked_mut()
+        .apply_delta_nquads(
+            &format!(
+                "<{LOCKED}> <urn:p> <urn:old> <{LOCKED}> .\n\
+                 <{LOCKED}.acl#r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{acl}Authorization> <{LOCKED}.acl> .\n\
+                 <{LOCKED}.acl#r> <{acl}accessTo> <{LOCKED}> <{LOCKED}.acl> .\n\
+                 <{LOCKED}.acl#r> <{acl}agent> <{ALICE}> <{LOCKED}.acl> .\n\
+                 <{LOCKED}.acl#r> <{acl}mode> <{acl}Control> <{LOCKED}.acl> ."
+            ),
+            "",
+        )
+        .unwrap();
+    seed.graph().save(&dir).unwrap();
+    let mut store = PodStore::new(Graph::open(&dir).unwrap());
     store.materialize_wac().unwrap();
-    let request = format!(
-        "DROP GRAPH <{N1}> ; CLEAR GRAPH <{N1}> ; \
-         INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} WHERE {{ VALUES ?g {{ <{N1}> }} }}"
+    let before = snapshot(store.graph()).0;
+    let grant = format!(
+        "INSERT DATA {{ GRAPH <{LOCKED}.acl> {{ <{LOCKED}.acl#r> <{acl}mode> <{acl}Write> }} }}"
     );
-    let mut candidate = store.graph().fork();
-    sparq_engine::update_in_place(&mut candidate, &request).unwrap();
-    let inventory = |g: &Graph| {
-        std::iter::once((None, g))
-            .chain(g.named().iter().map(|(n, child)| (Some(n.clone()), child)))
-            .map(|(name, child)| {
-                let mut triples = child
-                    .iter_ids()
-                    .map(|ids| ids.map(|id| child.dict().term(id).to_string()))
-                    .collect::<Vec<_>>();
-                triples.sort();
-                (name, triples)
-            })
-            .collect::<Vec<_>>()
-    };
-    let expected = inventory(&candidate);
-    let survivors: Vec<_> = expected
-        .iter()
-        .filter(|(n, _)| n.as_ref() == Some(&name))
-        .map(|(_, rows)| rows.clone())
-        .collect();
-    assert_eq!(
-        survivors,
-        [
-            vec![["<urn:s>", "<urn:p>", "<urn:new>"]],
-            vec![["<urn:s>", "<urn:p>", "<urn:third>"]]
-        ]
+    let write = format!(
+        "INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} WHERE {{ VALUES ?g {{ <{LOCKED}> }} }}"
     );
-    let generation = store.auth_generation();
-    store.update_as(&session(ALICE), &request).unwrap();
-    assert_eq!(store.auth_generation(), generation);
-    assert_eq!(inventory(store.graph()), expected);
-    drop(candidate);
+    let e = store
+        .update_as(&session(ALICE), &format!("{grant} ; {write}"))
+        .expect_err("the second operation needs a permission only the first one gives");
+    assert!(e.contains(LOCKED), "{e}");
+    assert_eq!(snapshot(store.graph()).0, before);
+    store.update_as(&session(ALICE), &grant).unwrap();
+    store.update_as(&session(ALICE), &write).unwrap();
     drop(store);
-    assert_eq!(inventory(&Graph::open(&tmp).unwrap()), expected);
-    std::fs::remove_dir_all(tmp).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Durable named graphs under a rebuilt in-memory default graph have no common journal.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn without_a_root_journal_a_variable_target_is_sent_on_its_own() {
+    let dir = durable_dir("rootless");
+    pod().graph().save(&dir).unwrap();
+    let mut graph = Graph::open(&dir).unwrap();
+    graph.rebuild_default(|_, _| ()).unwrap();
+    let mut store = PodStore::new(graph);
+    store.materialize_wac().unwrap();
+    let before = snapshot(store.graph()).0;
+    let write = format!(
+        "INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} WHERE {{ VALUES ?g {{ <{N1}> }} }}"
+    );
+    let e = store
+        .update_as(&session(ALICE), &format!("CLEAR GRAPH <{N1}> ; {write}"))
+        .unwrap_err();
+    assert!(e.contains("a request of its own"), "{e}");
+    assert_eq!(snapshot(store.graph()).0, before);
+    store.update_as(&session(ALICE), &write).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }

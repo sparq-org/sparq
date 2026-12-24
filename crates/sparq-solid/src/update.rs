@@ -32,8 +32,8 @@
 //!   evaluation, so the graphs authorized are exactly the graphs written. A destination
 //!   that is not a writable named graph denies the update before it writes anything.
 //!   The whole request runs on a fork and is committed only once every operation has
-//!   been authorized. A directory-backed store journals all resolved effects together,
-//!   including graph creation and removal.
+//!   been authorized, so a denial in any operation leaves the store untouched. A
+//!   directory-backed store commits the whole request as one journal frame;
 //! - a target whose graph name cannot be determined statically — a `CLEAR`/`DROP` of
 //!   `ALL`/`NAMED` graphs — is treated *conservatively*: the actor must be able to write
 //!   **every** named graph currently in the store, or the whole update is denied.
@@ -90,8 +90,7 @@ struct WriteReqs {
     wildcard: Option<Need>,
     /// The update is known to touch an auth-view input (an `.acl`/`.acr` or group
     /// document) — a successful update sets this so the caller re-materializes. Raised by
-    /// [`check`] for static targets and wildcards. Variable targets are checked
-    /// separately by [`authorize_writes`] once resolved.
+    /// [`check`] from the resolved target set and by any wildcard/variable-graph target.
     rematerialize_hint: bool,
 }
 
@@ -473,6 +472,23 @@ pub(crate) fn check(
 ) -> Result<Permit, String> {
     let mut reqs = analyze(upd);
 
+    // A `GRAPH ?var` target is authorized while its operation runs on the fork, so a denial
+    // in any operation discards the whole request. The root's journal then commits the
+    // request as one frame. Durable named graphs under an in-memory root (a rebuilt default
+    // graph) have no such journal, so there the operation must still be the whole request.
+    if reqs.var_graphs
+        && upd.operations.len() > 1
+        && graph.is_directory_backed()
+        && graph.persist_dir().is_none()
+    {
+        return Err(
+            "update denied: without a directory-backed default graph to journal it, a \
+             DELETE/INSERT … WHERE with a variable GRAPH target must be sent as a request \
+             of its own"
+                .to_owned(),
+        );
+    }
+
     if reqs.touches_default {
         return Err(
             "update denied: writes to the default graph are not permitted (pod data lives in \
@@ -574,9 +590,10 @@ pub(crate) fn authorize_writes(
 /// graph needs write on each of them). `Ok(true)` when an effect wrote an auth-view input, so
 /// the view must be rebuilt.
 ///
-/// A later operation can target a graph an earlier one named. Check all captured
-/// effects against the pre-request permissions, including those earlier names
-/// when authorizing a wildcard operation.
+/// [`check`] resolves a variable graph target against the store as it was before the request;
+/// a later operation of the same request can target a graph an earlier one named. Checking the
+/// effects closes that gap: whatever the request wrote, however its targets were reached, was
+/// authorized, and decides whether the view is rebuilt.
 pub(crate) fn check_effects(
     graph: &sparq_core::Graph,
     auth: &AuthIndex,

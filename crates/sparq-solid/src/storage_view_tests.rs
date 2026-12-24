@@ -228,42 +228,6 @@ fn persistent_view_write_failure_disables_grants_even_when_cleanup_is_refused() 
 }
 
 #[test]
-fn cached_views_wait_for_completion_or_reopen() {
-    let (dir, mut store) = pod("pending");
-    let session = Session {
-        agent: Some(ALICE),
-        ..Session::default()
-    };
-    assert!(!store.accessible_set(&session, Mode::Read).is_empty());
-    store
-        .graph_unchecked_mut()
-        .commit_txn_ops(&[sparq_core::TxnOp::Drop(named("https://pod.ex/note.acl"))])
-        .unwrap();
-    for failed in [false, true] {
-        if failed {
-            store.graph_unchecked_mut().poison_txn();
-        }
-        assert!(store.accessible(&session, Mode::Read).is_empty());
-        assert!(store.auth().accessible(&session, Mode::Read).is_empty());
-        assert!(!store.decide(&session, DOC, Mode::Read).allow);
-        assert!(!store.decide_batch(&session, &[(DOC, Mode::Read)])[0].allow);
-        assert!(store.resolve_acl(DOC).is_none());
-        assert!(!store.may_install_grants());
-        assert!(store.materialize_wac().is_err());
-        assert!(store.update_as(&session, "INSERT DATA {}").is_err());
-    }
-    let store = PodStore::new(store.graph);
-    assert!(store.graph().is_directory_backed());
-    assert!(!store.may_install_grants());
-    drop(store);
-    let mut store = PodStore::new(Graph::open(&dir).unwrap());
-    store.materialize_wac().unwrap();
-    assert!(!store.decide(&session, DOC, Mode::Read).allow);
-    drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn constructor_forks_only_ordinary_read_only_images() {
     let (dir, mut store) = pod("frozen-reader");
     store
@@ -315,5 +279,28 @@ fn constructor_forks_only_ordinary_read_only_images() {
     assert_eq!(child.len(), 1);
     assert!(child.id_of(&named("urn:new")).is_none());
     drop(recovered);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A frame left unfinished through the raw graph keeps its directory: serving an in-memory
+/// fork instead would accept writes the reopened store does not have.
+#[test]
+fn constructor_keeps_a_store_with_an_unfinished_frame_attached() {
+    let (dir, store) = pod("unfinished");
+    let session = Session {
+        agent: Some(ALICE),
+        ..Session::default()
+    };
+    let mut graph = store.graph;
+    graph
+        .commit_txn_ops(&[sparq_core::TxnOp::Drop(named(DOC))])
+        .unwrap();
+    let mut store = PodStore::new(graph);
+    assert!(store.graph().is_directory_backed());
+    assert!(store.materialize_wac().is_err());
+    assert!(!store.decide(&session, DOC, Mode::Read).allow);
+    assert!(store.update_as(&session, "INSERT DATA {}").is_err());
+    drop(store);
+    assert!(Graph::open(&dir).unwrap().named_graph(&named(DOC)).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }

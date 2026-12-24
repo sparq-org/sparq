@@ -984,15 +984,9 @@ fn aggregate_replay_reservation_errors_preserve_both_logs() {
         let mut root = store(&path, 0);
         for _ in 0..2 {
             if journal {
-                // Leave two complete journal frames with no materialized WAL records.
-                root.txn
-                    .as_mut()
-                    .unwrap()
-                    .append(&[TxnOp::Insert {
-                        slot: None,
-                        triple: triple(),
-                    }])
-                    .unwrap();
+                // Two frames that were never materialized.
+                let op = TxnOp::Insert { slot: None, triple: triple() };
+                root.txn.as_mut().unwrap().append(&[op]).unwrap();
             } else {
                 root.apply_delta(&[triple()], &[]).unwrap();
             }
