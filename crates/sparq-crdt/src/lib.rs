@@ -38,7 +38,9 @@
 //! There is no SPARQL here: the **evaluate-at-origin SPARQL Update compiler**
 //! and the sparq-core materialisation adapter are not in this crate yet, so it
 //! is `publish = false` and claims no conformance class from the proposal
-//! draft. Property tests are evidence for convergence, not a proof of it.
+//! draft. `tests/convergence` checks an executable model of the proposal
+//! exhaustively within small bounds, and this crate against that model on
+//! generated schedules. That is evidence for convergence, not a proof of it.
 //! Peers are assumed honest (`CRDT-SEC-1`); authenticating and authorising
 //! envelopes is the caller's job, before they reach this crate.
 //!
@@ -144,9 +146,8 @@ pub enum CrdtError {
         reason: String,
     },
     /// A dot occurred more than once where uniqueness is required
-    /// (`CRDT-WIRE-4`: within an envelope's adds or its removes, as both an
-    /// add and a remove of the same envelope, or already live under another
-    /// quad at the receiver).
+    /// (`CRDT-WIRE-4`: within an envelope's adds or its removes, or already
+    /// live under another quad at the receiver).
     DuplicateDot {
         /// Base64url form of the offending dot's replica identifier.
         replica: String,

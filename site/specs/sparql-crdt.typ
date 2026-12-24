@@ -1,10 +1,10 @@
 // [GPT-5.6] sq-tag1q.4 — SPARQL-CRDT: Conflict-Free Replicated RDF Datasets under
 // SPARQL Update, an Unofficial Proposal Draft.
 //
-// GREENFIELD STATUS. sparq has no SPARQL-CRDT implementation at this revision. Every
-// normative statement is therefore rendered inside an explicitly labelled Proposal block.
-// The proposal identifiers are stable, testable requirements for the opt-in implementation
-// beads that consume this document; none describes behaviour shipped today.
+// PROPOSAL STATUS. The opt-in crate sparq-crdt implements the replicated state, the join, the
+// envelope codec, and the durable journal and snapshots. No conformance class is claimed at this
+// revision, so every normative statement is rendered inside an explicitly labelled Proposal
+// block. The proposal identifiers are stable, testable requirements for that implementation.
 //
 // CLAIM BOUNDARY. The design establishes strong eventual consistency of the materialised
 // RDF quad set under the assumptions in the convergence section. It does not claim serialisability,
@@ -18,8 +18,8 @@
 #set par(justify: true)
 #set heading(numbering: "1.")
 
-// All requirements are proposals until the opt-in sparq-crdt implementation lands. Keeping
-// the label at each assertion site makes the greenfield status visible in both HTML and PDF.
+// All requirements are proposals until an implementation claims conformance. Keeping the
+// label at each assertion site makes that status visible in both HTML and PDF.
 #let proposal(id, body) = context {
   let label = "Proposal [" + id + "]"
   if target() == "html" {
@@ -62,14 +62,16 @@
   transports blank-node labels. Deltas and causal metadata live in a canonical out-of-band
   JSON journal/sidecar rather than in application RDF. Three independent conformance classes
   are defined: replica, delta-relay, and origin-evaluator. The entire normative surface is
-  labelled #emph[Proposal] because no SPARQL-CRDT code exists in sparq at this revision.
+  labelled #emph[Proposal] because no implementation claims conformance at this revision.
 ]
 
 #sotd()
 
 #intro-section("implementation-standing", "Implementation standing")[
-  #strong[Greenfield proposal.] This document is the normative design input to a future,
-  opt-in `sparq-crdt` capability. No current sparq crate claims any conformance class in this
+  #strong[Proposal, partly implemented.] The opt-in crate `sparq-crdt` implements the replicated
+  dataset state and join, the envelope codec, and the durable journal, snapshots and epoch changes
+  described here. It is tested against an executable model of the join and mutators; that is
+  evidence, not a proof. No current sparq crate claims any conformance class in this
   document. Every requirement appears in an amber #emph[Proposal] block and remains a proposal
   until an implementation and its conformance fixtures land. Informative explanations,
   examples, prior art, and proof sketches outside those blocks are not requirements.
@@ -484,9 +486,10 @@ English-language intention as “remove all stale things globally.”
   Operations in one SPARQL Update request #strong[MUST] be evaluated in source order against
   the local result of preceding operations, as SPARQL requires. An implementation
   #strong[MAY] join their data-delta fragments into one envelope only if the joined fragment
-  yields the same local state as that ordered evaluation and the entire request commits
-  atomically. A later delete in the request may therefore remove dots added earlier in the
-  request; a later add uses a fresh surviving dot.
+  yields the same live store as that ordered evaluation, up to which fresh dots are minted, and
+  the entire request commits atomically. A later delete in the request may therefore remove dots added earlier in the
+  request; a later add uses a fresh surviving dot. In a joined envelope, an addition that a later
+  operation of the same request removes is omitted altogether, and no dot is minted for it.
 ]
 
 #proposal("CRDT-UPD-RETRY-1")[
@@ -590,14 +593,30 @@ delta.context = union(all adds[i].dot, all removes[i].dots)
   Before journal commit, a receiver #strong[MUST] validate the format version, dataset
   identifier, membership epoch, origin/sequence identity, canonical encoding, quad grammar,
   blank-node absence, dot uniqueness, and all state invariants. An envelope whose `epoch` is
-  not the receiver's current membership epoch #strong[MUST] be rejected. An add dot
-  #strong[MUST NOT] also occur in that envelope's remove set, and its replica component
-  #strong[MUST] equal the envelope's `origin`: an origin mints dots only in its own counter
-  lineage. One dot #strong[MUST NOT] occur under two quads of the remove set. If a received dot is already
-  known under another quad, the envelope #strong[MUST] be rejected. Authentication and replica
-  authorisation are deployment responsibilities outside the CRDT algebra; unauthorised
-  envelopes #strong[MUST] be rejected before this validation path.
+  not the receiver's current membership epoch #strong[MUST] be rejected. An add dot's replica
+  component #strong[MUST] equal the envelope's `origin`: an origin mints dots only in its own
+  counter lineage. Every removed dot #strong[MUST] be contained in the envelope's own `basis`,
+  since the origin observed it there. An add dot #strong[MUST NOT] be contained in `basis`, since
+  it is fresh; it therefore #strong[MUST NOT] occur in the envelope's remove set either. One dot
+  #strong[MUST NOT] occur under two quads of the remove set. If a received add or
+  remove dot is live in the receiver's dot store under another quad, the envelope #strong[MUST] be
+  rejected. Authentication and replica authorisation are deployment responsibilities outside the
+  CRDT algebra; unauthorised envelopes #strong[MUST] be rejected before this validation path.
 ]
+
+The `basis` rules matter because a removal takes effect through its dots alone. They catch a faulty
+origin that names dots it never observed, such as a peer's future ones, which the join would then
+suppress on arrival. They do not stop a malicious origin, which can forge `basis` to match:
+assumption (f) of `CRDT-SEC-1` stands. A relay or service that keeps a data causal context of its own
+can demand more, that every removed dot is already in that context. Because honest envelopes may
+arrive out of order, it has to defer an envelope that fails this test until the missing additions
+arrive, not discard it.
+
+The check for another quad covers the live store only. Once a dot has been removed, the state
+`(store, context)` no longer records which quad it asserted, and a receiver is not required to keep
+that history. It does not need it for safety: the dot is in the context, so `CRDT-JOIN-1` suppresses
+any later add that carries it, under whichever quad. That no dot is ever minted for two quads is the
+origin's duty under `CRDT-DOT-1`, and an assumption of `CRDT-SEC-1`.
 
 == Journal frontier, relay, and catch-up
 
@@ -686,10 +705,11 @@ human review of the model and its correspondence to this document is pending. Th
 cover RDF processing, the wire format, delivery protocols, or any implementation.
 
 The join alone gives equal states even if two deltas use one dot for different quads: it drops
-that dot from both. A conforming receiver instead rejects an envelope whose dot it knows under
-another quad (`CRDT-WIRE-4`), so its state would depend on which delta arrived first. `CRDT-SEC-2`
-therefore needs the dot uniqueness that `CRDT-SEC-1` assumes. The proof derives from
-`CRDT-DOT-1` that replicas never disagree about the quad of a live dot.
+that dot from both. A conforming receiver instead rejects an envelope with a dot that is live in
+its store under another quad (`CRDT-WIRE-4`), so its state could depend on which delta arrived
+first. `CRDT-SEC-2` therefore needs the dot uniqueness that `CRDT-SEC-1` assumes. The proof derives
+from `CRDT-DOT-1` that replicas never disagree about the quad of a live dot, and that the dot checks
+of `CRDT-WIRE-4` accept every envelope of an origin that follows this document.
 
 == Add-wins scope
 

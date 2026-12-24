@@ -33,6 +33,7 @@ are lists up to permutation.
 | `CRDT-MUT-1` to `3` | `update_eq_sup`: the delta of an operation is the join of its `add` and `remove` fragments. `visible_update`: applied at its origin it deletes, then inserts. `insert_replaces`: an inserted quad is left with its new dots only. `update_replace`: also deleting an inserted quad changes nothing. `update_plain`: at the origin, suppressing the replaced dots changes neither the visible dataset nor the context. `mint_unique`: one dot per quad of a duplicate-free insertion list. |
 | `CRDT-UPD-BATCH-1` | `batch`: joining the fragments of successive operations preserves the ordered result. |
 | `CRDT-DOT-1` | `Reachable.agree`, `Reachable.unique`, `Reachable.next_unused`: see below. |
+| `CRDT-WIRE-4` | `Reachable.wire_checks`: its dot checks accept every envelope of a replica that follows the draft. |
 | `CRDT-SEC-2` | `convergence`: two finite histories with the same set of deltas give equal states, for any order, grouping, duplication or interleaved state joins. `convergence_seq` is the case of two delivery sequences and `convergence_visible` compares the datasets. `Reachable.converged` and `Reachable.quiescent` state it for running replicas. |
 | `CRDT-INTENT-1` | `observed_remove` and `add_wins` in both orders, for an addition and a removal from any two snapshots. `removals`: concurrent removals suppress the dots of both, and by `join_idem` a repeated one adds nothing. `add_keeps`: an addition leaves dots live that its origin had not observed. `Reachable.visible_iff`: a quad is visible exactly when an incorporated delta adds it with a dot that no incorporated delta removes or replaces. |
 | `CRDT-CTX-1` | `normalise_denote` and `normalise_normal`: one ordered pass preserves the denoted set and reaches normal form. `normal_unique`: that form is unique. `contains_iff`: `contains` is membership in the denoted set. |
@@ -46,7 +47,7 @@ quad and one dot the join is a maximum in a linear order (`join_rank`).
 Dot uniqueness is also preserved without a side condition linking the operands.
 If they disagree about the quad of a shared live dot, the join drops the dot from
 both (`collision`). A receiver that follows the draft does not perform that join.
-It rejects the envelope (`CRDT-WIRE-4`), so its state would depend on the order of
+It rejects the envelope (`CRDT-WIRE-4`), so its state could depend on the order of
 arrival. The draft's convergence claim therefore does need dot uniqueness, as
 `CRDT-SEC-1` assumes.
 
@@ -56,8 +57,15 @@ values, and exchange deltas, snapshots and grouped fragments over a network that
 may lose, repeat, delay and reorder them. An operation may be evaluated against an
 earlier state than the one it commits to; `Reachable.operate_live` gives its
 effect. In every reachable system, a state agrees with every other state and every
-fragment in transit on the quad of a live dot, so no honest fragment is rejected
-for that reason. The next dot of a replica is unknown everywhere.
+fragment in transit on the quad of a live dot. The next dot of a replica is
+unknown everywhere.
+
+`Reachable.wire_checks` shows that the dot checks of `CRDT-WIRE-4` never reject the
+envelope of such a replica, whichever replica receives it and however late. Its
+added dots belong to the origin and are not in the basis, its removed dots are in
+the basis, no dot has two quads within the envelope, and no added or removed dot is
+live at the receiver under another quad. The other checks of `CRDT-WIRE-4` concern
+encoding, identity and epochs, which the model does not have.
 
 ### Replacement and delivery order
 

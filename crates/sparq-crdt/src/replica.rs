@@ -340,12 +340,8 @@ impl Replica {
         if envelope.origin() == &self.id {
             return Err(self.uncertain_lineage(envelope.sequence()));
         }
+        // The basis contains the removed dots, so this covers them too.
         self.check_own_dots(envelope.basis())?;
-        for dot in envelope.removes().iter().flat_map(|remove| &remove.dots) {
-            if dot.replica() == &self.id && !self.state.context().contains(dot) {
-                return Err(self.uncertain_lineage(dot.counter()));
-            }
-        }
         self.state.check(&envelope)?;
         self.check_limits(&envelope)?;
         self.journal.append_decoded(id, canonical_bytes)?;
@@ -445,7 +441,10 @@ impl Replica {
 
     /// Replaces the durable snapshot, but only by one that will load again:
     /// the journal records it covers may be dropped next.
+    /// After a failed journal write it is unknown which epoch the journal is in
+    /// on disk, and a snapshot of a later one could not be opened with it.
     fn persist(&self, snapshot: &Snapshot) -> Result<(), CrdtError> {
+        self.journal.writable()?;
         Snapshot::decode(&snapshot.encode(), self.admission(), &self.limits)?;
         write_snapshot_file(&self.snapshot_path, snapshot)
     }
@@ -582,6 +581,7 @@ mod tests {
         replica.commit(delta).unwrap().encode()
     }
 
+    /// An envelope of a peer. `basis` is extended by what `removes` implies.
     fn foreign(
         origin: u8,
         sequence: u64,
@@ -590,7 +590,7 @@ mod tests {
         removes: &[(u64, Dot)],
     ) -> Vec<u8> {
         let mut context = CausalSummary::new();
-        for dot in basis {
+        for dot in basis.iter().chain(removes.iter().map(|(_, dot)| dot)) {
             context.insert(dot.clone());
         }
         DeltaEnvelope::new(
@@ -887,6 +887,33 @@ mod tests {
         assert!(a.reissue(&dot(1, 9)).is_err(), "never committed");
         a.checkpoint(&all()).unwrap();
         assert!(a.reissue(&dot(1, 1)).is_err(), "pruned");
+    }
+
+    #[test]
+    fn a_failed_journal_write_stops_every_later_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = open(&dir, 1);
+        edit(&mut a, &[1], &[]);
+        let before = view(&a);
+        a.journal.simulate_failed_write();
+        let delta = a.state().prepare([quad(2)], []);
+        let snapshot = a.snapshot().unwrap();
+        let failures = [
+            a.commit(delta).err(),
+            a.receive(&foreign(2, 1, &[], &[(2, 1)], &[])).err(),
+            a.checkpoint(&all()).err(),
+            a.join_snapshot(&snapshot).err(),
+            a.advance_epoch(4).err(),
+        ];
+        for failure in failures {
+            assert!(matches!(failure, Some(CrdtError::Io(_))), "{failure:?}");
+        }
+        assert_eq!(view(&a), before);
+        drop(a);
+        assert!(!dir.path().join(SNAPSHOT_FILE).exists());
+        let mut a = open(&dir, 1);
+        assert_eq!(view(&a), before);
+        edit(&mut a, &[2], &[]);
     }
 
     #[test]

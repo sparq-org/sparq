@@ -24,6 +24,7 @@ import Lean
 #print axioms Crdt.Sys.Reachable.agree
 #print axioms Crdt.Sys.Reachable.next_unused
 #print axioms Crdt.Sys.Reachable.operate_live
+#print axioms Crdt.Sys.Reachable.wire_checks
 #print axioms Crdt.Sys.Reachable.converged
 #print axioms Crdt.Sys.Reachable.quiescent
 #print axioms Crdt.Sys.Reachable.visible_iff
@@ -43,9 +44,9 @@ or not, uses another axiom. An `example` leaves no declaration to check. -/
 open Lean in
 run_cmd
   let env ← getEnv
-  for (n, _) in env.constants.map₁ do
-    let some i := env.getModuleIdxFor? n | continue
-    if (`Crdt).isPrefixOf env.header.moduleNames[i.toNat]! then
+  for (n, _) in env.constants.toList do
+    let m := (env.getModuleIdxFor? n).elim env.mainModule (env.header.moduleNames[·.toNat]!)
+    if (`Crdt).isPrefixOf m then
       for a in ← collectAxioms n do
         unless [``propext, ``Classical.choice, ``Quot.sound].contains a do
           throwError "{n} depends on {a}"

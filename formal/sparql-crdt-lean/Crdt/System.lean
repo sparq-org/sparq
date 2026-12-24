@@ -111,6 +111,11 @@ inductive Reachable : Sys Q R → Prop
   | init : Reachable init
   | step {s t} : Reachable s → Step s t → Reachable t
 
+/-- `t` is a later point of a run through `s`. -/
+inductive Later (s : Sys Q R) : Sys Q R → Prop
+  | now : Later s s
+  | step {t u} : Later s t → Step t u → Later s u
+
 structure Inv (s : Sys Q R) : Prop where
   wf : ∀ x, s.made x → x.WF
   bound : ∀ x, s.made x → ∀ d, x.ctx d → d.counter ≤ s.count d.replica
@@ -250,8 +255,7 @@ theorem Reachable.agree (r r' : R) : Agree (s.state r) (s.state r') := by
 
 theorem Reachable.unique (r : R) : (s.state r).Unique := h.agree r r
 
-/-- The same holds against every fragment that a replica may still receive, so
-    the rejection of a dot that is live under another quad never applies. -/
+/-- The same holds against every fragment that a replica may still receive. -/
 theorem Reachable.agree_mail (r : R) {x p} (m : s.mail x p) : Agree (s.state r) x := by
   rw [(h.inv.state r).2, (h.inv.mail x p m).2]
   exact h.inv.sup_agree (h.inv.state r).1 (h.inv.mail x p m).1
@@ -268,10 +272,11 @@ theorem Reachable.next_unused (r : R) {d : Dot R} (e : d.replica = r) (c : s.cou
     rw [(h.inv.mail x p m).2] at l
     exact Nat.not_lt.2 (h.inv.sup_bound (h.inv.mail x p m).1 d l) c
 
-theorem Reachable.agree_basis {r : R} {x} (b : s.Basis r x) : Agree x (s.state r) := by
+/-- A basis agrees with every replica, not only with its own. -/
+theorem Reachable.agree_basis {r r' : R} {x} (b : s.Basis r x) : Agree x (s.state r') := by
   obtain ⟨p, k, rfl⟩ := h.inv.basis b
-  rw [(h.inv.state r).2]
-  exact h.inv.sup_agree k (h.inv.state r).1
+  rw [(h.inv.state r').2]
+  exact h.inv.sup_agree k (h.inv.state r').1
 
 omit h in
 theorem operate_state (s : Sys Q R) (r : R) (x) (del : Q → Prop) (ins : List Q) :
@@ -319,6 +324,48 @@ theorem Reachable.visible_iff (r : R) (q : Q) :
   refine Classical.byContradiction fun n => k y m' ⟨c, fun p l' => n ?_⟩
   rw [h.inv.owner x y ((h.inv.state r).1 x m) ((h.inv.state r).1 y m') q p d l l']
   exact l'
+
+theorem Reachable.later {t : Sys Q R} (l : Later s t) :
+    Reachable t ∧ ∀ y, s.made y → t.made y := by
+  induction l with
+  | now => exact ⟨h, fun _ m => m⟩
+  | step _ u ih =>
+    refine ⟨.step ih.1 u, fun y m => ?_⟩
+    have := ih.2 y m
+    cases u <;> first | exact this | exact .inl this
+
+/-- The dot checks of `CRDT-WIRE-4` accept the envelope of every operation, at
+    every replica and at every later time. Its `adds` are the minted dots, its
+    `removes` the dots that the basis `x` has for the deleted and inserted quads. -/
+theorem Reachable.wire_checks {r : R} {x} (b : s.Basis r x) (del : Q → Prop) (ins : List Q)
+    {t : Sys Q R} (l : Later (s.operate r x del ins) t) :
+    let adds := mint r (s.count r) ins
+    let removes := fun q d => (del q ∨ q ∈ ins) ∧ x.live q d
+    (∀ q d, adds q d → d.replica = r ∧ ¬x.ctx d) ∧
+    (∀ q d, removes q d → x.ctx d) ∧
+    (∀ q q' d, adds q d → adds q' d → q = q') ∧
+    (∀ q q' d, removes q d → removes q' d → q = q') ∧
+    ∀ r' q q' d, adds q d ∨ removes q d → (t.state r').live q' d → q = q' := by
+  obtain ⟨p, k, e⟩ := h.inv.basis b
+  have ⟨ht, mono⟩ := Reachable.later (.step h (.operate s r b del ins)) l
+  have ux : x.Unique := e ▸ h.inv.sup_agree k k
+  refine ⟨fun q d a => ⟨?_, ?_⟩, fun q d m => ?_, fun _ _ _ => mint_one,
+    fun q q' d m m' => ux q q' d m.2 m'.2, fun r' q q' d m a => ?_⟩
+  · exact a.choose_spec.2.1
+  · obtain ⟨i, _, rfl, c⟩ := a
+    intro c'
+    have := h.inv.sup_bound k d (e ▸ c')
+    omega
+  · rw [e] at m ⊢
+    exact sup_wf (fun y m => h.inv.wf y (k y m)) q d m.2
+  · rw [(ht.inv.state r').2] at a
+    obtain ⟨⟨z, mz, lz⟩, _⟩ := a
+    have oz := (ht.inv.state r').1 z mz
+    rcases m with m | ⟨_, m⟩
+    · exact ht.inv.owner _ z (mono _ (.inr rfl)) oz q q' d m lz
+    · rw [e] at m
+      obtain ⟨⟨y, my, ly⟩, _⟩ := m
+      exact ht.inv.owner y z (mono y (.inl (k y my))) oz q q' d ly lz
 
 end
 

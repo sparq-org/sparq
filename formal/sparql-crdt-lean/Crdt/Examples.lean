@@ -124,4 +124,23 @@ example : ∃ s : Sys Nat Bool, Reachable s ∧ (∀ r x, s.made x → s.seen r 
           simp [s₃, s₂, s₁, operate, merge, post, skip, init]
   exact ⟨s₆, r₆, all, eq, fun | false => vis | true => eq ▸ vis⟩
 
+open Sys in
+/-- Replica `true` receives an addition of 7, skips three counters and commits a
+    removal of 7 that it had evaluated against its earlier, empty state. The
+    addition is concurrent with that removal, so 7 stays visible. -/
+example : ∃ s : Sys Nat Bool, Reachable s ∧ s.count true = 3 ∧ (s.state true).visible 7 := by
+  let s₁ := (init : Sys Nat Bool).post State.bot fun _ => False
+  let s₂ := s₁.operate false State.bot (fun _ => False) [7]
+  let x₂ := s₁.delta false State.bot (fun _ => False) [7]
+  let s₃ := s₂.merge true x₂ (· = x₂)
+  let s₄ := s₃.skip true 3
+  have r₁ : Reachable s₁ := .step .init (.snapshot _ true)
+  have r₂ : Reachable s₂ := .step r₁ (.operate _ _ (.inl rfl) _ _)
+  have r₃ : Reachable s₃ := .step r₂ (.receive _ _ (.inr ⟨rfl, rfl⟩))
+  have r₄ : Reachable s₄ := .step r₃ (.skip ..)
+  have b : s₄.Basis true State.bot := .inr ⟨_, .inl (.inr ⟨rfl, rfl⟩)⟩
+  refine ⟨_, .step r₄ (.operate _ _ b (· = 7) []), rfl, ⟨false, 1, by decide⟩, ?_⟩
+  refine (r₄.operate_live b _ _ _ _).2 (.inl ⟨?_, fun h => h.2⟩)
+  exact .inr (.inr ⟨⟨0, rfl, rfl, rfl⟩, id⟩)
+
 end Crdt.Examples
