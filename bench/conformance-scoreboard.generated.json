@@ -423,6 +423,21 @@
       }
     },
     {
+      "ci_job": "solid-conformance",
+      "command": "cargo test -p sparq-solid --test conformance_solid_sparql_query",
+      "family": "Solid SPARQL query",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "Solid SPARQL query semantics",
+      "note": "the vendored query-semantics cases of the Access-Controlled SPARQL Query over a Solid Pod Editor's Draft (jeswr/solid-sparql-query, not a W3C suite), run on the PodStore read path: empty default graph, union opt-in, non-disclosure",
+      "ratchet_floor": 15,
+      "runner": {
+        "crate": "sparq-solid",
+        "kind": "crate-test",
+        "target": "conformance_solid_sparql_query"
+      }
+    },
+    {
       "ci_job": "jsonld-conformance",
       "command": "cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite",
       "family": "W3C JSON-LD",
@@ -881,8 +896,8 @@
   ],
   "title": "sparq conformance scoreboard",
   "totals": {
-    "conformance_floor_total": 8490,
-    "conformance_suites": 46,
+    "conformance_floor_total": 8505,
+    "conformance_suites": 47,
     "extension_assertion_total": 19708,
     "extension_suites": 11
   }

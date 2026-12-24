@@ -22,6 +22,7 @@
 # are deliberately NOT legs here — they need fetched W3C fixtures and/or the loopback
 # server stack and run in ci.yml's dedicated conformance jobs instead. Only HERMETIC
 # lanes (committed fixtures, no network, no fetch step) belong in this file.
+# `src/` unit tests that a lane feature gates run there too: the lane passes `--lib`.
 
 # sparq-conformance: the GeoSPARQL geometry-function differential vs the captured
 # GEOS golden truth-table (bench/geo/function-golden/, COMMITTED — fully hermetic:

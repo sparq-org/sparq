@@ -14,6 +14,7 @@
 #![cfg(not(feature = "legacy-union-default-graph"))]
 
 use oxrdf::Term;
+use sparq_conformance_floors::solid::SPARQL_QUERY_FLOOR;
 use sparq_core::Graph;
 use sparq_solid::{Mode, PodStore, Session};
 use std::collections::BTreeSet;
@@ -158,5 +159,9 @@ fn solid_sparql_query_query_semantics_conformance() {
 
     assert_eq!(passed, cases.len(), "every case in the suite must run and pass");
     // Guard against silent shrinkage of the vendored suite.
-    assert!(passed >= 15, "the query-semantics suite unexpectedly shrank to {passed} cases");
+    println!("Solid SPARQL query semantics pass {passed} (floor {SPARQL_QUERY_FLOOR})");
+    assert!(
+        passed >= SPARQL_QUERY_FLOOR,
+        "the query-semantics suite unexpectedly shrank to {passed} cases"
+    );
 }
