@@ -147,6 +147,11 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
         /// The running total equals a fresh measurement, and bounds the
         /// encoding whatever this replica and the known ones mint next.
         #[test]

@@ -55,11 +55,17 @@ pub const DATA_RESERVE_DIVISOR: usize = 4;
 /// envelope before the first gap. Anything further is
 /// [`crate::CrdtError::AtCapacity`] until the gap closes.
 ///
-/// It bounds what one origin can make the journal frontier hold. An honest
-/// origin leaves no gaps, so only reordering in transit comes near this, and an
-/// origin that skips sequences blocks nobody but itself. The bound holds across
-/// membership epochs, as the frontier does, and joining snapshots of replicas
-/// that keep to it cannot exceed it.
+/// It bounds what one origin's envelopes can make the journal frontier hold.
+/// Within one membership epoch an honest origin leaves no gaps, so only
+/// reordering in transit comes near this, and an origin that skips sequences
+/// blocks nobody but itself. Joining snapshots of replicas that keep to the
+/// bound cannot exceed it.
+///
+/// An epoch change can leave a gap that no envelope closes: a peer that missed
+/// envelopes of the earlier epoch can no longer get them, and their sequences
+/// count here along with all later ones. Before the two together reach the
+/// bound, such a peer must join a [`crate::Snapshot`] of a replica that has
+/// them. See [`crate::Replica::reissue`].
 pub const MAX_SEQUENCE_GAP: u64 = 1024;
 
 /// Resource bounds checked **before** allocation while decoding (research
