@@ -85,6 +85,7 @@ During presentation the holder checks the assignment against each row and self-v
 The first public input binds the request digest, domain, challenge, window, entry, key digest, policy, bounds, query constants, canonical answer, decoded rows and compressed commitment. Every word that the circuit reads is also a public input of its own, in the order documented on `statement::Inputs`. The verifier computes the whole list and `VerifierKey` rejects any other length. The length depends only on the shape, and padding is zero. A very wide result folds the list into one input.
 Derive independent bases by SHA-256 of ASCII `sparq/exact-g16/commit/v1`, a byte index (blinder, high, low starting at zero) and big-endian u32 counter from zero.
 Accept canonical big-endian y, choose smaller x, clear the cofactor and require nonidentity prime subgroup membership. Blind two dataset hash limbs with a fresh uniform scalar. Encode little-endian y with high bit x > −x.
+Inside the circuit, the dataset hash also tags the identity of every IRI and blank node that a signed table opens. In joins and groups no signed word can therefore equal an unbound cell, an unused row or a blank node of another credential. The issuer still attests that the identity, kind and value of one cell describe the same term.
 BN254's classical strength limits active soundness. The passive hiding target for honest proof bytes relies on fresh randomness and correct implementation.
 
 ## Holder prover and timing
