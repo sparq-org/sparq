@@ -429,5 +429,5 @@ fn printed_digits_round_like_their_spelling() {
 #[test(should_fail_with = "IEEE upper midpoint")]
 fn printed_digits_reject_another_image() {
     let long = digits(0x3ff0000010000000, false, one_binade());
-    let _position = crate::ops_sequence_numeric::checked_image(printed_parts::<20>(long), 0x3f800000, true);
+    let _position = crate::term_float::checked_image(printed_parts::<20>(long), 0x3f800000, true);
 }

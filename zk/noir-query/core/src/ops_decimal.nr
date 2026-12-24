@@ -16,14 +16,9 @@ pub(crate) fn zero() -> Value {
     Value { integer: false, negative: false, magnitude: 0, scale: 0 }
 }
 
-// L bounds the scale from the public opening or arithmetic expression.
-// Zero selects the general conversion for unbounded intermediates.
+// L is the public scale bound. One conversion serves every scale.
 pub(crate) fn ieee<let L: u32>(n: Value, single: bool) -> u64 {
-    if (L > 0) & (L <= 72) {
-        crate::term_float::short_decimal(n.magnitude, n.scale, n.negative, single)
-    } else {
-        crate::term_float::from_decimal(n.magnitude, n.scale, n.negative, single)
-    }
+    crate::term_float::from_decimal(n.magnitude, n.scale, n.negative, single)
 }
 
 fn limit(integer: bool, negative: bool) -> u128 {

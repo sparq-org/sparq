@@ -5,6 +5,7 @@ pub mod credential_content;
 pub mod term;
 mod term_key;
 mod term_float;
+mod term_image;
 
 mod suite_tests;
 pub mod suite_entry;

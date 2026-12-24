@@ -95,7 +95,7 @@ fn lexical<let L: u32>(p: Parts<L>, effective: i32) -> Magnitude {
 // the upper midpoint is half the smallest subnormal. Overflow uses the
 // virtual successor of the largest finite value with an even significand.
 pub(crate) struct Interval {
-    pub(crate) lower: u64, pub(crate) upper: u64, center: u64,
+    pub(crate) lower: u64, pub(crate) upper: u64, pub(crate) center: u64,
     pub(crate) shift: i32, pub(crate) even: bool, pub(crate) infinite: bool,
 }
 
@@ -132,30 +132,6 @@ fn rounded(x: Magnitude, bits: u64, single: bool) -> (Magnitude, bool) {
     assert(!below & (!at_lower | even), "IEEE lower midpoint");
     assert(infinite | (!above & (!at_upper | even)), "IEEE upper midpoint");
     (multiply(unit, bounds.center), infinite)
-}
-
-// Verify a nonnegative candidate, including the side of its rounding
-// interval needed by MIN and MAX when comparing exact and IEEE terms.
-// The significant part has no leading zeros. At an ordinary exponent
-// every digit is within the fixed decimal scale used by rounded().
-pub(crate) fn checked_image<let L: u32>(p: Parts<L>, bits: u64, single: bool) -> u8 {
-    let infinity: u64 = if single { 0x7f800000 } else { 0x7ff0000000000000 };
-    let order = p.effective + p.significant as i32;
-    if !p.valid | (p.significant == 0) {
-        assert(bits == 0, "empty IEEE image");
-        1
-    } else if order < -325 {
-        assert(bits == 0, "tiny IEEE image");
-        2
-    } else if order > 309 {
-        assert(bits == infinity, "huge IEEE image");
-        0
-    } else {
-        let x = lexical(p, p.effective);
-        let (image, infinite) = rounded(x, bits, single);
-        let (less, equal) = magnitude_cmp(x, image);
-        if infinite | less { 0 } else if equal { 1 } else { 2 }
-    }
 }
 
 fn finite(negative: bool, zero: bool, infinite: bool, magnitude: Magnitude) -> Number {
