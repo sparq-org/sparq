@@ -102,6 +102,18 @@ fn ask_has_modifier(text: &str) -> bool {
         if *lit == Literal::from(true))
 }
 
+// Whether a valid query uses the keyword HAVING. The algebra shows it as a
+// filter if there is no group. Another spelling renames a variable, an IRI, a
+// text or a comment with this word consistently, but is not a keyword.
+fn has_having(text: &str) -> bool {
+    let mut bytes = text.as_bytes().to_vec();
+    for (start, word) in text.to_ascii_lowercase().match_indices("having") {
+        bytes[start + word.len() - 1] = b'x';
+    }
+    let renamed = String::from_utf8(bytes).expect("only ASCII letters change");
+    SparqlParser::new().parse_query(&renamed).is_err()
+}
+
 impl Plan {
     pub fn is_ask(&self) -> bool {
         matches!(self.form, Form::Ask)
@@ -304,6 +316,9 @@ impl Plan {
         };
         let prepared = prepare(deferred)?;
         if patterns.expressions {
+            if has_having(text) {
+                return Err(Error::UnsupportedQuery);
+            }
             // A VERSION can ask for other boolean values.
             prepared
                 .resolve_ebv_semantics(Some(EbvSemantics::Draft20260912))

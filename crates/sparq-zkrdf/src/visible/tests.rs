@@ -215,6 +215,36 @@ fn expressions_that_no_view_can_justify_are_refused() {
         let refusal = Err(Error::UnsupportedQuery);
         assert_eq!(admit(Profile::CompactMatches, query), refusal, "{query}");
     }
+    // HAVING without a group is a filter in the algebra. It keeps the range
+    // proofs of the older profiles, but has no visible expressions.
+    let having = "SELECT ?x { ?s :p ?x ; :n ?h } HAVING";
+    for (query, accepted) in [
+        (format!("{having} (?h > 1)"), true),
+        (format!("{having} (?x > 1)"), false),
+        (format!("{having} (?x != 1) LIMIT 1"), false),
+        (
+            format!("{having} (?x != 1)").replace("HAVING", "having"),
+            false,
+        ),
+        (format!("{having} (?h > 1) (STRLEN(?x) = 1)"), false),
+        (
+            "SELECT ?Having { ?s :having ?Having FILTER(?Having != 'having') } # HAVING (true)"
+                .into(),
+            true,
+        ),
+    ] {
+        let expected = accepted.then_some(()).ok_or(Error::UnsupportedQuery);
+        assert_eq!(admit(Profile::CompactMatches, &query), expected, "{query}");
+    }
+    // Only a range proof needs an interval, so only a hidden variable is
+    // refused if none is left.
+    for (projection, accepted) in [("?x", true), ("?s", false)] {
+        for condition in ["?x > 5 && ?x < 3", "?x > 5 && ?x < 'a'"] {
+            let query = format!("SELECT {projection} {{ ?s :p ?x FILTER({condition}) }}");
+            let found = admit(Profile::CompactMatches, &query);
+            assert_eq!(found.is_ok(), accepted, "{query} {found:?}");
+        }
+    }
     // The boolean values of another version do not apply.
     let query = "SELECT ?x { ?s :p ?x FILTER(!?x) }";
     for (version, accepted) in [("1.1", false), ("1.2", true), ("other", false)] {
@@ -678,6 +708,16 @@ fn shown_and_hidden_operands_mix_in_every_scope() {
             0,
             &["urn:ann"],
         ),
+        // A variable that only one arm takes from the query stays hidden in
+        // the other. The query value compares as a typed constant.
+        (
+            "SELECT ?n {
+               { VALUES ?m { '070'^^xsd:unsignedByte } ?s :label ?n } UNION { ?s :name ?n ; :age ?m }
+               FILTER(?m > 60) }",
+            "\"Acme Ltd\"\n\"Blub\"\n\"Cat\"@en",
+            1,
+            &["\"63\"", "urn:cat"],
+        ),
         // Conditions inside and outside an OPTIONAL.
         (
             "SELECT ?n ?f { ?s :name ?n FILTER(!isIRI(?n) && LANG(?n) = 'en')
@@ -807,6 +847,105 @@ fn a_failed_bind_refuses_its_row_even_if_a_join_supplies_a_value() {
         let p = exchange(*holder, &request, &wallet).unwrap();
         assert_eq!(cells(&p).len(), 1);
         assert_eq!(cells(&p)[0][0], "\"17\"");
+    }
+}
+
+#[test]
+fn only_literals_of_some_kinds_have_no_equality() {
+    // The first four differ in kind, and the engine has no value for a pair of
+    // them. It has one for every other pair of different kinds.
+    let kinds = [
+        "1",
+        "'a'",
+        "true",
+        "'2024-02-29T12:00:00Z'^^xsd:dateTime",
+        "'2024-02-29Z'^^xsd:date",
+        "'a'@en",
+        ":a",
+    ];
+    for (i, x) in kinds.iter().enumerate() {
+        for (j, y) in kinds.iter().enumerate().filter(|(j, _)| i != *j) {
+            let (low, high) = (i.min(j), i.max(j));
+            let error = high < 4 || low < 3 && high == 4;
+            let body = format!(":s :p {x} ; :q {y} .");
+            for (operator, holds) in [("=", false), ("!=", true)] {
+                let query = format!("SELECT * {{ ?s :p ?x ; :q ?y FILTER(?x {operator} ?y) }}");
+                let (request, wallet) = setup(&query, &[&body]);
+                let found = exchange(prove, &request, &wallet).is_ok();
+                assert_eq!(found, holds && !error, "{x} {operator} {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn times_with_and_without_a_timezone_compare_beyond_fourteen_hours() {
+    // The zoned time is noon. At exactly fourteen hours there is no value.
+    for (other, less) in [
+        ("'2024-03-01T01:59:59'^^xsd:dateTime", false),
+        ("'2024-03-01T02:00:00'^^xsd:dateTime", false),
+        ("'2024-03-01T02:00:01'^^xsd:dateTime", true),
+        ("'2024-03-01T02:00:00.001'^^xsd:dateTime", true),
+        ("'2024-03-01T02:00:01Z'^^xsd:dateTime", true),
+        ("'2024-02-29T12:00:01Z'^^xsd:dateTime", true),
+    ] {
+        let zoned = "'2024-02-29T12:00:00Z'^^xsd:dateTime";
+        for operator in ["<", "!="] {
+            let query = format!("SELECT * {{ ?s :p ?x ; :q ?y FILTER(?x {operator} ?y) }}");
+            let body = format!(":s :p {zoned} ; :q {other} .");
+            let (request, wallet) = setup(&query, &[&body]);
+            let found = exchange(prove, &request, &wallet).is_ok();
+            assert_eq!(found, less, "{operator} {other}");
+        }
+    }
+    // A date is the instant of its midnight.
+    for (other, less) in [("2024-02-29", false), ("2024-03-01", true)] {
+        let query = "SELECT * { ?s :p ?x ; :q ?y FILTER(?x < ?y) }";
+        let body = format!(":s :p '2024-02-29Z'^^xsd:date ; :q '{other}'^^xsd:date .");
+        let (request, wallet) = setup(query, &[&body]);
+        assert_eq!(exchange(prove, &request, &wallet).is_ok(), less, "{other}");
+    }
+}
+
+#[test]
+fn a_term_condition_removes_a_solution_whatever_the_filter_says() {
+    // The filter is true for each solution, and one has an ill-typed term.
+    // Another solution has an ill-typed term and a false filter.
+    let query = "SELECT ?x ?y { ?s :p ?x ; :q ?y FILTER(?x = 1 || ?y < 3) }";
+    let ill = "'x'^^xsd:integer";
+    for (body, refusal) in [
+        (
+            format!(":a :p 1 ; :q 1 . :b :p 1 ; :q {ill} ."),
+            Some(Error::UnsupportedComparison),
+        ),
+        (format!(":a :p 1 ; :q 1 . :b :p 2 ; :q {ill} ."), None),
+    ] {
+        let (request, wallet) = setup(query, &[&body]);
+        for (i, holder) in HOLDERS.into_iter().enumerate() {
+            let found = exchange(holder, &request, &wallet);
+            if let (0, Some(refusal)) = (i, refusal) {
+                assert_eq!(found.unwrap_err(), refusal);
+                continue;
+            }
+            assert_eq!(cells(&found.unwrap()).len(), 1, "{body}");
+        }
+    }
+    // The verifier removes the solution as well.
+    let row = [1, 1].map(|x| Literal::from(x).into()).to_vec();
+    let (request, wallet) = setup(query, &[&format!(":a :p 1 ; :q {ill} .")]);
+    for row in [
+        row,
+        vec![
+            Literal::from(1).into(),
+            Literal::new_typed_literal("x", xsd::INTEGER).into(),
+        ],
+    ] {
+        let result = Answer::Select {
+            variables: vec!["x".into(), "y".into()],
+            rows: vec![row],
+        };
+        let verdict = claim(&request, &wallet[0], "", result);
+        assert!(verdict.is_err_and(|error| error != Error::InvalidProof));
     }
 }
 
