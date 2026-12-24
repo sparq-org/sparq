@@ -82,7 +82,7 @@
 # rescue exists ONLY in the CONJUNCTION of the two features, so neither leg above runs a line of
 # it — tests/abox_cdomain.rs is `#![cfg(all(feature = "abox", feature = "cdomain"))]` and the
 # `cfg(all(…))` arms in extract.rs (`abox_data_literals`, the `cd_abox_point` map, the `abox_point`
-# rescue branch) compile out on BOTH single-feature legs. It also pins the OTHER direction: the
+# rescue branch) compile out on BOTH single-feature legs, as does tests/key_values.rs. It also pins the OTHER direction: the
 # `#[cfg(feature = "cdomain")]` half of `src/abox.rs`'s `data_property_assertion_is_a_counted_skip`
 # (the plain `abox` leg runs the `not(cdomain)` half). No new dep beyond `cdomain`'s existing
 # optional sparq-substrate. Verified locally: `cargo test -p sparq-reason-el --features abox,cdomain`
@@ -122,14 +122,14 @@
   test: true
 
 # sq-clsv6 (Phase E5): sparq-reason-el's `incremental` feature — incremental
-# classification under TBox edits (`IncrementalClassifier`, the delta-seeded resume of a live
-# CR1–CR6 saturation). Same gap as the legs above: tests/incremental.rs uses
+# classification under TBox edits (`IncrementalClassifier`, the repair of a live CR1–CR6
+# saturation). Same gap as the legs above: tests/incremental.rs uses
 # `sparq_reason_el::IncrementalClassifier`, which only EXISTS under this feature, and the whole
 # incremental.rs module + `classify::resaturate` + the extract.rs delta helpers are
 # `#[cfg(feature = "incremental")]` — so the default build (and ci.yml's `--workspace
 # --all-targets` archive, which passes NO `--features`) compiles them EMPTY and runs ZERO of them.
 # This leg is the ONLY thing that runs the acceptance oracle: the ELK-derived edited-TBox closure
-# fixtures plus the randomized add / add-and-retract / triple-at-a-time streams that pin every
+# fixtures plus the randomized edit streams and random retracted TBoxes that pin every
 # post-edit hierarchy equal to a full re-classification. No new dep (`incremental = []`, reuses
 # sparq-core + rustc-hash + oxrdf).
 - name: "sparq-reason-el (incremental — E5 classification under TBox edits)"

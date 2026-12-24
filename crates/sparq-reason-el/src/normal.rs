@@ -70,6 +70,11 @@ pub struct Names {
     /// trigger (a derived `∃r.Self ∈ S(X)` must add the self-loop link) and the ABox self-loop
     /// realisation readoff.
     self_of_concept: FxHashMap<Concept, Role>,
+    /// Named classes and self-restrictions the graph last re-extracted no longer mentions. They
+    /// keep their concept, so one that comes back finds its row again, but are not looked up until
+    /// then.
+    #[cfg(feature = "incremental")]
+    unmentioned: FxHashSet<Concept>,
     /// Structural normalization names survive across normalizers (including incremental edits).
     definitions: FxHashMap<Definition, Concept>,
 }
@@ -108,6 +113,8 @@ impl Names {
     /// here (see [`crate::extract`]).
     pub fn class(&mut self, dict_id: Id) -> Concept {
         if let Some(&c) = self.by_dict.get(&dict_id) {
+            #[cfg(feature = "incremental")]
+            self.unmentioned.remove(&c);
             return c;
         }
         let c = self.to_dict.len() as Concept;
@@ -204,6 +211,8 @@ impl Names {
     /// sides of a `⊑` unifies on one atom (CR1 then threads `∃r.Self ⊑ D`, i.e. CR-Self-2).
     pub fn self_concept(&mut self, role: Role) -> Concept {
         if let Some(&c) = self.self_by_role.get(&role) {
+            #[cfg(feature = "incremental")]
+            self.unmentioned.remove(&c);
             return c;
         }
         let c = self.to_dict.len() as Concept;
@@ -225,7 +234,20 @@ impl Names {
     /// trigger test: a SAME-NOMINAL self-link `({a},{a}) ∈ R(r)` reads off as `∃r.Self ∈
     /// S({a})`. Returns `None` on a `hasSelf`-free ontology, so that path's cost is unchanged.
     pub fn self_concept_of(&self, role: Role) -> Option<Concept> {
-        self.self_by_role.get(&role).copied()
+        let c = self.self_by_role.get(&role).copied();
+        #[cfg(feature = "incremental")]
+        let c = c.filter(|c| !self.unmentioned.contains(c));
+        c
+    }
+
+    /// Every self-restriction `(∃r.Self, r)` in use, in no particular order.
+    #[cfg(feature = "incremental")]
+    pub fn self_concepts(&self) -> impl Iterator<Item = (Concept, Role)> + '_ {
+        let live = |c: &Concept| !self.unmentioned.contains(c);
+        self.self_of_concept
+            .iter()
+            .map(|(&c, &r)| (c, r))
+            .filter(move |(c, _)| live(c))
     }
 
     /// Whether ANY self-restriction was minted — the O(1) fast-path guard that keeps the CR-Self
@@ -235,8 +257,20 @@ impl Names {
         !self.self_by_role.is_empty()
     }
 
+    /// Starts a re-extraction of the whole graph into this table: every named class and
+    /// self-restriction counts as unmentioned until it is mapped again.
+    #[cfg(feature = "incremental")]
+    pub fn begin_re_extraction(&mut self) {
+        self.unmentioned
+            .extend(self.by_dict.values().chain(self.self_by_role.values()));
+    }
+
     /// The dict id of a concept, if it is a NAMED class (⊤/⊥/fresh names return `None`).
     pub fn dict_of(&self, c: Concept) -> Option<Id> {
+        #[cfg(feature = "incremental")]
+        if self.unmentioned.contains(&c) {
+            return None;
+        }
         self.to_dict.get(c as usize).copied().flatten()
     }
 
@@ -388,7 +422,9 @@ impl<'a> Normalizer<'a> {
                 parts.first().map(|p| self.lhs_concept(p)).unwrap_or(TOP)
             }
             Expr::Exists(r, inner) => {
-                let c = self.rhs_concept(inner); // filler in a positive (RHS-like) position
+                // The filler is a subclass position too: `C ⊑ X, ∃r.X ⊑ D`. Naming it by
+                // `X ⊑ C` would match only successors spelled like the filler.
+                let c = self.lhs_concept(inner);
                 let x = self.names.definition(Definition::LhsExists(*r, c));
                 // Re-emit definitions even on a cache hit: this normalizer's output
                 // must stand alone, while an incremental delta may repeat old axioms.

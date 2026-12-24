@@ -23,7 +23,8 @@
 //     DERIVED value on every key witnesses the OWL 2 key-satisfaction antecedent, so `a = b` in every
 //     model. Firing on a PARTIAL match is impossible BY CONSTRUCTION (the per-property shared-value
 //     sets must ALL be non-empty AND pairwise-intersecting). Object keys match on a shared nominal
-//     successor; data keys on a shared literal TERM (identical terms ⇒ identical values — sound).
+//     successor; data keys on a shared literal TERM (identical terms ⇒ identical values — sound)
+//     or, with `cdomain`, a shared data VALUE (`data_value.rs`).
 //   * negative property assertions (`owl:NegativePropertyAssertion`) — a clash (whole-ontology
 //     inconsistency) iff the corresponding POSITIVE assertion is asserted or DERIVED. (Object: a
 //     nominal successor of `{a}` via `p`. Data: an asserted `a p "v"` triple or, with `cdomain`,
@@ -51,8 +52,8 @@
 // to), so CR8 containment carries an asserted VALUE into the TBox's data-range obligations and the
 // typings / inconsistencies below read off it. Sound because
 // `a q v` asserts `(a^I, v) ∈ q^I` and `v ∈ {v}^D`. Data NPAs also read off these existentials,
-// including derived-only positives and value-equal numeric spellings. Data keys still match
-// ASSERTED literal terms only; non-exact-numeric derived data positives remain incomplete.
+// including derived-only positives and value-equal numeric spellings, and so do data keys. Derived
+// data positives outside the exact numeric tier remain incomplete.
 
 use crate::extract::{self, AboxNpa, ExtractOpts};
 use crate::normal::{Concept, Names, Normal, BOTTOM, TOP};
@@ -292,12 +293,22 @@ fn is_named_iri(dict: &Dict, id: Id) -> bool {
     !sparq_core::dict::is_inline(id) && matches!(dict.term_parts(id), TermParts::Iri { .. })
 }
 
+/// What two individuals can share on a key property.
+#[derive(PartialEq, Eq, Hash)]
+enum KeyValue {
+    /// A named individual or a literal, the latter standing for every literal of its data value.
+    Term(Id),
+    /// The one member of this point range, which some successor lies in.
+    #[cfg(feature = "cdomain")]
+    Point(Concept),
+}
+
 /// [OPUS-4.8] sq-pbz04.2.8: the `owl:hasKey`-induced `owl:sameAs` merges. For each key, two DISTINCT
 /// named (IRI) individuals BOTH derivably in the key class that share a value on EVERY key property
 /// are merged. Object-key values are the key role's NAMED nominal successors in the saturation
 /// (`{b}` ∈ `R(p)[{a}]`, asserted or derived); data-key values are the asserted literal objects
-/// (`[a p "v"]`). SOUNDNESS: a shared value on every key property is exactly the OWL 2 key antecedent,
-/// so `a = b` in every model; a PARTIAL match cannot fire because the per-property value sets must
+/// (`[a p "v"]`) and, under `cdomain`, the point ranges some key-role successor lies in.
+/// SOUNDNESS: a shared value on every key property is exactly the OWL 2 key antecedent, so `a = b` in every model; a PARTIAL match cannot fire because the per-property value sets must
 /// ALL be non-empty AND pairwise-intersect. Emits both `(a, b)` and `(b, a)` (equality is symmetric).
 fn key_same_as(
     dict: &Dict,
@@ -319,9 +330,21 @@ fn key_same_as(
         .flat_map(|k| k.props.iter().map(|&(_, p)| p))
         .collect();
     let mut data_vals: FxHashMap<(Id, Id), FxHashSet<Id>> = FxHashMap::default();
+    // The first literal seen of each data value, which then stands for all of them.
+    #[cfg(feature = "cdomain")]
+    let mut by_value = FxHashMap::default();
+    #[cfg(feature = "cdomain")]
+    let points: FxHashSet<Concept> = ex
+        .range_concepts
+        .iter()
+        .filter_map(|(range, &c)| range.is_point().then_some(c))
+        .collect();
     if !key_props.is_empty() {
         for &[s, p, o] in triples {
             if key_props.contains(&p) && is_literal_id(dict, o) {
+                #[cfg(feature = "cdomain")]
+                let o = crate::data_value::data_value(dict, o)
+                    .map_or(o, |v| *by_value.entry(v).or_insert(o));
                 data_vals.entry((p, s)).or_default().insert(o);
             }
         }
@@ -332,28 +355,34 @@ fn key_same_as(
         // per-property value set. Skip any member lacking a value on SOME key property — an
         // incomplete key does not constrain it (this is the guard that makes a PARTIAL match unable
         // to fire).
-        let mut cand: Vec<(Id, Vec<FxHashSet<Id>>)> = Vec::new();
+        let mut cand: Vec<(Id, Vec<FxHashSet<KeyValue>>)> = Vec::new();
         for (m_id, m_c) in ex.names.nominals() {
             if !is_named_iri(dict, m_id) || !sat.s[m_c as usize].contains(&key.class) {
                 continue;
             }
-            let mut sig: Vec<FxHashSet<Id>> = Vec::with_capacity(key.props.len());
+            let mut sig: Vec<FxHashSet<KeyValue>> = Vec::with_capacity(key.props.len());
             let mut complete = true;
             for &(role, prop) in &key.props {
-                let mut vs: FxHashSet<Id> = FxHashSet::default();
+                let mut vs: FxHashSet<KeyValue> = FxHashSet::default();
                 // Object values: named nominal successors via the key role.
                 if let Some(succ) = sat.r_succ.get(&role).and_then(|by_x| by_x.get(&m_c)) {
                     for &vc in succ {
                         if let Some(&vd) = nom_to_dict.get(&vc) {
                             if is_named_iri(dict, vd) {
-                                vs.insert(vd);
+                                vs.insert(KeyValue::Term(vd));
                             }
+                            continue;
                         }
+                        // Entailed data values. A successor in a WIDER range fixes no value.
+                        #[cfg(feature = "cdomain")]
+                        vs.extend(
+                            sat.s[vc as usize].intersection(&points).copied().map(KeyValue::Point),
+                        );
                     }
                 }
                 // Data values: asserted literal objects.
                 if let Some(lits) = data_vals.get(&(prop, m_id)) {
-                    vs.extend(lits.iter().copied());
+                    vs.extend(lits.iter().copied().map(KeyValue::Term));
                 }
                 if vs.is_empty() {
                     complete = false;
