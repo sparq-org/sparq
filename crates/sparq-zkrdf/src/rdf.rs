@@ -1,8 +1,8 @@
 //! Canonical ground statements plus fixed term slots under one signature.
 use crate::bbs::{message, random, Parameters, PublicKey, SecretKey, Signature, RDF};
+use crate::curve::{self, text::Text, Scalar};
 use crate::filters::number;
 use crate::{Error, Fact, Profile, Result};
-use bls12_381_plus::Scalar;
 use oxrdf::{
     vocab::{rdf, xsd},
     BlankNode, Literal, Term,
@@ -207,7 +207,7 @@ fn hidden_responses(fact: &Fact) -> usize {
 pub(crate) fn statement_delta(fact: &Fact) -> i128 {
     use std::sync::LazyLock;
     static RESPONSE: LazyLock<usize> = LazyLock::new(|| {
-        crate::encode_presentation(&Scalar::ZERO)
+        crate::encode_presentation(&Text(&curve::ZERO))
             .expect("serializable scalar")
             .len()
             + 1

@@ -8,8 +8,9 @@ description: Issue ground RDF credentials and present or verify an open-world SP
 Research grade and externally unaudited.
 
 The [V5 evaluator](../../zk/sparql-evaluator/README.md#issuer-authenticated-rdf-model)
-uses the BBS byte API with accelerated pairings in its guest build. Its
-`bbs-2023` credential layout is distinct from zkRDF's term slots.
+uses the BBS byte API with accelerated curve arithmetic in its guest build. Its
+`bbs-2023` credential layout is distinct from zkRDF's term slots. Native builds
+use `blst` and need a C compiler.
 
 Use the unpublished `crates/sparq-zkrdf` path dependency for positive answers over
 a disclosed view. The verifier sees the issuer indices, statement positions,
@@ -60,8 +61,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   Decode cached JSON the same way. `Presentation` no longer implements
   `Deserialize`. Framing comes from the pinned request alone.
   Keep the verifier's request and public keys independent. Import a compressed
-  G2 key with `bbs::PublicKey::from_bytes`. The typed
-  matches declaration names the hidden mode and the others name disclosed.
+  G2 key with `bbs::PublicKey::from_bytes`. The adapter
+  offers every profile as `Mode::Hidden`. The older native declarations still
+  contain the word `disclosed` because their proofs sign those bytes.
 - The example uses `iri()`, `urn:sparq:vcq:method:zkrdf:v1` and `issue`.
   This original ASK profile sends all matching witnesses over its chosen
   credentials. It uses the first owner of each shared fact in wallet order.
@@ -294,8 +296,7 @@ verifier relies on issuers deduplicating triples before signing.
 Use [`sparq_zk_answers::ZkRdf`](../zk-answers/SKILL.md) in the detached
 `proof-methods` workspace to offer zkRDF alongside other methods. Put issued
 credentials in `Wallet::zkrdf`, pin `Key::Bbs(issuer.public_key())` in an
-`IssuerKey` and include `ZkRdf.declaration()` and `Mode::Disclosed` in the request.
-Offer `Mode::Hidden` for `ZkRdfTypedMatches`.
+`IssuerKey` and include `ZkRdf.declaration()` and `Mode::Hidden` in the request.
 Call `sparq_zk_answers::prove` and `sparq_zk_answers::verify` with `&ZkRdf`.
 The adapter orders BBS keys by verification method IRI, uses the audience as
 the domain and binds the full request digest as the inner challenge. The common
@@ -361,5 +362,9 @@ every profile. Original ASK returned `Evaluation` before.
 For ASK v3 and matches the adapter reserves envelope space and reports
 wallet-dependent failures as `Rejection::ZkRdf(Error::ResultNotProvable)`.
 Original ASK retains the adapter's generic query restrictions and detailed
-errors. For example, the adapter admits `-1` and refuses `- 1` and `+ 1`. The
-native API and the other profiles admit all three. Keep details local.
+errors. It admits `-1` and refuses `- 1` and `+ 1`. The other profiles admit
+all three. Keep details local.
+
+Both ASK methods refuse a query with a solution modifier, also HAVING without
+GROUP BY. Earlier revisions took that HAVING as a filter. Move its condition
+into the pattern as a FILTER.

@@ -169,7 +169,7 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
         query: query.into(),
         keys: keys.to_vec(),
         methods: methods.iter().map(|m| m.declaration()).collect(),
-        modes: vec![Mode::Hidden, Mode::Disclosed],
+        modes: vec![Mode::Hidden, Mode::Revealed],
         challenge,
         audience: AUDIENCE.into(),
         valid_from: start,

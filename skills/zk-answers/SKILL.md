@@ -183,7 +183,7 @@ evidence hooks on the trait alone do not implement the protocol checks.
   mandatory indexes, which can include other statements.
 - `ZkRdf` requires its own BBS term slots by construction and reads `Wallet::zkrdf`. Use [`sparq_zkrdf::issue`](../zkrdf/SKILL.md)
   for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,
-  offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
+  offer `ZkRdf.declaration()` and allow `Mode::Hidden`. Use the same
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
   the inner challenge. Use distinct keys. Present one to four contributing
   credentials, at most one per issuer IRI. Unused wallet entries do not count.

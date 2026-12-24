@@ -35,6 +35,7 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+mod curve;
 mod filters;
 mod legacy;
 mod masks;
@@ -44,8 +45,7 @@ mod range;
 mod rdf;
 
 use bbs::{Proof, PublicKey};
-use bls12_381_plus::Scalar;
-use elliptic_curve::hash2curve::ExpandMsgXmd;
+use curve::Scalar;
 use oxrdf::{BlankNode, Term, Variable};
 use query::{Claims, Plan, Row};
 pub use rdf::{issue, Credential, View};
@@ -384,6 +384,7 @@ pub struct Presentation {
     pub result: Answer,
     signatures: Vec<Proof>,
     ranges: Vec<(RangeKey, [range::Side; 2])>,
+    #[serde(with = "curve::text")]
     challenge: Scalar,
 }
 
@@ -402,6 +403,7 @@ impl Presentation {
             result: Answer,
             signatures: Vec<Proof>,
             ranges: Vec<(RangeKey, [range::Side; 2])>,
+            #[serde(with = "curve::text")]
             challenge: Scalar,
         }
         if bytes.len() > request.max_presentation_bytes {
@@ -484,7 +486,7 @@ fn challenge(
     mut commitments: Vec<u8>,
 ) -> Result<Scalar> {
     commitments.extend(digest((request, input, answer, keys))?);
-    Ok(Scalar::hash::<ExpandMsgXmd<Sha256>>(
+    Ok(curve::hash_to_scalar(
         &commitments,
         match profile {
             Profile::Ask => b"SPARQ_ZKRDF_COMPOSITE_V1_",
@@ -1566,7 +1568,7 @@ impl<'a> Draft<'a> {
                 .iter()
                 .map(|(key, _, _)| key.clone().size_sample())
                 .collect(),
-            challenge: Scalar::ZERO,
+            challenge: curve::ZERO,
             view,
             result,
         };
@@ -1760,12 +1762,12 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     let mut commitments = vec![];
     let mut responses = HashMap::new();
     let mut issuers = HashSet::new();
+    let mut pairings = bbs::Pairings::default();
     for (graph, proof) in p.view.iter().zip(&p.signatures) {
         let key = request.view_key(graph.issuer, &mut issuers)?;
         let layout = graph.layout(request.profile, key.key)?;
-        let input = layout
-            .params
-            .verify_init(proof, &layout.disclosed, p.challenge)?;
+        let params = &layout.params;
+        let input = params.verify_init(proof, &layout.disclosed, p.challenge, &mut pairings)?;
         graph.check_issuer(&key.issuer)?;
         frame(&mut commitments, &input);
         for (node, response) in layout.links.into_iter().zip(&proof.hidden) {
@@ -1805,6 +1807,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     {
         return Err(Error::InvalidProof);
     }
+    pairings.finish().map_err(|_| Error::InvalidProof)?;
     if plan.view_answer(&p.view, &claims, request.max_result_size, &p.result)? != p.result {
         return Err(Error::WrongAnswer);
     }

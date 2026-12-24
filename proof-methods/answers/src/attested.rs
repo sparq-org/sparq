@@ -44,7 +44,7 @@ impl ProofMethod for DisclosedReevaluation {
     fn declaration(&self) -> Declaration {
         Declaration {
             iri: sparq_vcq_disclosed::METHOD_ID,
-            mode: Mode::Disclosed,
+            mode: Mode::of_credentials(self.suite),
             disclosure: Disclosure::Credentials,
             result_kind: vm::result_kind(self.suite),
             profile: QueryProfile::DefaultGraph,

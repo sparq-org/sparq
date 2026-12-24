@@ -378,3 +378,55 @@ fn compact_jws_binds_original_bytes_issuer_and_offline_context() {
         assert!(verify(&compact(header, &bad)).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn one_wrong_bbs_signature_refuses_all_credentials_of_the_witness() {
+    use sparq_zkrdf::bbs::SecretKey;
+    let secrets = [(); 2].map(|_| SecretKey::generate());
+    let issue = |i: usize, key: usize| {
+        let doc = format!(
+            "<urn:c:{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+             <urn:c:{i}> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .
+             <urn:s> <urn:p{i}> <urn:o> ."
+        );
+        let triples = oxttl::NTriplesParser::new().for_slice(doc.as_bytes());
+        let triples = triples.collect::<Result<Vec<_>, _>>().unwrap();
+        sd::issue_bbs(&triples, &format!("urn:key:{key}"), None, &secrets[key]).unwrap()
+    };
+    // Two credentials share a key.
+    let wallet = Wallet {
+        bbs: vec![issue(0, 0), issue(1, 1), issue(2, 0)],
+        ..Wallet::default()
+    };
+    let suite = VmSuite::Bbs2023;
+    let keys = (0..2).map(|key| auth::AuthorizedKey {
+        issuer: "urn:issuer".into(),
+        verification_method: format!("urn:key:{key}"),
+        public_key: secrets[key].public_key().to_bytes().to_vec(),
+    });
+    let witness = auth::Witness {
+        request: auth::Request {
+            version: auth::VERSION,
+            nonce: [5; 32],
+            policy: auth::Policy::new(keys.collect()).with_cryptosuite(suite),
+            query: "ASK { ?s <urn:p0> ?o ; <urn:p1> ?o ; <urn:p2> ?o }".into(),
+            authority: DatasetAuthority::HolderDeclared,
+        },
+        dataset: auth::PrivateCredentials {
+            credentials: wallet.private_credentials(suite).unwrap(),
+            salt: SALT,
+        },
+    };
+    let result = auth::evaluate(&witness).unwrap().result;
+    assert_eq!(result, CanonicalResult::Ask(true));
+    for i in 0..3 {
+        // The last byte of the signature scalar follows the CBOR framing and
+        // the point. Only the pairing equation can detect this change.
+        let mut bad = witness.clone();
+        bad.dataset.credentials[i].signature[85] ^= 1;
+        assert_eq!(
+            auth::evaluate(&bad).unwrap_err().0,
+            "invalid selective disclosure proof"
+        );
+    }
+}

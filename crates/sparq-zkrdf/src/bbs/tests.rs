@@ -1,4 +1,5 @@
 use super::*;
+use group::Curve;
 
 // draft-irtf-cfrg-bbs-signatures-15, sections 8.2 and 8.4.4–8.4.5.
 // Only the test harness can supply deterministic ProofInit randomness.
@@ -37,7 +38,7 @@ fn draft_sha256_known_answers() {
         let proof = proof_gen_with(pk, &header, &ph, &messages, &sig, &indexes, || {
             let mut bytes = [0; 48];
             xmd.fill_bytes(&mut bytes);
-            Scalar::from_okm(&bytes)
+            curve::scalar_from_wide(&bytes)
         })
         .unwrap();
         assert_eq!(proof, decode(&v[name]));
@@ -67,7 +68,74 @@ fn randomized_proof_and_invalid_encodings() {
     assert!(check(&proof[1..]).is_err());
     proof[144..176].fill(255);
     assert!(check(&proof).is_err());
-    assert!(PublicKey::from_bytes(&G2Projective::IDENTITY.to_compressed()).is_err());
+    let mut identity = [0; 96];
+    identity[0] = 0xc0;
+    assert!(PublicKey::from_bytes(&identity).is_err());
     assert!(SecretKey::from_bytes(&[0; 32]).is_err());
     assert!(verify(pk, b"", messages, &[0; 80]).is_err());
+}
+
+#[test]
+fn the_guest_table_lists_the_generators_of_the_draft_interface() {
+    use curve::guest::message_generator;
+    const COUNT: usize = 64;
+    for (i, expected) in generators(API, COUNT).iter().enumerate() {
+        let point = bls12_381::G1Affine::from(message_generator(i).unwrap());
+        let expected = expected.point.to_affine();
+        assert_eq!(point.to_uncompressed(), expected.to_uncompressed());
+    }
+    assert!(message_generator(COUNT).is_none());
+}
+
+#[test]
+fn the_guest_sum_equals_the_pairing_input_of_the_native_check() {
+    let sk = SecretKey::generate();
+    for n in [0, 1, 7] {
+        let params = Parameters::new(API, sk.public_key(), b"header", n);
+        let mut messages: Vec<_> = (0..n).map(|_| random()).collect();
+        let sig = params.sign(&sk, &messages).unwrap();
+        assert_eq!(params.sum(&sig, &messages), sig.0 * sk.0);
+        messages.reverse();
+        let sig = Signature(sig.0, random());
+        let expected = params.b(&messages) - sig.0 * sig.1;
+        assert_eq!(params.sum(&sig, &messages), expected);
+    }
+}
+
+#[test]
+fn collected_pairs_are_valid_only_if_each_pair_is() {
+    let secrets = [(); 2].map(|_| SecretKey::generate());
+    let pair = |i: usize| {
+        let key = &secrets[i];
+        let a = Point::random(OsRng);
+        (key.public_key(), a, a * key.0)
+    };
+    let check = |pairs: &[(PublicKey, Point, Point)]| {
+        let mut pairings = Pairings::default();
+        for (key, a, b) in pairs {
+            pairings.add(*key, *a, *b).unwrap();
+        }
+        pairings.finish().is_ok()
+    };
+    let error = Point::random(OsRng);
+    for keys in [[0, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0]] {
+        let pairs = keys.map(pair);
+        assert!((0..=3).all(|n| check(&pairs[..n])));
+        for i in 0..3 {
+            let mut wrong = pairs;
+            wrong[i].2 += error;
+            assert!(!check(&wrong));
+            // Errors that cancel in a sum without weights.
+            wrong[(i + 1) % 3].2 -= error;
+            assert!(!check(&wrong));
+            // The same sums from other pairs.
+            let mut moved = pairs;
+            (moved[i].2, moved[(i + 1) % 3].2) = (moved[(i + 1) % 3].2, moved[i].2);
+            assert!(!check(&moved));
+        }
+        let key = pairs[0].0;
+        for (a, b) in [(Point::identity(), error), (error, Point::identity())] {
+            assert!(Pairings::default().add(key, a, b).is_none());
+        }
+    }
 }
