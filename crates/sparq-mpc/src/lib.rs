@@ -240,10 +240,6 @@ pub mod federated_binding;
 // module docs give the honesty rules.
 #[cfg(feature = "secprop-annotations")]
 pub mod secprop;
-// sq-it50: the owned ChaCha20 CSPRNG backing SecureRng — private
-// implementation detail (not a public API), so its key schedule can be
-// ZeroizeOnDrop-scrubbed (which ecosystem rand_chacha cannot do from our side).
-mod chacha;
 // #4129: the commit-then-reveal public coin behind the batched MAC check.
 mod coin;
 // sq-1vt: the CSPRNG masking seam (production SecureRng + test-only

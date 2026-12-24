@@ -52,7 +52,7 @@ pending *after* the PRSS generator landed, which is why no variant is `deployabl
 ## 0. Ground truth: where randomness comes from TODAY (verified against `origin/main`)
 
 - **The masking CSPRNG is honest at the single-dealer level (sq-1vt, CLOSED).**
-  `crate::rng::SecureRng` is an owned ChaCha20 CSPRNG seeded from OS entropy (`getrandom::fill`),
+  `crate::rng::SecureRng` is a ChaCha20 CSPRNG seeded from OS entropy (`getrandom::fill`),
   drawn as **uniform** `F_p` elements by rejection sampling (no modulo bias), with the key
   schedule `ZeroizeOnDrop`-scrubbed (sq-it50) and the deterministic `InsecureTestRng` gated out
   of default builds. **This is not the gap** — the *quality* of the randomness is fine.

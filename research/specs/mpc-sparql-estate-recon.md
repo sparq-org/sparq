@@ -25,7 +25,7 @@ entirely on internal single-model (Opus 4.8) self-audits.
 
 - **Honest-majority Shamir t-of-n backend** over F_p = 2^61−1 Mersenne prime:
   `crates/sparq-mpc/src/field.rs:34`, `shamir.rs:98` (`Share{x: party idx ≥1, y: Fp}`),
-  `ShamirBackend`/`MacSession`; CSPRNG masking via ChaCha20 (`rng.rs`/`chacha.rs`, sq-1vt);
+  `ShamirBackend`/`MacSession`; CSPRNG masking via ChaCha20 (`rng.rs`, sq-1vt);
   insecure deterministic RNG only behind a test feature.
 
 - **BGW degree reduction** — `shamir.rs::degree_reduce`, sq-dvuc CLOSED

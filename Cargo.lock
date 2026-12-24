@@ -898,6 +898,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -5873,6 +5874,7 @@ dependencies = [
 name = "sparq-mpc"
 version = "0.1.9"
 dependencies = [
+ "chacha20 0.10.2",
  "getrandom 0.4.2",
  "oxrdf 0.3.3",
  "sha2 0.11.0",

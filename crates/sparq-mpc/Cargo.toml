@@ -12,10 +12,9 @@
 # (Q1) the unsolved distributed-signature-over-secret-shared-witness inside the
 # collaborative proof (M4), gated on the ZK-foundation remediation. No fake
 # crypto: every deferred path names its gate. Shamir's masking RNG is now a
-# CSPRNG (sq-1vt resolved): an OS-seeded, sparq-OWNED ChaCha20 keystream generator
-# by default (sq-it50 — owned so its key schedule is ZeroizeOnDrop-scrubbed), with
-# a deterministic seedable PRNG only behind the `insecure-test-rng` feature (off
-# by default; tests use it). See chacha.rs + rng.rs + shamir.rs.
+# CSPRNG (sq-1vt resolved): OS-seeded ChaCha20 by default, scrubbed on drop (sq-it50),
+# with a deterministic seedable PRNG only behind the `insecure-test-rng` feature (off
+# by default; tests use it). See rng.rs + shamir.rs.
 [package]
 name = "sparq-mpc"
 version.workspace = true
@@ -67,18 +66,12 @@ oxrdf = { workspace = true }
 # sq-1vt / sq-it50 / sq-8xug: OS-entropy seed for the secret-sharing /
 # masking CSPRNG. The dealer's polynomial coefficients and the equality-test mask
 # MUST be unpredictable — a non-crypto PRNG there is a real confidentiality
-# weakness (sq-1vt). We own the ChaCha20 keystream generator (`crate::chacha`,
-# correctness-pinned to the RFC 8439 vectors) so its key schedule is
-# `ZeroizeOnDrop`-scrubbed (sq-it50) — ecosystem `rand_chacha::ChaCha20Rng`
-# exposes no `zeroize`/`&mut`-key access, so its key schedule could not be
-# scrubbed in place. We need ONLY a fresh 32-byte OS-entropy seed for that owned
-# CSPRNG. Under the rand 0.10 ecosystem upgrade (sq-8xug), `rand_core` 0.10 no
-# longer re-exports `OsRng` (it was removed), so the previous
-# `rand_chacha::rand_core::OsRng` path is gone. We now draw the seed straight from
-# `getrandom::fill`, which DROPS the `rand_chacha` dependency entirely (we never
-# used its `ChaCha20Rng`). Minimal dependency surface; native-only / wasm-exclusion
-# invariant intact. `getrandom` 0.4 is the workspace OS-entropy floor.
+# weakness (sq-1vt). `getrandom` supplies the 32-byte seed and `chacha20` expands it.
+# Its `zeroize` feature is load-bearing: it overwrites the key and the buffered output on
+# drop (sq-it50), and rng.rs does not compile without it. `rand` already brings
+# this version of the crate into the workspace.
 getrandom = "0.4"
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "zeroize"] }
 
 # sq-u8a8 (epic sq-toze / from side-channel analysis sq-egx6, gap
 # CR-G5): secret-memory hygiene (`zeroize`) + constant-time-equality PRIMITIVES

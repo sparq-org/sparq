@@ -128,7 +128,7 @@ gate.
 | Hidden-value join (secret-shared equality) | **DONE** | `join.rs`, `oblivious_join.rs` |
 | Secure comparison opening only the verdict bit (the £100k `>`) | **DONE** | `compare.rs` |
 | Bounded-length property paths | **DONE** | `bounded_path.rs`; design `mpc-bounded-property-path-design.md` |
-| Robust reconstruct (Berlekamp–Welch) / oblivious shuffle / CSPRNG masking | **DONE** | `robust.rs`, `oblivious.rs`, `chacha.rs`; `sq-1vt` ✓ |
+| Robust reconstruct (Berlekamp–Welch) / oblivious shuffle / CSPRNG masking | **DONE** | `robust.rs`, `oblivious.rs`, `rng.rs`; `sq-1vt` ✓ |
 | 3-axis configurable security model (AdversaryModel × OutputGuarantee × CorruptionThreshold) | **DONE** | `backend.rs` |
 | Tier-1 benchmark harness (modelled counters + loopback + netem profiles) | **DONE** | `bench.rs`, `metrics.rs`, `netprofiles.rs` |
 | IT-MAC authenticated sharing foundation | **DONE** | `authenticated.rs`; design `mpc-malicious-security-design.md` |
