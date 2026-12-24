@@ -44,7 +44,8 @@ let mut origin = OriginEvaluator::open(
 
 **Never copy a replica directory and open both copies, and never restore one from an old backup
 under the same `ReplicaId`.** Both would mint the same dots for different quads. Take a new identifier
-and join a peer's snapshot. `CrdtError::UncertainLineage` reports the cases a replica can notice.
+and join a peer's snapshot. `CrdtError::UncertainLineage` reports the cases a replica can notice. It can also mean that some
+origin forged a removal; the remedy is the same.
 
 ## Update and query
 
@@ -67,6 +68,8 @@ let result = sparq_engine::query(origin.graph(), "SELECT * { ?s ?p ?o }")?;
   a peer adds meanwhile survive it.
 - `CrdtError::Oversized`: the effect does not fit an envelope under `Limits`. Split the request, or
   raise `Limits` at every replica and relay.
+- `CrdtError::AtCapacity`: the request is fine, but the replica's state would outgrow `Limits`.
+  Nothing changed. Remove quads or raise `Limits`, then try again.
 
 Use `origin.receive` and the other methods of `OriginEvaluator` for everything that changes the
 replica: they keep `graph()` in step.
@@ -83,10 +86,18 @@ Send `replica.frontier()` to a peer, for example in a `SyncHello`, and it answer
 earlier epoch: send it `replica.snapshot()?.encode()` and it calls `Snapshot::decode` and
 `join_snapshot`.
 
+- `CrdtError::AtCapacity` from `receive` or `join_snapshot` means "not now". Do not drop the envelope
+  or blame the sender: nothing changed, it is not in `frontier()`, and it can be offered again.
+  Deliver envelopes that fill gaps first, since they free room in the causal context. A replica keeps
+  that context below `Limits::max_basis_bytes`, so that its own commits still fit.
+- Any other error is a rejection of that input, except `CrdtError::Io`, after which the replica has to
+  be reopened.
 - Authenticate and authorise the sender **before** `receive`. The crate checks form and causality, and
   assumes honest peers.
 - Forward bytes unchanged. An envelope has exactly one valid serialisation.
 - `checkpoint(&covered)` drops history. Pass what every peer has, or `CausalSummary::new()` to keep all.
+  Pass a gapless run per origin: pruning around gaps is limited, and `AtCapacity` then means that
+  nothing was pruned.
 
 ## Change the membership
 
