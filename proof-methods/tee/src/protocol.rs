@@ -74,7 +74,7 @@ pub fn evaluate(
     credentials: Vec<SignedCredential>,
     salt: [u8; 32],
 ) -> Result<Statement, Rejected> {
-    sparq_vcq_disclosed::present(request, credentials, salt).map(|(statement, _)| statement)
+    sparq_vcq_disclosed::evaluate_private(request, credentials, salt)
 }
 
 /// Asks `attester` for evidence over the [statement digest](statement_digest)
@@ -94,6 +94,21 @@ pub fn attest(
         platform: platform.into(),
         attestation,
     })
+}
+
+/// Draws a fresh commitment salt from the operating system's random number
+/// generator. A holder draws one for each presentation, so the dataset
+/// commitment reveals nothing about credentials it has committed to before.
+///
+/// # Errors
+/// The operating system has no randomness to give.
+pub fn draw_salt() -> Result<[u8; 32], Rejected> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut salt = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| Rejected("no operating-system randomness for the salt"))?;
+    Ok(salt)
 }
 
 /// Writes one length-prefixed message.

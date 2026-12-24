@@ -13,7 +13,6 @@
 #show table: set par(justify: false)
 #set table(align: left)
 
-// A stable requirement identifier, rendered at the normative statement that carries it.
 #let rid(id) = context {
   let label-text = "[" + id + "]"
   if target() == "html" {
@@ -23,65 +22,127 @@
   }
 }
 
-// A reference to a requirement identifier.
 #let rref(id) = context {
   if target() == "html" {
     html.elem("a", attrs: (class: "req-ref", href: "#req-" + lower(id)))[#id]
   } else { text(id) }
 }
 
-// An open issue (W3C style). Local fallback with the look of `note`, until `_lib/spec.typ`
-// provides `issue`.
-#let issue(n, body) = context {
+#let prem(id) = context {
   if target() == "html" {
-    html.elem("aside", attrs: (class: "note issue", id: "issue-" + str(n)))[
-      #html.elem("span", attrs: (class: "note-title"))[Issue #n]
-      #body
-    ]
+    html.elem("span", attrs: (class: "prem-id", id: "prem-" + lower(id)))[#id]
+  } else { strong(id) }
+}
+
+#let enc(id) = context {
+  if target() == "html" {
+    html.elem("a", attrs: (class: "main-ref", href: "../zk-term-encodings/#req-" + lower(id)))[#id]
+  } else { text(id) }
+}
+#let esec(name) = context {
+  if target() == "html" {
+    html.elem("a", attrs: (class: "main-ref", href: "../zk-term-encodings/#" + name))[#raw(name)]
+  } else [#cite("ZK-TERM-ENCODINGS") #raw("<" + name + ">")]
+}
+#let sig(id) = context {
+  if target() == "html" {
+    html.elem("a", attrs: (class: "main-ref", href: "../zk-signature-algorithms/#req-" + lower(id)))[#id]
+  } else { text(id) }
+}
+#let ssec(name) = context {
+  if target() == "html" {
+    html.elem("a", attrs: (class: "main-ref", href: "../zk-signature-algorithms/#" + name))[#raw(name)]
+  } else [#cite("ZK-SIGNATURE-ALGORITHMS") #raw("<" + name + ">")]
+}
+
+// Property tables generated from the SHACL shapes of @sec-shapes. The JSON is written by
+// site/scripts/gen-vcq-shape-tables.py from site/public/ns/vcq/shapes.ttl; do not edit it.
+#let vcq-shapes = json("_generated/vcq-shapes.json").shapes
+#let vcq-shape(name) = vcq-shapes.find(s => s.shape == name)
+#let shape-words = (
+  "xsd:string": ("string", "strings"),
+  "xsd:nonNegativeInteger": ("non-negative integer", "non-negative integers"),
+  "xsd:dateTime": ("time", "times"),
+  "xsd:boolean": ("boolean", "booleans"),
+  "sec:multibase": ("byte string", "byte strings"),
+  "sec:cryptosuiteString": ("cryptosuite name", "cryptosuite names"),
+  "rdf:JSON": ("JSON value", "JSON values"),
+  "sh:IRI": ("IRI", "IRIs"),
+  "sh:BlankNode": ("object", "objects"),
+  "sh:BlankNodeOrIRI": ("object", "objects"),
+)
+#let shape-label(l) = if l.contains(" ") { lower(l.first()) + l.slice(1) } else { l }
+#let shape-value(p) = {
+  let per = if p.maxCountPerObject != none { p.maxCountPerObject } else { p.maxCount }
+  let many = per == none or per > 1
+  let vals = p.at("in")
+  if p.hasValue != none {
+    raw(p.hasValue)
+  } else if vals != none {
+    let ts(last) = vals.map(raw).join(", ", last: last)
+    if vals.len() == 1 { raw(vals.first()) }
+    else if many and p.minCount == vals.len() [list of #ts(" and ")]
+    else if many [list of one or more of #ts(" and ")]
+    else [one of #ts(" or ")]
   } else {
-    block(width: 100%, inset: 8pt, radius: 3pt, stroke: (left: 3pt + rgb("#c80")), fill: rgb("#fff8ec"))[
-      #strong[Issue #n.] #body
-    ]
+    let key = if p.datatype != none { p.datatype } else if p.nodeKind != none { p.nodeKind } else { "sh:BlankNode" }
+    let w = shape-words.at(key, default: (key, key))
+    if many [list of #w.at(1)] else [#w.at(0)]
+    if p.node != none [ (#shape-label(vcq-shape(p.node).label))]
   }
+}
+#let shape-desc(p) = {
+  let d = if p.description != none { p.description } else if p.comment != none { p.comment } else { "" }
+  let stop = p.seeAlso != none and d.ends-with(".")
+  if stop { d = d.slice(0, -1) }
+  for (i, part) in d.split("`").enumerate() {
+    if calc.odd(i) { raw(part) } else {
+      let pos = 0
+      for m in part.matches(regex("VCQ-[A-Z]+-[0-9]+")) {
+        part.slice(pos, m.start)
+        rref(m.text)
+        pos = m.end
+      }
+      part.slice(pos)
+    }
+  }
+  if p.seeAlso != none [ (#ref(label(p.seeAlso)))]
+  if stop [.]
+}
+#let shape-table(..names) = {
+  let names = names.pos()
+  set text(size: 9pt)
+  table(
+    columns: (auto, 1.2fr, auto, 2fr),
+    table.header[JSON-LD term][Value][Level][Description],
+    ..for name in names {
+      let s = vcq-shape(name)
+      let rows = ()
+      if names.len() > 1 {
+        rows.push(table.cell(colspan: 4)[#strong(s.label) (#raw(name))])
+      }
+      for p in s.properties {
+        let level = if p.minCount != none and p.minCount >= 1 [REQUIRED] else if p.requiredWhen != none [REQUIRED when #rref(p.requiredWhen) applies] else [OPTIONAL]
+        rows += (raw(p.member), shape-value(p), level, shape-desc(p))
+      }
+      rows
+    },
+  )
 }
 
 #spec-head()
 
 #intro-section("abstract", "Abstract")[
-  This specification defines how a verifier asks, in a query request, a SPARQL query about a
-  holder's verifiable credentials, and how the holder returns, in an answer presentation, the
-  result with a proof that the result is an answer over credentials that meet the verifier's
-  conditions. The specification also defines
-  the conversion of a secured credential to the RDF graph that the query reads, the dataset
-  built from those graphs, the statement that a presentation asserts, and the verifier's
-  procedure. A proof method, identified by an IRI, produces and verifies the proof, as a
-  cryptosuite does for Data Integrity. A proof method either keeps the credentials with the
-  holder and proves the answer, in zero knowledge or by attestation, or discloses the
-  credentials to the verifier.
+  This section is non-normative.
+
+  A holder’s presentation answers a verifier’s SPARQL query over verifiable credentials and proves the answer and credentials meet the verifier’s conditions.
 ]
 
 #sotd()
 
-This document is written as a proposal that a W3C working group on verifiable credentials
-or on trust can take up, and it has no standing at W3C. In the Merkle-root cryptosuites
-#cite("ZK-MERKLE-CRYPTOSUITE"), one family of securing mechanisms, the issuer signs the roots
-of hash trees over a credential's quads.
+This section is non-normative.
 
-The implementations of this specification in the sparq repository are research prototypes
-that have had no external audit.
-
-Four documents that this draft depends on are in progress at W3C: SPARQL 1.2
-#cite("SPARQL12-QUERY"), RDF 1.2 #cite("RDF12-CONCEPTS"), Verifiable Credential Confidence
-Methods #cite("VC-CONFIDENCE-METHOD"), which holder binding uses, and the BBS cryptosuites
-#cite("VC-DI-BBS"). Four features are at risk: the CONSTRUCT query form, the holder binding
-check, the `bbs-2023` cryptosuite in the selective-disclosure profile and the profile
-`vcq:JoseCose`. This draft has six open issues, Issue 1 to Issue 6.
-
-Before release, the sparq project registers the `w3id.org` redirect for the vocabulary and
-the context, completes the vocabulary and context files (@sec-vocab-defs), publishes the test
-vectors of @sec-vectors, and asks for the presentation proof (@sec-presentation-proof) to be
-listed in the Verifiable Credential Extensions registry, as #cite("VC-DATA-MODEL-2.0")
-recommends for securing mechanisms.
+This proposal has no W3C standing. The sparq prototypes lack external audits. #cite("SPARQL12-QUERY"), #cite("RDF12-CONCEPTS"), #cite("VC-CONFIDENCE-METHOD") and #cite("VC-DI-BBS") remain W3C drafts. #cite("ZK-TERM-ENCODINGS") defines term encoding and the Poseidon2 profile. #cite("ZK-SIGNATURE-ALGORITHMS") defines the two Poseidon2 signature algorithms.
 
 = Introduction <sec-intro>
 
@@ -89,2143 +150,1140 @@ recommends for securing mechanisms.
 
 This section is non-normative.
 
-In an exchange of verifiable credentials #cite("VC-DATA-MODEL-2.0"), a holder shows a verifier
-whole credentials or selected claims. A venue that admits adults needs one fact from a
-visitor's driving licence: whether its date of birth lies at least eighteen years back.
+*Example 1* (@sec-ex-over18). A venue asks whether a driver is at least 18. The experimental #cite("VDL-VOCAB") v1 context types `birthDate` as `xsd:dateTime`. The Road Transport Department of Cyprus encodes 1998-08-28 as `1998-08-28T00:00:00Z`.
 
-Example 1: the venue's question as a SPARQL query #cite("SPARQL12-QUERY").
+The venue lists the department’s key, so the query needs no licence-specific type test. Prefixes follow @sec-terminology with `vdl:` for `https://w3id.org/vdl#`.
 
 ```sparql
-PREFIX cred: <https://www.w3.org/2018/credentials#>
-PREFIX ex:   <https://licensing.example/terms#>
-PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
-PREFIX vcq:  <https://w3id.org/sparq/vcq#>
 ASK {
-  GRAPH ?licence {
-    ?root a cred:VerifiableCredential, ex:DrivingLicence ;
-          cred:credentialSubject ?person .
-    ?person ex:dateOfBirth ?born .
+  GRAPH ?credential {
+    ?root a cred:VerifiableCredential .
+    ?root cred:credentialSubject ?driver .
+    ?driver vdl:license ?licence .
+    ?licence vdl:birthDate ?born .
   }
-  GRAPH vcq:verifiedIssuers { ?licence vcq:verifiedIssuer <https://licensing.example/> . }
   FILTER (?born <= "2008-12-13T00:00:00Z"^^xsd:dateTime)
 }
 ```
 
-The first pattern finds a driving licence and a date of birth of its subject in one
-credential, which the query reads as a named RDF graph. The second pattern requires that the
-licensing authority issued that credential.
-
-+ The venue's software, the verifier service, stores and sends a query request, a document
-  with the query and the conditions on an answer, such as the accepted issuer keys and proof
-  methods.
-+ The visitor's software, the holder service, converts the credentials it chooses to RDF
-  graphs, evaluates the query over them, has an accepted proof method prove the result, and
-  returns both in an answer presentation.
-+ The verifier service checks the presentation against its stored request and accepts the
-  result at most once.
-
-A zero-knowledge proof convinces the verifier, up to an error probability that its proof
-method declares, that the statement of @sec-statement holds, and exposes about the
-credentials only what that method declares. An attestation is a signed report by a
-hardware-protected environment that it ran the evaluation. A disclosure method sends the
-credentials, and the verifier evaluates the query itself.
-
-An accepted `true` tells the venue that a driving licence, secured by a key that it lists
-for the authority, states such a date of birth for its subject (@sec-sec-established).
+A #dfn[zero-knowledge proof] reveals only declared information including the result. An #dfn[attestation] is a hardware-protected environment’s signed report of its evaluation. #dfn[Disclosure] gives the verifier credentials or selected claims with proofs for evaluation.
 
 == Terminology <sec-terminology>
 
-- From #cite("VC-DATA-MODEL-2.0"): _verifiable credential_ (shortened to _credential_),
-  _verifiable presentation_, _issuer_, _holder_, _verifier_, _claim_, _credential subject_,
-  _validity period_ and _securing mechanism_.
-- From #cite("VC-DATA-INTEGRITY"): _cryptosuite_, _verification method_ and _proof purpose_.
-- From #cite("CID"): _controlled identifier document_, _Multikey_, _assertion method_ and
-  _multibase_.
-- From #cite("RDF12-CONCEPTS") and #cite("RDF12-SEMANTICS"): _RDF dataset_, _default graph_,
-  _named graph_, _graph name_, _IRI_, _literal_, _blank node_, _triple_, _triple term_ and
-  _RDF merge_.
-- From #cite("SPARQL12-QUERY"): _query form_, _graph pattern_, _solution mapping_ (shortened
-  to _solution_) and _solution sequence_.
-- From #cite("RDF-CANON"): _canonical N-Quads_.
+#table(columns: (2fr,3fr),
+  table.header[Source][Imported terms],
+  [#cite("VC-DATA-MODEL-2.0")],[Verifiable credential (credential), verifiable presentation, issuer, holder, verifier, claim, credential subject, validity period, securing mechanism],
+  [#cite("VC-DATA-INTEGRITY") (DI)],[Cryptosuite, verification method, proof purpose],
+  [#cite("CID")],[Controlled identifier document, Multikey, assertion method, multibase],
+  [#cite("RDF12-CONCEPTS") \ #cite("RDF12-SEMANTICS")],[Dataset, default graph, named graph, graph name, IRI, literal, blank node, triple, triple term, RDF merge],
+  [#cite("SPARQL12-QUERY")],[Query form, graph pattern, solution mapping (solution), solution sequence],
+  [#cite("RDF-CANON")],[Canonical N-Quads],
+)
 
-A _quad_ is a triple together with the graph that holds it, which is the default graph or a
-named graph.
+#table(columns: (1fr,2.5fr),
+  table.header[Term][Meaning],
+  [#dfn[Quad]],[A triple paired with its graph],
+  [#dfn[Query request] (QR)],[A resource of type `vcq:QueryRequest` carrying the SPARQL query text Q and conditions on the answer],
+  [#dfn[Answer presentation] (AP)],[A verifiable presentation of type `vcq:QueryAnswerPresentation` carrying Q’s result R (a solution sequence, a boolean or an RDF graph) and secured by the presentation proof],
+  [#dfn[Presentation proof]],[The `vcq:QueryAnswerProof` node naming the proof method and carrying its proof (@sec-presentation-proof)],
 
-/ #dfn[query], #dfn[result]: The SPARQL text that a verifier asks, written $Q$, and what it
-  returns, written $R$: a solution sequence, a boolean or an RDF graph.
-/ #dfn[query request]: A resource of type `vcq:QueryRequest` that carries a query and the
-  conditions on an answer to it (@sec-request).
-/ #dfn[issuer proof]: The data with which a securing mechanism lets a party check that an
-  issuer secured a credential or a view, such as a Data Integrity proof or the signature of
-  a JOSE or COSE envelope. The #dfn[issuer signature] is the signature under the issuer's
-  key that it carries or shows knowledge of.
-/ #dfn[signed message]: The bytes that a securing mechanism gives to its signature algorithm
-  for a credential.
-/ #dfn[issuance profile]: For one securing mechanism, the algorithm that checks the issuer
-  proof of a secured credential (@sec-issuance). It returns the #dfn[credential graph],
-  which is the RDF graph of the credential's claims and metadata, and the
-  #dfn[issuer record], which holds values about the issuer proof.
-/ #dfn[view]: A subgraph of a credential graph that an issuer proof authenticates on its
-  own. A #dfn[secured view] is the document in which a selective-disclosure mechanism
-  carries a view with that issuer proof.
-/ #dfn[issuer policy]: The part of a query request that says which keys are acceptable as
-  issuer keys (@sec-trust). It consists of #dfn[trust requirements].
-/ #dfn[authorization set]: A set of entries, each with an issuer's IRI, a verification
-  method's IRI, a public key and the issuance profiles accepted for that key.
-/ #dfn[resolved policy]: What the algorithm of @sec-alg-policy derives from an issuer policy:
-  an authorization set, or the value _open_.
-/ #dfn[issuer decision]: Under open issuers, the verifier's decision on the issuers that a
-  presentation names (@sec-issuer-auth).
-/ #dfn[input dataset]: The RDF dataset that the query is evaluated over, written $D$, built
-  from the credential graphs (@sec-input).
-/ #dfn[signature mode]: One of hidden, revealed and disclosed, which say who checks the issuer
-  proofs (@sec-modes).
-/ #dfn[credential check]: One of four conditions that a request can require of every
-  credential: holder binding, status, validity and freshness (@sec-credential-checks).
-/ #dfn[result kind]: An #dfn[exact answer], which is an answer over whole credentials, or a
-  #dfn[contained result], which is an answer over views that extends to the whole
-  credentials (@sec-answers).
-/ #dfn[statement], #dfn[witness]: The record of public values, written $x$, and the holder's
-  values, written $w$, that the relation of @sec-statement connects.
-/ #dfn[proof method]: A scheme, identified by an IRI, that produces and verifies a proof that
-  a statement has a witness (@sec-methods).
-/ #dfn[method proof]: The bytes that a proof method produces for one statement.
-/ #dfn[presentation proof]: A node of type `vcq:QueryAnswerProof` that names a proof method
-  and carries a method proof (@sec-presentation-proof).
-/ #dfn[answer presentation]: A verifiable presentation of type `vcq:QueryAnswerPresentation`
-  that carries the result of a query request's query and is secured by a presentation proof
-  (@sec-presentation).
-/ #dfn[verifier service]: The software that creates and stores query requests for a verifier
-  and verifies the answer presentations returned for them.
-/ #dfn[holder service]: The software that answers query requests for a holder.
-/ #dfn[stored request]: The bytes of a query request as the verifier service keeps them.
-/ #dfn[request digest]: The SHA-256 digest of the canonical N-Quads of a query request,
-  written $h$ (@sec-alg-digest).
-/ #dfn[dataset commitment]: A digest, written $k$, that a proof method computes from the
-  sequence $C$, such that another sequence with the same digest gives a collision of the
-  method's hash. A random #dfn[salt] $s$ that the verifier lacks keeps it from testing a
-  guessed dataset against the digest.
-/ #dfn[in-proof hash]: The hash function with which a proof method computes the digests
-  that its specification lists under #rref("VCQ-HASH-1"), named by an identifier of
-  @sec-in-proof-hash.
-/ #dfn[refuse], #dfn[reject]: A holder service or a proof method refuses, and a verifier
-  service rejects, when its processing ends with an error of @sec-errors. An
-  #dfn[accepted presentation] is one for which @sec-alg-verify returns `verified` true.
+  [#dfn[Issuer proof]],[Evidence that the issuer secured all or part of a credential],
+  [#dfn[Issuer signature]],[A signature under the issuer’s key that the issuer proof carries or proves known],
+  [#dfn[Signed message]],[The input bytes to the signature algorithm],
+  [#dfn[Issuance profile]],[A procedure that checks a mechanism’s issuer proof and returns a #dfn[credential graph] (claims and metadata) and an #dfn[issuer record] (proof values)],
+  [#dfn[Secured view]],[A document carrying a #dfn[view] (a subgraph the issuer authenticated independently) and its issuer proof],
 
-Symbols: $C = (c_0, ..., c_(n-1))$ is the sequence of secured credentials or secured views
-over which a proof method evaluates the query (Definition 1), with $n >= 0$. Prefixes:
+  [#dfn[Issuer policy]],[Acceptable keys specified through #dfn[trust requirements] pairing key sources with profiles],
+  [#dfn[Resolved policy]],[`open` or an #dfn[authorization set] of tuples (issuer IRI, verification method IRI, public key, profiles)],
+  [#dfn[Issuer decision]],[The verifier’s ruling under open issuers (Table 2)],
+  [#dfn[Signature mode]],[The choice of who checks issuer proofs (Table 5)],
+  [#dfn[Credential checks]],[Holder binding, status, validity and freshness (@sec-credential-checks)],
 
-#table(
-  columns: (auto, 1fr),
+  [#dfn[Input dataset] D],[The RDF dataset built from a sequence C = (c₀,…,cₙ₋₁) of secured credentials or secured views, n ≥ 0],
+  [#dfn[Result kind]],[An exact answer over whole graphs or a contained result over views that also answers Q over whole graphs (@sec-answers)],
+  [#dfn[Statement] x],[The public record in @sec-statement],
+  [#dfn[Witness] w],[The holder’s values related to x],
+  [#dfn[Proof method]],[A procedure identified by an IRI for producing and verifying evidence that x has a witness],
+  [#dfn[Method proof]],[The bytes of that evidence for x],
+)
+
+The #dfn[verifier service] V creates requests, retains their bytes (the #dfn[stored request]) and verifies presentations. The #dfn[holder service] H answers requests. H’s #dfn[prover] runs Prove and V’s #dfn[verifier component] runs method Verify (@sec-operations). @sec-alg-digest defines the request digest h. Failure means refusal by H or a method or rejection by V, ending processing with an error (@sec-errors). V accepts when @sec-alg-verify returns `verified` true.
+
+Numbers after algorithm names denote steps (@sec-algorithms).
+
+A #dfn[configuration] names method components. The #dfn[dataset commitment] k is the method’s digest of an ordered projection of C (the committed data), optionally with a random #dfn[salt] s withheld from V. H and V fix an #dfn[agreed dataset commitment] outside the protocol before QR carries it as `inputCommitment`.
+
+#table(columns: (auto,1fr),
   table.header[Prefix][Namespace IRI],
-  [`vcq:`], [`https://w3id.org/sparq/vcq#`],
-  [`cred:`], [`https://www.w3.org/2018/credentials#`],
-  [`sec:`], [`https://w3id.org/security#`],
-  [`status:`], [`https://www.w3.org/ns/credentials/status#`],
-  [`xsd:`], [`http://www.w3.org/2001/XMLSchema#`],
-  [`rdf:`], [`http://www.w3.org/1999/02/22-rdf-syntax-ns#`],
+  [`vcq:`],[`https://w3id.org/sparq/vcq#`],
+  [`vcqsh:`],[`https://w3id.org/sparq/vcq/shapes#`],
+  [`sh:`],[`http://www.w3.org/ns/shacl#`],
+  [`cred:`],[`https://www.w3.org/2018/credentials#`],
+  [`sec:`],[`https://w3id.org/security#`],
+  [`status:`],[`https://www.w3.org/ns/credentials/status#`],
+  [`xsd:`],[`http://www.w3.org/2001/XMLSchema#`],
+  [`rdf:`],[`http://www.w3.org/1999/02/22-rdf-syntax-ns#`],
 )
 
 == Conformance <sec-conformance>
 
-The Abstract, the Status of This Document, the sections marked as non-normative, and all
-examples, notes and issues in this specification are non-normative. Everything else in this
-specification is normative.
+All text is normative except the abstract, status, marked sections, examples and notes. BCP 14 (#cite("RFC2119"), #cite("RFC8174")) applies only to uppercase MAY, MUST, MUST NOT, OPTIONAL, REQUIRED, SHOULD and SHOULD NOT. A bracketed `VCQ-<group>-<n>` identifier governs every sentence, step and table until the next identifier or heading. Products conform by meeting all Table 13 requirements for their class.
 
-The key words #strong[MAY], #strong[MUST], #strong[MUST NOT], #strong[OPTIONAL],
-#strong[REQUIRED], #strong[SHOULD] and #strong[SHOULD NOT] in this document are to be
-interpreted as described in BCP 14 #cite("RFC2119") #cite("RFC8174") when, and only when, they
-appear in all capitals, as shown here.
+#table(columns: (auto,1fr),
+  table.header[Class][Product],
+  [QR, AP],[Query request and answer presentation JSON-LD documents respectively],
+  [V, H],[Verifier and holder software respectively],
+  [M],[Proof method specification (@sec-method-conformance governs implementations)],
+  [IP],[External issuance profile specification],
+  [VO],[Served vocabulary and context, all versions],
+)
 
-Each requirement is a passage with BCP 14 key words that begins with its identifier, of the
-form `VCQ-<group>-<n>`, in brackets. A product of one of the following classes conforms when
-it meets every requirement that @sec-req-index assigns to its class.
+Only the securing mechanism’s specification governs issuers. New methods and profiles use new IRIs. New policy forms and checks use new terms with a new context URL.
 
-/ Conforming query request (QR), conforming answer presentation (AP): JSON-LD documents.
-/ Conforming verifier service (V), conforming holder service (H): Software.
-/ Conforming proof method specification (M): A specification of one proof method. An
-  implementation conforms to that specification (@sec-method-conformance).
-/ Conforming issuance profile specification (IP): Another specification that defines an
-  issuance profile (@sec-profile-registry).
-/ Conforming vocabulary publication (VO): The vocabulary and context files of
-  @sec-vocab-defs, as served, in this and every later version.
+#rid("VCQ-CNF-1") Each service MUST implement a usable combination of method, profile, policy form and signature mode. Conformance claims MUST list implemented combinations, their checks and query forms, and whether the service supports agreed commitments.
 
-An issuer is bound by the specification of its securing mechanism alone.
+#rid("VCQ-CNF-2") If no implemented combination applies, H MUST refuse the request and V MUST reject the presentation.
 
-#rid("VCQ-CNF-1")
-A service #strong[MUST] implement at least one combination of a proof method, an issuance
-profile, a form of issuer policy and a signature mode that it can use together. A claim that
-a service conforms #strong[MUST] list the combinations that the service implements, with the
-credential checks and query forms, and say whether it implements the agreed dataset
-commitment.
-
-#rid("VCQ-CNF-2")
-A holder service #strong[MUST] refuse a request, and a verifier service #strong[MUST] reject
-a presentation, that none of its combinations covers.
-
-Another specification extends this one with a proof method or an issuance profile under a
-new IRI, or with a form of issuer policy or a credential check under new terms and a new
-context URL.
-
-#rid("VCQ-CNF-3")
-The context URL identifies the version of a query request and of an answer presentation. A
-vocabulary publication #strong[MUST] keep the meaning of every term that a context URL
-defines, and a later version that changes a meaning #strong[MUST] define a new term or a new
-context URL for it.
+#rid("VCQ-CNF-3") The context URL identifies the QR and AP version. VO MUST preserve meanings per URL. Changed meanings MUST use new terms or a new context URL.
 
 = Data Model <sec-data-model>
 
 == Serialization and common rules <sec-common>
 
-A query request is an RDF graph, and an answer presentation is an RDF dataset
-(@sec-presentation-graph), with the terms of @sec-vocab-defs. Each is serialized as a
-JSON-LD 1.1 document #cite("JSON-LD11") in compacted form. A query request has the media type
-`application/ld+json`. An answer presentation has the media type `application/vp`
-#cite("VC-DATA-MODEL-2.0").
+In compacted JSON-LD 1.1 (#cite("JSON-LD11")), QR encodes an RDF graph (`application/ld+json`) and AP a dataset (`application/vp`).
 
-#rid("VCQ-DOC-1")
-A document #strong[MUST] be JSON #cite("RFC8259") encoded as UTF-8, in which every object has
-pairwise different member names and every number is an integer of magnitude at most
-$2^53 - 1$. A receiver #strong[MUST] refuse or reject a document that breaks this rule
-before it processes the document further.
+#rid("VCQ-DOC-1") Documents MUST use UTF-8 JSON (#cite("RFC8259")), unique names per object, Unicode scalars in decoded names and strings, and integers of magnitude ≤2⁵³−1 for numbers. Receivers MUST fail immediately on violations.
 
-#rid("VCQ-DOC-2")
-The value of `@context` in a query request #strong[MUST] be the string
-`https://w3id.org/sparq/vcq/v1`. In an answer presentation it #strong[MUST] be the array of
-`https://www.w3.org/ns/credentials/v2` and `https://w3id.org/sparq/vcq/v1`, in that order. A
-document #strong[MUST] have `@context` as a member of its top object and nowhere else.
+#rid("VCQ-DOC-2") Documents MUST contain `@context` in the top-level object alone. QR MUST use `"https://w3id.org/sparq/vcq/v1"`. AP MUST use `["https://www.w3.org/ns/credentials/v2","https://w3id.org/sparq/vcq/v1"]`.
 
-#rid("VCQ-DOC-3")
-A service #strong[MUST] process a document with its own copies of the two contexts, whose
-SHA-256 digests are those of @sec-vocab-defs. It #strong[MUST NOT] retrieve a context from
-the network.
+#rid("VCQ-DOC-3") Services MUST use local copies with the #rref("VCQ-VOC-1") digests and MUST NOT retrieve contexts over the network.
 
-#rid("VCQ-DOC-4")
-Every member name of a document #strong[MUST] be `@context` or a term that the two contexts
-define, and a receiver #strong[MUST] refuse or reject a document with any other member name,
-which can state a condition that the sender relies on. The JSON values of `result` and `parameters`
-are exempt, and so is the value of `resultGraph`, in which each property and type is an
-absolute IRI.
+#rid("VCQ-DOC-4") The #dfn[exempt values] E are the values of `result`, `parameters` and `resultGraph` (whose properties and types are absolute IRIs). Elsewhere, names MUST be `@context` or terms from either context. Receivers MUST fail otherwise.
 
-#rid("VCQ-DOC-5")
-The conversion of a JSON-LD document to RDF is #dfn[lossless] when expansion
-#cite("JSON-LD11-API") drops nothing from the document as received. Outside the values that
-the context types as `@json`, every member name is a keyword or expands to an absolute IRI,
-every type is `@json` or expands to an absolute IRI, every other IRI is absolute after
-expansion, no member is null, and no value has a base direction. A query request and an
-answer presentation #strong[MUST] convert losslessly, and a receiver #strong[MUST] refuse or
-reject a document that fails this test #cite("VC-DATA-INTEGRITY").
+#rid("VCQ-DOC-5") Documents MUST convert #dfn[losslessly], preserving all data through expansion and deserialization (#cite("JSON-LD11-API"), DI). Receivers MUST fail on any loss. Outside values typed `@json`, check each name before expansion can drop it. Names are keywords or expand to keywords or absolute IRIs. Types are `@json` or expand to absolute IRIs. Other IRIs are absolute after expansion. Null members and base directions constitute loss. Language tags are well formed under #cite("BCP47").
 
-#rid("VCQ-DOC-6")
-A document #strong[MUST] give every array at least one element, except inside the
-JSON values of `result` and `parameters` and inside `resultGraph`. #rid("VCQ-DOC-7")
-A receiver #strong[MUST] refuse or reject a document that has an empty array elsewhere.
+#rid("VCQ-DOC-6") Arrays outside E MUST be nonempty.
 
-#rid("VCQ-DOC-8")
-A byte string in a property that this specification defines #strong[MUST] be the multibase
-#cite("CID") encoding with the prefix `u`, which is base64url without padding, with the
-unused bits of the last character set to zero. Its RDF datatype is `sec:multibase`. A
-`publicKeyMultibase` value keeps the encoding of its Multikey.
+#rid("VCQ-DOC-7") Receivers MUST fail on violations of #rref("VCQ-DOC-6").
 
-#rid("VCQ-DOC-9")
-A digest that this specification defines #strong[MUST] be computed with SHA-256
-#cite("FIPS180-4") and is 32 bytes before encoding. A proof method computes the digests
-that its specification lists under #rref("VCQ-HASH-1") with its in-proof hash.
+#rid("VCQ-DOC-8") Byte strings in properties defined here MUST use multibase `u` (unpadded base64url with zero unused bits). Their RDF datatype is `sec:multibase`. `publicKeyMultibase` retains Multikey encoding.
 
-#rid("VCQ-DOC-10")
-A time #strong[MUST] have the lexical form of `xsd:dateTimeStamp` #cite("XMLSCHEMA11-2"),
-which includes a time zone. A service compares two times as instants.
+#rid("VCQ-DOC-9") Digests defined here MUST use SHA-256 (#cite("FIPS180-4")), yielding 32 bytes before encoding.
 
-#rid("VCQ-DOC-11")
-A service #strong[MUST] compare two strings, and two IRIs, as sequences of Unicode code
-points without normalizing either. Two language tags are equal when they are equal after
-mapping ASCII letters to lower case #cite("BCP47").
+#rid("VCQ-DOC-10") Times MUST use the `xsd:dateTimeStamp` lexical form with a zone. Times are compared as instants.
 
-#rid("VCQ-DOC-12")
-The lexical form of an `rdf:JSON` literal #strong[MUST] be the serialization of its JSON value
-under the JSON Canonicalization Scheme (JCS) #cite("RFC8785").
+#rid("VCQ-DOC-11") Outside SPARQL operators, services and methods MUST compare strings and IRIs by unnormalized Unicode code points and language tags after ASCII lowercasing.
 
-#rid("VCQ-DOC-13")
-A document #strong[MUST] write each property once, as the member named by its term, with a
-value of the JSON kind that Tables 1 and 3 give. A list is a JSON array, also when it has
-one element. The order of its elements carries no meaning, and they #strong[MUST] be
-pairwise different, except in the `issuer` of `holderBinding` (#rref("VCQ-REQ-21")). The
-algorithms of @sec-algorithms read a document as this map from terms to values.
+#rid("VCQ-DOC-12") The `@json` values of `parameters` and `result` MUST yield `rdf:JSON` literals in the lexical form defined by the JSON Canonicalization Scheme (JCS, #cite("RFC8785")). Literals in the result graph retain their lexical form.
+
+#rid("VCQ-DOC-13") Outside E, each property MUST occur once under its term with the representation below (@sec-shapes). Objects MUST contain only shape members and any top-level `@context`. Each MUST include its own REQUIRED members even for repeated Multikeys. Receivers MUST fail on extras, including context-defined names. Algorithms read objects as term-to-value maps. Lists MUST use arrays even for singletons. Order has no significance. Elements MUST be distinct except in `holderBinding.issuer`.
+
+#table(columns: (1fr,1fr),
+  table.header[Value outside E][JSON representation],
+  [Integer, boolean, object],[Number, boolean, object respectively],
+  [JSON value],[Any JSON],
+  [Term, choice of terms or Table 4 `securingMechanism` value],[The term itself],
+  [`id` and other IRI values],[Absolute IRI strings unchanged by expansion, except for Table 4 `securingMechanism` terms and the Multikey object in #rref("VCQ-PRE-6")],
+  [Other values],[Strings],
+)
 
 == Query request <sec-request>
 
-#rid("VCQ-REQ-1")
-A query request #strong[MUST] have the properties that Table 1 marks REQUIRED, each once, and
-#strong[MAY] have those it marks OPTIONAL.
+#rid("VCQ-REQ-1") QR MUST satisfy `vcqsh:QueryRequestShape` (Table 1) and `vcqsh:IssuerPolicyShape`.
 
-#table(
-  columns: (1.5fr, 1.1fr, 1.1fr, 2.2fr),
-  table.header[JSON-LD term][Value][Level][Meaning],
-  [`type`], [`QueryRequest`], [REQUIRED], [The type.],
-  [`id`], [IRI], [OPTIONAL], [An absolute IRI that identifies the request.],
-  [`query`], [string], [REQUIRED], [The query (@sec-query).],
-  [`trustedIssuers`], [list of objects], [REQUIRED], [The issuer policy (@sec-trust).],
-  [`cryptosuite`], [list of strings], [REQUIRED for the profiles that @sec-accepted-securing
-    names], [The accepted cryptosuites.],
-  [`signatureMode`], [list of IRIs], [REQUIRED], [The accepted signature modes
-    (@sec-accepted-securing).],
-  [`reuseMode`], [list of IRIs], [OPTIONAL], [The accepted credential reuse modes
-    (@sec-reuse).],
-  [`proofMethod`], [list of objects], [REQUIRED], [The accepted proof methods (@sec-entries).],
-  [`maxPresentationBytes`, `maxResultSize`], [integers], [REQUIRED], [The two bounds
-    (@sec-bounds).],
-  [`challenge`, `domain`], [strings], [REQUIRED], [@sec-replay-props.],
-  [`validFrom`, `validUntil`], [times], [REQUIRED], [The validity window
-    (@sec-replay-props).],
-  [`inputCommitment`], [byte string], [OPTIONAL], [An agreed dataset commitment
-    (@sec-agreed).],
-  [`holderBinding`, `statusPolicy`, `validityTime`, `earliestCreated`], [see
-    @sec-check-props], [OPTIONAL], [The credential checks.],
-)
+*Table 1. Request properties*
 
-Table 1: the properties of a query request.
+#shape-table("vcqsh:QueryRequestShape")
 
-#rid("VCQ-REQ-2")
-A verifier service #strong[MUST] keep the bytes of each query request that it sends until the
-request's validity window has ended.
+#rid("VCQ-REQ-2") V MUST retain each sent QR’s bytes through `validUntil`.
 
 === Query <sec-query>
 
-#rid("VCQ-REQ-3")
-The value of `query` #strong[MUST] be the SPARQL text of the query.
+#rid("VCQ-REQ-3") `query` MUST carry Q as SPARQL text.
 
-#rid("VCQ-REQ-4")
-The query #strong[MUST] be a SPARQL 1.2 query #cite("SPARQL12-QUERY") of the form SELECT, ASK
-or CONSTRUCT. It is evaluated under simple entailment, so a pattern matches only triples that
-the dataset holds.
+#rid("VCQ-REQ-4") Q MUST be a SPARQL 1.2 SELECT, ASK or CONSTRUCT query evaluated under SPARQL 1.2 semantics with simple entailment. Any `VERSION` MUST use the #cite("SPARQL12-QUERY") label for those semantics.
 
-#rid("VCQ-REQ-5")
-The query #strong[MUST] be self-contained: each IRI in it is absolute or is resolved by a
-`BASE` declaration in the query text.
+#rid("VCQ-REQ-5") Q’s IRIs MUST be absolute or resolved solely by its `BASE`. An unresolved relative string in `IRI` or `URI` causes an expression error.
 
-#rid("VCQ-REQ-6")
-The query #strong[MUST] read the input dataset alone. It #strong[MUST NOT] contain `FROM`,
-`FROM NAMED` or `SERVICE`, which read other data. It #strong[MUST NOT] contain `NOW`, `RAND`,
-`UUID`, `STRUUID` or `BNODE` without an argument, whose values differ between evaluations.
+#rid("VCQ-REQ-6") Q MUST read D alone. Q MUST NOT contain `FROM`, `FROM NAMED`, `SERVICE`, `NOW`, `RAND`, `UUID`, `STRUUID` or zero-argument `BNODE`.
+
+#rid("VCQ-REQ-25") Outermost `SELECT DISTINCT` or `REDUCED` with `ORDER BY` MUST order only by `head.vars` variables (@sec-canonical-result), including aliases and `SELECT *` variables, bare or within `ASC` or `DESC`.
 
 === Issuer policy <sec-trust>
 
-The issuer policy consists of one or more trust requirements, which are objects whose type
-says where the issuer keys come from.
+#rid("VCQ-REQ-7") All `trustedIssuers` requirements MUST share one Table 2 type (the policy form).
 
-#rid("VCQ-REQ-7")
-Every trust requirement of a request #strong[MUST] have one type, which is
-`TrustListReference`, `OpenIssuers` or `IssuerKeys`, and all trust requirements of one request
-#strong[MUST] have the same type. The type gives the #dfn[form] of the issuer policy.
+*Table 2. Issuer key sources*
 
-#table(
-  columns: (1fr, 3fr),
-  table.header[Form][Source of the issuer keys],
-  [#dfn[Trust-list reference]], [A list that the request identifies by a URL and by the
-    digest of its bytes, and that the presentation carries],
-  [#dfn[Open issuers]], [The presentation, which discloses each credential's issuer and key
-    for the issuer decision],
-  [#dfn[Listed keys]], [The request, which lists issuers with their verification methods and
-    keys],
+#table(columns: (auto,1fr),
+  table.header[Form][Key source],
+  [Trust-list reference (`TrustListReference`)],[A URL and digest identify the list supplied with AP],
+  [Open issuers (`OpenIssuers`)],[H supplies keys for V’s issuer decision],
+  [Listed keys (`IssuerKeys`)],[V lists keys in QR],
 )
 
-Table 2: the three forms of issuer policy.
+#rid("VCQ-REQ-8") A trust-list reference MUST have one requirement with an HTTP or HTTPS `trustListUrl` and `trustListDigest` matching SHA-256 of the exact list bytes.
 
-#rid("VCQ-REQ-8")
-A request with a trust-list reference #strong[MUST] have exactly one trust requirement. It
-#strong[MUST] have `trustListUrl`, an absolute `http` or `https` URL, and `trustListDigest`,
-the SHA-256 digest of the list's exact bytes as a byte string.
+#rid("VCQ-REQ-9") With open issuers, QR MUST have one requirement and `signatureMode` equal to `["revealed"]`.
 
-#rid("VCQ-REQ-9")
-A request with open issuers #strong[MUST] have exactly one trust requirement. Its
-`signatureMode` #strong[MUST] be the single value `revealed`.
-
-#rid("VCQ-REQ-10")
-Each trust requirement of the listed-keys form #strong[MUST] have `issuer`, an IRI, and
-`verificationMethod`, a list of one or more objects of type `Multikey` with `id`, `controller`
-and `publicKeyMultibase`. Within one request, two such objects with the same `id`
-#strong[MUST] have the same `publicKeyMultibase` and belong to trust requirements with the
-same `issuer`. By listing a key, the verifier accepts it as an assertion method of that
-issuer.
+#rid("VCQ-REQ-10") Each Multikey `id` MUST identify one `publicKeyMultibase` and issuer throughout QR. Listing authorizes that issuer’s key for assertions.
 
 === Securing mechanisms, cryptosuites and signature modes <sec-accepted-securing>
 
-#rid("VCQ-REQ-11")
-Each trust requirement #strong[MUST] have `securingMechanism`, a list of one or more IRIs of
-issuance profiles. A profile of Table 4 is named by its term, and a profile that another
-specification defines is named by its absolute IRI.
+#rid("VCQ-REQ-11") Each `securingMechanism` value in a trust requirement MUST identify an issuance profile by a Table 4 term (#rref("VCQ-DOC-13")) or an external profile’s absolute IRI. Compare expanded IRIs, including the issuer record’s `profile`.
 
-#rid("VCQ-REQ-12")
-A request #strong[MUST] have `cryptosuite` when one of its trust requirements names a profile
-whose identifiers are cryptosuite names (Table 4). Its value #strong[MUST] be a list of one
-or more cryptosuite names.
+#rid("VCQ-REQ-12") QR MUST include `cryptosuite` if a trust requirement names a profile using suite names. Values MUST be cryptosuite names in the DI `cryptosuiteString` lexical space.
 
-#rid("VCQ-REQ-13")
-The value of `signatureMode` #strong[MUST] be a list of one or more of `hidden`, `revealed`
-and `disclosed` (@sec-modes).
+#rid("VCQ-REQ-13") `signatureMode` MUST satisfy Table 1. Table 5 defines the duties and disclosures for each mode.
 
 === Credential reuse modes <sec-reuse>
 
-A #dfn[credential reuse mode] says how a presentation proves the credentials that it uses.
-In #dfn[fresh proof] mode (`vcq:freshProof`), each presentation performs the checks of its
-credentials that its signature mode assigns (@sec-modes), and no proof cached from another
-presentation stands in for one of those checks. The modes `vcq:linkedReuse` and
-`vcq:unlinkedReuse` are registered names that a later version defines (Issue 6).
+The #dfn[credential reuse mode] determines how to prove checks. With `vcq:freshProof`, repeat every check the signature mode assigns for each AP without substituting cached proofs. `vcq:linkedReuse` and `vcq:unlinkedReuse` are reserved pending specifications of checks, linkability and vocabulary.
 
-#rid("VCQ-REQ-24")
-The value of `reuseMode` #strong[MUST] be a list of one or more of `freshProof`,
-`linkedReuse` and `unlinkedReuse`, and under this version it #strong[MUST] contain
-`freshProof`. A request without `reuseMode` accepts fresh proof mode alone.
+#rid("VCQ-REQ-24") `reuseMode` MUST include `freshProof` when present. If QR omits `reuseMode`, only `freshProof` is permitted.
 
-#rid("VCQ-PRE-11")
-An answer presentation #strong[MUST] have `reuseMode` exactly when its request has
-`reuseMode`, with a mode that the request lists. Under this version that mode #strong[MUST] be
-`freshProof`, and a holder service #strong[MUST NOT] select another mode.
-
-#issue(6)[
-  The two reserved modes let a holder reuse a cached proof of each credential across
-  presentations. Under `linkedReuse` the values of the cached proof recur across
-  presentations, as the issuer signatures and signed messages of revealed mode do. Under
-  `unlinkedReuse` the method proof would check the cached proofs inside it, and whether that
-  costs less than proving each credential afresh is open. A later version that defines both
-  modes closes this issue.
-]
+#rid("VCQ-PRE-11") AP MUST include `reuseMode` exactly when QR does. When present, its value MUST be a mode QR lists, currently `freshProof`. H MUST NOT select another mode.
 
 === Proof method entries <sec-entries>
 
-A #dfn[proof method entry] names a proof method and #dfn[pins] the #dfn[verification key] and the parameters with which the verifier
-will verify a method proof.
+A #dfn[proof method entry] fixes the method, parameters and public #dfn[verification key]. A #dfn[proof system] produces proofs and checks them against that key. Zero-knowledge keys derive from the program that checks credentials and evaluates Q and from any setup data. An #dfn[arithmetic circuit] represents checks as field additions and multiplications. Attestation keys include the measurement (hardware-reported program digest). Direct evaluation of disclosed credentials uses an empty key.
 
-An issuer's key verifies an issuer signature, and a holder key signs the request digest for
-holder binding. A verification key is the public value against which `Verify` checks a
-method proof. For a zero-knowledge method it is derived from the program, often called a
-circuit, that checks the credentials and evaluates the query, and in some proof systems
-from a setup, public data that a ceremony or a public procedure produces once. For an
-attestation method it holds the measurement, a digest of the program that the hardware
-reports. A method whose `Verify` evaluates the query over disclosed credentials has an empty
-key.
+#rid("VCQ-REQ-14") Each method IRI MUST occur at most once per QR. M defines `verificationKey` and `parameters`. #dfn[Request limits] are the method’s exact limits for QR. `parameters` MUST be a JSON object naming accepted configurations and supplying limits the version leaves open. It is `{}` when the version fixes both.
 
-#rid("VCQ-REQ-14")
-A request #strong[MUST] have one or more proof method entries. Each entry #strong[MUST] have
-`method`, the IRI of a proof method, `verificationKey`, a byte string, and `parameters`, a
-JSON object. The proof method's specification defines the content of the last two. Each
-method IRI #strong[MUST] occur in at most one entry of a request.
-
-The #dfn[request limits] of an entry are the exact limits that the method applies to this
-request, such as a maximum number of credentials. An entry's `parameters` carry the request
-limits that the method version leaves open and name the accepted configurations
-(@sec-method-id). They are an empty object where the method version fixes both.
-
-#rid("VCQ-REQ-15")
-A verifier service #strong[MUST] send a request only after the algorithm of
-@sec-alg-validate has returned for its bytes. It #strong[MUST] list an entry only after the
-algorithm of @sec-alg-admit has returned ok for the entry and the request.
+#rid("VCQ-REQ-15") V MUST run Validate (@sec-alg-validate) successfully before sending QR bytes. V MUST list an entry only if Admit (@sec-alg-admit) succeeds for it and V’s verifier component supports every combination the method permits for that entry and QR. Combinations cover configuration, query form, policy form, requested checks, listed mode and accepted profile.
 
 === Bounds <sec-bounds>
 
-#rid("VCQ-REQ-16")
-The two #dfn[bounds] `maxPresentationBytes` and `maxResultSize` #strong[MUST] be non-negative
-integers. The first bounds the number of bytes of the answer presentation. The second bounds
-the size of the result: the number of solutions of a SELECT result, the number of triples of
-a CONSTRUCT result, and 1 for an ASK result.
+#rid("VCQ-REQ-16") QR MUST meet both Table 1 bounds. `maxPresentationBytes` limits AP bytes. `maxResultSize` counts SELECT solutions, CONSTRUCT triples or one ASK result.
 
 === Challenge, domain and validity window <sec-replay-props>
 
-#rid("VCQ-REQ-17")
-The #dfn[challenge], the value of `challenge`, #strong[MUST] be the multibase `u` encoding
-of at least 16 bytes that the verifier service drew at random for this request alone.
+#rid("VCQ-REQ-17") V MUST generate `challenge` from at least 16 unpredictable random bytes exclusive to QR using #rref("VCQ-DOC-8").
 
-#rid("VCQ-REQ-18")
-The value of `domain` #strong[MUST] be a non-empty string that identifies the verifier
-service that creates the request.
+#rid("VCQ-REQ-18") V MUST identify itself by a nonempty `domain` string.
 
-#rid("VCQ-REQ-19")
-The value of `validFrom` #strong[MUST] be earlier than the value of `validUntil`. An instant
-$t$ is inside the #dfn[validity window] of the request when `validFrom` $<= t <=$
-`validUntil`.
+#rid("VCQ-REQ-19") `validFrom` MUST precede `validUntil`. The validity window spans this interval inclusively.
 
 === Agreed dataset commitment <sec-agreed>
 
-An #dfn[agreed dataset commitment] is a dataset commitment that the verifier and the holder
-agree before the request, by means outside this specification, and that the request carries
-as `inputCommitment`.
-
-#rid("VCQ-REQ-20")
-A request with `inputCommitment` #strong[MUST] list only entries of proof methods that prove
-exact answers and that compute the commitment by the definition under which it was agreed.
-Every request value that this computation reads (#rref("VCQ-STM-3")) #strong[MUST] equal the
-value that the commitment was computed with. Where that computation depends on the signature
-mode, the request #strong[MUST] list only modes under which it yields the agreed value. The holder service #strong[MUST] answer
-over the credentials that the commitment fixes, with the salt it was computed with.
+#rid("VCQ-REQ-20") With `inputCommitment`, QR MUST list only entries proving exact answers under the agreed commitment definition. The committed data MUST determine C’s ordered graphs and issuer IRIs up to blank-node renaming. QR values read by Commit (@sec-operations) MUST match the originals. If k depends on mode, QR MUST allow only modes yielding the agreed k. H MUST use the agreed credentials and salt.
 
 === Credential checks <sec-check-props>
 
-#rid("VCQ-REQ-21")
-The value of `holderBinding` #strong[MUST] be an object. It #strong[MAY] have `issuer`, a
-list of one or more issuer IRIs, read as a set. The check then applies to the credentials
-of those issuers, and without `issuer` to every credential.
+#rid("VCQ-REQ-21") `holderBinding` MUST satisfy `vcqsh:HolderBindingShape`. Binding covers all issuers unless its `issuer` list restricts coverage to those listed, ignoring order and repetition.
 
-#rid("VCQ-REQ-22")
-The value of `statusPolicy` #strong[MUST] be an object with `acceptedSnapshot`, a list of one
-or more byte strings. Each is the digest of a status snapshot (@sec-credential-checks), as
-the proof method defines that digest. The object #strong[MAY] have `allowMissingStatus`, a
-boolean that counts as false when absent. A request with `statusPolicy` #strong[MUST] list
-only entries of proof methods that share one definition of the digest.
+#rid("VCQ-REQ-22") A #dfn[status snapshot] fixes a status list credential’s URL, purposes and uncompressed bitstring at one instant (#cite("VC-BITSTRING-STATUS-LIST")). With `statusPolicy`, each `acceptedSnapshot` value MUST be a method-defined snapshot digest and all listed methods MUST share its definition. `allowMissingStatus` defaults to false.
 
-#rid("VCQ-REQ-23")
-The values of `validityTime` and `earliestCreated` #strong[MUST] be times (@sec-common).
+#rid("VCQ-REQ-23") `validityTime` and `earliestCreated` MUST satisfy Table 1 and #rref("VCQ-DOC-10").
 
 == Answer presentation <sec-presentation>
 
-#rid("VCQ-PRE-1")
-An answer presentation #strong[MUST] have each property of Table 3 once under the condition
-that the table states, and #strong[MUST] leave it out otherwise.
+#rid("VCQ-PRE-1") AP MUST satisfy `vcqsh:QueryAnswerPresentationShape` and MUST include each OPTIONAL Table 3 member exactly when its condition holds.
 
-#table(
-  columns: (1.3fr, 0.9fr, 1.8fr, 1fr),
-  table.header[JSON-LD term][Value][Present][Condition checked by],
-  [`type`], [list], [always: `VerifiablePresentation` and `QueryAnswerPresentation`],
-    [@sec-alg-verify],
-  [`requestDigest`], [byte string], [always: the request digest of the request answered],
-    [@sec-alg-verify],
-  [`inputCommitment`], [byte string], [always: the dataset commitment], [@sec-alg-verify],
-  [`signatureMode`], [IRI], [always: one of the three modes], [@sec-alg-verify],
-  [`reuseMode`], [IRI], [when the request has `reuseMode`: a mode that it lists
-    (#rref("VCQ-PRE-11"))], [@sec-alg-verify],
-  [`revealedSignature`], [list of records], [in revealed mode with at least one credential],
-    [@sec-alg-records],
-  [`trustListContent`], [byte string], [when the request has a trust-list reference: the
-    exact bytes of the list], [@sec-alg-policy],
-  [`result`], [JSON], [for a SELECT or ASK query], [@sec-alg-result],
-  [`resultGraph`], [object], [for a CONSTRUCT query], [@sec-alg-result],
-  [`proof`], [object], [always: the presentation proof], [@sec-alg-verify],
-)
+*Table 3. Presentation properties and responsible checks*
 
-Table 3: the properties of an answer presentation.
+#shape-table("vcqsh:QueryAnswerPresentationShape")
 
 === Result <sec-result>
 
-#rid("VCQ-PRE-2")
-The result of a SELECT or ASK query #strong[MUST] be a SPARQL 1.2 Query Results JSON document
-#cite("SPARQL12-RESULTS-JSON") in the canonical form of @sec-canonical-result, carried as an
-`rdf:JSON` literal in `result`.
+#rid("VCQ-PRE-2") For SELECT and ASK, AP MUST carry a canonical #cite("SPARQL12-RESULTS-JSON") document as `rdf:JSON` in `result` (@sec-canonical-result).
 
-#rid("VCQ-PRE-3")
-The result of a CONSTRUCT query #strong[MUST] be carried as one RDF graph. The value of
-`resultGraph` #strong[MUST] be one JSON object whose single member `@graph` is an array of
-one or more JSON-LD node objects. That object is a named graph whose name is a blank node.
+#rid("VCQ-PRE-3") For CONSTRUCT, AP MUST carry one graph in `resultGraph`, an object containing only `@graph`, a nonempty array of JSON-LD node objects. `resultGraph` MUST omit `@index` and convert losslessly. Each property and `@graph` element MUST yield a triple.
 
-#rid("VCQ-PRE-4")
-A service #strong[MUST] treat a blank node in a result as scoped to that result.
+#rid("VCQ-PRE-4") Services MUST scope result blank nodes to that result.
 
 === Revealed signature records <sec-revealed-records>
 
-A #dfn[revealed signature record] carries, in revealed mode, the issuer signature and the
-signed message of one credential with the identifiers needed to check them, taken from the
-credential's issuer record (@sec-issuance-model).
+#rid("VCQ-PRE-5") A #dfn[revealed signature record] projects the signature, signed message and checking identifiers from an issuer record (@sec-issuance-model). In revealed mode AP MUST carry n such records conforming to `vcqsh:RevealedSignatureRecordShape` with the values in @sec-shapes. Their `signedMessage` values MUST differ pairwise. Each `credentialIndex` from 0 through n−1 MUST occur once, with i describing cᵢ.
 
-#rid("VCQ-PRE-5")
-In revealed mode an answer presentation over $n$ credentials #strong[MUST] have exactly $n$
-records. Each record #strong[MUST] have:
+#rid("VCQ-PRE-6") Under open issuers, records MUST include `issuer` and a Multikey `verificationMethod`. Its `id` MUST match the issuer record’s `verificationMethod`, `publicKeyMultibase` MUST encode its `publicKey` and `controller` MUST match H’s declaration. Equal `verificationMethod.id` values MUST imply equal keys and issuers.
 
-- `credentialIndex`, an integer;
-- `securingMechanism`, the issuer record's `profile`;
-- `cryptosuite`, the issuer record's `identifier`;
-- `verificationMethod`, the IRI of the issuer record's `verificationMethod` or, under open
-  issuers, the object of #rref("VCQ-PRE-6")\;
-- `signedMessage` and `signatureValue`, byte strings with the issuer record's values.
-
-The values of `credentialIndex` #strong[MUST] be the integers from 0 to $n - 1$, each once,
-and record $i$ describes credential $c_i$. Every two records #strong[MUST] differ in
-`signedMessage`.
-
-#rid("VCQ-PRE-6")
-Under open issuers each record #strong[MUST] also have `issuer`, the issuer record's
-`issuer`. Its `verificationMethod` #strong[MUST] then be an object of type `Multikey` whose
-`id` is that IRI, whose `publicKeyMultibase` encodes the issuer record's `publicKey`, and
-whose `controller` is the controller that the holder states for the key. Two records with
-the same `id` #strong[MUST] have the same key and the same `issuer`.
-
-#rid("VCQ-PRE-7")
-The value of `signatureValue` #strong[MUST] be the issuer signature alone. Any further value
-that the issuer proof carries, such as a salt, #strong[MUST] stay with the holder.
+#rid("VCQ-PRE-7") `signatureValue` MUST contain only the issuer signature. H MUST keep issuer proof values beyond #rref("VCQ-PRE-5") and #rref("VCQ-PRE-6") private, including tree salt.
 
 === Presentation proof <sec-presentation-proof>
 
-The presentation proof is an embedded securing mechanism in the sense of
-#cite("VC-DATA-MODEL-2.0"), with the verification algorithm of @sec-alg-verify.
+#rid("VCQ-PRE-8") `proof` is an embedded securing mechanism (#cite("VC-DATA-MODEL-2.0")) and MUST satisfy `vcqsh:QueryAnswerProofShape` with the values in @sec-shapes.
 
-#rid("VCQ-PRE-8")
-An answer presentation #strong[MUST] have exactly one `proof`, an object with exactly these
-properties:
-
-- `type`, with the value `QueryAnswerProof`;
-- `proofPurpose`, with the value `queryAnswer` (`vcq:queryAnswer`);
-- `proofMethod`, the IRI of the proof method used;
-- `challenge` and `domain`, strings;
-- `proofValue`, a byte string that holds the whole method proof in the encoding that the
-  proof method defines.
-
-#rid("VCQ-PRE-9")
-A verifier service #strong[MUST] select the verification algorithm of this specification for
-a presentation whose `proof` has the type `QueryAnswerProof`.
+#rid("VCQ-PRE-9") V MUST select @sec-alg-verify for a presentation with a proof of type `QueryAnswerProof`.
 
 === Presentation graph <sec-presentation-graph>
 
-#rid("VCQ-PRE-10")
-The RDF dataset of an answer presentation #strong[MUST] consist of exactly the following
-quads, and a verifier service #strong[MUST] reject a presentation whose dataset holds any
-other:
+#rid("VCQ-PRE-10") AP MUST contain exactly these quads. V MUST reject extras. Graph names are blank nodes. Other blank nodes each occur in one graph. Outside the result graph, triples correspond exactly to #rref("VCQ-DOC-13") members.
 
-- in the default graph, the triples of one root, a blank node, with its two types and the
-  properties of Table 3;
-- in the default graph, the triples of one blank node per revealed signature record, and
-  under open issuers those of each record's Multikey node, which its `id` identifies;
-- one named graph, linked from the root by `sec:proof`, with the triples of one blank node,
-  the presentation proof;
-- for a CONSTRUCT query, one named graph, linked from the root by `vcq:resultGraph`, with the
-  result's triples.
-
-The two graph names are blank nodes. Apart from them, each blank node occurs in one graph
-only.
-
+#table(columns: (auto,1fr,2fr),
+  table.header[Graph][Link from root][Contents],
+  [Default],[—],[One blank node as root with both types and Table 3 properties, one blank node per record and, under open issuers, each Multikey node identified by its `id`],
+  [Named],[`sec:proof`],[One blank node for the proof],
+  [Named],[`vcq:resultGraph` (CONSTRUCT only)],[The result graph],
+)
 
 = Issuance Profiles <sec-issuance>
 
 == Model <sec-issuance-model>
 
-An issuance profile checks the issuer proof of one secured credential and returns the
-credential graph and the issuer record, whose items are:
+An issuer record contains the `issuer`, `verificationMethod` and `profile` IRIs, the verifying `publicKey`, the suite or algorithm `identifier`, `signedMessage` and `signatureValue` where defined, any proof instants `created` and `expires`, and `coverage` (`whole` for the entire authenticated graph or `view` for a subgraph).
 
-- `issuer`, the issuer's IRI, and `verificationMethod`, the IRI of the verification method;
-- `publicKey`, the key under which the issuer proof verified;
-- `profile`, the profile's IRI, and `identifier`, the name of the cryptosuite or algorithm;
-- `signedMessage` and `signatureValue`, for the profiles that define them (Table 4);
-- `created` and `expires`, the instants that the issuer proof states for its creation and
-  its expiry, each when it states one;
-- `coverage`, which is `whole` when the issuer proof authenticates the entire credential
-  graph and `view` when it authenticates a view.
+#rid("VCQ-ISS-1") For admission or evaluation, services and methods MUST run Obtain Credential Graph (Obtain) or its equivalent to obtain the graph and issuer record. Inputs are a profile IRI, `securedCredential` bytes, any media type used and `keyFor`, mapping verification method IRIs to public keys. Equivalence requires identical failures and records and equal graphs up to blank-node renaming for all inputs with identical contexts and limits. For derived views, Derive (@sec-operations) processes the issuer’s #dfn[base proof] before Obtain reads the view.
 
-#rid("VCQ-ISS-1")
-A service or a proof method that reads a credential #strong[MUST] obtain its credential graph
-and issuer record with the following algorithm, or with a procedure that returns the same
-graph and record for every secured credential that the profile admits.
+Obtain and profiles MUST use the #dfn[context loader] throughout, including node objects, scoped contexts and `@import`. It returns only fixed local copies matching the method’s SHA-256 digest per URL (#rref("VCQ-DOC-3") for protocol contexts). #rref("VCQ-ALG-3") limits apply. Any Obtain failure raises `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
-*Obtain Credential Graph.* Inputs: `profile` (the IRI of an issuance profile);
-`securedCredential` (a byte sequence, with its media type where the profile reads one);
-`keyFor` (a function from a verification method's IRI to a public key). Output:
-`credentialGraph` and `issuerRecord`. Error: `CREDENTIAL_NOT_ADMITTED_ERROR`, which every
-failing step raises.
+*Obtain Credential Graph*
 
-+ Where `securedCredential` is a JSON document, parse it and require #rref("VCQ-DOC-1").
-+ Run the steps of the profile with `keyFor`. They return the items of `issuerRecord` other
-  than `issuer` and `profile`, and either `payload`, a map, or `quads`, an RDF dataset.
-+ Run Convert Payload (@sec-conversion) from step 1 on `payload`, or from step 4 on `quads`.
-  It returns `credentialGraph` and the issuer's IRI.
-+ Set `issuerRecord.issuer` to that IRI and `issuerRecord.profile` to `profile`. Return
-  `credentialGraph` and `issuerRecord`.
++ If `securedCredential` is JSON, parse it per #rref("VCQ-DOC-1").
++ Run the profile (@sec-profile-algorithms) with `keyFor` and the loader. Collect an authenticated map `payload` or RDF dataset `quads` and every issuer record field except `issuer` and `profile`.
++ Run Convert Payload (@sec-conversion) with the record’s coverage. Start at step 1 for a payload or step 4 for quads. Require the graph to equal any returned `signedQuads` up to blank-node renaming.
++ Set `issuerRecord.issuer` to the converted issuer IRI and `issuerRecord.profile` to the input profile IRI. Return `credentialGraph` and `issuerRecord`.
 
 == From payload to credential graph <sec-conversion>
 
-*Convert Payload.* Input: `payload` (a map) or `quads` (an RDF dataset), and the profile's
-coverage. Output: `credentialGraph` and `issuer` (an IRI).
+*Convert Payload* (Convert) takes the authenticated data and coverage from Obtain.
 
-+ Require that the `@context` of `payload` is an array of strings whose first element is
-  `https://www.w3.org/ns/credentials/v2`, and that the service holds a fixed copy of every
-  context that the array names, within its limits on their number and size
-  (#rref("VCQ-ALG-3")).
-+ Convert `payload` to an RDF dataset with the `toRdf` method of #cite("JSON-LD11-API"),
-  with these options: the document loader returns the service's fixed copies and retrieves
-  nothing, `base` is null, `produceGeneralizedRdf` is false, and `rdfDirection` is unset.
-+ Require that the conversion is lossless (#rref("VCQ-DOC-5")). Let `quads` be its output.
-+ Require that `quads` consists of a default graph alone and that no triple in it has the
-  predicate `vcq:verifiedIssuer`. Write every language tag in lower case
-  (#rref("VCQ-DOC-11")).
-+ Require that exactly one node of the graph has the type `cred:VerifiableCredential`. This
-  node is the #dfn[credential root]. Require that it has exactly one value of `cred:issuer`,
-  an IRI, and, where the coverage is `whole`, at least one value of
-  `cred:credentialSubject`.
-+ Return the default graph as `credentialGraph` and that IRI as `issuer`.
-
-Under the profiles that sign RDF (Table 4), the issuer proof authenticates quads: all canonical N-Quads through one digest,
-selected N-Quads one by one, or the leaves of hash trees. A proof method that starts from
-those quads applies steps 4 to 6 to them (#rref("VCQ-ISS-1")), and its issuance link shows
-that the issuer proof authenticates them (#rref("VCQ-ISS-4")).
++ Require the payload’s `@context` to be an array of strings beginning with `https://www.w3.org/ns/credentials/v2`.
++ Run #cite("JSON-LD11-API") `toRdf` with the loader, a null base, `produceGeneralizedRdf` false and `rdfDirection` unset. Use JCS lexical forms for `rdf:JSON` from expanded type `@json` and preserve other lexical forms.
++ Require lossless conversion (#rref("VCQ-DOC-5")) to an RDF 1.2 dataset `quads`. `rdf:langString` requires a nonempty tag without direction. `rdf:dirLangString` requires both a nonempty tag and a base direction.
++ Require empty named graphs and a default graph free of `vcq:verifiedIssuer` predicates, triple terms and base directions. Lowercase language tags.
++ Require exactly one node typed `cred:VerifiableCredential` (credential root), with exactly one `cred:issuer` (an IRI) and, for whole coverage, at least one `cred:credentialSubject`.
++ Return the default graph as `credentialGraph` and the issuer IRI as `issuer`.
 
 == Profile registry <sec-profile-registry>
 
-#table(
-  columns: (1.5fr, 1.9fr, 0.6fr, 1.5fr, 0.7fr, 1fr),
-  table.header[Profile][Securing mechanism and identifiers][Signs][Signed
-    message][Coverage][Signature modes],
-  [`vcq:DataIntegrityRdfc`], [Data Integrity proof with `eddsa-rdfc-2022` or
-    `ecdsa-rdfc-2019`], [RDF], [The hash of the proof configuration followed by the hash of
-    the canonical document], [whole], [hidden, revealed, disclosed],
-  [`vcq:DataIntegrityJcs`], [Data Integrity proof with `eddsa-jcs-2022`], [JSON], [The same
-    two hashes over JCS forms], [whole], [hidden, revealed, disclosed],
-  [`vcq:DataIntegritySd`], [Derived proof of `ecdsa-sd-2023` or `bbs-2023`], [RDF],
-    [Undefined], [view], [hidden, disclosed],
-  [`vcq:JoseCose`], [`application/vc+jwt` or `application/vc+cose`. The identifier is the
-    JOSE algorithm name.], [JSON], [Undefined], [whole], [hidden, disclosed],
-  [`vcq:MerkleRoot`], [Data Integrity proof with a Merkle-root cryptosuite], [RDF], [The
-    suite's salted message], [whole], [hidden, revealed, disclosed],
-)
+*Table 4. Issuance profile registry* (local names are terms)
 
-Table 4: the issuance profiles that this specification defines. The identifiers of the four
-Data Integrity profiles are cryptosuite names.
+#{
+  set text(size: 8pt)
+  table(columns: (auto,1.5fr,auto,1fr,auto,0.8fr),
+    table.header[Profile][Mechanism and identifiers][Signs][Message][Coverage][Modes],
+    [`vcq:DataIntegrityRdfc`],[`eddsa-rdfc-2022` or `ecdsa-rdfc-2019`],[RDF],[Canonical proof configuration hash followed by canonical document hash],[`whole`],[All],
+    [`vcq:DataIntegrityJcs`],[`eddsa-jcs-2022`],[JSON],[Same with JCS],[`whole`],[All],
+    [`vcq:DataIntegritySd`],[Derived `ecdsa-sd-2023` or `bbs-2023`],[RDF],[Undefined],[`view`],[hidden, disclosed],
+    [`vcq:JoseCose`],[`application/vc+jwt` or `application/vc+cose`, JOSE algorithm name],[JSON],[Undefined],[`whole`],[hidden, disclosed],
+    [`vcq:MerkleRoot`],[Merkle-root suites],[RDF],[Suite message],[`whole`],[All],
+    [`vcq:Columns`],[`schnorr-poseidon2-columns-v2`],[RDF],[Suite message],[`whole`],[All],
+  )
+}
 
-#rid("VCQ-ISS-2")
-A specification that defines a further issuance profile #strong[MUST] give it an IRI, state
-each column of Table 4 for it, and define its steps in the form of @sec-profile-algorithms. The
-steps return a payload for Convert Payload or, where the secured data has another format,
-the quads of the credential graph, which then meet steps 4 to 6.
+#rid("VCQ-ISS-2") `vcq:JoseCose` covers JSON Object Signing and Encryption (JOSE) and CBOR Object Signing and Encryption (COSE) envelopes (@sec-profile-jose). The other Table 4 profiles use DI proofs identified by cryptosuite names. IP MUST assign an IRI, supply all Table 4 columns and define steps per @sec-profile-algorithms returning a payload or quads satisfying Convert 4–6.
 
 == Reserved profiles <sec-profile-sdjwtvc>
 
-The IRIs `vcq:VcSdJwt` and `vcq:SdJwtVc` are reserved for future profiles (@sec-profile-algorithms).
-
-#rid("VCQ-ISS-3")
-A query request #strong[MUST NOT] name a reserved profile, and a service #strong[MUST] refuse
-or reject a request that names one.
+#rid("VCQ-ISS-3") QR MUST NOT name `vcq:VcSdJwt` or `vcq:SdJwtVc`. H MUST refuse and V MUST reject such requests.
 
 == What a profile establishes <sec-profile-establishes>
 
-When Obtain Credential Graph returns, the issuer proof has verified under `publicKey`.
-Under the assumptions of its cryptosuite or algorithm, and with the service's context copies
-(@sec-sec-context), a party with the private key signed a message from which the credential
-graph follows, or a graph that includes the view. The issuer policy (@sec-issuer-auth)
-connects the key to an issuer. A profile establishes this authentication alone. Other validation under #cite("VC-DATA-MODEL-2.0") and the truth of the claims stay
-with the verifier.
+Under suite and context assumptions the signature covers the graph or a superset of the view, leaving attribution, further credential validation and truth to separate checks #cite("ZKSPARQL-SECURITY").
 
 == Link between a proof method and a profile <sec-issuance-link>
 
-#rid("VCQ-ISS-4")
-A proof method #strong[MUST] show the following for every credential. The quads over which
-it evaluates the query are the credential graph that the issuance profile returns for an
-input whose issuer proof verifies, or a view of that graph. How the method shows this is its
-#dfn[issuance link] for the profile. #rid("VCQ-ISS-5")
-A proof method specification #strong[MUST] take the conversion of a credential to RDF from an
-issuance profile.
+#rid("VCQ-ISS-4") For each credential the method MUST show that the evaluated quads equal the profile’s graph for an input whose issuer proof verifies, or a view of that graph. This procedure is the #dfn[issuance link].
 
-#rid("VCQ-ISS-6")
-A service that needs a key in the format of JOSE or COSE #strong[MUST] convert the Multikey
-of an authorization-set entry as @sec-key-conversion says.
+#rid("VCQ-ISS-5") M MUST use the issuance profile’s conversion to RDF.
+
+#rid("VCQ-ISS-6") Services and methods using JOSE or COSE keys MUST convert each Multikey according to Table 11. DecodeTrustList (@sec-operations) MUST assign `vcq:JoseCose` only to entries whose trust list describes the verification method as a Multikey.
 
 = Input Dataset, Answers and the Statement <sec-semantics>
 
 == Input dataset <sec-input>
 
-*Definition 1 (input dataset).* Let $C = (c_0, ..., c_(n-1))$ be secured credentials or
-secured views, in the order that the proof method gives them (@sec-operations). For each
-$c_i$ let $G_i$ be the graph that its issuance profile returns and $iota_i$ the issuer's IRI
-in its issuer record. Let $G'_i$ be the image of $G_i$ under an injective renaming of its
-blank nodes, such that $G'_i$ and $G'_j$ share no blank node for $i != j$. Let
-$g_0, ..., g_(n-1)$ be pairwise distinct blank nodes that occur in no $G'_i$. The input
-dataset $D$ of $C$ consists of:
+*Definition 1 (input dataset).* C follows Order (@sec-operations) at H and witness order in @sec-statement. The profile of cᵢ yields graph Gᵢ and issuer IRI ιᵢ. Rename blank nodes injectively (distinct nodes stay distinct) and separately per credential to obtain graphs G′ᵢ with disjoint blank nodes. D consists of their RDF merge as its default graph, one named graph (gᵢ,G′ᵢ) per credential and the issuer graph (#rref("VCQ-DAT-3")). Each gᵢ is a fresh, distinct blank node. For n = 0 the default and issuer graphs are empty.
 
-- the default graph $G'_0 union ... union G'_(n-1)$, which is the RDF merge of the credential
-  graphs;
-- for each $i$, the named graph with graph name $g_i$ and graph $G'_i$;
-- the #dfn[issuer graph], a named graph with the graph name `vcq:verifiedIssuers` that holds
-  exactly the #dfn[verified-issuer triples] $(g_i, mono("vcq:verifiedIssuer"), iota_i)$.
+#rid("VCQ-DAT-1") Methods MUST evaluate Q on D. Patterns outside `GRAPH` match the default graph. `GRAPH ?g` ranges over credential and issuer graphs. Methods omitting the issuer graph MUST refuse queries reading it.
 
-For $n = 0$ the default graph and the issuer graph are empty.
+#rid("VCQ-DAT-2") Each gᵢ MUST equal `GraphName(request,entry,i)` for the selected entry (@sec-operations).
 
-#rid("VCQ-DAT-1")
-A proof method #strong[MUST] evaluate the query over the input dataset of Definition 1. A
-graph pattern outside `GRAPH` matches the default graph, and `GRAPH ?g` ranges over the
-credential graphs and the issuer graph. A query addresses a credential graph through a
-variable, because its name is a blank node. A proof method that leaves the issuer graph
-unbuilt #strong[MUST] refuse a query that reads it.
+#rid("VCQ-DAT-3") The issuer graph `vcq:verifiedIssuers` MUST contain only verified-issuer triples (gᵢ, `vcq:verifiedIssuer`, ιᵢ), one per credential, preserving issuer IRI code points.
 
-#rid("VCQ-DAT-2")
-The graph name $g_i$ #strong[MUST] be the value of the method's `GraphName` operation, a
-function of the request, the entry and the index $i$.
+#rid("VCQ-DAT-4") Exact answers MUST account for whole graphs including unmatched triples. Methods MAY read a subset if the issuance link establishes that it suffices for the answer.
 
-#rid("VCQ-DAT-3")
-The issuer graph #strong[MUST] hold exactly the verified-issuer triples. The object of each
-such triple #strong[MUST] be the issuer's IRI with exactly the code points of the
-credential's issuer record.
+#rid("VCQ-DAT-5") H MUST select distinct credentials. Methods MUST establish distinctness and method Verify MUST reject repeats. For views, compare the underlying credentials. Two credentials are the same exactly when their issuer IRIs match and their converted graphs are isomorphic, regardless of profile or salt. Byte comparisons use RDFC-1.0 (#cite("RDF-CANON")) with SHA-256 regardless of the issuer’s hash. If a compared issuer proof value can vary between issuances of the same credential, M MUST state a sufficient issuer assumption and condition S1 (@sec-statement) on it. Methods MUST refuse combinations lacking both that assumption and an alternative check.
 
-#rid("VCQ-DAT-4")
-For an exact answer (@sec-answers), every $G_i$ #strong[MUST] be a whole credential graph,
-including the triples that match no pattern of the query. A proof method #strong[MAY] read
-fewer quads when its issuance link shows that they determine the answer over the whole
-graphs.
+Distinctness for views depends on the underlying credential check and any stated issuer premise #cite("ZKSPARQL-SECURITY").
 
-#rid("VCQ-DAT-5")
-The credentials in $C$ #strong[MUST] be pairwise different, and a proof method #strong[MUST]
-show that they are. Two credentials are the same when their issuer records have equal
-`issuer` values and their graphs have equal canonical N-Quads, whatever their profiles and
-salts. For views, the credentials compared are those that the views are taken from.
+A #dfn[view dataset] follows Definition 1 with secured views. D′ #dfn[contains] the view dataset under σ exactly when all three conditions hold.
 
-The query decides which issuer the verifier believes for a claim, as the second pattern of
-Example 1 does.
-
-*Containment.* Let $sigma$ be an injective map from the blank nodes of a dataset $V$ to
-those of a dataset $D'$, extended to all terms: it leaves IRIs and literals unchanged and
-maps a triple term component by component. $D'$ #dfn[contains] $V$ under $sigma$ when
-$sigma$ maps every triple of the default graph of $V$ into the default graph of $D'$, and
-every triple of each named graph of $V$ with name $g$ into the named graph of $D'$ with name
-$sigma(g)$, which $D'$ has for every named graph of $V$. The input dataset of pairwise
-different credentials contains the input dataset of one view of each, in the same order,
-under a map that keeps each graph name.
+- The map σ sends blank nodes injectively to blank nodes, fixes IRIs and literals and acts componentwise on triple terms, triples, graphs and solutions.
+- It maps the view dataset’s default graph into D′’s default graph.
+- Each named graph (g,G) in the view dataset maps into a named graph (σ(g),G′) in D′ with σ(G) ⊆ G′, even for empty G.
 
 == Answers <sec-answers>
 
-*Definition 2 (answer).* A result $R$ is an answer for $Q$ over a dataset when SPARQL 1.2
-#cite("SPARQL12-QUERY") permits $R$ as the result of $Q$, solution modifiers included, with
-that dataset as the active dataset, with the implicit timezone `Z` and with one extension.
-The operators `=`, `!=`, `<`, `>`, `<=` and `>=` and `ORDER BY` compare two `xsd:date`
-literals through `op:date-equal` and `op:date-less-than` #cite("XPATH-FUNCTIONS-31"). Two results
-that differ in the labels of their blank nodes alone are the same answer.
+*Definition 2.* An #dfn[answer] is any R that SPARQL 1.2 permits for Q on the active dataset after solution modifiers, ignoring blank-node labels. Evaluation uses implicit timezone `Z` (UTC) and #rref("VCQ-ANS-7"). The sole extension compares `xsd:date` pairs for `= != < > <= >=` and `ORDER BY` using `op:date-equal` and `op:date-less-than` (#cite("XPATH-FUNCTIONS-31")).
 
-*Definition 3 (exact answer).* An exact answer is an answer for $Q$ over the input dataset
-of $C$ in which every $G_i$ is a whole credential graph.
+#rid("VCQ-ANS-7") H, V and methods evaluating Q or specifying evaluation MUST recognize exactly `rdf:langString`, `xsd:string`, `xsd:boolean`, `xsd:decimal`, `xsd:integer` and its built-in derivatives (#cite("XMLSCHEMA11-2")), `xsd:float`, `xsd:double`, `xsd:dateTime` and `xsd:date`. All others, including `rdf:dirLangString` and `xsd:dateTimeStamp`, are unrecognized.
 
-*Definition 4 (contained result).* An answer $R$ for $Q$ over the input dataset $V$ of views
-is a contained result when, for every dataset $D'$ that contains $V$ under a map $sigma$,
-$sigma(R)$ is an answer for $Q$ over $D'$. Here $sigma(R)$ replaces every blank node of $R$
-by its image.
+For all RDF terms, the six comparison operators MUST use the most specific match in #cite("SPARQL12-QUERY") §§17.3 and 17.4.2.2 or Definition 2. An operator for a literal datatype applies only to well-typed literals of that type. The operators `=` and `!=` compare triple terms componentwise. Two `"NaN"^^xsd:double` operands compare unequal under `=` even inside triple terms. The fallback for `=` is `sameValue`, which `!=` negates. Here identical terms match and different term kinds never match. Distinct literals compare by value if both are well typed and recognized, raising an error otherwise. Unmatched `<`, `>`, `<=` and `>=` raise errors. `IN` and `NOT IN` use `=` including errors. Joins (including `VALUES`), `DISTINCT`, grouping and `MINUS` use term identity. Methods MUST NOT compare unrecognized literals by value and MUST list and refuse unevaluated recognized cases under #rref("VCQ-ANS-6").
 
-*Definition 5 (monotone fragment).* A query is in the #dfn[monotone fragment] when the
-translation of its graph pattern to the SPARQL algebra is a pattern $P$ of this grammar:
+*Definition 3.* An #dfn[exact answer] answers Q on D when every Gᵢ is a whole credential graph.
 
-$ P ::= "BGP" | "Join"(P, P) | "Union"(P, P) | "Graph"(t, P) | "Filter"(e, P) | "Extend"(P, v, e) $
+*Definition 4.* A #dfn[contained result] R answers Q on the view dataset. For every D′ containing that dataset under σ, σ(R) answers Q on D′. The map σ replaces each blank node in R with its image.
 
-Here $t$ is an IRI or a variable, and the expression $e$ contains neither `EXISTS`,
-`NOT EXISTS`, an aggregate nor `BNODE`.
+*Definition 5.* A query belongs to the #dfn[monotone fragment] exactly when its graph pattern’s #dfn[normalized translation] into SPARQL algebra matches pattern P below. Replace `ContextSolution` by the empty basic graph pattern Z, then each join with Z by its other operand. The pattern in `ASK {}` becomes Z.
 
-*Lemma (monotonicity).* Let $P$ be a pattern of the monotone fragment, and let $D'$ contain
-$V$ under $sigma$. For every solution $mu$ of $P$ over $V$, $sigma(mu)$ is a solution of $P$
-over $D'$. @sec-lemma-proof gives the proof and its open issue.
+```
+P ::= BGP | Join(P,P) | Union(P,P) | Graph(t,P)
+    | Filter(e,P) | Extend(P,v,e)
+```
 
-#rid("VCQ-ANS-1")
-The result of an answer presentation #strong[MUST] be an exact answer, or an answer over
-views that meets the following condition. #rid("VCQ-ANS-2")
-An answer over the input dataset $V$ of views #strong[MUST] be accepted only when the query
-is in the monotone fragment and has one of two forms, each without a `VALUES` clause after its graph pattern. The first
-is an ASK query without a solution modifier, with the result `true`. The second is
-`SELECT DISTINCT` over variables or `*`, with the single solution modifier `LIMIT` $ell$
-where $ell >= 1$, with a result of exactly $ell$ pairwise different solutions. By the lemma,
-such an answer is a contained result, and so extends to the whole credentials that the
-views are taken from (@sec-input).
+BGP is a basic graph pattern, t is an IRI or variable and v is the bound variable. Expressions e allow only variables, IRIs, literals and `= != < > <= >= && || !`.
 
-#rid("VCQ-ANS-3")
-A proof method that works over views #strong[MUST] prove contained results alone and
-#strong[MUST] refuse a request that carries `inputCommitment`.
+*Monotonicity lemma.* If D′ contains the view dataset under σ, each solution μ of pattern P on that dataset maps to a solution σ(μ) on D′ (@sec-lemma-proof).
 
-#rid("VCQ-ANS-4")
-Where SPARQL permits more than one result, as for `LIMIT` without `ORDER BY`, a proof method
-#strong[MAY] fix the choice, and then declares its rule (@sec-declaration).
+#rid("VCQ-ANS-1") H and methods MUST produce and AP MUST carry an exact answer or contained result.
 
-#rid("VCQ-ANS-5")
-When every answer for the query is larger than `maxResultSize` or than the request limits of
-every entry allow, the holder service #strong[MUST] refuse the request.
+#rid("VCQ-ANS-2") V and methods MUST accept answers over views only for these monotone fragment queries without trailing `VALUES`.
 
-#rid("VCQ-ANS-6")
-A proof method #strong[MUST NOT] prove a result other than an answer in the sense of
-Definition 2. Its specification #strong[MAY] declare a closed list of cases that the method
-leaves unevaluated, such as an operator on a datatype outside its value spaces, an `IN`
-whose operands `=` compares by value, or an intermediate result beyond a declared limit. In
-each such case `Prove` #strong[MUST] refuse with `RESULT_NOT_PROVABLE_ERROR`.
+- ASK has an empty `SolutionModifier` and returns true.
+- `SELECT DISTINCT` projects variables or `*` and returns exactly ℓ distinct solutions. Its only modifier is `LIMIT` ℓ with ℓ ≥ 1.
+
+#rid("VCQ-ANS-3") A method operating on views MUST prove only contained results and MUST refuse requests carrying `inputCommitment`.
+
+#rid("VCQ-ANS-4") H MAY choose any permitted answer including slice membership. Methods MAY fix that choice. If so, M MUST declare the rule and H MUST follow it.
+
+#rid("VCQ-ANS-5") H MUST refuse if no answer fits both `maxResultSize` and some entry’s request limits.
+
+#rid("VCQ-ANS-6") Methods MUST NOT prove results outside Definition 2. M MAY declare a closed list of exclusions and MUST then choose one scope below. An exclusion is a #dfn[credential exclusion] exactly when it depends on C alone. Every other exclusion is an #dfn[evaluation exclusion]. Prove preserves the order and errors of checks before evaluation. It MUST refuse credential exclusions with `RESULT_NOT_PROVABLE_ERROR` and otherwise MUST apply the table to the supplied R.
+
+#table(columns: (auto,1fr,1fr),
+  table.header[Scope and test][Same refusal required][Different error otherwise],
+  [Query cases (every evaluation)],[All evaluations are excluded, or some yield R and all that do are excluded],[No evaluation yields R],
+  [Procedure cases (only if the method fixes the answer by one procedure, tested alone)],[The procedure is excluded],[The procedure produces another result],
+)
 
 == Issuer authentication <sec-issuer-auth>
 
-#rid("VCQ-AUT-1")
-A proof method #strong[MUST] establish the following for every credential in $C$, including
-one that contributes no solution. Obtain Credential Graph returns a graph and an issuer
-record for it, with a profile that a trust requirement of the request names. Where the
-profile's identifiers are cryptosuite names, `cryptosuite` lists the record's identifier.
-Under a trust-list reference and under listed keys, the record's issuer, verification method
-and key equal those of one entry of the authorization set whose trust requirement names the
-profile.
+#rid("VCQ-AUT-1") For every cᵢ, including credentials that contribute nothing to R, methods MUST establish all three conditions.
 
-#rid("VCQ-AUT-2")
-Under a trust-list reference, each service #strong[MUST] compare the SHA-256 digest of the
-list's bytes, exactly as received, with `trustListDigest` before it decodes them
-(@sec-alg-policy). It #strong[MUST NOT] retrieve `trustListUrl` while it creates or verifies
-a presentation.
+- Obtain succeeds under a profile named by a trust requirement.
+- If the profile uses suite names, QR’s `cryptosuite` lists the record’s identifier.
+- With an authorization set, the issuer, verification method and key match one entry covering the profile.
 
-#rid("VCQ-AUT-3")
-Under a trust-list reference and under listed keys, the method proof #strong[MUST] bind the
-authorization set (#rref("VCQ-STM-4")).
+#rid("VCQ-AUT-2") For a trust-list reference, both services MUST check SHA-256 of the list bytes as received against `trustListDigest` before decoding and MUST NOT retrieve `trustListUrl` during Create or Verify (@sec-algorithms).
 
-#rid("VCQ-AUT-4")
-Under open issuers, the method proof #strong[MUST] bind the number $n$ of credentials. For
-each credential in order, it #strong[MUST] bind the issuer's IRI, the verification method's
-IRI, the public key and the signed message of the issuer record. The verifier service checks
-each issuer signature under that key (@sec-alg-records). A method #strong[MAY] bind these
-values through a digest over them, provided that records with equal keys carry equal issuers
-and verification methods.
+#rid("VCQ-AUT-3") Method proofs MUST bind any authorization set (@sec-binding).
 
-#rid("VCQ-AUT-5")
-Under open issuers, a verifier service #strong[MUST] examine every pair of issuer and
-verification method in the revealed signature records after the method proof has verified.
-It #strong[MUST] establish that the issuer's controlled identifier document #cite("CID")
-authorizes that verification method, with that key and that controller, as an assertion
-method. It #strong[MUST] then apply its own acceptance policy to each issuer. These two
-steps are the issuer decision.
+#rid("VCQ-AUT-4") Under open issuers the method proof MUST bind n and, in order, each issuer IRI, verification method IRI, key and signed message. Methods MAY bind directly or, if equal keys imply equal issuers and verification methods, through one digest.
 
-#rid("VCQ-AUT-6")
-An authorization set #strong[MUST] give each verification method IRI one public key and one
-issuer. A service #strong[MUST] refuse or reject a trust list whose decoding breaks this rule.
+#rid("VCQ-AUT-5") Under open issuers V MUST examine each record’s issuer and verification method after method verification. V MUST confirm assertion authority for the verification method, key and controller through the issuer’s controlled identifier document, then apply its acceptance policy to every issuer.
+
+#rid("VCQ-AUT-6") Each authorized verification method IRI MUST map to one key and issuer. Services MUST fail on inconsistent lists.
 
 == Signature modes <sec-modes>
 
-The three signature modes are #dfn[hidden mode] (`vcq:hidden`), #dfn[revealed mode]
-(`vcq:revealed`) and #dfn[disclosed mode] (`vcq:disclosed`). In disclosed mode the method
-proof carries each credential, or a secured view of it, in the form that its issuance
-profile reads.
+*Table 5. Mode duties and exposure*
 
-#table(
-  columns: (0.8fr, 1.4fr, 1.3fr, 1.7fr),
-  table.header[Mode][Who checks the issuer proofs][Who evaluates the query][What the verifier
-    receives about the credentials],
-  [hidden], [The method proof], [The holder service], [The dataset commitment],
-  [revealed], [The verifier service, over the records], [The holder service], [The
-    commitment, and each signed message, issuer signature and verification method],
-  [disclosed], [`Verify`], [`Verify`, or the holder service where the method withholds terms
-    of a view], [The credentials or views],
+#table(columns: (auto,1fr,1fr,1.4fr),
+  table.header[Mode][Issuer proof check][Q evaluator][Credential data at V],
+  [`vcq:hidden`],[Method proof],[H],[k],
+  [`vcq:revealed`],[V on records],[H],[k, messages, signatures, verification methods],
+  [`vcq:disclosed`],[Method Verify],[Method Verify or H for withheld view terms],[Credentials, views or method representation],
 )
 
-Table 5: the three signature modes.
+#rid("VCQ-MOD-1") In hidden mode H and the method MUST conceal every issuer signature and signed message, holder key and signature, status index and tested snapshot, each credential’s authorization entry and the presence of any property a check reads, except what QR, public configuration data, R and acceptance together imply.
 
-#rid("VCQ-MOD-1")
-In hidden mode, a proof method and a holder service #strong[MUST] keep the following with the
-holder, except where the result itself states one: each issuer signature and signed message,
-each holder key and holder signature, each status index and the snapshot it was tested
-against, the entry of the authorization set that secured each credential, and whether a
-credential has a property that a check reads.
+#rid("VCQ-MOD-2") In revealed mode the method proof MUST establish the S1 correspondence between C and records (@sec-statement).
 
-#rid("VCQ-MOD-2")
-In revealed mode, the method proof #strong[MUST] show the correspondence between $C$ and
-the revealed signature records that S1 states (@sec-statement).
-
-#rid("VCQ-MOD-3")
-In disclosed mode, `Verify` #strong[MUST] run Obtain Credential Graph on every credential or
-secured view that it receives and build the dataset as @sec-input defines. It #strong[MUST]
-then evaluate the query and accept only a presentation whose result is an answer for the
-query over that dataset. A method that hides terms of a view's triples from the verifier
-#strong[MUST] define the check that `Verify` runs in place of these two steps. That check
-#strong[MUST] establish S1 to S4 of @sec-statement for the views with their actual terms.
+#rid("VCQ-MOD-3") In disclosed mode with complete profile inputs, method Verify MUST run Obtain per credential or secured view, build D, evaluate Q and accept only answers over D. For other representations, M MUST specify a substitute check for method Verify establishing S1–S4 on views with their actual terms.
 
 == Credential checks <sec-credential-checks>
 
-#rid("VCQ-CHK-1")
-A proof method #strong[MUST] establish each requested check for every credential in $C$,
-including one that contributes no solution, and #strong[MUST] derive which checks apply from
-the request alone.
+#rid("VCQ-CHK-1") Methods MUST derive checks solely from QR and establish every requested check for each applicable credential, even if it contributes nothing to R.
 
-#rid("VCQ-CHK-2")
-The checks read the credential root of a whole credential graph. A proof method
-#strong[MUST] refuse a credential in which a property that a requested check reads has more
-values than this section allows. A proof method that works over views #strong[MUST] refuse a
-requested check unless its specification shows how the method proof establishes every value
-of the properties that the check reads.
+#rid("VCQ-CHK-2") Checks read root properties in the whole graph. Methods MUST refuse credentials with excess values for properties read. View methods MUST refuse checks unless M shows how the proof establishes all values of each such property.
 
-*Holder binding.* A credential states a key for its subject as a confidence method
-#cite("VC-CONFIDENCE-METHOD"). #rid("VCQ-CHK-3")
-When a request has `holderBinding`, each credential in scope #strong[MUST] have exactly one
-credential subject on its root, with exactly one `cred:confidenceMethod` value, a node of
-the credential graph of type `sec:Multikey` with one `sec:publicKeyMultibase`. Two such keys
-are the same when their bytes are equal. The method proof #strong[MUST] show, for each
-distinct key, exactly one #dfn[holder signature] that verifies under that key over an
-encoding of the request digest, which the proof method defines for this purpose alone
-(@sec-sec-established).
+#rid("VCQ-CHK-3") With `holderBinding`, each covered root MUST have exactly one `cred:credentialSubject` with exactly one `cred:confidenceMethod` value. That node has type `sec:Multikey` and one `sec:publicKeyMultibase` (#cite("VC-CONFIDENCE-METHOD")). For each distinct key byte string, the method proof MUST establish exactly one holder signature verifying under that key over the full request digest h in an encoding the method reserves for this purpose. M MUST argue that acceptance implies access to each signature, with an error bound and #rref("VCQ-MTH-6") assurance.
 
-*Status.* A #dfn[status snapshot] is the content of one status list
-#cite("VC-BITSTRING-STATUS-LIST") at one time: the URL of its status list credential, its
-status purposes and its uncompressed bitstring. #rid("VCQ-CHK-4")
-A snapshot digest #strong[MUST] fix the URL, the purposes, the bitstring and its length.
-When a request has `statusPolicy`, the following #strong[MUST] hold for every
-`cred:credentialStatus` entry on the root of every credential. The entry has the type
-`status:BitstringStatusListEntry` and exactly one each of `status:statusListCredential`,
-`status:statusListIndex` and `status:statusPurpose`. The purpose is revocation or suspension,
-the index is the base-10 string of a non-negative integer, and `status:statusSize` is absent
-or 1. Some snapshot whose digest `acceptedSnapshot` lists has the entry's URL, has the
-entry's purpose among its purposes, is longer than the index, and holds the bit 0 at the
-index, where the leftmost bit has the index 0.
+#rid("VCQ-CHK-4") A snapshot digest MUST fix the URL, purposes, bitstring and its length. With `statusPolicy`, every `cred:credentialStatus` entry on the root MUST be a `status:BitstringStatusListEntry` with exactly one value for each of `status:statusListCredential`, `status:statusListIndex` (a nonnegative integer written as a decimal string) and `status:statusPurpose` (revocation or suspension). Each entry permits at most one `status:statusSize` value, either `"1"^^xsd:integer` or `"1"^^<https://www.w3.org/2001/XMLSchema#integer>` (credentials context). Each entry MUST match a snapshot whose digest `acceptedSnapshot` lists, with the same URL, the entry’s purpose among its purposes, a bitstring longer than the index and a zero bit at that index. The leftmost bit has index 0.
 
-#rid("VCQ-CHK-5")
-A credential whose root has no `cred:credentialStatus` entry #strong[MUST] pass the check
-only when `allowMissingStatus` is true.
+#rid("VCQ-CHK-5") For a requested status check, methods MUST accept missing root status entries only if `allowMissingStatus` is true.
 
-#rid("VCQ-CHK-6")
-A verifier service #strong[MUST] validate the status list credential that a snapshot comes
-from as #cite("VC-BITSTRING-STATUS-LIST") specifies, with its minimum number of entries, and
-#strong[MUST] decide that the snapshot is recent enough, before it puts the snapshot's digest
-in a request.
+#rid("VCQ-CHK-6") Before listing a digest, V MUST validate the status list credential under #cite("VC-BITSTRING-STATUS-LIST"), including the minimum number of entries, and MUST approve the snapshot’s age under its own policy.
 
-*Validity.* #rid("VCQ-CHK-7")
-When a request has `validityTime`, the following #strong[MUST] hold for every credential.
-Its root has at most one `cred:validFrom` and at most one `cred:validUntil`. Its validity
-starts at `cred:validFrom` or, without that property, at the `created` instant of its issuer
-record, and the start is at or before `validityTime`. Its `cred:validUntil`, when present,
-is at or after `validityTime`, and the `expires` instant of its issuer record, when present,
-is after `validityTime`. A
-proof method #strong[MUST] refuse a credential that has neither `cred:validFrom` nor
-`created`, and a time that it cannot represent.
+#rid("VCQ-CHK-7") With `validityTime` T, each root MUST have at most one value each for `cred:validFrom` and `cred:validUntil` (`xsd:dateTime` per #rref("VCQ-DOC-10")). The start is `validFrom` or, if absent, the issuer record’s `created`. Methods MUST require the start to fall at or before T. Any `validUntil` MUST be at or after T and any issuer record `expires` strictly after T. For this check they MUST refuse missing starts and unrepresentable times.
 
-*Freshness.* #rid("VCQ-CHK-8")
-When a request has `earliestCreated`, the `created` instant of every credential's issuer
-record #strong[MUST] be at or after it, and a proof method #strong[MUST] refuse a credential
-whose issuer record has no `created`.
+#rid("VCQ-CHK-8") With `earliestCreated`, each issuer record’s `created` MUST be at or after that instant. Methods MUST refuse credentials lacking it for this check.
 
 == Statement and relation <sec-statement>
 
-The statement $x$ of an answer presentation is a record with the fields of Table 6. Two
-statements are equal when their fields are equal, and two values of `request` are equal when
-their request digests are.
+*Table 6. Public statement x*
 
-#table(
-  columns: (1.2fr, 1.2fr, 2.6fr),
+#table(columns: (auto,auto,1fr),
   table.header[Field][Source][Content],
-  [`request`], [stored request], [The request, which gives $h$, $Q$, the accepted profiles
-    and identifiers, `maxResultSize` and the credential checks],
-  [`entry`], [stored request], [The selected entry: the method's IRI, the verification key
-    and `parameters`],
-  [`policy`], [stored request and `trustListContent`], [The resolved policy
-    (@sec-alg-policy)],
-  [`inputCommitment`], [presentation], [$k$],
-  [`result`], [presentation], [The canonical result of $R$ (@sec-canonical-result)],
-  [`signatureMode`], [presentation], [One of the three modes],
-  [`revealedRecords`], [presentation], [In revealed mode the records in index order, each
-    without `signatureValue` and `controller`. Empty in the other modes.],
-  [`resultKind`], [entry and mode], [Exact answer or contained result, as the method's
-    `ResultKind` operation returns it],
+  [`request`],[Stored QR],[h, Q, accepted profiles and identifiers, `maxResultSize`, checks],
+  [`entry`],[Stored QR],[Method IRI, verification key, parameters],
+  [`policy`],[Stored QR, `trustListContent`],[Resolved policy],
+  [`inputCommitment`],[AP],[k],
+  [`result`],[AP],[Bytes of R’s canonical encoding (the #dfn[canonical result]) (@sec-canonical-result)],
+  [`signatureMode`],[AP],[Selected mode],
+  [`revealedRecords`],[AP],[The records in index order, each without `signatureValue` and `controller`, or an empty sequence outside revealed mode],
+  [`resultKind`],[Entry, mode],[ResultKind output],
 )
 
-Table 6: the fields of the statement.
+Compare statements field by field, using h for `request`. The witness w contains C, profile inputs, any salt s and check inputs including holder signatures and snapshots.
 
-The witness $w$ consists of the sequence $C$ with the values that each issuance profile
-reads, the salt $s$ where the method uses one, and the inputs of the requested checks, such
-as holder signatures and status snapshots.
+*Definition 6.* The #dfn[relation] ℛ(x,w) holds exactly when S1–S4 hold on the same C.
 
-*Definition 6 (relation).* $cal(R)(x, w)$ holds when the conditions S1 to S4 hold.
+- *S1 Authentic.* #rref("VCQ-DAT-5") and #rref("VCQ-AUT-1") hold. In revealed mode records correspond one to one with credentials. Record i projects the issuer record of cᵢ per #rref("VCQ-PRE-5"), #rref("VCQ-PRE-6") and Table 6.
+- *S2 Committed.* Commit yields k for the committed data of C under the stated policy and mode, using the salt s if present.
+- *S3 Answered.* `result` canonically encodes some R of the stated kind. Exact answers satisfy Definition 3. Contained results require secured views throughout C and satisfy Definition 4 and #rref("VCQ-ANS-2").
+- *S4 Checked.* R fits `maxResultSize`, C and D fit request limits and every requested check passes.
 
-/ S1, authentic: The credentials in $C$ are pairwise different (#rref("VCQ-DAT-5")) and each
-  meets #rref("VCQ-AUT-1"). In revealed mode $C$ has one credential per record of
-  `revealedRecords`, and the record of index $i$ has the values that #rref("VCQ-PRE-5") and
-  #rref("VCQ-PRE-6") take from the issuer record of $c_i$.
-/ S2, committed: $k$ is the dataset commitment of $C$, under the salt $s$ where the method
-  uses one, as the proof method computes it.
-/ S3, answered: `result` is the canonical result of some $R$ of the kind that `resultKind`
-  names. Either $R$ is an exact answer for $Q$ over the input dataset of $C$, or $C$
-  consists of views, $R$ is an answer for $Q$ over their input dataset, and the query and
-  $R$ meet #rref("VCQ-ANS-2").
-/ S4, within bounds and checks: $R$ is within `maxResultSize`, $C$ and the dataset are
-  within the request limits, and every credential in $C$ passes every requested check.
+#rid("VCQ-STM-1") M MUST argue service soundness. Fix the stored QR and let a named adversary (@sec-adversaries) choose AP freely. M MUST bound the probability under its assumptions that V accepts without any w satisfying ℛ(x,w). For assumed steps, the security table (#rref("VCQ-MTH-7")) MUST cite an inequality naming the adversary, event, parameters and each assumed error term, possibly symbolic. Without a bound M MUST declare this requirement unmet and disclaim soundness per configuration and adversary.
 
-#rid("VCQ-STM-1")
-A proof method specification #strong[MUST] show soundness for its method and name every
-assumption that the argument uses. Soundness concerns a party with the resources of a named
-adversary (@sec-adversaries) that chooses a presentation freely for a stored request. When @sec-alg-verify returns `verified` true for the two with
-an entry of the method, a witness $w$ with $cal(R)(x, w)$ exists for their statement $x$,
-except with a probability that the specification bounds in terms of its assumptions. A
-specification without such a bound #strong[MUST] say so as an open issue.
+#rid("VCQ-STM-2") M MUST establish both completeness outcomes for every x and w meeting these premises.
 
-#rid("VCQ-STM-2")
-A proof method specification #strong[MUST] also show completeness. Take a request and an
-entry for which `Supports` and `EstablishKey` return ok, a signature mode that the request
-lists and the method has, and $x$ and $w$ with $cal(R)(x, w)$, where $C$ is in the order of
-`Order` and $R$ is the result that the method's declared choices fix (#rref("VCQ-ANS-4")),
-outside the cases of #rref("VCQ-ANS-6") and within the method's declared limits on proof
-size. Then `Prove` returns a method proof that `Verify` accepts for $x$, and
-@sec-alg-create with these values produces a presentation that @sec-alg-verify accepts, on
-these premises: the request omits `reuseMode` or lists `freshProof`, the presentation fits `maxPresentationBytes`, the commitment equals any
-`inputCommitment`, the holder approves, the prover and the challenge store answer inside the
-validity window, the challenge is unused, and any issuer decision accepts.
+- Supports and EstablishKey succeed for the request and entry at the prover and verifier component. Both implement the listed mode, configuration, query form, policy form, profiles in C and requested checks together. They agree on ResultKind and use contexts matching the declared digests.
+- ℛ(x,w) holds. Build admits C’s credentials, Order returns C for the mode and no credential exclusion applies. With an agreed commitment, C, s and k match the agreement.
+- The method accepts the canonical form underlying `result`. R follows #rref("VCQ-ANS-4"). An evaluation outside #rref("VCQ-ANS-6") exclusions yields R, using the fixed procedure for procedure cases. Proof size and execution meet their limits.
 
-#rid("VCQ-STM-3")
-The specification of a proof method #strong[MUST] define the computation of the dataset
-commitment completely: the inputs and their order, the length, encoding and admissible
-values of the salt, the dependence on the signature mode, and whether the commitment covers
-whole credentials or views. Of the request, `Commit` #strong[MUST] read only the resolved
-policy, the accepted profiles and identifiers, and the entry's `parameters`.
+*Proof outcome.* If the method’s premises hold and the prover is available with any required #dfn[release approval], Prove yields a proof that method Verify accepts. The prover withholds this approval (the output of `decide` at Create 11) from V.
+
+*Service outcome.* Create yields an AP that V accepts for the same stored request under these conditions.
+
+- H chooses x and w at Create 4–9 with the necessary inputs. Both services’ limits admit QR, the work and AP.
+- QR satisfies #rref("VCQ-REQ-24") and AP fits `maxPresentationBytes`.
+- The history policy and holder approve, both components are available and the method’s premises hold.
+- Create finishes by `validUntil`. Verify 5 and Accept run within the validity window.
+- The store confirms consumption of an unused challenge. Any required issuer decision accepts all issuers.
+
+Every evaluation producing or verifying R, including attested evaluation, MUST follow Definition 2 and #rref("VCQ-ANS-7"). M MUST assign each credential exclusion to exactly one Create step (@sec-alg-create), either 6 (Order or Derive), 8 or 12 (Prove). M MUST list cases it can neither prove nor exclude as stated assumptions (#rref("VCQ-MTH-6")). Additional evidence premises MAY concern only availability, format, clock readings, age and validity.
+
+#rid("VCQ-STM-3") M MUST specify Commit’s ordered projection of C, each omission, all inputs in order, mode dependence, coverage (whole or view), every hash that encodes or digests the committed data and any salt’s length, encoding and admissible values. Commit MUST limit request-derived inputs to the resolved policy, accepted profiles and identifiers, and parameters.
 
 == Binding <sec-binding>
 
-A method proof #dfn[binds] a field of the statement when a method proof that `Verify`
-accepts for one statement is accepted for no statement with another value of that field,
-except with a probability that the method's argument bounds. The argument has three parts.
-The proof system accepts one method proof for one sequence of public inputs only, where the
-public inputs are the values that it verifies against. The encoding of the statement into
-the public inputs is injective. Every digest that compresses part of the statement is
-collision resistant. Soundness (#rref("VCQ-STM-1")) is a separate property and gives no binding.
+A method proof #dfn[binds] a field if any two method Verify calls accepting identical proof bytes agree on it except with probability at most the method’s stated bound. The same procedure may check different keys, each call with its own x, request and entry. #dfn[Public inputs] are the values against which the proof system verifies a proof.
 
-#rid("VCQ-STM-4")
-A method proof #strong[MUST] bind every field of the statement. The method specification
-#strong[MUST] give the argument for each field with its assurance (#rref("VCQ-MTH-6")), and
-#strong[MUST] state as an open issue each field for which it has no argument.
+#rid("VCQ-STM-4") A method proof MUST bind every field of x. M MUST justify each with #rref("VCQ-MTH-6") assurance, precisely state assumed encoding and digest properties, identify dependent steps and declare this requirement unmet for each unjustified field.
 
-#rid("VCQ-STM-5")
-A verifier service #strong[MUST] compute from the stored request every field that Table 6
-sources from it, the entry among them, which is the one whose `method` the presentation
-proof names.
+Binding requires one public input sequence per accepted proof, injective statement encoding and collision resistance (@sec-premises) for every compressing digest #cite("ZKSPARQL-SECURITY").
 
-#rid("VCQ-STM-6")
-A proof method #strong[MAY] bind the fields of the statement directly or through one digest
-over them, provided that `Verify` recomputes every bound value from the statement, and
-#strong[MAY] make public a value that the request and the result determine.
+#rid("VCQ-STM-5") V MUST reconstruct all Table 6 fields sourced from stored QR using that request, selecting the entry matching the proof’s method IRI.
+
+#rid("VCQ-STM-6") Methods MAY bind directly or through one digest if method Verify recomputes every bound value from x. They MAY expose values determined by request and result.
 
 = Proof Methods <sec-methods>
 
 == Identification <sec-method-id>
 
-#rid("VCQ-MTH-1")
-A proof method #strong[MUST] be identified by an IRI. Its specification #strong[MAY] define
-#dfn[configurations], named choices of a component such as a cryptosuite, a hash function
-or a proof system. An entry's `parameters` name the accepted ones, and the method proof
-binds the one used. A change to what a verifier checks
-for a method IRI and a configuration #strong[MUST] receive a new IRI or a new configuration
-name.
+#rid("VCQ-MTH-1") A method MUST have an IRI. M MAY offer configurations. If M offers a choice, `parameters` MUST name accepted configurations. The proof MUST bind the chosen configuration. Changed verifier checks MUST use a new IRI or configuration name.
 
 == Operations <sec-operations>
 
-#table(
-  columns: (1.3fr, 1.9fr, 1.5fr, 1.8fr),
+Every operation takes the request and entry first. A #dfn[plan] selects credentials and disclosures per view. When using time or local trust, method Verify takes a #dfn[verifier environment] comprising declared local state and a separate `now()` reading at Verify 13 in the method’s format.
+
+*Table 7. Proof method operations* (all except GraphName can fail)
+
+#table(columns: (auto,1fr,auto,1fr),
   table.header[Operation][Further inputs][Output][Purpose],
-  [`Supports`], [none], [ok, or an error], [Whether the method answers the request with this
-    entry.],
-  [`EstablishKey`], [none], [ok, or an error], [Whether the entry's key and parameters
-    enforce the statement for this request.],
-  [`ResultKind`], [signature mode], [exact answer, contained result, or an error for a mode
-    that the method lacks], [The result kind.],
-  [`DecodeTrustList`], [bytes], [an authorization set, or an error], [],
-  [`Order`], [admitted credentials], [the sequence $C$, or an error], [],
-  [`GraphName`], [index $i$], [a blank node], [],
-  [`Derive`], [signature mode, credential], [a secured view, or an error], [For methods over
-    views.],
-  [`Commit`], [signature mode, $C$, salt or absent], [$k$], [The dataset commitment.],
-  [`EncodeResult`], [canonical result], [a value of the method], [For methods with an
-    encoding of their own (#rref("VCQ-MTH-10")).],
-  [`Prove`], [statement, witness], [a method proof, or an error], [The method proof.],
-  [`Verify`], [statement, method proof], [ok, or an error], [Its verification.],
+  [Supports],[Any declared holder admission inputs],[ok],[Check capabilities],
+  [EstablishKey],[—],[ok],[Check key and parameters enforce statement],
+  [ResultKind],[Mode],[Exact or contained],[Determine guarantee or refuse mode],
+  [DecodeTrustList],[`trustListContent` bytes],[Authorization set],[Interpret list],
+  [Order],[Mode, admitted credentials],[C],[Assign indices],
+  [GraphName],[Index i],[Blank node],[Name graph],
+  [Derive],[Mode, policy, credential or held view, plan],[Secured view],[Produce view],
+  [Commit],[Resolved policy, mode, C, s or absent],[k],[Fix input],
+  [EncodeResult],[Canonical result],[Method value],[Encode public input if needed],
+  [Prove],[x, w, any release approval],[Method proof],[Show witness exists],
+  [Verify],[x, method proof, applicable environment],[ok],[Check proof],
 )
 
-Table 7: the operations of a proof method. Every operation also takes `request` and `entry`,
-and `Commit` takes the resolved `policy`.
+#rid("VCQ-MTH-2") M MUST define each applicable operation as an algorithm with named inputs, output and errors. Supports MUST return ok exactly when the method supports Q, the policy form, bounds and requested checks with at least one listed mode and one named profile. At H success also requires the declared inputs to meet admission conditions. Derive or Order failure MUST raise `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
-#rid("VCQ-MTH-2")
-A proof method specification #strong[MUST] define each operation of Table 7 that the method
-has as an algorithm with named inputs, a named output and the errors of @sec-errors that it
-raises. `Supports` returns ok when the method supports the query, the form of issuer policy,
-the bounds, every requested check, a listed signature mode and a named profile. A failing
-`Derive` or `Order` raises `CREDENTIAL_NOT_ADMITTED_ERROR`.
+#rid("VCQ-MTH-3") Method Verify MUST return ok only when the proof and preceding service checks establish ℛ for some w under declared assumptions and error probability, independently of the later issuer decision.
 
-#rid("VCQ-MTH-3")
-`Verify` #strong[MUST] return ok only for a method proof that, together with the checks that
-@sec-alg-verify makes before it calls `Verify`, establishes $cal(R)(x, w)$ for some witness
-$w$, under the trust and with the error probability that the method declares.
+#rid("VCQ-MTH-4") Methods MAY exchange messages during proving and verification. M MUST then define the channel, messages, extra session state for Prove and Verify, and `proofValue` contents. The #dfn[transcript] (ordered messages) MUST bind h.
 
-#rid("VCQ-MTH-4")
-A proof method #strong[MAY] have the verifier service take part in producing the method
-proof. Its specification then #strong[MUST] define the channel, the messages, the session
-state that `Prove` and `Verify` take beyond the inputs of Table 7, and what `proofValue`
-carries. The protocol #strong[MUST] bind the request digest into its transcript, which is
-the sequence of its messages.
-
-#rid("VCQ-MTH-10")
-A proof method #strong[MAY] define `EncodeResult` to give its proof system another encoding
-of the result than the canonical result (@sec-canonical-result). Its specification
-#strong[MUST] then define the encoding as a function of the request, the entry and the
-canonical result, and #strong[MUST] show, with an assurance of #rref("VCQ-MTH-6"), that it
-is injective on the canonical results that `Verify` accepts for one request and entry.
-`Verify` #strong[MUST] compute it from the statement.
+#rid("VCQ-MTH-10") EncodeResult, if used, MUST depend only on the request, entry and canonical result. For a fixed request and entry, M MUST show with #rref("VCQ-MTH-6") assurance that EncodeResult is injective over the canonical results that method Verify accepts. Method Verify MUST recompute it from x. M MUST specify the error on failure at each call in evaluation, Prove or Verify.
 
 == Declaration <sec-declaration>
 
-#rid("VCQ-MTH-5")
-A conforming proof method specification #strong[MUST] be published at a stable URL and
-#strong[MUST] declare:
+#rid("VCQ-MTH-5") M MUST be published at a stable URL with these declarations.
 
-+ the method's IRI and the kind of proof;
-+ who can verify a method proof: anyone who has the statement, or the verifier that took
-  part in producing it;
-+ the queries it supports: query forms, graph patterns, functions and operators, datatypes
-  with their value spaces, solution modifiers, the version of SPARQL, and the closed list of
-  cases that it refuses (#rref("VCQ-ANS-6"));
-+ the result kind for each combination of entry and signature mode;
-+ what the verifier trusts: cryptographic assumptions, a setup, or a hardware vendor and a
-  measured program;
-+ what the verifier learns beyond the statement, and which values recur across presentations
-  of the same credentials, for each signature mode and form of issuer policy\;
-+ its compatibility table (@sec-compat), its issuance links, and the digests of the context
-  copies that its conversion uses;
-+ the order of the credentials, the graph names, how it shows #rref("VCQ-DAT-5"), and
-  whether it reads whole credentials or views;
-+ the credential checks it supports, the encoding and size limit of a trust list, and the
-  definition of a status snapshot's digest;
-+ the encoding of `verificationKey`, the members of `parameters` with their defaults, its
-  configurations, the request limits that the method version fixes, and how a party
-  establishes the key\;
-+ the choices among permitted results (@sec-answers) and among canonical forms that it
-  fixes\;
-+ every public input in order with its byte order and canonical form, and for an
-  attestation the place of the statement digest in the signed report;
-+ the computation of the dataset commitment (#rref("VCQ-STM-3"));
-+ the encoding of `proofValue` and its maximum size;
-+ whether a method proof shows that its producer held the credentials after the request was
-  created;
-+ the arguments for #rref("VCQ-STM-1"), #rref("VCQ-STM-2") and #rref("VCQ-STM-4"), each
-  step with its assurance\;
-+ the limits it places on its inputs before expensive work.
+#table(columns: (auto,1fr),
+  table.header[Item][Required declaration],
+  [1],[Method IRI and proof kind],
+  [2],[Verifiers (anyone with x or only the participating verifier)],
+  [3],[Supported SPARQL version, forms, patterns, functions, operators, datatypes, value spaces, modifiers and #rref("VCQ-ANS-6") exclusions],
+  [4],[Result kind per entry and mode],
+  [5],[Cryptographic assumptions, setup or hardware vendor and measured program trusted by V],
+  [6],[What V learns beyond x and all observations with their #rref("VCQ-MTH-11") classes],
+  [7],[Compatibility table, issuance links and conversion context digests],
+  [8],[Credential order, graph names, #rref("VCQ-DAT-5") check and coverage (whole or view)],
+  [9],[Supported checks, trust-list encoding and size limit, snapshot digest definition],
+  [10],[`verificationKey` encoding, parameter members and defaults, configurations, request limits fixed by the version and key establishment],
+  [11],[Fixed choices among answers and canonical forms],
+  [12],[Ordered public inputs, byte order, canonical forms and location of the statement digest in signed attestations],
+  [13],[Commit computation per #rref("VCQ-STM-3")],
+  [14],[`proofValue` encoding and maximum size],
+  [15],[Whether the proof shows that the prover held credentials after request creation and whether acceptance implies access to hidden issuer signatures],
+  [16],[Arguments for #rref("VCQ-STM-1"), #rref("VCQ-STM-2") and #rref("VCQ-STM-4") with assurance per step],
+  [17],[Input limits before expensive work],
+)
 
-#rid("VCQ-MTH-6")
-For the assurance of a step, a proof method specification #strong[MUST] use one of four
-words. _Proved_ refers to a mechanised or a published proof, with the theorem, its scope and
-its assumptions. _Proved within bounds_ adds the bound. _Tested_ names the kind of test:
-exhaustive, differential or conformance. _Assumed_ marks a step with none of these, which
-the specification #strong[MUST] list as an open issue. Where an argument has a tested or an
-assumed step, the specification #strong[MUST] state the property as conditional on it.
+#rid("VCQ-MTH-6") M MUST label each argument step with one assurance level below and condition each property on its tested or assumed steps.
 
-#rid("VCQ-MTH-7")
-A proof method specification #strong[MUST] have Security Considerations and Privacy
-Considerations sections, which state for each configuration and each adversary of
-@sec-adversaries the properties that hold, with their assumptions and assurance, and
-#strong[MUST] provide test vectors that cover each operation.
+#table(columns: (auto,1fr),
+  table.header[Assurance][Evidence],
+  [Proved],[A mechanized or published proof with its theorem, scope and assumptions],
+  [Proved within bounds],[The same evidence plus the bound],
+  [Tested],[A named exhaustive, differential or conformance test and its configuration],
+  [Assumed],[A premise awaiting proof or testing],
+)
+
+M MUST list every assumed step as a stated assumption in its Security Considerations.
+
+#rid("VCQ-MTH-7") M MUST include Security Considerations and Privacy Considerations stating properties, assumptions and assurance per configuration and adversary (@sec-adversaries). M MUST tabulate properties in rows with classical and quantum columns per configuration. Each cell reports success, dependence on named assumptions or failure, with reason, reference and assurance. M MUST supply test vectors for every operation.
+
+#rid("VCQ-MTH-11") For each configuration, signature mode and policy form, M MUST list and classify all AP observations except R, including proof length and key identifiers (`kid`). M MUST locate each in Table 3 or the decoded method proof’s contents or encoding and classify each verification method IRI separately from its potentially shared key.
+
+M MUST classify observations as #dfn[recurring] (potentially identifying holders or credentials) unless it establishes one of these cases with #rref("VCQ-MTH-6") assurance.
+
+- A #dfn[request-determined] value depends only on QR and the configuration.
+- Each AP draws #dfn[fresh] values anew from stated distributions. Given configurations, requests and results, the joint distribution across all presentations is independent of the producing holders, credentials and other withheld values.
+- Only values from the two preceding cases and R determine the value.
+
+Agreed commitments and H’s choices among multiple entries or modes always count as recurring. M MAY assume a value is request-determined only if a cited specification or the method’s implementation fixes it. M MUST NOT omit observations by assumption. Methods MAY pad to QR-fixed lengths. Only configurations without recurring observations are #dfn[unlinkable]. M MUST label others linkable in the security table and Privacy Considerations.
 
 == In-proof hash functions <sec-in-proof-hash>
 
-The digests that this specification defines, the request digest and the digest of a trust
-list, are SHA-256 digests (#rref("VCQ-DOC-9")). The hashes inside an issuer proof belong to
-the issuer's cryptosuite, and the hashes inside a proof system's keys and transcript belong
-to that proof system. The registered in-proof hashes,
-each a function of a byte string $x$, are:
+An #dfn[in-proof hash] is the registered function a configuration uses for the digests in #rref("VCQ-HASH-1"). #rref("VCQ-DOC-9"), issuer suites and proof systems govern their own hashes including key and transcript hashes.
 
-#table(
-  columns: (2.3fr, 2.6fr, 1fr),
-  table.header[Identifier][Function of $x$][Output],
-  [`urn:sparq:vcq:hash:sha-256`], [SHA-256 of $x$ #cite("FIPS180-4")], [32 bytes],
-  [`urn:sparq:vcq:hash:poseidon2-bn254`], [$B(d, x)$ of the Poseidon2 profile of
-    #cite("ZK-MERKLE-CRYPTOSUITE") (requirement MRK-19), where $d$ is the domain of the
-    8-byte label `VCQDIGST`], [32 bytes: the field element as an unsigned big-endian
-    integer],
+#table(columns: (auto,1fr,1fr),
+  table.header[Identifier][Function on bytes b][Output],
+  [`urn:sparq:vcq:hash:sha-256`],[SHA-256(b)],[32 bytes],
+  [`urn:sparq:vcq:hash:poseidon2-bn254`],[`B(VCQDIGST,b)` (#enc("ENC-9"), #cite("ZK-TERM-ENCODINGS") Table 4)],[Unsigned big-endian field element, 32 bytes],
 )
 
-A #dfn[byte construction] of a digest is the byte string to which a function of the table
-is applied: its tags, salts, lengths and data in order. A #dfn[field construction] applies
-$P$ of MRK-19 to a sequence of elements of the scalar field of BN254, for a digest that a
-method computes inside an arithmetic circuit over that field.
+#rid("VCQ-HASH-1") M MUST list each digest its in-proof hash computes and define one #dfn[byte construction] (ordered tags, salts, lengths and data) per digest. Each offered function MUST hash those bytes with one permitted exception. For Poseidon2, M MAY define a #dfn[field construction] using #enc("ENC-9") `P` on BN254 scalar field elements in an arithmetic circuit. It MUST start with its domain label (#esec("sec-enc-terminology")). #enc("ENC-11") allocates or constrains that label. The field construction MUST then take the byte construction’s salts, lengths and data in order, omitting tags. It MUST pack committed data injectively into field elements. It MUST pack each salt injectively in full or reduce its unsigned big-endian value modulo the field order. After reduction M MUST state the remaining entropy. The construction MUST output the field element as 32 unsigned big-endian bytes.
 
-#rid("VCQ-HASH-1")
-A proof method specification #strong[MUST] list the digests that its in-proof hash computes
-and give each one byte construction. Under every in-proof hash that the method offers, the
-function of the table #strong[MUST] be applied to that byte construction, except that under
-`urn:sparq:vcq:hash:poseidon2-bn254` the specification #strong[MAY] declare a field
-construction for a digest. A field construction #strong[MUST]:
+With injective packing and collision resistance, binding covers ordered data and only the residue of reduced salt #cite("ZKSPARQL-SECURITY").
 
-- begin with the domain of an 8-byte ASCII label of its own, different from `VCQDIGST`, from
-  the labels of #cite("ZK-MERKLE-CRYPTOSUITE") and from the label of every other
-  construction of the method;
-- continue with the data of the byte construction after its tags, in their order, the
-  committed data packed into field elements by an injective map, and each salt either packed
-  whole in the same way or, where the method states the entropy that remains after the
-  reduction, read as an unsigned big-endian integer and reduced modulo the field order;
-- write its output as 32 bytes, the field element as an unsigned big-endian integer.
+#rid("VCQ-HASH-2") An entry’s #dfn[effective in-proof hash] is `parameters.inProofHash`, defaulting to `urn:sparq:vcq:hash:sha-256`. Methods offering multiple in-proof hashes MUST accept this member. Methods and selected configurations MUST use the effective hash, including in parameter comparisons. The proof MUST bind it. Digest (@sec-alg-digest) covers the received entry.
 
-The binding of the committed data rests on their injective packing and holds for any salt.
-A reduced salt is bound through its residue alone: two salts with one residue give one
-output for the same data, so the method states binding over the residue and the committed
-data. The hiding of a salted digest rests on the entropy that the salt keeps after a reduction.
-
-The default in-proof hash is `urn:sparq:vcq:hash:sha-256`. The choice moves cost between the
-prover and the verifier's native code: Poseidon2 is cheap inside an arithmetic circuit and
-costly in a general-purpose virtual machine, and SHA-256 the reverse.
-
-#rid("VCQ-HASH-2")
-The #dfn[effective in-proof hash] of an entry is the value of the member `inProofHash` of its
-`parameters`, or `urn:sparq:vcq:hash:sha-256` where the member is absent. A method that offers
-more than one in-proof hash #strong[MUST] accept that member. A method #strong[MUST] compute
-with the effective in-proof hash of the entry, the configuration that the entry selects
-#strong[MUST] have that in-proof hash, and the method proof #strong[MUST] bind it
-(#rref("VCQ-MTH-1")). Where a method compares `parameters` with a value of its own, it
-#strong[MUST] compare effective in-proof hashes, so that the member with the value
-`urn:sparq:vcq:hash:sha-256` and its absence compare equal. The request digest covers the
-entry as received.
-
-#rid("VCQ-HASH-3")
-A holder service and a verifier service #strong[MUST] treat an entry whose `inProofHash` is
-outside the table above, in the version of this specification that the service implements,
-as not admitted (@sec-alg-admit), so that a verifier service lists no such entry
-(#rref("VCQ-REQ-15")) and a holder service sets it aside.
-
-A later version of this specification adds an in-proof hash by a row with its own
-identifier, without a change to the algorithms. This specification states security
-properties for the registered values alone (@sec-sec-agility).
+#rid("VCQ-HASH-3") Both services MUST deny admission for `inProofHash` values outside the registry version they implement. Security claims cover registered values only.
 
 == Compatibility table <sec-compat>
 
-#rid("VCQ-MTH-8")
-A proof method specification #strong[MUST] contain one #dfn[compatibility table] with a row
-for every issuance profile of @sec-profile-registry and, within a profile, for every
-identifier. In separate columns, each row #strong[MUST] state whether the method specifies
-support, for which forms of issuer policy, signature modes and entry points of an
-implementation, whether a named implementation has it, and whether a test vector covers it.
-The last two are stated only for code and vectors that exist at publication. For an
-unsupported row the table #strong[MUST] give the reason and the construction that would
-support it.
+#rid("VCQ-MTH-8") M MUST supply one compatibility table with a row per Table 4 profile and identifier. Separate columns MUST show specified support, policy forms, modes, implementation entry points, support by a named implementation and vector coverage. M MUST report only implementations and vectors existing at publication. Unsupported rows MUST explain why and name the construction needed for support.
 
 == Conformance of an implementation <sec-method-conformance>
 
-A #dfn[prover] is the component of a holder service that runs a method's `Prove`, and a
-#dfn[verifier component] is the component of a verifier service that runs its `Verify`.
-
-#rid("VCQ-MTH-9")
-A proof method specification #strong[MUST] define conformance of an implementation relative
-to a method IRI, an entry's parameters, a statement and the representation of the method
-proof: a conforming prover's output is accepted by `Verify`, and a conforming verifier
-component returns ok exactly where `Verify` does.
+#rid("VCQ-MTH-9") M MUST define conformance relative to the method IRI, parameters, x and proof representation. Conforming prover outputs pass Verify. Conforming verifier components return ok exactly when Verify does in the same environment.
 
 == Method selection <sec-method-selection>
 
 This section is non-normative.
 
-A verifier service that lists several entries (#rref("VCQ-REQ-14")) leaves the choice among
-them to the holder service. Create Answer Presentation (@sec-alg-create, steps 3 and 4)
-fixes which choices are #dfn[eligible]: an entry that Admit Proof Method Entry accepts, with
-a signature mode of the request for which `ResultKind` returns a kind and which the method
-supports for the profiles of the selected credentials. #rref("VCQ-ALG-15") recommends how to
-rank the eligible choices.
+V screens public prerequisites before listing entries. Query shape only narrows the candidates. Eligible entry and mode pairs pass Create 3–4. Under #rref("VCQ-ALG-15"), H’s policy selects among pairs for which no eligible alternative discloses strictly less. Compare actual disclosures, including those declared under #rref("VCQ-MTH-5"). Treat them as equal only if indistinguishable given QR, R, listed keys, profiles and schemas.
 
-Among the eligible choices, a holder service prefers the one whose presentation discloses
-least to the verifier. Two choices disclose the same only when their presentations are
-indistinguishable to a party that knows the request, the result and the public data: the
-keys that the request lists, the issuance profiles and the credential schemas. That depends
-on the concrete presentation: on the view and the statements that it shows, on proof options
-such as a creation time, on blank node labels and the equality pattern of hidden terms, on
-the positions and the encoding of statements, on the number of credentials used, and on what
-the method declares (#rref("VCQ-MTH-5")), such as an agreed dataset commitment or an
-identifier that a receipt carries. The shape of the query serves to shortlist entries, and
-the holder service checks the presentation that each remaining choice produces.
-
-The choice is itself observable. Where it depends on a value of a credential, the method that
-the presentation names can reveal a predicate of that value, even when the result does not.
-
-Cost ranks only the choices that disclose least. Before release, the holder service shows
-the holder what the presentation discloses and requires approval under #rref("VCQ-ALG-8").
-A verifier preparing a request cannot rely on knowing the credentials or the result, so it
-screens only public prerequisites, such as the query form, the fragments and the bounds,
-when it decides which entries to list.
+Selection using private data can reveal a predicate absent from R #cite("ZKSPARQL-SECURITY").
 
 = Algorithms <sec-algorithms>
 
 == Conventions <sec-alg-conventions>
 
-A step that raises an error ends the algorithm, and the caller ends with the same error unless its step
-says otherwise. Each failure condition is tested by one step and has one error type, and an
-input that fails several conditions gets the error of the first failing step.
+Digest, Validate, Admit, Policy, Build, Create, Result, Records and Verify denote the next nine algorithms in order. Method Verify denotes Table 7’s operation. Here `request` is QR parsed with h, `entry` one of its entries and `methods` the implemented methods. Each failure has one step and error type. The first failure stops execution and propagates unchanged unless overridden.
 
-#rid("VCQ-ALG-1")
-A conforming service #strong[MUST] return, for every input, an output or an error that the
-algorithms of this section permit for that input. Where a step leaves a choice to the holder
-or to the service, every choice is permitted. A service #strong[MAY] order the work
-differently, provided that it returns what the given order returns and calls `decide`, the
-issuer decision and the challenge store only when the given order calls them.
+#rid("VCQ-ALG-1") Services MUST return a permitted output or error for every input. All explicit choices qualify. Services MAY reorder work while preserving outcomes and calling `decide`, the issuer decision and the store only when specified.
 
 == Compute Request Digest <sec-alg-digest>
 
-Inputs: `requestBytes` (a byte sequence); `limits` (the service's limits). Output: `request`
-(a map) and $h$ (32 bytes). A failing step raises `MALFORMED_REQUEST_ERROR` unless it names
-another error.
+#rid("VCQ-ALG-2") h MUST equal the 32-byte digest from `Digest(requestBytes,limits)`. The default error is `MALFORMED_REQUEST_ERROR`.
 
-#rid("VCQ-ALG-2")
-The request digest of a query request #strong[MUST] be the value $h$ that this algorithm
-returns.
-
-+ Decode `requestBytes` as UTF-8 and parse the text as JSON. Require #rref("VCQ-DOC-1"). If
-  the nesting depth exceeds the limit, raise `RESOURCE_LIMIT_ERROR`.
++ Decode UTF-8 and parse JSON per #rref("VCQ-DOC-1"). Excess nesting raises `RESOURCE_LIMIT_ERROR`.
 + Require #rref("VCQ-DOC-2") and #rref("VCQ-DOC-4").
-+ Convert the document to an RDF dataset with the `toRdf` method of #cite("JSON-LD11-API")
-  under the options of @sec-conversion. Require that the conversion completes.
-+ Require that the conversion is lossless (#rref("VCQ-DOC-5")).
-+ Give every `rdf:JSON` literal of the dataset the lexical form of #rref("VCQ-DOC-12").
-+ Canonicalize the dataset with RDFC-1.0 #cite("RDF-CANON") and SHA-256. If the work exceeds
-  the service's limit, raise `RESOURCE_LIMIT_ERROR`.
-+ Serialize the canonical dataset as canonical N-Quads and encode the text as UTF-8.
-+ Return the parsed document as `request` and the SHA-256 digest of those bytes as $h$.
++ Require successful `toRdf` conversion with Convert 2 options and only #rref("VCQ-DOC-3") contexts.
++ Require #rref("VCQ-DOC-5").
++ Apply #rref("VCQ-DOC-12").
++ Canonicalize by RDFC-1.0 with SHA-256. Excess work raises `RESOURCE_LIMIT_ERROR`.
++ Serialize canonical N-Quads in UTF-8.
++ Return the parsed request and h, the SHA-256 digest of the bytes from step 7.
 
 == Validate Query Request <sec-alg-validate>
 
-Inputs: `requestBytes`; `limits`. Output: `request` and $h$.
+#rid("VCQ-ALG-3") Services MUST run `Validate(requestBytes,limits)` on each QR sent or answered. Services MUST limit request bytes, JSON nesting, query length and depth, canonicalization work and credential context count and size.
 
-#rid("VCQ-ALG-3")
-A service #strong[MUST] validate every request that it sends or answers with this algorithm.
-It #strong[MUST] set limits on the length of a request in bytes, on the nesting depth of its
-JSON, on the length and the nesting depth of a query, on the work of canonicalization, and
-on the number and the size of the contexts that a credential names.
-
-+ If the length of `requestBytes` exceeds the limit, raise `RESOURCE_LIMIT_ERROR`.
-+ Run Compute Request Digest to get `request` and $h$.
-+ If `request` fails #rref("VCQ-DOC-6"), #rref("VCQ-DOC-8"), #rref("VCQ-DOC-10"),
-  #rref("VCQ-DOC-13"), #rref("VCQ-REQ-1"), or a condition of #rref("VCQ-REQ-10") to
-  #rref("VCQ-REQ-14") and #rref("VCQ-REQ-16") to #rref("VCQ-REQ-24") that the content of the
-  request decides, raise `MALFORMED_REQUEST_ERROR`.
-+ If the query exceeds a limit, raise `RESOURCE_LIMIT_ERROR`. Parse it as SPARQL 1.2. If
-  parsing fails or the query fails #rref("VCQ-REQ-4"), #rref("VCQ-REQ-5") or
-  #rref("VCQ-REQ-6"), raise `INVALID_QUERY_ERROR`.
-+ If the issuer policy fails #rref("VCQ-REQ-7"), #rref("VCQ-REQ-8"), #rref("VCQ-REQ-9") or
-  #rref("VCQ-ISS-3"), or has a form that the service lacks, raise
-  `UNSUPPORTED_ISSUER_POLICY_ERROR`.
-+ Return `request` and $h$.
++ If the request exceeds the byte limit, raise `RESOURCE_LIMIT_ERROR`.
++ Obtain the request and h from `Digest(requestBytes,limits)`.
++ Raise `MALFORMED_REQUEST_ERROR` for violations of #rref("VCQ-DOC-6"), #rref("VCQ-DOC-8"), #rref("VCQ-DOC-10"), #rref("VCQ-DOC-13"), `vcqsh:QueryRequestShape` or conditions decidable from QR in #rref("VCQ-REQ-12")–#rref("VCQ-REQ-14") and #rref("VCQ-REQ-16")–#rref("VCQ-REQ-24"). For trust requirements, check only duplicates under #rref("VCQ-DOC-13") here.
++ Exceeding query limits raises `RESOURCE_LIMIT_ERROR`. A SPARQL 1.2 parse failure or violation of #rref("VCQ-REQ-4")–#rref("VCQ-REQ-6") or #rref("VCQ-REQ-25") raises `INVALID_QUERY_ERROR`.
++ Apply these three tests in order.
+  + Require one `type` string per trust requirement, all naming the same Table 2 form. Otherwise raise `UNSUPPORTED_ISSUER_POLICY_ERROR`.
+  + Raise `MALFORMED_REQUEST_ERROR` for violations of `vcqsh:TrustRequirementShape`, #rref("VCQ-REQ-10"), #rref("VCQ-REQ-11") or the remaining trust rules in #rref("VCQ-DOC-13"). Under #rref("VCQ-DOC-13") alone, defer presence, count and JSON kind checks for `trustListUrl` and `trustListDigest`.
+  + Raise `UNSUPPORTED_ISSUER_POLICY_ERROR` for an unsupported form or a violation of `vcqsh:IssuerPolicyShape`, #rref("VCQ-REQ-8"), #rref("VCQ-REQ-9") or #rref("VCQ-ISS-3").
++ Return the request and h.
 
 == Admit Proof Method Entry <sec-alg-admit>
 
-A service #dfn[admits] a proof method entry when this algorithm returns ok for it. Inputs:
-`request`; `entry`; `methods` (the proof methods that the service implements). Output: ok.
-
-+ If `entry.method` names no method in `methods`, or the entry names an in-proof hash that
-  @sec-in-proof-hash leaves unregistered (#rref("VCQ-HASH-3")), raise
-  `PROOF_METHOD_NOT_ADMITTED_ERROR`.
-+ Run the method's `Supports(request, entry)`. If it fails on a credential check, raise
-  `UNSUPPORTED_CREDENTIAL_CHECK_ERROR`. If it fails otherwise, raise
-  `PROOF_METHOD_NOT_ADMITTED_ERROR`.
-+ Run the method's `EstablishKey(request, entry)`. If it fails, raise
-  `VERIFICATION_KEY_MISMATCH_ERROR`.
++ In `Admit(request,entry,methods)` raise `PROOF_METHOD_NOT_ADMITTED_ERROR` if `entry.method` is absent from `methods` or #rref("VCQ-HASH-3") fails.
++ Run Supports with applicable holder inputs. Raise `UNSUPPORTED_CREDENTIAL_CHECK_ERROR` if Supports fails on a credential check and `PROOF_METHOD_NOT_ADMITTED_ERROR` for other failures.
++ Run EstablishKey. Failure raises `VERIFICATION_KEY_MISMATCH_ERROR`.
 + Return ok.
 
 == Resolve Issuer Policy <sec-alg-policy>
 
-Inputs: `request`; `entry`; `trustListContent` (a byte sequence, or absent). Output: `policy`,
-in which each entry of an authorization set carries the issuance profiles of its trust
-requirement. Error: `ISSUER_POLICY_ERROR`.
+#rid("VCQ-ALG-4") Both services MUST run `Policy(request,entry,trustListContent)` to obtain the resolved policy with each authorization entry carrying its trust requirement’s profiles. Failure raises `ISSUER_POLICY_ERROR`.
 
-#rid("VCQ-ALG-4")
-A holder service and a verifier service #strong[MUST] resolve the issuer policy with this
-algorithm.
-
-+ For a trust-list reference: if `trustListContent` is absent, or its length exceeds the
-  method's limit, or its SHA-256 digest differs from `trustListDigest`, raise the error. Let
-  the set be `DecodeTrustList(request, entry, trustListContent)`. If that operation fails,
-  or its set is empty or breaks #rref("VCQ-AUT-6"), raise the error. Return the set.
-+ For open issuers: if `trustListContent` is present, raise the error. Return _open_.
-+ For listed keys: if `trustListContent` is present, raise the error. Return the set with one
-  entry per `id` of a listed verification method, which carries the profiles of every trust
-  requirement that lists that `id`.
++ For a trust-list reference, require `trustListContent` to be present and within the method’s size limit. Require the digest match in #rref("VCQ-AUT-2"), then require `DecodeTrustList(request,entry,trustListContent)` to succeed. Require a nonempty authorization set satisfying #rref("VCQ-AUT-6") and return it.
++ For open issuers, require `trustListContent` to be absent and return `open`.
++ For listed keys, require `trustListContent` to be absent. Return one entry per verification method `id`, combining profiles from every requirement listing it.
 
 == Build Input Dataset <sec-alg-dataset>
 
-Inputs: `request`; `entry`; `policy`; `mode` (a signature mode); `credentials` (secured
-credentials or secured views, each with the IRI of its issuance profile, and under open
-issuers with the Multikey of its issuer's key). Output: $C$, the dataset, and the issuer
-records in the order of $C$.
+#rid("VCQ-ALG-5") H and methods constructing D MUST use `Build(request,entry,policy,mode,credentials)`. Supply secured credentials or views with profile IRIs and, under open issuers, Multikeys. Steps 1–2 fail with `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
-#rid("VCQ-ALG-5")
-A holder service #strong[MUST] build the dataset with this algorithm, and so #strong[MUST] a
-proof method wherever it builds the dataset.
-
-+ For each credential:
-  + If no trust requirement names its profile, raise `CREDENTIAL_NOT_ADMITTED_ERROR`.
-  + Run Obtain Credential Graph with that profile. Here `keyFor` reads `policy` when it is
-    an authorization set and reads the supplied keys when it is _open_.
-  + If the credential fails #rref("VCQ-AUT-1"), raise `CREDENTIAL_NOT_ADMITTED_ERROR`.
-  + If `ResultKind(request, entry, mode)` is exact answer and the record's `coverage` is
-    `view`, raise `CREDENTIAL_NOT_ADMITTED_ERROR`.
-+ Let $C$ be `Order(request, entry, credentials)`. If two credentials of $C$ are the same
-  (#rref("VCQ-DAT-5")), raise `CREDENTIAL_NOT_ADMITTED_ERROR`.
-+ Rename the blank nodes of each graph, let $g_i$ be `GraphName(request, entry, i)`, and
-  assemble the dataset of Definition 1. If $C$, a graph or the dataset exceeds a request
-  limit of `entry`, raise `BOUND_EXCEEDED_ERROR`.
-+ Return $C$, the dataset and the issuer records.
++ Under open issuers require one key per Multikey `id`. For each credential require a profile named by a trust requirement. Run Obtain with `keyFor` using authorized keys or, under open issuers, supplied keys. Require #rref("VCQ-AUT-1"). If `ResultKind(request,entry,mode)` is exact, require `whole` coverage.
++ Require one issuer per verification method. Set C to `Order(request,entry,mode,credentials)`. Reject duplicate credentials under #rref("VCQ-DAT-5"), using the method’s check for views.
++ Assemble D per Definition 1, renaming blank nodes and applying GraphName per index. Raise `BOUND_EXCEEDED_ERROR` if C, any graph or D exceeds request limits.
++ Return C, D and issuer records in C order.
 
 == Create Answer Presentation <sec-alg-create>
 
-Inputs: `requestBytes`; `limits`; `methods`; `held` (the holder's secured credentials, each
-with its profile's IRI and the Multikey of its issuer's key); `trustList` (the bytes of a
-trust list, or absent); `checkInputs` (the holder's signing function and the status
-snapshots); `history`; `now` (the current time);
-`decide` (the holder's decision on a proposed release); `agreed` (the credentials and salt
-of an agreed dataset commitment, or absent). Output: `presentationBytes`.
+#rid("VCQ-ALG-7") H SHOULD track answered queries across verifiers and SHOULD refuse requests whose combined results would exceed the holder’s disclosure policy.
 
-#rid("VCQ-ALG-6")
-A holder service #strong[MUST] answer a query request with the output of this algorithm or
-refuse with its error.
+#rid("VCQ-ALG-8") Before release, H MUST show the holder the domain, query, result, mode disclosures and declared proof disclosures. H MUST release AP only with holder approval covering AP and all disclosures, individually or by prior rule.
 
-#rid("VCQ-ALG-7")
-A holder service #strong[SHOULD] keep a history of the queries it has answered, across
-verifiers, and #strong[SHOULD] refuse a request whose result, together with earlier results,
-discloses more than the holder's policy allows.
+#rid("VCQ-ALG-9") When H chooses the credentials, it SHOULD draw a fresh salt per AP.
 
-#rid("VCQ-ALG-8")
-Before a holder service releases a presentation, it #strong[MUST] show the holder the
-request's `domain`, the query, the result, the values that the signature mode releases, and
-what the proof method declares that its method proof exposes. It #strong[MUST] release the presentation only on the holder's approval,
-given for the single presentation or beforehand as a rule that covers it.
+#rid("VCQ-ALG-15") H SHOULD choose a least-disclosing eligible pair at step 4 (@sec-method-selection) and SHOULD rank by cost only among such pairs.
 
-#rid("VCQ-ALG-9")
-A holder service #strong[SHOULD] draw a new salt for each presentation over credentials of
-its own choosing.
+#rid("VCQ-ALG-6") H MUST return Create’s `presentationBytes` or refuse with its error. Create takes `requestBytes`, `limits`, `methods`, `held` (secured credentials or views with profile IRIs and issuer Multikeys), optional `trustList` bytes, `checkInputs` (H’s signing function and snapshots), `history`, the current instant `now`, `decide` (approval or refusal of a proposed release) and optional `agreed` credentials and salt.
 
-#rid("VCQ-ALG-15")
-A holder service #strong[SHOULD] choose in step 4, among the eligible choices, one whose
-presentation discloses least to the verifier, and #strong[SHOULD] rank by cost only among
-those (@sec-method-selection).
-
-+ Run Validate Query Request to get `request` and $h$.
-+ If `now` is later than `validUntil`, raise `REQUEST_EXPIRED_ERROR`.
-+ Run Admit Proof Method Entry on each entry of `request`, and set aside each entry for which
-  it raises an error. If no entry remains, raise `NO_ACCEPTABLE_PROOF_METHOD_ERROR`.
-+ Select the credentials from `held`: with `inputCommitment` those of `agreed`, otherwise
-  credentials of the holder's choosing. If the request has `inputCommitment` and `agreed` is
-  absent, raise `INPUT_COMMITMENT_MISMATCH_ERROR`. Select a remaining entry `entry` and a
-  signature mode `mode` of the request for which `ResultKind(request, entry, mode)` returns
-  a kind and which the method supports for the credentials' profiles, as
-  #rref("VCQ-ALG-15") recommends. Where the request has
-  `reuseMode`, select `freshProof`, which its list contains (#rref("VCQ-REQ-24"),
-  #rref("VCQ-PRE-11")). If no selection exists, raise `NO_ACCEPTABLE_PROOF_METHOD_ERROR`.
-+ Run Resolve Issuer Policy with `trustList` to get `policy`.
-+ Where the method works over views, replace each selected credential by
-  `Derive(request, entry, mode, credential)`, which takes the credential with its base
-  proof. Run Build Input Dataset.
-+ Test each requested check (@sec-credential-checks) on every credential of $C$ with
-  `checkInputs`, and make each holder signature with the signing function over the method's
-  encoding. If a check fails, raise `CREDENTIAL_CHECK_FAILED_ERROR`.
-+ Let $R$ be an answer for the query over the dataset, from the method's evaluation where
-  the method fixes the choice. If the method leaves the case unevaluated
-  (#rref("VCQ-ANS-6")), raise `RESULT_NOT_PROVABLE_ERROR`. If $R$ exceeds `maxResultSize`,
-  raise `BOUND_EXCEEDED_ERROR`. If `ResultKind(request, entry, mode)` is contained result and
-  the query and $R$ fail #rref("VCQ-ANS-2"), raise `RESULT_NOT_PROVABLE_ERROR`. Raise it also
-  for a CONSTRUCT result that `resultGraph` cannot carry: an empty one, or one with a triple
-  term or a literal with a base direction. Let `form` be a canonical form of $R$
-  (@sec-canonical-result) that the method accepts.
-+ Let $s$ be a new random salt among the method's admissible values, or the salt of
-  `agreed`, or absent where the method's commitment has no salt. Let $k$ be
-  `Commit(request, entry, policy, mode, C, s)`. If the request has `inputCommitment` and $k$
-  differs from it, raise `INPUT_COMMITMENT_MISMATCH_ERROR`.
-+ In revealed mode, build one revealed signature record per credential from its issuer
-  record (@sec-revealed-records).
-+ Where the service keeps `history`, apply the policy of #rref("VCQ-ALG-7"). Call `decide`
-  with what #rref("VCQ-ALG-8") names. If the policy or the holder declines, raise
-  `CONSENT_REFUSED_ERROR`.
-+ Let $x$ be the statement, with the canonical result of `form`, and $w$ the witness
-  (@sec-statement). Let `methodProof` be `Prove(request, entry, x, w)`. If `Prove` refuses
-  under #rref("VCQ-ANS-6") or has no proof for $R$, raise `RESULT_NOT_PROVABLE_ERROR`. If it
-  fails otherwise, raise `PROOF_CREATION_ERROR`. If the prover cannot be reached, raise
-  `BACKEND_UNAVAILABLE_ERROR`.
-+ Assemble the presentation with the properties of Table 3: $h$, $k$, `mode`, the reuse
-  mode where the request has `reuseMode`, `form`, the
-  records, the trust list, and `proof` with the
-  method's IRI, the request's `challenge` and `domain`, and `methodProof` as `proofValue`.
-+ If the serialized presentation exceeds `maxPresentationBytes`, raise
-  `BOUND_EXCEEDED_ERROR`.
-+ Return the serialized presentation.
++ Obtain the request and h from Validate.
++ If `now` exceeds `validUntil`, raise `REQUEST_EXPIRED_ERROR`.
++ Run Admit on each entry and keep only those that pass. If none remain, raise `NO_ACCEPTABLE_PROOF_METHOD_ERROR`.
++ Choose credentials from `held`. With `inputCommitment`, use the `agreed` credentials (#rref("VCQ-REQ-20")) or raise `INPUT_COMMITMENT_MISMATCH_ERROR` if the agreement is missing. Choose a remaining entry and listed mode that support the profiles and pass ResultKind. A view method MAY search candidate credentials for a plan, testing each pair against candidate profiles and retaining a plan or failure per pair. If QR lists `reuseMode`, select `freshProof`. If no pair qualifies, raise `NO_ACCEPTABLE_PROOF_METHOD_ERROR`.
++ Set `policy` to `Policy(request,entry,trustList)`.
++ A view method raises `RESULT_NOT_PROVABLE_ERROR` if planning failed for the chosen pair. Otherwise it replaces each selected credential with `Derive(request,entry,mode,policy,credential,plan)` without retesting the plan, using held views where admitted. Run Build on the views or, for other methods, the selected credentials.
++ Run requested checks on each applicable cᵢ using `checkInputs`. Make each holder signature with the supplied function over the method’s encoding (#rref("VCQ-CHK-3")). Failure raises `CREDENTIAL_CHECK_FAILED_ERROR`.
++ Choose R over D per #rref("VCQ-ANS-4"). Raise `RESULT_NOT_PROVABLE_ERROR` for credential exclusions assigned here or evaluation exclusions preventing R and `PROOF_CREATION_ERROR` for other evaluation failures. Exceeding `maxResultSize` raises `BOUND_EXCEEDED_ERROR`. Raise `RESULT_NOT_PROVABLE_ERROR` for contained results failing #rref("VCQ-ANS-2") or CONSTRUCT graphs that are empty or contain triple terms or base directions. Choose a canonical `form` of R the method accepts. Excess work canonicalizing the graph raises `RESOURCE_LIMIT_ERROR`. The method MAY compute k here with step 9’s salt. Compare k with `inputCommitment` only at step 9.
++ Omit s for unsalted methods. Otherwise use the agreed salt if fixed, or draw a fresh random salt from the admissible values. Set k to `Commit(request,entry,policy,mode,C,s)`. With `inputCommitment`, failure or mismatch raises `INPUT_COMMITMENT_MISMATCH_ERROR`. Other failure raises `PROOF_CREATION_ERROR`.
++ In revealed mode project each issuer record per #rref("VCQ-PRE-5")–#rref("VCQ-PRE-7").
++ Apply any history policy. Call `decide` per #rref("VCQ-ALG-8") for AP or a rule covering possible Prove evidence. Either refusal raises `CONSENT_REFUSED_ERROR`. Retain the approval.
++ Construct w and build x with the canonical result of `form`. Obtain `methodProof` from `Prove(request,entry,x,w)` with any required approval. Raise `RESULT_NOT_PROVABLE_ERROR` for #rref("VCQ-ANS-6") refusal or no proof for R, `BACKEND_UNAVAILABLE_ERROR` for an unreachable prover and `PROOF_CREATION_ERROR` for other failures including approval failures.
++ Assemble AP per Table 3 with h, k, the selected mode, `form` and any applicable records, trust list and reuse mode. Include the method IRI, QR challenge and domain, and `methodProof` as `proofValue` in the proof.
++ Exceeding `maxPresentationBytes` after serialization raises `BOUND_EXCEEDED_ERROR`. Disclosure outside step 11’s approval raises `CONSENT_REFUSED_ERROR`.
++ Return the serialized AP.
 
 == Check Result <sec-alg-result>
 
-Inputs: `request`; `entry`; `presentation`. Output: the canonical result and its result
-kind.
+#rid("VCQ-ALG-10") AP results MUST be canonical per @sec-canonical-result. V MUST run `Result(request,entry,presentation,limits)`. Steps 1–2 fail with `RESULT_FORM_ERROR`.
 
-#rid("VCQ-ALG-10")
-A result in a presentation #strong[MUST] have a canonical form (@sec-canonical-result), and
-a verifier service #strong[MUST] compute the canonical result with this algorithm.
-
-+ For a SELECT or ASK query: if `presentation` lacks `result` or has `resultGraph`, raise
-  `RESULT_FORM_ERROR`. Raise it also if `result` differs from a canonical form for the query
-  in its members, in `vars`, in the encoding of a term, in the labels of its blank nodes or
-  in its row order. The row order is tested where the query has no `ORDER BY` or every
-  order condition is a variable of `vars`. Otherwise the method proof shows it (S3).
-+ For a CONSTRUCT query: if `presentation` lacks `resultGraph` or has `result`, or the value
-  of `resultGraph` fails #rref("VCQ-PRE-3"), or the dataset lacks the named graph that
-  `vcq:resultGraph` links to, raise `RESULT_FORM_ERROR`.
-+ If the size of the result (@sec-bounds) exceeds `maxResultSize`, raise
-  `RESULT_SIZE_ERROR`.
-+ Let `kind` be `ResultKind(request, entry, mode)` for the presentation's signature mode. If
-  the method lacks that mode under `entry`, raise `SIGNATURE_MODE_ERROR`. If `kind` is
-  contained result and the query and the result fail #rref("VCQ-ANS-2"), raise
-  `RESULT_KIND_ERROR`.
-+ Return `CanonicalResult` of the result and `kind`.
++ For SELECT or ASK require `result` and forbid `resultGraph`. Check canonical members, variables, term encodings and blank-node labels. Check row order when Q has no `ORDER BY` or every `ORDER BY` condition is a variable in `vars`. Otherwise S3 establishes the order.
++ For CONSTRUCT forbid `result` and require `resultGraph` satisfying #rref("VCQ-PRE-3") and a named graph linked by `vcq:resultGraph`.
++ If the result exceeds `maxResultSize`, raise `RESULT_SIZE_ERROR`.
++ Run ResultKind for the selected mode. Raise `SIGNATURE_MODE_ERROR` for an unsupported mode and `RESULT_KIND_ERROR` for a contained result failing #rref("VCQ-ANS-2").
++ Run CanonicalResult (@sec-canonical-result). Excess work canonicalizing the graph raises `RESOURCE_LIMIT_ERROR`. Return canonical bytes and result kind.
 
 == Check Revealed Signature Records <sec-alg-records>
 
-Inputs: `request`; `policy`; `presentation`. Output: the records ordered by index. Error:
-`REVEALED_SIGNATURE_ERROR`, which every failing step raises.
-
-+ If the presentation's signature mode is other than `revealed`, require that
-  `revealedSignature` is absent, and return the empty sequence.
-+ If `revealedSignature` is absent, return the empty sequence. Otherwise require that its
-  $m$ records meet #rref("VCQ-PRE-5") with $n = m$ and, when `policy` is _open_,
-  #rref("VCQ-PRE-6"). Order them by index.
-+ For each record:
-  + Require that the service implements the profile that `securingMechanism` names, that
-    the profile defines revealed mode, that a trust requirement names it, that
-    `cryptosuite` is an identifier of that profile and, where those identifiers are
-    cryptosuite names, that the request's `cryptosuite` lists it.
-  + When `policy` is an authorization set, require that the record's `verificationMethod` is
-    the IRI of an entry whose trust requirement names the profile, and take that entry's
-    key. When `policy` is _open_, take the key of the record's Multikey.
-  + Verify `signatureValue` over `signedMessage` with that key, the signature algorithm of
-    the record's identifier and the key checks of its profile. For a Merkle-root cryptosuite
-    this is its Signature Verification algorithm. Require success.
++ In `Records(request,policy,presentation)`, the default error is `REVEALED_SIGNATURE_ERROR`. Outside revealed mode, require `revealedSignature` to be absent and return an empty sequence.
++ If `revealedSignature` is absent, return an empty sequence. Extra record or Multikey members or a record’s `issuer` with an authorization set raise `MALFORMED_PRESENTATION_ERROR`. Check records and nested Multikeys for shape, members, kinds, spellings and distinct messages per #rref("VCQ-DOC-13") and #rref("VCQ-PRE-5"). Under open issuers also check #rref("VCQ-PRE-6"), including `Multikey` spelling and consistency per `id`. For m records require each index from 0 through m−1 once, then sort by index.
++ For each record require an implemented `securingMechanism` named by a trust requirement and supporting revealed mode. Require `cryptosuite` to identify a suite or algorithm of that profile and, for suite names, to appear in QR’s `cryptosuite`. With an authorization set, require an entry authorizing the `verificationMethod` IRI for that profile and use its key. Under open issuers, use the Multikey’s key. Require `signatureValue` to verify over `signedMessage` with that key, the identifier’s algorithm and the profile’s key checks. For Merkle and Columns use Signature Verification from #cite("ZK-MERKLE-CRYPTOSUITE") MRK-49 and #cite("ZK-COLUMNAR-CREDENTIALS") COL-24 respectively.
 + Return the ordered records.
 
 == Verify Answer Presentation <sec-alg-verify>
 
-The first two inputs are those of the securing mechanism interface of
-#cite("VC-DATA-MODEL-2.0"). The output is the verification result of @sec-verification-result.
+#rid("VCQ-ALG-11") V MUST run Verify on each AP and MUST accept results only when `verified` is true. Verify takes the #cite("VC-DATA-MODEL-2.0") mechanism inputs `inputMediaType` and `inputData` (received AP media type and bytes), `storedRequest`, `limits`, `methods`, a clock `now()` and a challenge store `store` (@sec-alg-accept). For open issuers, supply `controllerDocuments` mapping each issuer IRI to the controlled identifier document V obtained and an `issuerDecision` function that accepts or rejects the ordered records.
 
-Inputs: `inputMediaType` and `inputData` (the media type and the bytes of the presentation
-as received)\; `storedRequest`\; `limits`\; `methods`\; `now` (a function that returns the
-current time)\; `store` (the challenge store, @sec-alg-accept)\; and under open issuers
-`controllerDocuments` (a function from an issuer's IRI to its controlled identifier document
-as the verifier service obtained it) and `issuerDecision` (the verifier's acceptance policy,
-a function from the ordered records to accept or reject).
+#{
+  set text(size: 8pt)
+  table(columns: (auto,1fr,auto),
+    table.header[Step][Instruction][Error on failure],
+    [1],[Require `inputMediaType` to equal `application/vp`.],[`MALFORMED_PRESENTATION_ERROR`],
+    [2],[Obtain the request and h from `Digest(storedRequest,limits)`. Require `inputData` to fit `maxPresentationBytes`.],[Digest error or, for excess size, \ `PRESENTATION_SIZE_ERROR`],
+    [3],[Run Digest 1–4 on AP. Check #rref("VCQ-DOC-6"), #rref("VCQ-DOC-8"), #rref("VCQ-DOC-13") (defer record interiors and the `signatureMode` lexical form), #rref("VCQ-PRE-8"), #rref("VCQ-PRE-10") (partition, graph names and blank nodes only), #rref("VCQ-PRE-11"), REQUIRED Table 3 members and the exact pair of `type` values.],[`MALFORMED_PRESENTATION_ERROR` \ (including all Digest failures)],
+    [4],[Match `requestDigest` to h.],[`REQUEST_DIGEST_MISMATCH_ERROR`],
+    [5],[Require `now()` within the validity window.],[`VALIDITY_WINDOW_ERROR`],
+    [6],[Require `proof.challenge` to match QR’s `challenge`, then `proof.domain` to match QR’s `domain`.],[`INVALID_CHALLENGE_ERROR` \ then `INVALID_DOMAIN_ERROR`],
+    [7],[Select the entry whose `method` equals `proof.proofMethod`. Require V to implement that method.],[`PROOF_METHOD_NOT_ACCEPTED_ERROR`],
+    [8],[If QR contains `inputCommitment`, require the same value in AP.],[`INPUT_COMMITMENT_MISMATCH_ERROR`],
+    [9],[Set `policy` to the output of Policy with AP’s `trustListContent`.],[Policy error],
+    [10],[Require QR to list AP’s exact `signatureMode` term.],[`SIGNATURE_MODE_ERROR`],
+    [11],[Set `records` to `Records(request,policy,presentation)`.],[Records error],
+    [12],[Obtain `result` and `kind` from `Result(request,entry,presentation,limits)`.],[Result error],
+    [13],[Form x per Table 6. Run method `Verify(request,entry,x,proofValue)` with any applicable environment.],[`BACKEND_UNAVAILABLE_ERROR` \ if unreachable, otherwise \ `METHOD_PROOF_ERROR`],
+    [14],[Under open issuers establish #rref("VCQ-AUT-5") authority via `controllerDocuments`, then require `issuerDecision(records)` to accept.],[`ISSUER_DECISION_ERROR`],
+    [15],[Run `Accept(store,challenge,validFrom,validUntil)` with QR values.],[Accept error],
+    [16],[Return success per @sec-verification-result.],[—],
+  )
+}
 
-#rid("VCQ-ALG-11")
-A verifier service #strong[MUST] decide on every presentation with this algorithm and
-#strong[MUST] treat a result as accepted only when `verified` is true.
-
-+ If `inputMediaType` is other than `application/vp`, raise `MALFORMED_PRESENTATION_ERROR`.
-+ Run Compute Request Digest on `storedRequest` to get `request` and $h$. If the length of
-  `inputData` exceeds `maxPresentationBytes`, raise `PRESENTATION_SIZE_ERROR`.
-+ Parse `inputData` and convert it to RDF as steps 1 to 4 of @sec-alg-digest do, with
-  `MALFORMED_PRESENTATION_ERROR` in place of every error of those steps. Raise it also if the
-  document fails #rref("VCQ-DOC-6"), #rref("VCQ-DOC-8"), #rref("VCQ-DOC-13"),
-  #rref("VCQ-PRE-8") or #rref("VCQ-PRE-10"), breaks #rref("VCQ-PRE-11") for `request`, or
-  lacks a property that Table 3 marks as always present. The result graph and the conditions on the other properties belong to the
-  algorithms that Table 3 names.
-+ If `requestDigest` differs from $h$, raise `REQUEST_DIGEST_MISMATCH_ERROR`.
-+ If `now()` is outside the validity window, raise `VALIDITY_WINDOW_ERROR`.
-+ If `proof.challenge` differs from the request's `challenge`, raise
-  `INVALID_CHALLENGE_ERROR`. If `proof.domain` differs from the request's `domain`, raise
-  `INVALID_DOMAIN_ERROR`.
-+ If `proof.proofMethod` is the `method` of no entry of `request`, or names a method outside
-  `methods`, raise `PROOF_METHOD_NOT_ACCEPTED_ERROR`. Let `entry` be that entry.
-+ If `request` has `inputCommitment` and it differs from the presentation's
-  `inputCommitment`, raise `INPUT_COMMITMENT_MISMATCH_ERROR`.
-+ Run Resolve Issuer Policy on `request`, `entry` and the presentation's `trustListContent`
-  to get `policy`.
-+ If the presentation's `signatureMode` is absent from the request's list, raise
-  `SIGNATURE_MODE_ERROR`.
-+ Run Check Revealed Signature Records to get `records`.
-+ Run Check Result to get `result` and `kind`.
-+ Let $x$ be the statement of Table 6, built from `request`, `entry`, `policy`, the
-  presentation's `inputCommitment` and `signatureMode`, `result`, `kind`, and `records`
-  reduced as Table 6 says. Run
-  the method's `Verify(request, entry, x, proofValue)`. If it fails, raise
-  `METHOD_PROOF_ERROR`. If the verifier component cannot be reached, raise
-  `BACKEND_UNAVAILABLE_ERROR`.
-+ If `policy` is _open_, establish the relationships of #rref("VCQ-AUT-5") from
-  `controllerDocuments` and call `issuerDecision` on `records`. Unless every relationship is
-  established and the decision is accept, raise `ISSUER_DECISION_ERROR`.
-+ Run Accept with `store` and the request's `challenge`, `validFrom` and `validUntil`.
-+ Return the verification result with `verified` true.
-
-#rid("VCQ-ALG-12")
-Without `inputCommitment` in the stored request, an accepted answer that depends on the
-absence of data describes the input dataset alone (@sec-sec-cwa). A verifier
-#strong[SHOULD NOT] treat such an answer as complete unless it trusts the holder to include
-every relevant credential, and a verifier service #strong[SHOULD] pass the item `agreed` on
-with the result.
+#rid("VCQ-ALG-12") Without `inputCommitment` in QR, an accepted answer that depends on absent data describes D alone. The verifier SHOULD NOT infer completeness unless it trusts the holder to include all relevant credentials. V SHOULD forward `agreed` with R.
 
 == Accept <sec-alg-accept>
 
-The #dfn[challenge store] is the durable state, shared by every instance of a verifier
-service, that records which challenges are used. Its state is a set $U$ of challenges,
-initially empty, and it has a clock whose successive readings are equal or increasing.
+#rid("VCQ-ALG-13") V MUST accept only when Accept returns ok, at most once per challenge across instances. The shared durable store has a nondecreasing clock and an initially empty set U of used challenges. The store MUST run Accept atomically at one clock reading t.
 
-*Accept.* Inputs: `store`; `challenge`; `validFrom`; `validUntil`. Output: ok.
++ If t is outside the window, leave U unchanged and raise `VALIDITY_WINDOW_ERROR`.
++ If U contains the challenge, leave U unchanged and raise `CHALLENGE_REPLAY_ERROR`.
++ Add the challenge to U and return ok.
 
-The clock check and the change of state happen as one indivisible operation of the store, at
-one reading $t$ of its clock:
+On store failure or an unconfirmed outcome, V MUST reject with `CHALLENGE_STORE_ERROR`. Each later call uses the state the store then holds. The store MAY discard entries once its clock passes their `validUntil`.
 
-+ If $t$ is outside the validity window, the state stays $U$. Raise `VALIDITY_WINDOW_ERROR`.
-+ If `challenge` is in $U$, the state stays $U$. Raise `CHALLENGE_REPLAY_ERROR`.
-+ Otherwise the state becomes $U union {"challenge"}$. Return ok.
-
-If the store fails or leaves the outcome unconfirmed, raise `CHALLENGE_STORE_ERROR`.
-
-#rid("VCQ-ALG-13")
-A verifier service #strong[MUST] accept a presentation only through an Accept transition that
-returns ok, so that it accepts at most one presentation per challenge across all of its
-instances. After `CHALLENGE_STORE_ERROR` it #strong[MUST] treat the presentation as
-rejected, and a later Accept for the challenge returns by the state that the store holds. A
-store
-#strong[MAY] drop a challenge once its clock has passed that challenge's `validUntil`.
+#note[Application conformance checks (#cite("VC-DATA-MODEL-2.0") §7.1) leave the store unchanged.]
 
 == Processing errors <sec-errors>
 
-An error type is an IRI. The IRI of a type `NAME` that this specification defines is
-`https://w3id.org/sparq/vcq#NAME`. `INVALID_CHALLENGE_ERROR` and `INVALID_DOMAIN_ERROR` are
-the types of #cite("VC-DATA-INTEGRITY"), under `https://w3id.org/security#`
-(@sec-error-types).
-
-#rid("VCQ-ALG-14")
-A service or a proof method that raises an error #strong[MUST] use the type that the
-algorithm names. What a service sends to the other party about an error #strong[MUST] be
-limited to the error type. A holder service #strong[MAY] send `CONSENT_REFUSED_ERROR` in
-place of a type that steps 4 to 14 of @sec-alg-create raise (@sec-priv-errors).
+#rid("VCQ-ALG-14") Error IRIs append the name to `https://w3id.org/sparq/vcq#` except for DI’s `sec:INVALID_CHALLENGE_ERROR` and `sec:INVALID_DOMAIN_ERROR`. Services and methods MUST use the specified type (Table 8). Services informing peers MUST report only the type. H MAY report `CONSENT_REFUSED_ERROR` for any error from Create 4–14.
 
 = Security Considerations <sec-security>
 
 This section is non-normative.
 
+#cite("ZKSPARQL-SECURITY") gives the supporting arguments.
+
 == What an accepted presentation establishes <sec-sec-established>
 
-The verifier relies on the keys, status snapshots and verification key that it put in the
-request. Holder binding shows a signature under the key of each
-credential subject in scope over an encoding of this request's digest (#rref("VCQ-CHK-3")).
-Where that signature scheme is unforgeable and the challenge was unpredictable, a party that
-can use the key made the signature after the request was created. The check identifies
-neither the party that assembled the presentation nor the party that delivers it, and it
-asks for no signature when no credential is in scope. Without the check, any party that has
-the witness, which includes the credentials, can produce the presentation.
+Acceptance supports S1–S4 under the method’s assumptions and error bound. Concluding that a party actually signed requires evidence of signature access.
+
+Under the holder-binding assumptions, someone used each covered subject key after request creation, regardless of who delivered AP.
 
 == Absence of data <sec-sec-cwa>
 
-A result that depends on absence, such as an empty SELECT result, a `false` ASK result,
-`NOT EXISTS`, `MINUS` or an aggregate, describes the credentials that the holder chose
-(#rref("VCQ-ALG-12")). Acceptance alone leaves open whether any credential exists: over zero
-credentials `ASK {}` is `true` and every credential check passes.
+All credential checks can pass over zero credentials.
 
 == Replay <sec-sec-replay>
 
-Two requests with one digest have the same canonical RDF, short of a collision of SHA-256. Protection against replay rests on
-the binding of the digest by the method proof (#rref("VCQ-STM-4")), with the assurance that
-the method states, and on the challenge store (#rref("VCQ-ALG-13")), which also admits one
-of two presentations with the same statement (Table 6).
+Replay resistance requires binding h and STORE (@sec-premises).
 
 == Request integrity <sec-sec-request>
 
-The comparison of digests shows the verifier that a presentation names its stored request.
-That the method proof was made for that request rests on binding (#rref("VCQ-STM-4")). The
-holder learns the sender of a request from the carrying protocol alone (@sec-carrying).
+Only the carrying protocol (@sec-carrying) authenticates the request sender to H.
 
 == Verification keys <sec-sec-keys>
 
-A verifier service that lists a key without establishing what it enforces accepts whatever
-that key's computation accepts (#rref("VCQ-REQ-15"), #rref("VCQ-STM-5")).
+The listed key determines which computation V accepts.
 
 == Issuer policy <sec-sec-policy>
 
-Under open issuers the presentation proposes the issuer keys, and the issuer decision
-(#rref("VCQ-AUT-5")) is the only check of an issuer. It depends on how the verifier
-authenticates controlled identifier documents.
+Open issuers need authenticated controller documents. Merged issuer triples cannot establish attribution alone.
 
 == Issuance profiles <sec-sec-issuance>
 
-The profiles admit one proof per credential, a fixed set of proof options and keys that pass
-the key checks, so that a signature has one meaning. A proof method that reads credentials
-through another conversion can prove statements about another graph (#rref("VCQ-ISS-5")).
+The profile determines which graph a signature authenticates.
 
 == Resource limits <sec-sec-limits>
 
-Each input that the other party controls has a limit that is tested before the work it
-guards (#rref("VCQ-ALG-3"), #rref("VCQ-AUT-2"), #rref("VCQ-REQ-16"), #rref("VCQ-MTH-5")).
+Limit inputs before expensive work and monitor canonicalization throughout.
 
 == Contexts <sec-sec-context>
 
-A retrieved context can differ from the one that the issuer or the verifier used, so
-services hold fixed copies (#rref("VCQ-DOC-3")). Under the profiles that sign JSON,
-services with different copies obtain different graphs from one credential, so a proof
-method declares the digests of its copies
-(#rref("VCQ-MTH-5")).
+Fixed contexts determine how signed JSON maps to RDF.
 
 == RDF 1.2 and SPARQL 1.2 <sec-sec-rdf12>
 
-A change in SPARQL 1.2 or RDF 1.2, which are in progress, can change the result of a query
-(#rref("VCQ-MTH-5")).
+Check the declared query version and fragment before updating evaluators.
 
 == Adversary models <sec-adversaries>
 
-Properties are stated against two adversaries. The #dfn[classical adversary] computes in
-probabilistic polynomial time on classical computers. The #dfn[quantum adversary] also has
-a large fault-tolerant quantum computer and, against a privacy property, can record a
-presentation now and analyse it later (harvest now, decrypt later). Each proof method
-specification and #cite("ZK-MERKLE-CRYPTOSUITE") state, per configuration, which properties
-hold against each (#rref("VCQ-MTH-7")).
+A classical adversary runs probabilistic polynomial-time computations on classical computers. A quantum adversary also has a large fault-tolerant quantum computer and, for privacy attacks, may record presentations now and analyse them later.
 
 == Algorithm agility <sec-sec-agility>
 
-A verifier withdraws a profile, a cryptosuite, a proof method or a configuration by leaving
-it out of its requests.
+V withdraws a profile, suite, method or configuration by omitting it from requests. Generic attack costs are estimates. Each salted commitment construction needs separate analysis.
 
-The registered in-proof hashes (@sec-in-proof-hash) keep different margins. For an ideal
-function with $N$ possible outputs, a generic preimage search takes about $N$ evaluations
-for the classical adversary and about $sqrt(N)$ oracle queries for the quantum adversary,
-by Grover's search #cite("GROVER"), and a generic collision search takes about $sqrt(N)$
-evaluations and about $N^(1\/3)$ oracle queries #cite("BHT"). These are the costs of
-known generic attacks, and no lower bound for a concrete function. $N$ is $2^256$ for
-SHA-256 #cite("FIPS180-4"), and the order $r$ of the scalar field, about $2^254$, for
-Poseidon2 over BN254, whose collision resistance is an assumption and whose algebraic
-cryptanalysis is younger than that of SHA-256 #cite("POSEIDON2"). The hiding of a salted
-commitment is a separate property, which each method states in the random-oracle model for
-a salt that is secret and drawn independently with high entropy, counted after any
-reduction (#rref("VCQ-HASH-1")). Each method specification
-gives, per configuration, the properties that depend on its in-proof hash
-(#rref("VCQ-MTH-7")).
+== Shared premises <sec-premises>
+
+#cite("ZKSPARQL-SECURITY") estimates classical and quantum attack costs for #link("../zksparql-security/#sec-sec-hash")[hashes] and #link("../zksparql-security/#sec-sec-groups")[groups].
+
+Collision resistance makes finding distinct inputs with equal outputs infeasible. Preimage resistance makes finding an input for a given output infeasible. Random oracles assign independent uniform outputs consistently, allowing quantum queries in superposition.
+
+#prem("CR-SHA256") and #prem("CR-SHA384") assume SHA-256 and SHA-384 collision resistance respectively.
+
+#prem("CR-P2") and #prem("PRE-P2") assume collision and preimage resistance respectively for Poseidon2 (#enc("ENC-9") `P`) including `poseidon2-bn254`.
+
+#prem("RF-SHA256") and #prem("RF-P2") model SHA-256 and #enc("ENC-9") `P` as random oracles, assuming independent secret single-use salts with high residual entropy for hiding.
+
+#prem("EUF-CMA") means existential unforgeability under chosen-message attack. Given the public key and signatures on messages of its choice, an efficient adversary has only a negligible chance of forging a valid signature on a new message. #prem("MLD") targets it for ML-DSA-44 against both adversaries (category 2, #cite("FIPS204")).
+
+#prem("KS") (knowledge soundness) requires efficient witness extraction from efficient successful provers except with the allowed probability (knowledge error).
+
+A discrete logarithm is the scalar that generates an element from a known base. The following premises give no quantum guarantee.
+
+#table(columns: (auto,1fr),
+  table.header[Hardness premise][Group and scope],
+  [#prem("DL-Ed25519")],[Ed25519 base point’s prime-order subgroup, with strict verification subject to premise DLE of #cite("ZK-MERKLE-CRYPTOSUITE")],
+  [#prem("DL-P256"), #prem("DL-P384")],[P-256 and P-384 under respective ECDSA assumptions],
+  [#prem("DL-BJJ")],[Baby Jubjub prime-order subgroup, with unforgeability of #sig("SIG-1") assumed under premise DLB of #ssec("sec-sig-premises")],
+  [#prem("DL-BLS12")],[BLS12-381 groups, CoreSign unforgeability assumed (#cite("CFRG-BBS"))],
+  [#prem("DL-BN254")],[BN254 groups, no quantum KS guarantee from #cite("KZG") or #cite("GROTH16")],
+)
+
+#prem("ZK") permits simulation without w. Only perfect and statistical zero knowledge here protect stored proofs against later quantum analysis.
+
+#prem("STORE") assumes single acceptance across instances and restarts (#rref("VCQ-ALG-13")), separately from request binding.
 
 = Privacy Considerations <sec-privacy>
 
 This section is non-normative.
 
+#cite("ZKSPARQL-SECURITY") gives the supporting arguments.
+
 == What a presentation exposes <sec-priv-exposed>
 
-The verifier learns the result with the number of its solutions, the dataset commitment,
-the proof method, the trust list of a trust-list reference, and what the signature mode
-releases (Table 5). In hidden mode it learns that a key of the authorization set secured
-each credential, and a set with one entry names the only issuer that can have done so. An
-unsalted signed message lets a verifier confirm a guess of the credential.
+V learns R, k, the method, any trust list, mode disclosures and, with a singleton authorization set, the issuer.
 
 == Reusable evidence <sec-priv-reusable>
 
-#dfn[Reusable evidence] is issuer-signed data that a party other than the holder can check
-against the issuer's key and forward to others. A
-full-disclosure configuration carries each credential whole with its issuer proof. Under
-`ecdsa-sd-2023` #cite("VC-DI-ECDSA") a derived proof carries the issuer's base signature, the
-proof-scoped public key and one signature per shown non-mandatory statement, and its
-verification takes no value of the request. In revealed mode the records carry each issuer
-signature with its signed message. A verifier can show any of these to others, who can
-check that the issuer signed those values. Full credentials under full disclosure and
-derived views under `ecdsa-sd-2023` also let a recipient present again to a later
-compatible request that the shown values satisfy. A forwarded revealed record can be
-checked against the issuer's key, but a new method proof needs the credential witness,
-which the record lacks: it carries no quads, and the tree salt stays with the holder
-(#rref("VCQ-PRE-7")). Under `bbs-2023` #cite("VC-DI-BBS") a derived proof
-verifies only with its presentation header, which `zksparql-disclosure-methods`
-(@sec-method-specs) sets to $h$, so a third party can check a forwarded view with its
-original header, and the derived proof answers no request with another digest. Its
-randomized `bbsProof` hides the issuer's signature. The serialized `proofValue` also carries
-a label map, the mandatory and selective indexes and the presentation header, which, with the
-shown statements and the number of messages that the proof length and the disclosures imply,
-can aid correlation (@sec-priv-correlation). In hidden mode the verifier receives no issuer
-signature beyond those that the result states (#rref("VCQ-MOD-1")), and the method proof
-binds $h$ (#rref("VCQ-STM-4")).
+Reusable evidence lets others check issuer-signed data across request digests. A new proof still requires the method’s witness.
 
 == Correlation <sec-priv-correlation>
 
-#cite("VC-DATA-MODEL-2.0") requires of a securing mechanism that it leak no information that
-lets verifiers correlate a holder across presentations.
-
-Verifiers that see a value recur in presentations of the same credentials can link those
-presentations. Such values are the issuer signatures
-and signed messages of revealed mode, the credentials of disclosed mode, an agreed dataset
-commitment, a commitment computed without a salt or with a reused one
-(#rref("VCQ-ALG-9")), the result itself, and what a method places in `proofValue`. In hidden
-mode with a new salt, the recurring values are the result and those that the proof method
-declares (#rref("VCQ-MTH-5")). Fresh proof mode (@sec-reuse) adds no recurring
-credential-specific value to those of the signature mode.
-
-#issue(2)[
-  Revealed mode, disclosed mode and agreed dataset commitments release recurring values by
-  design, at the verifier's request and with the holder's approval. Whether a securing
-  mechanism that offers them meets that requirement is open. Either the conformance
-  claim is limited to hidden mode with a new salt per presentation, or the linkable
-  configurations move to a separate profile.
-]
+Beyond R only unlinkable configurations meet #cite("VC-DATA-MODEL-2.0") §5.7 (#rref("VCQ-MTH-11")). This excludes revealed and disclosed modes, agreed or unsalted commitments, reused salts and recurring proof or attestation values.
 
 == Consent <sec-priv-consent>
 
-The text of a query can be hard for a person to assess, which is why approval covers the
-result and the released values (#rref("VCQ-ALG-8")).
+Review under #rref("VCQ-ALG-8") reveals identifiers a join would disclose.
 
 == Query history <sec-priv-history>
 
-Several narrow results can together reveal a value that no single result does, for example
-through successive comparisons with a date (#rref("VCQ-ALG-7")).
+Cross-verifier history exposes cumulative inferences and holder activity.
 
 == Choice of proof method and mode <sec-priv-choice>
 
-A request that lists revealed or disclosed mode alone leaves the holder that mode's release
-or a refusal. @sec-method-selection gives guidance for the holder service's choice among
-several entries.
+If V offers only revealed mode or only disclosed mode, the holder can approve that disclosure or refuse.
 
 == Third parties <sec-priv-third>
 
-A credential can state claims about people other than the holder, and a result can release
-them. Under open issuers the verifier needs each issuer's controlled identifier document,
-and from a retrieval at verification time the document's host, which can be the issuer, can
-infer that a credential of that issuer was presented.
+Answers can expose others’ claims. Controller lookups can signal credential use.
 
 == Errors <sec-priv-errors>
 
-An error type can tell the verifier about the holder's credentials, for example that a
-credential check failed (#rref("VCQ-ALG-14")).
+Error types can reveal credential information.
 
 == Retention <sec-priv-retention>
 
-A retained presentation of revealed or disclosed mode holds issuer-signed data.
+Retain only the application decision and challenge state where sufficient.
 
 = Internationalization Considerations <sec-i18n>
 
 This section is non-normative.
 
-A query is evaluated over the RDF terms that conversion produces, with language tags in
-lower case (@sec-conversion). Outside SPARQL operators, services compare strings by code
-point without normalization (#rref("VCQ-DOC-11")). A credential graph and `resultGraph`
-carry literals without a base direction, so a credential or a CONSTRUCT result that has one
-is refused (@sec-conversion, @sec-alg-create).
+#rref("VCQ-DOC-11") governs code points and tags. Convert 4 and Create 8 govern base directions.
 
-= Appendix A: Vocabulary and context <sec-vocab-defs>
+#counter(heading).update(0)
+#set heading(numbering: "A.1")
 
-The vocabulary `https://w3id.org/sparq/vcq#` defines every `vcq:` term in RDF. The context
-`https://w3id.org/sparq/vcq/v1` maps the JSON-LD terms of @sec-request and @sec-presentation
-to those IRIs and to the reused terms of Table 10. It defines `resultGraph` without a
-container, and it defines `proofPurpose`, `proofMethod`, `challenge`, `domain` and
-`proofValue` for the type `QueryAnswerProof`.
+= Vocabulary and context <sec-vocab-defs>
 
-#rid("VCQ-VOC-1")
-A conforming document #strong[MUST] use the terms with the IRIs and datatypes of this
-appendix. After publication, the content served at the context URL #strong[MUST] stay the
-same byte for byte, and its SHA-256 digest is printed here.
+The `vcq:` vocabulary defines every Table 9 term in RDF. The QR context maps the terms in Tables 9 and 10 except `proof` and `VerifiablePresentation`, which the credentials context defines. `resultGraph` has no container. `QueryAnswerProof` scopes `proofPurpose`, `proofMethod`, `challenge`, `domain` and `proofValue`.
 
-#issue(3)[
-  The context and vocabulary files are incomplete, so this draft prints no digest of the
-  context, and the examples of @sec-examples have yet to be expanded against it. The files
-  lack the terms of issuance profiles, of the presentation proof, of the status and validity
-  checks and of the error types, and the property `reuseMode`, which the context maps to
-  `vcq:reuseMode` with `@vocab` coercion, with the terms `freshProof`, `linkedReuse` and
-  `unlinkedReuse` mapped to their `vcq:` IRIs. They define `resultGraph` with a graph
-  container and the `issuer` of `holderBinding` as an ordered list. Publication of the
-  completed files with their digest, after a test that the list of `reuseMode` in a request
-  and its single value in a presentation expand to those IRIs, closes this issue.
-]
+#rid("VCQ-VOC-1") Documents MUST use these IRIs and datatypes. VO MUST keep the content served at the QR context URL byte-identical after publication.
 
-The SHA-256 digest of `https://www.w3.org/ns/credentials/v2` is
-`59955ced6697d61e03f2b2556febe5308ab16842846f5b586d7f1f7adec92734`, as
-#cite("VC-DATA-MODEL-2.0") publishes it.
+#{
+  set text(size: 8pt)
+  table(columns: (1fr,),
+    table.header[Context URL and SHA-256],
+    [`https://w3id.org/sparq/vcq/v1` \ `debf0e2a82fe600f46245905b4cd52a7ca583d545c1cee6826783711ef5888c0`],
+    [`https://www.w3.org/ns/credentials/v2` \ `59955ced6697d61e03f2b2556febe5308ab16842846f5b586d7f1f7adec92734`],
+  )
+}
 
-#rid("VCQ-VOC-2")
-Each term of the vocabulary #strong[SHOULD] be dereferenceable to its description in RDF.
+#rid("VCQ-VOC-2") Each vocabulary term SHOULD dereference to its RDF description.
 
 == Error types <sec-error-types>
 
-Table 8 gives the algorithm and the step that raise each type, where Profile stands for
-Obtain Credential Graph. The side is H for a refusal by a
-holder service and V for a rejection by a verifier service.
+*Table 8. Error types*
 
-#table(
-  columns: (2.6fr, 2.2fr, 0.6fr),
-  table.header[Error type][Raised by][Side],
-  [`RESOURCE_LIMIT_ERROR`], [Digest 1 and 6, Validate 1 and 4], [H, V],
-  [`MALFORMED_REQUEST_ERROR`], [Digest 1 to 5, Validate 3], [H, V],
-  [`INVALID_QUERY_ERROR`], [Validate 4], [H, V],
-  [`UNSUPPORTED_ISSUER_POLICY_ERROR`], [Validate 5], [H, V],
-  [`PROOF_METHOD_NOT_ADMITTED_ERROR`], [Admit 1 and 2], [H, V],
-  [`UNSUPPORTED_CREDENTIAL_CHECK_ERROR`], [Admit 2], [H, V],
-  [`VERIFICATION_KEY_MISMATCH_ERROR`], [Admit 3], [H, V],
-  [`REQUEST_EXPIRED_ERROR`], [Create 2], [H],
-  [`NO_ACCEPTABLE_PROOF_METHOD_ERROR`], [Create 3 and 4], [H],
-  [`ISSUER_POLICY_ERROR`], [Policy 1 to 3], [H, V],
-  [`CREDENTIAL_NOT_ADMITTED_ERROR`], [Profile, Build 1 and 2, `Derive`, `Order`], [H, V],
-  [`CREDENTIAL_CHECK_FAILED_ERROR`], [Create 7], [H],
-  [`BOUND_EXCEEDED_ERROR`], [Build 3, Create 8 and 14], [H],
-  [`RESULT_NOT_PROVABLE_ERROR`], [Create 8 and 12], [H],
-  [`INPUT_COMMITMENT_MISMATCH_ERROR`], [Create 4 and 9, Verify 8], [H, V],
-  [`CONSENT_REFUSED_ERROR`], [Create 11], [H],
-  [`PROOF_CREATION_ERROR`], [Create 12], [H],
-  [`BACKEND_UNAVAILABLE_ERROR`], [Create 12, Verify 13], [H, V],
-  [`MALFORMED_PRESENTATION_ERROR`], [Verify 1 and 3], [V],
-  [`PRESENTATION_SIZE_ERROR`], [Verify 2], [V],
-  [`REQUEST_DIGEST_MISMATCH_ERROR`], [Verify 4], [V],
-  [`VALIDITY_WINDOW_ERROR`], [Verify 5, Accept 1], [V],
-  [`INVALID_CHALLENGE_ERROR`, `INVALID_DOMAIN_ERROR`], [Verify 6], [V],
-  [`PROOF_METHOD_NOT_ACCEPTED_ERROR`], [Verify 7], [V],
-  [`SIGNATURE_MODE_ERROR`], [Verify 10, Result 4], [V],
-  [`REVEALED_SIGNATURE_ERROR`], [Records 1 to 3], [V],
-  [`RESULT_FORM_ERROR`], [Result 1 and 2], [V],
-  [`RESULT_SIZE_ERROR`], [Result 3], [V],
-  [`RESULT_KIND_ERROR`], [Result 4], [V],
-  [`METHOD_PROOF_ERROR`], [Verify 13], [V],
-  [`ISSUER_DECISION_ERROR`], [Verify 14], [V],
-  [`CHALLENGE_REPLAY_ERROR`], [Accept 2], [V],
-  [`CHALLENGE_STORE_ERROR`], [Accept, on a failure of the store], [V],
-)
+#{
+  set text(size: 8pt)
+  table(columns: (auto,1fr,auto),
+    table.header[Type][Raising steps][Side],
+    [`RESOURCE_LIMIT_ERROR`],[Digest 1, 6, Validate 1, 4, Create 8 and Result 5],[Both],
+    [`MALFORMED_REQUEST_ERROR`],[Digest 1–5 and Validate 3, 5],[Both],
+    [`INVALID_QUERY_ERROR`],[Validate 4],[Both],
+    [`UNSUPPORTED_ISSUER_POLICY_ERROR`],[Validate 5],[Both],
+    [`PROOF_METHOD_NOT_ADMITTED_ERROR`],[Admit 1–2],[Both],
+    [`UNSUPPORTED_CREDENTIAL_CHECK_ERROR`],[Admit 2],[Both],
+    [`VERIFICATION_KEY_MISMATCH_ERROR`],[Admit 3],[Both],
+    [`REQUEST_EXPIRED_ERROR`],[Create 2],[H],
+    [`NO_ACCEPTABLE_PROOF_METHOD_ERROR`],[Create 3–4],[H],
+    [`ISSUER_POLICY_ERROR`],[Policy 1–3],[Both],
+    [`CREDENTIAL_NOT_ADMITTED_ERROR`],[Obtain, Build 1–2, Derive, Order],[Both],
+    [`CREDENTIAL_CHECK_FAILED_ERROR`],[Create 7],[H],
+    [`BOUND_EXCEEDED_ERROR`],[Build 3, Create 8, 14],[H],
+    [`RESULT_NOT_PROVABLE_ERROR`],[Create 6, 8, 12],[H],
+    [`INPUT_COMMITMENT_MISMATCH_ERROR`],[Create 4, 9 and Verify 8],[Both],
+    [`CONSENT_REFUSED_ERROR`],[Create 11, 14],[H],
+    [`PROOF_CREATION_ERROR`],[Create 8–9, 12],[H],
+    [`BACKEND_UNAVAILABLE_ERROR`],[Create 12 and Verify 13],[Both],
+    [`MALFORMED_PRESENTATION_ERROR`],[Verify 1, 3 and Records 2],[V],
+    [`PRESENTATION_SIZE_ERROR`],[Verify 2],[V],
+    [`REQUEST_DIGEST_MISMATCH_ERROR`],[Verify 4],[V],
+    [`VALIDITY_WINDOW_ERROR`],[Verify 5 and Accept 1],[V],
+    [`INVALID_CHALLENGE_ERROR`],[Verify 6],[V],
+    [`INVALID_DOMAIN_ERROR`],[Verify 6],[V],
+    [`PROOF_METHOD_NOT_ACCEPTED_ERROR`],[Verify 7],[V],
+    [`SIGNATURE_MODE_ERROR`],[Verify 10 and Result 4],[V],
+    [`REVEALED_SIGNATURE_ERROR`],[Records 1–3],[V],
+    [`RESULT_FORM_ERROR`],[Result 1–2],[V],
+    [`RESULT_SIZE_ERROR`],[Result 3],[V],
+    [`RESULT_KIND_ERROR`],[Result 4],[V],
+    [`METHOD_PROOF_ERROR`],[Verify 13],[V],
+    [`ISSUER_DECISION_ERROR`],[Verify 14],[V],
+    [`CHALLENGE_REPLAY_ERROR`],[Accept 2],[V],
+    [`CHALLENGE_STORE_ERROR`],[Accept (failure or unconfirmed outcome)],[V],
+  )
+}
 
-Table 8: the error types.
-
-Repeating an operation on the same input can succeed after `BACKEND_UNAVAILABLE_ERROR`, and
-after `VALIDITY_WINDOW_ERROR` for a presentation that arrived before `validFrom`. After
-every other type the same input with the same choices fails again.
+Retry can succeed after `BACKEND_UNAVAILABLE_ERROR` or an early `VALIDITY_WINDOW_ERROR`. Other failures repeat for identical inputs, choices and state, including clock readings, local trust material and component availability.
 
 == Terms <sec-vocab-terms>
 
-#table(
-  columns: (1.5fr, 3fr),
-  table.header[Kind][Terms in the `vcq:` namespace],
-  [Classes], [`QueryRequest`, `QueryAnswerPresentation`, `QueryAnswerProof`,
-    `TrustRequirement`, `TrustListReference`, `OpenIssuers`, `IssuerKeys`, `SignatureMode`,
-    `ReuseMode`, `IssuanceProfile`, `ProcessingError`],
-  [Signature modes], [`hidden`, `revealed`, `disclosed`],
-  [Credential reuse modes], [`freshProof`, and the reserved `linkedReuse` and
-    `unlinkedReuse`],
-  [Proof purpose], [`queryAnswer`],
-  [Issuance profiles], [`DataIntegrityRdfc`, `DataIntegrityJcs`, `DataIntegritySd`,
-    `JoseCose`, `MerkleRoot`, and the reserved `VcSdJwt` and `SdJwtVc`],
-  [Properties of a request], [`query`, `trustedIssuers`, `securingMechanism`, `issuer`,
-    `trustListUrl`, `trustListDigest`, `signatureMode`, `reuseMode`, `proofMethod`, `method`,
-    `verificationKey`, `parameters`, `maxPresentationBytes`, `maxResultSize`,
-    `inputCommitment`, `holderBinding`, `statusPolicy`, `acceptedSnapshot`,
-    `allowMissingStatus`, `validityTime`, `earliestCreated`],
-  [Properties of a presentation], [`requestDigest`, `inputCommitment`, `signatureMode`,
-    `reuseMode`, `revealedSignature`, `credentialIndex`, `securingMechanism`,
-    `signedMessage`, `signatureValue`, `trustListContent`, `result`, `resultGraph`,
-    `proofMethod`],
-  [Input dataset], [`verifiedIssuers`, the name of the issuer graph, and `verifiedIssuer`],
-  [Error types], [The names of Table 8 other than the two of Data Integrity],
+*Table 9. Local `vcq:` names*
+
+#table(columns: (auto,1fr),
+  table.header[Kind][Local names],
+  [Classes],[QueryRequest, QueryAnswerPresentation, QueryAnswerProof, TrustRequirement, TrustListReference, OpenIssuers, IssuerKeys, SignatureMode, ReuseMode, IssuanceProfile, ProcessingError],
+  [Signature modes],[hidden, revealed, disclosed],
+  [Reuse modes],[freshProof, reserved linkedReuse and unlinkedReuse],
+  [Proof purpose],[queryAnswer],
+  [Issuance profiles],[DataIntegrityRdfc, DataIntegrityJcs, DataIntegritySd, JoseCose, MerkleRoot, Columns, reserved VcSdJwt and SdJwtVc],
+  [Request properties],[query, trustedIssuers, securingMechanism, issuer, trustListUrl, trustListDigest, signatureMode, reuseMode, proofMethod, method, verificationKey, parameters, maxPresentationBytes, maxResultSize, inputCommitment, holderBinding, statusPolicy, acceptedSnapshot, allowMissingStatus, validityTime, earliestCreated],
+  [Presentation properties],[requestDigest, inputCommitment, signatureMode, reuseMode, revealedSignature, credentialIndex, securingMechanism, issuer, signedMessage, signatureValue, trustListContent, result, resultGraph, proofMethod],
+  [Input dataset],[verifiedIssuers, verifiedIssuer],
+  [Error types],[Table 8 except DI errors (@sec-errors)],
 )
 
-Table 9: the terms of the vocabulary.
+*Table 10. Reused names*
 
-#table(
-  columns: (2fr, 1.6fr, 1.4fr),
-  table.header[JSON-LD terms][Namespace][Defined by],
-  [`verificationMethod`, `cryptosuite`, `challenge`, `domain`, `proofValue`, `proofPurpose`,
-    `proof`], [`https://w3id.org/security#`], [#cite("VC-DATA-INTEGRITY")],
-  [`Multikey`, `controller`, `publicKeyMultibase`], [`https://w3id.org/security#`],
-    [#cite("CID")],
-  [`validFrom`, `validUntil`, `VerifiablePresentation`],
-    [`https://www.w3.org/2018/credentials#`], [#cite("VC-DATA-MODEL-2.0")],
+#table(columns: (auto,1fr),
+  table.header[Source][Terms],
+  [`sec:` #cite("VC-DATA-INTEGRITY")],[verificationMethod, cryptosuite, challenge, domain, proofValue, proofPurpose, proof],
+  [`sec:` #cite("CID")],[Multikey, controller, publicKeyMultibase],
+  [`cred:` #cite("VC-DATA-MODEL-2.0")],[validFrom, validUntil, VerifiablePresentation],
 )
-
-Table 10: the reused terms. On a query request, `validFrom`, `validUntil`, `challenge` and
-`domain` have the meaning that @sec-replay-props gives them.
-
-A time has the datatype `xsd:dateTime`. The two bounds
-and `credentialIndex` have `xsd:nonNegativeInteger`, and `allowMissingStatus` has
-`xsd:boolean`. `parameters` and `result` are `rdf:JSON` literals, and a `cryptosuite` value
-has `sec:cryptosuiteString`. The values of `signatureMode`, `reuseMode`, `securingMechanism`,
-`method`, `issuer`, `trustListUrl` and of `proofMethod` on a presentation proof are IRIs.
 
 == Verification result <sec-verification-result>
 
-The output of Verify Answer Presentation (@sec-alg-verify) is a verification result with
-these items.
+#table(columns: (1fr,1fr,1fr),
+  table.header[Verify output][Success][Failure],
+  [`verified`],[true],[false],
+  [`verifiedDocument`],[AP without proof],[null],
+  [`mediaType`],[`application/vp`],[null],
+  [`errors`],[`[]`],[List containing only the raised type],
+  [`warnings`],[`[]`],[`[]`],
+  [`agreed`],[Whether QR contains `inputCommitment`],[null],
+  [`authorizationSet`],[Resolved set unless issuers are open],[null],
+  [`acceptedRecords`],[Revealed signature records under open issuers],[null],
+  [`query`, `checks`],[Query and required checks from stored QR],[null],
+  [`result`, `resultKind`],[R and its kind],[null],
+  [`proofMethod`, `policyForm`],[Method IRI and issuer policy form],[null],
+)
 
-/ `verified`: A boolean.
-/ `verifiedDocument`: The presentation without `proof`.
-/ `mediaType`: `application/vp`.
-/ `errors`, `warnings`: Lists of error types (@sec-errors).
-/ `query`, `result`, `resultKind`, `proofMethod`: The query of the stored request, the
-  result, its kind and the IRI of the proof method used.
-/ `checks`: The credential checks that the stored request requires.
-/ `policyForm`, `authorizationSet`: The form of the issuer policy and, for a trust-list
-  reference and listed keys, the authorization set. Acceptance means that, for each
-  credential, some entry of this set holds the key that secured it.
-/ `agreed`: Whether the stored request carried `inputCommitment`.
-/ `acceptedRecords`: Under open issuers, the revealed signature records.
-
-When step 16 returns, `verified` is true and both lists are empty. When a step raises an
-error, the algorithm returns a result in which `verified` is false, `errors` holds that one
-error type, `warnings` is empty and every other item is null.
-
-In the output of the general verification algorithm of #cite("VC-DATA-MODEL-2.0"),
-`status` is `verified`, `document` is `verifiedDocument`, and for a rejected presentation
-`errors` holds one ProblemDetails object whose `type` is the error type. Its `controller`
-and `controlledIdentifierDocument` are null, since a presentation proof has no verification
-method.
+The first three rows give #cite("VC-DATA-MODEL-2.0") status, document and media type. An error type can supply `ProblemDetails.type`. The result omits `controller` and `controlledIdentifierDocument` because the presentation proof names no verification method.
 
 == Canonical result <sec-canonical-result>
 
-The canonical form of an ASK result is a JSON object with exactly two members: `head`, an
-empty object, and `boolean`. The canonical form of a SELECT result is a JSON object with
-exactly two members:
+Under #rref("VCQ-ALG-10"), ASK contains only `"head":{}` and `boolean`. SELECT contains only `head` (sole member `vars`) and `results` (sole member `bindings`). List variables once in `head.vars` by first SELECT occurrence, using expression aliases. For `SELECT *`, sort in-scope names by code point.
 
-- `head`, an object whose one member `vars` lists the variables in the order of the query's
-  SELECT clause, or for `SELECT *` the query's in-scope variables sorted by code point;
-- `results`, an object whose one member `bindings` lists one object per solution, in a
-  canonical row order. A solution's object has one member per bound variable, encoded as
-  #cite("SPARQL12-RESULTS-JSON") specifies. A literal of the datatype `xsd:string` is
-  written without `datatype`, and a language tag in lower case. Blank nodes are labelled
-  `b0`, `b1` and so on at their first occurrence in reading order. That order follows the
-  bindings, within a binding the order of `vars`, and within a triple term subject,
-  predicate, object.
+In `bindings`, give one #cite("SPARQL12-RESULTS-JSON") object per solution with exactly one member per bound variable. Omit `datatype` for `xsd:string`. Use lowercase language tags. Label blank nodes `b0`, `b1`, … by first occurrence, visiting rows in order, variables in `vars` order and triple components in subject, predicate, object order.
 
-The #dfn[canonical term order] places a blank node before an IRI, an IRI before a literal,
-and a literal before a triple term. It orders two terms of one kind by the code points of
-their canonical N-Triples forms #cite("RDF12-N-TRIPLES"), written with every blank node
-label left empty. Two blank nodes are therefore tied.
+#dfn[Canonical term order] ranks blank nodes, IRIs, literals then triple terms. Within kinds compare canonical N-Triples (#cite("RDF12-N-TRIPLES")) by code point with empty blank-node labels and no IRI UCHAR escapes.
 
-The #dfn[value order] of the values of an order condition places an unbound value first,
-then blank nodes, IRIs by the code points of their IRI strings, literals, and triple terms
-by the canonical term order. Literals are ordered by group: numeric literals other than
-NaN, then `xsd:string`, `xsd:boolean`, `xsd:dateTime` and `xsd:date` literals, then all
-others. Only a literal whose lexical form is valid for its datatype belongs to one of the
-first five groups. Inside those groups the operator `<` of Definition 2 decides, and the
-canonical term order decides where `<` leaves two literals unordered and in the last group.
+#dfn[Value order] ranks unbound values, blank nodes, IRIs by IRI string code points, literals by group, then triple terms. Groups 1–6 require lexical validity.
 
-A #dfn[canonical row order] is an order of the solutions of a result in which each solution
-is at or before the next under the following comparison. With `ORDER BY`, the values of the
-order conditions are compared first, in turn, by the value order in the direction of each
-condition. Then, and without `ORDER BY` from the start, the cells are compared column by
-column in the order of `vars`, by the canonical term order, with an unbound cell before
-every term. Solutions that stay tied differ in blank nodes alone, and each order of them is
-canonical. A result with blank nodes can thus have several canonical forms. The choice of
-the solutions that `LIMIT` and `OFFSET` keep stays with #rref("VCQ-ANS-4").
+#table(columns: (1fr,1fr),
+  table.header[Group][Order within each group],
+  [1. Numeric except NaN],[Exact mathematical value from `-INF` to `INF`],
+  [2–5. `xsd:string`, `xsd:boolean`, `xsd:dateTime`, `xsd:date` respectively],[Definition 2 `<`],
+  [6. `rdf:langString`],[Lexical form then tag by code point],
+  [7. Others],[Canonical term order, also for unordered literals],
+)
 
-#issue(4)[
-  The value order is designed to be total up to blank nodes and to agree with SPARQL 1.2
-  wherever SPARQL 1.2 orders two values. Unchecked is that SPARQL 1.2 orders every pair
-  inside a group and no pair of literals across groups, notably for `xsd:dateTime` values
-  without a time zone and for triple terms. A check against the final
-  #cite("SPARQL12-QUERY") with a vector per group closes this. The order under a
-  condition outside `vars` whose values `DISTINCT` merges is open too, until a rule or a
-  refusal under #rref("VCQ-ANS-6") settles it.
-]
+Compare triple terms recursively by value order (subject, predicate, object), breaking ties by canonical term order. Value order agrees with every pair ordered by #cite("SPARQL12-QUERY").
 
-The canonical form of a CONSTRUCT result is the value of `resultGraph` with at least one
-triple.
+For #dfn[canonical row order], compare successive `ORDER BY` values by value order in each condition’s direction. On ties or without `ORDER BY`, compare cells in `vars` order by canonical term order, unbound first. Remaining ties differ only in blank nodes and permit any order.
 
-The #dfn[canonical result] of a result is the byte sequence `CanonicalResult` of it. For a
-SELECT or ASK result it is the JCS serialization of a canonical form. For a CONSTRUCT result
-it is the canonical N-Quads of the result graph under RDFC-1.0, taken as a default graph.
+#dfn[CanonicalResult] returns JCS bytes for canonical SELECT and ASK results. For CONSTRUCT, the canonical form is `resultGraph`. CanonicalResult lowercases its language tags, treats it as the default graph and returns RDFC-1.0 canonical N-Quads in UTF-8.
 
 == Key conversion <sec-key-conversion>
 
-Table 11 gives the forms of one public key as a Multikey #cite("CID"), a JSON Web Key and a
-COSE key, and the algorithm of the `vcq:JoseCose` profile.
+*Table 11. Key conversion* (#rref("VCQ-ISS-6")). The JSON Web Key (JWK) and COSE columns give `kty`, `crv` and the coordinates.
 
-#table(
-  columns: (0.8fr, 1.5fr, 1.5fr, 1.5fr, 1fr),
-  table.header[Key type][Multikey][JSON Web Key][COSE key][Algorithm: JOSE name, COSE
-    value],
-  [Ed25519], [The 32-byte public key with the Ed25519 header], [`kty` `OKP`, `crv`
-    `Ed25519`, `x` the 32 bytes #cite("RFC8037")], [`kty` OKP, `crv` Ed25519, `x` the 32
-    bytes #cite("RFC9053")], [`EdDSA`, −8],
-  [P-256], [The compressed point with the P-256 header], [`kty` `EC`, `crv` `P-256`, `x`
-    and `y` the coordinates of the point #cite("RFC7518")], [`kty` EC2, `crv` P-256, `x` and
-    `y` the coordinates #cite("RFC9053")], [`ES256`, −7],
-  [P-384], [The compressed point with the P-384 header], [`kty` `EC`, `crv` `P-384`, `x`
-    and `y` the coordinates #cite("RFC7518")], [`kty` EC2, `crv` P-384, `x` and `y` the
-    coordinates #cite("RFC9053")], [`ES384`, −35],
+#{
+  set text(size: 9pt)
+  table(columns: (auto,1fr,1fr,1fr,auto),
+    table.header[Type][After the type’s Multikey header (#cite("CID"))][JWK][COSE (#cite("RFC9053"))][JOSE, COSE],
+    [Ed25519],[32 bytes],[OKP, Ed25519, x (32 bytes) #cite("RFC8037")],[OKP, Ed25519, x (32 bytes)],[EdDSA, −8],
+    [P-256],[Compressed point],[EC, P-256, x,y #cite("RFC7518")],[EC2, P-256, x,y],[ES256, −7],
+    [P-384],[Compressed point],[EC, P-384, x,y #cite("RFC7518")],[EC2, P-384, x,y],[ES384, −35],
+  )
+}
+
+Use fixed curve lengths for coordinates and unpadded base64url for JWKs. Key type fixes the curve for EdDSA, −8, −7 and −35, retained despite deprecation (#cite("RFC9864")).
+
+== Shapes <sec-shapes>
+
+The vocabulary and #link("https://w3id.org/sparq/vcq/shapes")[SHACL graph] are normative. A #dfn[shape] constrains RDF nodes by property counts, datatypes, node kinds and values. Closed shapes allow only listed properties. Conformance requires #cite("SHACL") §3.5 to return true for the object or document root against its shape. A #dfn[property shape] constrains values along a path (§2.3). Each Table 1 row tests QR against its property shape.
+
+For SHACL, omit QR’s root `id` to give a blank root. Retain Multikey identifiers so equal identifiers share a node. Digest and #rref("VCQ-DOC-13") use the original. For AP, union all graphs except the result graph. `vcqsh:IssuerPolicyShape` applies `vcqsh:TrustRequirementShape` per requirement. JSON rules and algorithms govern per-object Multikey limits, lexical forms, kinds, duplicates, arrays, names, context placement, request dependencies and cryptography.
+
+Property tables use direct `sh:property` constraints in `sh:order` with descriptions from `sh:description`. `vcqsh:TrustListReferencePolicyShape` also constrains the URL and digest. The `id` identifies the node. Table 1 gives the `cryptosuite` condition under Level. Table 3 and the record table give presence conditions under Description. Verify handles unassigned Table 3 checks.
+
+#table(columns: (auto,1fr),
+  table.header[Table values][Corresponding types or node kinds],
+  [String, non-negative integer, time, boolean],[`xsd:string`, `xsd:nonNegativeInteger`, `xsd:dateTime` (#rref("VCQ-DOC-10")), `xsd:boolean`],
+  [Byte string, cryptosuite name, JSON value],[`sec:multibase`, `sec:cryptosuiteString`, `rdf:JSON`],
+  [IRI, object],[`sh:IRI`, `sh:BlankNode` or `sh:BlankNodeOrIRI` per shape],
 )
 
-Table 11: key forms and algorithms. A coordinate has the fixed length of its curve, and a
-JSON Web Key carries it in base64url without padding.
+*Nested request shapes*
 
-= Appendix B: Examples <sec-examples>
+#shape-table("vcqsh:IssuerKeysShape", "vcqsh:TrustListReferenceShape", "vcqsh:OpenIssuersShape",
+  "vcqsh:MultikeyShape", "vcqsh:ProofMethodEntryShape", "vcqsh:HolderBindingShape", "vcqsh:StatusPolicyShape")
 
-This section is non-normative. Long values are shortened with `…`. The proof method IRI
-`https://method.example/proof/v1` stands for a real one.
+*Nested presentation shapes*
+
+#shape-table("vcqsh:RevealedSignatureRecordShape", "vcqsh:QueryAnswerProofShape")
+
+= Examples <sec-examples>
+
+This section is non-normative.
 
 == A request with listed keys <sec-ex-over18>
 
-The venue of @sec-overview sends the query of Example 1 with holder binding.
+`…` abbreviates a value. `query` holds Q (@sec-overview) with prefixes. The method is illustrative.
 
 ```json
 {
   "@context": "https://w3id.org/sparq/vcq/v1",
   "type": "QueryRequest",
-  "query": "PREFIX cred: <https://www.w3.org/2018/credentials#>\n… ASK {\n  GRAPH ?licence {\n …",
-  "trustedIssuers": [{
-    "type": "IssuerKeys",
-    "securingMechanism": ["DataIntegrityRdfc"],
-    "issuer": "https://licensing.example/",
-    "verificationMethod": [{
-      "id": "https://licensing.example/keys#2026",
-      "type": "Multikey",
-      "controller": "https://licensing.example/",
-      "publicKeyMultibase": "z6Mk…"
-    }]
-  }],
-  "cryptosuite": ["eddsa-rdfc-2022"],
-  "signatureMode": ["hidden"],
+  "query": "PREFIX cred: <https://www.w3.org/2018/credentials#>\nPREFIX vdl: <https://w3id.org/vdl#>\n… ASK {\n  GRAPH ?credential {\n …",
+  "trustedIssuers": [
+    {
+      "type": "IssuerKeys",
+      "securingMechanism": [
+        "DataIntegrityRdfc"
+      ],
+      "issuer": "https://www.mcw.gov.cy/mcw/rtd/",
+      "verificationMethod": [
+        {
+          "id": "https://www.mcw.gov.cy/mcw/rtd/keys#2026",
+          "type": "Multikey",
+          "controller": "https://www.mcw.gov.cy/mcw/rtd/",
+          "publicKeyMultibase": "z6Mk…"
+        }
+      ]
+    }
+  ],
+  "cryptosuite": [
+    "eddsa-rdfc-2022"
+  ],
+  "signatureMode": [
+    "hidden"
+  ],
   "holderBinding": {},
-  "proofMethod": [{
-    "method": "https://method.example/proof/v1",
-    "verificationKey": "uYc9B…",
-    "parameters": { "maxCredentials": 4 }
-  }],
+  "proofMethod": [
+    {
+      "method": "https://method.example/proof/v1",
+      "verificationKey": "uYc9B…",
+      "parameters": {
+        "maxCredentials": 4
+      }
+    }
+  ],
   "maxPresentationBytes": 2000000,
   "maxResultSize": 1,
   "challenge": "u3Jd8…",
@@ -2235,16 +1293,15 @@ The venue of @sec-overview sends the query of Example 1 with holder binding.
 }
 ```
 
-The holder's presentation:
-
 ```json
 {
-  "@context": ["https://www.w3.org/ns/credentials/v2", "https://w3id.org/sparq/vcq/v1"],
+  "@context": ["https://www.w3.org/ns/credentials/v2",
+               "https://w3id.org/sparq/vcq/v1"],
   "type": ["VerifiablePresentation", "QueryAnswerPresentation"],
   "requestDigest": "uVt2c…",
   "inputCommitment": "uq0Lx…",
   "signatureMode": "hidden",
-  "result": { "head": {}, "boolean": true },
+  "result": {"head": {}, "boolean": true},
   "proof": {
     "type": "QueryAnswerProof",
     "proofPurpose": "queryAnswer",
@@ -2256,53 +1313,44 @@ The holder's presentation:
 }
 ```
 
-The verifier service builds the statement from its stored request, its one entry and the
-authorization set with the authority's key, and from the presentation's commitment, the
-canonical result of `true`, the mode `hidden`, the result kind of that mode and no records. The witness is the licence
-with its issuer proof, the salt, and a holder signature over the request digest.
-
-- S1: the issuer proof of the licence verifies under the listed key, through the profile
-  `vcq:DataIntegrityRdfc` and the cryptosuite `eddsa-rdfc-2022`.
-- S2: `uq0Lx…` is the commitment of this one licence under the salt.
-- S3: `true` is the answer of the query over the dataset of the licence.
-- S4: the result has size 1, one credential is within `maxCredentials`, and the key that the
-  licence states for its subject signed the request digest.
+The statement x uses the stored QR, its sole entry, the listed key, k, the canonical Boolean, hidden mode, the method’s result kind and no records. The witness w holds one licence, its issuer proof, the salt and a holder signature over encoded h. Under the method’s assumptions, acceptance supports the qualifying birth date and use of the subject’s key #cite("ZKSPARQL-SECURITY").
 
 == A request over an agreed dataset <sec-ex-agreed>
 
-A lender holds the dataset commitment of bank statements that it agreed with an applicant.
-These two
-members carry the question:
+A lender lists the bank key and fixes statements with `"inputCommitment":"uvJ…"`.
 
-```json
-{
-  "query": "PREFIX ex: <https://bank.example/terms#>\nASK { GRAPH ?s { ?payment a ex:Payment ; ex:status ex:Returned . } }",
-  "inputCommitment": "uq0Lx…"
-}
+```sparql
+PREFIX ex: <https://bank.example/terms#>
+ASK { GRAPH ?s {
+  ?payment a ex:Payment .
+  ?payment ex:status ex:Returned .
+} }
 ```
 
-The presentation carries `"boolean": false` and the same `inputCommitment`, so the lender
-learns that the agreed statements contain no returned payment.
+An accepted `false` with the same k rules out matching returned payments in the agreed statements.
 
 == Open issuers in revealed mode <sec-ex-open>
 
-A request with `"trustedIssuers": [{ "type": "OpenIssuers", "securingMechanism":
-["DataIntegrityRdfc"] }]` and `"signatureMode": ["revealed"]` admits any issuer. The
-presentation then carries one record per credential:
+This record supports V’s `OpenIssuers` decision.
 
 ```json
 {
-  "signatureMode": "revealed",
-  "revealedSignature": [{
-    "credentialIndex": 0,
-    "securingMechanism": "DataIntegrityRdfc",
-    "cryptosuite": "eddsa-rdfc-2022",
-    "issuer": "https://university.example/",
-    "verificationMethod": { "id": "https://university.example/keys#1", "type": "Multikey",
-      "controller": "https://university.example/", "publicKeyMultibase": "z6Mk…" },
-    "signedMessage": "uH4sI…",
-    "signatureValue": "uMEUC…"
-  }]
+  "revealedSignature": [
+    {
+      "credentialIndex": 0,
+      "issuer": "https://university.example/",
+      "securingMechanism": "DataIntegrityRdfc",
+      "cryptosuite": "eddsa-rdfc-2022",
+      "verificationMethod": {
+        "type": "Multikey",
+        "id": "https://university.example/keys#1",
+        "controller": "https://university.example/",
+        "publicKeyMultibase": "z6Mk…"
+      },
+      "signedMessage": "uAX…",
+      "signatureValue": "uQ7…"
+    }
+  ]
 }
 ```
 
@@ -2316,274 +1364,149 @@ presentation then carries one record per credential:
     "trustListUrl": "https://registry.example/issuers.bin",
     "trustListDigest": "uP7mA…"
   }],
-  "statusPolicy": { "acceptedSnapshot": ["uJ9x1…"], "allowMissingStatus": false },
+  "cryptosuite": ["eddsa-rdfc-2022", "eddsa-sha256-merkle-2026"],
+  "statusPolicy": {
+    "acceptedSnapshot": ["uJ9x1…"],
+    "allowMissingStatus": false
+  },
   "validityTime": "2026-12-13T10:00:00Z",
   "earliestCreated": "2026-01-01T00:00:00Z"
 }
 ```
 
-Every credential is secured by a key of the list, has its status bit clear in the named
-snapshot, is valid at the stated time, and has an issuer proof
-created on or after 1 January 2026.
-
-= Appendix C: Test-vector index <sec-vectors>
+= Test-vector index <sec-vectors>
 
 This section is non-normative.
 
-Test vectors are files, each keyed to the requirement identifiers that it exercises.
-Vectors that involve a method proof belong to the proof method specifications
-(#rref("VCQ-MTH-7")). The files will include informative SHACL shapes with the nodes of type
-`vcq:QueryRequest` and `vcq:QueryAnswerPresentation` as focus nodes. An implementation
-report lists the vectors that it passes per requirement identifier.
+Vector files are JSON keyed to requirement identifiers. Only *Evaluation* and *Result forms* have partial vectors in #link("https://w3id.org/sparq/vcq/vectors/index.json")[index.json]. Request, presentation and shape tests remain pending (#cite("ZKSPARQL-IMPL")).
 
-#table(
-  columns: (1.3fr, 2.7fr, 1.2fr),
-  table.header[Set][Content][Exercises],
-  [Request digest], [Requests as bytes with their digests], [#rref("VCQ-ALG-2")],
-  [Request validation], [Requests that break one requirement each, with the error type],
-    [groups DOC and REQ],
-  [Issuance], [One credential per issuance profile, with its credential graph and issuer
-    record, and credentials that each profile refuses], [group ISS],
-  [Result forms], [Canonical results for the three query forms, with rows in canonical
-    order, and near misses with the error type], [#rref("VCQ-ALG-10")],
-  [String comparison], [Requests and results whose strings differ in Unicode normalization
-    or in the case of a language tag], [#rref("VCQ-DOC-11")],
-  [Revealed records], [Record sequences that pass and that fail, per form of issuer policy],
-    [#rref("VCQ-PRE-5"), #rref("VCQ-PRE-6")],
-  [Verification order], [Presentations with two faults each, with the one error type that
-    the order of steps yields], [#rref("VCQ-ALG-11")],
-  [Acceptance], [Sequences of Accept calls with clock readings and outcomes],
-    [#rref("VCQ-ALG-13")],
+*Table 12. Vector sets and coverage*
+
+#table(columns: (auto,1fr),
+  table.header[Set][Exercises],
+  [Request digest],[#rref("VCQ-ALG-2")],
+  [Request validation],[groups DOC and REQ],
+  [Entry listing],[#rref("VCQ-REQ-15")],
+  [Evaluation],[#rref("VCQ-REQ-5"), #rref("VCQ-ANS-7")],
+  [Issuance],[group ISS],
+  [Result forms],[#rref("VCQ-ALG-10"), #rref("VCQ-PRE-3"), #rref("VCQ-ANS-2")],
+  [Status],[#rref("VCQ-CHK-4")],
+  [Validity],[#rref("VCQ-CHK-7")],
+  [String comparison],[#rref("VCQ-DOC-11")],
+  [Revealed records],[#rref("VCQ-PRE-5"), #rref("VCQ-PRE-6")],
+  [Verification order],[#rref("VCQ-ALG-11"), #rref("VCQ-DOC-13")],
+  [Creation order],[#rref("VCQ-ALG-5"), #rref("VCQ-ALG-6"), #rref("VCQ-ANS-6"), #rref("VCQ-DAT-5")],
+  [Acceptance],[#rref("VCQ-ALG-13")],
 )
 
-Table 12: the sets of test vectors.
+= Requirement index <sec-req-index>
 
-= Appendix D: Requirement index <sec-req-index>
+*Table 13. 124 active requirements by class* (@sec-conformance)
 
-This index is normative (@sec-conformance).
+#{
+  set text(size: 9pt)
+  let ids(group, ..numbers) = numbers.pos().map(n => rref("VCQ-" + group + "-" + str(n))).join(", ")
+  table(columns: (auto,1fr),
+    table.header[Class][Applicable requirements],
+    [QR],[#ids("DOC",1,2,4,5,6,8,9,10,12,13), #ids("REQ",1,3,4,5,6,7,8,9,10,11,12,13,14,16,17,18,19,20,21,22,23,24,25), #ids("ISS",3), #ids("VOC",1)],
+    [AP],[#ids("DOC",1,2,4,5,6,8,9,12,13), #ids("PRE",1,2,3,5,6,7,8,10,11), #ids("ANS",1), #ids("ALG",10), #ids("VOC",1)],
+    [V],[#ids("CNF",1,2), #ids("DOC",1,3,4,5,7,9,11,13), #ids("REQ",2,3,15,17,18), #ids("PRE",4,9,10,11), #ids("ISS",1,3,6), #ids("ANS",2,7), #ids("AUT",2,5,6), #ids("CHK",6), #ids("STM",5), #ids("HASH",3), #ids("ALG",1,2,3,4,10,11,12,13,14)],
+    [H],[#ids("CNF",1,2), #ids("DOC",1,3,4,5,7,9,11,13), #ids("REQ",3,20), #ids("PRE",4,7,11), #ids("ISS",1,3,6), #ids("DAT",5), #ids("ANS",1,4,5,7), #ids("AUT",2,6), #ids("MOD",1), #ids("HASH",3), #ids("ALG",1,2,3,4,5,6,7,8,9,14,15)],
+    [M],[#ids("DOC",5,11), #ids("ISS",1,4,5,6), #ids("DAT",1,2,3,4,5), #ids("ANS",1,2,3,4,6,7), #ids("AUT",1,3,4), #ids("MOD",1,2,3), #ids("CHK",1,2,3,4,5,7,8), #ids("STM",1,2,3,4,6), #ids("MTH",1,2,3,4,5,6,7,8,9,10,11), #ids("HASH",1,2), #ids("ALG",5,14)],
+    [IP],[#ids("ISS",2)],
+    [VO],[#ids("CNF",3), #ids("VOC",1,2)],
+  )
+}
 
-#table(
-  columns: (1.3fr, 1fr, 1.3fr, 1fr, 1.3fr, 1fr),
-  table.header[Identifier][Classes][Identifier][Classes][Identifier][Classes],
-  [#rref("VCQ-CNF-1")], [V, H], [#rref("VCQ-CNF-2")], [V, H], [#rref("VCQ-CNF-3")], [VO],
-  [#rref("VCQ-DOC-1")], [QR, AP, V, H], [#rref("VCQ-DOC-2")], [QR, AP], [#rref("VCQ-DOC-3")], [V, H],
-  [#rref("VCQ-DOC-4")], [QR, AP, V, H], [#rref("VCQ-DOC-5")], [QR, AP, V, H, M], [#rref("VCQ-DOC-6")], [QR, AP],
-  [#rref("VCQ-DOC-7")], [V, H], [#rref("VCQ-DOC-8")], [QR, AP], [#rref("VCQ-DOC-9")], [QR, AP, V, H],
-  [#rref("VCQ-DOC-10")], [QR], [#rref("VCQ-DOC-11")], [V, H, M], [#rref("VCQ-DOC-12")], [QR, AP],
-  [#rref("VCQ-DOC-13")], [QR, AP], [#rref("VCQ-REQ-1")], [QR], [#rref("VCQ-REQ-2")], [V],
-  [#rref("VCQ-REQ-3")], [QR, V, H], [#rref("VCQ-REQ-4")], [QR], [#rref("VCQ-REQ-5")], [QR],
-  [#rref("VCQ-REQ-6")], [QR], [#rref("VCQ-REQ-7")], [QR], [#rref("VCQ-REQ-8")], [QR],
-  [#rref("VCQ-REQ-9")], [QR], [#rref("VCQ-REQ-10")], [QR], [#rref("VCQ-REQ-11")], [QR],
-  [#rref("VCQ-REQ-12")], [QR], [#rref("VCQ-REQ-13")], [QR], [#rref("VCQ-REQ-14")], [QR],
-  [#rref("VCQ-REQ-15")], [V], [#rref("VCQ-REQ-16")], [QR], [#rref("VCQ-REQ-17")], [QR, V],
-  [#rref("VCQ-REQ-18")], [QR, V], [#rref("VCQ-REQ-19")], [QR], [#rref("VCQ-REQ-20")], [QR, H],
-  [#rref("VCQ-REQ-21")], [QR], [#rref("VCQ-REQ-22")], [QR], [#rref("VCQ-REQ-23")], [QR],
-  [#rref("VCQ-REQ-24")], [QR], [#rref("VCQ-PRE-1")], [AP], [#rref("VCQ-PRE-2")], [AP],
-  [#rref("VCQ-PRE-3")], [AP], [#rref("VCQ-PRE-4")], [V, H], [#rref("VCQ-PRE-5")], [AP],
-  [#rref("VCQ-PRE-6")], [AP], [#rref("VCQ-PRE-7")], [AP, H], [#rref("VCQ-PRE-8")], [AP],
-  [#rref("VCQ-PRE-9")], [V], [#rref("VCQ-PRE-10")], [AP, V], [#rref("VCQ-PRE-11")], [AP, V, H],
-  [#rref("VCQ-ISS-1")], [V, H, M], [#rref("VCQ-ISS-2")], [IP], [#rref("VCQ-ISS-3")], [QR, V, H],
-  [#rref("VCQ-ISS-4")], [M], [#rref("VCQ-ISS-5")], [M], [#rref("VCQ-ISS-6")], [V, H, M],
-  [#rref("VCQ-DAT-1")], [M], [#rref("VCQ-DAT-2")], [M], [#rref("VCQ-DAT-3")], [M],
-  [#rref("VCQ-DAT-4")], [M], [#rref("VCQ-DAT-5")], [H, M], [#rref("VCQ-ANS-1")], [AP, H, M],
-  [#rref("VCQ-ANS-2")], [V, M], [#rref("VCQ-ANS-3")], [M], [#rref("VCQ-ANS-4")], [H, M],
-  [#rref("VCQ-ANS-5")], [H], [#rref("VCQ-ANS-6")], [M], [#rref("VCQ-AUT-1")], [M],
-  [#rref("VCQ-AUT-2")], [V, H], [#rref("VCQ-AUT-3")], [M], [#rref("VCQ-AUT-4")], [M],
-  [#rref("VCQ-AUT-5")], [V], [#rref("VCQ-AUT-6")], [V, H], [#rref("VCQ-MOD-1")], [H, M],
-  [#rref("VCQ-MOD-2")], [M], [#rref("VCQ-MOD-3")], [M], [#rref("VCQ-CHK-1")], [M],
-  [#rref("VCQ-CHK-2")], [M], [#rref("VCQ-CHK-3")], [M], [#rref("VCQ-CHK-4")], [M],
-  [#rref("VCQ-CHK-5")], [M], [#rref("VCQ-CHK-6")], [V], [#rref("VCQ-CHK-7")], [M],
-  [#rref("VCQ-CHK-8")], [M], [#rref("VCQ-STM-1")], [M], [#rref("VCQ-STM-2")], [M],
-  [#rref("VCQ-STM-3")], [M], [#rref("VCQ-STM-4")], [M], [#rref("VCQ-STM-5")], [V],
-  [#rref("VCQ-STM-6")], [M], [#rref("VCQ-MTH-1")], [M], [#rref("VCQ-MTH-2")], [M],
-  [#rref("VCQ-MTH-3")], [M], [#rref("VCQ-MTH-4")], [M], [#rref("VCQ-MTH-5")], [M],
-  [#rref("VCQ-MTH-6")], [M], [#rref("VCQ-MTH-7")], [M], [#rref("VCQ-MTH-8")], [M],
-  [#rref("VCQ-MTH-9")], [M], [#rref("VCQ-MTH-10")], [M], [#rref("VCQ-HASH-1")], [M],
-  [#rref("VCQ-HASH-2")], [M], [#rref("VCQ-HASH-3")], [V, H], [#rref("VCQ-ALG-1")], [V, H],
-  [#rref("VCQ-ALG-2")], [V, H], [#rref("VCQ-ALG-3")], [V, H], [#rref("VCQ-ALG-4")], [V, H],
-  [#rref("VCQ-ALG-5")], [H, M], [#rref("VCQ-ALG-6")], [H], [#rref("VCQ-ALG-7")], [H],
-  [#rref("VCQ-ALG-8")], [H], [#rref("VCQ-ALG-9")], [H], [#rref("VCQ-ALG-10")], [AP, V],
-  [#rref("VCQ-ALG-11")], [V], [#rref("VCQ-ALG-12")], [V], [#rref("VCQ-ALG-13")], [V],
-  [#rref("VCQ-ALG-14")], [V, H, M], [#rref("VCQ-ALG-15")], [H], [#rref("VCQ-VOC-1")], [QR, AP, VO],
-  [#rref("VCQ-VOC-2")], [VO], [], [], [], [],
-)
-
-Table 13: the requirement identifiers and the classes that each binds.
-
-= Appendix E: Carrying protocols <sec-carrying>
+= Carrying protocols <sec-carrying>
 
 This section is non-normative.
 
-A companion document defines the carriage of the two documents by OpenID for Verifiable
-Presentations #cite("OPENID4VP"), with these correspondences:
+The carrying protocol authenticates V under `domain`, protects both documents and delivers the exact AP bytes as `application/vp`. For embedded JSON, it defines how to recover or serialize AP bytes for `maxPresentationBytes`. The #cite("OPENID4VP") #link("../zksparql-answers-oid4vp/")[mapping] uses `nonce` for challenge and `client_id` or `origin:` plus the Digital Credentials API origin for domain.
 
-- the request's `challenge` is the protocol's `nonce`;
-- the request's `domain` is the verifier's `client_id`.
-
-
-A carrying protocol authenticates the verifier under the identifier in `domain` and protects
-the request and the presentation in transit. It delivers the presentation as the bytes that
-the holder service produced, with the media type `application/vp`.
-
-= Appendix F: Proof method specifications <sec-method-specs>
+= Proof method specifications <sec-method-specs>
 
 This section is non-normative.
 
-Five proof method documents, written to the requirements of @sec-methods, are released
-together with this specification: `zksparql-circuit-method`, `zksparql-zkvm-method`,
-`zksparql-zkrdf-method`, `zksparql-disclosure-methods` and `zksparql-tee-method`. Each describes the state of its
-implementation. No sparq implementation yet computes the request
-digest by the algorithm of @sec-alg-digest.
+Six specifications define seven methods. #cite("ZKSPARQL-IMPL") reports implementation status.
 
-= Appendix G: Revision history <sec-revisions>
+#{
+  set text(size: 9pt)
+  table(columns: (1fr,1fr,1fr),
+    table.header[Method or extension][Subject and requirement][Security table or identifier],
+    [#link("../zksparql-circuit-method/#sec-circ-config")[Circuit Proof Method]],[Configuration (CIRC-34)],[#link("../zksparql-circuit-method/#sec-circ-pq")[Tables 9 and 10]],
+    [#link("../zksparql-circuit-opened-scans/#sec-os-opened")[Opened Scans extension for the indexed Merkle member]],[Opened scans (CIRC-38–CIRC-41)],[Provisional `urn:sparq:vcq:method:noir-query-pos:v1`],
+    [#link("../zksparql-zkvm-method/#sec-zkvm-queries")[zkVM Proof Method]],[Query limits (ZKVM-4)],[#link("../zksparql-zkvm-method/#sec-zkvm-pq")[Table 13]],
+    [#link("../zksparql-zkrdf-method/#sec-zkrdf-profile")[zkRDF Proof Method]],[Issuance (ZKRDF-15)],[#link("../zksparql-zkrdf-method/#sec-zkrdf-table")[Table 13]],
+    [#link("../zksparql-disclosure-methods/#sec-disc-queries")[Disclosure Proof Methods (full and selective)]],[Result kind (DISC-4)],[#link("../zksparql-disclosure-methods/#sec-disc-sec-table")[Table 7]],
+    [#link("../zksparql-exact-method/#sec-exact-declaration")[Exact Proof Method]],[Method declaration (EXACT-2)],[#link("../zksparql-exact-method/#sec-exact-security")[Security considerations]],
+    [#link("../zksparql-tee-method/#sec-tee-platforms")[Trusted Execution Proof Method]],[Platforms (TEE-6)],[#link("../zksparql-tee-method/#sec-tee-pq")[Table 9]],
+  )
+}
 
-This section is non-normative.
-
-This draft of 14 December 2026 replaces the data-model draft of 10 October 2026
-(`zksparql-answers`, "Zero-Knowledge SPARQL Answers: Request and Presentation Data Model"). It
-is a rewrite in the form of a W3C specification:
-
-- The title names what the specification covers: SPARQL query answers over verifiable
-  credentials, with any proof method.
-- Issuance profiles turn each kind of secured credential into an RDF graph before any proof
-  method runs, so every method works over the same widely used W3C cryptosuites where its
-  construction allows.
-- The statement, the input dataset, exact answers and contained results have mathematical
-  definitions; requirements carry identifiers and belong to classes of products.
-- Proof methods are specified in their own documents, have configurations, and state their
-  security properties against a classical and a quantum adversary (@sec-adversaries).
-- The canonical row order rests on a total value order (Issue 4), and the profile
-  `vcq:JoseCose` is at risk (Issue 5).
-
-= Appendix H: Proof of the monotonicity lemma <sec-lemma-proof>
+= Revision history <sec-revisions>
 
 This section is non-normative.
 
-The proof is an induction over the grammar. A basic graph pattern that matches triples of
-$V$ matches their images in $D'$. The cases of Join and Union follow from the semantics of
-#cite("PEREZ-2009"), and Graph follows because $sigma$ maps graph names to graph names. For
-Filter and Extend, the value or error of $e$ for $mu$ depends on $mu$ alone, also where a
-variable of $e$ is unbound, and $e$ treats a blank node only by its identity, which the
-injective $sigma$ preserves.
+The 14 December 2026 rewrite supersedes the 10 October draft and incorporates the 16 December decisions on Definition 5, #rref("VCQ-REQ-25"), #rref("VCQ-ANS-6"), #rref("VCQ-ANS-7"), #rref("VCQ-STM-1"), #rref("VCQ-STM-2"), #rref("VCQ-STM-4"), #rref("VCQ-MTH-6"), #rref("VCQ-MTH-11"), #rref("VCQ-ISS-6"), #rref("VCQ-PRE-11"), STORE and the profile labels.
 
-#issue(1)[
-  The cases of Filter and Extend rest on the claim that every function and operator of
-  SPARQL 1.2 other than `BNODE` gives, for $sigma(mu)$, the image under $sigma$ of its value
-  for $mu$. A check of each function of the SPARQL 1.2 function library closes this issue,
-  as does a restriction of $e$ to a list of checked functions.
-]
+= Proof of the monotonicity lemma <sec-lemma-proof>
 
+This section is non-normative.
 
-= Appendix I: Profile algorithms <sec-profile-algorithms>
+Under #rref("VCQ-ANS-2") a true ASK or full DISTINCT slice remains an answer in every containing dataset under the same blank-node map (proof in #cite("ZKSPARQL-SECURITY")).
 
-This appendix gives the steps of the profiles of Table 4, which Obtain
-Credential Graph (@sec-issuance-model) runs in its step 2.
+= Profile algorithms <sec-profile-algorithms>
 
 == Data Integrity with RDF canonicalization <sec-profile-rdfc>
 
-The profile `vcq:DataIntegrityRdfc` covers `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") and
-`ecdsa-rdfc-2019` #cite("VC-DI-ECDSA") with a P-256 or a P-384 key. Its input is the
-credential with its `proof`.
-
-+ Require that `proof` is one map with exactly the members `type`, `cryptosuite`,
-  `verificationMethod`, `proofPurpose` and `proofValue`, and optionally `created`. Require
-  the type `DataIntegrityProof`, a cryptosuite of this profile and the proof purpose
-  `assertionMethod`.
-+ Let `verificationMethod` be `proof.verificationMethod` and `publicKey` be `keyFor` of it.
-  Require that the key exists and has the key type of the cryptosuite. Refuse an Ed25519 key
-  of small order, which #cite("VC-DI-EDDSA") describes.
-+ Run the cryptosuite's Verify Proof algorithm with `publicKey` in place of every key that
-  it retrieves and with the service's fixed context copies. Require that it returns
-  `verified` true.
-+ Let `payload` be the `verifiedDocument` that the algorithm returns. Let `signedMessage` be
-  the bytes over which the algorithm verifies the signature: the hash of the canonical proof
-  configuration followed by the hash of the canonical form of the credential without
-  `proof`. The proof configuration is `proof` without `proofValue` and with the `@context`
-  of the credential. Let `signatureValue` be the decoded `proof.proofValue`, `created` be
-  `proof.created` when present, `coverage` be `whole` and `identifier` be the cryptosuite
-  name.
++ Require the credential’s `proof` to be one map containing exactly `type` DataIntegrityProof, a `cryptosuite` from the `vcq:DataIntegrityRdfc` row (#cite("VC-DI-EDDSA") or #cite("VC-DI-ECDSA") on P-256 or P-384), `verificationMethod`, `proofPurpose` assertionMethod, `proofValue` and optional `created` (`xsd:dateTimeStamp` lexical form).
++ Set `verificationMethod` to `proof.verificationMethod`. Require `keyFor(verificationMethod)` to supply a suite-compatible `publicKey` (#enc("ENC-12") for Ed25519).
++ Require `verified` true from Verify Proof. Apply Convert 2’s lexical rule and loader. Supply `publicKey` wherever the suite retrieves a key. Convert language tags to lowercase before canonicalization. The proof configuration is the proof without `proofValue`, plus the credential’s `@context`. For `ecdsa-rdfc-2019` hash the Proof Configuration output and verify with proof options.
++ Return the document quads passed to canonicalization as `signedQuads`, `verifiedDocument` as payload, the signed bytes from Table 4 for the document without `proof` as `signedMessage`, decoded `proof.proofValue` as `signatureValue`, any `proof.created` instant, whole coverage and the suite identifier.
 
 == Data Integrity with JSON canonicalization <sec-profile-jcs>
 
-The profile `vcq:DataIntegrityJcs` covers `eddsa-jcs-2022` #cite("VC-DI-EDDSA"). It runs the
-four steps of @sec-profile-rdfc with that name and with the Verify Proof algorithm of that
-cryptosuite, which canonicalizes with JCS #cite("RFC8785"). In step 1 the proof also has the
-member `@context`, which the cryptosuite adds to the proof of every document with an
-`@context` and compares with the beginning of the document's `@context`.
+Apply @sec-profile-rdfc steps 1–4 with `eddsa-jcs-2022` Verify Proof and JCS, omitting RDF conversion and `signedQuads`. For documents with `@context`, require the suite-added `proof.@context` at step 1 as a prefix of the document’s `@context`. Replace the latter with that prefix. Build the configuration from proof options.
 
 == Data Integrity with selective disclosure <sec-profile-sd>
 
-The profile `vcq:DataIntegritySd` covers the derived proofs of `ecdsa-sd-2023`
-#cite("VC-DI-ECDSA") and of `bbs-2023` #cite("VC-DI-BBS") in its baseline feature option.
-Its input is a secured view: the credential with selected claims and a derived proof that
-the holder derives from the issuer's base proof.
-
-+ Apply step 1 of @sec-profile-rdfc with the two cryptosuite names of this profile, and
-  step 2.
-+ Run the cryptosuite's Verify Derived Proof algorithm with `publicKey` and the fixed context
-  copies. For `ecdsa-sd-2023` this profile fixes the keys, whatever key a step of the
-  cryptosuite names: the base signature verifies under `publicKey`, and the signatures over
-  the disclosed N-Quads verify under the proof-scoped key that the derived proof carries.
-  Require that the algorithm returns `verified` true.
-+ Let `payload` be the returned `verifiedDocument`, `coverage` be `view`, `created` be
-  `proof.created` when present and `identifier` be the cryptosuite name.
++ Apply @sec-profile-rdfc steps 1–2 to a secured view with `ecdsa-sd-2023` or baseline `bbs-2023` (#cite("VC-DI-BBS")).
++ Require `verified` true from Verify Derived Proof using `publicKey`, the loader and @sec-profile-rdfc step 3 conversion. Canonicalize statements from the proof-free view. The removed proof supplies data and options. For `ecdsa-sd-2023`, override any contrary suite key selection and verify the base signature under `publicKey` and disclosed N-Quads under the carried proof-scoped P-256 Multikey. In #cite("VC-DI-ECDSA") §3.5.8 `parseDerivedProofValue` step 4 replace 36 with 35 bytes (two-byte header plus compressed point), retaining other checks.
++ Return verified quads as `signedQuads`, `verifiedDocument` as payload, view coverage, any `proof.created` and the suite identifier.
 
 == JOSE and COSE envelopes <sec-profile-jose>
 
-The profile `vcq:JoseCose` covers credentials secured as `application/vc+jwt` or
-`application/vc+cose` #cite("VC-JOSE-COSE"). Its input is the bytes of the envelope with
-that media type.
-
-+ Decode the envelope as #cite("VC-JOSE-COSE") specifies for the media type. Read the
-  algorithm and `kid` from the protected header. Require that `kid` is the absolute IRI of a
-  verification method, which a COSE envelope carries in UTF-8. Let `verificationMethod` be
-  that IRI.
-+ Let `publicKey` be `keyFor(verificationMethod)`. Require that it exists and that the
-  algorithm is the one that @sec-key-conversion gives for its key type.
-+ Verify the signature of the envelope under `publicKey`, in the key format of
-  @sec-key-conversion. Require success.
-+ Let `payload` be the decoded payload, a JSON document, and require #rref("VCQ-DOC-1") for
-  it. Require that the envelope has neither an `nbf` nor an `aud` claim. Where it has an
-  `iss` claim, require that the claim equals `payload.issuer` when that is a string, and
-  `payload.issuer.id` when it is a map.
-+ Let `created` be the instant of the `iat` claim and `expires` that of the `exp` claim,
-  each when present. Let `coverage` be `whole` and `identifier` be the JOSE name of the
-  algorithm.
-
-The validity check tests `expires`, before which the envelope is valid, against
-`validityTime` (@sec-credential-checks).
-
-#issue(5)[
-  No implementation and no test vector exercises this profile. Its treatment of repeated
-  claims, of the integer-keyed claims of a COSE envelope and of `JsonWebKey` verification
-  methods is open. Steps and vectors for these cases close this issue, as does removal of
-  the profile.
-]
++ Decode by media type per #cite("VC-JOSE-COSE"). Read the algorithm and `kid` from the protected header. Require an absolute verification method IRI for `kid` (UTF-8 for COSE) and assign it to `verificationMethod`. JWT requires three JWS Compact segments and a protected object satisfying #rref("VCQ-DOC-1") and containing exactly `alg`, `kid` and `typ` (`vc+jwt`). Require `COSE_Sign1` for COSE with exactly the protected labels 1 (`alg`), 4 (`kid`) and 16 (`typ` equal to `application/vc+cose`) and an empty unprotected header.
++ Require `keyFor(verificationMethod)` to return a Multikey `publicKey`. Convert it per #rref("VCQ-ISS-6") and require the protected algorithm to match Table 11 for that key type. Take no key from #cite("VC-JOSE-COSE") §4.2’s JsonWebKey provision for controlled identifier documents.
++ Require the envelope signature to verify under the converted key.
++ Require a #rref("VCQ-DOC-1") JSON payload. #cite("VC-JOSE-COSE") §3.1 excludes `vc` and `vp` for JWT. This profile also excludes `nbf`, `aud`, `jti`, `sub` and `cnf` and applies all seven exclusions to COSE. It requires `validUntil` and `exp` to denote the same instant when both occur in either format. Require any `iss` to equal the `issuer` string or, for an object, `issuer.id`.
++ Read any `iat` and `exp` as `created` and `expires` in integer seconds since `1970-01-01T00:00:00Z`. Strip `iss`, `iat` and `exp` before Convert. Return the remaining payload, whole coverage and JOSE algorithm name. The profile authenticates the envelope without testing the current time. Applications can check `iat` and `exp` using local clocks and skew (#cite("RFC7519")).
 
 == Merkle-root cryptosuites <sec-profile-merkle>
 
-The profile `vcq:MerkleRoot` covers the Merkle-root cryptosuites
-#cite("ZK-MERKLE-CRYPTOSUITE"). In a hash tree each leaf is the hash of the encoding of one
-quad, and each inner node is the hash of its two children, so two sets of quads with one
-root give a collision of the hash. The issuer signs a salted message that commits to the roots and to the number of
-quads. A proof method authenticates one quad by the sibling hashes on the path from its leaf
-to a signed root, from which it computes the root again. The input is the credential with
-its `proof`.
+#let msec(name, body) = link("../zk-merkle-cryptosuite/#" + name, body)
+Each member (#cite("ZK-MERKLE-CRYPTOSUITE") #msec("sec-mrk-members")[Table 2]) fixes plain or salted quad hashes for leaves, tree shape and padding. Each message commits to the member, tree salt, count, root and proof configuration digest. Poseidon2 members also commit to a metadata digest. All members support #msec("sec-mrk-opening")[whole-tree opening]. Only `schnorr-poseidon2-merkle-pos-2026` adds a second tree in index-key order and commits to both roots and the issuer digest (#msec("sec-mrk-index")[MRK-53]), enabling #msec("sec-mrk-partial")[path and range openings].
 
-+ Apply steps 1 and 2 of @sec-profile-rdfc with the names of the Merkle-root cryptosuites.
-+ Run the cryptosuite's Verify Proof algorithm with `publicKey`. Require success.
-+ Let `payload` be the credential without `proof`. Let `signedMessage` be the cryptosuite's
-  salted message and `signatureValue` its signature. Let `created` be `proof.created` when
-  present, `coverage` be `whole` and `identifier` be the cryptosuite name.
+For a fixed member, tree salt and count, distinct quad sets sharing a message imply a hash collision #cite("ZKSPARQL-SECURITY").
+
++ Apply @sec-profile-rdfc steps 1–2 with the Merkle suite.
++ Run the suite’s Verify Proof with `publicKey` and the loader. Require `result.verified` true.
++ Return `result.verifiedDocument` as `payload`, `result.signedMessage`, `result.signatureValue`, any `proof.created` instant, whole coverage and the suite identifier.
+
+== Columnar credentials <sec-profile-columns>
+
+In #cite("ZK-COLUMNAR-CREDENTIALS") the root type selects the schema. The #link("../zk-columnar-credentials/#sec-col-message")[message] commits fixed pages of triples grouped by predicate, a dates column and check values for #link("../zk-columnar-credentials/#sec-col-opening")[query-specific page authentication].
+
++ Require one COL-5 proof map. Set `verificationMethod` to `proof.verificationMethod`. Require a Baby Jubjub `publicKey` from `keyFor(verificationMethod)`.
++ Run COL-22 Verify Proof with that key and the loader. Require `result.verified` true.
++ Return @sec-profile-merkle step 3 outputs plus any `proof.expires` instant.
 
 == Reserved IRIs <sec-profile-reserved>
 
-`vcq:VcSdJwt` is reserved for credentials secured as `application/vc+sd-jwt`
-#cite("VC-JOSE-COSE"), whose disclosures select claims of a JSON-LD credential. Its profile has to define the
-processing of disclosures, the coverage and the conversion of the disclosed claims.
-`vcq:SdJwtVc` is reserved for the SD-JWT VC format #cite("SD-JWT-VC"), whose claims are JSON
-without a JSON-LD context, so that its profile also needs a mapping from claims to RDF.
+`vcq:VcSdJwt` reserves `application/vc+sd-jwt` JSON-LD claim disclosures (#cite("VC-JOSE-COSE")). `vcq:SdJwtVc` reserves #cite("SD-JWT-VC") JSON without a JSON-LD context, requiring an RDF mapping.
 
+#set heading(numbering: "1.")
 
 = References <sec-refs>
 
@@ -2591,8 +1514,8 @@ without a JSON-LD context, so that its profile also needs a mapping from claims 
 
 #references((
   ("BCP47", [Phillips, A.; Davis, M. (eds). #emph[Tags for Identifying Languages]. BCP 47,
-    RFC 5646, IETF, September 2009. https://www.rfc-editor.org/info/bcp47.]),
-  ("CID", [Jones, M. B.; Sporny, M. (eds). #emph[Controlled Identifiers v1.0]. W3C
+    RFC 5646, IETF, September 2009. https://www.rfc-editor.org/rfc/rfc5646.html.]),
+  ("CID", [Sporny, M.; Jones, M. B. (eds). #emph[Controlled Identifiers v1.0]. W3C
     Recommendation, 15 May 2025. https://www.w3.org/TR/2025/REC-cid-1.0-20250515/.]),
   ("FIPS180-4", [NIST. #emph[Secure Hash Standard (SHS)]. FIPS PUB 180-4, August 2015.]),
   ("JSON-LD11", [Kellogg, G.; Champin, P.-A.; Longley, D. (eds). #emph[JSON-LD 1.1]. W3C
@@ -2606,8 +1529,8 @@ without a JSON-LD context, so that its profile also needs a mapping from claims 
   ("RDF12-CONCEPTS", [Kellogg, G.; Hartig, O.; Champin, P.-A.; Seaborne, A. (eds).
     #emph[RDF 1.2 Concepts and Abstract Data Model]. W3C Candidate Recommendation Snapshot,
     7 April 2026. https://www.w3.org/TR/2026/CR-rdf12-concepts-20260407/.]),
-  ("RDF12-N-TRIPLES", [Kellogg, G.; Tomaszuk, D. (eds). #emph[RDF 1.2 N-Triples]. W3C work
-    in progress. https://www.w3.org/TR/rdf12-n-triples/.]),
+  ("RDF12-N-TRIPLES", [Kellogg, G.; Tomaszuk, D. (eds). #emph[RDF 1.2 N-Triples]. W3C Working
+    Draft, 22 November 2026. https://www.w3.org/TR/2026/WD-rdf12-n-triples-20261122/.]),
   ("RDF12-SEMANTICS", [Patel-Schneider, P.; Arndt, D.; Franconi, E. (eds). #emph[RDF 1.2
     Semantics]. W3C Candidate Recommendation Draft, 24 September 2026.
     https://www.w3.org/TR/2026/CRD-rdf12-semantics-20260924/.]),
@@ -2626,6 +1549,8 @@ without a JSON-LD context, so that its profile also needs a mapping from claims 
     (JCS)]. RFC 8785, June 2020. https://www.rfc-editor.org/rfc/rfc8785.]),
   ("RFC9053", [Schaad, J. #emph[CBOR Object Signing and Encryption (COSE): Initial
     Algorithms]. RFC 9053, IETF, August 2022. https://www.rfc-editor.org/rfc/rfc9053.]),
+  ("SHACL", [Knublauch, H.; Kontokostas, D. (eds). #emph[Shapes Constraint Language
+    (SHACL)]. W3C Recommendation, 20 July 2017. https://www.w3.org/TR/2017/REC-shacl-20170720/.]),
   ("SPARQL12-QUERY", [Hartig, O.; Seaborne, A.; Taelman, R.; Williams, G.; Pellissier Tanon, T.
     (eds). #emph[SPARQL 1.2 Query Language]. W3C Working Draft, 8 October 2026.
     https://www.w3.org/TR/2026/WD-sparql12-query-20261008/.]),
@@ -2663,29 +1588,53 @@ without a JSON-LD context, so that its profile also needs a mapping from claims 
   ("XPATH-FUNCTIONS-31", [Kay, M. (ed). #emph[XPath and XQuery Functions and Operators 3.1].
     W3C Recommendation, 21 March 2017.
     https://www.w3.org/TR/2017/REC-xpath-functions-31-20170321/.]),
+  ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar
+    Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft, 16 December 2026.
+    Published on this site as `zk-columnar-credentials`.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
     Verifiable Credentials]. Unofficial Proposal Draft, 2026. Published on this site as
     `zk-merkle-cryptosuite`.]),
+  ("ZK-TERM-ENCODINGS", [The sparq project. #link("../zk-term-encodings/")[#emph[RDF Term
+    Encodings and Primitive Profiles for Zero-Knowledge Proofs]]. Unofficial Proposal Draft,
+    16 December 2026. Published on this site as `zk-term-encodings`.]),
 ))
 
 == Informative references <sec-refs-informative>
 
 #references((
-  ("BHT", [Brassard, G.; Høyer, P.; Tapp, A. #emph[Quantum cryptanalysis of hash and
-    claw-free functions]. LATIN'98: Theoretical Informatics, LNCS 1380, Springer, 1998.
-    https://doi.org/10.1007/BFb0054319.]),
-  ("GROVER", [Grover, L. K. #emph[A fast quantum mechanical algorithm for database search].
-    STOC 1996. https://doi.org/10.1145/237814.237866.]),
+  ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL
+    Specifications]. Informative. Published on this site as `zksparql-security`,
+    #link("../zksparql-security/").]),
+  ("CFRG-BBS", [Looker, T.; Kalos, V.; Whitehead, A.; Lodder, M.; Bernstein, G. M.
+    #emph[The BBS Signature Scheme]. IRTF Internet-Draft draft-irtf-cfrg-bbs-signatures,
+    work in progress. https://datatracker.ietf.org/doc/draft-irtf-cfrg-bbs-signatures/.]),
+  ("FIPS204", [NIST. #emph[Module-Lattice-Based Digital Signature Standard]. FIPS 204,
+    August 2024. https://csrc.nist.gov/pubs/fips/204/final.]),
+  ("GROTH16", [Groth, J. #emph[On the Size of Pairing-Based Non-interactive Arguments].
+    EUROCRYPT 2016. https://eprint.iacr.org/2016/260.]),
+  ("KZG", [Kate, A.; Zaverucha, G. M.; Goldberg, I. #emph[Constant-Size Commitments to
+    Polynomials and Their Applications]. ASIACRYPT 2010, LNCS 6477, Springer, 2010.
+    https://doi.org/10.1007/978-3-642-17373-8_11.]),
   ("OPENID4VP", [Terbu, O.; Lodderstedt, T.; Yasuda, K.; Fett, D.; Heenan, J.
     #emph[OpenID for Verifiable Presentations 1.0]. OpenID Foundation, 9 July 2025.
     https://openid.net/specs/openid-4-verifiable-presentations-1_0.html.]),
-  ("PEREZ-2009", [Pérez, J.; Arenas, M.; Gutierrez, C. #emph[Semantics and complexity of
-    SPARQL]. ACM Transactions on Database Systems 34(3), 2009.
-    https://doi.org/10.1145/1567274.1567278.]),
-  ("POSEIDON2", [Grassi, L.; Khovratovich, D.; Schofnegger, M. #emph[Poseidon2: a faster
-    version of the Poseidon hash function]. AFRICACRYPT 2023.
-    https://eprint.iacr.org/2023/323.]),
-  ("SD-JWT-VC", [Terbu, O.; Fett, D.; Campbell, B. #emph[SD-JWT-based Verifiable Credentials
-    (SD-JWT VC)]. IETF Internet-Draft, work in progress.
-    https://datatracker.ietf.org/doc/draft-ietf-oauth-sd-jwt-vc/.]),
+  ("RFC7519", [Jones, M.; Bradley, J.; Sakimura, N. #emph[JSON Web Token (JWT)]. RFC 7519,
+    IETF, May 2015. https://www.rfc-editor.org/rfc/rfc7519.]),
+  ("RFC9864", [Jones, M. B.; Steele, O. #emph[Fully-Specified Algorithms for JSON Object
+    Signing and Encryption (JOSE) and CBOR Object Signing and Encryption (COSE)]. RFC 9864,
+    IETF, October 2025. https://www.rfc-editor.org/rfc/rfc9864.]),
+  ("SD-JWT-VC", [Terbu, O.; Fett, D.; Campbell, B. #emph[SD-JWT-based Verifiable Digital
+    Credentials (SD-JWT VC)]. IETF Internet-Draft draft-ietf-oauth-sd-jwt-vc-28, work in
+    progress. https://datatracker.ietf.org/doc/draft-ietf-oauth-sd-jwt-vc/28/.]),
+  ("VDL-VOCAB", [W3C Credentials Community Group. #emph[Verifiable Driver's License
+    Vocabulary]. Experimental draft, aligned with ISO/IEC 18013-5. https://w3id.org/vdl.
+    Context v1: https://github.com/w3c-ccg/vdl-vocab/blob/main/context/v1.jsonld.]),
+  ("ZK-SIGNATURE-ALGORITHMS", [The sparq project.
+    #link("../zk-signature-algorithms/")[#emph[Poseidon2 Signature Algorithms for Verifiable
+    Credentials]]. Unofficial Proposal Draft, 16 December 2026. Published on this site as
+    `zk-signature-algorithms`.]),
+  ("ZKSPARQL-IMPL", [The sparq project.
+    #link("../zksparql-implementation-report/")[#emph[Implementation Report for SPARQL Query
+    Answers over Verifiable Credentials]]. Non-normative report, 2026. Published on this
+    site as `zksparql-implementation-report`.]),
 ))

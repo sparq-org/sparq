@@ -247,6 +247,8 @@ class TestDetachedSuppliers(unittest.TestCase):
             ("sparq-vcq-tee-enclave", "proof-methods/tee", "Jesse Wright"),
             ("sparq-vcq-tee-holder", "proof-methods/tee", "Jesse Wright"),
             ("sparq-vcq-tee-cs", "proof-methods/tee", "Jesse Wright"),
+            ("sparq-vcq-tee-cs", "proof-methods/answers", "Jesse Wright"),
+            ("sparq-vcq-tee-holder", "proof-methods/answers", None),
             ("sparq-vcq-tee", "proof-methods/other", None),
             ("sparq-vcq-other", "proof-methods/tee", None),
         ]

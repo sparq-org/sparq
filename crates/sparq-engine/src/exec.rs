@@ -59,8 +59,21 @@ use std::cmp::Ordering;
 #[cfg(feature = "value-join")]
 #[path = "eqjoin.rs"]
 mod eqjoin;
+#[cfg(all(feature = "value-join", feature = "dp-planner"))]
+mod filter_probe;
 #[cfg(feature = "value-join")]
 pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
+
+/// Filter pushdown can change intermediate sizes and which operands are
+/// evaluated. Retain the original plan when either is observable.
+#[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
+fn filter_reordering_allowed() -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    !budget::working_set_limited() && !budget::evaluation_capacity_active()
+}
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
@@ -248,7 +261,7 @@ pub(crate) mod multiplicity;
 // `Copy`) and re-install it around each item exactly like the `functions` / `view`
 // / `spatial` registries above, restoring the previous value on drop (rayon runs
 // some items on the installing thread itself).
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+#[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 pub(crate) mod query_now;
 
 // ---- Spatial index (sq-mg9) ----------------------------------------------------
@@ -290,9 +303,9 @@ const PAR_THRESHOLD: usize = 50_000;
 
 /// Maximum `offset + limit` (row budget) for the bounded-heap ORDER BY path.
 /// When the requested budget k is at most this threshold AND k < n (total rows),
-/// the `Slice{...OrderBy{...}}` pattern uses bounded selection O(n + k log k)
-/// instead of a full stable sort O(n log n). The threshold avoids heap overhead
-/// when k is large relative to n. sq-7d3dj.30.2
+/// the `Slice{...OrderBy{...}}` pattern uses a bounded heap for plain strings
+/// or partial selection for general sort keys. The threshold limits the
+/// overhead of maintaining the heap. sq-7d3dj.30.2
 const TOP_K_ORDER_BY_THRESHOLD: usize = 1_024;
 
 /// A join / group key (the ids of the shared or grouping columns). Inlined up to
@@ -319,21 +332,10 @@ impl sjoin::Budget for EngineBudget {
     fn exhausted(&self, rows: usize) -> bool {
         budget::exhausted(rows)
     }
-}
 
-/// sq-hknqs: the parallel hash-join's per-worker exhaustion snapshot. Wraps the
-/// flattened [`budget::Limits`] (the installing thread's sticky flag is invisible to rayon
-/// workers) so a worker that hits the limits stops adding to its accumulator; the caller's next
-/// on-thread check raises the actual error. Generic ([`sjoin::BudgetSnapshot`]), so the rayon
-/// fold carries no vtable.
-#[cfg(feature = "parallel")]
-struct EngineSnapshot(budget::Limits);
-
-#[cfg(feature = "parallel")]
-impl sjoin::BudgetSnapshot for EngineSnapshot {
     #[inline]
-    fn hit(&self, rows: usize) -> bool {
-        self.0.hit(rows)
+    fn poll_within_group(&self) -> bool {
+        !budget::working_set_limited()
     }
 }
 
@@ -628,6 +630,9 @@ use self::yannakakis::*;
 mod planning;
 pub(crate) use self::planning::*;
 
+#[cfg(feature = "parallel")]
+mod partition;
+
 mod wcoj;
 pub(crate) use self::wcoj::*;
 // sq-hknqs (epic sq-qonbz, Phase 3): the id-tuple combine/compatibility helpers
@@ -636,8 +641,7 @@ pub(crate) use self::wcoj::*;
 // fallbacks and the hash-join build/probe call them under these private aliases, so every
 // existing `Bindings`-side call site is unchanged.
 use sjoin::{any_unbound, compatible, merge_rows};
-// The join hash (`key_hash` / `JOIN_PARTS`) is only reached by the radix-partitioned PARALLEL
-// hash-join build (native only); the wasm / serial build computes the table without them.
+// The parallel build routes rows to the same partitions as the probe.
 #[cfg(feature = "parallel")]
 use sjoin::{key_hash, JOIN_PARTS};
 /// Bag equivalence, physical scan counts, and real-query reachability for bind joins.
@@ -702,7 +706,10 @@ pub fn is_builtin_cast(iri: &str) -> bool {
 /// per thread per process), rayon workers get independent streams, and `EXISTS`
 /// re-entry merely draws the next value — there is no layout- or query-dependent
 /// state to leak. Deliberately NOT deterministic or query-constant.
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+///
+/// The module also generates the UUID()/STRUUID() values. On wasm32 (feature
+/// `wasm-volatile-builtins`) both draw entropy from getrandom's `wasm_js` backend.
+#[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 mod rand_unit;
 /// Per-thread `REGEX()`/`REPLACE()` compile memo (sq-98w7z.1).
 ///

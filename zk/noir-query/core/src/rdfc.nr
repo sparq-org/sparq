@@ -291,12 +291,13 @@ fn invalid_created() {
 
 fn check_created(time: TermCell, created: BoundedTermOpening<32,41,1>) {
     // The XSD parser reserves CLASS_NONE for invalid lexical/calendar values.
-    // A valid dateTime can be local or outside the millisecond key's precision.
+    // A valid dateTime can be outside the millisecond key's precision, but
+    // `created` is an xsd:dateTimeStamp, so it must end in a time zone.
     let lexical = BoundedVec::from_parts_unchecked(created.lexical, created.lexical_len);
     let dt = crate::suite_constants::DT_DATETIME;
-    let (class, _) = crate::term_key::recompute(lexical, dt);
+    let (class, zoned) = crate::term_key::date_time_zone(lexical);
     assert((time.kind() == 3) & (time.datatype() == dt)
-        & (class != crate::suite_constants::CLASS_NONE), "RDFC created");
+        & (class != crate::suite_constants::CLASS_NONE) & zoned, "RDFC created");
 }
 
 #[test(should_fail_with="RDFC method IRI")]
@@ -316,9 +317,27 @@ fn check_date<let L: u32>(text: [u8; L]) {
 #[test]
 fn created_preserves_fraction() {
     check_date("2026-01-02T03:04:05.123456Z".as_bytes());
-    check_date("2024-02-29T24:00:00.0000".as_bytes());
+    check_date("2024-02-29T24:00:00.0000Z".as_bytes());
     check_date("2024-02-29T13:00:00+14:00".as_bytes());
 }
+
+#[test]
+fn created_accepts_a_time_zone() {
+    check_date("2024-02-29T24:00:00Z".as_bytes());
+    check_date("2026-12-01T12:00:00Z".as_bytes());
+    check_date("2026-12-01T12:00:00+01:00".as_bytes());
+    check_date("2026-12-01T12:00:00-14:00".as_bytes());
+    check_date("2026-12-01T12:00:00.5-00:00".as_bytes());
+}
+
+#[test(should_fail_with="RDFC created")]
+fn local_created() { check_date("2026-12-01T12:00:00".as_bytes()); }
+
+#[test(should_fail_with="RDFC created")]
+fn local_end_of_day_created() { check_date("2024-02-29T24:00:00".as_bytes()); }
+
+#[test(should_fail_with="RDFC created")]
+fn local_fraction_created() { check_date("2024-02-29T24:00:00.0000".as_bytes()); }
 
 #[test(should_fail_with="RDFC created")]
 fn invalid_calendar() { check_date("2026-02-29T03:04:05.123456Z".as_bytes()); }

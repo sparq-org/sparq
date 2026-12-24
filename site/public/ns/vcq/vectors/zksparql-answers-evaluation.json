@@ -1,0 +1,308 @@
+{
+  "set": "Evaluation",
+  "document": "zksparql-answers",
+  "requirements": [
+    "VCQ-ANS-7"
+  ],
+  "description": "Recognized datatypes (VCQ-ANS-7): the ASK queries that the implementation report's description of this set (Table 12) gives with their answers. Each query has no triple pattern, so its answer does not depend on the credentials. The query text is as the report writes it; the prefix xsd is that of the namespace table of the main specification. The other vectors of this set (requests with answers over given credentials, the IRI call without BASE, one vector per recognized datatype) are not yet published.",
+  "coverage": "partial",
+  "vectors": [
+    {
+      "id": "evaluation-1",
+      "description": "Different literals of an unrecognized datatype: = is an error, so the negation is an error and the filter rejects the solution (an error, not false).",
+      "requirements": [
+        "VCQ-ANS-7"
+      ],
+      "input": {
+        "query": "ASK { FILTER(!(\"A\"^^<urn:example:t> = \"B\"^^<urn:example:t>)) }",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "answer": false
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.answer": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(!(\"A\"^^<urn:example:t> = \"B\"^^<urn:example:t>)) }`, `false`"
+          }
+        }
+      }
+    },
+    {
+      "id": "evaluation-2",
+      "description": "Identical terms of an unrecognized datatype are equal.",
+      "requirements": [
+        "VCQ-ANS-7"
+      ],
+      "input": {
+        "query": "ASK { FILTER(\"A\"^^<urn:example:t> = \"A\"^^<urn:example:t>) }",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "answer": true
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.answer": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"A\"^^<urn:example:t> = \"A\"^^<urn:example:t>) }`, `true`"
+          }
+        }
+      }
+    },
+    {
+      "id": "evaluation-3",
+      "description": "Well-typed literals of two recognized datatypes compare by value and are unequal.",
+      "requirements": [
+        "VCQ-ANS-7"
+      ],
+      "input": {
+        "query": "ASK { FILTER(!(\"1\"^^xsd:integer = \"a\")) }",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "answer": true
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.answer": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(!(\"1\"^^xsd:integer = \"a\")) }`, `true`"
+          }
+        }
+      }
+    },
+    {
+      "id": "evaluation-4",
+      "description": "An ill-typed literal of a recognized datatype makes = an error.",
+      "requirements": [
+        "VCQ-ANS-7"
+      ],
+      "input": {
+        "query": "ASK { FILTER(!(\"x\"^^xsd:integer = \"1\"^^xsd:integer)) }",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "answer": false
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.answer": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(!(\"x\"^^xsd:integer = \"1\"^^xsd:integer)) }`, `false`"
+          }
+        }
+      }
+    },
+    {
+      "id": "evaluation-5",
+      "description": "Numeric literals of two recognized datatypes compare by value.",
+      "requirements": [
+        "VCQ-ANS-7"
+      ],
+      "input": {
+        "query": "ASK { FILTER(\"1\"^^xsd:int = \"1.0\"^^xsd:decimal) }",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "answer": true
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.answer": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"1\"^^xsd:int = \"1.0\"^^xsd:decimal) }`, `true`"
+          }
+        }
+      }
+    },
+    {
+      "id": "evaluation-6",
+      "description": "NaN under =: the operator mapping applies op:numeric-equal, which is false for NaN, before the sameValue fallback.",
+      "requirements": [
+        "VCQ-ANS-7"
+      ],
+      "input": {
+        "query": "ASK { FILTER(\"NaN\"^^xsd:double = \"NaN\"^^xsd:double) }",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "answer": false
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.answer": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"NaN\"^^xsd:double = \"NaN\"^^xsd:double) }`, `false`"
+          }
+        }
+      }
+    },
+    {
+      "id": "evaluation-7",
+      "description": "NaN under !=: the negation of op:numeric-equal is true for the same operands.",
+      "requirements": [
+        "VCQ-ANS-7"
+      ],
+      "input": {
+        "query": "ASK { FILTER(\"NaN\"^^xsd:double != \"NaN\"^^xsd:double) }",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "answer": true
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.answer": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"NaN\"^^xsd:double != \"NaN\"^^xsd:double) }` and `ASK { FILTER(sameTerm(\"NaN\"^^xsd:double, \"NaN\"^^xsd:double)) }`, both `true`"
+          }
+        }
+      }
+    },
+    {
+      "id": "evaluation-8",
+      "description": "sameTerm on two identical NaN literals: the terms are identical.",
+      "requirements": [
+        "VCQ-ANS-7"
+      ],
+      "input": {
+        "query": "ASK { FILTER(sameTerm(\"NaN\"^^xsd:double, \"NaN\"^^xsd:double)) }",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "answer": true
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.answer": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"NaN\"^^xsd:double != \"NaN\"^^xsd:double) }` and `ASK { FILTER(sameTerm(\"NaN\"^^xsd:double, \"NaN\"^^xsd:double)) }`, both `true`"
+          }
+        }
+      }
+    },
+    {
+      "id": "evaluation-9",
+      "description": "Ordering of two rdf:langString literals: no case of the operator mapping applies, so < raises an error, the negation is an error and the filter rejects the solution.",
+      "requirements": [
+        "VCQ-ANS-7"
+      ],
+      "input": {
+        "query": "ASK { FILTER(!(\"a\"@en < \"b\"@en)) }",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "answer": false
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.answer": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(!(\"a\"@en < \"b\"@en)) }`, `false`"
+          }
+        }
+      }
+    }
+  ]
+}

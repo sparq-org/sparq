@@ -1308,6 +1308,10 @@
         "error_kind": "string",
         "string": "subject kind"
       },
+      "2854304875834439363": {
+        "error_kind": "string",
+        "string": "credentialSubject absent on credential root"
+      },
       "2855781945539169777": {
         "error_kind": "string",
         "string": "compiled status policy"
