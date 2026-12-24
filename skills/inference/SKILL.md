@@ -772,7 +772,13 @@ up** into an existential class assertion `a : ∃p.(⊓ types ⊓ ⊓ ∃q.⟨ch
 SOUNDLY in both directions (so `somevaluesfrom2bnode` / `WebOnt-someValuesFrom-003` graduate to
 genuine passes); any non-rollable shape — shared between two assertions, cyclic, a named/nominal
 successor, or an unanchored free-existential root — abstains fail-closed
-(`ConclusionAnonymousIndividual`), never a skolem `NotEntailed`.
+(`ConclusionAnonymousIndividual`), never a skolem `NotEntailed`. **OWL 2 DL fall-through
+(#4762):** whatever these layers abstain on, L1 refusals included, is asked of the `owl2dl`
+hypertableau (`Branch::OwlDlHypertableau`; the caller's budget times ten), which decides
+inverses, cardinalities, nominals, data properties, chains and the top and bottom properties,
+and rolls up shared or named-successor blank nodes. The original abstention comes back when it
+gives no verdict either. **Punned IRIs** (class, object property and individual at once, legal
+in OWL 2 DL) are decided with each use on its own (#4588).
 
 **L5 — the conformance DIRECT-arm (`sparq-conformance`, opt-in `dl-direct` feature, bead
 sq-pbz04.4.5):** NOW BUILT. `inference::dl_suite::run_direct_arm` runs the DIRECT-sanctioned
@@ -814,8 +820,8 @@ the whole graph, never a partial extraction):
 | Malformed class expression (missing filler/property, conflicting shapes, cyclic, bare blank) | Refused | `MalformedClassExpression` |
 | Undeclared predicate (role-vs-annotation ambiguous); RDF 1.2 triple term | Refused | `Unclassifiable` |
 
-**L4 dispatch — consistency** (`check.rs` `UnknownReason`; in-order, non-falling-through;
-`Branch` set for traceability on every verdict):
+**L4 dispatch — consistency** (`check.rs` `UnknownReason`; in-order; an abstention falls
+through to the ALCH tableau, then to `owl2dl`; `Branch` set for traceability on every verdict):
 
 | Branch | Decides `Consistent` | Decides `Inconsistent` | Abstains (`UnknownReason`) |
 |---|---|---|---|
@@ -823,8 +829,10 @@ the whole graph, never a partial extraction):
 | EL (in-EL; ⊤-free TBox; no ABox; no skipped/unapplied axioms) | Yes (empty-interpretation model construction) | Never | `ElSkippedAxioms`, `ElUnappliedAxioms`, `ElTopGuard` |
 | QL (in-QL; opt-in `dispatch_ql`, sq-fj8lj → sparq-reason-ql's `ql-consistency` checker over the raw triples) | Only past the QL crate's OWN capture accounting (`fully_captured()` ∧ `consistency_uncaptured == 0`; L2's `In` only routes, never justifies) | Yes (violation query matched — sound at any capture level by monotonicity) | `QlCaptureGap` (the QL crate's gap accounting); without `dispatch_ql`: `QlConsistencyPending` (always) |
 | ALCH (all else the L1 extractor accepted) | Yes (complete for L1 fragment) | Yes (complete for L1 fragment) | `ResourceBudget` |
+| `owl2dl` (every abstention above, L1 refusals included) | Yes, unless an undeclared property's triples were read as annotations | Yes | the first abstention, unchanged |
 
-**L4 dispatch — entailment** (all conclusion kinds routed through the complete ALCH tableau):
+**L4 dispatch — entailment** (all conclusion kinds routed through the complete ALCH tableau;
+what it abstains on goes to `owl2dl::entails`):
 
 | Conclusion kind | Decides `Entailed` / `NotEntailed` | Abstains (`UnknownReason`) |
 |---|---|---|
@@ -836,9 +844,9 @@ the whole graph, never a partial extraction):
 | A future axiom kind without an argued encoding (none expressible today) | Never | `UnencodedConclusion` |
 | Deterministic count budget exhausted mid-search | Never | `ResourceBudget` |
 
-Deferred constructs — inverse roles, cardinality/functionality, nominals, transitivity,
-`sameAs`/`differentFrom`, datatypes, keys — are each **rejected, never mis-mapped**, with a
-named reason and unlock path in the deferral ledger: `sparq-conformance/tests/dl_suite.rs`
+Constructs outside the ALCH layers — inverse roles, cardinality/functionality, nominals,
+transitivity, `sameAs`/`differentFrom`, datatypes, keys — are each **rejected there, never
+mis-mapped**, and left to `owl2dl`. What still gets no verdict is in the deferral ledger: `sparq-conformance/tests/dl_suite.rs`
 (`DOCUMENTED_DIVERGENCES`, `DL_DIRECT_ABSTAINED`, `DL_PROFILE_ABSTAINED`) and the design
 record `research/owl2-direct-semantics-scoping.md`.
 
@@ -860,8 +868,8 @@ definitions) and returns a `DlProfileReport`. It is fail-closed: `verdict()` is
 content, an unloaded imports closure, anonymous individuals outside an anonymous forest,
 literal values beyond the represented range such as a year past `i64` or a language tag
 that is not well-formed BCP 47 (or, in an `rdf:PlainLiteral`, not a `langtag`), and the facet space of a bound outside the restricted
-datatype's value space, and whether operands with cardinality restrictions are distinct). Cardinalities must be valid non-negative `xsd:nonNegativeInteger` or
-`xsd:integer` literals; others are refused as unsupported. Lexical forms get no
+datatype's value space, and whether operands with cardinality restrictions are distinct). A cardinality is any literal
+whose value is a non-negative integer (`"1"^^xsd:int` too); others are refused as unsupported. Lexical forms get no
 whitespace normalisation (RDF applies no `whiteSpace` facet), and with unloaded imports
 the violations an import could repair (undeclared entities, unknown datatypes) are
 unchecked rather than definite.
@@ -993,6 +1001,17 @@ check. The extension handles named ranges and literal values. A facet on an adde
 datatype gives `DatatypeUnknown`. `check_dl` and the profile in each report always check
 the standard OWL 2 map. For standalone datatype queries, `DatatypeMap::builtin` and
 `DatatypeMap::parse_value` also accept the extension.
+
+`owl2dl::entails(&mut dict, &premise, &conclusion, budget)` decides whether one graph entails
+another under the Direct Semantics: `Entailed`, `NotEntailed` or `Unknown(reason)`. It refutes
+each conclusion axiom in turn (every axiom kind; the budget is per refutation), so one failing
+axiom settles the answer. Properties and datatypes the premise declares need not be declared in
+the conclusion, and annotations are not compared. Blank nodes of the conclusion are existential:
+a tree of them, with any number of named neighbours, becomes one class expression. `Unknown` is
+the answer for cycles and equality of blank nodes, a `HasKey` or `DatatypeDefinition` the premise
+does not state, `SubDataPropertyOf` / `DisjointDataProperties` that the premise neither states nor
+refutes with one of its literals, ill-typed literals in the conclusion, and an individual new to a
+premise with keys (unless the premise is inconsistent, which entails everything).
 
 `justify(&dict, &triples, &onto, &report, budget, datatype_map, max_checks)` returns one
 subset-minimal logical axiom set per explained verdict as N-Triples lines. Each

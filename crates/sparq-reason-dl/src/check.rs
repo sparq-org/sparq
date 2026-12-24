@@ -16,10 +16,11 @@
 //! | 2 | EL (in-EL) | `sparq_reason_el::Classifier::classify` | only for a pure ⊤-free EL+⊥ TBox (argument below) | never (see the ⊤ guard) | [`UnknownReason::ElSkippedAxioms`], [`UnknownReason::ElUnappliedAxioms`], [`UnknownReason::ElTopGuard`] |
 //! | 3 | QL (in-QL) | `sparq_reason_ql::check_consistency` (opt-in feature `dispatch_ql`, sq-fj8lj); without it, none — deferred | only past the QL crate's own capture accounting (see §"QL branch soundness") | sound at any capture level (monotonicity) | [`UnknownReason::QlCaptureGap`]; without `dispatch_ql`, [`UnknownReason::QlConsistencyPending`] (always) |
 //! | 4 | ALCH (everything else L1 extracted) | the L3 tableau | complete for the fragment | complete for the fragment | [`UnknownReason::ResourceBudget`] |
-//! | 4′ | any of 1–3 that ABSTAINED (except PR1 punning) | the same L3 tableau | complete for the fragment | complete for the fragment | the ORIGINAL branch's abstention, kept verbatim |
+//! | 4′ | any of 1–3 that ABSTAINED | the same L3 tableau | complete for the fragment | complete for the fragment | the ORIGINAL branch's abstention, kept verbatim |
 //! | — | extraction failed | none | never | never | [`UnknownReason::OutOfFragment`] |
 //!
-//! Row 4′ is the guard-abstention fall-through (sq-pbz04.4.8) — see below.
+//! Row 4′ is the guard-abstention fall-through (sq-pbz04.4.8) — see below. An abstention left
+//! after all of these is asked of the OWL 2 DL hypertableau (§"OWL 2 DL fall-through").
 //!
 //! **Opt-in transitive roles (sq-zfwzq, feature `dl_transitive`):** an ontology
 //! declaring `owl:TransitiveProperty` (the feature-gated `TransitiveObjectProperty` axiom
@@ -52,13 +53,12 @@
 //!    count budget), the owner's original outcome is returned UNCHANGED — same verdict, same
 //!    reason, same [`Branch`]. The tableau never overwrites a guard's diagnosis with a
 //!    `ResourceBudget` one it earned second.
-//! 3. [`UnknownReason::RlPr1Preconditions`] does NOT fall through. It is the one abstention
-//!    that is not an incompleteness guard: usage-level punning means the input is ill-posed
-//!    as an OWL 2 DL ontology, so the L1 shadow is one arbitrary reading of it rather than
-//!    a faithful one, and a definitive verdict on that shadow would be a verdict on a
-//!    different ontology. Fail-closed, unchanged. (An input that puns but is in NO profile
-//!    already reaches the tableau through branch 4; making that boundary uniform is
-//!    deliberately out of this bead's scope.)
+//! 3. [`UnknownReason::RlPr1Preconditions`] falls through like the others (#4588). OWL 2 DL
+//!    allows an IRI to be a class, an object property and an individual at once (Structural
+//!    Specification §5.8.1 forbids only class/datatype and property-kind overlaps, which the
+//!    L1 model cannot hold), and the Direct Semantics interprets each use separately. The
+//!    tableau keeps class names, roles and individuals apart in the same way, so punned input
+//!    is ordinary input to it. Only the RL rules, which work on triples, mix the uses.
 //! 4. With `dl_transitive` a transitivity-bearing ontology never gets here — it short-
 //!    circuits to the ALCH+S tableau BEFORE the profile dispatch, so the fall-through has
 //!    nothing to add for it.
@@ -74,6 +74,24 @@
 //! [`UnknownReason::QlConsistencyPending`], which is a deferral of the QL PROCEDURE, not a
 //! claim that the ontology is undecidable here.
 //!
+//! ## OWL 2 DL fall-through (#4762)
+//!
+//! What everything above abstains on, L1 refusals included, is asked of the OWL 2 DL
+//! hypertableau ([`crate::owl2dl`]), attributed to [`Branch::OwlDlHypertableau`]. It reads the
+//! graph again with its own mapping, so nothing depends on the part of it L1 could represent:
+//! inverses, cardinalities, nominals, data properties, chains and the top and bottom
+//! properties are decided there. If it gives no verdict either, the first abstention is
+//! returned unchanged. Its verdicts are used under two conditions:
+//!
+//! - none at all when its profile check finds reserved vocabulary used as an entity or an
+//!   illegal pun: such an axiom may not mean what it says;
+//! - only `Inconsistent` / `Entailed` when triples of an undeclared property were read as
+//!   annotations: these hold for any superset of the axioms read, a model of them does not.
+//!
+//! Its budget is the caller's tableau budget times ten in each count (the ratio of the two
+//! defaults), so a pinned budget still bounds the whole check. The refutation encodings and
+//! the reading of conclusion blank nodes are described in [`crate::owl2dl::entail`].
+//!
 //! ## RL branch soundness
 //!
 //! - `Inconsistent`: the implemented RL/RDF rules are sound, and for RL ontologies Theorem
@@ -84,8 +102,8 @@
 //!   contributes no logical triples in the L1 fragment, and unknown typings fail extraction);
 //!   (b) *no annotation axioms* — guaranteed structurally: the fail-closed L1 mapping has no
 //!   annotation-axiom shape (built-in annotations are ignored, unknown predicates refuse the
-//!   graph). A punning violation abstains BOTH verdicts (under punning the input is not an
-//!   OWL 2 DL ontology, so a Direct-Semantics verdict is ill-posed).
+//!   graph). A punning violation abstains BOTH verdicts (the theorem does not cover the input;
+//!   the tableau then decides it, rule 3 above).
 //! - `Consistent` ("no clash") additionally needs rule-set *completeness*, which sparq's RL
 //!   does not globally have — 13 documented divergences (`DOCUMENTED_DIVERGENCES` in
 //!   sparq-conformance's `owl_suite.rs`). The **divergence guard** abstains when the model
@@ -298,14 +316,16 @@
 //!
 //! # Honest boundary
 //!
-//! This module never claims completeness beyond the argued fragment: the only complete
-//! branch is the ALCH tableau (within budget); RL `Consistent` is guard-narrowed, EL
+//! This module never claims completeness beyond the argued fragments: the complete branches
+//! are the ALCH tableau and the OWL 2 DL hypertableau (each within its budget and fragment); RL `Consistent` is guard-narrowed, EL
 //! `Consistent` is ⊤-free-TBox-narrowed, QL consistency is capture-accounting-narrowed
 //! under the opt-in `dispatch_ql` feature (and wholly deferred without it), and every
 //! uncertain case is a typed [`UnknownReason`].
 
 use crate::extract::{extract, extract_rewriting_bottom};
 use crate::model::{Axiom, ClassExpression, ObjectPropertyExpression, Ontology};
+use crate::owl2dl::entail::{incomplete, misread};
+use crate::owl2dl::{self, entails, Consistency, Entailment, Reasoner};
 use crate::profile::profiles;
 // sq-pbz04.4.10: the L1 forward renderer is the Ontology→triples encoder the
 // refutation budget fallback needs to hand an augmented model to the triple-consuming RL/EL
@@ -348,6 +368,9 @@ pub enum Branch {
     /// owning profile branch abstained and whose verdict the tableau then supplied (module
     /// docs §"Guard-abstention tableau fall-through").
     AlchTableau,
+    /// The OWL 2 DL hypertableau ([`crate::owl2dl`]), asked when every ALCH layer above
+    /// abstained (module docs §"OWL 2 DL fall-through").
+    OwlDlHypertableau,
 }
 
 /// Why the checker abstained. Fail-closed: no reason ever degrades into a verdict.
@@ -358,7 +381,8 @@ pub enum UnknownReason {
     /// construct outside the ALCH structural fragment, or is malformed.
     OutOfFragment(String),
     /// The RL branch matched but a Theorem PR1 precondition failed (usage-level punning);
-    /// the Direct-Semantics bridge does not apply, so BOTH verdicts are withheld.
+    /// the Direct-Semantics bridge does not apply, so the branch withholds BOTH verdicts, and
+    /// the tableaux gave none either.
     RlPr1Preconditions(String),
     /// The RL branch found no clash, but the model touches a construct implicated in the
     /// documented RL rule-set divergences, so "no clash" does not certify consistency.
@@ -538,8 +562,26 @@ impl DirectChecker {
     /// [`UnknownReason::OutOfFragment`]. Every guard fails closed. An abstaining profile
     /// branch falls through to the ALCH tableau and keeps its own abstention if that adds
     /// nothing (module docs §"Guard-abstention tableau fall-through").
+    ///
+    /// What the ALCH layers abstain on is asked of the OWL 2 DL hypertableau
+    /// ([`Branch::OwlDlHypertableau`], module docs §"OWL 2 DL fall-through").
     #[must_use]
     pub fn consistency(&self, dict: &mut Dict, triples: &[[Id; 3]]) -> ConsistencyOutcome {
+        let owner = self.alch_consistency(dict, triples);
+        if !owner.verdict.is_unknown() {
+            return owner;
+        }
+        match owl_dl_consistency(dict, triples, owl_dl_budget(self.budget)) {
+            Some(verdict) => ConsistencyOutcome {
+                verdict,
+                branch: Branch::OwlDlHypertableau,
+            },
+            None => owner,
+        }
+    }
+
+    /// The dispatch over the ALCH fragment (module docs table).
+    fn alch_consistency(&self, dict: &mut Dict, triples: &[[Id; 3]]) -> ConsistencyOutcome {
         let (onto, bottom_rewritten) = match extract_rewriting_bottom(dict, triples) {
             Ok(extracted) => extracted,
             Err(e) => {
@@ -632,8 +674,33 @@ impl DirectChecker {
     /// conclusion axiom entailed; the first definitively-not-entailed axiom returns
     /// `NotEntailed`; otherwise any abstention returns `Unknown` (fail-closed). An empty
     /// conclusion is trivially `Entailed`.
+    ///
+    /// What the ALCH layers abstain on is asked of [`owl2dl::entails`], as for
+    /// [`consistency`](Self::consistency).
     #[must_use]
     pub fn entailment(
+        &self,
+        dict: &mut Dict,
+        premise: &[[Id; 3]],
+        conclusion: &[[Id; 3]],
+    ) -> EntailmentOutcome {
+        let owner = self.alch_entailment(dict, premise, conclusion);
+        if !owner.verdict.is_unknown() {
+            return owner;
+        }
+        let verdict = match entails(dict, premise, conclusion, owl_dl_budget(self.budget)) {
+            Entailment::Entailed => EntailmentVerdict::Entailed,
+            Entailment::NotEntailed => EntailmentVerdict::NotEntailed,
+            Entailment::Unknown(_) => return owner,
+        };
+        EntailmentOutcome {
+            verdict,
+            branch: Branch::OwlDlHypertableau,
+        }
+    }
+
+    /// Entailment over the ALCH fragment (module docs).
+    fn alch_entailment(
         &self,
         dict: &mut Dict,
         premise: &[[Id; 3]],
@@ -1223,6 +1290,35 @@ fn ql_kb(dict: &Dict, triples: &[[Id; 3]]) -> Result<Vec<oxrdf::Triple>, String>
 // ALCH branch
 // -------------------------------------------------------------------------------------------
 
+/// The hypertableau budget for a checker with tableau budget `b`: ten times each cap, the
+/// ratio of the two defaults, so a caller's bound still bounds the whole check.
+fn owl_dl_budget(b: Budget) -> owl2dl::Budget {
+    owl2dl::Budget {
+        max_steps: (b.max_rule_applications as u64).saturating_mul(10),
+        max_nodes: b.max_nodes.saturating_mul(10),
+    }
+}
+
+/// Consistency by the OWL 2 DL hypertableau (module docs §"OWL 2 DL fall-through"); `None`
+/// when it gives no verdict.
+fn owl_dl_consistency(
+    dict: &Dict,
+    triples: &[[Id; 3]],
+    budget: owl2dl::Budget,
+) -> Option<ConsistencyVerdict> {
+    let onto = owl2dl::extract(dict, triples).ok()?;
+    if misread(dict, &onto).is_some() {
+        return None;
+    }
+    match Reasoner::new(dict, &onto, budget).ok()?.consistency() {
+        Consistency::Inconsistent => Some(ConsistencyVerdict::Inconsistent),
+        Consistency::Consistent if incomplete(&onto).is_none() => {
+            Some(ConsistencyVerdict::Consistent)
+        }
+        Consistency::Consistent | Consistency::Unknown(_) => None,
+    }
+}
+
 /// Guard-abstention fall-through (sq-pbz04.4.8; module docs
 /// §"Guard-abstention tableau fall-through", design record §4 as amended).
 ///
@@ -1237,16 +1333,6 @@ fn tableau_fall_through(
     onto: &Ontology,
     budget: Budget,
 ) -> ConsistencyOutcome {
-    // The PR1 punning abstention is NOT an incompleteness guard: it says the input is
-    // ill-posed as an OWL 2 DL ontology (an id used as class AND individual AND/OR
-    // property), so the L1 shadow the tableau would decide is one arbitrary reading of it.
-    // Fail closed — this abstention keeps its ownership (module docs).
-    if matches!(
-        owner.verdict,
-        ConsistencyVerdict::Unknown(UnknownReason::RlPr1Preconditions(_))
-    ) {
-        return owner;
-    }
     let verdict = tableau_consistency(onto, budget);
     if verdict.is_unknown() {
         // The tableau added nothing (budget exhaustion): the honest attribution is the

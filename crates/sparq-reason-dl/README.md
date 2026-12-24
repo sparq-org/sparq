@@ -17,7 +17,8 @@ Direct-Semantics code, deps, or cost by default; DL is engaged only by depending
 > fail-closed as `Unknown(OutOfFragment)` BEFORE reasoning, and deterministic count-budget
 > exhaustion is `Unknown(ResourceBudget)`, never a verdict. The L4 dispatch narrows its RL/EL
 > verdicts further behind explicit completeness guards (see the `check` module docs for the
-> per-branch table). See the design record for the full scope and deferral ledger.
+> per-branch table), and asks the OWL 2 DL hypertableau (`owl2dl`) what the ALCH layers abstain
+> on. See the design record for the full scope and deferral ledger.
 
 ## 🚀 Quickstart
 
@@ -84,7 +85,8 @@ completeness argument (Baader–Sattler 2001) is reproduced in the `tableau` mod
 supplies negation normal form and the finite subexpression closure the argument rests on.
 
 **Fragment dispatch (L4, bead sq-pbz04.4.4, feature `dispatch`):** consistency checking
-across guarded RL/EL/QL branches and the ALCH tableau, plus entailment-by-refutation.
+across guarded RL/EL/QL branches, the ALCH tableau and, for the rest of OWL 2 DL, the
+`owl2dl` hypertableau, plus entailment-by-refutation. Punned IRIs are decided, each use on its own.
 See the [crate-level rustdoc](src/lib.rs)
 for per-branch guards, fallback rules, and entailment details. The optional reasoner
 dependencies stay **off by default**, so L1–L3 stay dependency-light.
@@ -92,8 +94,8 @@ dependencies stay **off by default**, so L1–L3 stay dependency-light.
 **Transitive roles (opt-in `dl_transitive`, OFF by default, sq-zfwzq):** `owl:TransitiveProperty`
 via the tableau's ∀₊-rule, argued in the `tableau` docs §5a. Transitivity-bearing premises may
 also supply the already-established role kind for declaration-free conclusion assertions;
-unknown conclusion predicates still fail closed. **Deferred** (each rejected, never
-mis-mapped): inverses, cardinality, nominals, `sameAs`, datatypes, keys — see the design record.
+unknown conclusion predicates still fail closed. The ALCH layers reject (never mis-map)
+inverses, cardinality, nominals, `sameAs`, datatypes and keys; `owl2dl` covers them.
 
 **OWL 2 DL hypertableau (`owl2dl`).** Use `extract` and `check` for consistency,
 classification and a strict OWL 2 DL profile report with `annotation_only` diagnostics.
@@ -102,6 +104,8 @@ Unresolved ordinary assertion predicates stay visible when filtering those diagn
 Pass `DatatypeMap::Extended` to `extract_with_datatype_map` and `check_with_datatype_map`
 for XSD dates, times, years, year-months and durations in logical axioms. The extension
 supports named ranges and literals. Extended datatype facet restrictions remain undecided.
+`entails` decides whether one graph entails another, blank nodes of the conclusion being
+existential.
 `justify` uses bounded rechecks to find subset-minimal sets of logical axioms. It returns
 their N-Triples and separate typing declarations, including inferred entity kinds. Replay
 both lists together with the original datatype map.

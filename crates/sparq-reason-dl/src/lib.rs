@@ -33,16 +33,21 @@
 //!
 //! A profile branch that ABSTAINS falls through to that tableau (sq-pbz04.4.8) — sound with no new
 //! argument, since every L1-extracted ontology is inside the ALCH fragment by construction; a
-//! branch that DECIDED is never preempted, an abstaining tableau returns the branch's own reason
-//! unchanged, and the PR1 punning abstention (ill-posed input, not an incompleteness guard) does
-//! not fall through.
+//! branch that DECIDED is never preempted, and an abstaining tableau returns the branch's own
+//! reason unchanged. Punned input falls through too (#4588): OWL 2 DL allows it, and the tableau
+//! keeps the uses of an IRI apart as the Direct Semantics does.
+//!
+//! What all of these abstain on, L1 refusals included, is asked of the OWL 2 DL hypertableau
+//! ([`owl2dl`], branch `OwlDlHypertableau`) under the same budget times ten; its own abstention
+//! leaves the first one in place.
 //!
 //! The **empty built-in roles** `owl:bottomObjectProperty` / `owl:bottomDataProperty` are decided
 //! by the checker (#4762): its extraction rewrites `∃⊥.C` to `⊥`, `∀⊥.C` to `⊤`, an assertion over
 //! them to `⊥(a)`, and drops `⊥ ⊑ r`, then hands that ontology straight to the tableau (never to a
 //! profile branch, which would re-read the raw triples); the public `extract()` still refuses them,
-//! and ⊥ as a super-property, `rdfs:domain`/`rdfs:range` on it, cardinality over it, and every use
-//! of `owl:topObjectProperty` / `owl:topDataProperty` stay refused.
+//! as it does `owl:topObjectProperty` / `owl:topDataProperty`. The checker decides the top object
+//! property and the other uses of ⊥ (as a super-property, `rdfs:domain`/`rdfs:range` on it) with
+//! the hypertableau.
 //!
 //! `check::DirectChecker::entailment` decides premise ⊨ conclusion per conclusion-axiom by sound
 //! refutation encodings on the tableau (GCI / class-assertion / the fresh-class trick, its
