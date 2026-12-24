@@ -7,23 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+### Changed
 
-- **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
-  magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
+- **sparq-server:** `ServerConfig::solid_authz_trust_auto_budget` records automatic
+  or explicit combined-budget selection. The default infers it from the existing
+  limit and transport settings; embedders can also choose it explicitly.
 
-- **sparq-lws-core (LWS):** `SOLID_SERVER_LWS_MOUNT_BASE_PATH` opts the native
-  listener into mounting at the path in `SOLID_SERVER_BASE_URL`; the default
-  remains storage-relative routing behind a prefix-stripping proxy. The bare
-  mount root redirects with `308` to its trailing-slash URL, preserving the query.
-  Paths outside the mount, dot segments after the prefix, and protected-resource
-  metadata paths under the storage prefix return `404`; origin-level discovery
-  stays unchanged. Unrecognized non-empty switch values fail startup.
+- **sparq-server:** a sole trust-limit environment override retains the legacy
+  signature/pair ceiling and derives its companion verification allowance from
+  the transport limit. Explicit paired overrides remain independent.
 
-- **sparq-lws-core:** lifecycle starts establish a writer epoch before intent recovery.
-  HTTP index updates carry that epoch alongside their per-operation nonce guards.
-  In-memory and embedded clients need no durable epoch. The HTTP backend remains
-  refused for LWS because it does not assure exclusive index ownership.
+- **sparq-server:** combined trust pricing includes public-key decoding and each
+  credential's canonicalize-and-commit before admission. Its default allowance
+  accommodates the existing rule/credential and certification boundaries, while
+  the original pairing allowance remains independently enforced.
 
 ### Fixed
 
@@ -49,6 +46,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   separate accounting scopes. Resource pruning preserves the request deadline
   without spending the input enumeration allowance again. Group writes meter
   only documents read by accepted WAC controls.
+
+## [0.1.9] - 2026-12-19
+
+A patch release that makes the published `@sparq-org/sparq` wasm and wasm-node bundles
+evaluate REGEX/REPLACE, the hash builtins, NOW/RAND/UUID/STRUUID and the `xsd:date` cast. It
+also carries every change merged since 0.1.8, listed below. This entry does not mean the
+release is published: verify the tagged run and every registry and release artifact.
+crates.io publication still waits on the bootstrap.
+
+### Added
+
+- **@sparq-org/sparq (wasm, wasm-node):** the published bundles now evaluate
+  `REGEX`/`REPLACE`, `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512` and
+  `NOW`/`RAND`/`UUID`/`STRUUID`. New opt-in features: `sparq-wasm` `digest` and
+  `volatile-builtins`, and `sparq-engine` `wasm-volatile-builtins`, which reads
+  the clock from the host `Date` and entropy from `crypto.getRandomValues`. The
+  lean bundle is unchanged.
+
+- **sparq-engine:** the `xsd:date` constructor cast. A string must be a valid
+  date lexical; a dateTime keeps its local date and timezone.
+
+- **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
+  magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
+
+- **sparq-lws-core (LWS):** `SOLID_SERVER_LWS_MOUNT_BASE_PATH` opts the native
+  listener into mounting at the path in `SOLID_SERVER_BASE_URL`; the default
+  remains storage-relative routing behind a prefix-stripping proxy. The bare
+  mount root redirects with `308` to its trailing-slash URL, preserving the query.
+  Paths outside the mount, dot segments after the prefix, and protected-resource
+  metadata paths under the storage prefix return `404`; origin-level discovery
+  stays unchanged. Unrecognized non-empty switch values fail startup.
+
+- **sparq-lws-core:** lifecycle starts establish a writer epoch before intent recovery.
+  HTTP index updates carry that epoch alongside their per-operation nonce guards.
+  In-memory and embedded clients need no durable epoch. The HTTP backend remains
+  refused for LWS because it does not assure exclusive index ownership.
+
+### Fixed
+
+- **sparq-server / sparq-engine:** the server's default build enables the equality-FILTER
+  value join. `FILTER(?a = ?b)` across otherwise disconnected pattern groups (the SP2Bench
+  q05a/q12a shape) runs as a hash join under the query deadline instead of a cross product,
+  including for ASK and LIMIT. The join polls the deadline and cancellation flag; a row or
+  byte budget still selects the original plan.
 
 - **sparq-core / sparq-engine:** the numeric cache skips decimals that can lose
   precision or underflow, so FILTER agrees with BIND (#7322). Opening an older
@@ -87,19 +128,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The builtin LWS.net ratchet checks exact expected failure names and requires their removal when they pass.
 
 ### Changed
-
-- **sparq-server:** `ServerConfig::solid_authz_trust_auto_budget` records automatic
-  or explicit combined-budget selection. The default infers it from the existing
-  limit and transport settings; embedders can also choose it explicitly.
-
-- **sparq-server:** a sole trust-limit environment override retains the legacy
-  signature/pair ceiling and derives its companion verification allowance from
-  the transport limit. Explicit paired overrides remain independent.
-
-- **sparq-server:** combined trust pricing includes public-key decoding and each
-  credential's canonicalize-and-commit before admission. Its default allowance
-  accommodates the existing rule/credential and certification boundaries, while
-  the original pairing allowance remains independently enforced.
 
 - **sparq-core:** `Graph::has_high_precision_decimal` is renamed to
   `Graph::has_decimal_needing_exact_comparison` to reflect the magnitude guard.
@@ -2247,7 +2275,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/sparq-org/sparq/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/sparq-org/sparq/compare/v0.1.5...v0.1.6

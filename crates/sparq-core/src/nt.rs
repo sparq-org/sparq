@@ -24,7 +24,7 @@ use std::borrow::Cow;
 /// their order, or the interned term/id bijection (pinned by
 /// `parse_chunk_dict_capacity_is_pure_hint` here and `presizing_is_pure_capacity_hint` for
 /// `parse_block`). Crucially, the reservation is derived ENTIRELY from
-/// the real chunk length: it is `bytes.len() / AVG_NT_LINE_BYTES`, hence never exceeds
+/// the real chunk length: it is at most `bytes.len() / AVG_NT_LINE_BYTES`, so it never exceeds
 /// `bytes.len()` and cannot grow independently of the input. So — unlike HDT's independently
 /// declared `num_strings` (`decode.rs`), which an attacker could set huge behind a tiny file — it
 /// needs no HDT-style clamp against an untrusted count. `64` tracks the mean line of the

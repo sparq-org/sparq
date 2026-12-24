@@ -164,6 +164,14 @@ pub fn validate_created(created: &str) -> Result<(), ProofOptionError> {
     check_created(created, false)
 }
 
+/// Check a proof's `created` value as XSD 1.1 `dateTimeStamp`: like
+/// [`validate_created`], and it also requires `Z` or a numeric offset within
+/// `±14:00`, as Data Integrity requires of `created`. Returns
+/// [`ProofOptionError::Created`] for a value without a time zone.
+pub fn validate_created_zoned(created: &str) -> Result<(), ProofOptionError> {
+    check_created(created, true)
+}
+
 fn check_created(created: &str, require_timezone: bool) -> Result<(), ProofOptionError> {
     check_date_time(created, require_timezone).map_err(|reason| ProofOptionError::Created {
         value: created.to_owned(),

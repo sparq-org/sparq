@@ -360,8 +360,8 @@ canonically. **CSV** writes each value's bare lexical string (datatype/lang drop
 spec); **JSON/XML** carry the full term (value + datatype) unchanged.
 
 <!-- sq-7d3dj.34.2 -->
-**SELECT-JSON streams (TTFB).** The `application/sparql-results+json` SELECT path streams its
-body: the engine serialises on a blocking worker feeding a bounded channel, so the results
+**SELECT-JSON streams (TTFB).** For `application/sparql-results+json` SELECT requests, the
+engine serialises on a blocking worker feeding a bounded channel, so the results
 header + early solutions are written to the socket **before the whole result is serialised**
 (first byte before full materialisation, rather than after it). The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
@@ -437,13 +437,13 @@ solutions it is instantiated from), which both paths do — see
 the first-read finding.
 
 <!-- sq-7d3dj.34.1 -->
-**Single parse per request (HTTP floor).** The read path parses each request query with
-`spargebra` exactly ONCE — the server parses to classify the form + apply any protocol dataset
-override, then hands the resulting algebra straight to the engine's `*_prepared` entry points
-(`query_json_stream_prepared_with_budget` for JSON SELECT, `ask_prepared_with_budget` for ASK),
-so the engine does not re-parse the query string. This shaves one full parse off the per-request
-floor for ARBITRARY novel queries (no query cache — parsing is still paid, just not twice);
-negligible on a trivial `ASK{}` (sub-µs), and larger on realistic multi-pattern queries.
+**Single parse for JSON SELECT and ASK.** For a direct query body or a `query=` form,
+the server keeps the parse used to classify the request. After authorization and generation
+selection it applies any protocol dataset override to that algebra, preserving SPARQL
+`VERSION` declarations. GET and HEAD parse after authorization. Ordinary JSON SELECT and ASK
+execution uses `query_json_stream_prepared_with_budget` for streamed SELECT and
+`ask_prepared_with_budget` for ASK.
+The parse belongs to one request. EXPLAIN and other renderers can parse the query text again.
 
 ```sh
 curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/sparql-results+xml' \
@@ -564,6 +564,14 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 > Zero new dependencies. Drop it with `--no-default-features --features server,jsonld` for an
 > explicitly greedy-GOO build; the sparq-engine LIBRARY default remains OFF for lean library
 > consumers.
+
+<!-- value-join: comment separates the two adjacent blockquotes (markdownlint MD028). -->
+
+> **Default-on equality value join (`value-join` feature).** The server's default set also
+> lights sparq-engine's equality value join: `FILTER(?a = ?b)` across otherwise disconnected
+> pattern groups runs as a hash join instead of a cross product, under the query deadline and
+> for ASK and LIMIT too. It declines to the original plan under `--max-query-rows` /
+> `--max-query-bytes`, and the original FILTER rechecks every joined row.
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)

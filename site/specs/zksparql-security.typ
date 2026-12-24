@@ -1,0 +1,785 @@
+// Security analysis of the ZK-SPARQL specifications (informative): premises, adversaries, and the
+// arguments behind the security and privacy properties that the normative documents state.
+
+
+#import "_lib/spec.typ": spec-head, sotd, intro-section, references, dfn, note, cite, heading-anchor
+
+#set document(title: "Security Analysis of the ZK-SPARQL Specifications")
+#set text(size: 11pt)
+#set par(justify: true)
+#set heading(numbering: "1.")
+#show heading: heading-anchor
+#show table: set par(justify: false)
+#set table(align: left)
+
+#let requirement(slug, id) = context {
+  if target() == "html" {
+    let href = "../" + slug + "/#req-" + lower(id)
+    html.elem("a", attrs: (class: "main-ref", href: href))[#id]
+  } else { text(id) }
+}
+
+#let section(slug, name) = context {
+  if target() == "html" {
+    let href = "../" + slug + "/#" + name
+    html.elem("a", attrs: (class: "main-ref", href: href))[#raw(name)]
+  } else [#raw(name)]
+}
+
+#let mreq = requirement.with("zksparql-answers")
+#let mrk = requirement.with("zk-merkle-cryptosuite")
+#let sig = requirement.with("zk-signature-algorithms")
+#let msec = section.with("zksparql-answers")
+#let mrksec = section.with("zk-merkle-cryptosuite")
+#let ssec = section.with("zk-signature-algorithms")
+
+#spec-head()
+
+#intro-section("abstract", "Abstract")[
+  This analysis gives classical and quantum verdicts for twelve ZK-SPARQL specifications, with their premises, evidence and limits.
+]
+
+#sotd()
+
+This document is informative and defines no requirements.
+
+= Scope and conventions <sec-sec-scope>
+
+Identifiers such as #mreq("VCQ-MTH-6") name requirements of the cited specifications. VCQ identifiers and shared notation belong to #cite("ZKSPARQL-ANSWERS") (#msec("sec-terminology")). Assumptions, steps, tables, verdict codes and tests belong to each named specification. Arguments establish only their stated implications. Tests cover only exercised cases.
+
+Verdict columns C (classical) and Q (quantum) differ from local codes and the witness collection C. The symbols `+`, `−`, `open` and `n/a` mean conditional success, failure, unresolved and inapplicable.
+
+= Adversaries and security claims <sec-sec-adversaries>
+
+Adversaries are efficient unless specified otherwise. Observers include verifiers with presentations and public data, colluding services, issuers, holder operators and carriers. For a stored request and selected entry, #dfn[false acceptance] (E) occurs when the service accepts x without any witness w satisfying ℛ(x,w) (#mreq("VCQ-STM-1")). In chosen issuance the adversary chooses signed inputs without knowing accepted issuers’ secrets.
+
+Public key exposure starts at publication. Distinguish creation, verification and later inspection of evidence. Record verification time and outcome separately. An unnoticed isolation failure can invalidate a decision made under the premises then in force. Once forgery becomes possible, even first verification of old bytes loses its assurance of origin. Loss of hiding can expose recordings to Q regardless of the decision.
+
+Completeness covers both #mreq("VCQ-STM-2") outcomes under their respective premises and the method-specific conditions below.
+
+= Shared cryptographic premises <sec-sec-premises>
+
+Premise names follow #cite("ZKSPARQL-ANSWERS") #msec("sec-premises"), including EUF-CMA, MLD for ML-DSA-44 and STORE. Knowledge soundness (KS) implies soundness. Quantum knowledge error for hash-based systems is system-specific and assumed wherever uncited.
+
+For zero knowledge (ZK), compare real proofs with simulations produced without the witness from public inputs and declared disclosures. Setup simulation also generates parameters and private simulation data. Real and simulated joint distributions of parameters and proofs are identical under perfect ZK, negligibly distant under statistical ZK and classically indistinguishable under computational ZK. Guesses confirmed by public inputs or disclosures fall outside the guarantee.
+
+== Hash security and salt search <sec-sec-hash>
+
+#table(
+  columns: (2fr,1fr,1fr),
+  table.header([Generic work], [C evaluations], [Q queries]),
+  [Preimage / collision for N outputs], [N / √N], [√N / ∛N],
+  [CR-SHA256 / CR-SHA384 #cite("FIPS180-4")], [2¹²⁸ / 2¹⁹²], [2⁸⁵ / 2¹²⁸],
+  [CR-P2 / PRE-P2 #cite("POSEIDON2")], [2¹²⁷ / 2²⁵⁴], [2⁸⁴ / 2¹²⁷],
+)
+
+Quantum collision estimates assume memory comparable to query counts (#cite("GROVER"), #cite("BHT")). Poseidon2 (P) works over the BN254 scalar field of order r ≈ 2²⁵⁴. It has less analysis than SHA-256 and no cited quantum cryptanalysis.
+
+Under RF-SHA256 or RF-P2, even agreed salts need high secret entropy after reduction. With independent tests per guess, searching b uniform bytes costs roughly `2^(8b)` classical evaluations or `2^(4b)` quantum queries, including unreduced packing. A uniform field element costs 2²⁵⁴ or 2¹²⁷ respectively. Repeating data and effective salt repeats the commitment. Known salts permit tests given the remaining inputs.
+
+== Groups and signature security <sec-sec-groups>
+
+The discrete logarithm (DL) of a point is the scalar that multiplies a known base to give that point. Recovering a signing scalar enables forgery. Shor’s algorithm applies to every group below #cite("SHOR").
+
+#table(
+  columns: (1.2fr,0.7fr,0.5fr,2.6fr),
+  table.header([Group or premise], [C work], [Q], [Scope]),
+  [Prime order n], [√n], [−], [Pollard rho costs about √n group operations #cite("RFC6090").],
+  [DL-Ed25519], [2¹²⁶], [−], [#cite("ZK-MERKLE-CRYPTOSUITE") defines DLE (#mrksec("sec-mrk-pq")) and MA1 (#mrksec("sec-mrk-assumptions")). The strict variant has an EUF-CMA proof (#cite("BCJZ-2021"), theorem 3).],
+  [DL-P256 / DL-P384], [2¹²⁸ / 2¹⁹²], [−], [ECDSA uses SHA-256 / SHA-384. The generic group proof assumes uniform collision-resistant hashing, the specified conversion of a point to the signature integer and pseudorandom nonces #cite("BROWN-2005"). Actual signing, including deterministic nonce generation, is assumed compliant.],
+  [DL-BLS12 / DL-BN254], [2¹²⁷ generic], [−], [A pairing maps two source groups bilinearly to a target. The number field sieve estimate for BLS12-381 is about 2¹²⁶. Other BN curves suggest reduced work for BN254 #cite("BD-2019").],
+)
+
+Given `g₁,g₁^a,…,g₁^(a^q),g₂,g₂^a`, two-group q-strong Diffie–Hellman (q-SDH) assumes finding `c ≠ −a` and `g₁^(1/(a+c))` is infeasible. Symmetric pairings use one source. Under two-group q-SDH, #cite("TESSARO-ZHU-2023"), theorem 1, gives BBS unforgeability for q queries, fixed message count, sampled generators and uniform exponent e. Transfer to CoreSign’s hashed e is assumed #cite("CFRG-BBS").
+
+For the interactive BBS proof of knowledge (#cite("TESSARO-ZHU-2023"), §5.2 and appendix B), fix the parameters, key, disclosed positions and values. Assume finding a nontrivial generator relation is infeasible. Two accepting exchanges with the same first message and different challenges then yield a valid signature and consistent message scalars. Honest-verifier simulation is perfect given the public data, a random point U and its issuer multiple xU. A signature (A,e) and reconstructed B supply `(uA,u(B−eA))` for uniform nonzero u. The G2 public key alone gives no such pair. Public-only simulation and hash challenges require separate assumptions.
+
+#cite("KZG"), theorem 1, binds degree-t polynomials under symmetric t-SDH. Extension to two groups on BN254 is assumed. #cite("GROTH16"), theorem 2, gives extraction in the generic bilinear group model. Honest parameters and fixed public inputs give witness-independent proofs even with the combined setup secret, which permits forgery.
+
+== Request origin, association and single use <sec-sec-single-use>
+
+Under CR-SHA256, a proof bound to h identifies the canonical request RDF, including at least 16 unpredictable random challenge bytes (#mreq("VCQ-REQ-17")). The carrier authenticates the sender against the domain. Under STORE, #mreq("VCQ-ALG-13") permits at most one acceptance per challenge despite repeated verification, multiple presentations or binding failure.
+
+= What an accepted answer establishes <sec-sec-acceptance>
+
+#cite("ZKSPARQL-ANSWERS") Definition 6 specifies S1–S4. A verifying signature can exist for any message and valid key. Inferring signing requires access evidence and EUF-CMA. With an unpredictable challenge and request digest binding, these establish post-request use of each scoped subject key (#mreq("VCQ-CHK-3")). Evidence transfers to others. Without holder binding any qualifying witness suffices.
+
+#note[In the over-18 example (#msec("sec-ex-over18")), S1 covers one listed `eddsa-rdfc-2022` licence under `DataIntegrityRdfc`. S2 checks its salted commitment k. S3 establishes a birth date on or before the cutoff. S4 covers result size one, one credential within the limit of four and the subject’s signature. Acceptance does not identify the attendee as the subject.]
+
+== Issuance and attribution <sec-sec-attribution>
+
+One proof with constrained options and a checked key covers canonical N-Quads by digest, statement or leaf, possibly beyond the view. JSON signatures cover payloads. Pinned contexts and conversion determine graphs. Verifiers assess other validity conditions and truth (#mreq("VCQ-ISS-1")).
+
+Callers associate listed (L) and trust-list (T) keys with issuers. For open issuance (O), Verify Answer Presentation step 13 uses supplied keys. Step 14 establishes authority through authenticated controller documents and the issuer decision before Accept (#mreq("VCQ-AUT-5")). A default merge can join `cred:issuer` and claims from different credentials. Issuers can name others. Specific attribution needs graph-scoped `vcq:verifiedIssuers`, one issuer or trust in every admitted issuer for every pattern.
+
+== Computation and statement binding <sec-sec-binding>
+
+Admission and key derivation from the stored entry fix the computation (#mreq("VCQ-REQ-15")). Unchecked keys permit substitution. Evaluator changes require version and fragment checks because RDF identity and SPARQL operators vary across drafts.
+
+Binding (#mreq("VCQ-STM-4")) requires one input sequence per proof across verifier keys, injective encoding and collision-resistant compression. KS alone cannot establish binding because one proof can pass for two true statements. A request has at most one entry per method (#mreq("VCQ-REQ-14")). At fixed configuration, different projections at equal k require ambiguous packing or a digest collision. Modular packing binds only the salt residue.
+
+== Dataset scope and containment <sec-sec-containment>
+
+Views require distinct source credentials (#mreq("VCQ-DAT-5")). Omissions affect empty SELECT, false ASK, `NOT EXISTS`, MINUS and aggregates. With zero credentials, checks hold vacuously and `ASK {}` succeeds. Even fixed k limits absence claims to the agreed collection.
+
+*Proof of the monotonicity lemma* (#cite("ZKSPARQL-ANSWERS"), #msec("sec-answers")). Let D′ contain the view dataset V under σ. Induct on a Definition 5 pattern P. Basic patterns, including empty ones, retain their matches under σ. Injectivity preserves join compatibility. Each contributing union branch persists, and GRAPH follows mapped names #cite("PEREZ-2009").
+
+Expression evaluation commutes with σ (#mreq("VCQ-ANS-7")). Constants stay fixed and variables map to their images or remain unbound. Blank equality, cross-kind inequality and componentwise triple comparisons persist, as do literal order, nonliteral ordering errors and Boolean operations. Filter retains matches. Extend maps the binding or leaves the solution unchanged on error. Thus every solution maps to a solution. True ASK persists, and projection preserves ℓ distinct images. Unrestricted ordering permits the same full `SELECT DISTINCT` slice with `LIMIT` ℓ (#mreq("VCQ-ANS-2")).
+
+== Resource limits <sec-sec-resources>
+
+Request, list and presentation limits precede processing. Symmetric blank nodes multiply Hash N-Degree Quads permutations even in small graphs, so conversion and canonicalization need running limits #cite("RDF-CANON"). Merkle construction checks structure, lengths and keys before reading all terms and sorting. Columnar capacities bound projection and opening separately.
+
+== Observable information and consent <sec-sec-privacy>
+
+The verifier observes the result, k, method, applicable list, mode disclosures and leakage in #cite("ZKSPARQL-ANSWERS") Table 5. CONSTRUCT can collapse matches. Singleton policies identify hidden issuers. #mreq("VCQ-MTH-11") defines request-determined, fresh and recurring observations and the unlinkability test. Variable lengths, agreed or unsalted commitments, identifiers and revealed evidence can identify holders even after approval.
+
+Private method or mode selection partitions holders at fixed result. Approval covers actual views, joins, options, identifiers, labels, equalities, positions, encodings, counts, commitments and receipt fields. Holders can refuse even when every mode reveals records (#mreq("VCQ-ALG-8")).
+
+Cross-service cutoffs can narrow birth dates to one day. Query histories record activity. Restricted errors and substitution reduce refusal signals, though silence remains visible. Results can expose claims about other people. Live controller lookups reveal the issuer and time to the document host and possibly the issuer.
+
+The revealed `signatureValue` lies outside x (#mreq("VCQ-PRE-7")) and verifies separately across requests. Forwarding preserves issuer evidence without guaranteeing a new witness. Where sufficient, retaining only the decision and challenge state limits exposure. Results and transport permit independent correlation.
+
+= Signature algorithms <sec-sec-signatures>
+
+#cite("ZK-SIGNATURE-ALGORITHMS") defines DLB, HBP and SA3 in #ssec("sec-sig-premises"). Neither signature scheme has a cited proof for these parameters.
+
+#table(
+  columns: (1fr,0.5fr,0.5fr,3fr),
+  table.header([EUF-CMA], [C], [Q], [Consequences]),
+  [Schnorr under DLB (SA1)], [`+`], [−], [Generic recovery under DL-BJJ costs about 2¹²⁵ group operations. Identical derivations, keys and messages repeat signature bytes.],
+  [Hash-based under HBP (SA2)], [`+`], [`+`], [#cite("RFC8554") and #cite("SP800-208") cover other hashes.],
+)
+
+Anyone can hash a revealed chain value forward. Signing a different randomized digest requires an earlier value in a digest or checksum chain. The first signature does not reveal that value (#cite("RFC8554"), §§4.4, 9.3). Reusing a leaf can expose such values and enable further forgeries. Reservations depend on shared durable history across replicas and restores. Visible indices reveal reservation order and closed lower positions. Abandoned reservations obscure how many signatures were completed and in what order.
+
+Public tweaks separate identifiers and domains. Private derivations encode purpose and position. SA3 concerns complete P inputs across signature purposes and against term or tree uses. With all arguments zero, the tweak equals identifier I. The chain input `(I,0)` matches `(MS26LANG,0)` when I equals the absent-language label, a negligible event for uniform I. CR-P2 covers distinct inputs only.
+
+= Term encodings <sec-sec-encodings>
+
+Under #cite("ZK-TERM-ENCODINGS") ENC-5–10, unsigned 31-byte keys below 2²⁴⁸ enter the field injectively in order. P distinguishes arities in its fourth initial coordinate. Groups enter the first three coordinates directly and the fourth through π. Byte counts frame groups.
+
+The shared inner digest binds framed bytes. Only the ordinary term hash adds the comparison key. With a fixed marker, ambiguous identities require an inner or outer P collision. Blank labels need credential scope.
+
+A public literal’s key reveals the comparison value for classes `0x01`–`0x05` and `0x08`, except distinctions the value ignores, such as the sign of zero. For `0x06` it reveals the whole lexical form. For `0x07` it reveals at most the first 30 UTF-8 bytes without distinguishing trailing zeros from padding. Unsalted ENC-10 hashes of terms, datatype IRIs, languages and profile-dependent literals recur and confirm guesses.
+
+= Merkle-root cryptosuites <sec-sec-merkle>
+
+In #cite("ZK-MERKLE-CRYPTOSUITE") Table 2, the original SHA-256 members (Ed25519 E and ML-DSA-44 M) prefix quads and parents with `0x00` and `0x01` #cite("RFC6962"). Salted Ed25519 (ES) labels quads, salts and leaves. The Poseidon2 members (Schnorr PS, indexed Schnorr PI and hash-based PL) also label nodes, metadata and messages. MA2 covers PI’s unlabelled root fold inside `MS26MESG` (#mrk("MRK-53")). Member identifiers separate messages under one hash even when lower digests coincide. Verification checks the algorithm independently.
+
+Verify Proof checks the member, salt, count, canonical roots, configuration and signature (#mrk("MRK-44")). Protected JSON-LD terms allow equivalent definitions and scoped overrides #cite("JSON-LD11"). Verification compares exact quads, IRIs and creation strings. Closed options preclude concealed expiry. Legacy URDNA2015 control characters can change hashes, labels and messages. E and PS accept only agreeing forms (#mrk("MRK-62")). Status and validity remain separate.
+
+The member, count and salt fix shape and padding. Keys feed terms, quads, leaves, roots and signed messages. Substitution requires a collision or forgery. Singleton trees skip parents. Binding survives a mismatch under the legacy key profile. Strict key checking (KCS) adds ENC-5 enforcement to method soundness. ENC-6/7 applicability remains separate.
+
+Within a member, sorted hashes and count identify canonical quads under CR-SHA256 or CR-P2 independently of salt and configuration (#mrk("MRK-35")). Members can differ in hash, profile or timezone.
+
+== Whole trees, paths and indexed ranges <sec-sec-merkle-openings>
+
+MA4 distinguishes holder reconstruction from issuer attestation. Holders check canonical quads, keys, metadata, configuration and signed bytes (#mrk("MRK-30"), #mrk("MRK-63")). Authentication, collision resistance, method soundness and hidden signature access bind these inputs. Verifiers rely on issuers for unchecked facts such as count. Common salt, count and authenticated paths establish membership and primary position. Holders rebuild PI’s complete sorted index. For private indexing, ISW trusts the issuer for order and identical quad sets. The signed inner issuer digest suffices for issuer terms without an issuer quad or paths.
+
+#mrk("MRK-58") makes conversion subset-independent. Sorting by predicate, class and payload makes eligible runs contiguous. Classes `0x01`–`0x05` and `0x08` follow value order internally. Valid `0x06` spellings follow byte order. Inequalities exclude `0x7F` because keys can misorder values and `0x02` because comparisons cross classes. Under one root, strict order and adjacent outside quads or index ends establish exhaustive runs, even empty ones (#mrk("MRK-55")). Scans filter matches and handle `vcq:verifiedIssuer` separately with whole-graph checks.
+
+== Merkle security by property <sec-sec-merkle-verdicts>
+
+#table(
+  columns: (2fr,1fr,1.3fr),
+  table.header([#cite("ZK-MERKLE-CRYPTOSUITE") Table 5 property], [C], [Q]),
+  [Ed25519 / Baby Jubjub authentication including PI order under ISW], [`+` DLE / DLB], [− DL-Ed25519 / DL-BJJ],
+  [PL / M authentication], [`+` HBP with MA2 / MLD], [`+` HBP with MA2 / MLD],
+  [Fixed tree and content binding under MA4], [`+` CR-SHA256 or CR-P2], [`+` Same premises at MA5 margins],
+  [Message hiding with a secret uniform salt of 256 bits or one field element], [`+` MA3 under RF-SHA256 or RF-P2], [`+` MA3 at MA5 margins],
+)
+
+Equal messages remain observable. The salt, configuration digest and applicable metadata permit content tests on recordings. Changing salt changes the message under collision resistance. Reproducible test salts fall outside #mrk("MRK-26"). Exposed quad hashes and original content roots permit guesses (#mrk("MRK-34")). The public configuration digest c confirms guesses of the verification method and creation time. Sizes can reveal depth or positions.
+
+= Columnar credentials <sec-sec-columnar>
+
+For Schnorr, Verify Proof recomputes the signed message m from the projection and checks the key (#cite("ZK-COLUMNAR-CREDENTIALS"), COL-17). All premises and inferences are assumed. Each positive Q verdict for Schnorr adds CA5, excluding quantum improvements on the generic bounds in @sec-sec-hash.
+
+#table(
+  columns: (1.3fr,0.45fr,0.45fr,2.8fr),
+  table.header([Table 8 property, Schnorr suite], [C], [Q], [Conditions]),
+  [Authenticity], [`+`], [−], [CA6 applies DLB with issuer nonce and challenge labels `EXACTSN1` and `EXACTSC1`. For COL-41 it uses `EXACTHN1` and `EXACTHC1`. Each distinct scoped key signs the `EXACTHL1` hash of the request digest halves.],
+  [Fixed-message binding], [`+`], [`+`], [CR-P2 and CR-SHA256 bind ordered inputs. Seven 32-bit lanes hold codes below 2²⁷. One byte indexes 256 residual positions.],
+  [Identity and scope], [`+`], [`+`], [Reversible codes fall below 2²⁴⁸. Hashed codes occupy multiples of 16 among the next 2²⁴⁴ values. Offsets 1–15 distinguish slots. Zero denotes padding. CA2 assumes collision resistance for the first 30 SHA-256 bytes (ideally 2¹²⁰ C, 2⁸⁰ Q), stronger than CR-SHA256.],
+  [Opening soundness], [`+`], [−], [COL-25 needs KS, authenticity and fixed-message binding. Q loses authenticity. Groth16 also loses KS.],
+  [Graph agreement and duplicate checks], [`+`], [−], [These require opening soundness, CR-SHA256 and honest issuer projection (CA1). Openings skip reprojection, so inconsistent signed pages can support answers despite a genuine graph digest and failed import.],
+  [Date completeness], [`+`], [`+`], [CA7 admits exactly family-5 date codes.],
+  [Separation], [`+`], [`+`], [CA3 assumes negligible overlap between complete P inputs across purposes, including both challenges. Distinct labels and CR-P2 separate messages and challenges even across suites sharing a key.],
+  [Key validity], [`+`], [`+`], [COL-7 checks Baby Jubjub keys independently of authentication.],
+  [Graph hiding given m alone], [`+`], [`+`], [CA4 assumes RF-P2 and 256 secret uniform salt bits in two unreduced halves (Q search 2¹²⁸). Only m is salted. Equality remains visible.],
+  [Graph hiding given unsalted data], [−], [−], [Roots and digests test pages, dates or graphs. Short cells decode directly.],
+  [Hidden input privacy], [`+`], [`+`], [COL-30 requires method ZK. Stored proofs need perfect or statistical ZK.],
+)
+
+A nonzero date code binds date, predicate and position. Subject substitution preserves the column but changes page zero and graph digests. A separate `cred:credentialSubject` row links the root.
+
+#table(
+  columns: (1fr,4fr),
+  table.header([Table 9 mode, Schnorr suite], [Observations]),
+  [All], [The request fixes the suite, schema, capacities, pages, type digest and access plan. Reading all slots hides lengths and counts. Entry and mode choices and variable proof or record counts recur.],
+  [Hidden], [The result and method data remain public.],
+  [Revealed], [Indexed records repeat m and the signature. The verification method IRI recurs unless the request has one authorization entry. Holders retain salts.],
+  [Open], [Records add the issuer IRI, key and controller. The issuer and verification method IRIs determine the identity digest.],
+  [Disclosed], [Graph, salt, signature and checks expose roots, rows, codes and counts.],
+)
+
+The provisional revealed suites (COL-42–47) use `LINKHDR1` and `LINKMSG1`. The halves of the `LINKKEY1` SHA-256 digest of the framed suite and key replace Baby Jubjub coordinates. Each request needs explicit consent. Even fresh proofs expose stable digests and signatures.
+
+#table(
+  columns: (2.6fr,1fr,1fr),
+  table.header([Revealed suite property], [C], [Q]),
+  [`ed25519-columns-link-v2` issuer authenticity], [`+` DLE], [−],
+  [`mldsa44-columns-link-v2` issuer authenticity], [`+` MLD], [`+` MLD],
+  [Unlinkability of either suite], [−], [−],
+)
+
+Only the ML-DSA-44 issuer signature has post-quantum assurance in these suites.
+
+= Exact proof method <sec-sec-exact>
+
+#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The prototype at `e0f7e5a8c` establishes none of #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4") for v1.
+
+Third parties trust the setup owner to generate the approved artifacts honestly and destroy the secrets (EXACT-18–20). Assume Groth16 KS with the extended artifacts, including auxiliary powers. The bound also assumes exhaustive honest projections under COL-38 (CA1), binding encodings, correct evaluation and checks (EXACT-21–44) and atomic challenge storage (STORE).
+
+For classical chosen issuance with n distinct authorized issuer keys among 1–16 rows, assume
+`Pr[E] ≤ εKS + εenc + εcom + n·εiss + εH`.
+Here εKS bounds extraction failure. For the adversary and extractor together, εenc covers collisions under CR-SHA256 and CR-P2, truncated identities (CA2) and input overlaps (CA3). The term εcom covers conflicting openings under independent EXACT-28 bases and DL-BJJ. Under CA6, εiss bounds forgery per issuer key and εH covers forgery across unknown scoped holder keys, zero when none apply.
+
+#table(
+  columns: (1fr,2.4fr,1.6fr),
+  table.header([Property], [C], [Q]),
+  [S1–S4], [`+` One extracted assignment satisfies all four conditions.], [Trivial bound 1],
+  [Binding], [`+` Agreement binds ordered C through its signed messages (EXACT-28). Statement binding across approved keys is a separate provisional assumption.], [No active guarantee],
+  [Possession], [`+` Extraction gives access to issuer and covered holder signatures. Fresh holder signing also needs an unpredictable challenge and unforgeability. Delegation remains possible.], [No active guarantee],
+  [Replay], [`+` STORE with request binding], [`+` STORE without assured request binding],
+  [Completeness], [`+` Matching compilation and setup under #mreq("VCQ-STM-2")], [`+` Same functional premises],
+  [Witness privacy], [`+` Correct setup, independent fresh randomness and Groth16 ZK], [`+` Passive only under statistical or perfect hiding and ZK],
+)
+
+Under #mreq("VCQ-MTH-11"), the request determines contexts, types, purpose, method, domain, challenge, request digest, mode, reuse, proof length and verifying key identifier. These fields and the result determine wrapper syntax and length. List bytes, keys, methods and length recur unless uniquely pinned. New commitments and proofs count as fresh only with joint independence and ZK given successful encoding. Otherwise they recur, as do agreed commitments and discretionary entry or mode choices.
+
+Privacy covers openings, selected rows, holder keys and status paths subject to the result. It excludes selection, approvals, query history, refusals, timing, transport and remote prover access.
+
+= Circuit proof method <sec-sec-circuit>
+
+#cite("ZKSPARQL-CIRCUIT") Tables 2–3 register K1, K2 and K2P (Schnorr-Merkle), K3 (ECDSA-RDFC) and K4 (hash-based Merkle). All five use the Poseidon2 cell hash H and an UltraHonk backend B. The in-proof hash D is SHA-256 except in K2P, which uses Poseidon2.
+
+With an honestly generated reference string, A1 assumes KS, completeness, input and cross-key binding for all keys sharing a verifier, disjoint procedure encodings and the claimed ZK level. The pinned variant lacks published analysis. A3–A5 trust the release, toolchain and any catalogue. A8 assumes that the generated circuit enforces CIRC-26 constraints C1–C11 in both directions.
+
+A2 assumes CR-SHA256, CR-P2 at every used arity and collision resistance for BLAKE3 and `D.Digest`. It also assumes infeasible effective-salt commitment collisions and unforgeable issuer and applicable holder signatures. For K4 it extends SA3 and MA2 through unlabelled H, excluding shared nodes and repeated #sig("SIG-3") computations.
+
+P takes one field per word. `VCQDIGST` frames lengths and ordered 31-byte groups. Splitting ECDSA data or coordinates into 31/31/2 bytes is reversible. SHA-256 uses a fixed prefix, salt and fixed-width words. K2P reduces 32 uniform bytes modulo r, leaving at most six preimages per residue and over 253 bits of min-entropy.
+
+Under A2, equal k for different issuer IRIs or ordered graphs up to blank renaming requires a commitment or suite collision. Merkle message words enter k directly. For K3, SHA-256 binds configuration and document digests, P binds signed bytes and SHA-256 binds salt and words.
+
+Under A2 and A8, `D.Digest` binds canonical result bytes. Multiset equality separately requires occurrence rows, unpadded counts even with zero proved columns, fixed variables, binding flags, kinds, term identities, distinct public indices and injective blank labels.
+
+A6 trusts issuer conversion, canonical labels, purpose, exclusions and unopened Merkle configurations in both modes. K3 checks line syntax, labels and exact time spelling. Correspondence to the original method and creation fields remains assumed.
+
+== From circuit acceptance to a witness <sec-sec-circuit-soundness>
+
+The argument, error bound and verdicts cover the registered CIRC-26 relation. Acceptance requires backend verification with the admitted key. A1 and A3–A5 yield the requested assignment except for KS error. Under A2, A6, applicable A7 and A8, CIRC-26 yields private quads and openings. C1 checks the statement fold, C2 enforces limits and C3 checks layout and padding. Item numbers refer to CIRC-25.
+
++ For S1, A6 and C4 cover issuance and conversion including CIRC-43 creation checks. C5 distinguishes credentials by root issuer and canonical content, using the document digest for K3. C6 checks hidden signatures or matches the four item 10 fields in credential order. C7 checks authorization against the L/T policy trusted under A7. For O, item 10 determines the issuer root in item 8. Slot, membership and CIRC-33 record checks precede the issuer decision in @sec-sec-attribution.
++ C8 checks the commitment for S2. For S3, C9 builds the dataset with graph names distinct from credential blanks. C10 checks the ASK boolean or the SELECT multiset projected onto proved columns. CIRC-37, Check Released Result and the service cover computed columns and ordering. C2, C11 credential checks, K3 time checks and service limits give S4.
+
+For classical chosen issuance, `Pr[E] ≤ εKS + εCR + εcom + εiss + εH`. The terms cover extraction, adversary or extractor collisions (including BLAKE3 catalogue and K4 input coincidences), effective-salt commitment collisions, issuer forgery and requested scoped holder forgery. For n fixed L/T keys, `εiss ≤ n·εSIG`. O assumes an aggregate bound for adaptively approved keys. Known holder keys with extracted C11 or absent checks contribute zero.
+
+== Statement binding and access <sec-sec-circuit-binding>
+
+Under A1, A2 and A8, a proof and key fix the accepted words. Table 8 maps fields to injective encodings modulo hashes. Item 1 binds the request. Item 10 binds each revealed record’s identity in index order. A1 separates plans, keys and procedures.
+
+The argument assumes the complete item 7 encoding for the selected hash. Recomputing the result digest and checking item 2’s commitment under C8 enforce D. In the draft, changing D changes the circuit and key even at equal plan hash. Extraction adds catalogue SHA-256 and BLAKE3 terms to the soundness error. Under BLAKE3 collision resistance, the release, configuration and hash determine one key. Holders establish it independently before selection. Catalogue checks cover the full configuration.
+
+C6 yields hidden signatures. Only K1/K2/K2P support C11 signing for each distinct scoped key. Digest halves, H and SHA-256 bind the challenge. Under DLB or direct known-key signing, @sec-sec-acceptance applies. Otherwise extraction establishes private inputs alone.
+
+== Circuit completeness <sec-sec-circuit-completeness>
+
+Completeness assumes the #mreq("VCQ-STM-2") premises, A1, A3, A4, A8 and applicable A2 and A5. Both parties share the mode, result kind and Table 1 pins. Order and Build succeed. The evaluation follows CIRC-5 and uses exact Definition 2 arithmetic. CIRC-6 excludes float and double operands in comparisons and arithmetic. Conversion excludes triple and directional terms. Every proof fits and all backend calls return.
+
+Order encodes policy, plan, parameters, sortable hashes and applicable trust and status roots. It computes nonempty O roots. Empty O uses `(1,0)`, zero credentials and no records or paths. Faithful comparisons and bounded counts yield the reverse CIRC-26 assignment. EstablishKey or catalogue equality fixes the key for self-check and Verify.
+
+Create step 9 fixes fresh or agreed salt. Commit and Prove share credentials, records, result and k. Resolving identical list bytes and policy preserves the verified statement through Accept.
+
+== Circuit verdicts and observations <sec-sec-circuit-verdicts>
+
+#table(
+  columns: (2fr,1.5fr,1.5fr),
+  table.header([Authentication], [C], [Q]),
+  [K1/K2/K2P issuers and scoped holders], [`+` DLB and key secrecy], [− Shor breaks DL-BJJ. Withholding public keys gives no guarantee.],
+  [K3 issuers], [`+` DL-P256], [− Shor breaks DL-P256.],
+  [K4 issuers only], [`+` HBP and A2], [`+` HBP and A2 even with public I and T],
+)
+
+#table(
+  columns: (1.3fr,1.6fr,2.1fr),
+  table.header([K1–K4 and K2P], [C], [Q]),
+  [Answers, access, statement and circuit identity], [`+` Applicable A1–A8 and authentication above], [− Shor breaks DL-BN254 for KZG. Revealing signatures or changing D leaves C4/C6/C7 dependent on the backend. Migration needs quantum KS, input and cross-key binding and separate keys and encodings.],
+  [Reproduction], [`+` A3/A4 and catalogue A2/A5], [`+` Same premises at A10 margins without guaranteed uniqueness],
+  [Single use], [`+` STORE alone suffices. Association follows @sec-sec-circuit-binding.], [`+` STORE without assured association],
+  [Commitment binding and hiding], [`+` A2 and A9 with RF-SHA256 and 256 salt bits or K2P RF-P2 and reduced salt], [`+` A10 covers K2P’s one-field digest. Generic search estimates lack concrete proof.],
+  [Witness privacy], [`+` Privacy requires A1/A11 ZK and commitment hiding. Revealed Merkle contents also need RF-P2 tree salts.], [`−` Stored proofs lack a guarantee unless the entire proof has at least statistical ZK and hiding persists. Signed-message hiding lacks a published proof.],
+)
+
+Under A1/A11, independent randomness enables joint simulation with fixed encodings. The encoding and randomness lack cited analysis. With A2/A9, one hidden L/T entry and mode passes the unlinkability test in @sec-sec-privacy given fresh proofs, independent fresh secret salts and no agreement. Repeated k, discretionary selection and revealed records enable linkage.
+
+Privacy covers only what the outputs leave undetermined about quads, salts and hidden signatures. Lists, shared keys, issuer graphs and counts reveal choices. Revealed records recur in their original order. K3 allows separate unsalted document and configuration tests. The holder’s slot order affects blank-node cells and slices even in hidden mode.
+
+Delegated provers see quads, canonical K3 bytes, creation data, signatures, salts and check evidence. They can answer later requests but still need the holder’s key for scoped credentials.
+
+Verification compiles or caches by h, builds roots, checks cells and columns, sorts, hashes, folds and verifies once. Key derivation adds setup and potentially unbounded compilation. Local limits or catalogues constrain work. Refusals signal overflow or evaluation failure.
+
+== Circuit evidence <sec-sec-circuit-evidence>
+
+Beyond the tests in Table 11, circuit correctness rests on A3 and A8. V8 covers host policy ordering, the request and policy folds and a fixed ASK prefix in Noir. Full C1–C3 remain assumed.
+
+The following tables describe test coverage and expected decisions. Positive cases expect acceptance and negative controls expect refusal. #link("../zksparql-circuit-method/#decl-8d")[Table 1, row 8d of the circuit method] identifies the credential checks for each configuration.
+
+#table(
+  columns: (1fr,4fr),
+  table.header([Configuration], [Opening and signature evidence]),
+  [K1 V10], [Hidden C4 and C6–C8 cover credential opening, signature verification, membership and commitment. Revealed controls cover C7. Neutral point and subgroup rejection remain assumed. V5 expects prover refusal for incomplete issuer sets.],
+  [K2P V12], [C8 covers host agreement across active prefixes and rejection of invalid commitment encodings and inputs.],
+  [K3 V17], [The opt-in K3 controls cover credential opening, signature verification and disclosure under C4 and C6.],
+  [K4 V16], [The signature fixtures cover verification under SIG-3. The opt-in hidden request test with listed keys expects verification of the first presentation and refusal of replay. The six generated queries include a local holder check outside K4.],
+)
+
+#table(
+  columns: (1fr,4fr),
+  table.header([sparq commit `18700d3bb`], [Admission and distinctness]),
+  [C4], [K1 V10 and K2 V12 cover credential root restrictions, as does the opt-in K3 test `rdfc_admission_in_generated_program` in both modes. K1 also expects rejection of named graphs. The remaining C4 cases rest on assumptions.],
+  [C5], [K1 and K2 V12 and the K3 controls expect rejection of duplicate credentials and acceptance of distinct content in both modes. The K1 and K2 issuer cases also vary content. K2P coverage is limited to hidden mode. Revealed K2P and K4 remain assumed.],
+)
+
+#cite("ZKSPARQL-LEAN") establishes exact scan, pair, unary and binary tables. Unary and binary checks require sorting networks or ordered input. `Network.sound` gives permutation alone. `Query.checked_answer` composes table checks. Lowering covers default and GRAPH patterns, joins, local filters, MINUS and independent `FILTER NOT EXISTS`. It assumes exact slots, injective codes, faithful class order including ENC-7 ties, columns, capacities and flags. Parsing, correlation, paths, slicing, general expressions and aggregation lie outside lowering. Noir and Rust correspondence rests on inspection.
+
+#table(
+  columns: (1fr,4fr),
+  table.header([Constraints], [Evaluation and checks]),
+  [C9–10, K1/K2], [K1 V11 compares operator assignments with sparq and expects rejection in negative cases. V9 omits slicing from that comparison. V10 covers three graph types and four issuer scans. K2 V12 covers a smaller set of answers.],
+  [C9–10, K3/K2P/K4], [K3 V17 covers ASK and scans. K2P V12 covers empty-pattern ASK and a SELECT join. K4 V16 covers result checks.],
+  [C11], [K1 V10 covers four gadgets without proofs. K2 V12 expects refusal for invalid holder, status and validity evidence. Full profile coverage, K2 freshness, K2P and CIRC-37 remain assumed. K4 freshness evidence remains open.],
+)
+
+The opt-in K3 V17 test at `f500b53e5` expects ASK `true` for a zoned pair and prover refusal for an unzoned time or an invalid leap day in both modes. Table 12 completeness remains open.
+
+= Opened scans <sec-sec-opened-scans>
+
+#cite("ZKSPARQL-CIRCUIT-OPENED-SCANS") inherits @sec-sec-circuit for applicable configurations, including Q soundness failure. A6 adds complete sorted indexing under #mrk("MRK-58"). A8 covers revised C2–C5 and C9–C10 constraints on counts, padding, roots, issuers, tables and results.
+
+C4 authenticates roots and the signed issuer term for C7. A6 and C4 cover conversion. C5 admits one credential per issuer for S1 distinctness.
+
+Under CIRC-39 steps 1–3 the query terms alone determine the range selector. The runs in @sec-sec-merkle-openings supply all candidates except those that fail a bound or raise an error. The sole filter reading an interval scan still runs. With issuer triples supplied separately, CIRC-41 C9 and C10 establish exact SELECT results and either ASK outcome.
+
+CIRC-40 uses authenticated subsets and preserves the issuer graph. CIRC-38 excludes slicing for paths. Monotonicity of the remaining operators preserves true ASK when omitted quads return.
+
+Equal terms have equal words. Outside CIRC-6 refusals, unequal literals and query constants cannot share both `enc` and `kind`, so the CIRC-41 query-constant test preserves term equality.
+
+CIRC-38 limits each run or selection per scan and credential. CIRC-39–41 add paths per quad, neighbours and selector checks. Whole openings process every slot.
+
+CIRC-38 fixes the strategy in the plan hash independently of data. Acceptance implies distinct issuers under CIRC-41 C5 without an extra public word. Item 10 carries revealed issuer hashes or hidden zeros. Even with #mreq("VCQ-ALG-14") error substitution, side information can reveal overflow or repeated issuers.
+
+= Shared guest and commitment encodings <sec-sec-guest>
+
+Distinct tags, fixed order, typed widths, lengths, counts, presence indicators and suite-specific key lengths make #cite("ZKSPARQL-ZKVM") encodings injective (ZKVM-14–17, ZKVM-22). Equal digests for different encodings require a SHA-256 collision. The optional mode frame cannot match the first capacity. Sorting by unique verification method IRI removes dependence on guest row order.
+
+Under CR-SHA256, k binds the tagged policy, salt, count and ordered document and configuration digests. Canonical bytes bind issuer IRIs and graphs modulo blank renaming. Merkle messages follow @sec-sec-merkle. Signatures and JSON spelling remain free. ZKVM-15 steps 1–8 and ZKVM-22 steps 1–3 give the same k as full disclosure under the six conditions in #cite("ZKSPARQL-DISCLOSURE") (`sec-disc-commit`), independently of execution evidence.
+
+For a fixed request and entry, normal results (ZKVM-24 G12) decode uniquely modulo blank labels. RDFC-1.0 canonicalizes labels before unordered sorting. `t:index` preserves ordered positions. Under zkVM SA1 or TEE A6, re-encoding preserves bytes and repeated decoding preserves results.
+
+The policy digest and dataset salt permit joint tests of counts and digests. Testing Merkle content also requires tree salts. Revealed messages permit guesses about creation time. Full disclosure opens k and links releases sharing it.
+
+= zkVM proof method <sec-sec-zkvm>
+
+#cite("ZKSPARQL-ZKVM") Table 4 assigns suites 0, 1 and 2 to Ed25519-RDFC, Ed25519-Merkle and P-256-RDFC respectively. B1–B3 denote backend knowledge soundness, execution privacy and public input binding.
+
+Classical soundness assumes B1, B3, SA1, applicable SA2, SA6 and SA8. B1 extracts guest inputs through Groth16 where present and the inner receipt. B3 and Verify step 6 fix the journal. Before chosen issuance, bound distinct accepted keys across aliases by n and total signing queries by q. In `Pr[E] ≤ εKS + εCR + n·εSIG`, the terms cover extraction across both layers, adversary or extractor SHA-256 collisions and per-key forgery.
+
+#table(
+  columns: (1.2fr,3.8fr),
+  table.header([ZKVM-24 guest conditions], [Contribution to S1–S4]),
+  [G1–G3], [The guest checks encoding, lexical forms, keys, capacities and counts.],
+  [G4–G6], [The guest checks proof configurations and computes messages. It verifies hidden signatures or journals method IRIs and messages in credential order. ZKVM-23 steps 2 and 4 link these to service-checked records (Table 12).],
+  [G7–G8], [G7 checks conversion, URLs and one issuer per credential (ZKVM-21). G8 enforces order and distinctness for S1. Canonical labels and lowercase tags give duplicates equal document digests or salt-independent Merkle counts and hashes.],
+  [G9–G10], [G9 commits the same collection and salt for S2. G10 bounds dataset bytes and quads.],
+  [G11–G12], [For queries passing ZKVM-4, the default graph suffices. The fixed evaluation and normal journal result establish exact S3. Guest bounds and Check Result give S4 without credential checks.],
+)
+
+For S1, SA1 covers JSON sources and contexts outside the guest. Verifiers also trust accepted issuers to sign only graphs and configurations of admitted credentials. For open issuance, step 13 of Verify Answer Presentation checks supplied keys before step 14 extends issuer trust (@sec-sec-attribution).
+
+Completeness assumes #mreq("VCQ-STM-2"), SA3, a common approved program, identical comparisons and exact evaluation. Order step 4 requires strict hidden signature checks (ZKVM-19, ZKVM-29). Evaluate step 4 uses the holder-chosen option even for agreements. Create step 9 compares k. Prove step 1 restores the requested option, so G9 checks agreements even on direct calls. Within Tables 8–9 and outside refusals, common ordering fixes the result and k. ProveRun supplies the expected journal’s receipt.
+
+== Program identity and request binding <sec-sec-zkvm-binding>
+
+B3 binds the image and journal independently of extraction. EstablishKey checks program approval. Verify recomputes the policy, guest request and open nonce. The nonce tag distinguishes its inputs from canonical N-Quads and binds h, including the entry and IRI. Service ordering fixes revealed record projections.
+
+Under SA6, G6 yields hidden signatures. Revealed evidence transfers (@sec-sec-privacy). The nonce associates h independently of SA5 (STORE). Delegation and forwarding preclude inferring presenter identity or post-request possession.
+
+Different builds of the same source can yield different image identifiers, so both parties approve and share one file before transmission. Replacement needs a new entry and approval. Unchecked programs can accept unsigned inputs or publish credentials. Development mode admits placeholders.
+
+Verify limits length before parsing and checks at most one receipt. Capacities bound journal hashing. ZKVM-12 work limits govern EncodeResult step 4 and DecodeResult step 2 (ZKVM-32). Input, evaluation and cycle limits apply per run. Repetition needs separate controls.
+
+== zkVM verdicts and exposure <sec-sec-zkvm-verdicts>
+
+#table(
+  columns: (1.35fr,0.55fr,0.55fr,2.65fr),
+  table.header([Table 13 backend], [C], [Q], [Basis]),
+  [Succinct B1], [`+` (a)], [`+` (b)], [SA6 assumes random oracles and #cite("RISC0-SECURITY") conjectures at @sec-sec-hash margins. Neither backend has a pinned recursion analysis applying #cite("QROM-ARGS").],
+  [Groth16 B1], [`+` (q)], [− (r)], [SA6 needs inner B1, a correct verification circuit, honest secret setup and DL-BN254 (@sec-sec-groups). Shor defeats DL-BN254.],
+  [Succinct B2], [open (c)], [open (c)], [Recursive receipts, control identifiers and outer fields lack analysis.],
+  [Groth16 B2 per receipt], [`+` (s)], [`+` (t)], [SA7/SA9 assume perfect proof privacy despite soundness loss. Source inspection ties outer fields to version, image and journal #cite("RISC0-ZKVM").],
+)
+
+#table(
+  columns: (2fr,1fr,1fr),
+  table.header([Both backends], [C], [Q]),
+  [Issuer, suites 0/1 hidden or revealed], [`+` (d) DLE], [− (e)],
+  [Issuer, suite 2 registered hidden mode], [`+` (d) DL-P256], [− (e)],
+  [Answers in admitted modes], [`+` (o) B1, B3, authentication (d), binding (i), the key bound n and query bound q], [− (p) Issuer authentication fails even with succinct B1.],
+)
+
+Revealed suite 0 needs SA2 for verification with a factor of eight (#cite("RFC8032") §5.1.7). Strict hidden verification can reject such signatures. Open issuance requires a prior service key bound.
+
+#table(
+  columns: (2fr,1.2fr,1.2fr),
+  table.header([Both backends], [C], [Q]),
+  [Statement and commitment binding], [`+` (i) B3, SA1, CR-SHA256], [`+` (j) Same premises at Q margins],
+  [Single use], [`+` (n) STORE], [`+` (n) STORE],
+  [Commitment hiding including agreements], [`+` (k) SA4 RF-SHA256], [`+` (l) SA4 with 2¹²⁸ search],
+  [Revealed content hiding, suites 0 / 1 / 2], [− (f) / `+` (g) / n/a (h)], [− (f) / `+` (g) / n/a (h)],
+  [Hidden unlinkability with fresh salts, succinct / Groth16], [open (m) / open (u)], [open (m) / open (u)],
+)
+
+Suite 0 exposes testable unsalted digests. The low-level host’s revealed P-256 extension also exposes the document digest and lies outside the registered modes assessed in (h). Suite 1 needs SA4 RF-SHA256 with fresh secret tree salts per credential. Succinct proof freshness, external fields and length lack guarantees. Groth16 leaves prover freshness unspecified and decimal length proof-dependent.
+
+The open verdicts give no guarantee. Even under SA9, results, k, records and open policy affect the claim digest. Its recurring classification makes every configuration linkable under #mreq("VCQ-MTH-11").
+
+Together, B2 and SA4 protect hidden quads, signatures, counts, rows and salt subject to journal and candidate inference. Arrival and silence remain observable.
+
+Delegated provers see graphs, configurations and salts throughout, plus signatures in hidden mode only. Results and suite 0 guesses given remaining graph data can expose others.
+
+= TEE proof method <sec-sec-tee>
+
+A9 of #cite("ZKSPARQL-TEE") assumes correct parsing and checks of the chain, production state, measurement, age, journal digest and h. Its test evidence covers only the Appendix A checks for the Nitro `eddsa-rdfc-2022` test chain.
+
+A1 assumes attestation origin. A2–A5 cover argument order, debug detection, public verification and issuance time across all platforms, including Google’s K6 hardware models (SEV, SEV-ES and TDX). Operators approve every document path and measured component. Matching prefixes and CR-SHA256 bind attested and expected journals. Nitro measurements also need CR-SHA384.
+
+Under A6, equal request digests fix the query, limits, suite, mode, agreement and nonce (@sec-sec-guest). Equal row sets suffice for G4/G6/G9. Supports step 6 and Verify steps 2–3 apply the guest conditions in @sec-sec-zkvm to listed hidden S1–S4. Attribution follows @sec-sec-attribution.
+
+Given A2, A3, A5, A6, A9 and the issuer and measurement premises, A11 assumes `Pr[E] ≤ εatt + εiso + εkey + εCR + m·εEUF` for m authorization rows. The terms cover path or document signature forgery, broken isolation, unauthorized key insertion (zero on Nitro), SHA-256 or Nitro PCR0 SHA-384 collisions and per-key issuer forgery.
+
+Beyond the #mreq("VCQ-STM-2") premises, A10 assumes completeness under T1–T5. Both parties approve the same measurement for listed hidden evaluation. Order can exclude suite-valid inputs. Agreement mismatches fail Create step 9 or G9. Evaluate and Prove share canonical inputs and a procedure outside refusals. T1 assumes successful evaluation, protected transport, continuing Google audience authorization and timely attestation per attempt. Verify omits reevaluation.
+
+T2 requires approval for each candidate, including replacements. Static checks cover Nitro document structure (N1–N4) and chain or Google token structure (W1–W4) and settings, including empty or absent overrides (K8). The prover checks age twice (T3). The verifier checks it independently (T4). T5 requires continuing path or key validity despite transit, processing and clock skew. Age, expiry or key removal can invalidate evidence during a live request. Round trips test structures only.
+
+== Attestation binding, possession and time <sec-sec-tee-binding>
+
+Under A6 and CR-SHA256, binding survives origin loss. The first byte distinguishes Nitro arrays or CBOR tag 18 from Google base64url. Each proof fixes platform, document, user data and nonce. Verify 9 binds the sole entry, measurement, parameters and policy via h. Steps 3 and 8 fix remaining fields, journal, k and result. Multiple calls or optional tagging can represent one statement.
+
+Google accepts up to six nonces of 10–74 bytes. In service order, h and the journal digest each occupy 64 ASCII bytes within the 8–88 allowed by #cite("RFC9711") §4.1. Each nonce derives at least 64 bits of entropy from the unpredictable challenge (@sec-sec-single-use). Swapping unequal nonces fails step 8. Retries reuse both without attempt identifiers. Association, evidence age, request lifetime and A8 STORE operate independently.
+
+Absent origin failures or guesses of h, the approved call follows availability of h. The program accesses hidden signatures. Attestation dates neither input receipt nor evaluation. Forwarding obscures the last possessor and presenter.
+
+#table(
+  columns: (1.8fr,3fr),
+  table.header([UTC check], [Effect]),
+  [Skew], [A slow verifier consumes the 60,000 ms future allowance. A fast one shortens lifetime. Nitro uses milliseconds. Google floors to seconds, reducing age by up to 999 ms.],
+  [`METHOD_PROOF_ERROR`], [With fixed trust, excessive age, expiry or invalidity at issue persist. Future dating, paths valid at issuance but not yet locally and `nbf` beyond the allowance can clear as the verifier clock advances.],
+  [`PROOF_CREATION_ERROR`], [Timeout or failed attestation permits a new Create while live.],
+)
+
+== TEE verdicts and operational trust <sec-sec-tee-verdicts>
+
+#table(
+  columns: (1.6fr,1.6fr,1.8fr),
+  table.header([Strict Ed25519 (DLE) or P-256 (DL-P256) issuers], [C], [Q]),
+  [Nitro authenticity and answers], [`+` A11, DL-P384, trusted path and anchor], [− Shor breaks issuer and attestation signatures.],
+  [Google authenticity and answers], [`+` A11, RS256 and authenticated retrieval], [− Shor breaks issuer signatures and RSA. Active retrieval also exposes RSA or elliptic-curve certificates.],
+  [Reporting, comparison and binding on both], [`+` A6 and CR-SHA256], [`+` Same premises at Q margins independently of origin],
+  [Single use], [`+` A8 (STORE)], [`+` A8 (STORE)],
+  [Confidentiality], [`+` A7], [`+` A7 with persistent channel protection and only generic search estimates for recordings],
+  [Unlinkability even with fresh k], [−], [−],
+)
+
+#table(
+  columns: (1fr,4fr),
+  table.header([Work], [Limits in Appendix A’s test scope]),
+  [Common], [Length checks precede journal construction, which precedes parsing. Check Result and canonicalization counters bound SELECT encoding and CONSTRUCT decoding.],
+  [Nitro], [At most nine certificates and seven intermediate candidates cover two times and one signature.],
+  [Google], [One local lookup precedes one RSA verification up to 8192 bits. Discovery and key sets have separate limits.],
+  [Prover], [Input limits precede at most two timed calls. The enclave program enforces the eight evaluation limits in #cite("ZKSPARQL-ZKVM") Table 8 with separate accounting per image.],
+)
+
+Both parties approve measurements and result selection through published values or trusted builds. Changed PCR0 requires a new entry and request. File signature changes can escape measurement. Google manifest digests bind layers, configuration and launch policy. Execution trusts the launcher and K8 override checks. Retagging preserves measurement.
+
+Nitro trusts a local root until expiry under TEE condition C2 without revocation lookup. A verifier withdrawing trust stops offering the platform. A successor root requires a new platform identifier. Google key rotation preserves the row. Algorithm changes or narrower memory guarantees require new rows. Quantum soundness needs resistant signatures and anchors.
+
+#table(
+  columns: (1.1fr,3.9fr),
+  table.header([Google keys], [Trust state]),
+  [Installation], [Discovery and key origins rely on authenticated TLS. Missing or elapsed lifetime prevents installation.],
+  [Refresh], [Failed mandatory refresh violates TEE condition R0. Failed optional refresh for an unknown `kid` preserves expiry. Fetch time counts against set and token lifetimes independently.],
+  [Replacement], [Caches can omit new keys or retain removed ones. An absent `kid` fails TEE condition R1. A signature invalid under a replacement key fails R2.],
+)
+
+== TEE confidentiality and release <sec-sec-tee-privacy>
+
+A7 assumes isolation including side channels, protected work and transport, secure Google settings and controlled release. Confidentiality covers only what outputs leave undetermined about quads, signatures, counts, rows and salt. Length and nonzero checks cannot establish entropy even for agreements. A7 gives no simulation.
+
+#table(
+  columns: (1fr,4fr),
+  table.header([Observer], [Recurring observations]),
+  [Nitro verifier], [N3 fixes decoded fields. Encoding and PCR1/2 boundaries vary #cite("NITRO-EIF"). Roles, certificates and times remain visible. Enclave replacement changes signer certificate and enclave identifier. Instance identity and PCR4 persist until parent replacement.],
+  [Google verifier], [Key identifier, settings and device data recur. Projects and accounts can link replacement virtual machines.],
+  [Google service], [Audience, workload, assigned time and both nonces link retries and release. Key origins see address and time.],
+)
+
+Nitro inputs cross the parent. Local provers, plaintext endpoints and debug consoles expose data. Local sockets need access controls. Neither platform attests channel keys. Protection relies on holder-controlled endpoints, provider isolation and protected remote transfers.
+
+The domain identifies the verifier and `aud` identifies the token recipient. The digest h binds the entry audience. The channel authorizes senders. Any accepting audience can use the token. Approval covers every claim including later-known settings, unknown fields and duplicates. Refused tokens stay withheld under that decision.
+
+= Disclosure proof methods <sec-sec-disclosure>
+
+In #cite("ZKSPARQL-DISCLOSURE"), DA4 assumes correct fixed-context conversion, canonicalization, suite verification, Build, Commit, evaluation and comparison. DA5 covers cryptography. DA6 assumes conforming serialization and independent salts and BBS draws. Table 8 tests derived checks and published P-256 RDF. BBS headers have published examples. Verifier recomputation remains assumed.
+
+The disclosure frame (DISC-11) supplies a direct witness. After the service checks `maxResultSize`, Verify recovers the salt (step 2) and checks even nonmatching credentials (step 5). Build or selective checks establish S1 distinctness. Steps 7–8 recompute k (S2) and compare results (S3). Table 6 bounds give S4 without credential checks.
+
+In selective disclosure (SD), each ECDSA base retains its scoped public key. DA2 assumes one base proof per issuer and graph. Distinct keys then imply distinct credentials. Randomized BBS proofs obscure base identity, so each issuer contributes at most one credential. DA1’s injective label maps combine across blank scopes. DA3 preserves whole-graph admission and issuer. View order preserves names and issuer graphs.
+
+Full disclosure (FD) yields a unique exact answer. In SD, each basic pattern binds all its variables. Joins combine guaranteed bindings, unions intersect them, GRAPH adds its name variable and filters retain bindings. DISC-3 restricts filters to these variables. Thus @sec-sec-containment gives contained truth.
+
+Under #mreq("VCQ-STM-2") and DA4, matching contexts, DISC-10 counts and DISC-21 readings give completeness outside the two SD exceptions (`sec-disc-queries`). Derivation uses checked views and a base proof for fresh headers. Both parties reconstruct and evaluate identical inputs.
+
+Under CR-SHA256, Verify step 3 binds the frame to one request via h. Disjoint proof types and the sole entry fix policy, mode, records and result kind. Recomputing k and the canonical result enforces the hash choice and fixes both values.
+
+Issuer inference requires listed keys, correct verification, CR-SHA256, CR-P2 where selected and EUF-CMA including scoped keys. ECDSA SD assumes destruction of scoped secrets after signing to prevent additional signatures. BBS establishes knowledge of a signature and message scalars without implying knowledge of withheld plaintext.
+
+Verifiers can reframe FD or ECDSA views for compatible requests. For BBS, an unpredictable challenge and header binding to h date generation without identifying the assembler or establishing possession of serialized base bytes.
+
+== Disclosure verdicts <sec-sec-disclosure-verdicts>
+
+#table(
+  columns: (2fr,1.5fr,1.5fr),
+  table.header([Table 7, four suites × two hashes, 1–4 credentials], [C], [Q]),
+  [Witness under DA4 and, for ECDSA SD, DA2], [`+` `Pr[E] = 0`], [`+` `Pr[E] = 0`],
+  [Disclosed result independently of origin and DA2], [`+` DA4], [`+` DA4],
+)
+
+#table(
+  columns: (1.6fr,2.3fr,1.1fr),
+  table.header([Origin with either hash], [C under DA5], [Q]),
+  [FD Ed25519 / P-256], [`+` DLE and MA1 / DL-P256 (@sec-sec-groups)], [− Shor],
+  [`ecdsa-sd-2023`], [`+` Sd assumes DL-P256 for scoped pairs and security of the whole suite.], [− Shor],
+  [`bbs-2023`], [`+` Bb assumes DL-BLS12, q-SDH and transfer to CoreSign and noninteractive extraction (@sec-sec-groups).], [− Shor],
+  [Extension to whole credentials], [`+` DA1, applicable DA2, DA3, DA4 and either Sd or Bb], [− Origin fails. Monotonicity survives.],
+)
+
+#table(
+  columns: (2fr,1.5fr,1.5fr),
+  table.header([C and Q at their respective margins], [SHA-256], [Poseidon2]),
+  [Statement binding], [`+` DA4 and CR-SHA256], [`+` DA4 and CR-SHA256],
+  [FD commitment binding], [`+` CR-SHA256], [`+` CR-SHA256 and CR-P2],
+  [SD commitment binding], [`+` CR-SHA256], [`+` CR-P2],
+  [Commitment hiding from parties without the frame], [`+` RF-SHA256], [`+` RF-P2],
+)
+
+#table(
+  columns: (2fr,1fr,1fr),
+  table.header([Property], [C], [Q]),
+  [Withheld SD data], [`+` W], [`+` Wq],
+  [BBS proof privacy], [`+` Z], [`+` Z even unbounded],
+  [Post-request possession, FD or ECDSA / BBS], [− / `+` under Bb], [− / −],
+  [Single use / unlinkability], [`+` STORE / −], [`+` STORE / −],
+)
+
+FD retains two SHA-256 digests per credential under either outer hash. SD uses the selected hash for both view digests and outer hashing (DISC-20). It excludes derived proofs, base identities, JSON spelling and underlying credentials. Both methods bind salt and order.
+
+DA5 and DA6 assume computational hiding even for agreements. Frames disclose openings for testing. Repeated k links presentations.
+
+== Disclosure privacy and costs <sec-sec-disclosure-privacy>
+
+Under DA5, withheld data hiding (W) assumes HMAC-SHA-256 pseudorandomness. Wq allows quantum search for 256-bit label keys. Observers have only presentations and public data. Issuers, holders and derivation operators fall outside the claim. Labels, positions and counts support inference. Neither suite has a full analysis.
+
+Under DA5, Z assumes simulation transfers to noninteractive proofs. CoreProofGen blinds signatures and messages with fresh near-uniform scalars #cite("CFRG-BBS"). Views, maps, indices, headers, counts and options can recur. Common positions suggest shared bases but also fit reissuance. Forwarding preserves all signals and the BBS request restriction.
+
+Approved order and JSON spelling can signal private choices at fixed statements. Local verification uses stored keys and contexts. Operators and verifiers see disclosed claims including those about others.
+
+Presentation limits precede parsing. Table 6 limits default graphs to 256 triples and bounds canonicalization and operator outputs. Derivation, Create checks and Prove self-check precede Create’s size test.
+
+= zkRDF proof method <sec-sec-zkrdf>
+
+The suite in #cite("ZKSPARQL-ZKRDF") Table 3 uses BLS12-381 with generator BP1 and fixed point P1. Following admission item 3, assume that these points, hash-derived H and the message generators are nonidentity points without known discrete-logarithm relations. The scalar order r exceeds 2²⁵⁴, giving `2^66/r < 2^−188`.
+
+For an admitted collection with true ASK, evaluation refuses exactly when every solution fails the kind or interval test (ZKRDF-6 R1) or is provable but lacks a counted preimage under substitution (R2). Substitution preserves constants, equality and filters. Choose Selection exposes root type, issuer objects, predicates, constants and type objects. Global labels preserve joins. Visible bindings and hidden range keys supply bounds. Search checks prefixes.
+
+Hidden roots and randomized proofs obscure base identity. One view per issuer guarantees distinctness regardless of issuer behaviour but excludes some answers. Without GRAPH, every listed issuer needs trust for every pattern.
+
+SA3 assumes hand-checked conclusions for soundness steps 5–6, completeness, binding, result injectivity and correlation. These claims lack test evidence.
+
+== zkRDF soundness <sec-sec-zkrdf-soundness>
+
+Opening the Pedersen commitment `K = BP1·m + H·s` to different messages reveals H’s logarithm to base BP1, assumed hard to find under DL-BLS12. Uniform nonzero s excludes one point, giving statistical distance `1/(r−1)` between distinct messages.
+
+SA6 models SHA-256 expansion per distinct tagged scalar input as 48 independent uniform bytes reduced modulo r. Point mass is at most 2/r. For qH distinct classical inputs only, collisions have probability at most `qH²/r` and hits on either encoded range at most `qH·2^66/r`.
+
++ Two interactive challenges for `z=t+m·c` with common mask t recover m. Shared masks give matching responses for equal messages. The converse needs KS. Extending the interactive BBS result in @sec-sec-groups, SA1 assumes joint Fiat–Shamir extraction across positions, views and ranges under SA6 with error ε1.
++ Extraction gives signatures under positioned keys, disclosed scalars, equal messages per shared label, bit openings and both linked range openings.
++ SA2 assumes unforgeability with per-key error ε2 for derived exponents and generators. Barring forgery, issuers previously signed each list of four messages per line over 1–256 lines. Identity B forces identity A, preventing issuance. Each index identifies one triple. Canonical terms and disjoint encodings recover equality and kind outside scalar errors.
++ Weighted bit openings give the lower endpoint plus digits and upper endpoint minus digits. Disagreement with signed m incurs logarithm error εDL. The differences sum to less than 2⁶⁵, so their modular sum equals the integer interval width and m lies between encoded endpoints.
++ Consistent substitution maps the masked graph onto the union of views. Range checks and @sec-sec-containment give contained true S3.
++ The extractor constructs the witness C in received order from each issued graph, extracted signature, method, masked view and range keys. Holder admission can still exclude a term visible elsewhere.
+
+Verify steps 5–8 establish consistency, authorized profiles, conversion and S1 distinctness. Step 4 recomputes ordered views for S2. The singleton true result, Parse and structural bounds establish S4 without credential checks.
+
+For classical chosen graph issuance with base forms and n ≤ 64 key records, SA7 assumes `Pr[E] ≤ ε1 + n·ε2 + εDL + qH²/r + qH·2^66/r`. The count qH includes adversary, issuer and extractor queries. The logarithm term covers adversary and extractor.
+
+== zkRDF completeness <sec-sec-zkrdf-completeness>
+
+Under SA3 the first three BBS responses reconstruct both commitments. Challenge coefficients vanish by `Bbar + Abar·e − D·r1 = 0` and cancellation of visible and hidden contributions against B. Bilinearity gives the pairing equality from `Bbar=Abar·SK`.
+
+For each bit, #cite("CDS94") combines a real branch and a branch simulated backwards whose challenges sum to c. Verification restores both initial points. Opposite mask signs cancel lower and upper commitment contributions under c.
+
+Direct completeness requires disclosed contained mode, common datatypes, Table 2 proof size and an ordered, bounded witness outside R1/R2 with term equality. Prove 3 and Verify 5 agree on truth. Nonidentity A, B and `B−A·e` with nonzero randomizers keep derived points nonidentity. Step 9 redraws tested zeros. Create needs a feasible selection and assignment. A common map alone can allow shorter labels or keys in only one sharing view.
+
+== zkRDF binding and possession <sec-sec-zkrdf-binding>
+
+Under CR-SHA256 or CR-P2, recomputing unsalted k from unique JSON binds ordered masked arrays. Parse and Verify step 2 fix the singleton result under SA3.
+
+SA4 separately assumes negligible cross-hash matches at the weaker generic collision margin. Verify steps 3–4 require both matches across choices. Explicit `inProofHash`, even the default, affects h and hence binding digest b.
+
+Under SA3 and CR-SHA256, canonical trust RDF binds mechanisms, issuer links and method keys. Resolve yields one issuer, literal key and expanded profile union per method. Validate step 5 and #cite("ZKSPARQL-ANSWERS") Table 4 fix the issuer, Multikey identifier and absolute profiles. Selected keys enter directly. The digest h covers remaining entries.
+
+Classically, under SA3, SA4 and SA6, Verify step 11 recomputes the shared challenge. Lengths and unique JSON bind method, mode, suite, query, ordered keys, domain, bounds and h. Result, signature mode, records and result kind are fixed. Failure terms cover SHA-256 including policy (εSHA), selected hash (εIPH), scalar collisions and cross-function matches (εX).
+
+For Q under SA3 and SA4, the proof fixes `request_digest` and `input_commitment`. Verify steps 2–4 check constants, b and commitments. Different inputs require a selected hash collision or cross-match. Changed policy or entry behind identical inputs requires a SHA-256 collision. The Q bound covers only event probabilities, independently of extraction.
+
+Under SA1–SA4 and SA6 the fresh challenge through h and b dates knowledge of signatures and messages to proof creation. Helpers can receive only h or b. Assistance and forwarding preclude inferring sender identity or base possession. STORE applies independently.
+
+== zkRDF verdicts, privacy and lifetime <sec-sec-zkrdf-verdicts>
+
+#table(
+  columns: (1.7fr,1.8fr,1.5fr),
+  table.header([Table 13, SHA-256 or Poseidon2], [C], [Q]),
+  [Issuer authenticity and answer soundness], [`+` SA7], [− Shor defeats signing and Pedersen binding.],
+  [Statement binding], [`+` with failure probability at most εSHA + εIPH + qH²/r + εX], [`+` with failure probability at most εSHA + εIPH + εX],
+  [Masked array binding], [`+` CR-SHA256 or CR-P2], [`+` Same premises at Q margins],
+  [Hiding masked arrays or binding hidden terms], [−], [−],
+  [Fresh knowledge / single use], [`+` SA1–SA4 and SA6 / `+` STORE], [− / `+` STORE],
+  [Withheld data / unlinkability], [`+` SA5 / −], [`+` SA5 live and stored / −],
+)
+
+Under SA6, SA5 assumes statistical simulation from the statement, §5.1 disclosures and one auxiliary pair (a,b) per signature. The simulator programs challenges. Joint proofs, pairs and random replies cover queries before, between and after retries. For live or recorded proofs, quantum superposition queries require negligible trace distance on bytes and retained registers, bounding every measurement probability gap.
+
+A full-field mask would give a uniform response. Shared range masks, nonzero draws, retries on zero and differing branch restrictions exceed interactive simulation results. No published joint or quantum simulation covers them. Layout hides each masked triple’s line message to prevent completed-line guesses.
+
+Under extraction, matching labels imply equality. Distinct labels remain inconclusive. Pairings link fresh points to positioned keys. Predicates, claims and unusual lengths recur even with hidden roots. Levelling applies only within issuer and type. Visibility changes equality patterns. Changed withheld rows can preserve k.
+
+Supports checks key limits before transmission. Verification uses stored keys. Verify bounds bytes, structures and counts before decoding points, then checks roots, issuers, keys, responses, digits and prefix before pairings. Holders bound search, prefix construction and textual-order joins locally. Operators see bases. Forwardable filled rows expose third parties.
+
+Policy associates key positions with issuers and methods. Signatures cover only message lists. Versions 1 and 2 have incompatible headers despite Table 3’s string. Prototype issuance and verification differ. Key exposure starts at publication (@sec-sec-adversaries). No registered quantum-resistant signature supplies these proofs. Hash choice affects only statement binding, commitment and fresh knowledge.
+
+= References <sec-sec-references>
+
+#references((
+("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #emph[Columnar Credentials for
+    Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zk-columnar-credentials/")[`zk-columnar-credentials`].]),
+("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
+    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zk-merkle-cryptosuite/")[`zk-merkle-cryptosuite`].]),
+("ZK-SIGNATURE-ALGORITHMS", [The sparq project. #emph[Poseidon2 Signature Algorithms for
+    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zk-signature-algorithms/")[`zk-signature-algorithms`].]),
+("ZK-TERM-ENCODINGS", [The sparq project. #emph[RDF Term Encodings and Primitive Profiles
+    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zk-term-encodings/")[`zk-term-encodings`].]),
+("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
+    Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zksparql-answers/")[`zksparql-answers`].]),
+("ZKSPARQL-CIRCUIT", [The sparq project. #emph[Circuit Proof Method for SPARQL Query
+    Answers]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zksparql-circuit-method/")[`zksparql-circuit-method`].]),
+("ZKSPARQL-CIRCUIT-OPENED-SCANS", [The sparq project. #emph[Opened Scans: an Extension
+    of the Circuit Proof Method for Indexed Merkle-Root Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zksparql-circuit-opened-scans/")[`zksparql-circuit-opened-scans`].]),
+("ZKSPARQL-DISCLOSURE", [The sparq project. #emph[Disclosure Proof Methods for SPARQL
+    Query Answers]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zksparql-disclosure-methods/")[`zksparql-disclosure-methods`].]),
+("ZKSPARQL-EXACT-METHOD", [The sparq project. #emph[Exact Proof Method for SPARQL Query
+    Answers]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zksparql-exact-method/")[`zksparql-exact-method`].]),
+("ZKSPARQL-TEE", [The sparq project. #emph[Trusted Execution Proof Method for SPARQL
+    Query Answers]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zksparql-tee-method/")[`zksparql-tee-method`].]),
+("ZKSPARQL-ZKRDF", [The sparq project. #emph[zkRDF Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zksparql-zkrdf-method/")[`zksparql-zkrdf-method`].]),
+("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 16 December 2026.
+    #link("../zksparql-zkvm-method/")[`zksparql-zkvm-method`].]),
+("BCJZ-2021", [Brendel, J.; Cremers, C.; Jackson, D.; Zhao, M. #emph[The Provable Security
+    of Ed25519: Theory and Practice]. IEEE Symposium on Security and Privacy, 2021.
+    https://doi.org/10.1109/SP40001.2021.00042.]),
+("BD-2019", [Barbulescu, R.; Duquesne, S. #emph[Updating Key Size Estimations for
+    Pairings]. Journal of Cryptology 32, 2019. https://doi.org/10.1007/s00145-018-9280-5.]),
+("BHT", [Brassard, G.; Høyer, P.; Tapp, A. #emph[Quantum cryptanalysis of hash and
+    claw-free functions]. LATIN'98: Theoretical Informatics, LNCS 1380, Springer, 1998.
+    https://doi.org/10.1007/BFb0054319.]),
+("BROWN-2005", [Brown, D. R. L. #emph[Generic Groups, Collision Resistance, and ECDSA].
+    Designs, Codes and Cryptography 35, 2005. https://doi.org/10.1007/s10623-003-6154-z.]),
+("CDS94", [Cramer, R.; Damgård, I.; Schoenmakers, B. #emph[Proofs of partial knowledge and
+    simplified design of witness hiding protocols]. CRYPTO 1994, LNCS 839, Springer.
+    https://doi.org/10.1007/3-540-48658-5_19.]),
+("CFRG-BBS", [Looker, T.; Kalos, V.; Whitehead, A.; Lodder, M.; Bernstein, G. M.
+    #emph[The BBS Signature Scheme]. IRTF Internet-Draft draft-irtf-cfrg-bbs-signatures,
+    work in progress. https://datatracker.ietf.org/doc/draft-irtf-cfrg-bbs-signatures/.]),
+("FIPS180-4", [NIST. #emph[Secure Hash Standard (SHS)]. FIPS PUB 180-4, August 2015.]),
+("GROTH16", [Groth, J. #emph[On the Size of Pairing-Based Non-interactive Arguments].
+    EUROCRYPT 2016. https://eprint.iacr.org/2016/260.]),
+("GROVER", [Grover, L. K. #emph[A fast quantum mechanical algorithm for database search].
+    STOC 1996. https://doi.org/10.1145/237814.237866.]),
+("JSON-LD11", [Kellogg, G.; Champin, P.-A.; Longley, D. (eds). #emph[JSON-LD 1.1].
+    W3C Recommendation, 16 July 2020. https://www.w3.org/TR/2020/REC-json-ld11-20200716/.]),
+("KZG", [Kate, A.; Zaverucha, G. M.; Goldberg, I. #emph[Constant-Size Commitments to
+    Polynomials and Their Applications]. ASIACRYPT 2010, LNCS 6477, Springer, 2010.
+    https://doi.org/10.1007/978-3-642-17373-8_11.]),
+("NITRO-EIF", [Amazon Web Services. #emph[AWS Nitro Enclaves Image Format], section "EIF
+    Measurements". https://github.com/aws/aws-nitro-enclaves-image-format.]),
+("PEREZ-2009", [Pérez, J.; Arenas, M.; Gutierrez, C. #emph[Semantics and complexity of
+    SPARQL]. ACM Transactions on Database Systems 34(3), 2009.
+    https://doi.org/10.1145/1567274.1567278.]),
+("POSEIDON2", [Grassi, L.; Khovratovich, D.; Schofnegger, M. #emph[Poseidon2: a faster
+    version of the Poseidon hash function]. AFRICACRYPT 2023.
+    https://eprint.iacr.org/2023/323.]),
+("QROM-ARGS", [A. Chiesa, P. Manohar and N. Spooner.
+    #link("https://doi.org/10.1007/978-3-030-36033-7_1")[_Succinct Arguments in the Quantum Random Oracle Model_].
+    TCC 2019.]),
+("RDF-CANON", [Longley, D.; Kellogg, G.; Yamamoto, D. (eds). #emph[RDF Dataset
+    Canonicalization]. W3C Recommendation, 21 May 2024.
+    https://www.w3.org/TR/2024/REC-rdf-canon-20240521/.]),
+("RFC6090", [McGrew, D.; Igoe, K.; Salter, M. #emph[Fundamental Elliptic Curve Cryptography
+    Algorithms]. RFC 6090, IETF, February 2011. https://www.rfc-editor.org/rfc/rfc6090.]),
+("RFC6962", [Laurie, B.; Langley, A.; Kasper, E. #emph[Certificate Transparency]. RFC
+    6962, IETF, June 2013. https://www.rfc-editor.org/rfc/rfc6962.]),
+("RFC8032", [Josefsson, S.; Liusvaara, I. #emph[Edwards-Curve Digital Signature Algorithm
+    (EdDSA)]. RFC 8032, IRTF, January 2017. https://www.rfc-editor.org/rfc/rfc8032.]),
+("RFC8554", [McGrew, D.; Curcio, M.; Fluhrer, S. #emph[Leighton-Micali Hash-Based
+    Signatures]. RFC 8554, IRTF, April 2019. https://www.rfc-editor.org/rfc/rfc8554.]),
+("RFC9711", [Lundblade, L.; Mandyam, G.; O'Donoghue, J.; Wallace, C. #emph[The Entity
+    Attestation Token (EAT)]. RFC 9711, IETF, April 2025.
+    https://www.rfc-editor.org/rfc/rfc9711.]),
+("RISC0-SECURITY", [RISC Zero.
+    #link("https://dev.risczero.com/api/3.0/security-model")[_Cryptographic Security Model_].
+    RISC Zero zkVM documentation, version 3.0.]),
+("RISC0-ZKVM", [RISC Zero.
+    #link("https://github.com/risc0/risc0/tree/v3.0.6")[_RISC Zero zkVM_].
+    Release v3.0.6, as distributed in `vendor/zk-sdk` of sparq revision `93c687c`.]),
+("SHOR", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
+    Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
+    https://doi.org/10.1137/S0097539795293172.]),
+("SP800-208", [Cooper, D. A.; Apon, D. C.; Dang, Q. H.; Davidson, M. S.; Dworkin, M. J.;
+    Miller, C. A. #emph[Recommendation for Stateful Hash-Based Signature Schemes]. NIST
+    Special Publication 800-208, October 2020. https://doi.org/10.6028/NIST.SP.800-208.]),
+("TESSARO-ZHU-2023", [Tessaro, S.; Zhu, C. #emph[Revisiting BBS Signatures].
+    EUROCRYPT 2023. https://doi.org/10.1007/978-3-031-30589-4_24.]),
+("ZKSPARQL-LEAN", [sparq project. #link("https://github.com/sparq-org/sparq/tree/93c687c67dbbc9d5c9f6a64a86f6c8fbba986375/formal/zk-sparql-lean")[Lean 4 model of the SPARQL operator checks]. `formal/zk-sparql-lean`, commit `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`, 13 December 2026.]),
+))

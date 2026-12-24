@@ -55,7 +55,7 @@ if ! rustup target list --installed | grep -qx "$TARGET"; then
 fi
 CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-clang} \
   cargo build --locked --release --manifest-path "$ROOT/proof-methods/Cargo.toml" \
-  --target "$TARGET" -p sparq-vcq-tee --features confidential-space --bin sparq-vcq-tee-cs >&2
+  --target "$TARGET" -p sparq-zk-answers --features confidential-space --bin sparq-vcq-tee-cs >&2
 TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/proof-methods/target}
 BIN="$TARGET_DIR/$TARGET/release/sparq-vcq-tee-cs"
 
