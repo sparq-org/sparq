@@ -415,4 +415,33 @@ mod tests {
         run.await.unwrap();
         checkpoint.await.unwrap();
     }
+
+    /// A `before_checkpoint` step runs once, after admitted work ends and before the checkpoint.
+    #[tokio::test]
+    async fn before_checkpoint_runs_between_the_barrier_and_the_checkpoint() {
+        for handover in [true, false] {
+            let drain = Drain::new(None).unwrap();
+            drain.ready(|| None);
+            let hold = drain.admit().unwrap();
+            let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let settled = order.clone();
+            drain.before_checkpoint(Box::pin(async move {
+                settled.lock().unwrap().push("settle");
+            }));
+            let serving = async {
+                drain.clone().stopped().await;
+                Ok::<_, ()>(())
+            };
+            let run = drain.run(serving, async move { handover }, async {
+                order.lock().unwrap().push("checkpoint");
+                Ok(())
+            });
+            tokio::pin!(run);
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert!(order.lock().unwrap().is_empty());
+            drop(hold);
+            run.await.unwrap();
+            assert_eq!(*order.lock().unwrap(), ["settle", "checkpoint"]);
+        }
+    }
 }
