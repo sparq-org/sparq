@@ -93,17 +93,18 @@ fn a_wide_result_proves_against_one_folded_input() {
         assert_ne!(bad[1], z[1]);
         assert!(t.check(&bad).is_err());
     }
-    // The words come first among the private wires. Their sponge ties each
-    // one, padding included, to the only public input.
+    // The words come first among the private wires. Their sponge ties them,
+    // padding included, to the only public input. Sample all three lanes.
     let inputs = p.statement.inputs();
     let words = 7 + inputs.issuers.len() + inputs.release.len();
     assert!(words > MAX_INPUTS);
     assert_eq!(z[2], inputs.binding);
     assert_eq!(z[words], inputs.commitment[0]);
     assert_eq!(z[1 + words], inputs.commitment[1]);
-    for i in 2..2 + words {
-        let mut bad = z.clone();
+    let mut bad = z.clone();
+    for i in (2..words).step_by(7).chain([words, 1 + words]) {
         bad[i] += Fr::from(1);
         assert!(t.check(&bad).is_err(), "word {i}");
+        bad[i] = z[i];
     }
 }

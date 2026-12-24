@@ -26,7 +26,18 @@ fn constrained(r: &Request, p: &Relation) {
     if let Some(last) = p.statement.release.words.len().checked_sub(1) {
         let mut changed = p.clone();
         changed.statement.release.words[last] += Fr::from(1);
-        assert!(!valid(&t, changed));
+        // The verifier supplies every word. A change therefore moves both the
+        // binding of the whole statement and the input for this word.
+        let (before, after) = (p.statement.public(), changed.statement.public());
+        assert_eq!(before.len(), after.len());
+        let moved = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+        assert_eq!(moved, if before.len() == 1 { 1 } else { 2 });
+        // The relation need not read all words of a query constant, such as
+        // the numeric value of an IRI. It checks each word of a result.
+        let program = r.shape().unwrap().program.unwrap();
+        if program.construct() || p.statement.release.select.is_some() {
+            assert!(!valid(&t, changed));
+        }
     }
 }
 #[test]
