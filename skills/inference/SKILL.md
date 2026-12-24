@@ -778,7 +778,10 @@ hypertableau (`Branch::OwlDlHypertableau`; the caller's budget times ten), which
 inverses, cardinalities, nominals, data properties, chains and the top and bottom properties,
 and rolls up shared or named-successor blank nodes. The original abstention comes back when it
 gives no verdict either. **Punned IRIs** (class, object property and individual at once, legal
-in OWL 2 DL) are decided with each use on its own (#4588).
+in OWL 2 DL) are decided with each use on its own (#4588). Reserved vocabulary used as an
+entity, and the puns OWL 2 DL forbids, get no verdict. **`owl:imports`** is never followed: an
+importing premise gets only `Inconsistent` and `Entailed`, an importing conclusion only
+`NotEntailed`, and the rest is `Unknown(ImportsNotLoaded)`.
 
 **L5 — the conformance DIRECT-arm (`sparq-conformance`, opt-in `dl-direct` feature, bead
 sq-pbz04.4.5):** NOW BUILT. `inference::dl_suite::run_direct_arm` runs the DIRECT-sanctioned
@@ -829,7 +832,7 @@ through to the ALCH tableau, then to `owl2dl`; `Branch` set for traceability on 
 | EL (in-EL; ⊤-free TBox; no ABox; no skipped/unapplied axioms) | Yes (empty-interpretation model construction) | Never | `ElSkippedAxioms`, `ElUnappliedAxioms`, `ElTopGuard` |
 | QL (in-QL; opt-in `dispatch_ql`, sq-fj8lj → sparq-reason-ql's `ql-consistency` checker over the raw triples) | Only past the QL crate's OWN capture accounting (`fully_captured()` ∧ `consistency_uncaptured == 0`; L2's `In` only routes, never justifies) | Yes (violation query matched — sound at any capture level by monotonicity) | `QlCaptureGap` (the QL crate's gap accounting); without `dispatch_ql`: `QlConsistencyPending` (always) |
 | ALCH (all else the L1 extractor accepted) | Yes (complete for L1 fragment) | Yes (complete for L1 fragment) | `ResourceBudget` |
-| `owl2dl` (every abstention above, L1 refusals included) | Yes, unless an undeclared property's triples were read as annotations | Yes | the first abstention, unchanged |
+| `owl2dl` (every abstention above, L1 refusals included) | Yes, unless an undeclared property's triples were read as annotations or an import is unloaded | Yes | the first abstention, unchanged |
 
 **L4 dispatch — entailment** (all conclusion kinds routed through the complete ALCH tableau;
 what it abstains on goes to `owl2dl::entails`):
@@ -1004,7 +1007,7 @@ the standard OWL 2 map. For standalone datatype queries, `DatatypeMap::builtin` 
 
 `owl2dl::entails(&mut dict, &premise, &conclusion, budget)` decides whether one graph entails
 another under the Direct Semantics: `Entailed`, `NotEntailed` or `Unknown(reason)`. It refutes
-each conclusion axiom in turn (every axiom kind; the budget is per refutation), so one failing
+each conclusion axiom in turn (every axiom kind; one budget covers the whole call), so one failing
 axiom settles the answer. Properties and datatypes the premise declares need not be declared in
 the conclusion, and annotations are not compared. Blank nodes of the conclusion are existential:
 a tree of them, with any number of named neighbours, becomes one class expression. `Unknown` is

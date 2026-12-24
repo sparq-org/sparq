@@ -54,11 +54,13 @@
 //!    reason, same [`Branch`]. The tableau never overwrites a guard's diagnosis with a
 //!    `ResourceBudget` one it earned second.
 //! 3. [`UnknownReason::RlPr1Preconditions`] falls through like the others (#4588). OWL 2 DL
-//!    allows an IRI to be a class, an object property and an individual at once (Structural
-//!    Specification §5.8.1 forbids only class/datatype and property-kind overlaps, which the
-//!    L1 model cannot hold), and the Direct Semantics interprets each use separately. The
-//!    tableau keeps class names, roles and individuals apart in the same way, so punned input
-//!    is ordinary input to it. Only the RL rules, which work on triples, mix the uses.
+//!    allows an IRI to be a class, an object property and an individual at once, and the Direct
+//!    Semantics interprets each use separately. The tableau keeps class names, roles and
+//!    individuals apart in the same way, so punned input is ordinary input to it. Only the RL
+//!    rules, which work on triples, mix the uses. What OWL 2 DL does forbid (class/datatype
+//!    and property-kind overlaps, Structural Specification §5.8.1, and reserved vocabulary as
+//!    an entity) passes the L1 mapping unnoticed, so punned input goes to the tableau only
+//!    when the full mapping of [`crate::owl2dl`] reads it and finds none of these.
 //! 4. With `dl_transitive` a transitivity-bearing ontology never gets here — it short-
 //!    circuits to the ALCH+S tableau BEFORE the profile dispatch, so the fall-through has
 //!    nothing to add for it.
@@ -89,8 +91,16 @@
 //!   annotations: these hold for any superset of the axioms read, a model of them does not.
 //!
 //! Its budget is the caller's tableau budget times ten in each count (the ratio of the two
-//! defaults), so a pinned budget still bounds the whole check. The refutation encodings and
-//! the reading of conclusion blank nodes are described in [`crate::owl2dl::entail`].
+//! defaults). All refutations of an entailment share its steps, so a pinned budget bounds
+//! what this layer adds to a check (the ALCH layers give each refutation a budget of its
+//! own). The refutation encodings and the reading of conclusion blank nodes are described in
+//! [`crate::owl2dl::entail`].
+//!
+//! ## Imports
+//!
+//! Nothing here loads an `owl:imports` target. A premise that has one supports only
+//! `Inconsistent` and `Entailed`, which more axioms cannot undo; a conclusion that has one
+//! supports only `NotEntailed`. The other verdicts become [`UnknownReason::ImportsNotLoaded`].
 //!
 //! ## RL branch soundness
 //!
@@ -332,9 +342,7 @@ use crate::profile::profiles;
 // branches (module docs §"Refutation budget fallback").
 use crate::render::render_to_triples;
 use crate::tableau::{self, Budget, ExhaustedBudget};
-#[cfg(feature = "dl_transitive")]
 use oxrdf::NamedNode;
-#[cfg(any(feature = "dl_transitive", feature = "dispatch_ql"))]
 use oxrdf::Term as OTerm;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, Dict, Id, TermParts};
@@ -426,6 +434,8 @@ pub enum UnknownReason {
     /// `NotEntailed` verdict — the checker abstains fail-closed instead (sq-pbz04.4.13).
     /// The payload names the first offending anonymous individual.
     ConclusionAnonymousIndividual(String),
+    /// The verdict would depend on an ontology named by `owl:imports`, which is not loaded.
+    ImportsNotLoaded,
 }
 
 /// Tri-state Direct-Semantics consistency verdict (design record §4).
@@ -567,7 +577,11 @@ impl DirectChecker {
     /// ([`Branch::OwlDlHypertableau`], module docs §"OWL 2 DL fall-through").
     #[must_use]
     pub fn consistency(&self, dict: &mut Dict, triples: &[[Id; 3]]) -> ConsistencyOutcome {
-        let owner = self.alch_consistency(dict, triples);
+        let mut owner = self.alch_consistency(dict, triples);
+        if owner.verdict.is_consistent() && has_imports(dict, triples) {
+            owner.verdict = ConsistencyVerdict::Unknown(UnknownReason::ImportsNotLoaded);
+            return owner;
+        }
         if !owner.verdict.is_unknown() {
             return owner;
         }
@@ -656,6 +670,14 @@ impl DirectChecker {
             Some(outcome) if !outcome.verdict.is_unknown() => outcome,
             // The profile branch ABSTAINED: fall through to the tableau (record §4 amendment,
             // sq-pbz04.4.8 — module docs §"Guard-abstention tableau fall-through").
+            Some(outcome)
+                if matches!(
+                    outcome.verdict,
+                    ConsistencyVerdict::Unknown(UnknownReason::RlPr1Preconditions(_))
+                ) && !legal_owl_dl(dict, triples) =>
+            {
+                outcome
+            }
             Some(outcome) => tableau_fall_through(outcome, &onto, self.budget),
             // Everything the L1 mapping accepts is inside the ALCH fragment by construction.
             None => ConsistencyOutcome {
@@ -684,7 +706,15 @@ impl DirectChecker {
         premise: &[[Id; 3]],
         conclusion: &[[Id; 3]],
     ) -> EntailmentOutcome {
-        let owner = self.alch_entailment(dict, premise, conclusion);
+        let mut owner = self.alch_entailment(dict, premise, conclusion);
+        let missing = match owner.verdict {
+            EntailmentVerdict::Entailed => has_imports(dict, conclusion),
+            EntailmentVerdict::NotEntailed => has_imports(dict, premise),
+            EntailmentVerdict::Unknown(_) => false,
+        };
+        if missing {
+            owner.verdict = EntailmentVerdict::Unknown(UnknownReason::ImportsNotLoaded);
+        }
         if !owner.verdict.is_unknown() {
             return owner;
         }
@@ -1290,8 +1320,22 @@ fn ql_kb(dict: &Dict, triples: &[[Id; 3]]) -> Result<Vec<oxrdf::Triple>, String>
 // ALCH branch
 // -------------------------------------------------------------------------------------------
 
+/// Whether the full OWL 2 mapping reads the graph, with no illegal pun and no reserved
+/// vocabulary used as an entity.
+fn legal_owl_dl(dict: &Dict, triples: &[[Id; 3]]) -> bool {
+    owl2dl::extract(dict, triples).is_ok_and(|onto| misread(dict, &onto).is_none())
+}
+
+/// Whether the graph imports an ontology.
+fn has_imports(dict: &Dict, triples: &[[Id; 3]]) -> bool {
+    let imports = dict.lookup(&OTerm::NamedNode(NamedNode::new_unchecked(
+        "http://www.w3.org/2002/07/owl#imports",
+    )));
+    triples.iter().any(|t| t[1] == imports)
+}
+
 /// The hypertableau budget for a checker with tableau budget `b`: ten times each cap, the
-/// ratio of the two defaults, so a caller's bound still bounds the whole check.
+/// ratio of the two defaults (module docs §"OWL 2 DL fall-through").
 fn owl_dl_budget(b: Budget) -> owl2dl::Budget {
     owl2dl::Budget {
         max_steps: (b.max_rule_applications as u64).saturating_mul(10),

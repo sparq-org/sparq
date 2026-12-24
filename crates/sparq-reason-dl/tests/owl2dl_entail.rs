@@ -447,6 +447,45 @@ fn keys_apply_to_named_individuals_only() {
 }
 
 #[test]
+fn a_stated_key_covers_the_individuals_of_its_own_ontology() {
+    let premise = ":A owl:hasKey ( :p ) . :a a :A ; :p :b .";
+    let key = ":A owl:hasKey ( :p ) .";
+    assert_eq!(entail(premise, key), Entailment::Entailed);
+    let declared = format!("{key} :b a owl:NamedIndividual .");
+    assert_eq!(entail(premise, &declared), Entailment::Entailed);
+    // An element named only by the conclusion can share the key value of `:a`.
+    unencoded(premise, &format!("{key} :new a owl:NamedIndividual ."));
+}
+
+#[test]
+fn an_import_of_the_conclusion_is_never_entailed() {
+    let import = "<http://o> a owl:Ontology ; owl:imports <http://other> .";
+    unencoded(":a a :A .", &format!("{import} :a a :A ."));
+    // Without the import it is already not entailed.
+    assert_eq!(
+        entail(":a a :A .", &format!("{import} :a a :B .")),
+        Entailment::NotEntailed
+    );
+    // An unloaded import of the premise can add to it, not take from it.
+    let premise = format!("{import} :a a :A .");
+    assert_eq!(entail(&premise, ":a a :A ."), Entailment::Entailed);
+    assert!(matches!(
+        entail(&premise, ":a a :B ."),
+        Entailment::Unknown(EntailmentUnknown::Reasoner(_))
+    ));
+}
+
+#[test]
+fn a_punned_class_of_the_premise_is_read_in_the_conclusion() {
+    // Only the declaration taken over from the premise says that `:P` is a class too.
+    let premise = ":P a owl:Class , owl:ObjectProperty ; rdfs:subClassOf :A . :x a :P .";
+    assert_eq!(
+        entail(premise, ":P rdfs:subClassOf :A ."),
+        Entailment::Entailed
+    );
+}
+
+#[test]
 fn a_premise_read_only_in_part_supports_no_counter_model() {
     // `:u` is undeclared, so its triple is read as an annotation; what follows without it
     // follows with it.
@@ -471,10 +510,19 @@ fn a_premise_read_only_in_part_supports_no_counter_model() {
         entail(":a a :A .", ":a :u :b ."),
         Entailment::Unknown(EntailmentUnknown::Misread(_) | EntailmentUnknown::Conclusion(_))
     ));
-    assert!(matches!(
-        entail("rdf:type rdfs:domain :A .", ":a a :A ."),
-        Entailment::Unknown(EntailmentUnknown::Premise(_) | EntailmentUnknown::Misread(_))
-    ));
+}
+
+#[test]
+fn reserved_vocabulary_as_an_entity_gets_no_verdict() {
+    // Read as if `owl:Thing` were an individual name like any other.
+    let odd = "owl:Thing a :A .";
+    for (premise, conclusion) in [(odd, ":a a :B ."), (odd, odd), (":a a :A .", odd)] {
+        let e = entail(premise, conclusion);
+        assert!(
+            matches!(e, Entailment::Unknown(EntailmentUnknown::Misread(_))),
+            "{premise} |= {conclusion}: {e:?}"
+        );
+    }
 }
 
 #[test]
@@ -490,6 +538,85 @@ fn an_exhausted_budget_is_unknown() {
         entails(&mut dict, &premise, &conclusion, none),
         Entailment::Unknown(EntailmentUnknown::Reasoner(_))
     ));
+}
+
+/// The refutations of one call share the budget, so a wide axiom, with a refutation for each
+/// pair of its operands, costs no more than a narrow one.
+#[test]
+fn the_budget_bounds_the_whole_call() {
+    let names = |n: usize| (0..n).map(|i| format!(":i{i} ")).collect::<String>();
+    let different =
+        |list: &str| format!("[ a owl:AllDifferent ; owl:distinctMembers ( {list} ) ] .");
+    let wide = names(600);
+    let mut dict = Dict::new();
+    let premise = read(&mut dict, &different(&wide));
+    let reversed: String = wide
+        .split_whitespace()
+        .rev()
+        .flat_map(|i| [i, " "])
+        .collect();
+    let conclusion = read(&mut dict, &different(&reversed));
+    let budget = Budget {
+        max_steps: 10_000,
+        ..Budget::default()
+    };
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        entails(&mut dict, &premise, &conclusion, budget),
+        Entailment::Unknown(EntailmentUnknown::Reasoner(_))
+    ));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    // A narrow one is still decided with the same budget.
+    let premise = read(&mut dict, &different(&names(4)));
+    let conclusion = read(&mut dict, &different(":i3 :i1 :i0 :i2"));
+    assert_eq!(
+        entails(&mut dict, &premise, &conclusion, budget),
+        Entailment::Entailed
+    );
+}
+
+/// What a check reads outside the reasoner is charged too.
+#[test]
+fn the_budget_covers_the_preparation() {
+    let each = |f: &dyn Fn(usize) -> String| (0..300).map(f).collect::<String>();
+    let properties = each(&|i| format!(":d{i} a owl:DatatypeProperty . "));
+    let chain = each(&|i| format!(":d{i} rdfs:subPropertyOf :d{} . ", i + 1));
+    let members = each(&|i| format!(":d{i} "));
+    let disjoint = format!("[ a owl:AllDisjointProperties ; owl:members ( {members} ) ] .");
+    let classes = each(&|i| format!(":C{i} a owl:Class . "));
+    for (premise, conclusion, want) in [
+        (
+            format!("{properties} :d300 a owl:DatatypeProperty . {chain}"),
+            ":d0 rdfs:subPropertyOf :d300 .",
+            Entailment::Entailed,
+        ),
+        (
+            format!("{properties} {disjoint}"),
+            ":d0 owl:propertyDisjointWith :d299 .",
+            Entailment::Entailed,
+        ),
+        (
+            classes,
+            ":C0 rdfs:subClassOf :C1 .",
+            Entailment::NotEntailed,
+        ),
+    ] {
+        let mut dict = Dict::new();
+        let premise = read(&mut dict, &premise);
+        let conclusion = read(&mut dict, conclusion);
+        let mut run = |max_steps| {
+            let budget = Budget {
+                max_steps,
+                ..Budget::default()
+            };
+            entails(&mut dict, &premise, &conclusion, budget)
+        };
+        assert!(matches!(
+            run(200),
+            Entailment::Unknown(EntailmentUnknown::Reasoner(_))
+        ));
+        assert_eq!(run(1_000_000), want);
+    }
 }
 
 // ------------------------------------------------------------------------------------------

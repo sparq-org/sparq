@@ -188,6 +188,8 @@ pub enum Refusal {
 /// The ontology as DL-clauses plus its ABox and role hierarchy.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Clauses {
+    /// The work of making them that counts against the budget.
+    pub work: u64,
     pub atoms: Vec<AtomKind>,
     pub clauses: Vec<Clause>,
     pub abox: Abox,
@@ -461,6 +463,7 @@ pub(crate) fn clausify(
     let mut classes: Vec<(Id, Atom)> = b.class_atoms.iter().map(|(&c, &a)| (c, a)).collect();
     classes.sort_by_key(|&(_, a)| a);
     b.out.classes = classes;
+    b.out.work = b.work.get();
     Ok(b.out)
 }
 

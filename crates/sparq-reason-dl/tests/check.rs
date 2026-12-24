@@ -1003,6 +1003,65 @@ fn entailment_out_of_fragment_inputs_fail_closed() {
 }
 
 #[test]
+fn what_owl_2_dl_forbids_is_not_decided_behind_a_legal_pun() {
+    // `:A` and `:B` are also individuals, so the RL branch withholds its verdict. The L1
+    // mapping reads each of these without complaint.
+    for body in [
+        ":A a owl:Class , rdfs:Datatype . :x a :A . :A a :B .",
+        "rdf:type a :A . :A a :B . :x a :A .",
+    ] {
+        let (v, b) = check(body);
+        assert!(
+            matches!(
+                v,
+                ConsistencyVerdict::Unknown(UnknownReason::RlPr1Preconditions(_))
+            ),
+            "{body}: {v:?}"
+        );
+        assert_eq!(b, Branch::RlMaterialization);
+    }
+    // Nor by the OWL 2 DL reasoner, for input outside ALCH.
+    let (v, _) = check(
+        ":p a owl:ObjectProperty . :q a owl:ObjectProperty . :p owl:inverseOf :q . \
+         owl:Thing a :A . :a :p :b .",
+    );
+    assert!(v.is_unknown(), "{v:?}");
+}
+
+#[test]
+fn the_node_budget_reaches_the_owl_dl_reasoner() {
+    let body = ":p a owl:ObjectProperty . \
+                :a a [ a owl:Restriction ; owl:onProperty :p ; owl:minCardinality 60 ] .";
+    assert!(check(body).0.is_consistent());
+    let starved = DirectChecker::with_budget(Budget {
+        max_nodes: 1,
+        ..Budget::default()
+    });
+    let (mut dict, triples) = parse(body);
+    assert!(starved.consistency(&mut dict, &triples).verdict.is_unknown());
+}
+
+#[test]
+fn an_unloaded_import_limits_the_verdicts() {
+    let import = "<http://o> a owl:Ontology ; owl:imports <http://other> . ";
+    let missing = ConsistencyVerdict::Unknown(UnknownReason::ImportsNotLoaded);
+    for body in [":a a :A . :A rdfs:subClassOf :B .", ":a a :A . :A a :B ."] {
+        assert!(check(body).0.is_consistent());
+        assert_eq!(check(&format!("{import}{body}")).0, missing, "{body}");
+    }
+    let clash = format!("{import} :a a :A . :A rdfs:subClassOf owl:Nothing .");
+    assert!(check(&clash).0.is_inconsistent());
+
+    let premise = ":a a :A . :A rdfs:subClassOf :B .";
+    let importing = format!("{import}{premise}");
+    let missing = EntailmentVerdict::Unknown(UnknownReason::ImportsNotLoaded);
+    assert!(entail(&importing, ":a a :B .").0.is_entailed());
+    assert_eq!(entail(&importing, ":a a :C .").0, missing);
+    assert_eq!(entail(premise, &format!("{import} :a a :B .")).0, missing);
+    assert!(entail(premise, &format!("{import} :a a :C .")).0.is_not_entailed());
+}
+
+#[test]
 fn entailment_outside_alch_is_asked_of_the_owl_dl_reasoner() {
     let premise = ":p a owl:ObjectProperty . :q a owl:ObjectProperty . \
                    :p owl:inverseOf :q . :a :p :b .";
