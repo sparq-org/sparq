@@ -613,7 +613,7 @@ Presentation limits precede parsing. Table 6 limits default graphs to 256 triple
 
 = zkRDF proof method <sec-sec-zkrdf>
 
-This section covers the four methods in Table 2 of #cite("ZKSPARQL-ZKRDF"). Step, table and requirement numbers without a document name refer to that specification. Its suites use BLS12-381. The points BP1, P1, H and the message generators are assumed to be non-identity points without a known discrete-logarithm relation. The scalar order r exceeds 2²⁵⁴, so `2^67/r < 2^−187`.
+This section covers the four methods in Table 2 of #cite("ZKSPARQL-ZKRDF"). Step, table and requirement numbers without a document name refer to that specification. Its suites use BLS12-381. The points BP1, P1, H and the message generators are assumed to be non-identity points without a known discrete-logarithm relation.
 
 Assumptions SA1–SA8 are those of its section #link("../zksparql-zkrdf-method/#sec-zkrdf-assumptions")[`sec-zkrdf-assumptions`].
 
@@ -640,7 +640,7 @@ SA7 states the resulting bound for a classical adversary that obtains credential
 
 The equations of Verify Signature Proof restore T1 and T2, because the coefficients of c vanish by `b = d·r1 − a·e` and by the definition of B. The pairing test holds since `b = a·SK`. In each digit the real and the simulated branch of #cite("CDS94") have challenges that sum to c, and both initial points are restored. The opposite signs in Finish Range Proof cancel the digit sums.
 
-Prove and Verify run the same Answer View on the same views and range keys. The tie order separates any two solutions, so Select Solutions is deterministic. Joining any subset of the triple patterns gives at most the product of their match counts, so no join order exceeds the evaluation size, and a verifier completes the evaluation for every proof that meets ZKRDF-44. Prove fails when a tested value is zero, with probability at most 2/r for each value.
+Prove and Verify run the same Answer View on the same views and range keys. The tie order is total, so Select Solutions is deterministic. Solutions with equal traces and matched triples are equal, since rows and constants fix all other bindings. Joining any subset of the triple patterns gives at most the product of their match counts, so no join order exceeds the evaluation size, and a verifier completes it for proofs that meet ZKRDF-44. Prove fails when a tested value is zero, with probability at most 2/r for each value.
 
 A solution stays unprovable in the cases R1, R2 and R3. A holder can always show more rows or terms, so the choice of labels causes no further exclusion.
 
@@ -660,7 +660,7 @@ SA5 assumes a simulator that receives the statement, the disclosures of its sect
 
 Under the lexical order of ASK v1 the position of a row bounds its line between those of its neighbours. The keyed order removes this relation for parties without SK.
 
-Rows, visible terms and the pattern of labels recur when a credential is used again, and the number of rows identifies unusual credentials. The holder's choice of solutions can depend on withheld data. ZKRDF-41 limits this channel, which the proof itself leaves open.
+Rows, visible terms and the pattern of labels recur when a credential is used again, and the number of rows identifies unusual credentials. The holder's choice of solutions can depend on withheld data. Only ZKRDF-41 limits this channel.
 
 Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowance N(N−1)/2 keeps the comparison of duplicate solutions within the result size that the verifier requested. Exposure of a key starts with its publication (@sec-sec-adversaries), and none of the suites resists a quantum adversary.
 

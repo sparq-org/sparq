@@ -207,7 +207,7 @@
         "cryptosuite": {
           "type": "string",
           "minLength": 1,
-          "description": "A suite or algorithm that Table 4 of the main specification registers, as in the cryptosuite member of a trust requirement."
+          "description": "A suite or algorithm that Table 4 of the main specification registers. The `cryptosuite` member of a request lists it if it is a cryptosuite name."
         },
         "suite": {
           "type": "string",

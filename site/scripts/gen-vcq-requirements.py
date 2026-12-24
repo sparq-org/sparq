@@ -11,8 +11,8 @@ Output: one record per requirement identifier, in document order, with
   classes   the conformance classes that the requirement index of the document assigns to it, with
             that document's codes. `All` and `Both` become every class that the index names.
             Absent when the index gives no classes;
-  level     MUST, SHOULD or MAY, from the first BCP 14 keyword of the requirement's text, which is
-            the keyword of its first normative sentence. Null when the text has none.
+  level     MUST, SHOULD or MAY, the strongest BCP 14 keyword in the requirement's text. Null when
+            the text has none.
 A requirement whose text has moved to another document appears once more, under its former
 identifier, with `movedTo` in place of `level`.
 
@@ -57,8 +57,8 @@ def problem(msg):
 
 def level(src, rid):
     text = re.sub(r"`[^`]*`", " ", src.requirement(rid))
-    m = KEYWORD.search(text)
-    return LEVELS[m.group(1)] if m else None
+    found = {LEVELS[k] for k in KEYWORD.findall(text)}
+    return next((k for k in ("MUST", "SHOULD", "MAY") if k in found), None)
 
 
 def class_codes(cell):

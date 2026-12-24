@@ -443,7 +443,7 @@ Obtain and profiles MUST use the #dfn[context loader] throughout, including node
 + Require the payload’s `@context` to be an array of strings beginning with `https://www.w3.org/ns/credentials/v2`.
 + Run #cite("JSON-LD11-API") `toRdf` with the loader, a null base, `produceGeneralizedRdf` false and `rdfDirection` unset. Use JCS lexical forms for `rdf:JSON` from expanded type `@json` and preserve other lexical forms.
 + Require lossless conversion (#rref("VCQ-DOC-5")) to an RDF 1.2 dataset `quads`. `rdf:langString` requires a nonempty tag without direction. `rdf:dirLangString` requires both a nonempty tag and a base direction.
-+ Require empty named graphs and a default graph free of `vcq:verifiedIssuer` predicates, triple terms and base directions. Lowercase language tags.
++ Require empty named graphs and a default graph free of `vcq:verifiedIssuer` predicates, triple terms and, unless the profile admits them, base directions. Lowercase language tags.
 + Require exactly one node typed `cred:VerifiableCredential` (credential root), with exactly one `cred:issuer` (an IRI) and, for whole coverage, at least one `cred:credentialSubject`.
 + Return the default graph as `credentialGraph` and the issuer IRI as `issuer`.
 
@@ -590,7 +590,7 @@ BGP is a basic graph pattern, t is an IRI or variable and v is the bound variabl
 
 #rid("VCQ-MOD-1") In hidden mode the method proof MUST establish the validity of each issuer signature. H and the method MUST keep those signatures secret from V. When the method exposes claims only through R, H and the method MUST also conceal signed messages, holder keys and signatures, status indices and snapshots, each credential’s authorization entry and the presence of properties read by checks, except as implied by QR, public configuration data, R and acceptance. Otherwise M MUST declare each further value that V sees (#rref("VCQ-MTH-5") item 6).
 
-#rid("VCQ-MOD-2") In revealed mode V MUST verify each issuer signature against the key and message fixed by the method evidence. With an authorization set, M MAY specify direct signature checks by method Verify on credentials or secured views in the method proof. The choice depends only on the entry and applies to every credential. With direct checks AP MUST omit `revealedSignature`. Otherwise the method proof MUST establish the S1 correspondence between C and the records (@sec-statement).
+#rid("VCQ-MOD-2") In revealed mode V MUST verify each issuer signature against the key and message fixed by the method evidence. With an authorization set, M MAY specify direct signature checks by method Verify. The method proof then carries credentials, secured views, or one signed message and signature per credential. For bare signed messages the method proof MUST establish that they are the signed messages of C, one for each credential. The choice depends only on the entry and applies to every credential. With direct checks AP MUST omit `revealedSignature`. With records the method proof MUST establish the S1 correspondence between C and the records (@sec-statement).
 
 #rid("VCQ-MOD-3") Each method specifies which claims V sees and who evaluates Q (#rref("VCQ-MTH-5")). When V evaluates Q over complete profile inputs, method Verify MUST run Obtain per credential or secured view, build D, evaluate Q and accept only results of the stated kind (S3). For other representations evaluated by V, M MUST specify a substitute check establishing S1–S4 on views with their actual terms.
 
@@ -1463,7 +1463,7 @@ This section is non-normative.
 
 The 14 December 2026 rewrite supersedes the 10 October draft and incorporates the 16 December decisions on Definition 5, #rref("VCQ-REQ-25"), #rref("VCQ-ANS-6"), #rref("VCQ-ANS-7"), #rref("VCQ-STM-1"), #rref("VCQ-STM-2"), #rref("VCQ-STM-4"), #rref("VCQ-MTH-6"), #rref("VCQ-MTH-11"), #rref("VCQ-ISS-6"), #rref("VCQ-PRE-11"), STORE and the profile labels.
 
-The 24 December 2026 revision retired the `disclosed` signature mode, allowed direct signature checks in revealed mode (#rref("VCQ-MOD-2")) and added authenticated matches (Definition 4a). The change to `revealed` keeps the context URL because no implementation used the published context before this revision.
+The 24 December 2026 revision retired the `disclosed` signature mode, allowed direct signature checks in revealed mode (#rref("VCQ-MOD-2")) and added authenticated matches (Definition 4a). The context URL stays the same because `revealed` still means that V checks the issuer signatures itself. Only methods that declare direct checks omit the records, and a request selects such a method by its IRI.
 
 = Proof of the monotonicity lemma <sec-lemma-proof>
 

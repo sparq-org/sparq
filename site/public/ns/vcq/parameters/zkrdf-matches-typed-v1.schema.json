@@ -11,7 +11,7 @@
       "const": "maskedStatements"
     },
     "mode": {
-      "const": "disclosed"
+      "const": "hidden"
     },
     "parameters": {
       "type": "object",

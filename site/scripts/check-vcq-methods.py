@@ -16,8 +16,11 @@ Checks:
   3. Each record equals the declaration in the method's specification: IRI, result kinds, query
      forms, supported suites with their policy forms and signature modes, credential checks,
      agreed commitments, salt and in-proof hashes. A table that cannot be read is a failure.
+     `reuseModes`, the targets of `supersededBy` and `assurance`, and the choice between
+     `current` and `provisional` or between `superseded` and `reserved` are not compared.
   4. Each parameters schema has the members, suites, hashes and limits that the parameter tables
      of the method state, and each fixed string in it occurs in the specification.
+     The conditions between members are tested by check 5 alone.
   5. Each parameters schema accepts the valid objects below and refuses the invalid ones.
   6. Each `parameters` object in an example is valid under the schema of its method. An example
      that names a method outside the suite is reported and not checked further.
@@ -408,6 +411,11 @@ def circuit(specs):
     table = find_table(src, "inputSuite", "planHash")
     members = {r[0]: "optional" not in r[2] for r in table.rows}
     definitions = src.tables(*src.section("sec-circ-config"))
+    sizes = re.search(r"Choose from ([^.]*) credentials, ([^.]*) quads per credential and ([^.]*) rows per table",
+                      " ".join(src.requirement("CIRC-10").split()))
+    credentials, quads, rows = ([int(n) for n in re.findall(r"\d+", g)] for g in sizes.groups())
+    document, config = map(int, re.findall(r"1…(\d+)", src.requirement("CIRC-42")))
+    opening = re.search(r'^ *\[#bid\("openingProfile"\)\].*$', src.text, re.M).group()
     facts = {
         "kinds": kinds(decl.row("5")),
         "forms": forms(src.requirement("CIRC-4").split(".")[0]),
@@ -416,6 +424,10 @@ def circuit(specs):
         "salt": salted(decl.row("12")),
         "hashes": {h for t in definitions for r in t.rows if r[0].startswith("D ") for h in HASH.findall(r[0])},
         "members": members,
+        "bounds": {"credentials": max(credentials), "quadsPerCredential": max(quads), "rowsPerTable": max(rows),
+                   "documentBytes": document, "configBytes": config},
+        "row bounds": rows,
+        "values": {"openingProfile": set(re.findall(r"`([^`]+)`", opening))},
         "sources": [src],
     }
     yield decl.row("1"), facts
@@ -434,6 +446,9 @@ def circuit(specs):
     yield iri.group(), facts | {
         "suites": {},
         "members": members | {"openingProfile": True},
+        "bounds": {k: v for k, v in facts["bounds"].items() if k not in ("documentBytes", "configBytes")}
+        | {"openedRun": int(re.search(r"`1…(\d+)`", ext.requirement("CIRC-38")).group(1))},
+        "values": {"openingProfile": set(re.findall(r"`(indexed[\w-]*)`", ext.requirement("CIRC-38")))},
         "sources": [src, ext],
         "schema suites": {"schnorr-poseidon2-merkle-pos-2026"},
     }
@@ -452,6 +467,8 @@ def zkvm(specs):
     src = specs["zksparql-zkvm-method"]
     decl = Declaration(src, "sec-zkvm-declaration")
     checks = no_checks(decl.row("8d"))
+    start, end = src.section("sec-zkvm-backends")
+    backends = set(re.findall(r"urn:sparq:vcq:backend:[\w.:-]+", src.text[start:end]))
     optional = set(re.findall(r"`(\w+)`", src.requirement("ZKVM-11").split("except optional")[1].split(".")[0]))
     yield decl.row("1"), {
         "kinds": kinds(decl.row("5")),
@@ -462,6 +479,7 @@ def zkvm(specs):
         "hashes": set(HASH.findall(src.requirement("ZKVM-34").split(".")[0])),
         "members": rows_as_members(find_table(src, "artifactDigest", "backend"), optional),
         "limits": limit_table(src),
+        "values": {"backend": backends},
         "sources": [src],
     }
 
@@ -539,8 +557,8 @@ def zkrdf(specs):
             "salt": salted(commit_section(src)),
             "hashes": {SHA256},
             "members": {m: True for m in cells},
-            "values": {m: set(re.findall(r'"([^"]+)"', cells[m])) for m in ("disclosure", "mode", "profile")}
-            | {"resultKind": kinds(kind)},
+            "values": {m: set(re.findall(r'"([^"]+)"', cells[m])) for m in ("disclosure", "profile")}
+            | {"mode": {string["Mode string"][col]}, "resultKind": kinds(kind)},
             "sources": [src],
         }
 
@@ -670,6 +688,11 @@ def compare_schema(name, rec, schema, facts):
         equal(f"{name}: values of {member}", set(allowed(props[member])), values)
     for member, (low, high) in facts.get("ranges", {}).items():
         equal(f"{name}: range of {member}", (props[member]["minimum"], props[member]["maximum"]), (low, high))
+    if "bounds" in facts:
+        bounds = props["bounds"]["properties"]
+        equal(f"{name}: bounds", {k: (v["minimum"], v["maximum"]) for k, v in bounds.items()},
+              {k: (1, v) for k, v in facts["bounds"].items()})
+        equal(f"{name}: row bounds", props["tableRowBounds"]["items"]["enum"], facts["row bounds"])
     if "limits" in facts:
         limits = props["limits"]["properties"]
         equal(f"{name}: limits", {k: (v["minimum"], v["maximum"]) for k, v in limits.items()},
@@ -739,6 +762,7 @@ def samples():
             change(ecdsa, inProofHash=poseidon),
             change(lms, backend=acir),
             change(lms, envelopeFeatures=9),
+            change(lms, envelopeFeatures=1),
             change(ecdsa, envelopeFeatures=1),
             change(ecdsa, backend=acir),
             change(ecdsa, openingProfile=DROP),
@@ -754,6 +778,7 @@ def samples():
             change(schnorr, credentialQuadBounds=[16]),
             change(schnorr, credentialQuadBounds=[16, 0]),
             change(schnorr, tableRowBounds=[16]),
+            change(schnorr, tableRowBounds=[2], bounds__rowsPerTable=1),
             change(schnorr, tableRowBounds=[3]),
             change(schnorr, envelopeFeatures=16),
             change(schnorr, envelopeFeatures=True),
@@ -766,7 +791,8 @@ def samples():
     pos = change(schnorr, inputSuite="schnorr-poseidon2-merkle-pos-2026", openingProfile="indexed",
                  envelopeFeatures=14, bounds__openedRun=64)
     yield "noir-query-pos", (
-        [pos, change(pos, openingProfile="indexed-presence", envelopeFeatures=0)],
+        [pos, change(pos, openingProfile="indexed-presence", envelopeFeatures=0)]
+        + [change(pos, envelopeFeatures=n) for n in range(2, 14, 2)],
         [
             change(pos, bounds__openedRun=DROP),
             change(pos, bounds__openedRun=65),
@@ -797,6 +823,7 @@ def samples():
             change(google, audience=DROP),
             change(google, audience=""),
             change(google, audience="https://sts.googleapis.com"),
+            change(google, audience="https://sts.google.com"),
             change(google, audience="a" * 513),
             change(nitro, maxAge=0),
             change(nitro, maxAge=600001),
@@ -816,15 +843,15 @@ def samples():
         [views, change(views, suite="bbs-2023", mode="hidden", inProofHash=SHA256)],
         [change(views, mode="hidden"), change(views, suite="bbs-2023"), change(views, suite="eddsa-rdfc-2022")],
     )
-    masked = {"disclosure": "maskedStatements", "mode": "disclosed", "parameters": {}, "profile": "positiveDisclosed"}
-    for name, kind, suite in (
-        ("zkrdf:v1", "contained", "zkrdf-bbs-sha256-v1"),
-        ("zkrdf:v3", "contained", "zkrdf-bbs-sha256-v2"),
-        ("zkrdf-matches:ordered-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-ordered-v1"),
-        ("zkrdf-matches:typed-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-typed-v1"),
+    masked = {"disclosure": "maskedStatements", "parameters": {}, "profile": "positiveDisclosed"}
+    for name, kind, suite, mode, other in (
+        ("zkrdf:v1", "contained", "zkrdf-bbs-sha256-v1", "disclosed", "hidden"),
+        ("zkrdf:v3", "contained", "zkrdf-bbs-sha256-v2", "disclosed", "hidden"),
+        ("zkrdf-matches:ordered-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-ordered-v1", "disclosed", "hidden"),
+        ("zkrdf-matches:typed-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-typed-v1", "hidden", "disclosed"),
     ):
-        good = change(masked, resultKind=kind, suite=suite)
-        yield name, ([good], [change(good, mode="hidden"), change(good, resultKind="exact"),
+        good = change(masked, resultKind=kind, suite=suite, mode=mode)
+        yield name, ([good], [change(good, mode=other), change(good, resultKind="exact"),
                               change(good, suite="bbs-2023"), change(good, inProofHash=SHA256)])
     kind_iri = "https://licensing.example/vocab#DrivingLicence"
     columns = {"profile": "algebra-bn254-v12", "schema": kind_iri, "columnSchema": list(b"LICENCE3"),
@@ -841,12 +868,13 @@ def samples():
     ]
     yield "exact-g16", (
         [columns, change(columns, minCredentials=0, columnSchema=list(b"TEXTMAP1")), change(columns, maxCredentials=1)],
-        common + [change(columns, maxCredentials=0, minCredentials=0)],
+        common + [change(columns, maxCredentials=0, minCredentials=0),
+                  change(columns, maxCredentials=3, minCredentials=4)],
     )
     yield "exact-g16-linkable:compact", (
         [change(columns, minCredentials=2)],
         common
-        + [columns, change(columns, minCredentials=0)]
+        + [columns, change(columns, minCredentials=0), change(columns, maxCredentials=3, minCredentials=2)]
         + [change(columns, minCredentials=2, columnSchema=list(b"LICWIDE3"))],
     )
 

@@ -135,7 +135,8 @@ digest, dataset commitment, view dataset, authenticated matches, statement, witn
 service and in-proof hash. Step names
 such as Create 8 refer to its algorithms.
 
-A #dfn[ground term] is an IRI or a literal without base direction #cite("RDF12-CONCEPTS").
+A #dfn[ground term] is an IRI or a literal #cite("RDF12-CONCEPTS"). Every method except
+ASK v1 refuses literals with a base direction at issuance, in queries and in proofs.
 A #dfn[ground triple] has IRIs as subject and predicate and a ground term as object.
 A #dfn[line] is the canonical N-Triples form of a ground triple (@sec-zkrdf-messages).
 The #dfn[signed list] of a credential orders its triples (@sec-zkrdf-order), and a triple's
@@ -218,6 +219,7 @@ matches differs from ordered matches in its constants, its comparison of query-s
   [Challenge tag, after `SPARQ_ZKRDF_`],[`COMPOSITE_V1_`],[`COMPOSITE_V2_`],[`MATCHES_`#dbr`ORDERED_V1_`],[`MATCHES_`#dbr`TYPED_V1_`],
   [`profile` in the binding digest],[absent],[`AskV3`],[`Matches`],[`TypedMatches`],
   [Result kind string],[`contained`],[`contained`],[`authenticated`#dbr`Matches`],[`authenticated`#dbr`Matches`],
+  [Mode string],[`disclosed`],[`disclosed`],[`disclosed`],[`hidden`],
 )
 ]
 
@@ -271,16 +273,14 @@ in Table 5.
 #table(columns: (auto,1.6fr,1.4fr),
   table.header([Member],[Value],[Meaning]),
   [`disclosure`],[`"maskedStatements"`],[Masked views are sent.],
-  [`mode`],[`"disclosed"`],[Fixed string of the method version],
+  [`mode`],[Mode string from Table 3],[Fixed per method],
   [`parameters`],[`{}`],[Reserved],
   [`profile`],[`"positiveDisclosed"`],[Query fragment],
   [`resultKind`],[Result kind string from Table 3],[@sec-zkrdf-results],
   [`suite`],[Suite string from Table 3],[Suite of every credential],
 )
 
-The signature mode of all four methods is `vcq:hidden` (#msec("sec-modes")). The string
-`disclosed` in Table 5 and in the binding digest is a constant that refers to the visible
-statements and leaves the signature mode unchanged.
+The signature mode of all four methods is `vcq:hidden` (#msec("sec-modes")), whatever the mode string.
 
 == Issuer policy and key table <sec-zkrdf-suites>
 
@@ -371,19 +371,23 @@ which Compute Intervals succeeds.
   [Form],[`ASK`],[`SELECT` with variables, `*` or `(c AS ?v)`, optionally `DISTINCT`. `CONSTRUCT` with a nonempty template.],
   [Pattern P],[`P ::= BGP | Filter(e,P)`],[`P ::= BGP | Join(P,P) | Union(P,P) | LeftJoin(P,P,e) | Filter(e,P) | Extend(P,v,c) | Values`],
   [Terms in triple patterns],[IRIs, literals, variables],[The same and query blank nodes],
-  [Property paths],[None],[Sequence `/` and inverse `^`],
-  [`GROUP BY`],[None],[SELECT only, with variables that include every projected variable, without aggregates or `HAVING`],
+  [Property paths],[Inverse `^`],[Sequence `/` and inverse `^`],
+  [`Group`],[None],[SELECT only, without aggregates, with variables that include every projected variable],
   [`LIMIT`, `OFFSET`],[None],[`LIMIT` ℓ with ℓ ≥ 1, optionally with `OFFSET 0`. `OFFSET` requires `LIMIT`.],
   [Filter e],[Conjunction with `&&` of comparisons],[The same],
   [Comparison],[`<`, `<=`, `=`, `>=` or `>` between a variable and a constant, in either order],[The same],
 )
 ]
 
-Here c is an IRI or a literal, and P is the SPARQL algebra after two simplifications. A join
+Table 8 applies to the SPARQL algebra expression of the query after two simplifications. A join
 with the empty pattern becomes its other operand. A join of two basic graph patterns becomes
-one basic graph pattern. `(c AS ?v)` in the SELECT clause is an `Extend` and requires a
-query without `GROUP BY`. `VALUES` may contain `UNDEF` and may follow a query without `GROUP BY`. Literals carry
-no base direction. A supported query also meets three conditions. Its pattern contains at least one triple pattern.
+one basic graph pattern. P is this expression without its outermost `Slice`, `Distinct`, `Project`
+and `Group`, and c is an IRI or a literal. A `HAVING` without grouping or aggregates is thus a
+`Filter`, and `(c AS ?v)` in the SELECT clause an `Extend`. `GROUP BY (?s AS ?z)` groups by ?s and
+leaves ?z unbound. A grouping key `(c AS ?z)` or `(c)` adds an `Extend` of ?z or a new variable
+to P. `VALUES` may contain `UNDEF`.
+
+A supported query also meets three conditions. Its pattern contains at least one triple pattern.
 Every projected or grouping variable is in scope. Each comparison uses a variable that is
 #dfn[certainly bound] by the pattern to which its filter applies.
 
@@ -504,8 +508,8 @@ alone.
 = Issuance profiles <sec-zkrdf-profile>
 
 Each method has one issuance profile, identified by the profile IRI in Table 3. The profiles
-share the steps below and differ in their Table 3 identifiers, the encoding rows of Table 9
-and the statement order.
+share the steps below and differ in their Table 3 identifiers, the encoding rows of Table 9,
+base directions and the statement order.
 
 *Profile registry entry (#mreq("VCQ-ISS-2"))*
 
@@ -520,7 +524,8 @@ and the statement order.
 
 #rid("ZKRDF-15") I MUST sign only a graph of 1–256 ground triples that passes Convert Payload 4–6
 (#msec("sec-conversion")) with `whole` coverage and contains exactly one triple with predicate
-`cred:issuer`. For the ASK methods every `xsd:integer` and `xsd:date` literal MUST satisfy Table 9.
+`cred:issuer`. Under ASK v1, Convert Payload 4 always admits base directions. For the ASK methods
+every `xsd:integer` and `xsd:date` literal MUST satisfy Table 9.
 
 #rid("ZKRDF-37") The issuer SHOULD use the same number of statements for all its credentials whose
 roots have the same types.
@@ -555,9 +560,7 @@ table. SK is the issuer's secret key as 32 big-endian bytes.
   [Keyed],[`HMAC-SHA-256(K, "SPARQ_ZKRDF_LINE_ORDER_" ‖ line)` with \ `K=HMAC-SHA-256(SK, "SPARQ_ZKRDF_LINE_ORDER_KEY_" ‖ HEADER)`],
 )
 
-HMAC is defined in #cite("RFC2104"), with the key as first argument. Under the keyed order a
-position carries no information about its line for a party without SK. A holder uses the order of
-the signed list and has no means to check it.
+HMAC is defined in #cite("RFC2104"), with the key as first argument. A holder cannot check the keyed order.
 
 == Signature parameters <sec-zkrdf-bbs>
 
@@ -666,7 +669,7 @@ Variable names omit the leading `?` or `$`.
   table.header([Term],[Members in order, all strings]),
   [IRI],[`type="uri"`, `value`],
   [Placeholder],[`type="bnode"`, `value` with the label without `_:`],
-  [Language-tagged literal],[`type="literal"`, `value`, `language` in lowercase],
+  [Language-tagged literal],[`type="literal"`, `value`, `language` in lowercase, for a base direction also `direction`, `ltr` or `rtl`],
   [Other literal],[`type="literal"`, `value`, `datatype` exactly when it differs from `xsd:string`],
 )
 ]
@@ -722,8 +725,8 @@ placeholder label for each hidden subject or object position and the range keys.
 #rid("ZKRDF-20") P MAY use any plan that passes `Derive`, `Order` and Answer View. The search for a plan is
 outside this specification.
 
-#rid("ZKRDF-41") Among the plans that give the same result, the holder service SHOULD choose one that discloses
-the fewest statements and terms. It SHOULD hide each filled subject and object
+#rid("ZKRDF-41") Among the plans that give the same result, the holder service SHOULD choose one with the fewest views
+and, among these, the shortest method proof or the fewest disclosed statements and terms. It SHOULD hide each filled subject and object
 that neither the query, the result nor well-formedness requires to be visible, and SHOULD give one hidden term different labels where the proof does not need their equality.
 
 *`Derive`* takes `mode`, `policy`, a base form and the plan. Failure raises
@@ -778,7 +781,7 @@ positions, visible terms and labels. They omit base forms, withheld triples, hid
 #table(columns: (auto,1fr),
   table.header([Member],[Value]),
   [`method`],[Method IRI],
-  [`signature_mode`],[`"disclosed"` (constant, @sec-zkrdf-entry)],
+  [`signature_mode`],[Mode string from Table 3],
   [`cryptosuite`],[Suite string],
   [`evidence`],[`"selectively disclosed credentials"`],
   [`publicly_verifiable`],[`true`],
@@ -926,8 +929,7 @@ A solution carries a #dfn[trace], which records the arm taken at each `Union` an
 scopes] are scope 0 and the scopes of the recorded arms.
 
 + Let G be the set of filled triples of all views. Evaluate the pattern on G as a multiset of solutions, with `Join` in
-  place of each `LeftJoin` and all comparisons left for step 2. The replacement drops solutions with an unmatched
-  `OPTIONAL` part.
+  place of each `LeftJoin` and all comparisons left for step 2.
 + Keep a solution exactly when each compared variable v of each active scope s satisfies one of these tests against
   the interval of (s,v).
   - Its term is a placeholder with label l, and `(l,v,s)` is one of the range keys.
@@ -959,13 +961,11 @@ unprojected compared variable of each active scope, with w the width of its inte
 
 The #dfn[tie order] of two solutions follows from the first of these criteria that separates them.
 
-- The terms of the named variables, taken in the order in which the query text first names them. An unbound variable
-  precedes a bound one. Terms compare by the code points of their term forms, or of `_:` and the label for a placeholder.
-- The terms of the fresh variables, compared in the same way. The variables are taken in the order in which the triple patterns first
-  contain them, with scopes and operands as in @sec-zkrdf-intervals and each basic graph pattern in expansion order
-  (@sec-zkrdf-forms).
-- The traces, at the first `Union` or `Values` in the order of @sec-zkrdf-intervals at which they differ. The left arm
-  precedes the right arm, and an earlier `Values` row precedes a later one.
+- The traces, at the first `Union` or `Values` in the traversal of @sec-zkrdf-intervals at which they differ. An unused one
+  precedes a used one, the left arm the right arm, and an earlier `Values` row a later one.
+- The matched triples, at the first triple pattern of the active scopes at which they differ. Patterns are taken by ascending scope,
+  then in traversal order, with each basic graph pattern in expansion order (@sec-zkrdf-forms). The triple
+  that occurs first in the views, by view and then by row, precedes.
 
 === Check Multiplicity <sec-zkrdf-multiplicity>
 

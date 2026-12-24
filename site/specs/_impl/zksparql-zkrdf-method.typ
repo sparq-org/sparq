@@ -29,7 +29,7 @@ The table lists the local entry points at sparq main revision `73fa7e891` for AS
   columns: (1.6fr, 3.3fr),
   table.header[Location][Subject],
   [`crates/sparq-zkrdf/src/tests.rs`], [Views, signature and range proofs, statement order, evaluation, multiplicity and limits],
-  [`crates/sparq-zkrdf/tests/method.rs`], [Exchanges through the public interface for the three methods],
+  [`crates/sparq-zkrdf/tests/method.rs`], [Exchanges through the public interface],
   [`crates/sparq-zkrdf/tests/*.json`], [Archived method proofs, used as regression fixtures],
   [`proof-methods/answers/tests`], [Requests, presentations and refusals through the adapter],
 )
@@ -41,8 +41,8 @@ and intermediate values.
 
 - *Statement order.* One graph under both orders, with the derived HMAC key and each sort key
   (#link("../zksparql-zkrdf-method/#req-zkrdf-38")[ZKRDF-38]).
-- *Term encodings.* The bounds of `xsd:integer`, `xsd:unsignedInt` and `xsd:date`, all time zone spellings of one instant, and noncanonical
-  literals under each method.
+- *Term encodings.* The bounds of `xsd:integer`, `xsd:unsignedInt` and `xsd:date`, all time zone spellings of one instant, noncanonical literals
+  and base directions under each method.
 - *Queries.* Each row of Tables 8 and 10 with an accepted and a refused query, and the numbering of nested scopes.
 - *Intervals.* Each comparison operator at the ends of its kind and at a timestamp block.
 - *Evaluation.* Visible and hidden operands, `OPTIONAL`, `UNION`, `VALUES`, `GROUP BY`, `LIMIT` with equal ranks at each criterion of the tie
