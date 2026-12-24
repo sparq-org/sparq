@@ -281,6 +281,7 @@ impl OriginEvaluator {
 mod tests {
     use super::*;
     use crate::id::DatasetId;
+    use crate::journal::{steps, Step};
     use crate::quad::CanonicalQuad;
     use crate::state::DatasetState;
     use sparq_engine::query;
@@ -447,5 +448,26 @@ mod tests {
         .unwrap();
         assert_eq!(a.graph().named().len(), 4);
         assert_eq!(query(a.graph(), count).unwrap().rows.len(), 16_000);
+    }
+
+    #[test]
+    fn a_reopened_key_log_is_in_its_directory_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = open(&dir);
+        keyed(&mut a, INSERT, "k1");
+        drop(a);
+        let mut replica = Replica::open(
+            dir.path(),
+            ReplicaId::new(*b"a").unwrap(),
+            Admission::new(DatasetId::new(DATASET).unwrap(), 0),
+            Limits::default(),
+        )
+        .unwrap();
+        steps::fail_next(Step::SyncDir);
+        let path = dir.path().join(KEYS_FILE);
+        assert!(matches!(
+            KeyLog::open(path, &mut replica, &Limits::default()),
+            Err(CrdtError::Io(_))
+        ));
     }
 }
