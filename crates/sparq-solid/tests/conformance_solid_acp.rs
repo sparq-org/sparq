@@ -26,7 +26,10 @@ const SEVERAL_CREATORS: &str =
 /// `(reason, number of checks or examples)`.
 const INAPPLICABLE: &[(&str, usize)] = &[
     (SEVERAL_CREATORS, 4),
-    ("no request to decide: the example illustrates vocabulary, an extension or a grant graph", 3),
+    (
+        "no request to decide: the example illustrates vocabulary, an extension or a grant graph",
+        3,
+    ),
 ];
 
 /// A name from the JSON: a prefixed ACL/ACP term, or an upstream short name.

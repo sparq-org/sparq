@@ -167,6 +167,8 @@ fn a_control_document_is_named_by_its_resource() {
     // Alice holds on `own` what its own ACL gives, and not the Control the root ACL gives.
     let own = store.decide(&ALICE, "https://pod.ex/shared/own", Mode::Read);
     assert_eq!(own.granted_modes, [Mode::Read, Mode::Write]);
+    let own_acl = store.decide(&ALICE, "https://pod.ex/shared/own.acl", Mode::Read);
+    assert!(own_acl.granted_modes.is_empty(), "Write is not Control");
     let control = |store: &PodStore, doc| {
         let held = |r| store.decide(&ALICE, r, Mode::Read).granted_modes;
         assert!(held("https://pod.ex/").contains(&Mode::Control));
