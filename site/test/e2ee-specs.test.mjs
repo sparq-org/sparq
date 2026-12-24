@@ -25,7 +25,7 @@ test("requirement ids are unique, and every id the text mentions is defined", ()
   assert.ok(ids.length > 30);
   assert.equal(new Set(ids).size, ids.length);
   const mentioned = [
-    ...e2ee.matchAll(/`((?:CORE|CS-[A-Z]+|SE|BR|RL|ED|SEC|PRIV|STMT)-\d+)`/g),
+    ...e2ee.matchAll(/`((?:CORE|CS-[A-Z]+|BR|RL|ED|SEC|PRIV|STMT)-\d+)`/g),
   ].map((m) => m[1]);
   assert.ok(mentioned.length > 5);
   for (const id of mentioned) assert.ok(ids.includes(id), `undefined requirement ${id}`);
@@ -40,15 +40,18 @@ test("an implemented requirement names an existing crate", () => {
 
 test("the encryption spec states its limits", () => {
   assert.match(e2ee, /No external cryptographic review of this design or of its implementation exists/);
-  assert.match(e2ee, /No known construction evaluates general SPARQL on a server/);
-  assert.match(e2ee, /Neither policy is forward secrecy or recovery from compromise/);
+  assert.match(e2ee, /No known practical construction evaluates general SPARQL on a server/);
+  assert.match(e2ee, /It #mustnot claim proven security, forward secrecy or recovery from compromise/);
   assert.match(e2ee, /can see a persistent pseudonym for every replica/);
-  assert.match(e2ee, /`WHERE` clause again/);
+  assert.match(e2ee, /exports that contain Skolem IRIs carry the pseudonym/);
+  assert.match(e2ee, /#mustnot re-encode, reorder or normalise them/);
   assert.match(e2ee, /are one counter/);
 });
 
 test("replication is an optional feature of a SPARQL service", () => {
   const section = crdt.slice(crdt.indexOf("<sec-service>"));
   assert.match(section, /CRDT-SVC-1/);
+  assert.match(section, /remains fully conformant to the SPARQL 1\.1 Protocol/);
+  assert.match(section, /every dot in `removes` is live at the service under exactly that quad/);
   assert.match(section, /E2EE-SPARQL/);
 });

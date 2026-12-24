@@ -303,7 +303,7 @@ export const SPECS: Spec[] = [
     date: "2026-12-24",
     editors: "Jesse Wright · the sparq project",
     blurb:
-      "End-to-end encrypted RDF that clients decrypt and query locally: a mandatory profile for encrypted files on ordinary storage, an optional relay profile for several writers, an optional profile that seals literals only, the encryption of SPARQL-CRDT deltas, and a table of what each party learns. No external cryptographic review exists, and no server evaluates SPARQL over ciphertext.",
+      "End-to-end encrypted RDF that clients decrypt and query locally: a mandatory profile for encrypted files on ordinary storage, an optional relay profile for several writers, the encryption of SPARQL-CRDT deltas, and a table of what each party learns. No external cryptographic review exists, and no server evaluates SPARQL over ciphertext.",
   },
   {
     slug: "trust-expression",

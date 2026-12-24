@@ -759,11 +759,11 @@ what is specific to that document. No sparq server implements this feature yet.
 ]
 
 #proposal("CRDT-SVC-2")[
-  A replicating service #strong[MUST] advertise the feature, to the clients that `CRDT-SVC-4` allows, in
-  its SPARQL 1.1 Service Description #cite("SPARQL11-SERVICE-DESCRIPTION") with the four properties used
-  below, and a service that does
-  not implement it #strong[MUST NOT] use them. A client #strong[MUST] treat a description without
-  `crdt:ReplicatedDataset` as meaning that replication is unavailable.
+  A replicating service #strong[MUST] advertise the feature in its SPARQL 1.1 Service Description
+  #cite("SPARQL11-SERVICE-DESCRIPTION") with the four properties used below, and a service that does
+  not implement it #strong[MUST NOT] use them. These properties #strong[MUST] be the same for every
+  requester, whether or not that requester may use the endpoint. A client #strong[MUST] treat a
+  description without `crdt:ReplicatedDataset` as meaning that replication is unavailable.
 ]
 
 ```turtle
@@ -816,13 +816,30 @@ frontier in `clock`-plus-`cloud` form.
 
 #proposal("CRDT-SVC-4")[
   Envelopes, frontiers and snapshots describe the whole dataset, including graphs that a query by the
-  same client would not show. A service with access control #strong[MUST] return them, and advertise the
-  feature, only to a client that is allowed to read every graph of the dataset. It #strong[MUST] accept an
-  envelope only from a client that is allowed to change every graph named in `adds` and `removes`, and
-  only when the service has assigned the envelope's origin to that client.
+  same client would not show. A service with access control #strong[MUST] answer a request only if the
+  client has a permission to replicate the dataset. That permission #strong[MUST] be granted explicitly
+  and #strong[MUST NOT] be derived from the graphs the client can read when it makes the request. Any
+  other client #strong[MUST] receive 403.
 ]
 
 #proposal("CRDT-SVC-5")[
+  A service #strong[MUST] accept an envelope only if all of these hold, and answer 403 otherwise:
+
+  - the client is allowed to change every graph named in `adds` and `removes`;
+  - the service has assigned the envelope's origin to that client;
+  - the replica of every dot in `adds` is that origin; and
+  - every dot in `removes` is live at the service under exactly that quad, or was live before and has
+    already been removed.
+]
+
+The effect of a removal comes from its dots, not from the graph it names. The last condition therefore
+stops a client from removing data in a graph it may not change, or data that does not exist yet.
+
+Whoever holds the permission also sees quads that were removed, until the envelopes that contain them are
+pruned. A client cannot submit another replica's envelope, so writes that a lost device had not submitted
+stay lost.
+
+#proposal("CRDT-SVC-6")[
   Queries #strong[MUST] be answered from the materialised dataset of the service's own replica. If the
   service accepts SPARQL Update for the dataset, it #strong[MUST] act as a conforming origin-evaluator and
   #strong[MUST] refuse with a 4xx status every update form outside `CRDT-SCOPE-1`. A successful response
@@ -834,7 +851,7 @@ frontier in `clock`-plus-`cloud` form.
 #cite("SOLID-SPARQL-QUERY") defines a read-only query service whose dataset has one named graph for each
 RDF resource that the requester may read, and an empty default graph.
 
-#proposal("CRDT-SVC-6")[
+#proposal("CRDT-SVC-7")[
   When the feature is offered by such a service, the replicated dataset #strong[MUST] be the full set of
   these named graphs, and an envelope or snapshot with a quad in the default graph #strong[MUST] be
   rejected. Because that specification is read-only, its services #strong[MUST] refuse the submission of
@@ -842,12 +859,13 @@ RDF resource that the requester may read, and an empty default graph.
   in service descriptions of that specification apply to the properties of `CRDT-SVC-2`.
 ]
 
+Blank nodes of the resources appear in query results as Skolem IRIs (`CRDT-BNODE-2`), which a service
+without the feature would return as blank nodes. The IRIs contain the replica identifier of their origin.
+
 == Encrypted replication
 
 A replicating service sees the dataset. When the server is not allowed to, replicas exchange the same
-envelopes, byte for byte, inside the encrypted commits of Profile BR in #cite("E2EE-SPARQL"). That
-document defines the associated data, routing metadata, epoch changes and disclosures. It adds no merge
-rule, and this document adds no encryption.
+envelopes, byte for byte, inside the encrypted commits of Profile BR in #cite("E2EE-SPARQL").
 
 = References
 

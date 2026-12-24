@@ -48,14 +48,9 @@
 #intro-section("abstract", "Abstract")[
   This document specifies how RDF can be stored and shared under end-to-end encryption and
   still be queried with SPARQL. Clients decrypt the data and evaluate SPARQL locally. Servers
-  store and forward ciphertext.
-
-  Three profiles share one cryptographic core. #strong[Profile CS] (mandatory) keeps encrypted
-  resources on an ordinary HTTP or Solid server. #strong[Profile BR] (optional) lets several
-  writers collaborate through a relay that forwards encrypted commits. #strong[Profile SE]
-  (optional) encrypts only literal values and leaves the graph structure readable by the
-  server. The document also defines how SPARQL-CRDT deltas are encrypted under Profile BR, and
-  states what each party learns under each profile.
+  store and forward ciphertext. #strong[Profile CS] (mandatory) keeps encrypted resources on an
+  ordinary HTTP or Solid server. #strong[Profile BR] (optional) lets several writers exchange
+  encrypted SPARQL-CRDT deltas through a relay. The document states what each party learns.
 ]
 
 #sotd()
@@ -65,26 +60,20 @@
   Every security property below is a design intention. The review is an open gate of the sparq
   project (`sq-qhy4`), and production use should wait for it.
 
-  No known construction evaluates general SPARQL on a server over end-to-end encrypted data
-  without leakage. This document does not claim one. Its profiles either move query evaluation
-  to the client or reveal structure to the server and say so.
+  No known practical construction evaluates general SPARQL on a server over end-to-end encrypted
+  data without leakage. This document does not claim one: queries run on the client.
 ]
 
 = Introduction <sec-introduction>
 
-A SPARQL engine needs plaintext. A user who does not want the storage operator to read their
-data therefore has two choices: evaluate the query where the keys are, or let the server see
-part of the data. Profiles CS and BR take the first choice, Profile SE the second.
+A SPARQL engine needs plaintext, so both profiles evaluate queries where the keys are.
 
 #table(
-  columns: 4,
-  align: (left, left, left, left),
-  table.header[Profile][Server role][Where SPARQL runs][Use it for],
-  [CS, mandatory], [stores opaque files], [client, full SPARQL 1.1 Query], [private data with few writers],
-  [BR, optional], [stores and forwards opaque blocks], [client, full SPARQL 1.1 Query],
-    [several writers, live updates],
-  [SE, optional], [stores RDF with sealed literals], [server for structure, client for values],
-    [hiding some values from a server that must see the structure],
+  columns: 3,
+  align: (left, left, left),
+  table.header[Profile][Server role][Use it for],
+  [CS, mandatory], [stores opaque files], [private data with few writers],
+  [BR, optional], [stores and forwards opaque blocks], [several writers, live updates],
 )
 
 == Running example <sec-example>
@@ -102,16 +91,18 @@ his successor, Carol. Each profile below shows what this means for the reading.
 == Out of scope
 
 This document does not define server-side decryption, including inside trusted hardware; encryption at
-rest with server-held keys; searchable, deterministic, order-revealing or homomorphic encryption
-(see @sec-rationale); group key agreement; or where a WebID profile lists recipient keys. Access
-control still applies and is not changed.
+rest with server-held keys; searchable, deterministic, order-revealing or homomorphic encryption, or
+sealed literals in readable graphs (see @sec-rationale); group key agreement; zero-knowledge proofs or
+secure multi-party computation, which start from plaintext at its owner; or where a WebID profile lists
+recipient keys. Access control still applies and is not changed.
 
 = Conformance <sec-conformance>
 
 The key words #strong[MUST], #strong[MUST NOT], #strong[SHOULD] and #strong[MAY] are to be
 interpreted as described in #cite("RFC2119") and #cite("RFC8174") when, and only when, they appear
 in all capitals. Requirements are the numbered boxes and Annex A. A box marked #emph[Proposal]
-has no implementation in this repository; other boxes name the crate that implements them.
+has no implementation in this repository; other boxes name the crate that implements them. These labels
+are the implementation status of this document.
 
 #table(
   columns: 2,
@@ -119,7 +110,6 @@ has no implementation in this repository; other boxes name the crate that implem
   table.header[Class][Must satisfy],
   [#dfn[CS client]], [`CORE`, `CS`, `SEC`, `PRIV` and `STMT` requirements],
   [#dfn[BR client]], [everything a CS client satisfies, `BR` and `ED` requirements, and Annex A],
-  [#dfn[SE client]], [everything a CS client satisfies and `SE` requirements],
   [#dfn[Relay]], [`RL` requirements],
 )
 
@@ -147,7 +137,7 @@ requirements beyond #cite("RFC9110"); a server that implements the Solid Protoco
 
 = Cryptographic core <sec-core>
 
-All profiles seal plaintext with the blocks and objects of @sec-annex-a, which gives the exact
+Both profiles seal plaintext with the blocks and objects of @sec-annex-a, which gives the exact
 encodings, labels and associated data.
 
 #req("CORE-1", ng)[
@@ -162,26 +152,22 @@ encodings, labels and associated data.
 ]
 
 #req("CORE-3", ng)[
-  Every block plaintext #must be padded to the smallest padding class that holds it. A receiver
-  #must reject a block whose decrypted length is not a padding class.
-]
-
-#req("CORE-4", ng)[
-  The associated data of a block #must bind the suite, the two scope identifiers, the epoch, the
-  object identifier, the block identifier, the position and count of blocks, the kind of content
-  and the padding class. A receiver #must rebuild the scope identifiers, epoch and kind from its
-  own context, because the block does not carry them.
-]
-
-#req("CORE-5", ng)[
   A receiver #must verify the whole tree of an object against its root digest before it uses any
   plaintext of the object. A missing, additional, repeated or misplaced block #must cause
-  rejection.
+  rejection. The receiver #must rebuild the associated data from its own context, as @sec-annex-a
+  requires.
 ]
 
-#req("CORE-6", ng)[
-  A decoder #must enforce limits on string, array and nesting sizes before it allocates memory,
-  and #must reject encodings that are not in the canonical form of @sec-annex-a.
+#req("CORE-4", "proposal")[
+  @sec-annex-a fixes the limits that decide whether a record is valid. A decoder #must also enforce
+  limits of its own on sizes before it allocates memory. Data that exceeds a local limit #must be
+  treated as not processed yet and reported. It #mustnot be treated as invalid, because other clients
+  may accept it.
+]
+
+#req("CORE-5", "proposal")[
+  A client #must use TLS with authentication of the server for every connection to a storage host or
+  relay.
 ]
 
 = Profile CS: encrypted files, local queries <sec-cs>
@@ -228,12 +214,13 @@ key-document = {
   1: 0,                        ; version
   2: id,                       ; collection identifier, random
   3: uint,                     ; epoch
-  4: tstr,                     ; suite
-  5: [+ bstr .size 32],        ; writers, Ed25519 public keys, ascending
-  6: [+ recipient],            ; ascending by key identifier
-  ? 7: "forward-only" / "history-rekeyed",   ; absent only at epoch 0
-  8: bstr .size 32,            ; owner, Ed25519 public key
-  9: bstr .size 64             ; owner signature over fields 1 to 8
+  4: uint,                     ; sequence number of the key document
+  5: tstr,                     ; suite
+  6: [+ bstr .size 32],        ; writers, Ed25519 public keys, ascending
+  7: [+ recipient],            ; ascending by key identifier
+  ? 8: "forward-only" / "history-rekeyed",   ; absent only at epoch 0
+  9: bstr .size 32,            ; owner, Ed25519 public key
+  10: bstr .size 64            ; owner signature over fields 1 to 9
 }
 recipient = {
   1: bstr .size 32,            ; SHA-256 of the recipient's X25519 public key
@@ -246,7 +233,8 @@ recipient = {
   wrapping #must be the octets of `urn:jeswr:w3id:e2ee-ng:draft:2026-07 cs-key-wrap v0`, one zero
   octet, the collection identifier and the epoch as eight big-endian octets. The owner signature
   #must cover the octets of `urn:jeswr:w3id:e2ee-ng:draft:2026-07 cs-key-document v0`, one zero
-  octet, and the canonical encoding of fields 1 to 8.
+  octet, and the canonical encoding of fields 1 to 9. The writers #must include the owner key, so that
+  the owner can seal a manifest for a new epoch.
 ]
 
 #req("CS-KEY-2", "proposal")[
@@ -260,9 +248,21 @@ A WebID profile document that is served by the same storage host is not an indep
 that host can replace the keys it publishes.
 
 #req("CS-KEY-3", "proposal")[
-  A client #must remember the highest epoch it has accepted for a collection and #must reject a
-  key document with a lower one. Within one epoch an owner #may only add recipients or writers.
-  Every removal #must start a new epoch.
+  Within one epoch an owner #may only add recipients or writers. Every removal #must start a new epoch.
+  Each new key document #must have a sequence number one higher than the document it replaces, also
+  across epochs, and #must be stored as `CS-MAN-3` requires for the manifest.
+]
+
+#req("CS-KEY-4", "proposal")[
+  A client #must remember the epoch, the sequence number and the digest of the signed octets of the
+  last key document it accepted. It #must reject a key document with a lower epoch or sequence number,
+  or with the same sequence number and a different digest, and #must report either case as a rollback
+  or fork.
+]
+
+#req("CS-KEY-5", "proposal")[
+  A writer #must fetch the key document before it stores anything, and #mustnot seal new content under an
+  epoch when it knows of a later one.
 ]
 
 == Manifest <sec-cs-manifest>
@@ -304,9 +304,10 @@ former-secret = { 1: uint, 2: bstr .size 32 }   ; epoch, read secret
 #req("CS-MAN-2", "proposal")[
   A client #must reject a manifest that does not open under the epoch of the accepted key
   document, whose writer is not in that key document, or whose signature does not verify. It #must
-  remember the sequence number and root digest of the last manifest it accepted. It #must reject a
-  lower sequence number, and an equal sequence number with a different root digest, and #must
-  report either case as a rollback or fork.
+  remember the sequence number of the last manifest it accepted and the digest of its signed octets. It
+  #must reject a lower sequence number, and an equal one with a different digest, and #must report
+  either case as a rollback or fork. It #mustnot compare root digests for this, since anyone with the
+  read secret can seal the same signed manifest again.
 ]
 
 #req("CS-MAN-3", "proposal")[
@@ -333,6 +334,11 @@ former-secret = { 1: uint, 2: bstr .size 32 }   ; epoch, read secret
   the result as incomplete.
 ]
 
+#req("CS-QUERY-3", "proposal")[
+  Evaluation #mustnot cause a network request that depends on decrypted data unless the user has allowed
+  it. This covers `SERVICE`, `FROM` with an IRI outside the collection, and remote JSON-LD contexts.
+]
+
 #req("CS-SYNC-1", "proposal")[
   A client #must support #emph[full replica] fetching: it fetches every new resource version in
   the manifest, whether or not a query needs it. It #may offer #emph[selective] fetching, which
@@ -343,13 +349,7 @@ former-secret = { 1: uint, 2: bstr .size 32 }   ; epoch, read secret
 For Alice's reading, Bob fetches the key document, unwraps the read secret, opens the manifest,
 fetches the sealed log and loads it into the graph `<https://alice.example/log>`. The query
 `SELECT ?v { GRAPH ?g { ?s <https://vocab.example/systolic> ?v } FILTER(?v > 130) }` then runs on
-Bob's device. The host sees four downloads.
-
-== Listing
-
-A container listing shows the host's view of the collection: the number of files, their sizes in
-blocks, and their times of creation. A Solid server also shows the media type, size and
-modification time of each member #cite("SOLID-PROTOCOL").
+Bob's device. The host sees three downloads.
 
 #req("CS-LIST-1", "proposal")[
   A client #must take the set of resources from the manifest and #mustnot infer it from the
@@ -359,9 +359,8 @@ modification time of each member #cite("SOLID-PROTOCOL").
 
 == Sharing and removal <sec-cs-share>
 
-The recipient list decides who can decrypt. Access control decides who can fetch and store. To
-share, the owner adds a recipient and grants read access. A person removed from access control
-alone can still decrypt any copy they obtain.
+To share, the owner adds a recipient, who can then decrypt, and grants access, so that the recipient can
+fetch. A person removed from access control alone can still decrypt any copy they obtain.
 
 #req("CS-REVOKE-1", "proposal")[
   To remove a recipient or writer, the owner #must start a new epoch with a fresh read secret,
@@ -372,51 +371,11 @@ alone can still decrypt any copy they obtain.
 
 #req("CS-REVOKE-2", "proposal")[
   The key document #must state one history policy. With `forward-only`, earlier versions stay
-  sealed under their old read secrets, which the manifest carries in field 6, and the removed
-  person can still open them. With `history-rekeyed`, the owner #must seal every listed resource
-  again under the new secret, leave field 6 empty, and delete the old files.
+  sealed under their old read secrets, which the manifest carries in field 6. The removed person can
+  still open them, including current resources that nobody has rewritten since the removal. With
+  `history-rekeyed`, the owner #must seal every listed resource again under the new secret, leave
+  field 6 empty, and delete the old files.
 ]
-
-Neither policy withdraws plaintext, ciphertext or keys that the removed person already holds.
-
-= Profile SE: sealed literals in readable structure <sec-se>
-
-Profile SE replaces chosen literals with sealed ones. The server can still match subjects,
-predicates and links, and learns all of them.
-
-#req("SE-1", "proposal")[
-  An SE client #must be configured with a set of #dfn[protected predicates] and the key document
-  of a collection. It #must replace each literal object of a protected predicate with a literal of
-  datatype `urn:jeswr:w3id:e2ee-ng:draft:2026-07#encryptedLiteral`. The lexical form is the epoch
-  in shortest decimal form, a full stop, and the unpadded base64url form of one block. Both scope
-  identifiers of the block are the collection identifier, its kind is 3, its position is 0 and
-  its count is 1.
-]
-
-#req("SE-2", "proposal")[
-  The block plaintext #must be the complete original quad as one line of canonical N-Quads
-  #cite("RDFC10"). After decryption the client #must compare subject, predicate and graph name with
-  the quad that carried the sealed literal and #must reject the value if any of them differs. The
-  subject and the graph name #must be IRIs or the default graph; literals of blank-node subjects
-  cannot be protected.
-]
-
-#req("SE-3", "proposal")[
-  A client #must treat an unsealed literal under a protected predicate as an error in the data. To
-  delete a protected value, it #must delete the exact stored term, because sealing the same value
-  again gives a different term.
-]
-
-#req("SE-4", "proposal")[
-  A client #must send a query to the server only if every variable that can bind to a sealed
-  literal occurs once in the `WHERE` clause and otherwise only in a `SELECT` clause without
-  `DISTINCT`, `REDUCED`, expressions or aggregates, or in a `CONSTRUCT` template. It #must evaluate any other query
-  locally or reject it. A sealed literal is a fresh random term, so a server-side join, comparison
-  or grouping on it gives wrong answers.
-]
-
-Alice's reading becomes a quad with the same subject, predicate and graph and a sealed object. The
-server can count Alice's readings and see when each was added. It cannot read the value `131`.
 
 = Profile BR: encrypted commits through a relay <sec-br>
 
@@ -438,59 +397,64 @@ server can count Alice's readings and see when each was added. It cannot read th
   #must carry a different read secret for each branch it covers and for no other branch.
 ]
 
+#req("BR-4", "proposal")[
+  #strong[Use of a capability.] Before use, the holder #must verify field 14 of the capability against the
+  administrator key it already trusts, and its repository, branch, epoch and topic. Before its first write
+  under a received read secret, it #must open with that secret a commit of the epoch that counts. Only
+  the client that created a read secret #may write the first commit under it.
+]
+
+The first commit of a later epoch is the transition commit (@sec-admission). In epoch 0, whoever created
+the repository writes a first commit, which can be empty, before inviting others.
+
 There is no capability for part of a branch. To share a part of a dataset, a client creates another
 branch.
 
-#req("BR-4", "proposal")[
+#req("BR-5", "proposal")[
   #strong[Authority.] Reading, publishing and administration #must use separate keys, and one
   capability #mustnot hold both a publishing key and an administration key. Every commit #must be
   signed by its author. A client #must reject a commit whose signature fails or whose author key is
   not a publisher of the branch in the commit's epoch. The author of a transition commit
-  (@sec-admission) is the administrator instead. The signed commit #must name each
-  operation and snapshot by its root digest, so that the signature covers their content.
+  (@sec-admission) is the administrator instead. The signed commit #must name each operation and
+  snapshot object by its root digest.
 ]
 
 The transition record of an epoch lists its publishers. A client gets the publishers of epoch 0 and the
 administrator key with its first capability, through a channel that the relay does not control.
 
-#req("BR-5", "proposal")[
-  #strong[Replicated data.] The content of a branch #must be one SPARQL-CRDT dataset
-  #cite("SPARQL-CRDT") in the format `sparq-crdt-delta/1`, composed as @sec-delta requires. A client
-  #mustnot use another merge rule.
-]
-
 #req("BR-6", "proposal")[
   #strong[Synchronisation.] A client #must hold a commit back until it holds all of the commit's
-  parents, except that a client without earlier state #may start at a commit that names a snapshot.
-  A rejected or incomplete commit #mustnot change the dataset. The amount of data held back #must be
-  bounded. The client #should show rejected commits to the user, since a silent rejection looks like
-  missing data.
+  parents. A rejected or incomplete commit #mustnot change the dataset. The amount of data held back
+  #must be bounded. The client #should show rejected commits to the user, since a silent rejection looks
+  like missing data.
 ]
 
 #req("BR-7", "proposal")[
+  #strong[Joining.] A client without earlier state #may start at a commit that names a snapshot, if that
+  commit counts. It #should prefer one authored by the administrator, because the snapshot decides its
+  whole initial state. If a transition commit learnt later does not count the commit, `ED-8` applies. An
+  administrator who admits a member #must supply either such a commit or the capabilities of all
+  earlier epochs.
+]
+
+#req("BR-8", "proposal")[
   #strong[Removal.] An administrator #must start a new epoch to remove a member. The new epoch has a
   fresh read secret, a fresh topic and a new publisher set, and new capabilities are wrapped to
   remaining members only. The signed transition record #must state one history policy:
   `forward-only`, where earlier epochs stay readable to former members, or `history-rekeyed`, where the
   transition commit names a snapshot sealed under the new epoch and old ciphertext is scheduled for
-  deletion. There is no default. Neither policy is forward secrecy or recovery from compromise.
-]
-
-#req("BR-8", "proposal")[
-  #strong[Disclosure.] A BR client #must publish the disclosure statement of @sec-statement. The
-  statement #must say that a relay learns more than a storage host does under Profile CS. If a
-  deployment sends parent identifiers in clear, it #must also say that the relay sees the commit graph.
+  deletion. There is no default.
 ]
 
 #req("BR-9", "proposal")[
-  #strong[No proven properties.] A conformance claim #mustnot assert proven cryptographic
-  security, forward secrecy or post-compromise security.
+  #strong[End of an epoch.] A client that holds an authentic capability or transition commit of a later
+  epoch, or has been told by the relay that its topic is retired, #mustnot publish in the earlier epoch.
 ]
 
 #req("BR-10", "proposal")[
   #strong[Freshness label.] A client #must return with every query result the repository identifier,
-  branch identifier, epoch and frontier it was computed at. It #mustnot describe the result as
-  current in any wider sense.
+  branch identifier, epoch and frontier it was computed at, and #must express the frontier as content
+  digests (@sec-annex-a). It #mustnot describe the result as current in any wider sense.
 ]
 
 == Relay <sec-relay>
@@ -520,50 +484,53 @@ answer anyone who knows a topic, so a topic identifier is shared only with membe
 #req("RL-2", "proposal")[
   A relay #must accept an announcement only if it is signed by a publisher key that the topic's
   administrator admitted. The three records #mustnot contain a repository or branch identifier.
-  Clients #mustnot send a relay the grants or transition records of @sec-annex-a in clear, because
-  those contain both.
+  Clients #mustnot send a relay in clear anything beyond these records, the connection and peer
+  identifiers of the relay protocol, and the rows of the table in @sec-boundary that are marked as
+  visible. Grants and the transition records of @sec-annex-a contain both identifiers, so they stay in
+  ciphertext.
 ]
 
 #req("RL-3", "proposal")[
+  When a relay processes an epoch advance, it #must stop accepting announcements on the old topic and
+  #must tell its subscribers that the topic is retired and which commit is the transition commit. It
+  #mustnot name the new topic to them, because a removed member may be among them.
+]
+
+#req("RL-4", "proposal")[
   A relay #mustnot offer a message that asks for a read secret, a private key or a query. It
   #mustnot claim that its answer to a synchronisation request is complete.
 ]
 
 = Encrypted SPARQL-CRDT deltas <sec-delta>
 
-SPARQL-CRDT defines the merge of replicated datasets and leaves authentication and confidentiality
-to its deployment. This section supplies both for one branch. Its rule is that the encryption
-layer moves exact octets and never looks inside the algebra.
+SPARQL-CRDT #cite("SPARQL-CRDT") defines the merge of replicated datasets and leaves authentication and
+confidentiality to its deployment. This section supplies both for one branch, whose content is one
+SPARQL-CRDT dataset. The encryption layer moves exact octets and never looks inside the algebra.
 
-== Boundary
+== Boundary <sec-boundary>
 
 #req("ED-1", "proposal")[
   The plaintext of an operation object (kind 2) #must be the exact canonical octets of one
   `sparq-crdt-delta/1` envelope. A client #mustnot re-encode, reorder or normalise them, and #must
-  pass the decrypted octets unchanged to the SPARQL-CRDT validation. The whole envelope, with terms,
-  dots, causal context, origin and sequence, is inside the ciphertext.
+  pass the decrypted octets unchanged to the SPARQL-CRDT validation. It #mustnot use another merge rule.
 ]
 
 #req("ED-2", "proposal")[
-  Field 8 of a commit that carries envelopes #must be `sparq-crdt-delta/1`. The `dataset` of every envelope and snapshot
-  #must be the IRI formed from `urn:jeswr:w3id:e2ee-ng:draft:2026-07:dataset:`, the unpadded base64url
-  form of the repository identifier, a colon, and the unpadded base64url form of the branch
-  identifier. A client #must reject any other value. The IRI #mustnot appear outside ciphertext.
+  Field 8 of a commit that is not a transition commit #must be `sparq-crdt-delta/1`. The commit #must name
+  one operation object, or none if it only merges its parents or publishes a snapshot. The `dataset` of
+  every envelope and snapshot #must be the IRI formed from
+  `urn:jeswr:w3id:e2ee-ng:draft:2026-07:dataset:`, the unpadded base64url form of the repository
+  identifier, a colon, and the unpadded base64url form of the branch identifier. This IRI #mustnot appear
+  in clear in a message to a relay.
 ]
 
 #req("ED-3", "proposal")[
   The epoch of the branch and the membership epoch of SPARQL-CRDT are one counter. The `epoch` of an
-  envelope or snapshot #must equal the epoch of the commit that names it, and that epoch is bound in
-  the associated data of every block. A client #mustnot keep a second counter.
+  envelope or snapshot #must equal the epoch of the commit that names it. For the epoch check of
+  `CRDT-WIRE-4`, the current membership epoch #must be the epoch of the commit being replayed.
 ]
 
-#req("ED-4", "proposal")[
-  Receivers #must apply the concrete adds and removes of an envelope and #mustnot evaluate a `WHERE`
-  clause again. Replica identifiers and dots #mustnot be derived from a read secret, a publisher
-  key or an administration key.
-]
-
-Associated data and signature together give this boundary for Alice's delta:
+This table shows what protects each part of Alice's delta:
 
 #table(
   columns: 3,
@@ -571,8 +538,11 @@ Associated data and signature together give this boundary for Alice's delta:
   table.header[Element][Protected by][Visible to the relay],
   [quads, dots, causal context, origin, sequence, `dataset`, `epoch` in the envelope],
     [encryption; author signature through the root digest], [no],
-  [repository and branch identifiers, kind of object], [associated data], [no],
-  [parents, author, clock, format token], [encryption and author signature], [no],
+  [repository and branch identifiers], [associated data], [no],
+  [parents, clock, content token], [encryption and author signature], [no],
+  [author], [encryption and author signature], [yes, as the publisher key of the announcement],
+  [kind of object], [associated data], [partly: announcements name the root blocks of commits, and epoch
+    advances name transition commits],
   [epoch], [associated data], [yes, in announcements],
   [object and block identifiers, block position and count, padding class, suite, nonce],
     [associated data; nonce by use], [yes],
@@ -580,56 +550,68 @@ Associated data and signature together give this boundary for Alice's delta:
     the cursor], [yes],
 )
 
-#req("ED-5", "proposal")[
-  The routing metadata sent in clear #must be limited to the rows marked #emph[yes] above, the
-  records of @sec-relay, and the connection and peer identifiers of the relay protocol.
-]
-
 == Replay and admission <sec-admission>
 
-#req("ED-6", "proposal")[
+#req("ED-4", "proposal")[
   The dataset #must be a function of the set of valid commits received. Duplicates, delivery order and
-  replays #mustnot change it. A block replayed into another branch or epoch fails to open. Commits with
-  the same content digest (@sec-annex-a) are one commit, and the same envelope named by two commits is
-  one envelope. If SPARQL-CRDT refuses an envelope, the client #must skip it at its place in the replay
-  order of @sec-annex-a, keep the commit and its descendants, and report it.
+  replays #mustnot change it. Commits with the same content digest (@sec-annex-a) are one commit, and
+  the same envelope named by two commits is one envelope.
+]
+
+#req("ED-5", "proposal")[
+  A client #must skip an envelope that SPARQL-CRDT refuses, that breaks `ED-2` or `ED-3`, or that exceeds
+  a limit of @sec-annex-a. It skips it at its place in the replay order, keeps the commit and
+  its descendants, and #must report it. If a commit names several envelopes, all of them are skipped.
 ]
 
 A new epoch begins with a #dfn[transition commit]. The administrator signs it. It carries the
 transition record, belongs to the new epoch and is sealed under the new read secret. Its parents belong
 to the old epoch and mark the point at which that epoch is closed.
 
-#req("ED-7", "proposal")[
+#req("ED-6", "proposal")[
   Every parent of a commit that is not a transition commit #must belong to the same epoch and descend
   from the same transition commit. Only commits of epoch 0, and a transition out of an empty epoch 0, #may
   have no parents. Once a client holds the transition commit that closes an epoch, a commit of that
-  epoch counts if and only if it is an ancestor of the transition commit. The client #must recompute the
-  dataset if it had counted others. If it has deleted data that it needs for this, it #must rebuild the
-  branch from a snapshot or the full history, and report that.
+  epoch counts if and only if it is an ancestor of the transition commit.
 ]
 
-#req("ED-12", "proposal")[
-  If a client holds two valid transition commits that close the same epoch, the one with the smaller
-  content digest counts, and the other one and all its descendants do not. The client #must report the
-  conflict. The administrator #should then start another epoch, because members may hold the read secret
-  of only one of the two.
+#req("ED-7", "proposal")[
+  Two valid transition commits compete if the parents of both descend from the same transition commit, or
+  the parents of neither descend from one. Of competing transition commits, the one with the smallest
+  content digest counts; the others and all their descendants do not. A client #must decide this for the
+  oldest epoch first, and then only among transition commits that still count. It #must report the
+  competition.
 ]
+
+After a competition the administrator should start another epoch, because members may hold the read
+secret of only one of the two. The rule applies even to a transition on which later epochs are built,
+since an exception would make the dataset depend on what arrived first. @sec-compromise states what this
+means for a stolen administrator key.
 
 #req("ED-8", "proposal")[
-  When a writer's own envelope no longer counts because of `ED-7`, the writer #must publish its
-  effects again in the new epoch: a new envelope with the new epoch and the next unused sequence
-  number, the same quads with the #emph[same dots], and the same observed removals. Rotation #mustnot
-  change the dot of an existing quad or reuse a dot for another quad.
+  When commits that a client has counted no longer count, the client #must compute the dataset again from
+  those that do. If it has deleted data that it needs for this, it #must rebuild the branch from a
+  snapshot or the full history, and report that.
+]
+
+This replaces the replica's state. It is not the epoch change of SPARQL-CRDT, which leaves the state as
+it is.
+
+#req("ED-9", "proposal")[
+  When a writer's own envelope no longer counts because of `ED-6` or `ED-7`, the writer #must publish its
+  effects again in the current epoch: a new envelope with that epoch, the next unused sequence number,
+  and the same `basis`, `adds` and `removes`, including the #emph[same dots]. A new epoch #mustnot change
+  the dot of an existing quad or reuse a dot for another quad.
 ]
 
 Suppose Alice moves from epoch 3 to epoch 4 to remove Bob while Bob is adding a reading. If the
 transition commit does not descend from Bob's commit, no member of epoch 4 counts the reading, even
-one that had already shown it. Bob cannot change this later, and neither can a remaining member. If the unfinished reading was Alice's own, her client publishes it
+one that had already shown it. If the unfinished reading was Alice's own, her client publishes it
 again in epoch 4 with the same dot, so a replica that knew it does not see a second addition.
 
 == Snapshots
 
-#req("ED-9", "proposal")[
+#req("ED-10", "proposal")[
   The plaintext of a snapshot object (kind 3) #must be the snapshot record of @sec-annex-a. Its field 7
   #must be the exact octets of a SPARQL-CRDT snapshot of the join of all envelopes that count at the
   parents of the commit naming it, with all dots and the complete causal context. The object #must be
@@ -637,17 +619,13 @@ again in epoch 4 with the same dot, so a replica that knew it does not see a sec
   own state and #must report a difference.
 ]
 
-A client that starts from a snapshot trusts the snapshot's author for everything before it.
-
 == Padding and batching
 
-The relay sees when each commit appears, how many objects and blocks it has, and the padding class of
-each block. Padding hides the exact size of one delta, not the number of blocks or the time.
+Padding hides the exact size of one delta, not the number of blocks or the time.
 
-#req("ED-10", "proposal")[
-  A client #should offer to delay and combine local updates, so that one commit carries several
-  envelopes. It #must state the default delay in its disclosure statement. It #mustnot claim that
-  padding or batching hides activity.
+#req("ED-11", "proposal")[
+  A client #should offer to delay local updates and combine them into one envelope. It #must state the
+  default delay in its disclosure statement. It #mustnot claim that padding or batching hides activity.
 ]
 
 == Replica identifiers <sec-replica-id>
@@ -656,32 +634,30 @@ A replica identifier is a stable pseudonym, in practice of one device. Every env
 causal context, the identifiers of all replicas whose additions its author has seen, each with a
 counter. The relay does not see them. Everyone who can read the branch does.
 
-#req("ED-11", "proposal")[
-  The disclosure statement of a BR client #must contain this sentence, or one that discloses no less:
+#req("ED-12", "proposal")[
+  The disclosure statement of a BR client #must contain this text, or one that discloses no less:
   "Everyone who can read a branch, including a member who joins later, can see a persistent
   pseudonym for every replica (in practice, every device) that has written to it, and can work out
   which writes came from the same replica, their causal order and how much each replica wrote,
-  including from before that member joined."
+  including from before that member joined. Query results and exports that contain Skolem IRIs carry the
+  pseudonym of the replica that created each such node to whoever receives them, whether or not they can
+  read the branch."
 ]
 
 This holds for Carol even under `history-rekeyed`, because the snapshot must keep the dots and the causal
-context. Skolem IRIs also contain the replica identifier, so query results and exports that contain
-such IRIs reveal it outside the branch.
+context. A Skolem IRI also contains the dataset IRI, and so the repository and branch identifiers, and the
+sequence number of the envelope. Looking one up on the web sends all of them to a server.
 
 Replacing replica identifiers at each epoch is not required, because it hides little: the old identifiers
 stay in every causal context, and commits still name their authors.
 
 #req("ED-13", "proposal")[
-  A client that replaces its replica identifier #must draw the new one at random, #must start a new
-  counter lineage with it, #mustnot use the old one again, and #mustnot describe the change as anonymity.
+  Replica identifiers and dots #mustnot be derived from a read secret, a publisher key or an
+  administrator key. A client that replaces its replica identifier #must first publish its remaining
+  envelopes under the old one, including those of `ED-9`. It then #must draw the new identifier at random,
+  #must start a new counter lineage with it, #mustnot use the old one again, and #mustnot describe the
+  change as anonymity.
 ]
-
-== Profile SE cannot be combined with this section
-
-SPARQL-CRDT identifies a quad by term equality. Sealed literals are random, so two replicas that add
-the same value add two different quads, and a new epoch would have to replace every sealed term,
-which rewrites replicated data. A server that merges sealed literals would also see all structure and
-causal metadata. Sealed literals therefore do not replace `ED-1`.
 
 = Security considerations <sec-security>
 
@@ -695,62 +671,63 @@ that the design is secure.
 == What each party learns <sec-leakage>
 
 #table(
-  columns: 4,
-  align: (left, left, left, left),
-  table.header[Observer][Profile CS][Profile SE][Profile BR],
+  columns: 3,
+  align: (left, left, left),
+  table.header[Observer][Profile CS][Profile BR],
   [Storage host or relay],
-    [Number of files, blocks per file, last-block size class, times of storing and deleting, who
-     fetches and stores; hashes of recipient keys; owner and writer keys; with selective fetching,
-     which files each query touched],
-    [All subjects, predicates, links, graph names and unprotected literals; which statements carry sealed values,
-     their size class and times; the structural queries sent to it],
-    [Topics; who publishes and subscribes; a member's connected devices; time, order and size
-     class of commits; blocks fetched; publisher and administrator public keys; that two topics
-     are consecutive epochs of one branch when it processes an epoch advance],
-  [Observer of the network],
-    [Endpoints, times and traffic volume], [As CS], [As CS],
+    [Collection identifier, epoch and history policy; owner and writer keys; hashes of recipient keys;
+     number of files, blocks per file and last-block size class; manifest size, which grows with the
+     number of resources; times of storing and deleting, and so which new file replaces which old one; who
+     fetches and stores; with selective fetching, which files each query touched],
+    [Topics and epochs; who publishes and subscribes, and how far each subscriber has read; a member's
+     connected devices; time and order of commits, and the number of objects, blocks and size classes of
+     each; blocks fetched; publisher and administrator public keys; that two topics are consecutive epochs
+     of one branch, and whether old ciphertext is to be deleted],
+  [Observer of the network, with TLS],
+    [Endpoints, times and traffic volume], [As CS],
   [Authorised reader],
     [All current resources; under `forward-only`, all earlier versions still stored],
-    [All sealed values of the collection],
     [The whole branch in the epochs they hold; authors; replica pseudonyms and counters],
   [Future joiner],
     [As an authorised reader, including resources written before joining],
-    [As an authorised reader],
     [The state at the snapshot or, with old capabilities, all history; pseudonyms and counters of
      all replicas since the branch began],
   [Removed member],
-    [Everything they saw; under `forward-only`, older files if they can obtain them],
-    [Everything they saw; values sealed in epochs they hold],
+    [Everything they saw; under `forward-only`, resources not rewritten since the removal; every file of
+     their epochs that they can still obtain],
     [Everything they saw; old-epoch ciphertext if they can obtain it],
+  [Host or relay together with a removed member],
+    [Old files that the host kept, under either policy; new content of clients from which the host
+     withholds the new key document],
+    [Old ciphertext that the relay kept, under either policy; new content of clients from which the relay
+     withholds the end of the epoch],
+  [Host or relay together with a reader],
+    [All content the reader has, linked to accounts, connections and times],
+    [The same, with authors and replica pseudonyms],
 )
-
-Profile SE hides values only. Predicates often reveal what a hidden value is about, and the shape of a
-graph can identify a person.
 
 == What a storage host or relay can still do
 
 Encryption and signatures do not make a server honest. A host or relay can delete or withhold data
 and can serve an old state. A client detects an older state than one it has already accepted
-(`CS-KEY-3`, `CS-MAN-2`). A new client has nothing to compare with. A server can also show different
+(`CS-KEY-4`, `CS-MAN-2`). A new client has nothing to compare with. A server can also show different
 clients different valid histories, which one client alone cannot detect.
 
 #req("SEC-1", "proposal")[
-  A client #should let its user compare the digest of the accepted manifest, or the frontier, with
-  that of another client through a channel that the server does not control.
+  A client #should let its user compare the digest of the signed octets of the accepted manifest, or the
+  frontier as content digests, with that of another client through a channel that the server does not
+  control.
 ]
 
 == Readers, writers and administrators
 
-Encryption under a shared read secret does not show which member produced a block, since every
-reader can seal valid blocks. For that reason resources count only through a signed manifest and
-operations only through a signed commit that names their root digest.
+An admitted writer is trusted. In Profile CS it can change any resource, and the manifest shows only who
+wrote last. In Profile BR it can add false data, remove any data, suppress data that another replica has
+not written yet by naming its future dots, and mint dots or sequence numbers that belong to another
+replica, which can stop replicas from converging. The author signature identifies the key that did it.
+SPARQL-CRDT assumes honest replicas, and encryption does not remove that assumption.
 
-An admitted writer is trusted. It can add false data, remove any data, and mint dots or sequence
-numbers that belong to another replica, which can stop replicas from converging. The author
-signature identifies the key that did it. SPARQL-CRDT assumes honest replicas, and encryption does
-not remove that assumption.
-
-== Compromise of a key
+== Compromise of a key <sec-compromise>
 
 #table(
   columns: 3,
@@ -759,26 +736,34 @@ not remove that assumption.
   [Read secret], [All content of that collection or branch in that epoch, past and future, can be read
     by anyone who obtains the ciphertext; in Profile CS also the former secrets in the manifest],
     [new epoch],
-  [Recipient private key], [Every read secret ever wrapped to it, and so the content of those epochs;
-    wrapping has no forward secrecy], [replace the key, then start a new epoch],
+  [Recipient private key], [Everything ever wrapped to it: the read secrets, and so the content of those
+    epochs, and in Profile BR also any publisher or administrator key in a capability. Wrapping has no
+    forward secrecy], [replace the key, start a new epoch, and respond as for each key that was wrapped],
   [Writer or publisher key], [An attacker who also has a read secret can write as that writer; without
     one, a publisher key only allows junk announcements], [new epoch without that key],
-  [Owner or administrator key], [The attacker can admit recipients and writers for future epochs;
-    it does not itself decrypt], [new collection or repository with a new key, distributed as in
-    `CS-KEY-2`],
+  [Owner key (CS)], [With write access to the container, the attacker can admit recipients and writers and
+    start new epochs with a read secret of its choice. Existing content stays sealed],
+    [new collection with a new key, distributed as in `CS-KEY-2`],
+  [Administrator key (BR)], [Total for the branch from an epoch of the attacker's choice on. By `ED-7` the
+    attacker can replace the transition out of that epoch, trying variants until its digest is the
+    smallest, discard all later history, and choose the next read secret and publishers. Existing
+    ciphertext stays sealed],
+    [new repository with a new key, started from a state that members agree on],
   [Client device], [All of the above for the keys and plaintext on it], [all of the above],
 )
 
 == Removal is not forward secrecy
 
-A new epoch protects content written afterwards from a removed member who gets no new key. A read secret
-that leaks later still opens all recorded ciphertext of its epoch. This follows from the requirement
-that new members can read existing data.
+A new epoch protects only content written by members who know of it. Until a writer learns of the change,
+a removed member can read what that writer publishes, if the server lets them have it. A read secret that
+leaks later still opens all recorded ciphertext of its epoch. This follows from the requirement that new
+members can read existing data. No policy withdraws plaintext, ciphertext or keys that a person already
+holds.
 
 == Denial of service
 
 Anyone who can publish can make clients fetch and decrypt large objects or hold incomplete commits.
-`CORE-6` and `BR-6` require limits for this reason.
+`CORE-4` and `BR-6` require limits for this reason.
 
 = Privacy considerations and disclosure statement <sec-privacy>
 
@@ -802,28 +787,12 @@ member's topics through the connection, account, administrator key and publisher
     a user can follow;
   - the available history policies, and the fact that removal does not withdraw what a member
     already holds;
-  - the replica pseudonym statement of `ED-11`, for Profile BR; and
+  - for Profile BR, the text of `ED-12`, and that a relay learns more than a storage host does under
+    Profile CS; and
   - the fact that no external cryptographic review exists, for as long as that is so.
+
+  It #mustnot claim proven security, forward secrecy or recovery from compromise.
 ]
-
-= Implementation status <sec-status>
-
-#table(
-  columns: 3,
-  align: (left, left, left),
-  table.header[Part][State in this repository][Gap],
-  [Core (`CORE`)], [`sparq-e2ee-ng`: suite, key schedule, blocks, objects, wrapping, signatures,
-    golden vectors], [external review],
-  [Capabilities, commits, epoch transitions (Annex A)], [`sparq-e2ee-ng`: encoding, signing and
-    validation of single records], [content digest, snapshot record, and the use of commit fields 9 and
-    10 that Annex A defines],
-  [Profile CS], [none; the core seals and opens its objects], [key document, manifest, client],
-  [Profile SE], [none; the core seals and opens its blocks], [literal codec, query check],
-  [Profile BR synchronisation, relay], [none], [admission, replay, relay protocol],
-  [Encrypted deltas (`ED`)], [`sparq-crdt`: strict envelope codec, journal, snapshots], [the binding
-    to commits, transitions and state],
-  [Local queries], [`sparq-engine`, and `@sparq-org/sparq` in the browser], [none known for this use],
-)
 
 = Rationale <sec-rationale>
 
@@ -833,18 +802,12 @@ member's topics through the connection, account, administrator key and publisher
   property-preserving and order-revealing encryption in realistic settings #cite("CGPR15")
   #cite("NKW15") #cite("GSBNR17"). RDF makes them easier, because vocabularies are public and small.
   Homomorphic evaluation has to touch the whole dataset and is impractical for joins.
-- #strong[Equality tags are left out of Profile SE.] A deterministic tag per value would allow
-  server-side joins on values and would reveal the frequency of each value, which is what the cited
-  attacks use.
+- #strong[No sealed literals in readable graphs.] Sealing only literal values would let a server match
+  structure. This is left out because the part that is ready to specify does not survive updates or a
+  change of epoch, and readers could not check that results are complete and current. Sealed literals are
+  also random terms, so two replicas that add the same value would add two different quads.
 - #strong[Random identifiers and keys.] Content-derived keys would allow deduplication and would show
   the server which blocks are equal. This draft gives up deduplication.
-- #strong[One read secret per collection or branch.] One signed recipient list per unit makes sharing
-  and removal a single operation. Content keys still differ for every object. Finer sharing needs
-  smaller collections.
-- #strong[No default history policy.] The choice depends on whether former members may keep access to
-  old data. No default would be safe to assume.
-- #strong[Recompute after a transition.] A rule based on arrival order would let two honest replicas
-  that received the same commits end in different states.
 
 Profile BR follows the architecture of NextGraph #cite("NEXTGRAPH"): repositories, branches, encrypted
 commits and relays that cannot decrypt. It is not wire compatible with it, and it differs in using random
@@ -856,15 +819,27 @@ identifiers and keys.
 = E2EE-NG wire binding <sec-annex-a>
 
 This annex is normative for the core and for Profile BR. Its encodings are those of version 0 of
-`sparq-e2ee-ng`; @sec-status lists the parts that the crate does not have yet. Golden vectors for the
-implemented parts are in `crates/sparq-e2ee-ng/tests/vectors.rs`.
+`sparq-e2ee-ng`, whose golden vectors are in `crates/sparq-e2ee-ng/tests/vectors.rs`. The content digest, the
+snapshot record, the fixed limits, and every rule that needs more than one record are proposals.
 
 == Encoding
 
 Structures use the core deterministic encoding of CBOR #cite("RFC8949"), section 4.2.1, restricted to
-unsigned integers, byte strings, text strings, arrays and maps with integer keys. A decoder #must
-reject duplicate or unordered keys, longer-than-necessary integers, indefinite lengths, trailing
-octets and unknown non-negative keys. It #must ignore unknown negative keys.
+unsigned integers, byte strings, text strings, arrays and maps with integer keys. Keys are ordered by the
+length of their encoding and then by its octets (section 4.2.3), which is the same order for all keys
+defined here. A decoder #must reject duplicate or unordered keys, longer-than-necessary integers,
+indefinite lengths, trailing octets and unknown non-negative keys. It #must ignore unknown negative
+keys, and digests and signatures do not cover them.
+
+== Fixed limits
+
+A commit or transition record is invalid if it is longer than 262144 octets, names more than 1024
+parents, 4096 operation objects or 4096 publishers, has more than 64 entries in one map, including
+ignored ones, or nests ignored values more than 16 deep.
+
+An envelope is skipped (`ED-5`) if it is longer than 1048576 octets, has more than 65536 entries in
+`adds` or in `removes`, more than 1024 dots in one entry of `removes`, a quad longer than 16384 octets,
+or a `basis` with more than 4096 entries in `clock` or 65536 dots in `cloud`.
 
 == Suite and key schedule
 
@@ -919,12 +894,17 @@ node = {                 ; plaintext of an inner block
 }
 ```
 
+A receiver takes fields 3, 4, 5 and 10 of the associated data from its own context, because the block
+does not carry scopes, epoch or kind.
+
 The padded plaintext is the plaintext length as four big-endian octets, the plaintext, and zero octets
-up to the padding class. The classes are 256, 1024, 4096, 16384, 65536, 262144, 1048576 and 4194304
-octets.
+up to the padding class, which is the smallest of 256, 1024, 4096, 16384, 65536, 262144, 1048576 and
+4194304 octets that is large enough. A receiver #must reject a block whose decrypted length is not its
+padding class.
 
 An object has at least two blocks: an inner root block at position 0 and one leaf. Leaves hold
 consecutive parts of the plaintext and take positions from 1; inner blocks follow, level by level. A
+receiver #must reject a block, and with it the object, if its position is not below its block count. A
 child digest is the SHA-256 digest of the child's canonical block. The root digest is that digest for the root block.
 
 == Wrapped secrets
@@ -962,14 +942,19 @@ The commit identifier is the root digest of the sealed commit. Sealing is random
 can have several commit identifiers. Its #dfn[content digest] is unique: the SHA-256 digest of the
 octets of `urn:jeswr:w3id:e2ee-ng:draft:2026-07 commit-content v0` followed by the signed octets.
 
-A commit has at most 1024 parents. Its logical clock #must be 1 if it has no parents, and otherwise one
+The logical clock of a commit #must be 1 if it has no parents, and otherwise one
 more than the largest clock of its parents. Clients replay commits in ascending order of clock, then
 content digest.
 
 The content token is `sparq-crdt-delta/1`, or
-`urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0` for a transition commit. A transition commit
-is authored with the administrator key. Its field 9 names exactly one object, whose plaintext is the
-transition record below, and its field 4 is the new epoch. Field 10 is required when that record says `history-rekeyed`.
+`urn:jeswr:w3id:e2ee-ng:draft:2026-07#epoch-transition-v0` for a transition commit. A transition commit is
+valid only if:
+
+- its author is the administrator key, and that key also signed the transition record;
+- its field 9 names exactly one object, whose plaintext is that record;
+- the record has the repository and branch of the commit, and its new epoch is field 4 of the commit;
+- the old epoch and old topic in the record are those of the epoch of the commit's parents; and
+- field 10 is present if the record says `history-rekeyed`.
 
 == Snapshots
 
@@ -997,7 +982,7 @@ public grant #must reject these fields.
 capability = {
   1: 0, 2: id, 3: id,    ; version, repository, primary branch
   4: uint, 5: id,        ; epoch, topic of the primary branch
-  6: [+ authority],      ; in the order read, publish, admin
+  6: [* authority],      ; in the order read, publish, admin
   7: {1: uint, 2: uint}, ; not before, not after, in Unix seconds
   8: [* tstr],           ; relay locators
   9: tstr,               ; suite
@@ -1025,7 +1010,7 @@ of the same octets. The following also #must hold:
   branches of field 18. No two read secrets are equal.
 - Fields 18 and 19 are ascending by branch identifier, the primary branch has the lowest identifier, and
   no two branches share a topic.
-- Field 17 is not less than field 4.
+- In field 7, not before is not later than not after. Field 17 is not less than field 4.
 - A delegated grant has field 16 and does not widen the branches, authorities, validity or last epoch of its
   parent. The capability delivered with it contains no secret that the grant does not cover.
 
@@ -1044,16 +1029,6 @@ transition = {
   10: bstr .size 64      ; administrator signature over fields 1 to 9
 }
 ```
-
-= Verifiable answers <sec-annex-b>
-
-#emph[This annex is informative.]
-
-A zero-knowledge proof can show that an answer is consistent with committed data. Secure multi-party
-computation lets data owners compute jointly without exchanging their data. Both start from plaintext at its
-owner, so neither is encrypted storage. A client could prove an answer about its decrypted dataset with
-the method of #cite("ZKSPARQL"). The sparq crates for both are research-grade and externally unaudited,
-and no soundness claim is made, or may be made, until the external audit (`sq-qhy4`) is complete.
 
 #set heading(numbering: none)
 
@@ -1088,12 +1063,8 @@ and no soundness claim is made, or may be made, until the external audit (`sq-qh
     https://solidproject.org/TR/2024/protocol-20240512.]),
   ("SPARQL11-QUERY", [Harris, S.; Seaborne, A. (eds.) #emph[SPARQL 1.1 Query Language]. W3C
     Recommendation, 21 March 2013. https://www.w3.org/TR/2013/REC-sparql11-query-20130321/.]),
-  ("RDFC10", [Longley, D.; Kellogg, G.; Yamamoto, D. (eds.) #emph[RDF Dataset Canonicalization]. W3C
-    Recommendation, 21 May 2024. https://www.w3.org/TR/2024/REC-rdf-canon-20240521/.]),
   ("SPARQL-CRDT", [Wright, J. #emph[SPARQL-CRDT: Conflict-Free Replicated RDF Datasets under SPARQL
     Update]. Unofficial Proposal Draft, the sparq project. `site/specs/sparql-crdt.typ`.]),
-  ("ZKSPARQL", [Wright, J. #emph[zkSPARQL: Zero-Knowledge Query Proofs over SPARQL]. Unofficial
-    Proposal Draft, the sparq project. `site/specs/zksparql.typ`.]),
   ("NEXTGRAPH", [NextGraph. #emph[Sync Protocol] and #emph[Encryption].
     https://docs.nextgraph.org/en/protocol/, https://docs.nextgraph.org/en/encryption/. Consulted
     July 2026.]),
