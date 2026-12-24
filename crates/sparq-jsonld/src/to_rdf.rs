@@ -183,14 +183,15 @@ struct Converter<'a, S: RdfSink> {
     sink: &'a mut S,
     /// The number of the last numbered node.
     nodes: usize,
-    /// The number of each identifier that needed one.
+    /// The number of each identifier and property that needed one.
     numbers: FxMap<String, usize>,
     /// The `@index` of each node of a graph that has one. It must not differ between the node's
     /// occurrences.
     indexes: FxMap<(usize, String), Json>,
     /// The graph, subject, property and JSON text of each compound literal. Every conversion
-    /// of one makes a new blank node, so a repeated one is dropped here.
-    compounds: FxSet<(usize, usize, String, String)>,
+    /// of one makes a new blank node, so a repeated one is dropped here. Names are kept as
+    /// numbers, or the set could outgrow the document by far.
+    compounds: FxSet<(usize, usize, usize, String)>,
     bytes: usize,
     quads: usize,
 }
@@ -269,12 +270,16 @@ impl<S: RdfSink> Converter<'_, S> {
                     let live = subject.is_some()
                         && predicate.is_some()
                         && !matches!(graph, Graph::Named(_, None));
+                    let mut place = None;
                     for item in distinct_items(value) {
                         if live && self.is_compound(&item) {
-                            let number = *number.get_or_insert_with(|| self.number(id.as_deref()));
+                            let (node, property) = *place.get_or_insert_with(|| {
+                                let node = number.get_or_insert_with(|| self.number(id.as_deref()));
+                                (*node, self.number(Some(property)))
+                            });
                             let mut text = String::new();
                             item.write(&mut text);
-                            let literal = (graph.number(), number, property.to_string(), text);
+                            let literal = (graph.number(), node, property, text);
                             if !self.compounds.insert(literal) {
                                 continue;
                             }
@@ -288,7 +293,7 @@ impl<S: RdfSink> Converter<'_, S> {
         Ok(subject)
     }
 
-    /// A number for a node: the same one for the same identifier, otherwise a new one.
+    /// A number for a node or property: the same one for the same identifier, otherwise a new one.
     fn number(&mut self, id: Option<&str>) -> usize {
         if let Some(&number) = id.and_then(|id| self.numbers.get(id)) {
             return number;
@@ -532,8 +537,8 @@ fn into_items(value: Json) -> Vec<Json> {
 const LINEAR_DEDUP: usize = 16;
 
 /// The items of a property's value, without the repeated ones if there are few. A repeated
-/// type, literal or node reference adds nothing to the dataset. Other nodes and lists can hold new blank
-/// nodes, so they stay.
+/// type, literal or node reference adds nothing to the dataset. Other nodes and lists can hold
+/// new blank nodes, so they stay.
 fn distinct_items(value: Json) -> Vec<Json> {
     let mut items = into_items(value);
     if (2..=LINEAR_DEDUP).contains(&items.len()) {

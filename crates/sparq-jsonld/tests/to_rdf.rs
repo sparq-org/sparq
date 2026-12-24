@@ -949,7 +949,7 @@ fn an_index_conflicts_only_within_one_graph() {
 fn included_nodes_and_graphs_without_a_valid_name() {
     let doc = r#"{"@id":"urn:s","@included":{"@id":"urn:i","urn:p":1},
         "urn:q":{"@id":"a b","@graph":[
-            {"@id":"urn:t","urn:p":2},{"@id":"urn:g","@graph":{"@id":"urn:u","urn:p":3}}]}}"#;
+            {"@id":"urn:t","@type":"urn:T","urn:p":[2,{"@id":"urn:o"}]},{"@id":"urn:g","@graph":{"@id":"urn:u","urn:p":3}}]}}"#;
     assert_eq!(
         record(doc),
         [
@@ -961,7 +961,8 @@ fn included_nodes_and_graphs_without_a_valid_name() {
 
 #[test]
 fn wide_reverse_maps_keep_every_value() {
-    // Through a map, a term and a repeated property, each wider than is looked up by scanning.
+    // Through a map and terms, beside forward properties of the same names in another order. Each
+    // has more members than are looked up by scanning.
     let map: Vec<_> = (0..60)
         .map(|i| format!(r#""urn:p{i}":{{"@id":"urn:o"}}"#))
         .collect();
@@ -971,11 +972,28 @@ fn wide_reverse_maps_keep_every_value() {
     let uses: Vec<_> = (0..60)
         .map(|i| format!(r#""r{i}":[{{"@id":"urn:u"}},{{"@id":"urn:v"}}]"#))
         .collect();
+    let forward: Vec<_> = (0..60)
+        .rev()
+        .map(|i| format!(r#""urn:p{i}":{i}"#))
+        .collect();
     let doc = format!(
-        r#"{{"@context":{{{}}},"@id":"urn:s","@reverse":{{{}}},{}}}"#,
+        r#"{{"@context":{{{}}},"@id":"urn:s",{},"@reverse":{{{}}},{}}}"#,
         terms.join(","),
+        forward.join(","),
         map.join(","),
         uses.join(",")
     );
-    assert_eq!(convert(&doc).len(), 60 * 3);
+    let mut quads = record(&doc);
+    quads.sort();
+    let mut expected: Vec<_> = (0..60)
+        .flat_map(|i| {
+            let mut quads = vec![format!("<urn:s> <urn:p{i}> '{i}'^^integer default")];
+            for s in ["o", "u", "v"] {
+                quads.push(format!("<urn:{s}> <urn:p{i}> <urn:s> default"));
+            }
+            quads
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(quads, expected);
 }
