@@ -29,6 +29,14 @@ spargebra = { path = "../../vendor/spargebra-shim" }
 [profile.dev]
 debug = 0
 
+# Host commands and the guest build hash whole guest images; optimise only that
+# code, and leave every other crate at the development level.
+[profile.dev.package]
+risc0-binfmt.opt-level = 3
+risc0-core.opt-level = 3
+risc0-zkp.opt-level = 3
+sha2.opt-level = 3
+
 [profile.release]
 debug = 0
 lto = "thin"

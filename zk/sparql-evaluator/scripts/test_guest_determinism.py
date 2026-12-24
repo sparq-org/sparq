@@ -470,16 +470,124 @@ class GuestDeterminismTests(unittest.TestCase):
                     patch.object(gate, "wrapper", return_value=Path("unused-runtime")), \
                     patch.object(gate.subprocess, "run", side_effect=incomplete):
                 with self.assertRaisesRegex(ValueError, "entry coverage"):
-                    gate.exact_differential(Path(tmp), Path("unused-example"), Path("unused-runtime"))
+                    gate.exact_repeat(Path(tmp), Path("unused-example"), Path("unused-runtime"), 0)
 
-    def test_repeat_entry_executes_production_exact_stage(self):
-        with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(gate, "exact_differential") as exact, \
-                patch.object(gate, "wrapper", side_effect=RuntimeError("paper stage reached")):
-            output, binary, runtime = Path(tmp) / "output", Path("paper_sweep"), Path("runtime")
-            with self.assertRaisesRegex(RuntimeError, "paper stage reached"):
-                gate.run(output, binary, runtime)
-            exact.assert_called_once_with(output, binary.with_name("exact_determinism"), runtime)
+    @staticmethod
+    def corpus(campaign):
+        """One passing record per configuration of a campaign."""
+        fixtures = gate.ROOT / "zk/sparql-evaluator/fixtures/paper"
+        if campaign == "main":
+            grid = [(path.stem, suite, mode, n, 17) for path in sorted(fixtures.glob("*.rq"))
+                    for suite in ("eddsa-rdfc-2022", "eddsa-sha256-merkle-2026")
+                    for mode in ("hidden", "revealed") for n in (1, 4)]
+        else:
+            cases = json.loads((fixtures / f"{campaign}.json").read_text())["cases"]
+            grid = [(case["id"], "eddsa-rdfc-2022", "revealed", 1, 32) for case in cases]
+        return [dict(record(), set=campaign, id=name, suite=suite, mode=mode, n=n,
+                     statements_per_credential=statements)
+                for name, suite, mode, n, statements in grid]
+
+    def repeat(self, directory, tamper=lambda part, records, observations: None):
+        """Run every stage over a stand-in executor; `tamper` edits one part's evidence."""
+        def observed(output, runtime, seed, part, command, raw, stderr=None):
+            program = Path(command[0]).name
+            if program == "canon_differential":
+                records, executions = [], len(json.loads(Path(command[1]).read_text()))
+            elif program == "exact_determinism":
+                records, executions = [{"version": version} for version in (1, 2, 5)], 3
+            else:
+                records = self.corpus(command[command.index("--set") + 1])
+                executions = 2 * len(records)
+            observations = [{"startup_pattern": seed, "startup_entropy_sha256": str(seed),
+                             "guest_pc": 150, "init_range": [100, 200], "artifact_sha256": "guest",
+                             "randomness_calls": 1, "error": None, "exit_code": 0}
+                            for _ in range(executions)]
+            evidence = output / "parts" / part
+            evidence.mkdir(parents=True)
+            (evidence / "debugger.log").write_text(part + "\n")
+            try:
+                tamper(part, records, observations)
+            finally:
+                for path, rows in ((raw, records), (evidence / "randomness.jsonl", observations)):
+                    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        output = directory / "output"
+        with patch.object(gate, "observed", side_effect=observed):
+            gate.run(output, Path("paper_sweep"), Path("runtime"), 4)
+        return output
+
+    def test_concurrent_repeats_keep_the_whole_corpus_and_evidence_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = self.repeat(Path(tmp))
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertEqual(summary["result"], "passed")
+            self.assertEqual(summary["canonical_differential"], "passed")
+            records = {name: len(self.corpus(name)) for name in gate.CAMPAIGNS}
+            self.assertEqual(summary["records"], records)
+            raw = [f"{campaign}-{seed}.{kind}" for campaign in gate.CAMPAIGNS
+                   for seed in gate.SAMPLES for kind in ("jsonl", "log")]
+            self.assertEqual({path.name for path in output.iterdir()}, {
+                *raw, *(f"exact-{seed}.jsonl" for seed in gate.SAMPLES), "summary.json", "debugger.log",
+                "randomness.jsonl", "exact-randomness.jsonl", "canonical-randomness.jsonl",
+                "canonical-inputs.json", "canonical-differential.jsonl"})
+            for name, per_sample in (("exact-randomness.jsonl", 3), ("randomness.jsonl", 2 * sum(records.values()))):
+                self.assertEqual([row["startup_pattern"] for row in gate.read_records(output / name)],
+                                 [seed for seed in gate.SAMPLES for _ in range(per_sample)])
+            self.assertEqual((output / "debugger.log").read_text().split(), [
+                *(f"exact-{seed}" for seed in gate.SAMPLES),
+                *(f"{campaign}-{seed}" for seed in gate.SAMPLES for campaign in gate.CAMPAIGNS),
+                "canonical"])
+
+    def test_any_changed_repeat_or_observation_fails_the_whole_run(self):
+        last = gate.SAMPLES[-1]
+        parts = ["canonical", *(f"{name}-{last}" for name in ("exact", *gate.CAMPAIGNS))]
+
+        def extra_request(records, observations):
+            observations[-1]["randomness_calls"] = 2
+
+        def lost_observation(records, observations):
+            observations.pop()
+
+        def lost_record(records, observations):
+            records.pop()
+
+        def changed_count(records, observations):
+            row = records[-1]
+            if "execution" in row:
+                row["execution"]["user_cycles"] += 1
+            else:
+                row["user_cycles"] = 1
+
+        for part in parts:
+            for change, message in ((extra_request, "randomness invariant"),
+                                    (lost_observation, "syscall observations"),
+                                    (lost_record, "incomplete"),
+                                    (changed_count, "different outcomes")):
+                if part == "canonical" and change in (lost_record, changed_count):
+                    continue  # The canonical example compares its own journals.
+
+                def tamper(current, records, observations, part=part, change=change):
+                    if current == part:
+                        change(records, observations)
+
+                with self.subTest(part=part, change=change.__name__), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.repeat(Path(tmp), tamper)
+                    self.assertFalse((Path(tmp) / "output/summary.json").exists())
+
+    def test_a_failed_command_fails_the_run_and_keeps_its_evidence(self):
+        for part in ("canonical", "exact-0", *(f"{name}-0" for name in gate.CAMPAIGNS)):
+            def tamper(current, records, observations, part=part):
+                if current == part:
+                    raise subprocess.CalledProcessError(1, part)
+
+            with self.subTest(part=part), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.repeat(Path(tmp), tamper)
+                output = Path(tmp) / "output"
+                self.assertFalse((output / "summary.json").exists())
+                self.assertIn(part, (output / "debugger.log").read_text().split())
 
     def test_changed_corpus_membership_requires_review(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -579,15 +687,7 @@ class GuestDeterminismTests(unittest.TestCase):
             gate.snapshot(rejected)
 
     def test_full_census_cannot_pass_with_an_omitted_or_duplicate_record(self):
-        fixtures = gate.ROOT / "zk/sparql-evaluator/fixtures/paper"
-        records = []
-        for path in fixtures.glob("*.rq"):
-            for suite in ("eddsa-rdfc-2022", "eddsa-sha256-merkle-2026"):
-                for mode in ("hidden", "revealed"):
-                    for n in (1, 4):
-                        item = record()
-                        item.update(id=path.stem, suite=suite, mode=mode, n=n)
-                        records.append(item)
+        records = self.corpus("main")
         gate.census(records, "main")
         with self.assertRaises(ValueError):
             gate.census(records[1:], "main")

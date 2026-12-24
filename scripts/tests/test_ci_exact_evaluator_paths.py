@@ -371,7 +371,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
                                              "rustup component add clippy", "fi"])
         self.assertEqual([line.strip() for line in steps[2].splitlines() if line.strip()], [
             "uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2",
-            "with:", "key: ${{ inputs.cache-key }}", "workspaces: zk/sparql-evaluator",
+            "with:", "key: ${{ inputs.cache-key }}-2", "workspaces: zk/sparql-evaluator",
             "save-if: ${{ github.ref == 'refs/heads/main' }}",
         ])
         clippy_input = action.split("  clippy:\n", 1)[1].split("runs:\n", 1)[0]

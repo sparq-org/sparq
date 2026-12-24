@@ -3,7 +3,7 @@
 // guest keeps its flags, target subdirectory, manifest, lock and constants in
 // `methods.rs`, so the feature is intended not to change its bytes or image ID
 // (pending a byte comparison against the previous build; not yet measured).
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, thread};
 
 /// One independently locked guest workspace and the names generated for it.
 struct Guest {
@@ -120,18 +120,25 @@ fn main() {
         out,
         cargo_home,
     };
-    build.guest(&EXACT);
+    let mut guests = vec![&EXACT];
     let mut sources = SOURCES.to_vec();
     // Cargo fingerprints enabled features itself; a feature change reruns this script.
     if env::var_os("CARGO_FEATURE_AUTHENTICATED_RDF").is_some() {
-        build.guest(&AUTHRDF);
+        guests.push(&AUTHRDF);
         sources.extend(AUTHRDF_SOURCES);
     }
     if env::var_os("CARGO_FEATURE_PHASE_CYCLES").is_some() {
-        build.guest(&AUTHRDF_PHASES);
-        build.guest(&CANON_CHECK);
+        guests.extend([&AUTHRDF_PHASES, &CANON_CHECK]);
         sources.push("zk/sparql-evaluator/methods/guest-canon");
     }
+    // Each guest has its own lock, target subdirectory and outputs, so the builds
+    // share nothing; a failed one panics its thread and fails this script.
+    thread::scope(|scope| {
+        for guest in guests {
+            let build = &build;
+            scope.spawn(move || build.guest(guest));
+        }
+    });
     for source in sources {
         println!("cargo:rerun-if-changed={}", build.repo.join(source).display());
     }
