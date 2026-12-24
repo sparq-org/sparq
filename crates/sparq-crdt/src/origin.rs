@@ -338,7 +338,12 @@ impl OriginEvaluator {
                     continue;
                 };
                 self.check_minted(&quad, terms)?;
-                inserted.insert(CanonicalQuad::from_quad(&quad, self.limits.max_quad_bytes)?);
+                let quad = CanonicalQuad::from_quad(&quad, self.limits.max_quad_bytes);
+                inserted.insert(quad.map_err(|e| match e {
+                    // An expression can compute an RDF 1.2 term.
+                    CrdtError::Invalid { reason, .. } => UpdateError::Refused(reason),
+                    other => other.into(),
+                })?);
             }
         }
         Ok((deleted, inserted))

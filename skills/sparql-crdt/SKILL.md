@@ -15,8 +15,8 @@ have incorporated the same envelopes show the same quads. The rules are in the p
 
 ```toml
 [dependencies]
-sparq-crdt = { path = "crates/sparq-crdt" }                                  # replica or relay
-sparq-crdt = { path = "crates/sparq-crdt", features = ["origin-update"] }    # also SPARQL Update
+# Without the feature, for a replica or a relay that takes no SPARQL Update.
+sparq-crdt = { path = "crates/sparq-crdt", features = ["origin-update"] }
 ```
 
 The crate is `publish = false`. Without the feature it links no store and no engine.

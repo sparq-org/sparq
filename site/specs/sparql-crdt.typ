@@ -155,7 +155,8 @@ of an application to layer such mechanisms around this data type.
   `DELETE ... WHERE`, and `DELETE WHERE` abbreviations, as defined by
   #cite("SPARQL11-UPDATE"). A conforming origin-evaluator #strong[MUST NOT] silently accept an
   update form whose CRDT mapping is not defined in @sec-update. It #strong[MUST] reject a request
-  that contains a triple term or a directional language-tagged string, which RDF 1.1 does not have.
+  that contains, or would insert, a triple term or a directional language-tagged string: RDF 1.1 has
+  neither.
 ]
 
 #proposal("CRDT-SCOPE-2")[
@@ -163,8 +164,8 @@ of an application to layer such mechanisms around this data type.
   existence of an empty named-graph slot. Consequently, `CREATE`, `DROP`, `CLEAR`, `LOAD`,
   `COPY`, `MOVE`, and `ADD` are outside this profile and #strong[MUST] be rejected at this
   interface, also with `SILENT` and where they would change nothing. A named graph is present in
-  the dataset that a `WHERE` pattern sees exactly while it contains a quad. A later profile may compile some of them to concrete quad deltas, but it cannot
-  change the meaning of a version-1 envelope.
+  the dataset that a `WHERE` pattern sees exactly while it contains a quad. A later profile may
+  compile some of these operations to concrete quad deltas, but it cannot change the meaning of a version-1 envelope.
 ]
 
 = Prior art and design rationale <sec-prior-art>

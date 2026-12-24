@@ -2,7 +2,7 @@
   "id": "origin-evaluator/excluded-forms",
   "families": ["clear and drop", "excluded forms"],
   "requirements": ["CRDT-SCOPE-1", "CRDT-SCOPE-2", "CRDT-UPD-1"],
-  "why": "Graph management and LOAD have no mapping to quad deltas, also when they would do nothing, and RDF 1.2 terms are outside the model. Each request is refused before any effect, including the effects of operations before the excluded one.",
+  "why": "Graph management and LOAD have no mapping to quad deltas, also when they would do nothing, and RDF 1.2 terms are outside the model, written or computed. Each request is refused before any effect, including the effects of operations before the excluded one.",
   "dataset": "https://ex.test/datasets/team",
   "epoch": "3",
   "skolemBase": "https://ex.test/.well-known/genid/",
@@ -97,6 +97,20 @@
       "update": {
         "at": "A",
         "request": "PREFIX : <http://e/> INSERT { :t :p <<( ?s ?p ?o )>> } WHERE { ?s ?p ?o }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT { :t :p ?t } WHERE { GRAPH :g { ?s ?p ?o } BIND(TRIPLE(?s, ?p, ?o) AS ?t) }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT { :t :p ?t } WHERE { BIND(STRLANGDIR(\"x\", \"en\", \"ltr\") AS ?t) }",
         "outcome": "refused"
       }
     },

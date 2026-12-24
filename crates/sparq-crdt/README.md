@@ -85,7 +85,6 @@ any implementation. This is evidence, not a proof, and the crate claims no confo
 
 - [`skills/sparql-crdt/SKILL.md`](../../skills/sparql-crdt/SKILL.md) — how to use it, by task.
 - [`site/specs/sparql-crdt.typ`](../../site/specs/sparql-crdt.typ) — the normative proposal.
-- [`research/sparql-crdt-gpt56-2026-07.md`](../../research/sparql-crdt-gpt56-2026-07.md) — the design.
 - `cargo doc -p sparq-crdt --all-features --open` — the API.
 
 `publish = false`: the crates.io set is a deliberate list ([`docs/release.md`](../../docs/release.md)).
