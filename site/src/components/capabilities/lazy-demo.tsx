@@ -78,8 +78,7 @@ const DEMOS = {
     { ssr: false, loading: () => <DemoSkeleton label="streaming RSP" /> },
   ),
   federation: dynamic(
-    () =>
-      import("@/components/federation-walkthrough").then((m) => m.FederationWalkthrough),
+    () => import("@/components/federation-playground").then((m) => m.FederationPlayground),
     { ssr: false, loading: () => <DemoSkeleton label="federation" /> },
   ),
   zk: dynamic(

@@ -78,123 +78,73 @@ try {
   );
 }
 
-// [OPUS-4.8] sq-0po6 — also sync the tier-b "W-reason" bundle that drives
-// /surface/inference (crates/sparq-reason-wasm, built with `--features explain` by
-// `js/`'s `build:reason-wasm`). Its wasm-pack output stays in the crate's own pkg/
-// (it is NOT part of the published @sparq-org/sparq package), so we copy it from there
-// into public/wasm/reason/. This bundle is OPTIONAL: if it has not been built (e.g. a
-// quick `next dev` that skips it), we WARN and skip rather than fail — the inference
-// page surfaces a clear "bundle failed to load" state at runtime in that case.
-const reasonSrc = join(here, "..", "..", "crates", "sparq-reason-wasm", "pkg");
-const reasonDest = join(dest, "reason");
-const reasonRuntime = ["sparq_reason_wasm.js", "sparq_reason_wasm_bg.wasm"];
-const reasonFiles = [
-  "sparq_reason_wasm.js",
-  "sparq_reason_wasm_bg.wasm",
-  "sparq_reason_wasm.d.ts",
+// The lazy-loaded demo bundles. Each lives in its own crate and is NOT part of the published
+// @sparq-org/sparq package, so its wasm-pack output is copied from the crate's own pkg/ into
+// public/wasm/<dir>/. All are OPTIONAL: when one has not been built (a quick `next dev`),
+// WARN and skip; the demo that needs it then shows its own load-failure or fallback state.
+const demoBundles = [
+  {
+    // Forward-chaining inference with proof trees (sq-0po6).
+    label: "W-reason",
+    crate: "sparq-reason-wasm",
+    dir: "reason",
+    page: "/surface/inference",
+    build: "build:reason-wasm",
+  },
+  {
+    // The windowed RSP-QL stream processor (sq-11zy).
+    label: "W-rsp",
+    crate: "sparq-rsp-wasm",
+    dir: "rsp",
+    page: "/surface/streaming-rsp",
+    build: "build:rsp-wasm",
+  },
+  {
+    // The BM25 inverted index + `text:` magic predicates (sq-xoxu).
+    label: "W-text",
+    crate: "sparq-text-wasm",
+    dir: "text",
+    page: "/surface/full-text",
+    build: "build:text-wasm",
+  },
+  {
+    // The federated source-selection and join planner.
+    label: "federation planner",
+    crate: "sparq-fedplan-wasm",
+    dir: "fedplan",
+    page: "/surface/federation",
+    build: "build:fedplan-wasm",
+  },
 ];
 
-try {
-  await access(join(reasonSrc, "sparq_reason_wasm_bg.wasm"));
-  await mkdir(reasonDest, { recursive: true });
-  for (const f of reasonFiles) {
-    await copyFile(join(reasonSrc, f), join(reasonDest, f));
+for (const { label, crate, dir, page, build } of demoBundles) {
+  const pkg = join(here, "..", "..", "crates", crate, "pkg");
+  const stem = crate.replaceAll("-", "_");
+  const runtime = [`${stem}.js`, `${stem}_bg.wasm`];
+  const bundleFiles = [...runtime, `${stem}.d.ts`];
+  try {
+    await access(join(pkg, `${stem}_bg.wasm`));
+  } catch {
+    console.warn(
+      `[sync-wasm] ${label} bundle not found at ${pkg}; ${page} will not\n` +
+        `            run live. Build it:  (cd ../js && npm run ${build})`,
+    );
+    continue;
+  }
+  const bundleDest = join(dest, dir);
+  await mkdir(bundleDest, { recursive: true });
+  for (const f of bundleFiles) {
+    await copyFile(join(pkg, f), join(bundleDest, f));
   }
   console.log(
-    `[sync-wasm] copied ${reasonFiles.length} files → public/wasm/reason/ (W-reason)`,
+    `[sync-wasm] copied ${bundleFiles.length} files → public/wasm/${dir}/ (${label})`,
   );
-  // [SONNET-4.6] sq-b66fc — hash W-reason runtime files.
-  for (const f of reasonRuntime) {
-    const destPath = join(reasonDest, f);
-    const hash = await hashFile(destPath);
-    const hashed = hashedName(f, hash);
-    await copyFile(destPath, join(reasonDest, hashed));
-    manifest[`reason/${f}`] = hashed;
+  for (const f of runtime) {
+    const destPath = join(bundleDest, f);
+    const hashed = hashedName(f, await hashFile(destPath));
+    await copyFile(destPath, join(bundleDest, hashed));
+    manifest[`${dir}/${f}`] = hashed;
   }
-} catch {
-  console.warn(
-    `[sync-wasm] W-reason bundle not found at ${reasonSrc}; /surface/inference will not\n` +
-      `            run live. Build it:  (cd ../js && npm run build:reason-wasm)`,
-  );
-}
-
-// [OPUS-4.8] sq-11zy — also sync the tier-b "W-rsp" bundle that drives
-// /surface/streaming-rsp (crates/sparq-rsp-wasm, the windowed RSP-QL stream processor,
-// built by `js/`'s `build:rsp-wasm`). Like W-reason, its wasm-pack output stays in the
-// crate's own pkg/ (it is NOT part of the published @sparq-org/sparq package), so we copy it
-// into public/wasm/rsp/. OPTIONAL: a quick `next dev` that skips the build WARNs and
-// skips rather than failing — the streaming page then surfaces a clear load-failure state.
-const rspSrc = join(here, "..", "..", "crates", "sparq-rsp-wasm", "pkg");
-const rspDest = join(dest, "rsp");
-const rspRuntime = ["sparq_rsp_wasm.js", "sparq_rsp_wasm_bg.wasm"];
-const rspFiles = [
-  "sparq_rsp_wasm.js",
-  "sparq_rsp_wasm_bg.wasm",
-  "sparq_rsp_wasm.d.ts",
-];
-
-try {
-  await access(join(rspSrc, "sparq_rsp_wasm_bg.wasm"));
-  await mkdir(rspDest, { recursive: true });
-  for (const f of rspFiles) {
-    await copyFile(join(rspSrc, f), join(rspDest, f));
-  }
-  console.log(
-    `[sync-wasm] copied ${rspFiles.length} files → public/wasm/rsp/ (W-rsp)`,
-  );
-  // [SONNET-4.6] sq-b66fc — hash W-rsp runtime files.
-  for (const f of rspRuntime) {
-    const destPath = join(rspDest, f);
-    const hash = await hashFile(destPath);
-    const hashed = hashedName(f, hash);
-    await copyFile(destPath, join(rspDest, hashed));
-    manifest[`rsp/${f}`] = hashed;
-  }
-} catch {
-  console.warn(
-    `[sync-wasm] W-rsp bundle not found at ${rspSrc}; /surface/streaming-rsp will not\n` +
-      `            run live. Build it:  (cd ../js && npm run build:rsp-wasm)`,
-  );
-}
-
-// [OPUS-4.8] sq-xoxu — also sync the tier-b "W-text" bundle that drives
-// /surface/full-text (crates/sparq-text-wasm, the BM25 inverted index + `text:` magic
-// predicates, built by `js/`'s `build:text-wasm`). Like W-reason / W-rsp, its wasm-pack
-// output stays in the crate's own pkg/ (it is NOT part of the published @sparq-org/sparq
-// package), so we copy it into public/wasm/text/. OPTIONAL: a quick `next dev` that skips
-// the build WARNs and skips rather than failing — the full-text page then surfaces a clear
-// load-failure state.
-const textSrc = join(here, "..", "..", "crates", "sparq-text-wasm", "pkg");
-const textDest = join(dest, "text");
-const textRuntime = ["sparq_text_wasm.js", "sparq_text_wasm_bg.wasm"];
-const textFiles = [
-  "sparq_text_wasm.js",
-  "sparq_text_wasm_bg.wasm",
-  "sparq_text_wasm.d.ts",
-];
-
-try {
-  await access(join(textSrc, "sparq_text_wasm_bg.wasm"));
-  await mkdir(textDest, { recursive: true });
-  for (const f of textFiles) {
-    await copyFile(join(textSrc, f), join(textDest, f));
-  }
-  console.log(
-    `[sync-wasm] copied ${textFiles.length} files → public/wasm/text/ (W-text)`,
-  );
-  // [SONNET-4.6] sq-b66fc — hash W-text runtime files.
-  for (const f of textRuntime) {
-    const destPath = join(textDest, f);
-    const hash = await hashFile(destPath);
-    const hashed = hashedName(f, hash);
-    await copyFile(destPath, join(textDest, hashed));
-    manifest[`text/${f}`] = hashed;
-  }
-} catch {
-  console.warn(
-    `[sync-wasm] W-text bundle not found at ${textSrc}; /surface/full-text will not\n` +
-      `            run live. Build it:  (cd ../js && npm run build:text-wasm)`,
-  );
 }
 
 // [SONNET-4.6] sq-b66fc — write the manifest. The manifest maps each logical runtime

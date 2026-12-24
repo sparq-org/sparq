@@ -1,36 +1,19 @@
-// [FABLE-5] sq-vw3ax.13 — pure, framework-free data for the federation capability row
-// on /capabilities. The federation estate is three OPT-IN native crates the lean wasm
-// bundle never carries: sparq-engine-service (the SPARQL 1.1 SERVICE transport behind
-// the engine's non-default `service` feature, with a deny-by-default SSRF egress
-// allowlist), sparq-fedclient (streaming multi-source SPARQL / brTPF / TPF consumer
-// with FedX exclusive groups; native-only — its HTTP stack is compiled out on wasm),
-// and sparq-fedplan (the pure, deterministic cost-based source-selection + join
-// planner). The static GitHub-Pages site has no backend and the wasm bundles carry
-// zero federation code, so this surface is the honest captured-output walkthrough tier.
+// Framework-free data and request building for the federation demo on /capabilities.
 //
-// =====================================================================================
-// HONESTY CONTRACT — read before editing (the sq-rnwc lesson, same discipline as
-// src/lib/vector.ts). Every planner number below (selection cardinalities, pruning,
-// join order, per-join algorithm, per-join cost, total cost) was produced by RUNNING
-// THE REAL sparq-fedplan planner via the committed capture harness
+// The demo runs the real sparq-fedplan planner in the tab (crates/sparq-fedplan-wasm). This
+// module holds the sample it starts from, plus the planner's captured answer for that sample,
+// which the page shows until the bundle has loaded and falls back to if it cannot load.
 //
-//   cargo run -p sparq-fedplan --features fedplan --example capture_surface_federation
+// HONESTY CONTRACT. `SELECTION` and `SCENARIOS` are planner output, never written by hand.
+// crates/sparq-fedplan-wasm/tests/fixtures/surface-federation.json holds the same request and
+// answers: the crate's tests check that file against the live planner, and
+// site/test/federation.test.mjs checks this module against that file. To change the sample,
+// change the fixture first and copy the planner's answer.
 //
-// over the small, FULLY-DECLARED fixture reproduced verbatim in `SOURCES` / `PATTERNS`
-// below, and PASTED VERBATIM. The planner is pure and deterministic (no network, no
-// randomness — descriptors in, plan out), so the same harness yields byte-identical
-// output on any machine; site/test/federation.test.mjs pins the pasted values'
-// internal consistency so silent hand-edits fail the unit gate. The three `SCENARIOS`
-// differ ONLY in real public `PlanOptions` knobs (request_cost, stream_threshold) —
-// exactly the cost-model flips the planner's rustdoc describes. Re-CAPTURE (do not
-// hand-edit) if the fixture or the planner changes.
-//
-// These cardinalities and costs are the planner's ABSTRACT ESTIMATES over declared
-// statistics — they are not benchmark results, latency figures, or throughput claims,
-// and no such numbers belong on this page.
-// =====================================================================================
+// Cardinalities and costs are the planner's abstract estimates over declared statistics, not
+// measurements.
 
-/** The `vocab` prefixes used across the fixture (display only). */
+/** The prefixes used across the sample. */
 export const PREFIXES = {
   foaf: "http://xmlns.com/foaf/0.1/",
   dcterms: "http://purl.org/dc/terms/",
@@ -64,7 +47,7 @@ export interface FedSource {
   charSets: CharSetRow[];
 }
 
-/** The declared 3-source fixture — everything the planner knows is on this page. */
+/** The sample endpoints. Everything the planner knows about them is on the page. */
 export const SOURCES: FedSource[] = [
   {
     endpoint: "https://social.example/sparql",
@@ -135,14 +118,14 @@ export const SOURCES: FedSource[] = [
   },
 ];
 
-/** The 3-pattern BGP the planner plans (prefixed display form of the fixture BGP). */
+/** The query's triple patterns, in prefixed form. */
 export const PATTERNS = [
   "?paper dcterms:creator ?author",
   "?author foaf:name ?name",
   "?author foaf:knows ?friend",
 ] as const;
 
-/** The BGP as one SPARQL block (display only — the planner consumes the parsed BGP). */
+/** The same patterns as one SPARQL block, for display. */
 export const FED_QUERY = `PREFIX foaf:    <${PREFIXES.foaf}>
 PREFIX dcterms: <${PREFIXES.dcterms}>
 
@@ -159,7 +142,7 @@ export interface Candidate {
   estimatedCardinality: number;
 }
 
-/** Per-pattern source selection — CAPTURED VERBATIM from `select_sources`. */
+/** The planner's source selection for one pattern. */
 export interface PatternSelection {
   /** Index into PATTERNS. */
   pattern: number;
@@ -170,11 +153,7 @@ export interface PatternSelection {
   total: number;
 }
 
-/**
- * Capture: `SELECTION` block of the harness run. Recall-safe — a source is pruned for
- * a pattern only when its complete predicate-capability set (its declared property
- * partitions) provably lacks the pattern's bound predicate.
- */
+/** Captured selection for the sample. It does not depend on the plan options. */
 export const SELECTION: PatternSelection[] = [
   {
     pattern: 0,
@@ -212,88 +191,194 @@ export interface JoinStep {
   cost: number;
 }
 
-/** One captured plan: the same fixture under one real `PlanOptions` configuration. */
-export interface PlanScenario {
-  id: string;
-  /** Chip label. */
-  label: string;
-  /** What the knob means, one sentence. */
-  caption: string;
-  /** The real PlanOptions fields that differ from default (display form). */
-  options: string;
+/** A left-deep join plan. */
+export interface JoinPlan {
   joinOrder: number[];
   steps: JoinStep[];
   totalCost: number;
   rootCardinality: number;
 }
 
-/**
- * Capture: the three `PLAN` blocks of the harness run. Same selection, same greedy
- * join order — only the public cost knobs differ, flipping the per-join algorithm
- * exactly as the planner's cost model documents.
- */
+/** The planner's whole answer to one request. */
+export interface Explanation {
+  selection: PatternSelection[];
+  plan: JoinPlan;
+}
+
+/** The planner's cost options (`PlanOptions` in sparq-fedplan). */
+export interface PlanOptions {
+  /** Cost of one bound request in a bind join. */
+  requestCost: number;
+  /** Combined input rows above which a hash-class join runs as a streaming join. */
+  streamThreshold: number;
+  /** Use distinct subject/object counts for joins that are not stars. */
+  usePredicateSelectivity: boolean;
+}
+
+/** The planner's own defaults. */
+export const DEFAULT_OPTIONS: PlanOptions = {
+  requestCost: 1,
+  streamThreshold: 100_000,
+  usePredicateSelectivity: false,
+};
+
+/** One preset of the plan options, with the captured plan for the sample. */
+export interface PlanScenario {
+  id: string;
+  /** Chip label. */
+  label: string;
+  /** What the preset shows. True of the sample only, so it is hidden once the input changes. */
+  caption: string;
+  options: PlanOptions;
+  plan: JoinPlan;
+}
+
+/** Captured plans for the sample: only the cost options differ. */
 export const SCENARIOS: PlanScenario[] = [
   {
     id: "default",
     label: "Default cost model",
     caption:
-      "Round-trips are cheap (request_cost 1.0) — per-row bound requests (SERVICE/VALUES push-down) win both joins.",
-    options: "PlanOptions::default()",
-    joinOrder: [1, 0, 2],
-    steps: [
-      { right: 0, algo: "Bind", cardinality: 2900, cost: 5800 },
-      { right: 2, algo: "Bind", cardinality: 8000, cost: 10900 },
-    ],
-    totalCost: 16700,
-    rootCardinality: 8000,
+      "Round trips are cheap, so per-row bound requests (SERVICE/VALUES push-down) win both joins.",
+    options: DEFAULT_OPTIONS,
+    plan: {
+      joinOrder: [1, 0, 2],
+      steps: [
+        { right: 0, algo: "Bind", cardinality: 2900, cost: 5800 },
+        { right: 2, algo: "Bind", cardinality: 8000, cost: 10900 },
+      ],
+      totalCost: 16700,
+      rootCardinality: 8000,
+    },
   },
   {
     id: "pricier-round-trips",
     label: "Pricier round-trips",
     caption:
-      "Doubling the per-request penalty (request_cost 2.0) flips the wide second join to a local hash join — scan both sides once instead of one bound request per row.",
-    options: "PlanOptions { request_cost: 2.0, ..default }",
-    joinOrder: [1, 0, 2],
-    steps: [
-      { right: 0, algo: "Bind", cardinality: 2900, cost: 8700 },
-      { right: 2, algo: "Hash", cardinality: 8000, cost: 10900 },
-    ],
-    totalCost: 19600,
-    rootCardinality: 8000,
+      "Doubling the cost of a request flips the wide second join to a local hash join: scan both sides once instead of sending one bound request per row.",
+    options: { ...DEFAULT_OPTIONS, requestCost: 2 },
+    plan: {
+      joinOrder: [1, 0, 2],
+      steps: [
+        { right: 0, algo: "Bind", cardinality: 2900, cost: 8700 },
+        { right: 2, algo: "Hash", cardinality: 8000, cost: 10900 },
+      ],
+      totalCost: 19600,
+      rootCardinality: 8000,
+    },
   },
   {
     id: "bounded-memory",
     label: "Bounded memory",
     caption:
-      "With a lower streaming threshold (stream_threshold 10 000), the large hash-class join is marked for the non-blocking StreamJoin operator (emit-as-you-go + spill) — same cost, different execution discipline.",
-    options: "PlanOptions { request_cost: 2.0, stream_threshold: 10_000.0, ..default }",
-    joinOrder: [1, 0, 2],
-    steps: [
-      { right: 0, algo: "Bind", cardinality: 2900, cost: 8700 },
-      { right: 2, algo: "Streaming", cardinality: 8000, cost: 10900 },
-    ],
-    totalCost: 19600,
-    rootCardinality: 8000,
+      "With a lower streaming threshold, the large hash join runs as the non-blocking StreamJoin operator (emit as you go, spill when full). Same cost, different execution.",
+    options: { ...DEFAULT_OPTIONS, requestCost: 2, streamThreshold: 10_000 },
+    plan: {
+      joinOrder: [1, 0, 2],
+      steps: [
+        { right: 0, algo: "Bind", cardinality: 2900, cost: 8700 },
+        { right: 2, algo: "Streaming", cardinality: 8000, cost: 10900 },
+      ],
+      totalCost: 19600,
+      rootCardinality: 8000,
+    },
   },
 ];
 
-/** Look up a scenario by id (used by the walkthrough chips + tests). */
-export function scenarioById(id: string): PlanScenario | undefined {
-  return SCENARIOS.find((s) => s.id === id);
+/** The preset whose options are exactly `options`, if any. */
+export function scenarioFor(options: PlanOptions): PlanScenario | undefined {
+  return SCENARIOS.find(
+    ({ options: o }) =>
+      o.requestCost === options.requestCost &&
+      o.streamThreshold === options.streamThreshold &&
+      o.usePredicateSelectivity === options.usePredicateSelectivity,
+  );
 }
 
-/**
- * Why a source was pruned for a pattern — derived from the SAME declared fixture the
- * planner consumed: the bound-predicate prune fires when the source's complete
- * property-partition set lacks the pattern's predicate.
- */
-export function pruneReason(patternIdx: number, sourceIdx: number): string {
-  const pred = PATTERNS[patternIdx].split(/\s+/)[1];
-  const src = SOURCES[sourceIdx];
-  return `${src.label} declares no ${pred} partition — provably no matching triple`;
+/** Why the planner pruned `source` for a pattern of the query. */
+export function pruneReason(patternIdx: number, source: FedSource): string {
+  return `${source.label} declares no ${patternPredicate(patternIdx)} partition, so it provably holds no match`;
 }
 
-/** The predicate (prefixed) of a PATTERNS row — used by the UI and the tests. */
+/** The predicate (prefixed) of a PATTERNS row. */
 export function patternPredicate(patternIdx: number): string {
   return PATTERNS[patternIdx].split(/\s+/)[1];
+}
+
+/** `foaf:name` → its full IRI. */
+function expand(name: string): string {
+  const [prefix, local] = name.split(":");
+  return PREFIXES[prefix as keyof typeof PREFIXES] + local;
+}
+
+/** The request `FederationPlanner.explain` takes, with every prefixed name expanded. */
+export function planRequest(sources: FedSource[], options: PlanOptions) {
+  return {
+    sources: sources.map((s) => ({
+      id: s.endpoint,
+      totalTriples: s.totalTriples,
+      predicates: s.partitions.map((p) => ({ ...p, predicate: expand(p.predicate) })),
+      characteristicSets: s.charSets.map((c) => ({
+        subjects: c.subjects,
+        predicates: c.predicates.map((p, i) => ({
+          predicate: expand(p),
+          avgMultiplicity: c.avgMultiplicity[i],
+        })),
+      })),
+    })),
+    patterns: PATTERNS.map((p) =>
+      p.split(/\s+/).map((t) => (t.startsWith("?") ? t : `<${expand(t)}>`)),
+    ),
+    options,
+  };
+}
+
+export const isCount = (n: number) => Number.isSafeInteger(n) && n >= 0;
+export const isAmount = (n: number) => Number.isFinite(n) && n >= 0;
+
+/**
+ * The first edited value the planner cannot take, as a message naming the field, or `null`.
+ * The planner refuses these too, but its message gives a position in a JSON document the
+ * visitor never sees.
+ */
+export function inputProblem(sources: FedSource[], options: PlanOptions): string | null {
+  const whole = "must be a whole number, zero or more";
+  const amount = "must be a number, zero or more";
+  for (const s of sources) {
+    for (const p of s.partitions) {
+      for (const [name, n] of [
+        ["triples", p.triples],
+        ["subjects", p.distinctSubjects],
+        ["objects", p.distinctObjects],
+      ] as const) {
+        if (!isCount(n)) return `${s.label}: ${p.predicate} ${name} ${whole}.`;
+      }
+    }
+    for (const c of s.charSets) {
+      const set = `{${c.predicates.join(", ")}}`;
+      if (!isCount(c.subjects)) return `${s.label}: ${set} subjects ${whole}.`;
+      const bad = c.avgMultiplicity.findIndex((m) => !isAmount(m));
+      if (bad >= 0) return `${s.label}: ${set} ${c.predicates[bad]} per subject ${amount}.`;
+    }
+  }
+  if (!isAmount(options.requestCost)) return `Request cost ${amount}.`;
+  if (!isAmount(options.streamThreshold)) return `Streaming threshold ${amount}.`;
+  return null;
+}
+
+/** `source` without one declared predicate. Characteristic sets that mention it go
+ *  too, or the descriptor would contradict itself. */
+export function withoutPredicate(source: FedSource, predicate: string): FedSource {
+  return {
+    ...source,
+    partitions: source.partitions.filter((p) => p.predicate !== predicate),
+    charSets: source.charSets.filter((c) => !c.predicates.includes(predicate)),
+  };
+}
+
+/** The query's predicates that `source` does not declare. */
+export function missingPredicates(source: FedSource): string[] {
+  return PATTERNS.map((_, i) => patternPredicate(i)).filter(
+    (name) => !source.partitions.some((p) => p.predicate === name),
+  );
 }

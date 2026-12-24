@@ -140,7 +140,7 @@ export const FLAGSHIPS: Surface[] = [
 //      /showcase; it is surfaced via FLAGSHIPS, not duplicated as a /surface row here)
 //   5. Serve & embed     — HTTP/MCP servers, CLI, Python, streaming RSP-QL
 // The redesign's aspirational extra rows became beads, not fabricated nav entries: the
-// federation row landed via sq-vw3ax.13 (a captured-output demo row under Serve & embed);
+// federation row landed via sq-vw3ax.13 (a demo row under Serve & embed);
 // structural-similarity remains unbuilt and is still NOT invented here.
 export const GROUPS: SurfaceGroup[] = [
   {
@@ -401,14 +401,10 @@ export const GROUPS: SurfaceGroup[] = [
         title: "Federation",
         blurb:
           "SERVICE + multi-source federation — cost-based source selection (HiBISCuS/CostFed), brTPF/TPF streaming client, SSRF-guarded transport.",
-        // [FABLE-5] sq-vw3ax.13: walkthrough tier. All three federation crates are
-        // opt-in NATIVE code (sparq-engine-service's SERVICE transport sits behind the
-        // engine's non-default `service` feature and its HTTP stack is compiled out on
-        // wasm32; sparq-fedclient and sparq-fedplan are standalone opt-in members no
-        // wasm bundle depends on), and the static Pages site has no backend — so the
-        // honest surface replays REAL captured sparq-fedplan planner output (the
-        // committed capture harness's verbatim selection + plans), not a live run.
-        tier: "walkthrough",
+        // The planner runs live from its own bundle (crates/sparq-fedplan-wasm). Executing a
+        // plan stays native: the SERVICE transport and the fedclient HTTP stack are compiled
+        // out on wasm32, and the page says so.
+        tier: "live-new-wasm",
         icon: Waypoints,
         built: true,
       },

@@ -1,0 +1,33 @@
+# The federated query planner (`sparq-fedplan`) as a browser bundle.
+#
+# A SEPARATE, lazy-loaded bundle, like `sparq-rsp-wasm` and `sparq-text-wasm`: the site
+# fetches it only when the federation demo on /capabilities opens, and the default
+# `sparq-wasm` bundle carries none of it.
+[package]
+name = "sparq-fedplan-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# cdylib for the wasm artifact; rlib so the JSON-in, JSON-out core is tested natively.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sparq-fedplan = { path = "../sparq-fedplan", features = ["fedplan"] }
+oxrdf = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"
+
+# oxrdf pulls `rand`/getrandom (blank-node ids). On wasm there is no OS RNG, so select
+# getrandom's browser backend. The matching `--cfg getrandom_backend="wasm_js"` is set in
+# the workspace .cargo/config.toml.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[dev-dependencies]
+# Headless wasm tests (`wasm-pack test --node`, tests/web.rs) of the real #[wasm_bindgen]
+# export. Dev-only: it must NOT enter the non-dev wasm graph.
+wasm-bindgen-test = "0.3"

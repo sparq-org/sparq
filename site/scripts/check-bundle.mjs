@@ -2,7 +2,7 @@
 //
 // Proves the two "route + prove in under one screen" surfaces — the Home REPL (`/`) and the
 // consolidated /capabilities gallery — never ship the ~2.5 MB engine wasm, the in-tab ZK prover
-// (@aztec/bb.js + @noir-lang/noir_js, ~MB), or any of the 8 heavy demo chunks in their FIRST-LOAD
+// (@aztec/bb.js + @noir-lang/noir_js, ~MB), or any of the heavy demo chunks in their FIRST-LOAD
 // payload. Each of those must arrive ONLY on disclosure-expand (see components/capabilities/
 // lazy-demo.tsx + components/home/hero-runner-lazy.tsx). This is the §7-risk-2 requirement of
 // research/website-redesign.md: "Verify with a bundle check that no demo chunk loads on route
@@ -40,13 +40,14 @@ import { fileURLToPath } from "node:url";
  * hero-runner-lazy.tsx, and the two ~MB ZK prover deps dynamic-imported by lib/zk-prover.ts.
  */
 export const HEAVY_MODULE_SUFFIXES = [
-  // The 8 /capabilities gallery demos (lazy-demo.tsx).
+  // /capabilities gallery demos (lazy-demo.tsx).
   "-> @/components/geosparql-walkthrough",
   "-> @/components/text-playground",
   "-> @/components/vector-walkthrough",
   "-> @/components/genai-walkthrough",
   "-> @/components/http-server-walkthrough",
   "-> @/components/rsp-playground",
+  "-> @/components/federation-playground",
   "-> @/components/zk-car-hire",
   "-> @/components/mpc-demo",
   // The Home hero's in-browser SPARQL runner — pulls the editors + @sparq/client engine wasm glue.

@@ -586,6 +586,11 @@ jobs:
         run: cargo build -p sparq-text-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-text-wasm, deny warnings)
         run: cargo clippy -p sparq-text-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The federated query planner bundle (sparq-fedplan behind a JSON API). Single feature state.
+      - name: Build sparq-fedplan-wasm for the browser target
+        run: cargo build -p sparq-fedplan-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-fedplan-wasm, deny warnings)
+        run: cargo clippy -p sparq-fedplan-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # sq-lfmf (W-shacl): the tier-b SHACL validation bundle. Build + clippy it
       # on wasm32 in EVERY feature state (default SHACL Core + SHACL-SPARQL, the opt-in
       # `shacl-af` sh:rule feature, the opt-in `stateful` pre-parsed-handle feature, and the
@@ -708,6 +713,12 @@ jobs:
       # `cargo build --target wasm32` never runs.
       - name: Headless wasm tests (sparq-text-wasm, wasm-pack test --node)
         working-directory: crates/sparq-text-wasm
+        run: wasm-pack test --node
+      # Drive the REAL #[wasm_bindgen] FederationPlanner export
+      # (crates/sparq-fedplan-wasm/tests/web.rs), including the thrown Error the native
+      # tests cannot build.
+      - name: Headless wasm tests (sparq-fedplan-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-fedplan-wasm
         run: wasm-pack test --node
       # sq-lfmf (W-shacl): drive the REAL #[wasm_bindgen] Validator exports
       # (crates/sparq-shacl-wasm/tests/web.rs) in a genuine wasm runtime — SHACL validation +

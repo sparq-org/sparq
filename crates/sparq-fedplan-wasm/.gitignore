@@ -1,0 +1,3 @@
+# wasm-pack build output (`npm run build:fedplan-wasm` in js/), never committed.
+/pkg
+/pkg-node

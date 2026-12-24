@@ -55,6 +55,7 @@
     "build:wasm:dl": "wasm-pack build ../crates/sparq-dl-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false && npm run _copy:wasm:dl",
     "build:reason-wasm": "wasm-pack build ../crates/sparq-reason-wasm --target web --profile release-wasm --features explain --config profile.release-wasm.strip=false",
     "build:rsp-wasm": "wasm-pack build ../crates/sparq-rsp-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
+    "build:fedplan-wasm": "wasm-pack build ../crates/sparq-fedplan-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:text-wasm": "wasm-pack build ../crates/sparq-text-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false",
     "build:ts": "tsc",
     "build": "npm run build:wasm && npm run build:wasm:node && npm run build:wasm:dl && npm run build:ts",

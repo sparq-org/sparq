@@ -197,6 +197,11 @@ jobs:
       - name: Build full-featured wasm bundle (shacl,jsonld,… — the SHACL specs need it)
         if: needs.config.outputs.mode == 'full'
         run: cd ../js && npm run build:wasm
+      # The federation demo on /capabilities loads its own planner bundle; e2e/federation.spec.ts
+      # skips its live tests without it.
+      - name: Build federation planner wasm bundle
+        if: needs.config.outputs.mode == 'full'
+        run: cd ../js && npm run build:fedplan-wasm
       # /surface/inference loads the tier-b reasoner bundle separately; without it the axe
       # sweep audits the "Reasoner failed to load" state (#6891). Same command as pages.yml.
       - name: Build W-reason wasm bundle

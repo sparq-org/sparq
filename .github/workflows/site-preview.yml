@@ -91,6 +91,10 @@ jobs:
         working-directory: js
         run: npm run build:text-wasm
 
+      - name: Build federation planner wasm bundle
+        working-directory: js
+        run: npm run build:fedplan-wasm
+
       - name: Install Typst CLI
         run: |
           set -euo pipefail
