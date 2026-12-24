@@ -57,7 +57,7 @@ impl Family {
     /// Another schema datatype. Values of one datatype compare by spelling.
     const SCHEMA: Self = Self(1 << 15);
     const ANY: Self = Self(u16::MAX);
-    const TERM: Self = Self(u16::MAX & !1);
+    const TERM: Self = Self(!1);
 
     fn meets(self, other: Self) -> bool {
         self.0 & other.0 != 0
@@ -723,7 +723,7 @@ mod tests {
         let terms = terms();
         for a in &terms {
             for b in &terms {
-                let parameters = [a.clone().into(), b.clone().into()].map(Parameter::Term);
+                let parameters = [a.clone(), b.clone()].map(Parameter::Term);
                 let cells =
                     [a, b].map(|term| crate::credential::SuiteEncoder.encode(term).unwrap());
                 let term = |p| Box::new(Expr::Term(Slot::Parameter(p)));

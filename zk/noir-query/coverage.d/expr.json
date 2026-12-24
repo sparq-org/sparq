@@ -3859,7 +3859,7 @@
       "rows_per_table": 2
     },
     {
-      "dataset": "<urn:a> <urn:p> \"2024-02-29T09:39:05.00010Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:b> <urn:p> \"2024-02-29T09:39:05.0001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n",
+      "dataset": "<urn:a> <urn:p> \"2024-02-29T09:39:05.00011Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:b> <urn:p> \"2024-02-29T09:39:05.0001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -3867,8 +3867,8 @@
             "order": "Bag",
             "rows": [
               [
-                "\"2024-02-29T09:39:05.00010Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
-                "\"2024-02-29T09:39:05.0001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>"
+                "\"2024-02-29T09:39:05.0001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+                "\"2024-02-29T09:39:05.00011Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>"
               ]
             ],
             "variables": [
@@ -8196,7 +8196,7 @@
       "rows_per_table": 2
     },
     {
-      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:a> <urn:q> <urn:b> .\n",
+      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00.0001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:a> <urn:q> <urn:b> .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -8222,8 +8222,8 @@
         "in-error",
         "xsd:dateTime"
       ],
-      "query": "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s { ?s <urn:ts> ?x FILTER(sameTerm(IF(true, ?x, ?x) IN (\"2024-01-01T00:00:00Z\"^^xsd:dateTime), true)) }",
-      "signed_profile": "wide",
+      "query": "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s { ?s <urn:ts> ?x FILTER(sameTerm(IF(true, ?x, ?x) IN (\"2024-01-01T00:00:00.00010Z\"^^xsd:dateTime), true)) }",
+      "signed_profile": "solid",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
       "rows_per_table": 2
     },
@@ -8290,7 +8290,7 @@
       "rows_per_table": 2
     },
     {
-      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:a> <urn:q> <urn:b> .\n",
+      "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:a> <urn:q> <urn:b> .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -8320,7 +8320,7 @@
       "rows_per_table": 2
     },
     {
-      "dataset": "<urn:a> <urn:ts> \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:a> <urn:q> <urn:b> .\n",
+      "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:a> <urn:q> <urn:b> .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -8531,7 +8531,7 @@
         "IF"
       ],
       "query": "SELECT ?s { ?s <urn:l> ?x FILTER EXISTS { VALUES ?v { 1 } FILTER(?x) } }",
-      "signed_profile": "solid",
+      "signed_profile": "wide",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
       "rows_per_table": 2
     }
