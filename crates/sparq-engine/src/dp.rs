@@ -209,6 +209,11 @@ struct VarEntry {
     ndv: Vec<(usize, f64)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAIR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The planner's view of a BGP: per-pattern base cardinality, the pattern-adjacency
 /// graph (an edge iff two patterns share a variable), and the shared-variable
 /// statistics used to estimate a join's output cardinality. Built by the executor
@@ -416,6 +421,8 @@ impl QueryGraph {
     /// `F: FnMut` (rather than `&mut dyn FnMut`) so the hot per-emission call inlines
     /// and carries no vtable indirection.
     fn enumerate_csg_cmp_pairs<F: FnMut(u64, u64)>(&self, cap: usize, emit: &mut F) -> bool {
+        #[cfg(test)]
+        PAIR_WALKS.set(PAIR_WALKS.get() + 1);
         let mut count = 0usize;
         for i in (0..self.n).rev() {
             let s1 = 1u64 << i;
@@ -518,6 +525,34 @@ struct Entry {
 }
 
 impl Entry {
+    fn leaf(card: f64) -> Self {
+        Self {
+            cost: 0.0,
+            card,
+            left: 0,
+        }
+    }
+
+    fn join(card: f64, first_left: u64) -> Self {
+        Self {
+            cost: f64::INFINITY,
+            card,
+            left: first_left,
+        }
+    }
+
+    fn consider(&mut self, left: u64, inputs: f64) {
+        let cost = inputs + self.card;
+        if cost < self.cost {
+            self.cost = cost;
+            self.left = left;
+        }
+    }
+
+    fn inputs(a: &Self, b: &Self, probe_cost: Option<usize>) -> f64 {
+        a.input_cost(b, probe_cost) + b.input_cost(a, probe_cost)
+    }
+
     fn input_cost(&self, sibling: &Entry, probe_cost: Option<usize>) -> f64 {
         if let Some(cost) = probe_cost.filter(|_| self.left == 0) {
             // A subtree drives its sibling leaf. Between two leaves this
@@ -532,14 +567,14 @@ impl Entry {
 }
 
 /// Follow the winning splits once, keeping boxed trees out of the DP table.
-fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
-    let left = best.get(&s)?.left;
+fn materialize_tree(split: &impl Fn(u64) -> Option<u64>, s: u64) -> Option<JoinTree> {
+    let left = split(s)?;
     if left == 0 {
         return Some(JoinTree::Leaf(s.trailing_zeros() as usize));
     }
     Some(JoinTree::Join(
-        Box::new(materialize_tree(best, left)?),
-        Box::new(materialize_tree(best, s ^ left)?),
+        Box::new(materialize_tree(split, left)?),
+        Box::new(materialize_tree(split, s ^ left)?),
     ))
 }
 
@@ -557,6 +592,97 @@ fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
 ///   guard: pairs grow super-linearly in the subgraph count, so this is what bounds the
 ///   `pairs` allocation + sort even for a very large `max_subgraphs`).
 pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
+    // Every nonempty subset of a clique is connected. Only index all
+    // masks directly when the table fits the default subgraph bound.
+    let n = qg.n;
+    if (3..=DEFAULT_MAX_SUBGRAPHS.ilog2() as usize).contains(&n)
+        && qg.neigh.iter().all(|m| m.count_ones() as usize == n - 1)
+    {
+        return plan_clique(qg, max_subgraphs);
+    }
+    plan_general(qg, max_subgraphs)
+}
+
+fn plan_general(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
+    let mut pairs = Vec::new();
+    enumerate(qg, max_subgraphs, |a, b| pairs.push((a, b)))?;
+    pairs.sort_by_key(|&(a, b)| (a | b).count_ones());
+    best_tree(qg, &[pairs], 0, false)
+}
+
+/// Score a complete join graph without collecting or sorting split pairs.
+/// Each child mask is strictly smaller than its parent, so numerical order
+/// finalizes both children before any split uses them.
+fn plan_clique(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
+    let full = (1usize << qg.n) - 1;
+    // Each pattern is left, right or absent. Exclude empty sides and
+    // count each unordered split once, using the same caps as enumerate.
+    let pairs = (3usize.pow(qg.n as u32) - 1) / 2 - full;
+    if full > max_subgraphs || pairs > max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR) {
+        return None;
+    }
+
+    let mut best = Vec::with_capacity(full + 1);
+    best.push(Entry::leaf(0.0)); // mask zero is unused
+    for s in 1..=full {
+        if s.is_power_of_two() {
+            best.push(Entry::leaf(qg.est[s.trailing_zeros() as usize]));
+            continue;
+        }
+        // Preserve DPccp tie order within this union. The lowest bit
+        // starts alone on the left. Then its extensions occur in
+        // descending submask order, excluding the whole union.
+        let first = s & s.wrapping_neg();
+        let rest = s ^ first;
+        let mut entry = Entry::join(qg.card(s as u64), first as u64);
+        let mut score = |left: usize| {
+            let inputs = Entry::inputs(&best[left], &best[s ^ left], qg.probe_cost);
+            entry.consider(left as u64, inputs);
+        };
+        score(first);
+        let mut sub = (rest - 1) & rest;
+        while sub != 0 {
+            score(first | sub);
+            sub = (sub - 1) & rest;
+        }
+        best.push(entry);
+    }
+    materialize_tree(&|mask| Some(best[mask as usize].left), full as u64)
+}
+
+/// Repricing changes the costs, never the connected splits. Keep them in
+/// increasing union size, preserving emission order within each size so
+/// ties select the same oriented tree as the stable sort in `plan`.
+#[cfg(feature = "parallel")]
+pub(crate) struct ProbeSplits {
+    by_size: Vec<Vec<(u64, u64)>>,
+    subgraphs: usize,
+}
+
+#[cfg(feature = "parallel")]
+impl ProbeSplits {
+    pub(crate) fn new(qg: &QueryGraph, max_subgraphs: usize) -> Option<Self> {
+        let mut by_size = vec![Vec::new(); qg.n.min(MAX_PATTERNS) + 1];
+        let subgraphs = enumerate(qg, max_subgraphs, |a, b| {
+            by_size[(a | b).count_ones() as usize].push((a, b));
+        })?;
+        Some(Self { by_size, subgraphs })
+    }
+
+    pub(crate) fn plan(&self, qg: &QueryGraph) -> Option<JoinTree> {
+        best_tree(qg, &self.by_size, self.subgraphs, false)
+    }
+
+    pub(crate) fn chain(&self, qg: &QueryGraph) -> Option<JoinTree> {
+        best_tree(qg, &self.by_size, self.subgraphs, true)
+    }
+}
+
+fn enumerate(
+    qg: &QueryGraph,
+    max_subgraphs: usize,
+    mut emit: impl FnMut(u64, u64),
+) -> Option<usize> {
     let n = qg.n;
     if !(3..=MAX_PATTERNS).contains(&n) || max_subgraphs == 0 {
         return None;
@@ -567,48 +693,46 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     if !qg.is_connected(full) {
         return None;
     }
-    if qg.count_csg(max_subgraphs) > max_subgraphs {
+    let subgraphs = qg.count_csg(max_subgraphs);
+    if subgraphs > max_subgraphs {
         return None;
     }
 
-    // Collect the complete SET of connected-subgraph / connected-complement pairs,
-    // then combine them in ascending union-size order. The DPccp enumeration yields
-    // exactly the right pairs; processing by increasing `|s1∪s2|` makes the DP
-    // trivially correct — both components (which are strictly smaller) are always
-    // finalised before their union is built, with no reliance on emission order.
-    //
     // The pair count grows super-linearly in `count_csg` (≈`#csg^1.585` on a clique),
     // so the DP-table budget above does not bound this allocation + sort; cap emitted
     // pairs at `max_subgraphs * PAIR_BUDGET_FACTOR` and fall back to greedy on overflow.
     let pair_cap = max_subgraphs.saturating_mul(PAIR_BUDGET_FACTOR);
-    let mut pairs: Vec<(u64, u64)> = Vec::new();
-    if !qg.enumerate_csg_cmp_pairs(pair_cap, &mut |s1, s2| pairs.push((s1, s2))) {
-        return None;
-    }
-    pairs.sort_by_key(|&(s1, s2)| (s1 | s2).count_ones());
+    qg.enumerate_csg_cmp_pairs(pair_cap, &mut emit)
+        .then_some(subgraphs)
+}
 
-    let mut best: FxHashMap<u64, Entry> = FxHashMap::default();
+/// In increasing union size, both children are final before their parent.
+fn best_tree(
+    qg: &QueryGraph,
+    groups: &[Vec<(u64, u64)>],
+    capacity: usize,
+    linear: bool,
+) -> Option<JoinTree> {
+    let n = qg.n;
+    let full = (1u64 << n) - 1;
+    let mut best = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
     for v in 0..n {
-        best.insert(1u64 << v, Entry { cost: 0.0, card: qg.est[v], left: 0 });
+        best.insert(1u64 << v, Entry::leaf(qg.est[v]));
     }
-    for (s1, s2) in pairs {
+    for &(s1, s2) in groups.iter().flatten() {
+        // A cheaper bushy split would hide a usable chain in the same entry.
+        if linear && !s1.is_power_of_two() && !s2.is_power_of_two() {
+            continue;
+        }
         let s = s1 | s2;
         let inputs = match (best.get(&s1), best.get(&s2)) {
-            (Some(a), Some(b)) => a.input_cost(b, qg.probe_cost) + b.input_cost(a, qg.probe_cost),
+            (Some(a), Some(b)) => Entry::inputs(a, b, qg.probe_cost),
             _ => continue,
         };
-        let entry = best.entry(s).or_insert_with(|| Entry {
-            card: qg.card(s),
-            cost: f64::INFINITY,
-            left: s1,
-        });
-        let cost = inputs + entry.card;
-        if cost < entry.cost {
-            entry.cost = cost;
-            entry.left = s1;
-        }
+        let entry = best.entry(s).or_insert_with(|| Entry::join(qg.card(s), s1));
+        entry.consider(s1, inputs);
     }
-    materialize_tree(&best, full)
+    materialize_tree(&|mask| best.get(&mask).map(|entry| entry.left), full)
 }
 
 #[cfg(test)]
@@ -703,6 +827,63 @@ mod tests {
         assert_eq!(g.card(0b111), 16.0);
     }
 
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn probe_chain_retains_a_leaf_at_every_split() {
+        use JoinTree::{Join, Leaf};
+        // The unconstrained winner probes the two endpoints independently
+        // before joining on a low-cardinality middle key.
+        let mut g = qg(
+            &[1.0, 1000.0, 1000.0, 1.0],
+            &[(0b0011, 1000.0), (0b0110, 1.0), (0b1100, 1000.0)],
+        );
+        g.price_probes(8);
+        let Join(l, r) = &plan(&g, 4096).unwrap() else {
+            panic!()
+        };
+        assert!(matches!((l.as_ref(), r.as_ref()), (Join(..), Join(..))));
+        let tree = ProbeSplits::new(&g, 4096).unwrap().chain(&g).unwrap();
+        assert_eq!(tree_cost(&g, &tree).1, 0b1111);
+        let mut node = &tree;
+        while let Join(l, r) = node {
+            node = match (l.as_ref(), r.as_ref()) {
+                (Leaf(_), rest) | (rest, Leaf(_)) => rest,
+                _ => panic!("two independent subtrees"),
+            };
+        }
+        assert!(ProbeSplits::new(&g, 0).is_none());
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn probe_splits_match_separate_searches_including_ties_and_budgets() {
+        // The two cliques meet at one pattern. Vary the leaf estimates
+        // from exact ties to skew and overflow, and reprice unequal NDVs.
+        for est in [[1.0; 6], [5., 30., 1., 1000., 4., 2.], [f64::MAX; 6]] {
+            let mut g = qg(&est, &[(0b001111, 1.), (0b111000, 1.)]);
+            let count = g.count_csg(usize::MAX);
+            assert!(ProbeSplits::new(&g, count - 1).is_none());
+            let splits = ProbeSplits::new(&g, count).unwrap();
+            assert_eq!(splits.plan(&g), plan(&g, count));
+
+            // Independently filter during enumeration and stable-sort
+            // the remaining splits, as in a separate linear search.
+            let mut linear = Vec::new();
+            enumerate(&g, count, |a, b| {
+                if a.count_ones() == 1 || b.count_ones() == 1 {
+                    linear.push((a, b));
+                }
+            })
+            .unwrap();
+            linear.sort_by_key(|&(a, b)| (a | b).count_ones());
+            g.vars[0].ndv[0].1 = 10.;
+            g.price_probes(8);
+            assert_eq!(splits.chain(&g), best_tree(&g, &[linear], 0, false));
+        }
+        let disconnected = qg(&[1.; 4], &[(0b0011, 1.), (0b1100, 1.)]);
+        assert!(ProbeSplits::new(&disconnected, DEFAULT_MAX_SUBGRAPHS).is_none());
+    }
+
     #[test]
     fn chain_of_three_optimal_order() {
         // ?a p ?b . ?b q ?c . ?c r ?d  — a 3-pattern chain. The middle pattern (1)
@@ -715,6 +896,50 @@ mod tests {
         let (cost, span) = tree_cost(&g, &tree);
         assert_eq!(span, 0b111, "tree must span all patterns");
         assert_eq!(Some(cost), ref_opt_cost(&g, 3), "DP must match brute-force optimum");
+    }
+
+    #[test]
+    fn clique_plans_match_general_splits_and_decline_missing_edges() {
+        let check = |g: &QueryGraph, clique: bool| {
+            let budget = g.count_csg(usize::MAX);
+            assert!(plan(g, budget - 1).is_none());
+            let expected = plan_general(g, budget).unwrap();
+            PAIR_WALKS.take();
+            let actual = plan(g, budget).unwrap();
+            assert_eq!(PAIR_WALKS.take(), usize::from(!clique));
+            assert_eq!(actual, expected);
+        };
+
+        // Each edge can come from a different variable. Removing just
+        // the last one keeps the graph connected but rules out a clique.
+        let triangle = [(0b011, 2.), (0b101, 3.), (0b110, 4.)];
+        check(&qg(&[10.; 3], &triangle), true);
+        check(&qg(&[10.; 3], &triangle[..2]), false);
+
+        let mut seed = 31_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for n in 3..=8 {
+            let full = (1u64 << n) - 1;
+            for case in 0..16 {
+                let est: Vec<_> = (0..n)
+                    .map(|_| match case {
+                        0 => 1.,
+                        1 => f64::MAX,
+                        _ => (next() % 100) as f64,
+                    })
+                    .collect();
+                let mut g = qg(&est, &[(full, 1.), (next() & full, 2.)]);
+                for (_, d) in &mut g.vars[0].ndv {
+                    *d = (next() % 10 + 1) as f64;
+                }
+                check(&g, true);
+                g.price_probes(8);
+                check(&g, true);
+            }
+        }
     }
 
     #[test]

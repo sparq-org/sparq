@@ -367,6 +367,11 @@ impl Overlay {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod string_blocks;
+#[cfg(not(target_arch = "wasm32"))]
+pub use string_blocks::StringBounds;
+
 pub struct TripleStore {
     // Each permutation in its column order, sorted (so binary search on a bound prefix
     // is a plain lexicographic comparison of the leading columns) — owned or mmap'd.
@@ -382,11 +387,17 @@ pub struct TripleStore {
     // Per-predicate stats keyed by predicate id (for the cost-based planner).
     // Arc-shared across forks like the permutations (read-only after build).
     pred_stats: std::sync::Arc<FxHashMap<Id, PredStat>>,
+    // Opened indexes may have separately persisted planner statistics,
+    // even when the rows are owned or later decompressed into RAM.
+    #[cfg(feature = "mmap")]
+    reopened: bool,
     // The delta-overlay of pending updates, `None` when there are none — so the scan
     // hot path pays exactly one (perfectly predicted) branch when no update happened.
     // NOTE: `pred_stats` is not overlay-adjusted (planner estimates only); `estimate`
     // and `len` are exact.
     overlay: Option<Box<Overlay>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    string_blocks: string_blocks::StringBlocks,
     // The lock of the store directory the permutations are mapped from (`None` for a store
     // that maps nothing): carried by every fork, so a mapping never outlives its lock.
     #[cfg(feature = "mmap")]
@@ -514,9 +525,7 @@ fn radix_chunk_len(rows: usize) -> Option<usize> {
     (chunks >= 4).then(|| rows.div_ceil(chunks).max(32 * 1024))
 }
 
-/// Pair each input chunk with its own table or output slice. Queue jobs
-/// as siblings to bound stack depth. Run the last chunk here so the caller
-/// participates without allocating another job or waiting for a handoff.
+/// Pair each input chunk with its own table or output slice.
 #[cfg(feature = "parallel")]
 fn radix_chunks<T: Send>(
     rows: &[[Id; 3]],
@@ -524,15 +533,23 @@ fn radix_chunks<T: Send>(
     outputs: impl ExactSizeIterator<Item = T>,
     visit: impl Fn(usize, &[[Id; 3]], T) + Sync,
 ) {
-    let n = outputs.len();
-    assert_eq!(rows.len().div_ceil(chunk_len), n);
+    assert_eq!(rows.len().div_ceil(chunk_len), outputs.len());
+    let jobs = rows.chunks(chunk_len).zip(outputs).enumerate();
+    index_jobs(jobs, |(i, (chunk, table))| visit(i, chunk, table));
+}
+
+/// Queue jobs as siblings to bound stack depth. Run the last chunk here so
+/// the caller participates without allocating another job or waiting for a handoff.
+#[cfg(feature = "parallel")]
+fn index_jobs<T: Send>(jobs: impl ExactSizeIterator<Item = T>, visit: impl Fn(T) + Sync) {
+    let n = jobs.len();
     rayon::in_place_scope(|scope| {
         let visit = &visit;
-        for (i, (chunk, table)) in rows.chunks(chunk_len).zip(outputs).enumerate() {
+        for (i, job) in jobs.enumerate() {
             if i + 1 == n {
-                visit(i, chunk, table);
+                visit(job);
             } else {
-                scope.spawn(move |_| visit(i, chunk, table));
+                scope.spawn(move |_| visit(job));
             }
         }
     });
@@ -834,10 +851,145 @@ fn radix_pass(
     std::mem::swap(rows, scratch);
 }
 
+/// Skip the subject sort if one subject appears to fill at least a quarter
+/// of a chunk. Vary the offset within each window so a fixed stride
+/// doesn't keep hitting the same field in repeated records.
+#[cfg(feature = "parallel")]
+fn sampled_subject_skew(rows: &[[Id; 3]], chunk_len: usize) -> bool {
+    const SAMPLES_PER_CHUNK: usize = 128;
+    let mut counts = FxHashMap::default();
+    let windows = rows.chunks(chunk_len.div_ceil(SAMPLES_PER_CHUNK));
+    for (i, window) in windows.enumerate() {
+        let offset = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        let subject = window[offset as usize % window.len()][0];
+        let count = counts.entry(subject).or_insert(0);
+        *count += 1;
+        if *count >= SAMPLES_PER_CHUNK / 4 {
+            return true;
+        }
+    }
+    false
+}
+
+/// A long run cannot be split between workers. Probe the sorted leading
+/// column at regular intervals to bound the extra work at each cut.
+#[cfg(feature = "parallel")]
+fn balanced_runs(rows: &[[Id; 3]], step: usize) -> bool {
+    // A run spanning two probe intervals must contain two probes.
+    (step..rows.len())
+        .step_by(step)
+        .all(|i| rows[i - step][0] != rows[i][0])
+}
+
+/// Advance nominal cuts to the end of each run. Compute all cuts before
+/// handing out disjoint mutable ranges, including for an in-place sort.
+#[cfg(feature = "parallel")]
+fn run_ends(rows: &[[Id; 3]], chunk_len: usize) -> Vec<usize> {
+    (chunk_len..rows.len())
+        .step_by(chunk_len)
+        .map(|i| i + rows[i..].partition_point(|row| row[0] == rows[i][0]))
+        .chain([rows.len()])
+        .collect()
+}
+
+#[cfg(feature = "parallel")]
+fn run_jobs(
+    mut rows: &mut [[Id; 3]],
+    ends: Vec<usize>,
+    visit: impl Fn(usize, &mut [[Id; 3]]) + Sync,
+) {
+    let mut start = 0;
+    let jobs = ends.into_iter().map(move |end| {
+        let part = rows.split_off_mut(..end - start).expect("ordered cuts");
+        (std::mem::replace(&mut start, end), part)
+    });
+    index_jobs(jobs, |(start, part)| visit(start, part));
+}
+
+#[cfg(feature = "parallel")]
+fn sort_suffix(rows: &mut [[Id; 3]]) {
+    rows.sort_unstable_by_key(|r| (u64::from(r[1]) << 32) | u64::from(r[2]));
+}
+
+/// Sort into SOP when both leading keys would need several global passes.
+/// Return the predicate ranks needed to derive SPO. A decline leaves the
+/// columns in SPO layout, even if the subject pass already ran.
+#[cfg(feature = "parallel")]
+fn sort_subject_groups<'a>(
+    rows: &mut Vec<[Id; 3]>,
+    scratch: &mut Vec<[Id; 3]>,
+    keys: &'a [RadixKey; 3],
+    len: usize,
+) -> Option<&'a [u8]> {
+    let [RadixKey::Bytes(s), RadixKey::Ranks(ranks), RadixKey::Bytes(o)] = keys else {
+        return None;
+    };
+    let wide = |mask: &Id| mask.to_ne_bytes().iter().filter(|&&b| b != 0).count() >= 3;
+    if !BUILT.contains(&Perm::Sop) || !wide(s) || !wide(o) || sampled_subject_skew(rows, len) {
+        return None;
+    }
+    parallel_radix_sort(rows, scratch, &keys[..1], len);
+    // Use the smallest radix chunk's probe interval even on large inputs.
+    // This bounds each comparison sort to fewer than two intervals.
+    const SUBJECT_PROBE_STEP: usize = 4096;
+    if !balanced_runs(rows, SUBJECT_PROBE_STEP) {
+        return None;
+    }
+    let ends = run_ends(rows, len);
+    run_jobs(rows, ends, |_, chunk| {
+        for run in chunk.chunk_by_mut(|a, b| a[0] == b[0]) {
+            for row in run.iter_mut() {
+                row.swap(1, 2);
+            }
+            sort_suffix(run);
+        }
+    });
+    Some(ranks)
+}
+
+/// SOP -> SPO and OSP -> OPS. Within one leading key the remaining
+/// non-predicate column is already sorted. Stable partition by predicate
+/// preserves that order, including when multiple rows share a rank.
+#[cfg(feature = "parallel")]
+fn predicate_second(source: &[[Id; 3]], output: &mut [[Id; 3]], len: usize, ranks: &[u8]) {
+    let width = usize::from(*ranks.iter().max().unwrap()) + 1;
+    let rank = |r: &[Id; 3]| ranks[predicate_slot(r[2])] as usize;
+    run_jobs(output, run_ends(source, len), |start, mut part| {
+        let input = &source[start..start + part.len()];
+        let mut counts = vec![0usize; width];
+        for run in input.chunk_by(|a, b| a[0] == b[0]) {
+            let dest = part.split_off_mut(..run.len()).expect("matching runs");
+            // For short runs avoid clearing a whole predicate histogram.
+            if run.len() <= 24 {
+                for (slot, &[x, y, p]) in dest.iter_mut().zip(run) {
+                    *slot = [x, p, y];
+                }
+                sort_suffix(dest);
+                continue;
+            }
+            counts.fill(0);
+            for row in run {
+                counts[rank(row)] += 1;
+            }
+            let mut offset = 0;
+            for count in &mut counts {
+                let n = *count;
+                *count = offset;
+                offset += n;
+            }
+            for row in run {
+                let pos = &mut counts[rank(row)];
+                dest[*pos] = [row[0], row[2], row[1]];
+                *pos += 1;
+            }
+        }
+    });
+}
+
 /// The DERIVATION PLAN (sq-dzfzq): waves of `(source, destination)` permutation pairs.
-/// SPO is built once by a full radix sort and one dedup. Each other [`BUILT`]
-/// permutation derives from an earlier one by a column remap and a stable
-/// radix sort on its new leading column alone.
+/// The general plan deduplicates SPO once and derives each remaining order
+/// by remapping columns and stably sorting the new leading column. Grouped
+/// builds can supply SOP up front and derive OPS directly from OSP.
 ///
 /// Pairs within a wave can run concurrently because their sources are already
 /// materialised. The large parallel build instead walks the pairs in order,
@@ -868,15 +1020,19 @@ const SERIAL_PERM_ROWS: usize = 3072;
 
 impl TripleStore {
     /// Builds the [`BUILT`] permutation indexes from canonical s,p,o triples (all
-    /// six by default; just SPO/POS/OSP under `compact-index`). SPO is sorted and
-    /// deduplicated first; the rest derive in ordered waves. With the `parallel` feature,
-    /// work can run in parallel across permutations or within a single sort.
+    /// six by default, just SPO/POS/OSP under `compact-index`). Sort and
+    /// deduplicate one subject-first order before deriving the others.
+    /// With the `parallel` feature, work can run across permutations or within a sort.
     pub fn from_triples(triples: Vec<[Id; 3]>) -> Self {
         let perms = Self::build_raw_perms(triples);
         let pred_stats = Self::build_pred_stats(&perms);
         TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
+            #[cfg(feature = "mmap")]
+            reopened: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            string_blocks: Default::default(),
             overlay: None,
             #[cfg(feature = "mmap")]
             pin: None,
@@ -908,6 +1064,10 @@ impl TripleStore {
         TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
+            #[cfg(feature = "mmap")]
+            reopened: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            string_blocks: Default::default(),
             overlay: None,
             #[cfg(feature = "mmap")]
             pin: None,
@@ -920,7 +1080,11 @@ impl TripleStore {
     /// and narrow or busy pools, and splits large sorts across wider pools. A separate
     /// serial implementation keeps Rayon out of the wasm build.
     ///
-    /// [sq-dzfzq] DERIVED build. One full radix sort + ONE dedup
+    /// Large builds with balanced subject groups and ranked predicates can
+    /// sort SOP first, deduplicate it, then derive SPO within each subject.
+    /// The same partition by predicate turns OSP into OPS for balanced objects.
+    ///
+    /// [sq-dzfzq] General DERIVED build. One full radix sort + ONE dedup
     /// produces SPO; every other permutation is then [derived](Self::derive_perm) from an
     /// already-sorted run by a column re-map plus a stable sort on its NEW LEADING COLUMN
     /// alone — at most four byte passes over one column, usually fewer (a predicate column
@@ -957,7 +1121,7 @@ impl TripleStore {
     /// in-tree A/B against the replaced body, `measure_derived_vs_radix_all_build`, sweeping
     /// `RAYON_NUM_THREADS` and the feature axis as documented on that test.
     ///
-    /// Correctness: a column permutation is a BIJECTION on rows, so deduplicating SPO alone
+    /// A column permutation is a bijection on rows, so deduplicating SPO or SOP alone
     /// deduplicates every derived permutation, and "the deduped triple set, permuted, fully
     /// sorted" is unique — so each perm stays BYTE-IDENTICAL to the reference
     /// `sort_unstable`+dedup+permute. Gated by the `from_triples_perms_match_reference_sort`
@@ -1004,9 +1168,18 @@ impl TripleStore {
         let shared = chunk_len.filter(|_| parallel).and_then(|len| {
             let masks = varying_bytes(&triples, len)?;
             let keys = radix_keys(&triples, len, masks);
-            parallel_radix_sort(&mut triples, &mut scratch, &keys, len);
+            let paired = sort_subject_groups(&mut triples, &mut scratch, &keys, len);
+            if paired.is_none() {
+                parallel_radix_sort(&mut triples, &mut scratch, &keys, len);
+            }
             parallel_dedup(&mut triples, &mut scratch, len);
-            Some(keys)
+            if let Some(ranks) = paired {
+                scratch.truncate(triples.len());
+                predicate_second(&triples, &mut scratch, len, ranks);
+                std::mem::swap(&mut triples, &mut scratch);
+            }
+            let have_sop = paired.is_some();
+            Some((keys, have_sop))
         });
         if shared.is_none() {
             radix_sort_rows(&mut triples);
@@ -1020,17 +1193,30 @@ impl TripleStore {
 
         let n = triples.len();
         perms[Perm::Spo as usize] = PermData::Owned(triples);
-        // Keep the SPO scheduling decision after deduplication. When workers
-        // shared the sort, parallelize *within* each permutation. Walk the plan
-        // in order so every sort reuses the same back-buffer. Either buffer
-        // may become a final index, so trim both after deduplication.
-        if let Some((keys, len)) = shared.zip(radix_chunk_len(n)) {
+        // When workers shared the sort, parallelize within each permutation.
+        // The scratch buffer may already hold the final SOP index. Trim both
+        // buffers after deduplication before walking the derivation plan.
+        if let Some(((keys, paired), len)) = shared.zip(radix_chunk_len(n)) {
             scratch.truncate(n);
             scratch.shrink_to_fit();
+            if paired {
+                perms[Perm::Sop as usize] = PermData::Owned(std::mem::take(&mut scratch));
+            }
             for &(src, dst) in DERIVE_PLAN.iter().copied().flatten() {
+                if paired && dst == Perm::Sop {
+                    continue;
+                }
+                let mut rows = vec![[0; 3]; n];
+                if let (true, Perm::Ops, RadixKey::Ranks(ranks)) = (paired, dst, &keys[1]) {
+                    let osp = perms[Perm::Osp as usize].as_slice();
+                    if balanced_runs(osp, len.div_ceil(8)) {
+                        predicate_second(osp, &mut rows, len, ranks);
+                        perms[dst as usize] = PermData::Owned(rows);
+                        continue;
+                    }
+                }
                 let source = perms[src as usize].as_slice();
                 let project = Self::derive_mapping(src, dst);
-                let mut rows = vec![[0; 3]; n];
                 radix_chunks(source, len, rows.chunks_mut(len), |_, input, output| {
                     for (row, slot) in input.iter().zip(output) {
                         *slot = project(row);
@@ -1329,6 +1515,9 @@ impl TripleStore {
         Ok(TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
+            reopened: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            string_blocks: Default::default(),
             overlay: None,
             pin,
         })
@@ -1395,6 +1584,17 @@ impl TripleStore {
     /// Stats for a predicate id (for the cost-based planner), if present.
     pub fn pred_stat(&self, predicate: Id) -> Option<PredStat> {
         self.pred_stats.get(&predicate).copied()
+    }
+
+    /// Whether [`Self::pred_stat`] gives exact triple, subject and object
+    /// counts for the current store. Only a fresh base with both predicate
+    /// orders and no pending changes provides this guarantee.
+    pub fn has_exact_pred_stats(&self) -> bool {
+        #[cfg(feature = "mmap")]
+        if self.reopened {
+            return false;
+        }
+        !self.has_overlay() && self.has_perm(Perm::Pso)
     }
 
     pub fn len(&self) -> usize {
@@ -1527,6 +1727,10 @@ impl TripleStore {
         TripleStore {
             perms: std::sync::Arc::clone(&self.perms),
             pred_stats: std::sync::Arc::clone(&self.pred_stats),
+            #[cfg(feature = "mmap")]
+            reopened: self.reopened,
+            #[cfg(not(target_arch = "wasm32"))]
+            string_blocks: Default::default(),
             overlay: self.overlay.clone(),
             #[cfg(feature = "mmap")]
             pin: self.pin.clone(),
@@ -1544,7 +1748,11 @@ impl TripleStore {
     /// permutations contribute 0 — their resident pages are OS page cache. The stats map
     /// is counted as capacity × (entry + 1 control byte), like `Dict`'s tables (#3115).
     pub fn heap_bytes(&self) -> usize {
-        self.perms.iter().map(PermData::heap_bytes).sum::<usize>()
+        #[cfg(not(target_arch = "wasm32"))]
+        let blocks = self.string_blocks.heap_bytes();
+        #[cfg(target_arch = "wasm32")]
+        let blocks = 0;
+        blocks + self.perms.iter().map(PermData::heap_bytes).sum::<usize>()
             + self.overlay.as_ref().map_or(0, |ov| ov.heap_bytes())
             + self.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1)
     }
@@ -1783,6 +1991,22 @@ impl TripleStore {
                 base + add - del
             }
         }
+    }
+}
+
+impl crate::Graph {
+    /// Whether the default graph's dictionary and raw permutation indexes can
+    /// be read without accessing mapped files or decoding compressed blocks.
+    /// Named graphs and pending updates are independent of the base layout.
+    pub fn has_raw_memory_indexes(&self) -> bool {
+        #[cfg(feature = "mmap")]
+        if self.dict().is_mapped() {
+            return false;
+        }
+        self.store()
+            .perms
+            .iter()
+            .all(|p| matches!(p, PermData::Owned(_)))
     }
 }
 
@@ -2072,6 +2296,75 @@ mod tests {
                 let mut repeated = rows.clone();
                 repeated[i] = repeated[i - 1];
                 check(repeated, len);
+            }
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn grouped_permutations_match_waves_and_decline_skew() {
+        let (narrow, wide) = radix_test_pools();
+        let n = 275_103; // A fixed sampling stride would miss the interleaved subject.
+        let id = |i: Id| i.wrapping_mul(0x9e37_79b9);
+        let full = BUILT.contains(&Perm::Sop);
+        for (subjects, objects, predicates, hot_every, expected_sorts) in [
+            // Both pairs, skewed objects, rank overflow.
+            (2501, 2053, 256, None, 4),
+            (400_009, 2, 37, None, 5),
+            (2501, 2053, 257, None, 6),
+            // Balanced high-degree subjects need radix sorting. Equally
+            // large object groups only need a linear predicate partition.
+            (40, 400_009, 17, None, 7),
+            (400_009, 40, 17, None, 4),
+            // Obvious subject skew skips the preliminary sort, including
+            // a catalog membership interleaved with per-item metadata.
+            (400_009, 400_009, 37, Some(4), 6),
+            (2, 400_009, 37, None, 6),
+            // A smaller run at the start still trips the sorted check.
+            (400_009, 400_009, 37, Some(26), 7),
+            // Deduplication drops this build below the parallel threshold.
+            (257, 3, 7, None, 1),
+        ] {
+            let mut state = 47_u32;
+            let mut next = |bound| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 8) % bound
+            };
+            let mut rows: Vec<_> = (0..n)
+                .map(|_| [id(next(subjects)), id(next(predicates)), id(next(objects))])
+                .collect();
+            if let Some(stride) = hot_every {
+                for row in rows.iter_mut().skip(1).step_by(stride) {
+                    row[0] = 0;
+                }
+            }
+            rows.extend_from_within(..5003);
+            let reference = narrow.install(|| TripleStore::from_triples(rows.clone()));
+            let store = wide.install(|| {
+                PARALLEL_RADIX_SORTS.set(0);
+                let store = TripleStore::from_triples(rows);
+                let sorts = if full || expected_sorts == 1 {
+                    expected_sorts
+                } else {
+                    BUILT.len()
+                };
+                assert_eq!(
+                    PARALLEL_RADIX_SORTS.get(),
+                    sorts,
+                    "{subjects} subjects, {hot_every:?}"
+                );
+                store
+            });
+            assert_eq!(store.pred_stats, reference.pred_stats);
+            for &perm in BUILT {
+                let PermData::Owned(rows) = &store.perms[perm as usize] else {
+                    panic!("missing {perm:?}");
+                };
+                assert_eq!(rows.capacity(), reference.len());
+                assert!(
+                    rows == reference.perms[perm as usize].as_slice(),
+                    "{perm:?}"
+                );
             }
         }
     }
@@ -2923,6 +3216,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn raw_memory_indexes_follow_the_base_storage() {
+        let g = crate::Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap();
+        assert!(g.has_raw_memory_indexes());
+        assert!(g.fork().has_raw_memory_indexes());
+        assert!(!g.fork().into_compressed().has_raw_memory_indexes());
+
+        #[cfg(feature = "mmap")]
+        {
+            let dir = crate::ScratchDir::create(&std::env::temp_dir(), "raw-indexes").unwrap();
+            let path = dir.path().join("store");
+            g.save(&path).unwrap();
+            let open = |threshold| {
+                crate::backing::with_threshold(threshold, || crate::Graph::open_read_only(&path))
+                    .unwrap()
+            };
+            let owned = open(crate::backing::SMALL_FILE_BYTES);
+            assert!(owned.has_raw_memory_indexes());
+            assert!(owned.fork().has_raw_memory_indexes());
+
+            // Each permutation fits in memory, but the dictionary offsets do not.
+            let mixed = open(std::mem::size_of::<[Id; 3]>());
+            assert!(!mixed.has_raw_memory_indexes());
+            assert!(!mixed.fork().has_raw_memory_indexes());
+            let mapped = open(0);
+            // Isolate each half. A rebuilt graph can still read through a
+            // mapped dictionary, even through the frozen base of a fork.
+            let rebuilt = crate::Graph::from_parts(mapped.dict().clone(), g.iter_ids().collect());
+            assert!(!rebuilt.has_raw_memory_indexes());
+            assert!(!rebuilt.fork().has_raw_memory_indexes());
+            let mut raw = g.fork();
+            raw.store = mapped.store().fork();
+            assert!(!raw.has_raw_memory_indexes());
+        }
+    }
+
     /// The compressed store must answer EVERY triple pattern with the exact same rows
     /// (and the same `estimate`) as the raw store — across all bound/unbound shapes and
     /// many key ranges, including misses and the boundaries of the id space.
@@ -3096,6 +3425,10 @@ mod tests {
         assert!(lazy.is_compressed());
         assert!(!eager.is_compressed());
         assert!(!raw.is_compressed());
+        for reopened in [&raw, &lazy, &eager] {
+            assert!(!reopened.has_exact_pred_stats());
+            assert!(!reopened.fork().has_exact_pred_stats());
+        }
         assert!(matches!(raw.perms[Perm::Spo as usize], PermData::Mapped(_)), "raw file must stay mmap'd");
         assert!(matches!(eager.perms[Perm::Spo as usize], PermData::Owned(_)), "decompress_to_ram must own the rows");
         assert_eq!(raw.len(), lazy.len());
@@ -3135,6 +3468,32 @@ mod tests {
             assert_eq!(raw.pred_stat(p), refallback.pred_stat(p), "recomputed pred_stat differs for {p}");
         }
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn exact_pred_stats_follow_the_index_generation() {
+        let triples = vec![[1, 2, 3], [1, 2, 3], [1, 2, 4], [5, 2, 4]];
+        for base in [
+            TripleStore::from_triples(triples.clone()),
+            TripleStore::from_triples_compressed(triples),
+        ] {
+            let exact = BUILT.contains(&Perm::Pso);
+            assert_eq!(base.has_exact_pred_stats(), exact);
+            if exact {
+                let stat = base.pred_stat(2).unwrap();
+                assert_eq!((stat.count, stat.ndv_subj, stat.ndv_obj), (3, 2, 2));
+            }
+            let mut fork = base.fork();
+            assert_eq!(fork.has_exact_pred_stats(), exact);
+            // Same count, but now each object occurs only once.
+            fork.apply_delta(&[[6, 2, 7]], &[[5, 2, 4]]);
+            assert_eq!(fork.len(), base.len());
+            assert!(!fork.has_exact_pred_stats());
+            assert!(!fork.fork().has_exact_pred_stats());
+            assert_eq!(base.has_exact_pred_stats(), exact);
+            fork.apply_delta(&[[5, 2, 4]], &[[6, 2, 7]]);
+            assert_eq!(fork.has_exact_pred_stats(), exact);
+        }
     }
 
     /// `load_pred_stats` must actually LOAD the persisted file — not silently return

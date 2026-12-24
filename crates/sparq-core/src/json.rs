@@ -2,25 +2,54 @@
 //! (SPARQL results, SHACL and policy reports, explain plans, change streams). Callers that
 //! carry no serde use this instead of keeping their own copy.
 
-// The WASM engine otherwise dispatches a multi-way branch for each byte,
-// even in an IRI or variable name with nothing to escape.
-#[cfg(any(target_arch = "wasm32", test))]
+const fn needs_escape(b: u8) -> bool {
+    (b < 0x20) | (b == b'"') | (b == b'\\')
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static SAFE_BLOCK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Combine byte tests without early exits so the compiler can vectorize
+// the scan. A block containing any escape goes back to the scalar search.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn safe_block(block: &[u8; 16]) -> bool {
+    #[cfg(test)]
+    SAFE_BLOCK_CALLS.set(SAFE_BLOCK_CALLS.get() + 1);
+    let mut special = 0;
+    for &b in block {
+        special |= u8::from(needs_escape(b));
+    }
+    special == 0
+}
+
+#[inline]
 fn safe_prefix_len(bytes: &[u8]) -> usize {
+    // The WASM engine otherwise dispatches a multi-way branch for each byte,
+    // even in an IRI or variable name with nothing to escape.
     const SPECIAL: [bool; 256] = {
         let mut special = [false; 256];
         let mut i = 0;
-        while i < 0x20 {
-            special[i] = true;
+        while i < special.len() {
+            special[i] = needs_escape(i as u8);
             i += 1;
         }
-        special[b'"' as usize] = true;
-        special[b'\\' as usize] = true;
         special
     };
-    bytes
-        .iter()
-        .position(|&b| SPECIAL[b as usize])
-        .unwrap_or(bytes.len())
+    #[cfg(not(target_arch = "wasm32"))]
+    let offset = {
+        let (blocks, _) = bytes.as_chunks::<16>();
+        blocks.iter().take_while(|b| safe_block(b)).count() * 16
+    };
+    #[cfg(target_arch = "wasm32")]
+    let offset = 0;
+    // A block may split a UTF-8 character. Only slice bytes until the
+    // scalar search finds an ASCII escape or reaches the end.
+    let tail = &bytes[offset..];
+    let first = tail.iter().position(|&b| SPECIAL[b as usize]);
+    offset + first.unwrap_or(tail.len())
 }
 
 /// Appends `s` to `out` with JSON string escaping (no surrounding quotes): `"` and `\`,
@@ -33,9 +62,7 @@ fn safe_prefix_len(bytes: &[u8]) -> usize {
 #[inline]
 pub fn escape_into(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
-    let iter = bytes.iter().enumerate();
-    #[cfg(any(target_arch = "wasm32", test))]
-    let iter = iter.skip(safe_prefix_len(bytes));
+    let iter = bytes.iter().enumerate().skip(safe_prefix_len(bytes));
     let mut start = 0;
     for (i, &b) in iter {
         let esc: &str = match b {
@@ -79,6 +106,38 @@ mod tests {
         let mut out = String::new();
         escape_into(&mut out, s);
         out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn escape_into_scans_long_safe_strings_in_blocks() {
+        let input = "https://example.org/resource/".repeat(3);
+        super::SAFE_BLOCK_CALLS.set(0);
+        assert_eq!(esc(&input), input);
+        assert_eq!(super::SAFE_BLOCK_CALLS.take(), input.len() / 16);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn safe_blocks_decline_every_escape_in_every_lane() {
+        for i in 0..16 {
+            for byte in 0..=u8::MAX {
+                let mut block = [b'a'; 16];
+                block[i] = byte;
+                let special = matches!(byte, 0..=31 | b'"' | b'\\');
+                assert_eq!(super::safe_block(&block), !special, "{byte} at {i}");
+            }
+        }
+
+        // A block can split a multibyte character. Only the actual
+        // escape is a safe slice boundary.
+        for n in 0..48 {
+            for c in (0..=31).map(char::from).chain(['"', '\\']) {
+                let s = format!("{}😀{c}名\n{}", "x".repeat(n), "y".repeat(32));
+                assert_eq!(super::safe_prefix_len(s.as_bytes()), n + 4);
+                assert_eq!(esc(&s), reference_escape(&s));
+            }
+        }
     }
 
     #[test]

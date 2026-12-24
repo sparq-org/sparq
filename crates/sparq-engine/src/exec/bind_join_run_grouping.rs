@@ -14,6 +14,7 @@ struct CancelAt {
 std::thread_local! {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) static PROJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BATCH_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
@@ -113,14 +114,98 @@ fn bind_cancels_within_a_single_key_in_either_dimension() {
         let vals = [Some(k.clone()), None, Some(Variable::new("v").unwrap())];
         let pat = [None, Some(id(&g, "http://ex/p")), None];
         let row = Row::from_slice(&[id(&g, "http://ex/k")]);
-        let join = || {
-            let seed = Bindings::unsorted(vec![k.clone()], vec![row.clone(); drivers]);
-            bind_join(&g, seed, &pat, &vals, 0, 0, None)
-        };
+        let seed = || Bindings::unsorted(vec![k.clone()], vec![row.clone(); drivers]);
+        let join = || bind_join(&g, seed(), &pat, &vals, 0, 0, None);
         // Skip the initial zero. Only a poll inside the run can see zero again.
         let err = cancel_at(0..1, 1, |b| budget::with_budget(b, join)).err();
         assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
         assert_eq!(join().unwrap().rows.len(), drivers * matches);
+
+        if drivers == 1 {
+            // Keep only the first match so the final poll sees one row.
+            // Even a long sequence of rejections must poll inside the run.
+            let first = g.store().scan(&[Some(row[0]), pat[1], None]);
+            let keep = first.to_spo(&first.rows[0]);
+            let trial = || {
+                let mut remaining = matches;
+                bind_join_bounded::<true>(
+                    (&g, g.store()),
+                    seed(),
+                    &pat,
+                    &vals,
+                    (0, 0),
+                    None,
+                    (&mut remaining, |r| *r == keep, |_| true),
+                )
+            };
+            let err = cancel_at(0..1, 1, |b| budget::with_budget(b, trial)).err();
+            assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+        }
+    }
+}
+
+#[test]
+fn sparse_probes_share_polls_across_hits_and_misses() {
+    use std::fmt::Write;
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in (0..4096).step_by(4) {
+        writeln!(ttl, ":s :p {i} .").unwrap();
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let key = Variable::new("k").unwrap();
+    let vars = [Some(Variable::new("s").unwrap()), None, Some(key.clone())];
+    let pat = [None, Some(id(&g, "urn:p")), None];
+
+    // Interleave misses, then probe only hits with duplicate drivers.
+    for (step, copies) in [(1, 1), (4, 3)] {
+        let seed = || {
+            let rows = (0..4096)
+                .step_by(step)
+                .map(|i| Row::from_slice(&[dict::inline_id_of_int(i).unwrap()]))
+                .flat_map(|row| std::iter::repeat_n(row, copies))
+                .collect();
+            Bindings::unsorted(vec![key.clone()], rows)
+        };
+        let join = || bind_join(&g, seed(), &pat, &vars, 0, 2, None);
+        let expected = join().unwrap();
+        assert_eq!(expected.rows.len(), 1024 * copies);
+        for keep in [true, false] {
+            let trial = |b: &crate::QueryBudget| {
+                let mut remaining = expected.rows.len();
+                let result = budget::with_budget(b, || {
+                    bind_join_bounded::<true>(
+                        (&g, g.store()),
+                        seed(),
+                        &pat,
+                        &vars,
+                        (0, 2),
+                        None,
+                        (&mut remaining, |_| keep, |_| true),
+                    )
+                })?;
+                assert_eq!(remaining, 0);
+                Ok::<_, String>(result.unwrap())
+            };
+            // A check per key would cancel this batch, even on misses.
+            let actual = cancel_at(0..usize::MAX, 16, trial).unwrap();
+            assert_eq!(actual.vars, expected.vars);
+            if keep {
+                assert_eq!(actual.rows, expected.rows);
+            } else {
+                assert!(actual.rows.is_empty());
+            }
+            // Counting hits alone misses the first window. With no
+            // output, require more than the entry and exit polls.
+            let err = if keep {
+                cancel_at(1..512 * copies, 0, trial).err()
+            } else {
+                cancel_at(0..1, 2, trial).err()
+            };
+            assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+        }
+        // The ordinary join still checks at each run boundary.
+        let err = cancel_at(copies..copies + 1, 0, |b| budget::with_budget(b, join)).err();
+        assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
     }
 }
 
@@ -394,6 +479,54 @@ fn last_run_is_budgeted_at_join_width_before_residual_filter() {
         assert!(id(&g, "http://ex/a") < id(&g, "http://ex/b"));
         check_join_budget(&g, query, 33, 3, 10, 2);
     }
+}
+
+#[test]
+fn trial_rejects_an_oversized_second_object_without_walking_its_range() {
+    let hot_rows = 4096usize;
+    let mut ttl = String::from("@prefix : <urn:> . :a :tag :cold .\n");
+    for i in 0..hot_rows {
+        ttl.push_str(&format!(":s{i} :tag :hot .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let [cold, hot] = ["urn:cold", "urn:hot"].map(|iri| id(&g, iri));
+    assert!(cold < hot);
+    let key = Variable::new("tag").unwrap();
+    let item = Variable::new("item").unwrap();
+    let pat = [None, Some(id(&g, "urn:tag")), None];
+    let vars = [Some(item), None, Some(key.clone())];
+    let driver = || {
+        let rows = [cold, hot].map(|k| Row::from_slice(&[k]));
+        Bindings::unsorted(vec![key.clone()], rows.into())
+    };
+    let trial = |mut limit| {
+        bind_join_bounded::<true>(
+            (&g, g.store()),
+            driver(),
+            &pat,
+            &vars,
+            (0, 2),
+            None,
+            (&mut limit, |_| true, |_| true),
+        )
+        .unwrap()
+    };
+
+    // The second key fits alone, but the first key has consumed one row.
+    BATCH_COMPARISONS.take();
+    take_observed();
+    assert!(trial(hot_rows).is_none());
+    assert_eq!(take_observed().1, 2);
+    let comparisons = BATCH_COMPARISONS.take();
+    let bound = 2 * hot_rows.ilog2() as usize + 2;
+    assert!((2..=bound).contains(&comparisons), "{comparisons}");
+
+    let exact = trial(hot_rows + 1).unwrap();
+    assert_eq!(BATCH_COMPARISONS.take(), comparisons);
+    let full = bind_join(&g, driver(), &pat, &vars, 0, 2, None).unwrap();
+    assert_eq!(BATCH_COMPARISONS.take(), hot_rows);
+    assert_eq!(exact.vars, full.vars);
+    assert_eq!(exact.rows, full.rows);
 }
 
 #[test]
@@ -763,6 +896,100 @@ fn filtered_object_runs_decline_compression_and_pending_updates() {
 }
 
 #[test]
+fn subject_probes_reuse_only_key_ordered_ranges() {
+    let ttl = format!("{TTL} ex:n1 ex:name 'A' . ex:n3 ex:name 'B' .");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let mut updated = g.fork();
+    updated
+        .insert_triple(
+            NamedNode::new("http://ex/n3").unwrap(),
+            NamedNode::new("http://ex/age").unwrap(),
+            Literal::from(20),
+        )
+        .unwrap();
+
+    for (g, raw) in [
+        (g.fork(), true),
+        (updated, false),
+        (g.into_compressed(), false),
+    ] {
+        let key = Variable::new("person").unwrap();
+        let [a, b, c] = ["n1", "n2", "n3"].map(|s| id(&g, &format!("http://ex/{s}")));
+        // The first key misses, even on the overlay. Equal keys carry
+        // different payloads, and b fans out when age is free.
+        let driver = || {
+            let rows = [b, c, NO_ID, b, a, Id::MAX]
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| Row::from_slice(&[i as Id, k]))
+                .collect();
+            Bindings::unsorted(vec![Variable::new("payload").unwrap(), key.clone()], rows)
+        };
+        // The server can push an exact predicate filter into an otherwise
+        // open lookup. The predicate remains a projected variable.
+        #[cfg(feature = "algebra-rewrite")]
+        for predicate in [id(&g, "http://ex/age"), id(&g, "http://ex/name"), NO_ID] {
+            let vars = ["person", "p", "o"].map(|name| Some(Variable::new(name).unwrap()));
+            let join = |filter| bind_join(&g, driver(), &[None; 3], &vars, 1, 0, filter).unwrap();
+            let mut expected = join(None);
+            expected.rows.retain(|row| row[2] == predicate);
+            take_observed();
+            let actual = join(Some((1, ScanCmp::Predicate(predicate))));
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.rows, expected.rows);
+            let scans = if !raw {
+                vec![Perm::Spo; 5]
+            } else if g.store().has_perm(Perm::Pso) {
+                vec![Perm::Spo, Perm::Pso]
+            } else {
+                vec![Perm::Spo; 2]
+            };
+            assert_eq!(OBSERVED.take().1, scans);
+        }
+        let twenty = g.id_of(&Literal::from(20).into()).unwrap();
+        for (age, perm) in [(None, Perm::Pso), (Some(twenty), Perm::Pos)] {
+            let pat = [None, Some(id(&g, "http://ex/age")), age];
+            let vars = [
+                Some(key.clone()),
+                None,
+                age.is_none().then(|| Variable::new("age").unwrap()),
+            ];
+            let expected = bind_join(&g, driver(), &pat, &vars, 1, 0, None).unwrap();
+            let trial = |mut limit, keep| {
+                bind_join_bounded::<true>(
+                    (&g, g.store()),
+                    driver(),
+                    &pat,
+                    &vars,
+                    (1, 0),
+                    None,
+                    (&mut limit, |_| keep, |_| true),
+                )
+                .unwrap()
+            };
+            take_observed();
+            let actual = trial(expected.rows.len(), true).unwrap();
+            // Compact indexes lack PSO. POS can group subjects only
+            // when the object is fixed as well.
+            let scans = if raw && g.store().has_perm(perm) {
+                vec![Perm::Spo, perm]
+            } else {
+                vec![Perm::Spo; 5]
+            };
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.sorted_by, expected.sorted_by);
+            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(OBSERVED.take().1, scans);
+            // Rejected products across different keys still consume
+            // the same cumulative allowance.
+            for keep in [true, false] {
+                assert!(trial(expected.rows.len() - 1, keep).is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn randomized_sparse_runs_match_full_scan_for_every_key_and_prefix() {
     let g = query_graph();
     let triples: Vec<_> = g.iter_ids().collect();
@@ -795,10 +1022,28 @@ fn randomized_sparse_runs_match_full_scan_for_every_key_and_prefix() {
                 }
             }
 
-            let rows = keys.iter().map(|&key| Row::from_slice(&[key])).collect();
-            let result = Bindings::unsorted(vec![vars[pp].clone()], rows);
+            let driver = || {
+                let rows = keys.iter().map(|&key| Row::from_slice(&[key])).collect();
+                Bindings::unsorted(vec![vars[pp].clone()], rows)
+            };
+            let trial = |mut limit| {
+                bind_join_bounded::<true>(
+                    (&g, g.store()),
+                    driver(),
+                    &pat,
+                    &pos_vars,
+                    (0, pp),
+                    None,
+                    (&mut limit, |_| true, |_| true),
+                )
+                .unwrap()
+            };
+            // The sampled key guarantees a hit. Duplicate drivers count
+            // against the allowance even when their probes share a range.
+            assert!(trial(want.len() - 1).is_none());
+            let mut exact = trial(want.len()).unwrap();
             take_observed();
-            let mut out = bind_join(&g, result, &pat, &pos_vars, 0, pp, None).unwrap();
+            let mut out = bind_join(&g, driver(), &pat, &pos_vars, 0, pp, None).unwrap();
             let prefix = pat.iter().flatten().count();
             // Use an actual bound probe as the order oracle. The batch
             // may only widen its range if the key follows all constants.
@@ -818,8 +1063,11 @@ fn randomized_sparse_runs_match_full_scan_for_every_key_and_prefix() {
                 "key {pp}, pattern {pat:?}"
             );
             out.rows.sort_unstable();
+            exact.rows.sort_unstable();
             want.sort_unstable();
             assert_eq!(out.rows, want, "key position {pp}, pattern {pat:?}");
+            assert_eq!(exact.vars, out.vars);
+            assert_eq!(exact.rows, want, "trial key {pp}, pattern {pat:?}");
         }
     }
 }
@@ -905,6 +1153,11 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 
 #[cfg(feature = "dp-planner")]
 thread_local! {
+    #[cfg(feature = "parallel")]
+    pub(super) static SPARSE_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pub(super) static SPARSE_BITMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static RANGE_CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DP_PLAN: std::cell::Cell<Option<crate::dp::JoinTree>> = const { std::cell::Cell::new(None) };
     pub(super) static DP_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1369,6 +1622,400 @@ fn dp_selective_chain_preserves_the_plan_after_updates() {
 #[cfg(all(
     feature = "dp-planner",
     feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
+    use std::fmt::Write;
+    let mut ttl = String::from(
+        "@prefix : <urn:> .
+         :a :active true ; :edge :x, :y . :b :active true ; :edge :x .
+         :x :name 'X', 'X2' ; :tag 1, 2 . :y :name 'Y' ; :tag 2 .
+         :hot :active false ; :edge :x . :warm :active 1 . :root :pick :x, :y .
+         :src :start 1, 2 ; :edge :left, :middle, :right . :dst :stop 1, 2 .
+         :left :edge :dst . :middle :edge :dst . :right :edge :dst .
+         :middle :mark 1, 2 . :other :mark 1, 2, 3 . :extra :mark 1, 3 . :fourth :mark 3 .
+         :p :points :middle . :q :points :middle . :r :points :other .
+         :wide :seed 1, 2 . :few :tiny 1, 2 ; :edge :j1, :j4 .
+         :third :far 42 . :mid :medium 1, 2 . :j0 :edge :end .",
+    );
+    // The cold and hot keys share an index. A stale average can hide a
+    // single run larger than the whole speculative allowance.
+    for i in 0..60_000 {
+        writeln!(ttl, ":hot :edge :i{i} . :s{i} :edge :j{i} .").unwrap();
+        if i < 4096 {
+            writeln!(ttl, ":wide :edge :j{i} .").unwrap();
+            if i % 4 == 0 {
+                writeln!(ttl, ":j{i} :from :first, :second .").unwrap();
+                for src in ["first", "second"] {
+                    writeln!(ttl, ":{src} :to :j{i} ; :far :j{i} .").unwrap();
+                }
+            }
+        }
+        if i < 512 {
+            writeln!(ttl, ":mid :edge :j{i} .").unwrap();
+        }
+        if i < 2_400 {
+            writeln!(ttl, ":s{i} :group :small .").unwrap();
+        }
+        if i < 10_000 {
+            writeln!(ttl, ":s{i} :group :large . :j{i} :label {i}, {} .", i + 1).unwrap();
+        }
+        if i < 2048 {
+            writeln!(ttl, ":warm :edge :j{i} .").unwrap();
+        }
+        if i < 256 {
+            writeln!(ttl, ":j{i} :name {i} ; :tag {i} .").unwrap();
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let capped = crate::QueryBudget {
+        max_rows: Some(1 << 20),
+        ..live.clone()
+    };
+    let check_select = |vars: &str, body: &str, rows, used| {
+        let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ {body} }}");
+        SPARSE_USED.take();
+        let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+        assert!(!SPARSE_USED.take());
+        assert_eq!(expected.rows.len(), rows, "{body}");
+        take_observed();
+        wcoj_tests::MERGED_SCANS.take();
+        crate::dp::PAIR_WALKS.take();
+        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(crate::dp::PAIR_WALKS.take(), 1, "{body}");
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(query_bag(actual), query_bag(expected), "{q}");
+        assert_eq!(SPARSE_USED.take(), used, "{q}");
+        take_observed().1
+    };
+    let ordered = g.store().has_perm(Perm::Pso);
+    // Hide each column in turn, including the last probe key and its
+    // payload. Omitting a column must preserve duplicate solutions.
+    let path = "?s :start ?a ; :edge ?i . ?i :edge ?d . ?d :stop ?n";
+    for vars in [
+        "?a ?i ?d ?n",
+        "?s ?i ?d ?n",
+        "?n ?d ?a ?s",
+        "?s ?a ?i ?n",
+        "?s ?a ?i ?d",
+    ] {
+        check_select(vars, path, 12, true);
+        assert_eq!(DP_SPILLS.take(), 0, "{vars}");
+    }
+    // All columns are live. Without subject order the planner uses the
+    // ordinary indexed join for this projection. Both plans need wide rows.
+    check_select("*", path, 12, ordered);
+    assert_eq!(DP_SPILLS.take(), 12);
+
+    // The final probe needs a hidden key from before the last key switch.
+    check_select(
+        "?a ?b ?absent",
+        "?s :start ?a, ?b ; :edge ?i . ?i :edge ?d ; :mark ?m . ?d :stop ?n . ?p :points ?i",
+        32,
+        true,
+    );
+    assert_eq!(DP_SPILLS.take(), 0);
+
+    let check = |body: &str, rows, used| check_select("?n ?s ?absent", body, rows, used);
+    // With the edge leaf first in its pair, PSO already allows a direct
+    // intersection. Compact indexes still need a scan or sparse probes.
+    for (body, rows, used, merges) in [
+        (
+            "?s :active true ; :edge ?i . ?i :name ?n ; :tag ?t",
+            9,
+            true,
+            0,
+        ),
+        (
+            "?i :tag ?t ; :name ?n . ?s :edge ?i ; :active true",
+            9,
+            !ordered,
+            2 * usize::from(ordered),
+        ),
+        (
+            ":root :pick ?i . ?s :edge ?i . ?s :active true . ?i :name ?n",
+            5,
+            !ordered,
+            usize::from(ordered),
+        ),
+        (
+            "?s :active true ; :edge ?i . ?i :name ?n ; :tag 0",
+            0,
+            true,
+            0,
+        ),
+        ("?s :active false ; :edge ?i . ?i :name ?n", 2, false, 0),
+    ] {
+        let probes = check(body, rows, used);
+        assert_eq!(wcoj_tests::MERGED_SCANS.take(), merges, "{body}");
+        assert_eq!(probes > 0, merges == 0, "{body}");
+    }
+
+    // One seed probe produces three new keys. Only the middle one
+    // has payloads. Filtering before the next join leaves a single
+    // point probe (or none on a miss), in either edge direction.
+    for (edge, reverse) in [
+        ("?s :start ?t ; :edge ?i", false),
+        ("?s :stop ?t . ?i :edge ?s", true),
+    ] {
+        for (leaf, rows, probes, mergeable) in [
+            ("?n :points ?i", 4, 2, false),
+            ("?i :mark ?n", 4, if ordered { 2 } else { 4 }, true),
+            ("?i :mark 1", 2, 2, true),
+            ("?i :mark 3", 0, 1, true),
+        ] {
+            let body = format!("{edge} . {leaf}");
+            if ordered && reverse && mergeable {
+                // Cout can merge this pair directly. Reverse the pattern
+                // order as well to exercise the equivalent sparse chain.
+                assert_eq!(check(&body, rows, false), 0, "{body}");
+                assert_eq!(wcoj_tests::MERGED_SCANS.take(), 1);
+                let reordered = format!("{leaf} . {edge}");
+                assert_eq!(check(&reordered, rows, true), probes, "{reordered}");
+            } else {
+                assert_eq!(check(&body, rows, true), probes, "{body}");
+            }
+        }
+    }
+
+    // Each surviving key has two payloads and two seed bindings. The
+    // wide run exceeds the next leaf's limit even before filtering.
+    // The medium run fits and triggers bitmap construction unless the
+    // order is unavailable or an inline integer widens the ID span.
+    for (leaf, bitmap) in [
+        ("?n :to ?i", true),
+        ("?i :from ?n", ordered),
+        ("?n :far ?i", false),
+    ] {
+        for (seed, rows, used) in [
+            ("seed", 4096, false),
+            ("medium", 512, true),
+            ("tiny", 4, true),
+        ] {
+            let body = format!("?s :{seed} ?t ; :edge ?i . {leaf}");
+            SPARSE_BITMAP.take();
+            let probes = check(&body, rows, used);
+            if !used {
+                assert_eq!(probes, 1, "{body}");
+            }
+            assert_eq!(SPARSE_BITMAP.take(), seed == "medium" && bitmap, "{body}");
+        }
+    }
+
+    // Neither group saves a parallel scan at the full probe cost,
+    // even when both joins could reuse ordered ranges.
+    for (body, rows) in [
+        ("?s :group :small ; :edge ?i . ?i :label ?n", 4_800),
+        ("?s :group :small ; :edge ?i . ?i :edge ?n", 1),
+        ("?s :group :large ; :edge ?i . ?i :label ?n", 20_000),
+    ] {
+        assert_eq!(check(body, rows, false), 0, "{body}");
+    }
+
+    // One edge probe fits, but its result dwarfs both remaining ranges
+    // even though the whole chain fits the shared row allowance.
+    let q = "PREFIX : <urn:> SELECT ?s ?i ?n ?t WHERE {
+        ?s :active 1 ; :edge ?i . ?i :name ?n ; :tag ?t }";
+    let (bag, probes) = check_cout_plan_and_probes(&g, q, false);
+    assert_eq!(bag.len(), 256);
+    assert_eq!(probes[1], 1);
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_sparse_chain_starts_from_active_subjects_under_object_skew() {
+    use std::fmt::Write;
+    // Starting from names hits the popular object and exhausts the
+    // next driver's allowance. Only one active subject has edges.
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :active true .\n");
+    for i in 0..6250 {
+        for j in 0..16 {
+            let key = if i < 2000 && j == 0 { 0 } else { i * 16 + j };
+            writeln!(ttl, ":s{i} :edge :b{key} .").unwrap();
+        }
+    }
+    for i in 1..100 {
+        writeln!(ttl, ":other{i} :active true .").unwrap();
+    }
+    for i in 0..150 {
+        writeln!(ttl, ":b{i} :name {i} .").unwrap();
+    }
+    ttl.push_str(":b149 :name 150 .");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s ?n WHERE { ?s :active true . ?s :edge ?i . ?i :name ?n }";
+    let expected = crate::without_dp_planner(|| crate::query(&g, q).unwrap());
+    assert_eq!(expected.rows.len(), 16);
+    SPARSE_USED.take();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let actual = crate::query_with_budget(&g, q, &live).unwrap();
+    assert_eq!(actual.vars, expected.vars);
+    assert_eq!(query_bag(actual), query_bag(expected));
+    assert!(SPARSE_USED.take());
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_wide_star_bounds_all_probes_and_replays_on_overflow() {
+    if !BUILT.contains(&Perm::Pso) {
+        return;
+    }
+    const FIT: usize = CAPPED_SEED_BLOCK - 4; // seed and three single-match probes
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :good :pick :s0, :s2, :missing . :lost :pick :missing .
+         :s0 :tag :ok ; :fan 0 . :s2 :tag :ok ; :fan 0, 1 . :hot :pick :s0, :s1 . :warm :pick :s1 .",
+    );
+    for i in 0..90_000 {
+        ttl.push_str(&format!(" :s{i} :wide {i} . :unused :fan {i} ."));
+        if i < FIT {
+            ttl.push_str(&format!(" :s{i} :small {i} . :s1 :fan {i} ."));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    // Force ordinary DP joins for the reference without limiting any result.
+    let general = crate::QueryBudget {
+        max_rows: Some(1 << 20),
+        ..Default::default()
+    };
+    for (seed, prop, last, count, tried, completed) in [
+        (":good :pick ?s", ":wide", ":fan ?d", 3, true, true),
+        (":lost :pick ?s", ":wide", ":fan ?d", 0, true, true),
+        ("?s :tag :ok", ":wide", ":fan ?d", 3, true, true),
+        // Projecting away the fan-out must preserve duplicate solutions.
+        (
+            ":good :pick ?s",
+            ":wide",
+            ":small ?d ; :fan ?e",
+            3,
+            true,
+            true,
+        ),
+        (":warm :pick ?s", ":wide", ":fan ?d", FIT, true, true),
+        // Every arm fits alone. The final product exceeds the shared cap.
+        (":hot :pick ?s", ":wide", ":fan ?d", FIT + 1, true, false),
+        // A competing tiny range or a tree with no large scan stays generic.
+        (
+            ":good :pick ?s",
+            ":wide",
+            ":fan ?d ; :tag ?v",
+            3,
+            false,
+            false,
+        ),
+        (":good :pick ?s", ":small", ":small ?d", 2, false, false),
+        // The only large range is already paired with the key-only seed.
+        (":good :pick ?s", ":small", ":fan ?d", 3, false, false),
+    ] {
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?c ?s ?a ?b ?d WHERE {{
+                {seed} . ?s {prop} ?a ; {prop} ?b ; {prop} ?c ; {last}
+            }}"
+        );
+        let expected = crate::query_with_budget(&g, &q, &general).unwrap();
+        assert_eq!(expected.rows.len(), count, "{q}");
+        DP_JOINS.take();
+        take_observed();
+        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(actual.vars, expected.vars, "{q}");
+        assert_eq!(query_bag(actual), query_bag(expected), "{q}");
+        assert_eq!(take_observed().1 > 0, tried, "{q}");
+        assert_eq!(DP_JOINS.take() == (0, 0), completed, "{q}");
+    }
+
+    // Cancel after the first arm has reduced the three seed keys to two.
+    let q = "PREFIX : <urn:> SELECT * WHERE {
+        :good :pick ?s . ?s :wide ?a ; :wide ?b ; :wide ?c ; :fan ?d
+    }";
+    take_observed();
+    let err = cancel_at(2..3, 0, |b| crate::query_with_budget(&g, q, b)).err();
+    assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+    assert!(take_observed().1 > 0);
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis"),
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_selective_sibling_skips_the_large_scan_in_either_order() {
+    let mut ttl = String::from(
+        "@prefix : <urn:> . :a :tag 1, 3, 7 . :b :tag 2, 3 .
+         :root :pick :a, :c, :d, :e, :f . :a :name 'A' . :b :tag 4, 5 ; :name :s0 .
+         :c :tag 4 . :d :tag 4 . :e :tag 5, 6 . :f :tag 7, 8 . :s0 :tag 9 .",
+    );
+    // Only one active subject has an edge. Intersect before deciding
+    // whether to probe the large name range with the surviving key.
+    ttl.push_str(" :s0 :edge :a ; :active true .");
+    for i in 1..3500 {
+        ttl.push_str(&format!(" :s{i} :edge :b . :other{i} :active true ."));
+    }
+    for i in 0..60_000 {
+        let key = if i % 2 == 0 { "c" } else { "d" };
+        ttl.push_str(&format!(" :e :name {i} . :{key} :name :s{i} ."));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    for (body, rows, probes, scans) in [
+        ("?s :edge ?i . ?s :active true . ?i :name ?n", 1, 1, 0),
+        ("?s :name ?n . ?s :tag 2 . :root :pick ?s", 0, 0, 0),
+        ("?s :tag 2 . :root :pick ?s . ?s :name ?n", 0, 0, 0),
+        // The intersection ties the smallest input. A lone key needs
+        // one probe, but a tie on multiple keys keeps the original scan.
+        ("?s :name ?n . ?s :tag 1 . :root :pick ?s", 1, 1, 0),
+        ("?s :tag 1 . :root :pick ?s . ?s :name ?n", 1, 1, 0),
+        // The smaller edge range cannot save a parallel scan.
+        ("?s :tag 1 . :root :pick ?s . ?s :edge ?n", 0, 0, 0),
+        ("?s :tag 7 . :root :pick ?s . ?s :name ?n", 1, 0, 1),
+        ("?s :tag 8 . :root :pick ?s . ?s :name ?n", 0, 1, 0),
+        // Binding the object still emits both matching subjects.
+        ("?s :active true . ?s :tag 9 . ?n :name ?s", 2, 1, 0),
+        ("?s :name ?n . ?s :tag 3 . :root :pick ?s", 1, 1, 0),
+        ("?s :tag 3 . :root :pick ?s . ?s :name ?n", 1, 1, 0),
+        // A single surviving key can also exceed the allowance.
+        ("?s :tag 5 . :root :pick ?s . ?s :name ?n", 60_000, 1, 1),
+        ("?s :tag 6 . :root :pick ?s . ?s :name ?n", 60_000, 1, 1),
+        // Either key fits alone. The second overflows, so the full scan
+        // must join the original sibling once and drop the partial rows.
+        ("?s :tag 4 . :root :pick ?s . ?s :name ?n", 60_000, 2, 1),
+        ("?s :name ?n . ?s :tag 4 . :root :pick ?s", 60_000, 2, 1),
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT ?n ?s WHERE {{ {body} }}");
+        let expected = crate::without_dp_planner(|| crate::query(&g, &q).unwrap());
+        assert_eq!(expected.rows.len(), rows, "{body}");
+        DP_JOINS.take();
+        wcoj_tests::PROJECTED_SCANS.take();
+        take_observed();
+        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(actual.vars, expected.vars);
+        assert_eq!(query_bag(actual), query_bag(expected));
+        assert_eq!(DP_JOINS.take(), (0, 2), "visit each join once for {body}");
+        assert_eq!(take_observed().1, probes, "{body}");
+        assert_eq!(
+            wcoj_tests::PROJECTED_SCANS.take(),
+            scans * usize::from(BUILT.contains(&Perm::Pso)),
+            "{body}"
+        );
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
     not(feature = "yannakakis")
 ))]
 #[test]
@@ -1413,27 +2060,33 @@ fn dp_chain_keeps_parallel_scans_when_the_first_pair_cannot_probe() {
 ))]
 #[test]
 fn dp_preserves_parallel_chain_join_after_fanout() {
-    let mut ttl = String::from("@prefix : <urn:> . :u :active true .\n");
-    for i in 0..PAR_THRESHOLD {
-        ttl.push_str(&format!(":v{i} :name 'name' .\n"));
-        if i < 2048 {
-            ttl.push_str(&format!(":u :follows :v{i} .\n"));
+    // At the parallel threshold there is no saving. Above it, one
+    // probe of :follows fits but the resulting driver cannot probe :name.
+    for (names, attempts) in [(PAR_THRESHOLD, 0), (52_000, 1)] {
+        let mut ttl = String::from("@prefix : <urn:> . :u :active true .\n");
+        for i in 0..names {
+            ttl.push_str(&format!(":v{i} :name 'name' .\n"));
+            if i < 2048 {
+                ttl.push_str(&format!(":u :follows :v{i} .\n"));
+            }
         }
-    }
-    let g = Graph::load_str(&ttl, "turtle").unwrap();
-    // The first pair can probe in either order. Only one orientation can
-    // merge directly. Both switch keys before scanning the name range.
-    let pso = BUILT.contains(&Perm::Pso);
-    for (body, direct) in [
-        ("?u :follows ?v . ?v :name ?name . ?u :active true", pso),
-        ("?u :active true . ?v :name ?name . ?u :follows ?v", false),
-    ] {
-        let q = format!("PREFIX : <urn:> SELECT ?u WHERE {{ {body} }}");
-        wcoj_tests::MERGED_SCANS.take();
-        wcoj_tests::PROJECTED_SCANS.take();
-        assert_eq!(check_cout_plan(&g, &q, false).len(), 2048);
-        assert_eq!(wcoj_tests::MERGED_SCANS.take(), usize::from(direct));
-        assert_eq!(wcoj_tests::PROJECTED_SCANS.take(), usize::from(pso));
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        // The first pair can probe in either order. Only one orientation can
+        // merge directly. Both switch keys before scanning the name range.
+        let pso = BUILT.contains(&Perm::Pso);
+        for (body, direct) in [
+            ("?u :follows ?v . ?v :name ?name . ?u :active true", pso),
+            ("?u :active true . ?v :name ?name . ?u :follows ?v", false),
+        ] {
+            let q = format!("PREFIX : <urn:> SELECT ?u WHERE {{ {body} }}");
+            wcoj_tests::MERGED_SCANS.take();
+            wcoj_tests::PROJECTED_SCANS.take();
+            let (bag, probes) = check_cout_plan_and_probes(&g, &q, false);
+            assert_eq!(bag.len(), 2048);
+            assert_eq!(probes[1], attempts, "{body}");
+            assert_eq!(wcoj_tests::MERGED_SCANS.take(), usize::from(direct));
+            assert_eq!(wcoj_tests::PROJECTED_SCANS.take(), usize::from(pso));
+        }
     }
 }
 
@@ -1754,12 +2407,14 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
         }
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let active = subjects.div_ceil(16);
+    let members = subjects.div_ceil(128);
     // In the first two cases Cout intersects :rank with the sole key-only
     // range first. Neither functional arm is worth probing from that range.
     for (middle, rows) in [
         (":kind :odd", 0),
-        (":active true", subjects.div_ceil(16)),
-        (":member true", subjects.div_ceil(128)), // only :value is worth probing
+        (":active true", active),
+        (":member true", members), // only :value is worth probing
         (":kind :odd ; :active true ; :kind :even", 0),
         (":rare ?a ; :kind :even", 1), // the smallest leaf also binds ?a
         (":rare ?a", 1),               // no key-only range
@@ -1777,15 +2432,20 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
     };
     // Cout joins the two key-only ranges first. Repricing can instead
     // pair :active with :value, which cannot merge in that order.
-    for (first, second, rows, probes) in [
-        (":kind :odd", ":active true", 0, 0),
-        (":kind :even", ":active true", subjects.div_ceil(16), 0),
+    let pso = BUILT.contains(&Perm::Pso);
+    for (first, second, rows, probes, indexed) in [
+        (":kind :odd", ":active true", 0, 0, false),
+        (":kind :even", ":active true", active, 0, false),
         // :member can probe :value, but :kind :even still needs a parallel scan.
-        (":kind :even", ":member true", subjects.div_ceil(128), 0),
-        (":kind :even", ":rare true", 1, 0),
-        (":rank 0", ":rare true", 1, 0),
+        (":kind :even", ":member true", members, 0, false),
+        (":kind :even", ":rare true", 1, 0, false),
+        // A singleton intersection can probe :value without repricing.
+        (":rank 0", ":rare true", 1, 1, false),
+        // A row carrying a payload keeps the scan. Without PSO the
+        // first pair cannot merge and the indexed plan runs instead.
+        (":rare ?a", ":rank 0", 1, usize::from(!pso), !pso),
         // A key-only leaf on the left cannot merge directly with :rank.
-        (":rare true", ":rank ?r", 1, 2),
+        (":rare true", ":rank ?r", 1, 2, true),
     ] {
         let q = format!("PREFIX : <urn:> SELECT * WHERE {{ ?s {first} ; {second} ; :value ?v }}");
         let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
@@ -1797,16 +2457,16 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
         take_observed();
         let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
         assert_eq!(got, expected);
-        if probes > 0 {
+        assert_eq!(take_observed().1, probes, "{q}");
+        if indexed {
             assert_eq!(DP_JOINS.take(), (2, 0));
-            assert_eq!(take_observed().1, probes);
         } else {
             assert_eq!(DP_PLAN.take(), Some(cout));
             assert_eq!(DP_JOINS.take(), (0, 2));
             assert_eq!(wcoj_tests::MERGED_SCANS.take(), 1);
             assert_eq!(
                 wcoj_tests::PROJECTED_SCANS.take(),
-                usize::from(BUILT.contains(&Perm::Pso))
+                usize::from(probes == 0 && pso)
             );
         }
     }
@@ -1835,6 +2495,34 @@ fn check_ordered_pair(g: &Graph, body: &str, rows: usize, direct: bool, probes: 
         "{body}"
     );
     assert_eq!(take_observed().1, probes, "{body}");
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_merges_key_first_scans_only_when_both_ranges_are_needed() {
+    let mut ttl =
+        String::from("@prefix : <urn:> . :s0 :rare 1 . :root :want :extra, :more, 1, 2 .\n");
+    for i in 0..128 {
+        ttl.push_str(&format!(":s{i} :value :more, :extra .\n"));
+        if i % 2 == 0 {
+            ttl.push_str(&format!(":s{i} :key 1 . :other{i} :key 2 .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let pso = BUILT.contains(&Perm::Pso);
+    // The indexed subtree joins a key list to an ordered payload. Cover
+    // fanout, disjoint keys, equal range lengths and a lone point probe.
+    for g in [g.fork(), g.into_compressed()] {
+        for (pair, rows, direct, probes) in [
+            ("?s :key 1 . ?s :value ?v", 128, pso, 0),
+            ("?s :key 2 . ?s :value ?v", 0, pso, 0),
+            ("?s :value :extra . ?s :key ?v", 64, pso, 0),
+            ("?s :rare 1 . ?s :value ?v", 2, false, 1),
+        ] {
+            let body = format!(":root :want ?v . {pair}");
+            check_ordered_pair(&g, &body, rows, direct, probes);
+        }
+    }
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -1926,12 +2614,13 @@ fn dp_interruptible_select_matches_generic_bags() {
         ..Default::default()
     };
     for g in [g.fork(), g.into_compressed()] {
-        for (vars, body, rows) in [
-            ("*", "?k ex:seed ?v . ?k ex:payload ?x, ?y", 128),
+        for (vars, body, rows, joins) in [
+            ("*", "?k ex:seed ?v . ?k ex:payload ?x, ?y", 128, (2, 0)),
             (
                 "*",
                 "?k ex:payload ?x . ?other ex:payload ?x . ?k ex:seed ?v",
                 64,
+                (2, 0),
             ),
             // Each payload has one owner. Only the middle leaf can
             // repeat a join key, so hiding ?other still permits probes.
@@ -1939,8 +2628,22 @@ fn dp_interruptible_select_matches_generic_bags() {
                 "?k ?x",
                 "?k ex:payload ?x . ?other ex:payload ?x . ?k ex:seed 31",
                 2,
+                (2, 0),
             ),
-            ("*", "?k ex:payload ?x . ?k ex:seed 99 . ?k ex:payload ?y", 0),
+            // Nonempty but disjoint ranges still need the joins. A missing
+            // combination of known terms needs no plan under a deadline.
+            (
+                "*",
+                "?k ex:payload 54 . ?k ex:seed 31 . ?k ex:payload ?y",
+                0,
+                (0, 2),
+            ),
+            (
+                "*",
+                "?k ex:payload ?x . ?k ex:seed 99 . ?k ex:payload ?y",
+                0,
+                (0, 0),
+            ),
         ] {
             let q = format!("PREFIX ex: <http://ex/> SELECT {vars} WHERE {{ {body} }}");
             let run = |b: &QueryBudget, joins| {
@@ -1955,11 +2658,123 @@ fn dp_interruptible_select_matches_generic_bags() {
                 ..deadline.clone()
             };
             let expected = run(&capped, (0, 2));
-            assert_eq!(run(&deadline, (2, 0)), expected);
+            assert_eq!(run(&deadline, joins), expected);
             assert_eq!(
-                run(&QueryBudget::cancelled_by(Default::default()), (2, 0)),
+                run(&QueryBudget::cancelled_by(Default::default()), joins),
                 expected
             );
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn empty_range_check_is_confined_to_plain_joins_before_projection() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> . :a :p :b . :b :q :c . :c :r :d .",
+        "turtle",
+    )
+    .unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let query = |s: &str| format!("PREFIX : <urn:> {s}");
+
+    RANGE_CHECKED.take();
+    for (pattern, hit) in [
+        ("{ :a :p :b }", true),
+        ("{ :a :p :c }", false),
+        ("{ { :a :p :c } UNION { :b :q :c } }", true),
+    ] {
+        let q = query(&format!("ASK {pattern}"));
+        assert_eq!(crate::ask_with_budget(&g, &q, &live).unwrap(), hit);
+        assert!(!RANGE_CHECKED.take(), "{q}");
+    }
+    for (object, n) in [(":b", 1), (":c", 0)] {
+        let q = query(&format!("SELECT ?s WHERE {{ ?s :p {object} }}"));
+        assert_eq!(crate::query_with_budget(&g, &q, &live).unwrap().len(), n);
+        assert_eq!(crate::count_with_budget(&g, &q, &live).unwrap(), n);
+        assert!(!RANGE_CHECKED.take(), "{q}");
+    }
+
+    // The terms exist, but the last object never appears with this predicate.
+    let extra = (0..128).map(|i| format!(" ?v{i}")).collect::<String>();
+    let q = query(&format!(
+        "SELECT ?s{extra} WHERE {{ ?s :p ?t . ?t :q ?u . ?u :r :a }}"
+    ));
+    let prepared = crate::PreparedQuery::parse(&q).unwrap();
+    let spargebra::Query::Select {
+        pattern: GraphPattern::Project { inner, variables },
+        ..
+    } = prepared.query()
+    else {
+        panic!()
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        panic!()
+    };
+    let input = budget::with_budget(&live, || {
+        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables))
+    })
+    .unwrap();
+    assert!(RANGE_CHECKED.take());
+    assert!(input.rows.is_empty() && input.vars.is_empty());
+    let result = crate::query_prepared_with_budget(&g, &prepared, &live).unwrap();
+    assert!(RANGE_CHECKED.take());
+    assert_eq!(&result.vars, variables);
+    assert!(result.is_empty());
+}
+
+/// A singleton input can disprove a required join, but a hit alone
+/// says nothing about the remaining patterns or their multiplicities.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dp_singleton_miss_matches_materialized_joins() {
+    let g = Graph::load_str(
+        "@prefix : <urn:> .
+         :pick :hit :s ; :miss :t ; :both :s, :t .
+         :edge :s :one ; :t :two .
+         :s :single :t ; :tag :yes ; :value 1, 2 ; :more 3, 4, 5 .
+         :t :tag :no ; :more 6 .
+         :a :link :s . :b :link :s .",
+        "turtle",
+    )
+    .unwrap();
+    let live = crate::QueryBudget::cancelled_by(Arc::default());
+    let capped = crate::QueryBudget {
+        max_rows: Some(1024),
+        ..Default::default()
+    };
+    for g in [g.fork(), g.into_compressed()] {
+        for (body, rows, miss) in [
+            ("?s :more ?y ; :value ?x . :pick :miss ?s", 0, true),
+            ("?x :link ?s . ?s :tag :no ; :more ?y", 0, true),
+            (":pick :hit ?s . ?s :value ?x ; :more ?y", 6, false),
+            ("?x :link ?s . ?s :tag :yes ; :more ?y", 6, false),
+            (":edge ?s :two . ?s :value ?x ; :more ?y", 0, true),
+            (":edge ?s :one . ?s :value ?x ; :more ?y", 6, false),
+            (":pick :both ?s . ?s :value ?x ; :more ?y", 6, false),
+            // A single row with two variables does not identify the key slot.
+            ("?s :single ?o ; :value ?x ; :more ?y", 6, false),
+            // The selected join succeeds but the last pattern rejects the key.
+            (
+                ":pick :miss ?s . ?s :tag ?x ; :more ?y . ?s :value ?z",
+                0,
+                false,
+            ),
+        ] {
+            let q = format!("PREFIX : <urn:> SELECT ?s WHERE {{ {body} }}");
+            DP_PLAN.take();
+            let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+            assert_eq!(expected.rows.len(), rows, "{body}");
+            assert!(DP_PLAN.take().is_some(), "{body}");
+            let actual = crate::query_with_budget(&g, &q, &live).unwrap();
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.rows, expected.rows, "{body}");
+            let eligible = miss && g.has_raw_memory_indexes() && BUILT.contains(&Perm::Pso);
+            assert_eq!(DP_PLAN.take().is_none(), eligible, "{body}");
         }
     }
 }

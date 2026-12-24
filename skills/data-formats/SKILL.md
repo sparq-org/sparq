@@ -73,6 +73,28 @@ Until saved, legacy opens repeat the dictionary scan and cache allocation.
 Cache versions signal semantic compatibility; they do not authenticate archive
 bytes or change the existing trusted-storage assumption.
 
+## Plain string object scans
+
+On native targets, `Graph::scan_string_objects(predicate_id, &mut state, skip, visit)`
+walks a raw predicate range in predicate, subject, object (PSO) order.
+One scan per store at a time can build bounds. It records a pair of fixed-width
+byte prefixes per block in memory only after a complete scan. Concurrent scans
+without published bounds read every block without waiting for the builder.
+The store retains bounds for a limited number of predicates. Once full, it
+keeps existing bounds and scans other predicates with `None` for every block.
+An interrupted build can be retried while space remains. `heap_bytes()`
+estimates the retained slices, their reference counts and the map capacity.
+`skip(&state, bounds)` runs before each block and can return an error to stop.
+With `None`, the block must be read. With `Some(b)`, return `Ok(true)` to
+skip the block. `sparq_core::store::StringBounds::compare` returns the order
+of all values relative to its argument. Treat `Equal` as inconclusive, even
+when two prefixes match exactly. `visit(&mut state, offset, value)` receives
+the original zero-based PSO range offset and the borrowed plain string.
+
+Use the state only on `Ok(true)`. A non-string can return `Ok(false)` after a
+partial scan. Short ranges, missing PSO, compressed indexes and pending
+updates also return `Ok(false)`. Forks and rebuilt indexes start without bounds.
+
 ## Named graph access
 
 `Graph::named` is private. Read `graph.named()` (an ordered slice) or
@@ -211,6 +233,12 @@ Use `graph.store().has_perm(sparq_core::store::Perm::Pso)` to check whether the 
 can scan in predicate, subject, object order without issuing a scan. A full build can
 open a compact store that lacks this order. The pattern supplied to `scan_perm` must
 also bind a leading prefix of the requested order.
+
+Check `graph.store().has_exact_pred_stats()` before relying on the counts from
+`pred_stat(predicate_id)` to establish uniqueness. A fresh base with both predicate
+orders and no pending updates has exact counts. Forks inherit the base's guarantee.
+Reopened indexes, including those decompressed into memory, and compact indexes
+only offer planner estimates. Check for unbound IDs separately.
 
 To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
 Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
@@ -366,6 +394,12 @@ pub fn fork_scoped(&self, names: &[Term]) -> Graph // default graph plus selecte
 `sparq_core::GraphSnapshot` — `Send + Sync`, `Deref<Target = Graph>` (every read method:
 `len`, `id_of`, `pattern`, `iter_ids`, `store`/`dict`), **no** mutating methods.
 `into_graph(self) -> Graph` / `as_graph(&self) -> &Graph`.
+
+`Graph::has_raw_memory_indexes() -> bool` checks the default graph's base storage.
+It returns false for compressed or mapped indexes and for a mapped dictionary,
+including one shared through a fork. A reopened dictionary counts as in memory
+when its term records, offsets, hashes and IDs are all owned. Inspect named graphs
+separately and use `graph.store().has_overlay()` to check for pending updates.
 
 `sparq_hdt` (native-only; opt-in):
 

@@ -101,6 +101,7 @@ thread_local! {
     #[cfg(feature = "id-filter-fastpath")]
     pub(super) static CLASSIFICATIONS: Cell<usize> = const { Cell::new(0) };
     static ASK_WITNESS: Cell<bool> = const { Cell::new(false) };
+    static PROBE_EDGES: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -222,9 +223,64 @@ pub(crate) fn component_join_plan(
     })
 }
 
-/// ASK over two anchored paths joined by one value equality. The
-/// ordinary component plans bind both endpoints before we look for a
-/// witness, so neither index selection nor scan count can change.
+// A miss still pays for the ordinary join. Keep speculative index seeks
+// to a small fraction of even the shortest range they might save.
+pub(super) const ASK_PROBE_LIMIT: usize = 128;
+pub(super) const MIN_PROBE_RANGE: usize = 64 * ASK_PROBE_LIMIT;
+
+/// Follow a short chain of fixed predicates from a known term. Each step
+/// binds the previous term as subject (0) or object (2). Charge every
+/// visited edge, including dead ends, against one shared allowance. The
+/// caller supplies a verified linear shape and rechecks its FILTER.
+/// A miss is inconclusive and must resume ordinary evaluation.
+pub(super) fn probe_chain(
+    graph: &Graph,
+    steps: &[(IdPattern, usize)],
+    path: &mut Row,
+    remaining: &mut usize,
+    accept: &impl Fn(&Row) -> bool,
+) -> bool {
+    let Some((&(mut pattern, input), rest)) = steps.split_first() else {
+        return accept(path);
+    };
+    pattern[input] = path.last().copied();
+    let scan = graph.store().scan(&pattern);
+    for row in scan.rows.iter() {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        #[cfg(test)]
+        PROBE_EDGES.set(PROBE_EDGES.get() + 1);
+        path.push(scan.to_spo(row)[2 - input]);
+        if probe_chain(graph, rest, path, remaining, accept) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+// Recheck candidates from both index probes and materialised endpoints.
+// Equal IDs need not compare equal (NaN), and a miss cannot rule out
+// distinct IDs with the same value.
+fn checked_endpoint(
+    graph: &Graph,
+    local: &LocalVocab,
+    a: &Variable,
+    b: &Variable,
+    id: Id,
+    expr: &Expression,
+) -> Result<Option<Bindings>, String> {
+    let mut witness = Bindings::unsorted(
+        vec![a.clone(), b.clone()],
+        vec![smallvec::smallvec![id, id]],
+    );
+    apply_filter(graph, local, &mut witness, expr)?;
+    Ok((!witness.rows.is_empty()).then_some(witness))
+}
+
+/// ASK over two anchored paths joined by one value equality.
 pub(super) fn try_ask(
     graph: &Graph,
     local: &mut LocalVocab,
@@ -277,6 +333,31 @@ pub(super) fn try_ask(
         return Ok(None);
     }
     budget::check(0)?;
+    // Look for a shared endpoint by walking the second path backwards.
+    // Only borrow raw ranges, and only speculate when all scans are large.
+    if !graph.store().is_compressed() {
+        let left = prepare_bgp(graph, &plan.components[0].patterns)?;
+        let right = prepare_bgp(graph, &plan.components[1].patterns)?;
+        if left.iter().chain(&right).all(|p| p.est >= MIN_PROBE_RANGE) {
+            let steps = [
+                (left[0].id_pat, 2),
+                (left[1].id_pat, 0),
+                (left[2].id_pat, 0),
+                (right[2].id_pat, 2),
+                (right[1].id_pat, 2),
+                (right[0].id_pat, 0),
+            ];
+            let mut path = smallvec::smallvec![left[0].id_pat[2].unwrap()];
+            let mut remaining = ASK_PROBE_LIMIT;
+            if probe_chain(graph, &steps, &mut path, &mut remaining, &|_| true)
+                && checked_endpoint(graph, local, a, b, path[3], expr)?.is_some()
+            {
+                record_probe();
+                return Ok(Some(true));
+            }
+            budget::check(0)?;
+        }
+    }
     let bindings = execute_component_join(graph, local, plan, true)?;
     Ok(Some(!bindings.rows.is_empty()))
 }
@@ -346,16 +427,15 @@ fn execute_component_join(
                         .take(CAPPED_SEED_BLOCK)
                         .map(|row| row[lc])
                         .collect();
-                    let mut witness = Bindings::unsorted(vec![a.clone(), b.clone()], Vec::new());
                     for (i, row) in right.rows.iter().enumerate() {
                         if i.is_multiple_of(4096) {
                             budget::check(0)?;
                         }
                         let id = row[rc];
                         if sample.contains(&id) {
-                            witness.rows.push(smallvec::smallvec![id, id]);
-                            apply_filter(graph, local, &mut witness, &residual[0])?;
-                            if !witness.rows.is_empty() {
+                            if let Some(witness) =
+                                checked_endpoint(graph, local, a, b, id, &residual[0])?
+                            {
                                 #[cfg(test)]
                                 ASK_WITNESS.set(true);
                                 return Ok(witness);
@@ -1990,6 +2070,212 @@ mod tests {
             let rows = bag(&g, &format!("{PFX} {query}"));
             assert_eq!(rows.len(), 1);
             assert_eq!(CLASSIFICATIONS.take(), 0, "{query}");
+        }
+    }
+
+    #[test]
+    fn indexed_ask_skips_modest_disjoint_paths() {
+        let mut data = PFX.to_owned();
+        for i in 0..1200 {
+            data.push_str(&format!(
+                " ex:d{i} a ex:D ; ex:link ex:s{i} . ex:e{i} a ex:E ; ex:other ex:t{i} .
+                  ex:s{i} ex:value ex:a{i} . ex:t{i} ex:value ex:b{i} ."
+            ));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        let q = format!(
+            "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
+             ?s ex:value ?a . ?t ex:value ?b FILTER(?a = ?b) }}"
+        );
+        assert!(bag(&g, &q.replace("ASK", "SELECT * WHERE")).is_empty());
+        PROBE_EDGES.take();
+        assert!(!crate::ask(&g, &q).unwrap());
+        assert_eq!(PROBE_EDGES.take(), 0);
+    }
+
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    #[test]
+    fn indexed_ask_bounds_misses_across_union_arms() {
+        let q = format!(
+            "{PFX} ASK {{ ?s a ex:Person ; ex:id 1 .
+              {{ ?d ex:by ?s, ?a . ?a ex:name ?n FILTER(?s != ?a) }}
+              UNION {{ ?d ex:ed ?s, ?a . ?a ex:name ?n FILTER(?s != ?a) }} }}"
+        );
+        for (n, late_hit, edges) in [(1200, false, 0), (8500, false, 128), (8500, true, 128)] {
+            let mut data = format!("{PFX} ex:s a ex:Person ; ex:id 1 ; ex:name 0 .");
+            for i in 0..300 {
+                data.push_str(&format!(
+                    " ex:d{i} ex:by ex:s, ex:a{i} ; ex:ed ex:s, ex:b{i} ."
+                ));
+            }
+            for i in 0..n {
+                data.push_str(&format!(" ex:u{i} ex:name {i} ."));
+                if i >= 600 {
+                    data.push_str(&format!(" ex:x{i} ex:by ex:u{i} ; ex:ed ex:u{i} ."));
+                }
+            }
+            if late_hit {
+                data.push_str(" ex:b299 ex:name 1 .");
+            }
+            let g = Graph::load_str(&data, "trig").unwrap();
+            let expected = general_bag(&g, &q);
+            assert_eq!(!expected.is_empty(), late_hit);
+            PROBE_EDGES.take();
+            assert_eq!(bag(&g, &q), expected);
+            assert_eq!(PROBE_EDGES.take(), edges);
+        }
+    }
+
+    #[test]
+    fn indexed_ask_checks_both_anchors_and_value_equality() {
+        let check = |g: &Graph, answer: bool, early: bool, case: &str| {
+            for cmp in ["?a = ?b", "?b = ?a"] {
+                let q = format!(
+                    "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
+                    ?s ex:value ?a . ?t ex:value ?b FILTER({cmp}) }}"
+                );
+                let full = q.replace("ASK", "SELECT * WHERE");
+                assert_eq!(!bag(g, &full).is_empty(), answer);
+                let (actual, scans) = with_scans(|| crate::ask(g, &q).unwrap());
+                assert_eq!(actual, answer, "{case}");
+                assert_eq!(scans.is_empty(), early, "{case}");
+            }
+        };
+        let mut padding = String::new();
+        for i in 0..8500 {
+            padding.push_str(&format!(
+                " ex:d{i} a ex:D ; ex:link ex:s . ex:e{i} a ex:E . ex:x{i} ex:value {i} ; ex:other ex:y{i} ."
+            ));
+        }
+        for (left, right, anchor, answer, early) in [
+            ("ex:n", "ex:n", "ex:E", true, true),
+            ("1", "1.0", "ex:E", true, false),
+            ("ex:n", "ex:n", "ex:Other", false, false),
+            ("ex:n", "ex:m", "ex:E", false, false),
+            (
+                r#""NaN"^^xsd:double"#,
+                r#""NaN"^^xsd:double"#,
+                "ex:E",
+                false,
+                false,
+            ),
+        ] {
+            let g = Graph::load_str(
+                &format!(
+                    "{PFX} ex:d a ex:D ; ex:link ex:s . ex:e a {anchor} ; ex:other ex:t .
+                     ex:s ex:value {left} . ex:t ex:value {right} . {padding}"
+                ),
+                "turtle",
+            )
+            .unwrap();
+            check(&g, answer, early, &format!("{left} {right} {anchor}"));
+        }
+
+        let nan = r#""NaN"^^xsd:double"#;
+        for (left, right, anchor, subjects, hit, answer, early) in [
+            ("ex:n", "ex:n", "ex:E", 8191, 0, true, false),
+            ("ex:n", "ex:n", "ex:E", 8192, 0, true, true),
+            ("ex:n", "ex:n", "ex:E", 8192, 129, true, false),
+            ("1", "1.0", "ex:E", 8193, 0, true, false),
+            ("ex:n", "ex:n", "ex:Other", 8193, 0, false, false),
+            ("ex:n", "ex:m", "ex:E", 8193, 0, false, false),
+            (nan, nan, "ex:E", 8193, 0, false, false),
+        ] {
+            // Serial TriG orders the subjects by first appearance. Only d{hit}
+            // has a link among the D subjects, even after the probe runs out.
+            let mut data = PFX.to_owned();
+            for i in 0..subjects {
+                data.push_str(&format!(
+                    " ex:d{i} a ex:D . ex:e{i} a ex:E .
+                      ex:x{i} ex:value {i} ; ex:link ex:y{i} ; ex:other ex:y{i} ."
+                ));
+            }
+            data.push_str(&format!(
+                " ex:d{hit} ex:link ex:s . ex:e a {anchor} ; ex:other ex:t .
+                  ex:s ex:value {left} . ex:t ex:value {right} ."
+            ));
+            let g = Graph::load_str(&data, "trig").unwrap();
+            check(
+                &g,
+                answer,
+                early,
+                &format!("{left} {right} {anchor} {subjects} {hit}"),
+            );
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    #[test]
+    fn indexed_ask_bounds_work_across_union_arms() {
+        let q = format!(
+            "{PFX} ASK {{ ?s a ex:T ; ex:id 0 .
+             {{ ?d ex:p ?s, ?a . ?a ex:name ?n FILTER(?a != ?s) }} UNION
+             {{ ?e ex:q ?s, ?b . ?b ex:name ?m FILTER(?b != ?s) }} }}"
+        );
+        // Serial TriG puts the only named sibling after a known number
+        // of misses. With no hit in the first arm, the second has one immediately.
+        for (names, siblings, hit, early) in [
+            (8191, 8192, Some(0), false),
+            (8192, 8191, Some(0), false),
+            (8192, 8192, Some(0), true),
+            (8192, 8192, Some(129), false),
+            (8192, 8192, None, false),
+        ] {
+            let mut data =
+                format!("{PFX} ex:s a ex:T ; ex:id 0 . ex:d ex:p ex:s . ex:e ex:q ex:s .");
+            for i in 0..siblings - 1 {
+                data.push_str(&format!(" ex:d ex:p ex:x{i} . ex:f{i} ex:q ex:z ."));
+            }
+            match hit {
+                Some(i) => data.push_str(&format!(" ex:x{i} ex:name 0 .")),
+                None => data.push_str(" ex:e ex:q ex:hit . ex:hit ex:name 0 ."),
+            }
+            for i in 1..names {
+                data.push_str(&format!(" ex:v{i} ex:name {i} ."));
+            }
+            let g = Graph::load_str(&data, "trig").unwrap();
+            let (answer, scans) = with_scans(|| crate::ask(&g, &q).unwrap());
+            assert!(answer);
+            assert_eq!(general_bag(&g, &q).len(), 1);
+            assert_eq!(
+                scans.iter().all(|p| p[2].is_some()),
+                early,
+                "{names} {siblings} {hit:?}"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    #[test]
+    fn indexed_ask_only_accepts_complete_union_solutions() {
+        let mut data = format!(
+            "{PFX} ex:a a ex:Person ; ex:id 1 ; ex:name 1 . ex:b ex:name ex:d .
+             ex:d ex:p ex:a, ex:b, ex:c . ex:e ex:q ex:a, ex:c ."
+        );
+        for i in 0..8500 {
+            data.push_str(&format!(
+                " ex:x{i} ex:p ex:y{i} ; ex:q ex:y{i} ; ex:name {i} ."
+            ));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        let hit = "?d ex:p ?s, ?a . ?a ex:name ?n FILTER(?s != ?a)";
+        let miss = "?d ex:q ?s, ?a . ?a ex:name ?n FILTER(?s != ?a)";
+        let rejected = "?d ex:p ?s, ?a . ?a ex:name ?n FILTER(?s != ?a && ?d != ?n)";
+        let long = "?d ex:p ?s, ?a . ?e ex:p ?a, ?b . ?b ex:name ?n FILTER(?s != ?a)";
+        for (l, r, answer, early) in [
+            (long, hit, true, true),
+            (hit, miss, true, true),
+            (miss, rejected, false, false),
+            (miss, long, true, false),
+        ] {
+            let q = format!("{PFX} ASK {{ ?s a ex:Person ; ex:id 1 . {{ {l} }} UNION {{ {r} }} }}");
+            let expected = general_bag(&g, &q);
+            assert_eq!(!expected.is_empty(), answer);
+            let (actual, scans) = with_scans(|| bag(&g, &q));
+            assert_eq!(actual, expected, "{q}");
+            assert_eq!(scans.iter().all(|p| p[2].is_some()), early, "{q} {scans:?}");
+            let select = q.replace("ASK", "SELECT * WHERE");
+            assert_eq!(bag(&g, &select), general_bag(&g, &select));
         }
     }
 

@@ -1,5 +1,6 @@
 //! Reduce materialization in filtered UNION arms after ordinary SIP has
-//! bound a single subject. Keep the DP tree and its original index ranges.
+//! bound a single subject. ASK can stop at a verified match in a short arm.
+//! SELECT and the ASK fallback keep the DP trees and original index ranges.
 
 use super::*;
 use crate::dp::JoinTree;
@@ -109,6 +110,43 @@ impl<'a> Arm<'a> {
         }))
     }
 
+    // Once SIP has substituted the only shared variable with an IRI,
+    // a single complete solution of either arm proves the ASK.
+    fn witness(
+        &self,
+        graph: &Graph,
+        local: &LocalVocab,
+        key: Id,
+        remaining: &mut usize,
+    ) -> Result<Option<Bindings>, String> {
+        let [anchor, sibling, end] = self.prepared.as_slice() else {
+            return Ok(None);
+        };
+        if end.pos_vars[0].as_ref() != Some(self.excluded)
+            || end.est < eqjoin::MIN_PROBE_RANGE
+            || sibling.est < eqjoin::MIN_PROBE_RANGE
+        {
+            return Ok(None);
+        }
+        let steps = [(anchor.id_pat, 2), (sibling.id_pat, 0), (end.id_pat, 0)];
+        let mut path = smallvec::smallvec![key];
+        // eligible_arm proved that the inequality with the key is mandatory.
+        if !eqjoin::probe_chain(graph, &steps, &mut path, remaining, &|p| p[2] != key) {
+            return Ok(None);
+        }
+        path.remove(0); // The prefix already binds the key.
+        let mut b = Bindings::unsorted(
+            vec![
+                anchor.pos_vars[0].clone().unwrap(),
+                self.excluded.clone(),
+                end.pos_vars[2].clone().unwrap(),
+            ],
+            vec![path],
+        );
+        apply_filter(graph, local, &mut b, self.expr)?;
+        Ok((!b.rows.is_empty()).then_some(b))
+    }
+
     fn run(self, graph: &Graph, local: &LocalVocab, key: Id) -> Result<Bindings, String> {
         let mut b = self.eval(graph, key, &self.tree, None);
         budget::check(0)?;
@@ -173,6 +211,7 @@ pub(super) fn try_union(
     local: &LocalVocab,
     union: &GraphPattern,
     key: Id,
+    ask: bool,
 ) -> Result<Option<Bindings>, String> {
     let GraphPattern::Union { left, right } = union else {
         return Ok(None);
@@ -184,10 +223,27 @@ pub(super) fn try_union(
         return Ok(None);
     };
     eqjoin::record_probe();
+    if ask && !graph.store().is_compressed() {
+        let mut remaining = eqjoin::ASK_PROBE_LIMIT;
+        for arm in [&l, &r] {
+            if let Some(b) = arm.witness(graph, local, key, &mut remaining)? {
+                return Ok(Some(b));
+            }
+            budget::check(0)?;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
     Ok(Some(union_bindings(
         l.run(graph, local, key)?,
         r.run(graph, local, key)?,
     )))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROOT_CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Restrict the shortcut to unordered roots. Two constant tests on the same
@@ -197,8 +253,11 @@ pub(super) fn try_root(
     graph: &Graph,
     local: &mut LocalVocab,
     root: &GraphPattern,
+    ask: bool,
 ) -> Result<Option<Bindings>, String> {
     use GraphPattern as G;
+    #[cfg(test)]
+    ROOT_CHECKED.set(true);
     let (project, distinct) = match root {
         G::Distinct { inner } => (inner.as_ref(), true),
         _ => (root, false),
@@ -251,7 +310,8 @@ pub(super) fn try_root(
     if prefix.rows.is_empty() {
         return Ok(Some(Bindings::unsorted(variables.clone(), vec![])));
     }
-    let joined = if let Some(b) = try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot)?
+    let joined = if let Some(b) =
+        try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot { ask })?
     {
         b
     } else {

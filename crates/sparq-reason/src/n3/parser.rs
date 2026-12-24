@@ -527,6 +527,10 @@ struct Parser<'a> {
     left: Option<usize>,
     /// A charged parse's whole allowance, which a release never raises `left` past.
     allowance: usize,
+    #[cfg(test)]
+    plain_terms: usize,
+    #[cfg(test)]
+    plain_statements: usize,
 }
 
 /// A term every statement of a `;` / `,` list shares ([`Parser::share`]).
@@ -555,6 +559,10 @@ impl<'a> Parser<'a> {
             stopped: None,
             left: None,
             allowance: 0,
+            #[cfg(test)]
+            plain_terms: 0,
+            #[cfg(test)]
+            plain_statements: 0,
         }
     }
 
@@ -745,6 +753,12 @@ impl<'a> Parser<'a> {
                     return Err("@keywords is not Turtle".into());
                 }
                 self.directive_keywords()?;
+            } else if let Some(triple) = self.plain_statement() {
+                #[cfg(test)]
+                {
+                    self.plain_statements += 1;
+                }
+                out.push(triple);
             } else {
                 self.statement(&mut out)?;
             }
@@ -826,12 +840,11 @@ impl<'a> Parser<'a> {
             self.release(iri.len());
             return Ok(q);
         }
-        if iri == RDF_NIL {
-            // `rdf:nil` IS the empty list (N3 semantics).
-            self.release(iri.len());
-            return self.node(Term::List(Vec::new()));
+        let term = iri_or_nil(iri);
+        if matches!(term, Term::List(_)) {
+            self.release(RDF_NIL.len());
         }
-        self.node(Term::Iri(iri))
+        self.node(term)
     }
 
     fn directive_prefix(&mut self) -> Result<(), String> {
@@ -1076,12 +1089,104 @@ impl<'a> Parser<'a> {
     /// Parse a term and leave the cursor at the next token in both dialects.
     #[inline]
     fn term(&mut self, out: &mut Vec<[Term; 3]>) -> Result<Term, String> {
-        let base = self.atom(out)?;
+        let base = match self.plain_term() {
+            Some(term) => term,
+            None => self.atom(out)?,
+        };
         self.ws();
         if !self.strict && matches!(self.peek(), Some(b'!' | b'^')) {
             return self.path(base, out);
         }
         Ok(base)
+    }
+
+    /// Mixed statements still benefit from reading individual IRIs.
+    #[inline]
+    fn plain_term(&mut self) -> Option<Term> {
+        if !self.plain_terms_allowed() {
+            return None;
+        }
+        let mut at = self.i;
+        let (ns, local) = self.plain_iri(&mut at)?;
+        let term = iri_or_nil(expand_name(ns, local));
+        self.i = at;
+        #[cfg(test)]
+        {
+            self.plain_terms += 1;
+        }
+        Some(term)
+    }
+
+    fn plain_terms_allowed(&self) -> bool {
+        // Only the general reader charges allocations and substitutes quantified IRIs.
+        self.left.is_none() && !self.strict && self.quants.len() == 1 && self.quants[0].is_empty()
+    }
+
+    /// Only bare, dot-terminated IRI triples can bypass the statement grammar.
+    /// Probe on a local cursor so a path, list or comment can resume at the
+    /// original subject without undoing allocations or parser state.
+    fn plain_statement(&mut self) -> Option<[Term; 3]> {
+        if !self.plain_terms_allowed() {
+            return None;
+        }
+        let mut at = self.i;
+        let sub = self.plain_iri(&mut at)?;
+        // In verb position, <= takes priority even if a closing '>' follows.
+        if self.s[at..].starts_with(b"<=") {
+            return None;
+        }
+        let pred = self.plain_iri(&mut at)?;
+        let obj = self.plain_iri(&mut at)?;
+        if self.s.get(at) != Some(&b'.') {
+            return None;
+        }
+        let row = [sub, pred, obj].map(|(ns, local)| iri_or_nil(expand_name(ns, local)));
+        self.i = at + 1;
+        Some(row)
+    }
+
+    /// Borrow a short declared name ending in whitespace or an IRIREF
+    /// needing no resolution or escapes. Leave other tokens to the full lexer.
+    #[inline]
+    fn plain_iri(&self, at: &mut usize) -> Option<(&str, &str)> {
+        let start = *at;
+        let (ns, local, mut end) = match *self.s.get(start)? {
+            b'<' if self.base.is_empty() => {
+                let end = start + 1 + iriref_span(&self.s[start + 1..]);
+                if self.s.get(end) != Some(&b'>') {
+                    return None;
+                }
+                ("", &self.source[start + 1..end], end + 1)
+            }
+            b':' | b'a'..=b'z' | b'A'..=b'Z' => {
+                // Both statement and term probes can precede pname_token.
+                // Bound their combined work even when the delimiter is late.
+                let probe = &self.s[..self.s.len().min(start + 16)];
+                let mut colon = start;
+                while probe.get(colon)?.is_ascii_alphanumeric() {
+                    colon += 1;
+                }
+                if probe[colon] != b':' {
+                    return None;
+                }
+                let local = colon + 1;
+                let end = local
+                    + probe[local..].iter().position(|&c| {
+                        !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'-' | b':')
+                    })?;
+                if !is_ws_byte(probe[end]) {
+                    return None;
+                }
+                let ns = self.namespace(&self.source[start..colon])?;
+                (ns, &self.source[local..end], end)
+            }
+            _ => return None,
+        };
+        while self.s.get(end).is_some_and(|&c| is_ws_byte(c)) {
+            end += 1;
+        }
+        *at = end;
+        Some((ns, local))
     }
 
     /// Continue an N3 path expression `node (! pred | ^ pred)*`. `A!P` is the object
@@ -1252,6 +1357,7 @@ impl<'a> Parser<'a> {
         let mut start = self.i;
         let mut iri = String::new();
         loop {
+            self.i += iriref_span(&self.s[self.i..]);
             let Some(c) = self.peek() else { return Err("unterminated IRI".into()) };
             match c {
                 b'>' => {
@@ -1265,17 +1371,13 @@ impl<'a> Parser<'a> {
                     iri.push_str(self.token_span(start)?);
                     self.i += 1;
                     let ch = self.read_unicode_escape()?;
-                    if (ch as u32) <= 0x20 || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`') {
+                    if forbidden_iri_char(ch) {
                         return Err(format!("escaped character {ch:?} is not allowed in an IRI"));
                     }
                     iri.push(ch);
                     start = self.i;
                 }
-                // IRIREF excludes control chars, space and <>"{}|^`
-                0x00..=0x20 | b'<' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`' => {
-                    return Err(format!("illegal character 0x{c:02x} in IRI"));
-                }
-                _ => self.i += 1,
+                _ => return Err(format!("illegal character 0x{c:02x} in IRI")),
             }
         }
     }
@@ -1423,16 +1525,12 @@ impl<'a> Parser<'a> {
             self.release(ns.len());
             return out;
         };
-        let len = ns.len().saturating_add(local.len());
         // Only a charged parse needs to reborrow the namespace after mutating the parser.
         if self.left.is_some() {
-            self.charge(len)?;
+            self.charge(ns.len().saturating_add(local.len()))?;
             ns = self.namespace(pfx).expect("declared prefix");
         }
-        let mut out = String::with_capacity(len);
-        out.push_str(ns);
-        out.push_str(local);
-        Ok(out)
+        Ok(expand_name(ns, local))
     }
 
     /// Skip a name.
@@ -1801,6 +1899,43 @@ fn has_scheme(iri: &str) -> bool {
     })
 }
 
+/// In N3, rdf:nil denotes the empty list even when written as an IRI.
+fn iri_or_nil(iri: String) -> Term {
+    if iri == RDF_NIL {
+        Term::List(Vec::new())
+    } else {
+        Term::Iri(iri)
+    }
+}
+
+fn expand_name(ns: &str, local: &str) -> String {
+    let mut out = String::with_capacity(ns.len().saturating_add(local.len()));
+    out.push_str(ns);
+    out.push_str(local);
+    out
+}
+
+const fn forbidden_iri_char(ch: char) -> bool {
+    ch <= ' ' || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`')
+}
+
+/// Bytes before the next IRIREF terminator, escape or forbidden character.
+fn iriref_span(bytes: &[u8]) -> usize {
+    const STOP: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut i = 0;
+        while i < table.len() {
+            table[i] = i as u8 == b'\\' || forbidden_iri_char(i as u8 as char);
+            i += 1;
+        }
+        table
+    };
+    bytes
+        .iter()
+        .position(|&c| STOP[c as usize])
+        .unwrap_or(bytes.len())
+}
+
 /// Byte-level whitespace test for the byte-wise lexer — ONLY ASCII bytes count.
 /// In valid UTF-8 the byte values 0x85 / 0xA0 occur exclusively as CONTINUATION
 /// bytes of a multibyte character, yet read as U+0085 NEL / U+00A0 NBSP through
@@ -2078,6 +2213,117 @@ pub(super) mod parse_surface_tests {
 
     fn iri(s: &str) -> Term {
         Term::Iri(s.into())
+    }
+
+    fn charged_parser(src: &str) -> Parser<'_> {
+        let mut p = Parser::new(src);
+        p.left = Some(usize::MAX);
+        p.allowance = usize::MAX;
+        p
+    }
+
+    #[test]
+    fn plain_iris_match_charged_terms_and_decline_without_consuming_input() {
+        for (src, direct) in [
+            ("<αβ>!<p> ^ <q> .", true),
+            ("<>^^<type> .", true),
+            ("<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .", true),
+            (": \t# comment\n.", true),
+            (":abc_-:3 ! :p .", true),
+            (":12345678901234 .", true),
+            (":123456789012345 .", false),
+            (":12345678901234é .", false),
+            ("x2:key\r\n.", true),
+            ("true:value .", true),
+            ("true .", false),
+            ("_:label .", false),
+            (":a.b .", false),
+            (":last.", false),
+            (":é .", false),
+            (r":a\!b .", false),
+            ("other:term .", false),
+            ("<< ?s ?p ?o >> .", false),
+            (r"<a\u0042é\U0001F600> .", false),
+            (r"<a\u003e> .", false),
+            ("<unterminated", false),
+            ("<a b> .", false),
+            (r"<a\u005cb> .", false),
+        ] {
+            let mut fast = Parser::new(src);
+            let mut general = charged_parser(src);
+            for p in [&mut fast, &mut general] {
+                p.first_prefix = Some(("", "urn:".into()));
+                p.prefixes.insert("x2", "urn:two:".into());
+                p.prefixes.insert("true", "urn:bool:".into());
+            }
+            let (mut rows, mut expected) = (vec![], vec![]);
+            assert_eq!(fast.term(&mut rows), general.term(&mut expected), "{src}");
+            assert_eq!((fast.i, rows), (general.i, expected), "{src}");
+            assert_eq!(fast.plain_terms, usize::from(direct), "{src}");
+            assert_eq!(general.plain_terms, 0);
+        }
+        // Both parsers use the same IRIREF scanner. Check its forbidden bytes
+        // independently, including the corresponding Unicode escapes.
+        for b in (0..=b' ').chain(*b"<\"{}|^`") {
+            for src in [format!("<a{}b>", b as char), format!("<a\\u{b:04x}b>")] {
+                let mut p = Parser::new(&src);
+                assert!(p.term(&mut vec![]).is_err(), "{src:?}");
+                assert_eq!(p.plain_terms, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_iris_leave_long_prefixed_names_to_the_lexer() {
+        let long = "abcdef0123456789".repeat(8);
+        for (prefix, local) in [("key", long.as_str()), (long.as_str(), "value")] {
+            for suffix in [".", " .", ".more .", ", 'other' ."] {
+                let src = format!(
+                    "@prefix : <urn:> . @prefix {prefix}: <urn:key:> . :s :p {prefix}:{local}{suffix}"
+                );
+                let mut fast = Parser::new(&src);
+                let expected = charged_parser(&src).document().unwrap();
+                assert_eq!(fast.document().unwrap(), expected, "{src}");
+                assert_eq!(fast.plain_statements, 0, "{src}");
+                // Only the short subject and predicate take the term shortcut.
+                assert_eq!(fast.plain_terms, 2, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_iris_observe_declarations_scopes_and_dialect() {
+        for (src, strict, direct) in [
+            (
+                "@prefix : <x> . :s :p :o . @prefix : <y> . :s :p :o .",
+                false,
+                2,
+            ),
+            (
+                "<s><-p><o>. <x> <p> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .",
+                false,
+                2,
+            ),
+            ("<s> <=> <o> .", false, 0),
+            ("<s> <- <p> <o> .", false, 0),
+            ("<s> <p> <o>!<q> .", false, 0),
+            ("<s> <p> <o>, <b> ; <q> <c> .", false, 0),
+            ("<s> <p> # comment\n <o> .", false, 0),
+            ("<s> <p> <o>", false, 0),
+            ("@base <http://ex/> . <s> <p> <o> .", false, 0),
+            ("@forAll <s> . <s> <p> <o> .", false, 0),
+            ("@forSome <o> . <s> <p> <o> .", false, 0),
+            ("{ <s> <p> <o> } => { <x> <y> <z> } .", false, 0),
+            ("@prefix : <x> . :s :p :-bad .", true, 0),
+        ] {
+            let mut fast = Parser::new(src);
+            let mut general = charged_parser(src);
+            fast.strict = strict;
+            general.strict = strict;
+            assert_eq!(fast.document(), general.document(), "{src}");
+            assert_eq!(fast.plain_statements, direct, "{src}");
+            assert_eq!(general.plain_statements, 0);
+        }
     }
 
     #[test]

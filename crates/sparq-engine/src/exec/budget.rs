@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// this thread's stack. Private installation/restoration enforces nesting:
 /// a restored parent's borrow outlives the child. Only `install`/`Guard::drop`
 /// change ACTIVE's `cancel` pointer; other writers update width/bytes for the
-/// innermost frame. Private construction and the four synchronous snapshot
+/// innermost frame. Private construction and the synchronous snapshot
 /// consumers documented on `snapshot` uphold this usage-level invariant:
 /// their parallel work joins before the owning frame returns, and pointer
 /// dereferences are atomic loads.
@@ -21,10 +21,10 @@ struct CancelPtr(NonNull<AtomicBool>);
 // SAFETY: `AtomicBool` is `Sync`; moving this shared pointer to a worker is
 // sound because only atomic loads occur while the owning `with_budget` frame
 // borrows its QueryBudget, including until scoped rayon work joins. This relies
-// on private construction and the four audited consumers documented on `snapshot`.
+// on private construction and the audited consumers documented on `snapshot`.
 unsafe impl Send for CancelPtr {}
 // SAFETY: `AtomicBool` is `Sync`; all shared access through `CancelPtr` is an
-// atomic load; private construction and the four audited scoped-join consumers
+// atomic load. Private construction and the audited scoped-join consumers
 // documented on `snapshot` keep the owning `with_budget` frame alive.
 unsafe impl Sync for CancelPtr {}
 
@@ -288,11 +288,11 @@ pub(crate) fn add_bytes(n: usize) {
 
 /// Snapshot of the installed limits for local planning and Rayon workers.
 ///
-/// This lifetime-free Copy is trusted only inside exec. It must
-/// not escape its owning with_budget frame or enter detached work. The four
-/// parallel consumers are scan SELECT-JSON, bindings SELECT-JSON, parallel hash join,
-/// and the parallel residual anti-join; all join before returning. A new
-/// consumer must establish the same owner lifetime and scoped-join invariant.
+/// This lifetime-free copy must stay inside exec and must never escape its
+/// owning `with_budget` frame or enter detached work. Scan SELECT-JSON,
+/// bindings SELECT-JSON, the hash join, the direct join and the residual
+/// anti-join all join their Rayon workers before returning. Every new
+/// consumer must preserve this lifetime and scoped-join invariant.
 #[inline]
 pub(in crate::exec) fn snapshot() -> Limits {
     ACTIVE.with(|a| a.get())
@@ -493,7 +493,7 @@ pub(super) fn failed_worker_rows<T>(cause: BudgetExceeded) -> Vec<T> {
 }
 
 // Raise and clear the real cancellation flag within one worker poll.
-// A single-thread Rayon pool keeps the trigger local to each test.
+// Only the thread installing the pulse can trigger it.
 #[cfg(test)]
 thread_local! {
     static WORKER_PULSE: Cell<Option<(usize, std::sync::Arc<AtomicBool>)>> = const { Cell::new(None) };
@@ -511,24 +511,26 @@ fn worker_pulse() -> Option<std::sync::Arc<AtomicBool>> {
 }
 
 #[cfg(all(test, feature = "parallel"))]
+pub(super) fn with_worker_pulse(after: usize, run: impl FnOnce(&mut QueryBudget)) {
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    WORKER_PULSE.set(Some((after, flag.clone())));
+    run(&mut QueryBudget::cancelled_by(flag.clone()));
+    assert!(WORKER_PULSE.take().is_none(), "no worker polled");
+    assert!(!flag.load(Ordering::Relaxed));
+    assert_eq!(failure(), None);
+}
+
+#[cfg(all(test, feature = "parallel"))]
 mod worker_cancel_tests {
     use super::*;
     use crate::exec::{hash_join, Bindings, Row, Variable, PAR_THRESHOLD};
-    use std::sync::Arc;
 
     fn pulse(after: usize, run: impl FnOnce(&mut QueryBudget) + Send) {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .unwrap();
-        pool.install(|| {
-            let flag = Arc::new(AtomicBool::new(false));
-            WORKER_PULSE.set(Some((after, flag.clone())));
-            run(&mut QueryBudget::cancelled_by(flag.clone()));
-            assert!(WORKER_PULSE.take().is_none(), "no worker polled");
-            assert!(!flag.load(Ordering::Relaxed));
-            assert_eq!(failure(), None);
-        });
+        pool.install(|| with_worker_pulse(after, run));
     }
 
     fn rows(n: usize) -> Bindings {
@@ -555,6 +557,30 @@ mod worker_cancel_tests {
                 PAR_THRESHOLD
             );
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unique_probe_polls_for_cancellation_during_consecutive_misses() {
+        for n in [PAR_THRESHOLD - 1, PAR_THRESHOLD] {
+            let mut build = rows(1);
+            build.rows[0][0] = 2;
+            let mut probe = rows(n);
+            probe.rows.last_mut().unwrap()[0] = 2;
+
+            // Only the second batch sees cancellation. The flag is clear
+            // by the final check, and only the last probe would match.
+            pulse(1, |budget| {
+                with_budget(budget, || {
+                    let joined = hash_join(build, probe);
+                    assert_eq!(
+                        failure(),
+                        Some(QueryFailure::Budget(BudgetExceeded::Cancelled))
+                    );
+                    assert!(joined.rows.is_empty());
+                });
+            });
+        }
     }
 
     #[test]
