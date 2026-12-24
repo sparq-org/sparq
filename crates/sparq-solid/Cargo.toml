@@ -64,6 +64,8 @@ sparq-zk = { path = "../sparq-zk", version = "0.1.9", optional = true }
 # version): `sparq-vc` is `publish = false`, so like `trust-graph` this is a research-only
 # feature and is not part of sparq-solid's published feature set.
 sparq-vc = { path = "../sparq-vc", version = "0.1.9", optional = true }
+# The control-document name rule, shared with the LWS server.
+sparq-control-name = { path = "../sparq-control-name" }
 oxrdf.workspace = true
 spargebra.workspace = true
 rustc-hash.workspace = true

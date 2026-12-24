@@ -256,7 +256,7 @@ impl OdrlEnforcement {
             return false;
         }
         if mode != Mode::Read
-            && (target.ends_with('/') || crate::decide::is_control_document_name(target))
+            && (target.ends_with('/') || crate::is_control_document_name(target))
         {
             return false;
         }

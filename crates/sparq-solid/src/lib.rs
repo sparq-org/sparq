@@ -77,7 +77,9 @@ pub use authindex::{pair_principal, triple_principal, AuthIndex, Mode, Session};
 // sq-3jtd.9: the ACP conformance harness entry types.
 pub use conformance::{AcpScenario, AcrBuilder, Decision, Expect, ScenarioReport};
 // issue #992 Phase-1 (sq-snopa.1/.2/.3): the per-resource WAC decision types.
-pub use decide::{is_control_document_name, AclScope, AclStatus, EffectiveAcl, WacDecision};
+pub use decide::{AclScope, AclStatus, EffectiveAcl, WacDecision};
+// The control-document name rule, shared with the LWS server (issue #4964).
+pub use sparq_control_name::is_control_document_name;
 // sq-3jtd.8: the WAC conformance harness entry types (the decision/expectation
 // /report vocabulary is the shared `conformance::{Decision, Expect, ScenarioReport}`).
 pub use wac_conformance::{AclBuilder, AuthBuilder, WacScenario};

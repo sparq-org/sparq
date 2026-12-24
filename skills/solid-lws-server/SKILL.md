@@ -766,7 +766,13 @@ same bytes.
 
 Use a trailing slash for containers. A resource and container cannot coexist at
 slash-equivalent paths. ACL resources use the sibling `.acl` convention and
-are themselves protected by `acl:Control`. A name ending in `.meta` (any case, %-decoded too)
+are themselves protected by `acl:Control`. A create follows the wider rule `sparq-solid`
+applies, `is_control_document_name` (shared through the dependency-free `sparq-control-name`
+crate): `.acl` and `.acr`, in any case, percent-encoded, or with trailing slashes or dots. A
+`POST` whose `Slug` reads as one is refused for everyone. A `PUT` or `PATCH` to such a name, a
+missing ancestor container of such a name, and a restore from trash to one need `acl:Control`.
+Only `.acl` itself governs access: what is stored under the other names is read and deleted as an
+ordinary resource. A name ending in `.meta` (any case, %-decoded too)
 is where the LWS surface keeps a resource's linkset record, so the LDP surface answers `404` for
 it on every method a request is routed for (a CORS preflight is answered before routing),
 whichever surfaces are enabled. A container of that name (`X.meta/`) and what lies under it are

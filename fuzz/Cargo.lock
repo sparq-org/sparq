@@ -1805,6 +1805,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-control-name"
+version = "0.1.0"
+
+[[package]]
 name = "sparq-core"
 version = "0.1.9"
 dependencies = [
@@ -1942,6 +1946,7 @@ version = "0.1.9"
 dependencies = [
  "oxrdf 0.3.3",
  "rustc-hash",
+ "sparq-control-name",
  "sparq-core",
  "sparq-engine",
  "sparq-reason",

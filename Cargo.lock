@@ -5319,6 +5319,10 @@ name = "sparq-conformance-floors"
 version = "0.1.9"
 
 [[package]]
+name = "sparq-control-name"
+version = "0.1.0"
+
+[[package]]
 name = "sparq-core"
 version = "0.1.9"
 dependencies = [
@@ -5738,6 +5742,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solid-oidc-verifier",
+ "sparq-control-name",
  "sparq-core",
  "sparq-engine",
  "sparq-http3",
@@ -6188,6 +6193,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "serde_json",
  "sparq-conformance-floors",
+ "sparq-control-name",
  "sparq-core",
  "sparq-engine",
  "sparq-policy",
