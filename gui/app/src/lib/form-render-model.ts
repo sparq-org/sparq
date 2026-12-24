@@ -58,12 +58,43 @@ const RDF_LANG = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 export function emptyTermFor(field: FormField, widgetIri = field.widget.editor): TermRef {
   switch (editorKind(widgetIri)) {
     case "iri-ref": return { kind: "iri", value: "" };
-    case "blank-node": case "nested": return { kind: "bnode", value: "" };
-    case "boolean": return { kind: "literal", value: "false", datatype: `${XSD}boolean` };
+    case "blank-node": case "nested": {
+      // A part that must have an IRI is typed; any other is created as an unnamed node.
+      const kinds = field.constraints.node_kind ?? [];
+      const named = kinds.length > 0 && !kinds.some((kind) => kind.includes("BlankNode"));
+      return { kind: named ? "iri" : "bnode", value: "" };
+    }
+    case "boolean": return { kind: "literal", value: "", datatype: `${XSD}boolean` };
     case "date": return { kind: "literal", value: "", datatype: `${XSD}date` };
     case "datetime": return { kind: "literal", value: "", datatype: `${XSD}dateTime` };
     case "lang-text": case "lang-textarea": return { kind: "literal", value: "", datatype: RDF_LANG, language: field.constraints.language_in?.[0] ?? "" };
-    case "enum": return field.constraints.in_values?.[0] ?? { kind: "literal", value: "" };
+    case "enum": return { kind: "literal", value: "" };
     default: return { kind: "literal", value: "", datatype: field.constraints.datatype?.[0] };
   }
+}
+
+/**
+ * Whether an edit of this field can be written: it is editable and its path is one
+ * forward predicate. The host refuses edits to any other field, so it stays read-only.
+ */
+export function isWritable(field: FormField): boolean {
+  return field.editable && !field.inverse && /^<[^<>]+>$/.test(field.path);
+}
+
+/**
+ * The `xsd:dateTime` for a `datetime-local` control's value, which has no seconds and no
+ * time zone. Keeps the zone of the value being edited, so editing never moves the instant.
+ */
+export function dateTimeLexical(control: string, previous: string): string {
+  if (control === "") return "";
+  const zone = /(Z|[+-]\d{2}:\d{2})$/.exec(previous)?.[1] ?? "";
+  return `${/T\d{2}:\d{2}$/.test(control) ? `${control}:00` : control}${zone}`;
+}
+
+/** `term` with a language tag, or without one where the field also takes plain text. */
+export function withLanguage(term: TermRef, language: string, field: FormField): TermRef {
+  const plain = language === "" && field.constraints.datatype?.includes(`${XSD}string`);
+  return plain
+    ? { kind: "literal", value: term.value }
+    : { kind: "literal", value: term.value, datatype: RDF_LANG, language };
 }

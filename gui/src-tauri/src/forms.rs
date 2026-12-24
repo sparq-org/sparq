@@ -1,27 +1,37 @@
 // [GPT-5.6] sq-1cnox — feature-gated native workspace FormDescription derivation.
 //
 // The webview sends serialized snapshots of the active workspace's data and shapes graphs,
-// plus an RDF focus node, mode, and optional explicit shape. Feature-on builds parse those
-// inputs, call sparq_forms::derive_form, and return its serde JSON verbatim. Feature-off
+// plus an RDF focus node and options. Feature-on builds hand them to `sparq_forms::host`,
+// which the hosted-web bridge uses too, and return its serde JSON verbatim. Feature-off
 // builds keep the same registered Tauri command but fail loudly with a rebuild hint; they
 // never substitute a demo or fabricated description.
 
 /// Derive one complete `sparq_forms::FormDescription` from the active workspace snapshots.
 ///
-/// `dataset` and `shapes` use `format` (the operational GUI sends N-Quads). `focus` and
-/// `shape` are structured RDF-node strings: an absolute IRI or a `_:`-prefixed blank-node
-/// label. `mode` is `"edit"` or `"view"`. The returned string is the direct serde JSON for
-/// the native description; the frontend must not reconstruct keys, groups, or widgets.
-#[tauri::command]
+/// `dataset` and `shapes` use `format` (the operational GUI sends N-Quads). `focus` is a
+/// structured RDF-node string: an absolute IRI or a `_:`-prefixed blank-node label.
+/// `options` is the JSON object `sparq_forms::host::HostOptions` reads (`mode`, `shape`,
+/// `validate`, `blank_nodes`), the same one the hosted-web bridge takes. The returned
+/// string is the direct serde JSON for the native description; the frontend must not
+/// reconstruct keys, groups, or widgets.
+#[tauri::command(async)]
 pub fn derive_form(
     dataset: String,
     shapes: String,
     format: String,
     focus: String,
-    mode: String,
-    shape: Option<String>,
+    options: serde_json::Value,
 ) -> Result<String, String> {
-    run_derive_form(&dataset, &shapes, &format, &focus, &mode, shape.as_deref())
+    run_derive_form(&dataset, &shapes, &format, &focus, &options)
+}
+
+/// Review an edited form: validate it on an overlay, run guard mode, and return the SPARQL
+/// update that commits it, as `sparq_forms::Review` serde JSON. `request` is a JSON
+/// `sparq_forms::host::ReviewRequest`, which carries the workspace snapshot. Nothing is
+/// written here: the webview runs the returned update through its ordinary update path.
+#[tauri::command(async)]
+pub fn review_form(request: String) -> Result<String, String> {
+    run_review_form(&request)
 }
 
 #[cfg(feature = "forms")]
@@ -30,51 +40,24 @@ fn run_derive_form(
     shapes: &str,
     format: &str,
     focus: &str,
-    mode: &str,
-    shape: Option<&str>,
+    options: &serde_json::Value,
 ) -> Result<String, String> {
-    use sparq_forms::{FormOptions, Mode};
-
-    let data = sparq_core::Graph::load_dataset(dataset, format).map_err(|error| {
-        format!("Could not parse the workspace data graph as {format}: {error}")
-    })?;
-    let shapes = sparq_core::Graph::load_dataset(shapes, format).map_err(|error| {
-        format!("Could not parse the workspace shapes graph as {format}: {error}")
-    })?;
-    let focus = parse_node(focus, "focus")?;
-    let mode = match mode {
-        "edit" => Mode::Edit,
-        "view" => Mode::View,
-        other => {
-            return Err(format!(
-                "Unsupported form mode {other:?}; expected \"edit\" or \"view\"."
-            ));
-        }
-    };
-    let shape = shape.map(|value| parse_node(value, "shape")).transpose()?;
-    let options = FormOptions {
-        mode,
-        shape,
-        ..FormOptions::default()
-    };
-    let description = sparq_forms::derive_form(&data, &shapes, &focus, &options);
-    serde_json::to_string(&description)
-        .map_err(|error| format!("Could not serialize the derived form description: {error}"))
+    use sparq_forms::host;
+    host::derive(
+        dataset,
+        shapes,
+        focus,
+        format,
+        &host::HostOptions::from_json(options)?,
+    )
 }
 
 #[cfg(feature = "forms")]
-fn parse_node(value: &str, field: &str) -> Result<oxrdf::Term, String> {
-    if let Some(label) = value.strip_prefix("_:") {
-        return oxrdf::BlankNode::new(label)
-            .map(oxrdf::Term::from)
-            .map_err(|error| format!("Invalid {field} blank node {value:?}: {error}"));
-    }
-    oxrdf::NamedNode::new(value)
-        .map(oxrdf::Term::from)
-        .map_err(|error| format!("Invalid {field} IRI {value:?}: {error}"))
+fn run_review_form(request: &str) -> Result<String, String> {
+    sparq_forms::host::review(request, None)
 }
 
-/// Lean-build stub: form derivation is absent, so report an actionable unavailable state
+/// Lean-build stubs: the forms stack is absent, so report an actionable unavailable state
 /// instead of returning a no-op or demo FormDescription.
 #[cfg(not(feature = "forms"))]
 fn run_derive_form(
@@ -82,15 +65,19 @@ fn run_derive_form(
     _shapes: &str,
     _format: &str,
     _focus: &str,
-    _mode: &str,
-    _shape: Option<&str>,
+    _options: &serde_json::Value,
 ) -> Result<String, String> {
-    Err(
-        "Form derivation is unavailable in this build — rebuild the desktop app with \
-         `cargo build --features forms` to enable the native forms bridge."
-            .to_string(),
-    )
+    Err(UNAVAILABLE.to_string())
 }
+
+#[cfg(not(feature = "forms"))]
+fn run_review_form(_request: &str) -> Result<String, String> {
+    Err(UNAVAILABLE.to_string())
+}
+
+#[cfg(not(feature = "forms"))]
+const UNAVAILABLE: &str = "Form derivation is unavailable in this build — rebuild the desktop \
+     app with `cargo build --features forms` to enable the native forms bridge.";
 
 #[cfg(test)]
 mod tests {
@@ -144,8 +131,7 @@ mod tests {
                 SHAPES,
                 "turtle",
                 "http://example.org/alice",
-                mode_text,
-                None,
+                &serde_json::json!({ "mode": mode_text }),
             )
             .expect("applicable shape derives");
             assert_eq!(actual, direct_description(mode, None));
@@ -171,8 +157,7 @@ mod tests {
             SHAPES,
             "turtle",
             "http://example.org/alice",
-            "edit",
-            Some(AUDIT_SHAPE),
+            &serde_json::json!({ "mode": "edit", "shape": AUDIT_SHAPE }),
         )
         .expect("explicit shape derives");
         assert_eq!(
@@ -187,6 +172,44 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "forms")]
+    fn a_review_validates_the_edit_and_returns_the_commit() {
+        let workspace = format!("{DATA}{SHAPES}");
+        let form = run_derive_form(
+            &workspace,
+            &workspace,
+            "turtle",
+            "http://example.org/alice",
+            &serde_json::json!({}),
+        )
+        .expect("form derives");
+        let review = |name: Option<&str>| -> serde_json::Value {
+            let mut edited: serde_json::Value = serde_json::from_str(&form).expect("form JSON");
+            let field = &mut edited["groups"][0]["fields"][0];
+            match name {
+                Some(name) => field["values"][0]["term"]["value"] = name.into(),
+                None => field["values"] = serde_json::json!([]),
+            }
+            let request = serde_json::json!({
+                "data": workspace,
+                "format": "turtle",
+                "focus": "http://example.org/alice",
+                "edit": { "edited": edited },
+                "options": { "guard": true },
+            });
+            let review = run_review_form(&request.to_string()).expect("review runs");
+            serde_json::from_str(&review).expect("review JSON")
+        };
+        let valid = review(Some("Alicia"));
+        assert_eq!(valid["guard"]["passes"], true);
+        assert!(valid["update"].as_str().unwrap().contains("\"Alicia\""));
+        let invalid = review(None);
+        assert_eq!(invalid["guard"]["passes"], false);
+        let field = &invalid["description"]["groups"][0]["fields"][0];
+        assert_eq!(field["validation"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     #[cfg(not(feature = "forms"))]
     fn lean_build_returns_actionable_unavailable_error() {
         let result = run_derive_form(
@@ -194,17 +217,18 @@ mod tests {
             "nor are shapes",
             "nquads",
             "http://example.org/alice",
-            "edit",
-            None,
+            &serde_json::json!({ "mode": "edit" }),
         );
-        let error = result.expect_err("lean build must not fabricate a FormDescription");
-        assert!(
-            error.contains("unavailable"),
-            "error must name the state: {error}"
-        );
-        assert!(
-            error.contains("--features forms"),
-            "error must explain how to enable the bridge: {error}"
-        );
+        for result in [result, run_review_form("not parsed either")] {
+            let error = result.expect_err("lean build must not fabricate a form");
+            assert!(
+                error.contains("unavailable"),
+                "error must name the state: {error}"
+            );
+            assert!(
+                error.contains("--features forms"),
+                "error must explain how to enable the bridge: {error}"
+            );
+        }
     }
 }

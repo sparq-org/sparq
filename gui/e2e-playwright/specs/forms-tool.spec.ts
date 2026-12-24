@@ -24,25 +24,27 @@ test.describe("forms-tool (desktop persona)", () => {
 
     let calls = (await readIpcLog(page)).filter((entry) => entry.cmd === "derive_form");
     let args = calls.at(-1)?.args as Record<string, unknown>;
+    const options = () => args.options as Record<string, unknown>;
     expect(args.focus).toBe(`${EX}bob`);
     expect(args.dataset).toBe(args.shapes);
     expect(args.format).toBe("nquads");
-    expect(args.mode).toBe("edit");
-    expect(args.shape).toBeUndefined();
+    expect(options().mode).toBe("edit");
+    expect(options().shape).toBeUndefined();
 
     await panel.locator('[data-form-mode-choice="view"]').click();
     await expect(panel.locator("[data-form-renderer]")).toHaveAttribute("data-form-mode", "view");
     calls = (await readIpcLog(page)).filter((entry) => entry.cmd === "derive_form");
     args = calls.at(-1)?.args as Record<string, unknown>;
     expect(args.focus).toBe(`${EX}bob`);
-    expect(args.mode).toBe("view");
-    expect(args.shape).toBe(`${EX}PersonShape`);
+    expect(options().mode).toBe("view");
+    expect(options().shape).toBe(`${EX}PersonShape`);
 
     await panel.locator("[data-form-shape-switcher]").selectOption({ label: "Auditable" });
     await expect
       .poll(async () => {
         const log = (await readIpcLog(page)).filter((entry) => entry.cmd === "derive_form");
-        return (log.at(-1)?.args as Record<string, unknown>)?.shape;
+        const last = log.at(-1)?.args as { options?: Record<string, unknown> } | undefined;
+        return last?.options?.shape;
       })
       .toBe(`${EX}AuditableShape`);
   });
@@ -96,5 +98,37 @@ test.describe("forms-tool (desktop persona)", () => {
     await panel.locator('[data-form-mode-choice="edit"]').click();
     await expect(field.locator('[data-field-editor="text"]')).toBeVisible();
     await expect(input).toHaveValue("Edited name");
+  });
+
+  test("the native host reviews each edit and the commit runs in the workspace", async ({ page }) => {
+    const panel = page.locator('[data-tool-panel="forms"]');
+    const input = panel.getByRole("textbox", { name: "Workspace name" });
+    await input.fill("A");
+    await expect(input).toHaveAttribute("aria-invalid", "true");
+    await expect(panel.getByText("The name is too short")).toBeVisible();
+
+    // The native host has no store: it is sent the workspace with the edit.
+    const reviews = (await readIpcLog(page)).filter((entry) => entry.cmd === "review_form");
+    const request = JSON.parse((reviews.at(-1)?.args as { request: string }).request);
+    expect(request.data).toContain(`<${EX}alice> <http://xmlns.com/foaf/0.1/name> "Alice"`);
+    expect(request.edit.edited.groups[0].fields[0].values[0].term.value).toBe("A");
+
+    await panel.locator("[data-form-commit]").click();
+    await expect(panel.locator('[data-form-notice="blocked"]')).toContainText("new violations");
+    await expect(panel.locator("[data-form-guard-report]")).toContainText("The name is too short");
+
+    await input.fill("Alicia");
+    await expect(input).not.toHaveAttribute("aria-invalid", "true");
+    await panel.locator("[data-form-commit]").click();
+    await expect(panel.locator('[data-form-notice="done"]')).toContainText("1 added, 1 removed");
+    // The form is derived again from the changed store.
+    await expect
+      .poll(async () => {
+        const calls = (await readIpcLog(page)).filter((entry) => entry.cmd === "derive_form");
+        return (calls.at(-1)?.args as { dataset: string }).dataset.includes('"Alicia"');
+      })
+      .toBe(true);
+    await expect(input).toHaveValue("Alicia");
+    await expect(panel.locator("[data-form-draft-state]")).toHaveText("No unsaved edits");
   });
 });

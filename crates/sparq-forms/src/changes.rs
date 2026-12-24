@@ -67,6 +67,17 @@ impl Changes {
         Changes { added, removed }
     }
 
+    /// These changes followed by `next`: where the two disagree, `next` decides.
+    pub(crate) fn then(self, next: Changes) -> Self {
+        let mut added = self.added;
+        added.retain(|triple| !next.removed.contains(triple));
+        added.extend(next.added.iter().cloned());
+        let mut removed = self.removed;
+        removed.retain(|triple| !next.added.contains(triple));
+        removed.extend(next.removed);
+        Changes::new(added, removed)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty()
     }
@@ -112,10 +123,13 @@ impl Changes {
         Ok(out)
     }
 
+    /// The changes for display, in a stable order.
     pub(crate) fn to_set(&self) -> ChangeSet {
         let refs = |triples: &[Triple]| {
+            let mut triples: Vec<&Triple> = triples.iter().collect();
+            triples.sort_by_cached_key(|triple| triple.to_string());
             triples
-                .iter()
+                .into_iter()
                 .map(|triple| TripleRef {
                     subject: TermRef::from_term(&triple.subject.clone().into()),
                     predicate: triple.predicate.as_str().to_string(),

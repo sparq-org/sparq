@@ -5,10 +5,12 @@ import assert from "node:assert/strict";
 import {
   deriveFormWith,
   FormsBridgeUnavailableError,
-  formOptionsJson,
+  formOptions,
   formWorkspaceSnapshot,
   type DeriveFormRequest,
+  reviewFormWith,
   type FormHostAdapters,
+  type ReviewFormRequest,
 } from "./forms-bridge.js";
 
 const DATASET =
@@ -78,12 +80,13 @@ function response(mode = "edit", shape = SHAPE.value): string {
   });
 }
 
-test("formOptionsJson emits the host's snake_case mode/shape options", () => {
-  assert.equal(formOptionsJson(REQUEST), '{"mode":"edit"}');
-  assert.equal(
-    formOptionsJson({ ...REQUEST, mode: "view", shape: SHAPE }),
-    '{"mode":"view","shape":"http://example.org/PersonShape"}',
-  );
+// The form has to come back with an edit, so every derivation asks for the graph's own labels.
+const EDIT_OPTIONS = { mode: "edit", validate: true, blank_nodes: "source" };
+const VIEW_OPTIONS = { ...EDIT_OPTIONS, mode: "view", shape: SHAPE.value };
+
+test("formOptions are the host's snake_case options", () => {
+  assert.deepEqual(formOptions(REQUEST), EDIT_OPTIONS);
+  assert.deepEqual(formOptions({ mode: "view", shape: SHAPE }), VIEW_OPTIONS);
 });
 
 test("desktop focus/mode/shape request invokes only Tauri with the expected workspace args", async () => {
@@ -109,8 +112,7 @@ test("desktop focus/mode/shape request invokes only Tauri with the expected work
     shapes: DATASET,
     format: "nquads",
     focus: FOCUS.value,
-    mode: "view",
-    shape: SHAPE.value,
+    options: VIEW_OPTIONS,
   });
   assert.equal(webCalls, 0);
   assert.equal(result.source, "desktop");
@@ -145,13 +147,9 @@ test("web mode/shape request invokes deriveForm with data, shapes, focus, format
     },
   );
 
-  assert.deepEqual(webArgs, [
-    DATASET,
-    DATASET,
-    FOCUS.value,
-    "nquads",
-    '{"mode":"view","shape":"http://example.org/PersonShape"}',
-  ]);
+  const options = webArgs?.pop();
+  assert.deepEqual(JSON.parse(String(options)), VIEW_OPTIONS);
+  assert.deepEqual(webArgs, [DATASET, DATASET, FOCUS.value, "nquads"]);
 });
 
 test("an absent web bridge is explicit and never supplies demo content", async () => {
@@ -163,5 +161,58 @@ test("an absent web bridge is explicit and never supplies demo content", async (
         webDerive: () => null,
       }),
     FormsBridgeUnavailableError,
+  );
+});
+
+const REVIEW = JSON.stringify({
+  description: JSON.parse(response()),
+  changes: { added: [], removed: [] },
+  outside: { added: [], removed: [] },
+});
+const REVIEW_REQUEST: ReviewFormRequest = {
+  data: DATASET,
+  focus: FOCUS,
+  patch: { added: [], removed: [] },
+  options: { guard: true },
+};
+
+test("a review goes to one host, and only the desktop one is sent the workspace", async () => {
+  const sent: Record<string, Record<string, unknown>> = {};
+  const review = (desktopAvailable: boolean) => reviewFormWith(REVIEW_REQUEST, {
+    desktopAvailable,
+    desktopReview: async (json) => {
+      sent.desktop = JSON.parse(json);
+      return REVIEW;
+    },
+    webReview: (json) => {
+      sent.web = JSON.parse(json);
+      return REVIEW;
+    },
+  });
+  await review(true);
+  assert.equal(sent.web, undefined);
+  const { data, format, ...common } = sent.desktop;
+  assert.deepEqual([data, format], [DATASET, "nquads"]);
+  await review(false);
+  assert.deepEqual(sent.web, common);
+  assert.deepEqual(common, {
+    focus: FOCUS.value,
+    form: EDIT_OPTIONS,
+    edit: { patch: { added: [], removed: [] } },
+    options: { guard: true },
+  });
+});
+
+test("a missing review bridge and a malformed review are errors", async () => {
+  const review = (json: string | null) => reviewFormWith(REVIEW_REQUEST, {
+    desktopAvailable: false,
+    desktopReview: async () => null,
+    webReview: () => json,
+  });
+  await assert.rejects(() => review(null), FormsBridgeUnavailableError);
+  await assert.rejects(() => review('{"description":{}}'), /Review\.description/);
+  await assert.rejects(
+    () => review(REVIEW.replace('"added":[]', '"added":[{}]')),
+    /Review\.changes\.added\[0\]/,
   );
 });

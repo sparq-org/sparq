@@ -240,12 +240,18 @@ export async function nativeDeriveForm(args: {
   shapes: string;
   format: string;
   focus: string;
-  mode: string;
-  shape?: string;
+  options: object;
 }): Promise<string | null> {
   const invoke = tauriInvoke();
   if (!invoke) return null;
   return invoke<string>("derive_form", args);
+}
+
+/** Review an edited form through the native bridge: `request` is a `sparq_forms::host::ReviewRequest`. */
+export async function nativeReviewForm(request: string): Promise<string | null> {
+  const invoke = tauriInvoke();
+  if (!invoke) return null;
+  return invoke<string>("review_form", { request });
 }
 
 /** True when the runtime exposes the Tauri invocation adapter used by `derive_form`. */

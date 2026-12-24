@@ -68,20 +68,18 @@ impl HostOptions {
             .transpose()?;
         let validate = match member("validate") {
             None => false,
-            Some(validate) => validate
-                .as_bool()
-                .ok_or_else(|| format!("Invalid validate option {validate}; expected a boolean."))?,
+            Some(validate) => validate.as_bool().ok_or_else(|| {
+                format!("Invalid validate option {validate}; expected a boolean.")
+            })?,
         };
         let blank_nodes = match member("blank_nodes") {
             None => BlankNodeLabels::Renamed,
             Some(labels) => match labels.as_str() {
                 Some("renamed") => BlankNodeLabels::Renamed,
                 Some("source") => BlankNodeLabels::Source,
-                _ => {
-                    return Err(format!(
-                        "Unsupported blank_nodes option {labels}; expected \"renamed\" or \"source\"."
-                    ))
-                }
+                _ => return Err(format!(
+                    "Unsupported blank_nodes option {labels}; expected \"renamed\" or \"source\"."
+                )),
             },
         };
         Ok(HostOptions {
@@ -97,9 +95,8 @@ impl HostOptions {
 }
 
 fn load(text: &str, format: &str, what: &str) -> Result<Graph, String> {
-    Graph::load_dataset(text, format).map_err(|error| {
-        format!("Could not parse the workspace {what} graph as {format}: {error}")
-    })
+    Graph::load_dataset(text, format)
+        .map_err(|error| format!("Could not parse the workspace {what} graph as {format}: {error}"))
 }
 
 /// Derives one form from serialized graphs, and returns its serde JSON.

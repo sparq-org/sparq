@@ -181,6 +181,29 @@ fn honours_mode_and_explicit_shape_arguments() {
 }
 
 #[test]
+fn validate_attaches_results_with_suggested_repairs() {
+    let shapes = PERSON_SHAPE.replace("xsd:string", "xsd:integer") + "ex:NameShape sh:in ( 1 ) .";
+    let fields = |validate: bool| -> Value {
+        let arguments = json!({ "focus": ALICE, "shapes": shapes, "validate": validate });
+        let (text, is_error) = tool_text(&describe(&mut server(), arguments));
+        assert!(!is_error, "{}", text);
+        let payload: Value = serde_json::from_str(&text).expect("payload is JSON");
+        payload["groups"][0]["fields"][0].clone()
+    };
+    assert_eq!(fields(false)["validation"], Value::Null);
+    let field = fields(true);
+    let suggestion = &field["validation"]
+        .as_array()
+        .expect("the name violates sh:in")
+        .iter()
+        .find(|hint| hint["source_component"].as_str().unwrap().ends_with("#InConstraintComponent"))
+        .expect("an sh:in result")["suggestions"][0];
+    assert_eq!(suggestion["kind"], "closest-value");
+    assert_eq!(suggestion["changes"]["added"][0]["object"]["value"], "1");
+    assert!(suggestion["update"].as_str().unwrap().starts_with("DELETE"));
+}
+
+#[test]
 fn blank_node_focus_uses_the_underscore_colon_convention() {
     let (text, is_error) = tool_text(&describe(
         &mut server(),

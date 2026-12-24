@@ -7,8 +7,87 @@
 // any `Object.prototype` stand-in; the mock could no longer be reached, and the hosted-web
 // journeys (specs/forms-tool.web.spec.ts) now drive the real derivation instead.
 
+// `review_form` is mocked for the one rule this form has, a name of at least two characters.
+// Its update is real SPARQL, which the in-tab engine runs, so a commit really changes the
+// workspace. The host's own behaviour is covered by the Rust tests and the web journeys.
+
 export const formsMockPrelude = `
-  function formsMockDescription(focus, mode, selectedShape) {
+  function formsMockName(dataset, focus) {
+    var found = String(dataset || "").split("\\n").map(function (line) {
+      var head = "<" + focus + "> <http://example.org/name> ";
+      return line.indexOf(head) === 0 ? /^"([^"]*)"/.exec(line.slice(head.length)) : null;
+    }).filter(Boolean)[0];
+    return found ? found[1] : null;
+  }
+  function formsMockReview(request) {
+    var NAME = "http://example.org/name";
+    var term = function (name) { return { kind: "literal", value: name }; };
+    var names = function (form) {
+      return form.groups[0].fields[0].values.map(function (value) { return value.term.value; });
+    };
+    var before = request.edit.before;
+    var stored = names(before);
+    var patch = request.edit.patch || { added: [], removed: [] };
+    var edited = names(request.edit.edited || before)
+      .filter(function (name) {
+        return !patch.removed.some(function (triple) { return triple.object.value === name; });
+      })
+      .concat(patch.added.map(function (triple) { return triple.object.value; }));
+    var triple = function (name) {
+      return { subject: before.focus, predicate: NAME, object: term(name) };
+    };
+    var changes = {
+      added: edited.filter(function (name) { return stored.indexOf(name) < 0; }).map(triple),
+      removed: stored.filter(function (name) { return edited.indexOf(name) < 0; }).map(triple)
+    };
+    var short = edited.filter(function (name) { return name.length < 2; });
+    var description = JSON.parse(JSON.stringify(before));
+    var field = description.groups[0].fields[0];
+    field.values = edited.map(function (name) { return { term: term(name) }; });
+    field.validation = short.map(function (name) {
+      return {
+        source_component: "http://www.w3.org/ns/shacl#MinLengthConstraintComponent",
+        message: "The name is too short",
+        value: term(name),
+        severity: "http://www.w3.org/ns/shacl#Violation",
+        suggestions: [{
+          kind: "sparql-update",
+          message: "Use the stored name",
+          changes: { added: stored.map(triple), removed: [triple(name)] }
+        }]
+      };
+    });
+    var rows = function (list) {
+      return list.map(function (item) {
+        return "<" + item.subject.value + "> <" + NAME + "> " + JSON.stringify(item.object.value) + " .";
+      }).join(" ");
+    };
+    var dirty = changes.added.length + changes.removed.length > 0;
+    return JSON.stringify({
+      description: description,
+      changes: changes,
+      outside: { added: [], removed: [] },
+      update: dirty
+        ? "DELETE { " + rows(changes.removed) + " } INSERT { " + rows(changes.added) + " } WHERE {}"
+        : undefined,
+      guard: request.options && request.options.guard ? {
+        passes: short.length === 0,
+        new: short.map(function (name) {
+          return {
+            focus: before.focus,
+            value: term(name),
+            source_shape: { kind: "iri", value: "http://example.org/NameShape" },
+            source_component: "http://www.w3.org/ns/shacl#MinLengthConstraintComponent",
+            severity: "http://www.w3.org/ns/shacl#Violation",
+            message: "The name is too short"
+          };
+        }),
+        remaining: 0,
+        resolved: 0
+      } : undefined
+    });
+  }
+  function formsMockDescription(focus, mode, selectedShape, dataset) {
     var EX = "http://example.org/";
     var DASH = "http://datashapes.org/dash#";
     var shape = selectedShape || EX + "PersonShape";
@@ -34,7 +113,7 @@ export const formsMockPrelude = `
             editor: mode === "edit" ? DASH + "TextFieldEditor" : undefined,
             viewer: DASH + "LiteralViewer"
           },
-          values: [{ term: { kind: "literal", value: label } }],
+          values: [{ term: { kind: "literal", value: formsMockName(dataset, focus) || label } }],
           constraints: {}
         }]
       }]

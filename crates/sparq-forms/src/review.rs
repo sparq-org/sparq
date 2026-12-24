@@ -2,10 +2,8 @@
 
 use crate::cascade::cascade;
 use crate::changes::{write_update, ChangeSet, Changes};
-use crate::description::{
-    FormDescription, Refusal, RefusalReason, TermRef, ValidationHint,
-};
 use crate::derive::{pick_literal, render_path};
+use crate::description::{FormDescription, Refusal, RefusalReason, TermRef, ValidationHint};
 use crate::diff::{check_paths, resolve, unwritable_edits, FieldValueDiff, FormDiff};
 use crate::{validate, working_copy, BlankNodeLabels, FormOptions, WidgetRegistry};
 use oxrdf::{NamedNode, Term};
@@ -28,8 +26,8 @@ pub struct FormEdit {
     /// The description with edited values; the unedited form when absent.
     #[serde(default)]
     pub edited: Option<FormDescription>,
-    /// Further changes no field of the form carries, such as those of an
-    /// accepted [`crate::Suggestion`].
+    /// Further changes on top of `edited`: those of a [`crate::Suggestion`] being
+    /// accepted, and the [`Review::outside`] of an earlier review.
     #[serde(default)]
     pub patch: ChangeSet,
 }
@@ -45,10 +43,15 @@ pub struct ReviewOptions {
     /// description, so that changes made outside its fields show.
     #[serde(default)]
     pub rederive: bool,
+    /// Carry the edit from [`FormEdit::before`] to `edited` over to the data as it is
+    /// now, for a person who keeps their edit after the data changed under it: what
+    /// they did not touch stays as it is now. Implies `rederive`.
+    #[serde(default)]
+    pub rebase: bool,
     /// The IRI of a working copy ([`crate::working_copy`]) to write updates for.
     #[serde(default)]
     pub working_copy: Option<String>,
-    /// Start from the changes that working copy holds.
+    /// Start from the changes that working copy holds. Implies `rederive`.
     #[serde(default)]
     pub load_working_copy: bool,
 }
@@ -163,8 +166,7 @@ pub fn review(
         blank_nodes: BlankNodeLabels::Source,
         ..form.clone()
     };
-    let derive =
-        |data: &Graph| crate::derive_raw(data, shapes, &model, focus, &form, &registry);
+    let derive = |data: &Graph| crate::derive_raw(data, shapes, &model, focus, &form, &registry);
     let baseline = derive(data);
     let edited = edit.edited.as_ref().unwrap_or(&baseline);
     if [Some(edited), edit.before.as_ref()]
@@ -179,10 +181,11 @@ pub fn review(
     }
 
     let mut refusals = Vec::new();
+    let rebase = edit.before.as_ref().filter(|_| opts.rebase);
     if edit
         .before
         .as_ref()
-        .is_some_and(|before| !same_values(before, &baseline))
+        .is_some_and(|before| rebase.is_none() && !same_values(before, &baseline))
     {
         refusals.push(Refusal::new(
             RefusalReason::Stale,
@@ -190,10 +193,11 @@ pub fn review(
         ));
     }
     refusals.extend(check_paths(edited).err());
-    refusals.extend(unwritable_edits(&baseline, edited, true));
+    let start = rebase.unwrap_or(&baseline);
+    refusals.extend(unwritable_edits(start, edited, true));
 
     // ---- the triples the edit changes ----
-    let diff = FormDiff::between(&baseline, edited);
+    let diff = FormDiff::between(start, edited);
     let mut resolved = |changes: &[FieldValueDiff]| -> Vec<_> {
         changes
             .iter()
@@ -205,6 +209,21 @@ pub fn review(
             .collect()
     };
     let mut changes = Changes::new(resolved(&diff.added), resolved(&diff.removed));
+    // The baseline was just derived, so a removed value the data does not have is
+    // one a `TermRef` cannot represent. Never drop such an edit silently.
+    if let Some(triple) = changes.removed.iter().find(|triple| {
+        rebase.is_none()
+            && !view.contains(
+                &triple.subject.clone().into(),
+                triple.predicate.as_str(),
+                &triple.object,
+            )
+    }) {
+        refusals.push(Refusal::new(
+            RefusalReason::NotAddressable,
+            format!("{} cannot be edited in a form", triple.object),
+        ));
+    }
     let working_copy = match &opts.working_copy {
         Some(iri) => Some(NamedNode::new(iri).map_err(|_| {
             Refusal::new(
@@ -215,11 +234,6 @@ pub fn review(
         None => None,
     };
     let mut notes = Vec::new();
-    let mut patches = Vec::new();
-    match Changes::from_set(&edit.patch) {
-        Ok(patch) => patches.push(patch),
-        Err(refusal) => refusals.push(refusal),
-    }
     if let Some(graph) = working_copy.as_ref().filter(|_| opts.load_working_copy) {
         let recorded = working_copy::load(data, graph)?;
         let count = recorded.len();
@@ -230,15 +244,11 @@ pub fn review(
                 count - effective.len()
             ));
         }
-        patches.push(effective);
+        changes = effective.then(changes);
     }
-    for patch in patches {
-        // The form's own edit is newer than the patch it was made on top of.
-        let mut added = changes.added;
-        let mut removed = changes.removed;
-        added.extend(patch.added.into_iter().filter(|t| !removed.contains(t)));
-        removed.extend(patch.removed.into_iter().filter(|t| !added.contains(t)));
-        changes = Changes::new(added, removed);
+    match Changes::from_set(&edit.patch) {
+        Ok(patch) => changes = changes.then(patch),
+        Err(refusal) => refusals.push(refusal),
     }
     let direct = changes.effective(&view);
     let (parts, part_notes) = cascade(&direct, &baseline, &view, &shapes_view, &model);
@@ -255,7 +265,7 @@ pub fn review(
             data.fork()
         }
     };
-    let (mut description, outside) = if opts.rederive {
+    let (mut description, outside) = if opts.rederive || opts.rebase || opts.load_working_copy {
         let fresh = derive(&after);
         let diff = FormDiff::between(&baseline, &fresh);
         let carried = |changes: &[FieldValueDiff]| {

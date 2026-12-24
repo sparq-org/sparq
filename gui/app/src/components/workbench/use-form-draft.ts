@@ -1,0 +1,282 @@
+"use client";
+// The editing session of the Forms tool: one draft over one stored form, re-checked by the host
+// after every change, and written through the ordinary SPARQL UPDATE path.
+import * as React from "react";
+
+import { useEngine, type RunOptions } from "@/lib/engine-context";
+import { useWorkspace } from "@/lib/workspace-context";
+import {
+  composeChanges,
+  isDirty,
+  latestOnly,
+  needsRederive,
+  newFormDraftGraph,
+  NO_CHANGES,
+  sameValues,
+  submittable,
+  validationSummary,
+  withValidation,
+  type FormReview,
+} from "@/lib/form-draft";
+import {
+  reviewForm,
+  type ReviewFormRequest,
+  type WasmReviewForm,
+} from "@/lib/forms-bridge";
+import {
+  termKey,
+  type ChangeSet,
+  type FormDescription,
+  type Suggestion,
+  type TermRef,
+} from "@/lib/form-description";
+
+/** A form the host derived, with the store epoch and the request it was derived for. */
+export interface StoredForm {
+  description: FormDescription;
+  epoch: number;
+  /** The workspace it was derived from, as N-Quads. */
+  data: string;
+  focus: TermRef;
+  shape?: TermRef;
+}
+
+interface Session {
+  /** What the draft started from. */
+  baseline: StoredForm;
+  draft: FormDescription;
+  /** Accepted changes that no field of the form shows. */
+  patch: ChangeSet;
+  workingCopy: string | null;
+  review: FormReview | null;
+  /** The stored values changed under the draft: the newer form, until a choice is made. */
+  conflict: StoredForm | null;
+}
+
+export type FormNotice = { kind: "done" | "blocked" | "error"; message: string } | null;
+
+interface Review {
+  request: ReviewFormRequest;
+  /** Take the host's re-derived form as the draft, not only its validation. */
+  replace: boolean;
+  /** Session fields to set together with the result. */
+  then?: Partial<Session>;
+  webReview: WasmReviewForm;
+}
+
+function startSession(stored: StoredForm): Session {
+  return {
+    baseline: stored,
+    draft: stored.description,
+    patch: NO_CHANGES,
+    workingCopy: null,
+    review: null,
+    conflict: null,
+  };
+}
+
+function sameTarget(a: StoredForm, b: StoredForm): boolean {
+  const key = ({ focus, shape }: StoredForm) => [focus, shape].map((term) => term && termKey(term));
+  return key(a).join() === key(b).join();
+}
+
+function messageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+export function useFormDraft(stored: StoredForm | null) {
+  const { run, wasmReviewForm } = useEngine();
+  const { recordUpdateSnapshot } = useWorkspace();
+  const [session, setSession] = React.useState<Session | null>(stored && startSession(stored));
+  const [checking, setChecking] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [notice, setNotice] = React.useState<FormNotice>(null);
+
+  const dirty = session !== null &&
+    isDirty(session.baseline.description, session.draft, session.patch);
+
+  const [previousStored, setPreviousStored] = React.useState(stored);
+  if (previousStored !== stored) {
+    setPreviousStored(stored);
+    if (!stored || !session || !dirty || !sameTarget(stored, session.baseline)) {
+      setSession(stored && startSession(stored));
+    } else if (sameValues(stored.description, session.baseline.description)) {
+      // The store changed, but not what this form shows.
+      setSession({ ...session, baseline: stored, conflict: null });
+    } else {
+      setSession({ ...session, conflict: stored });
+    }
+  }
+
+  const [request] = React.useState(() => latestOnly<Review, FormReview>(
+    async (input) => {
+      // Let keystrokes that are already queued replace this request before the work starts.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return reviewForm(input.request, input.webReview);
+    },
+    (result, input) => {
+      setChecking(false);
+      if ("error" in result) {
+        setNotice({ kind: "error", message: messageOf(result.error) });
+        return;
+      }
+      const review = result.output;
+      setSession((current) => current && {
+        ...current,
+        ...input.then,
+        draft: input.replace
+          ? review.description
+          : withValidation(current.draft, review.description),
+        patch: review.outside,
+        review,
+      });
+    },
+  ));
+
+  const about = ({ data, focus, shape }: StoredForm) => ({ data, focus, shape });
+  const base = (from: Session): ReviewFormRequest => ({
+    ...about(from.baseline),
+    before: from.baseline.description,
+    edited: submittable(from.draft),
+    patch: from.patch,
+  });
+  const check = (review: Omit<Review, "webReview">) => {
+    setChecking(true);
+    request({ ...review, webReview: wasmReviewForm });
+  };
+
+  const change = (draft: FormDescription) => {
+    if (!session) return;
+    setNotice(null);
+    const next = { ...session, draft };
+    setSession(next);
+    if (session.conflict) return; // checked once the person has chosen which data to build on
+    const rederive = needsRederive(draft);
+    check({ request: { ...base(next), options: { rederive } }, replace: rederive });
+  };
+
+  const applySuggestion = (suggestion: Suggestion) => {
+    if (!session) return;
+    setNotice(null);
+    check({
+      request: {
+        ...base(session),
+        patch: composeChanges(session.patch, suggestion.changes),
+        options: { rederive: true },
+      },
+      replace: true,
+    });
+  };
+
+  const discard = () => {
+    if (!session) return;
+    request(null);
+    setChecking(false);
+    setNotice(null);
+    setSession(startSession(session.conflict ?? session.baseline));
+  };
+
+  /** Carries the draft's changes over to the data as it is now. */
+  const keepEdits = () => {
+    if (!session?.conflict) return;
+    check({
+      request: { ...base(session), ...about(session.conflict), options: { rebase: true } },
+      replace: true,
+      then: { baseline: session.conflict, conflict: null },
+    });
+  };
+
+  const openWorkingCopy = (graph: string) => {
+    if (!session) return;
+    setNotice(null);
+    check({
+      request: {
+        ...about(session.baseline),
+        options: { working_copy: graph, load_working_copy: true },
+      },
+      replace: true,
+      then: { workingCopy: graph },
+    });
+  };
+
+  /** Runs one update through the engine's own update path, then persists the workspace. */
+  const write = async (update: string, options: RunOptions): Promise<void> => {
+    const { outcome } = await run(update, options);
+    if (outcome.kind !== "update") {
+      throw new Error(outcome.kind === "error" ? outcome.message : "The update did not run.");
+    }
+    await recordUpdateSnapshot();
+  };
+
+  const exclusive = async (work: (current: Session) => Promise<FormNotice>) => {
+    if (!session || busy) return;
+    request(null); // the review below replaces any that is running
+    setChecking(false);
+    setBusy(true);
+    try {
+      setNotice(await work(session));
+    } catch (cause) {
+      setNotice({ kind: "error", message: messageOf(cause) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** A review of the draft as it is, shown in the form; null when it cannot be written. */
+  const reviewNow = async (current: Session, options: ReviewFormRequest["options"]) => {
+    const review = await reviewForm({ ...base(current), options }, wasmReviewForm);
+    setSession((latest) => latest && {
+      ...latest, draft: withValidation(latest.draft, review.description), review,
+    });
+    return review;
+  };
+
+  const commit = (guard: boolean) => exclusive(async (current) => {
+    const review = await reviewNow(current, {
+      guard,
+      working_copy: current.workingCopy ?? undefined,
+    });
+    if (review.refusals?.length) {
+      return { kind: "blocked", message: "Not committed: this edit cannot be written." };
+    }
+    if (review.guard && !review.guard.passes) {
+      return { kind: "blocked", message: "Not committed: the edit would add new violations." };
+    }
+    const update = current.workingCopy ? review.working_copy?.apply : review.update;
+    if (!update) return { kind: "done", message: "Nothing to commit: the data already matches." };
+    await write(update, { expectedEpoch: current.baseline.epoch });
+    const stored = { ...current.baseline, description: review.description };
+    setSession(startSession(stored));
+    const { added, removed } = review.changes;
+    return {
+      kind: "done",
+      message: `Committed: ${added.length} added, ${removed.length} removed.`,
+    };
+  });
+
+  const saveWorkingCopy = () => exclusive(async (current) => {
+    const graph = current.workingCopy ?? newFormDraftGraph();
+    const review = await reviewNow(current, { working_copy: graph });
+    if (!review.working_copy) {
+      return { kind: "blocked", message: "Not saved: this edit cannot be written." };
+    }
+    await write(review.working_copy.save, { expectedEpoch: current.baseline.epoch });
+    setSession((latest) => latest && { ...latest, workingCopy: graph });
+    return { kind: "done", message: "Saved as a working copy. The data is unchanged." };
+  });
+
+  const discardWorkingCopy = (graph: string) => exclusive(async (current) => {
+    await write(`DROP SILENT GRAPH <${graph}>`, {});
+    if (current.workingCopy === graph) setSession(startSession(current.baseline));
+    return { kind: "done", message: "Working copy deleted. The data is unchanged." };
+  });
+
+  return {
+    session, dirty, checking, busy, notice,
+    summary: session ? validationSummary(session.draft) : "",
+    change, applySuggestion, discard, keepEdits, openWorkingCopy,
+    commit, saveWorkingCopy, discardWorkingCopy,
+  };
+}
+
+export type FormDraftSession = ReturnType<typeof useFormDraft>;

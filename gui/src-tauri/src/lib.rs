@@ -81,6 +81,7 @@ pub fn run() {
             // default-OFF behind the `forms` feature; lean builds register the same command
             // name but return an actionable unavailable error instead of demo content.
             forms::derive_form,
+            forms::review_form,
             // [FABLE-5] sq-ixc3.15 — the ODRL policy tool's ONE native command: parse/validate
             // a Turtle ODRL policy, evaluate the (party, action, target) request, materialize
             // the policy through the odrl-bridge, and run the SAME query per requester through

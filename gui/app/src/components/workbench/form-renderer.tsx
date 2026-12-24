@@ -3,10 +3,12 @@
 import * as React from "react";
 import { ChevronDown, ExternalLink, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { FormHints } from "@/components/workbench/form-hints";
 import { termKey, termLabel, type FormDescription, type FormField, type FormMode, type FormValue, type TermRef } from "@/lib/form-description";
-import { dashName, editorKind, emptyTermFor, normalizeBooleanLexical, viewerKind, widgetChoiceOptions } from "@/lib/form-render-model";
+import { hintsForValue, isViolation, newBlankNode, withTerm } from "@/lib/form-draft";
+import { dashName, dateTimeLexical, editorKind, emptyTermFor, isWritable, normalizeBooleanLexical, viewerKind, widgetChoiceOptions, withLanguage } from "@/lib/form-render-model";
 import { cn } from "@/lib/utils";
-const CONTROL = "h-8 w-full rounded-md border bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60";
+const CONTROL = "h-8 w-full rounded-md border bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 aria-invalid:border-destructive";
 
 export interface FormRendererProps {
   description: FormDescription;
@@ -47,17 +49,19 @@ export function FormRenderer({ description, mode, onDescriptionChange, onModeReq
           const selected = draft.shapes.find((shape) => termKey(shape.shape) === event.currentTarget.value); if (selected) onShapeRequest?.(selected.shape);
         }} data-form-shape-switcher>{draft.shapes.map((shape) => <option key={termKey(shape.shape)} value={termKey(shape.shape)}>{shape.label ?? termLabel(shape.shape)}</option>)}</select>
       </label> : null}
-      <fieldset className="flex rounded-md border p-0.5" aria-label="Form mode">{(["view", "edit"] as const).map((choice) => <button key={choice} type="button" aria-pressed={localMode === choice} onClick={() => { setLocalMode(choice); onModeRequest?.(choice); }} className={cn("rounded px-2.5 py-1 text-xs capitalize text-muted-foreground", localMode === choice && "bg-primary text-primary-foreground")} data-form-mode-choice={choice}>{choice}</button>)}</fieldset>
+      <fieldset className="flex rounded-md border p-0.5" aria-label="Form mode">{(["view", "edit"] as const).map((choice) => <button key={choice} type="button" aria-pressed={localMode === choice} onClick={() => { if (onModeRequest) onModeRequest(choice); else setLocalMode(choice); }} className={cn("rounded px-2.5 py-1 text-xs capitalize text-muted-foreground", localMode === choice && "bg-primary text-primary-foreground")} data-form-mode-choice={choice}>{choice}</button>)}</fieldset>
     </div> : null}
+    {draft.validation?.length ? <div className="rounded-md border bg-card p-2" data-form-node-hints><p className="mb-1 text-[10px] font-medium text-muted-foreground">This resource as a whole</p><FormHints hints={draft.validation} /></div> : null}
     {draft.groups.map((group, gi) => <details key={`${group.kind}-${group.group ? termKey(group.group) : gi}`} open={group.kind !== "other"} className="group rounded-md border bg-card" data-form-group={group.kind}>
       <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-xs font-semibold [&::-webkit-details-marker]:hidden"><ChevronDown className="size-3.5 transition-transform group-open:rotate-180" />{group.label ?? (group.kind === "default" ? "Properties" : "Other properties")}<span className="ml-auto font-normal text-muted-foreground">{group.fields.length} {group.fields.length === 1 ? "field" : "fields"}</span></summary>
-      <div className="divide-y border-t">{group.fields.map((field, fi) => <FieldRow key={`${field.property_shape ? termKey(field.property_shape) : field.path}-${fi}`} field={field} mode={localMode} onChange={(next) => updateField(gi, fi, next)} />)}</div>
+      <div className="divide-y border-t">{group.fields.map((field, fi) => field.hidden && !field.validation?.length ? null : <FieldRow key={`${field.property_shape ? termKey(field.property_shape) : field.path}-${fi}`} field={field} mode={localMode} onChange={(next) => updateField(gi, fi, next)} />)}</div>
     </details>)}
   </div>;
 }
 
 function FieldRow({ field, mode, onChange }: { field: FormField; mode: FormMode; onChange: (field: FormField) => void }) {
-  const editing = mode === "edit" && field.editable && !!field.widget.editor;
+  const editing = mode === "edit" && isWritable(field) && !!field.widget.editor;
+  const hintsId = React.useId();
   // The widget object is preserved when only values change. Depending on the whole field here
   // would rebuild `options` and erase a user's alternative.
   const options = React.useMemo(() => widgetChoiceOptions(field.widget, editing ? "edit" : "view"), [field.widget, editing]);
@@ -68,30 +72,46 @@ function FieldRow({ field, mode, onChange }: { field: FormField; mode: FormMode;
     setPreviousChoice({ automatic, options });
     setWidget(automatic ?? options[0] ?? "");
   }
-  const updateTerm = (index: number, term: TermRef) => { const values = field.values.slice(); values[index] = values[index] ? { ...values[index], term } : { term }; onChange({ ...field, values }); };
+  const updateTerm = (index: number, term: TermRef) => { const values = field.values.slice(); values[index] = withTerm(values[index], term); onChange({ ...field, values }); };
+  const addValue = (value: FormValue) => onChange({ ...field, values: [...field.values, value] });
   const updateNested = (index: number, nested: FormDescription) => onChange({ ...field, values: field.values.map((value, i) => i === index ? { ...value, nested } : value) });
   const minimum = field.constraints.min_count ?? (field.required ? 1 : 0);
-  const values = editing && field.values.length === 0 ? [{ term: emptyTermFor(field, widget) }] : field.values;
+  const values = editing && field.values.length === 0 ? [{ term: emptyTermFor(field, widget), placeholder: true }] : field.values;
+  const hints = field.validation ?? [];
+  const accessible = (value: FormValue): React.AriaAttributes => {
+    const about = hintsForValue(field, value);
+    return about.length === 0 ? {} : { "aria-invalid": about.some(isViolation), "aria-describedby": hintsId };
+  };
   const viewKind = viewerKind(widget);
+  const defaultValue = field.values.every((value) => value.placeholder) && field.default_value?.kind !== "bnode" ? field.default_value : undefined;
   return <div className="grid gap-2 px-3 py-3 md:grid-cols-[minmax(9rem,0.34fr)_minmax(0,1fr)]" data-form-field={field.label}>
     <div className="min-w-0"><div className="flex items-baseline gap-1.5"><span className="text-xs font-medium">{field.label}</span>{field.required ? <span className="text-destructive" title="Required" aria-label="required">*</span> : null}{field.inverse ? <span className="rounded bg-muted px-1 text-[9px] uppercase text-muted-foreground">incoming</span> : null}</div>{field.description ? <p className="mt-0.5 text-[11px] text-muted-foreground">{field.description}</p> : null}<p className="mt-1 truncate font-mono text-[9px] text-muted-foreground" title={field.path}>{field.path}</p></div>
     <div className="min-w-0 space-y-2">
       {options.length > 1 ? <label className="flex items-center justify-end gap-2 text-[10px] text-muted-foreground">Widget<select className="h-6 max-w-48 rounded border bg-background px-1.5 text-[10px]" value={widget} onChange={(event) => setWidget(event.currentTarget.value)} data-widget-switcher>{options.map((option) => <option key={option} value={option}>{dashName(option)}</option>)}</select></label> : null}
-      {editing ? <div className="space-y-2" data-field-editor={editorKind(widget)}>{values.map((value, index) => <div key={`${field.path}-${index}`} className="flex items-start gap-1.5"><div className="min-w-0 flex-1"><EditorValue field={field} value={value} widget={widget} onChange={(term) => updateTerm(index, term)} onNestedChange={(nested) => updateNested(index, nested)} /></div>{field.multi ? <Button type="button" variant="ghost" size="sm" className="size-8 shrink-0 p-0" aria-label={`Remove ${field.label} value ${index + 1}`} onClick={() => onChange({ ...field, values: field.values.filter((_, i) => i !== index) })} disabled={field.values.length <= minimum} data-remove-value><Trash2 className="size-3.5" /></Button> : null}</div>)}{field.multi ? <Button type="button" variant="outline" size="sm" onClick={() => onChange({ ...field, values: [...field.values, { term: emptyTermFor(field, widget) }] })} data-add-value><Plus className="size-3.5" />Add value</Button> : null}</div>
+      {editing ? <div className="space-y-2" data-field-editor={editorKind(widget)}>{values.map((value, index) => <div key={`${field.path}-${index}`} className="flex items-start gap-1.5"><div className="min-w-0 flex-1"><EditorValue field={field} value={value} widget={widget} accessible={accessible(value)} onChange={(term) => updateTerm(index, term)} onNestedChange={(nested) => updateNested(index, nested)} /></div>{field.multi ? <Button type="button" variant="ghost" size="sm" className="size-8 shrink-0 p-0" aria-label={`Remove ${field.label} value ${index + 1}`} onClick={() => onChange({ ...field, values: field.values.filter((_, i) => i !== index) })} disabled={field.values.length <= minimum} data-remove-value><Trash2 className="size-3.5" /></Button> : null}</div>)}{field.multi ? <Button type="button" variant="outline" size="sm" onClick={() => addValue({ term: emptyTermFor(field, widget), placeholder: true })} data-add-value><Plus className="size-3.5" />Add value</Button> : null}{defaultValue ? <Button type="button" variant="outline" size="sm" onClick={() => onChange({ ...field, values: [{ term: defaultValue }] })} data-use-default>Use default: {termLabel(defaultValue)}</Button> : null}</div>
       : viewKind === "value-table" ? <ValueTable values={field.values} /> : field.values.length === 0 ? <p className="text-xs italic text-muted-foreground">No value</p> : <ul className="space-y-1.5" data-field-viewer={viewKind}>{field.values.map((value, index) => <li key={`${termKey(value.term)}-${index}`}><ViewerValue value={value} kind={viewKind} /></li>)}</ul>}
+      <FormHints id={hintsId} hints={hints} />
     </div>
   </div>;
 }
 
-function EditorValue({ field, value, widget, onChange, onNestedChange }: { field: FormField; value: FormValue; widget: string; onChange: (term: TermRef) => void; onNestedChange: (nested: FormDescription) => void }) {
+function EditorValue({ field, value, widget, accessible, onChange, onNestedChange }: { field: FormField; value: FormValue; widget: string; accessible: React.AriaAttributes; onChange: (term: TermRef) => void; onNestedChange: (nested: FormDescription) => void }) {
   const kind = editorKind(widget); const term = value.term; const update = (next: string) => onChange({ ...term, value: next });
   if (kind === "nested" && value.nested) return <div className="rounded-md border bg-background p-2" data-nested-form><p className="mb-2 truncate font-mono text-[10px] text-muted-foreground">{term.kind === "bnode" ? `_:${term.value}` : term.value}</p><FormRenderer description={value.nested} mode="edit" showToolbar={false} onDescriptionChange={onNestedChange} /></div>;
-  if (kind === "enum") { const allowed = field.constraints.in_values ?? []; return <select className={CONTROL} value={termKey(term)} onChange={(event) => { const selected = allowed.find((candidate) => termKey(candidate) === event.currentTarget.value); if (selected) onChange(selected); }} aria-label={field.label}>{allowed.map((candidate) => <option key={termKey(candidate)} value={termKey(candidate)}>{termLabel(candidate)}</option>)}</select>; }
-  if (kind === "boolean") return <select className={CONTROL} value={normalizeBooleanLexical(term.value)} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label}><option value="true">True</option><option value="false">False</option></select>;
-  if (kind === "lang-text" || kind === "lang-textarea") return <div className="grid gap-1.5 sm:grid-cols-[minmax(0,1fr)_6rem]">{kind === "lang-textarea" ? <textarea className={cn(CONTROL, "h-20 py-1.5")} value={term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} /> : <input className={CONTROL} value={term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} />}<input className={CONTROL} value={term.language ?? ""} onChange={(event) => onChange({ ...term, language: event.currentTarget.value })} aria-label={`${field.label} language`} placeholder="lang" /></div>;
-  if (kind === "textarea") return <textarea className={cn(CONTROL, "h-20 py-1.5")} value={term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} />;
+  if ((kind === "nested" || kind === "blank-node") && term.kind === "bnode") {
+    if (value.placeholder) return <Button type="button" variant="outline" size="sm" onClick={() => onChange(newBlankNode())} data-create-node {...accessible}><Plus className="size-3.5" />Create {field.label}</Button>;
+    return <p className="truncate py-1.5 font-mono text-xs" title={`_:${term.value}`} data-blank-node>{term.value.startsWith("new-") ? "New unnamed node" : `_:${term.value}`}</p>;
+  }
+  if (kind === "enum") { const allowed = field.constraints.in_values ?? []; return <select className={CONTROL} value={value.placeholder ? "" : termKey(term)} onChange={(event) => { if (event.currentTarget.value === "") { update(""); return; } const selected = allowed.find((candidate) => termKey(candidate) === event.currentTarget.value); if (selected) onChange(selected); }} aria-label={field.label} {...accessible}><option value="">Choose…</option>{!value.placeholder && !allowed.some((candidate) => termKey(candidate) === termKey(term)) ? <option value={termKey(term)}>{termLabel(term)} (not allowed)</option> : null}{allowed.map((candidate) => <option key={termKey(candidate)} value={termKey(candidate)}>{termLabel(candidate)}</option>)}</select>; }
+  if (kind === "boolean") return <select className={CONTROL} value={normalizeBooleanLexical(term.value)} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} {...accessible}><option value="">Choose…</option><option value="true">True</option><option value="false">False</option></select>;
+  if (kind === "lang-text" || kind === "lang-textarea") return <div className="grid gap-1.5 sm:grid-cols-[minmax(0,1fr)_6rem]">{kind === "lang-textarea" ? <textarea className={cn(CONTROL, "h-20 py-1.5")} value={term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} {...accessible} /> : <input className={CONTROL} value={term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} {...accessible} />}<input className={CONTROL} value={term.language ?? ""} onChange={(event) => onChange(withLanguage(term, event.currentTarget.value, field))} aria-label={`${field.label} language`} placeholder="lang" /></div>;
+  if (kind === "textarea") return <textarea className={cn(CONTROL, "h-20 py-1.5")} value={term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} {...accessible} />;
   const type = kind === "date" ? "date" : kind === "datetime" ? "datetime-local" : "text";
-  return <input className={CONTROL} type={type} value={kind === "datetime" ? term.value.replace(/Z$/, "").slice(0, 16) : term.value} onChange={(event) => update(event.currentTarget.value)} aria-label={field.label} placeholder={kind === "iri-ref" ? "https://example.org/resource" : kind === "blank-node" ? "blank-node label" : undefined} spellCheck={kind !== "iri-ref"} />;
+  const change = (next: string) => {
+    if (kind === "iri-ref") onChange({ kind: "iri", value: next });
+    else update(kind === "datetime" ? dateTimeLexical(next, term.value) : next);
+  };
+  return <input className={CONTROL} type={type} value={kind === "datetime" ? term.value.replace(/Z$/, "").slice(0, 16) : term.value} onChange={(event) => change(event.currentTarget.value)} aria-label={field.label} placeholder={kind === "iri-ref" ? "https://example.org/resource" : undefined} spellCheck={kind !== "iri-ref"} {...accessible} />;
 }
 
 function ViewerValue({ value, kind }: { value: FormValue; kind: ReturnType<typeof viewerKind> }) {

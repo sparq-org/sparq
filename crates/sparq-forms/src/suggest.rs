@@ -146,7 +146,14 @@ impl<'a> Suggester<'a> {
         let mut out = Vec::new();
         match component {
             "MinCount" => {
-                if let Some(default) = self.shapes.object(&shape.node, &sh("defaultValue")) {
+                // The validator counts a declared default for an empty path, so
+                // this result means one value is not enough or some are missing.
+                // A blank node there is a node expression, not a value.
+                if let Some(default) = self
+                    .shapes
+                    .object(&shape.node, &sh("defaultValue"))
+                    .filter(|default| !matches!(default, Term::BlankNode(_)))
+                {
                     out.push(add(
                         SuggestionKind::DefaultValue,
                         format!("Add the default value {}", shown(&default)),
@@ -280,7 +287,12 @@ impl<'a> Suggester<'a> {
         self.generator_runs += 1;
         let bound: Vec<(&str, &Term)> = bindings.iter().map(|(n, t)| (n.as_str(), t)).collect();
         let changes = sparq_shacl::prebound_update_changes(
-            self.graph, self.model, generator, &text, &bound, &budget(),
+            self.graph,
+            self.model,
+            generator,
+            &text,
+            &bound,
+            &budget(),
         )
         .ok()?;
         let message = literal_object(&self.shapes, generator, &sh("message"))
@@ -306,7 +318,12 @@ impl<'a> Suggester<'a> {
     /// component by name (`$maxLength`, or a custom component's own).
     fn bindings(&self, component: &Term, result: &ValidationResult) -> Vec<(String, Term)> {
         let mut out = vec![("focusNode".to_string(), result.focus_node.clone())];
-        out.extend(result.value.iter().map(|v| ("value".to_string(), v.clone())));
+        out.extend(
+            result
+                .value
+                .iter()
+                .map(|v| ("value".to_string(), v.clone())),
+        );
         if let Some(Path::Predicate(iri)) = &result.path {
             let iri: Term = NamedNode::new_unchecked(iri).into();
             out.push(("predicate".into(), iri.clone()));
@@ -316,10 +333,12 @@ impl<'a> Suggester<'a> {
             .shapes
             .objects(component, &sh("parameter"))
             .iter()
-            .filter_map(|parameter| match self.shapes.object(parameter, &sh("path")) {
-                Some(Term::NamedNode(path)) => Some(path.into_string()),
-                _ => None,
-            })
+            .filter_map(
+                |parameter| match self.shapes.object(parameter, &sh("path")) {
+                    Some(Term::NamedNode(path)) => Some(path.into_string()),
+                    _ => None,
+                },
+            )
             .collect();
         if parameters.is_empty() {
             // sh:MaxLengthConstraintComponent takes sh:maxLength, and so on for
@@ -376,10 +395,12 @@ fn mentions(text: &str, name: &str) -> bool {
 
 /// Fills `{$name}` and `{?name}` in a message.
 fn fill(message: &str, bindings: &[(String, Term)]) -> String {
-    bindings.iter().fold(message.to_string(), |text, (name, term)| {
-        text.replace(&format!("{{${name}}}"), &plain(term))
-            .replace(&format!("{{?{name}}}"), &plain(term))
-    })
+    bindings
+        .iter()
+        .fold(message.to_string(), |text, (name, term)| {
+            text.replace(&format!("{{${name}}}"), &plain(term))
+                .replace(&format!("{{?{name}}}"), &plain(term))
+        })
 }
 
 fn plain(term: &Term) -> String {
@@ -460,8 +481,7 @@ fn cast(value: &Term, datatype: &str) -> Option<Term> {
         _ => return None,
     };
     let valid = |text: &str| {
-        let literal =
-            Literal::new_typed_literal(text, NamedNode::new(datatype).ok()?);
+        let literal = Literal::new_typed_literal(text, NamedNode::new(datatype).ok()?);
         (is_well_formed_literal(&literal) && Term::from(literal.clone()) != *value)
             .then(|| literal.into())
     };
@@ -542,7 +562,12 @@ mod tests {
             ("300", "string", "byte", None),
             ("Yes", "string", "boolean", Some("true")),
             ("maybe", "string", "boolean", None),
-            ("2026-01-02T03:04:05Z", "dateTime", "date", Some("2026-01-02")),
+            (
+                "2026-01-02T03:04:05Z",
+                "dateTime",
+                "date",
+                Some("2026-01-02"),
+            ),
             ("next week", "string", "date", None),
             ("soonTlater", "string", "date", None),
             ("41", "integer", "string", Some("41")),
@@ -553,7 +578,9 @@ mod tests {
                 "{value} as {to}"
             );
         }
-        let tagged: Term = Literal::new_language_tagged_literal("hi", "en").unwrap().into();
+        let tagged: Term = Literal::new_language_tagged_literal("hi", "en")
+            .unwrap()
+            .into();
         assert_eq!(cast_to(tagged, "string"), Some(literal("hi", "string")));
     }
 

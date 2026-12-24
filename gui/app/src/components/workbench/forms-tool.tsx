@@ -8,7 +8,10 @@ import { Braces, FilePenLine, LoaderCircle } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { FormDraftPanel } from "@/components/workbench/form-draft-panel";
+import { ApplySuggestionContext } from "@/components/workbench/form-hints";
 import { FormRenderer } from "@/components/workbench/form-renderer";
+import { useFormDraft, type StoredForm } from "@/components/workbench/use-form-draft";
 import { useEngine, type FormResource } from "@/lib/engine-context";
 import {
   deriveForm,
@@ -48,13 +51,16 @@ export function FormsTool() {
     storeEpoch,
     snapshotStore,
     listFormResources,
+    listFormDrafts,
     wasmDeriveForm,
   } = useEngine();
   const [selection, setSelection] = React.useState<DeriveSelection | null>(null);
-  const [description, setDescription] = React.useState<FormDescription | null>(null);
-  const [descriptionOrigin, setDescriptionOrigin] = React.useState<"workspace" | "manual" | null>(
-    null,
-  );
+  // The form derived from the workspace, or one pasted as JSON; at most one is set.
+  const [stored, setStored] = React.useState<StoredForm | null>(null);
+  const [manual, setManual] = React.useState<FormDescription | null>(null);
+  const form = useFormDraft(stored);
+  /** What to do once the person agrees to lose their unsaved edits. */
+  const [leave, setLeave] = React.useState<{ go: () => void } | null>(null);
   const [derivation, setDerivation] = React.useState<{
     selection: DeriveSelection | null;
     storeEpoch: number;
@@ -72,16 +78,17 @@ export function FormsTool() {
       return {
         storeEpoch,
         resources: ready ? listFormResources() : [],
+        drafts: ready ? listFormDrafts() : [],
         error: null,
       };
     } catch (cause) {
       return {
-        storeEpoch, resources: [],
+        storeEpoch, resources: [], drafts: [],
         error: cause instanceof Error ? cause.message : String(cause),
       };
     }
-  }, [ready, storeEpoch, listFormResources]);
-  const { resources } = candidates;
+  }, [ready, storeEpoch, listFormResources, listFormDrafts]);
+  const { resources, drafts } = candidates;
   const [previousCandidates, setPreviousCandidates] = React.useState<typeof candidates | null>(null);
   if (previousCandidates !== candidates) {
     setPreviousCandidates(candidates);
@@ -94,10 +101,7 @@ export function FormsTool() {
         : retained && selection
           ? { ...selection, focus: retained }
           : { focus: resources[0], mode: selection?.mode ?? "edit" });
-      if (resources.length === 0 && !candidates.error && descriptionOrigin === "workspace") {
-        setDescription(null);
-        setDescriptionOrigin(null);
-      }
+      if (resources.length === 0 && !candidates.error) setStored(null);
     }
   }
   // Resolve resources and selection first; an unselected/manual form needs no dataset copy.
@@ -143,8 +147,14 @@ export function FormsTool() {
     )
       .then((result) => {
         if (cancelled || generation !== requestGeneration.current) return;
-        setDescription(result.description);
-        setDescriptionOrigin("workspace");
+        setStored({
+          description: result.description,
+          epoch: storeEpoch,
+          data: snapshot,
+          focus: selection.focus,
+          shape: selection.shape,
+        });
+        setManual(null);
         setManualError(null);
         setDerivation({ selection, storeEpoch, state: { kind: "ready", source: result.source } });
       })
@@ -170,38 +180,48 @@ export function FormsTool() {
     };
   }, [ready, selection, snapshot, storeEpoch, wasmDeriveForm]);
 
+  /** Runs `go` now, or after the person has agreed to discard unsaved edits. */
+  const leaving = (go: () => void) => {
+    if (form.dirty) setLeave({ go });
+    else go();
+  };
+
   const loadManualJson = () => {
     try {
       const parsed = parseFormDescription(manualJson);
       requestGeneration.current += 1;
-      setSelection(null);
-      setDescription(parsed);
-      setDescriptionOrigin("manual");
       setManualError(null);
-      setDerivation({ selection: null, storeEpoch, state: { kind: "idle" } });
+      leaving(() => {
+        setSelection(null);
+        setStored(null);
+        setManual(parsed);
+        setDerivation({ selection: null, storeEpoch, state: { kind: "idle" } });
+      });
     } catch (cause) {
       setManualError(cause instanceof Error ? cause.message : String(cause));
     }
   };
 
+  const mode = stored?.description.mode ?? selection?.mode ?? "edit";
+
   const chooseFocus = (key: string) => {
     const focus = resources.find((candidate) => resourceKey(candidate) === key);
-    if (!focus) {
-      setSelection(null);
-      return;
-    }
-    setSelection({ focus, mode: description?.mode ?? selection?.mode ?? "edit" });
+    leaving(() => setSelection(focus ? { focus, mode } : null));
   };
 
-  const onModeRequest = (mode: FormMode) => {
-    if (descriptionOrigin !== "workspace" || selection === null) return;
-    setSelection({ ...selection, mode, shape: description?.shape });
+  const onModeRequest = (next: FormMode) => {
+    if (selection === null) return;
+    leaving(() => setSelection({ ...selection, mode: next, shape: stored?.description.shape }));
   };
 
   const onShapeRequest = (shape: TermRef) => {
-    if (descriptionOrigin !== "workspace" || selection === null) return;
-    setSelection({ ...selection, mode: description?.mode ?? selection.mode, shape });
+    if (selection === null) return;
+    leaving(() => setSelection({ ...selection, mode, shape }));
   };
+
+  const draftGraphs = (resource: FormResource | undefined) => drafts
+    .filter((draft) => resource && resourceKey(draft.focus) === resourceKey(resource))
+    .map((draft) => draft.graph);
 
   return (
     <div className="flex h-full flex-col" data-tool-panel="forms">
@@ -216,9 +236,6 @@ export function FormsTool() {
             {deriveState.source === "desktop" ? "Tauri" : "WASM"}
           </Badge>
         ) : null}
-        <Badge variant="muted" className="h-5 text-[10px]">
-          Draft only · F4 commits
-        </Badge>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
@@ -241,6 +258,7 @@ export function FormsTool() {
                   {resources.map((resource) => (
                     <option key={resourceKey(resource)} value={resourceKey(resource)}>
                       {resource.kind === "bnode" ? `_:${resource.value}` : termLabel(resource)}
+                      {draftGraphs(resource).length > 0 ? " · working copy" : ""}
                     </option>
                   ))}
                 </select>
@@ -307,13 +325,49 @@ export function FormsTool() {
             </div>
           </details>
 
-          {description ? (
-            <FormRenderer
-              description={description}
-              onDescriptionChange={setDescription}
-              onModeRequest={descriptionOrigin === "workspace" ? onModeRequest : undefined}
-              onShapeRequest={descriptionOrigin === "workspace" ? onShapeRequest : undefined}
-            />
+          {leave ? (
+            <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md border border-warning/40 bg-warning/5 p-2 text-xs" data-form-leave>
+              <span className="flex-1">This form has unsaved edits.</span>
+              <Button
+                type="button" size="sm" variant="destructive" data-form-leave-discard
+                onClick={() => {
+                  form.discard();
+                  setLeave(null);
+                  leave.go();
+                }}
+              >
+                Discard edits and continue
+              </Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => setLeave(null)} data-form-leave-stay>
+                Keep editing
+              </Button>
+            </div>
+          ) : null}
+
+          {manual ? (
+            <>
+              <p className="text-xs text-muted-foreground" data-form-manual-note>
+                Loaded from JSON. Edits here are not validated and cannot be committed.
+              </p>
+              <FormRenderer description={manual} onDescriptionChange={setManual} />
+            </>
+          ) : form.session ? (
+            <>
+              {form.session.draft.mode === "edit" ? (
+                <FormDraftPanel form={form} savedCopies={draftGraphs(selection?.focus)} />
+              ) : null}
+              {/* The commit reads the draft once; a disabled fieldset keeps it still meanwhile. */}
+              <fieldset disabled={form.busy} className="min-w-0">
+                <ApplySuggestionContext value={form.applySuggestion}>
+                  <FormRenderer
+                    description={form.session.draft}
+                    onDescriptionChange={form.change}
+                    onModeRequest={onModeRequest}
+                    onShapeRequest={onShapeRequest}
+                  />
+                </ApplySuggestionContext>
+              </fieldset>
+            </>
           ) : null}
         </div>
       </div>

@@ -1,7 +1,7 @@
 //! Attaches live SHACL results to a form description.
 
-use crate::description::{FormDescription, TermRef, ValidationHint};
 use crate::derive::{pick_literal, render_path};
+use crate::description::{FormDescription, TermRef, ValidationHint};
 use crate::suggest::Suggester;
 use crate::Mode;
 use oxrdf::Term;

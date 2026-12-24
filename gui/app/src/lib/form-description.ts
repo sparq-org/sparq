@@ -5,7 +5,11 @@
 export type FormMode = "view" | "edit";
 export type TermKind = "iri" | "bnode" | "literal" | "triple";
 export type GroupKind = "default" | "declared" | "other";
-export type ShapeVia = "target-node" | "target-class" | "applicable-to-class" | "explicit";
+const SHAPE_VIA = [
+  "target-node", "target-class", "applicable-to-class", "target-subjects-of",
+  "target-objects-of", "explicit",
+] as const;
+export type ShapeVia = (typeof SHAPE_VIA)[number];
 
 export interface TermRef { kind: TermKind; value: string; datatype?: string; language?: string }
 export interface ShapeChoice { shape: TermRef; label?: string; via: ShapeVia }
@@ -21,18 +25,30 @@ export interface Constraints {
   unique_lang?: boolean; single_line?: boolean; root_class?: TermRef;
   node_shape?: TermRef; or?: Constraints[];
 }
-export interface FormValue { term: TermRef; nested?: FormDescription }
+export interface FormValue {
+  term: TermRef; nested?: FormDescription;
+  /** Client-only: a row with no value yet. Never sent to the host (see form-draft.ts). */
+  placeholder?: boolean;
+}
+export interface TripleRef { subject: TermRef; predicate: string; object: TermRef }
+export interface ChangeSet { added: TripleRef[]; removed: TripleRef[] }
+export interface Suggestion { kind: string; message: string; changes: ChangeSet; update?: string }
+export interface ValidationHint {
+  source_component: string; message: string; value?: TermRef; severity: string;
+  suggestions?: Suggestion[];
+}
 export interface FormField {
   property_shape?: TermRef; path: string; inverse?: boolean; label: string; description?: string;
   order?: number; required?: boolean; multi: boolean; editable: boolean; widget: WidgetChoice;
-  values: FormValue[]; constraints: Constraints;
+  values: FormValue[]; constraints: Constraints; hidden?: boolean; composite?: boolean;
+  default_value?: TermRef; validation?: ValidationHint[];
 }
 export interface FormGroup {
   kind: GroupKind; group?: TermRef; label?: string; order?: number; fields: FormField[];
 }
 export interface FormDescription {
   focus: TermRef; mode: FormMode; role?: string; shapes: ShapeChoice[];
-  shape?: TermRef; groups: FormGroup[];
+  shape?: TermRef; groups: FormGroup[]; validation?: ValidationHint[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -109,7 +125,46 @@ function assertWidget(value: unknown, path: string): asserts value is WidgetChoi
     assertStringArray(value.viewer_alternatives, `${path}.viewer_alternatives`);
   }
 }
-function assertDescription(value: unknown, path: string): asserts value is FormDescription {
+function assertHints(value: unknown, path: string): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value)) invalid(path, "must be an array");
+  value.forEach((hint, index) => {
+    const hintPath = `${path}[${index}]`;
+    if (!isRecord(hint)) invalid(hintPath, "must be an object");
+    for (const key of ["source_component", "message", "severity"] as const) {
+      if (typeof hint[key] !== "string") invalid(`${hintPath}.${key}`, "must be a string");
+    }
+    if (hint.value !== undefined) assertTerm(hint.value, `${hintPath}.value`);
+    if (hint.suggestions === undefined) return;
+    if (!Array.isArray(hint.suggestions)) invalid(`${hintPath}.suggestions`, "must be an array");
+    hint.suggestions.forEach((suggestion, at) => {
+      const suggestionPath = `${hintPath}.suggestions[${at}]`;
+      if (!isRecord(suggestion)) invalid(suggestionPath, "must be an object");
+      for (const key of ["kind", "message"] as const) {
+        if (typeof suggestion[key] !== "string") {
+          invalid(`${suggestionPath}.${key}`, "must be a string");
+        }
+      }
+      assertOptionalString(suggestion.update, `${suggestionPath}.update`);
+      assertChangeSet(suggestion.changes, `${suggestionPath}.changes`);
+    });
+  });
+}
+export function assertChangeSet(value: unknown, path: string): asserts value is ChangeSet {
+  if (!isRecord(value)) invalid(path, "must be an object");
+  for (const key of ["added", "removed"] as const) {
+    const triples = value[key];
+    if (!Array.isArray(triples)) invalid(`${path}.${key}`, "must be an array");
+    triples.forEach((triple, index) => {
+      const triplePath = `${path}.${key}[${index}]`;
+      if (!isRecord(triple)) invalid(triplePath, "must be an object");
+      assertTerm(triple.subject, `${triplePath}.subject`);
+      if (typeof triple.predicate !== "string") invalid(`${triplePath}.predicate`, "must be a string");
+      assertTerm(triple.object, `${triplePath}.object`);
+    });
+  }
+}
+export function assertDescription(value: unknown, path: string): asserts value is FormDescription {
   if (!isRecord(value)) invalid(path, "must be a JSON object");
   assertTerm(value.focus, `${path}.focus`);
   if (value.mode !== "view" && value.mode !== "edit") {
@@ -122,11 +177,12 @@ function assertDescription(value: unknown, path: string): asserts value is FormD
     if (!isRecord(shape)) invalid(shapePath, "must be an object");
     assertTerm(shape.shape, `${shapePath}.shape`);
     assertOptionalString(shape.label, `${shapePath}.label`);
-    if (!(["target-node", "target-class", "applicable-to-class", "explicit"] as unknown[]).includes(shape.via)) {
+    if (!(SHAPE_VIA as readonly unknown[]).includes(shape.via)) {
       invalid(`${shapePath}.via`, "must be a supported shape-selection reason");
     }
   });
   if (value.shape !== undefined) assertTerm(value.shape, `${path}.shape`);
+  assertHints(value.validation, `${path}.validation`);
   if (!Array.isArray(value.groups)) invalid(`${path}.groups`, "must be an array");
   value.groups.forEach((group, groupIndex) => {
     const groupPath = `${path}.groups[${groupIndex}]`;
@@ -148,6 +204,10 @@ function assertDescription(value: unknown, path: string): asserts value is FormD
       assertOptionalNumber(field.order, `${fieldPath}.order`);
       assertOptionalBoolean(field.inverse, `${fieldPath}.inverse`);
       assertOptionalBoolean(field.required, `${fieldPath}.required`);
+      assertOptionalBoolean(field.hidden, `${fieldPath}.hidden`);
+      assertOptionalBoolean(field.composite, `${fieldPath}.composite`);
+      if (field.default_value !== undefined) assertTerm(field.default_value, `${fieldPath}.default_value`);
+      assertHints(field.validation, `${fieldPath}.validation`);
       if (typeof field.multi !== "boolean") invalid(`${fieldPath}.multi`, "must be a boolean");
       if (typeof field.editable !== "boolean") invalid(`${fieldPath}.editable`, "must be a boolean");
       assertWidget(field.widget, `${fieldPath}.widget`);

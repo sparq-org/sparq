@@ -7,11 +7,11 @@ use crate::sparql::{check_pre_binding, inject_values, pre_bind_values, walk_patt
 use crate::sparql::{walk_expr, AlgebraVisitor};
 use crate::view::GraphView;
 use oxrdf::Term;
-use sparq_core::Graph;
-use sparq_engine::{QueryBudget, UpdateEffect};
 use spargebra::algebra::{Expression, GraphPattern};
 use spargebra::term::GraphNamePattern;
 use spargebra::GraphUpdateOperation;
+use sparq_core::Graph;
+use sparq_engine::{QueryBudget, UpdateEffect};
 
 /// The default-graph triples an update would remove and add.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -70,14 +70,12 @@ pub fn prebound_update_changes(
     let values = pre_bind_values(bindings).ok_or("A pre-bound value has no SPARQL form")?;
     **pattern = inject_values(pattern, values, names.into_iter());
 
-    let effects = crate::functions::with_validation(
-        data,
-        &model.source,
-        SeverityPolicy::Shacl12,
-        || sparq_engine::where_update_effects(data, &update, None, budget),
-    )
-    .0?
-    .ok_or("The update has no resolvable changes")?;
+    let effects =
+        crate::functions::with_validation(data, &model.source, SeverityPolicy::Shacl12, || {
+            sparq_engine::where_update_effects(data, &update, None, budget)
+        })
+        .0?
+        .ok_or("The update has no resolvable changes")?;
     let mut changes = UpdateChanges::default();
     for effect in effects {
         match effect {
@@ -151,7 +149,10 @@ mod tests {
 
     #[test]
     fn bindings_reach_templates_filters_and_binds() {
-        let (focus, value) = (iri("urn:ex:a"), Literal::new_simple_literal("abcdef").into());
+        let (focus, value) = (
+            iri("urn:ex:a"),
+            Literal::new_simple_literal("abcdef").into(),
+        );
         let max = Literal::from(3).into();
         let changes = run(
             r#"<urn:ex:a> <urn:ex:p> "abcdef" . <urn:ex:b> <urn:ex:p> "abcdef" ."#,
@@ -163,7 +164,11 @@ mod tests {
         assert_eq!(changes.removed, [[focus.clone(), iri("urn:ex:p"), value]]);
         assert_eq!(
             changes.added,
-            [[focus, iri("urn:ex:p"), Literal::new_simple_literal("abc").into()]]
+            [[
+                focus,
+                iri("urn:ex:p"),
+                Literal::new_simple_literal("abc").into()
+            ]]
         );
     }
 

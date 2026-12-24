@@ -138,8 +138,7 @@ export const TOOLS: ToolDef[] = [
   {
     id: "forms",
     label: "Forms",
-    // [GPT-5.6] sq-lsp7k.1.2 — shared renderer is live; edits remain drafts until F4.
-    blurb: "View and edit resources through DASH widgets selected from SHACL shapes; consumes FormDescription JSON.",
+    blurb: "Edit resources through DASH widgets chosen from SHACL shapes; validates as you type and commits one SPARQL update.",
     tier: "live",
     icon: FilePenLine,
     built: true,

@@ -1893,3 +1893,45 @@ fn year_zero_orders_between_2_bce_and_1_ce() {
         }
     }
 }
+
+// ---- validate_focus_nodes ----
+
+#[test]
+fn focus_scoped_validation_agrees_with_the_full_report() {
+    let shapes = format!(
+        r#"{PREFIXES}
+        ex:S a sh:NodeShape ; sh:targetClass ex:P ;
+          sh:property [ sh:path ex:v ; sh:maxCount 1 ; sh:datatype xsd:integer ] .
+        ex:Free a sh:NodeShape ; sh:property [ sh:path ex:w ; sh:minCount 1 ] .
+    "#
+    );
+    let data = format!(
+        r#"{PREFIXES}
+        ex:a a ex:P ; ex:v "x" , 1 . ex:b a ex:P ; ex:v "y" . ex:c ex:v "z" ."#
+    );
+    let data = Graph::load_str(&data, "turtle").unwrap();
+    let model = sparq_shacl::ShapesModel::parse(&Graph::load_str(&shapes, "turtle").unwrap());
+    let node = |name: &str| -> oxrdf::Term {
+        oxrdf::NamedNode::new_unchecked(format!("http://example.org/{name}")).into()
+    };
+    let of = |report: &ValidationReport, focus: &oxrdf::Term| -> Vec<String> {
+        let results = report.results.iter();
+        let mut out: Vec<String> = results
+            .filter(|result| result.focus_node == *focus)
+            .map(|result| format!("{} {:?}", result.source_component, result.value))
+            .collect();
+        out.sort();
+        out
+    };
+    let full = sparq_shacl::validate_with_model(&data, &model);
+    let scoped = sparq_shacl::validate_focus_nodes(&data, &model, &[node("a")], &[]);
+    assert_eq!(scoped.results.len(), 2);
+    assert_eq!(of(&scoped, &node("a")), of(&full, &node("a")));
+
+    // An explicit pair applies a shape whose targets do not select the node.
+    let free = model.by_node(&node("Free")).unwrap();
+    assert!(sparq_shacl::validate_focus_nodes(&data, &model, &[node("c")], &[]).conforms);
+    let chosen =
+        sparq_shacl::validate_focus_nodes(&data, &model, &[node("c")], &[(free, node("c"))]);
+    assert_eq!(chosen.results.len(), 1);
+}

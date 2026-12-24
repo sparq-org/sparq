@@ -24,7 +24,9 @@
 //! {"mode": "edit", "shape": "http://example.org/AuditShape"}
 //! ```
 //!
-//! `mode` is `"edit"` or `"view"` (absent defaults to edit, matching
+//! `"validate": true` attaches SHACL results and suggested repairs, and
+//! `"blank_nodes": "source"` keeps the graphs' own blank-node labels, which
+//! `Store.reviewForm` needs. `mode` is `"edit"` or `"view"` (absent defaults to edit, matching
 //! [`sparq_forms::FormOptions::default`]); `shape` optionally pins an explicit
 //! node shape (IRI or `_:` blank-node string) instead of the first applicable
 //! one. Unknown option keys are ignored (forward compatibility).
@@ -32,71 +34,15 @@
 //! This module compiles ONLY under the opt-in `forms` feature, so the default
 //! (lean) browser bundle carries zero forms/serde code.
 
-use oxrdf::Term;
 use sparq_core::Graph;
-use sparq_forms::{FormOptions, Mode};
+use sparq_forms::host::{self, HostOptions};
 use wasm_bindgen::prelude::*;
 
 use crate::Store;
 
-/// Parses a structured RDF-node string — an absolute IRI or a `_:`-prefixed
-/// blank-node label — exactly as the desktop Tauri bridge does, so the two hosts
-/// reject the same inputs with the same shape of error.
-fn parse_node(value: &str, field: &str) -> Result<Term, String> {
-    if let Some(label) = value.strip_prefix("_:") {
-        return oxrdf::BlankNode::new(label)
-            .map(Term::from)
-            .map_err(|error| format!("Invalid {} blank node {:?}: {}", field, value, error));
-    }
-    oxrdf::NamedNode::new(value)
-        .map(Term::from)
-        .map_err(|error| format!("Invalid {} IRI {:?}: {}", field, value, error))
-}
-
-/// Parses the snake_case options JSON (`{"mode": …, "shape"?: …}`) into
-/// [`FormOptions`]. Fail-closed on malformed input: a document that is not a JSON
-/// object, an unsupported `mode`, or a non-string `shape` is an `Err` — never a
-/// silent default derivation.
-fn parse_options(options_json: &str) -> Result<FormOptions, String> {
-    let value: serde_json::Value = serde_json::from_str(options_json)
-        .map_err(|error| format!("Invalid deriveForm options JSON: {}", error))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| "deriveForm options must be a JSON object.".to_string())?;
-
-    let mode = match object.get("mode") {
-        None | Some(serde_json::Value::Null) => Mode::Edit,
-        Some(serde_json::Value::String(mode)) if mode == "edit" => Mode::Edit,
-        Some(serde_json::Value::String(mode)) if mode == "view" => Mode::View,
-        Some(other) => {
-            return Err(format!(
-                "Unsupported form mode {}; expected \"edit\" or \"view\".",
-                other
-            ));
-        }
-    };
-    let shape = match object.get("shape") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(shape)) => Some(parse_node(shape, "shape")?),
-        Some(other) => {
-            return Err(format!(
-                "Invalid shape option {}; expected an IRI or _:label string.",
-                other
-            ));
-        }
-    };
-    Ok(FormOptions {
-        mode,
-        shape,
-        ..FormOptions::default()
-    })
-}
-
-/// The whole bridge as a plain function (the `#[wasm_bindgen]` export is one
-/// `.map_err` away), so the contract is testable on the native target: parse the
-/// two snapshots dataset-style, derive, and return the FormDescription serde JSON
-/// verbatim — byte-identical to what the desktop Tauri bridge returns for the
-/// same inputs.
+/// The whole derive bridge as a plain function (the `#[wasm_bindgen]` export is one
+/// `.map_err` away), so the contract is testable on the native target. The request
+/// handling is [`sparq_forms::host`]'s, which the desktop Tauri bridge uses too.
 pub(crate) fn derive_form_json(
     data: &str,
     shapes: &str,
@@ -104,27 +50,14 @@ pub(crate) fn derive_form_json(
     format: &str,
     options_json: &str,
 ) -> Result<String, String> {
-    let data = Graph::load_dataset(data, format).map_err(|error| {
-        format!(
-            "Could not parse the workspace data graph as {}: {}",
-            format, error
-        )
-    })?;
-    let shapes = Graph::load_dataset(shapes, format).map_err(|error| {
-        format!(
-            "Could not parse the workspace shapes graph as {}: {}",
-            format, error
-        )
-    })?;
-    let focus = parse_node(focus, "focus")?;
-    let options = parse_options(options_json)?;
-    let description = sparq_forms::derive_form(&data, &shapes, &focus, &options);
-    serde_json::to_string(&description).map_err(|error| {
-        format!(
-            "Could not serialize the derived form description: {}",
-            error
-        )
-    })
+    let options = serde_json::from_str(options_json)
+        .map_err(|error| format!("Invalid deriveForm options JSON: {}", error))?;
+    host::derive(data, shapes, focus, format, &HostOptions::from_json(&options)?)
+}
+
+/// [`Store::review_form`] as a plain function, for the same reason.
+pub(crate) fn review_form_json(request_json: &str, store: &Graph) -> Result<String, String> {
+    host::review(request_json, Some(store))
 }
 
 #[wasm_bindgen]
@@ -161,6 +94,29 @@ impl Store {
     ) -> Result<String, JsError> {
         derive_form_json(data, shapes, focus, format, options_json).map_err(|e| JsError::new(&e))
     }
+
+    /// Reviews an edit to a derived form on a copy-on-write overlay, without
+    /// changing this store: validates the edited values, optionally checks the whole
+    /// result against all shapes (guard mode), and returns the one SPARQL update
+    /// that commits exactly what was reviewed, to run with
+    /// [`updateInPlace`](Self::update_in_place).
+    ///
+    /// `request_json` is
+    /// `{"focus": node, "form"?: options, "edit"?: {"before"?, "edited"?, "patch"?},
+    /// "options"?: {"guard"?, "rederive"?, "working_copy"?, "load_working_copy"?},
+    /// "data"?, "shapes"?, "format"?}`. `form` takes the [`deriveForm`](Self::derive_form)
+    /// options and `edit` the descriptions it returned with `"blank_nodes": "source"`.
+    /// Unlike `deriveForm`, a request without `data` is about THIS store's triples, so
+    /// the live workspace need not be serialized for each edit; `shapes` defaults to
+    /// the data graph. Returns the `sparq_forms::Review` serde JSON verbatim: an edit
+    /// that cannot be written has `refusals`, which is not the same as one with
+    /// nothing to write.
+    ///
+    /// Available only with the OPT-IN `forms` feature.
+    #[wasm_bindgen(js_name = reviewForm)]
+    pub fn review_form(&self, request_json: &str) -> Result<String, JsError> {
+        review_form_json(request_json, &self.graph).map_err(|e| JsError::new(&e))
+    }
 }
 
 #[cfg(test)]
@@ -169,7 +125,8 @@ mod tests {
     // exactly as the shacl/policy/explain modules do — these native tests exercise
     // the `derive_form_json` function the export is one `.map_err` away from.
 
-    use super::{derive_form_json, parse_options};
+    use super::{derive_form_json, review_form_json};
+    use sparq_forms::host::HostOptions;
 
     // The same workspace fixtures the desktop Tauri bridge tests use
     // (gui/src-tauri/src/forms.rs), so the two hosts are pinned to one contract.
@@ -325,22 +282,59 @@ mod tests {
             .contains("shapes graph"));
     }
 
+    fn parse_options(json: &str) -> Result<HostOptions, String> {
+        HostOptions::from_json(&serde_json::from_str(json).expect("options fixture"))
+    }
+
     /// A `_:`-prefixed shape option parses as a blank node (the desktop bridge's
     /// structured-node contract), and unknown option keys are ignored.
     #[test]
     fn blank_node_shape_and_unknown_keys_accepted() {
         let options = parse_options("{\"mode\":\"view\",\"shape\":\"_:b0\",\"role\":\"x\"}")
             .expect("blank-node shape parses");
-        assert_eq!(options.mode, sparq_forms::Mode::View);
-        assert!(matches!(options.shape, Some(oxrdf::Term::BlankNode(_))));
+        assert_eq!(options.form.mode, sparq_forms::Mode::View);
+        assert!(matches!(options.form.shape, Some(oxrdf::Term::BlankNode(_))));
     }
 
     /// `parse_options` on the exact document `formOptionsJson` emits.
     #[test]
     fn parses_bridge_emitted_options() {
         let options = parse_options("{\"mode\":\"edit\"}").expect("bridge options parse");
-        assert_eq!(options.mode, sparq_forms::Mode::Edit);
-        assert!(options.shape.is_none());
-        assert_eq!(options.max_depth, sparq_forms::FormOptions::default().max_depth);
+        assert_eq!(options.form.mode, sparq_forms::Mode::Edit);
+        assert!(options.form.shape.is_none());
+        assert_eq!(options.form.max_depth, sparq_forms::FormOptions::default().max_depth);
+    }
+    /// A review without `data` is about the receiver's triples and does not change
+    /// them; its update commits the edit.
+    #[test]
+    fn review_reads_the_store_and_returns_the_commit() {
+        let workspace = sparq_core::Graph::load_dataset(&format!("{DATA}{SHAPES}"), "turtle")
+            .expect("workspace fixture parses");
+        let request = |name: &str| {
+            let form = derive_form_json(
+                &format!("{DATA}{SHAPES}"),
+                &format!("{DATA}{SHAPES}"),
+                "http://example.org/alice",
+                "turtle",
+                "{}",
+            )
+            .expect("form derives");
+            let mut edited: serde_json::Value = serde_json::from_str(&form).expect("form JSON");
+            edited["groups"][0]["fields"][0]["values"][0]["term"]["value"] = name.into();
+            serde_json::json!({
+                "focus": "http://example.org/alice",
+                "edit": { "edited": edited },
+                "options": { "guard": true },
+            })
+            .to_string()
+        };
+        let review = review_form_json(&request("Alicia"), &workspace).expect("review runs");
+        let review: serde_json::Value = serde_json::from_str(&review).expect("review JSON");
+        assert_eq!(review["guard"]["passes"], true);
+        let update = review["update"].as_str().expect("the edit has an update");
+        assert!(update.contains("\"Alicia\"") && update.contains("\"Alice\""), "{}", update);
+        assert!(review_form_json("{}", &workspace)
+            .unwrap_err()
+            .contains("Invalid form review request"));
     }
 }

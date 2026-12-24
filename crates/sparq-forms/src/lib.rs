@@ -3,6 +3,9 @@
 // `## Usage` rust fence compiles as a doctest.
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
+// A `Refusal` carries the refused value for display. It is built once per edit, so
+// boxing it would cost callers more than its size does.
+#![allow(clippy::result_large_err)]
 
 mod cascade;
 mod changes;

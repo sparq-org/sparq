@@ -49,7 +49,7 @@ sparq-canon = { path = "../sparq-canon", default-features = false, optional = tr
 # the desktop Tauri `derive_form` command — so it pulls `serde_json` (wasm-portable,
 # not in the wasm-deps-guard forbidden set) behind the same feature. The DEFAULT lean
 # bundle links zero forms/serde code and stays byte-identical.
-sparq-forms = { path = "../sparq-forms", default-features = false, optional = true }
+sparq-forms = { path = "../sparq-forms", default-features = false, features = ["host"], optional = true }
 serde_json = { version = "1", optional = true }
 
 # sq-586sh (#890 ask A): the stateless ODRL usage-control evaluator

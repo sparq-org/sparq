@@ -97,9 +97,11 @@ export const tauriMockScript: string = `
         if (cmd === "load_path")         return Promise.resolve(LOAD_FIXTURE);
         if (cmd === "derive_form")       return Promise.resolve(formsMockDescription(
           args && args.focus,
-          (args && args.mode) || "edit",
-          args && args.shape
+          (args && args.options && args.options.mode) || "edit",
+          args && args.options && args.options.shape,
+          args && args.dataset
         ));
+        if (cmd === "review_form")       return Promise.resolve(formsMockReview(JSON.parse(args.request)));
         if (cmd === "plugin:dialog|open") return Promise.resolve("/tmp/test.ttl");
         if (cmd === "query_service") {
           var allow = (args && args.allow) || [];

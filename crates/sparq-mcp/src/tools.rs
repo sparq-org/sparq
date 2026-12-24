@@ -489,6 +489,13 @@ pub const DESCRIBE_FORM: ToolSpec = ToolSpec {
                     "description": "RDF syntax for shapes (default \"turtle\"; for \
                                     example \"ntriples\")."
                 },
+                "validate": {
+                    "type": "boolean",
+                    "description": "Also validate the node (default false): fields \
+                                    get their SHACL results, each with suggested \
+                                    repairs as added/removed triples and a SPARQL \
+                                    update. Nothing is applied."
+                },
                 "mode": {
                     "type": "string",
                     "enum": ["edit", "view"],

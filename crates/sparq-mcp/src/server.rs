@@ -690,7 +690,8 @@ impl McpServer {
 
     /// `describe_form` (feature `shacl`): parse the focus node + a caller-owned
     /// shapes graph (the same parsing path as `validate`), derive the form with
-    /// `sparq_forms::derive_form` over a shared borrow of the served data, and
+    /// `sparq_forms::derive_form` (or `derive_form_validated`, for `validate`)
+    /// over a shared borrow of the served data, and
     /// return its `FormDescription` JSON VERBATIM (no key reshaping — agents and
     /// renderers consume the one canonical contract). sq-lsp7k.1.6
     #[cfg(feature = "shacl")]
@@ -724,7 +725,18 @@ impl McpServer {
             opts.shape = Some(oxrdf::Term::NamedNode(iri));
         }
 
-        let form = sparq_forms::derive_form(self.graph(), &shapes, &focus, &opts);
+        let form = if args.get("validate").and_then(Value::as_bool) == Some(true) {
+            sparq_forms::derive_form_validated(
+                self.graph(),
+                &shapes,
+                &sparq_shacl::ShapesModel::parse(&shapes),
+                &focus,
+                &opts,
+                &sparq_forms::WidgetRegistry::dash(),
+            )
+        } else {
+            sparq_forms::derive_form(self.graph(), &shapes, &focus, &opts)
+        };
         serde_json::to_string_pretty(&form)
             .map_err(|error| format!("form serialization failed: {}", error))
     }
