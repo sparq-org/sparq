@@ -1,6 +1,7 @@
 //! Cross-check direct quantity scans with the documented compact POS index.
 //! The six-index build also runs these fixtures to pin where PSO differs.
 use super::*;
+mod pages;
 use sparq_core::store::{Perm, BUILT};
 
 fn select(docs: [&Credential; 2], query: &str, expected: Term, pso: Option<Term>) {
@@ -580,15 +581,9 @@ fn private_pages_check_the_effective_order_operand() {
         "IF(BOUND(?x),1,?x)",
         "IF(isNumeric(?x),1,?x)",
         "IF(?x * 0,?x,1)",
-        "IF(?x=?x,1,?x)",
-        "IF(?x=1,0,0)",
-        "IF(?x < ?x,?x,1)",
-        "ROUND(?x)-ROUND(?x)",
         "(?x*0)=0",
         "?x*0",
         "0*?x",
-        "?x-?x",
-        "?x=?x",
         "BOUND(?x)",
         "true || BOUND(?s)",
     ] {
@@ -617,6 +612,24 @@ fn private_pages_check_the_effective_order_operand() {
         );
     }
     let doc = issue(1, &[("z", "1", "integer"), ("a", "2", "integer")]);
+    // These read a free operand. That their value cancels out is not
+    // analysed. The documented tie order still fixes the answer. Here
+    // both index sets visit the same row first.
+    let ordered = issue(1, &[("a", "1", "integer"), ("z", "2", "integer")]);
+    for key in [
+        "IF(?x=?x,1,?x)",
+        "IF(?x=1,0,0)",
+        "IF(?x < ?x,?x,1)",
+        "ROUND(?x)-ROUND(?x)",
+        "?x-?x",
+        "?x=?x",
+    ] {
+        for (cut, x) in [("LIMIT 1", 1), ("OFFSET 1", 2)] {
+            let q = format!("SELECT ?x {{ ?s :p ?x }} ORDER BY ({key}) {cut}");
+            let expected = Some(oxrdf::Literal::from(x).into());
+            checked_ordered_rows(&numeric_request(&q, 1), &ordered, &[expected]);
+        }
+    }
     for q in [
         "SELECT ?x { ?s :p ?x } ORDER BY (EXISTS { ?s :p 1 }) LIMIT 1",
         "SELECT ?x { ?s :p ?x BIND(EXISTS { ?s :p 1 } AS ?k) } ORDER BY ?k LIMIT 1",
@@ -844,17 +857,24 @@ fn error_and_zero_are_distinct_sort_keys() {
             }
         }
     }
-    // A private mask cannot make two equal numeric keys distinct. Preserve
-    // correlation across VALUES columns instead of mixing different rows.
+    // Equal keys that read a free operand are ties, in VALUES order.
     for (cells, key) in [
-        ("(1 <urn:z>) (1.0 <urn:a>)", "?v"),
-        ("(1 <urn:z>) (1.0 <urn:a>)", "?v=1"),
-        ("(1 <urn:z>) (1.0 <urn:a>)", "?v*0"),
         ("(1 <urn:z>) (<urn:i> <urn:a>)", "?v=?v"),
         (
             "(1 <urn:z>) (2 <urn:a>)",
             "IF(sameTerm(?k,<urn:z>),?v,?v-1)",
         ),
+    ] {
+        for (cut, k) in [("LIMIT 1", "urn:z"), ("OFFSET 1", "urn:a")] {
+            let q = format!("SELECT ?k {{ VALUES (?v ?k) {{ {cells} }} FILTER EXISTS {{ ?k :p ?n }} }} ORDER BY ({key}) {cut}");
+            checked_ordered_rows(&numeric_request(&q, 1), &doc, &[Some(iri(k))]);
+        }
+    }
+    // A private mask cannot make two equal numeric keys distinct.
+    for (cells, key) in [
+        ("(1 <urn:z>) (1.0 <urn:a>)", "?v"),
+        ("(1 <urn:z>) (1.0 <urn:a>)", "?v=1"),
+        ("(1 <urn:z>) (1.0 <urn:a>)", "?v*0"),
     ] {
         let query = format!("SELECT ?k {{ VALUES (?v ?k) {{ {cells} }} FILTER EXISTS {{ ?k :p ?n }} }} ORDER BY ({key}) LIMIT 1");
         consumers::refuse(
@@ -929,8 +949,8 @@ fn order_ignores_unrelated_lookups() {
         );
         assert!(valid(&local(r.shape().unwrap()), p));
     }
-    // Planning may use the second key as evidence. Execution still has
-    // to compare the private first key, in the requested direction.
+    // One free key is enough for admission. Execution still has to
+    // compare every key, in the requested direction.
     for (cut, expected) in [("LIMIT 1", 2), ("OFFSET 1", 1)] {
         let q = format!("SELECT ?x {{ ?s :p ?x {lookup} }} ORDER BY DESC(?ok) ?x {cut}");
         let r = numeric_request(&q, 1);
@@ -942,19 +962,18 @@ fn order_ignores_unrelated_lookups() {
         );
         assert!(valid(&local(r.shape().unwrap()), p));
     }
-    // A lookup we cannot model is unknown. Substituting UNDEF would
-    // incorrectly expose a varying fallback or an unreachable branch.
-    for key in [
-        "?ok",
-        "(COALESCE(?ok,?x))",
-        "(IF(BOUND(?ok),1,?x))",
-        "(COALESCE(EXISTS { ?s :q ?y },?x))",
+    // The lookup reads ?s, so its result can differ between rows.
+    for (key, first) in [
+        ("?ok", 1),
+        ("(COALESCE(?ok,?x))", 1),
+        ("(IF(BOUND(?ok),1,?x))", 1),
+        ("DESC(COALESCE(EXISTS { ?s :q ?y },?x))", 2),
     ] {
-        let q = format!("SELECT ?x {{ ?s :p ?x {lookup} }} ORDER BY {key} LIMIT 1");
-        consumers::refuse(
-            &numeric_request(&q, 1),
-            "private slice ORDER BY key variation not established",
-        );
+        for (cut, x) in [("LIMIT 1", first), ("OFFSET 1", 3 - first)] {
+            let q = format!("SELECT ?x {{ ?s :p ?x {lookup} }} ORDER BY {key} {cut}");
+            let expected = Some(oxrdf::Literal::from(x).into());
+            checked_ordered_rows(&numeric_request(&q, 1), &doc, &[expected]);
+        }
     }
 }
 
@@ -1094,7 +1113,7 @@ fn projected_page_keys_use_legal_scan_terms() {
             }
         }
     }
-    // A differing example cannot establish the order of two nonmatching IRIs.
+    // A key that varies does not establish the order of its ties.
     consumers::refuse(
         &req(
             "SELECT ?x { ?s :category ?x } ORDER BY (?x=<urn:food>) LIMIT 1",
@@ -1102,20 +1121,34 @@ fn projected_page_keys_use_legal_scan_terms() {
         ),
         "slice input order is not determined",
     );
-    for (predicate, test) in [
-        (":category", "isBLANK(?s)"),
-        (name, r#"?x = "longer than twelve""#),
-        (name, "sameTerm(?x,<urn:food>)"),
-        (name, r#"IF(true,false,?x = "Bob")"#),
+    let doc = columns::issue(
+        &(licence(1, &[], false).document
+            + "<urn:a> <urn:payments:category> <urn:food> .\n<urn:b> <urn:payments:category> <urn:books> .\n"),
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [1; 32],
+    )
+    .unwrap();
+    for (predicate, test, count) in [
+        (":category", "isBLANK(?s)", 2),
+        (name, r#"?x = "longer than twelve""#, 1),
+        (name, "sameTerm(?x,<urn:food>)", 1),
     ] {
-        let q = format!(
-            r#"SELECT (IF({test},"Y","N") AS ?k) {{ ?s {predicate} ?x }} ORDER BY ?k LIMIT 1"#
-        );
-        consumers::refuse(
-            &req(&q, 1),
-            "private slice ORDER BY key variation not established",
-        );
+        for (cut, rows) in [("LIMIT 1", 1), ("OFFSET 1", count - 1)] {
+            let q = format!(
+                r#"SELECT (IF({test},"Y","N") AS ?k) {{ ?s {predicate} ?x }} ORDER BY ?k {cut}"#
+            );
+            let none = Some(oxrdf::Literal::from("N").into());
+            checked_ordered_rows(&req(&q, 1), &doc, &vec![none; rows]);
+        }
     }
+    let q = format!(
+        r#"SELECT (IF(IF(true,false,?x = "Bob"),"Y","N") AS ?k) {{ ?s {name} ?x }} ORDER BY ?k LIMIT 1"#
+    );
+    consumers::refuse(
+        &req(&q, 1),
+        "private slice ORDER BY key variation not established",
+    );
 }
 
 #[test]
@@ -1215,7 +1248,7 @@ fn fixed_subject_and_trimmed_orders_reject_swapped_rows() {
 }
 
 #[test]
-fn unknown_examples_retry_both_rows() {
+fn lookup_keys_order_the_issued_rows() {
     let retry = issue(2, &[("a", "-1", "integer"), ("a", "1.0", "decimal")]);
     let high = Term::from(oxrdf::Literal::from(-1));
     let low = Term::from(oxrdf::Literal::new_typed_literal(
@@ -1273,17 +1306,22 @@ fn unknown_examples_retry_both_rows() {
             assert!(valid(&local(r.shape().unwrap()), p), "{q}");
         }
     }
-    for key in [
-        "IF(EXISTS { ?s :q ?y },?x,0)",
-        "EXISTS { ?s :p ?other }",
-        // The lookup is constant within each pair, but changes across pairs.
-        "EXISTS { <urn:b> :p ?z }",
+    for (key, expected) in [
+        ("IF(EXISTS { ?s :q ?y },?x,0)", Some(-1)),
+        ("EXISTS { ?s :p ?other }", Some(-1)),
+        // The same lookup for every row.
+        ("EXISTS { <urn:b> :p ?z }", None),
     ] {
         let q = format!("SELECT ?x {{ ?s :p ?x BIND(EXISTS {{ ?s :q ?n }} AS ?other) }} ORDER BY ({key}) LIMIT 1");
-        consumers::refuse(
-            &numeric_request(&q, 1),
-            "private slice ORDER BY key variation not established",
-        );
+        let r = numeric_request(&q, 1);
+        match expected {
+            Some(x) => {
+                checked_ordered_rows(&r, &doc, &[Some(oxrdf::Literal::from(x).into())]);
+            }
+            None => {
+                consumers::refuse(&r, "private slice ORDER BY key variation not established");
+            }
+        }
     }
 }
 
@@ -1734,7 +1772,7 @@ fn distinguishing_spellings_match_issued_quantities() {
 }
 
 #[test]
-fn signed_subject_examples_match_issued_order_words() {
+fn signed_subject_keys_match_the_issued_order_words() {
     for len in [30, 31, 256] {
         let prefix = "a".repeat(len - 5);
         let [a, b] = ["a", "b"].map(|suffix| format!("{prefix}{suffix}"));
@@ -1762,7 +1800,7 @@ fn signed_subject_examples_match_issued_order_words() {
 }
 
 #[test]
-fn filtered_page_examples_match_issued_membership() {
+fn filtered_pages_match_the_issued_membership() {
     let numbers = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
     let same = issue(2, &[("a", "5", "integer"), ("b", "5", "integer")]);
     let one = issue(3, &[("a", "5", "integer"), ("b", "7", "integer")]);
@@ -1937,9 +1975,8 @@ fn mixed_lookups_and_inactive_constants_match_issued_answers() {
             .unwrap()
             .rows;
         assert_eq!(reference_rows, [vec![subjects[0].clone()]]);
-        for cut in ["LIMIT 1", "OFFSET 1"] {
-            let r = numeric_request(&format!("{q} {cut}"), 1);
-            consumers::refuse(&r, "private slice ORDER BY key variation not established");
+        for (cut, rows) in [("LIMIT 1", &subjects[..1]), ("OFFSET 1", &[])] {
+            checked_ordered_rows(&numeric_request(&format!("{q} {cut}"), 1), &doc, rows);
         }
     }
 }
@@ -1964,7 +2001,7 @@ fn checked_page(index: u32, holder: u8) -> Credential {
 }
 
 #[test]
-fn request_examples_enforce_required_status_and_holder_facts() {
+fn request_policy_does_not_change_ordered_admission() {
     let snapshot = checks::snapshot();
     let issued = checked_page(2, 3);
     let opening = columns::open(&issued).unwrap();
@@ -2000,23 +2037,25 @@ fn request_examples_enforce_required_status_and_holder_facts() {
                 [a.clone(), b.clone()][i..=i]
             );
             assert!(Plan::with_schema(&r.query, 1, 64, columns::NUMERIC_SCHEMA).is_ok());
-            let reason = "private slice ORDER BY key variation not established";
+            let admitted = |r: &Request| {
+                assert_eq!(r.explain().first_failure, None, "{}", r.query);
+                assert!(r.admit(r.verification_key).is_ok());
+            };
             if status {
                 r.checks.status = Some(StatusPolicy {
                     accepted: vec![snapshot.digest()],
                     allow_missing: false,
                 });
-                consumers::refuse(&r, reason);
+                admitted(&r);
                 r.checks.status.as_mut().unwrap().allow_missing = true;
             } else {
                 for scope in [vec![], vec![issuer(1).iri, issuer(2).iri]] {
                     r.checks.holder_binding = Some(scope);
-                    consumers::refuse(&r, reason);
+                    admitted(&r);
                 }
                 r.checks.holder_binding = Some(vec![issuer(2).iri]);
             }
-            assert_eq!(r.explain().first_failure, None, "{}", r.query);
-            assert!(r.admit(r.verification_key).is_ok());
+            admitted(&r);
         }
     }
 }
@@ -2040,7 +2079,7 @@ fn source_lookups_and_required_types_match_the_issued_rows() {
 }
 
 #[test]
-fn indexed_examples_merge_two_issued_subject_groups() {
+fn ordered_pages_merge_two_issued_subject_groups() {
     let group = columns::directory::GROUP;
     let part = |first: usize, last: usize| {
         let mut doc = licence(1, &[], false).document;
@@ -2072,7 +2111,13 @@ fn indexed_examples_merge_two_issued_subject_groups() {
         for key in &mut r.issuers {
             key.schema = columns::INDEXED_SCHEMA;
         }
-        consumers::refuse(&r, "private slice ORDER BY key variation not established");
+        // One credential cannot hold every listed fact. The page is still
+        // admitted and leaves out the second subject.
+        assert_eq!(r.explain().first_failure, None);
+        for doc in &docs {
+            let rows = [Some(Term::from(oxrdf::NamedNode::new("urn:a").unwrap()))];
+            checked_ordered_rows(&r, doc, &rows[usize::from(cut == "OFFSET 1")..]);
+        }
         r.max_credentials = 2;
         assert_eq!(r.explain().first_failure, None);
         let template = local(r.shape().unwrap());
@@ -2092,7 +2137,7 @@ fn indexed_examples_merge_two_issued_subject_groups() {
 }
 
 #[test]
-fn request_examples_respect_the_creation_time_fallback() {
+fn ordered_pages_respect_the_creation_time_fallback() {
     let at = 1_767_225_600_000;
     let mut doc = licence(1, &[], false).document;
     for (s, n) in [("a", 1), ("b", 2)] {
@@ -2165,20 +2210,13 @@ fn request_examples_respect_the_creation_time_fallback() {
         r.checks.earliest_created = Some(at);
         checked_ordered_rows(&r, &fallback, &[a.clone(), b.clone()][i]);
         r.checks.earliest_created = Some(at + 1);
-        let reason = "private slice ORDER BY key variation not established";
-        consumers::refuse(&r, reason);
+        checked_ordered_rows(&r, &explicit, &a[i..]);
 
         // The policy guarantees the positive lookup, but a decoder has
-        // only the schema. Both checks must admit the same query.
+        // only the schema. Both must admit the same query.
         r.query = r.query.replace("NOT EXISTS", "EXISTS");
-        assert_eq!(
-            sparq_engine::query(&reference(&[&explicit]), &r.query)
-                .unwrap()
-                .rows,
-            [a.clone(), b.clone()][i..=i]
-        );
-        assert!(Plan::with_schema(&r.query, 1, 64, columns::NUMERIC_SCHEMA).is_err());
-        consumers::refuse(&r, reason);
+        assert!(Plan::with_schema(&r.query, 1, 64, columns::NUMERIC_SCHEMA).is_ok());
+        checked_ordered_rows(&r, &explicit, &[a.clone(), b.clone()][i]);
     }
 }
 
@@ -2227,10 +2265,8 @@ fn holder_scope_requires_an_issuable_issuer_iri() {
 }
 
 #[test]
-fn required_status_does_not_repeat_independent_values_trials() {
+fn required_status_keeps_ordered_pages() {
     for cut in ["LIMIT 1", "OFFSET 1"] {
-        // A specific additional rdf:type can change a lookup even though
-        // free type variables already match the schema.
         let mut fixed = numeric_request(
             &format!("SELECT ?s {{ ?s :p ?x FILTER(?x=1 || EXISTS {{ ?d a <https://www.w3.org/ns/credentials/status#BitstringStatusListEntry> }}) }} ORDER BY ?x {cut}"),
             1,
@@ -2239,11 +2275,8 @@ fn required_status_does_not_repeat_independent_values_trials() {
             accepted: vec![checks::snapshot().digest()],
             allow_missing: false,
         });
-        assert!(Plan::with_schema(&fixed.query, 1, 64, columns::NUMERIC_SCHEMA).is_err());
-        consumers::refuse(
-            &fixed,
-            "private slice ORDER BY key variation not established",
-        );
+        assert!(Plan::with_schema(&fixed.query, 1, 64, columns::NUMERIC_SCHEMA).is_ok());
+        assert_eq!(fixed.explain().first_failure, None);
 
         let mut r = numeric_request(
             &format!(
@@ -2264,7 +2297,7 @@ fn required_status_does_not_repeat_independent_values_trials() {
 }
 
 #[test]
-fn unreachable_order_lookup_yields_to_live_filter_values() {
+fn unreachable_order_lookups_do_not_change_the_page() {
     let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
     for (cut, s) in [("LIMIT 1", "urn:a"), ("OFFSET 1", "urn:b")] {
         let query = |key: &str| {
@@ -2286,7 +2319,7 @@ fn unreachable_order_lookup_yields_to_live_filter_values() {
 }
 
 #[test]
-fn guaranteed_filter_arms_keep_required_lookup_priority() {
+fn guaranteed_filter_arms_keep_their_lookups() {
     let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
     for (cut, subject) in [("LIMIT 1", "urn:a"), ("OFFSET 1", "urn:b")] {
         let expected = [Some(Term::from(oxrdf::NamedNode::new(subject).unwrap()))];
@@ -2341,15 +2374,13 @@ fn ordered_filters_keep_boolean_requirements_in_scope() {
         }
         let projected = format!("{{ SELECT ?s ?x ?b {{ {binding} }} }}");
         checked_ordered_rows(&query(&projected, "?b"), &doc, &expected);
-        consumers::refuse(
-            &query(binding, "?b && !?b"),
-            "private slice ORDER BY key variation not established",
-        );
+        // No row can pass, whatever the wallet holds.
+        checked_ordered_rows(&query(binding, "?b && !?b"), &doc, &[]);
     }
 }
 
 #[test]
-fn ordered_values_try_the_last_pair_with_a_required_lookup() {
+fn ordered_values_keep_rows_with_a_required_lookup() {
     let doc = issue_page("q", 1, &[("a", "11", "integer"), ("a", "12", "integer")]);
     for (cut, value) in [("LIMIT 1", 11), ("OFFSET 1", 12)] {
         let r = numeric_request(
@@ -2367,7 +2398,7 @@ fn ordered_values_try_the_last_pair_with_a_required_lookup() {
 }
 
 #[test]
-fn ordered_examples_follow_only_live_binding_consumers() {
+fn ordered_pages_follow_only_live_bindings() {
     let doc = issue(1, &[("a", "6", "integer"), ("b", "7", "integer")]);
     let fractional = issue(2, &[("a", "5.5", "decimal"), ("b", "6", "integer")]);
     let shared = issue(3, &[("a", "2", "integer"), ("b", "6", "integer")]);
@@ -2424,7 +2455,7 @@ fn ordered_examples_follow_only_live_binding_consumers() {
 }
 
 #[test]
-fn independent_type_lookups_share_the_order_search() {
+fn independent_type_lookups_keep_ordered_pages() {
     let at = 1_767_225_600_000;
     let data = issue_page("q", 1, &[("a", "8", "integer"), ("a", "9", "integer")]);
     let doc = columns::issue_for(
@@ -2559,517 +2590,4 @@ fn ordered_pages_enforce_signed_times_and_issuer_selection() {
     let mut swapped = good;
     swapped.slots[0].binding = other.slots[0].binding.clone();
     assert!(!valid(&template, swapped));
-}
-
-// Each case exercises both LIMIT and OFFSET. Keep the public admission
-// decision separate from the results on particular issued documents.
-const NO_VARIATION: Option<&str> = Some("private slice ORDER BY key variation not established");
-const OVER_BUDGET: Option<&str> = Some("private slice ORDER BY example budget exceeded");
-const ORDERED_PAGES: &[(&str, &str, Option<&str>)] = &[
-    (
-        "bound-lookup",
-        "SELECT ?s { ?s :p ?x FILTER(IF(BOUND(?s), EXISTS { <urn:b> :p 7 }, ?x=7) && ?x IN
-         (3,4,5,6,7)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "bound-lookup-reversed",
-        "SELECT ?s { ?s :p ?x FILTER(IF(BOUND(?s), EXISTS { <urn:b> :p 7 }, ?x=7) && ?x IN
-         (7,6,5,4,3)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "bound-variable",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?b) FILTER(IF(BOUND(?s), ?b,
-         ?x=7) && ?x IN (3,4,5,6,7)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "bound-variable-reversed",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?b) FILTER(IF(BOUND(?s), ?b,
-         ?x=7) && ?x IN (7,6,5,4,3)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "skipped-copy",
-        "SELECT ?s { ?s :p ?x BIND(IF(EXISTS { ?s :p 2 },3,4) AS ?k) FILTER(?x IN (6,7)) }
-         ORDER BY (IF(BOUND(?s), ?x, ?k))",
-        None,
-    ),
-    (
-        "fraction",
-        "SELECT ?s { ?s :p ?x FILTER(?x>5) } ORDER BY (?x<6)",
-        None,
-    ),
-    (
-        "fraction-guard",
-        "SELECT ?s { ?s :p ?x FILTER(?x>5) } ORDER BY (IF(BOUND(?s),?x<6,?x IN (7,8,9)))",
-        None,
-    ),
-    (
-        "absolute",
-        "SELECT ?s { ?s :p ?x FILTER(ABS(?x)>99 && ABS(?x)!=10 && ABS(?x)!=20 && ABS(?x)!=30) }
-         ORDER BY (IF(BOUND(?s),?x,IF(?x=100,101,3)))",
-        None,
-    ),
-    (
-        "round",
-        "SELECT ?s { ?s :p ?x FILTER(ROUND(?x)>99) } ORDER BY
-         (IF(BOUND(?s),?x,IF(?x=100,101,3)))",
-        None,
-    ),
-    (
-        "two-exclusions",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:z> :p 100 } AS ?b) BIND(EXISTS { <urn:z> :p
-         101 } AS ?c) FILTER(!?b && !?c && ROUND(?x)>99) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "late-fallback",
-        "SELECT ?s { ?s :p ?x FILTER(ROUND(?x)>99) } ORDER BY
-         (IF(BOUND(?s),?x,IF(?x=3,100,101)))",
-        None,
-    ),
-    (
-        "projected",
-        "SELECT ?s { { SELECT ?s ?x ?b { ?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?b) } }
-         FILTER(?b && ?x IN (3,4,5,6,7)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "contradictory",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?b) FILTER(?b && !?b && ?x IN
-         (3,4,5,6,7)) } ORDER BY ?x",
-        NO_VARIATION,
-    ),
-    (
-        "optional-row",
-        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 } FILTER(IF(BOUND(?x), EXISTS {
-         <urn:a> :q ?x }, false) && ?x >= 11 && (EXISTS { <urn:a> :p ?x } || ?x = 11)) } ORDER
-         BY ?x",
-        None,
-    ),
-    (
-        "excluded-subject",
-        "SELECT ?x { ?s :p ?x FILTER(?s NOT IN (<urn:a>, <urn:b>) && IF(BOUND(?s), NOT EXISTS {
-         <urn:c> :p 10 }, false)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "round-small",
-        "SELECT ?s { ?s :p ?x FILTER(ROUND(?x) > 9) } ORDER BY (IF(BOUND(?s), ?x,
-         IF(?x=10,11,10)))",
-        None,
-    ),
-    (
-        "bound-false-arm",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?ok)
-         FILTER(IF(BOUND(?s),?ok,false) && ?x IN (3,4,5,6,7)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "ground",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:a> :p 6 } AS ?b) FILTER(?b && EXISTS { <urn:b>
-         :p 0 } && ?x IN (0,3,4,5,6)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "live-first",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x
-         IN (0,3,4,5,6)) } ORDER BY (IF(BOUND(?s),?x,8))",
-        None,
-    ),
-    (
-        "live-only",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x
-         IN (0,3,4,5,6)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "mixed",
-        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 } BIND(EXISTS { <urn:a> :q ?x } AS
-         ?b) FILTER(?b && ?x>=11 && (EXISTS { <urn:a> :category ?x } || ?x>0)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "excluded-copy",
-        "SELECT ?s { ?s :p 1 BIND(EXISTS { <urn:z> :p 2 } AS ?b) FILTER(!?b && ?s != <urn:a>) }
-         ORDER BY ?s",
-        None,
-    ),
-    (
-        "plain",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?b) FILTER(?b && ?x IN
-         (3,4,5,6,7)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "equality",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?b) FILTER(?b=true && ?x IN
-         (3,4,5,6,7)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "singleton",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?b) FILTER(?b IN (true) && ?x IN
-         (3,4,5,6,7)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "fallback",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:b> :p 7 } AS ?b) FILTER(COALESCE(?b) && ?x IN
-         (3,4,5,6,7)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "ground-equal",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:a> :p 6 } AS ?b) FILTER(?b=true && EXISTS {
-         <urn:b> :p 0 } && ?x IN (0,3,4,5,6)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "ground-list",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:a> :p 6 } AS ?b) FILTER(?b IN (true) && EXISTS
-         { <urn:b> :p 0 } && ?x IN (0,3,4,5,6)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "ground-coalesce",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:a> :p 6 } AS ?b) FILTER(COALESCE(?b) && EXISTS
-         { <urn:b> :p 0 } && ?x IN (0,3,4,5,6)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "excluded-object",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } &&
-         NOT EXISTS { <urn:z> :p 8 } && ?x IN (0,3,4,5,6)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "fallback-before-exclusions",
-        "SELECT ?s { ?s :p ?x FILTER(ROUND(?x)>99 && NOT EXISTS {<urn:z> :p 2} && NOT EXISTS
-         {<urn:z> :p 3} && NOT EXISTS {<urn:z> :p 4}) } ORDER BY
-         (IF(BOUND(?s),?x,IF(?x=100,101,3)))",
-        None,
-    ),
-    (
-        "two-required",
-        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 } BIND(EXISTS { <urn:a> :q ?x } AS
-         ?b) BIND(EXISTS { <urn:a> :amount ?x } AS ?c) FILTER(?b && ?c && ?x>=11 && (EXISTS {
-         <urn:a> :category ?x } || ?x>0)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "budget-boundary",
-        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 13 } BIND(EXISTS { <urn:a> :q ?x }
-         AS ?b) FILTER(?b && ?x>=12 && (EXISTS { <urn:a> :category ?x } || ?x>0)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "budget-exceeded",
-        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 13 14 } BIND(EXISTS { <urn:a> :q ?x
-         } AS ?b) FILTER(?b && ?x>=13 && (EXISTS { <urn:a> :category ?x } || ?x>0)) } ORDER BY
-         ?x",
-        OVER_BUDGET,
-    ),
-    (
-        "ground-with-mask",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:a> :p 6 } AS ?b) FILTER(?b && ?x != 6 &&
-         EXISTS { <urn:b> :p 0 } && ?x IN (0,3,4,5,6)) } ORDER BY ?x",
-        NO_VARIATION,
-    ),
-    (
-        "equal-ranks",
-        "SELECT ?s { ?s :p ?x BIND(EXISTS { <urn:a> :p 0 } AS ?b) FILTER(?b && EXISTS { <urn:b>
-         :p 0 } && ?x IN (0,3,4,5,6)) } ORDER BY ?x",
-        NO_VARIATION,
-    ),
-    (
-        "timed-dead-type",
-        "SELECT ?x { VALUES ?x { 0 1 2 3 4 5 6 7 8 9 } FILTER(?x>=8 && EXISTS { <urn:a> :q ?x
-         }) } ORDER BY (IF(BOUND(?x), ?x, IF(EXISTS { ?d a ?v }, 3, 4)))",
-        None,
-    ),
-    (
-        "timed-required-type",
-        "SELECT ?x { VALUES ?x { 0 1 2 3 4 5 6 7 8 9 } FILTER(?x>=8 && EXISTS { <urn:a> :q ?x }
-         && EXISTS { ?d a ?v }) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "timed-integer-subject",
-        "SELECT ?x { VALUES ?x { 0 1 2 3 4 5 6 7 8 9 } FILTER(?x>=8 && EXISTS { <urn:a> :q ?x }
-         && NOT EXISTS { ?x <https://www.w3.org/2018/credentials#validFrom> ?v }) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "timed-free-subject",
-        "SELECT ?x { VALUES ?x { 0 1 2 3 4 5 6 7 8 9 } FILTER(?x>=8 && EXISTS { <urn:a> :q ?x }
-         && EXISTS { ?d <https://www.w3.org/2018/credentials#validFrom> ?v }) } ORDER BY ?x",
-        OVER_BUDGET,
-    ),
-    (
-        "mixed-subjects",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && (?x=0
-         || ROUND(?x)>9) && NOT EXISTS { <urn:b> :p 10 }) } ORDER BY (ROUND(?x))",
-        None,
-    ),
-    (
-        "neighbors-between-subjects",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x IN
-         (0,3,4,5,6,7,8) && (?x=0 || ?x>6)) } ORDER BY (IF(BOUND(?s),?x,IF(?x=7,8,7)))",
-        None,
-    ),
-    (
-        "primary-tie",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p 0 } && EXISTS { <urn:b> :p 0 } && NOT
-         EXISTS { <urn:b> :p 3 } && IF(BOUND(?s), EXISTS { ?s :q ?x }, ?x=2)) } ORDER BY ?x ?s",
-        None,
-    ),
-    (
-        "subject-first",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p 0 } && EXISTS { <urn:b> :p 0 } && NOT
-         EXISTS { <urn:b> :p 3 } && IF(BOUND(?s), EXISTS { ?s :q ?x }, ?x=2)) } ORDER BY ?s ?x",
-        None,
-    ),
-    (
-        "primary-only",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p 0 } && EXISTS { <urn:b> :p 0 } && NOT
-         EXISTS { <urn:b> :p 3 } && IF(BOUND(?s), EXISTS { ?s :q ?x }, ?x=2)) } ORDER BY ?x",
-        NO_VARIATION,
-    ),
-    (
-        "iri-fallback",
-        "SELECT ?s { ?s :p 1 FILTER(?s != <urn:a> && NOT EXISTS { <urn:z> :p 2 } && IF(BOUND(?s),
-         ?s NOT IN (<urn:c>,<urn:d>,<urn:e>), ?s=<urn:f>) && NOT EXISTS { <urn:f> :p 1 }) } ORDER
-         BY ?s",
-        None,
-    ),
-    (
-        "iri-no-fallback",
-        "SELECT ?s { ?s :p 1 FILTER(?s != <urn:a> && NOT EXISTS { <urn:z> :p 2 } && IF(BOUND(?s),
-         ?s NOT IN (<urn:c>,<urn:d>,<urn:e>), false) && NOT EXISTS { <urn:f> :p 1 }) } ORDER BY ?s",
-        None,
-    ),
-    (
-        "constant-lookup",
-        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 13 14 } FILTER(?x>=13 && EXISTS {
-         <urn:a> :q 1 }) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "substituted-lookup",
-        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 } BIND(EXISTS { <urn:a> :q ?x } AS ?b)
-         BIND(EXISTS { ?s :q ?x } AS ?c) FILTER(?b=true && ?c=true && ?x>=11 && (EXISTS { <urn:a>
-         :category ?x } || ?x>0)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "different-lookup",
-        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 } BIND(EXISTS { <urn:a> :q ?x } AS ?b)
-         BIND(EXISTS { <urn:b> :q ?x } AS ?c) FILTER(?b=true && ?c=true && ?x>=11 && (EXISTS {
-         <urn:a> :category ?x } || ?x>0)) } ORDER BY ?x",
-        NO_VARIATION,
-    ),
-    (
-        "object-last",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x IN
-         (0,2,3,4,5) && IF(?s=<urn:a>,?x=5,?x=0) && EXISTS { ?s :q ?x }) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "object-early",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x IN
-         (0,5,4,3,2) && IF(?s=<urn:a>,?x=5,?x=0) && EXISTS { ?s :q ?x }) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "correlated-tie",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && EXISTS
-         { ?s :p 0 } && EXISTS { ?s :q ?x }) } ORDER BY ?x ?s",
-        None,
-    ),
-    (
-        "correlated-subject",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && EXISTS
-         { ?s :p 0 } && EXISTS { ?s :q ?x }) } ORDER BY ?s ?x",
-        None,
-    ),
-    (
-        "correlated-fixed",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && EXISTS
-         { ?s :p 0 } && EXISTS { ?s :q ?x }) } ORDER BY ?x",
-        NO_VARIATION,
-    ),
-    (
-        "forbidden-first",
-        "SELECT ?s { ?s :p 1 FILTER(?s != <urn:a> && NOT EXISTS { <urn:z> :p 1 } && IF(BOUND(?s),
-         ?s NOT IN (<urn:c>,<urn:d>,<urn:e>), ?s=<urn:f>)) } ORDER BY ?s",
-        None,
-    ),
-    (
-        "forbidden-last",
-        "SELECT ?s { ?s :p 1 FILTER(?s != <urn:a> && IF(BOUND(?s), ?s NOT IN
-         (<urn:c>,<urn:d>,<urn:e>), ?s=<urn:f>) && NOT EXISTS { <urn:z> :p 1 }) } ORDER BY ?s",
-        None,
-    ),
-    (
-        "empty-alternative",
-        "SELECT ?x { VALUES ?x { 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 } FILTER(?x>=16 &&
-         EXISTS { <urn:a> :q 1 } && (EXISTS { ?x :q 1 } || ?x>0)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "empty-alternative-early",
-        "SELECT ?x { VALUES ?x { 16 17 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 } FILTER(?x>=16 &&
-         EXISTS { <urn:a> :q 1 } && (EXISTS { ?x :q 1 } || ?x>0)) } ORDER BY ?x",
-        None,
-    ),
-    (
-        "correlated-ten",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && EXISTS
-         { ?s :p 10 } && EXISTS { ?s :q ?x }) } ORDER BY ?s",
-        None,
-    ),
-    (
-        "tie-before-grid",
-        "SELECT ?s { ?s :p ?x FILTER(EXISTS { <urn:a> :p ?v } && EXISTS { <urn:b> :p ?w } && ?x IN
-         (0,2,3,4,5) && IF(BOUND(?s),?x<=0,?x=2) && EXISTS { ?s :q ?x }) } ORDER BY ?x ?s",
-        None,
-    ),
-];
-
-#[test]
-fn ordered_page_admission_examples() {
-    let mut failures = Vec::new();
-    for &(name, query, expected) in ORDERED_PAGES {
-        for cut in ["LIMIT 1", "OFFSET 1"] {
-            let mut r = numeric_request(&format!("{query} {cut}"), 1);
-            if name.starts_with("timed-") {
-                r.checks.validity_time = Some(1_767_225_600_000);
-                r.checks.earliest_created = Some(1_767_225_600_001);
-            }
-            let actual = r.explain().first_failure;
-            if actual.as_deref() != expected {
-                failures.push(format!("{name} {cut}: {actual:?}, expected {expected:?}"));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn ordered_page_lookup_pairs_use_one_document() {
-    let both = issue(1, &[("a", "6", "integer"), ("b", "0", "integer")]);
-    let only_a = issue(2, &[("a", "6", "integer")]);
-    let only_b = issue(3, &[("b", "0", "integer")]);
-    let absent = issue(4, &[("b", "1", "integer"), ("z", "1", "integer")]);
-    let present = issue(5, &[("b", "1", "integer"), ("z", "2", "integer")]);
-    let rounded = issue(6, &[("a", "100", "integer"), ("b", "101", "integer")]);
-    let mut facts = String::new();
-    for page in ["q", "amount"] {
-        for n in [11, 12] {
-            facts.push_str(&format!(
-                "<urn:a> <urn:payments:{page}> {} .\n",
-                oxrdf::Literal::from(n)
-            ));
-        }
-    }
-    let joined = numeric_facts(&facts);
-    let just_q = issue_page("q", 7, &[("a", "11", "integer"), ("a", "12", "integer")]);
-    let mixed = issue(8, &[("a", "10", "integer"), ("b", "0", "integer")]);
-    let neighbors = issue(9, &[("a", "7", "integer"), ("b", "0", "integer")]);
-    let just_ten = issue(10, &[("a", "10", "integer")]);
-    let iris = issue(11, &[("b", "1", "integer"), ("z", "1", "integer")]);
-    let tied = numeric_facts(
-        "<urn:a> <urn:payments:p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
-         <urn:b> <urn:payments:p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
-         <urn:a> <urn:payments:q> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
-         <urn:b> <urn:payments:q> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
-    );
-    let one = issue_page("q", 12, &[("a", "1", "integer")]);
-    let paired = |a: i32, b: i32| {
-        let mut facts = String::new();
-        for (subject, value) in [("a", a), ("b", b)] {
-            for page in ["p", "q"] {
-                facts.push_str(&format!(
-                    "<urn:{subject}> <urn:payments:{page}> {} .\n",
-                    oxrdf::Literal::from(value)
-                ));
-            }
-        }
-        numeric_facts(&facts)
-    };
-    let restricted = paired(5, 0);
-    let tens = paired(10, 10);
-    let allowed = issue(13, &[("b", "1", "integer"), ("f", "1", "integer")]);
-    for (cut, first, second, last, n) in [
-        ("LIMIT 1", "urn:b", "urn:a", "urn:b", 11),
-        ("OFFSET 1", "urn:a", "urn:b", "urn:z", 12),
-    ] {
-        let request = |name| {
-            let (_, query, _) = ORDERED_PAGES.iter().find(|c| c.0 == name).unwrap();
-            numeric_request(&format!("{query} {cut}"), 1)
-        };
-        let iri = |s| [Some(Term::from(oxrdf::NamedNode::new(s).unwrap()))];
-        for name in [
-            "ground",
-            "ground-equal",
-            "live-only",
-            "live-first",
-            "excluded-object",
-        ] {
-            checked_ordered_rows(&request(name), &both, &iri(first));
-        }
-        for missing in [&only_a, &only_b] {
-            checked_ordered_rows(&request("ground"), missing, &[]);
-        }
-        checked_ordered_rows(&request("excluded-copy"), &absent, &iri(last));
-        checked_ordered_rows(&request("excluded-copy"), &present, &[]);
-        checked_ordered_rows(
-            &request("fallback-before-exclusions"),
-            &rounded,
-            &iri(second),
-        );
-        let r = request("two-required");
-        checked_ordered_rows(&r, &joined, &[Some(Term::from(oxrdf::Literal::from(n)))]);
-        checked_ordered_rows(&r, &just_q, &[]);
-        let mixed_request = request("mixed-subjects");
-        checked_ordered_rows(&mixed_request, &mixed, &iri(first));
-        for missing in [&just_ten, &only_b] {
-            checked_ordered_rows(&mixed_request, missing, &[]);
-        }
-        checked_ordered_rows(
-            &request("neighbors-between-subjects"),
-            &neighbors,
-            &iri(first),
-        );
-        for name in ["primary-tie", "subject-first"] {
-            checked_ordered_rows(&request(name), &tied, &iri(second));
-        }
-        for name in ["iri-fallback", "iri-no-fallback"] {
-            checked_ordered_rows(&request(name), &iris, &iri(last));
-        }
-        let number = |value: i32| [Some(Term::from(oxrdf::Literal::from(value)))];
-        checked_ordered_rows(&request("constant-lookup"), &one, &number(n + 2));
-        checked_ordered_rows(&request("constant-lookup"), &just_q, &[]);
-        checked_ordered_rows(&request("substituted-lookup"), &just_q, &number(n));
-        for name in ["object-last", "object-early"] {
-            checked_ordered_rows(&request(name), &restricted, &iri(first));
-            checked_ordered_rows(&request(name), &both, &[]);
-        }
-        for name in ["correlated-tie", "correlated-subject", "tie-before-grid"] {
-            checked_ordered_rows(&request(name), &tied, &iri(second));
-        }
-        checked_ordered_rows(&request("correlated-ten"), &tens, &iri(second));
-        for name in ["forbidden-first", "forbidden-last"] {
-            let expected = if cut == "LIMIT 1" { "urn:b" } else { "urn:f" };
-            checked_ordered_rows(&request(name), &allowed, &iri(expected));
-            checked_ordered_rows(&request(name), &iris, &[]);
-        }
-        for name in ["empty-alternative", "empty-alternative-early"] {
-            checked_ordered_rows(&request(name), &one, &number(n + 5));
-            checked_ordered_rows(&request(name), &just_q, &[]);
-        }
-    }
 }

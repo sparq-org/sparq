@@ -1,24 +1,20 @@
-//! Use necessary conditions to propose scan terms. Every example is
-//! checked against the original FILTER in scope, even without a pin.
+//! Which bindings a FILTER fixes on every row it keeps. Only conditions
+//! that hold in every alternative count. Nothing is evaluated here.
 use super::*;
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Side {
+    // One of the listed terms, spelling included.
     Identity,
-    NotIdentity,
-    Equal,
-    NotEqual,
-    Ge,
-    Gt,
-    Le,
-    Lt,
-    // Markers for a possible value pin. Equality also supplies both
-    // markers for terms that have no ordering relation.
+    // Inclusive bounds. Equality supplies both.
     Lower,
     Upper,
+    // The known outcome of a test bound by BIND.
+    Holds,
+    Fails,
 }
 
+// Terms that compare equal share a class. An unordered term has its own.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Class {
     Term(usize),
@@ -29,169 +25,28 @@ enum Class {
 // Resolve every occurrence at the point where it is used. A projected
 // alias can keep its original source even after that name is rebound.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Binding {
+pub(super) enum Binding {
     Source(Var),
     Computed(usize),
     Param(usize),
     Unbound,
 }
 
-// One entry per necessary condition, never a product of alternatives.
-// Keep the spellings as well as the comparison class. For an identity
-// test they form the exact allowed set. Elsewhere they supply examples.
+// One entry per necessary condition, with the terms that supplied it.
 type Facts = BTreeMap<(Binding, Side, Class), BTreeSet<usize>>;
 
-#[derive(Default)]
-pub(super) struct Pin {
-    checks: Vec<(Side, BTreeSet<usize>)>,
-    spellings: Vec<usize>,
-}
-
-impl Pin {
-    pub fn fixed(&self) -> Option<usize> {
-        self.spellings.first().copied()
-    }
-
-    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.checks
-            .iter()
-            .flat_map(|(_, ids)| ids.iter().copied())
-            .chain(self.spellings.iter().copied())
-    }
-
-    pub fn accepts(&self, x: &Cell, db: &Database) -> Result<bool> {
-        for (side, ids) in &self.checks {
-            if *side == Side::Identity {
-                let mut hit = false;
-                for &id in ids {
-                    if x.compare(&Comparison::Same, &db.params[id], &Bit::TRUE)?
-                        .yes()
-                        .value()?
-                    {
-                        hit = true;
-                        break;
-                    }
-                }
-                if !hit {
-                    return Ok(false);
-                }
-                continue;
-            }
-            let cmp = match side {
-                Side::Equal | Side::NotEqual => Comparison::Eq,
-                Side::NotIdentity => Comparison::Same,
-                Side::Ge => Comparison::Ge,
-                Side::Gt => Comparison::Gt,
-                Side::Le => Comparison::Le,
-                Side::Lt => Comparison::Lt,
-                _ => unreachable!(),
-            };
-            // All spellings of the same class give the same comparison.
-            // A negated expression error still does not pass a filter.
-            let check = x.compare(&cmp, &db.params[*ids.first().unwrap()], &Bit::TRUE)?;
-            let passes = match side {
-                Side::NotEqual | Side::NotIdentity => check.no(),
-                _ => check.yes(),
-            };
-            if !passes.value()? {
-                return Ok(false);
-            }
+fn class(x: &Cell, id: usize) -> Class {
+    match (x.kind.value(), x.value.value()) {
+        (Ok(_), Ok(value)) if known(x.numeric()) => Class::Number(value),
+        (Ok(kind), Ok(value)) if known(x.comparable(x, &Bit::TRUE)) => {
+            Class::Comparable(kind, value)
         }
-        Ok(true)
+        _ => Class::Term(id),
     }
-
-    // Try the written terms before generated peers. Filter and deduplicate
-    // before consuming any of the five slots, including the initial slot.
-    pub fn examples<'a>(
-        &self,
-        params: &'a [Term],
-        db: &Database,
-        terms: impl Iterator<Item = &'a Term>,
-        object: impl Fn(&Term) -> Option<Example>,
-    ) -> Vec<Example> {
-        let Some(i) = self.fixed() else { return vec![] };
-        let peers = peers(&params[i]);
-        let mut candidates = self
-            .spellings
-            .iter()
-            .map(|&i| &params[i])
-            .chain(terms)
-            .filter_map(&object)
-            .chain(peers.iter().filter_map(&object))
-            .filter(|x| self.accepts(&x.cell, db).unwrap_or(false));
-        let mut cells: Vec<_> = candidates.next().into_iter().collect();
-        add_examples(&mut cells, candidates);
-        cells
-    }
-}
-
-// A numeric value can have many spellings. Bound attempts independently
-// of the number that survive exclusions, width and scale checks.
-fn peers(term: &Term) -> Vec<Term> {
-    use oxrdf::vocab::xsd;
-    let Term::Literal(l) = term else {
-        return vec![];
-    };
-    if !matches!(l.datatype(), xsd::INTEGER | xsd::DECIMAL) {
-        return vec![];
-    }
-    let text = l.value();
-    let sign = &text[..usize::from(text.starts_with(['+', '-']))];
-    let digits = &text[sign.len()..];
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    let whole = whole.trim_start_matches('0');
-    let whole = if whole.is_empty() { "0" } else { whole };
-    let fraction = fraction.trim_end_matches('0');
-    let mut result = Vec::new();
-    for n in 0..8 {
-        let zeros = "0".repeat(n);
-        if fraction.is_empty() {
-            result.push(
-                Literal::new_typed_literal(format!("{sign}{zeros}{whole}"), xsd::INTEGER).into(),
-            );
-            result.push(
-                Literal::new_typed_literal(format!("{sign}{whole}.0{zeros}"), xsd::DECIMAL).into(),
-            );
-        } else {
-            result.push(
-                Literal::new_typed_literal(
-                    format!("{sign}{zeros}{whole}.{fraction}"),
-                    xsd::DECIMAL,
-                )
-                .into(),
-            );
-            if fraction.len() + n < 18 {
-                result.push(
-                    Literal::new_typed_literal(
-                        format!("{sign}{whole}.{fraction}0{zeros}"),
-                        xsd::DECIMAL,
-                    )
-                    .into(),
-                );
-            }
-        }
-    }
-    result
-}
-
-fn class(term: &Term, id: usize) -> Class {
-    if let Some(x) = cell(term) {
-        if let Ok(value) = x.value.value() {
-            if x.numeric().is_ok_and(|n| n == Bit::TRUE) {
-                return Class::Number(value);
-            }
-            if x.comparable(&x, &Bit::TRUE).is_ok_and(|ok| ok == Bit::TRUE) {
-                if let Ok(kind) = x.kind.value() {
-                    return Class::Comparable(kind, value);
-                }
-            }
-        }
-    }
-    Class::Term(id)
 }
 
 struct Bindings<'a> {
-    params: &'a [Term],
+    params: &'a [Cell],
     ids: &'a [usize],
     names: BTreeMap<Var, Binding>,
     predicates: BTreeMap<Binding, [Option<Facts>; 2]>,
@@ -200,7 +55,7 @@ struct Bindings<'a> {
 impl Bindings<'_> {
     fn atom(&self, e: &Expr) -> Option<Binding> {
         match e {
-            Expr::Term(Atom::Param(i)) => self.ids.get(*i).copied().map(Binding::Param),
+            Expr::Term(Atom::Param(i)) => Some(Binding::Param(self.ids[*i])),
             Expr::Term(Atom::Var(v)) => {
                 Some(self.names.get(v).copied().unwrap_or(Binding::Unbound))
             }
@@ -226,8 +81,8 @@ impl Bindings<'_> {
         }
     }
 
-    // None means this outcome is impossible, including for a test whose
-    // lookup is unavailable. An empty map means no known restriction.
+    // None means this outcome is impossible. An empty map means no
+    // known restriction.
     fn combine(a: Option<Facts>, b: Option<Facts>, either: bool) -> Option<Facts> {
         match (a, b) {
             (Some(mut a), Some(b)) => {
@@ -240,33 +95,26 @@ impl Bindings<'_> {
     }
 
     fn facts(&self, test: &Test, negated: bool) -> Option<Facts> {
-        let (cmp, left, right) = match test {
-            Test::And(a, b) | Test::Or(a, b) => {
-                return Self::combine(
-                    self.facts(a, negated),
-                    self.facts(b, negated),
-                    matches!(test, Test::Or(..)) != negated,
-                );
-            }
-            Test::Not(a) => return self.facts(a, !negated),
-            Test::Ebv(e) => {
-                return self
-                    .atom(e)
-                    .and_then(|v| self.predicates.get(&v))
-                    .map(|p| p[usize::from(negated)].clone())
-                    .unwrap_or_else(|| Some(Facts::new()));
-            }
-            Test::Compare(cmp, a, b) => (cmp, self.atom(a), self.atom(b)),
-            Test::In(a, xs) => {
-                return xs
-                    .iter()
-                    .map(|x| self.comparison(&Comparison::Eq, self.atom(a), self.atom(x), negated))
-                    .reduce(|a, b| Self::combine(a, b, !negated))
-                    .unwrap_or_else(|| Some(Facts::new()));
-            }
-            Test::Exists(_) | Test::Bound(_) => return Some(Facts::new()),
-        };
-        self.comparison(cmp, left, right, negated)
+        let equal = |a, b| self.comparison(&Comparison::Eq, a, b, negated);
+        match test {
+            Test::And(a, b) | Test::Or(a, b) => Self::combine(
+                self.facts(a, negated),
+                self.facts(b, negated),
+                matches!(test, Test::Or(..)) != negated,
+            ),
+            Test::Not(a) => self.facts(a, !negated),
+            Test::Ebv(e) => self
+                .atom(e)
+                .and_then(|v| self.predicates.get(&v))
+                .map_or_else(|| Some(Facts::new()), |p| p[usize::from(negated)].clone()),
+            Test::Compare(cmp, a, b) => self.comparison(cmp, self.atom(a), self.atom(b), negated),
+            Test::In(a, xs) => xs
+                .iter()
+                .map(|x| equal(self.atom(a), self.atom(x)))
+                .reduce(|a, b| Self::combine(a, b, !negated))
+                .unwrap_or_else(|| Some(Facts::new())),
+            Test::Exists(_) | Test::Bound(_) => Some(Facts::new()),
+        }
     }
 
     fn comparison(
@@ -282,61 +130,47 @@ impl Bindings<'_> {
             (Some(Binding::Param(i)), Some(v)) => (v, i, true),
             _ => return Some(Facts::new()),
         };
-        let value = class(&self.params[id], id);
-        use Side::*;
-        let side = match cmp {
-            Comparison::Same if negated => NotIdentity,
-            Comparison::Same => Identity,
-            Comparison::Eq if negated => NotEqual,
-            Comparison::Eq => Equal,
-            Comparison::Ge | Comparison::Le | Comparison::Gt | Comparison::Lt => {
-                let lower = matches!(cmp, Comparison::Ge | Comparison::Gt) ^ reversed ^ negated;
-                let inclusive = matches!(cmp, Comparison::Ge | Comparison::Le) ^ negated;
-                match (lower, inclusive) {
-                    (true, true) => Ge,
-                    (true, false) => Gt,
-                    (false, true) => Le,
-                    (false, false) => Lt,
+        // A negated strict bound is inclusive in the other direction.
+        // Nothing else that is negated can fix a value.
+        let sides: &[Side] = match cmp {
+            Comparison::Same if !negated => &[Side::Identity, Side::Lower, Side::Upper],
+            Comparison::Eq if !negated => &[Side::Lower, Side::Upper],
+            Comparison::Ge | Comparison::Le if !negated => {
+                if matches!(cmp, Comparison::Ge) != reversed {
+                    &[Side::Lower]
+                } else {
+                    &[Side::Upper]
                 }
             }
-        };
-        let mut facts = Facts::new();
-        let mut add = |side, class| {
-            facts.entry((v, side, class)).or_default().insert(id);
-        };
-        add(
-            side,
-            if side == NotIdentity {
-                Class::Term(id)
-            } else {
-                value
-            },
-        );
-        if side == Identity {
-            add(Equal, value);
-        }
-        if matches!(side, Identity | Equal | Ge) {
-            add(Lower, value);
-        }
-        if matches!(side, Identity | Equal | Le) {
-            add(Upper, value);
-        }
-        // A test BIND produces only the canonical true or false term.
-        // Prune impossible identities before intersecting OR branches.
-        if let Some(pred) = self.predicates.get(&v) {
-            let outcome = match &self.params[id] {
-                Term::Literal(l)
-                    if matches!(cmp, Comparison::Eq)
-                        || (matches!(cmp, Comparison::Same)
-                            && matches!(l.value(), "true" | "false")) =>
-                {
-                    crate::plan::boolean_value(l)
+            Comparison::Gt | Comparison::Lt if negated => {
+                if matches!(cmp, Comparison::Lt) != reversed {
+                    &[Side::Lower]
+                } else {
+                    &[Side::Upper]
                 }
+            }
+            _ => &[],
+        };
+        let value = class(&self.params[id], id);
+        let mut facts: Facts = sides
+            .iter()
+            .map(|side| ((v, *side, value), [id].into()))
+            .collect();
+        // A test bound by BIND produces only the canonical true or false
+        // term. Drop impossible identities before joining alternatives.
+        if let Some(pred) = self.predicates.get(&v) {
+            let x = &self.params[id];
+            let canonical = [false, true]
+                .into_iter()
+                .find(|b| known(x.id.is_eq(&expressions::truth(*b).id)));
+            let outcome = match cmp {
+                Comparison::Same => canonical,
+                Comparison::Eq if known(x.is(BOOL)) => Some(!known(x.value.is_eq(&constant(0)))),
                 _ => None,
             };
             if let Some(b) = outcome {
                 Self::merge(&mut facts, pred[usize::from(b == negated)].clone()?, false);
-            } else if side == Identity {
+            } else if matches!(cmp, Comparison::Same) && !negated {
                 return None;
             }
         }
@@ -346,56 +180,28 @@ impl Bindings<'_> {
     fn extend(&mut self, v: Var, expr: &Expr, step: usize) {
         let origin = self.atom(expr).unwrap_or(Binding::Computed(step));
         if let Expr::Truth(test) = expr {
-            let facts = [self.facts(test, false), self.facts(test, true)];
+            let facts = [(false, Side::Holds), (true, Side::Fails)].map(|(negated, side)| {
+                let mut facts = self.facts(test, negated)?;
+                facts.insert((origin, side, Class::Term(0)), BTreeSet::new());
+                Some(facts)
+            });
             self.predicates.insert(origin, facts);
         }
         self.names.insert(v, origin);
     }
 }
 
-fn restrictions(facts: Facts, params: &[Term]) -> BTreeMap<Var, Pin> {
-    let mut pins = BTreeMap::<Binding, Pin>::new();
-    for (&(v, side, class), ids) in &facts {
-        if side == Side::Lower {
-            if let Some(upper) = facts.get(&(v, Side::Upper, class)) {
-                let pin = pins.entry(v).or_default();
-                pin.spellings.extend(ids.union(upper).copied());
-                if !facts.contains_key(&(v, Side::Equal, class)) {
-                    pin.checks.push((Side::Equal, ids.clone()));
-                }
-            }
-        }
-    }
-    for ((v, side, _), ids) in facts {
-        if matches!(side, Side::Lower | Side::Upper) {
-            continue;
-        }
-        pins.entry(v).or_default().checks.push((side, ids));
-    }
-    // A scan can use fixed source terms directly. Evaluate computed
-    // restrictions on each example instead of trying to invert them.
-    pins.into_iter()
-        .filter_map(|(v, mut pin)| {
-            let Binding::Source(v) = v else { return None };
-            pin.spellings.sort_by_cached_key(|&i| params[i].to_string());
-            Some((v, pin))
-        })
-        .collect()
-}
-
-// Collect the common path once per order. Resolve constants and copies
-// before combining facts, including across separate filters.
+/// The operators in one scope that only mask, copy or extend rows, and
+/// what the filters among them fix.
 pub(super) struct Trace<'a> {
     pub source: &'a Node,
     pub steps: Vec<&'a Node>,
-    pub pins: BTreeMap<Var, Pin>,
-    pub ids: Vec<usize>,
+    pub pins: BTreeMap<Binding, Operand>,
 }
 
 impl<'a> Trace<'a> {
-    pub fn new(mut source: &'a Node, params: &[Term]) -> Option<Self> {
+    pub fn new(mut source: &'a Node, params: &[Cell], ids: &[usize]) -> Self {
         // A singleton VALUES with no supplied cells is the join unit.
-        // It contributes neither bindings nor further examples.
         let unit = |n: &Node| matches!(&n.op, Op::Values(rows) if matches!(rows.as_slice(), [row] if row.is_empty()));
         let mut steps = Vec::new();
         loop {
@@ -404,52 +210,63 @@ impl<'a> Trace<'a> {
                     steps.push(source);
                     source = inner;
                 }
-                Op::Distinct(_, inner) | Op::Order(_, inner) | Op::Slice(_, _, _, inner) => {
-                    source = inner;
-                }
+                // Keep a page of one row. Its cells cannot vary.
+                Op::Slice(_, _, _, inner) if source.live > 1 => source = inner,
+                Op::Distinct(_, inner) | Op::Order(_, inner) => source = inner,
                 Op::Binary(Binary::Join, a, b) if unit(a) => source = b,
                 Op::Binary(Binary::Join, a, b) if unit(b) => source = a,
                 _ => break,
             }
         }
-        let mut seen = HashMap::new();
-        let ids: Vec<_> = params
-            .iter()
-            .enumerate()
-            .map(|(i, t)| *seen.entry(t).or_insert(i))
-            .collect();
-        let mut pins = BTreeMap::<Var, Pin>::new();
-        if steps.iter().any(|n| matches!(n.op, Op::Filter(..))) {
-            let mut env = Bindings {
-                params,
-                ids: &ids,
-                names: source
-                    .schema
-                    .iter()
-                    .map(|&v| (v, Binding::Source(v)))
-                    .collect(),
-                predicates: BTreeMap::new(),
-            };
-            let mut facts = Facts::new();
-            for (step, node) in steps.iter().enumerate().rev() {
-                match &node.op {
-                    Op::Extend(v, expr, _) => env.extend(*v, expr, step),
-                    Op::Project(_) => env.names.retain(|v, _| node.schema.contains(v)),
-                    Op::Filter(test, _) => {
-                        Bindings::merge(&mut facts, env.facts(test, false)?, false)
+        let mut env = Bindings {
+            params,
+            ids,
+            names: source
+                .schema
+                .iter()
+                .map(|&v| (v, Binding::Source(v)))
+                .collect(),
+            predicates: BTreeMap::new(),
+        };
+        // Resolve constants and copies before combining separate filters.
+        let mut facts = Facts::new();
+        for (step, node) in steps.iter().enumerate().rev() {
+            match &node.op {
+                Op::Extend(v, expr, _) => env.extend(*v, expr, step),
+                Op::Project(_) => env.names.retain(|v, _| node.schema.contains(v)),
+                // A filter that can never hold keeps no row to compare.
+                // Leave its bindings alone, the answer is then empty.
+                Op::Filter(test, _) => {
+                    if let Some(more) = env.facts(test, false) {
+                        Bindings::merge(&mut facts, more, false);
                     }
-                    _ => unreachable!(),
                 }
-            }
-            if matches!(source.op, Op::Scan(..)) {
-                pins = restrictions(facts, params);
+                _ => unreachable!(),
             }
         }
-        Some(Self {
+        let mut pins = BTreeMap::new();
+        for (&(v, side, class), ids) in &facts {
+            let pin = match side {
+                Side::Holds | Side::Fails => {
+                    Operand::Fixed(Some(expressions::truth(side == Side::Holds)), true)
+                }
+                Side::Identity if ids.len() == 1 => {
+                    Operand::Fixed(ids.first().map(|&i| params[i].clone()), true)
+                }
+                Side::Lower if facts.contains_key(&(v, Side::Upper, class)) => {
+                    let x = params[*ids.first().expect("a bound has a term")].clone();
+                    let exact = !respelled(&x);
+                    Operand::Fixed(Some(x), exact)
+                }
+                _ => continue,
+            };
+            let old = pins.remove(&v);
+            pins.insert(v, old.map_or(pin.clone(), |old| Operand::meet(old, pin)));
+        }
+        Self {
             source,
             steps,
             pins,
-            ids,
-        })
+        }
     }
 }

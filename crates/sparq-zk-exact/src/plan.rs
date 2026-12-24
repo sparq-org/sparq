@@ -324,41 +324,6 @@ fn structurally_equal_programs_can_have_different_parameters() {
     check(&x, &y);
 }
 
-// Admission examples are public. Keep the request policy out of the
-// compiled program and the setup shape. A schema preview has no policy.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct OrderExamples {
-    slots: usize,
-    valid_from: bool,
-    status: bool,
-    holder: bool,
-}
-
-impl OrderExamples {
-    fn new(slots: usize, request: Option<&crate::Request>) -> Self {
-        Self {
-            slots,
-            // Without an explicit start, creation must be no later than
-            // the validity instant as well as meeting the freshness bound.
-            valid_from: request.is_some_and(|r| {
-                matches!((r.checks.earliest_created, r.checks.validity_time),
-                    (Some(earliest), Some(at)) if earliest > at)
-            }),
-            status: request
-                .and_then(|r| r.checks.status.as_ref())
-                .is_some_and(|p| !p.allow_missing),
-            // A selection from outside a partial scope can omit its key.
-            holder: request.is_some_and(|r| r.issuers.iter().all(|i| r.checks.binds(&i.iri))),
-        }
-    }
-}
-
-impl Default for OrderExamples {
-    fn default() -> Self {
-        Self::new(1, None)
-    }
-}
-
 struct Compiler<'a> {
     report: &'a mut ResourceReport,
     profile: u64,
@@ -1893,7 +1858,6 @@ impl Program {
             max,
             profile,
             report,
-            None,
         )
     }
 
@@ -1903,7 +1867,6 @@ impl Program {
         max: u32,
         profile: u64,
         report: &mut ResourceReport,
-        request: Option<&crate::Request>,
     ) -> Result<Self> {
         if !(1..=4).contains(&slots) || max == 0 {
             return Err(NO);
@@ -1942,7 +1905,6 @@ impl Program {
                 },
                 public_order,
                 None,
-                request,
             ) {
                 Ok(lowered) => {
                     if let Some(checked) = native.check_ordinary(lowered, ordinary, report)? {
@@ -1972,7 +1934,6 @@ impl Program {
             original_rows
                 .as_ref()
                 .or_else(|| closed.as_ref().map(|n| &n.result)),
-            request,
         )?;
         lowered.0.requires_selection |= sliced;
         match closed {
@@ -1994,7 +1955,6 @@ impl Program {
         mut compiler: Compiler<'_>,
         public_order: Option<bool>,
         native: Option<&sparq_engine::QueryResult>,
-        request: Option<&crate::Request>,
     ) -> Result<(Self, Option<Release>)> {
         let profile = compiler.profile;
         let wide = profile != sparq_merkle_suite::columns::SCHEMA;
@@ -2275,9 +2235,7 @@ impl Program {
             output,
             slots: compiler.slots,
         };
-        let examples = OrderExamples::new(program.slots, request);
-        let (blank_columns, object_tie) =
-            bounds::check(&program, compiler.report, is_folded, examples)?;
+        let (blank_columns, object_tie) = bounds::check(&program, compiler.report, is_folded)?;
         program.object_tie = object_tie;
         if !is_folded && !public {
             let labels = blank_columns * program.limit;

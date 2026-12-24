@@ -306,7 +306,7 @@ impl Plan {
         }
         Ok(Self {
             program: Some(Arc::new(Program::compile_parsed(
-                parsed, slots, max, schema, report, request,
+                parsed, slots, max, schema, report,
             )?)),
             cutoff: 10101,
             view: View::Default,
