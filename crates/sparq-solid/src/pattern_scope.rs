@@ -33,15 +33,25 @@
 //! uses), not value equality: `"01"^^xsd:integer` does not match a pattern naming
 //! `"1"^^xsd:integer`. Policies must name terms as they appear in the data.
 //!
-//! The read path only: `UPDATE` enforcement keeps its existing graph granularity
-//! (design record §2.4). A [`ScopedDataset`] is a read-only replica of a moment in
-//! time — re-materialize it after writing to the underlying store.
+//! # Where scopes come from
+//!
+//! A caller can pass scopes to [`PodStore::scoped_dataset`], and with `odrl-bridge` an
+//! attached policy can target a pattern asset ([`crate::pattern_asset`]). The second kind
+//! is evaluated per request and applies to every query entry point on its own.
+//!
+//! # Cost
+//!
+//! Replicas and assembled datasets are cached (`scope_cache`): sessions with the same
+//! scopes share them, and a write rebuilds only the replicas of the graphs it changed.
+//! A [`ScopedDataset`] itself is a snapshot: it never sees a later write, so ask the store
+//! for a new one after writing.
 
 use crate::authindex::{Mode, Session};
+use crate::scope_cache::{GenerationCache, SHARD_CAP};
 use crate::PodStore;
-use oxrdf::Term;
+use oxrdf::{NamedNode, Term};
 use rustc_hash::FxHashMap;
-use sparq_core::dict::Dict;
+use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
 use sparq_engine::{DatasetView, DefaultGraphMode, FxHashSet, QueryResult};
 use std::sync::Arc;
@@ -49,7 +59,7 @@ use std::sync::Arc;
 /// One triple pattern of a scope: each component is a concrete [`Term`] or a wildcard
 /// (`None`). No join variables — a `ScopePattern` is a per-triple predicate, so a
 /// masked sub-graph is well-defined without any evaluation-order dependence.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ScopePattern {
     s: Option<Term>,
     p: Option<Term>,
@@ -76,12 +86,38 @@ impl ScopePattern {
         }
         hit(&self.s, &triple[0]) && hit(&self.p, &triple[1]) && hit(&self.o, &triple[2])
     }
+
+    /// The pattern matching exactly the triples both match, `None` when there are none.
+    fn meet(&self, other: &ScopePattern) -> Option<ScopePattern> {
+        fn both(a: &Option<Term>, b: &Option<Term>) -> Option<Option<Term>> {
+            match (a, b) {
+                (Some(a), Some(b)) if a != b => None,
+                (a, b) => Some(a.clone().or_else(|| b.clone())),
+            }
+        }
+        Some(ScopePattern {
+            s: both(&self.s, &other.s)?,
+            p: both(&self.p, &other.p)?,
+            o: both(&self.o, &other.o)?,
+        })
+    }
+
+    /// The pattern over `base`'s ids, `None` when it names a term `base` does not hold (it
+    /// then matches nothing there). Equal terms have equal ids, so matching ids is
+    /// [`ScopePattern::matches`].
+    fn ids(&self, base: &Graph) -> Option<[Option<Id>; 3]> {
+        let id = |t: &Option<Term>| match t {
+            Some(t) => base.id_of(t).map(Some),
+            None => Some(None),
+        };
+        Some([id(&self.s)?, id(&self.p)?, id(&self.o)?])
+    }
 }
 
 /// The visibility scope applied to one source graph: a triple is visible iff it
 /// matches at least one `allow` pattern and no `deny` pattern (deny overrides allow;
 /// empty `allow` grants nothing — fail-closed).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct GraphScope {
     allow: Vec<ScopePattern>,
     deny: Vec<ScopePattern>,
@@ -100,24 +136,50 @@ impl GraphScope {
         GraphScope { allow: vec![ScopePattern::any()], deny }
     }
 
+    /// The scope of the triples both scopes leave visible.
+    pub fn and(&self, other: &GraphScope) -> GraphScope {
+        let allow = self.allow.iter().flat_map(|a| other.allow.iter().filter_map(|b| a.meet(b)));
+        GraphScope {
+            allow: allow.collect(),
+            deny: self.deny.iter().chain(&other.deny).cloned().collect(),
+        }
+    }
+
+    /// The same scope with its patterns deduplicated and in one order, so that scopes listing
+    /// the same patterns are equal as cache keys.
+    fn normalized(&self) -> GraphScope {
+        fn canonical(patterns: &[ScopePattern]) -> Vec<ScopePattern> {
+            if patterns.contains(&ScopePattern::any()) {
+                return vec![ScopePattern::any()];
+            }
+            let mut out = patterns.to_vec();
+            out.sort_by_cached_key(|p| format!("{p:?}"));
+            out.dedup();
+            out
+        }
+        GraphScope { allow: canonical(&self.allow), deny: canonical(&self.deny) }
+    }
+
     /// The visibility predicate: matches ≥ 1 allow AND 0 deny.
     pub fn visible(&self, triple: &[Term; 3]) -> bool {
         self.allow.iter().any(|a| a.matches(triple)) && !self.deny.iter().any(|d| d.matches(triple))
     }
 }
 
-/// Decode → filter → rebuild: the sub-graph of `base` visible under `scope`, as a
-/// fresh [`Graph`] (own dictionary + indexes). Triples failing [`GraphScope::visible`]
-/// are **physically absent** from the result.
+/// Filter → rebuild: the sub-graph of `base` visible under `scope`, as a fresh [`Graph`]
+/// (own dictionary + indexes). Triples failing [`GraphScope::visible`] are **physically
+/// absent** from the result, and so are the terms only they used.
 pub fn masked_graph(base: &Graph, scope: &GraphScope) -> Graph {
-    let scan = base.store().scan(&[None, None, None]);
+    let resolve = |ps: &[ScopePattern]| ps.iter().filter_map(|p| p.ids(base)).collect::<Vec<_>>();
+    let (allow, deny) = (resolve(&scope.allow), resolve(&scope.deny));
+    let matches = |ps: &[[Option<Id>; 3]], t: &[Id; 3]| {
+        ps.iter().any(|p| p.iter().zip(t).all(|(want, got)| want.is_none_or(|w| w == *got)))
+    };
     let mut dict = Dict::new();
     let mut ids = Vec::new();
-    for row in scan.rows.iter() {
-        let spo = scan.to_spo(row);
-        let terms = [base.dict().term(spo[0]), base.dict().term(spo[1]), base.dict().term(spo[2])];
-        if scope.visible(&terms) {
-            ids.push([dict.intern(&terms[0]), dict.intern(&terms[1]), dict.intern(&terms[2])]);
+    for t in base.iter_ids() {
+        if matches(&allow, &t) && !matches(&deny, &t) {
+            ids.push(t.map(|id| dict.intern(&base.dict().term(id))));
         }
     }
     Graph::from_parts(dict, ids)
@@ -127,9 +189,8 @@ pub fn masked_graph(base: &Graph, scope: &GraphScope) -> Graph {
 /// holds, for each `(name, scope)` entry whose masked sub-graph is non-empty, that
 /// masked replica under `name` — and nothing else. The default graph is empty (pod
 /// data never lives in the default graph) and a graph absent from `decisions` is
-/// absent from the result (absence = deny). Intended caller: a policy layer (the
-/// future ODRL bridge extension, design record §5) that has already run
-/// deny-overrides across all rules and owns the final per-graph outcome.
+/// absent from the result (absence = deny). Intended caller: a policy layer that has
+/// already run deny-overrides across all rules and owns the final per-graph outcome.
 pub fn masked_dataset(base: &Graph, decisions: &FxHashMap<Term, GraphScope>) -> Graph {
     let mut out = Graph::from_parts(Dict::new(), Vec::new());
     for (name, sub) in base.named() {
@@ -144,11 +205,11 @@ pub fn masked_dataset(base: &Graph, decisions: &FxHashMap<Term, GraphScope>) -> 
     out
 }
 
-/// A session's pattern-scoped, materialized dataset replica: build once per
-/// (session × scope map), query many times. Produced by [`PodStore::scoped_dataset`];
-/// see the module docs for the semantics and the design record for the cost model.
+/// A pattern-scoped dataset: a snapshot to query many times. Produced by
+/// [`PodStore::scoped_dataset`]; cheap to clone. See the module docs for the semantics.
+#[derive(Clone)]
 pub struct ScopedDataset {
-    graph: Graph,
+    graph: Arc<Graph>,
     named: Arc<FxHashSet<Term>>,
 }
 
@@ -192,30 +253,187 @@ impl ScopedDataset {
     }
 }
 
-impl PodStore {
-    /// The session's pattern-scoped dataset: the graph-level accessible set (same
-    /// mode-checked, fail-closed walk as [`PodStore::query_as`]) **refined** by
-    /// `scopes` — an accessible graph with a scope entry contributes its masked
-    /// sub-graph (omitted entirely when fully masked), an accessible graph without
-    /// one contributes whole, and a non-accessible graph contributes nothing no
-    /// matter what `scopes` says (restriction composes, never widens).
-    ///
-    /// The replica materializes every contributing graph (O(accessible dataset) —
-    /// measured envelope in `bench/pattern-scope/`); reuse it across queries and
-    /// rebuild it after any store mutation or re-materialization.
-    pub fn scoped_dataset(&self, s: &Session, mode: Mode, scopes: &FxHashMap<Term, GraphScope>) -> ScopedDataset {
-        let accessible = self.accessible_set(s, mode);
-        let full = GraphScope::deny_within(Vec::new());
-        let mut decisions: FxHashMap<Term, GraphScope> = FxHashMap::default();
-        for (name, _) in self.graph.named() {
-            if !accessible.contains(name) {
-                continue; // graph-level denial/absence wins — a scope never widens
-            }
-            decisions.insert(name.clone(), scopes.get(name).unwrap_or(&full).clone());
+/// What an assembled dataset holds: the graphs it takes whole and the ones it masks.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Members {
+    whole: Vec<NamedNode>,
+    masked: Vec<(Term, GraphScope)>,
+}
+
+/// The replicas and datasets a [`PodStore`] has built (see `scope_cache`).
+pub(crate) struct ScopeCaches {
+    /// `None` is the graph unmasked: a snapshot with a shareable dictionary, so putting the
+    /// graph into another dataset does not copy it.
+    replicas: GenerationCache<(Term, Option<GraphScope>), Arc<Graph>>,
+    datasets: GenerationCache<Members, ScopedDataset>,
+}
+
+impl Default for ScopeCaches {
+    fn default() -> Self {
+        ScopeCaches {
+            replicas: GenerationCache::new(SHARD_CAP),
+            datasets: GenerationCache::new(SHARD_CAP),
         }
-        let graph = masked_dataset(&self.graph, &decisions);
-        let named: FxHashSet<Term> = graph.named().iter().map(|(n, _)| n.clone()).collect();
-        ScopedDataset { graph, named: Arc::new(named) }
+    }
+}
+
+impl PodStore {
+    /// The session's pattern-scoped dataset, as a snapshot: the graphs it may read, each
+    /// **refined** by the entry `scopes` has for it. An accessible graph with an entry
+    /// contributes its masked sub-graph (omitted entirely when fully masked), one without an
+    /// entry contributes whole, and a non-accessible graph contributes nothing no matter
+    /// what `scopes` says (restriction composes, never widens).
+    ///
+    /// The pattern rules of attached ODRL policies ([`crate::pattern_asset`]) apply first:
+    /// with an empty `scopes` this is the dataset [`PodStore::query_as`] evaluates, for a
+    /// caller that needs another engine entry point over it ([`ScopedDataset::view`]) or
+    /// serves a partly visible graph.
+    pub fn scoped_dataset(
+        &self,
+        s: &Session,
+        mode: Mode,
+        scopes: &FxHashMap<Term, GraphScope>,
+    ) -> ScopedDataset {
+        self.refine(s, mode, self.pattern_scopes(s, mode), scopes)
+    }
+
+    /// The dataset a query by `s` in `mode` evaluates over when an attached pattern rule
+    /// leaves some graph partly visible to it; `None` when none does.
+    pub(crate) fn pattern_dataset(&self, s: &Session, mode: Mode) -> Option<ScopedDataset> {
+        let masked = self.pattern_scopes(s, mode);
+        (!masked.is_empty()).then(|| self.refine(s, mode, masked, &FxHashMap::default()))
+    }
+
+    /// The graphs `s` may access in `mode`, those in `masked` under their scope, each
+    /// refined by its entry in `scopes`.
+    fn refine(
+        &self,
+        s: &Session,
+        mode: Mode,
+        mut masked: Vec<(Term, GraphScope)>,
+        scopes: &FxHashMap<Term, GraphScope>,
+    ) -> ScopedDataset {
+        for (name, scope) in &mut masked {
+            if let Some(refine) = scopes.get(name) {
+                *scope = scope.and(refine);
+            }
+        }
+        let mut whole = Vec::new();
+        for g in self.accessible(s, mode).iter() {
+            let name = Term::NamedNode(g.clone());
+            if masked.iter().any(|(n, _)| *n == name) {
+                continue;
+            }
+            match scopes.get(&name) {
+                Some(scope) => masked.push((name, scope.clone())),
+                None => whole.push(g.clone()),
+            }
+        }
+        self.assemble(whole, masked)
+    }
+
+    /// The dataset of `whole` and `masked`, from the caches when they are current.
+    fn assemble(&self, whole: Vec<NamedNode>, masked: Vec<(Term, GraphScope)>) -> ScopedDataset {
+        let mut masked: Vec<_> = masked.into_iter().map(|(n, s)| (n, s.normalized())).collect();
+        masked.sort_by_cached_key(|(n, _)| n.to_string());
+        let members = Members { whole, masked };
+        let weigh = |d: &ScopedDataset| d.graph.named().iter().map(|(_, g)| g.len().max(64)).sum();
+        self.scope_caches.datasets.get_or_build(
+            members.clone(),
+            self.graph.dataset_generation(),
+            weigh,
+            || {
+                let whole = members.whole.into_iter().map(|g| (Term::NamedNode(g), None));
+                let masked = members.masked.into_iter().map(|(n, s)| (n, Some(s)));
+                let mut named: Vec<(usize, Term, Graph)> = whole
+                    .chain(masked)
+                    .filter_map(|(name, scope)| {
+                        let at = self.graph.named_graph_index(&name)?;
+                        let hides = scope.is_some();
+                        let replica = self.replica(at, name.clone(), scope);
+                        // A fully masked graph is omitted: absent, not empty.
+                        (!hides || !replica.is_empty()).then(|| (at, name, replica.fork()))
+                    })
+                    .collect();
+                // The store's order, so results enumerate as they do over the store.
+                named.sort_unstable_by_key(|(at, ..)| *at);
+                let names = named.iter().map(|(_, n, _)| n.clone()).collect();
+                let mut graph = Graph::new();
+                graph
+                    .extend_named(named.into_iter().map(|(_, n, g)| (n, g)))
+                    .expect("a fresh in-memory graph takes in-memory named graphs");
+                ScopedDataset { graph: Arc::new(graph), named: Arc::new(names) }
+            },
+        )
+    }
+
+    /// The stored graph at `at` (called `name`) under `scope`, whole for `None`.
+    fn replica(&self, at: usize, name: Term, scope: Option<GraphScope>) -> Arc<Graph> {
+        let generation = self.graph.generation(&name);
+        self.scope_caches.replicas.get_or_build(
+            (name, scope.clone()),
+            generation,
+            |g| g.len(),
+            || {
+                let base = &self.graph.named()[at].1;
+                // Forking a graph with a flat dictionary copies the dictionary; forking a
+                // fork shares it.
+                Arc::new(match &scope {
+                    Some(scope) => masked_graph(base, scope).fork(),
+                    None => base.fork(),
+                })
+            },
+        )
+    }
+
+    /// The graphs attached pattern rules leave partly visible to `s` in `mode`.
+    #[cfg(not(feature = "odrl-bridge"))]
+    pub(crate) fn pattern_scopes(&self, _: &Session, _: Mode) -> Vec<(Term, GraphScope)> {
+        Vec::new()
+    }
+
+    /// The graphs attached pattern rules leave partly visible to `s` in `mode`, each with
+    /// what is visible: everything a whole-graph grant gives, or else the triples a pattern
+    /// permission grants, minus every pattern some applicable prohibition targets.
+    ///
+    /// Whether a graph is listed depends on the policies and never on its triples, so what
+    /// a mask hides cannot be read off the fact that there is one. `Write` and `Append` are
+    /// absent from the result because an applicable pattern prohibition removes them from
+    /// the graph altogether ([`crate::OdrlEnforcement`]).
+    #[cfg(feature = "odrl-bridge")]
+    pub(crate) fn pattern_scopes(&self, s: &Session, mode: Mode) -> Vec<(Term, GraphScope)> {
+        let mut out = Vec::new();
+        if matches!(mode, Mode::Write | Mode::Append) {
+            return out;
+        }
+        for g in self.odrl.pattern_sources() {
+            let name = Term::NamedNode(NamedNode::new_unchecked(g));
+            if self.graph.named_graph(&name).is_none() || self.odrl.prohibits(s, mode, g) {
+                continue;
+            }
+            let deny = self.odrl.denied_patterns(s, Mode::Read, g);
+            let eligible = || {
+                self.odrl_eligible(mode, g)
+                    && !self.auth.denies(s, mode, g)
+                    && self.resolved(s, mode, g)
+            };
+            let allow = if self.static_sets(s, mode).set.contains(&name)
+                || (self.odrl_grants_present(s, mode, g) && self.resolved(s, mode, g))
+            {
+                if deny.is_empty() {
+                    continue; // whole
+                }
+                vec![ScopePattern::any()]
+            } else if mode == Mode::Read && eligible() {
+                self.odrl.granted_patterns(s, g)
+            } else {
+                Vec::new()
+            };
+            if !allow.is_empty() {
+                out.push((name, GraphScope { allow, deny }));
+            }
+        }
+        out
     }
 }
 
@@ -377,5 +595,43 @@ mod tests {
         let scoped = pod().scoped_dataset(&alice(), Mode::Read, &hide_scope());
         assert!(scoped.ask("ASK { GRAPH ?g { ?s <http://ex/p> ?o } }").unwrap());
         assert!(!scoped.ask("ASK { GRAPH ?g { ?s <http://ex/hide> ?o } }").unwrap());
+    }
+
+    /// Issue #3054: what may be shared is, and only what a write changed is rebuilt.
+    #[test]
+    fn a_write_rebuilds_only_the_replicas_of_the_graphs_it_changed() {
+        let mut nq = String::from("<http://ex/s> <http://ex/p> \"other\" <https://pod.ex/e> .\n");
+        let mut b = crate::AclBuilder::new();
+        for g in ["https://pod.ex/d", "https://pod.ex/e"] {
+            b.access_to(g, |a| a.public().mode(Mode::Read).mode(Mode::Write));
+        }
+        nq += "<http://ex/s> <http://ex/p> \"keep\" <https://pod.ex/d> .\n";
+        let nq = nq + &b.into_nquads();
+        let mut store = PodStore::new(Graph::load_dataset(&nq, "nquads").unwrap());
+        store.materialize_wac().unwrap();
+        let get = |store: &PodStore, s: &Session| store.scoped_dataset(s, Mode::Read, &hide_scope());
+        let part = |store: &PodStore, name: &str, scope: Option<GraphScope>| {
+            store.replica(store.graph.named_graph_index(&iri(name)).unwrap(), iri(name), scope)
+        };
+        let scope = hide_scope().remove(&iri("https://pod.ex/d"));
+        let all = |store: &PodStore| {
+            [part(store, "https://pod.ex/d", scope.clone()), part(store, "https://pod.ex/e", None)]
+        };
+
+        let (first, before) = (get(&store, &alice()), all(&store));
+        assert!(Arc::ptr_eq(&first.graph, &get(&store, &alice()).graph));
+        assert!(Arc::ptr_eq(&first.graph, &get(&store, &Session::default()).graph), "same access");
+
+        let insert = "INSERT DATA { GRAPH <https://pod.ex/e> { <http://ex/s> <http://ex/p> \"new\" } }";
+        store.update_as(&alice(), insert).unwrap();
+        let (second, after) = (get(&store, &alice()), all(&store));
+        assert!(!Arc::ptr_eq(&first.graph, &second.graph));
+        assert!(Arc::ptr_eq(&before[0], &after[0]), "an unchanged graph keeps its replica");
+        assert!(!Arc::ptr_eq(&before[1], &after[1]));
+        let new = "ASK { GRAPH ?g { ?s ?p \"new\" } }";
+        assert!(second.ask(new).unwrap() && !first.ask(new).unwrap(), "a dataset is a snapshot");
+
+        let _: &mut Graph = store.graph_unchecked_mut();
+        assert!(!Arc::ptr_eq(&after[0], &all(&store)[0]), "an undeclared write counts as any");
     }
 }

@@ -301,10 +301,17 @@ pub(crate) type Gate<'a> = dyn Fn(Mode, &str, bool) -> bool + 'a;
 /// - A default-graph pattern reads the `USING`/`WITH` graphs, each of which must be
 ///   readable. Without `USING`/`WITH` it reads the store's default graph, which no session
 ///   may read (the read path's default graph is empty), so the update is denied.
-pub(crate) fn scope_reads(upd: &Update, readable: &FxHashSet<Term>) -> Result<(), String> {
+/// - `partial` says some graph is only partly visible to the session (it is then not in
+///   `readable`). A `GRAPH ?var` in a WHERE would skip that graph where a query by the same
+///   session sees its visible part, so the update is denied.
+pub(crate) fn scope_reads(
+    upd: &Update,
+    readable: &FxHashSet<Term>,
+    partial: bool,
+) -> Result<(), String> {
     for op in &upd.operations {
         if let GraphUpdateOperation::DeleteInsert { using, pattern, .. } = op {
-            let mut scope = ReadScope { readable, default_read: false };
+            let mut scope = ReadScope { readable, partial, default_read: false };
             scope.pattern(pattern, false)?;
             // An explicit `USING`/`USING NAMED` clause (the parser leaves `named` unset only
             // for `WITH`) names its sources, so each must be readable whether or not the
@@ -338,6 +345,7 @@ pub(crate) fn evaluates_patterns(upd: &Update) -> bool {
 /// The walk behind [`scope_reads`].
 struct ReadScope<'a> {
     readable: &'a FxHashSet<Term>,
+    partial: bool,
     /// A triple or path pattern outside every `GRAPH` block was seen.
     default_read: bool,
 }
@@ -359,8 +367,16 @@ impl ReadScope<'_> {
             GraphPattern::Path { .. } => self.default_read |= !in_graph,
             GraphPattern::Graph { name, inner } => {
                 self.pattern(inner, true)?;
-                if let NamedNodePattern::NamedNode(g) = name {
-                    self.require(g)?;
+                match name {
+                    NamedNodePattern::NamedNode(g) => self.require(g)?,
+                    NamedNodePattern::Variable(v) if self.partial => {
+                        return Err(format!(
+                            "update denied: the WHERE ranges over GRAPH {v}, which is not \
+                             supported for a session with access to part of a graph; name the \
+                             graphs it reads"
+                        ));
+                    }
+                    NamedNodePattern::Variable(_) => {}
                 }
             }
             GraphPattern::Join { left, right }
