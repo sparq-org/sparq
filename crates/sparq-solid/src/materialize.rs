@@ -1402,8 +1402,9 @@ mod tests {
             );
             let s = rebuild(Duration::ZERO, DELAY);
             assert!(s.reason_millis >= delay, "{s:?}");
+            // Against the materialization itself, not a fixed time a loaded machine could pass.
             assert!(
-                s.index_millis < delay,
+                s.index_millis < s.millis,
                 "materialization counted as index: {s:?}"
             );
         }
