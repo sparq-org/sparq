@@ -82,6 +82,23 @@ pub(super) fn group_aggregate(
     group_vars: &[Variable],
     aggregates: &[(Variable, AggregateExpression)],
 ) -> Result<Bindings, String> {
+    // The opt-in columnar reducer below keeps its own eligibility test.
+    #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
+    if let Some(rows) = id_groups::try_group_rows(graph, local, &b, group_vars, aggregates)? {
+        let vars = group_vars.iter().chain(aggregates.iter().map(|(v, _)| v)).cloned().collect();
+        return Ok(Bindings::unsorted(vars, rows));
+    }
+    group_aggregate_general(graph, local, b, group_vars, aggregates)
+}
+
+/// Groups by listing each group's members, then evaluates every aggregate over its list.
+pub(super) fn group_aggregate_general(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    b: Bindings,
+    group_vars: &[Variable],
+    aggregates: &[(Variable, AggregateExpression)],
+) -> Result<Bindings, String> {
     // A GROUP BY variable that is never bound anywhere in the WHERE clause has no column in
     // `b`. Per SPARQL 1.1 §11.1 the group key for such a variable evaluates to unbound for every
     // solution, so all rows share the same (unbound) key on that position — they collapse into one
@@ -476,6 +493,18 @@ pub(super) fn sum_values(vals: &[Value], errored: bool) -> Option<Num> {
         acc = numeric_capacity::binop(acc, as_numeric(v)?, ArithOp::Add)?;
     }
     Some(acc)
+}
+
+/// The order `minmax_values` gives two members.
+#[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
+pub(super) fn minmax_order(x: &Value, y: &Value) -> Ordering {
+    let dec = |v| as_numeric(v).and_then(Num::to_dec);
+    if let (Some(a), Some(b)) = (dec(x), dec(y)) {
+        if let Some(o) = a.cmp(b).filter(|o| *o != Ordering::Equal) {
+            return o;
+        }
+    }
+    compare_values(x, y).unwrap_or(Ordering::Equal)
 }
 
 /// MIN/MAX: an all-numeric group compares by VALUE (exact for int/decimal) and returns
