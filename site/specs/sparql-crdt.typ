@@ -360,7 +360,9 @@ context was observed and removed, so it is not retained.
 
 == Primitive delta mutators
 
-`add(q)` reserves a fresh dot `d`, and returns the delta state `({q: {d}}, {d})`.
+`add(q)` reads `D = store[q]` from one origin snapshot, reserves a fresh dot `d`, and returns the
+delta state `({q: {d}}, {d} ∪ D)`: the new assertion replaces the ones the origin observed. `D` is
+empty when `q` is not visible.
 `remove(q)` reads `D = store[q]` from one origin snapshot and returns `(empty, D)`, where `D`
 is encoded as a causal context. Removing an absent quad therefore returns the bottom/empty
 delta. Batch add/remove composes these fragments with `join`.
@@ -369,9 +371,17 @@ delta. Batch add/remove composes these fragments with `join`.
   One concrete insertion intent #strong[MUST] mint exactly one fresh dot for each distinct
   inserted quad, even if that quad is already visible at the origin. Multiple identical
   instantiations within one SPARQL operation #strong[MUST] be deduplicated before dot minting.
+  The delta's removal context #strong[MUST] contain exactly the dots live under each inserted
+  quad in the origin snapshot, so the fresh dot replaces them.
   This metadata-only assertion is what makes that insertion win over a concurrent remove;
   it does not create RDF multiplicity.
 ]
+
+Replacement does not change what is visible: the fresh dot asserts the same quad, and a dot the
+origin has not observed stays live. It has two effects. The live dots of a quad are bounded by the
+number of concurrent additions instead of growing with every repeated insertion. And a removal
+that observed only the fresh dot is not undone by the late arrival of an older dot the fresh one
+replaced, because the insertion already placed that older dot in the context.
 
 #proposal("CRDT-MUT-2")[
   One concrete removal #strong[MUST] place exactly the dots visible under its quad in the
@@ -382,7 +392,8 @@ delta. Batch add/remove composes these fragments with `join`.
 
 #proposal("CRDT-MUT-3")[
   When one origin operation both deletes and inserts the same quad, its delta #strong[MUST]
-  remove the old observed dots and carry a fresh live addition dot. The new dot #strong[MUST
+  be that of the insertion alone: it removes the old observed dots and carries a fresh live
+  addition dot. The new dot #strong[MUST
   NOT] appear in that operation's removal context. Joining the delta therefore leaves the
   quad visible with the new dot.
 ]
@@ -417,8 +428,9 @@ the delta payload.
 ]
 
 SPARQL permits an implementation to process an already-present triple with no visible action.
-This profile chooses to mint a new invisible add dot, as `CRDT-MUT-1` requires, so an explicit
-concurrent insertion has add-wins meaning.
+This profile chooses to mint a new invisible add dot that replaces the observed ones, as
+`CRDT-MUT-1` requires, so an explicit concurrent insertion has add-wins meaning. The envelope of an
+`INSERT DATA` therefore has a `removes` entry for each inserted quad that was already visible.
 
 == DELETE DATA
 
@@ -446,8 +458,8 @@ make replicas diverge.
 ]
 
 #proposal("CRDT-UPD-WHERE-2")[
-  For each quad in `D`, the origin-evaluator #strong[MUST] collect the live dots present in the
-  origin snapshot. For each distinct quad in `I`, it #strong[MUST] mint one fresh add dot after
+  For each quad in `D` or `I`, the origin-evaluator #strong[MUST] collect the live dots present in
+  the origin snapshot. For each distinct quad in `I`, it #strong[MUST] mint one fresh add dot after
   applying `CRDT-BNODE-3`. It #strong[MUST] form one atomic delta whose store contains the new
   add dots and whose removal context contains the collected old dots. If a quad is in both
   sets, `CRDT-MUT-3` applies.
@@ -545,7 +557,8 @@ The media type proposed for a single envelope is
 replica components use unpadded base64url. Epochs are unsigned decimal integers; sequence and
 dot counters are non-zero unsigned decimal integers. All are encoded as JSON strings, avoiding
 host-language JSON number limits. `quad` is one blank-node-free canonical N-Quads line. `basis`
-is the complete data causal context observed before evaluation. The data delta joined at a
+is the complete data causal context observed before evaluation. One quad may occur in both `adds` and
+`removes`: its fresh dot then replaces the observed ones (`CRDT-MUT-1`). The data delta joined at a
 receiver is derived only as follows:
 
 ```text

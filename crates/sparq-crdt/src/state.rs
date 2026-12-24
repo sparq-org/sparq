@@ -86,20 +86,23 @@ impl DatasetState {
         &self.context
     }
 
-    /// Compiles one local edit against this state: `removes` collects exactly
-    /// the dots live here under each quad (absent quads contribute nothing) and
-    /// `adds` asks for one fresh dot per distinct quad, already visible or not.
-    /// A quad in both sets ends up visible under its fresh dot only.
+    /// Compiles one local edit against this state (`CRDT-MUT-1..3`). Each
+    /// distinct quad in `adds` asks for one fresh dot, and each quad in either
+    /// set gives up exactly the dots live here under it. An added quad thus
+    /// ends up visible under its fresh dot only, whether or not it is also in
+    /// `removes`; removing a quad that is not visible does nothing.
     pub fn prepare(
         &self,
         adds: impl IntoIterator<Item = CanonicalQuad>,
         removes: impl IntoIterator<Item = CanonicalQuad>,
     ) -> LocalDelta {
-        let removes: BTreeSet<CanonicalQuad> = removes.into_iter().collect();
+        let adds: BTreeSet<CanonicalQuad> = adds.into_iter().collect();
+        let mut observed = adds.clone();
+        observed.extend(removes);
         LocalDelta {
             basis: self.context.clone(),
-            adds: adds.into_iter().collect(),
-            removes: removes
+            adds,
+            removes: observed
                 .into_iter()
                 .filter_map(|quad| {
                     let dots = self.store.get(&quad)?.iter().cloned().collect();
@@ -459,14 +462,20 @@ mod tests {
             envelope(1, &[(1, dot(1, 1))], &[]),
             envelope(2, &[(1, dot(2, 1)), (2, dot(2, 2))], &[]),
         ]);
-        let delta = s.prepare([quad(1), quad(1), quad(5)], [quad(1), quad(1), quad(9)]);
-        assert_eq!(delta.adds, BTreeSet::from([quad(1), quad(5)]));
+        let delta = s.prepare([quad(2), quad(2), quad(5)], [quad(1), quad(1), quad(9)]);
+        assert_eq!(delta.adds, BTreeSet::from([quad(2), quad(5)]));
         assert_eq!(
             delta.removes,
-            [ObservedRemove {
-                quad: quad(1),
-                dots: vec![dot(1, 1), dot(2, 1)]
-            }]
+            [
+                ObservedRemove {
+                    quad: quad(1),
+                    dots: vec![dot(1, 1), dot(2, 1)]
+                },
+                ObservedRemove {
+                    quad: quad(2),
+                    dots: vec![dot(2, 2)]
+                },
+            ]
         );
         assert_eq!(&delta.basis, s.context());
         assert!(!delta.is_empty());

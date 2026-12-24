@@ -508,6 +508,37 @@ mod tests {
     }
 
     #[test]
+    fn inserting_a_visible_quad_replaces_the_dots_observed_there() {
+        let (dir_a, dir_b, dir_c) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (mut a, mut b, mut c) = (open(&dir_a, 1), open(&dir_b, 2), open(&dir_c, 3));
+        let first = edit(&mut a, &[1], &[]);
+        let concurrent = edit(&mut c, &[1], &[]);
+        let second = edit(&mut a, &[1], &[]);
+        assert_eq!(a.state().dots(&quad(1)), Some(&BTreeSet::from([dot(1, 2)])));
+        // B sees only the second insertion and removes it. The first arrives
+        // late and must not bring the quad back.
+        b.receive(&second).unwrap();
+        let removal = edit(&mut b, &[], &[1]);
+        b.receive(&first).unwrap();
+        assert!(b.state().is_empty());
+        // The insertion nobody observed still wins.
+        for envelope in [&concurrent, &removal] {
+            a.receive(envelope).unwrap();
+        }
+        b.receive(&concurrent).unwrap();
+        for envelope in [&removal, &first, &second] {
+            c.receive(envelope).unwrap();
+        }
+        assert_eq!(a.state().dots(&quad(1)), Some(&BTreeSet::from([dot(3, 1)])));
+        assert_eq!(view(&a), view(&b));
+        assert_eq!(view(&a), view(&c));
+    }
+
+    #[test]
     fn an_empty_edit_is_recorded_as_a_no_op() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = open(&dir, 1);
