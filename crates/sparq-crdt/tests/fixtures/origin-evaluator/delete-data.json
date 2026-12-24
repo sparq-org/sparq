@@ -1,0 +1,63 @@
+{
+  "id": "origin-evaluator/delete-data",
+  "families": ["DELETE DATA"],
+  "requirements": ["CRDT-UPD-DELETE-DATA-1", "CRDT-MUT-2"],
+  "why": "Only the quad that is there has dots to remove. The absent quad, and the same triple in another graph, add nothing to the envelope. A deletion of absent quads only has no effect, so without an idempotency key nothing is committed.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg"},
+  "steps": [
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :s :p 1 . GRAPH :g { :s :p 1 } }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d1}}"
+            },
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dot": "{{d2}}"
+            }
+          ],
+          "removes": []
+        }
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> DELETE DATA { :s :p 1 , 2 . GRAPH :h { :s :p 1 } }",
+        "envelope": {
+          "adds": [],
+          "removes": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dots": ["{{d1}}"]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> DELETE DATA { :s :p 1 }",
+        "envelope": null
+      }
+    },
+    {
+      "state": {
+        "at": ["A"],
+        "store": {
+          "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .": [
+            "{{d2}}"
+          ]
+        }
+      }
+    }
+  ]
+}

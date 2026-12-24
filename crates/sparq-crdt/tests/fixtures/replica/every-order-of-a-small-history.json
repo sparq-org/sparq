@@ -1,0 +1,71 @@
+{
+  "id": "replica/every-order-of-a-small-history",
+  "families": ["permutations"],
+  "requirements": ["CRDT-SEC-2", "CRDT-JOIN-1"],
+  "why": "A adds s1 and s2, then removes s1 and adds s3. B, which saw only A's first envelope, removes s2 and inserts s1 again as (b,1). C, which saw nothing, adds s2 as (c,1). s1 keeps (b,1), which A did not observe. s2 keeps (c,1), which B did not observe. s3 keeps (a,3).",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"Y": "eQ"},
+  "envelopes": {
+    "a1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [
+        {"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]},
+        {"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}
+      ],
+      "removes": []
+    },
+    "a2": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "2"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s3> <http://e/p> \"1\" .", "dot": ["YQ", "3"]}],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    },
+    "b1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "2"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+      "removes": [
+        {"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]},
+        {"quad": "<http://e/s2> <http://e/p> \"1\" .", "dots": [["YQ", "2"]]}
+      ]
+    },
+    "c1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yw", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {
+      "everyOrder": {
+        "envelopes": ["a1", "a2", "b1", "c1"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["Yg", "1"]],
+          "<http://e/s2> <http://e/p> \"1\" .": [["Yw", "1"]],
+          "<http://e/s3> <http://e/p> \"1\" .": [["YQ", "3"]]
+        },
+        "context": {"clock": {"YQ": "3", "Yg": "1", "Yw": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "2", "Yg": "1", "Yw": "1"}, "cloud": []}
+      }
+    }
+  ]
+}

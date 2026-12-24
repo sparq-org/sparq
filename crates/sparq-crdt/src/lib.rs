@@ -1,14 +1,25 @@
-//! (epic `sq-tag1q`, child `sq-tag1q.7.2`) SPARQL-CRDT **codec +
-//! journal** layer for sparq: the bounded, versioned canonical delta envelope,
-//! causal summaries, the durable append/recovery journal, snapshots,
-//! missing-interval exchange primitives, and membership-epoch /
-//! causal-stability tracking from `research/sparql-crdt-gpt56-2026-07.md`
-//! (§4.1, §6, §8) and the proposal draft `site/specs/sparql-crdt.typ`.
+//! SPARQL-CRDT replication for sparq: the add-wins replicated RDF dataset
+//! state and its join, the bounded canonical delta envelope, causal summaries,
+//! the durable journal and snapshots, a crash-recovering [`Replica`] tying them
+//! together, peer-exchange primitives, and optionally SPARQL Update at the
+//! origin. The normative text is the proposal
+//! draft `site/specs/sparql-crdt.typ`; the design background is
+//! `research/sparql-crdt-gpt56-2026-07.md`.
 //!
 //! # What this crate is (and is not)
 //!
-//! This is the **interchange and durability** layer of the SPARQL-CRDT design:
-//!
+//! * [`DatasetState`] — the replicated value: live dots per quad plus the
+//!   causal context, with the exact `CRDT-JOIN-1` [`DatasetState::join`], a
+//!   delta-sized [`DatasetState::apply`], and [`DatasetState::prepare`] for
+//!   compiling local edits against one observed state;
+//! * [`Replica`] — a [`DatasetState`] with its [`Journal`] and [`Snapshot`] in
+//!   one locked directory: open/recover, receive, commit, checkpoint, and
+//!   moving to a later membership epoch;
+//! * `OriginEvaluator` (feature `origin-update`) — a [`Replica`] that evaluates
+//!   SPARQL Update requests once, commits each as one envelope, and keeps the
+//!   visible dataset as a queryable `sparq_core::Graph`;
+//! * [`SkolemBase`] / [`SkolemId`] — the IRIs that stand in for blank nodes
+//!   (`CRDT-BNODE-1/2`);
 //! * [`ReplicaId`] / [`DatasetId`] / [`Dot`] — the identifier contract
 //!   (research §4.1);
 //! * [`CausalSummary`] — the compact `clock` (version vector) + `cloud`
@@ -28,14 +39,13 @@
 //!   handshake and reconciliation primitives of research §6.2 and the
 //!   membership-epoch / causal-stability frontier rule of research §4.3.
 //!
-//! The replicated **dot-store state and merge algebra** (join), the
-//! **evaluate-at-origin SPARQL Update compiler**, and the sparq-core
-//! materialisation adapter are sibling beads of epic `sq-tag1q.7` and are
-//! **not** in this crate yet, so the crate is `publish = false` and claims no
-//! conformance class from the proposal draft. Convergence, atomic-visibility,
-//! and admission-policy properties of the full design are therefore **not**
-//! claims made by this crate; it supplies the byte formats and durability
-//! those beads build on.
+//! The crate claims no conformance class from the proposal draft.
+//! `tests/fixtures` holds conformance cases written from that draft.
+//! `tests/convergence` checks an executable model of the proposal
+//! exhaustively within small bounds, and this crate against that model on
+//! generated schedules. That is evidence for convergence, not a proof of it.
+//! Peers are assumed honest (`CRDT-SEC-1`); authenticating and authorising
+//! envelopes is the caller's job, before they reach this crate.
 //!
 //! # Canonical form
 //!
@@ -48,16 +58,12 @@
 //! **byte-compares** against the input, so exactly one byte representation of
 //! an identity is ever accepted (`CRDT-UPD-RETRY-1`).
 //!
-//! The envelope carries a `membership_epoch` field (research §6.1) that the
-//! proposal draft's envelope sketch does not yet show; freezing it is decision
-//! 5 of research §11 and admission rejects a wrong-epoch envelope here, as the
-//! implementation bead requires.
-//!
 //! # Dependencies
 //!
-//! Only existing, attested workspace dependencies are used (`oxrdf` + `oxttl`
+//! Only existing, attested workspace dependencies are used: `oxrdf` + `oxttl`
 //! for quad validation, `serde_json` as the strict JSON reader, `sha2` for
-//! checksums/content hashes); this bead adds no new supply-chain surface.
+//! checksums/content hashes. By default no store and no query engine is linked;
+//! `origin-update` adds `sparq-core` and `sparq-engine`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -68,7 +74,12 @@ pub mod codec;
 pub mod envelope;
 pub mod id;
 pub mod journal;
+#[cfg(feature = "origin-update")]
+pub mod origin;
 pub mod quad;
+pub mod replica;
+pub mod skolem;
+pub mod state;
 pub mod summary;
 pub mod sync;
 
@@ -77,7 +88,12 @@ pub use id::{DatasetId, Dot, EnvelopeId, ReplicaId};
 pub use journal::{
     AppendOutcome, Journal, Snapshot, read_snapshot_file, write_snapshot_file,
 };
+#[cfg(feature = "origin-update")]
+pub use origin::{OriginEvaluator, UpdateError};
 pub use quad::CanonicalQuad;
+pub use replica::Replica;
+pub use skolem::{SkolemBase, SkolemId};
+pub use state::{DatasetState, LocalDelta};
 pub use summary::CausalSummary;
 pub use sync::{
     Membership, SequenceInterval, StabilityTracker, SyncHello, missing_intervals,
@@ -138,8 +154,8 @@ pub enum CrdtError {
         reason: String,
     },
     /// A dot occurred more than once where uniqueness is required
-    /// (`CRDT-WIRE-4`: within an envelope's adds, or as both an add and a
-    /// remove of the same envelope).
+    /// (`CRDT-WIRE-4`: within an envelope's adds or its removes, or already
+    /// live under another quad at the receiver).
     DuplicateDot {
         /// Base64url form of the offending dot's replica identifier.
         replica: String,
@@ -153,6 +169,16 @@ pub enum CrdtError {
         origin: String,
         /// The origin journal sequence.
         sequence: u64,
+    },
+    /// Received data names a dot or envelope of **this** replica that its own
+    /// durable history does not contain. The history was lost or cloned, so the
+    /// counter lineage is uncertain and must not be resumed: continue under a
+    /// new [`ReplicaId`] (`CRDT-DOT-1`).
+    UncertainLineage {
+        /// Base64url form of this replica's identifier.
+        replica: String,
+        /// The unaccounted-for counter or sequence.
+        counter: u64,
     },
     /// The journal contains a corrupt record that is not a torn tail (torn
     /// tails are silently truncated during recovery; mid-file corruption is
@@ -194,6 +220,11 @@ impl fmt::Display for CrdtError {
                 "conflicting envelope: identity ({origin}, {sequence}) already \
                  recorded with different canonical bytes"
             ),
+            CrdtError::UncertainLineage { replica, counter } => write!(
+                f,
+                "uncertain lineage: received ({replica}, {counter}), which this replica \
+                 has no durable record of; allocate a new replica identifier"
+            ),
             CrdtError::CorruptJournal { offset, reason } => {
                 write!(f, "corrupt journal record at offset {offset}: {reason}")
             }
@@ -216,6 +247,11 @@ impl From<std::io::Error> for CrdtError {
         CrdtError::Io(e)
     }
 }
+
+/// Runs the README's example.
+#[cfg(all(doctest, feature = "origin-update"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(test)]
 mod tests {
@@ -246,6 +282,10 @@ mod tests {
             (
                 CrdtError::ConflictingEnvelope { origin: "cGVlcg".into(), sequence: 4 },
                 "conflicting envelope",
+            ),
+            (
+                CrdtError::UncertainLineage { replica: "cGVlcg".into(), counter: 4 },
+                "uncertain lineage",
             ),
             (CrdtError::CorruptJournal { offset: 12, reason: "x".into() }, "corrupt journal"),
             (

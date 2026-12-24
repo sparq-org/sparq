@@ -1,0 +1,80 @@
+{
+  "id": "origin-evaluator/emptied-graph-is-gone",
+  "families": ["clear and drop"],
+  "requirements": ["CRDT-SCOPE-2", "CRDT-UPD-BATCH-1"],
+  "why": "The value is a set of quads, so a named graph exists while it holds one. Once g is emptied no solution of GRAPH ?g {} names it, in the same request and later. The concurrent quad B adds to g survives, as it would not under CLEAR.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg"},
+  "steps": [
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { GRAPH :g { :s :p 1 } }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dot": "{{d1}}"
+            }
+          ],
+          "removes": []
+        },
+        "as": "add"
+      }
+    },
+    {"receive": {"at": "B", "envelope": "add", "outcome": "applied"}},
+    {
+      "update": {
+        "at": "B",
+        "request": "PREFIX : <http://e/> INSERT DATA { GRAPH :g { :s :p 2 } }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dot": "{{d2}}"
+            }
+          ],
+          "removes": []
+        },
+        "as": "late"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> DELETE WHERE { GRAPH :g { ?s ?p ?o } } ; INSERT { :seen :p ?g } WHERE { GRAPH ?g {} }",
+        "envelope": {
+          "adds": [],
+          "removes": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dots": ["{{d1}}"]
+            }
+          ]
+        },
+        "as": "empty"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT { :seen :p ?g } WHERE { GRAPH ?g {} }",
+        "envelope": null
+      }
+    },
+    {"receive": {"at": "A", "envelope": "late", "outcome": "applied"}},
+    {"receive": {"at": "B", "envelope": "empty", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["A", "B"],
+        "store": {
+          "<http://e/s> <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .": [
+            "{{d2}}"
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,65 @@
+{
+  "id": "replica/wrong-version-dataset-epoch",
+  "families": ["protocol version"],
+  "requirements": ["CRDT-WIRE-4", "CRDT-SEC-1"],
+  "why": "Each envelope is canonical and would be valid somewhere else. A replica admits one format version, one dataset and one current epoch.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA"},
+  "envelopes": {
+    "version": {
+      "format": "sparq-crdt-delta/2",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "dataset": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/other",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "earlierEpoch": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "2",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "laterEpoch": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "4",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "version", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "dataset", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "earlierEpoch", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "laterEpoch", "outcome": "rejected"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {},
+        "context": {"clock": {}, "cloud": []},
+        "frontier": {"clock": {}, "cloud": []}
+      }
+    }
+  ]
+}

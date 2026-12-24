@@ -4,23 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Opt-in SPARQL-CRDT replication primitives for the sparq RDF engine: canonical delta-envelope codec, causal summaries, durable append/recovery journal, snapshots, and sync/stability primitives"
+description = "Offline-first replication of RDF datasets: an add-wins CRDT of quads with canonical delta envelopes, crash-recovering replicas, snapshots, and SPARQL Update evaluated at the origin"
 repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
-# sq-tag1q.7.2: intentional partial surface — this bead lands the canonical
-# codec + durable journal layer of the SPARQL-CRDT design
-# (research/sparql-crdt-gpt56-2026-07.md §6/§8). The replicated dot-store state +
-# merge algebra and the evaluate-at-origin SPARQL Update compiler are sibling beads
-# of epic sq-tag1q.7; the crate stays `publish = false` (and README a stub) until
-# that surface is complete enough to claim a conformance class from
-# site/specs/sparql-crdt.typ. Opt-in by construction: nothing in the workspace
-# depends on this crate, so core builds and bundles carry zero CRDT code. No cargo
-# features — the whole crate is the opt-in unit (cf. sparq-shaclc/sparq-algos), so
-# the default workspace lane exercises the entire surface.
+# Not in the crates.io publish set (release-plz.toml), which grows by a maintainer's decision;
+# see docs/release.md "crates.io publish set". Every sparq crate it depends on is in that set.
 publish = false
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# SPARQL Update at the origin (`OriginEvaluator`). Default OFF: a replica or a relay
+# only joins quads and dots, so the lean default links no store and no query engine.
+origin-update = ["dep:sparq-core", "dep:sparq-engine", "dep:spargebra"]
 
 [dependencies]
 # Term model + N-Quads parser for validating the canonical (blank-node-free)
@@ -35,7 +35,27 @@ serde_json = "1"
 # Record checksums (journal framing, snapshot content hash) and the
 # domain-separated envelope content hash. Version matches the workspace majority.
 sha2 = "0.10"
+# The store behind the query view, the engine that evaluates `WHERE`, and the algebra
+# it takes. With the engine's default features, so that every SPARQL 1.1 builtin works.
+sparq-core = { path = "../sparq-core", version = "0.1.9", optional = true }
+sparq-engine = { path = "../sparq-engine", version = "0.1.9", optional = true }
+spargebra = { workspace = true, optional = true }
+
+# The exclusive lock on a replica directory. There is no file system to lock on
+# wasm32-unknown-unknown, where fs4 does not build.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+fs4.workspace = true
 
 [dev-dependencies]
 # Crash-recovery / atomic-rename journal tests need real files; already in-tree.
 tempfile = "3"
+# Generated schedules for the model/production differential test.
+proptest = "1"
+
+[[example]]
+name = "bench_crdt"
+required-features = ["origin-update"]
+
+[[test]]
+name = "origin_update"
+required-features = ["origin-update"]

@@ -1,0 +1,118 @@
+{
+  "id": "origin-evaluator/with-and-using",
+  "families": ["WITH and USING NAMED"],
+  "requirements": ["CRDT-UPD-WHERE-1"],
+  "why": "Each graph holds one triple. WITH :g reads g and writes g. USING :h under WITH :g reads h and still writes g. USING NAMED :h leaves the default graph empty and offers only h to GRAPH ?g. DELETE WHERE takes graphs from its pattern.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg"},
+  "steps": [
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :d :p 0 . GRAPH :g { :g1 :p 1 } GRAPH :h { :h1 :p 2 } }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/d> <http://e/p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d0}}"
+            },
+            {
+              "quad": "<http://e/g1> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dot": "{{d1}}"
+            },
+            {
+              "quad": "<http://e/h1> <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/h> .",
+              "dot": "{{d2}}"
+            }
+          ],
+          "removes": []
+        }
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> WITH :g INSERT { ?s :with ?o } WHERE { ?s :p ?o }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/g1> <http://e/with> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dot": "{{d3}}"
+            }
+          ],
+          "removes": []
+        }
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> WITH :g INSERT { ?s :using ?o } USING :h WHERE { ?s :p ?o }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/h1> <http://e/using> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dot": "{{d4}}"
+            }
+          ],
+          "removes": []
+        }
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT { ?s :named ?g } USING NAMED :h WHERE { GRAPH ?g { ?s :p ?o } }",
+        "envelope": {
+          "adds": [{"quad": "<http://e/h1> <http://e/named> <http://e/h> .", "dot": "{{d5}}"}],
+          "removes": []
+        }
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT { ?s :none ?o } USING NAMED :h WHERE { ?s :p ?o }",
+        "envelope": null
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> DELETE WHERE { GRAPH ?g { ?s :p ?o } }",
+        "envelope": {
+          "adds": [],
+          "removes": [
+            {
+              "quad": "<http://e/g1> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .",
+              "dots": ["{{d1}}"]
+            },
+            {
+              "quad": "<http://e/h1> <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/h> .",
+              "dots": ["{{d2}}"]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "state": {
+        "at": ["A"],
+        "store": {
+          "<http://e/d> <http://e/p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .": [
+            "{{d0}}"
+          ],
+          "<http://e/g1> <http://e/with> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .": [
+            "{{d3}}"
+          ],
+          "<http://e/h1> <http://e/using> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .": [
+            "{{d4}}"
+          ],
+          "<http://e/h1> <http://e/named> <http://e/h> .": ["{{d5}}"]
+        }
+      }
+    }
+  ]
+}

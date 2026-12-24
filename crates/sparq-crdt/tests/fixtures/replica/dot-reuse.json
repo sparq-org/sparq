@@ -1,0 +1,126 @@
+{
+  "id": "replica/dot-reuse",
+  "families": ["dot reuse"],
+  "requirements": ["CRDT-DOT-1", "CRDT-STATE-1", "CRDT-WIRE-4"],
+  "why": "One dot names one addition of one quad: a fresh dot of the origin when it is added, an observed one when it is removed. Each envelope breaks that in one way, so each is refused whole, and the state is what the first envelope made it.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "first": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "liveUnderAnotherQuad": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "removedUnderAnotherQuad": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    },
+    "twoAddsOneDot": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [
+        {"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "2"]},
+        {"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}
+      ],
+      "removes": []
+    },
+    "twoRemovesOneDot": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [
+        {"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]},
+        {"quad": "<http://e/s2> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}
+      ]
+    },
+    "addedAndRemoved": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "2"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "2"]]}]
+    },
+    "foreignDot": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yw", "1"]}],
+      "removes": []
+    },
+    "addNotFresh": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "2"}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+      "removes": []
+    },
+    "removalNotObserved": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dots": [["YQ", "2"]]}]
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "first", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "liveUnderAnotherQuad", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "removedUnderAnotherQuad", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "twoAddsOneDot", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "twoRemovesOneDot", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "addedAndRemoved", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "foreignDot", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "addNotFresh", "outcome": "rejected"}},
+    {"receive": {"at": "X", "envelope": "removalNotObserved", "outcome": "rejected"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]},
+        "context": {"clock": {"YQ": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1"}, "cloud": []}
+      }
+    }
+  ]
+}

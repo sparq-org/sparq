@@ -1,0 +1,106 @@
+{
+  "id": "relay/frontier-exchange",
+  "families": ["duplicate delivery", "reordered delivery"],
+  "requirements": ["CRDT-JOURNAL-1", "CRDT-CLASS-RELAY-1"],
+  "why": "The relay gets envelopes out of order and twice. Its frontier is the exact set of identities, with a cloud while a2 is missing. For each frontier a peer announces, it hands over exactly the envelopes outside it, byte for byte, including the delete-only a2 and the empty a3, which mint no dot.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"R": "cjE", "S": "cjI"},
+  "envelopes": {
+    "a1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "a2": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    },
+    "a3": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "3",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": []
+    },
+    "b1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "R", "envelope": "a3", "outcome": "applied"}},
+    {"receive": {"at": "R", "envelope": "a1", "outcome": "applied"}},
+    {"receive": {"at": "R", "envelope": "a1", "outcome": "duplicate"}},
+    {"receive": {"at": "R", "envelope": "b1", "outcome": "applied"}},
+    {
+      "frontier": {
+        "at": "R",
+        "frontier": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": [["YQ", "3"]]}
+      }
+    },
+    {
+      "serve": {
+        "at": "R",
+        "known": {"clock": {"YQ": "1"}, "cloud": []},
+        "envelopes": ["a3", "b1"],
+        "complete": true
+      }
+    },
+    {"receive": {"at": "R", "envelope": "a2", "outcome": "applied"}},
+    {"restart": "R"},
+    {"frontier": {"at": "R", "frontier": {"clock": {"YQ": "3", "Yg": "1"}, "cloud": []}}},
+    {
+      "serve": {
+        "at": "R",
+        "known": {"clock": {}, "cloud": []},
+        "envelopes": ["a1", "a2", "a3", "b1"],
+        "complete": true
+      }
+    },
+    {
+      "serve": {
+        "at": "R",
+        "known": {"clock": {"Yg": "1"}, "cloud": [["YQ", "2"]]},
+        "envelopes": ["a1", "a3"],
+        "complete": true
+      }
+    },
+    {
+      "serve": {
+        "at": "R",
+        "known": {"clock": {"YQ": "3", "Yg": "1"}, "cloud": []},
+        "envelopes": [],
+        "complete": true
+      }
+    },
+    {
+      "serve": {
+        "at": "R",
+        "known": {"clock": {"YQ": "9", "Yg": "9"}, "cloud": []},
+        "envelopes": [],
+        "complete": true
+      }
+    }
+  ]
+}

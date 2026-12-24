@@ -1,0 +1,87 @@
+{
+  "id": "relay/pruned-history-needs-a-snapshot",
+  "families": ["history compaction", "state and snapshot join"],
+  "requirements": ["CRDT-JOURNAL-2", "CRDT-CLASS-RELAY-1", "CRDT-CTX-1"],
+  "why": "The relay checkpoints and drops a1, a2 and a3. Its frontier does not shrink. It can no longer serve a new peer everything, so the peer joins the snapshot. That snapshot still has (a,1) in its context, so a late copy of a1 is known and does not bring s1 back.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"R": "cjE", "S": "cjI"},
+  "envelopes": {
+    "a1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "a2": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    },
+    "a3": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "3",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [],
+      "removes": []
+    },
+    "b1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yg",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["Yg", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "R", "envelope": "a1", "outcome": "applied"}},
+    {"receive": {"at": "R", "envelope": "a2", "outcome": "applied"}},
+    {"receive": {"at": "R", "envelope": "a3", "outcome": "applied"}},
+    {"receive": {"at": "R", "envelope": "b1", "outcome": "applied"}},
+    {"prune": {"at": "R", "covered": {"clock": {"YQ": "3"}, "cloud": []}}},
+    {"restart": "R"},
+    {"frontier": {"at": "R", "frontier": {"clock": {"YQ": "3", "Yg": "1"}, "cloud": []}}},
+    {
+      "serve": {
+        "at": "R",
+        "known": {"clock": {"YQ": "3"}, "cloud": []},
+        "envelopes": ["b1"],
+        "complete": true
+      }
+    },
+    {
+      "serve": {
+        "at": "R",
+        "known": {"clock": {}, "cloud": []},
+        "envelopes": ["b1"],
+        "complete": false
+      }
+    },
+    {"receive": {"at": "R", "envelope": "a1", "outcome": "duplicate"}},
+    {"join": {"from": "R", "into": "S"}},
+    {"receive": {"at": "S", "envelope": "a1", "outcome": "duplicate"}},
+    {
+      "state": {
+        "at": ["R", "S"],
+        "store": {"<http://e/s2> <http://e/p> \"1\" .": [["Yg", "1"]]},
+        "context": {"clock": {"YQ": "1", "Yg": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "3", "Yg": "1"}, "cloud": []}
+      }
+    }
+  ]
+}

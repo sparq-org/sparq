@@ -1,0 +1,112 @@
+{
+  "id": "origin-evaluator/client-skolem-iris",
+  "families": ["skolem IRIs"],
+  "requirements": ["CRDT-BNODE-2", "CRDT-BNODE-3"],
+  "why": "The namespace under the skolem base is reserved. A client may use an IRI in it once it was minted, whether or not it is still visible, and no other, whether written or computed.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg"},
+  "steps": [
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { _:x :p 1 }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "{{x}} <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d1}}"
+            }
+          ],
+          "removes": []
+        },
+        "as": "minted"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { <https://ex.test/.well-known/genid/mine> :p 1 }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { GRAPH <https://ex.test/.well-known/genid/mine> { :s :p 1 } }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> DELETE WHERE { <https://ex.test/.well-known/genid/mine> ?p ?o }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT { ?i :p 1 } WHERE { BIND(IRI(\"https://ex.test/.well-known/genid/mine\") AS ?i) }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> BASE <https://ex.test/.well-known/genid/> INSERT DATA { <mine> :p 1 }",
+        "outcome": "refused"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> DELETE DATA { {{x}} :p 1 } ; INSERT DATA { {{x}} :p 2 }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "{{x}} <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d2}}"
+            }
+          ],
+          "removes": [
+            {
+              "quad": "{{x}} <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dots": ["{{d1}}"]
+            }
+          ]
+        },
+        "as": "two"
+      }
+    },
+    {"receive": {"at": "B", "envelope": "two", "outcome": "applied"}},
+    {"receive": {"at": "B", "envelope": "minted", "outcome": "applied"}},
+    {
+      "update": {
+        "at": "B",
+        "request": "PREFIX : <http://e/> INSERT DATA { {{x}} :q 3 }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "{{x}} <http://e/q> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d3}}"
+            }
+          ],
+          "removes": []
+        },
+        "as": "three"
+      }
+    },
+    {"receive": {"at": "A", "envelope": "three", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["A", "B"],
+        "store": {
+          "{{x}} <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .": ["{{d2}}"],
+          "{{x}} <http://e/q> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .": ["{{d3}}"]
+        }
+      }
+    }
+  ]
+}

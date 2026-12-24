@@ -1,0 +1,107 @@
+---
+name: sparql-crdt
+description: "Replicate an RDF dataset between offline or multi-writer sparq instances with the opt-in sparq-crdt crate - an add-wins CRDT of quads with SPARQL Update evaluated once at the origin, canonical delta envelopes, a crash-recovering Replica, snapshots and relays. Use when several devices or servers edit the same RDF dataset without a coordinator, when turning a SPARQL Update into a concrete delta to send to peers, when writing a relay that stores and forwards envelopes, or when testing another SPARQL-CRDT implementation with the JSON fixtures. Not for serialisable transactions, access control, encryption, or SPARQL graph management (CLEAR, DROP, LOAD, COPY, MOVE, ADD)."
+license: MIT
+metadata:
+  version: "0.1.0"
+  homepage: https://github.com/sparq-org/sparq
+---
+
+# sparq-crdt — replicated RDF datasets
+
+Each replica holds a full copy, edits it alone, and exchanges **envelopes** with peers. Replicas that
+have incorporated the same envelopes show the same quads. The rules are in the proposal
+[`site/specs/sparql-crdt.typ`](../../site/specs/sparql-crdt.typ); no conformance class is claimed yet.
+
+```toml
+[dependencies]
+# Without the feature, for a replica or a relay that takes no SPARQL Update.
+sparq-crdt = { path = "crates/sparq-crdt", features = ["origin-update"] }
+```
+
+The crate is `publish = false`. Without the feature it links no store and no engine.
+
+## Choose a type
+
+| You want to | Use |
+|---|---|
+| accept SPARQL Update and query the result | `OriginEvaluator` (feature `origin-update`) |
+| accept changes that you already have as quads | `Replica` with `DatasetState::prepare` and `Replica::commit` |
+| store and forward, or keep a backup | `Replica` |
+| use your own storage or transport | `DatasetState`, `DeltaEnvelope`, `Journal`, `Snapshot`, `SyncHello` |
+
+## Open a replica
+
+```rust,ignore
+let mut origin = OriginEvaluator::open(
+    dir,                                            // one directory per replica, locked while open
+    ReplicaId::new(random_16_bytes)?,               // unique for ever
+    Admission::new(DatasetId::new(dataset_iri)?, epoch),
+    Limits::default(),
+    SkolemBase::new("https://example.org/.well-known/genid/")?, // the same for all origins
+)?;
+```
+
+**Never copy a replica directory and open both copies, and never restore one from an old backup
+under the same `ReplicaId`.** Both would mint the same dots for different quads. Take a new identifier
+and join a peer's snapshot. `CrdtError::UncertainLineage` reports the cases a replica can notice.
+
+## Update and query
+
+```rust,ignore
+let envelope = origin.update(request, Some("order-4711"), &QueryBudget::unlimited())?;
+let result = sparq_engine::query(origin.graph(), "SELECT * { ?s ?p ?o }")?;
+```
+
+- A request is one envelope: all its operations take effect or none. `None` means it had no effect
+  and there is nothing to send. With a key, a request without effect still commits an empty envelope.
+- The **key** makes a retry safe: the same request under it returns the first envelope, byte for byte,
+  also after a restart or when history was pruned. Another request under it is
+  `UpdateError::KeyReused`. Keys are kept until `retain_keys` drops them.
+- After `UpdateError::Crdt(CrdtError::Io(_))` it is unknown whether the request was committed. The
+  evaluator refuses more updates: open it again and retry under the same key.
+- Blank nodes become IRIs under the skolem base. A client may use such an IRI later, and no other IRI
+  under that base.
+- `UpdateError::Refused`: graph management, `LOAD`, RDF 1.2 terms, or an IRI under the skolem base
+  that was never minted. Replace `CLEAR GRAPH <g>` by `DELETE WHERE { GRAPH <g> { ?s ?p ?o } }`; quads
+  a peer adds meanwhile survive it.
+- `CrdtError::Oversized`: the effect does not fit an envelope under `Limits`. Split the request, or
+  raise `Limits` at every replica and relay.
+
+Use `origin.receive` and the other methods of `OriginEvaluator` for everything that changes the
+replica: they keep `graph()` in step.
+
+## Exchange envelopes
+
+```rust,ignore
+replica.receive(&bytes)?;                                 // any order, any number of times
+let missing = replica.serve_missing(&peer_frontier, 100)?; // canonical bytes, as first committed
+```
+
+Send `replica.frontier()` to a peer, for example in a `SyncHello`, and it answers with
+`serve_missing`. If the peer still lacks envelopes after that, they were pruned or belong to an
+earlier epoch: send it `replica.snapshot()?.encode()` and it calls `Snapshot::decode` and
+`join_snapshot`.
+
+- Authenticate and authorise the sender **before** `receive`. The crate checks form and causality, and
+  assumes honest peers.
+- Forward bytes unchanged. An envelope has exactly one valid serialisation.
+- `checkpoint(&covered)` drops history. Pass what every peer has, or `CausalSummary::new()` to keep all.
+
+## Change the membership
+
+All replicas move together with `advance_epoch(new)`. Envelopes of an earlier epoch are then refused.
+If a peer missed one of yours, `reissue(&id)` commits its effect again under the new epoch.
+
+## What it does not give you
+
+- No serialisable transactions. `WHERE` sees the local copy, and concurrent requests both take effect.
+  Invariants such as "at most one value" can break in the merge; repair them in the application.
+- No access control, no authentication, no encryption.
+- An empty named graph does not exist, so it cannot be created or preserved.
+
+## Test another implementation
+
+[`crates/sparq-crdt/tests/fixtures`](../../crates/sparq-crdt/tests/fixtures/README.md) has JSON cases
+per conformance class (replica, relay, origin-evaluator). The expected values follow from the
+specification, not from this crate.

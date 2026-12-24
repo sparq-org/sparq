@@ -1,0 +1,10 @@
+# Feature-matrix fragment for `sparq-crdt`; see sparq-canon.yml for the format.
+# A new leg also needs its `opt-in <name>` line added to
+# scripts/tests/feature-matrix-legnames.golden.txt (the assembler self-test).
+#
+# `origin-update` is off by default. It gates src/origin.rs, tests/origin_update.rs, the
+# origin-evaluator fixtures and the README example, which no default-feature lane runs.
+- name: "sparq-crdt (origin-update)"
+  crate: "sparq-crdt"
+  features: "origin-update"
+  test: true

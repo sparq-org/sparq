@@ -1,0 +1,51 @@
+{
+  "id": "replica/graphs-are-separate",
+  "families": ["default versus named graph", "two named graphs"],
+  "requirements": ["CRDT-DATA-1"],
+  "why": "The graph is part of the element. One triple in the default graph, in g and in h is three quads with three dots, and removing the one in g touches only (a,2). Quads sort by UTF-8 bytes: `.` (0x2E) before `<` (0x3C).",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "add": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [
+        {"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]},
+        {"quad": "<http://e/s1> <http://e/p> \"1\" <http://e/g> .", "dot": ["YQ", "2"]},
+        {"quad": "<http://e/s1> <http://e/p> \"1\" <http://e/h> .", "dot": ["YQ", "3"]}
+      ],
+      "removes": []
+    },
+    "removeG": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "3"}, "cloud": []},
+      "adds": [],
+      "removes": [
+        {"quad": "<http://e/s1> <http://e/p> \"1\" <http://e/g> .", "dots": [["YQ", "2"]]}
+      ]
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "add", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "removeG", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {
+          "<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/s1> <http://e/p> \"1\" <http://e/h> .": [["YQ", "3"]]
+        },
+        "context": {"clock": {"YQ": "3"}, "cloud": []}
+      }
+    }
+  ]
+}

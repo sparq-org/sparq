@@ -1,0 +1,249 @@
+//! The idempotency log: which request committed which envelope under an
+//! application key (`CRDT-UPD-RETRY-1`).
+//!
+//! A log of checksummed records in the journal's framing, each holding the
+//! request digest, the key, and the canonical bytes of the envelope. It keeps
+//! the bytes because the journal may prune an envelope while the application
+//! can still retry its request.
+//!
+//! A record is written *before* the journal commits its envelope, so a commit
+//! never goes without its key. A crash in between leaves a last record whose
+//! envelope was never committed; opening the log drops it.
+
+use crate::envelope::{Admission, DeltaEnvelope, Limits};
+use crate::journal::{frame, sync_parent_dir, RecordReader};
+use crate::replica::Replica;
+use crate::CrdtError;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
+const REC_KEY: u8 = 4;
+
+pub(super) const MAX_KEY_BYTES: usize = 1024;
+
+/// SHA-256 of the request text, which tells a retry from another request that
+/// was given the same key.
+pub(super) type RequestDigest = [u8; 32];
+
+pub(super) fn digest(request: &str) -> RequestDigest {
+    Sha256::digest(request.as_bytes()).into()
+}
+
+#[derive(Debug)]
+struct Entry {
+    request: RequestDigest,
+    sequence: u64,
+    /// Where the envelope bytes lie in the file.
+    offset: u64,
+    len: usize,
+}
+
+#[derive(Debug)]
+pub(super) struct KeyLog {
+    path: PathBuf,
+    /// `None` until the first key is recorded.
+    file: Option<File>,
+    end: u64,
+    entries: BTreeMap<String, Entry>,
+}
+
+impl KeyLog {
+    /// Opens the log at `path`, which may not exist yet, and reconciles it
+    /// with what `replica` has committed.
+    pub(super) fn open(
+        path: PathBuf,
+        replica: &mut Replica,
+        limits: &Limits,
+    ) -> Result<Self, CrdtError> {
+        let mut log = KeyLog {
+            path,
+            file: None,
+            end: 0,
+            entries: BTreeMap::new(),
+        };
+        if !log.path.try_exists()? {
+            return Ok(log);
+        }
+        let file = OpenOptions::new().read(true).write(true).open(&log.path)?;
+        let len = file.metadata()?.len();
+        let mut scan = RecordReader::new(BufReader::new(&file), len);
+        let mut uncommitted = None;
+        loop {
+            let start = scan.offset;
+            let Some((record_type, payload_offset)) = scan.next_record()? else {
+                break;
+            };
+            let corrupt = |reason: &str| CrdtError::CorruptJournal {
+                offset: start,
+                reason: format!("idempotency log: {reason}"),
+            };
+            if let Some(offset) = uncommitted {
+                return Err(CrdtError::CorruptJournal {
+                    offset,
+                    reason: "idempotency log: names an envelope the journal does not have".into(),
+                });
+            }
+            if record_type != REC_KEY {
+                return Err(corrupt("unexpected record type"));
+            }
+            let (request, key, bytes) =
+                parse_payload(&scan.payload).ok_or_else(|| corrupt("malformed record"))?;
+            let envelope = decode_recorded(bytes, replica.admission(), limits)?;
+            let id = envelope.id();
+            if id.replica() != replica.id() {
+                return Err(corrupt("belongs to another replica"));
+            }
+            let committed = replica.frontier().contains(&id)
+                && replica
+                    .envelope_bytes(&id)?
+                    .is_none_or(|journalled| journalled == bytes);
+            if !committed {
+                uncommitted = Some(start);
+                continue;
+            }
+            let entry = Entry {
+                request,
+                sequence: id.counter(),
+                offset: payload_offset + (scan.payload.len() - bytes.len()) as u64,
+                len: bytes.len(),
+            };
+            log.entries.insert(key.to_owned(), entry);
+        }
+        log.end = uncommitted.unwrap_or(scan.offset);
+        if log.end < len {
+            file.set_len(log.end)?;
+            file.sync_data()?;
+        }
+        log.file = Some(file);
+        Ok(log)
+    }
+
+    /// The digest of the request `key` was used for and the envelope it
+    /// committed.
+    pub(super) fn get(&mut self, key: &str) -> Result<Option<(RequestDigest, Vec<u8>)>, CrdtError> {
+        let Some(entry) = self.entries.get(key) else {
+            return Ok(None);
+        };
+        let file = self.file.as_mut().expect("entries come from the file");
+        Ok(Some((entry.request, read(file, entry)?)))
+    }
+
+    /// Durably records that `key` stands for `envelope`, which must be the
+    /// next thing the replica commits.
+    pub(super) fn record(
+        &mut self,
+        key: &str,
+        request: RequestDigest,
+        envelope: &DeltaEnvelope,
+    ) -> Result<(), CrdtError> {
+        let bytes = envelope.encode();
+        let payload = payload(&request, key, &bytes);
+        let record = frame(REC_KEY, &payload);
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&self.path)?;
+                sync_parent_dir(&self.path)?;
+                self.file.insert(file)
+            }
+        };
+        file.seek(SeekFrom::Start(self.end))?;
+        file.write_all(&record)?;
+        file.sync_data()?;
+        self.end += record.len() as u64;
+        let entry = Entry {
+            request,
+            sequence: envelope.sequence(),
+            offset: self.end - bytes.len() as u64,
+            len: bytes.len(),
+        };
+        self.entries.insert(key.to_owned(), entry);
+        Ok(())
+    }
+
+    /// Forgets the keys `keep` rejects, given each key and the sequence it
+    /// committed. Returns how many. The file is replaced atomically.
+    pub(super) fn retain(
+        &mut self,
+        mut keep: impl FnMut(&str, u64) -> bool,
+    ) -> Result<usize, CrdtError> {
+        let before = self.entries.len();
+        let mut kept: Vec<(&String, &Entry)> = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| keep(key, entry.sequence))
+            .collect();
+        let dropped = before - kept.len();
+        let Some(file) = self.file.as_mut().filter(|_| dropped > 0) else {
+            return Ok(0);
+        };
+        // Sequence order is the order they were recorded in.
+        kept.sort_by_key(|(_, entry)| entry.sequence);
+        let tmp_path = self.path.with_extension("log.tmp");
+        let mut tmp = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        let mut entries = BTreeMap::new();
+        let mut end = 0;
+        for (key, entry) in kept {
+            let bytes = read(file, entry)?;
+            let record = frame(REC_KEY, &payload(&entry.request, key, &bytes));
+            tmp.write_all(&record)?;
+            end += record.len() as u64;
+            let offset = end - bytes.len() as u64;
+            entries.insert(key.clone(), Entry { offset, ..*entry });
+        }
+        tmp.sync_data()?;
+        std::fs::rename(&tmp_path, &self.path)?;
+        self.file = Some(tmp);
+        self.end = end;
+        self.entries = entries;
+        sync_parent_dir(&self.path)?;
+        Ok(dropped)
+    }
+}
+
+/// Decodes an envelope from this replica's own records, whatever the epoch it
+/// was committed in.
+pub(super) fn decode_recorded(
+    bytes: &[u8],
+    admission: &Admission,
+    limits: &Limits,
+) -> Result<DeltaEnvelope, CrdtError> {
+    DeltaEnvelope::decode_with(bytes, admission, limits, Admission::check_recorded)
+}
+
+fn read(file: &mut File, entry: &Entry) -> Result<Vec<u8>, CrdtError> {
+    let mut bytes = vec![0; entry.len];
+    file.seek(SeekFrom::Start(entry.offset))?;
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// `request digest || key length (u32 BE) || key || envelope`.
+fn payload(request: &RequestDigest, key: &str, envelope: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(key.len()).expect("keys are bounded by MAX_KEY_BYTES");
+    [request, &len.to_be_bytes()[..], key.as_bytes(), envelope].concat()
+}
+
+fn parse_payload(payload: &[u8]) -> Option<(RequestDigest, &str, &[u8])> {
+    let (request, rest) = payload.split_at_checked(32)?;
+    let (len, rest) = rest.split_at_checked(4)?;
+    let len = u32::from_be_bytes(len.try_into().ok()?) as usize;
+    let (key, envelope) = rest.split_at_checked(len)?;
+    Some((
+        request.try_into().ok()?,
+        std::str::from_utf8(key).ok()?,
+        envelope,
+    ))
+}

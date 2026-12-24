@@ -1,0 +1,46 @@
+{
+  "id": "replica/duplicate-delivery",
+  "families": ["duplicate delivery", "crash and retry"],
+  "requirements": ["CRDT-UPD-RETRY-1", "CRDT-SEC-2"],
+  "why": "The join is idempotent and the envelope identity is known, so byte-identical repeats change nothing, before or after a restart. The same identity with other bytes is a conflict and is refused.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "add": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "conflict": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "add", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "add", "outcome": "duplicate"}},
+    {"restart": "X"},
+    {"receive": {"at": "X", "envelope": "add", "outcome": "duplicate"}},
+    {"receive": {"at": "X", "envelope": "conflict", "outcome": "rejected"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]},
+        "context": {"clock": {"YQ": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1"}, "cloud": []}
+      }
+    }
+  ]
+}

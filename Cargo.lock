@@ -5344,10 +5344,15 @@ dependencies = [
 name = "sparq-crdt"
 version = "0.1.9"
 dependencies = [
+ "fs4",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
+ "proptest",
  "serde_json",
  "sha2 0.10.9",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-spargebra",
  "tempfile",
 ]
 

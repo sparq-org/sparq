@@ -1,0 +1,54 @@
+{
+  "id": "relay/one-identity-one-byte-string",
+  "families": ["canonical envelope rejection", "crash and retry"],
+  "requirements": ["CRDT-UPD-RETRY-1", "CRDT-CLASS-RELAY-1"],
+  "why": "The identity (a,1) already has its bytes. Another canonical envelope under it is refused, also after a restart, and so is a non-canonical form of the same one. The first bytes are still what the relay serves.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"R": "cjE", "S": "cjI"},
+  "envelopes": {
+    "a1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "other": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s2> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "R", "envelope": "a1", "outcome": "applied"}},
+    {"receive": {"at": "R", "envelope": "other", "outcome": "rejected"}},
+    {"restart": "R"},
+    {"receive": {"at": "R", "envelope": "other", "outcome": "rejected"}},
+    {
+      "receive": {
+        "at": "R",
+        "bytes": " {\"adds\":[{\"dot\":[\"YQ\",\"1\"],\"quad\":\"<http://e/s1> <http://e/p> \\\"1\\\" .\"}],\"basis\":{\"clock\":{},\"cloud\":[]},\"dataset\":\"https://ex.test/datasets/team\",\"epoch\":\"3\",\"format\":\"sparq-crdt-delta/1\",\"origin\":\"YQ\",\"removes\":[],\"sequence\":\"1\"}",
+        "outcome": "rejected",
+        "because": "leading white space"
+      }
+    },
+    {"receive": {"at": "R", "envelope": "a1", "outcome": "duplicate"}},
+    {
+      "serve": {
+        "at": "R",
+        "known": {"clock": {}, "cloud": []},
+        "envelopes": ["a1"],
+        "complete": true
+      }
+    }
+  ]
+}

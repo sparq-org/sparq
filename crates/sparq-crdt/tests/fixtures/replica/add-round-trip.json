@@ -1,0 +1,41 @@
+{
+  "id": "replica/add-round-trip",
+  "families": ["add round-trip"],
+  "requirements": ["CRDT-MUT-1", "CRDT-STATE-1", "CRDT-STATE-2"],
+  "why": "The delta of an add is ({q: {d}}, {d}). Joined to the empty state it is the state. The envelope identity goes to the journal frontier, which is separate from the data context. A restart changes nothing.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "add": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/s1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "add", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]},
+        "context": {"clock": {"YQ": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1"}, "cloud": []}
+      }
+    },
+    {"restart": "X"},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {"<http://e/s1> <http://e/p> \"1\" .": [["YQ", "1"]]},
+        "context": {"clock": {"YQ": "1"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "1"}, "cloud": []}
+      }
+    }
+  ]
+}
