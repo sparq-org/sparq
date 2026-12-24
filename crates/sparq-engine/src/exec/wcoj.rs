@@ -3845,8 +3845,8 @@ pub(super) fn try_keyed_star(
 }
 
 /// Intersect the two unique subject ranges and all required payloads.
-/// Seek the second payload only for surviving subjects and expand in
-/// the original left-major order.
+/// Seek the payloads when both subject ranges agree and expand in the
+/// original left-major order.
 #[cfg(all(
     feature = "dp-planner",
     feature = "parallel",
@@ -3885,8 +3885,15 @@ pub(super) fn merge_keyed_star(
             right = &right[bind_seek(right, 2, key)..];
             continue;
         }
-        if p[1] < key {
-            payload = &payload[bind_seek(payload, 1, key)..];
+        // Seek both payloads before testing either hit. Even when the
+        // first misses, the second can skip a whole gap of candidate keys.
+        let seek = |range: &mut &[[Id; 3]]| {
+            *range = &range[bind_seek(range, 1, key)..];
+            range.first().is_some_and(|row| row[1] == key)
+        };
+        let first_hit = seek(&mut payload);
+        let second_hit = second.as_mut().is_none_or(seek);
+        if !first_hit || !second_hit {
             continue;
         }
 
@@ -3895,11 +3902,6 @@ pub(super) fn merge_keyed_star(
         let (matches, rest) = payload.split_at(equal_run_len(payload, |r| r[1] == key));
         payload = rest;
         if let Some(rhs) = &mut second {
-            *rhs = &rhs[bind_seek(rhs, 1, key)..];
-            let Some(first) = rhs.first() else { break };
-            if first[1] != key {
-                continue;
-            }
             let n = equal_run_len(rhs, |r| r[1] == key);
             for x in matches {
                 for y in &rhs[..n] {

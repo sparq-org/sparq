@@ -1496,8 +1496,15 @@ fn keyed_star_matches_materialized_joins_in_order() {
 #[test]
 fn keyed_star_skips_gaps_in_the_second_payload() {
     let keys: Vec<_> = (1..=1024).map(|i| [1, 2, i * 64]).collect();
-    let x: Vec<_> = (1..=65_536).map(|k| [3, k, 4]).collect();
-    let y: Vec<_> = std::iter::once(32_768)
+    // Initially both payloads trail the first key. Every seek in x misses
+    // until the first match, so y must advance even on a miss. After that
+    // match y leads and x contains every key in the second gap.
+    let x: Vec<_> = (1..=65_536)
+        .filter(|k| *k >= 32_768 || k % 64 != 0)
+        .map(|k| [3, k, 4])
+        .collect();
+    let y: Vec<_> = [1, 32_768]
+        .into_iter()
         .chain(65_536..=131_072)
         .map(|k| [5, k, 6])
         .collect();
@@ -1509,8 +1516,7 @@ fn keyed_star_skips_gaps_in_the_second_payload() {
             Row::from_slice(&[65_536, 4, 6])
         ]
     );
-    // Each gap needs at most one seek per lagging range, regardless of
-    // how many keys the other three ranges have in common.
+    // Neither gap should require visiting each candidate key.
     let steps = KEYED_STAR_STEPS.take().unwrap();
     assert!(steps <= 12, "{steps} merge steps");
 }
