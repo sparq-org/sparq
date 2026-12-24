@@ -1586,9 +1586,9 @@ mod tests {
     ///    residue class has a legal representative, so the explaining mask always
     ///    exists. (The residual `2^{-61}` non-uniformity is the field-size floor,
     ///    documented on `auth_bit_decompose_rabbit`, not a tunable slack.)
-    /// 2. **The disclosed surface is one bit.** Wildly different sums on the SAME side
-    ///    of the threshold produce the SAME disclosed output — the surface cannot
-    ///    distinguish them, so it carries the verdict and nothing else.
+    /// 2. **The disclosed output is one bit.** Wildly different in-range sums on the
+    ///    SAME side of the threshold produce the SAME disclosed output, so it carries
+    ///    the verdict and nothing else. (An out-of-range sum aborts instead.)
     #[test]
     fn the_rabbit_path_never_opens_the_exact_sum() {
         // (1) algebraic hiding of the single open.

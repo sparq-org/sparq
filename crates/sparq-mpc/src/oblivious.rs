@@ -691,7 +691,8 @@ fn solve_waksman_level(
 
 /// MODELLED communication / round cost of one [`shuffle`] over `n` items, for a
 /// REAL deployment (the in-process simulation does not pay it). Counted, never
-/// measured — see the module cost note. No hard-coded numbers: derived from `n`.
+/// measured — see the module cost note, which also lists what it leaves out. No
+/// hard-coded numbers: derived from `n`.
 ///
 /// This is also what [`crate::randomness::DistributedRandomness::oblivious_shuffle`]
 /// reports, and a source that shuffles by some other construction fills it in
@@ -1171,7 +1172,8 @@ fn uniform_below(dealer: &mut ShamirDealer, bound: u64) -> Result<u64, MpcError>
 // =====================================================================
 
 /// MODELLED cost of one [`sort_by`] over `n` items (Batcher odd-even mergesort).
-/// Counted, not measured. No hard-coded numbers: derived from `n`.
+/// Counted, not measured — see the module cost note, which also lists what it leaves
+/// out. No hard-coded numbers: derived from `n`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortCost {
     /// Items sorted.

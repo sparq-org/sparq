@@ -39,10 +39,10 @@ entirely on internal single-model (Opus 4.8) self-audits.
   `crates/sparq-mpc/src/compare.rs` (`disclose_threshold_verdict`, `secure_greater_than`,
   `secure_equal_to_bit`); Rabbit-style full-field decomposition to 2^60 (`lib.rs:314–326`).
 
-- **Malicious-secure (honest-majority, with-abort) twins** partially built: IT-MAC
+- **IT-MAC twins (tamper-evident with abort, honest majority, trusted-dealer model)**: IT-MAC
   authenticated sharing foundation `authenticated.rs` (sq-km34.1), `auth_compare.rs`
-  (sq-ka8m), `auth_disclose.rs` (sq-6fv7) — MAC-checked verdict before open at minimal
-  n=2t+1 (`lib.rs:131–151`).
+  (sq-ka8m), `auth_disclose.rs` (sq-6fv7) — every gate and the verdict MAC-checked before
+  the open, at minimal n=2t+1 (`lib.rs:131–151`).
 
 - **Oblivious shuffle** (Waksman/Benes) + **sort** (Batcher odd-even mergesort) and
   set-returning oblivious output path: `oblivious.rs`, `oblivious_join.rs` (sq-18lk/sq-jnkm,
@@ -120,8 +120,9 @@ entirely on internal single-model (Opus 4.8) self-audits.
   (blocks sq-f7bu); today `reconstruct_public_inputs` and `bind_issuer_attestations` are
   single-prover / single-manifest.
 
-- **Full honest-majority IT-MAC malicious-with-abort** — beads sq-km34.2–.9 OPEN;
-  design `research/mpc-malicious-security-design.md`.
+- **Full honest-majority IT-MAC malicious-with-abort** — the equality join, the registry
+  wiring and the removal of the trusted dealer remain (sq-km34.*); gate verification, the
+  checked comparison and the checked threshold disclosure are built. Design `research/mpc-malicious-security-design.md`.
 
 - **ORQ-style O(n log n) oblivious sort-merge / linear circuit-PSI join** to replace the
   all-pairs hidden join — beads sq-ujz8/sq-t21/sq-h99 OPEN (navigator §3.1).
