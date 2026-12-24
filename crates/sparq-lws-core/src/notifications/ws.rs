@@ -40,7 +40,6 @@ use serde_json::json;
 
 use crate::auth::VerifiedToken;
 use crate::authz::{AccessControl, AccessMode, Caller, Decision, Subscriber};
-use crate::error::ServerError;
 use crate::ldp::handler::{request_origin, LdpState};
 use crate::notifications::activity::{AS2_CONTEXT, NOTIFICATIONS_CONTEXT};
 use crate::notifications::NotificationHub;
@@ -298,7 +297,8 @@ impl<S: Store> NotifyState<S> {
                 AccessControl::Wac => authorization_unavailable(),
                 #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
                 AccessControl::Acp(_) => {
-                    ServerError::AuthorizationUnavailable(topic.to_string()).into_response()
+                    crate::error::ServerError::AuthorizationUnavailable(topic.to_string())
+                        .into_response()
                 }
             }),
         }
