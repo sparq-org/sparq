@@ -12,7 +12,7 @@
 # proof map, the number of proof nodes, the number of triples and of rows per page (COL-8), the
 # default graph and the refusals of ENC-2, the canonical form, the index range of a status entry,
 # the holder key (COL-13), the column key classes of validity endpoints and proof instants
-# (COL-5, COL-13), the status sizes that a status check accepts (COL-37) and every cryptographic
+# (COL-5, COL-13), the status sizes that a status check accepts (VCQ-CHK-4) and every cryptographic
 # check.
 # The shapes vcqsh:ColumnsCredentialShape and vcqsh:ColumnsDateShape apply to all six column schemas
 # of schnorr-poseidon2-columns-v3 (Table 3, COL-2), which share one credential type and one date
@@ -141,4 +141,4 @@ vcqsh:ColumnsStatusEntryShape a sh:NodeShape ;
       sh:order 4 ; sh:description "The purpose."@en ] ,
     [ sh:path status:statusSize ; sh:maxCount 1 ;
       sh:in ( "1"^^xsd:integer ) ;
-      sh:order 5 ; sh:description "The entry size, one bit, in the one spelling that issuance accepts; issuance refuses \"1\"^^xsd:nonNegativeInteger (COL-39), and the status check of VCQ-CHK-4 accepts a different set (Table 5, COL-37)."@en ] .
+      sh:order 5 ; sh:description "The entry size, one bit, in the one spelling that issuance accepts; issuance refuses \"1\"^^xsd:nonNegativeInteger (COL-39), and the status check of VCQ-CHK-4 accepts a different set (Table 5)."@en ] .

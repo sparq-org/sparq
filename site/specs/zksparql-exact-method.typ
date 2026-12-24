@@ -49,7 +49,7 @@
 
 #sotd() <sec-exact-status>
 
-No external audit covers this research prototype (`0cea3a9bb`). The statement, public input derivation and holder key check are STABLE across profiles. All other choices are PROVISIONAL. Parser limits, credential contexts and setup distribution remain open.
+No external audit covers this research prototype (`e1bba45cd`). The statement, public input derivation and holder key check are STABLE across profiles. All other choices are PROVISIONAL. Parser limits, credential contexts and setup distribution remain open.
 
 = Introduction <sec-exact-intro>
 
@@ -65,7 +65,7 @@ COL defines page, cell, family and column opening. Let S=`maxCredentials`. The f
 
 == Method declaration <sec-exact-declaration>
 
-#rid("EXACT-2") For #iri("urn:sparq:vcq:method:exact-g16:v1"), ResultKind MUST return `exact` for `vcq:hidden` over whole `vcq:Columns` credentials and fail otherwise. Accept only `freshProof`, explicit or default (#mreq("VCQ-REQ-24")). Reject entries with `parameters.inProofHash`. Only the query answer conveys credential claims. Derive is inapplicable. Proofs use Groth16 #cite("GROTH16") over BN254 with an approved verifying key (VK).
+#rid("EXACT-2") For #iri("urn:sparq:vcq:method:exact-g16:v1"), ResultKind MUST return `exact` for `vcq:hidden` over whole `vcq:Columns` credentials and fail otherwise. Accept only `freshProof` (#mreq("VCQ-REQ-24")). Reject entries with `parameters.inProofHash`. Only the query answer conveys credential claims. Derive is inapplicable. Proofs use Groth16 #cite("GROTH16") over BN254 with an approved verifying key (VK).
 
 == Proof method entry <sec-exact-entry>
 
@@ -114,7 +114,7 @@ Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC
 
 == Issuer policy and check inputs <sec-exact-policy>
 
-#rid("EXACT-5") Implementations MUST accept only `IssuerKeys` and `TrustListReference` (Main Table 2). Require 1–16 resolved rows in stored order without sorting or deduplication.
+#rid("EXACT-5") Implementations MUST accept only `IssuerKeys` and `TrustListReference` (Main Table 2). Require 1–16 resolved rows in stored order.
 
 #table(columns: (26%,1fr),
   table.header([Field],[Requirement]),
@@ -142,17 +142,21 @@ Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC
 
 == Supports <sec-exact-supports>
 
-#rid("EXACT-8") Supports MUST accept only jointly supported entries, modes, policies, limits, checks and queries. Before wallet access H MUST validate the artifact (#rref("EXACT-19")), match the authenticated peer origin to the domain and obtain consent to an ordered selection of wallet entries valid for either answer.
+#rid("EXACT-8") Supports MUST accept only jointly supported entries, modes, policies, limits, checks and queries. Before wallet access H MUST validate the artifact (#rref("EXACT-19")), match the authenticated peer origin to the domain and obtain consent to an ordered selection of wallet entries valid for either answer. Supports MAY raise `PROOF_METHOD_NOT_ADMITTED_ERROR` for three excesses that QR alone determines.
+
++ The largest possible answer exceeds `maxPresentationBytes` or 1,048,576 bytes.
++ The key bits that the program compares exceed 128 MiB at 160 bytes each.
++ Evaluation under #rref("EXACT-49") exceeds 16,384 bytes in one term or 100,000 work units.
 
 == Compile the query <sec-exact-compile>
 
-#rid("EXACT-9") Implementations MUST compile Q under Main Definition 2 and #cite("SPARQL12-QUERY") with simple entailment. A #dfn[public pattern] reads neither credential data nor GRAPH, except in outermost filters that each consist of one EXISTS over a basic graph pattern without variables.
+#rid("EXACT-9") Implementations MUST compile Q under Main Definition 2 with simple entailment. A #dfn[public pattern] reads neither credential data nor GRAPH, except in outermost filters whose whole condition, after joining the FILTERs of a group, is one EXISTS over a basic graph pattern without variables.
 
 + Allow only ASK, CONSTRUCT and SELECT without dataset clauses. Reject SERVICE, triple terms, ADJUST, a VERSION other than `"1.1"`, codepoint escapes outside strings and IRIs, more than 96 nested levels of algebra, expressions, paths or brackets, and a GROUP BY alias that equals another alias or a listed grouping variable.
 + Try #rref("EXACT-10") first, then the algebra of #rref("EXACT-11")–#rref("EXACT-15"). Reject unlisted forms.
-+ Require `minCredentials≥1` if the program, including nested queries, contains OPTIONAL, MINUS, grouping, Slice or negation, or if a value expression uses EXISTS, IF, AND or OR. A direct positive EXISTS filter alone permits zero.
++ Require `minCredentials≥1` if the program, including nested queries, contains OPTIONAL, MINUS, grouping, Slice, IF, NOT, `!=`, NOT IN or NOT EXISTS, or EXISTS, AND or OR other than as a FILTER condition or an operand of AND or OR within one.
 + Reject variable-predicate scans and negated property sets anywhere alongside `< <= > >=`, ORDER BY, MIN or MAX.
-+ Before setup, evaluate programs lacking both GRAPH and page reads on empty input and refuse unrepresentable results. #rref("EXACT-49") limits such SELECT queries. V compares R with its own evaluation.
++ Before setup, evaluate programs lacking both GRAPH and page reads on empty input and refuse unrepresentable results. V compares R with its own evaluation.
 
 #rid("EXACT-10") A specialized ASK MUST match one of these cases after removal of an optional Project. Only the filters named are permitted.
 
@@ -166,8 +170,6 @@ Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC
   [Date scope],[Use the default graph, an empty scope for GRAPH IRIs or named graphs for distinct `?g`. Only `GRAPH ?g` may join the fixed issuer pattern on g in either order. Keep O distinct from s,d.],
   [Answer],[For Credential subject age, require a nonzero subject date (#col("COL-48")) and return `subject date≤cutoff`. Otherwise return true exactly when a live slot with `sel=1` (#rref("EXACT-41")) satisfies `issuerOnly` or contains a date code with `0<code≤cutoff`.],
 )
-
-#note[In the Date case any qualifying birth date suffices, even with holder binding (#col("COL-36")).]
 
 #rid("EXACT-11") Compilers MUST derive the tree locally. Number variables from zero at first encounter. Pattern blanks act as variables in a separate namespace. Index parameters separately from zero, one per constant occurrence, and encode them by #col("COL-9") with the doubles of #rref("EXACT-32"). Reject unencodable terms and duplicate headers or projections.
 
@@ -187,7 +189,7 @@ Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC
 
 Visit expressions left to right, adding child schemas to the outer scope. If EXISTS or NOT EXISTS filters two joined scans, visit the in-scope variables of its basic graph pattern first. If none occurs only on the right, filter the left scan without changing the charge.
 
-Derive the access plan solely from QR (#col("COL-30"), #mreq("VCQ-DAT-4")). Combine the page sets of all nodes and nested expressions with the #col("COL-13") fields for requested checks. Include page 0 where #col("COL-36") or #col("COL-37") requires it.
+Derive the access plan solely from QR (#col("COL-30"), #mreq("VCQ-DAT-4")). Combine the page sets of all nodes and nested expressions with the #col("COL-13") fields for requested checks. Include page 0 where #col("COL-36") requires it.
 
 #table(columns: (35%,1fr),
   table.header([Scan],[Data read]),
@@ -199,7 +201,7 @@ Derive the access plan solely from QR (#col("COL-30"), #mreq("VCQ-DAT-4")). Comb
   [#rref("EXACT-10") Date case],[Date column],
 )
 
-#rid("EXACT-12") Compilation MUST reject excess with saturating arithmetic. Charge each node its bound, which counts evaluation rows, plus the extra work. The #dfn[live bound] limits the rows that can be live at once. The capacity c of a scan is that of its page, or 8 for a directory group.
+#rid("EXACT-12") Compilation MUST reject excess with saturating arithmetic. Charge each node its bound plus the extra work. The #dfn[live bound] limits the rows that can be live at once. The capacity c of a scan is that of its page, or 8 for a directory group.
 
 #table(columns: (28%,1fr),
   table.header([Quantity],[Limit or notation]),
@@ -234,7 +236,7 @@ Derive the access plan solely from QR (#col("COL-30"), #mreq("VCQ-DAT-4")). Comb
 
 I and N recompute the live bound of the body, with the live bound of each node as a maximum. For I a scan counts S, or 0 if its constant predicate is not `vcq:verifiedIssuer`. For N it counts its page capacity.
 
-J is the live bound of the root for SELECT and CONSTRUCT and 0 for ASK. Refuse J above 256, and above `maxResultSize` if the query reads a page or contains GRAPH. For other queries refuse an actual row count above `maxResultSize`.
+J is the live bound of the root for SELECT and CONSTRUCT and 0 for ASK. Refuse J above 256. If the query reads a page or contains GRAPH, also refuse J above `maxResultSize` and, for CONSTRUCT, `J·(576+max(1152,128+6p))>131,072`, where the longest parameter has p bytes in N-Triples syntax. Otherwise refuse an actual row count above `maxResultSize`.
 
 With a wide schema word, compile an ASK over only a basic graph pattern of at least two triple patterns as follows.
 
@@ -282,7 +284,9 @@ Operands are variables, IRIs, literals and tests as values. Tests are the effect
   [ORDER BY constants],[IRIs over 30 bytes and families 8,9,11,14],
 )
 
-With DISTINCT or REDUCED, order keys are projected variables (#mreq("VCQ-REQ-25")) or, in subqueries, parameters.
+Ordinary calls are all functions above except Special and Folded. Except in #rref("EXACT-48") and result tables (#rref("EXACT-49")), reject family 9 literals with an XSD datatype, including every `xsd:double`, as operands, VALUES cells, BIND terms, endpoints of zero-length paths and CONSTRUCT template terms.
+
+With DISTINCT or REDUCED, order keys of the outermost query are projected variables (#mreq("VCQ-REQ-25")). In a subquery a row takes its first position in the ordered input.
 
 The operand of MIN and MAX MUST be a grouping key or one of these variables.
 
@@ -310,13 +314,14 @@ Let U=10¹⁸. Reject numeric domains whose scaled magnitude exceeds 2¹²⁵−
   [AVG],[(a,18) after checking (na,i) and n≤8,192],
 )
 
-The #dfn[integer range] is −2⁶³ to 2⁶³−1. Intermediate integer sums of SUM and AVG stay within it. An #dfn[overflow double] (#rref("EXACT-32")) permits only comparisons with integral peers of magnitude at most 2⁵³ and at most 31 further additions or subtractions.
+The #dfn[integer range] is −2⁶³ to 2⁶³−1. Refuse SUM and AVG of integers if n times the largest magnitude leaves it. An #dfn[overflow double] (#rref("EXACT-32")) permits only comparisons with integral peers of magnitude at most 2⁵³ and at most 31 further additions or subtractions.
 
 #table(columns: (24%,1fr),
   table.header([Domain],[Rule]),
-  [Text],[Inputs and outputs have ≤12 UTF-8 bytes each for text and tag and no opaque values. Case conversion requires ASCII. STR excludes typed inputs and takes max(text,IRI). URI encoding triples lengths and CONCAT adds them. Casts exclude strings.],
+  [Text],[Inputs and outputs of text functions have ≤12 UTF-8 bytes each for text and tag. These functions, casts and DATATYPE exclude possible family 9 operands. These are all objects except those of `schema:birthDate`, page 5, pages 1–4 under `LICENCE3` and pages 1, 2, 6 and 7 under `NUMERIC4`. Case conversion requires ASCII. STR excludes typed inputs and takes max(text,IRI). URI encoding triples lengths and CONCAT adds them. Casts exclude strings.],
   [GROUP_CONCAT],[Exclude typed and IRI inputs. Require separator≤12 and `n·text+max(n−1,0)·separator≤12` bytes.],
-  [Order],[Require short text and exclude durations. Sorting and extrema require IRIs ≤30 bytes, except subjects of `NUMERIC4` scans with #col("COL-49") subject keys. MIN and MAX forbid possible blanks.],
+  [Order],[Require text inputs as above and exclude durations. Sorting and extrema require IRIs ≤30 bytes, except subjects of `NUMERIC4` scans with #col("COL-49") subject keys. MIN and MAX forbid possible blanks.],
+  [Blank],[Possible for graph variables, template blanks, variable endpoints of a zero-length path, and subjects and objects of triple patterns except those of pages 2–4, of pages 1, 6 and 7 under `NUMERIC4` and objects of page 5 and `schema:birthDate`. COALESCE and IF inherit it from operands.],
 )
 
 #rid("EXACT-15") Compilation MUST preserve path nullability (permission for zero length).
@@ -357,46 +362,60 @@ Compile `+` over a `?` or `*` path as `*`. Reject other nullable children of `+`
 #table(columns: (37%,1fr),
   table.header([Rows],[Encounter order]),
   [VALUES table],[Table position, preserved by FILTER, Project, Extend and DISTINCT],
-  [`NUMERIC4` default-graph scan of page 2, 6 or 7],[Quantity key, then subject key unless a sort key is the subject],
-  [Complete SELECT result of one default-graph scan, projecting its object and otherwise only a subject that is a sort key],[Unbound, then IRIs by code points, then literals. Canonical `xsd:integer` literals in 0…2³⁰−1 come last, by value. Compare other literals by N-Triples spelling. V compares the released terms.],
+  [`NUMERIC4` default-graph scan of page 2, 6 or 7 under FILTER, Extend, Project and DISTINCT],[Quantity key, then subject key unless a sort key is the subject],
+  [Complete SELECT result, also with DISTINCT, of one default-graph scan with a constant predicate under FILTER, Extend and Project. It projects copies of the object, which cannot hold a blank, and otherwise only a subject that is a sort key.],[Unbound, then IRIs by code points, then literals. Canonical `xsd:integer` literals in 0…2³⁰−1 come last, by value. Compare other literals by N-Triples spelling. V compares the released terms.],
   [Every projected column is a sort key holding only IRIs, plain strings or unbound],[None, because tied rows are identical],
 )
 
-Refuse all other cases. DISTINCT keeps the least position. If Q projects one variable that cannot hold a blank over an outermost ORDER BY with one key, both parties MUST prove the unordered result and sort R themselves in exactly these cases.
+The last row takes precedence. DISTINCT keeps the least position.
+
+If a projected variable can hold a blank (#rref("EXACT-14")), refuse a Slice that can keep a row and has an OFFSET or an end below the bound of its input. This does not apply if only the number of rows is observed or if an outermost Slice of a SELECT keeps at most one row.
+
+If Q projects one variable that cannot hold a blank over an outermost ORDER BY with one key, both parties MUST prove the unordered result and sort R themselves in exactly these cases.
 
 + With `LICENCE3`, ORDER BY applies directly to one triple pattern with predicate `schema:birthDate`, whose object is the key and the projected variable.
 + With a wide schema word, the key and the projected variable are the same column of one triple pattern with a constant predicate, reached through FILTER, Project, copies (after #rref("EXACT-13")) and BIND of other variables. At most one BIND computes the column by STR, IRI, ENCODE_FOR_URI, CONCAT, STRLANG, STRLEN, UCASE, LCASE, isIRI, isLiteral, isNumeric or a cast to `xsd:integer`, `xsd:boolean` or `xsd:decimal`.
 + With a wide schema word, Q has the unary form of #rref("EXACT-49").
 
-#rid("EXACT-47") A Slice #dfn[selects] if it can omit a live row, can keep one and has a consumer that observes more than the number of rows (#rref("EXACT-13")). A Slice that selects MUST satisfy both conditions.
+#rid("EXACT-47") A Slice #dfn[selects] if it can omit a live row, can keep one and has a consumer that observes more than the number of rows (#rref("EXACT-13")). It MUST then satisfy both conditions.
 
 + #rref("EXACT-46") defines the total order of its input.
-+ The pattern below its DISTINCT, Project and ORDER BY is a public pattern, or at least one ORDER BY key of the same SELECT varies.
++ The pattern below its DISTINCT, Project and ORDER BY is a public pattern, or an ORDER BY key of the same SELECT #dfn[varies].
 
-A variable or expression either #dfn[varies] or is #dfn[fixed] to one value. Decide this from Q alone.
+#note[Condition 2 is not needed for soundness. It refuses pages whose order is constant by accident, because storage order would choose their members.]
 
-#table(columns: (30%,1fr),
-  table.header([Pattern],[Variables that vary]),
-  [Triple pattern, path],[Every variable],
-  [VALUES],[Every column with two different cells. UNDEF counts as a cell.],
-  [BIND],[Those of the child, and the target if its expression varies],
-  [FILTER],[Those of the child, except a variable that a conjunct equates with a constant or a fixed variable by `=`, sameTerm or IN with one alternative],
-  [Join],[Those that vary in every argument that contains them],
-  [OPTIONAL],[Those of the left argument, and those of the right argument that are absent from the left],
-  [UNION],[Those that vary in at least one argument],
-  [GRAPH],[Those of the body, never the graph name, which can be a blank],
-  [Group],[Grouping keys that vary in the child, and, if there are keys, COUNT and every aggregate whose operand varies],
-  [Other operators],[Those of the first argument that stay visible],
+Decide condition 2 from the syntax of Q. A variable or expression varies, is #dfn[fixed] to one term or is #dfn[value-fixed] to one value of any spelling. Constants are fixed, and variables without a binding in scope are fixed as unbound. A status is #dfn[known] if Q determines the term or value.
+
+#table(columns: (21%,1fr),
+  table.header([Pattern],[Status of a variable]),
+  [Triple pattern, path],[Varies],
+  [VALUES, UNION],[Fixed if all rows or both arguments give the same known term or none, value-fixed if they give equal known values, otherwise varies],
+  [BIND],[For the target, that of the expression],
+  [Join],[If both arguments contain it, the known status of one that binds it, otherwise varies if it varies in one],
+  [OPTIONAL],[That in the left argument if this gives a known term or a number or if the right never binds it, otherwise varies],
+  [Variable GRAPH],[Known statuses remain. All other variables vary.],
+  [Group],[Keys keep theirs. Aggregates are fixed if all keys are or there are none. Otherwise MIN, MAX and SAMPLE have that of their operand, and the others vary.],
+  [Others],[That in the first argument],
+  [Live bound ≤1],[Fixed in every pattern],
 )
 
-A constant is fixed. Any other expression varies if one of its operands varies, except in these cases.
+FILTERs also fix variables, by the conditions below alone. These apply throughout the longest chain of FILTER, BIND, Project, DISTINCT, ORDER BY and Slice operators, also to a BIND below them. A Slice with live bound at most 1 ends the chain. Replace each variable by the constant or variable that it copies.
 
-+ Differences, quotients and comparisons of two identical operands, products and quotients with a constant zero as operand and tests that are also FILTER conjuncts are fixed.
-+ isIRI, isBlank, isLiteral and isNumeric are fixed unless the domain of the operand (#rref("EXACT-14")) permits both answers.
-+ IF varies if a branch varies, or if the condition varies and the branches differ.
-+ EXISTS varies if its pattern contains a varying variable of the row.
++ For constants c and d of equal value, `sameTerm(?v,c)` fixes `?v`. `?v=c`, `?v IN (c,d)` and `?v>=c && ?v<=d` make a number, boolean, date or dateTime value-fixed and fix other terms.
++ AND collects the conditions of its operands. OR keeps those that both contain. NOT exchanges AND with OR, `=` with `!=`, `<` with `>=` and `>` with `<=`.
++ If BIND assigns a test to `?b`, `?b` or `?b=true` fixes `?b` and adds the conditions of the test, and `!?b` or `?b=false` those of its negation.
 
-#note[Without condition 2, the first kept member of an unordered collection would show that earlier members failed a private condition.]
+#table(columns: (30%,1fr),
+  table.header([Expression],[Status (varies in all other cases)]),
+  [IF, AND, OR, COALESCE],[That of the operand that known operands select. COALESCE skips operands known to be unbound and ends at the first that is known, a number or guaranteed bound. Otherwise fixed if all remaining operands are.],
+  [BOUND],[Fixed unless its variable varies and is neither a number nor guaranteed bound],
+  [EXISTS],[Fixed if all variables of the row in its pattern are],
+  [Comparisons except sameTerm, IN, EBV],[Fixed if no operand varies],
+  [Arithmetic, ABS, ROUND, FLOOR, CEIL, type tests, casts],[Fixed if all operands are, and for a type test of a number. Value-fixed for a number times a known zero, or if no operand varies and the result is in the integer range.],
+  [Others],[Fixed if all operands are],
+)
+
+A #dfn[number] here is the object of a `NUMERIC4` triple pattern on page 2, 6 or 7, a COUNT, a VALUES column of numeric literals, or ABS, ROUND, FLOOR, CEIL, `+`, `−` or `×` of numbers.
 
 #rid("EXACT-48") With a wide schema word, compilation MUST also accept SELECT queries without DISTINCT or Slice that project one listed expression over one default-graph triple pattern with a constant predicate. `?x` is the object of page 5 (`schema:name`) unless the table says otherwise. Strings `s` have at most 128 bytes.
 
@@ -411,7 +430,7 @@ A constant is fixed. Any other expression varies if one of its operands varies, 
   [`IRIPATH2`],[IRI(?x) with a BASE of at most 256 bytes, which without an authority has at most one `/`, at the start of its path],[Candidate words of #col("COL-52")],
 )
 
-Only the first two rows permit a constant in the other position and filters below the BIND. A final ORDER BY on the output is permitted only for the functions of the first row, UCASE, LCASE, STRLEN, IRI without BASE and casts to `xsd:integer`, `xsd:boolean` and `xsd:decimal`.
+Only the first two rows permit filters below the BIND and a constant in the position of the triple pattern without `?x`. A final ORDER BY on the output is permitted only for the functions of the first row, UCASE, LCASE, STRLEN, IRI without BASE and casts to `xsd:integer`, `xsd:boolean` and `xsd:decimal`.
 
 == Queries without credential reads <sec-exact-closed>
 
@@ -421,9 +440,9 @@ Only the first two rows permit a constant in the other position and filters belo
   table.header([Part],[Rule]),
   [Modifiers],[Project of at most 16 variables, optionally under DISTINCT and over an ORDER BY whose only key is the single projected variable. With ORDER BY a Slice can follow.],
   [Body],[FILTER, BIND, Project, DISTINCT and Group over the empty pattern or one VALUES table of at most 256 rows and 16 columns],
-  [Sort key],[Bound cells are all canonical integers or all `xsd:string` literals. This applies to the VALUES column if there is a Slice or only FILTER and DISTINCT lie below ORDER BY, otherwise to the result.],
-  [Aggregates],[`COUNT(*)`, COUNT of a constant, and directly over VALUES columns without UNDEF also COUNT, MIN and MAX of canonical integers, and SUM and AVG of canonical integers or `+`, `−`, `×` and signs over them. The operand magnitudes, for expressions the largest possible one in each row, sum to at most 2⁶³−1.],
-  [Expressions],[Those of #rref("EXACT-13") except EXISTS. With a wide schema word also casts to `xsd:decimal`, `xsd:float`, `xsd:double`, `xsd:string` and `xsd:dateTime`, functions of computed arguments and the REGEX and REPLACE patterns below],
+  [Sort key],[Bound cells are all canonical integers or all `xsd:string` literals. This applies to the VALUES column if only FILTER and DISTINCT lie below ORDER BY, which a Slice requires, and otherwise to the result.],
+  [Aggregates],[`COUNT(*)` and COUNT of a constant. Directly over VALUES columns without UNDEF also COUNT of any terms, MIN and MAX of canonical integers, and SUM and AVG of these or of `+`, `−`, `×` and signs over them. DISTINCT is allowed. The magnitudes of a summed column, or the row count times the magnitude of an expression at the largest magnitude of each column, are at most 2⁶³−1 in total.],
+  [Expressions],[Those of #rref("EXACT-13") except EXISTS. With a wide schema word also casts to `xsd:decimal`, `xsd:float`, `xsd:double`, `xsd:string` and `xsd:dateTime`, computed arguments of IRI and STRDT, computed tags of STRLANG, and the REGEX and REPLACE patterns below. The operand, arity and size limits there and in #rref("EXACT-14") apply only to algebra.],
   [Table form],[VALUES, joins, UNION, MINUS, OPTIONAL without a filter, Project of at most 16 variables, DISTINCT, REDUCED, Slice, BIND of a variable, and Group with `COUNT(*)`, MIN and MAX of `xsd:boolean`, and SAMPLE and GROUP_CONCAT of a VALUES column without UNDEF. Above such a MIN or MAX also FILTER sameTerm of a variable and a literal, and BIND of a canonical integer],
 )
 
@@ -433,7 +452,7 @@ atom       = "." / "[" 1*(alnum / alnum "-" alnum) "]" / "(" 1*alnum ")" / other
 quantifier = "?" / "*" / "+" / "{" n ["," [n]] "}"          ; n at most 128
 ```
 
-`alnum` is an ASCII letter or digit and `other` any character that #rref("EXACT-48") permits. The only flag is `i`, which requires an ASCII pattern without i, k and s. REPLACE requires a pattern that cannot match the empty string and a replacement without `$` and `\`.
+`alnum` is an ASCII letter or digit and `other` any character that #rref("EXACT-48") permits. A range ascends within digits, capitals or small letters, and a second count is not below the first. The only flag is `i`, which requires ASCII patterns whose characters and ranges contain no i, k or s in either case. REPLACE requires a pattern that cannot match the empty string and a replacement without `$` and `\`.
 
 Compile the table form, and every query under `LICENCE3`, as algebra. With a wide schema word, compile the unary form as follows. The #dfn[result table] is a VALUES table of the result in encounter order, with groups in the order of their first row.
 
@@ -457,7 +476,7 @@ Compile the table form, and every query under `LICENCE3`, as algebra. With a wid
 
 #rid("EXACT-18") Setup MUST compile local rank-one constraints for the relation using `LibsnarkReduction` on v variables (1, u, private assignments). Append two rows selecting 1,u in A alone. Zero-pad and interpolate A,B,C columns over the arkworks general domain of size N for constraints+2. Sample independent cryptographic secrets α,β,γ,δ,τ with τ outside that domain. At τ compute aᵢ,bᵢ,cᵢ, `Z=τ^N−1` and `tᵢ=βaᵢ+αbᵢ+cᵢ`. Destroy secrets.
 
-H and V interoperate only if their compilers give identical matrices. The profile does not fix them, and an artifact made from other matrices fails #rref("EXACT-19"). H MUST then refuse the entry. The #dfn[matrix digest] `SHA("sparq/exact-g16/matrices/v1"‖u64(v)‖u64(N)‖bytes)` identifies the matrices.
+The profile does not fix the matrices. If those of H and V differ, the artifact fails #rref("EXACT-19") and H MUST refuse the entry. The #dfn[matrix digest] `SHA("sparq/exact-g16/matrices/v1"‖u64(v)‖u64(N)‖bytes)` identifies the matrices.
 
 + Take the matrices A, B and C as setup uses them, without the two appended rows.
 + Write the number 3 and then each matrix as its row count and rows, and each row as its count of nonzero entries and these entries in increasing column order. An entry is its coefficient and its zero-based column.
@@ -489,7 +508,7 @@ H and V interoperate only if their compilers give identical matrices. The profil
 
 == Order, GraphName and the issuance link <sec-exact-dataset>
 
-#rid("EXACT-21") H MUST apply Main Obtain (#msec("sec-profile-columns"), #col("COL-22")) with whole coverage and an authorized key. Rebuild all projections from canonical N-Quads and signed proof instants before verifying.
+#rid("EXACT-21") H MUST apply Main Obtain (#msec("sec-profile-columns"), #col("COL-22")) with whole coverage and an authorized key.
 
 #rid("EXACT-22") Order MUST preserve selection and agreement order in C. For the linkable method order C by increasing m (#col("COL-46")), also in Commit. Require `minCredentials≤n=|C|≤S` and authorize every live slot. Reject duplicate (issuer IRI, canonical graph SHA) pairs across all keys and salts.
 
@@ -529,9 +548,7 @@ H and V interoperate only if their compilers give identical matrices. The profil
   [Response],[`sₕ=(kₙ+ea) mod L`, so that `sₕG=R+eA`],
 )
 
-#rid("EXACT-27") H MUST supply validated snapshots (#mreq("VCQ-CHK-6")). Both parties MUST refuse `statusPolicy` as unsupported unless the opening satisfies #col("COL-37").
-
-With status enabled, authenticate all entries and padding (#col("COL-14")). Enforce #mreq("VCQ-CHK-4") and #mreq("VCQ-CHK-5") with a path from a zero bit for every entry.
+#rid("EXACT-27") H MUST supply validated snapshots (#mreq("VCQ-CHK-6")). With status enabled, authenticate all entries and padding (#col("COL-14")). Enforce #mreq("VCQ-CHK-4") and #mreq("VCQ-CHK-5") with a path from a zero bit for every entry.
 
 #table(columns: (22%,1fr),
   table.header([Snapshot],[Construction]),
@@ -556,18 +573,16 @@ With status enabled, authenticate all entries and padding (#col("COL-14")). Enfo
 
 #rid("EXACT-29") One witness MUST satisfy S1–S4 (#msec("sec-statement")) for the same C, D, checks, commitment, Q, complete R and public input. Each evaluation row has a partial mapping, with three zeros per unbound cell, and a live bit. Only live rows contribute.
 
-#note[Absence and aggregates cover only the presented credentials.]
+#rid("EXACT-30") Evaluation MUST follow Main Definition 2. EXISTS tests survival after outer substitution in the active graph. REDUCED keeps all duplicates. If the sides of a MINUS within EXISTS share an outer variable, refuse it unless it is the whole pattern, both sides are basic graph patterns and no outer variable in them can hold a blank (#rref("EXACT-14")).
 
-#rid("EXACT-30") Evaluation MUST follow Main Definition 2. A scan yields all scoped identity matches, and an empty pattern one empty mapping. MINUS compares bindings and EXISTS tests survival after outer substitution, EXISTS in the active graph. DISTINCT and REDUCED keep one occurrence per tuple of identities and absences.
+#rid("EXACT-31") Repetition MUST refuse more than 16 distinct edge endpoints.
 
-#rid("EXACT-31") Repetition MUST follow #cite("SPARQL12-QUERY") §18 in the active graph and emit each pair once. Refuse more than 16 distinct edge endpoints.
-
-#rid("EXACT-32") Expressions MUST preserve true, false and error (#col("COL-29"), #rref("EXACT-39")). Term errors leave cells unbound. Other operations and cases follow #cite("SPARQL12-QUERY").
+#rid("EXACT-32") Expressions MUST preserve true, false and error (#col("COL-29"), #rref("EXACT-39")). Term errors leave cells unbound.
 
 #table(columns: (25%,1fr),
   table.header([Operation],[Result]),
   [Comparability],[Compare signed values across families 3, 4 and 10, within each of families 5, 6, 7, 12 and 13 or within one packed language family. Compare families 12 and 13 with each other only when instants differ by more than 50,400,000 ms, and overflow doubles with families 3, 4 and 10.],
-  [Equality],[Require bound operands. sameTerm compares identities. Value equality accepts identical terms or equal comparable values. Otherwise return false for comparable operands, either resource, two strings (7/8), either language string, date versus dateTime or two durations. Other pairs yield errors. Negate defined equality for inequality.],
+  [Equality],[Require bound operands. sameTerm compares identities. Value equality accepts identical terms or equal comparable values. Otherwise return false for comparable operands, either resource, two strings (7/8), either language string, date versus dateTime or two durations. Other pairs yield errors.],
   [Arithmetic],[Compute `a+b,a−b,ab/U` exactly. Round `aU/b` to nearest, ties away from zero.],
   [Result family],[4 for division, priority 4,10,3 otherwise, unchanged for ABS. An integer outside the integer range counts as family 10.],
   [Integer overflow],[If `+`, `−`, `×`, unary minus or ABS on integers in the integer range leaves that range, round both operands to binary64, compute exactly and round to binary64, ties to even. The result is an overflow double. Later sums and differences with it follow the same rule.],
@@ -577,16 +592,16 @@ With status enabled, authenticate all entries and padding (#col("COL-14")). Enfo
   [TIMEZONE],[Signed minute offset (family 14) or error without a zone],
 )
 
-An overflow double has value `V=v·U`, family 15 and identity `2²³⁶+7·2¹²⁶+V`. Its `xsd:double` spelling is the integer for magnitudes below 10¹⁵ and otherwise the shortest mantissa that reads back, with at least one digit after the point, then `E` and the exponent (2⁶³ is `9.223372036854776E18`). Encode an integral `xsd:double` parameter or released cell with |V| below 2¹²⁵ and this spelling in the same way.
+An overflow double has value `V=v·U`, family 15 and identity `2²³⁶+7·2¹²⁶+V`. Its `xsd:double` spelling is the integer for magnitudes below 10¹⁵ and otherwise the shortest mantissa that reads back, with at least one digit after the point, then `E` and the exponent. Encode integral `xsd:double` parameters of triple patterns and result tables and integral released doubles with |V| below 2¹²⁵ and this spelling in the same way.
 
-#rid("EXACT-33") Grouping MUST emit one evaluation row per occupied key tuple or one global row. Ignore unbound arguments. DISTINCT compares identities or whole mappings for `COUNT(*)`.
+#rid("EXACT-33") Aggregates MUST ignore unbound arguments.
 
 #table(columns: (26%,1fr),
   table.header([Aggregate],[Result]),
   [SUM, AVG],[Promote sums as addition. Divide by count for AVG using family 4 division.],
   [MIN, MAX],[Extrema by order key. Among equal `xsd:boolean` values take the first VALUES position for MIN and the last for MAX. Among equal quantities take the least #col("COL-49") quantity key for MIN and the greatest for MAX.],
   [SAMPLE],[First eligible row of a VALUES column],
-  [GROUP_CONCAT],[Lexical forms in VALUES order with the specified separator or one space. DISTINCT keeps the first occurrence.],
+  [GROUP_CONCAT],[Lexical forms in VALUES order. DISTINCT keeps the first occurrence.],
 )
 
 Admit GROUP_CONCAT of a VALUES column under any filters and SAMPLE of one over a public pattern without outer variables. Otherwise admit either only when a group has at most one row or the operand is constant or a grouping key.
@@ -602,13 +617,13 @@ Admit GROUP_CONCAT of a VALUES column under any filters and SAMPLE of one over a
 
 Subject keys under #col("COL-49") replace the IRI offset.
 
-#rid("EXACT-35") CONSTRUCT MUST allocate fresh template blanks per solution. Break ties by one bit per template triple in template order, 1 if the triple is produced, and by variable identities, using zeros on failure. Slice solutions before taking the triple set.
+#rid("EXACT-35") CONSTRUCT MUST allocate fresh template blanks per solution. Break ties by one bit per template triple in template order, 1 if the triple is produced, and by variable identities, using zeros on failure.
 
 == Canonical result and EncodeResult <sec-exact-result>
 
 #rid("EXACT-36") Both parties MUST apply #msec("sec-canonical-result") to a single result matching Q. For CONSTRUCT round-trip canonical default-graph N-Quads under #cite("RDF-CANON").
 
-+ For each SELECT blank permutation, stable-sort by rank, or zero if unordered, then by public row key and blank indices. For unordered results the public row key orders unbound, blanks, IRIs and literals in this sequence, and IRIs and literals by the code points of their N-Triples spelling. For ordered results it is empty or the projected object under #rref("EXACT-46"), which compares IRIs without angle brackets.
++ For each SELECT blank permutation, stable-sort by rank, or zero if unordered, then by public row key and blank indices. For unordered results the public row key follows Main's canonical term order, unbound first. For ordered results it is empty or the projected object under #rref("EXACT-46"), which compares IRIs without angle brackets.
 + Choose the lexicographically least compact JSON. For ordered results V only checks first use and #rref("EXACT-38").
 
 #rid("EXACT-37") EncodeResult MUST return canonical bytes, the ASK boolean or nonemptiness bit and release words for QR, entry and canonical R.
@@ -632,8 +647,7 @@ Subject keys under #col("COL-49") replace the IRI offset.
 #table(columns: (27%,1fr),
   table.header([Stage],[Failures and exclusions]),
   [Create 8 (values)],[Exclude value uses of floats, doubles, integer derivatives, invalid or unsupported XSD forms, zoned dates and durations, except as #rref("EXACT-32") and #rref("EXACT-48") define them. Exclude mixed local/zoned comparisons, language EBV and reads outside COL Table 7.],
-  [Create 8 (results)],[Exclude overflow, inexact rescaling, failed reconstruction, excess blanks, incompatible order or results, empty CONSTRUCT, triple terms and directional literals.],
-  [Prove (Create 12)],[Refuse an excluded procedure. A different result from an unexcluded procedure gives another failure.],
+  [Create 8 (results)],[Exclude overflow, inexact rescaling, failed reconstruction, excess blanks and incompatible order or results.],
 )
 
 == Encode the statement <sec-exact-statement>
@@ -679,7 +693,7 @@ Subject keys under #col("COL-49") replace the IRI offset.
 
 + Check that shape approval, policy, openings, signatures, snapshots, agreement and evaluation match x.
 + Use the matrices of #rref("EXACT-18"), a satisfying assignment and fresh independent uniform field randomizers.
-+ Assemble AP under Main Table 3, self-verify it and recheck window and bounds before release.
++ Verify AP and recheck the window before release.
 
 == Method Verify <sec-exact-verify>
 
@@ -688,41 +702,27 @@ Subject keys under #col("COL-49") replace the IRI offset.
 + Repeat admission, compilation, pin, agreement, codec and result checks and recompute u.
 + Succeed exactly when `e(π_A,π_B)=e(α₁,β₂)·e(IC[0]+u·IC[1],γ₂)·e(π_C,δ₂)`.
 
-Only then run Main Accept (#mreq("VCQ-ALG-13")) with a challenge store shared across methods. Accept only in the session that sent the request.
+Only then run Main Accept (#mreq("VCQ-ALG-13")) and accept only in the session that sent the request.
 
 == Errors <sec-exact-errors>
 
-#rid("EXACT-45") Services MUST report the first failure under Main Table 8 and #mreq("VCQ-ALG-14").
-
-#table(columns: (36%,1fr),
-  table.header([Site],[Main error]),
-  [Approval, expiry, method availability],[`CONSENT_REFUSED_ERROR`, `REQUEST_EXPIRED_ERROR`, `NO_ACCEPTABLE_PROOF_METHOD_ERROR`],
-  [Supports (checks, other)],[`UNSUPPORTED_CREDENTIAL_CHECK_ERROR`, `PROOF_METHOD_NOT_ADMITTED_ERROR`],
-  [EstablishKey, Policy],[`VERIFICATION_KEY_MISMATCH_ERROR`, `ISSUER_POLICY_ERROR`],
-  [Build, checks, bounds],[`CREDENTIAL_NOT_ADMITTED_ERROR`, `CREDENTIAL_CHECK_FAILED_ERROR`, `BOUND_EXCEEDED_ERROR`],
-  [Agreement, exclusion, other proving failure],[`INPUT_COMMITMENT_MISMATCH_ERROR`, `RESULT_NOT_PROVABLE_ERROR`, `PROOF_CREATION_ERROR`],
-  [EncodeResult (Create 8 or 12, Verify 13)],[`PROOF_CREATION_ERROR`, `METHOD_PROOF_ERROR` respectively],
-  [Canonicalization limits],[`RESOURCE_LIMIT_ERROR`],
-  [Result form, size, mode],[`RESULT_FORM_ERROR`, `RESULT_SIZE_ERROR`, `SIGNATURE_MODE_ERROR`],
-  [Verify 13, unavailable backend],[`METHOD_PROOF_ERROR`, `BACKEND_UNAVAILABLE_ERROR`],
-  [Accept],[`VALIDITY_WINDOW_ERROR`, `CHALLENGE_REPLAY_ERROR`, `CHALLENGE_STORE_ERROR`],
-)
+#rid("EXACT-45") Services MUST report the first failure under Main Table 8 and #mreq("VCQ-ALG-14"). A failed EncodeResult raises `PROOF_CREATION_ERROR` in Create and `METHOD_PROOF_ERROR` in Verify 13.
 
 = Security considerations <sec-exact-security>
 
 This section is non-normative.
 
-No published bound covers this method, so it makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). All steps of the argument are *Assumed* (#mreq("VCQ-MTH-6")). #cite("ZKSPARQL-SECURITY"), section “Exact proof method”, gives the conditions of each property for classical and quantum adversaries.
+The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). All steps of the argument are *Assumed* (#mreq("VCQ-MTH-6")). #cite("ZKSPARQL-SECURITY"), section “Exact proof method”, gives the conditions of each property for classical and quantum adversaries.
 
-Soundness needs honest setup and destroyed secrets (#rref("EXACT-18")). Duplicate checks that compare graph digests give S1 only under CA1, the honest and complete issuer projection (#col("COL-38")).
+Soundness needs honest setup and destroyed secrets (#rref("EXACT-18")). S1 also needs CA1, the honest and complete issuer projection, for duplicate checks that compare graph digests and for status checks (#col("COL-37"), #col("COL-38")).
 
 = Privacy considerations <sec-exact-privacy>
 
 This section is non-normative.
 
-Any recurring observation makes the configuration *linkable*. Otherwise presentations are unlinkable given one fixed entry and mode and a fresh k. Witness privacy excludes answers, selection and approval choices, query history, refusals, timing, transport and remote prover access.
+Any recurring observation makes the configuration *linkable*. Otherwise presentations are unlinkable given one fixed entry and mode and a fresh k.
 
-#cite("ZKSPARQL-SECURITY"), section “Exact proof method”, classifies every observation (#mreq("VCQ-MTH-11")). An agreed k, list bytes that the pin does not fix and choices among entries or modes recur.
+#cite("ZKSPARQL-SECURITY"), section “Exact proof method”, classifies every observation (#mreq("VCQ-MTH-11")) and lists what witness privacy excludes.
 
 = Appendix A. Test vectors <sec-exact-vectors>
 
@@ -773,7 +773,7 @@ List SHA covers `[[suite,"urn:authority:1","urn:key:1",K]]` with the COL Appendi
 )
 ]
 
-For `SELECT ?x WHERE { VALUES ?x { 1 1 UNDEF } }`, `maxResultSize=3` and `Iₙ=2²³⁶+2¹²⁶+nU` expect the release words `[I₁,3,U,I₁,3,U,3,1,0,2,I₁,0,0]`. With the inputs above the following query, on one line, has the parameters `schema:name` and `5`, J=1, result 1, release words `[id(schema:name),1,0,I₅,3,5U,1,1,I₁]` and the listed Ctx and u.
+For `SELECT ?x WHERE { VALUES ?x { 1 1 UNDEF } }`, `maxResultSize=3` and `Iₙ=2²³⁶+2¹²⁶+nU` expect the release words `[I₁,3,U,I₁,3,U,3,1,0,2,I₁,0,0]`. With the inputs above the following query has the parameters `schema:name` and `5`, J=1, result 1, release words `[id(schema:name),1,0,I₅,3,5U,1,1,I₁]` and the listed Ctx and u.
 
 #text(size: 8pt)[
 ```
@@ -789,7 +789,7 @@ u                05b469b496dd08922ae5734f4cc22242d87f6a478ec62a1fab38d8a39b351b8
 
 This section is non-normative.
 
-The method supports one identifier of Main Table 4, with fresh or agreed k.
+The method supports one identifier of Main Table 4.
 
 #table(columns: (1.6fr,.7fr,1.3fr,.6fr,1fr,1fr),
   table.header([Identifier],[Specified],[Policy],[Mode],[#cite("ENGINE") support],[Vectors]),
@@ -868,5 +868,5 @@ The initial draft dates from 16 December 2026. Profile `algebra-bn254-v12` adds 
 
 #references((
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL Specifications]. `zksparql-security`.]),
-  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revision `0cea3a9bb`.]),
+  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revision `e1bba45cd`.]),
 ))

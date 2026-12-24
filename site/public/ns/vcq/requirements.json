@@ -21,7 +21,7 @@
     {"id": "COL-36", "document": "zk-columnar-credentials", "section": "sec-col-binding", "classes": ["O", "M"], "level": "MUST"},
     {"id": "COL-13", "document": "zk-columnar-credentials", "section": "sec-col-checks", "classes": ["I", "V"], "level": "MUST"},
     {"id": "COL-14", "document": "zk-columnar-credentials", "section": "sec-col-checks", "classes": ["I", "V", "O"], "level": "MUST"},
-    {"id": "COL-37", "document": "zk-columnar-credentials", "section": "sec-col-checks", "classes": ["O", "M"], "level": "MUST"},
+    {"id": "COL-37", "document": "zk-columnar-credentials", "section": "sec-col-checks", "classes": ["I", "V", "H", "O"], "level": "MUST"},
     {"id": "COL-15", "document": "zk-columnar-credentials", "section": "sec-col-message", "classes": ["I", "V"], "level": "MUST"},
     {"id": "COL-16", "document": "zk-columnar-credentials", "section": "sec-col-message", "classes": ["I", "V", "O"], "level": "MUST"},
     {"id": "COL-17", "document": "zk-columnar-credentials", "section": "sec-col-message", "classes": ["I", "V", "O"], "level": "MUST"},

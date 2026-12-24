@@ -53,7 +53,7 @@ premises, #cite("ZK-TERM-ENCODINGS") (“ENC”) for keys, Poseidon2 and labels,
 and commitment bases (§4).
 #cite("RDF12-CONCEPTS") is a Candidate Recommendation.
 
-This draft follows engine revision `0cea3a9bb` (`schnorr-poseidon2-columns-v3`
+This draft follows engine revision `e1bba45cd` (`schnorr-poseidon2-columns-v3`
 and the six column schemas of Table 3).
 
 #show figure.where(kind:table): set block(breakable:true)
@@ -386,9 +386,9 @@ holder key and status entries) from the graph and proof options
 or four zeros for an unused slot.
 
 #rid("COL-37") For #mreq("VCQ-CHK-4"), O MUST recompute the #rref("COL-14")
-digest from read entries, read page 0 and require every `status:statusSize`
-object's identity to equal `2^236+2^126+10^18` (`"1"^^xsd:integer`).
-The method MUST refuse requests with `statusPolicy` unless O does all three.
+digest from the entries read. I MUST issue and V/H MUST import a graph only
+if Table 5 accepts each `status:statusSize` value for issuance. An answer
+then relies on CA1 for the size of an entry (#rref("COL-38")).
 
 == Digests and signed message <sec-col-message>
 
@@ -764,7 +764,8 @@ Projection (§3.3) to the graph it signs.
 
 #rid("COL-38") M MUST specify the issuer IRI equality test for
 #rref("COL-31") and make S1 (#msec("sec-statement")) conditional on CA1
-where it relies on graph digest comparison (#mreq("VCQ-DAT-5")).
+where it relies on graph digest comparison (#mreq("VCQ-DAT-5")) or on
+status entries (#rref("COL-37")).
 
 #rid("COL-41") For either EXACT method with holder binding,
 H MUST sign and O MUST verify
@@ -802,7 +803,7 @@ all three conditions. H/V MUST NOT fall back to the hidden method.
 
 + The request names `urn:sparq:vcq:method:exact-g16-linkable:compact:v2` and mode `revealed`.
 + It pins one issuer, one verification method IRI and one valid
-  `vcq:NativeIssuerKey` for that suite. The key uses
+  issuer key of type `NativeIssuerKey` (#mreq("VCQ-REQ-10")) for that suite. The key uses
   `publicKeyMultibase="u"||base64url(rawKey)` without padding.
 + It omits trust lists and sets the #exact("EXACT-3") parameters to
   satisfy `1≤minCredentials=maxCredentials≤4`.
@@ -887,7 +888,7 @@ request-determined or fresh observations apart from the result
 
 This section is non-normative.
 
-The Schnorr vectors were computed with sparq `0cea3a9bb` using `sparq-merkle-suite` operations
+The Schnorr vectors were computed with sparq `e1bba45cd` using `sparq-merkle-suite` operations
 `columns::issue_for`, `columns::open`, `Opening::message`,
 `table::encode` and `sparq-zk`'s `sig::columns::verify`. Identities,
 digests, roots and `m` use 32-byte big-endian hex. Families, `n`, instants
@@ -1185,14 +1186,14 @@ u               2879b6cfbc2c666dbe8f3f549e7ac72b585c07a743fed77d437ebf011d8e121f
 
 = Appendix B. Requirement index <sec-col-req-index>
 
-#tab((auto,1fr),[Active requirements by class. For V and H, #rref("COL-42") covers import only. For O, #rref("COL-9") covers encoded request terms, #rref("COL-12") date column reads and #rref("COL-14") status checks.],
+#tab((auto,1fr),[Active requirements by class. For V and H, #rref("COL-37") and #rref("COL-42") cover import only. For O, #rref("COL-9") covers encoded request terms, #rref("COL-12") date column reads and #rref("COL-14") status checks.],
   ([Class],[Requirements]),
   [D],[#rref("COL-1"), #rref("COL-4")–#rref("COL-6"), #rref("COL-8")],
-  [I],[#rref("COL-1")–#rref("COL-21"), #rref("COL-32"), #rref("COL-34"), #rref("COL-39"), #rref("COL-40"), #rref("COL-42"), #rref("COL-43"), #rref("COL-48")–#rref("COL-52")],
-  [V],[#rref("COL-1"), #rref("COL-2"), #rref("COL-4")–#rref("COL-17"), #rref("COL-19"), #rref("COL-20"), #rref("COL-22")–#rref("COL-24"), #rref("COL-32"), #rref("COL-34"), #rref("COL-39"), #rref("COL-40"), #rref("COL-42")–#rref("COL-44"), #rref("COL-46")–#rref("COL-52")],
-  [H],[#rref("COL-1"), #rref("COL-33"), #rref("COL-39")–#rref("COL-42"), #rref("COL-44")–#rref("COL-46")],
+  [I],[#rref("COL-1")–#rref("COL-21"), #rref("COL-32"), #rref("COL-34"), #rref("COL-37"), #rref("COL-39"), #rref("COL-40"), #rref("COL-42"), #rref("COL-43"), #rref("COL-48")–#rref("COL-52")],
+  [V],[#rref("COL-1"), #rref("COL-2"), #rref("COL-4")–#rref("COL-17"), #rref("COL-19"), #rref("COL-20"), #rref("COL-22")–#rref("COL-24"), #rref("COL-32"), #rref("COL-34"), #rref("COL-37"), #rref("COL-39"), #rref("COL-40"), #rref("COL-42")–#rref("COL-44"), #rref("COL-46")–#rref("COL-52")],
+  [H],[#rref("COL-1"), #rref("COL-33"), #rref("COL-37"), #rref("COL-39")–#rref("COL-42"), #rref("COL-44")–#rref("COL-46")],
   [O],[#rref("COL-1"), #rref("COL-2"), #rref("COL-7"), #rref("COL-9"), #rref("COL-11"), #rref("COL-12"), #rref("COL-14"), #rref("COL-16"), #rref("COL-17"), #rref("COL-25")–#rref("COL-32"), #rref("COL-35")–#rref("COL-37"), #rref("COL-41"), #rref("COL-43"), #rref("COL-47"), #rref("COL-49")–#rref("COL-53")],
-  [M],[#rref("COL-1"), #rref("COL-29"), #rref("COL-30"), #rref("COL-36")–#rref("COL-38")])
+  [M],[#rref("COL-1"), #rref("COL-29"), #rref("COL-30"), #rref("COL-36"), #rref("COL-38")])
 
 = Appendix C. Revision history <sec-col-revisions>
 

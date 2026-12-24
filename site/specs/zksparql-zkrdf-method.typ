@@ -368,7 +368,7 @@ which Compute Intervals succeeds.
 #compact[
 #table(columns: (auto,1.2fr,2.4fr),
   table.header([Construct],[ASK methods],[Matches methods]),
-  [Form],[`ASK`],[`SELECT` with variables, `*` or `(c AS ?v)`, optionally `DISTINCT`. `CONSTRUCT` with a nonempty template.],
+  [Form],[`ASK` with an empty `SolutionModifier` (#mreq("VCQ-ANS-2"))],[`SELECT` with variables, `*` or `(c AS ?v)`, optionally `DISTINCT`. `CONSTRUCT` with a nonempty template.],
   [Pattern P],[`P ::= BGP | Filter(e,P)`],[`P ::= BGP | Join(P,P) | Union(P,P) | LeftJoin(P,P,e) | Filter(e,P) | Extend(P,v,c) | Values`],
   [Terms in triple patterns],[IRIs, literals, variables],[The same and query blank nodes],
   [Property paths],[Inverse `^`],[Sequence `/` and inverse `^`],
@@ -382,9 +382,7 @@ which Compute Intervals succeeds.
 Table 8 applies to the SPARQL algebra expression of the query after two simplifications. A join
 with the empty pattern becomes its other operand. A join of two basic graph patterns becomes
 one basic graph pattern. P is this expression without its outermost `Slice`, `Distinct`, `Project`
-and `Group`, and c is an IRI or a literal. A `HAVING` without grouping or aggregates is thus a
-`Filter`, and `(c AS ?v)` in the SELECT clause an `Extend`. `GROUP BY (?s AS ?z)` groups by ?s and
-leaves ?z unbound. A grouping key `(c AS ?z)` or `(c)` adds an `Extend` of ?z or a new variable
+and `Group`, and c is an IRI or a literal. In the matches methods a `HAVING` without grouping or aggregates is thus a `Filter`, and `(c AS ?v)` in the SELECT clause an `Extend`. With `GROUP BY (?s AS ?z)` the grouping variable is ?s, and a query that projects ?z is refused. A grouping key `(c AS ?z)` or `(c)` adds an `Extend` of ?z or a new variable
 to P. `VALUES` may contain `UNDEF`.
 
 A supported query also meets three conditions. Its pattern contains at least one triple pattern.
@@ -489,7 +487,8 @@ Every returned row or triple therefore follows from signed statements, with at l
 
 #rid("ZKRDF-31") At Create 8 the holder service MUST choose the result that Answer View
 (@sec-zkrdf-evaluation) gives for the masked views and range keys of the derived credentials, and
-MUST raise `RESULT_NOT_PROVABLE_ERROR` if Answer View fails.
+MUST raise `BOUND_EXCEEDED_ERROR` if
+Answer View fails at row 5 of Table 6 and `RESULT_NOT_PROVABLE_ERROR` if it fails otherwise.
 
 Three cases exclude a solution of Q from every proof.
 
@@ -497,8 +496,7 @@ Three cases exclude a solution of Q from every proof.
   `"4.2"^^xsd:decimal` for `?v > 3`. For typed matches the literal has to lie outside Table 10 if the variable occurs in no
   triple pattern of an active scope (@sec-zkrdf-evaluate).
 - *R2.* The solution depends on an `OPTIONAL` part without a match, leaves a projected or grouping
-  variable unbound, needs two credentials of one issuer, needs more than four credentials, or needs a proof beyond
-  another limit of Table 6.
+  variable unbound, needs two credentials of one issuer, needs more than four credentials, or needs more pair comparisons than row 3 of Table 6 allows.
 - *R3.* The active scopes of the solution contain no triple pattern, as in a `UNION` arm that consists of `VALUES`.
 
 Under #mreq("VCQ-ANS-6") two credentials of one issuer and more than four credentials are credential exclusions, assigned
@@ -944,8 +942,8 @@ scopes] are scope 0 and the scopes of the recorded arms.
 === Select Solutions <sec-zkrdf-select>
 
 The #dfn[rank] of a solution is the sum of two parts. The first covers each subject, predicate and object position of every
-triple pattern in the active scopes, except where the matched triple has predicate `cred:issuer` or
-is a type triple with object `cred:VerifiableCredential`. A predicate, a query constant or a projected variable
+triple pattern in the active scopes, except where the matched triple has predicate `cred:issuer` or predicate `rdf:type` and object
+`cred:VerifiableCredential`. A predicate, a query constant or a projected variable
 counts the UTF-8 length of its term form, or of `_:` and the label for a placeholder. Any other position counts 32. The second adds `652*w−2` for each
 unprojected compared variable of each active scope, with w the width of its interval.
 
@@ -956,8 +954,8 @@ unprojected compared variable of each active scope, with w the width of its inte
   - `GROUP BY` uses the grouping variables.
   - In every other case each solution forms its own class.
 + Represent each class by its first solution by rank and then tie order.
-+ With `LIMIT` ℓ, sort the classes by the term forms of their projected variables, in projection
-  order and by code point, then by the rank and tie order of their representatives. Keep the first ℓ, and fail if there are fewer.
++ With `LIMIT` ℓ, sort the classes by the forms of the terms of their projected variables, in projection order and
+  by code point, where the form of a placeholder is `_:` and its label and that of any other term is its term form, then by the rank and tie order of their representatives. Keep the first ℓ, and fail if there are fewer.
 
 The #dfn[tie order] of two solutions follows from the first of these criteria that separates them.
 
@@ -995,7 +993,7 @@ variable is #dfn[public] if no selected solution binds it to a placeholder.
 + Fail if a selected solution binds a projected variable to a placeholder. Sort the projections by their
   term forms, variable by variable, in code point order.
 + For SELECT fail if there are more than N rows. Return the projected variables and all rows, including duplicates.
-+ For CONSTRUCT instantiate the template for each projection, numbered i from 0. Omit triples with a literal subject
++ For CONSTRUCT instantiate the template for each projection, numbered i from 0. Omit triples with an unbound variable, a literal subject
   or a predicate that is no IRI. In the expansion order of the template (@sec-zkrdf-forms), counting omitted triples, the first
   blank node is labelled `c<i>t0`, the next new one `c<i>t1` and so on. Return the distinct lines in ascending code point order. Fail if there are none or more than N.
 
