@@ -5,6 +5,10 @@
 
 use super::*;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+#[cfg(not(windows))]
+use std::time::Duration;
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sparq-swap-{tag}-{}", std::process::id()));
@@ -66,6 +70,26 @@ fn assert_intact(dir: &Path) {
 
 fn would_block(dir: &Path) -> bool {
     matches!(Graph::open(dir), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// The removal of the tree the next swap replaces stops at the first step matching `pred`, as if
+/// the process died there. Returns whether it did (once the removal has ended).
+fn crash_removal_at(
+    mut pred: impl FnMut(&str, &Path) -> bool + Send + 'static,
+) -> impl Fn() -> bool {
+    let crashed = Arc::new(AtomicBool::new(false));
+    let hit = crashed.clone();
+    fault::for_removal(move || {
+        fault::crash_at(move |step, p| {
+            let here = pred(step, p);
+            hit.fetch_or(here, Ordering::SeqCst);
+            here
+        })
+    });
+    move || {
+        fault::disarm(); // where the removal runs on this thread
+        crashed.load(Ordering::SeqCst)
+    }
 }
 
 fn is(path: &Path) -> impl Fn(&Path) -> bool + 'static {
@@ -250,17 +274,16 @@ fn a_crash_while_staging_is_removed_keeps_its_record() {
         let old = staging_path(&dir, "compact-old");
         let in_old = old.clone();
         let mut seen = 0;
-        fault::crash_at(move |step, p| {
+        let crashed = crash_removal_at(move |step, p| {
             let hit = step == "remove-entry" && p.parent() == Some(in_old.as_path());
             if hit {
                 seen += 1;
             }
             hit && seen > nth
         });
-        // The crash may come in the re-open's own recovery (which removes the old half too)
-        // or in the removal after it: either way the compaction stops there.
-        let _ = g.compact();
-        assert!(fault::disarm() > 0, "the removal never reached entry {nth}");
+        g.compact().unwrap();
+        g.tree.removal.wait();
+        assert!(crashed(), "the removal never reached entry {nth}");
         assert!(
             old.join(STAGING_MARKER).exists(),
             "a part-removed half lost its record"
@@ -569,16 +592,18 @@ fn a_crash_after_removing_the_last_staging_record_is_recovered() {
                 mark_staging(&target, "drop-old", &id).unwrap();
             }
             let at = is(&target);
-            fault::crash_at(move |step, p| step == step_name && at(p));
-            if kind == "compact-old" {
-                let _ = g.compact();
+            let here = move |step: &str, p: &Path| step == step_name && at(p);
+            let reached = if kind == "compact-old" {
+                let crashed = crash_removal_at(here);
+                g.compact().unwrap();
+                g.tree.removal.wait();
+                crashed()
             } else {
+                fault::crash_at(here);
                 let _ = recover_named_drop(&dir);
-            }
-            assert!(
-                fault::disarm() > 0,
-                "cleanup did not reach {kind} {step_name}"
-            );
+                fault::disarm() > 0
+            };
+            assert!(reached, "cleanup did not reach {kind} {step_name}");
             drop(g);
             let reopened = Graph::open(&dir).unwrap();
             assert!(has(&reopened, "a2"));
@@ -618,15 +643,28 @@ fn a_frozen_view_replays_root_and_named_transaction_logs_without_writing() {
     let mut g = open_with_logged_update(&dir);
     // Construct a legacy recovery image, without starting a live materialization
     // (which now refuses base rewrites until it is finished).
-    g.txn.as_mut().unwrap().append(&[
-        TxnOp::Insert { slot: None, triple: triple("root-txn") },
-        TxnOp::Insert { slot: Some(iri("g9")), triple: triple("new-named-txn") },
-    ])
-    .unwrap();
+    g.txn
+        .as_mut()
+        .unwrap()
+        .append(&[
+            TxnOp::Insert {
+                slot: None,
+                triple: triple("root-txn"),
+            },
+            TxnOp::Insert {
+                slot: Some(iri("g9")),
+                triple: triple("new-named-txn"),
+            },
+        ])
+        .unwrap();
     g.named[0]
         .1
-        .txn.as_mut().unwrap().append(&[TxnOp::Insert {
-            slot: None, triple: triple("child-txn"),
+        .txn
+        .as_mut()
+        .unwrap()
+        .append(&[TxnOp::Insert {
+            slot: None,
+            triple: triple("child-txn"),
         }])
         .unwrap();
     let paths = [
@@ -986,4 +1024,218 @@ fn a_failed_staged_barrier_keeps_the_old_base_and_ends_the_postponement() {
         assert_intact(&dir);
         std::fs::remove_dir_all(&root).ok();
     }
+}
+
+/// What is in `root` besides lock files: a store whose swaps are cleaned up is there alone.
+fn entries(root: &Path) -> Vec<String> {
+    std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.ends_with(".lock"))
+        .collect()
+}
+
+/// The process dies at any step of the removal of the replaced tree: the store has the new base,
+/// and the next open, or the next swap of the graph if only the removal failed, clears the rest.
+#[test]
+fn a_crash_at_any_step_of_a_removal_is_cleared_by_the_next_open_or_swap() {
+    for reopen in [true, false] {
+        let (mut nth, mut left) = (0, 0);
+        loop {
+            let root = scratch(&format!("removal-step-{reopen}-{nth}"));
+            let dir = root.join("g");
+            // `save` writes whole bases, so the replaced tree has named stores of many files.
+            let mut g = open_with_logged_update(&dir);
+            let steps = AtomicUsize::new(0);
+            let crashed = crash_removal_at(move |_, _| steps.fetch_add(1, Ordering::SeqCst) == nth);
+            g.compact().unwrap();
+            g.tree.removal.wait();
+            if !crashed() {
+                assert!(left > 20, "only {left} of {nth} steps left anything");
+                assert_eq!(entries(&root), ["g"]);
+                drop(g);
+                std::fs::remove_dir_all(&root).ok();
+                break;
+            }
+            left += entries(&root).len() - 1;
+            if !reopen {
+                g.apply_delta(&[triple("again")], &[]).unwrap();
+                g.compact()
+                    .unwrap_or_else(|e| panic!("the swap after step {nth}: {e}"));
+            }
+            drop(g);
+            assert_intact(&dir);
+            assert_eq!(entries(&root), ["g"], "left after step {nth}");
+            std::fs::remove_dir_all(&root).ok();
+            nth += 1;
+        }
+    }
+}
+
+/// A named store in a tree being removed keeps its marker until its other files are gone, in
+/// whatever order the filesystem lists them: without it, what a crash leaves is taken for
+/// someone else's store, and the open that should clear it is refused.
+#[test]
+fn a_removal_takes_the_marker_of_each_store_last() {
+    let root = scratch("removal-order");
+    let dir = root.join("g");
+    let mut g = open_with_logged_update(&dir);
+    let (tx, rx) = mpsc::channel();
+    fault::for_removal(move || {
+        fault::observe(move |step, p| {
+            if step == "remove-entry" {
+                tx.send(p.to_path_buf()).unwrap();
+            }
+        })
+    });
+    g.compact().unwrap();
+    g.tree.removal.wait();
+    fault::disarm();
+    let removed: Vec<_> = rx.try_iter().collect();
+    for slot in ["0", "1"] {
+        let store = staging_path(&dir, "compact-old").join("named").join(slot);
+        let files: Vec<_> = removed
+            .iter()
+            .filter(|p| p.parent() == Some(store.as_path()))
+            .collect();
+        assert!(files.contains(&&store.join("dict-meta.bin")));
+        assert_eq!(files.last(), Some(&&store.join(STORE_MARKER)));
+    }
+    drop(g);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Holds the removal of the tree the next swap replaces until the returned channel is sent to
+/// (or dropped, or a test that waits for the wrong thing has waited long enough to fail).
+#[cfg(not(windows))]
+fn hold_removal() -> mpsc::Sender<()> {
+    let (release, held) = mpsc::channel::<()>();
+    fault::for_removal(move || {
+        held.recv_timeout(Duration::from_secs(10)).ok();
+    });
+    release
+}
+
+/// Runs `wait` while a removal is held, and after a moment checks `meanwhile` and lets the
+/// removal go: `wait` must not have returned before.
+#[cfg(not(windows))]
+fn returns_only_after<T>(
+    release: mpsc::Sender<()>,
+    meanwhile: impl FnOnce() + Send,
+    wait: impl FnOnce() -> T,
+) -> T {
+    let released = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            meanwhile();
+            released.store(true, Ordering::SeqCst);
+            release.send(()).ok();
+        });
+        let result = wait();
+        assert!(released.load(Ordering::SeqCst), "did not wait");
+        result
+    })
+}
+
+/// A swap returns before the tree it replaced is gone, and the graph reads and writes meanwhile;
+/// the next swap waits for the removal.
+#[cfg(not(windows))]
+#[test]
+fn a_swap_leaves_the_removal_to_run_and_the_next_swap_waits_for_it() {
+    let root = scratch("removal-behind");
+    let dir = root.join("g");
+    let mut g = open_with_logged_update(&dir);
+    let old = staging_path(&dir, "compact-old");
+    let release = hold_removal();
+    g.compact().unwrap();
+    assert!(old.exists(), "the swap waited for the removal");
+    assert!(has(&g, "a2") && has(sub(&g, "g0"), "b2"));
+    g.apply_delta(&[triple("during")], &[]).unwrap();
+    std::fs::write(old.join("held"), "").unwrap();
+    let untouched = || assert!(old.join("held").exists(), "the next swap did not wait");
+    returns_only_after(release, untouched, || g.compact()).unwrap();
+    g.apply_delta(&[triple("last")], &[]).unwrap();
+    drop(g);
+    assert_eq!(entries(&root), ["g"]);
+    assert_intact(&dir);
+    let g = Graph::open(&dir).unwrap();
+    assert!(has(&g, "during") && has(&g, "last"));
+    drop(g);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Dropping the graph waits for the removal, also while a fork keeps the store's files mapped;
+/// until then nobody else gets the store.
+#[cfg(not(windows))]
+#[test]
+fn dropping_the_graph_waits_for_the_removal_under_the_lock() {
+    for forked in [false, true] {
+        let root = scratch(&format!("removal-drop-{forked}"));
+        let dir = root.join("g");
+        let mut g = open_with_logged_update(&dir);
+        let before = forked.then(|| g.fork());
+        let release = hold_removal();
+        g.compact().unwrap();
+        let after = forked.then(|| g.fork());
+        let dropping = std::thread::spawn(move || drop(g));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!dropping.is_finished(), "did not wait");
+        assert!(would_block(&dir), "the store was let go during the removal");
+        release.send(()).unwrap();
+        dropping.join().unwrap();
+        assert_eq!(entries(&root), ["g"]);
+        for view in [before, after].into_iter().flatten() {
+            assert!(has(&view, "a2") && has(sub(&view, "g0"), "b2"));
+        }
+        assert_intact(&dir);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// The removal itself holds the store's lock, whatever else still does.
+#[cfg(not(windows))]
+#[test]
+fn a_removal_holds_the_lock_without_the_graph() {
+    let root = scratch("removal-lock");
+    let dir = root.join("g");
+    let mut g = open_with_logged_update(&dir);
+    let release = hold_removal();
+    g.compact().unwrap();
+    let tree = Arc::clone(&g.tree);
+    drop(g);
+    assert!(would_block(&dir), "the store was let go during the removal");
+    release.send(()).unwrap();
+    tree.removal.wait();
+    assert_intact(&dir);
+    drop(tree);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The replaced tree holds what a vacuum erases: the vacuum returns once it is gone.
+#[cfg(not(windows))]
+#[test]
+fn a_vacuum_waits_for_the_removal() {
+    let root = scratch("removal-vacuum");
+    let dir = root.join("g");
+    let mut g = open_with_logged_update(&dir);
+    returns_only_after(hold_removal(), || (), || g.vacuum()).unwrap();
+    assert_eq!(entries(&root), ["g"]);
+    drop(g);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A named graph's own swap leaves nothing being removed inside the root, whose next swap walks
+/// it.
+#[cfg(not(windows))]
+#[test]
+fn a_named_swap_removes_its_old_tree_before_it_returns() {
+    let root = scratch("removal-named");
+    let dir = root.join("g");
+    let mut g = open_with_logged_update(&dir);
+    returns_only_after(hold_removal(), || (), || g.named[0].1.compact()).unwrap();
+    assert!(!staging_path(&dir.join("named").join("0"), "compact-old").exists());
+    drop(g);
+    assert_intact(&dir);
+    std::fs::remove_dir_all(&root).unwrap();
 }

@@ -620,6 +620,7 @@ fn a_whole_store_write_refuses_what_it_cannot_tell_is_its_own() {
     std::fs::rename(&swapped, swapped.with_extension("compact-old")).unwrap();
     let g = Graph::restore_into_durable(&swapped, fresh()).unwrap();
     assert!(has(&g, "n") && !has(&g, "a"));
+    drop(g); // waits for the replaced base to be removed
     assert!(!swapped.with_extension("compact-old").exists());
     std::fs::remove_dir_all(&root).ok();
 }
