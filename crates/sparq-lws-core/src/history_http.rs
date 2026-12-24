@@ -577,7 +577,7 @@ impl<S: Store> Context for Solid<'_, S> {
         self.state
             .authorize_iri(
                 target,
-                crate::authz::AccessMode::Write,
+                crate::authz::create_mode(target, crate::authz::AccessMode::Write),
                 self.token,
                 self.origin,
             )

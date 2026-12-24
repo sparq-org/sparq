@@ -2066,6 +2066,20 @@ featured    = false
 status      = "planning"
 
 [[benchmark]]
+id          = "control-name"
+name        = "Shared access-control document name rule — registry stub"
+category    = "storage"
+measures    = "Correctness only: which names read as access-control documents"
+invoke      = "cargo test -p sparq-control-name"
+source      = "crates/sparq-control-name"
+dataset     = "Fixed name spellings"
+quiet_box_sensitive = false
+pinning     = "Fixed name fixtures"
+records_to  = "Test output"
+featured    = false
+status      = "planning"
+
+[[benchmark]]
 id = "lws-ysync-contract"
 name = "Yjs relay protocol contract"
 category = "conformance"

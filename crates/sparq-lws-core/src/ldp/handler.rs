@@ -36,12 +36,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Extension;
 
 use oxrdf::{NamedNode, Triple};
+use sparq_control_name::is_control_document_name;
 
 use crate::acl_cache::AclCache;
 use crate::auth::VerifiedToken;
 use crate::authz::wac::{Decision, ReadDecision, WacAuthorizer};
 use crate::authz::wac_allow::wac_allow_header;
-use crate::authz::{mode_for_operation, AccessMode};
+use crate::authz::{create_mode, mode_for_operation, names_control_document, AccessMode};
 use crate::error::ServerError;
 use crate::ldp::conditional;
 use crate::ldp::content::{
@@ -587,6 +588,9 @@ impl<S: Store> LdpState<S> {
     /// unprovisioned store whose root container is absent) there is no container whose membership is
     /// being mutated, so the check is skipped — exactly as DELETE skips its parent check on a `None`
     /// nearest-parent. The access decision reads only ancestor `.acl` resources (never the target).
+    ///
+    /// A missing intermediate container whose name reads as an access-control document takes
+    /// `acl:Control`, as creating it by its own PUT does.
     async fn authorize_container_modification(
         &self,
         target_iri: &str,
@@ -597,7 +601,18 @@ impl<S: Store> LdpState<S> {
         if crate::authz::is_acl_resource(target_iri) {
             return Ok(());
         }
-        if let Some(container) = self.nearest_existing_container(target_iri).await? {
+        let nearest = self.nearest_existing_container(target_iri).await?;
+        // A missing ancestor container is created with the target, so its name takes the mode a PUT
+        // of that container would.
+        let first_missing = nearest.as_ref().map_or(self.base_url.len(), String::len);
+        for (slash, _) in target_iri.trim_end_matches('/').match_indices('/') {
+            let ancestor = &target_iri[..=slash];
+            if ancestor.len() > first_missing && names_control_document(ancestor) {
+                self.authorize_iri(ancestor, AccessMode::Control, token, origin)
+                    .await?;
+            }
+        }
+        if let Some(container) = nearest {
             self.authorize_iri(&container, AccessMode::Append, token, origin)
                 .await?;
         }
@@ -1149,7 +1164,8 @@ pub async fn put_handler<S: Store>(
     //    a server-opaque, collision-free name — the containment-mutating create primitive). Documented
     //    in the ADR.
     //  - **`.acl` target**: routes to `acl:Control` on the protected resource (managing access rules) —
-    //    `mode_for_operation`/`authorize` already override the mode to Control for an `.acl`.
+    //    `mode_for_operation`/`authorize` already override the mode to Control for an `.acl`, and for a
+    //    PUT to any other spelling of an access-control document's name (`create_mode`).
     //
     // Authorize BEFORE any target-dependent `meta()`/existence probe (the V1 timing closure): the
     // under-authorized denial is returned with no observable dependence on whether the target exists,
@@ -1359,46 +1375,39 @@ pub async fn post_handler<S: Store>(
 
     // The sanitised Slug STEM (the caller's name hint; `None` if no usable Slug). The mint uses it ONLY
     // as a prefix of an opaque, collision-free name (V2 — see `mint_child_iri`), so the final segment
-    // never equals the verbatim Slug. The `.acl`-intent guard below is checked against THIS STEM (the
-    // caller's intent) rather than the post-opaque minted IRI.
+    // never equals the verbatim Slug. The guard below is checked against the caller's intent (the Slug
+    // and this stem) rather than the post-opaque minted IRI.
     let slug = header_str(&headers, HeaderName::from_static("slug"));
     let stem = slug.and_then(sanitise_slug);
 
     // SECURITY (privilege-escalation guard): a POST authorizes only `acl:Append`/`Write` on the
-    // CONTAINER — never `acl:Control`. `sanitise_slug` keeps `.`, so a `Slug: secret.acl` carries the
-    // INTENT to mint an ACL auxiliary. Even though V2's opaque-suffix mint would now produce a benign
-    // `…/secret.acl-<opaque>` (which the WAC resolver — exact `.acl` suffix only — never reads as an
-    // ACL, so the escalation is already structurally defused), we STILL refuse the request: rejecting
-    // the INTENT keeps a single, clear contract — "an Append-only POST cannot author an `.acl`" — and
-    // is belt-and-braces against any future mint change that might preserve the suffix. A create of a
-    // `.acl` is a Control operation; the Control-gated PUT/PATCH of an `.acl` is the only legitimate
-    // path. The check is on the SANITISED STEM (the caller's intent, covering the case-variant
-    // `secret.ACL` via the case-insensitive `is_acl_auxiliary_suffix`).
+    // CONTAINER — never `acl:Control`. A Slug naming an access-control document carries the INTENT to
+    // mint one. The opaque suffix (V2) already keeps the minted name from being an `.acl` the WAC
+    // resolver reads, but we STILL refuse the request: rejecting the INTENT keeps a single, clear
+    // contract — "a POST cannot author an access-control document" — and holds under any future mint
+    // change that might preserve the suffix. The Control-gated PUT/PATCH is the only way to one.
+    //
+    // The rule is the one `sparq-solid` applies to a create (`is_control_document_name`: `.acl` and
+    // `.acr`, in any case or percent-encoding). It is asked of the Slug as sent, since sanitising
+    // drops the `%` of an encoded name, and of the sanitised stem, since sanitising can also join a
+    // suffix (`secret.a cl`).
     //
     // The denial uses the REQUESTER's denial shape — 401 + `WWW-Authenticate` for an anonymous caller,
     // 403 for an authenticated one — IDENTICAL to every other POST denial. (POST authorization already
     // ran above, so an anonymous caller without public `acl:Append` is already 401'd before here; this
-    // matters only for a PUBLIC-append container where an anonymous caller CAN reach this guard, and
-    // there the anonymous denial must still carry the auth challenge, not a bare 403 — keeping the
-    // denial surface uniform so the `.acl`-intent case is indistinguishable in shape from any other
-    // unauthorized POST. The guard is intent-based, not existence-based: `secret.acl` and `benign.acl`
-    // are refused regardless of what exists, so it is never an existence oracle.)
-    //
-    // SCOPE: `.acl` ONLY. A name ending in `.meta` is refused for every method by `parse_target`
-    // (it is where the LWS surface keeps a linkset record), and a POST never mints one: the minted
-    // name is the stem followed by an opaque suffix, so a `secret.meta` stem is harmless here. Any
-    // other auxiliary that becomes load-bearing MUST be guarded UNIFORMLY across
-    // POST/PUT/PATCH/DELETE/read — not POST-only (see `is_acl_auxiliary_suffix`).
-    if let Some(s) = &stem {
-        // Check the `.acl` suffix on the bare stem (a leaf segment with no scheme/slashes). A trailing
-        // `/` is not part of a sanitised stem, so this catches `secret.acl`/`secret.ACL` directly.
-        if crate::authz::is_acl_auxiliary_suffix(s) {
-            return Err(if token.web_id.is_none() {
-                state.unauthenticated()
-            } else {
-                ServerError::Forbidden
-            });
-        }
+    // matters only for a PUBLIC-append container where an anonymous caller CAN reach this guard.) The
+    // guard is intent-based, not existence-based: it never consults what exists, so it is never an
+    // existence oracle.
+    if [slug, stem.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(is_control_document_name)
+    {
+        return Err(if token.web_id.is_none() {
+            state.unauthenticated()
+        } else {
+            ServerError::Forbidden
+        });
     }
 
     // Mint the child IRI from the (guarded) stem: an opaque, collision-free name prefixed by the stem,
@@ -1706,7 +1715,8 @@ pub async fn patch_handler<S: Store>(
     // under-authorized requester:
     //  - an INSERT-ONLY patch (no `solid:deletes`) needs `acl:Append`;
     //  - a patch with ANY delete needs `acl:Write` (a delete removes existing triples);
-    //  - an `.acl` target needs `acl:Control` (the `authorize_mode` override).
+    //  - an `.acl` target needs `acl:Control` (the `authorize_mode` override), and so does any other
+    //    spelling of an access-control document's name (`create_mode`).
     //
     // This UNIFIES the prior create-vs-modify split (which authorized create-on-PATCH via
     // `authorize_create` = parent-`acl:Append`). That split was the **V3** existence oracle: an agent
@@ -1728,6 +1738,7 @@ pub async fn patch_handler<S: Store>(
     } else {
         AccessMode::Append
     };
+    let required = create_mode(&target.iri, required);
     let granted = state
         .authorize_mode(&target, required, &token, origin)
         .await?;
