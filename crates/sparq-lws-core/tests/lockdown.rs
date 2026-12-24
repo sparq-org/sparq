@@ -23,21 +23,12 @@ const PRIVATE: &str = "/private/canary-name.ttl";
 const TRIPLE: &str = "<urn:canary:subject> <urn:canary:predicate> \"canary-object\" .\n";
 const QUERY: &str = "SELECT ?s ?o WHERE { GRAPH ?g { ?s <urn:canary:predicate> ?o } }";
 
-/// The operator and probe routes. An unserved path answers like any other absent resource, so
-/// the list may run ahead of the build.
-const ADMIN: &[&str] = &[
-    "/admin",
-    "/admin/",
-    "/admin/snapshot",
-    "/admin/drain",
-    "/admin/reconcile",
-    "/admin/compact",
-    "/admin/crypt/rotate-dek",
-    "/admin/crypt/rewrap",
-    "/admin/crypt/reencrypt",
-    "/livez",
-    "/readyz",
-];
+const SNAPSHOT: &str = "/admin/snapshot";
+
+/// Every operator and probe route the executable serves. A new route adds itself here, with
+/// its operator token in `operator_routes_expose_nothing` if it has one, or it stays disabled
+/// and untested. Its success then needs an assertion beside the snapshot's.
+const ROUTES: &[&str] = &[SNAPSHOT, "/livez", "/readyz"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Caller {
@@ -118,14 +109,22 @@ async fn operator_routes_expose_nothing(mode: Mode) {
         .into();
     blob_names(&f.data().join("blobs"), &mut secrets);
     assert!(secrets.len() > 3, "the corpus must have stored bodies");
+    // In Solid mode the fixture signs no request, so the owner would repeat the anonymous caller.
+    let callers: &[Caller] = match mode {
+        Mode::Solid => &[Caller::Anonymous, Caller::Operator],
+        Mode::Lws => &[Caller::Anonymous, Caller::Operator, Caller::Owner],
+    };
     let mut snapshots = 0;
-    for path in ADMIN {
+    for path in ROUTES {
         for method in [Method::GET, Method::HEAD, Method::POST, Method::OPTIONS] {
-            for caller in [Caller::Anonymous, Caller::Operator, Caller::Owner] {
+            for &caller in callers {
                 let request = call(&f, caller, &method, path).header("Accept", LWS_JSON);
                 let response = request.send().await.unwrap();
                 let status = response.status();
-                if *path == "/admin/snapshot" && method == Method::POST {
+                if *path != SNAPSHOT && method == Method::GET {
+                    assert_eq!(status, StatusCode::OK, "{path} as {caller:?}");
+                }
+                if *path == SNAPSHOT && method == Method::POST {
                     let allowed = caller == Caller::Operator;
                     assert_eq!(status == StatusCode::CREATED, allowed, "{caller:?}");
                     if allowed {

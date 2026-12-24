@@ -70,25 +70,44 @@ jobs:
       LWS_BLOB_TEST_ENDPOINT: http://127.0.0.1:9000
       LWS_BLOB_TEST_ACCESS_KEY: local-contract-user
       LWS_BLOB_TEST_SECRET_KEY: local-contract-password
+      # Match the toolchain directive in the pinned MinIO go.mod.
+      MINIO_GO_VERSION: "1.24.2"
+      # RELEASE.2025-04-22T22-12-26Z, commit 0d7408fc9969caf07de6a8c3a84f9fbb10a6739e.
+      MINIO_VERSION: v0.0.0-20250422221226-0d7408fc9969
+      # The object-store wrapper has no bucket API; avoid custom signing in the test.
+      MINIO_CLIENT_VERSION: v0.0.0-20250312172924-c1d5d4cbb4ca
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: lws-blob-object
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      # The key names every pin, so a version bump rebuilds both binaries.
+      - name: Restore the pinned MinIO binaries
+        id: minio-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Match the toolchain directive in the pinned MinIO go.mod.
-          go-version: "1.24.2"
+          path: ${{ runner.temp }}/minio-bin
+          key: minio-${{ runner.os }}-${{ runner.arch }}-go${{ env.MINIO_GO_VERSION }}-${{ env.MINIO_VERSION }}-${{ env.MINIO_CLIENT_VERSION }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.minio-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.MINIO_GO_VERSION }}
           cache: false
       - name: Install pinned MinIO and bucket client
+        if: steps.minio-cache.outputs.cache-hit != 'true'
         run: |
           export GOBIN="$RUNNER_TEMP/minio-bin"
           mkdir -p "$GOBIN"
-          # RELEASE.2025-04-22T22-12-26Z, commit 0d7408fc9969caf07de6a8c3a84f9fbb10a6739e.
-          go install github.com/minio/minio@v0.0.0-20250422221226-0d7408fc9969
-          # The object-store wrapper has no bucket API; avoid custom signing in the test.
-          go install github.com/minio/mc@v0.0.0-20250312172924-c1d5d4cbb4ca
+          go install "github.com/minio/minio@$MINIO_VERSION"
+          go install "github.com/minio/mc@$MINIO_CLIENT_VERSION"
+      # Only main's entries are visible to every branch, so only main saves.
+      - name: Save the pinned MinIO binaries
+        if: github.ref == 'refs/heads/main' && steps.minio-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/minio-bin
+          key: ${{ steps.minio-cache.outputs.cache-primary-key }}
       - name: Start isolated MinIO
         env:
           MINIO_ROOT_USER: ${{ env.LWS_BLOB_TEST_ACCESS_KEY }}
