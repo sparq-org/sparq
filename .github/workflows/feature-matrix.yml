@@ -371,7 +371,7 @@ jobs:
           rustup default stable
           rustup component add clippy
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           # sq-3sbrr — PER-CRATE cache key + save-only-on-main, unchanged
           # in strategy: rust-cache stores the DEPENDENCY build only, so keying by
@@ -487,7 +487,7 @@ jobs:
         run: |
           rustup default stable
           rustup component add clippy
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         if: steps.legs.outputs.legs != '0'
         with:
           shared-key: feature-matrix-check-tier-${{ matrix.shard }}
@@ -551,7 +551,7 @@ jobs:
         run: |
           rustup default stable
           rustup component add clippy
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: feature-matrix-sparq-lws-core-no-default-features
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -610,7 +610,7 @@ jobs:
         run: |
           rustup default stable
           rustup component add clippy
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: feature-matrix-sparq-server-no-default-features
           # sq-3sbrr: restore-only off main so PR/merge_group runs don't
@@ -677,7 +677,7 @@ jobs:
         run: |
           rustup default stable
           rustup component add clippy
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: feature-matrix-sparq-geo-no-default-features
           # sq-3sbrr: restore-only off main so PR/merge_group runs don't
@@ -732,7 +732,7 @@ jobs:
         # CI-economy: preinstalled runner-image stable (see the
         # opt-in-features note); no extra component needed here.
         run: rustup default stable
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: fedclient-boundary
           # sq-3sbrr: restore-only off main (see the opt-in-features note).
