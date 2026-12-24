@@ -521,10 +521,13 @@ pub fn verify_signed_response(
 /// Check, as an auditor who may see the private inputs, that the verdict is the one the
 /// committed inputs give.
 ///
-/// Every holder must hand over its opening, with exactly one value. A wrong verdict is
-/// refused, and that means that some party shared another input than it committed to, or
-/// deviated in the computation; the check cannot say who. It does not re-evaluate the disclosed join and does not spend
-/// the challenge.
+/// Every holder must hand over its opening, with exactly one value that a run could have
+/// shared. A wrong verdict is refused, and that means that some party shared another input than
+/// it committed to, or deviated in the computation; the check cannot say who. It does not
+/// re-evaluate the disclosed join and does not spend the challenge.
+///
+/// A run refuses an input above `(p − 1) / n` for `n` parties. The terms do not fix `n`, so this
+/// check uses the number of holders instead, and a run with more parties has a lower limit.
 pub fn audit_signed_response(
     response: &FederatedResponse,
     outcome: &SignedOutcome,
@@ -534,6 +537,7 @@ pub fn audit_signed_response(
 ) -> Result<(), MpcError> {
     require_consistent(response, query, terms)?;
     let inputs = outcome.open_inputs(terms, &response_digest(response, terms), openings)?;
+    let max = (crate::field::P - 1) / inputs.len().max(1) as u64;
     let mut total = 0u128;
     for (_, values) in &inputs {
         let [value] = values.as_slice() else {
@@ -541,6 +545,11 @@ pub fn audit_signed_response(
                 "audit: a holder must have committed to exactly one value".into(),
             ));
         };
+        if *value > max {
+            return Err(MpcError::Protocol(
+                "audit: a committed input is larger than any run accepts".into(),
+            ));
+        }
         total += u128::from(*value);
     }
     if (total > u128::from(query.threshold)) != response.over_threshold {
@@ -1041,15 +1050,19 @@ mod tests {
         }
     }
 
-    /// The audit wants one value from each holder, even where the sum would come out right.
+    /// The audit wants one value from each holder that a run accepts, even where the sum would
+    /// give the right verdict.
     #[test]
-    fn an_audit_refuses_a_holder_that_did_not_commit_to_one_value() {
+    fn an_audit_refuses_a_commitment_that_no_run_could_have_used() {
         let salaries = [30_000, 28_000, 26_000, 24_000];
         let (signed, terms, q) = signed_run(salaries, 1);
-        for (first, accepted) in [
-            (vec![30_000], true),
-            (vec![], false),
-            (vec![15_000, 15_000], false),
+        let max = (crate::field::P - 1) / 4;
+        for (first, refusal) in [
+            (vec![30_000], None),
+            (vec![], Some("exactly one value")),
+            (vec![15_000, 15_000], Some("exactly one value")),
+            (vec![max], None),
+            (vec![max + 1], Some("larger than any run accepts")),
         ] {
             let (commitments, openings): (Vec<_>, Vec<_>) = four_flatmates(salaries)
                 .iter()
@@ -1063,9 +1076,10 @@ mod tests {
                 .unzip();
             let outcome = sign_by_all(&terms, &signed.response, commitments, &openings);
             let audit = audit_signed_response(&signed.response, &outcome, &q, &terms, &openings);
-            match audit {
-                Ok(()) => assert!(accepted),
-                Err(e) => assert!(!accepted && e.to_string().contains("exactly one value")),
+            match (audit, refusal) {
+                (Ok(()), None) => {}
+                (Err(e), Some(part)) if e.to_string().contains(part) => {}
+                (audit, _) => panic!("expected {refusal:?}, got {audit:?}"),
             }
         }
     }
