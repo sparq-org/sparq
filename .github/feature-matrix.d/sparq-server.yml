@@ -37,9 +37,11 @@
 # sq-lsp7k.9.3: the default-OFF prefix-completion endpoint (`GET /complete`). The
 # route, config/env flag, AppState generation cache, pure-index sparq-text dependency, direct
 # config tests, and `tests/complete.rs` stale-generation end-to-end witness are all cfg-gated.
+# `complete-rank` implies `complete`; `solid-authz` and `backup` are here because the suite
+# checks that completion is refused under per-user permissions and follows a restore.
 - name: "sparq-server (complete — GET /complete prefix completion)"
   crate: "sparq-server"
-  features: "complete"
+  features: "complete-rank,solid-authz,backup"
   test: true
 
 # sq-21kp: the OPT-IN per-query access audit log (CDMC CD-2 /

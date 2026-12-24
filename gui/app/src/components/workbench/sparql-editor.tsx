@@ -19,6 +19,7 @@ import { Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { handleEditorKeyDown } from "@/lib/editor-keys";
+import { useSparqlCompletion } from "@/components/workbench/sparql-completion";
 import {
   type SparqlToken,
   tokenizeSparql,
@@ -73,6 +74,8 @@ export function WorkbenchSparqlEditor({
   className,
 }: SparqlEditorProps) {
   const preRef = React.useRef<HTMLPreElement>(null);
+  const textareaRef = React.useRef<HTMLTextAreaElement>(null);
+  const completion = useSparqlCompletion({ value, onChange, textareaRef, mirrorRef: preRef });
 
   // Keep the highlight layer's scroll offset in lockstep with the textarea (long queries that
   // overflow vertically/horizontally must scroll both layers together).
@@ -83,16 +86,13 @@ export function WorkbenchSparqlEditor({
     }
   }, []);
 
-  // (sq-rcuvq) Merge editor hotkeys (Ctrl+/, Tab, Shift+Tab) with any parent-provided handler.
-  // The hotkeys handler calls e.preventDefault() for its keys; the parent handler (e.g.
-  // Ctrl+Enter → run query) is always called after so its own keys still fire.
-  const mergedKeyDown = React.useCallback(
-    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      handleEditorKeyDown(e, "#", onChange);
-      onKeyDown?.(e);
-    },
-    [onChange, onKeyDown],
-  );
+  // The completion popup sees a key first, then the editor hotkeys (Ctrl+/, Tab, Shift+Tab),
+  // then the parent (e.g. Ctrl+Enter → run query). (sq-rcuvq)
+  const mergedKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (completion.onKeyDown(e)) return;
+    handleEditorKeyDown(e, "#", onChange);
+    onKeyDown?.(e);
+  };
 
   const tokens = React.useMemo(() => tokenizeSparql(value), [value]);
 
@@ -136,15 +136,23 @@ export function WorkbenchSparqlEditor({
             `spellCheck` off — SPARQL is not prose. The id stays `repl-query` so the existing
             tauri-driver e2e (gui/e2e/run-e2e.mjs) keeps finding the editor. */}
         <textarea
+          ref={textareaRef}
           id={id}
           aria-label={ariaLabel}
           value={value}
           spellCheck={false}
           autoCapitalize="off"
           autoCorrect="off"
-          onChange={(e) => onChange(e.target.value)}
+          {...completion.textareaProps}
+          onChange={(e) => {
+            onChange(e.target.value);
+            completion.onInput(e.target);
+          }}
           onKeyDown={mergedKeyDown}
-          onScroll={(e) => syncScroll(e.currentTarget)}
+          onScroll={(e) => {
+            syncScroll(e.currentTarget);
+            completion.onScroll();
+          }}
           className={cn(
             "absolute inset-0 block h-full w-full resize-none bg-transparent text-transparent caret-foreground outline-none",
             "selection:bg-primary/30",
@@ -152,6 +160,7 @@ export function WorkbenchSparqlEditor({
             EDITOR_TEXT_CLASS,
           )}
         />
+        {completion.popup}
       </div>
 
       {missing.length > 0 && (

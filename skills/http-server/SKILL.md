@@ -11,7 +11,7 @@ with `--persist DIR` (updates WAL-fsync'd, survive a restart with no rebuild; se
 "Durability" gotcha). It implements the **SPARQL 1.1 Protocol** (`query` + `update` at
 `/sparql`) and the **Graph Store HTTP Protocol** (read + write), with `Accept`-driven
 content negotiation, hardening guards, Prometheus `/metrics`, WebSocket + SSE subscriptions,
-and opt-in grouped facet counts, prefix completion, time-travel, and GeoSPARQL.
+and opt-in grouped facet counts, IRI/label completion, time-travel, and GeoSPARQL.
 
 Build with the default-off `response-compression` feature to negotiate gzip or zstd for outbound
 result bodies from `Accept-Encoding`. Compression is transport-transparent and streaming; SSE
@@ -1161,35 +1161,46 @@ READ, so `--auth-token-read` gates it. It is double opt-in and OFF by default: t
 feature compiles the route + `sparq-introspect` dependency, and `--facets` / `SPARQ_FACETS=1`
 serves it. Feature on but flag off gives `404`; feature off compiles no route or dependency.
 
-**5c-ter. IRI/label prefix completion (OPT-IN, `sq-lsp7k.9.3`; feature
-`complete`).** `GET /complete?q=<prefix>&limit=<k>` returns case-insensitive prefix matches from
-complete IRI strings, IRI local names, and literal `rdfs:label` / `skos:prefLabel` values. `q` is
-required (missing → `400`); `limit` defaults to 20 and is capped at 100. The response is a JSON
-array in deterministic rank/key/id/source order:
+**5c-ter. IRI/label completion (OPT-IN, `sq-lsp7k.9.3`; feature `complete`).**
+`GET /complete?q=<text>` returns the IRIs of the **default graph** whose full text, local name, or
+`rdfs:label` / `skos:prefLabel` begins with `q`, ignoring case. Blank nodes are never offered.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `q` | required, up to 1024 bytes | what has been typed |
+| `limit` | `20`, at most `100` | candidates to return |
+| `lang` | any | language ranges, best first, comma-separated (`en,de`); labels in other languages are left out, untagged ones stay |
+| `fuzzy` | `0` | typos to tolerate, `0` to `2` (one from three typed characters, two from six) |
+| `distinct` | `false` | `true` returns each IRI once, as its best match |
 
 ```json
 [
-  {"iri":"http://ex/alice","key":"alice","kind":"localName","score":0.0},
-  {"iri":"http://ex/alice","key":"alice","kind":"label","score":0.0}
+  {"iri":"http://ex/alice","key":"alice","kind":"localName","score":0.0,"edits":0,"label":"Alice"},
+  {"iri":"http://ex/alice","key":"alice","kind":"label","score":0.0,"edits":0,"label":"Alice"}
 ]
 ```
 
-`kind` is `iri`, `localName`, or `label`. One entity may appear more than once when multiple keys
-or sources match. v1 passes no external rank scores, so `score` is `0.0`; PageRank-backed ranking
-is a separate composition step. The server pins one immutable generation, lazily builds its
-`CompletionIndex` on the blocking pool, caches it in `AppState`, and rebuilds when a later update
-publishes a different generation. Thus a successful update is visible to the next completion
-request without serving stale candidates.
+`kind` (`iri`, `localName`, `label`) says what matched, and `key` is the folded text that did.
+`label` (with `lang` when tagged) is the label to show: the one that matched, or else the best one.
+The order is fewer typos, higher `score`, better language, then text, and does not depend on load
+order. `score` is `0.0` unless `--complete-rank` is set (feature `complete-rank`, which adds
+`sparq-algos`): then it is the IRI's PageRank in the default graph.
 
 ```sh
 cargo run -p sparq-server --features complete -- data.ttl --complete
 curl -G http://127.0.0.1:3030/complete --data-urlencode 'q=ali' --data-urlencode 'limit=10'
 ```
 
-The endpoint is a READ, so `--auth-token-read` gates it. It is double opt-in and OFF by default:
-the `complete` cargo feature compiles the route and the pure-index `sparq-text` dependency
-(`default-features = false`), while `--complete` / `SPARQ_COMPLETE=1` serves it. Feature on but
-flag off gives `404`; feature off compiles no route, cache, or text dependency.
+The endpoint is a READ, so `--auth-token-read` gates it (`401`), and the query timeout and
+concurrency limit apply. A bad parameter is a `400`. It is double opt-in and OFF by default: the
+cargo feature compiles it, and `--complete` / `SPARQ_COMPLETE=1` serves it (`404` otherwise).
+**With `--solid-authz` it always answers `403`**: it cannot apply per-user graph permissions.
+
+The first request after an update builds the index again, over the whole default graph, and later
+ones reuse it; with `--complete-rank` that build also runs PageRank. Each answer comes from the
+generation current when the request arrived, so a completed update, deletions included, shows in
+the next answer. On a large graph with frequent updates, expect that build to use up the timeout; a build that
+has started finishes all the same, and later requests find it.
 
 **5d. Triple Pattern Fragments / LDF source endpoint (OPT-IN, `sq-bzh1`).** A server can expose
 itself as a low-cost [Linked Data Fragments](http://linkeddatafragments.org/) /
@@ -1618,7 +1629,8 @@ env overrides the default.
 | `--time-travel-max-age SECS` | `SPARQ_TIME_TRAVEL_MAX_AGE` | off | (feature) age-out window |
 | `--federation-descriptors` | `SPARQ_FEDERATION_DESCRIPTORS` | off | (feature `federation-descriptors`) serve a VoID at `/.well-known/void` + a SPARQL Service Description on `GET /sparql` with no query — see "Federation discovery" |
 | `--facets` | `SPARQ_FACETS` | off | (feature `facets`) serve `POST /facets` grouped type/predicate/value counts over a pinned snapshot; read-gated — see "Grouped facet counts" (sq-lsp7k.5.2) |
-| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<prefix>&limit=<k>` IRI/local-name/label prefix completion from a generation-cached index; read-gated — see "IRI/label prefix completion" (sq-lsp7k.9.3) |
+| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<text>` IRI/local-name/label completion over the default graph; read-gated, refused under `--solid-authz` — see "IRI/label completion" (sq-lsp7k.9.3) |
+| `--complete-rank` | `SPARQ_COMPLETE_RANK` | off | (feature `complete-rank`) order `/complete` by PageRank, computed again after each update |
 | `--tpf` | `SPARQ_TPF` | off | (feature `tpf`) serve a Triple Pattern Fragments / LDF source endpoint at `GET /tpf?subject=&predicate=&object=` (paged, full Hydra paging incl. `first`/`last`, read-only); same flag also serves brTPF bind-restricted fragments (`values` param / `POST` body) when built with the `brtpf` feature — see "Triple Pattern Fragments" |
 | `--shacl` | `SPARQ_SHACL` | off | (feature `shacl`) serve the SHACL validate endpoint `POST /shacl/validate` — POST a shapes graph, the server validates its loaded data graph against it; JSON report (default) or W3C report Turtle (`Accept: text/turtle`); read-only — see "SHACL validation endpoint" |
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
@@ -1973,7 +1985,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   discovery"). `facets` (default **off**, `sq-lsp7k.5.2`) uses the same light
   `sparq-introspect` dependency for `POST /facets`, still gated at runtime by `--facets`.
   `complete` (default **off**, `sq-lsp7k.9.3`) pulls `sparq-text` with its default
-  features disabled and serves `GET /complete`, still gated at runtime by `--complete`.
+  features disabled and serves `GET /complete`, still gated at runtime by `--complete`; `complete-rank` adds
+  `sparq-algos` for `--complete-rank`.
   Run feature tests: `cargo test -p sparq-server --features time-travel` / `--features geo` /
   `--features federation-descriptors` / `--features facets` / `--features complete`.
 - **Named graphs are real (since conformance round 3).** The engine stores the FULL dataset

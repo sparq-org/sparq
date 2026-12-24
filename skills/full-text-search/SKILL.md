@@ -1,6 +1,6 @@
 ---
 name: full-text-search
-description: "Full-text search and IRI/label prefix completion via sparq-text: build TextIndex or CompletionIndex and run text: magic predicates inside SPARQL. Use for keyword/prefix/phrase/proximity or opt-in typo-tolerant search, relevance ranking, or entity autocomplete in a sparq Graph."
+description: "Full-text search and IRI/label completion (prefix and typo-tolerant) via sparq-text: build TextIndex or CompletionIndex and run text: magic predicates inside SPARQL. Use for keyword/prefix/phrase/proximity or opt-in typo-tolerant search, relevance ranking, or entity autocomplete in a sparq Graph."
 ---
 
 # sparq full-text search (sparq-text)
@@ -72,14 +72,31 @@ Highlighting (default-OFF `highlight` feature — re-exported at crate root as `
 - `snippet(text: &str, query_token: &str, context_chars: usize) -> Option<Snippet>` — after resolving a hit id to its literal lexical form, find every occurrence of one default-analyzer token and render a word-trimmed contiguous window with `<mark>` / `</mark>` around each occurrence. Matching is case-insensitive; `Snippet.spans` contains absolute half-open UTF-8 byte ranges into the complete `text`. Empty text, a query that is not exactly one token, and no match return `None`. sq-lsp7k.19
 
 Completion (always available, `complete` module — re-exported at crate root):
-- `CompletionIndex::build(&graph)` indexes every IRI under its full IRI and local name,
-  plus literal values attached through `rdfs:label` or `skos:prefLabel`.
-- `CompletionIndex::apply_delta(&mut self, graph, inserts, deletes)` mirrors newly interned IRIs and inserted `rdfs:label`/`skos:prefLabel` triples after `Graph::apply_delta`; deletes are a documented no-op. `reconcile(&graph)` scans the appended dictionary tail plus label triples involving a new subject or object, while `is_consistent_with` / `needs_rebuild` expose the same append-only staleness contract as `TextIndex`. Label triples added solely between pre-existing terms must be forwarded through `apply_delta`.
-- `complete(prefix, k, scores)` returns case-insensitive prefix matches ordered by
-  descending injected entity score, then key and id. Pass `None` for lexical ordering.
-- Results are `Candidate { id, key, kind, score }`; label candidates carry the subject
-  entity id, and `CandidateKind::Label(predicate_id)` records their predicate.
-- Matching is prefix-only; fuzzy completion is intentionally outside this index.
+- `CompletionIndex::build(&graph)` indexes every IRI used in a triple of the graph, under its full
+  text and its local name (as written and percent-decoded), plus the literal labels given by
+  `rdfs:label` and `skos:prefLabel`. `build_with(&graph, CompletionConfig { label_predicates })`
+  takes other label predicates, most preferred first. Blank nodes and their labels are never
+  offered. One index covers one `Graph`; a named graph needs its own.
+- `complete(&graph, &query)` takes `CompletionQuery { limit, scores, languages, max_edits,
+  distinct_entities, ..CompletionQuery::new(prefix, limit) }` and returns
+  `Vec<Candidate { id, key, kind, score, edits }>`. `id` is always the entity, also for a label
+  match, whose `CandidateKind::Label { predicate, literal }` gives the ids of both.
+  - Text is compared after NFC and case folding: `É` in either form and `STRASSE`/`straße` match.
+    Accents count, so `cafe` finds `café` only as a typo.
+  - `max_edits` (0 to `MAX_COMPLETION_EDITS` = 2, default 0) tolerates typos: one from three typed
+    characters, two from six.
+  - `languages` are BCP 47 ranges, best first. Labels in other languages are left out; untagged
+    labels, IRIs and local names always stay.
+  - `scores: Option<&CompletionScores>` maps an entity id to its importance. For PageRank, pair
+    `sparq_algos::NodeGraph::dict_id(i)` with `pagerank(..)[i]`; the crate does not depend on it.
+  - Order: fewer typos, higher score, better language, key, IRI, source. It depends on the data,
+    not on the load order.
+- `label(&graph, &candidate, languages)` is the literal to show beside a candidate: the label that
+  matched, or else the entity's best one.
+- `apply_delta(&graph, inserts, deletes)` after every `Graph::apply_delta` keeps the index equal to
+  a fresh build, deletions included. **A missed batch cannot be detected or caught up with: build
+  again.** Build again also after anything that renumbers ids (reopening, `vacuum`, replacing the
+  graph).
 
 SPARQL rewrite (`engine` feature, default on — `rewrite` module):
 - `query_text(graph: &Graph, sparql: &str, index: &TextIndex) -> Result<QueryResult, String>` — parse, rewrite `text:` patterns, evaluate.
@@ -185,7 +202,7 @@ sparq-text = { path = "../sparq-text", default-features = false }   # or default
 
 - **Feature flags.** `engine` (default on) brings in the `rewrite` module + `sparq-engine`/`spargebra` (with NO engine default features) — needed for `query_text`/`prepare_text`/`rewrite_query` and all `text:` magic predicates. `engine-builtins` (default on) turns the engine's `regex` (SPARQL REGEX/REPLACE) + `digest` (hash builtins) back on, so a `text:` rewrite over a query that ALSO uses those builtins works. `parallel` (default on) rayon-shards `TextIndex::build` and forwards the engine's parallel execution. `fuzzy` is default-OFF and adds only the bounded deletion-neighbour index/API plus the `text:fuzzy`/`text:maxDistance` rewrite arms. `highlight` is default-OFF and adds only literal snippet extraction; it has no index, engine, or dependency edge. Disable defaults for the bare index (tokenizer + `TextIndex` + BM25) with no engine in the graph; take `features = ["engine"]` ONLY for the lean wasm shape (engine present, but no rayon/regex/digest/fuzzy/highlight — what the `sparq-text-wasm` bundle does). sq-lsp7k.14 sq-lsp7k.19
 - **Fuzzy constraints.** `TextIndex::fuzzy` and `text:fuzzy` accept exactly one analyzed token (not a phrase or prefix expression); `max_distance`/`text:maxDistance` must be `0..=2`. Each result is admitted iff exact Levenshtein distance is within the bound. When one literal contains several admitted tokens, its best `(distance, -BM25, term)` candidate wins, so each literal appears once.
-- **In-browser ("W-text") bundle.** `crates/sparq-text-wasm` (sq-jbe6) compiles the `engine`-on `sparq-text` (BM25 index + `text:` rewrite + `sparq-engine`) to `wasm32-unknown-unknown` as a SEPARATE, lazy-loaded bundle (NOT in the lean `sparq-wasm` bundle), for the showcase site's `/surface/full-text` page. It exposes a stateless one-shot `TextSearch`: `query(data, format, sparql)` (parse → build a **positions-enabled** index → rewrite + run the `text:` query → SPARQL-1.1-JSON) and `indexStats(data, format)` (a `{docs,tokens,heapBytes,hasPositions}` footprint — the index-build memory is the bundle's risk, so keep the corpus small). `parallel` is off (no wasm threads); the tokenizer's `unicode-segmentation` is pure-Rust and wasm-portable. Build with `wasm-pack build crates/sparq-text-wasm --target web --release`.
+- **In-browser ("W-text") bundle.** `crates/sparq-text-wasm` (sq-jbe6) compiles the `engine`-on `sparq-text` (BM25 index + `text:` rewrite + `sparq-engine`) to `wasm32-unknown-unknown` as a SEPARATE, lazy-loaded bundle (NOT in the lean `sparq-wasm` bundle), for the showcase site's `/surface/full-text` page. It exposes a stateless one-shot `TextSearch`: `query(data, format, sparql)` (parse → build a **positions-enabled** index → rewrite + run the `text:` query → SPARQL-1.1-JSON) and `indexStats(data, format)` (a `{docs,tokens,heapBytes,hasPositions}` footprint — the index-build memory is the bundle's risk, so keep the corpus small). Its `TermCompletion` class keeps a `CompletionIndex`: `new TermCompletion(data, format)`, `complete(prefix, limit, languages, maxEdits)` → JSON `[{iri, kind, label?, lang?, edits}]`, most used entities first, and `free()`; the workbench's SPARQL editor uses it. `parallel` is off (no wasm threads); the tokenizer's `unicode-segmentation` is pure-Rust and wasm-portable. Build with `wasm-pack build crates/sparq-text-wasm --target web --release`.
 - **What gets indexed.** Only plain/`xsd:string` and language-tagged literals from the graph's dictionary. Typed literals (numbers, dates, `geo:wktLiteral`, ...) are skipped.
 - **Per-graph indexes.** Dictionary ids are local to each graph. Named graphs have their own dictionaries — build one `TextIndex` per graph you want searchable, and pass the matching index to `query_text`. Hits come from the index you pass (typically the default graph's).
 - **`text:phrase` / `text:near` need positions.** Running either against the cheap `TextIndex::build` index is a **hard query error** ("text:phrase/text:near requires a positions-enabled index; build it with TextIndex::build_with_positions"), not a silent empty result. The bare `TextIndex::phrase(...)` / `phrase_near(...)` methods **panic** in the same situation — guard with `has_positions()` if unsure.

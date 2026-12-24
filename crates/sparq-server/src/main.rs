@@ -111,6 +111,8 @@
 //!   --complete                [sq-lsp7k.9.3] (feature `complete`) serve the OPT-IN
 //!                             prefix-completion endpoint `GET /complete`. Read-only. Off by default
 //!                                                                        [off, env SPARQ_COMPLETE=1]
+//!   --complete-rank           (feature `complete-rank`) order completions by PageRank, computed
+//!                             when the completion index is built        [off, env SPARQ_COMPLETE_RANK=1]
 //!   --brtpf-max-bindings N    [sq-r74h] (feature `brtpf`) DoS cap on the brTPF binding-set
 //!                             MAPPING COUNT — one index scan runs per mapping, so cost is super-linear
 //!                             in the count, not the bytes (413 beyond), 0 off
@@ -471,6 +473,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // AppState cache. Read-only. Off by default (env SPARQ_COMPLETE=1).
             #[cfg(feature = "complete")]
             "--complete" => config.complete = true,
+            #[cfg(feature = "complete-rank")]
+            "--complete-rank" => config.complete_rank = true,
             // sq-bzh1 (epic sq-3183): OPT-IN Triple Pattern Fragments / LDF source
             // endpoint — serve a paged RDF fragment of a triple pattern at GET /tpf with Hydra
             // controls. Read-only. Off by default (env SPARQ_TPF=1).

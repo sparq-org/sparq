@@ -7,9 +7,11 @@
 //! site's `/surface/full-text` page (the "quick brown fox" example: keyword →
 //! BM25-ranked literals; `text:matches` / `text:score` SELECT).
 //!
-//! Every method is a stateless one-shot — it parses the supplied document, builds the
+//! It also exposes [`TermCompletion`], which completes IRIs and labels for an editor.
+//!
+//! Every [`TextSearch`] method is a stateless one-shot — it parses the supplied document, builds the
 //! [`TextIndex`] over it, runs the request, and returns a string —
-//! so the JS side never holds a long-lived index handle. The bundle ALWAYS builds the
+//! so the JS side never holds a long-lived index handle for it. The bundle ALWAYS builds the
 //! index with positions ([`TextIndex::build_with_positions`]) so the positional
 //! predicates (`text:phrase` / `text:near`) work alongside the BM25 ones; a tiny demo
 //! corpus keeps the extra positional map (the index-build memory risk the bead flags)
@@ -40,8 +42,14 @@
 //! ```
 #![forbid(unsafe_code)] // sq-jbe6: crate has zero `unsafe`
 
-use sparq_core::Graph;
-use sparq_text::{query_text, TextIndex};
+use std::ops::ControlFlow;
+
+use sparq_core::dict::{split_lang_dir, TermParts};
+use sparq_core::{json::push_string, Graph};
+use sparq_text::{
+    query_text, CandidateKind, CompletionConfig, CompletionIndex, CompletionQuery,
+    CompletionScores, TextIndex,
+};
 use wasm_bindgen::prelude::*;
 
 /// The minimal in-tab full-text-search entry point: parse an RDF document, build the
@@ -110,9 +118,150 @@ fn index_stats_json(index: &TextIndex) -> String {
     )
 }
 
+/// Predicates whose values name an entity in common vocabularies, best first.
+const LABEL_PREDICATES: [&str; 6] = [
+    "http://www.w3.org/2000/01/rdf-schema#label",
+    "http://www.w3.org/2004/02/skos/core#prefLabel",
+    "http://xmlns.com/foaf/0.1/name",
+    "https://schema.org/name",
+    "http://schema.org/name",
+    "http://purl.org/dc/terms/title",
+];
+
+/// Completion over the IRIs and labels of one RDF document. Labels are the values of
+/// `rdfs:label`, `skos:prefLabel`, `foaf:name`, `schema:name` and `dcterms:title`.
+///
+/// Unlike [`TextSearch`] this keeps its index, because an editor asks once per keystroke. Call
+/// `free()` when the document changes, and build another.
+///
+/// ```js
+/// const terms = new TermCompletion(data, "trig");
+/// JSON.parse(terms.complete("ali", 10, ["en"], 1));
+/// // [{"iri":"http://ex/alice","kind":"label","label":"Alice","lang":"en","edits":0}]
+/// terms.free();
+/// ```
+#[wasm_bindgen]
+pub struct TermCompletion {
+    graph: Graph,
+    index: CompletionIndex,
+    /// How many triples mention each term: what is used most is offered first.
+    uses: CompletionScores,
+}
+
+#[wasm_bindgen]
+impl TermCompletion {
+    /// Parses and indexes `data`, in the formats [`TextSearch::query`] takes. Named graphs are
+    /// folded into one. Errors if the document fails to parse.
+    #[wasm_bindgen(constructor)]
+    pub fn new(data: &str, format: &str) -> Result<TermCompletion, JsError> {
+        Self::load(data, format).map_err(|e| JsError::new(&e))
+    }
+
+    /// The best `limit` entities for the text typed so far, as a JSON array of
+    /// `{"iri","kind","label"?,"lang"?,"edits"}` with `kind` one of `"iri"`, `"localName"` and
+    /// `"label"`, for what matched. `label` is the matching label, or else the entity's
+    /// best one. Each entity appears once. `languages` and `max_edits` are
+    /// [`CompletionQuery`]'s: preferred label languages, and typos to tolerate (0 to 2).
+    pub fn complete(
+        &self,
+        prefix: &str,
+        limit: usize,
+        languages: Vec<String>,
+        max_edits: u8,
+    ) -> String {
+        let languages: Vec<&str> = languages.iter().map(String::as_str).collect();
+        let query = CompletionQuery {
+            scores: Some(&self.uses),
+            languages: &languages,
+            max_edits,
+            distinct_entities: true,
+            ..CompletionQuery::new(prefix, limit)
+        };
+        let mut out = String::from("[");
+        for candidate in self.index.complete(&self.graph, &query) {
+            let TermParts::Iri { prefix, suffix } = self.graph.dict().term_parts(candidate.id)
+            else {
+                continue;
+            };
+            if out.len() > 1 {
+                out.push(',');
+            }
+            out.push_str("{\"iri\":");
+            push_string(&mut out, &format!("{prefix}{suffix}"));
+            out.push_str(",\"kind\":");
+            out.push_str(match candidate.kind {
+                CandidateKind::Iri => "\"iri\"",
+                CandidateKind::LocalName => "\"localName\"",
+                CandidateKind::Label { .. } => "\"label\"",
+            });
+            let label = self.index.label(&self.graph, &candidate, &languages);
+            if let Some(TermParts::Lit { value, lang, .. }) =
+                label.map(|literal| self.graph.dict().term_parts(literal))
+            {
+                out.push_str(",\"label\":");
+                push_string(&mut out, value);
+                if let Some(slot) = lang {
+                    out.push_str(",\"lang\":");
+                    push_string(&mut out, split_lang_dir(slot).0);
+                }
+            }
+            out.push_str(&format!(",\"edits\":{}}}", candidate.edits));
+        }
+        out.push(']');
+        out
+    }
+}
+
+impl TermCompletion {
+    fn load(data: &str, format: &str) -> Result<Self, String> {
+        let (dict, triples) = Graph::parse_to_triples(data, format)?;
+        let graph = Graph::from_parts(dict, triples);
+        let label_predicates = LABEL_PREDICATES
+            .map(oxrdf::NamedNode::new_unchecked)
+            .to_vec();
+        let index = CompletionIndex::build_with(&graph, CompletionConfig { label_predicates });
+        let mut uses = CompletionScores::default();
+        let _ = graph.store().scan_batches(&[None; 3], None, |scan| {
+            for id in scan.rows.iter().flatten() {
+                *uses.entry(*id).or_insert(0.0) += 1.0;
+            }
+            ControlFlow::Continue(())
+        });
+        Ok(Self { graph, index, uses })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One row per entity, the most used first, with text escaped for JSON.
+    #[test]
+    fn completes_iris_and_labels_as_json() {
+        let terms = TermCompletion::load(
+            r#"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+            <http://e/alina> <http://e/p> <http://e/alice> .
+            <http://e/alibi> <http://xmlns.com/foaf/0.1/name> "Bobby" .
+            <http://g/1> { <http://e/bob> <http://e/p> <http://e/alice> .
+              <http://e/alice> rdfs:label "Ali \"A\" Smith"@en-GB , "Alice"@fr . }"#,
+            "trig",
+        )
+        .unwrap();
+        assert_eq!(
+            terms.complete("ali", 10, vec!["en".into()], 0),
+            r#"[{"iri":"http://e/alice","kind":"label","label":"Ali \"A\" Smith","lang":"en-GB","edits":0},{"iri":"http://e/alibi","kind":"localName","label":"Bobby","edits":0},{"iri":"http://e/alina","kind":"localName","edits":0}]"#
+        );
+        assert_eq!(
+            terms.complete("bobb", 10, vec![], 0),
+            r#"[{"iri":"http://e/alibi","kind":"label","label":"Bobby","edits":0}]"#
+        );
+        assert_eq!(
+            terms.complete("http://e/bbo", 10, vec![], 2),
+            r#"[{"iri":"http://e/bob","kind":"iri","edits":1}]"#
+        );
+        assert_eq!(terms.complete("zzz", 10, vec![], 0), "[]");
+        assert!(TermCompletion::load("not turtle", "turtle").is_err());
+    }
 
     // The quick-brown-fox example the /surface/full-text page demonstrates: two literals,
     // one of which contains both "quick" and "fox".

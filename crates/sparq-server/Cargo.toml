@@ -233,6 +233,10 @@ facets = ["server", "dep:sparq-introspect"]
 # `--complete` / `SPARQ_COMPLETE=1` enables the route at runtime. `default-features = false` on
 # the dependency keeps sparq-text's engine/parallel stack out of this feature.
 complete = ["server", "dep:sparq-text"]
+# `complete-rank` (default OFF) adds PageRank ordering to `/complete`, enabled at runtime by
+# `--complete-rank` / `SPARQ_COMPLETE_RANK=1`. Separate from `complete` so that completion alone
+# carries no graph-analytics code.
+complete-rank = ["complete", "dep:sparq-algos"]
 # (sq-bzh1, epic sq-3183) `tpf` (default OFF) exposes a Triple Pattern Fragments /
 # Linked Data Fragments (Hartig LDF) READ-ONLY source endpoint at `GET /tpf?subject=&predicate=&
 # object=`: a paged RDF fragment of the triples matching one triple pattern, with Hydra controls
@@ -480,6 +484,8 @@ sparq-introspect = { path = "../sparq-introspect", version = "0.1.9", optional =
 # feature. Disable sparq-text's defaults so this edge does not pull its engine rewrite or rayon;
 # sparq-server already owns the queried Graph and needs only CompletionIndex.
 sparq-text = { path = "../sparq-text", version = "0.1.9", optional = true, default-features = false }
+# Behind the opt-in `complete-rank` feature only: PageRank as the completion score.
+sparq-algos = { path = "../sparq-algos", version = "0.1.9", optional = true }
 # Behind the opt-in `geo` feature only (geof_registry; its own default `engine`
 # feature is this same sparq-engine, so the graph gains just the georust stack).
 sparq-geo = { path = "../sparq-geo", version = "0.1.9", optional = true }

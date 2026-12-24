@@ -76,6 +76,11 @@ rayon = { workspace = true, optional = true }
 # UAX #29 word segmentation for the tokenizer — pure Rust, zero transitive deps
 # (deliberately NOT tantivy: the index here is a few hundred lines of owned code).
 unicode-segmentation = "1"
+# Canonical composition for completion keys. Already in the workspace graph through `url`;
+# only the UTF-8 normalizer and its compiled data are enabled.
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
+# Percent-decoded local names for completion.
+percent-encoding.workspace = true
 
 [dev-dependencies]
 # sq-z1xv8 — the shared ratchet-floor constants. DEV-ONLY (zero-dep,

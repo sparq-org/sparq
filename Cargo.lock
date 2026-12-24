@@ -6106,6 +6106,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sparesults",
+ "sparq-algos",
  "sparq-core",
  "sparq-engine",
  "sparq-geo",
@@ -6240,7 +6241,9 @@ dependencies = [
 name = "sparq-text"
 version = "0.1.9"
 dependencies = [
+ "icu_normalizer",
  "oxrdf 0.3.3",
+ "percent-encoding",
  "proptest",
  "rand 0.10.1",
  "rayon",
@@ -6258,6 +6261,7 @@ name = "sparq-text-wasm"
 version = "0.1.9"
 dependencies = [
  "getrandom 0.3.4",
+ "oxrdf 0.3.3",
  "sparq-core",
  "sparq-engine",
  "sparq-text",

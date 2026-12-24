@@ -14,7 +14,10 @@ pub mod rewrite;
 pub mod snippet;
 pub mod tokenize;
 
-pub use complete::{Candidate, CandidateKind, CompletionIndex};
+pub use complete::{
+    Candidate, CandidateKind, CompletionConfig, CompletionIndex, CompletionQuery,
+    CompletionScores, MAX_COMPLETION_EDITS,
+};
 #[cfg(feature = "fuzzy")]
 pub use fuzzy::{FuzzyError, FuzzyHit, DEFAULT_MAX_DISTANCE, MAX_DISTANCE};
 pub use index::{Hit, TermStats, TextIndex};
