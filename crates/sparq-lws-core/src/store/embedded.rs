@@ -231,6 +231,7 @@ struct GraphActor {
     /// the number of in-flight requests, which the server's own concurrency limits already cap.
     tx: mpsc::UnboundedSender<Job>,
     thread: Option<std::thread::JoinHandle<()>>,
+    lifecycle: Arc<super::Lifecycle>,
 }
 
 impl GraphActor {
@@ -242,9 +243,10 @@ impl GraphActor {
     /// `lifecycle` is told when the actor stops serving.
     fn spawn(graph: Graph, lifecycle: Arc<super::Lifecycle>) -> Result<Self, SparqError> {
         let (tx, rx) = mpsc::unbounded_channel::<Job>();
+        let actor_lifecycle = lifecycle.clone();
         let thread = std::thread::Builder::new()
             .name(ACTOR_THREAD_NAME.to_string())
-            .spawn(move || actor_loop(graph, rx, &lifecycle))
+            .spawn(move || actor_loop(graph, rx, &actor_lifecycle))
             .map_err(|e| {
                 SparqError::Backend(format!(
                     "fatal: embedded graph actor thread spawn failed: {}",
@@ -254,7 +256,15 @@ impl GraphActor {
         Ok(Self {
             tx,
             thread: Some(thread),
+            lifecycle,
         })
+    }
+
+    /// The error for a caller the actor can no longer answer. A panicking job drops its reply
+    /// sender before the actor records its stop, so that caller records it too.
+    fn stopped(&self) -> SparqError {
+        self.lifecycle.stop();
+        SparqError::Backend(ACTOR_STOPPED.into())
     }
 
     /// Send one engine closure to the actor and await its result off the reactor.
@@ -292,12 +302,8 @@ impl GraphActor {
             })),
             barrier,
         };
-        self.tx
-            .send(job)
-            .map_err(|_| SparqError::Backend(ACTOR_STOPPED.into()))?;
-        reply_rx
-            .await
-            .map_err(|_| SparqError::Backend(ACTOR_STOPPED.into()))?
+        self.tx.send(job).map_err(|_| self.stopped())?;
+        reply_rx.await.map_err(|_| self.stopped())?
     }
 }
 
@@ -354,7 +360,8 @@ impl Drop for SaveDirectories {
 /// This deliberately reproduces the previous slice's `Mutex` poisoning: a panic mid-update may have
 /// left the `Graph` half-mutated, so the fail-closed posture is to serve nothing further rather than
 /// hand out reads of a torn index. An indeterminate commit stops the actor the same way.
-/// `lifecycle` records the stop before any caller hears of it, so readiness fails with them.
+/// The stop is recorded in `lifecycle` before any caller hears of it, so readiness fails with
+/// them ([`GraphActor::stopped`] covers the caller of the panicking job).
 fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>, lifecycle: &super::Lifecycle) {
     let mut graph = ActorGraph {
         version_members: graph
