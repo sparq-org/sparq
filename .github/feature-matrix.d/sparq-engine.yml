@@ -360,22 +360,8 @@
   features: "id-filter-fastpath"
   test: true
 
-# sq-7d3dj.30.20: the `antijoin-static-decline` opt-in fix gates ALL of its code
-# (the static early-decline gate + `cond_has_seedable_correlation` in exec.rs and the
-# `EARLY_DECLINED`/`record_early_decline`/`early_declined` test-stat surface) behind
-# `#[cfg(feature = "antijoin-static-decline")]`, so the default build (and ci.yml's
-# `--workspace --all-targets` archive, which passes NO `--features`) compiled them EMPTY.
-# The whole-file result-equivalence + non-vacuity suite
-# `tests/antijoin_static_decline_differential.rs` runs its equivalence + mutation tests in
-# BOTH states (to prove on==off), but its non-vacuity test
-# (`early_decline_fires_on_q07_not_on_q06`, asserting the gate FIRES on the bare-`!bound` q07
-# shape and NOT on the correlated q06 shape) is `#[cfg(feature = "antijoin-static-decline")]`
-# and runs ZERO times without this leg — the silent gap this lane closes. No new dep
-# (`antijoin-static-decline = []`, only the already-direct oxrdf/spargebra + rustc-hash; no
-# `unsafe`) and no `not(feature=…)` divergence (the off path is byte-identical), so a single
-# isolated leg covers it; verified `cargo test -p sparq-engine --features antijoin-static-decline`
-# runs the suite green and `cargo clippy -p sparq-engine --all-targets --features
-# antijoin-static-decline -- -D warnings` is clean.
+# sq-7d3dj.30.20: `antijoin-static-decline` no longer gates any code. The check it named is
+# always on and its tests run in every build. This leg keeps the retained feature name building.
 - name: "sparq-engine (antijoin-static-decline)"
   crate: "sparq-engine"
   features: "antijoin-static-decline"
