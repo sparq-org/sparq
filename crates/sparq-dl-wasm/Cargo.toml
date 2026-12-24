@@ -36,3 +36,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 # #[wasm_bindgen] export, including the JsError arm the native tests cannot reach.
 # Dev-only: it must NOT enter the non-dev wasm graph.
 wasm-bindgen-test = "0.3"
+
+[package.metadata.wasm-pack.profile.custom]
+# Read for the `--profile release-wasm` npm build. The level matches sparq-wasm (#3081).
+wasm-opt = ["-O"]

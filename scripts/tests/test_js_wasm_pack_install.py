@@ -74,6 +74,14 @@
 #      These are prose and JS string literals, not shell steps, so no workflow-scoped
 #      checker can see them; they need this doc-side extractor.
 #
+# One BUILD-SIDE property is asserted, by ShippedBuildsPinTheirOptimizer below:
+#
+#   8. EVERY PACKAGE BUILD STATES ITS wasm-opt FLAGS (#3081). wasm-pack reads them from
+#      `[package.metadata.wasm-pack.profile.<key>]`, and `--profile <name>` selects the
+#      key `custom`, never `release`. With no `custom` block it silently falls back to
+#      its own default, which is how a `release` block came to look authoritative while
+#      having no effect on what shipped.
+#
 # The step splitter is single-sourced from scripts/check-install-action-tool.py
 # rather than re-implemented. Hermetic: stdlib only (no PyYAML, no network, no gh).
 # Run:  python3 scripts/tests/test_js_wasm_pack_install.py
@@ -81,8 +89,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
+import shlex
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -1011,6 +1022,66 @@ class ContributorHintsMatchThePin(unittest.TestCase):
         reding the gate for a purely cosmetic edit)."""
         wrapped = "(`cargo install wasm-pack --locked\n--version =0.15.0`); without"
         self.assertEqual([v for v, _ in _hint_commands(wrapped)], ["0.15.0"])
+
+
+def _wasm_pack_builds(package_json: Path) -> list[tuple[str, Path, str]]:
+    """(script name, crate directory, metadata profile key) per `wasm-pack build`."""
+    builds = []
+    scripts = json.loads(package_json.read_text(encoding="utf-8")).get("scripts", {})
+    for name, script in scripts.items():
+        for command in script.split("&&"):
+            words = shlex.split(command)
+            if words[:2] != ["wasm-pack", "build"]:
+                continue
+            key = "release"
+            for flag in ("dev", "profiling"):
+                if f"--{flag}" in words:
+                    key = flag
+            if any(w.split("=")[0] == "--profile" for w in words):
+                key = "custom"
+            builds.append((name, (package_json.parent / words[2]).resolve(), key))
+    return builds
+
+
+def _wasm_opt_flags(manifest: str, key: str) -> object:
+    """The `wasm-opt` setting wasm-pack applies for a profile key, None if unstated."""
+    node = tomllib.loads(manifest)["package"]
+    for part in ("metadata", "wasm-pack", "profile", key, "wasm-opt"):
+        node = node.get(part)
+        if node is None:
+            return None
+    return node
+
+
+class ShippedBuildsPinTheirOptimizer(unittest.TestCase):
+    """Property 8 (#3081)."""
+
+    def test_every_package_build_states_its_flags(self):
+        manifests = [REPO_ROOT / "js" / "package.json"]
+        manifests += sorted((REPO_ROOT / "packages").glob("*/package.json"))
+        builds = [(m, *b) for m in manifests for b in _wasm_pack_builds(m)]
+        self.assertTrue(
+            {"build:wasm", "build:wasm:node", "build:wasm:dl"} <= {b[1] for b in builds},
+            "the published builds must be in the sample",
+        )
+        for package, script, crate, key in builds:
+            with self.subTest(package=package.parent.name, script=script):
+                flags = _wasm_opt_flags(
+                    (crate / "Cargo.toml").read_text(encoding="utf-8"), key
+                )
+                self.assertTrue(
+                    isinstance(flags, list) and any(f.startswith("-O") for f in flags),
+                    f"{crate.name}/Cargo.toml needs an explicit wasm-opt list with an "
+                    f"-O level under [package.metadata.wasm-pack.profile.{key}], got {flags!r}",
+                )
+
+    def test_mutation_release_block_does_not_cover_a_custom_profile(self):
+        manifest = (
+            '[package]\nname = "x"\n'
+            '[package.metadata.wasm-pack.profile.release]\nwasm-opt = ["-Oz"]\n'
+        )
+        self.assertEqual(_wasm_opt_flags(manifest, "release"), ["-Oz"])
+        self.assertIsNone(_wasm_opt_flags(manifest, "custom"))
 
 
 if __name__ == "__main__":
