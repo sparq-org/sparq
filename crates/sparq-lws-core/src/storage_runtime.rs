@@ -11,6 +11,11 @@ use sparq_lws_core::store::blob_object::{ObjectBlobAdapter, ObjectBlobStore};
 #[cfg(feature = "embedded-sparq")]
 use sparq_lws_core::store::{BlobEntry, BlobError, BlobStore, InMemoryBlobStore};
 
+#[cfg(feature = "embedded-sparq")]
+#[path = "snapshot_runtime.rs"]
+mod snapshot;
+
+const ENV_SNAPSHOT_TOKEN: &str = "SOLID_SERVER_SNAPSHOT_TOKEN";
 const ENV_BLOB_URL: &str = "SOLID_SERVER_BLOB_URL";
 const ENV_BLOB_OPTIONS: &str = "SOLID_SERVER_BLOB_OPTIONS";
 
@@ -42,6 +47,8 @@ pub(super) struct StorageConfig {
     sparq_dir: Option<PathBuf>,
     #[cfg(feature = "embedded-sparq")]
     blob_url: Option<String>,
+    #[cfg(feature = "embedded-sparq")]
+    snapshot_token: Option<String>,
     #[cfg(all(feature = "embedded-sparq", feature = "blob-object"))]
     blob_options: std::collections::BTreeMap<String, String>,
     #[cfg(feature = "embedded-sparq")]
@@ -71,7 +78,7 @@ impl StorageConfig {
             Ok(value) => Some(value),
             Err(std::env::VarError::NotUnicode(_))
                 if key.starts_with("SOLID_SERVER_CRYPT_")
-                    || matches!(key, ENV_BLOB_URL | ENV_BLOB_OPTIONS) =>
+                    || matches!(key, ENV_BLOB_URL | ENV_BLOB_OPTIONS | ENV_SNAPSHOT_TOKEN) =>
             {
                 // Invalid provider bytes must never silently select the plaintext default.
                 invalid_key = Some(key.to_owned());
@@ -92,6 +99,19 @@ impl StorageConfig {
         };
         let data_dir = path(var(ENV_DATA_DIR));
         let sparq_dir = path(var(ENV_SPARQ_DIR));
+        let snapshot_token = var(ENV_SNAPSHOT_TOKEN);
+        if let Some(token) = &snapshot_token {
+            if data_dir.is_none() {
+                return Err(invalid(format!(
+                    "{ENV_SNAPSHOT_TOKEN} requires {ENV_DATA_DIR}"
+                )));
+            }
+            if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err(invalid(format!(
+                    "{ENV_SNAPSHOT_TOKEN} requires a nonempty visible ASCII token"
+                )));
+            }
+        }
         let blob_url = var(ENV_BLOB_URL);
         let blob_options = var(ENV_BLOB_OPTIONS);
         #[cfg(not(feature = "blob-object"))]
@@ -229,6 +249,8 @@ impl StorageConfig {
             sparq_dir,
             #[cfg(feature = "embedded-sparq")]
             blob_url,
+            #[cfg(feature = "embedded-sparq")]
+            snapshot_token,
             #[cfg(all(feature = "embedded-sparq", feature = "blob-object"))]
             blob_options,
             #[cfg(feature = "embedded-sparq")]
@@ -344,18 +366,21 @@ impl StorageConfig {
     pub async fn open_embedded(
         &self,
     ) -> io::Result<(sparq_lws_core::store::EmbeddedSparqClient, NativeBlobs)> {
-        self.open_embedded_with(self.has_data_dir(), |path| {
-            #[cfg(feature = "blob-object")]
-            if let Some(url) = &self.blob_url {
-                return ObjectBlobStore::from_url(url, &self.blob_options)
-                    .map(|store| NativeBlobs::Object(ObjectBlobAdapter(store)))
-                    .map_err(|_| invalid(format!(
-                        "cannot configure {ENV_BLOB_URL}: check the URL, provider build feature and {ENV_BLOB_OPTIONS}"
-                    )));
-            }
-            make_blobs(path)
-        })
-        .await
+        self.open_embedded_with(self.has_data_dir(), |path| self.native_blobs(path))
+            .await
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    fn native_blobs(&self, path: Option<&std::path::Path>) -> io::Result<NativeBlobs> {
+        #[cfg(feature = "blob-object")]
+        if let Some(url) = &self.blob_url {
+            return ObjectBlobStore::from_url(url, &self.blob_options)
+                .map(|store| NativeBlobs::Object(ObjectBlobAdapter(store)))
+                .map_err(|_| invalid(format!(
+                    "cannot configure {ENV_BLOB_URL}: check the URL, provider build feature and {ENV_BLOB_OPTIONS}"
+                )));
+        }
+        make_blobs(path)
     }
 
     /// The constructor is injected so tests can exercise the boot order with durable test bytes.
@@ -380,11 +405,10 @@ impl StorageConfig {
             use sparq_lws_core::store::EmbeddedSparqClient;
             if let Some(data) = data_dir {
                 prepare_format(&data, encrypted, blob_url.as_deref())?;
-                let client = crate::lock_wait::open_with_retry(
-                    &data.join("index"),
-                    wait,
-                    EmbeddedSparqClient::open_or_create,
-                )?;
+                let client =
+                    crate::lock_wait::open_with_retry(&data.join("index"), wait, |_| {
+                        EmbeddedSparqClient::open_data_dir(&data)
+                    })?;
                 // A prior holder may have upgraded the marker while this boot waited.
                 prepare_format(&data, encrypted, blob_url.as_deref())?;
                 Ok(client)

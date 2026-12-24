@@ -33,6 +33,8 @@
 //! ## Native storage
 //! Native storage selects filesystem bytes by default in a data directory, or the optional
 //! object backend through `SOLID_SERVER_BLOB_URL`; see `storage_runtime`.
+//! Set `SOLID_SERVER_SNAPSHOT_TOKEN` to enable `POST /admin/snapshot`.
+//! With the server stopped, run `sparq-lws-core restore-snapshot <timestamp>`.
 //!
 //! ## Still seamed (not in this slice)
 //! - WAC authorization (gated on sparq#992 — the LDP layer is fail-closed: mutations need an
@@ -291,6 +293,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Ensure the rustls process-wide crypto provider (aws-lc-rs) is installed before any TLS use.
     // The SSRF-guarded fetcher uses rustls for HTTPS to the IdP/WebID; installing it here is honest.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        #[cfg(feature = "embedded-sparq")]
+        if let [command, id] = args.as_slice() {
+            if command == "restore-snapshot" {
+                let id = id.to_str().ok_or("expected a decimal snapshot timestamp")?;
+                StorageConfig::from_env()?.restore_snapshot(id).await?;
+                eprintln!("Restored snapshot {id}");
+                return Ok(());
+            }
+        }
+        return Err("usage: sparq-lws-core [restore-snapshot <timestamp>] (requires embedded-sparq)".into());
+    }
 
     let base_url =
         std::env::var(ENV_BASE_URL).unwrap_or_else(|_| "http://localhost:3000".to_string());
@@ -726,8 +742,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "embedded" => {
             let (sparq, blob) = storage.open_embedded().await?;
             storage_shutdown.retain(&storage, &sparq);
-            build_app_for_backend(
-                sparq,
+            let (app, task) = build_app_for_backend(
+                sparq.clone(),
                 blob,
                 reconcile_interval,
                 &drain,
@@ -739,7 +755,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 overload_config,
                 identity,
             )
-            .await?
+            .await?;
+            (storage.with_snapshot_route(app, sparq), task)
         }
         #[cfg(not(feature = "http-sparq"))]
         "http" => {

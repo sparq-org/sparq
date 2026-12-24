@@ -474,8 +474,8 @@ pub(crate) fn register(catalog: &mut crate::describe::ServiceCatalog, base: &str
         format!("{}{path}", base.trim_end_matches('/')),
     );
     entry.extras.insert(
-        "profile".into(),
-        json!(format!("{}y-protocol-v1", crate::describe::SSD)),
+        "conformsTo".into(),
+        json!([format!("{}y-protocol-v1", crate::describe::SSD)]),
     );
     entry.extras.insert(
         "roomTemplate".into(),

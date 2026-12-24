@@ -285,7 +285,7 @@ fn commit_rekey(
     for entry in versions(graph, Some(from))? {
         rekey_version(&mut updates, &mut changed, entry, to)?;
     }
-    commit_version_changes(graph, &updates, op, changed)
+    commit_version_changes(graph, &updates, op, changed, None)
 }
 
 fn commit_version_changes(
@@ -293,8 +293,9 @@ fn commit_version_changes(
     updates: &[String],
     op: &str,
     changed: HashSet<String>,
+    scope: Option<Vec<oxrdf::Term>>,
 ) -> Result<(), SparqError> {
-    commit(graph, &updates.join(";\n"), op)?;
+    commit_in(graph, &updates.join(";\n"), op, scope)?;
     for member in changed {
         graph.refresh_version_member(&member);
     }
@@ -463,9 +464,44 @@ pub(super) fn change_subtree(
     }
     // Run the reference checks after the drops, in the same journal commit.
     // Recovery can then finish even if the caller never sees the result.
+    let scope = reclaim_scope(graph, &updates, &retired)?;
     updates.extend(retired.iter().map(|key| sparql::update_begin_reclaim(key)));
-    commit_version_changes(graph, &updates, "change_subtree", changed)?;
+    commit_version_changes(graph, &updates, "change_subtree", changed, scope)?;
     Ok(retired)
+}
+
+/// The named graphs a request of `updates` followed by the reference checks of `retired` can
+/// observe or change, when that is fewer than every graph.
+///
+/// The checks read every graph, but only a graph that names one of the keys now, or that
+/// `updates` names, can name one once `updates` has run. A fork of those graphs (every slot of
+/// each name) gives the checks the answer the whole dataset would. An in-memory graph updates in
+/// place and takes no fork, so it gets no scope.
+fn reclaim_scope(
+    graph: &ActorGraph,
+    updates: &[String],
+    retired: &[String],
+) -> Result<Option<Vec<oxrdf::Term>>, SparqError> {
+    if retired.is_empty() || !graph.is_directory_backed() {
+        return Ok(None);
+    }
+    let request = sparq_engine::parse_update_rec2013(&updates.join(";\n"))
+        .map_err(|e| engine_err("subtree/scope", e))?;
+    let Some(written) = sparq_engine::update_graph_scope(&request) else {
+        return Ok(None);
+    };
+    let r = sparq_engine::query(graph, &sparql::select_blob_referencing_graphs(retired))
+        .map_err(|e| engine_err("subtree/references", e))?;
+    let reclaiming = oxrdf::NamedNode::new_unchecked(sparql::RECLAIMING).into();
+    let mut seen = HashSet::new();
+    Ok(Some(
+        written
+            .into_iter()
+            .chain(r.rows.into_iter().flatten().flatten())
+            .chain([reclaiming])
+            .filter(|name| seen.insert(name.clone()))
+            .collect(),
+    ))
 }
 
 pub(super) fn expired(
