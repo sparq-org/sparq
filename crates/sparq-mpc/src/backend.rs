@@ -519,10 +519,10 @@ pub enum OperatorClass {
     /// bit-decomposition chain in [`crate::compare`], opening only the verdict
     /// bit. `ShamirBackend` reports it as
     /// [`SecurityDescriptor::semi_honest_only`] (`SemiHonest` +
-    /// `Abort(Selective)`) for every `(n, t)`: the re-sharing rounds inside the
-    /// chain carry no in-protocol check, and the IT-MAC twin
-    /// ([`crate::auth_compare`]) is tamper-evident (detect + local abort), not
-    /// malicious-secure, so it does not raise this class.
+    /// `Abort(Selective)`) for every `(n, t)`: the re-sharing rounds inside that
+    /// chain carry no in-protocol check. The IT-MAC twin ([`crate::auth_compare`]) does
+    /// check its gates, but in the trusted-dealer model and without external review, and
+    /// no backend routes to it, so it does not raise this class.
     Comparison,
 }
 
