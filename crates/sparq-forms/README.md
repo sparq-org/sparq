@@ -67,14 +67,29 @@ assert_eq!(field.widget.editor.as_deref(),
   `sh:defaultValue` (verbatim seed term to pre-fill an empty field); all three
   are additive JSON keys, omitted when the property shape does not declare them.
 - **Opt-in live validation** — `derive_form_validated(data, shapes, model,
-  focus, opts, registry)` runs the base SHACL validator and adds each
-  focus-node property violation to the matching editable field's `validation`
-  vector without changing the data graph or the plain derivation APIs.
+  focus, opts, registry)` runs the base SHACL validator and adds each result
+  about the focus node or a nested node to the matching editable field, or to
+  the form, without changing the data graph or the plain derivation APIs.
+- **Suggestions** — every validation hint of an edit form carries repairs as
+  added/removed triples: built-in ones (default, required, closest allowed value,
+  datatype cast, node kind, remove) and those a shapes graph declares with
+  `dash:SPARQLUpdateSuggestionGenerator`. A generator may only be one bounded
+  default-graph `DELETE`/`INSERT … WHERE`, and what is applied is its resolved
+  triples, never its text.
+- **Review and commit** — `review` validates an edited form on a copy-on-write
+  overlay and returns the one SPARQL update that makes exactly the reviewed
+  changes, with explicit refusals for what cannot be written. Guard mode blocks
+  only violations the edit adds; `dash:composite` parts are deleted with their
+  whole; an edit of data that changed since is reported as stale, or rebased.
+- **Working copies** — edits can be kept in a named graph as reified triple terms,
+  which assert nothing, then applied or discarded.
+- **Host layer** (feature `host`) — the JSON request handling the desktop and
+  wasm hosts share.
 - **Pure edit diff** — `FormDiff::between(&before, &after)` reports added and
-  removed RDF terms, while `to_sparql_update` renders them as one SPARQL 1.1
-  `DELETE`/`INSERT` request. It intentionally excludes read-only, inverse,
-  computed, and non-bare-property-path fields, and fails closed (empty
-  update) on a term or field path it cannot render safely, such as an
+  removed RDF terms, while `try_sparql_update` renders them as one SPARQL 1.1
+  `DELETE`/`INSERT` request (`Ok(None)` when nothing changed). It refuses an
+  edit to a read-only, inverse or non-bare-property-path field or to an existing
+  blank node, which needs `review`, and any term or field path it cannot render safely, such as an
   invalid IRI, blank-node label or language tag. IRIs are validated, never
   escaped; triple terms accept the full RDF 1.2 grammar (e.g. `_:a..b`),
   nested up to 128 levels like sparq-core's N-Triples parser.
@@ -90,7 +105,7 @@ assert_eq!(field.widget.editor.as_deref(),
   vocabulary and scoring contract this crate implements (documented
   deviations are marked *(sparq)* in the `widgets` module docs).
 - `sparq-shacl` — the shapes model + validation engine this crate consumes.
-- Roadmap: F2 GUI renderer (sq-lsp7k.1.2), DASH suggestions (sq-lsp7k.1.4),
+- Roadmap: F2 GUI renderer (sq-lsp7k.1.2),
   F5 RDF 1.2 / computed fields (sq-lsp7k.1.5),
   F6 sparq-mcp agent tools (sq-lsp7k.1.6).
 

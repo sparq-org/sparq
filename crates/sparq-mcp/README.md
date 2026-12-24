@@ -55,7 +55,7 @@ standard MCP stdio transport — the same loop `serve_stdio(&mut server)` runs f
 - **`template_list` / `template_invoke`** *(feature `templates`, OFF by default)* — named parameterized templates (registered on `ServerConfig::templates`) invoked with **typed, fail-closed** JSON arguments through the #901 injection-safe algebra binding; an UPDATE template stays behind the same `allow_update` gate (sq-lsp7k.10).
 - **`text_search`** *(feature `text`, OFF by default)* — BM25 full-text search over the graph's string literals (`sparq-text`; lazily built, incrementally reconciled).
 - **`validate`** *(feature `shacl`, OFF by default)* — read-only validation against caller-supplied shapes; returns `{conforms, results}`, with parse failures as tool errors. sq-lsp7k.22
-- **`describe_form`** *(feature `shacl`, OFF by default)* — derive a shape-aware form for one focus node against caller-supplied shapes via `sparq-forms`; returns the `FormDescription` JSON **verbatim** (fields, widget choices, constraints, current values). Read-only; `mode` `edit`/`view`, optional explicit `shape` IRI. sq-lsp7k.1.6
+- **`describe_form`** *(feature `shacl`, OFF by default)* — derive a shape-aware form for one focus node against caller-supplied shapes via `sparq-forms`; returns the `FormDescription` JSON **verbatim** (fields, widget choices, constraints, current values). Read-only; `mode` `edit`/`view`, optional explicit `shape` IRI; `validate: true` adds SHACL results with suggested repairs. sq-lsp7k.1.6
 
 ## ✨ Resources, prompts, and pod mode
 

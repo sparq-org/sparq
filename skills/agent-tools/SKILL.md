@@ -46,12 +46,14 @@ string returns an MCP tool result with `isError: true`, not a JSON-RPC protocol 
 
 Call `describe_form` with `{"focus": "<IRI or _:label>", "shapes": "...Turtle..."}`,
 optionally `format` (defaults to `turtle`), `mode` (`"edit"`, the default, or `"view"`),
-and `shape` (an explicit node-shape IRI instead of the first applicable one). The tool
+`shape` (an explicit node-shape IRI instead of the first applicable one), and
+`validate` (`true` adds SHACL results to the fields, each with suggested repairs as
+added/removed triples and the SPARQL update that makes them). The tool
 parses the shapes with the same path `validate` uses, runs `sparq_forms::derive_form`
 over the served data graph, and returns the **`FormDescription` JSON verbatim** — the
 same contract the GUI renderer consumes (see `skills/shacl-forms/SKILL.md`), so an agent
 gets a shape-directed, widget-scored view/editor description instead of guessing
-predicates. Read-only: neither graph is mutated (form *editing* — applying a diff back —
+predicates. Read-only: neither graph is mutated (form *editing*, `sparq_forms::review`,
 is a separate gated surface, sq-lsp7k.1.4/F6b, not shipped here). Bad focus IRIs,
 malformed shapes, and unknown modes are tool errors (`isError: true`), fail-closed.
 

@@ -49,7 +49,7 @@ if report.conforms_violations_only() { /* fails on sh:Violation only */ }
 ```
 
 For many data graphs against one shapes graph, parse once with `ShapesModel::parse(&shapes)`
-and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtle]`.
+and call `validate_with_model`; `validate_focus_nodes` re-checks only the nodes you name. CLI: `cargo run -p sparq-shacl --example validate -- data.ttl shapes.ttl [--turtle]`.
 
 ## ✨ Features
 

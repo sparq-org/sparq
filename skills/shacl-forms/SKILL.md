@@ -1,6 +1,6 @@
 ---
 name: shacl-forms
-description: "Derive a DASH-compatible, renderer-agnostic form description from SHACL shapes with the opt-in sparq-forms crate: (data graph, shapes graph, focus node, view|edit mode) -> serde-JSON FormDescription — applicable-shape switcher, property-group/field layout (sh:name/sh:description/sh:order/sh:group, sh:inversePath incoming references, sh:deactivated, implicit read-only Other group), DASH widget auto-selection via the documented 0-100 scoring registry (TextField/TextArea/BooleanSelect/Date+DateTimePicker/EnumSelect/InstancesSelect/URIEditor/RichText/SubClass/DetailsEditor and the viewers) with dash:editor/dash:viewer overrides, required/multi cardinality typing, dash:hidden/dash:readOnly/sh:defaultValue presentation flags, per-field constraints and opt-in live SHACL validation hints, and nested sh:node sub-forms. Use when an agent or GUI needs a shape-directed data-entry/edit/view form for a focus node (headless: no GUI deps, builds for wasm32)."
+description: "Derive a DASH-compatible, renderer-agnostic form description from SHACL shapes with the opt-in sparq-forms crate: (data graph, shapes graph, focus node, view|edit mode) -> serde-JSON FormDescription — applicable-shape switcher, property-group/field layout (sh:name/sh:description/sh:order/sh:group, sh:inversePath incoming references, sh:deactivated, implicit read-only Other group), DASH widget auto-selection via the documented 0-100 scoring registry (TextField/TextArea/BooleanSelect/Date+DateTimePicker/EnumSelect/InstancesSelect/URIEditor/RichText/SubClass/DetailsEditor and the viewers) with dash:editor/dash:viewer overrides, required/multi cardinality typing, dash:hidden/dash:readOnly/sh:defaultValue presentation flags, per-field constraints and opt-in live SHACL validation hints with DASH suggestions (dash:suggestionGenerator and built-in repairs), and nested sh:node sub-forms; then review an edited form on an overlay (validation, guard mode, dash:composite, working copies) and get the one SPARQL UPDATE that commits it. Use when an agent or GUI needs a shape-directed data-entry/edit/view form for a focus node (headless: no GUI deps, builds for wasm32)."
 license: MIT
 metadata:
   version: "0.1.0"
@@ -28,36 +28,103 @@ let form = derive_form(&data, &shapes, &focus, &FormOptions::default()); // edit
 let json = serde_json::to_string_pretty(&form)?;        // ship to any renderer
 ```
 
-After a renderer edits the `values` of editable fields, build the corresponding
-SPARQL 1.1 Update without depending on the query engine:
+## Editing: `review` before you write
+
+`review` takes the edited description, applies it to a copy-on-write overlay of
+the data graph, and returns everything needed to show and commit the edit. It
+never changes either graph.
 
 ```rust
-use sparq_forms::{to_sparql_update, FormDiff};
+use sparq_forms::{review, BlankNodeLabels, FormEdit, ReviewOptions};
 
-let diff = FormDiff::between(&before, &after);
-let update = to_sparql_update(&before, &after);
-if !update.is_empty() {
-    // Send `update` to a SPARQL endpoint or apply it with sparq-engine.
-}
+// Source labels: the description goes back to the host after editing.
+let opts = FormOptions { blank_nodes: BlankNodeLabels::Source, ..Default::default() };
+let before = derive_form(&data, &shapes, &focus, &opts);
+let mut edited = before.clone();                        // … the renderer edits `values`
+let edit = FormEdit { before: Some(before), edited: Some(edited), ..Default::default() };
+let guard = ReviewOptions { guard: true, ..Default::default() };
+
+let review = review(&data, &shapes, &focus, &opts, &edit, &guard)?;
+if !review.refusals.is_empty() {
+    // The edit cannot be written: each refusal has a reason, a message and usually a path.
+} else if !review.guard.as_ref().unwrap().passes {
+    // It can, but it adds the violations in `guard.new`.
+} else if let Some(update) = &review.update {
+    sparq_engine::update_in_place_atomic(&mut data, update)?;   // exactly `review.changes`
+} // else: nothing changed
 ```
 
-The descriptions must name the same focus node. Only values on editable bare
-forward-predicate paths (`<p>`) participate; read-only/off-shape, inverse,
-computed, and complex property-path fields are excluded. A no-change or
-mismatched-focus input returns an empty update string. The build is
-all-or-nothing and fails closed: if any (possibly deserialized) `TermRef` has
-an invalid IRI (term or datatype), blank-node label or language tag,
-triple-term text that is not exactly one RDF 1.2 triple term, or an unknown
-`kind`, or a field path is not a valid `<IRI>`, the result is also the empty
-string, so renderer-supplied terms cannot splice update syntax. IRIs are
-validated rather than escaped (SPARQL decodes `\uXXXX` before parsing), and
-triple terms accept the full RDF 1.2 grammar, including labels like `_:a..b`,
-nested up to 128 levels (the sparq-core N-Triples cap); deeper input, a `:` in a
-blank-node label or a raw line break in a quoted string also fails closed.
-Every editable forward field's path must be exactly a path derive renders
-(one `<IRI>`, or a complex SHACL path in SPARQL or Turtle form, with valid
-IRIs); anything else fails the whole update, even when other fields carry
-valid edits. Recognised complex and inverse paths stay excluded, not rejected.
+- **`review.description`** is the edited form with `validation` for the edited
+  data. With `rederive` it is derived anew from the overlay, which is how the
+  sub-form of a new part or the effect of a suggestion becomes visible.
+- **`review.update`** is checked before it is returned: the text is evaluated
+  against the data and its effect compared with `review.changes`. SPARQL cannot
+  name an existing blank node, so one is selected by the triples around it; two
+  that look the same are refused (`not-addressable`), never guessed.
+- **No change and refusal differ**: `update` is absent for both, `refusals` is
+  empty only for the first. Reasons: `invalid-term`, `invalid-path`,
+  `unwritable-field`, `blank-node`, `not-addressable`, `focus-mismatch`, `stale`,
+  `too-large`. A refused value also gets a hint at its field, with
+  `source_component` = `sparq_forms::INVALID_VALUE`.
+- **Stale edits**: with `before` set, an edit is refused when the data no longer
+  derives those values. `rebase: true` instead carries what the person changed
+  over to the data as it is now. A change the form does not show is not stale.
+- **Guard mode** validates the whole graph before and after against all shapes.
+  Only a *new* result blocks: focus, path, value, shape, constraint and severity
+  together identify one. Blocking severities are those of
+  `sh:conformanceDisallows`, or `sh:Violation` alone when the shapes graph names
+  none. `remaining`, `resolved` and `unchecked` (constraints the validator had
+  to skip) are reported beside `new`.
+- **`dash:composite true`**: removing such a value also deletes the triples of
+  the part, and in turn of its composite parts. A part something else refers to
+  is kept, and `review.notes` says so.
+
+### Suggestions
+
+Each `ValidationHint` of an edit form carries `suggestions`: `{kind, message,
+changes: {added, removed}, update}`. Accept one by sending its `changes` as
+`FormEdit::patch` with `rederive`, or run `update` on its own.
+
+- Built in: `default-value`, `required-value` (`sh:hasValue`), `closest-value`
+  (`sh:in`), `cast-datatype`, `convert-node-kind`, `remove-value`.
+- Declared: `dash:suggestionGenerator` on a constraint, a constraint component or
+  a shape, naming a `dash:SPARQLUpdateSuggestionGenerator` with `sh:update`.
+  `$focusNode`, `$value`, `$predicate`/`$path` and the component's parameters
+  (`$maxLength`, …) are pre-bound; `sh:message` may use `{$name}`.
+- A shapes graph is untrusted. A generator may be one default-graph
+  `DELETE`/`INSERT … WHERE` only, runs under a budget, and yields resolved
+  triples; its text is never what is applied. Anything else offers nothing.
+
+### Working copies
+
+`ReviewOptions::working_copy` names a graph (the workbench uses
+`urn:sparq:form-draft:<uuid>`) and adds `review.working_copy = {save, apply,
+discard}`, three updates. `load_working_copy` starts from what it holds. The graph
+stores the *changes* as RDF 1.2 triple terms (`<g#added-0> a wc:Addition ;
+rdf:reifies <<( s p o )>>`, `wc:` = `urn:sparq:working-copy#`), so a drafted value
+is not asserted in any graph: no query finds it as a fact, not even one over the
+union of all graphs. Such a query does see the bookkeeping triples themselves.
+
+### Without the data graph
+
+`try_sparql_update(&before, &after) -> Result<Option<String>, Refusal>` is the
+pure form: `Ok(None)` for no change, `Err` for an edit it cannot write, including
+any that touches an existing blank node. `to_sparql_update` is the older variant
+that returns an empty string for both. `FormDiff::between` gives the value-level
+difference. All of them treat a deserialized `TermRef` or path as untrusted: IRIs
+are validated, not escaped; triple terms accept the full RDF 1.2 grammar nested up
+to 128 levels; language tags are lower-cased as the store does; one bad term or
+path refuses the whole edit.
+
+### Hosts
+
+Feature `host` adds `sparq_forms::host::{derive, review}`: JSON strings in, serde
+JSON out. The Tauri commands `derive_form`/`review_form` and the wasm methods
+`Store.deriveForm`/`Store.reviewForm` (see
+[`javascript-wasm`](../javascript-wasm/SKILL.md)) both call it, so a renderer gets
+the same document from either.
+
+## The description
 
 What the description carries (all serde `Serialize + Deserialize`):
 
@@ -88,12 +155,14 @@ What the description carries (all serde `Serialize + Deserialize`):
   mode, and `sh:defaultValue` is carried verbatim as the seed term a renderer
   pre-fills when a field has no values. All additive: omitted from the JSON
   when the property shape does not declare them.
+- **`composite`** — `dash:composite true`, see above.
 - **`validation`** — with `derive_form_validated(data, shapes, model, focus,
-  opts, registry)`, SHACL results for the focus node are attached to the
-  matching declared, editable field by property path. Each `ValidationHint`
+  opts, registry)` or `review`, SHACL results for the focus node and for nested
+  nodes are attached to the matching declared, editable field by property path;
+  the rest go to the (sub-)form's own `validation`. Each `ValidationHint`
   carries the source-component IRI, selected shape message (or generated
-  fallback), optional offending value, and severity. Plain `derive_form` and
-  `derive_form_with_model` leave this vector empty.
+  fallback), optional offending value, severity and suggestions. Plain
+  `derive_form` and `derive_form_with_model` leave these vectors empty.
 - **`values[].nested`** — `sh:node` values recurse into nested sub-forms
   (`dash:DetailsEditor`), `max_depth`-limited and cycle-safe.
 
@@ -101,25 +170,20 @@ Amortise shape parsing across focus nodes with `derive_form_with_model`
 (`ShapesModel::parse` once + a `WidgetRegistry` — extend it with
 `register_editor`/`register_viewer` for custom widgets), and get just the
 switcher with `applicable_shapes`. Blank-node labels in the output are
-renamed deterministically (`b0`, `b1`, …) — do not treat them as graph handles.
+renamed deterministically (`b0`, `b1`, …) unless `FormOptions::blank_nodes` is
+`Source`; only source labels can be handed back to `review`.
 
-Scope: derivation, opt-in live validation hints, plus pure edit-to-UPDATE
-building. An MCP agent can call the derivation as the `describe_form` tool
-(sparq-mcp feature `shacl`, `FormDescription` JSON verbatim — see
-[`agent-tools`](../agent-tools/SKILL.md)). sq-lsp7k.1.6. Applying the
-request, validate-before-commit guards, draft graphs, DASH suggestions,
-`dash:propertyRole`, and the GUI renderer are follow-on beads
-(sq-lsp7k.1.2/.1.4/.1.5); `sparq-shacl` (see
-[`shacl-validation`](../shacl-validation/SKILL.md)) already validates the same
-graphs.
+An MCP agent can call the derivation as the `describe_form` tool (sparq-mcp
+feature `shacl`, `FormDescription` JSON verbatim, `validate: true` for results and
+suggestions — see [`agent-tools`](../agent-tools/SKILL.md)). `dash:propertyRole`
+and RDF 1.2 annotations are not covered yet.
 
-_(status: Verified against sparq-forms 0.1.0 (sq-vfcxv, 2026-07-27):
-56 unit/integration tests incl. per-score widget tests + 4 golden-file fixtures
-(groups/order, enum + nested sh:node, inverse + multi-shape, predicate
-targets). Caveats: (1) widget scores follow datashapes.org/forms
+_(status: Verified against sparq-forms 0.1.9. Caveats: (1) widget scores follow datashapes.org/forms
 with documented (sparq) auto-selection extensions where DASH is manual-only —
 InstancesSelect on sh:class, SubClass on dash:rootClass, Details on sh:node.
 (2) SHACL 1.2 sh:targetWhere and SPARQL-valued targets do not drive form
 applicability (sh:targetSubjectsOf/ObjectsOf now do, ranked below
 dash:applicableToClass — sq-vfcxv). (3) `values` for SPARQL-computed sh:values
-shapes are not evaluated (F5). (4) rdf:langString base direction untouched.)_
+shapes are not evaluated (F5). (4) A TermRef has no
+base direction yet, so an edit that replaces such a value is refused. (5) SHACL 1.2 counts
+a declared sh:defaultValue for an empty path, so a missing value with a default is no violation.)_

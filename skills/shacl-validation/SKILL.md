@@ -120,6 +120,20 @@ pub fn validate(data: &Graph, shapes: &Graph) -> ValidationReport;
 // Validate against an ALREADY-parsed shapes model (amortise parsing across many graphs).
 pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationReport;
 
+// Re-check only some focus nodes (e.g. one edited resource). `extra` holds (index into
+// model.shapes, node) pairs to check whatever that shape's targets are.
+pub fn validate_focus_nodes(data: &Graph, model: &ShapesModel, nodes: &[Term],
+    extra: &[(usize, Term)]) -> ValidationReport;
+
+// What ONE default-graph DELETE/INSERT … WHERE with pre-bound variables would add and remove,
+// as resolved triples; `data` is not changed. Any other operation, SERVICE, GRAPH or USING is
+// refused, so the text may come from an untrusted shapes graph. `budget` bounds the work.
+pub fn prebound_update_changes(data: &Graph, model: &ShapesModel, node: &Term, text: &str,
+    bindings: &[(&str, &Term)], budget: &QueryBudget) -> Result<UpdateChanges, String>;
+
+// The sh:datatype lexical check on its own; true for a datatype with no known lexical rule.
+pub fn is_well_formed_literal(literal: &Literal) -> bool;
+
 // STRICT validation (sq-0mjfd): returns Err(ShaclFailure) for what a conformant
 // processor REJECTS (the W3C `sht:Failure` outcome) — an unsound SHACL-SPARQL
 // pre-binding (MINUS / SERVICE / VALUES mentioning a pre-bound name / AS
