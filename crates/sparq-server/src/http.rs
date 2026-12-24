@@ -6843,7 +6843,7 @@ async fn run_query_pinned(
     let config = state.config.clone();
     // sq-9xoh: the per-request SERVICE egress allowlist for this read (the static
     // `service_allow` unless a per-request override hook is installed). Resolved here while the
-    // request headers are still in scope, then cloned into the per-form worker closure.
+    // request headers are still in scope, then moved into the per-form worker closure.
     let allow = config.resolve_service_allow(headers);
 
     match prepared.form {
@@ -6857,6 +6857,9 @@ async fn run_query_pinned(
                 Err(_) => return not_acceptable_response(head_only),
             };
             let is_ask = prepared.form == QueryForm::Ask;
+            // Only CSV / TSV / XML SELECT reparses text. Keep its preparation
+            // outside the evaluation budget, including any dataset rewrite.
+            let select = (!is_ask && fmt != Format::Json).then(|| prepared.runnable());
             // (sq-qsm5z) Register with the running-query registry (feature
             // `query-registry`). The RAII guard is boxed as `Box<dyn Any + Send>` so the
             // call site is uniform in both feature states; it is moved into the blocking
@@ -6870,48 +6873,34 @@ async fn run_query_pinned(
             #[cfg(not(feature = "query-registry"))]
             let (budget, qr_guard): (QueryBudget, Option<Box<dyn std::any::Any + Send>>) =
                 (make_budget(&config, !is_ask), None);
+            // JSON SELECT also streams for HEAD. For the rendered formats
+            // HEAD buffers the document below to compute Content-Length.
+            if !is_ask && (fmt == Format::Json || !head_only) {
+                let Some(slot) = state.try_stream_worker() else {
+                    return stream_workers_exhausted();
+                };
+                let held = StreamHeld { qr_guard, slot };
+                if let Some(select) = select {
+                    return stream_select_rendered(gen, select, fmt, budget, allow, held, &config)
+                        .await;
+                }
+                let shape = StreamShape {
+                    head_only,
+                    trailers_ok: client_accepts_trailers(headers),
+                };
+                let query = prepared.query;
+                return stream_select_json(gen, query, budget, shape, allow, held, &config).await;
+            }
             let cfg = config.clone();
-            let allow = allow.clone();
-            // (sq-7d3dj.34.2) SELECT → SPARQL-results JSON streams its body: the
-            // engine runs on a blocking worker and feeds a bounded channel, so the results
-            // header + early solutions reach the socket before the whole result is
-            // serialised (TTFB). ASK and the XML/CSV/TSV SELECT forms keep the buffered
-            // worker path below (their serialisers are `&QueryResult`-driven).
-            // (sq-7d3dj.34.1) The floor path (JSON SELECT stream + ASK) runs the
-            // algebra already parsed in `prepare` via the engine's `*_prepared` entry points —
-            // no second parse per request.
-            if !is_ask && fmt == Format::Json {
-                // (sq-7d3dj.26) Whether THIS client negotiated HTTP trailers
-                // decides how a mid-stream truncation is signalled (trailer vs. an aborted
-                // chunked framing) — see `StreamingJsonBody`. Resolved here, while the
-                // request headers are still in scope.
-                let shape = StreamShape { head_only, trailers_ok: client_accepts_trailers(headers) };
-                let Some(slot) = state.try_stream_worker() else {
-                    return stream_workers_exhausted();
-                };
-                let held = StreamHeld { qr_guard, slot };
-                return stream_select_json(gen, prepared.query, budget, shape, allow, held, &config)
-                    .await;
-            }
-            // #5517: a GET of the CSV / TSV / XML SELECT forms streams its rendered body too,
-            // so the serialised document (which no row or byte budget prices) is never held
-            // whole. HEAD keeps the buffered path below to compute its `Content-Length`.
-            if !is_ask && !head_only {
-                let Some(slot) = state.try_stream_worker() else {
-                    return stream_workers_exhausted();
-                };
-                let held = StreamHeld { qr_guard, slot };
-                return stream_select_rendered(gen, prepared.runnable, fmt, budget, allow, held, &config)
-                    .await;
-            }
             let pquery = prepared.query;
-            let select = prepared.runnable;
             let inline = is_ask && can_inline_ask(gen.snapshot(), &pquery);
             let execute = move || {
                 // Hold qr_guard alive for the duration of the engine call.
                 let _guard = qr_guard;
                 with_engine_scope_allow(&allow, || {
-                    if is_ask {
+                    if let Some(select) = select {
+                        render_select(&gen, &select, fmt, head_only, &budget, &cfg)
+                    } else {
                         match sparq_engine::ask_prepared_with_budget(
                             gen.snapshot(),
                             &pquery,
@@ -6929,8 +6918,6 @@ async fn run_query_pinned(
                             // ASK used `make_budget(_, false)` → max_results did NOT apply.
                             Err(e) => engine_error_response(&e, &cfg, false),
                         }
-                    } else {
-                        render_select(&gen, &select, fmt, head_only, &budget, &cfg)
                     }
                 })
             };
@@ -6952,7 +6939,7 @@ async fn run_query_pinned(
                 Ok(f) => f,
                 Err(_) => return not_acceptable_response(head_only),
             };
-            let query = prepared.runnable;
+            let query = prepared.runnable();
             // (sq-qsm5z) Register with the running-query registry.
             #[cfg(feature = "query-registry")]
             let (budget, qr_guard): (QueryBudget, Option<Box<dyn std::any::Any + Send>>) = {
@@ -12513,6 +12500,67 @@ mod not_acceptable_head_tests {
         );
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert!(bytes.is_empty(), "HEAD 406 must have an empty body; got: {:?}", bytes);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sparql_builds_runnable_text_only_for_string_entry_points() {
+    use crate::exec::RUNNABLE_BUILDS;
+    use axum::http::HeaderValue;
+
+    let state = AppState::new(Graph::load_str("<urn:hit> <urn:p> <urn:o> .", "nt").unwrap());
+    let ask = "VERSION '1.2' ASK { <urn:hit> <urn:p> <urn:o> }";
+    let select = "VERSION '1.2' SELECT ?s WHERE { ?s ?p ?o }";
+    let construct = "CONSTRUCT WHERE { ?s ?p ?o }";
+    for (text, accept, builds, marker) in [
+        (ask, "application/json", 0, "true"),
+        (ask, "application/xml", 0, "true"),
+        (select, "application/json", 0, "urn:hit"),
+        (select, "application/xml", 1, "urn:hit"),
+        (select, "text/csv", 1, "urn:hit"),
+        (select, "text/tab-separated-values", 1, "urn:hit"),
+        (construct, "application/n-triples", 1, "urn:hit"),
+        ("DESCRIBE <urn:hit>", "text/turtle", 1, "urn:hit"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, HeaderValue::from_static(accept));
+        for dataset in [
+            DatasetOverride::default(),
+            query_dataset_override("default-graph-uri=urn:missing"),
+        ] {
+            for head in [false, true] {
+                RUNNABLE_BUILDS.set(0);
+                let response = run_query_pinned(
+                    &state,
+                    ParsedQuery::parse(text),
+                    &headers,
+                    head,
+                    ExplainMode::Off,
+                    state.current(),
+                    &dataset,
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK, "{text} {accept}");
+                assert_eq!(RUNNABLE_BUILDS.get(), builds, "{text} {accept}");
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                if head {
+                    assert!(body.is_empty());
+                } else {
+                    let result = std::str::from_utf8(&body).unwrap();
+                    assert_eq!(result.contains(marker), dataset.is_empty(), "{result}");
+                    if accept == "application/json" {
+                        let eager = crate::exec::prepare_with_dataset(text, &dataset).unwrap();
+                        let gen = state.current();
+                        let expected =
+                            sparq_engine::query_json(gen.snapshot(), &eager.runnable).unwrap();
+                        assert_eq!(result, expected);
+                    }
+                }
+            }
+        }
     }
 }
 
