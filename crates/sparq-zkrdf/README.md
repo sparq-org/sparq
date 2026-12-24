@@ -40,12 +40,12 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
 - `Profile::TypedMatches` adds value-preserving integer and timestamp casts
   of typed constants. Issue separately with `Profile::TypedMatches.issue`.
   Pin `typed_matches_iri()` and `zkrdf-matches-bbs-sha256-typed-v1`.
-  This declaration names the hidden signature mode. The others name disclosed.
+- `Profile::CompactMatches` adds [expressions over shown terms](../../skills/zkrdf/SKILL.md#expressions-over-shown-terms).
 
 Only `Profile::Ask` accepts a literal with a base direction. The others refuse
 one at issuance, in the query and in a proof.
 
-Both matches profiles return `ResultKind::AuthenticatedMatches` for nonempty SELECT or
+The matches profiles return `ResultKind::AuthenticatedMatches` for nonempty SELECT or
 CONSTRUCT. Only SELECT supports GROUP BY, with bound keys. CONSTRUCT shows
 all named bindings, with unique triples and fresh nodes per solution.
 
@@ -80,7 +80,7 @@ chosen answer within its [limits](../../skills/zkrdf/SKILL.md).
 Matches add `xsd:unsignedInt` and zoned whole-second `xsd:dateTime` and
 `xsd:dateTimeStamp`. Typed query constants include end-of-day midnight.
 Signed terms must round-trip. Query blanks and expanded paths are existential.
-Refuse absence, aggregates, ORDER BY, OFFSET, general paths, named graphs and arbitrary expressions.
+Refuse absence, aggregates, ORDER BY, OFFSET, general paths, named graphs and other expressions.
 
 ### Evidence and trust
 

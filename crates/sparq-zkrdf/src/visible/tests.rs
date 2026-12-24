@@ -633,6 +633,17 @@ fn shown_and_hidden_operands_mix_in_every_scope() {
             1,
             &["\"41\"", "urn:ann", "urn:acme"][..],
         ),
+        // The example of the skill.
+        (
+            "SELECT ?name ?label {
+               ?s <urn:name> ?name ; <urn:age> ?age .
+               FILTER(?age >= 18 && STRLEN(?name) > 2)
+               BIND(CONCAT(LCASE(?name), \"@example.org\") AS ?label)
+             } LIMIT 1",
+            "\"Ann\" \"ann@example.org\"",
+            1,
+            &["\"41\"", "urn:ann"],
+        ),
         // A visible operand needs no range proof, whatever its datatype.
         (
             "SELECT ?a ?p { ?s :age ?a ; :pay ?p FILTER(?a > 18.5 && ?p > 0) }",

@@ -253,6 +253,10 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   Variables, nested calls, fractional inputs and cross-family casts
   are refused. Send the original query at both ends. Use the same
   selection functions and limits as for `Profile::Matches`.
+- For expressions over shown terms, issue with
+  `Profile::CompactMatches.issue(&issuer, triples)?`, set the request profile
+  to `Profile::CompactMatches` and pin `compact_matches_iri()`. See
+  [expressions over shown terms](#expressions-over-shown-terms).
 - The [profile](../../crates/sparq-zkrdf/README.md) lists operators and limits.
   Handle `AbsenceDependent`, `ResultNotProvable`, `FalseAsk`, `Aggregate`,
   `UnsupportedComparison` and `UnsupportedQuery` as refusals. Never turn one into
@@ -291,6 +295,80 @@ equal hidden terms share a placeholder across rows. Without DISTINCT, the
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.
 
+## Expressions over shown terms
+
+With `Profile::CompactMatches` a FILTER, or one conjunct of it, and a BIND can
+use an expression that the verifier evaluates on the shown terms. For example:
+
+```sparql
+SELECT ?name ?label {
+  ?s <urn:name> ?name ; <urn:age> ?age .
+  FILTER(?age >= 18 && STRLEN(?name) > 2)
+  BIND(CONCAT(LCASE(?name), "@example.org") AS ?label)
+}
+```
+
+This shows the names and labels. The age stays hidden behind a range proof.
+
+Every term that an expression reads must be in the answer, be a constant of
+the query, or be computed from these. For SELECT these are the projected
+variables. For CONSTRUCT they are the variables of the template. A GROUP BY key
+outside the projection stays hidden, so only a comparison with a constant can
+use it. A comparison of a shown variable needs no range proof.
+
+These forms are accepted. Everything else is refused.
+
+- `&&`, `||`, `!`, `=`, `!=`, `<`, `<=`, `>`, `>=`, `sameTerm`, `IF`, and `IN`
+  or `NOT IN` with a nonempty list.
+- `+`, `-`, `*`, `ABS`, `CEIL`, `FLOOR` and `ROUND`. Division is refused.
+- `STR`, `LANG`, `DATATYPE`, `isIRI`, `isURI`, `isLiteral` and `isNumeric`.
+- `STRLEN`, `CONTAINS`, `STRSTARTS`, `STRENDS`, `STRBEFORE`, `STRAFTER`,
+  `SUBSTR`, `CONCAT` and `ENCODE_FOR_URI`. `UCASE` and `LCASE` take ASCII only.
+- `LANGMATCHES(LANG(?x), "en")` with a constant range.
+- `REGEX` with a constant pattern and no flags. The pattern can have texts,
+  groups, alternatives, anchors, `.`, simple classes and `*`, `+` or `?`.
+- `REPLACE` of one constant text by another, without a pattern or flags.
+- `MD5`, `SHA1`, `SHA256`, `SHA384` and `SHA512`.
+- `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES` and `SECONDS` of an `xsd:dateTime`.
+- Casts to `xsd:boolean`, `xsd:integer`, `xsd:double`, `xsd:date` and
+  `xsd:dateTime`, and to `xsd:decimal` and `xsd:float` unless the input is a
+  float or a double.
+
+A BIND can return a term, a text, a boolean or an integer. It cannot return a
+computed decimal, float, double or time, whose spelling differs between
+engines. For the same reason `STR`, `DATATYPE` and `sameTerm` refuse them.
+An `xsd:dateTimeStamp` counts as an `xsd:dateTime` in `=`, `!=`, `<`, `<=`,
+`>` and `>=` only. The order comparisons refuse a text with a language tag.
+A literal with an invalid value or another datatype has no value here.
+
+### Errors in an expression
+
+- An error in a FILTER counts as not true, so the row is not in the answer.
+- An error in a BIND refuses the row. It never appears with an unbound variable.
+  `prove` returns `Error::ResultNotProvable`. The holders that may omit rows
+  leave it out.
+- If a shown term does not meet the conditions above, `prove` returns
+  `Error::UnsupportedComparison`. The other holders leave the row out.
+- A query with an expression over a term that is not in the answer returns
+  `Error::UnsupportedQuery` at admission.
+- `Error::Capacity` means that the expressions of a query are too large, or
+  that a computed number is outside the range of the engine.
+- A query with `VERSION "1.1"` and such an expression is refused. It asks for
+  other boolean values than this profile uses.
+
+### Rows that can be missing
+
+In two cases the engine raises an error where the specification has a value.
+A FILTER can then lose a correct row, and a BIND is refused. No wrong row
+appears.
+
+- One time has a timezone and the other has none, and they are close enough that
+  the timezone could change the result. The specification reads the missing
+  timezone as UTC. Give all times a timezone to avoid this.
+- The operands of `=` or `!=` are of different kinds, for example `1 != "a"`.
+  The specification finds them unequal. Compare `STR(?x)` or `DATATYPE(?x)` if
+  the data mixes kinds.
+
 ## Shared answer verifier
 
 Use [`sparq_zk_answers::ZkRdf`](../zk-answers/SKILL.md) in the detached
@@ -323,6 +401,8 @@ For typed constructors use `Key::BbsTypedMatches` with
 `ZkRdfTypedMatches.declaration()` and `&ZkRdfTypedMatches` at both ends.
 This separately issued profile uses `urn:sparq:vcq:method:zkrdf-matches:typed-v1`.
 Its holder can also use `.available()` and `.separate_masks()`.
+For expressions over shown terms use `Key::BbsCompactMatches` with
+`ZkRdfCompactMatches.declaration()` and `&ZkRdfCompactMatches` in the same way.
 
 Original ASK credentials retain their term encoding. The interim shared
 ordered encoding could change integer ranges and unsigned or timestamp
