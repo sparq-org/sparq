@@ -25,8 +25,8 @@ use crate::error::{Error, Result};
 pub(crate) const MAJOR_UINT: u8 = 0;
 const MAJOR_NINT: u8 = 1;
 pub(crate) const MAJOR_BYTES: u8 = 2;
-const MAJOR_TEXT: u8 = 3;
-const MAJOR_ARRAY: u8 = 4;
+pub(crate) const MAJOR_TEXT: u8 = 3;
+pub(crate) const MAJOR_ARRAY: u8 = 4;
 pub(crate) const MAJOR_MAP: u8 = 5;
 
 /// Parser limits (§8.1 "deployment limits"). A block/message that declares more

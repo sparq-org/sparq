@@ -18,7 +18,10 @@
 //! * [`object`] — the **object chunker**: a large object plaintext split into
 //!   randomized leaf blocks and linked by **Merkle node** blocks whose child
 //!   digests are authenticated inside the encrypted parent;
-//! * [`epoch`] — signed **epoch transitions** (the revocation mechanism).
+//! * [`epoch`] — signed **epoch transitions** (the revocation mechanism);
+//! * [`broker_protocol`] — the versioned **client/broker messages**, a sans-IO
+//!   client session and the transport trait it runs over. The broker itself is
+//!   the separate crate `sparq-e2ee-ng-broker`.
 //!
 //! ## Honesty & audit boundary — read first
 //!
@@ -32,10 +35,9 @@
 //! SPARQL into ciphertext-side evaluation — the profile keeps querying *local*
 //! over decrypted, materialized state.
 //!
-//! The primitives here are the *capability / envelope (including the object
-//! chunker) / epoch* layer only. The sync, broker-protocol, CRDT, and
-//! materialization layers of the profile (§6, §8.4–8.5) are **not** implemented
-//! in this crate.
+//! The broker messages move opaque blocks; they do not sync a repository by
+//! themselves. The sync, CRDT, and materialization layers of the profile (§6,
+//! §8.5) are **not** implemented in this crate.
 //!
 //! ## Crate-boundary invariant
 //!
@@ -67,6 +69,7 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod broker_protocol;
 pub mod capability;
 pub mod cbor;
 pub mod envelope;

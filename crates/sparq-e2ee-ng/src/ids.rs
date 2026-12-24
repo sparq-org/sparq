@@ -93,6 +93,16 @@ id32!(
     /// Ed25519 public key bytes.
     AuthorKeyId
 );
+id32!(
+    /// Random value a broker draws for one connection. A client signs it to show
+    /// that it holds the key its admission grant names (§8.4 `HelloAck`).
+    Challenge
+);
+id32!(
+    /// Random name of one incarnation of a broker's per-topic log. A cursor is
+    /// meaningful only together with the log it was issued for (§8.4).
+    LogId
+);
 
 /// Monotonic membership/key-rotation counter (§4.1). Wrapped in a newtype so an
 /// epoch is never confused with a logical clock or any other `u64`.
