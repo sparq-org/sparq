@@ -482,10 +482,8 @@ pub fn auth_add_constant(
 /// **This helper only propagates MAC shares — it never invokes the batched
 /// `mac_check` (§2.5) itself.** Tamper detection requires the CALLER to include
 /// the result in a successful `mac_check` before opening or otherwise relying on
-/// it. Even then the chain is tamper-evident, NOT malicious-with-abort: protocol
-/// verification is incomplete (multiplication gates are not verified on both
-/// operands), and separately EXTERNAL accredited-cryptographer sign-off is PENDING
-/// `sq-qhy4`.
+/// it. Even then the guarantee holds only in the trusted-dealer model, and EXTERNAL
+/// accredited-cryptographer sign-off is PENDING `sq-qhy4`.
 ///
 /// All addends must be authenticated under the SAME session key `α` and shared on
 /// the identical party-point set (as [`auth_add`] requires). An empty input is a
