@@ -1609,6 +1609,56 @@ fn keyed_star_incoming_probe_matches_both_hash_orders() {
     not(target_arch = "wasm32")
 ))]
 #[test]
+fn keyed_star_pairs_only_bounded_sparse_payload_seeks() {
+    let left = [[1, 2, 5]];
+    let right: Vec<_> = (5..13).map(|i| [1, 2, i]).collect();
+    // Runs may straddle a block end or fall in an overlapping final block.
+    // Include misses in either range and keys past the end of a tail.
+    let payload = |n, start, count| {
+        (0..n)
+            .map(|i| {
+                let subject = if i < start {
+                    4
+                } else if i < start + count {
+                    5
+                } else {
+                    6
+                };
+                [3, subject, i]
+            })
+            .collect::<Vec<_>>()
+    };
+    for (n, i, m, j, paired) in [
+        (128, 8, 129, 127, true),
+        (259, 127, 389, 255, true),
+        (513, 511, 777, 777, true),
+        (2100, 2047, 2111, 1536, true),
+        (2100, 2048, 2111, 1536, false),
+        (512, 128, 512, 7, false),
+        (127, 64, 128, 64, false),
+    ] {
+        for (nx, ny) in [(3, 2), (0, 1), (2, 0)] {
+            let (x, y) = (payload(n, i, nx), payload(m, j, ny));
+            for (a, b) in [(&x, &y), (&y, &x)] {
+                BIND_SEEKS.take();
+                // Shortening the other key set retains the sole common
+                // subject but selects the ordinary scalar merge.
+                let expected = merge_keyed_star(&left, &right[..1], a, Some(b));
+                assert_eq!(BIND_SEEKS.take()[1], 2);
+                let actual = merge_keyed_star(&left, &right, a, Some(b));
+                assert_eq!(actual, expected, "{i} {j} {nx} {ny}");
+                assert_eq!(BIND_SEEKS.take()[1], if paired { 0 } else { 2 });
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
 fn keyed_star_skips_known_gaps_without_reprobing_subjects() {
     // The incoming gap jumps past the short list. The longer one
     // should never have to catch up, in either orientation.
