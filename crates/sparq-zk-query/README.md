@@ -71,12 +71,8 @@ Generate supplied-cell programs from a lowered plan with `codegen::generate_oper
 
 The request digest is SHA-256 over RDFC canonical N-Quads of this method's request.
 The typed protocol encoding is a named method parameter within that RDF. Public inputs, in order, are request digest, salted input commitment, signature
-mode, request bounds, constant cells, index parameters, canonical result, 32 bytes of
-the result digest, envelope policy group, ordered credential quad bounds, revealed count,
-revealed message/key/verification-method/issuer blocks and statement binding.
-The result digest covers the complete released answer, including computed columns, presented
-order and variable names. `Statement::for_answer` derives it with the plan's commitment hash from
-`Answer::canonical_result`, on both sides. The circuit range-checks its bytes and uses them only in the binding. The envelope group carries issuer root/depth, holder flags and issuer list,
+mode, request bounds, constant cells, index parameters, canonical result, 32 bytes of the result digest, envelope policy group, ordered credential quad bounds, revealed count, revealed message/key/verification-method/issuer blocks and statement binding.
+The result digest covers the complete released answer, including computed columns, presented order and variable names. `Statement::for_answer` derives it with the plan's commitment hash from `Answer::canonical_result`, on both sides. The circuit range-checks its bytes and uses them only in the binding. The envelope group carries issuer root/depth, holder flags and issuer list,
 status flags and snapshot root/depth, validity flag/time, and freshness flag/earliest creation.
 `statement::Layout` generates declarations, reconstructs canonical big-endian field words and audits the locally compiled ABI. Cells flatten as bound, kind, encoding, key class, key, datatype, language and credential scope. SELECT and CONSTRUCT tables flatten padded rows before length.
 `Request::with_signature_mode(SignatureMode::Revealed)` adds `signatureMode: "revealed"` to canonical request parameters and changes the request digest.

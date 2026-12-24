@@ -827,7 +827,8 @@ mod literal_tests {
         let source = include_str!("../../../zk/noir-query/core/src/ops_core_statement.nr");
         let declarations: Vec<_> = source
             .lines()
-            .filter(|line| line.starts_with("global "))
+            // `VECTOR_` constants are the expected words of the Noir tests.
+            .filter(|line| line.starts_with("global ") && !line.starts_with("global VECTOR_"))
             .collect();
         assert_eq!(declarations.len(), 4);
         for (name, domain, bytes) in [

@@ -204,6 +204,17 @@ mod tests {
     }
 
     #[test]
+    fn check_count_admits_at_most_the_credential_limit() {
+        let limit = MAX_CREDENTIALS as usize;
+        assert_eq!(check_count(0), Ok(()));
+        assert_eq!(check_count(limit), Ok(()));
+        assert_eq!(
+            check_count(limit + 1),
+            Err(Error::Capacity("revealed credential count".into()))
+        );
+    }
+
+    #[test]
     fn policy_entries_supply_the_issuer_by_verification_method() {
         let (a, b, m, n) = (iri("urn:a"), iri("urn:b"), iri("urn:m"), iri("urn:n"));
         let members = [(&a, &m, 1), (&b, &n, 1)];
