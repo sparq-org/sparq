@@ -1,5 +1,5 @@
 //! One aggregated Bulletproofs range proof for all ranges of a compact
-//! presentation (Bünz et al., S&P 2018, sections 4.1 to 4.3).
+//! presentation, as Bünz et al. describe it (IEEE S&P 2018).
 //!
 //! Each range has one Pedersen commitment V = G x + H gamma to the ordinal x
 //! of its hidden message. A Schnorr proof under the final challenge c shows
@@ -133,11 +133,16 @@ fn family(kind: Kind) -> u8 {
     }
 }
 
-// The number of ranges, the width and the positions, then each statement
-// with the commitment to its value and the nonce of its link.
+// The label of the vector generators, the Pedersen bases and the base of
+// the inner product, the number of ranges, the width and the positions,
+// then each statement with the commitment to its value and the nonce of
+// its link. Nothing that fixes the statement is left out of a challenge.
 fn statements(transcript: &mut Vec<u8>, ranges: &[(Bounds, Point, Point)]) {
     let k = ranges.len();
     let p = if k == 0 { 0 } else { positions(k) };
+    transcript.extend((GENERATORS.len() as u64).to_be_bytes());
+    transcript.extend(GENERATORS);
+    curve::append(&[G.point, H.point, *U], transcript);
     for n in [k, WIDTH, p] {
         transcript.extend((n as u64).to_be_bytes());
     }
@@ -323,8 +328,9 @@ pub(crate) fn prove(
     let w = challenge(&transcript, b"W_")?;
 
     // The range proof without the inner product argument sends l and r in
-    // the clear and is still zero knowledge, so the inner product argument runs in variable time. It keeps the
-    // original generators and the factor that folding gives each of them.
+    // the clear and is still zero knowledge, so the inner product argument
+    // runs in variable time. It keeps the original generators and the
+    // factor that folding gives each of them.
     let u = *U * w;
     let mut g_factor = vec![curve::ONE; p];
     let mut h_factor = powers(y.invert().unwrap(), p);
