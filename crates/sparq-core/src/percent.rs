@@ -11,25 +11,30 @@
 /// UTF-8 with invalid sequences replaced by U+FFFD. With `plus_as_space`, `+` decodes to a
 /// space (form-urlencoded); a `%2B` still decodes to `+`.
 pub fn decode(s: &str, plus_as_space: bool) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' if plus_as_space => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(h), Some(l)) = (nibble(bytes[i + 1]), nibble(bytes[i + 2])) {
-                    out.push((h << 4) | l);
-                    i += 3;
-                    continue;
+    // Decoding never grows the text, so it can happen in place.
+    let mut out = s.as_bytes().to_vec();
+    let (mut read, mut write) = (0, 0);
+    while let Some(&byte) = out.get(read) {
+        read += 1;
+        out[write] = match byte {
+            b'%' => match out
+                .get(read..read + 2)
+                .map(|hex| (nibble(hex[0]), nibble(hex[1])))
+            {
+                Some((Some(h), Some(l))) => {
+                    read += 2;
+                    (h << 4) | l
                 }
-                out.push(b'%');
-            }
-            b => out.push(b),
-        }
-        i += 1;
+                _ => b'%',
+            },
+            b'+' if plus_as_space => b' ',
+            _ => byte,
+        };
+        write += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out.truncate(write);
+    // Only malformed input needs the replacing copy.
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Percent-encodes `s` for a URL component: the RFC 3986 unreserved characters
@@ -100,6 +105,33 @@ mod tests {
         for s in ["", "plain", "a b+c/%", "SELECT * { ?s ?p \"é\" }", "%zz"] {
             assert_eq!(decode(&encode(s), false), s);
             assert_eq!(decode(&encode(s), true), s);
+        }
+    }
+
+    /// Every short string over the characters that matter, against a decoder
+    /// that copies byte by byte.
+    #[test]
+    fn decode_matches_a_plain_copy() {
+        fn reference(bytes: &[u8], plus: bool) -> Vec<u8> {
+            match bytes {
+                [] => Vec::new(),
+                [b'%', h, l, rest @ ..] if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() => {
+                    let hex = std::str::from_utf8(&bytes[1..3]).unwrap();
+                    let byte = u8::from_str_radix(hex, 16).unwrap();
+                    [vec![byte], reference(rest, plus)].concat()
+                }
+                [b'+', rest @ ..] if plus => [b" ".to_vec(), reference(rest, plus)].concat(),
+                [byte, rest @ ..] => [vec![*byte], reference(rest, plus)].concat(),
+            }
+        }
+        const PARTS: [&str; 8] = ["%", "+", "2", "C", "b", "g", "%C3", "\u{e9}"];
+        for n in 0..8usize.pow(5) {
+            let text: String = (0..5).map(|i| PARTS[n >> (3 * i) & 7]).collect();
+            for plus in [false, true] {
+                let want = reference(text.as_bytes(), plus);
+                let want = String::from_utf8_lossy(&want);
+                assert_eq!(decode(&text, plus), want, "{text} {plus}");
+            }
         }
     }
 }
