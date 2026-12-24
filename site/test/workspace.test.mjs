@@ -71,6 +71,15 @@ function fakeFs() {
 
 // --- the data model ---------------------------------------------------------
 
+test("parseWorkspace passes graph lenses through untouched, and older records have none", () => {
+  const old = newWorkspace("Old", "ASK {}");
+  assert.equal(parseWorkspace(old).graphLenses, undefined);
+  const lenses = [{ id: "lens-1", name: "L", future: true }, 7];
+  assert.deepEqual(parseWorkspace({ ...old, graphLenses: lenses }).graphLenses, lenses);
+  // Not a list: kept as one entry, so that the app can report it instead of losing it.
+  assert.deepEqual(parseWorkspace({ ...old, graphLenses: "x" }).graphLenses, ["x"]);
+});
+
 test("newWorkspace seeds a current-schema record with a fresh id", () => {
   const ws = newWorkspace("Demo", "SELECT * WHERE { ?s ?p ?o }");
   assert.equal(ws.schema, WORKSPACE_SCHEMA);
