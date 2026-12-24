@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://w3id.org/sparq/vcq/parameters/zkrdf-v1.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:zkrdf:v1",
+  "$comment": "ZKRDF-9: verificationKey is empty. ZKRDF-10 fixes the members and their values.",
+  "type": "object",
+  "required": ["disclosure", "mode", "parameters", "profile", "resultKind", "suite"],
+  "additionalProperties": false,
+  "properties": {
+    "disclosure": {
+      "const": "maskedStatements"
+    },
+    "mode": {
+      "const": "disclosed"
+    },
+    "parameters": {
+      "type": "object",
+      "maxProperties": 0
+    },
+    "profile": {
+      "const": "positiveDisclosed"
+    },
+    "resultKind": {
+      "const": "contained"
+    },
+    "suite": {
+      "const": "zkrdf-bbs-sha256-v1"
+    }
+  }
+}

@@ -1,0 +1,419 @@
+{
+  "$schema": "https://w3id.org/sparq/vcq/methods.schema.json",
+  "methods": [
+    {
+      "iri": "urn:sparq:vcq:method:noir-query:v1",
+      "label": "Circuit Proof Method",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-circuit-method/#sec-circ-declaration",
+      "resultKinds": ["exact"],
+      "queryForms": ["SELECT", "ASK"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "MerkleRoot",
+          "cryptosuite": "schnorr-poseidon2-merkle-2026",
+          "policies": {
+            "IssuerKeys": ["hidden", "revealed"],
+            "TrustListReference": ["hidden", "revealed"],
+            "OpenIssuers": ["revealed"]
+          },
+          "credentialChecks": ["holderBinding", "statusPolicy", "validityTime", "earliestCreated"]
+        },
+        {
+          "profile": "MerkleRoot",
+          "cryptosuite": "lms-poseidon2-merkle-2026",
+          "policies": {
+            "IssuerKeys": ["hidden"]
+          },
+          "credentialChecks": ["earliestCreated"]
+        },
+        {
+          "profile": "DataIntegrityRdfc",
+          "cryptosuite": "ecdsa-rdfc-2019",
+          "variant": "P-256",
+          "policies": {
+            "IssuerKeys": ["hidden", "revealed"]
+          },
+          "credentialChecks": []
+        }
+      ],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/noir-query-v1.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-circuit-method/#sec-circ-pq",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:noir-query-pos:v1",
+      "label": "Circuit Proof Method with Opened Scans",
+      "status": "provisional",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-circuit-opened-scans/#sec-os-opened",
+      "resultKinds": ["exact"],
+      "queryForms": ["SELECT", "ASK"],
+      "reuseModes": ["freshProof"],
+      "issuance": [],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/noir-query-pos-v1.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-circuit-opened-scans/#sec-os-soundness",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:risc0-authenticated-rdf:v5",
+      "label": "zkVM Proof Method",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-declaration",
+      "resultKinds": ["exact"],
+      "queryForms": ["SELECT", "ASK", "CONSTRUCT"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "DataIntegrityRdfc",
+          "cryptosuite": "eddsa-rdfc-2022",
+          "policies": {
+            "IssuerKeys": ["hidden", "revealed"],
+            "OpenIssuers": ["revealed"]
+          },
+          "credentialChecks": []
+        },
+        {
+          "profile": "DataIntegrityRdfc",
+          "cryptosuite": "ecdsa-rdfc-2019",
+          "variant": "P-256",
+          "policies": {
+            "IssuerKeys": ["hidden"]
+          },
+          "credentialChecks": []
+        },
+        {
+          "profile": "MerkleRoot",
+          "cryptosuite": "eddsa-sha256-merkle-2026",
+          "policies": {
+            "IssuerKeys": ["hidden", "revealed"],
+            "OpenIssuers": ["revealed"]
+          },
+          "credentialChecks": []
+        }
+      ],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/risc0-authenticated-rdf-v5.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-pq",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:tee-attestation:v1",
+      "label": "Trusted Execution Proof Method",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-tee-method/#sec-tee-declaration",
+      "resultKinds": ["exact"],
+      "queryForms": ["SELECT", "ASK", "CONSTRUCT"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "DataIntegrityRdfc",
+          "cryptosuite": "eddsa-rdfc-2022",
+          "policies": {
+            "IssuerKeys": ["hidden"]
+          },
+          "credentialChecks": []
+        },
+        {
+          "profile": "DataIntegrityRdfc",
+          "cryptosuite": "ecdsa-rdfc-2019",
+          "variant": "P-256",
+          "policies": {
+            "IssuerKeys": ["hidden"]
+          },
+          "credentialChecks": []
+        }
+      ],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/tee-attestation-v1.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-tee-method/#sec-tee-pq",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:full-disclosure:v3",
+      "label": "Full Disclosure Proof Method, version 3",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration",
+      "resultKinds": ["exact"],
+      "queryForms": ["SELECT", "ASK"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "DataIntegrityRdfc",
+          "cryptosuite": "eddsa-rdfc-2022",
+          "policies": {
+            "IssuerKeys": ["revealed"]
+          },
+          "credentialChecks": []
+        },
+        {
+          "profile": "DataIntegrityRdfc",
+          "cryptosuite": "ecdsa-rdfc-2019",
+          "variant": "P-256",
+          "policies": {
+            "IssuerKeys": ["revealed"]
+          },
+          "credentialChecks": []
+        }
+      ],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/full-disclosure-v3.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-sec-table",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:selective-disclosure:v3",
+      "label": "Selective Disclosure Proof Method, version 3",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration",
+      "resultKinds": ["contained"],
+      "queryForms": ["ASK"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "DataIntegritySd",
+          "cryptosuite": "ecdsa-sd-2023",
+          "variant": "P-256",
+          "policies": {
+            "IssuerKeys": ["revealed"]
+          },
+          "credentialChecks": []
+        },
+        {
+          "profile": "DataIntegritySd",
+          "cryptosuite": "bbs-2023",
+          "variant": "baseline",
+          "policies": {
+            "IssuerKeys": ["hidden"]
+          },
+          "credentialChecks": []
+        }
+      ],
+      "agreedCommitment": false,
+      "commitmentSalt": true,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/selective-disclosure-v3.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-sec-table",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:full-disclosure:v2",
+      "label": "Full Disclosure Proof Method, version 2",
+      "status": "superseded",
+      "supersededBy": ["urn:sparq:vcq:method:full-disclosure:v3"],
+      "specification": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:full-disclosure:v1",
+      "label": "Full Disclosure Proof Method, version 1",
+      "status": "superseded",
+      "supersededBy": ["urn:sparq:vcq:method:full-disclosure:v2"],
+      "specification": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:selective-disclosure:v2",
+      "label": "Selective Disclosure Proof Method, version 2",
+      "status": "superseded",
+      "supersededBy": ["urn:sparq:vcq:method:selective-disclosure:v3"],
+      "specification": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:selective-disclosure:v1",
+      "label": "Selective Disclosure Proof Method, version 1",
+      "status": "superseded",
+      "supersededBy": ["urn:sparq:vcq:method:selective-disclosure:v2"],
+      "specification": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:zkrdf:v1",
+      "label": "zkRDF ASK Proof Method, version 1",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration",
+      "resultKinds": ["contained"],
+      "queryForms": ["ASK"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "urn:sparq:vcq:zkrdf:ground-statements:v1",
+          "suite": "zkrdf-bbs-sha256-v1",
+          "policies": {
+            "IssuerKeys": ["hidden"]
+          },
+          "credentialChecks": []
+        }
+      ],
+      "agreedCommitment": false,
+      "commitmentSalt": false,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/zkrdf-v1.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-table",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:zkrdf:v3",
+      "label": "zkRDF ASK Proof Method, version 3",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration",
+      "resultKinds": ["contained"],
+      "queryForms": ["ASK"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "urn:sparq:vcq:zkrdf:ground-statements:v3",
+          "suite": "zkrdf-bbs-sha256-v2",
+          "policies": {
+            "IssuerKeys": ["hidden"]
+          },
+          "credentialChecks": []
+        }
+      ],
+      "agreedCommitment": false,
+      "commitmentSalt": false,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/zkrdf-v3.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-table",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:zkrdf-matches:ordered-v1",
+      "label": "zkRDF Matches Proof Method, ordered",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration",
+      "resultKinds": ["authenticatedMatches"],
+      "queryForms": ["SELECT", "CONSTRUCT"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "urn:sparq:vcq:zkrdf-matches:ground-statements:ordered-v1",
+          "suite": "zkrdf-matches-bbs-sha256-ordered-v1",
+          "policies": {
+            "IssuerKeys": ["hidden"]
+          },
+          "credentialChecks": []
+        }
+      ],
+      "agreedCommitment": false,
+      "commitmentSalt": false,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/zkrdf-matches-ordered-v1.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-table",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:zkrdf-matches:typed-v1",
+      "label": "zkRDF Matches Proof Method, typed",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration",
+      "resultKinds": ["authenticatedMatches"],
+      "queryForms": ["SELECT", "CONSTRUCT"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "urn:sparq:vcq:zkrdf-matches:ground-statements:typed-v1",
+          "suite": "zkrdf-matches-bbs-sha256-typed-v1",
+          "policies": {
+            "IssuerKeys": ["hidden"]
+          },
+          "credentialChecks": []
+        }
+      ],
+      "agreedCommitment": false,
+      "commitmentSalt": false,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/zkrdf-matches-typed-v1.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-table",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:zkrdf:v2",
+      "label": "zkRDF Proof Method, version 2",
+      "status": "superseded",
+      "supersededBy": ["urn:sparq:vcq:method:zkrdf:v3"],
+      "specification": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-methods"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:zkrdf-matches:v1",
+      "label": "zkRDF Matches Proof Method, interim",
+      "status": "superseded",
+      "supersededBy": ["urn:sparq:vcq:method:zkrdf-matches:ordered-v1"],
+      "specification": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-methods"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:exact-g16:v1",
+      "label": "Exact Proof Method",
+      "status": "current",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration",
+      "resultKinds": ["exact"],
+      "queryForms": ["SELECT", "ASK", "CONSTRUCT"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "Columns",
+          "cryptosuite": "schnorr-poseidon2-columns-v3",
+          "policies": {
+            "IssuerKeys": ["hidden"],
+            "TrustListReference": ["hidden"]
+          },
+          "credentialChecks": ["holderBinding", "statusPolicy", "validityTime", "earliestCreated"]
+        }
+      ],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/exact-g16-v1.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-security",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:exact-g16-linkable:compact:v2",
+      "label": "Exact Proof Method, linkable (provisional)",
+      "status": "provisional",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-compatibility",
+      "resultKinds": ["exact"],
+      "queryForms": ["SELECT", "ASK", "CONSTRUCT"],
+      "reuseModes": ["freshProof"],
+      "issuance": [
+        {
+          "profile": "Columns",
+          "suite": "ed25519-columns-link-v3",
+          "policies": {
+            "IssuerKeys": ["revealed"]
+          },
+          "credentialChecks": ["holderBinding", "statusPolicy", "validityTime", "earliestCreated"]
+        },
+        {
+          "profile": "Columns",
+          "suite": "mldsa44-columns-link-v3",
+          "policies": {
+            "IssuerKeys": ["revealed"]
+          },
+          "credentialChecks": ["holderBinding", "statusPolicy", "validityTime", "earliestCreated"]
+        }
+      ],
+      "agreedCommitment": true,
+      "commitmentSalt": true,
+      "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/exact-g16-linkable-compact-v2.schema.json",
+      "assurance": "https://sparq.jeswr.org/specs/zksparql-security/#sec-sec-columnar",
+      "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:exact-g16-linkable:v1",
+      "label": "Exact Proof Method, linkable, version 1",
+      "status": "reserved",
+      "specification": "https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-entry"
+    }
+  ]
+}

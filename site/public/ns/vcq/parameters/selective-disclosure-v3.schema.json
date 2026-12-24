@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://w3id.org/sparq/vcq/parameters/selective-disclosure-v3.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:selective-disclosure:v3",
+  "$comment": "DISC-8: verificationKey is empty. DISC-9 fixes the members and their values.",
+  "type": "object",
+  "required": ["disclosure", "mode", "parameters", "profile", "suite"],
+  "additionalProperties": false,
+  "properties": {
+    "disclosure": {
+      "const": "matchingStatements"
+    },
+    "mode": {
+      "enum": ["hidden", "revealed"]
+    },
+    "parameters": {
+      "type": "object",
+      "maxProperties": 0
+    },
+    "profile": {
+      "const": "positiveDisclosed"
+    },
+    "suite": {
+      "enum": ["ecdsa-sd-2023", "bbs-2023"]
+    },
+    "inProofHash": {
+      "enum": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["suite"],
+        "properties": {
+          "suite": {
+            "const": "bbs-2023"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "mode": {
+            "const": "hidden"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "mode": {
+            "const": "revealed"
+          }
+        }
+      }
+    }
+  ]
+}

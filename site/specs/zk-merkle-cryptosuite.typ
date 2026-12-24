@@ -433,8 +433,8 @@ When #mreq("VCQ-CHK-7") or #mreq("VCQ-CHK-8") needs the creation instant, the co
 #table(columns: (auto,1fr,1fr),
   table.header([*Group*],[*Values*],[*Treatment*]),
   [1],[Tree and leaf salts, quad hashes, leaves, Merkle paths (@sec-mrk-partial), all credential tree roots, `n`, path and range positions read, run length, `iota`, canonical proof configuration, term encodings and comparison keys],[Use only private inputs or private intermediates. Encodings and keys are exempt for terms in results or method public inputs.],
-  [2],[Message and signature bytes, including PL leaf index and signature-tree path],[Hidden mode keeps these with the holder (#mreq("VCQ-MOD-1")). Revealed mode releases them in the record (#mreq("VCQ-PRE-5")).],
-  [3],[Public key (including PL key identifier and signature-tree root), `c` and its halves, creation time and verification method],[In hidden mode the method decides which values to release under #mreq("VCQ-MOD-1"). Revealed mode releases the verification method in the record (#mreq("VCQ-PRE-5")) and the public key under open issuers (#mreq("VCQ-PRE-6")).],
+  [2],[Message and signature bytes, including PL leaf index and signature-tree path],[Hidden mode keeps these with the holder (#mreq("VCQ-MOD-1")). Revealed mode releases them in the record (#mreq("VCQ-PRE-5")) or in the whole credential (#mreq("VCQ-MOD-2")).],
+  [3],[Public key (including PL key identifier and signature-tree root), `c` and its halves, creation time and verification method],[In hidden mode the method decides which values to release under #mreq("VCQ-MOD-1"). Records release the verification method (#mreq("VCQ-PRE-5")) and, under open issuers, the public key (#mreq("VCQ-PRE-6")). A whole credential in the method proof (#mreq("VCQ-MOD-2")) also releases `c` and the creation time.],
 )
 
 In revealed mode with records the holder keeps all remaining issuer proof values, including the salt and `created` (#mreq("VCQ-PRE-7")).

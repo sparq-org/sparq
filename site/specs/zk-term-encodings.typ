@@ -504,13 +504,13 @@ Field constructions of methods outside the specification set have no row.
   [`LINKMSG2`],[`0x4c494e4b4d534732`],[`P`],[COL-32, COL-43],[Message digest for native signatures],
   [`LINKCTX1`],[`0x4c494e4b43545831`],[`SHA-256`],[COL-47],[Context with ordered digest and signature pairs],
   [`LINKSTM1`],[`0x4c494e4b53544d31`],[`P`],[COL-47],[Public input for the revealed statement],
-  [`EXACTMS1`–`EXACTMS4`, `LINKMSG1`, `IRIREF01`],[ASCII bytes],[`P`],[None],[Reserved for superseded formats. Never reuse them.],
+  [Every other label that starts with `EXACT`, `LINK`, `TXT` or `IRI`],[ASCII bytes],[Any],[None],[Reserved, including the labels of superseded formats],
 ),caption: [Sole domain registry. The five `LINK` labels are provisional.
 Circuit denotes #cite("ZKSPARQL-CIRCUIT").]) <tab-domains>
 
 #note[Column schema words are message arguments, never labels. COL-2 registers
 `LICENCE3`, `LICWIDE3`, `NUMERIC4`, `INDEXED3`, `TEXTMAP1` and `IRIPATH2` and reserves
-`LICENCE1`, `LICENCE2` and `IRIPATH1`. The following longer ASCII prefixes also fall
+all others. The following longer ASCII prefixes also fall
 outside this registry.]
 
 #table(columns: (auto,auto,1fr), inset: 3pt,
@@ -703,22 +703,11 @@ The first version (16 December 2026) transferred the aliased requirements,
 key privacy and Appendix A vectors from Merkle. It added @tab-domains,
 digest halves and a P-256 profile combining circuit and zkVM rules.
 
-#table(columns: (1fr,auto,2.5fr),
-  table.header([Location],[Same-day action],[Subject]),
-  [@sec-enc-conformance],[Clarification],[Class scope and checks on supplied inputs],
-  [#rref("ENC-11")],[Definition],[Allocation by construction and scope of external domains],
-  [#rref("ENC-13")],[Clarification],[Strict callers, delegation, key precondition, lengths and signature split],
-  [#rref("ENC-1")],[Assignment],[External labeling by U],
-  [@tab-domains],[Registration],[Eleven columnar labels including SHA-256 prefixes],
-  [@sec-enc-sec-domains],[Restriction],[SA3 limited to pairs involving signature operations],
-  [#rref("ENC-14")],[Specification],[Scalar names (#cite("RFC4754")), encoding (#cite("SEC1")) and verification (#cite("FIPS186-5"))],
-  [#rref("ENC-1")],[Citation],[#mrk("MRK-45") as the source of canonical labels],
-  [@sec-enc-key-leaf],[Finalization],[Indexed member identifier and retention of the key in the term hash],
-  [@sec-enc-key-leaf, @sec-enc-security, @sec-enc-privacy],[Qualifications],[Binding, attribution and zero-knowledge scope],
-  [@sec-enc-security, @sec-enc-privacy],[Additions],[Signature premises and term-hash privacy],
-  [@tab-domains],[Registration],[The exact method and provisional link suites added eighteen labels.],
-  [@tab-domains],[Registration],[Columnar suite v3 replaced `EXACTMS4` and `LINKMSG1` and added seven labels. All 36 columnar, exact and link labels follow engine revision `0cea3a9bb`.],
-)
+The later changes of that day limited SA3 to signature operations, defined the member
+identifier of the key leaf and took the scalar names, encoding and verification of
+#rref("ENC-14") from #cite("RFC4754"), #cite("SEC1") and #cite("FIPS186-5"). Columnar
+suite v3 replaced `EXACTMS4` and `LINKMSG1`, added seven labels and reserved the
+remaining labels with the same prefixes.
 
 = References <sec-enc-refs>
 

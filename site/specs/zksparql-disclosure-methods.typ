@@ -143,8 +143,8 @@ For each method IRI and configuration, conformance requires the class condition 
 #show figure.where(kind:table): set block(breakable:true)
 #figure(table(columns:(auto,auto,1fr,1fr),
   table.header([Row],[Item],[FD],[SD]),
-  [#decl("1")],[Method IRI],both[FD `urn:sparq:vcq:method:full-disclosure:v2` \
-    SD `urn:sparq:vcq:method:selective-disclosure:v2`],
+  [#decl("1")],[Method IRI],both[FD `urn:sparq:vcq:method:full-disclosure:v3` \
+    SD `urn:sparq:vcq:method:selective-disclosure:v3`],
   [#decl("2")],[Proof],[`Verify` recomputes the statement from whole credentials and a salt.],[The proof carries derived credentials and a salt.],
   [#decl("3")],[Verifier],both[Anyone with the stored request, the statement, the method proof and the fixed context copies],
   [#decl("4")],[Queries],both[For SPARQL 1.2 (@sec-disc-queries), FD declares no exclusions and SD declares two (#mreq("VCQ-ANS-6")). #mreq("VCQ-ANS-7") governs datatypes and value spaces.],
@@ -161,7 +161,7 @@ For each method IRI and configuration, conformance requires the class condition 
   [#decl("11")],[Public inputs],both[Steps 3, 7 and 8 of `Verify` (@sec-disc-verify) bind the public inputs (@sec-disc-sec-binding).],
   [#decl("12")],[Commitment],both[@sec-disc-commit with the effective hash],
   [#decl("13")],[`proofValue`],both[@sec-disc-proof within @tab-limits row 12],
-  [#decl("14")],[Issuance link],both[Recomputation (@sec-disc-suites)],
+  [#decl("14")],[Issuance link],both[Recomputation, with direct signature checks in revealed mode (@sec-disc-suites)],
   [#decl("15")],[Post-request possession],both[The frame assembler is unknown. Only `bbs-2023` hides the issuer signature. Under the conditions in @tab-security code G, each BBS proof generator for `h` is assumed to have known that signature and its message scalars.],
   [#decl("16")],[Entry point],both[Only `Verify` with the stored request (@sec-disc-verify, @sec-disc-status)],
   [#decl("17")],[Soundness, completeness],both[@sec-disc-sec-soundness],
@@ -182,7 +182,7 @@ For each method IRI and configuration, conformance requires the class condition 
     #cite("VC-DI-ECDSA")],[SD],[`vcq:DataIntegritySd` P-256 `zDna…`],[The derived proof’s `proofScopedPublicKey` (`0x80 0x24` followed by the 33-byte compressed point) identifies the base proof. The proof lacks request binding.],
   [`bbs-2023` \
     #cite("VC-DI-BBS")],[SD],[`vcq:DataIntegritySd` BLS12-381 G2 header `0xeb01`],[This row supports only the baseline feature option with the BLS12-381-SHA-256 ciphersuite #cite("CFRG-BBS"). Without a base-proof identity, #rref("DISC-12") permits one credential per issuer. The presentation header binds `h` (#rref("DISC-18")).],
-),caption:[Registered v2 suites with FD `whole` coverage (#mreq("VCQ-DAT-4")) and SD `view` coverage (#mreq("VCQ-ANS-3")). See @tab-compat for local v1 support.]) <tab-suites>
+),caption:[Registered v3 suites with FD `whole` coverage (#mreq("VCQ-DAT-4")) and SD `view` coverage (#mreq("VCQ-ANS-3")). See @tab-compat for local v1 support.]) <tab-suites>
 ]
 
 A registration adds a complete row with a new `suite` value to @tab-suites. It gives an assurance level under #mreq("VCQ-MTH-6") for each applicable property.
@@ -250,7 +250,7 @@ A direct call to `Prove` tests both exclusions at step 1.
 
 The first five columns of @tab-compat describe the draft. The remaining columns are informative.
 
-#note[At `4b18f3d58`, each suite and variant identifies an exported entry point in `proof-methods/answers` (Table 9 of #cite("ZKSPARQL-IMPL")). Full and Selective denote the internal variants `Reevaluation::Full` and `Reevaluation::Selective`. Both use listed keys. The prototype predates the mode assignments in @tab-compat. The #link("https://w3id.org/sparq/vcq/vectors/index.json")[vector index] lists the v2 set as unpublished. See @sec-disc-vectors for repository fixtures.]
+#note[At `4b18f3d58`, each suite and variant identifies an exported entry point in `proof-methods/answers` (Table 9 of #cite("ZKSPARQL-IMPL")). Full and Selective denote the internal variants `Reevaluation::Full` and `Reevaluation::Selective`. Both use listed keys. The prototype predates the mode assignments in @tab-compat. The #link("https://w3id.org/sparq/vcq/vectors/index.json")[vector index] lists the v3 set as unpublished. See @sec-disc-vectors for repository fixtures.]
 
 #compact[
 #let span(n,body) = table.cell(rowspan:n,body)
@@ -258,7 +258,7 @@ The first five columns of @tab-compat describe the draft. The remaining columns 
 #let unavailable = ([—],[—],[—],[—])
 #let registered(method, mode) = (method,[Listed],mode)
 #figure(table(columns:(auto,1fr,auto,auto,auto,auto,auto,auto,auto),inset:2pt,
-  table.header([Profile],[Identifier and key],[v2],[Policy],[Mode],[Local entry \ by variant],[sparq v1],[Vectors],[Fixtures]),
+  table.header([Profile],[Identifier and key],[v3],[Policy],[Mode],[Local entry \ by variant],[sparq v1],[Vectors],[Fixtures]),
   span(3,[`vcq:DataIntegrityRdfc`]),[`eddsa-rdfc-2022` Ed25519],..registered([FD],[`revealed`]),[Full],[Exact],[Pending],[Local],
   [`ecdsa-rdfc-2019` P-256],..registered([FD],[`revealed`]),[Full],[Exact],[Pending],[Published],
   [`ecdsa-rdfc-2019` P-384 (a)],..unsupported,..unavailable,
@@ -290,7 +290,7 @@ The first five columns of @tab-compat describe the draft. The remaining columns 
   [(g)],[Each FD row needs whole-credential coverage and exact results.],
 )
 
-`Verify` establishes the issuance link (#mreq("VCQ-ISS-4")) by recomputation through Build Input Dataset (Build, #msec("sec-alg-dataset")). Build runs Obtain Credential Graph with authorised keys for every disclosed credential and assembles the returned graphs. For FD and `ecdsa-sd-2023`, Obtain verifies the issuer signature in the method proof (#mreq("VCQ-MOD-2")). For BBS it verifies a proof of knowledge of that signature. Both methods omit `revealedSignature`.
+`Verify` establishes the issuance link (#mreq("VCQ-ISS-4")) by recomputation through Build Input Dataset (Build, #msec("sec-alg-dataset")). Build runs Obtain Credential Graph with authorized keys for every disclosed credential and assembles the returned graphs. For FD and `ecdsa-sd-2023`, Obtain verifies the issuer signature in the method proof (#mreq("VCQ-MOD-2")). For BBS it verifies a proof of knowledge of that signature. Both methods omit `revealedSignature`.
 
 Queries can read signed status, validity periods and holder identifiers. The verifier separately checks revocation, validity at the relevant time and whether the presenter is the subject (#msec("sec-profile-establishes")).
 
@@ -308,7 +308,7 @@ Queries can read signed status, validity periods and holder identifiers. The ver
   [`parameters`],both[`{}`],[Fixed limits],
   [`profile`],[`"credentialGraphs"`],[`"positiveDisclosed"`],[@tab-grammar column],
   [`suite`],[FD suite string],[SD suite string],[@tab-suites identifier],
-),caption:[v2 entry parameters. For the local v1 offer see @sec-disc-status.]) <tab-parameters>
+),caption:[v3 entry parameters. For the local v1 offer see @sec-disc-status.]) <tab-parameters>
 
 #figure(table(columns:(auto,1fr,auto),
   table.header([Row],[Quantity per method proof unless stated],[Limit]),
@@ -710,7 +710,7 @@ This section is non-normative.
 = Implementation status <sec-disc-status>
 This section is non-normative.
 
-The local v1 methods use SHA-256 as their in-proof hash. #cite("ZKSPARQL-IMPL") compares the adapter with v2.
+The local v1 methods use SHA-256 as their in-proof hash. #cite("ZKSPARQL-IMPL") compares the adapter with v3.
 
 #figure(table(columns:(1fr,1fr),
   [Part],[Implementation],
@@ -754,7 +754,7 @@ DISC-6, DISC-7 and DISC-14 remain reserved after retirement. DISC-16 remains res
 = Revision history <sec-disc-revisions>
 This section is non-normative.
 
-The first standalone draft appeared on 14 December 2026. On 16 December 2026 `v2` replaced `urn:sparq:vcq:method:full-disclosure:v1` and `urn:sparq:vcq:method:selective-disclosure:v1` because verifier checks changed (#mreq("VCQ-MTH-1"), @tab-limits rows 12–13, #rref("DISC-21")–#rref("DISC-23")).
+The first standalone draft appeared on 14 December 2026. On 16 December 2026 `v2` replaced `urn:sparq:vcq:method:full-disclosure:v1` and `urn:sparq:vcq:method:selective-disclosure:v1` because verifier checks changed (#mreq("VCQ-MTH-1"), @tab-limits rows 12–13, #rref("DISC-21")–#rref("DISC-23")). On 24 December 2026 `v3` replaced `v2` because the `disclosed` signature mode was retired. The `v1` and `v2` IRIs are reserved.
 
 The 16 December revision also changed reference counts (#rref("DISC-10")), datatype handling (#mreq("VCQ-ANS-7")), SD exclusions (@sec-disc-queries), Ed25519 verification (#enc("ENC-13")), context copies (@tab-declaration row 8a), vectors (@sec-disc-vectors), columnar compatibility (@tab-compat e), assumptions DA1–DA6 (@sec-disc-security), observation classes (@sec-disc-priv-link) and assurances (@tab-security).
 

@@ -699,7 +699,7 @@ Use the dataset text and issuance link of #zsec("sec-zkvm-dataset").
 Identical credentials, salt, suite, authorization table, limits and effective hash
 give the same k here and in the zkVM method’s hidden mode. One agreed request
 restricted to hidden mode can list both. Full disclosure #cite("ZKSPARQL-DISCLOSURE") gives the same k under
-the zkVM commitment conditions. It requires a separate request allowing revealed mode.
+the zkVM commitment conditions and needs a request that allows revealed mode.
 
 Under #mreq("VCQ-MTH-10"), `EncodeResult` errors cause `RESULT_NOT_PROVABLE_ERROR`
 at `Evaluate` 5 and failure at `Verify` 3. At `Prove` 2 they cause refusal during

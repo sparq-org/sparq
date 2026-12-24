@@ -138,9 +138,9 @@ Capacity is the maximum number of triples per credential or rows per page (§2.3
 §§3.1–3.6. The schema identifier fixes the ordered page list, the capacities and
 the additional columns. I/V/O MUST NOT use an unlisted schema or change cell
 encodings (§2.4), pages, digests, message layout or challenge without a new
-cryptosuite identifier. The suites `schnorr-poseidon2-columns-v1` and
-`schnorr-poseidon2-columns-v2` and the schema words `LICENCE1`, `LICENCE2` and
-`IRIPATH1` are reserved. I MUST NOT issue under them.
+cryptosuite identifier. All other schema words and the suites
+`schnorr-poseidon2-columns-v1` and `schnorr-poseidon2-columns-v2` are reserved.
+I MUST NOT issue under them.
 
 #tab((auto,auto,1.6fr,2.2fr),[Closed schema registry. Every schema has the credential type
   `https://licensing.example/vocab#DrivingLicence` and the date predicate `schema:birthDate`.],
@@ -270,6 +270,9 @@ For a number `v`, `B` means `abs(v)·10^18<2^125`. Let `N=2^236`.
   [`15+pack(l)`],[Lowercased language tag `l` and lexical form each ≤12 bytes],[`pack(lexical form)`],[`2^120+V+F·2^125`],
   [11],[Other language-tagged literal],[0 for an empty lexical form, otherwise 1],[—],
   [9],[Remaining literal],[0],[—])
+
+Family 15 without a tag is reserved for doubles computed by a method
+(#exact("EXACT-32")). No signed cell uses it.
 
 Canonical forms in families 3 and 10 use `-` only for negative numbers
 and omit leading zeros and a final point. Family 4 appends a point and a fraction without
@@ -476,11 +479,19 @@ order and has zero words from position `k`.
   [2],[Length],[`xsd:integer` count of Unicode scalar values in `x`],
   [3],[Integer],[Canonical `xsd:integer` for `t`, an optional sign then digits, in `−2^63…2^63−1`],
   [4],[Boolean],[`true` for `true` or `1`, `false` for `false` or `0`, from `t`],
-  [5],[Decimal],[Canonical `xsd:decimal` for a lexically valid `t`, with at least one digit on each side of the point. The signed integer formed by all its written digits lies in `−2^127…2^127−1`.],
-  [6, 7],[Double, Float],[`xsd:double` or `xsd:float`. Keep `t` when it satisfies the Integer rule. Otherwise round a lexically valid `t` once, directly to the target precision, and write the shortest decimal that reads back to the same value, with `E` before the exponent and no superfluous digits. Special values are `INF`, `-INF` and `NaN`.],
+  [5],[Decimal],[Canonical `xsd:decimal` for a lexically valid `t`. The result has at least one digit on each side of the point. The signed integer formed by all its written digits lies in `−2^127…2^127−1`.],
+  [6, 7],[Double, Float],[`xsd:double` or `xsd:float`. Keep `t` if it satisfies the Integer rule. Otherwise use the floating-point form below for a lexically valid `t`.],
   [8],[DateTime],[`xsd:dateTime` with lexical form `t` if valid],
   [9],[IRI],[The IRI `x` if absolute under #cite("RFC3987")],
   [10, 11],[Bytes, Tail],[No term. A 128-byte buffer of value `0xff` holds the bytes of `x` at its start (view 10) or its end (view 11).])
+
+Valid lexical forms of views 6 and 7 are decimal and exponent notation, `INF`,
+`+INF`, `-INF` and `NaN`. Round `t` once, directly to the target precision, to the
+nearest value and ties to even. The #dfn[floating-point form] has the fewest digits
+that read back to this value and, among these, lies closest to it. Write one nonzero
+digit, a point and further digits only if there are any, then `E` and the exponent
+without plus sign or leading zeros (`1E2`, `1.5E-7`). Zero is `0E0` or `-0E0`. A
+value beyond the finite range is `INF` or `-INF`.
 
 A term entry is one word: 1 plus the first 30 bytes, as a big-endian integer, of
 `SHA-256("TXTTERM1"||frame(t'))`, where `t'` is the result in canonical N-Triples
@@ -515,7 +526,22 @@ big-endian integer, of `SHA-256("IRIPART1"||frame(s))`.
   [3],[Starting with `?`],[`x`],
   [2],[Any in columns 0 and 1, or starting with `//`],[Resolved IRI after `v:`],
   [5],[Starting with `/` in column 2],[Resolved IRI after `v://h`],
-  [`6+u`],[Any other in column 2, where `u` of the 43 segments are absent from the resolved IRI],[Resolved IRI after the last remaining segment])
+  [`6+u`],[Any other in column 2, where exactly `43−u` copies of the segment follow `v://h/` in the resolved IRI],[Resolved IRI after these copies])
+
+A method that resolves `x` against a requested BASE (#exact("EXACT-48")) MUST
+derive the #dfn[candidate words] of a result as follows.
+
++ Take column 2 for a BASE with authority, column 1 for another BASE whose path
+  starts with `/` and column 0 otherwise.
++ For the selectors 1 to 4, in column 2 also 5 to 49, derive in this order the prefix
+  of the BASE that is empty (1) or ends after the scheme's colon (2), the path (3),
+  the query (4) or the authority (5). For `6+u` resolve `./` and `u` copies of `../`
+  against the BASE. Keep the first occurrence of each distinct prefix.
++ The first word is 1 if the result is unbound, else 0. Each kept prefix adds the
+  `suffix` of the rest of the result after the prefix, or 0 if the result is unbound
+  or does not start with the prefix.
+
+The signed `suffix` equals the word that the signed `selector` designates.
 
 = Algorithms <sec-col-algorithms>
 
@@ -683,8 +709,9 @@ For `NUMERIC4` keys, require all-zero words at every all-zero row.
 
 + For a directory lookup of a constant identity `q`, take one leaf with
   `lower≤q<upper` and recompute its hash and the nine-level path to the root.
-  Require `k` live rows followed by zero rows. The leaf holds every page-0 row
-  with that subject or predicate, or none if `lower≠q`. Apply the
+  Require `k` live rows followed by zero rows. O MUST NOT look up a predicate of
+  pages 1–10 in directory 1. For every other constant the leaf holds every page-0
+  row with that subject or predicate, or none if `lower≠q`. Apply the
   complete triple pattern to its rows. These rows can replace page 0 for a
   pattern with that constant.
 + For a name view or reference column, also read page 5, take `k` from it and
@@ -813,24 +840,12 @@ for §3.8 as its second argument.
 This section is non-normative.
 
 All Schnorr premises and inferences are assumed (#mreq("VCQ-MTH-6")).
-#cite("ZKSPARQL-SECURITY") defines CA2–CA7 and analyses CA1.
-#msec("sec-premises") defines shared premises.
-Only the ML-DSA-44 issuer signature is post-quantum. Groth16 soundness,
-commitments and holder binding remain classical.
-
-#tab((1.7fr,1.7fr,1.6fr,3fr),[Classical (C) and quantum (Q) Schnorr verdicts (#msec("sec-adversaries")). \+ denotes conditional success and − failure. Q successes assume CA5 and quantum bounds.],
-  ([Property],[C],[Q],[Consequence]),
-  [New message authenticity],[\+ CA6 (#prem("DL-BJJ"), #prem("RF-P2"))],[− #cite("SHOR")],[Only the classical model excludes forgery of new messages.],
-  [Fixed message binding],[\+ #prem("CR-P2"), #prem("CR-SHA256")],[\+ Same],[`m` binds inputs, digest preimages, rows and dates.],
-  [Term identity and scoping],[\+ Reversible, CA2 for hashes],[\+ Same],[Equal identities imply equal terms within a credential and after scoping across credentials.],
-  [Opening soundness],[\+ #prem("KS"), authenticity, binding, #rref("COL-25")],[− Authenticity fails],[A classical opening ties outputs to a message signed by an admitted key.],
-  [Graph agreement],[\+ Opening soundness, CA1],[− Authenticity fails],[S1 duplicate detection depends on correct projection.],
-  [Date completeness],[\+ CA7],[\+ CA7],[Issued dates pass the calendar check.],
-  [Input separation],[\+ CA3, CR-P2],[\+ Same],[CA3 separates inputs and #prem("CR-P2") separates outputs.],
-  [Key validity],[\+ #rref("COL-7")],[\+ #rref("COL-7")],[Acceptance always requires a valid Baby Jubjub key.],
-  [Graph hiding given `m` alone],[\+ CA4, #prem("RF-P2")],[\+ Same, salt search ≈`2^128`],[Secret salt hides graphs while exposing message equality.],
-  [Graph hiding given unsalted data],[− Recomputation],[− Same],[Digests and roots confirm guesses, and some cells reveal terms.],
-  [Hidden input privacy],[\+ Method #prem("ZK"), #rref("COL-30")],[\+ Perfect or statistical ZK],[Stored proofs need perfect or statistical zero knowledge against quantum adversaries.])
+#cite("ZKSPARQL-SECURITY"), section “Columnar credentials”, defines CA2–CA7 and
+states the classical and quantum verdict for each property. A classical opening ties
+its outputs to a message signed by an admitted key (#rref("COL-25")). Against a
+quantum adversary authenticity fails #cite("SHOR"). The salt hides a graph given `m`
+alone, while digests and roots confirm guesses and some cells reveal terms. Only the
+ML-DSA-44 issuer signature is post-quantum.
 
 Sharing Schnorr keys across suites such as #cite("ZK-MERKLE-CRYPTOSUITE")
 relies on domain separation and collision resistance #cite("ZKSPARQL-SECURITY").
@@ -1070,6 +1085,31 @@ The additional roots follow in order for `INDEXED3` (two), `TEXTMAP1` (twelve) a
 26840d3e8632bf799d22928a6fbcd1188f4a18733aa117b872aa87aea33c62ed
 ```
 
+Name view entries for further names `x`:
+
+#table(columns:(auto,auto,auto,1fr),
+  table.header([*`x`*],[*View*],[*Result*],[*Entry*]),
+  [`1`],[3],[`1`],[`000088b7d6a531b7a01f6f90a574e645eb15c8f80baee370a53dc96bafd479b2`],
+  [`1`],[4],[`true`],[`0000a32264fbc8cf1a4d6dbebc0a44d5f9e450cc9e2af798ce140938dbe67205`],
+  [`007.50`],[5],[`7.5`],[`0000d2ec90dd4917886012f3d51f7087dd1e86b208e4501eb91f1b0e7e247154`],
+  [`16777217`],[6],[`16777217`],[`00006f90110a9cebf3a1246b44fe1ea5cf308024863b36d46b4f0def0e17a748`],
+  [`16777217.0`],[6],[`1.6777217E7`],[`0000615f910be8f35584a9fd8891bb5d28d66a382d0af2535a761ef0ea291b43`],
+  [`16777217.0`],[7],[`1.6777216E7`],[`00006278a0155a76a267516f5050fe88e4d83f08248a68f1febdc38b2ef860ce`],
+  [`1e2`],[6],[`1E2`],[`000062a8ae5566cf89e20d3e2d371f20588bb493521c38ae607d8511e70b4e8d`],
+  [`0.00000015`],[6],[`1.5E-7`],[`0000006a59e306fbc5c09fd458bdbc6fb85b7c7e5b6349a6406c8524be8078ca`],
+  [`-0.0`],[6],[`-0E0`],[`00003b32db1dc7347b78b0c917e5d32ee2d9578e84cdfe4d8a5e19ce978060de`],
+  [`1e39`],[7],[`INF`],[`000026ce96426ecbe46d79b3e0391f4bba379fccd2dabb7f2439d7476ea6d251`],
+  [`2026-01-01T00:00:00Z`],[8],[as `x`],[`0000d64238c3de10cc6176d64576ade61f2ed55cc3109ecb4d5b6c5b6db2e533`],
+  [`urn:a`],[9],[as `x`],[`00003ceefaac295a16bebc36f2ddc59f3eaf84dc7ec0a9a1dc39d64f008d15bc`])
+
+With the name `1e2` in A.2, `TEXTMAP1` gives
+
+```
+view 6 root     2d4bb43e399bdfa12a8b9cf7889393631741276e1aa0aef7488fbb5c5c511baf
+view 7 root     23bc902c03922d392155fd5a9176f8a59eb770c014c603bd7013c38140d2a27a
+m               154a4f49e7e5246595164ee34ae594cf7d320930b20142a1b20dc6b1e1b61fc4
+```
+
 == A.7 Comparison keys and references <sec-col-vec-keys>
 
 Add two triples to A.2 and issue under `NUMERIC4` with the A.2 salt (`n=10`).
@@ -1097,11 +1137,55 @@ column 1 root   258b7a0bf038bdcce020a022d8ae2cf2f6ba0b15b7ed03abeffe6b8ec312ff4e
 column 2 root   029615ebc4c3ed5b4f02bbeb6cea9f3958636edca725efbfa09621ea82130edf
 ```
 
+With the name `../d` in A.2, `IRIPATH2` has selector 7 in column 2. Under the BASE
+`http://a.example/b/c?q` the result is `http://a.example/d`. The kept prefixes are
+empty, `http:`, `http://a.example/b/c`, the BASE, `http://a.example`,
+`http://a.example/b/` and `http://a.example/`.
+
+```
+column 0 root   07b3b6cbd92e5e0e2fa53991b48de6fe4497f16c47813d64dc30553685a926ec
+column 1 root   11be261daa8b084d51755b36f94df0b3c5c6f7354a16cfa237e332372d8aba7a
+column 2 root   1bb74ac7f29b06fda2d1dac33c6a3598605db2021777bec058f9a5b61d1849d2
+m               27d28f15d8a652ec0cdca04069c37e8e8bffafcd71f6136297fcde63724ce22c
+words 1, 4, 5, 7  0
+word 2          0000426f4d54bdea51f8c2c3fe6c27e430d650c9d4a9ea86b6fee7ba388c168a
+word 3          00005bf55c911553868020765ed89158a3dd3350cf0ac7a7ba2da9d8b42c6efe
+word 6          00008f74061783f30f22542ec350203c17dd94ea9999481f2b45b0fb1be3af96
+word 8          0000d84d2999c82ab53b15546b1866a37f72915103990e10faf56ed571044abb
+```
+
+== A.8 Released cells and linkable input <sec-col-vec-method>
+
+These values follow #exact("EXACT-48"). `NUMERIC4` uses A.2 with the first triple of
+A.7, and `TEXTMAP1` uses A.2. Let `U=10^18`.
+
+#table(columns:(auto,auto,1fr),
+  table.header([*Expression*],[*Result*],[*Released cell*]),
+  [`?x * ?x`],[`1562500.0`],[`4, 1250U, 1250U`],
+  [`?x * 2.5e0`],[`"3125"^^xsd:double`],[15, 1249999999999999886314, 1250000000000000113686],
+  [`UCASE(?x)`],[`ALEX EXAMPLE`],[`000060035d7b707fae3135b0e255227255fad8ed46e71ec3942ff90065c6e392`],
+  [`STRBEFORE(?x," ")`],[`Alex`],[`0b7f51931c2c7b3de659cdc3310e7973cfcdc0341103ecc97ea0c877c1bc0b80`])
+
+The linkable input uses the graph and salt of A.2, an Ed25519 key with 32 seed bytes
+of `0x01` and the request of #exact("EXACT-41") Appendix A in mode `revealed`.
+
+```
+key halves      16e9b30888bc33301c2f6ecbdd17e566 1dcd2ddca6a7c11ba82477962b1e5b86
+m               05878319fd82ff0b595b39a978b8852adcf36084f7756e05cb334d3cf326160c
+signature       5e286099a85bcf67f48cca186c4fed962e31224b4afc99214bcad2fc88d1eb57
+                9601edd013ffe4caf25d5c26b9da77814f90fdea3c6671505ac952ad3588ca03
+Ctx             f74db7f1238327c1d99b37d0c2c82e7084d4ce7625d578dd8744aeba6125d69a
+replaced Ctx    4b2bfc817cd988983c43213f115fb1f940b0f9d75769a48242aaed21b0acaed8
+auth_0          1e65110131f441df90b67db389236db840f7b946906bbe4f4518d10291ec3bdf
+k               385b7865580fd09f3080ede6d2699166d88adfcc80cf52472c3042bf69a16711
+u               2879b6cfbc2c666dbe8f3f549e7ac72b585c07a743fed77d437ebf011d8e121f
+```
+
 #cite("ZKSPARQL-IMPL") tracks repository tests and planned vectors.
 
 = Appendix B. Requirement index <sec-col-req-index>
 
-#tab((auto,1fr),[Active requirements by class. For O, #rref("COL-9") covers encoded request terms, #rref("COL-12") date column reads and #rref("COL-14") status checks.],
+#tab((auto,1fr),[Active requirements by class. For V and H, #rref("COL-42") covers import only. For O, #rref("COL-9") covers encoded request terms, #rref("COL-12") date column reads and #rref("COL-14") status checks.],
   ([Class],[Requirements]),
   [D],[#rref("COL-1"), #rref("COL-4")–#rref("COL-6"), #rref("COL-8")],
   [I],[#rref("COL-1")–#rref("COL-21"), #rref("COL-32"), #rref("COL-34"), #rref("COL-39"), #rref("COL-40"), #rref("COL-42"), #rref("COL-43"), #rref("COL-48")–#rref("COL-52")],

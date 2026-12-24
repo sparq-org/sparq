@@ -201,9 +201,9 @@ This section covers suite `schnorr-poseidon2-columns-v3`. For Schnorr, Verify Pr
   table.header([Table 8 property, Schnorr suite], [C], [Q], [Conditions]),
   [Authenticity], [`+`], [−], [CA6 applies DLB with issuer nonce and challenge labels `EXACTSN1` and `EXACTSC1`. For COL-41 it uses `EXACTHN1` and `EXACTHC1`. Each distinct scoped key signs the `EXACTHL1` hash of the request digest halves.],
   [Fixed-message binding], [`+`], [`+`], [CR-P2 and CR-SHA256 bind ordered inputs. Seven 32-bit lanes hold codes below 2²⁷. One byte indexes 256 residual positions.],
-  [Identity and scope], [`+`], [`+`], [Reversible codes fall below 2²⁴⁸ in disjoint ranges. Numeric codes occupy 2²³⁶ to 2²³⁶+2¹²⁹, above every tagged string and below every IRI. Hashed codes occupy multiples of 16 among the next 2²⁴⁴ values. Offsets 1–15 distinguish slots. Zero denotes padding. CA2 assumes collision resistance for the first 30 SHA-256 bytes (ideally 2¹²⁰ C, 2⁸⁰ Q), stronger than CR-SHA256.],
+  [Identity and scope], [`+`], [`+`], [Reversible codes fall below 2²⁴⁸ in disjoint ranges. Numeric codes occupy 2²³⁶ to 2²³⁶+2¹²⁹, above every tagged string and below every IRI. Hashed codes occupy multiples of 16 among the next 2²⁴⁴ values. Offsets 1–15 distinguish slots. Zero denotes padding. CA2 assumes collision resistance for the first 30 SHA-256 bytes under `EXACTTM1`, `TXTTERM1` and `IRIPART1` (ideally 2¹²⁰ C, 2⁸⁰ Q), stronger than CR-SHA256.],
   [Opening soundness], [`+`], [−], [COL-25 needs KS, authenticity and fixed-message binding. Q loses authenticity. Groth16 also loses KS.],
-  [Additional columns], [`+`], [−], [Comparison keys, directories, name views, reference columns and the subject date (COL-48–53) are issuer assertions under CA1. CR-P2 binds each root. Directory intervals partition 0 to 2²⁴⁹, so one opened leaf shows the complete group of a constant or its absence. CR-SHA256 for 30 bytes binds the term and suffix digests of COL-51 and COL-52.],
+  [Additional columns], [`+`], [−], [Comparison keys, directories, name views, reference columns and the subject date (COL-48–53) are issuer assertions under CA1. CR-P2 binds each root. Directory intervals partition 0 to 2²⁴⁹, so one opened leaf shows the complete group of a constant subject, or of a constant predicate outside pages 1–10, or its absence. CA2 binds the term and suffix digests of COL-51 and COL-52.],
   [Graph agreement and duplicate checks], [`+`], [−], [These require opening soundness, CR-SHA256 and honest issuer projection (CA1).],
   [Date completeness], [`+`], [`+`], [CA7 admits exactly family-5 date codes.],
   [Separation], [`+`], [`+`], [CA3 assumes negligible overlap between complete P inputs across purposes, including both challenges. Distinct labels and CR-P2 separate messages and challenges even across suites sharing a key.],
@@ -220,7 +220,7 @@ A nonzero date code binds date, predicate and position, and page zero binds its 
   table.header([Table 9, Schnorr suite], [Observations]),
   [All], [The request fixes the suite, schema, capacities, pages, type digest and access plan. Reading all slots hides lengths and counts. Entry and mode choices and variable proof or record counts recur.],
   [Hidden], [The result and method data remain public.],
-  [Revealed, records], [Indexed records repeat m and the signature. The verification method IRI recurs unless the request has one authorisation entry. Holders retain salts.],
+  [Revealed, records], [Indexed records repeat m and the signature. The verification method IRI recurs unless the request has one authorization entry. Holders retain salts.],
   [Revealed, open issuers], [Records add the issuer IRI, key and controller. The issuer and verification method IRIs determine the identity digest.],
   [Revealed, whole credentials], [Graph, salt, signature and checks expose roots, rows, codes and counts.],
 )
@@ -239,7 +239,7 @@ Only the ML-DSA-44 issuer signature has post-quantum assurance in these suites.
 
 = Exact proof method <sec-sec-exact>
 
-#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis refers to profile `algebra-bn254-v12`.
+#cite("ZKSPARQL-EXACT-METHOD") covers hidden Schnorr credentials under listed keys or a pinned list. The method makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4"). The analysis refers to profile `algebra-bn254-v12`. All its steps are assumed.
 
 Third parties trust the setup owner to generate the approved artifacts honestly and destroy the secrets (EXACT-18–20). Assume Groth16 KS with the extended artifacts, including auxiliary powers. The bound also assumes exhaustive honest projections under COL-38 (CA1), binding encodings, correct evaluation and checks (EXACT-21–44) and atomic challenge storage (STORE).
 
@@ -256,11 +256,12 @@ Here εKS bounds extraction failure. For the adversary and extractor together, �
   [Replay], [`+` STORE with request binding], [`+` STORE without assured request binding],
   [Completeness], [`+` Matching compilation and setup under #mreq("VCQ-STM-2")], [`+` Same functional premises],
   [Witness privacy], [`+` Correct setup, independent fresh randomness and Groth16 ZK], [`+` Passive only under statistical or perfect hiding and ZK],
+  [Unlinkability], [`+` One fixed entry and mode, fresh k and no recurring observation. Otherwise presentations are linkable.], [`+` Passive only, under the same hiding and ZK],
 )
 
 Under #mreq("VCQ-MTH-11"), the request determines contexts, types, purpose, method, domain, challenge, request digest, mode, reuse, proof length and verifying key identifier. These fields and the result determine wrapper syntax and length. List bytes, keys, methods and length recur unless uniquely pinned. New commitments and proofs count as fresh only with joint independence and ZK given successful encoding. Otherwise they recur, as do agreed commitments and discretionary entry or mode choices.
 
-A cut result can reveal the order of private rows. EXACT-46 and EXACT-47 admit it only when the query fixes that order through row values, so the positions in R follow from Q and D. Admission depends on the request alone and never on wallet data. A released product or resolved IRI (EXACT-48) binds the set of operands or references that give the public result and identifies no member of that set.
+A cut result can reveal the order of private rows. EXACT-46 and EXACT-47 admit it only when the query fixes a complete order through row values or the position in a VALUES table, so the rows and positions in R follow from Q and D. They also require a public input pattern or a sort key that can vary. Without this condition the first kept member of an unordered collection would show that earlier members failed a private condition. The condition does not exclude ties for the data of one holder. Admission depends on the request alone and never on wallet data. A released product or resolved IRI (EXACT-48) binds the set of operands or references that give the public result. It reveals nothing about the operand beyond membership in that set, which can have a single member.
 
 Privacy covers openings, selected rows, directory groups, holder keys and status paths subject to the result. It excludes selection, approvals, query history, refusals, timing, transport and remote prover access.
 
@@ -614,7 +615,7 @@ Presentation limits precede parsing. Table 6 limits default graphs to 256 triple
 
 This section covers the four methods in Table 2 of #cite("ZKSPARQL-ZKRDF"). Step, table and requirement numbers without a document name refer to that specification. Its suites use BLS12-381. The points BP1, P1, H and the message generators are assumed to be non-identity points without a known discrete-logarithm relation. The scalar order r exceeds 2²⁵⁴, so `2^67/r < 2^−187`.
 
-Assumption SA3 states that the arguments for evaluation, soundness steps 5–6, completeness, binding and correlation are correct.
+Assumptions SA1–SA8 are those of its section #link("../zksparql-zkrdf-method/#sec-zkrdf-assumptions")[`sec-zkrdf-assumptions`].
 
 One view per issuer makes the credentials of a proof distinct regardless of issuer behaviour. Queries read only the default graph, so the verifier needs to trust every listed issuer for every triple pattern.
 
@@ -631,7 +632,7 @@ SA6 models each `hash_to_scalar` output as 48 uniform bytes reduced modulo r, so
 + Replacing placeholders by their extracted terms maps the evaluated triples into the union of the signed graphs. Triple patterns, joins and range checks survive this replacement. For ASK, @sec-sec-containment then gives the contained result `true`. For the matches methods every kept solution maps to a solution of the query on each dataset that contains the views, because the pattern has no operator that requires absence once unmatched `OPTIONAL` parts are dropped.
 + Check Multiplicity shows that the images of the selected solutions stay different. Solutions with different traces are different occurrences. Different cells of one view are different signed triples, because the issuer lists each triple once (ZKRDF-38). With `GROUP BY` the columns contain only grouping variables, so different cells mean different groups. Hence the result is a sub-multiset of the full answer. Template blank nodes are fresh for each solution, so the same argument covers CONSTRUCT.
 
-Verify step 3 and ZKRDF-32 establish S1, step 2 establishes S2, and step 5 establishes S3 and the size bound of S4.
+Verify steps 3, 6 and 8 with ZKRDF-32, SA1 and SA2 establish S1, and step 2 establishes S2. Steps 4 to 8 establish S3, and step 5 the size bound of S4.
 
 SA7 states the resulting bound for a classical adversary that obtains credentials for chosen graphs, with n key records: `Pr[E] ≤ ε1 + n·ε2 + εDL + qH²/r + qH·2^67/r`. The count qH includes the queries of issuer and extractor. The keyed statement order is a function of SK and the signed lines. SA2 therefore includes adversaries that see this order, and SA8 assumes that HMAC-SHA-256 and the signature algorithm may share SK.
 
@@ -639,39 +640,29 @@ SA7 states the resulting bound for a classical adversary that obtains credential
 
 The equations of Verify Signature Proof restore T1 and T2, because the coefficients of c vanish by `b = d·r1 − a·e` and by the definition of B. The pairing test holds since `b = a·SK`. In each digit the real and the simulated branch of #cite("CDS94") have challenges that sum to c, and both initial points are restored. The opposite signs in Finish Range Proof cancel the digit sums.
 
-Prove and Verify run the same Answer View on the same views and range keys. Where ranks tie, ZKRDF-39 makes every choice succeed. Prove draws again when a tested response is zero.
+Prove and Verify run the same Answer View on the same views and range keys. The tie order separates any two solutions, so Select Solutions is deterministic. Joining any subset of the triple patterns gives at most the product of their match counts, so no join order exceeds the evaluation size, and a verifier completes the evaluation for every proof that meets ZKRDF-44. Prove fails when a tested value is zero, with probability at most 2/r for each value.
 
-A solution stays unprovable in the cases R1 and R2. A holder can always show more rows or terms, so the choice of labels causes no further exclusion.
+A solution stays unprovable in the cases R1, R2 and R3. A holder can always show more rows or terms, so the choice of labels causes no further exclusion.
 
 == zkRDF binding and possession <sec-sec-zkrdf-binding>
 
 The dataset commitment k is SHA-256 of one canonical JSON array and has no salt. Under CR-SHA256 it fixes the ordered masked views.
 
-The binding digest b covers the method, suite, result kind, query, ordered key records, domain, h and both bounds. The digest h covers the complete request, including policy entries that the key table omits. The challenge covers b, k, the result, the range keys and all transcripts with their lengths. Two different statements for one proof therefore need a collision in SHA-256 (εSHA) or, in the classical model of SA6, in the challenge scalar (`qH²/r`). A quantum adversary faces the direct comparisons of Verify step 2 and 5, which leave εSHA.
+The binding digest b covers the method, suite, result kind, query, ordered key records, domain, h and both bounds. The digest h covers the complete request, including policy entries that the key table omits. The challenge covers b, k, the result, the range keys and all transcripts with their lengths. A proof contains b, the views and the result, and Verify steps 2 and 5 compare them with the statement. Two different statements for one proof therefore need a collision in SHA-256 (εSHA), against either adversary.
 
 Since h contains a fresh request challenge, the producer knew the signatures and messages after the request was made, under SA1, SA3 and SA6. The producer may act for another party, so acceptance identifies no holder. STORE provides single use.
 
 == zkRDF verdicts, privacy and lifetime <sec-sec-zkrdf-verdicts>
 
-#table(
-  columns: (1.7fr,1.8fr,1.5fr),
-  table.header([Table 15], [C], [Q]),
-  [Signed rows, result kind, equal labels and intervals], [`+` SA7], [− Shor's algorithm breaks signatures and Pedersen binding.],
-  [Statement binding], [`+` with failure probability at most εSHA + qH²/r], [`+` with failure probability at most εSHA],
-  [Commitment fixes masked views], [`+` CR-SHA256], [`+` CR-SHA256 at the quantum margin],
-  [Commitment hides views or fixes hidden terms], [−], [−],
-  [Withheld triples and hidden terms / unlinkability], [`+` SA5 / −], [`+` SA5, live and recorded / −],
-  [Positions independent of lines], [`+` SA8, ASK v1 −], [−],
-  [Fresh knowledge / single use], [`+` SA1, SA3 and SA6 / `+` STORE], [− / `+` STORE],
-)
+#link("../zksparql-zkrdf-method/#sec-zkrdf-table")[Table 15] of the specification lists the properties for each adversary.
 
-SA5 assumes a simulator that receives the statement, the disclosures of its “What the verifier learns” section and one pair (a, b) per view, and that programs the challenge. Shared masks, nonzero draws and repeated attempts go beyond published results for the interactive protocol. The line message of a masked row is hidden because it would allow a test of guesses for the complete line.
+SA5 assumes a simulator that receives the statement, the disclosures of its section “What the verifier learns” and one pair (a, b) per view, and that programs the challenge. Shared masks, nonzero draws and repeated attempts go beyond published results for the interactive protocol. The line message of a masked row is hidden because it would allow a test of guesses for the complete line.
 
 Under the lexical order of ASK v1 the position of a row bounds its line between those of its neighbours. The keyed order removes this relation for parties without SK.
 
 Rows, visible terms and the pattern of labels recur when a credential is used again, and the number of rows identifies unusual credentials. The holder's choice of solutions can depend on withheld data. ZKRDF-41 limits this channel, which the proof itself leaves open.
 
-The limits of Table 6 bound the verifier's work before pairings. The pair allowance N(N−1)/2 keeps the comparison of duplicate solutions within the result size that the verifier requested. Exposure of a key starts with its publication (@sec-sec-adversaries), and none of the suites resists a quantum adversary.
+Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowance N(N−1)/2 keeps the comparison of duplicate solutions within the result size that the verifier requested. Exposure of a key starts with its publication (@sec-sec-adversaries), and none of the suites resists a quantum adversary.
 
 = References <sec-sec-references>
 

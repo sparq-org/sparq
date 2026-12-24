@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://w3id.org/sparq/vcq/parameters/tee-attestation-v1.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:tee-attestation:v1",
+  "$comment": "TEE-8: audience has at most 512 UTF-8 bytes, and is a URI if it contains a colon. ZKVM-12 defines limits.",
+  "type": "object",
+  "required": ["platform", "cryptosuite", "maxAge"],
+  "additionalProperties": false,
+  "properties": {
+    "platform": {
+      "enum": ["aws-nitro", "gcp-confidential-space"]
+    },
+    "cryptosuite": {
+      "enum": ["eddsa-rdfc-2022", "ecdsa-rdfc-2019"]
+    },
+    "maxAge": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 600000
+    },
+    "audience": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "not": {
+        "enum": ["https://sts.googleapis.com", "https://sts.google.com"]
+      }
+    },
+    "limits": {
+      "type": "object",
+      "required": [
+        "datasetBytes",
+        "datasetQuads",
+        "resultRows",
+        "canonQuads",
+        "canonInputBytes",
+        "canonHashCalls",
+        "canonPermutationSteps",
+        "canonOutputBytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "datasetBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "datasetQuads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "resultRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "canonQuads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32768
+        },
+        "canonInputBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "canonHashCalls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "canonPermutationSteps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "canonOutputBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["platform"],
+        "properties": {
+          "platform": {
+            "const": "gcp-confidential-space"
+          }
+        }
+      },
+      "then": {
+        "required": ["audience"]
+      },
+      "else": {
+        "not": {
+          "required": ["audience"]
+        }
+      }
+    }
+  ]
+}

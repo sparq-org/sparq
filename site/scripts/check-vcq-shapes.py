@@ -416,6 +416,12 @@ NEGATIVE = {
     "request without cryptosuite for a Data Integrity profile": merged(
         req, cryptosuite=None
     ),
+    "request with the retired signatureMode disclosed": merged(
+        req, signatureMode=["disclosed"]
+    ),
+    "request with signatureMode hidden and the retired disclosed": merged(
+        req, signatureMode=["hidden", "disclosed"]
+    ),
     "request with reuseMode lacking freshProof": merged(req, reuseMode=["linkedReuse"]),
     "request with a non-boolean allowMissingStatus": merged(
         checks_req,
@@ -425,6 +431,9 @@ NEGATIVE = {
     "presentation without requestDigest": merged(pres, requestDigest=None),
     "presentation with an extra defined member (query)": merged(pres, query="ASK {}"),
     "presentation with an unknown signatureMode": merged(pres, signatureMode="bogus"),
+    "presentation with the retired signatureMode disclosed": merged(
+        pres, signatureMode="disclosed"
+    ),
     "presentation with result and resultGraph": merged(
         construct_pres, result={"head": {}, "boolean": True}
     ),
@@ -788,10 +797,19 @@ PROFILE_TERMS = {str(p)[len(VCQ):] for p in
                  vocab.subjects(rdflib.RDF.type, rdflib.URIRef(VCQ + "IssuanceProfile"))}
 
 
+# The prefixes that the context maps to a namespace. An IRI string that starts with one is a
+# compact IRI, which expansion changes (VCQ-DOC-13).
+CONTEXT_PREFIXES = tuple(
+    term + ":" for term, defn in ctx.items()
+    if isinstance(defn, str) and defn.startswith("http") and defn.endswith(("#", "/")))
+if "vcq:" not in CONTEXT_PREFIXES:
+    fail("v1.jsonld: the prefix vcq is not found among the context's prefixes")
+
+
 def external_iri(v):
-    """An absolute IRI outside the vcq namespace, whose names have request terms instead. A compact
-    IRI on the `vcq` prefix of the context also names a vcq term (VCQ-DOC-13, VCQ-REQ-11)."""
-    return bool(ABSOLUTE_IRI.match(v)) and not v.startswith((VCQ, "vcq:"))
+    """An absolute IRI that expansion leaves unchanged, outside the vcq namespace, whose names have
+    request terms instead (VCQ-DOC-13, VCQ-REQ-11)."""
+    return bool(ABSOLUTE_IRI.match(v)) and not v.startswith((VCQ, *CONTEXT_PREFIXES))
 
 
 def json_errors(doc, shape, open_issuers, where="top", step3=False, step5=False):
@@ -1136,6 +1154,9 @@ SINGLE = {
             VCQ + "DataIntegrityRdfc"])]), MALFORMED),
     "securingMechanism as a compact IRI (VCQ-REQ-11)": (
         merged(open_req, trustedIssuers=[dict(open_tr, securingMechanism=["vcq:Columns"])]),
+        MALFORMED),
+    "securingMechanism as a compact IRI of another context prefix (VCQ-DOC-13)": (
+        merged(open_req, trustedIssuers=[dict(open_tr, securingMechanism=["sec:Foo"])]),
         MALFORMED),
     "listed-keys Multikey id as a blank node identifier (VCQ-DOC-13)": (
         merged(req, trustedIssuers=[dict(req["trustedIssuers"][0], verificationMethod=[

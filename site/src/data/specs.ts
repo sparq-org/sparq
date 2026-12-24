@@ -69,7 +69,7 @@ export const SPECS: Spec[] = [
     date: "2026-12-24",
     editors: "Jesse Wright · the sparq project",
     blurb:
-      "A verifier service asks a holder service for the answer to a SPARQL 1.2 query over the holder's verifiable credentials; the holder returns the answer with a proof that it is the exact answer (or a contained result) over credentials from the issuers the request accepts. Defines the query request, the answer presentation, issuance profiles that turn W3C-secured credentials into RDF, the statement and its formal semantics, the verifier's algorithms and the obligations every proof method meets. Proof methods are specified in their own documents.",
+      "A verifier service asks a holder service for the answer to a SPARQL 1.2 query over the holder's verifiable credentials; the holder returns the answer with a proof that it is the exact answer, a contained result or authenticated matches over credentials from the issuers the request accepts. Defines the query request, the answer presentation, issuance profiles that turn W3C-secured credentials into RDF, the statement and its formal semantics, the verifier's algorithms and the obligations every proof method meets. Proof methods are specified in their own documents.",
   },
   {
     slug: "zksparql-disclosure-methods",

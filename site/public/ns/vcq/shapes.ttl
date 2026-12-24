@@ -288,7 +288,7 @@ vcqsh:QueryAnswerPresentationShape a sh:NodeShape ;
     [ sh:path vcq:reuseMode ; sh:maxCount 1 ; sh:in ( vcq:freshProof ) ;
       sh:order 5 ; sh:description "Present when the request has `reuseMode` (VCQ-PRE-11)."@en ] ,
     [ sh:path vcq:revealedSignature ; sh:nodeKind sh:BlankNode ; sh:node vcqsh:RevealedSignatureRecordShape ;
-      sh:order 6 ; sh:description "One per credential when VCQ-PRE-5 requires records. Otherwise absent."@en ;
+      sh:order 6 ; sh:description "Present with one record per credential when VCQ-PRE-5 requires at least one record. Checked by Check Revealed Signature Records."@en ;
       rdfs:seeAlso spec:sec-revealed-records ] ,
     [ sh:path vcq:trustListContent ; sh:maxCount 1 ; sh:datatype sec:multibase ;
       sh:order 7 ; sh:description "The exact list bytes, present under a trust-list reference. Checked by Resolve Issuer Policy."@en ] ,

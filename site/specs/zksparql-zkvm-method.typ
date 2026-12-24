@@ -149,7 +149,7 @@ Brackets give the main specification’s item numbers. A dash marks a supplement
   [#decl("7")],[Disclosures \[6\]],[Only the query answer conveys credential claims. See @sec-zkvm-learns and @sec-zkvm-link.],
   [#decl("8a")],[Compatibility \[7\]],[The guest reads RDF quads (Table~3). The holder service runs all of Obtain Credential Graph (#mreq("VCQ-ISS-1")). Verify Proof and Convert Payload both use the #msec("sec-issuance-model") loader for RDF conversion. It allows only the two protocol contexts with #mreq("VCQ-DOC-3") digests, including `https://www.w3.org/ns/credentials/v2` (#msec("sec-vocab-defs")). Obtain Credential Graph raises `CREDENTIAL_NOT_ADMITTED_ERROR` on the first attempt to load another context, including through a credential’s or node’s `@context`, a scoped context or `@import`.],
   [#decl("8b")],[Dataset \[8\]],[Whole credentials in ascending d order with distinct e and d (#rref("ZKVM-19"), #rref("ZKVM-20"))],
-  [#decl("8c")],[Issuer policy and modes \[7\]],[Tables 4–5],
+  [#decl("8c")],[Issuer policy and modes \[7\]],[Tables 4–5. Revealed mode uses records (#mreq("VCQ-MOD-2")).],
   [#decl("8d")],[Checks and trust lists \[9\]],[Supports step 1 rejects every credential check, including status. Step 4 rejects trust-list references.],
   [#decl("8e")],[Limits and capacities \[10\]],[Table~8 gives evaluation limits. Table~9 fixes additional request limits for this version.],
   [#decl("9")],[Entry \[10\]],[`verificationKey` encodes the image ID (#rref("ZKVM-10"), @sec-zkvm-key). Table~7 defines `parameters`.],

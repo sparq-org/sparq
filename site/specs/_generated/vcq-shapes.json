@@ -3,11 +3,11 @@
   "sources": {
     "shapes": {
       "path": "site/public/ns/vcq/shapes.ttl",
-      "sha256": "e42028f0f02c13ee477db0959799af5be5e2be81e71bcbfaae664059280dc109"
+      "sha256": "5864a1ece8a7033d2a715c9fc370bfca00f29154b3c459a64315e630a07ace9e"
     },
     "vocabulary": {
       "path": "site/public/ns/vcq/vcq.ttl",
-      "sha256": "51b30d963ac998ae6e7b9c3a9e035c690d5912a5a0fb7876efad500c642959e3"
+      "sha256": "a6e7d82fa285f535b12acc9dc263d7bbcdc3e2029e20cdd64ee49978b894fe4a"
     },
     "context": {
       "path": "site/public/ns/vcq/v1.jsonld",
@@ -561,7 +561,7 @@
           "pattern": null,
           "flags": null,
           "minLength": null,
-          "description": "One per credential when VCQ-PRE-5 requires records. Otherwise absent.",
+          "description": "Present with one record per credential when VCQ-PRE-5 requires at least one record. Checked by Check Revealed Signature Records.",
           "seeAlso": "sec-revealed-records",
           "requiredWhen": null,
           "label": "revealed signature",

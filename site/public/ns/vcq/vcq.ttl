@@ -324,13 +324,33 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
 <urn:sparq:vcq:method:exact-g16:v1> rdfs:label "Exact Proof Method"@en ;
   rdfs:comment "A Groth16 proof of a constraint system derived from one query over columnar credentials."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration> .
+<urn:sparq:vcq:method:exact-g16-linkable:v1> rdfs:label "Exact Proof Method, linkable, version 1"@en ;
+  rdfs:comment "The IRI is reserved. Implementations refuse it."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-entry> .
 <urn:sparq:vcq:method:exact-g16-linkable:compact:v2> rdfs:label "Exact Proof Method, linkable (provisional)"@en ;
   rdfs:comment "The exact proof method with issuer signatures that the verifier checks. Provisional identifier."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-compatibility> .
-<urn:sparq:vcq:method:full-disclosure:v2> rdfs:label "Full Disclosure Proof Method"@en ;
+<urn:sparq:vcq:method:full-disclosure:v1> rdfs:label "Full Disclosure Proof Method, version 1"@en ;
+  rdfs:comment "Superseded by version 2. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
+<urn:sparq:vcq:method:full-disclosure:v2> rdfs:label "Full Disclosure Proof Method, version 2"@en ;
+  rdfs:comment "Superseded by version 3. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
+<urn:sparq:vcq:method:full-disclosure:v3> rdfs:label "Full Disclosure Proof Method, version 3"@en ;
   rdfs:comment "The method proof carries whole credentials; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
-<urn:sparq:vcq:method:selective-disclosure:v2> rdfs:label "Selective Disclosure Proof Method"@en ;
+<urn:sparq:vcq:method:selective-disclosure:v1> rdfs:label "Selective Disclosure Proof Method, version 1"@en ;
+  rdfs:comment "Superseded by version 2. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
+<urn:sparq:vcq:method:selective-disclosure:v2> rdfs:label "Selective Disclosure Proof Method, version 2"@en ;
+  rdfs:comment "Superseded by version 3. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
+<urn:sparq:vcq:method:selective-disclosure:v3> rdfs:label "Selective Disclosure Proof Method, version 3"@en ;
   rdfs:comment "The method proof carries credentials derived under a selective-disclosure cryptosuite; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
 <urn:sparq:vcq:method:tee-attestation:v1> rdfs:label "Trusted Execution Proof Method"@en ;
