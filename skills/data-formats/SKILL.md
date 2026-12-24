@@ -64,8 +64,10 @@ Raw RDF temporal literals undergo no XML preprocessing; string casts are separat
 `Graph::open` ignores legacy `numerics.bin`/`temporals.bin` and both v2 caches,
 which could contain padded raw literals, and recomputes values from the dictionary.
 It does not rewrite old caches or drop ill-typed RDF terms. Current writers use
-`numerics-v3.bin` with header `SPQNUM03` and `temporals-v4.bin` across ordinary,
-compressed and external builds. Older numeric headers can contain underflowed
+`numerics-v3.bin` with header `SPQNUM3a` to `SPQNUM3d` and `temporals-v4.bin` across ordinary,
+compressed and external builds. The header letter saves the first numeric filter a
+dictionary scan; `SPQNUM03` files still open and scan on first use, but an earlier release
+rebuilds the cache of a lettered file in memory on each open. Older numeric headers can contain underflowed
 zeros. Opening those archives rebuilds the numeric cache in memory, as for
 missing or wrong-sized cache files. To persist a
 migrated archive, call `Graph::open(old)?.save(new)?` with a separate destination.

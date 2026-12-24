@@ -2452,6 +2452,11 @@ impl Dict {
         }
     }
 
+    /// Every datatype a stored literal has (possibly more: entries are never removed).
+    pub(crate) fn datatypes(&self) -> &[NamedNode] {
+        &self.datatypes
+    }
+
     pub fn len(&self) -> usize {
         // `base` is the blob/mmap'd record count (0 for a plain arena dict); appended
         // (delta-overlay) terms live in the arena above it.

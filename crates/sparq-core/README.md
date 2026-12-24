@@ -39,7 +39,7 @@ Raw lexicals preserve whitespace; dateTimeStamp requires a timezone. Malformed i
 
 **Legacy mmap archives:** `Graph::open` ignores the old unversioned
 `numerics.bin`/`temporals.bin` and both v2 caches, rebuilding in memory while
-preserving RDF terms and triples. Writers use `numerics-v3.bin` (header `SPQNUM03`) and `temporals-v4.bin`.
+preserving RDF terms and triples. Writers use `numerics-v3.bin` (header `SPQNUM3a` to `SPQNUM3d`; earlier `SPQNUM03` files stay mapped) and `temporals-v4.bin`.
 Older numeric headers, missing files and wrong-sized caches trigger rebuilds.
 Legacy opens cost a dictionary scan and cache allocation until migrated with
 `Graph::open(old)?.save(new)?`. Current compatible caches remain memory-mapped.
