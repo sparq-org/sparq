@@ -27,17 +27,17 @@ use std::net::SocketAddr; // sq-o4qf: bind_posture classifies the listen address
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(any(feature = "tpf", feature = "change-stream"))]
+use axum::extract::RawQuery;
 use axum::{
     body::Bytes,
     error_handling::HandleErrorLayer,
-    extract::{DefaultBodyLimit, Query, RawQuery, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    extract::{DefaultBodyLimit, FromRequestParts, Query, State},
+    http::{header, HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{any, get, post},
     BoxError, Router,
 };
-#[cfg(feature = "federation-descriptors")]
-use axum::http::Uri;
 use tower::ServiceBuilder;
 use tower_http::catch_panic::CatchPanicLayer;
 #[cfg(feature = "response-compression")]
@@ -3651,7 +3651,11 @@ pub fn router(state: AppState) -> Router {
     let routes = Router::new()
         // SPARQL 1.1 Protocol — query operation. `any` so we can return a proper 405 with
         // an `Allow` header for unsupported methods (update verbs are T11b).
-        .route("/sparql", any(sparql_endpoint))
+        // The route and its State extractor can share one handle per request.
+        .route(
+            "/sparql",
+            any(sparql_endpoint).with_state(Arc::new(state.clone())),
+        )
         // Graph Store HTTP Protocol (indirect graph identification): ?graph=<uri> / ?default
         .route("/sparql/graph", any(graph_store_indirect))
         // Graph Store HTTP Protocol (direct graph identification).
@@ -5822,18 +5826,41 @@ fn with_generation_header(mut resp: Response, number: u64) -> Response {
     resp
 }
 
-async fn sparql_endpoint(
-    State(state): State<AppState>,
+// Take ownership after the other parts extractors. Only Bytes follows this
+// extractor, and its body limit lives in the untouched request extensions.
+struct SparqlHead {
     method: Method,
-    #[cfg(feature = "federation-descriptors")]
     uri: Uri,
+    headers: HeaderMap,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for SparqlHead {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            method: std::mem::take(&mut parts.method),
+            uri: std::mem::take(&mut parts.uri),
+            headers: std::mem::take(&mut parts.headers),
+        })
+    }
+}
+
+async fn sparql_endpoint(
+    State(state): State<Arc<AppState>>,
     #[cfg(all(feature = "federation-descriptors", feature = "http2"))]
     transport: Option<axum::Extension<TransportScheme>>,
-    RawQuery(raw_query): RawQuery,
-    headers: HeaderMap,
+    SparqlHead {
+        method,
+        uri,
+        headers,
+    }: SparqlHead,
     body: Bytes,
 ) -> Response {
-    let raw = raw_query.as_deref().unwrap_or("");
+    let raw = uri.query().unwrap_or("");
     let url_params = parse_form(raw);
     // sq-z33x: the SPARQL 1.1 Protocol query/update dataset overrides live in the URL
     // query string for GET and the direct (`application/sparql-query` / `application/sparql-update`)
@@ -12486,6 +12513,61 @@ mod not_acceptable_head_tests {
         );
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert!(bytes.is_empty(), "HEAD 406 must have an empty body; got: {:?}", bytes);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sparql_head_moves_repeated_headers_and_preserves_extensions() {
+    let req = axum::http::Request::builder()
+        .method("QUERY")
+        .uri("/sparql?query=a%26b&query=c")
+        .header(header::ACCEPT, "text/csv")
+        .header(header::ACCEPT, "application/json")
+        .extension(42_u32)
+        .body(())
+        .unwrap();
+    let (mut parts, _) = req.into_parts();
+    let head = SparqlHead::from_request_parts(&mut parts, &())
+        .await
+        .unwrap();
+    assert_eq!(head.method.as_str(), "QUERY");
+    assert_eq!(head.uri.query(), Some("query=a%26b&query=c"));
+    let values: Vec<_> = head.headers.get_all(header::ACCEPT).iter().collect();
+    assert_eq!(values, ["text/csv", "application/json"]);
+    assert!(parts.headers.is_empty());
+    assert_eq!(parts.extensions.get::<u32>(), Some(&42));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sparql_dispatch_shares_app_state_while_reading_a_limited_body() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let config = ServerConfig {
+        max_body_bytes: 6,
+        ..ServerConfig::default()
+    };
+    let state = AppState::with_config(Graph::default(), config);
+    let app = router(state.clone());
+    for (text, status) in [
+        ("ASK {}", StatusCode::OK),
+        ("ASK {} ", StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        // Each AppState clone would also retain the subscription counters.
+        let subs = state.subs.clone();
+        let before = Arc::strong_count(&subs);
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            assert_eq!(Arc::strong_count(&subs), before);
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(text.as_bytes()))
+        }));
+        let req = axum::http::Request::post("/sparql")
+            .header(header::CONTENT_TYPE, "application/sparql-query")
+            .body(body)
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status);
     }
 }
 
