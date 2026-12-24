@@ -135,7 +135,7 @@ export const SPECS: Spec[] = [
     date: "2026-12-24",
     editors: "Jesse Wright · the sparq project",
     blurb:
-      "A proof method in which a measured program evaluates the query inside a trusted execution environment and the platform signs an attestation document that binds the statement; runs the zkVM method's relation natively, with AWS Nitro Enclaves as its registered platform, and states what the verifier trusts and its security against a classical and a quantum adversary.",
+      "A proof method in which a measured program evaluates the query inside a trusted execution environment and the platform signs an attestation document that binds the statement; runs the zkVM method's relation natively, on AWS Nitro Enclaves or Google Confidential Space, and states what the verifier trusts and its security against a classical and a quantum adversary.",
   },
   {
     slug: "zksparql-implementation-report",

@@ -50,8 +50,8 @@
 #sotd()
 
 Implementations are research prototypes without an external security audit.
-Both dependencies, #cite("ZKSPARQL-ANSWERS") (Main) and
-#cite("ZK-MERKLE-CRYPTOSUITE") (Merkle), are drafts. Transferred requirements retain
+The dependencies #cite("ZKSPARQL-ANSWERS") (Answers) and
+#cite("ZK-MERKLE-CRYPTOSUITE") (Merkle) are drafts. Transferred requirements retain
 their Merkle identifiers as aliases (@sec-enc-req-index).
 
 #show <tab-domains>: set block(breakable: true)
@@ -107,20 +107,23 @@ followed by a specified sequence of inputs. For these constructions, the
 field hash `P` and byte hash `B` take the label's unsigned big-endian integer
 first (@sec-enc-poseidon). SHA-256 takes the eight raw bytes first.
 
-The #dfn[specification set] comprises Main, the methods and extensions in
-#msec("sec-method-specs"), Merkle, SIG, #cite("ZK-COLUMNAR-CREDENTIALS"),
-#cite("ZKSPARQL-EXACT-METHOD") and this document.
+The #dfn[specification set] comprises the specifications in the following table.
 
 #table(columns: (auto,1fr),
   table.header([Requirement prefix],[Specification]),
-  [VCQ],[Main],
+  [VCQ],[Answers],
   [MRK],[Merkle],
   [SIG],[SIG],
-  [CIRC],[#cite("ZKSPARQL-CIRCUIT")],
+  [ENC],[This document],
+  [CIRC],[#cite("ZKSPARQL-CIRCUIT") (Circuit) and #cite("ZKSPARQL-CIRCUIT-OPENED-SCANS")],
+  [PLAN],[#cite("ZKSPARQL-QUERY-PLAN")],
   [ZKVM],[#cite("ZKSPARQL-ZKVM")],
+  [TEE],[#cite("ZKSPARQL-TEE")],
   [DISC],[#cite("ZKSPARQL-DISCLOSURE")],
+  [ZKRDF],[#cite("ZKSPARQL-ZKRDF")],
   [COL],[#cite("ZK-COLUMNAR-CREDENTIALS")],
   [EXACT],[#cite("ZKSPARQL-EXACT-METHOD")],
+  [PQX],[#cite("ZKSPARQL-EXACT-PQ-METHOD")],
 )
 
 #table(columns: (auto,1fr),
@@ -140,7 +143,7 @@ only to uppercase MUST and MUST NOT. Each requirement starts with `[ENC-<n>]`.
   table.header([Product class],[Definition]),
   [P, #dfn[processor]],[Software computing term encodings, comparison keys, profile hashes or signature checks for a citing specification, including Merkle issuing and verifying processors],
   [C, #dfn[computation]],[A proof method's computation producing or using these values, including a Merkle opening],
-  [U, #dfn[using specification]],[Any citing specification, including Main, cryptosuites, signature algorithms and proof methods],
+  [U, #dfn[using specification]],[Any citing specification, including Answers, cryptosuites, signature algorithms and proof methods],
 )
 
 A product conforms when it meets all requirements in @tab-index for its class
@@ -515,9 +518,7 @@ Field constructions of methods outside the specification set have no row.
   [`PQCOMMT1`],[`0x5051434f4d4d5431`],[`P`],[PQX-25],[Commitment to the dataset digest],
   [`PQSTMT01`],[`0x505153544d543031`],[`P`],[PQX-26],[Public input of the post-quantum statement],
   [Every other label that starts with `EXACT`, `LINK`, `TXT`, `IRI`, `REG` or `PQ`],[ASCII bytes],[Any],[None],[Reserved, including the labels of superseded formats],
-),caption: [Sole domain registry. The `LINK`, `REG` and `PQ` labels are provisional.
-PQX denotes #cite("ZKSPARQL-EXACT-PQ-METHOD").
-Circuit denotes #cite("ZKSPARQL-CIRCUIT").]) <tab-domains>
+),caption: [Sole domain registry. The `LINK`, `REG` and `PQ` labels are provisional.]) <tab-domains>
 
 #note[Column schema words are message arguments, never labels. COL-2 registers
 `LICENCE3`, `LICWIDE3`, `NUMERIC4`, `INDEXED3`, `TEXTMAP1` and `IRIPATH2` and reserves
@@ -580,7 +581,7 @@ This section is non-normative. #msec("sec-premises") defines shared premises.
 
 Distinct registered labels separate calls to the same hash under CR-P2 or
 CR-SHA256, with PRE-P2 a separate preimage assumption #cite("ZKSPARQL-SECURITY").
-SA3 (#ssec("sec-sig-premises")) and, for members, MA2 (#mrksec("sec-mrk-assumptions"))
+DPI (#ssec("sec-sig-premises")) and, for members, MA2 (#mrksec("sec-mrk-assumptions"))
 assume separation among signature operations and between them and term or
 Merkle hashes #cite("ZKSPARQL-SECURITY").
 
@@ -717,7 +718,7 @@ The first version (16 December 2026) transferred the aliased requirements,
 key privacy and Appendix A vectors from Merkle. It added @tab-domains,
 digest halves and a P-256 profile combining circuit and zkVM rules.
 
-The later changes of that day limited SA3 to signature operations, defined the member
+The later changes of that day limited DPI to signature operations, defined the member
 identifier of the key leaf and took the scalar names, encoding and verification of
 #rref("ENC-14") from #cite("RFC4754"), #cite("SEC1") and #cite("FIPS186-5"). Columnar
 suite v3 replaced `EXACTMS4` and `LINKMSG1`, added seven labels and reserved the
@@ -790,6 +791,7 @@ remaining labels with the same prefixes.
   ("ZKSPARQL-CIRCUIT", [The sparq project. #emph[Circuit Proof Method for SPARQL Query
     Answers]. Proof method specification of this set. Published on this site as
     `zksparql-circuit-method`, #link("../zksparql-circuit-method/").]),
+  ("ZKSPARQL-CIRCUIT-OPENED-SCANS", [The sparq project. #link("../zksparql-circuit-opened-scans/")[#emph[Opened Scans: an Extension of the Circuit Proof Method for Indexed Merkle-Root Credentials]].]),
   ("ZKSPARQL-DISCLOSURE", [The sparq project. #emph[Disclosure Proof Methods for SPARQL
     Query Answers]. Proof method specification of this set. Published on this site as
     `zksparql-disclosure-methods`, #link("../zksparql-disclosure-methods/").]),
@@ -799,6 +801,9 @@ remaining labels with the same prefixes.
   ("ZKSPARQL-EXACT-PQ-METHOD", [The sparq project. #emph[Post-Quantum Exact Proof Method for SPARQL
     Query Answers]. Proof method specification of this set. Published on this site as
     `zksparql-exact-pq-method`, #link("../zksparql-exact-pq-method/").]),
+  ("ZKSPARQL-QUERY-PLAN", [The sparq project. #link("../zksparql-query-plan/")[#emph[Query Plans for Zero-Knowledge SPARQL Proofs]].]),
+  ("ZKSPARQL-TEE", [The sparq project. #link("../zksparql-tee-method/")[#emph[Trusted Execution Proof Method for SPARQL Query Answers]].]),
+  ("ZKSPARQL-ZKRDF", [The sparq project. #link("../zksparql-zkrdf-method/")[#emph[zkRDF Proof Method for SPARQL Query Answers]].]),
   ("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers].
     Proof method specification of this set. Published on this site as
     `zksparql-zkvm-method`, #link("../zksparql-zkvm-method/").]),

@@ -43,6 +43,10 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/noir-query-v2.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-circuit-method/#sec-circ-pq",
+      "unmet": [
+        {"requirement": "VCQ-STM-1", "adversary": "quantum"},
+        {"requirement": "VCQ-STM-4", "adversary": "quantum"}
+      ],
       "vectors": "none"
     },
     {
@@ -66,12 +70,16 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/noir-query-pos-v1.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-circuit-opened-scans/#sec-os-soundness",
+      "unmet": [
+        {"requirement": "VCQ-STM-1", "adversary": "quantum"},
+        {"requirement": "VCQ-STM-4", "adversary": "quantum"}
+      ],
       "vectors": "none"
     },
     {
       "iri": "urn:sparq:vcq:method:risc0-authenticated-rdf:v5",
       "label": "zkVM Proof Method",
-      "status": "current",
+      "status": "provisional",
       "specification": "https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-declaration",
       "resultKinds": ["exact"],
       "queryForms": ["SELECT", "ASK", "CONSTRUCT"],
@@ -110,6 +118,10 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/risc0-authenticated-rdf-v5.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-pq",
+      "unmet": [
+        {"requirement": "VCQ-STM-1", "adversary": "quantum"},
+        {"requirement": "VCQ-STM-1", "adversary": "all", "condition": "open issuers, unless the verifier service bounds the keys it accepts"}
+      ],
       "vectors": "none"
     },
     {
@@ -144,6 +156,7 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/tee-attestation-v1.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-tee-method/#sec-tee-pq",
+      "unmet": [{"requirement": "VCQ-STM-1", "adversary": "quantum"}],
       "vectors": "none"
     },
     {
@@ -178,6 +191,7 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/full-disclosure-v3.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-sec-table",
+      "unmet": [{"requirement": "VCQ-STM-1", "adversary": "quantum"}],
       "vectors": "none"
     },
     {
@@ -213,6 +227,7 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/selective-disclosure-v3.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-sec-table",
+      "unmet": [{"requirement": "VCQ-STM-1", "adversary": "quantum"}],
       "vectors": "none"
     },
     {
@@ -266,6 +281,7 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/zkrdf-v1.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-table",
+      "unmet": [{"requirement": "VCQ-STM-1", "adversary": "quantum"}],
       "vectors": "none"
     },
     {
@@ -291,6 +307,7 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/zkrdf-v3.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-table",
+      "unmet": [{"requirement": "VCQ-STM-1", "adversary": "quantum"}],
       "vectors": "none"
     },
     {
@@ -316,6 +333,7 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/zkrdf-matches-ordered-v1.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-table",
+      "unmet": [{"requirement": "VCQ-STM-1", "adversary": "quantum"}],
       "vectors": "none"
     },
     {
@@ -341,6 +359,7 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/zkrdf-matches-typed-v1.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-table",
+      "unmet": [{"requirement": "VCQ-STM-1", "adversary": "quantum"}],
       "vectors": "none"
     },
     {
@@ -381,6 +400,11 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/exact-g16-v1.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-security",
+      "unmet": [
+        {"requirement": "VCQ-STM-1", "adversary": "all"},
+        {"requirement": "VCQ-STM-2", "adversary": "all"},
+        {"requirement": "VCQ-STM-4", "adversary": "all"}
+      ],
       "vectors": "none"
     },
     {
@@ -407,6 +431,11 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/exact-whir-v1.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-exact-pq-method/#sec-pqx-security",
+      "unmet": [
+        {"requirement": "VCQ-STM-1", "adversary": "all"},
+        {"requirement": "VCQ-STM-2", "adversary": "all"},
+        {"requirement": "VCQ-STM-4", "adversary": "all"}
+      ],
       "vectors": "none"
     },
     {
@@ -420,7 +449,7 @@
       "issuance": [
         {
           "profile": "Columns",
-          "suite": "ed25519-columns-link-v3",
+          "cryptosuite": "ed25519-columns-link-v3",
           "policies": {
             "IssuerKeys": ["revealed"]
           },
@@ -428,7 +457,7 @@
         },
         {
           "profile": "Columns",
-          "suite": "mldsa44-columns-link-v3",
+          "cryptosuite": "mldsa44-columns-link-v3",
           "policies": {
             "IssuerKeys": ["revealed"]
           },
@@ -440,6 +469,11 @@
       "inProofHashes": ["urn:sparq:vcq:hash:sha-256"],
       "parametersSchema": "https://w3id.org/sparq/vcq/parameters/exact-g16-linkable-compact-v2.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zk-columnar-credentials/#sec-col-link",
+      "unmet": [
+        {"requirement": "VCQ-STM-1", "adversary": "all"},
+        {"requirement": "VCQ-STM-2", "adversary": "all"},
+        {"requirement": "VCQ-STM-4", "adversary": "all"}
+      ],
       "vectors": "none"
     },
     {

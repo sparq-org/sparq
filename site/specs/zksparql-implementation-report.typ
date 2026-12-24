@@ -39,5 +39,6 @@ where the two differ.
 #include "_impl/zksparql-zkvm-method.typ"
 #include "_impl/zksparql-zkrdf-method.typ"
 #include "_impl/zksparql-disclosure-methods.typ"
+#include "_impl/zksparql-exact-method.typ"
 #include "_impl/zksparql-exact-pq-method.typ"
 #include "_impl/zksparql-tee-method.typ"

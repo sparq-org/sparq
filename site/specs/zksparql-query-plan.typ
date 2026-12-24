@@ -48,7 +48,7 @@ This document specifies the draft plan format version 18.
 = Scope and conformance <sec-plan-scope>
 
 #cite("ZKSPARQL-ANSWERS") defines requests, results, the issuer graph and canonical term and row order.
-Proof methods such as #cite("ZKSPARQL-CIRCUIT-METHOD") select a circuit by plan hash and may admit fewer queries.
+Proof methods such as #cite("ZKSPARQL-CIRCUIT") select a circuit by plan hash and may admit fewer queries.
 #cite("ZK-TERM-ENCODINGS") defines key classes.
 The prefix `vcq:` denotes `https://w3id.org/sparq/vcq#`.
 BCP 14 (#cite("RFC2119"), #cite("RFC8174")) applies to uppercase MUST.
@@ -62,7 +62,7 @@ BCP 14 (#cite("RFC2119"), #cite("RFC8174")) applies to uppercase MUST.
   [Row bounds], [Optional array of one row capacity per node],
   [Profile], [Opening profile (Table 9), by default `solid`],
   [Checks], [Sum of holder binding 1, status 2, validity 4 and freshness 8],
-  [Suite], [`schnorr` (default), `lms-poseidon2-merkle-2026` or `mldsa44-poseidon2-merkle-2026`],
+  [Suite], [`schnorr` (default) or `lms-poseidon2-merkle-2026`],
   [Commitment], [SHA-256 (default) or Poseidon2],
 )
 
@@ -221,12 +221,7 @@ or the Alternative of both in this order.
 #rid("PLAN-9") Outside a template the planner MUST refuse
 SERVICE, triple terms, literals with a base direction and functions absent from Table 5.
 
-#rid("PLAN-10") The planner MUST assign a state to every pattern and apply Table 6. The states are Outside, Exists, Count, Bindings, All and Capture(S). The query pattern has
-state Outside, that of an EXISTS Exists. Capture(S) tracks the
-variables S and All every variable. _Read_ keeps
-Outside, turns Capture and All into All and other states into Bindings.
-A pattern _requires_ of a child its in-scope variables that are
-tracked or that the expression of the pattern reads, including within EXISTS.
+#rid("PLAN-10") The planner MUST give every pattern one state by Table 6: Outside, Exists, Count, Bindings, All or Capture(S). The query pattern has state Outside, the pattern of an EXISTS state Exists. Capture(S) tracks the variables S, All every variable. _Read_ maps Outside to itself, Capture and All to All and the others to Bindings. A pattern _requires_ of a child those in-scope variables of the child that are tracked or that its own expression reads, including within EXISTS.
 
 *Table 6. States of children and refusals*
 
@@ -620,8 +615,12 @@ _Read widths_ raise datatype to 64 and language to 16. Refuse a width above 8192
 Refuse a lexical operand, sort key or order key (@sec-plan-release) that can hold the name of a credential or issuer graph. Sources of such names are a selector variable, except of a Graph with g = C, a PathReach of `*` or `?` over g = C without seed and origins and, if the predicate can be `vcq:verifiedIssuer`, the subject of an XScan or PathNegated with g = C or of a GraphScan with a variable or `vcq:verifiedIssuers` as selector. A variable that Compute binds counts as holding such a name if any variable of its expression can.
 Refuse a constant wider than (256, 256, 128) that can reach a read site with column 2³² − 1 (#rref("PLAN-45")).
 
-#rid("PLAN-41") The planner MUST append to the folded list, in ascending order, each other term parameter of Values, Extend, a seed of `*` or `?` or a Compute Term or branch
-that is wider than (65, 41, 1), or than (65, 53, 16) for a lone Compute Term of class byte 6, if its value can reach an operand that a later node reads.
+#rid("PLAN-41") The planner MUST append to the folded list, in ascending order, each other term parameter
+
+- of Values, Extend, a seed of `*` or `?` or a Compute Term or branch,
+- wider than (65, 41, 1), or than (65, 53, 16) for a lone Compute Term of class byte 6, and
+- whose value can reach an operand that a later node reads.
+
 Values pass through each aggregate to its output. If a needed column is in the schema of a node but in that of none of its inputs, and the node does not bind it, all columns of the inputs count. An operand variable outside the input of the reading node reads nothing. Comparisons, connectives, IN, isNUMERIC, conditions, totals, extrema and lexical operations read their operands, unlike Ordered, Concat and Membership.
 
 = Release record <sec-plan-release>
@@ -708,7 +707,7 @@ The plan hash is `128778bc091cd896b177c575fd1906f151e27e53a81d7ffd41867e36b7c94d
 = Security considerations <sec-plan-security>
 
 The plan bytes omit the terms of parameters outside the folded list, so a verifier binds the query and its parameters separately, as
-#cite("ZKSPARQL-CIRCUIT-METHOD") specifies.
+#cite("ZKSPARQL-CIRCUIT") specifies.
 
 = References <sec-plan-refs>
 
@@ -722,6 +721,6 @@ The plan bytes omit the terms of parameters outside the folded list, so a verifi
   ("XPATH-FUNCTIONS-31", [W3C. #link("https://www.w3.org/TR/2017/REC-xpath-functions-31-20170321/")[XPath and XQuery Functions and Operators 3.1]. W3C Recommendation, 21 March 2017.]),
   ("ZK-TERM-ENCODINGS", [The sparq project. #link("../zk-term-encodings/")[RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs].]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #link("../zksparql-answers/")[SPARQL Query Answers over Verifiable Credentials].]),
-  ("ZKSPARQL-CIRCUIT-METHOD", [The sparq project. Informative. #link("../zksparql-circuit-method/")[Circuit Proof Method for SPARQL Query Answers].]),
+  ("ZKSPARQL-CIRCUIT", [The sparq project. Informative. #link("../zksparql-circuit-method/")[Circuit Proof Method for SPARQL Query Answers].]),
   ("ZKSPARQL-IMPL", [The sparq project. Informative. #link("../zksparql-implementation-report/")[ZK-SPARQL Implementation Report].]),
 ))

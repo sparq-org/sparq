@@ -11,7 +11,7 @@ Abstract Circuit Intermediate Representation (ACIR, #link("../zksparql-circuit-m
 The code uses local requests and presentations. #link(<impl-circ-status>)[Implementation status]
 compares them with the circuit method and #link("../zksparql-circuit-method/#ref-ZKSPARQL-ANSWERS")[\[ZKSPARQL-ANSWERS\]].
 
-=== From note 11 to Table 5 of the circuit method (#link("../zksparql-circuit-method/#sec-circ-suites")[Issuance profiles, issuer policy, signature modes])
+=== Unregistered ML-DSA-44 suite
 
 The code pairs the Poseidon2 profile with ML-DSA-44 in revealed mode, with a Multikey
 that holds a digest of the public key under the private-use code `0x300004`. The
@@ -19,11 +19,11 @@ verifier takes the raw public key, released separately, and checks a signature o
 32-byte encoding of the suite's field element followed by the 32-byte encoding of the
 message word.
 
-=== From Appendix A (Test vectors) of the circuit method: Table 11, repository tests
+=== Repository tests
 
 #link("../zksparql-circuit-method/#sec-circ-config")[Circuit Table 3] defines
 the K codes for configurations. The #link("../zksparql-circuit-method/#sec-circ-relation")[circuit relation]
-defines conditions C1–C11. Table 11 lists tests and expected decisions at `4b18f3d58`
+defines conditions C1–C11. The following table lists tests and expected decisions at `4b18f3d58`
 (16 December 2026). Some rows also identify earlier revisions. Paths start at
 `crates/sparq-zk-query/` unless a repository directory is given. V1, V2, V4–V6
 and V9 are in `tests/proofs.rs`. _Toolchain_ marks cases that require the pinned
@@ -55,15 +55,13 @@ See #context link(if target() == "html" { "#impl-circ-open" } else { <impl-circ-
   [V17], [`src/ecdsa_tests.rs` and `tests/proofs.rs` \ `w3c_rdfc_opening_and_query_controls` covers the K3 #link("../zksparql-circuit-method/#ref-VC-DI-ECDSA")[\[VC-DI-ECDSA\]] credential program for a default-graph ASK in hidden mode (`4ec3a3c5b122`). In both modes the opt-in `ecdsa_prepared_shape_and_signed_lexical_forms` test (`f500b53e5`) expects ASK `true` for a pair of zoned creation times. It expects the prover to refuse an unzoned time or an invalid leap day with `RDFC created` (#link("../zksparql-circuit-method/#req-circ-43")[CIRC-43], #link("../zksparql-circuit-method/#req-circ-44")[CIRC-44]). _Toolchain._],
 )
 
-Table 11: existing tests.
-
 Coverage by condition, at sparq commit `18700d3bb`: K1 V10 also expects rejection of named graphs, and the opt-in K3 test `rdfc_admission_in_generated_program` covers credential root restrictions in both modes (C4). K1 and K2 V12 and the K3 controls expect rejection of duplicate credentials and acceptance of distinct content in both modes (C5). K1 V11 compares operator assignments with sparq and expects rejection in negative cases. V10 covers three graph types and four issuer scans, K3 V17 ASK and scans, K2P V12 an empty-pattern ASK and a SELECT join, and K4 V16 result checks (C9–C10). K2 V12 expects refusal for invalid holder, status and validity evidence (C11).
 
 The #link("https://github.com/sparq-org/sparq/tree/93c687c67dbbc9d5c9f6a64a86f6c8fbba986375/formal/zk-sparql-lean")[Lean 4 model] at `93c687c` proves exact scan, pair, unary and binary tables, given sorting networks or ordered input for the unary and binary checks. `Query.checked_answer` composes the table checks. Lowering covers default and GRAPH patterns, joins, local filters, MINUS and independent `FILTER NOT EXISTS`. `Network.sound` proves only that a network permutes its input. Lowering assumes exact slots, injective codes, faithful class order including ENC-7 ties, columns, capacities and flags. Parsing, correlation, paths, slicing, general expressions and aggregation lie outside lowering, and correspondence with the Noir and Rust code rests on inspection.
 
-=== From Appendix A (Test vectors) of the circuit method: Table 12, vector plan
+=== From Appendix A (Test vectors) of the circuit method: Table 11, vector plan
 
-In Table 12, $r$ is the field order and D is the configuration’s in-proof hash
+In Table 11, $r$ is the field order and D is the configuration’s in-proof hash
 (#link("../zksparql-circuit-method/#sec-circ-config")[Tables 2 and 3]).
 
 #table(
@@ -81,11 +79,11 @@ In Table 12, $r$ is the field order and D is the configuration’s in-proof hash
     Test the `solid` object limits in C3 of #link("../zksparql-circuit-method/#req-circ-26")[CIRC-26] and the C10 evaluation cases separately. Expect proof within the limits and refusal at `Prove` step 2 for excluded inputs or step 3 for excluded evaluations. Under K4 test #link("../zksparql-circuit-method/#req-circ-46")[CIRC-46] mode enforcement on empty and nonempty inputs. Expect acceptance in hidden mode and rejection in revealed mode.],
 )
 
-Table 12. Planned conformance vectors as of 16 December 2026.
+Table 11. Planned conformance vectors as of 16 December 2026.
 
-=== From Appendix B (Implementation status) of the circuit method <impl-circ-status>
+=== Implementation status of the circuit method <impl-circ-status>
 
-Table 13 describes main on 16 December 2026 (`4b18f3d58`). Since `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`,
+This section describes main on 16 December 2026 (`4b18f3d58`). Since `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`,
 `4ec3a3c5b122` added K3, `18700d3bb` added C4 admission and C5 identity by issuer
 and `S.Content` (#link("../zksparql-circuit-method/#sec-circ-relation")[Circuit relation]),
 `9e28048d8` added K4 and `f500b53e5` enforced zoned K3 creation times (V17).
@@ -214,9 +212,9 @@ Backend registration under #link("../zksparql-circuit-method/#req-circ-47")[CIRC
 At `941bc2de2`, the proof format follows the `bb` release in Table 2. Evidence for
 a conforming generator release, the origin and digest of the BN254 reference string
 and the #link("../zksparql-circuit-method/#req-circ-12")[CIRC-12] limit remains open.
-A1 assumes honest generation of the reference string
+CI1 assumes honest generation of the reference string
 (#link("../zksparql-circuit-method/#sec-circ-trust")[the circuit method’s assumptions]).
-At `4b18f3d58`, `site/public/ns/vcq/vectors/index.json` lists R1–R6 of Table 12
+At `4b18f3d58`, `site/public/ns/vcq/vectors/index.json` lists R1–R6 of Table 11
 as unpublished, including the K2P cases in R3 and R5.
 
 The #link("../zksparql-circuit-method/#sec-circ-soundness")[soundness and completeness] arguments
@@ -225,7 +223,7 @@ signature with $P$ and Poseidon2, and justification of the collision reductions 
 their primitive assumptions. Further evidence concerns hiding of the signed message
 and each `D.Commit` construction, the ECDSA reduction for P-256, and the link between
 the signed quads and Convert Payload steps 1–3 with the Table 1 row 8a context copies.
-Under open issuers, A6 also covers configuration, conversion and canonical labels
+Under open issuers, CI6 also covers configuration, conversion and canonical labels
 for a holder acting as issuer. The service decides on that issuer at step 14.
 
 - The open circuit cases cover C4 admission for each configuration, C5

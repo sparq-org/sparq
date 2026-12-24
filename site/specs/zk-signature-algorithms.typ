@@ -48,7 +48,7 @@
 
 Both algorithms are research prototypes without external security audits.
 This draft depends on #cite("ZK-TERM-ENCODINGS") (ENC),
-#cite("ZK-MERKLE-CRYPTOSUITE") (Merkle) and #cite("ZKSPARQL-ANSWERS") (Main).
+#cite("ZK-MERKLE-CRYPTOSUITE") (Merkle) and #cite("ZKSPARQL-ANSWERS") (Answers).
 Transferred requirements retain their Merkle identifiers as aliases
 (#link(<sec-sig-req-index>)[Appendix B], #link(<sec-sig-revisions>)[Appendix C]).
 
@@ -68,8 +68,8 @@ The signer tracks the next usable position.
   table.header([*Source*],[*Terms and conventions*]),
   [ENC #esec("sec-enc-terminology"), #esec("sec-enc-poseidon"), #esec("sec-enc-ed25519")],[Field of order $r$, #dfn[field element] (an integer from 0 to $r-1$ with arithmetic modulo $r$), Poseidon2 field hash $P$, #dfn[domain label], #dfn[order of a point], `0x`, big-endian, little-endian],
   [Merkle #mrksec("sec-mrk-terminology"), #mrksec("sec-mrk-conformance"), #mrksec("sec-mrk-vm")],[#dfn[member], #dfn[opening], #dfn[issuing processor], #dfn[verifying processor], #dfn[Multikey encoding]],
-  [Main #msec("sec-terminology")],[#dfn[issuer] and #dfn[cryptosuite] (adopted), #dfn[quad], #dfn[proof method], #dfn[signature mode], #dfn[verifier service]],
-  [Main #msec("sec-adversaries"), #msec("sec-premises")],[Classical and quantum adversaries, `DL-BJJ`, `RF-P2`, `PRE-P2`, `CR-P2` and existential unforgeability under chosen-message attack (EUF-CMA)],
+  [Answers #msec("sec-terminology")],[#dfn[issuer] and #dfn[cryptosuite] (adopted), #dfn[quad], #dfn[proof method], #dfn[signature mode], #dfn[verifier service]],
+  [Answers #msec("sec-adversaries"), #msec("sec-premises")],[Classical and quantum adversaries, `DL-BJJ`, `RF-P2`, `PRE-P2`, `CR-P2` and existential unforgeability under chosen-message attack (EUF-CMA)],
   [#cite("CID")],[#dfn[Multikey], #dfn[multibase]],
 )
 
@@ -302,7 +302,7 @@ and refuse keys that fail it or use any other encoding.
 
 #informative
 
-Cryptosuites and proof methods state their guarantees against Main's adversaries
+Cryptosuites and proof methods state their guarantees against Answers' adversaries
 (#mrksec("sec-mrk-pq")).
 
 == Premises <sec-sig-premises>
@@ -310,17 +310,17 @@ Cryptosuites and proof methods state their guarantees against Main's adversaries
 #dfn[Second-preimage resistance] means that given an input, finding another
 with the same output is infeasible.
 
-SA1–SA3 are _assumed_ under #mreq("VCQ-MTH-6"), without cited proofs
+DLB, HBP and DPI are _assumed_ under #mreq("VCQ-MTH-6"), without cited proofs
 (#cite("ZKSPARQL-SECURITY")).
 
-*DLB (SA1)* assumes EUF-CMA security for Schnorr (#rref("SIG-1"))
+*DLB* assumes EUF-CMA security for Schnorr (#rref("SIG-1"))
 against classical adversaries only, under three conditions.
 
 - `DL-BJJ` holds for the subgroup and `RF-P2` for the challenge under $lambda$.
 - The signer chooses nonces as #rref("SIG-1") requires.
 - A cryptographically secure generator draws $a$ uniformly from $1,...,L-1$ and the signer keeps it secret. // privacy-claims-allow: a requirement on the random source, not a privacy or soundness claim
 
-*HBP (SA2)* assumes EUF-CMA security for hash-based signatures (#rref("SIG-3"))
+*HBP* assumes EUF-CMA security for hash-based signatures (#rref("SIG-3"))
 against classical and quantum adversaries under three conditions.
 
 - `PRE-P2` holds and $P$ resists second preimages under distinct tweaks.
@@ -333,12 +333,12 @@ infeasible to recover from the first signature (#cite("ZKSPARQL-SECURITY")).
 Losing #rref("SIG-5") reservation history during backup or replication risks leaf reuse and forgery
 (#cite("ZKSPARQL-SECURITY")).
 
-For Schnorr keys drawn as in SA1's third condition and hash-based keys generated
-under #rref("SIG-5"), *SA3* assumes negligible probability of identical complete
+For Schnorr keys drawn as in DLB's third condition and hash-based keys generated
+under #rref("SIG-5"), *DPI* assumes negligible probability of identical complete
 inputs to $P$ across distinct purposes.
 `CR-P2` concerns distinct inputs only (#cite("ZKSPARQL-SECURITY")).
 
-SA3 compares challenges under all registered Schnorr labels and tweaked signature
+DPI compares challenges under all registered Schnorr labels and tweaked signature
 hashes with one another. It compares each with ENC term hashes, term identities
 and labelled hashes (#enc("ENC-10"), Table 4) and Merkle hashes including
 #mrk("MRK-53")'s unlabelled `P(root_0,root_1,iota)`.
@@ -377,8 +377,6 @@ function produces identical, linkable signature bytes (#cite("ZKSPARQL-SECURITY"
 #informative
 
 This document supplies no vectors. #cite("ZKSPARQL-IMPL") indexes repository tests.
-#cite("ZKSPARQL-CIRCUIT") Tables 5 and 11 list the `K4` implementation since
-`9e28048d8` and test V16 with #rref("SIG-3") fixtures.
 #link("https://w3id.org/sparq/vcq/vectors/index.json")[`index.json`] records each set's status.
 
 #table(columns:3,
@@ -418,9 +416,9 @@ separation and maturity moved from Merkle. The state rules now cite #cite("SP800
 
 #table(columns:2,
   table.header([*Subject*],[*Review decision*]),
-  [Assumptions],[Specify key, state and adversary conditions for DLB (SA1) and HBP (SA2).],
-  [Challenges],[Parameterise #rref("SIG-1") and extend SA3 to all registered Schnorr labels.],
-  [SA3],[Distinguish shared purposes and collisions.],
+  [Assumptions],[Specify key, state and adversary conditions for DLB and HBP.],
+  [Challenges],[Parameterise #rref("SIG-1") and extend DPI to all registered Schnorr labels.],
+  [DPI],[Distinguish shared purposes and collisions.],
   [Coverage],[Clarify S, #mrk("MRK-64") and #mrk("MRK-53").],
   [#rref("SIG-5")],[Cover all signers, provisioning and refusal.],
   [Roles],[Split duties by role and bind D to @tab-keys.],

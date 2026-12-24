@@ -58,8 +58,7 @@
 
 This research prototype depends on the drafts #cite("ZKSPARQL-CIRCUIT"),
 #cite("ZK-MERKLE-CRYPTOSUITE"), #cite("ZK-TERM-ENCODINGS") and #cite("ZKSPARQL-ANSWERS").
-It lacks an external security audit. The main branch does not implement it
-(#cite("ZKSPARQL-CIRCUIT") Table 5, pending `966c30a83`). Registration under
+It lacks an external security audit. #cite("ZKSPARQL-IMPL") gives its implementation status. Registration under
 #rref("CIRC-36") with the vectors in @sec-os-vectors fixes the method IRI.
 
 = Introduction <sec-os-intro>
@@ -78,7 +77,7 @@ Only uppercase MUST and MUST NOT carry BCP 14 meanings
 
 This document defines #rref("CIRC-38")–#rref("CIRC-41") in the CIRC series
 of #cite("ZKSPARQL-CIRCUIT"). Other CIRC identifiers, unqualified table numbers,
-C1–C11, A1–A11, circuit operations and steps, $R$ and $x$ refer to that method.
+C1–C11, CI1–CI11, circuit operations and steps, $R$ and $x$ refer to that method.
 MRK, ENC and VCQ identifiers refer to
 #cite("ZK-MERKLE-CRYPTOSUITE"), #cite("ZK-TERM-ENCODINGS") and
 #cite("ZKSPARQL-ANSWERS") respectively.
@@ -372,8 +371,8 @@ security and privacy arguments.
 
 == Soundness and completeness <sec-os-soundness>
 
-A6 also assumes that the issuer supplies a complete, sorted index and
-meets #mrk("MRK-58"). A8 covers the revised C2–C5, C9 and C10.
+CI6 also assumes that the issuer supplies a complete, sorted index and
+meets #mrk("MRK-58"). CI8 covers the revised C2–C5, C9 and C10.
 
 Under these assumptions the openings bind the C7 issuer to the quads
 and satisfy Convert Payload steps 4–6 (#mrk("MRK-32")) and #mrk("MRK-35").

@@ -236,7 +236,7 @@ at one URL and one commit (#rref("CIRC-48")). #cite("SPARQ-GENERATOR") describes
 Table 3 registers configurations K1, K2, K2P, K3 and K4.
 For issuer policies, T denotes a trust-list reference, L denotes listed keys
 and O denotes open issuers. C1–C11 are the conditions of the circuit relation
-(@sec-circ-relation). A1–A11 are the assumptions in @sec-circ-trust.
+(@sec-circ-relation). CI1–CI11 are the assumptions in @sec-circ-trust.
 
 == Conformance <sec-circ-conformance>
 
@@ -290,11 +290,11 @@ References incorporate the cited rules.)
   columns: (auto, auto, 1fr, 3.8fr),
   table.header([*Row*], [*Item*], [*Subject*], [*Value*]),
   [#decl("1")], [1], [IRI], [#iri("urn:sparq:vcq:method:noir-query:v2")],
-  [#decl("2")], [1], [Proof], [The backend produces a ZK proof for one circuit per plan. Registered configurations use UltraHonk with KZG polynomial commitments over BN254 and a universal reference string (A1, @sec-circ-config).],
+  [#decl("2")], [1], [Proof], [The backend produces a ZK proof for one circuit per plan. Registered configurations use UltraHonk with KZG polynomial commitments over BN254 and a universal reference string (CI1, @sec-circ-config).],
   [#decl("3")], [2], [Verifier], [Anyone with the stored request, presentation and entry key can verify the proof (@sec-circ-verify). Service acceptance also uses trust decisions, a clock and a challenge store.],
   [#decl("4")], [3], [Queries], [Queries use SPARQL 1.2 simple entailment and are subject to Table 4 and #rref("CIRC-6") (@sec-circ-queries).],
   [#decl("5")], [4], [Kind], [Every supported mode gives an exact answer. The commitment is independent of the mode (@sec-circ-resultkind).],
-  [#decl("6")], [5], [Trust], [The method relies on A1–A11 (@sec-circ-trust) and on the challenge store assumption STORE for replay protection (@sec-circ-pq).],
+  [#decl("6")], [5], [Trust], [The method relies on CI1–CI11 (@sec-circ-trust) and on the challenge store assumption STORE for replay protection (@sec-circ-pq).],
   [#decl("7")], [6], [Disclosures], [Only the query answer conveys credential claims. The verifier learns the proof length and the holder’s result choices. It also learns that credentials and tables fit the limits. Observation classes depend on policy and mode (@sec-circ-learns, @sec-circ-link).],
   [#decl("8a")], [7], [Compatibility], [The circuit reads the quads signed by the suite in Table 5 (@sec-circ-suites). The loader uses only the two #mreq("VCQ-DOC-3") protocol context copies including `https://www.w3.org/ns/credentials/v2`, with SHA-256 pins from #msec("sec-vocab-defs"). If a credential names any other context URL, loading and Obtain Credential Graph (#msec("sec-issuance-model")) both fail. This includes URLs in `@context`, nodes, scoped contexts and `@import`.],
   [#decl("8b")], [8], [Dataset], [The dataset uses whole credentials in the holder's order. Graph names depend on the request digest and credential index. C5 enforces #mreq("VCQ-DAT-5") (@sec-circ-dataset, @sec-circ-relation).],
@@ -307,8 +307,8 @@ References incorporate the cited rules.)
   [#decl("12")], [13], [Commitment], [In both modes, `D.Commit` takes a 32-byte salt and the ordered message words of whole credentials (@sec-circ-commit). Table 2 fixes the domains and the K2P salt residue.],
   [#decl("13")], [14], [#bid("proofValue")], [The backend proof contains at most 65536 bytes (#rref("CIRC-12"), @sec-circ-proof).],
   [#decl("14")], [7], [Issuance], [The circuit recomputes each signed message from all quads (@sec-circ-dataset) with #mrk("MRK-52") attestation for Merkle suites or the #rref("CIRC-43") check for ECDSA-RDFC (@sec-circ-rdfc).],
-  [#decl("15")], [15], [Possession], [Under A1 and the applicable assumptions in A3–A5, an extractor can obtain the prover’s private values satisfying C6 and C11, including hidden issuer signatures and required holder signatures. With holder binding, each in-scope key signed after the request was created. This assumes a random challenge, binding of the request digest and holder message, and unforgeable holder signatures (A2, #rref("CIRC-18"), @sec-circ-binding).],
-  [#decl("16")], [7], [Capabilities], [Table 13 identifies the entry points (@sec-circ-status). #cite("ZKSPARQL-IMPL") gives their capabilities.],
+  [#decl("15")], [15], [Possession], [Under CI1 and the applicable assumptions in CI3–CI5, an extractor can obtain the prover’s private values satisfying C6 and C11, including hidden issuer signatures and required holder signatures. With holder binding, each in-scope key signed after the request was created. This assumes a random challenge, binding of the request digest and holder message, and unforgeable holder signatures (CI2, #rref("CIRC-18"), @sec-circ-binding).],
+  [#decl("16")], [7], [Capabilities], [#cite("ZKSPARQL-IMPL") gives the entry points and their capabilities.],
   [#decl("17")], [16], [Soundness and completeness], [Assurance for service acceptance depends on the step (@sec-circ-soundness, @sec-circ-binding).],
   [#decl("18")], [17], [Early limits], [#rref("CIRC-31") specifies when to enforce each limit (@sec-circ-verify).],
 )
@@ -392,35 +392,35 @@ For ECDSA-RDFC, c and d denote the configuration and document of @sec-circ-rdfc.
 
 *Table 2. Components and assurance* (Assurances are assumptions unless definitional.
 #msec("sec-premises") defines shared premises. #ssec("sec-sig-premises")
-defines DLB/SA1, HBP/SA2 and SA3. See MRK #link("../zk-merkle-cryptosuite/#sec-mrk-assumptions")[`sec-mrk-assumptions`] for MA2.)
+defines DLB, HBP and DPI. See MRK #link("../zk-merkle-cryptosuite/#sec-mrk-assumptions")[`sec-mrk-assumptions`] for MA2.)
 
 #table(
   columns: (1.35fr, 3fr, 1.55fr),
   table.header([*Name and identifier*], [*Definition*], [*Assurance*]),
   [*S Schnorr-Merkle* #bid("schnorr-poseidon2-merkle-2026") #bid("vcq:MerkleRoot")],
   [The suite uses Baby Jubjub Schnorr (#sig("SIG-1")). `S.KeyBytes` applies the 32-byte encoding of R in #sig("SIG-2") to the key (little-endian y with the sign of x in the high bit). `S.KeyLeaf` returns H(`suite`,x,y). Holders use the same scheme with Multikey. Parameter and computed keys use the extended key profile of #enc("ENC-3") under #enc("ENC-5"). The circuit follows #enc("ENC-5") through #enc("ENC-7") subject to #rref("CIRC-6"). Only leaves use the legacy timezone reading (#enc("ENC-4")). Let (k,q₁,…,qₖ) be the #mrk("MRK-35") content value. Set v₀ = P(`MS26CONT`,k) and vⱼ = P(vⱼ₋₁,qⱼ) for j=1…k. `S.Content` is vₖ. C5 compares (vₖ,0) within the suite.],
-  [A2 assumes DLB/SA1 (DL-BJJ, RF-P2) for both signatures, CR-P2 for the tree and message and CR-SHA256 for the configuration digest. Hiding assumes RF-P2 (A9/A10).],
+  [CI2 assumes DLB (DL-BJJ, RF-P2) for both signatures, CR-P2 for the tree and message and CR-SHA256 for the configuration digest. Hiding assumes RF-P2 (CI9/CI10).],
   [*S ECDSA-RDFC* #bid("ecdsa-rdfc-2019") P-256 #bid("vcq:DataIntegrityRdfc")],
   [Apply #cite("VC-DI-ECDSA"), #cite("RDF-CANON") and #rref("CIRC-43"). The signed bytes, denoted by `signed`, are SHA-256(c) ∥ SHA-256(d) (#msec("sec-profile-rdfc") step 4). Split them into 31, 31 and 2 bytes and read unsigned big-endian integers a₁,a₂,a₃. The message word is `B_bytes`(`RDFCMSG1`,signed) = P(`RDFCMSG1`,64,a₁,a₂,a₃). `S.SigVerify` verifies (ρ,σ) on the signed bytes under #enc("ENC-14"). `S.KeyValid` requires a finite P-256 point and `S.KeyBytes` returns its 33-byte compressed encoding (#enc("ENC-14")). `S.KeyLeaf` and `S.KeyWord` both return `B_bytes`(`RDFCP256`,x ∥ y) for 32-byte big-endian coordinates. `S.Content` is SHA-256(d), the last 32 signed bytes. C5 compares successive unsigned 16-byte big-endian halves as words (#esec("sec-enc-poseidon")). All terms use the extended key profile (#enc("ENC-3"), #enc("ENC-5")). The suite has no holder scheme.],
-  [A2 assumes DL-P256, CR-SHA256 for signed bytes and CR-P2 for message and key words. C7 binds the key. The signed message offers no hiding.],
+  [CI2 assumes DL-P256, CR-SHA256 for signed bytes and CR-P2 for message and key words. C7 binds the key. The signed message offers no hiding.],
   [*S HBS-Merkle* #bid("lms-poseidon2-merkle-2026") #bid("vcq:MerkleRoot")],
   [The suite uses a stateful hash-based signature (HBS) built on Poseidon2. Use Schnorr-Merkle openings, signed bytes, message word, content and cells with this member's identifier and key. This member uses the XSD timezone grammar everywhere, including leaves (#enc("ENC-4")). Decode the signature under #sig("SIG-4") and verify it under #sig("SIG-3"). Validate the key under #sig("SIG-6"). `S.KeyBytes` concatenates identifier I and root T, each in 32 big-endian bytes. `S.KeyLeaf` returns H(`suite`,I,T). The suite supports only hidden mode and has no holder scheme.],
-  [A2 assumes HBP/SA2 and MA2/SA3 separation. A6 requires #sig("SIG-5"). Binding and hiding follow Schnorr-Merkle.],
+  [CI2 assumes HBP and MA2/DPI separation. CI6 requires #sig("SIG-5"). Binding and hiding follow Schnorr-Merkle.],
   [*H Poseidon2 cells* #bid("urn:sparq:vcq:noir-query:poseidon2-cells:v1")],
   [The field order r is the BN254 group order. H equals P on 2…6 inputs. Use #enc("ENC-10") for identities, hashes and identifiers and #enc("ENC-3") for class and key with the suite profile and timezones.],
-  [A2 assumes CR-P2 at all used arities. Cells agree by definition.],
+  [CI2 assumes CR-P2 at all used arities. Cells agree by definition.],
   [*D SHA-256* #bid("urn:sparq:vcq:hash:sha-256")],
   [`D.Digest` is the registry function (#msec("sec-in-proof-hash")). The commitment is SHA-256(t ∥ s ∥ m₀ ∥ … ∥ mₙ₋₁) per #cite("FIPS180-4"). The prefix t consists of the 11 ASCII bytes `NQ/SUITE/V1` followed by five zero bytes. The effective salt is s.],
-  [A2 assumes CR-SHA256 for both outputs. Hiding assumes RF-SHA256 (A9/A10).],
+  [CI2 assumes CR-SHA256 for both outputs. Hiding assumes RF-SHA256 (CI9/CI10).],
   [*D Poseidon2-BN254* #bid("urn:sparq:vcq:hash:poseidon2-bn254")],
-  [`D.Digest` is the registry function (#msec("sec-in-proof-hash")). The commitment is word(P(`NQP2DSET`,s′,m₀,…,mₙ₋₁)) in slot order. The initial state includes the arity. To obtain the effective salt s′, read s as an unsigned big-endian integer and reduce it modulo r. Encode each canonical 32-byte output as one word per byte (Table 12, R3/R5).],
-  [A2 assumes CR-P2 at the byte-hash arities and for the single field element committing to the residue and words. Hiding assumes RF-P2 on the effective salt (A9/A10).],
+  [`D.Digest` is the registry function (#msec("sec-in-proof-hash")). The commitment is word(P(`NQP2DSET`,s′,m₀,…,mₙ₋₁)) in slot order. The initial state includes the arity. To obtain the effective salt s′, read s as an unsigned big-endian integer and reduce it modulo r. Encode each canonical 32-byte output as one word per byte (Table 11, R3/R5).],
+  [CI2 assumes CR-P2 at the byte-hash arities and for the single field element committing to the residue and words. Hiding assumes RF-P2 on the effective salt (CI9/CI10).],
   [*B Noir* #bid("urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324")],
   [Compile Noir via `nargo 1.0.0-beta.21` to Abstract Circuit Intermediate Representation (ACIR) #cite("NOIR"). Use Barretenberg (`bb`) #bid("5.0.0-nightly.20260324") #cite("BARRETENBERG") with UltraHonk ZK, BN254 KZG, the `noir-recursive` target and the BN254 reference string retrieved by this version of `bb`. `B.DeriveKey` returns `vk` from `bb write_vk`, `B.Prove` returns `proof` from `bb prove` and `B.Verify` runs `bb verify` on the concatenated words.],
-  [A1 applies throughout.],
+  [CI1 applies throughout.],
   [*B ACIR* #bid("urn:sparq:acir:bb:5.0.0-nightly.20260324")],
   [Emit ACIR directly. Use the same `bb` programs and proof system as the Noir backend.],
-  [A1 applies throughout.],
+  [CI1 applies throughout.],
 )
 
 A uniform 32-byte salt gives K2P over 253 bits of effective min-entropy and binding
@@ -559,54 +559,19 @@ The cases do not apply to values that the planner computes (#plan("PLAN-19"), #p
 
 == Issuance profiles, issuer policy, signature modes <sec-circ-suites>
 
-Table 5 follows #msec("sec-profile-registry") and #mreq("VCQ-MTH-8").
-E and V codes refer to Tables 13 and 11 respectively. Implementations and tests use repository formats at the commits
-in #cite("ZKSPARQL-IMPL"). Pending identifies code outside main at the
-16 December 2026 snapshot. A dash marks an unsupported combination.
+*Table 5. Compatibility* (#mreq("VCQ-MTH-8"). Table 1 row 8d lists the supported checks.)
 
-*Table 5. Compatibility and repository coverage* (Table 1 row 8d lists the supported checks.)
+#table(
+  columns: (1fr, 1.7fr, 0.9fr, 0.7fr, 1.2fr),
+  table.header([*Profile*], [*Identifier*], [*Configurations*], [*Policy forms*], [*Modes*]),
+  [#bid("vcq:MerkleRoot")], [#bid("schnorr-poseidon2-merkle-2026")], [K1, K2, K2P], [T, L, O], [Hidden or revealed (O revealed only)],
+  [#bid("vcq:MerkleRoot")], [#bid("lms-poseidon2-merkle-2026")], [K4], [L], [Hidden],
+  [#bid("vcq:DataIntegrityRdfc")], [#bid("ecdsa-rdfc-2019") P-256], [K3], [L], [Hidden or revealed],
+)
 
-#{
-  set text(size: 7.5pt)
-  table(
-    columns: (1.2fr, 1.65fr, 1fr, 0.8fr, 1fr, 0.9fr, 1.5fr, 0.95fr, auto),
-    inset: 2pt,
-    table.header([*Profile*], [*Identifier*], [*Specified*], [*Policy forms*], [*Modes*], [*Entry points*], [*Implemented*], [*Vector*], [*Note*]),
-    [#bid("vcq:MerkleRoot")], [#bid("schnorr-poseidon2-merkle-2026")], [Yes (K1, K2, K2P)], [T, L, O], [Hidden or revealed (O revealed only)], [E1, E3, E4, E5], [Suite in K1 and K2. For K2P see #link("../zksparql-implementation-report/#impl-circ-status")[E3 in the report].], [V1, V4, V5, V12], [—],
-    [#bid("vcq:MerkleRoot")], [#bid("schnorr-poseidon2-merkle-pos-2026")], [No], [—], [—], [—], [Pending `966c30a83`], [None], [1],
-    [#bid("vcq:MerkleRoot")], [#bid("eddsa-sha256-merkle-2026")], [No], [—], [—], [—], [No], [None], [2],
-    [#bid("vcq:MerkleRoot")], [#bid("eddsa-sha256-merkle-salted-2026")], [No], [—], [—], [—], [No], [None], [2],
-    [#bid("vcq:MerkleRoot")], [#bid("mldsa44-sha256-merkle-2026")], [No], [—], [—], [—], [No], [None], [2],
-    [#bid("vcq:MerkleRoot")], [#bid("lms-poseidon2-merkle-2026")], [Yes (K4)], [L], [Hidden], [E6], [Yes since `9e28048d8`], [V16], [9],
-    [#bid("vcq:MerkleRoot")], [#bid("mldsa44-poseidon2-merkle-2026")], [No], [—], [—], [—], [Yes since `9e28048d8`], [V16 shared checks], [10],
-    [#bid("vcq:DataIntegrityRdfc")], [#bid("ecdsa-rdfc-2019") P-256], [Yes (K3)], [L], [Hidden or revealed], [E2, E4], [Yes since `4ec3a3c5b122`], [V17], [3],
-    [#bid("vcq:DataIntegrityRdfc")], [#bid("ecdsa-rdfc-2019") P-384], [No], [—], [—], [—], [No], [None], [4],
-    [#bid("vcq:DataIntegrityRdfc")], [#bid("eddsa-rdfc-2022")], [No], [—], [—], [—], [No], [None], [4],
-    [#bid("vcq:DataIntegrityJcs")], [#bid("eddsa-jcs-2022")], [No], [—], [—], [—], [No], [None], [5],
-    [#bid("vcq:Columns")], [#bid("schnorr-poseidon2-columns-v3"), #bid("mldsa44-registry-columns-v1")], [No], [—], [—], [—], [No], [None], [11],
-    [#bid("vcq:DataIntegritySd")], [#bid("ecdsa-sd-2023")], [No], [—], [—], [—], [No], [None], [6],
-    [#bid("vcq:DataIntegritySd")], [#bid("bbs-2023")], [No], [—], [—], [—], [No], [None], [6],
-    [#bid("vcq:JoseCose")], [`EdDSA`], [No], [—], [—], [—], [No], [None], [7],
-    [#bid("vcq:JoseCose")], [`ES256`], [No], [—], [—], [—], [No], [None], [7],
-    [#bid("vcq:JoseCose")], [`ES384`], [No], [—], [—], [—], [No], [None], [7],
-    [#bid("vcq:VcSdJwt")], [reserved], [No], [—], [—], [—], [No], [None], [8],
-    [#bid("vcq:SdJwtVc")], [reserved], [No], [—], [—], [—], [No], [None], [8],
-  )
-}
-
-#note[
-  + The extension in @sec-circ-opened defines indexed reads.
-  + These suites would need SHA-256 leaf and tree constraints, authenticated cells, a derived word for digests that can equal or exceed r and constraints for hidden Ed25519 or ML-DSA-44 signatures.
-  + K3 parses d, checks c, hashes both and constrains hidden signatures (@sec-circ-rdfc).
-  + These profiles need K3 adapted to SHA-384, 96 signed bytes and P-384 or to Ed25519 (#cite("VC-DI-EDDSA")).
-  + EdDSA-JCS needs the EdDSA-RDFC adaptation with JSON Canonicalization Scheme hashes (#msec("sec-profile-jcs")) and constrained JSON-LD conversion.
-  + #cite("VC-DI-ECDSA") and #cite("VC-DI-BBS") views (#msec("sec-profile-sd")) need derived-graph authentication under the derived proof, contained-only answers (#mreq("VCQ-ANS-2")) and `inputCommitment` refusal (#mreq("VCQ-ANS-3")).
-  + #cite("VC-JOSE-COSE") `application/vc+jwt` and `application/vc+cose` need JSON Web Signature input or COSE #link("https://www.rfc-editor.org/rfc/rfc9052#section-4.4")[`Sig_structure`] hashing, constrained payload decoding and conversion, and hidden signature checks.
-  + The profiles reserved by #mreq("VCQ-ISS-3") first need conversion and an issuance link (#mreq("VCQ-ISS-4")). The requirements in note 7 then apply.
-  + The K4 issuer records one-time key usage (#sig("SIG-5")).
-  + The revealed ML-DSA-44/Poseidon2 suite in #cite("ZKSPARQL-IMPL") lacks MRK registration and needs an encoding for listed keys under #msec("sec-alg-records").
-  + #cite("ZK-COLUMNAR-CREDENTIALS") needs the #link("../zk-columnar-credentials/#req-col-16")[COL-16] message authenticated under the #link("../zk-columnar-credentials/#req-col-17")[COL-17] challenge or, for `mldsa44-registry-columns-v1`, registry membership under a listed root (#link("../zksparql-exact-pq-method/#req-pqx-24")[PQX-24]), and #link("../zk-columnar-credentials/#req-col-25")[COL-25] through #link("../zk-columnar-credentials/#req-col-30")[COL-30] page openings bound to C9 and #link("../zk-columnar-credentials/#req-col-31")[COL-31] issuer/graph digest pairs for C5.
-]
+The method supports no other row of #msec("sec-profile-registry"). The K4 issuer
+records one-time key usage (#sig("SIG-5")). #cite("ZKSPARQL-IMPL") reports
+#link("../zksparql-implementation-report/#impl-circ-status")[implementations and tests].
 
 #rid("CIRC-7") Every authorization entry that an operation reads MUST have a
 key that passes `S.KeyValid`. Its IRIs MUST meet the length limit of #enc("ENC-2").
@@ -825,7 +790,7 @@ two arguments, already parsed under #msec("sec-alg-validate").
 Table 7 of Answers specifies the additional inputs. Let h be the 32-byte request
 digest (#msec("sec-alg-digest")). Execute the steps in order. The calling step
 determines the outcome of an internal failure. R1–R6 identify the vector sets
-in Table 12.
+in Table 11.
 
 Answers defines Create (#msec("sec-alg-create")), Check Result
 (#msec("sec-alg-result")), Admit Proof Method Entry (#msec("sec-alg-admit")),
@@ -1077,7 +1042,7 @@ C8 costs more for SHA-256 byte hashing
 than for field hashing. The verifier computes the result digest once outside
 the circuit and never recomputes k.
 
-Under A2 the commitment fixes ordered credential graphs and issuer IRIs up to
+Under CI2 the commitment fixes ordered credential graphs and issuer IRIs up to
 blank-node renaming (#mreq("VCQ-REQ-20"), #security("sec-sec-circuit")).
 
 == EncodeResult <sec-circ-result>
@@ -1108,7 +1073,7 @@ cells. Sort the rows in cell order, append zero cells to reach `rcap`·3 cells, 
 Failure propagates through Encode Statement at `Prove` or `Verify` step 4.
 Create step 8 produces the canonical result independently.
 
-Under A2 and A8 the digest binds all canonical bytes and row words determine
+Under CI2 and CI8 the digest binds all canonical bytes and row words determine
 proved solutions with multiplicities up to blank-node renaming
 (#security("sec-sec-circuit")).
 
@@ -1314,64 +1279,64 @@ Rejection causes `METHOD_PROOF_ERROR` and unavailability causes `BACKEND_UNAVAIL
 This section is non-normative.
 
 #mreq("VCQ-MTH-6") defines *proved*, *proved within bounds*, *tested* and
-*assumed*. Untested extensions of tested cases remain assumed.
+*assumed*. What tests do not cover is assumed.
 
 == What the verifier trusts <sec-circ-trust>
 
-A1–A6 and A8–A11 are assumptions about the method. A7 concerns the verifier's policy.
+CI1–CI6 and CI8–CI11 are assumptions about the method. CI7 concerns the verifier's policy.
 
-*A1.* All five configurations satisfy the backend properties of #rref("CIRC-35")
+*CI1.* All five configurations satisfy the backend properties of #rref("CIRC-35")
 with an honestly generated reference string. X#sub[B] denotes the KS extractor of B
 and εKS its knowledge error.
 
-*A2.* SHA-256, BLAKE3 (#cite("BLAKE3")), `D.Digest` and P at every used arity resist collisions.
+*CI2.* SHA-256, BLAKE3 (#cite("BLAKE3")), `D.Digest` and P at every used arity resist collisions.
 Effective-salt commitment collisions are infeasible. Issuer and applicable
 holder signatures resist forgery.
 
-No published analysis covers the pinned UltraHonk variant, and for K4 A2
+No published analysis covers the pinned UltraHonk variant, and for K4 CI2
 assumes separation of complete signature hash inputs from other uses
 (#security("sec-sec-circuit")).
 
-*A3.* The named release conforms.
+*CI3.* The named release conforms.
 
-*A4.* The specified compilers and the programs for key derivation and verification
+*CI4.* The specified compilers and the programs for key derivation and verification
 preserve the semantics of the release. K1, K3 and K4 use Noir and `bb`.
 K2 and K2P use `bb`.
 
-*A5.* Any catalogue used is honest.
+*CI5.* Any catalogue used is honest.
 
-*A6.* Issuers use only the contexts in Table 1 row 8a, including indirect loads.
+*CI6.* Issuers use only the contexts in Table 1 row 8a, including indirect loads.
 They sign the quads from Convert Payload steps 1–3 with RDFC-1.0 labels.
 Merkle issuance uses only conforming processors per #mrk("MRK-52"). K4 processors,
 key generators and all signers sharing a key meet #sig("SIG-5") for their
 operations. K3 issuers sign the SHA-256 digests of the canonical configuration c
 and document d produced by RDFC-1.0 with lowercase language tags and a matching
 verification method. The configuration contains the exact creation line if and
-only if `proof.created` exists. At step 13 of Verify Answer Presentation, A6
+only if `proof.created` exists. At step 13 of Verify Answer Presentation, CI6
 applies to every signer, including those using open keys supplied by the holder.
 
-A6 covers context conversion and canonical label assignment across suites and
+CI6 covers context conversion and canonical label assignment across suites and
 the unopened Merkle proof configuration in both modes (#security("sec-sec-circuit")).
 
-*A7.* For T or L, the verifier trusts the policy composer to select the correct entries.
+*CI7.* For T or L, the verifier trusts the policy composer to select the correct entries.
 
-*A8.* The prose derivations hold. Each configuration satisfies C1–C11 beyond
+*CI8.* The prose derivations hold. Each configuration satisfies C1–C11 beyond
 the cases tested.
 
-*A9.* Independent, uniform, secret, single-use salts hide the committed words
+*CI9.* Independent, uniform, secret, single-use salts hide the committed words
 under RF-SHA256 or, for K2P, RF-P2 on the distribution of reduced salts.
 Under RF-P2 a secret uniform tree salt hides the quads in Merkle signed messages.
 
-*A10.* Quantum estimates assume CR-SHA256, CR-P2 and generic salt search under
+*CI10.* Quantum estimates assume CR-SHA256, CR-P2 and generic salt search under
 #msec("sec-premises"). They assume no improvement on generic collision search
-for 256-bit BLAKE3 plan hashes. For K4 they also assume HBP/SA2 with
-#sig("SIG-5") and A2 separation.
+for 256-bit BLAKE3 plan hashes. For K4 they also assume HBP with
+#sig("SIG-5") and CI2 separation.
 
-*A11.* For each presentation, the pinned `bb` prover uses a uniformly random
+*CI11.* For each presentation, the pinned `bb` prover uses a uniformly random
 tape independent of the witness and other proofs. The proof bytes omit the
 public inputs and have a fixed length across circuits for the verifier target.
 
-Under A1 and A11, proofs are jointly simulatable from keys and public inputs at
+Under CI1 and CI11, proofs are jointly simulatable from keys and public inputs at
 the assumed ZK level (#security("sec-sec-circuit-verdicts")).
 
 == Soundness and completeness <sec-circ-soundness>
@@ -1380,17 +1345,17 @@ For classical adversaries, accepted presentations conditionally establish S1–S
 within the soundness bound, with extraction of credential quads and private
 openings in both modes (#security("sec-sec-circuit-soundness")).
 
-Under A6 the method claim holds at Verify Answer Presentation step 13, with O
+Under CI6 the method claim holds at Verify Answer Presentation step 13, with O
 requiring a favourable step 14 decision before Accept (#security("sec-sec-circuit-soundness")).
 
 The circuit covers the commitment, proved columns and checks, while service
 verification completes result and size validation (#security("sec-sec-circuit-soundness")).
 
 The classical bound on false acceptance (Definition 7 in #msec("sec-statement")) sums knowledge, collision, commitment and
-signature errors, and no registered configuration meets #mreq("VCQ-STM-1") against quantum
-adversaries (#security("sec-sec-circuit-soundness")).
+signature errors. #mreq("VCQ-STM-1") and #mreq("VCQ-STM-4") are unmet for every configuration against quantum
+adversaries (@sec-circ-pq, #security("sec-sec-circuit-soundness")).
 
-Circuit correctness rests on A3 and A8. Table 11 lists component tests, and
+Circuit correctness rests on CI3 and CI8. #cite("ZKSPARQL-IMPL") lists component tests, and
 #cite("ZKSPARQL-LEAN") proves the table checks, given sorting networks or ordered input, and restricted query lowering
 for a separate model (#cite("ZKSPARQL-IMPL")).
 
@@ -1404,8 +1369,8 @@ individual steps (#security("sec-sec-circuit-completeness")).
 
 == Binding, freshness and possession <sec-circ-binding>
 
-*Table 8. Statement binding under #mreq("VCQ-STM-4")* (The table assumes A2
-and A8. Item numbers refer to @sec-circ-statement.)
+*Table 8. Statement binding under #mreq("VCQ-STM-4")* (The table assumes CI2
+and CI8. Item numbers refer to @sec-circ-statement.)
 
 #table(
   columns: (1.4fr, 3fr, 1.2fr),
@@ -1415,11 +1380,11 @@ and A8. Item numbers refer to @sec-circ-statement.)
   [#bid("inputCommitment")], [Item 2 encodes the commitment byte by byte.], [None],
   [`result`], [Item 7 ends with the digest of the canonical result.], [`D.Digest`],
   [#bid("signatureMode")], [Item 3 encodes the mode.], [None],
-  [#bid("revealedRecords")], [In item 10, position gives the index. Each record contributes a message word, a key word and separate hashes for the method and issuer. #rref("CIRC-33") fixes the profile and identifier.], [P at all A2 arities],
+  [#bid("revealedRecords")], [In item 10, position gives the index. Each record contributes a message word, a key word and separate hashes for the method and issuer. #rref("CIRC-33") fixes the profile and identifier.], [P at all CI2 arities],
   [`resultKind`], [The result is an exact answer.], [None],
 )
 
-Under A1, A2 and A8 the applicable binding failure and digest collision probabilities
+Under CI1, CI2 and CI8 the applicable binding failure and digest collision probabilities
 bound reuse of accepted proof bytes across statements (#security("sec-sec-circuit-binding")).
 
 The admitted key and public inputs bind the effective D for the commitment and result
@@ -1432,12 +1397,12 @@ creation, without identifying the sender (#security("sec-sec-circuit-binding")).
 == Security by configuration <sec-circ-pq>
 
 In Tables 9 and 10, C denotes a classical adversary and Q a quantum adversary
-with access to stored transcripts. Assessments assume A1, A2, A8–A11 and the
+with access to stored transcripts. Assessments assume CI1, CI2, CI8–CI11 and the
 listed dependencies within #msec("sec-premises") bounds. Y means the property
 holds conditionally, N means a lost premise leaves no guarantee and F means
 the property fails. The symbol = repeats K1’s assessment for that adversary.
 
-Policy requires A7 or a favourable issuer decision. STORE is the premise of
+Policy requires CI7 or a favourable issuer decision. STORE is the premise of
 #msec("prem-store"). Shor denotes #cite("SHOR"). The fresh and recurring
 cases follow @sec-circ-link.
 
@@ -1449,18 +1414,18 @@ cases follow @sec-circ-link.
     columns: (2fr, 1.35fr, 1.45fr, auto, auto, 1.1fr, 1.1fr),
     inset: 3pt,
     table.header([*Property and basis*], [*K1 C*], [*K1 Q*], [*K2 C*], [*K2 Q*], [*K2P C*], [*K2P Q*]),
-    [Answer soundness (KS, H, S, service)], [Y under A1–A7 as applicable (bound in #security("sec-sec-circuit-soundness"))], [N because KZG depends on DL-BN254], [=], [=], [=], [=],
-    [Issuer authenticity (S, DLB/SA1, DL-BJJ, H, B)], [Y under A1–A6 and policy], [F for public keys under Shor, otherwise N], [=], [=], [=], [=],
-    [Holder binding (`S.Holder`, DLB/SA1, DL-BJJ, H, B)], [Y under A1–A5], [N under Shor], [=], [=], [=], [=],
-    [Statement binding (B, SHA-256, H, D)], [Y under A1 and A2], [N without input binding], [=], [=], [Y under A1 and A2 with P], [=],
+    [Answer soundness (KS, H, S, service)], [Y under CI1–CI7 as applicable (bound in #security("sec-sec-circuit-soundness"))], [N because KZG depends on DL-BN254], [=], [=], [=], [=],
+    [Issuer authenticity (S, DLB, DL-BJJ, H, B)], [Y under CI1–CI6 and policy], [F for public keys under Shor, otherwise N], [=], [=], [=], [=],
+    [Holder binding (`S.Holder`, DLB, DL-BJJ, H, B)], [Y under CI1–CI5], [N under Shor], [=], [=], [=], [=],
+    [Statement binding (B, SHA-256, H, D)], [Y under CI1 and CI2], [N without input binding], [=], [=], [Y under CI1 and CI2 with P], [=],
     [Replay protection (STORE, binding)], [Y on first use under STORE], [Y for single use under STORE, N for association with the request], [=], [=], [=], [=],
-    [Commitment binding (D, CR-SHA256, CR-P2)], [Y under A2], [Y at A10 margins], [=], [=], [Y for the residue under A2], [Y at A10 margins],
+    [Commitment binding (D, CR-SHA256, CR-P2)], [Y under CI2], [Y at CI10 margins], [=], [=], [Y for the residue under CI2], [Y at CI10 margins],
     [Commitment hiding (D, secret salt)], [Y under RF-SHA256], [Y against generic salt search], [=], [=], [Y under RF-P2 for the residue], [Y against generic residue search],
-    [Hidden data (B, commitment)], [Y under ZK and A9], [N without statistical ZK], [=], [=], [=], [=],
-    [Quad privacy in revealed mode (S, RF-P2, B, commitment)], [Y under ZK and A9], [N without statistical ZK and salt secrecy], [=], [=], [=], [=],
-    [Hidden unlinkability, fresh], [Y under ZK, A9 and A11], [N without proof privacy], [=], [=], [Y under ZK, A9 for residues and A11], [=],
+    [Hidden data (B, commitment)], [Y under ZK and CI9], [N without statistical ZK], [=], [=], [=], [=],
+    [Quad privacy in revealed mode (S, RF-P2, B, commitment)], [Y under ZK and CI9], [N without statistical ZK and salt secrecy], [=], [=], [=], [=],
+    [Hidden unlinkability, fresh], [Y under ZK, CI9 and CI11], [N without proof privacy], [=], [=], [Y under ZK, CI9 for residues and CI11], [=],
     [Unlinkability, recurring], [F by @sec-circ-link], [F], [F], [F], [F], [F],
-    [Key identifies circuit (derivation or catalogue)], [Y under A1 and A3–A5], [Y for reproduction, N for uniqueness], [=], [=], [=], [=],
+    [Key identifies circuit (derivation or catalogue)], [Y under CI1 and CI3–CI5], [Y for reproduction, N for uniqueness], [=], [=], [=], [=],
   )
 }
 
@@ -1472,9 +1437,9 @@ A dash marks an inapplicable property.
 #table(
   columns: (1.4fr, 1.3fr, 1fr, 1.3fr, 1.3fr),
   table.header([*Property*], [*K3 C*], [*K3 Q*], [*K4 C*], [*K4 Q*]),
-  [Issuer authenticity (S, H, B, A6, L, C4/C6/C7)], [Y under DL-P256, CR-SHA256, message binding, A1 and A3–A5], [F for public keys under Shor, N for the proof], [Y under HBP, #sig("SIG-5"), MA2/SA3 separation, CR-P2 and A1–A5], [N for KZG under Shor. The signature alone resists forgery under A10.],
+  [Issuer authenticity (S, H, B, CI6, L, C4/C6/C7)], [Y under DL-P256, CR-SHA256, message binding, CI1 and CI3–CI5], [F for public keys under Shor, N for the proof], [Y under HBP, #sig("SIG-5"), MA2/DPI separation, CR-P2 and CI1–CI5], [N for KZG under Shor. The signature alone resists forgery under CI10.],
   [Holder binding], [—], [—], [—], [—],
-  [Commitment binding], [Y under A2 for CR-SHA256 and CR-P2], [Y at A10 margins], [=], [=],
+  [Commitment binding], [Y under CI2 for CR-SHA256 and CR-P2], [Y at CI10 margins], [=], [=],
   [Quad privacy in revealed mode], [F because SHA-256(d) is revealed and testable], [F for the same reason], [—], [—],
   [Hidden unlinkability (both K1 cases)], [=], [=], [=], [=],
   [Revealed unlinkability], [F because the document hash recurs], [F for the same reason], [—], [—],
@@ -1546,8 +1511,8 @@ stored entry supplies the key, plan hash, release and configuration. The request
 and selections determine items 1, 3–6 and 9 and, under T or L, item 8.
 
 `proofValue` contains only `bb` proof bytes. Its length is request-determined.
-Given the key and public inputs, the proof bytes are fresh under A1 and A11.
-`inputCommitment` and item 2 are fresh under A9 with a fresh proof
+Given the key and public inputs, the proof bytes are fresh under CI1 and CI11.
+`inputCommitment` and item 2 are fresh under CI9 with a fresh proof
 (#msec("sec-reuse")), a new secret salt
 (#mreq("VCQ-ALG-9")) and no agreement. Agreed or repeated commitments recur.
 For K2P, equal effective salts repeat the commitment for the same ordered
@@ -1564,7 +1529,7 @@ Under O, `issuer`, the Multikey and the derived root and depth also recur. The M
 For K3, the last 32 bytes of the signed message identify the document across
 issuer proofs.
 
-Under A1, A2, A9 and A11, hidden mode under T or L is unlinkable in the fresh
+Under CI1, CI2, CI9 and CI11, hidden mode under T or L is unlinkable in the fresh
 case of one offered entry and mode, a fresh proof, independent secret salts
 and no agreed commitment. Recurring cases are linkable through
 revealed records, repeated or agreed commitments, salt reuse or discretionary
@@ -1585,40 +1550,14 @@ limited by binding only for scoped credentials while the holder retains its key
 
 This section is non-normative.
 
-Repository tests V are separate from the #mreq("VCQ-MTH-7") conformance vectors R,
-which are keyed to requirement identifiers. #cite("ZKSPARQL-IMPL") gives names,
-locations, coverage and planned inputs and expected values. See
+#cite("ZKSPARQL-IMPL") gives the repository tests V1–V17 and the planned inputs and
+expected values of the #mreq("VCQ-MTH-7") conformance vectors R, which are keyed to
+requirement identifiers. See
 #link("https://w3id.org/sparq/vcq/vectors/index.json")[`index.json`] for publication
 status. Answers formats pair inputs with expected outputs or errors. Randomized
 proofs include one accepted instance and deterministic reproduction inputs.
-In Table 11, the host is the implementation outside the circuit and the engine
-is the sparq SPARQL engine.
 
-*Table 11. Repository coverage*
-
-#table(
-  columns: (auto, 1.3fr, 3fr),
-  table.header([*Test*], [*Operation*], [*Cases*]),
-  [V1], [K1 Prove/Verify], [Hidden L, reconstructed inputs, expected rejection of a commitment mismatch],
-  [V2], [Encode Statement host], [Issuer and snapshot roots, request times],
-  [V3], [Canonical set root], [Set roots],
-  [V4], [K1 Prove/Verify], [Revealed],
-  [V5], [K1 Prove/Verify], [T/O proofs, expected refusal for incomplete issuer sets],
-  [V6], [DecodeTrustList], [Bytes and digest],
-  [V7], [Compile Plan], [Example pairs, hashes and programs],
-  [V8], [Encode Statement C1], [Host layout and binding fold, fixed ASK prefix in Noir],
-  [V9], [K1 Prove/Verify], [Engine comparison except `slice`, expected rejection of an incorrect result],
-  [V10], [K1 C4,C6,C7,C9,C11], [Opening fixture, revealed C7 control, checks and admission gadgets],
-  [V11], [K1 C10], [Fragment acceptance and refusal, differential operator execution],
-  [V12], [K2,K2P,K1], [K2 C4,C5,C8–C11, K1 C5, K2P hidden C5 and C8–C10 components],
-  [V13], [—], [Withdrawn],
-  [V14], [EstablishKey catalogue], [SHA-256 program and key pins],
-  [V15], [Solution order], [Implementation and engine sequences],
-  [V16], [K4 relation, Prove/Verify], [#sig("SIG-3") fixtures and one request per suite for K4 and unregistered ML-DSA-44 Poseidon2. Six queries per suite include a local holder check outside #rref("CIRC-46"). The separate C7 control covers ML-DSA-44.],
-  [V17], [K3 `S.Open`, `S.SigVerify`, relation], [#cite("VC-DI-ECDSA") credential program. The opt-in test expects ASK `true` for two zoned times in both modes and prover refusal for an unzoned time or invalid leap day.],
-)
-
-*Table 12. Conformance vector plan*
+*Table 11. Conformance vector plan*
 
 #table(
   columns: (auto, 1.4fr, 3fr),
@@ -1631,27 +1570,7 @@ is the sparq SPARQL engine.
   [R6], [Prove, Verify], [Full exchange per configuration, supported mode and policy, each rejection branch, closed list, limits, service errors and ASK slices],
 )
 
-= Appendix B. Implementation status <sec-circ-status>
-
-This section is non-normative.
-
-The #link("../zksparql-implementation-report/#impl-circ-status")[implementation report]
-gives coverage and conformance evidence for each entry point in Table 13.
-
-*Table 13. Entry points*
-
-#table(
-  columns: (auto, 1fr, 1.5fr),
-  table.header([*Code*], [*Implementation*], [*Path*]),
-  [E1], [Rust K1], [`crates/sparq-zk-query`],
-  [E2], [Rust K3], [`crates/sparq-zk-query`],
-  [E3], [Rust direct ACIR], [`crates/sparq-zk-acir`],
-  [E4], [Answers adapter K1 and K3], [`proof-methods/answers`],
-  [E5], [Node with plan catalogue], [`js/zk-query`],
-  [E6], [Rust K4], [`crates/sparq-zk-query`],
-)
-
-= Appendix C. Requirement index <sec-circ-req-index>
+= Appendix B. Requirement index <sec-circ-req-index>
 
 This section is non-normative.
 
@@ -1708,7 +1627,7 @@ This section is non-normative.
   [#rref("CIRC-48")], [@sec-circ-backends], [Generator release identifier and contents],
 )
 
-= Appendix D. Revision history <sec-circ-revisions>
+= Appendix C. Revision history <sec-circ-revisions>
 
 This section is non-normative.
 
@@ -1755,10 +1674,6 @@ This section is non-normative.
 #references((
   ("KZG", [A. Kate, G. M. Zaverucha and I. Goldberg. #link("https://doi.org/10.1007/978-3-642-17373-8_11")[Constant-Size Commitments to Polynomials and Their Applications]. ASIACRYPT 2010, LNCS 6477, Springer, 2010.]),
   ("SHOR", [P. W. Shor. #link("https://doi.org/10.1137/S0097539795293172")[Polynomial-Time Algorithms for Prime Factorization and Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.]),
-  ("VC-DI-BBS", [World Wide Web Consortium. #link("https://www.w3.org/TR/2026/CRD-vc-di-bbs-20260910/")[Data Integrity BBS Cryptosuites v1.0]. W3C Candidate Recommendation Draft, 10 September 2026.]),
-  ("VC-DI-EDDSA", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-di-eddsa-20250515/")[Data Integrity EdDSA Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.]),
-  ("VC-JOSE-COSE", [World Wide Web Consortium. #link("https://www.w3.org/TR/2026/REC-vc-jose-cose-20261013/")[Securing Verifiable Credentials using JOSE and COSE]. W3C Recommendation, 13 October 2026.]),
-  ("ZK-COLUMNAR-CREDENTIALS", [sparq project. #link("../zk-columnar-credentials/")[Columnar Credentials for Zero-Knowledge Proofs over RDF]. Unofficial Proposal Draft, 24 December 2026.]),
   ("ZKSPARQL-CIRCUIT-OPENED-SCANS", [sparq project. #link("../zksparql-circuit-opened-scans/")[Opened Scans: an Extension of the Circuit Proof Method for Indexed Merkle-Root Credentials]. Unofficial Proposal Draft, 24 December 2026.]),
   ("ZKSPARQL-IMPL", [sparq project. #link("../zksparql-implementation-report/")[Implementation Report for SPARQL Query Answers over Verifiable Credentials]. Non-normative report, 24 December 2026.]),
   ("ZKSPARQL-LEAN", [sparq project. #link("https://github.com/sparq-org/sparq/tree/93c687c67dbbc9d5c9f6a64a86f6c8fbba986375/formal/zk-sparql-lean")[Lean 4 model of the SPARQL operator checks]. `formal/zk-sparql-lean`, commit `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`, 13 December 2026.]),

@@ -53,7 +53,7 @@
         },
         "status": {
           "enum": ["current", "provisional", "superseded", "reserved"],
-          "description": "A provisional method can change under the same IRI. Implementations refuse a superseded or reserved IRI."
+          "description": "A provisional method can change under the same IRI if its specification permits this, or has no conforming deployment yet. Implementations refuse a superseded or reserved IRI."
         },
         "supersededBy": {
           "type": "array",
@@ -130,6 +130,14 @@
           "$ref": "#/$defs/sectionUrl",
           "description": "The security statement of the method."
         },
+        "unmet": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/unmet"
+          },
+          "uniqueItems": true,
+          "description": "The requirements VCQ-STM-1, VCQ-STM-2 and VCQ-STM-4 that the method declares unmet or does not claim, empty if there are none. VCQ-REQ-15 tells a verifier when it can list such a method."
+        },
         "vectors": {
           "enum": ["none", "partial", "published"],
           "description": "Publication of the test vector sets of the method document, from vectors/index.json."
@@ -154,6 +162,7 @@
           "inProofHashes",
           "parametersSchema",
           "assurance",
+          "unmet",
           "vectors"
         ],
         "not": {
@@ -187,6 +196,25 @@
         }
       }
     },
+    "unmet": {
+      "type": "object",
+      "required": ["requirement", "adversary"],
+      "additionalProperties": false,
+      "properties": {
+        "requirement": {
+          "enum": ["VCQ-STM-1", "VCQ-STM-2", "VCQ-STM-4"]
+        },
+        "adversary": {
+          "enum": ["quantum", "all"],
+          "description": "The adversary class for which the requirement is unmet. The value all covers classical and quantum adversaries."
+        },
+        "condition": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The entries concerned. Without this member it is every entry of the method."
+        }
+      }
+    },
     "issuance": {
       "type": "object",
       "required": ["profile", "policies", "credentialChecks"],
@@ -207,7 +235,7 @@
         "cryptosuite": {
           "type": "string",
           "minLength": 1,
-          "description": "A suite or algorithm that Table 4 of the main specification registers. The `cryptosuite` member of a request lists it if it is a cryptosuite name."
+          "description": "A suite or algorithm that Table 4 of Answers registers. The `cryptosuite` member of a request lists it if it is a cryptosuite name."
         },
         "suite": {
           "type": "string",

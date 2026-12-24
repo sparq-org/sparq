@@ -49,8 +49,7 @@ vcq:TrustListReference a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdf
 vcq:OpenIssuers a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Open issuers"@en ;
   rdfs:comment "Disclose each credential's signing key for the verifier to evaluate after verification."@en ;
   rdfs:isDefinedBy spec:sec-trust .
-# The four reserved trust-requirement classes below predate the current specification text, which
-# no longer names them (see vocab-notes). They are kept so that their IRIs stay stable.
+# The Answers specification reserves the next four trust-requirement classes.
 vcq:TrustedList a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trusted list (reserved)"@en ;
   rdfs:comment "Reserved: issuers on an ETSI trusted list or list of trusted entities."@en .
 vcq:FederationTrustAnchor a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Federation trust anchor (reserved)"@en ;

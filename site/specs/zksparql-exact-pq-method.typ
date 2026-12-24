@@ -56,7 +56,7 @@ This research prototype has no external audit. All choices are PROVISIONAL. Pinn
 
 This method changes the exact method #cite("ZKSPARQL-EXACT-METHOD") (EXACT) and the columnar suite #cite("ZK-COLUMNAR-CREDENTIALS") (COL). Issuers sign with ML-DSA-44 #cite("FIPS204"), the issuer key in a request carries a signed #dfn[registry] root, and commitments and holder keys are hashes.
 
-Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Main). In addition, `le(x)` and `word(x)` denote a field element in 32 little-endian and big-endian bytes, `le32` and `le64` little-endian unsigned integers and `u(b)` multibase `u` followed by the unpadded base64url form of the bytes b. Eight-character labels such as `REGMSG01` are the domain labels of #enc("ENC-11").
+Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In addition, `le(x)` and `word(x)` denote a field element in 32 little-endian and big-endian bytes, `le32` and `le64` little-endian unsigned integers and `u(b)` multibase `u` followed by the unpadded base64url form of the bytes b. Eight-character labels such as `REGMSG01` are the domain labels of #enc("ENC-11").
 
 == Conformance <sec-pqx-conformance>
 
@@ -150,7 +150,7 @@ Length and `SHA(suite)` separate the messages signed under one key.
 
 == Import <sec-pqx-import>
 
-#rid("PQX-8") H MUST run Import before it uses a registry credential. It takes the place of Main Obtain (#msec("sec-profile-columns")) and has as inputs the registry credential, a registry state, the index i, the path and `keyFor`.
+#rid("PQX-8") H MUST run Import before it uses a registry credential. It takes the place of Answers Obtain (#msec("sec-profile-columns")) and has as inputs the registry credential, a registry state, the index i, the path and `keyFor`.
 
 + Require `rawKey=keyFor(method)` with 1,312 bytes. Require `document` to pass Check Shapes (#col("COL-4")) without `proof` and to equal its own canonical form under the #col("COL-20") limits.
 + Recompute m by #rref("PQX-3") and verify `signature` over the #rref("PQX-4") bytes.
@@ -185,7 +185,7 @@ Under this suite #col("COL-13") step 2 and #col("COL-39") admit only this encodi
 
 == Issuer keys in requests <sec-pqx-keys>
 
-#rid("PQX-12") Both parties MUST accept only `IssuerKeys` and `TrustListReference` (Main Table 2). Under `IssuerKeys`, each requirement MUST name the profile `Columns` and one key object. The request MUST have `cryptosuite` equal to `["mldsa44-registry-columns-v1"]`.
+#rid("PQX-12") Both parties MUST accept only `IssuerKeys` and `TrustListReference` (Answers Table 2). Under `IssuerKeys`, each requirement MUST name the profile `Columns` and one key object. The request MUST have `cryptosuite` equal to `["mldsa44-registry-columns-v1"]`.
 
 #table(columns: (30%,1fr),
   table.header([Key member],[Value]),
@@ -253,7 +253,7 @@ A #dfn[private] column is any remaining column except 0, 1 and those that G crea
   [Conditions],[p is a nonzero linear form and z any linear form. The Greek letters are nonzero constants. The private columns x and y are distinct and have no other entries.],
 )
 
-*Pass L* visits the rows in ascending order. A row #dfn[qualifies] if `d=e=0` and a or b has no column but 0. Let `l=a₀b−c` if a has this property and otherwise `l=b₀a−c`, where a₀ and b₀ are the coefficients of column 0. Among the private columns of l that had no boolean row at the start of the pass and have at most 4 entries in other rows, let t be the one with the fewest, of several the lowest. If t exists, with coefficient ψ in l, remove the row and substitute `t−l/ψ` for t in all other remaining rows. Side rows do not change.
+*Pass L* visits the rows in ascending order. A row #dfn[qualifies] if `d=e=0` and a or b is a constant (no column but 0). Let `l=a₀b−c` if a is the constant a₀, otherwise `l=b₀a−c` for b=b₀. Candidates are the private columns of l without a boolean row at the start of the pass and with at most 4 entries in other rows. Let t be the candidate with the fewest such entries, the lowest on a tie. If t exists, with coefficient ψ in l, remove the row and substitute `t−l/ψ` for t in all other remaining rows. Side rows do not change.
 
 *Pass G* works on the private columns that have a boolean row at its start. The #dfn[uses] of such a column are its entries outside its boolean rows. Column s is a #dfn[partner] of column t if t has uses and s has uses at exactly the same places with twice the coefficients.
 
@@ -457,12 +457,12 @@ u     = P(PQSTMT01, words of EXACT-42 rows 1 to 3 after the label,
 + Obtain the selection by #exact("EXACT-8"). For each selected credential require a path to the root of a row with its issuer, `method`, `rawKey` and `schema` (#rref("PQX-8")).
 + Evaluate Q, compute K and u, assign the relation and check every row of #rref("PQX-15").
 + Prove by #rref("PQX-19")–#rref("PQX-22").
-+ Assemble AP under Main Table 3 with `inputCommitment=u(k)`. Run Verify on it and recheck the window and the bounds.
-+ Obtain the approval of Main Create 11 for the result.
++ Assemble AP under Answers Table 3 with `inputCommitment=u(k)`. Run Verify on it and recheck the window and the bounds.
++ Obtain the approval of Answers Create 11 for the result.
 
 == Method Verify <sec-pqx-verify>
 
-#rid("PQX-28") After Main Verify 1–12, V MUST run these steps.
+#rid("PQX-28") After Answers Verify 1–12, V MUST run these steps.
 
 + Repeat EstablishKey and the issuer policy with every state signature.
 + Repeat compilation and the agreement check. Decode k (#rref("PQX-25")).
@@ -474,7 +474,7 @@ u     = P(PQSTMT01, words of EXACT-42 rows 1 to 3 after the label,
 #rid("PQX-29") Services MUST report the first failure under #exact("EXACT-45") with these additions.
 
 #table(columns: (50%,1fr),
-  table.header([Site],[Main error]),
+  table.header([Site],[Answers error]),
   [Undeclared key type, shape above #rref("PQX-14"), registry smaller than the holder's limit],[`PROOF_METHOD_NOT_ADMITTED_ERROR`],
   [Key digest],[`VERIFICATION_KEY_MISMATCH_ERROR`],
   [Key object, trust list row or state signature],[`ISSUER_POLICY_ERROR`],
@@ -574,12 +574,12 @@ This shape gives these values at the revision of #cite("ENGINE").
 
 This section is non-normative.
 
-#table(columns: (1.6fr,.7fr,1.3fr,.6fr,1fr,1fr),
-  table.header([Identifier],[Specified],[Policy],[Mode],[#cite("ENGINE") support],[Vectors]),
-  [`mldsa44-registry-columns-v1`],[Yes],[Listed keys or pinned list],[Hidden],[`sparq-zk-exact`],[Appendix A, inline],
+#table(columns: (1.4fr,1fr,1.3fr,.6fr),
+  table.header([Identifier],[Profile],[Policy],[Mode]),
+  [`mldsa44-registry-columns-v1`],[`vcq:Columns`],[Listed keys or pinned list],[Hidden],
 )
 
-The other identifiers of Main Table 4 lack specification, implementation and vectors for this method (#mreq("VCQ-MTH-8")). Appendix B of EXACT names the needed constructions.
+The method supports no other row of #msec("sec-profile-registry") (#mreq("VCQ-MTH-8")). The #link("../zksparql-implementation-report/")[implementation report] covers its implementation and vectors.
 
 = Appendix C. Requirement index <sec-pqx-req-index>
 

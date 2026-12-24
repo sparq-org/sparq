@@ -240,7 +240,7 @@ The `attested.rs` tests use the test chain, test keys and local request structur
 === From the implementation status section of the TEE method
 
 This non-normative section covers both platforms on 16 December 2026 (`4b18f3d58`).
-Table 4 of the method distinguishes the two registered suites from local support.
+Table 4 of the method lists the two registered suites. The table below also covers local support.
 
 #table(
   columns: (2fr, 2.8fr),
@@ -330,7 +330,7 @@ image (#link("../zksparql-tee-method/#req-tee-5")[TEE-5],
 #link("../zksparql-tee-method/#req-tee-36")[TEE-36] and
 #link("../zksparql-tee-method/#req-tee-37")[TEE-37] lie outside the fixture evidence.
 The same applies to concurrent acceptance across instances and restart persistence
-(STORE, #link("../zksparql-answers/#prem-store")[premises of the main specification]).
+(STORE, #link("../zksparql-answers/#prem-store")[premises of Answers]).
 
 At `4b18f3d58`, `site/public/ns/vcq/vectors/index.json` lists P1, P2,
 the negative cases and the further cases as unpublished.

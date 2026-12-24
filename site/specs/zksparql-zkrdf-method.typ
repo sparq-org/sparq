@@ -219,9 +219,11 @@ matches differs from ordered matches in its constants, its comparison of query-s
   [Challenge tag, after `SPARQ_ZKRDF_`],[`COMPOSITE_V1_`],[`COMPOSITE_V2_`],[`MATCHES_`#dbr`ORDERED_V1_`],[`MATCHES_`#dbr`TYPED_V1_`],
   [`profile` in the binding digest],[absent],[`AskV3`],[`Matches`],[`TypedMatches`],
   [Result kind string],[`contained`],[`contained`],[`authenticated`#dbr`Matches`],[`authenticated`#dbr`Matches`],
-  [Mode string],[`disclosed`],[`disclosed`],[`disclosed`],[`hidden`],
+  [Fixed `mode` token (not the signature mode)],[`disclosed`],[`disclosed`],[`disclosed`],[`hidden`],
 )
 ]
+
+The suite of ASK v3 has version 2. The method `zkrdf:v2` is superseded.
 
 Every suite uses BLS12-381 with the groups, pairing and encodings of the ciphersuite
 BLS12-381-SHA-256 #cite("BBS-SIGNATURES"), and SHA-256. The suite string names no Data
@@ -273,14 +275,14 @@ in Table 5.
 #table(columns: (auto,1.6fr,1.4fr),
   table.header([Member],[Value],[Meaning]),
   [`disclosure`],[`"maskedStatements"`],[Masked views are sent.],
-  [`mode`],[Mode string from Table 3],[Fixed per method],
+  [`mode`],[`mode` token from Table 3],[Fixed per method],
   [`parameters`],[`{}`],[Reserved],
   [`profile`],[`"positiveDisclosed"`],[Query fragment],
   [`resultKind`],[Result kind string from Table 3],[@sec-zkrdf-results],
   [`suite`],[Suite string from Table 3],[Suite of every credential],
 )
 
-The signature mode of all four methods is `vcq:hidden` (#msec("sec-modes")), whatever the mode string.
+The signature mode of all four methods is `vcq:hidden` (#msec("sec-modes")).
 
 == Issuer policy and key table <sec-zkrdf-suites>
 
@@ -337,24 +339,14 @@ of solutions at every point of an evaluation, whatever the join order.
 
 == Compatibility <sec-zkrdf-compat>
 
-*Table 7. Compatibility under #mreq("VCQ-MTH-8")* (#msec("sec-profile-registry"))
+*Table 7. Compatibility under #mreq("VCQ-MTH-8")*
 
-Each method accepts only its own profile, with listed keys in hidden mode. The last column names
-the signed content that an adaptation to another profile has to open.
-
-#compact(size: 8pt)[
-#table(columns: (auto,1.6fr,auto,1.6fr),
-  table.header([Profile],[Identifiers],[Supported],[Signed content]),
-  [Table 3 profile IRI],[Suite of the same method],[Yes],[One message per line and term],
-  [`vcq:DataIntegrityRdfc`],[`eddsa-rdfc-2022`, `ecdsa-rdfc-2019`],[No],[Hashes of configuration and canonical graph],
-  [`vcq:DataIntegrityJcs`],[`eddsa-jcs-2022`],[No],[Hashes of configuration and document],
-  [`vcq:DataIntegritySd`],[`ecdsa-sd-2023`],[No],[One signature per statement #cite("VC-DI-ECDSA")],
-  [`vcq:DataIntegritySd`],[`bbs-2023`],[No],[One message per statement #cite("VC-DI-BBS")],
-  [`vcq:JoseCose`],[`EdDSA`, `ES256`, `ES384`],[No],[Envelope bytes],
-  [`vcq:MerkleRoot`],[`eddsa-sha256-merkle-2026`, `eddsa-sha256-merkle-salted-2026`, `schnorr-poseidon2-merkle-2026`, `lms-poseidon2-merkle-2026`, `mldsa44-sha256-merkle-2026`, `schnorr-poseidon2-merkle-pos-2026`],[No],[Root of a statement tree #cite("ZK-MERKLE-CRYPTOSUITE")],
-  [`vcq:Columns`],[`schnorr-poseidon2-columns-v3`, `mldsa44-registry-columns-v1`],[No],[Column page roots #cite("ZK-COLUMNAR-CREDENTIALS")],
+#table(columns: (1fr,1fr,auto,auto),
+  table.header([Profile],[Identifier],[Policy],[Mode]),
+  [Table 3 profile IRI],[Suite of the same method],[Listed keys],[Hidden],
 )
-]
+
+The methods support no row of #msec("sec-profile-registry").
 
 = Queries and results <sec-zkrdf-queries>
 
@@ -779,7 +771,7 @@ positions, visible terms and labels. They omit base forms, withheld triples, hid
 #table(columns: (auto,1fr),
   table.header([Member],[Value]),
   [`method`],[Method IRI],
-  [`signature_mode`],[Mode string from Table 3],
+  [`signature_mode`],[`mode` token from Table 3],
   [`cryptosuite`],[Suite string],
   [`evidence`],[`"selectively disclosed credentials"`],
   [`publicly_verifiable`],[`true`],
@@ -1065,23 +1057,23 @@ for listing each triple once (#rref("ZKRDF-38")).
 #msec("sec-premises") defines the shared premises #mprem("DL-BLS12"), #mprem("CR-SHA256") and
 #mprem("STORE"). The methods add these.
 
-- #sadef("SA1"): an extractor recovers valid signatures, messages and range openings from accepted
+- #sadef("ZR1"): an extractor recovers valid signatures, messages and range openings from accepted
   proofs with error at most ε1.
-- #sadef("SA2"): Issue Credential is existentially unforgeable under chosen messages, with forgery
+- #sadef("ZR2"): Issue Credential is existentially unforgeable under chosen messages, with forgery
   probability at most ε2 per key, also when the adversary sees keyed statement orders.
-- #sadef("SA3"): the arguments for soundness, completeness, binding and correlation in #cite("ZKSPARQL-SECURITY")
+- #sadef("ZR3"): the arguments for soundness, completeness, binding and correlation in #cite("ZKSPARQL-SECURITY")
   are correct.
-- #sadef("SA5"): proofs can be simulated from the statement and the disclosures of @sec-zkrdf-learns.
-- #sadef("SA6"): `hash_to_scalar` behaves as an independent random function for each tag.
-- #sadef("SA8"): HMAC-SHA-256 under SK is a pseudorandom function in the presence of signatures under SK.
+- #sadef("ZR5"): proofs can be simulated from the statement and the disclosures of @sec-zkrdf-learns.
+- #sadef("ZR6"): `hash_to_scalar` behaves as an independent random function for each tag.
+- #sadef("ZR8"): HMAC-SHA-256 under SK is a pseudorandom function in the presence of signatures under SK.
 
-The identifier SA4 is retired.
+The label ZR4 is not used.
 
 == Soundness and completeness <sec-zkrdf-soundness>
 
 Let n be the number of key records with honest keys, qH the number of distinct inputs to `hash_to_scalar` and εDL
-the probability of finding the discrete logarithm of H to base BP1. #sadef("SA7") is the resulting bound. A classical
-adversary, which may own key records, obtains credentials from honest keys and achieves a false acceptance (#msec("sec-statement"), Definition 7, with the rewinding extractor of SA1) with probability at most
+the probability of finding the discrete logarithm of H to base BP1. #sadef("ZR7") is the resulting bound. A classical
+adversary, which may own key records, obtains credentials from honest keys and achieves a false acceptance (#msec("sec-statement"), Definition 7, with the rewinding extractor of ZR1) with probability at most
 `ε1+n·ε2+εDL+qH²/r+qH·2^67/r`. Here `r>2^254`, so `2^67/r<2^−187`. Except with this probability, the extracted witness satisfies S1–S4 for the stated result kind and is genuine. #mreq("VCQ-STM-1") is unmet for all four methods against quantum adversaries (Table 15).
 
 If Answer View succeeds on a C returned by `Order` and Table 6 and #rref("ZKRDF-44") are met, `Prove` returns a proof that every V
@@ -1100,15 +1092,15 @@ request was made. Another party may have supplied them. Under #mprem("STORE") th
 #compact[
 #table(columns: (1.6fr,1.6fr,1.6fr),
   table.header([Property],[Classical adversary],[Quantum adversary]),
-  [Every disclosed row was signed by the issuer of its view],[Assumed: #sa("SA1")–#sa("SA3"), #sa("SA6"), bound #sa("SA7")],[Fails, by Shor's algorithm #cite("SHOR")],
+  [Every disclosed row was signed by the issuer of its view],[Assumed: #sa("ZR1")–#sa("ZR3"), #sa("ZR6"), bound #sa("ZR7")],[Fails, by Shor's algorithm #cite("SHOR")],
   [Result kind of Table 2, equal labels, intervals],[As above with #mprem("DL-BLS12")],[Fails],
-  [Statement binding],[Assumed: #mprem("CR-SHA256"), #sa("SA3")],[The same],
+  [Statement binding],[Assumed: #mprem("CR-SHA256"), #sa("ZR3")],[The same],
   [Commitment fixes the masked views],[Assumed: #mprem("CR-SHA256")],[The same],
   [Commitment hides the views or fixes hidden terms],[Fails by construction],[Fails],
-  [Hiding of withheld triples and hidden terms],[Assumed: #sa("SA5")],[Assumed: #sa("SA5"), also for recorded proofs],
-  [Row positions reveal nothing about lines],[ASK v1 fails. Others assumed: #sa("SA8")],[Fails once SK is computed from PK],
+  [Hiding of withheld triples and hidden terms],[Assumed: #sa("ZR5")],[Assumed: #sa("ZR5"), also for recorded proofs],
+  [Row positions reveal nothing about lines],[ASK v1 fails. Others assumed: #sa("ZR8")],[Fails once SK is computed from PK],
   [Unlinkability],[Fails (@sec-zkrdf-correlation)],[Fails],
-  [Signature knowledge after the request],[Assumed: #sa("SA1"), #sa("SA3"), #sa("SA6")],[Fails],
+  [Signature knowledge after the request],[Assumed: #sa("ZR1"), #sa("ZR3"), #sa("ZR6")],[Fails],
 )
 ]
 
@@ -1320,18 +1312,6 @@ This section is non-normative.
   ("SHOR", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
     Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
     https://doi.org/10.1137/S0097539795293172.]),
-  ("VC-DI-BBS", [Bernstein, G.; Sporny, M. (eds). #emph[Data Integrity BBS Cryptosuites
-    v1.0]. W3C Candidate Recommendation Draft, 10 September 2026.
-    https://www.w3.org/TR/2026/CRD-vc-di-bbs-20260910/.]),
-  ("VC-DI-ECDSA", [Sporny, M.; Longley, D.; Bernstein, G. (eds). #emph[Data Integrity ECDSA
-    Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.
-    https://www.w3.org/TR/2025/REC-vc-di-ecdsa-20250515/.]),
-  ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar
-    Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft, 24 December 2026.
-    Published on this site as `zk-columnar-credentials`.]),
-  ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
-    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026. Published on
-    this site as `zk-merkle-cryptosuite`.]),
   ("ZKRDF", [Braun, C. H.-J.; Wright, J.; Käfer, T. #emph[Proving Soundness of SPARQL Query
     Results Using Selective Disclosure of RDF Datasets and Zero-Knowledge Proofs]. ESWC 2026,
     LNCS 16549, pp. 297–318, Springer, 2026. https://doi.org/10.1007/978-3-032-25156-5_16.]),
