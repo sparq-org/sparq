@@ -18,4 +18,4 @@ pub use error::Error;
 pub use store::FileStore;
 pub use store::{MemoryStore, Store};
 pub use sync::SyncReport;
-pub use write::LostWrite;
+pub use write::{LostWrite, SKOLEM_BASE};

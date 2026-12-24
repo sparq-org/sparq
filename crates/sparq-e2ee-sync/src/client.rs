@@ -625,7 +625,8 @@ impl<S: Store> Client<S> {
 
     // ----- reading ---------------------------------------------------------
 
-    /// Evaluate a SPARQL query over the local dataset. Nothing is sent anywhere.
+    /// Evaluate a SPARQL `SELECT` or `ASK` query over the local dataset. Nothing is
+    /// sent anywhere.
     pub fn query(&self, sparql: &str, budget: &QueryBudget) -> Result<Answer, Error> {
         let at = self.frontier().ok_or(Error::NotReady)?.clone();
         let result =
@@ -639,9 +640,10 @@ impl<S: Store> Client<S> {
         self.data.state().graph()
     }
 
-    /// What the local dataset is current at; `None` before there is one.
+    /// What the local dataset is current at. Its frontier is empty before the first
+    /// commit; `None` if this client has not found where to start.
     pub fn frontier(&self) -> Option<&FrontierLabel> {
-        self.data.label().filter(|label| !label.frontier.is_empty())
+        self.data.label()
     }
 
     /// What is known to be missing here.

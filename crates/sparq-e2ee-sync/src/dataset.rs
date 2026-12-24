@@ -1,14 +1,15 @@
 //! The replayed dataset together with its queryable graph.
 
 use sparq_core::Graph;
-use sparq_crdt::CrdtError;
+use sparq_crdt::{CrdtError, QueryView};
 use sparq_e2ee_ng::crdt::CrdtDataset;
 use sparq_e2ee_ng::repo::{Apply, FrontierLabel, ReplayCommit, Snapshot};
 use std::sync::OnceLock;
 
 pub(crate) struct Dataset {
     crdt: CrdtDataset,
-    view: OnceLock<Graph>,
+    /// Built when it is first needed, so that a long replay does not maintain it.
+    view: OnceLock<QueryView>,
 }
 
 impl Dataset {
@@ -20,15 +21,12 @@ impl Dataset {
         &self.crdt
     }
 
+    pub(crate) fn view(&self) -> &QueryView {
+        self.view.get_or_init(|| QueryView::new(self.crdt.state()))
+    }
+
     pub(crate) fn graph(&self) -> &Graph {
-        self.view.get_or_init(|| {
-            let mut text = String::new();
-            for quad in self.crdt.state().quads() {
-                text.push_str(quad.as_str());
-                text.push('\n');
-            }
-            Graph::load_dataset(&text, "nquads").expect("canonical quads are N-Quads")
-        })
+        self.view().graph()
     }
 }
 
@@ -41,8 +39,12 @@ impl Apply for Dataset {
     }
 
     fn apply(&mut self, commit: &ReplayCommit<'_>) -> Result<(), CrdtError> {
-        self.view = OnceLock::new();
-        self.crdt.apply(commit)
+        self.crdt.apply(commit)?;
+        if let (Some(view), [payload]) = (self.view.get_mut(), commit.payloads) {
+            let envelope = self.crdt.decode(commit.epoch, payload)?;
+            view.follow(self.crdt.state(), &envelope);
+        }
+        Ok(())
     }
 
     fn save(&self, label: &FrontierLabel) -> Result<Vec<u8>, CrdtError> {

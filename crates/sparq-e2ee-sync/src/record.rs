@@ -44,7 +44,7 @@ pub(crate) struct Used {
     pub(crate) replica: ReplicaId,
     /// The sequence number of its envelope.
     pub(crate) sequence: u64,
-    /// The highest dot counter up to and including this commit.
+    /// The highest dot counter in it, or 0.
     pub(crate) counter: u64,
     /// The user gave up on it after it stopped counting. The record stays, so that
     /// its identities stay used.

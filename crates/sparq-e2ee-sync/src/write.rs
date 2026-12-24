@@ -5,7 +5,10 @@ use crate::client::{note_used, random_replica, schema, Changes, Held, Kept, Topi
 use crate::record::{commit_name, ClientRecord, Used, CLIENT};
 use crate::{Client, Error, Store};
 use oxrdf::Quad;
-use sparq_crdt::{CanonicalQuad, DeltaEnvelope, Dot, DottedAdd, ObservedRemove, ReplicaId};
+use sparq_crdt::{
+    Admission, CanonicalQuad, DeltaEnvelope, Dot, EnvelopeId, EvaluationContext, LocalDelta,
+    SkolemBase,
+};
 use sparq_e2ee_ng::crdt::DELTA_LIMITS;
 use sparq_e2ee_ng::envelope::{BlockContext, ObjectKind};
 use sparq_e2ee_ng::epoch::HistoryPolicy;
@@ -13,7 +16,11 @@ use sparq_e2ee_ng::ids::{CommitId, Epoch};
 use sparq_e2ee_ng::object::ObjectLimits;
 use sparq_e2ee_ng::repo::{CommitDraft, CommitScope, MAX_OPERATION_LEN};
 use sparq_e2ee_ng::sign::{SecretSigningKey, PUBLIC_KEY_LEN};
-use std::collections::BTreeSet;
+use sparq_engine::QueryBudget;
+
+/// The namespace of the IRIs that stand for blank nodes. All members have to use the
+/// same one, and nobody may make up IRIs in it.
+pub const SKOLEM_BASE: &str = "urn:jeswr:w3id:e2ee-ng:draft:2026-07:genid/";
 
 /// An edit of this client that does not count: its epoch was closed without it, or
 /// by a transition that lost to a competing one.
@@ -30,17 +37,6 @@ pub struct LostWrite {
 }
 
 impl<S: Store> Client<S> {
-    /// Write the first commit of a new branch, an empty one. Only for whoever created
-    /// the read secret of epoch 0: a member that received it has to see a commit
-    /// under it first, since its supplier could have made it up.
-    pub fn found(&mut self) -> Result<CommitId, Error> {
-        if self.repo.as_ref().is_some_and(|r| !r.label().frontier.is_empty()) {
-            return Err(schema("the branch has commits already"));
-        }
-        self.check_author()?;
-        self.commit(Vec::new(), self.replica.clone(), 0, 0)
-    }
-
     /// Insert and delete quads as one change. It is stored when this returns, and
     /// [`Self::sync`] publishes it. `None` if there is nothing to insert or delete.
     ///
@@ -51,64 +47,72 @@ impl<S: Store> Client<S> {
         insert: impl IntoIterator<Item = Quad>,
         delete: impl IntoIterator<Item = Quad>,
     ) -> Result<Option<CommitId>, Error> {
-        self.check_writable()?;
         let canonical = |quad: Quad| CanonicalQuad::from_quad(&quad, DELTA_LIMITS.max_quad_bytes);
-        let insert = insert.into_iter().map(canonical).collect::<Result<BTreeSet<_>, _>>()?;
-        let delete = delete.into_iter().map(canonical).collect::<Result<BTreeSet<_>, _>>()?;
+        let insert = insert.into_iter().map(canonical).collect::<Result<Vec<_>, _>>()?;
+        let delete = delete.into_iter().map(canonical).collect::<Result<Vec<_>, _>>()?;
+        self.author(|client, _, _| Ok(client.data.state().crdt().state().prepare(insert, delete)))
+    }
+
+    /// Evaluate a SPARQL Update request once, on the local dataset, and make the
+    /// quads it deletes and inserts one change, as [`Self::edit`] does. Other members
+    /// apply those quads and never evaluate the request. `None` if it has no effect.
+    ///
+    /// New blank nodes become IRIs under [`SKOLEM_BASE`]. They contain the ids of the
+    /// repository, the branch and this client's replica, so mind where you export
+    /// them to. Graph management (`CLEAR`, `DROP`, `LOAD` and the like) is refused.
+    pub fn update(
+        &mut self,
+        request: &str,
+        budget: &QueryBudget,
+    ) -> Result<Option<CommitId>, Error> {
+        let skolem = SkolemBase::new(SKOLEM_BASE)?;
+        self.author(|client, envelope, admission| {
+            let context =
+                EvaluationContext { envelope, admission, skolem: &skolem, limits: &DELTA_LIMITS };
+            let data = client.data.state();
+            let look_up = |id: &EnvelopeId| Ok(client.payload_of(id));
+            Ok(data.view().evaluate(data.crdt().state(), request, context, budget, look_up)?)
+        })
+    }
+
+    /// The payload of the commit that counts and carries an envelope.
+    fn payload_of(&self, envelope: &EnvelopeId) -> Option<Vec<u8>> {
+        let (repo, crdt) = (self.repo.as_ref()?, self.data.state().crdt());
+        self.kept.iter().filter(|(_, kept)| self.counts(kept)).find_map(|(id, kept)| {
+            let [payload] = repo.payloads(id)? else { return None };
+            let found = crdt.decode(kept.topic.0, payload).ok()?;
+            (found.id() == *envelope).then(|| payload.clone())
+        })
+    }
+
+    /// Commit a change under the next unused identities.
+    fn author(
+        &mut self,
+        prepare: impl FnOnce(&Self, &EnvelopeId, &Admission) -> Result<LocalDelta, Error>,
+    ) -> Result<Option<CommitId>, Error> {
+        self.check_writable()?;
         self.check_lineage()?;
-        let (sequence, mut counter) = self.used.get(&self.replica).copied().unwrap_or_default();
-        let state = self.data.state().crdt().state();
-        // As in `DatasetState::prepare`: an insertion gets a new dot in place of those
-        // it can see, so that it outlasts deletions that others make meanwhile.
-        let removes: Vec<ObservedRemove> = insert
-            .union(&delete)
-            .filter_map(|quad| {
-                let dots = state.dots(quad)?.iter().cloned().collect();
-                Some(ObservedRemove { quad: quad.clone(), dots })
-            })
-            .collect();
-        if insert.is_empty() && removes.is_empty() {
+        // Not from the dataset, which can lose changes again.
+        let (sequence, counter) = self.used.get(&self.replica).copied().unwrap_or_default();
+        let id = EnvelopeId::new(self.replica.clone(), next(sequence)?)?;
+        let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
+        let crdt = self.data.state().crdt();
+        let admission = Admission::new(crdt.dataset().clone(), epoch.0);
+        let delta = prepare(self, &id, &admission)?;
+        if delta.is_empty() {
             return Ok(None);
         }
-        let mut adds = Vec::new();
-        for quad in insert {
-            counter = next(counter)?;
-            adds.push(DottedAdd { quad, dot: Dot::new(self.replica.clone(), counter)? });
-        }
-        let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
-        let envelope = DeltaEnvelope::new(
-            self.data.state().crdt().dataset().clone(),
-            epoch.0,
-            self.replica.clone(),
-            next(sequence)?,
-            state.context().clone(),
-            adds,
-            removes,
-        )?;
+        let envelope = delta.seal(crdt.state(), &admission, &id, counter, &DELTA_LIMITS)?;
         self.write(&envelope).map(Some)
     }
 
     fn write(&mut self, envelope: &DeltaEnvelope) -> Result<CommitId, Error> {
-        let bytes = envelope.encode();
-        // What fails here would be skipped by every replica.
-        self.data.state().crdt().decode(Epoch(envelope.epoch()), &bytes)?;
-        let counter = envelope.adds().iter().map(|add| add.dot.counter()).max().unwrap_or(0);
-        self.commit(vec![bytes], envelope.origin().clone(), envelope.sequence(), counter)
-    }
-
-    /// Commit payloads on top of the current heads, using up these identities.
-    fn commit(
-        &mut self,
-        payloads: Vec<Vec<u8>>,
-        replica: ReplicaId,
-        sequence: u64,
-        counter: u64,
-    ) -> Result<CommitId, Error> {
         let key = self.current_topic().ok_or(Error::NotReady)?;
         let repo = self.repo.as_ref().ok_or(Error::NotReady)?;
-        let draft = repo.draft(payloads).map_err(|_| Error::EpochClosed)?;
-        let own = Used { replica, sequence, counter, discarded: false };
-        self.append(key, &draft, None, own)
+        let draft = repo.draft(vec![envelope.encode()]).map_err(|_| Error::EpochClosed)?;
+        let counter = envelope.adds().iter().map(|add| add.dot.counter()).max().unwrap_or(0);
+        let (replica, sequence) = (envelope.origin().clone(), envelope.sequence());
+        self.append(key, &draft, None, Used { replica, sequence, counter, discarded: false })
     }
 
     /// Seal a commit as `admin` or as a publisher, store it, and only then let it
@@ -150,8 +154,7 @@ impl<S: Store> Client<S> {
         if !self.is_latest_epoch() {
             return Err(Error::EpochClosed);
         }
-        self.frontier().ok_or(Error::NotReady)?;
-        // The admin can have signed another secret in the transition than in a grant.
+        // The admin may have signed another secret in the transition than in the grant.
         let (key, repo) = (self.current_topic(), self.repo.as_ref());
         if let (Some(topic), Some(repo)) = (key.and_then(|k| self.topics.get(&k)), repo) {
             repo.confirm_read_secret(&topic.grant, &topic.k_read)?;
@@ -258,6 +261,8 @@ impl<S: Store> Client<S> {
                 lost.adds().to_vec(),
                 lost.removes().to_vec(),
             )?;
+            // What fails here would be skipped by every replica.
+            self.data.state().crdt().decode(epoch, &envelope.encode())?;
             commits.push(self.write(&envelope)?);
         }
         Ok(commits)

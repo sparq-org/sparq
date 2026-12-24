@@ -112,11 +112,9 @@ impl World {
         Client::open(store, self.branch(), &access, Settings::default()).unwrap()
     }
 
-    /// The admin's replica, with the first commit of the branch.
-    pub fn founder(&self) -> Client<MemoryStore> {
-        let mut client = self.open(MemoryStore::default(), 0);
-        client.found().unwrap();
-        client
+    /// The replica of a member that may publish in epoch 0.
+    pub fn client(&self, member: usize) -> Client<MemoryStore> {
+        self.open(MemoryStore::default(), member)
     }
 
     /// Let the admin's client begin the epoch of `keys` with these publishers.
@@ -292,6 +290,10 @@ impl Store for Disk {
 
 // ----- data ----------------------------------------------------------------
 
+pub fn unlimited() -> QueryBudget {
+    QueryBudget::unlimited()
+}
+
 /// `<urn:s:{s}> <urn:p> "{o}"`.
 pub fn quad(s: u64, o: u64) -> Quad {
     let node = |iri: String| NamedNode::new(iri).unwrap();
@@ -306,7 +308,7 @@ pub fn insert<S: Store>(client: &mut Client<S>, s: u64, o: u64) -> CommitId {
 /// The result of a query over everything, in order.
 pub fn rows<S: Store>(client: &Client<S>) -> Vec<String> {
     let query = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
-    let result = client.query(query, &QueryBudget::unlimited()).unwrap().result;
+    let result = client.query(query, &unlimited()).unwrap().result;
     let mut rows: Vec<String> = result.rows.iter().map(|row| format!("{row:?}")).collect();
     rows.sort();
     rows
