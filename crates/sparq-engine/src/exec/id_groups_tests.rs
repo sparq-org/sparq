@@ -311,6 +311,21 @@ fn long_members_reach_the_deadline_check() {
     }
 }
 
+/// Rows that are already there are still read a few blocks at a time.
+#[test]
+fn reading_rows_reaches_the_deadline_check() {
+    let graph = Graph::load_str("<urn:a> <urn:b> 1 .", "turtle").unwrap();
+    let (_, vars, aggs) = group("SELECT (COUNT(?v) AS ?n) WHERE { ?s ?p ?v } GROUP BY ?s");
+    let rows = vec![Row::from_slice(&[1, 2]); 5000];
+    let b = Bindings::unsorted(["s", "v"].map(Variable::new_unchecked).to_vec(), rows);
+    let run = || try_group_rows(&graph, &mut LocalVocab::for_dataset(&graph), &b, &vars, &aggs);
+    assert_eq!(run().unwrap().unwrap().len(), 1);
+    let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
+    budget::with_query_budget(&cancelled, Default::default(), || {
+        assert!(run().unwrap_err().contains("cancelled"));
+    });
+}
+
 /// A view may hide the default graph, which the index scan does not know.
 #[test]
 fn an_empty_default_view_has_no_groups() {
