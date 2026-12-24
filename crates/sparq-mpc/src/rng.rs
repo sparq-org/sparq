@@ -124,7 +124,7 @@ pub trait MpcRng {
 ///   compile without that feature.
 ///
 /// The values that the block function holds in registers or on the stack while it runs are not
-/// scrubbed.
+/// scrubbed. From them and the output of the same block, the key can be computed.
 ///
 /// The nonce is always zero. That is safe because each generator has a fresh key and produces
 /// one stream; it is not a cipher for messages.
