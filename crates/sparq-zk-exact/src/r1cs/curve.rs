@@ -257,9 +257,12 @@ pub fn variable(key: &Point, point: EdwardsAffine, bits: &[Bit]) -> Result<Point
     assert_eq!(bits.len(), 254);
     let cs = key.cs().or(bits.cs());
     let q = Point::new_witness(cs.clone(), || Ok(half(point.into_group())))?;
-    q.double()?.enforce_equal(key)?;
+    // Never feed `key` itself to ark-r1cs-std point arithmetic: its value
+    // accessor panics on off-curve coordinates instead of failing.
+    let two = q.double()?;
+    two.enforce_equal(key)?;
     let m1 = to_mont(&cs, &q)?;
-    let m3 = to_mont(&cs, &(&q + key))?;
+    let m3 = to_mont(&cs, &(two + &q))?;
     let mut acc = m1.clone();
     for w in bits[TAIL..].chunks_exact(2).rev() {
         let (lo, hi) = (Wire::from(w[0].clone()), Wire::from(w[1].clone()));

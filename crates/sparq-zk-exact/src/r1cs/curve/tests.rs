@@ -259,6 +259,9 @@ fn signatures_agree_with_the_native_verifier() {
         let other = (pk.into_group() + EdwardsProjective::generator()).into_affine();
         assert!(!verify(&sig, other, other, m, true));
         assert!(!verify(&sig, pk, other, m, true));
+        // Off-curve coordinates fail without a panic.
+        let off = EdwardsAffine::new_unchecked(pk.x + Fr::ONE, pk.y);
+        assert!(!verify(&sig, pk, off, m, true));
         let mut bad = sig.clone();
         bad.response += Scalar::ONE;
         assert!(!verify(&bad, pk, pk, m, true));
