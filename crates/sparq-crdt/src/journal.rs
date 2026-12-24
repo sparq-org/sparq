@@ -1055,7 +1055,7 @@ mod tests {
             3,
             rid(b"peer-b"),
             sequence,
-            CausalSummary::new(),
+            CausalSummary::from_parts(BTreeMap::from([(rid(b"peer-a"), 1)]), Vec::new()).unwrap(),
             Vec::new(),
             vec![ObservedRemove {
                 quad: quad("<https://ex/s1> <https://ex/p> \"v\" ."),

@@ -340,12 +340,8 @@ impl Replica {
         if envelope.origin() == &self.id {
             return Err(self.uncertain_lineage(envelope.sequence()));
         }
+        // The basis contains the removed dots, so this covers them too.
         self.check_own_dots(envelope.basis())?;
-        for dot in envelope.removes().iter().flat_map(|remove| &remove.dots) {
-            if dot.replica() == &self.id && !self.state.context().contains(dot) {
-                return Err(self.uncertain_lineage(dot.counter()));
-            }
-        }
         self.state.check(&envelope)?;
         self.check_limits(&envelope)?;
         self.journal.append_decoded(id, canonical_bytes)?;
@@ -585,6 +581,7 @@ mod tests {
         replica.commit(delta).unwrap().encode()
     }
 
+    /// An envelope of a peer. `basis` is extended by what `removes` implies.
     fn foreign(
         origin: u8,
         sequence: u64,
@@ -593,7 +590,7 @@ mod tests {
         removes: &[(u64, Dot)],
     ) -> Vec<u8> {
         let mut context = CausalSummary::new();
-        for dot in basis {
+        for dot in basis.iter().chain(removes.iter().map(|(_, dot)| dot)) {
             context.insert(dot.clone());
         }
         DeltaEnvelope::new(

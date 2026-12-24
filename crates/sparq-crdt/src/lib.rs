@@ -146,9 +146,8 @@ pub enum CrdtError {
         reason: String,
     },
     /// A dot occurred more than once where uniqueness is required
-    /// (`CRDT-WIRE-4`: within an envelope's adds or its removes, as both an
-    /// add and a remove of the same envelope, or already live under another
-    /// quad at the receiver).
+    /// (`CRDT-WIRE-4`: within an envelope's adds or its removes, or already
+    /// live under another quad at the receiver).
     DuplicateDot {
         /// Base64url form of the offending dot's replica identifier.
         replica: String,

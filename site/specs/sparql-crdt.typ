@@ -486,9 +486,10 @@ English-language intention as “remove all stale things globally.”
   Operations in one SPARQL Update request #strong[MUST] be evaluated in source order against
   the local result of preceding operations, as SPARQL requires. An implementation
   #strong[MAY] join their data-delta fragments into one envelope only if the joined fragment
-  yields the same local state as that ordered evaluation and the entire request commits
-  atomically. A later delete in the request may therefore remove dots added earlier in the
-  request; a later add uses a fresh surviving dot.
+  yields the same live store as that ordered evaluation, up to which fresh dots are minted, and
+  the entire request commits atomically. A later delete in the request may therefore remove dots added earlier in the
+  request; a later add uses a fresh surviving dot. In a joined envelope, an addition that a later
+  operation of the same request removes is omitted altogether, and no dot is minted for it.
 ]
 
 #proposal("CRDT-UPD-RETRY-1")[
@@ -592,14 +593,24 @@ delta.context = union(all adds[i].dot, all removes[i].dots)
   Before journal commit, a receiver #strong[MUST] validate the format version, dataset
   identifier, membership epoch, origin/sequence identity, canonical encoding, quad grammar,
   blank-node absence, dot uniqueness, and all state invariants. An envelope whose `epoch` is
-  not the receiver's current membership epoch #strong[MUST] be rejected. An add dot
-  #strong[MUST NOT] also occur in that envelope's remove set, and its replica component
-  #strong[MUST] equal the envelope's `origin`: an origin mints dots only in its own counter
-  lineage. One dot #strong[MUST NOT] occur under two quads of the remove set. If a received add or
+  not the receiver's current membership epoch #strong[MUST] be rejected. An add dot's replica
+  component #strong[MUST] equal the envelope's `origin`: an origin mints dots only in its own
+  counter lineage. Every removed dot #strong[MUST] be contained in the envelope's own `basis`,
+  since the origin observed it there. An add dot #strong[MUST NOT] be contained in `basis`, since
+  it is fresh; it therefore #strong[MUST NOT] occur in the envelope's remove set either. One dot
+  #strong[MUST NOT] occur under two quads of the remove set. If a received add or
   remove dot is live in the receiver's dot store under another quad, the envelope #strong[MUST] be
   rejected. Authentication and replica authorisation are deployment responsibilities outside the
   CRDT algebra; unauthorised envelopes #strong[MUST] be rejected before this validation path.
 ]
+
+The `basis` rules matter because a removal takes effect through its dots alone. They catch a faulty
+origin that names dots it never observed, such as a peer's future ones, which the join would then
+suppress on arrival. They do not stop a malicious origin, which can forge `basis` to match:
+assumption (f) of `CRDT-SEC-1` stands. A relay or service that keeps a data causal context of its own
+can demand more, that every removed dot is already in that context. Because honest envelopes may
+arrive out of order, it has to defer an envelope that fails this test until the missing additions
+arrive, not discard it.
 
 The check for another quad covers the live store only. Once a dot has been removed, the state
 `(store, context)` no longer records which quad it asserted, and a receiver is not required to keep
