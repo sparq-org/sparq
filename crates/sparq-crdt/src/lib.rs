@@ -18,6 +18,9 @@
 //! * `OriginEvaluator` (feature `origin-update`) — a [`Replica`] that evaluates
 //!   SPARQL Update requests once, commits each as one envelope, and keeps the
 //!   visible dataset as a queryable `sparq_core::Graph`;
+//! * `QueryView` (feature `origin-update`) — that queryable dataset and the
+//!   evaluation on their own, for a caller that keeps its own [`DatasetState`]
+//!   and envelopes and seals edits with [`LocalDelta::seal`];
 //! * [`SkolemBase`] / [`SkolemId`] — the IRIs that stand in for blank nodes
 //!   (`CRDT-BNODE-1/2`);
 //! * [`ReplicaId`] / [`DatasetId`] / [`Dot`] — the identifier contract
@@ -83,13 +86,16 @@ pub mod state;
 pub mod summary;
 pub mod sync;
 
-pub use envelope::{Admission, DeltaEnvelope, DottedAdd, Limits, ObservedRemove, envelope_hash};
+pub use envelope::{
+    Admission, DATA_RESERVE_DIVISOR, DeltaEnvelope, DottedAdd, Limits, ObservedRemove,
+    envelope_hash,
+};
 pub use id::{DatasetId, Dot, EnvelopeId, ReplicaId};
 pub use journal::{
     AppendOutcome, Journal, Snapshot, read_snapshot_file, write_snapshot_file,
 };
 #[cfg(feature = "origin-update")]
-pub use origin::{OriginEvaluator, UpdateError};
+pub use origin::{EvaluationContext, OriginEvaluator, QueryView, UpdateError};
 pub use quad::CanonicalQuad;
 pub use replica::Replica;
 pub use skolem::{SkolemBase, SkolemId};
@@ -104,8 +110,9 @@ pub use sync::{
 /// Decode-side variants are deliberately specific so admission code can
 /// distinguish "reject and drop" causes ([`CrdtError::WrongDataset`],
 /// [`CrdtError::WrongEpoch`], [`CrdtError::Oversized`],
-/// [`CrdtError::NonCanonical`], …) from local durability faults
-/// ([`CrdtError::Io`], [`CrdtError::CorruptJournal`]).
+/// [`CrdtError::NonCanonical`], …) from "try again later"
+/// ([`CrdtError::AtCapacity`]) and local durability faults ([`CrdtError::Io`],
+/// [`CrdtError::CorruptJournal`]).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CrdtError {
@@ -117,6 +124,20 @@ pub enum CrdtError {
         /// Observed size.
         len: usize,
         /// Configured maximum.
+        max: usize,
+    },
+    /// The change is valid, but applying it now would take this replica or
+    /// journal past a size it must keep to, mostly one of its [`Limits`].
+    /// Nothing was changed. This is a "not now", not a verdict on the data: keep
+    /// it and offer it again once envelopes that fill gaps, or removals, have
+    /// made room. Raising the limit helps too, and is the only way past a full
+    /// causal clock, which never shrinks.
+    AtCapacity {
+        /// What would grow too large (e.g. `"causal cloud dots"`).
+        what: &'static str,
+        /// The size it would reach.
+        len: usize,
+        /// The largest size allowed.
         max: usize,
     },
     /// The document names a dataset other than the one this receiver admits.
@@ -171,9 +192,16 @@ pub enum CrdtError {
         sequence: u64,
     },
     /// Received data names a dot or envelope of **this** replica that its own
-    /// durable history does not contain. The history was lost or cloned, so the
-    /// counter lineage is uncertain and must not be resumed: continue under a
-    /// new [`ReplicaId`] (`CRDT-DOT-1`).
+    /// durable history does not contain. There are two possible causes:
+    ///
+    /// * this replica's history was lost or cloned; or
+    /// * some origin forged a removal of a dot this replica has not minted, and
+    ///   the sender accepted it. The sender may be honest: such a dot stays in
+    ///   its causal context, and so in all it sends from then on.
+    ///
+    /// The remedy is the same. The counter lineage must not be resumed, because
+    /// the group would suppress the dots it already knows: continue under a new
+    /// [`ReplicaId`] (`CRDT-DOT-1`). In the second case, also find the origin.
     UncertainLineage {
         /// Base64url form of this replica's identifier.
         replica: String,
@@ -193,12 +221,27 @@ pub enum CrdtError {
     Io(std::io::Error),
 }
 
+impl CrdtError {
+    /// Turns a limit broken by this replica's own accumulated data, not by one
+    /// input, into the "not now" it is.
+    pub(crate) fn or_at_capacity(self) -> Self {
+        match self {
+            CrdtError::Oversized { what, len, max } => CrdtError::AtCapacity { what, len, max },
+            other => other,
+        }
+    }
+}
+
 impl fmt::Display for CrdtError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CrdtError::Oversized { what, len, max } => {
                 write!(f, "oversized {what}: {len} bytes/items exceeds limit {max}")
             }
+            CrdtError::AtCapacity { what, len, max } => write!(
+                f,
+                "no capacity for this now: {what} would reach {len}, over the limit {max}"
+            ),
             CrdtError::WrongDataset { expected, found } => {
                 write!(f, "wrong dataset: expected <{expected}>, found <{found}>")
             }
@@ -223,7 +266,8 @@ impl fmt::Display for CrdtError {
             CrdtError::UncertainLineage { replica, counter } => write!(
                 f,
                 "uncertain lineage: received ({replica}, {counter}), which this replica \
-                 has no durable record of; allocate a new replica identifier"
+                 has no durable record of: its history was lost or cloned, or a peer \
+                 accepted a forged removal; allocate a new replica identifier"
             ),
             CrdtError::CorruptJournal { offset, reason } => {
                 write!(f, "corrupt journal record at offset {offset}: {reason}")
@@ -271,6 +315,7 @@ mod tests {
                 },
                 "wrong dataset",
             ),
+            (CrdtError::AtCapacity { what: "x", len: 9, max: 3 }, "no capacity"),
             (CrdtError::WrongEpoch { expected: 1, found: 2 }, "wrong membership epoch"),
             (
                 CrdtError::UnsupportedFormat { found: "sparq-crdt-delta/9".into() },

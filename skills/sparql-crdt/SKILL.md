@@ -29,6 +29,7 @@ The crate is `publish = false`. Without the feature it links no store and no eng
 | accept changes that you already have as quads | `Replica` with `DatasetState::prepare` and `Replica::commit` |
 | store and forward, or keep a backup | `Replica` |
 | use your own storage or transport | `DatasetState`, `DeltaEnvelope`, `Journal`, `Snapshot`, `SyncHello` |
+| evaluate SPARQL Update over such a state | `QueryView` (feature `origin-update`) and `LocalDelta::seal` |
 
 ## Open a replica
 
@@ -44,7 +45,8 @@ let mut origin = OriginEvaluator::open(
 
 **Never copy a replica directory and open both copies, and never restore one from an old backup
 under the same `ReplicaId`.** Both would mint the same dots for different quads. Take a new identifier
-and join a peer's snapshot. `CrdtError::UncertainLineage` reports the cases a replica can notice.
+and join a peer's snapshot. `CrdtError::UncertainLineage` reports the cases a replica can notice. It
+can also mean that some origin forged a removal; the remedy is the same.
 
 ## Update and query
 
@@ -67,9 +69,32 @@ let result = sparq_engine::query(origin.graph(), "SELECT * { ?s ?p ?o }")?;
   a peer adds meanwhile survive it.
 - `CrdtError::Oversized`: the effect does not fit an envelope under `Limits`. Split the request, or
   raise `Limits` at every replica and relay.
+- `CrdtError::AtCapacity`: the request is fine, but the replica's state would outgrow `Limits`.
+  Nothing changed. Remove quads or raise `Limits`, then try again.
 
 Use `origin.receive` and the other methods of `OriginEvaluator` for everything that changes the
 replica: they keep `graph()` in step.
+
+### Without a `Replica`
+
+If you keep the state and the envelopes yourself, use the parts that `OriginEvaluator` is made of:
+
+```rust,ignore
+let mut view = QueryView::new(&state);
+let id = EnvelopeId::new(replica_id, next_sequence)?;
+let context = EvaluationContext { envelope: &id, admission: &admission, skolem: &base, limits: &limits };
+let delta = view.evaluate(&state, request, context, &budget, |id| my_store.envelope_bytes(id))?;
+let envelope = delta.seal(&state, &admission, &id, last_counter, &limits)?;
+my_store.append(&envelope.encode())?;   // durable before anyone else sees it
+state.apply(&envelope)?;
+view.follow(&state, &envelope);
+```
+
+You then answer for what `Replica` otherwise guarantees: never use an `id` for two different
+envelopes, and never mint a dot twice. If the state can lose envelopes that were sealed before, pass
+the largest dot counter this replica has ever used as `last_counter`; otherwise pass 0. After any
+change of the state other than `apply`, build the view again. `AtCapacity` is a check of `Replica`
+only.
 
 ## Exchange envelopes
 
@@ -83,10 +108,18 @@ Send `replica.frontier()` to a peer, for example in a `SyncHello`, and it answer
 earlier epoch: send it `replica.snapshot()?.encode()` and it calls `Snapshot::decode` and
 `join_snapshot`.
 
+- `CrdtError::AtCapacity` from `receive` or `join_snapshot` means "not now". Do not drop the envelope
+  or blame the sender: nothing changed, it is not in `frontier()`, and it can be offered again.
+  Deliver envelopes that fill gaps first, since they free room in the causal context. A replica keeps
+  that context below `Limits::max_basis_bytes`, so that its own commits still fit.
+- Any other error is a rejection of that input, except `CrdtError::Io`, after which the replica has to
+  be reopened.
 - Authenticate and authorise the sender **before** `receive`. The crate checks form and causality, and
   assumes honest peers.
 - Forward bytes unchanged. An envelope has exactly one valid serialisation.
 - `checkpoint(&covered)` drops history. Pass what every peer has, or `CausalSummary::new()` to keep all.
+  Pass a gapless run per origin: pruning around gaps is limited, and `AtCapacity` then means that
+  nothing was pruned.
 
 ## Change the membership
 

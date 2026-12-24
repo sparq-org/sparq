@@ -68,6 +68,8 @@ impl KeyLog {
             return Ok(log);
         }
         let file = OpenOptions::new().read(true).write(true).open(&log.path)?;
+        // An earlier attempt to make this very file durable may have failed.
+        sync_parent_dir(&log.path)?;
         let len = file.metadata()?.len();
         let mut scan = RecordReader::new(BufReader::new(&file), len);
         let mut uncommitted = None;

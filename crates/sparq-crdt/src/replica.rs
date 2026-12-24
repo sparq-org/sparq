@@ -12,20 +12,23 @@
 //! [`Replica::advance_epoch`] is one atomic file replacement. A snapshot of an
 //! earlier epoch stays valid for local recovery.
 
-use crate::envelope::{Admission, DeltaEnvelope, DottedAdd, Limits, ObservedRemove};
-use crate::id::{Dot, EnvelopeId, ReplicaId};
+use crate::codec::{basis_size_bound, MAX_DOT_SIZE_BOUND};
+use crate::envelope::{Admission, DeltaEnvelope, Limits};
+use crate::id::{next_after, Dot, EnvelopeId, ReplicaId};
 use crate::journal::{write_snapshot_file, AppendOutcome, Journal, Snapshot};
 use crate::quad::CanonicalQuad;
-use crate::state::{DatasetState, LocalDelta};
+use crate::state::{seal_parts, DatasetState, LocalDelta};
 use crate::summary::CausalSummary;
+use crate::sync::MAX_HELLO_SUMMARY_BYTES;
 use crate::CrdtError;
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
 const JOURNAL_FILE: &str = "journal.log";
 const SNAPSHOT_FILE: &str = "state.snapshot";
+#[cfg(not(target_family = "wasm"))]
 const LOCK_FILE: &str = "replica.lock";
 
 /// The exclusive advisory lock on a replica directory. The operating system
@@ -36,14 +39,19 @@ const LOCK_FILE: &str = "replica.lock";
 struct DirLock(File);
 
 impl DirLock {
+    #[cfg(target_family = "wasm")]
+    fn acquire(_dir: &Path) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn acquire(dir: &Path) -> io::Result<Self> {
         let path = dir.join(LOCK_FILE);
-        let file = OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)?;
-        #[cfg(not(target_family = "wasm"))]
         match fs4::FileExt::try_lock(&file) {
             Ok(()) => Ok(DirLock(file)),
             Err(fs4::TryLockError::WouldBlock) => Err(io::Error::new(
@@ -52,8 +60,6 @@ impl DirLock {
             )),
             Err(fs4::TryLockError::Error(e)) => Err(e),
         }
-        #[cfg(target_family = "wasm")]
-        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -188,7 +194,7 @@ impl Replica {
     /// skolem IRIs can be minted before it. Receiving envelopes does not
     /// change it. Errors once the sequence space is exhausted.
     pub fn next_sequence(&self) -> Result<u64, CrdtError> {
-        self.next_after(self.frontier.max_counter(&self.id))
+        next_after(self.frontier.max_counter(&self.id))
     }
 
     /// Commits a local edit: allocates the next journal sequence and one fresh
@@ -203,6 +209,11 @@ impl Replica {
     /// On an error nothing has changed, with one exception:
     /// [`CrdtError::Io`] leaves the outcome open. The replica then refuses
     /// further writes, and reopening it shows whether the edit was committed.
+    ///
+    /// Peers cannot stop a replica from committing by filling its causal
+    /// context: see [`crate::DATA_RESERVE_DIVISOR`]. An edit too large for one
+    /// envelope is still [`CrdtError::Oversized`], and one that adds more than
+    /// the state may hold is [`CrdtError::AtCapacity`].
     pub fn commit(&mut self, delta: LocalDelta) -> Result<DeltaEnvelope, CrdtError> {
         let envelope = self.seal(delta)?;
         self.commit_sealed(&envelope)?;
@@ -214,20 +225,10 @@ impl Replica {
     /// next step on this replica must be [`Replica::commit_sealed`], or the
     /// envelope must be dropped.
     pub(crate) fn seal(&self, delta: LocalDelta) -> Result<DeltaEnvelope, CrdtError> {
-        if !self.state.context().includes(&delta.basis) {
-            return Err(CrdtError::Invalid {
-                what: "local delta",
-                reason: "was prepared against a state this replica has not incorporated".into(),
-            });
-        }
-        let mut counter = self.state.context().max_counter(&self.id);
-        let mut adds = Vec::with_capacity(delta.adds.len());
-        for quad in delta.adds {
-            counter = self.next_after(counter)?;
-            let dot = Dot::new(self.id.clone(), counter)?;
-            adds.push(DottedAdd { quad, dot });
-        }
-        self.seal_parts(delta.basis, adds, delta.removes)
+        let id = EnvelopeId::new(self.id.clone(), self.next_sequence()?)?;
+        let envelope = delta.seal(&self.state, self.admission(), &id, 0, &self.limits)?;
+        self.check_limits(&envelope)?;
+        Ok(envelope)
     }
 
     /// Journals and applies an envelope from [`Replica::seal`]. Everything but
@@ -237,6 +238,12 @@ impl Replica {
             .append_decoded(envelope.id(), &envelope.encode())?;
         self.incorporate(envelope);
         Ok(())
+    }
+
+    /// The state, and the journal to look envelopes up in at the same time.
+    #[cfg(feature = "origin-update")]
+    pub(crate) fn state_and_journal(&mut self) -> (&DatasetState, &mut Journal) {
+        (&self.state, &mut self.journal)
     }
 
     /// The canonical bytes of one journalled envelope, `None` if it is unknown
@@ -254,9 +261,15 @@ impl Replica {
     /// original, or anything that superseded it, is not confused by the copy,
     /// and nothing changes here except the journal and the frontier.
     ///
+    /// Reissue **every** envelope the group had not accepted, removals too, in
+    /// their original order. If one adds a quad and a later one removes it
+    /// again, a copy of the first alone leaves the quad visible at the peers and
+    /// absent here, until they join a snapshot.
+    ///
     /// Fails if `id` is not this replica's, is of the current epoch, or is no
-    /// longer in the journal: keep such envelopes out of
-    /// [`Replica::checkpoint`]'s `prunable` until the group has them.
+    /// longer in the journal. So until the group has an envelope, keep it out of
+    /// [`Replica::checkpoint`]'s `prunable`, and best all later ones of this
+    /// replica with it: pruning around a gap is limited.
     pub fn reissue(&mut self, id: &EnvelopeId) -> Result<DeltaEnvelope, CrdtError> {
         let refuse = |reason: &str| CrdtError::Invalid {
             what: "envelope to reissue",
@@ -277,11 +290,16 @@ impl Replica {
         if original.epoch() == self.admission().epoch {
             return Err(refuse("is of the current epoch, so peers still accept it"));
         }
-        let copy = self.seal_parts(
+        let copy = seal_parts(
+            &self.state,
+            self.admission(),
+            &EnvelopeId::new(self.id.clone(), self.next_sequence()?)?,
+            &self.limits,
             original.basis().clone(),
             original.adds().to_vec(),
             original.removes().to_vec(),
         )?;
+        self.check_limits(&copy)?;
         self.commit_sealed(&copy)?;
         Ok(copy)
     }
@@ -307,9 +325,13 @@ impl Replica {
     /// members of one epoch. Agreeing on the epoch and its members is outside
     /// this crate.
     pub fn advance_epoch(&mut self, new: u64) -> Result<(), CrdtError> {
-        self.journal.advance_epoch(new)?;
-        self.stability = CausalSummary::new();
-        Ok(())
+        let outcome = self.journal.advance_epoch(new);
+        // The journal can be in the new epoch and still report that the last
+        // sync failed.
+        if self.admission().epoch == new {
+            self.stability = CausalSummary::new();
+        }
+        outcome
     }
 
     /// Validates, journals, and applies one envelope from a peer. Arrival
@@ -318,10 +340,14 @@ impl Replica {
     ///
     /// Rejected without any change (`CRDT-WIRE-4`, `CRDT-UPD-RETRY-1`):
     /// anything [`DeltaEnvelope::decode`] rejects; a known identity with
-    /// different bytes; a dot live here under another quad; an envelope that
-    /// would grow the state beyond what a snapshot may hold under this
-    /// replica's [`Limits`]; and evidence that this replica lost part of its
-    /// own history ([`CrdtError::UncertainLineage`]).
+    /// different bytes; a dot live here under another quad; and a dot of this
+    /// replica that it has no record of ([`CrdtError::UncertainLineage`]).
+    ///
+    /// [`CrdtError::AtCapacity`] is not a rejection but a "not now": the state
+    /// would outgrow what a snapshot, the `basis` of a commit or a
+    /// [`crate::SyncHello`] may hold. Nothing has changed, and the envelope is
+    /// not in the frontier, so peers will offer it again. Take envelopes that
+    /// fill gaps first: they make room.
     ///
     /// An identity known only through a snapshot also reports `Duplicate`: its
     /// bytes are gone, so they cannot be compared.
@@ -366,8 +392,9 @@ impl Replica {
     }
 
     /// Joins a peer's full state into this replica (`CRDT-JOURNAL-2`). The
-    /// joined state is durable before it becomes visible. Rejections are those
-    /// of [`Replica::receive`], and leave the replica unchanged.
+    /// joined state is durable before it becomes visible. Refusals are those of
+    /// [`Replica::receive`], [`CrdtError::AtCapacity`] included, and leave the
+    /// replica unchanged.
     pub fn join_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), CrdtError> {
         self.admission()
             .check(snapshot.dataset(), snapshot.epoch())?;
@@ -380,6 +407,12 @@ impl Replica {
         state.join(&DatasetState::from(snapshot))?;
         let mut frontier = self.frontier.clone();
         frontier.union(snapshot.frontier());
+        self.check_summary(
+            self.state.context(),
+            state.context(),
+            self.limits.max_basis_bytes(),
+        )?;
+        self.check_summary(&self.frontier, &frontier, MAX_HELLO_SUMMARY_BYTES)?;
         let mut stability = self.stability.clone();
         stability.union(snapshot.stability());
         self.persist(&self.snapshot_of(&state, &frontier, &stability)?)?;
@@ -394,27 +427,15 @@ impl Replica {
     /// longer fetch dropped envelopes one by one, so pass what every peer
     /// already has (or an empty summary to keep everything); a peer that misses
     /// one afterwards needs a snapshot (`CRDT-JOURNAL-2`).
+    ///
+    /// Pass a contiguous run per origin, starting at its first envelope.
+    /// Pruning around a gap costs one entry in the journal's header for each
+    /// envelope after it, and [`Limits::max_cloud_dots`] bounds those. Beyond
+    /// it, or if the state no longer fits a snapshot, the result is
+    /// [`CrdtError::AtCapacity`]: nothing was pruned, and the replica works on.
     pub fn checkpoint(&mut self, prunable: &CausalSummary) -> Result<usize, CrdtError> {
         self.persist(&self.snapshot()?)?;
         self.journal.compact(prunable)
-    }
-
-    /// Validates one envelope of this replica under the next sequence and the
-    /// current epoch.
-    fn seal_parts(
-        &self,
-        basis: CausalSummary,
-        adds: Vec<DottedAdd>,
-        removes: Vec<ObservedRemove>,
-    ) -> Result<DeltaEnvelope, CrdtError> {
-        let Admission { dataset, epoch } = self.admission().clone();
-        let sequence = self.next_sequence()?;
-        let id = self.id.clone();
-        let envelope = DeltaEnvelope::new(dataset, epoch, id, sequence, basis, adds, removes)?;
-        self.state.check(&envelope)?;
-        self.check_limits(&envelope)?;
-        // What decodes here, peers under the same limits can decode too.
-        DeltaEnvelope::decode(&envelope.encode(), self.admission(), &self.limits)
     }
 
     fn incorporate(&mut self, envelope: &DeltaEnvelope) {
@@ -445,15 +466,9 @@ impl Replica {
     /// on disk, and a snapshot of a later one could not be opened with it.
     fn persist(&self, snapshot: &Snapshot) -> Result<(), CrdtError> {
         self.journal.writable()?;
-        Snapshot::decode(&snapshot.encode(), self.admission(), &self.limits)?;
+        Snapshot::decode(&snapshot.encode(), self.admission(), &self.limits)
+            .map_err(CrdtError::or_at_capacity)?;
         write_snapshot_file(&self.snapshot_path, snapshot)
-    }
-
-    fn next_after(&self, counter: u64) -> Result<u64, CrdtError> {
-        counter.checked_add(1).ok_or_else(|| CrdtError::Invalid {
-            what: "replica id",
-            reason: "its counter space is exhausted; allocate a new replica identifier".into(),
-        })
     }
 
     fn uncertain_lineage(&self, counter: u64) -> CrdtError {
@@ -473,8 +488,9 @@ impl Replica {
         Ok(())
     }
 
-    /// Rejects an envelope after which the state would exceed a count limit
-    /// that [`Snapshot::decode`] enforces.
+    /// Defers an envelope after which the state would exceed a count limit that
+    /// [`Snapshot::decode`] enforces, leave a later commit no room for data, or
+    /// make the frontier too large to announce.
     fn check_limits(&self, envelope: &DeltaEnvelope) -> Result<(), CrdtError> {
         let context = self.state.context();
         // (live dots before, live dots after) for each quad the envelope touches.
@@ -497,7 +513,7 @@ impl Replica {
         }
         let within = |what, len, max| {
             if len > max {
-                return Err(CrdtError::Oversized { what, len, max });
+                return Err(CrdtError::AtCapacity { what, len, max });
             }
             Ok(())
         };
@@ -513,28 +529,66 @@ impl Replica {
         }
         let removed = envelope.removes().iter().flat_map(|remove| &remove.dots);
         let dots = envelope.adds().iter().map(|add| &add.dot).chain(removed);
-        self.check_growth(context, dots.cloned().collect())?;
-        self.check_growth(&self.frontier, vec![envelope.id()])
+        self.check_growth(
+            context,
+            dots.cloned().collect(),
+            self.limits.max_basis_bytes(),
+        )?;
+        self.check_growth(&self.frontier, vec![envelope.id()], MAX_HELLO_SUMMARY_BYTES)
     }
 
-    /// Rejects growing `summary` by `dots` beyond the summary limits.
-    fn check_growth(&self, summary: &CausalSummary, dots: Vec<Dot>) -> Result<(), CrdtError> {
-        let (clock, cloud) = (summary.clock().len(), summary.cloud().len());
-        let (max_clock, max_cloud) = (self.limits.max_clock_entries, self.limits.max_cloud_dots);
-        if clock + dots.len() <= max_clock && cloud + dots.len() <= max_cloud {
+    /// [`Replica::check_summary`] for `summary` grown by `dots`.
+    fn check_growth(
+        &self,
+        summary: &CausalSummary,
+        dots: Vec<Dot>,
+        max_bytes: usize,
+    ) -> Result<(), CrdtError> {
+        let clock = summary.clock().len() + 1 + dots.len();
+        let cloud = summary.cloud().len() + dots.len();
+        if clock <= self.limits.max_clock_entries
+            && cloud <= self.limits.max_cloud_dots
+            && (clock + cloud).saturating_mul(MAX_DOT_SIZE_BOUND) <= max_bytes
+        {
             return Ok(());
         }
-        // Close to a limit: count exactly, since a dot may also close a gap.
+        // Possibly close to a limit: measure, since a dot may also close a gap.
         let mut grown = summary.clone();
         for dot in dots {
             grown.insert(dot);
         }
-        for (what, len, max) in [
-            ("causal clock entries", grown.clock().len(), max_clock),
-            ("causal cloud dots", grown.cloud().len(), max_cloud),
-        ] {
-            if len > max {
-                return Err(CrdtError::Oversized { what, len, max });
+        self.check_summary(summary, &grown, max_bytes)
+    }
+
+    /// Refuses to let a summary grow from `before` to `after` beyond the count
+    /// limits or `max_bytes`. A place in the clock is kept for this replica, so
+    /// that its first commit always fits. A change that does not make things
+    /// worse is let through even above a limit, because it may be what brings
+    /// the summary back below.
+    fn check_summary(
+        &self,
+        before: &CausalSummary,
+        after: &CausalSummary,
+        max_bytes: usize,
+    ) -> Result<(), CrdtError> {
+        let measure = |summary: &CausalSummary| {
+            let own = usize::from(!summary.clock().contains_key(&self.id));
+            [
+                summary.clock().len() + own,
+                summary.cloud().len(),
+                basis_size_bound(summary, &self.id),
+            ]
+        };
+        let limits = [
+            ("causal clock entries", self.limits.max_clock_entries),
+            ("causal cloud dots", self.limits.max_cloud_dots),
+            ("causal summary bytes", max_bytes),
+        ];
+        for ((before, len), (what, max)) in
+            measure(before).into_iter().zip(measure(after)).zip(limits)
+        {
+            if len > max && len > before {
+                return Err(CrdtError::AtCapacity { what, len, max });
             }
         }
         Ok(())
@@ -544,7 +598,9 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::{DottedAdd, ObservedRemove};
     use crate::id::DatasetId;
+    use crate::journal::{steps, Step, FRAME_OVERHEAD};
     use std::collections::BTreeSet;
     use std::fs;
     use tempfile::TempDir;
@@ -895,7 +951,10 @@ mod tests {
         let mut a = open(&dir, 1);
         edit(&mut a, &[1], &[]);
         let before = view(&a);
-        a.journal.simulate_failed_write();
+        steps::fail_next(Step::Write(
+            FRAME_OVERHEAD as usize + foreign(2, 1, &[], &[(2, 1)], &[]).len(),
+        ));
+        a.receive(&foreign(2, 1, &[], &[(2, 1)], &[])).unwrap_err();
         let delta = a.state().prepare([quad(2)], []);
         let snapshot = a.snapshot().unwrap();
         let failures = [
@@ -914,6 +973,350 @@ mod tests {
         let mut a = open(&dir, 1);
         assert_eq!(view(&a), before);
         edit(&mut a, &[2], &[]);
+    }
+
+    #[test]
+    fn an_edit_whose_sync_failed_is_made_durable_by_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = open(&dir, 1);
+        let delta = a.state().prepare([quad(1)], []);
+        steps::fail_next(Step::SyncFile);
+        assert!(matches!(a.commit(delta), Err(CrdtError::Io(_))));
+        assert!(a.state().is_empty());
+        drop(a);
+        // The record reached the file, but it is not known to be on the disk.
+        steps::fail_next(Step::SyncFile);
+        assert!(open_with(&dir, 1, Limits::default()).is_err());
+        steps::take();
+        let mut a = open(&dir, 1);
+        assert!(matches!(
+            steps::take()[..],
+            [Step::Write(_), Step::SyncFile, Step::SyncDir]
+        ));
+        assert_eq!(visible(&a), BTreeSet::from([quad(1)]));
+        assert_eq!(a.serve_missing(&CausalSummary::new(), 9).unwrap().len(), 1);
+        edit(&mut a, &[2], &[]);
+        assert_eq!(a.state().dots(&quad(2)), Some(&BTreeSet::from([dot(1, 2)])));
+    }
+
+    #[test]
+    fn stability_is_reset_even_if_the_last_sync_of_an_epoch_change_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = open(&dir, 1);
+        let mut stable = CausalSummary::new();
+        stable.insert(dot(2, 1));
+        let none = CausalSummary::new();
+        let peer = bare_snapshot("https://ex/d", none.clone(), none.clone(), stable.clone());
+        a.join_snapshot(&peer).unwrap();
+        // Before the rename nothing has moved; after it, the epoch has.
+        for (step, epoch, stability) in [(Step::Rename, 3, stable), (Step::SyncDir, 4, none)] {
+            drop(a);
+            a = open(&dir, 1);
+            steps::fail_next(step);
+            assert!(matches!(a.advance_epoch(4), Err(CrdtError::Io(_))));
+            let snapshot = a.snapshot().unwrap();
+            assert_eq!(
+                (snapshot.epoch(), snapshot.stability()),
+                (epoch, &stability)
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_that_could_not_be_reopened_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            max_cloud_dots: 8,
+            ..Limits::default()
+        };
+        let mut a = open_with(&dir, 1, limits.clone()).unwrap();
+        for n in 1..=12 {
+            edit(&mut a, &[n], &[]);
+        }
+        let before = view(&a);
+        let mut all_but_first = CausalSummary::new();
+        (2..=12).for_each(|n| all_but_first.insert(dot(1, n)));
+        assert!(matches!(
+            a.checkpoint(&all_but_first),
+            Err(CrdtError::AtCapacity {
+                len: 11,
+                max: 8,
+                ..
+            })
+        ));
+        assert_eq!(view(&a), before);
+        assert_eq!(
+            a.serve_missing(&CausalSummary::new(), 99).unwrap().len(),
+            12
+        );
+        edit(&mut a, &[13], &[]);
+        let before = view(&a);
+        drop(a);
+        let mut a = open_with(&dir, 1, limits.clone()).unwrap();
+        assert_eq!(view(&a), before);
+        assert_eq!(a.checkpoint(&all()).unwrap(), 13);
+        drop(a);
+        assert_eq!(view(&open_with(&dir, 1, limits).unwrap()), before);
+    }
+
+    #[test]
+    fn a_commit_beyond_the_state_limits_has_no_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            max_store_entries: 1,
+            ..Limits::default()
+        };
+        let mut a = open_with(&dir, 1, limits).unwrap();
+        edit(&mut a, &[1], &[]);
+        let before = view(&a);
+        let delta = a.state().prepare([quad(2)], []);
+        assert!(matches!(
+            a.commit(delta),
+            Err(CrdtError::AtCapacity {
+                what: "visible quads",
+                len: 2,
+                max: 1
+            })
+        ));
+        assert_eq!(view(&a), before);
+        // Replacing the quad stays within the limit.
+        edit(&mut a, &[2], &[1]);
+    }
+
+    #[test]
+    fn a_replica_at_every_limit_can_still_commit() {
+        let base = Limits {
+            max_envelope_bytes: 4096,
+            max_dots_per_quad: 2,
+            max_store_entries: 2,
+            ..Limits::default()
+        };
+        let cases = [
+            ("causal summary bytes", base.clone()),
+            (
+                "causal cloud dots",
+                Limits {
+                    max_cloud_dots: 5,
+                    ..base.clone()
+                },
+            ),
+            (
+                "causal clock entries",
+                Limits {
+                    max_clock_entries: 5,
+                    ..base
+                },
+            ),
+        ];
+        for (limit, limits) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = open_with(&dir, 1, limits.clone()).unwrap();
+            // Fill the store and one quad's dots, then the limit in question,
+            // with removals of dots that nobody has minted.
+            a.receive(&foreign(2, 1, &[], &[(1, 1)], &[])).unwrap();
+            a.receive(&foreign(3, 1, &[], &[(1, 1), (2, 2)], &[]))
+                .unwrap();
+            let phantom = |n: u64| match limit {
+                "causal clock entries" => dot(8 + n as u8, 1),
+                _ => dot(9, 2 * n),
+            };
+            let forged = |n: u64| foreign(2, n + 1, &[], &[], &[(100 + n, phantom(n))]);
+            let mut n = 1;
+            let refused = loop {
+                match a.receive(&forged(n)) {
+                    Ok(_) => n += 1,
+                    Err(CrdtError::AtCapacity { what, .. }) => break what,
+                    Err(e) => panic!("{limit}: {e}"),
+                }
+            };
+            assert_eq!(refused, limit);
+            assert!(!a.frontier().contains(&dot(2, n + 1)));
+
+            // However long it goes on, this replica can commit, and a peer
+            // under the same limits can take what it commits.
+            for _ in 0..120 {
+                let bytes = edit(&mut a, &[1, 2], &[]);
+                DeltaEnvelope::decode(&bytes, &admission(), &limits).unwrap();
+            }
+            a.checkpoint(&all()).unwrap();
+            // Replicas it knows can go on too.
+            a.receive(&foreign(3, 2, &[], &[(1, 3)], &[])).unwrap();
+            assert!(matches!(
+                a.receive(&forged(n)),
+                Err(CrdtError::AtCapacity { .. })
+            ));
+            if limit != "causal clock entries" {
+                // Filling the gaps makes room for what was refused.
+                for k in 1..n {
+                    let gap = foreign(9, k, &[], &[], &[(200 + k, dot(9, 2 * k - 1))]);
+                    a.receive(&gap).unwrap();
+                }
+                assert_eq!(a.receive(&forged(n)).unwrap(), AppendOutcome::Appended);
+            }
+            let before = view(&a);
+            drop(a);
+            assert_eq!(view(&open_with(&dir, 1, limits).unwrap()), before);
+        }
+    }
+
+    #[test]
+    fn a_replica_reopened_under_a_lower_limit_can_get_back_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = open(&dir, 1);
+        for n in 1..=3 {
+            a.receive(&foreign(2, n, &[], &[(n, 2 * n)], &[])).unwrap();
+        }
+        drop(a);
+        let limits = Limits {
+            max_cloud_dots: 1,
+            ..Limits::default()
+        };
+        let mut a = open_with(&dir, 1, limits).unwrap();
+        assert!(matches!(
+            a.receive(&foreign(2, 4, &[], &[(4, 8)], &[])),
+            Err(CrdtError::AtCapacity { len: 4, max: 1, .. })
+        ));
+        for (sequence, counter) in [(4, 1), (5, 3), (6, 5)] {
+            a.receive(&foreign(2, sequence, &[], &[(9, counter)], &[]))
+                .unwrap();
+        }
+        assert!(a.state().context().cloud().is_empty());
+        edit(&mut a, &[1], &[]);
+    }
+
+    #[test]
+    fn join_snapshot_defers_a_context_that_leaves_no_room_to_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            max_envelope_bytes: 4096,
+            ..Limits::default()
+        };
+        let mut a = open_with(&dir, 1, limits).unwrap();
+        edit(&mut a, &[1], &[]);
+        let none = CausalSummary::new();
+        let peer = |clock: u64, counters: &[u64]| {
+            let clock = BTreeMap::from([(rid(9), clock)]);
+            let cloud = counters.iter().map(|&n| dot(9, n)).collect();
+            let context = CausalSummary::from_parts(clock, cloud).unwrap();
+            bare_snapshot("https://ex/d", context, none.clone(), none.clone())
+        };
+        let before = view(&a);
+        let gaps: Vec<u64> = (2..400).map(|n| 2 * n).collect();
+        assert!(matches!(
+            a.join_snapshot(&peer(1, &gaps)),
+            Err(CrdtError::AtCapacity {
+                what: "causal summary bytes",
+                max: 3072,
+                ..
+            })
+        ));
+        assert_eq!(view(&a), before);
+        assert!(!dir.path().join(SNAPSHOT_FILE).exists());
+        a.join_snapshot(&peer(800, &[])).unwrap();
+        edit(&mut a, &[1], &[]);
+    }
+
+    #[test]
+    fn the_frontier_never_outgrows_a_hello() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = open(&dir, 1);
+        let none = CausalSummary::new();
+        let id = ReplicaId::new([9; crate::id::MAX_REPLICA_ID_BYTES]).unwrap();
+        let frontier = |len: u64| {
+            let cloud = (1..=len).map(|n| Dot::new(id.clone(), 2 * n).unwrap());
+            CausalSummary::from_parts(BTreeMap::new(), cloud.collect()).unwrap()
+        };
+        let fits = |len| a.check_summary(&none, &frontier(len), MAX_HELLO_SUMMARY_BYTES);
+        let largest = (1..20_000)
+            .step_by(100)
+            .take_while(|&n| fits(n).is_ok())
+            .last();
+        assert!(matches!(
+            fits(largest.unwrap() + 100),
+            Err(CrdtError::AtCapacity {
+                what: "causal summary bytes",
+                ..
+            })
+        ));
+        let dataset = DatasetId::new(&format!("https://ex/{}", "d".repeat(4096 - 11))).unwrap();
+        let admission = Admission::new(dataset.clone(), u64::MAX);
+        let hello = crate::SyncHello::new(dataset, u64::MAX, frontier(largest.unwrap()));
+        crate::SyncHello::decode(&hello.encode(), &admission, &Limits::default()).unwrap();
+        // So is what a joined snapshot and one more envelope would add.
+        let mut a = a;
+        let too_large = frontier(largest.unwrap() + 100);
+        let peer = bare_snapshot(
+            "https://ex/d",
+            none.clone(),
+            too_large.clone(),
+            none.clone(),
+        );
+        assert!(matches!(
+            a.join_snapshot(&peer),
+            Err(CrdtError::AtCapacity {
+                what: "causal summary bytes",
+                ..
+            })
+        ));
+        let full = Replica {
+            frontier: too_large,
+            ..a
+        };
+        let next = DeltaEnvelope::decode(
+            &foreign(3, 2, &[], &[], &[]),
+            full.admission(),
+            &Limits::default(),
+        );
+        assert!(matches!(
+            full.check_limits(&next.unwrap()),
+            Err(CrdtError::AtCapacity { .. })
+        ));
+    }
+
+    #[test]
+    fn the_default_reserve_holds_a_replacement_of_the_largest_quad() {
+        let limits = Limits::default();
+        let id = |n: u8| ReplicaId::new([n; crate::id::MAX_REPLICA_ID_BYTES]).unwrap();
+        // Backslashes are escaped twice, so nothing encodes longer.
+        let line = |body: &str| format!("<https://ex/s> <https://ex/p> \"{body}\" .");
+        let room = (limits.max_quad_bytes - line("").len()) / 2;
+        let quad =
+            CanonicalQuad::parse(&line(&"\\\\".repeat(room)), limits.max_quad_bytes).unwrap();
+        let last = u64::MAX - 1;
+        let first = last - 2 * (limits.max_dots_per_quad as u64 - 1);
+        let dots: Vec<Dot> = (first..=last)
+            .step_by(2)
+            .map(|n| Dot::new(id(2), n).unwrap())
+            .collect();
+        assert_eq!(dots.len(), limits.max_dots_per_quad);
+        let basis = CausalSummary::from_parts(BTreeMap::new(), dots.clone()).unwrap();
+        let iri = format!("https://ex/{}", "d".repeat(4096 - 11));
+        let envelope = |adds, removes| {
+            let dataset = DatasetId::new(&iri).unwrap();
+            DeltaEnvelope::new(
+                dataset,
+                u64::MAX,
+                id(1),
+                u64::MAX,
+                basis.clone(),
+                adds,
+                removes,
+            )
+            .unwrap()
+            .encode()
+            .len()
+        };
+        let replacing = envelope(
+            vec![DottedAdd {
+                quad: quad.clone(),
+                dot: Dot::new(id(1), u64::MAX).unwrap(),
+            }],
+            vec![ObservedRemove { quad, dots }],
+        );
+        // An envelope without data is its basis and the fixed fields.
+        let fixed = envelope(vec![], vec![]);
+        let reserve = limits.max_envelope_bytes - limits.max_basis_bytes();
+        assert!(replacing - fixed + 8 * 1024 <= reserve);
     }
 
     #[test]
@@ -1173,7 +1576,8 @@ mod tests {
             (
                 "causal clock entries",
                 Limits {
-                    max_clock_entries: 1,
+                    // One of them is kept for this replica itself.
+                    max_clock_entries: 2,
                     ..Limits::default()
                 },
             ),
@@ -1197,7 +1601,7 @@ mod tests {
                 _ => foreign(2, 2, &[], &[(1, 3)], &[]),
             };
             match a.receive(&excess) {
-                Err(CrdtError::Oversized { what, .. }) => assert_eq!(what, limit),
+                Err(CrdtError::AtCapacity { what, .. }) => assert_eq!(what, limit),
                 other => panic!("{limit}: {other:?}"),
             }
             assert_eq!(view(&a), before);
@@ -1221,7 +1625,7 @@ mod tests {
         edit(&mut a, &[1], &[]);
         assert!(matches!(
             a.checkpoint(&all()),
-            Err(CrdtError::Oversized {
+            Err(CrdtError::AtCapacity {
                 what: "snapshot bytes",
                 ..
             })
@@ -1230,13 +1634,5 @@ mod tests {
         drop(a);
         assert!(!dir.path().join(SNAPSHOT_FILE).exists());
         assert_eq!(view(&open_with(&dir, 1, limits).unwrap()), before);
-    }
-
-    #[test]
-    fn an_exhausted_counter_lineage_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = open(&dir, 1);
-        assert!(a.next_after(u64::MAX).is_err());
-        assert_eq!(a.next_after(u64::MAX - 1).unwrap(), u64::MAX);
     }
 }
