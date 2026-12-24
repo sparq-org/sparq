@@ -477,6 +477,41 @@ impl Reader<'_> {
     }
 }
 
+/// The `.spqv` validator proofs in `store.rs` replace [`EmbeddingProvenance::from_bytes`] with an
+/// arbitrary result, so the parser's own totality is proved here.
+#[cfg(kani)]
+mod kani_proofs {
+    extern crate alloc;
+    use super::*;
+
+    /// The largest provenance block that fits the `.spqv` proofs' 88-byte buffer. The fixed part
+    /// of a block is 24 bytes, so accepted blocks with non-empty fields are in the domain.
+    const MAX_LEN: usize = 28;
+
+    /// Either verdict of the standard library's UTF-8 check, whose own totality is not at issue;
+    /// the parser never inspects the checked text, so accepted text can be empty. `from_utf8_mut`
+    /// supplies the error because it does not go through the stubbed function.
+    fn any_utf8(_: &[u8]) -> Result<&str, core::str::Utf8Error> {
+        if kani::any() {
+            Ok("")
+        } else {
+            Err(core::str::from_utf8_mut(&mut [0xff]).unwrap_err())
+        }
+    }
+
+    /// PROPERTY: `from_bytes` returns for every block of up to `MAX_LEN` bytes.
+    #[kani::proof]
+    #[kani::stub(alloc::fmt::format, crate::store::kani_proofs::no_format)]
+    #[kani::stub(core::str::from_utf8, any_utf8)]
+    #[kani::unwind(3)]
+    fn provenance_from_bytes_never_panics() {
+        let buf: [u8; MAX_LEN] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_LEN);
+        let _ = EmbeddingProvenance::from_bytes(&buf[..len]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

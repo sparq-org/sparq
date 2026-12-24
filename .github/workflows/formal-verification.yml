@@ -17,12 +17,8 @@
 #     step-summary machinery as the nightly kani.yml lane; a counterexample OR a
 #     per-harness timeout is red.
 #
-# WHICH SUITES RUN: `pr_gate = true` suites only. The two mmap-validator totality
-# suites are `pr_gate = false` (owner sq-og8u8): their harnesses exceed the 20m
-# per-harness CBMC budget on this runner class and have never completed in CI. They
-# stay on the nightly kani.yml lane (honest red there)
-# and flip to pr_gate = true when sq-og8u8 bounds them. This is recorded in the
-# manifest itself (`pr_gate_blocked_by`), enforced by the D4 manifest rule.
+# WHICH SUITES RUN: `pr_gate = true` suites only. A suite that cannot complete here is
+# `pr_gate = false` with an owner (`pr_gate_blocked_by`), enforced by the D4 manifest rule.
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the
 # trailing `# vX.Y.Z` comment is what Dependabot follows to bump the pin. Toolchain
@@ -235,7 +231,7 @@ jobs:
                 # CUT (clamped by the remaining step budget) vs TIMEOUT (full ${tmo} spent) are
                 # different findings and get different messages — on a gating leg the author
                 # needs to know whether THEIR change blew the proof budget or the suite simply
-                # no longer fits the runner. Both are red here (this leg has no debt tier).
+                # no longer fits the runner. Both are red.
                 if [ "$this_tmo" -lt "$tmo_s" ]; then
                   res="⏱️ CUT (only ${this_tmo}s of the \`${budget}\` step budget left)"
                   had_unrun=1

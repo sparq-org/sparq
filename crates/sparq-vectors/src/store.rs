@@ -1671,14 +1671,20 @@ impl StreamingWriter {
 //     and exact-size checks, and at least one trip of the ascending-id / in-range-slot
 //     index loop).
 //
-// UNTESTED-HERE: Kani is almost certainly NOT installed in the authoring environment, so
-// this harness has NOT been run; it is written against Kani's documented API
-// (`kani::any()`, `kani::assume()`, `#[kani::proof]`, `#[kani::unwind]`) and is VALIDATED ON
-// THE FIRST CI RUN of the `kani` lane (.github/workflows/kani.yml). It is `#[cfg(kani)]`, so
-// the normal `cargo build`/`clippy`/`test` never compile it and the crate is unaffected.
+// WHAT THE PROOFS REPLACE: three callees are stubbed, because unrolling them exhausts a hosted
+// runner's memory before the validator itself is reached. Each stub returns every result shape
+// the validator can observe, and none of them hides a slice or an arithmetic step made here:
+//   * `format!` returns an empty message (error text formatting is outside the claim);
+//   * `EmbeddingProvenance::from_bytes` returns any verdict (its own proof is in
+//     `spqv_provenance.rs`);
+//   * `Fingerprint::from_bytes_opt` returns any verdict and asserts its length precondition.
+// The bound left over is the index loop; Kani checks every unwinding bound, so one that is too
+// small fails the proof instead of shrinking the domain.
 #[cfg(kani)]
-mod kani_proofs {
+pub(crate) mod kani_proofs {
+    extern crate alloc; // names `alloc::fmt::format`, what `format!` calls, for the stubs
     use super::*;
+    use crate::spqv_provenance::{Metric, Normalization};
 
     /// The header is the smallest valid `.spqv` prefix; pick a symbolic buffer a little
     /// larger so the harness can also build a well-formed one-entry store (header + one
@@ -1686,62 +1692,69 @@ mod kani_proofs {
     /// not only the early-return header checks. Kept small so model checking terminates.
     const MAX_LEN: usize = HEADER_LEN + 32;
 
+    pub(crate) fn no_format(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    fn any_fingerprint(bytes: &[u8]) -> Option<Fingerprint> {
+        assert!(bytes.len() >= FINGERPRINT_LEN);
+        let fingerprint = Fingerprint { dict_len: 0, triple_count: 0, content_hash: 0 };
+        kani::any::<bool>().then_some(fingerprint)
+    }
+
+    fn any_provenance(_: &[u8]) -> Result<EmbeddingProvenance, String> {
+        if kani::any() {
+            return Err(String::new());
+        }
+        Ok(EmbeddingProvenance {
+            model_id: String::new(),
+            model_version: String::new(),
+            content_version: String::new(),
+            metric: Metric::Cosine,
+            normalization: Normalization::None,
+            verbalization: String::new(),
+            reserved: Vec::new(),
+        })
+    }
+
+    fn unreachable_provenance(_: &[u8]) -> Result<EmbeddingProvenance, String> {
+        unreachable!("a version-2 file has no provenance block")
+    }
+
     /// PROPERTY: `open_from_bytes` (hence the shared `open_validated` validator) never
     /// panics, never reads out of bounds, and never triggers UB for ANY byte buffer up to
     /// `MAX_LEN` bytes — it always returns cleanly (`Ok` for a well-formed buffer, `Err` for
-    /// every malformed one). Kani explores all such buffers symbolically. The success path
-    /// of `open_from_bytes` does an aligned-copy + the full validation; the failure path is a
-    /// plain `Err`. Neither may abort.
+    /// every malformed one). The success path of `open_from_bytes` does an aligned copy plus
+    /// the full validation; the failure path is a plain `Err`. Neither may abort.
     #[kani::proof]
-    // (sq-kycq5) Loop census for this harness: the setup loop `for b in
-    // bytes.iter_mut()` runs up to `len` times where `len <= MAX_LEN`; the
-    // `AlignedBytes::from_vec` aligned copy covers the same `len` bytes; the fingerprint
-    // scan in `Fingerprint::from_bytes_opt` covers FINGERPRINT_LEN = 24 bytes; and the
-    // index-validation loop `for i in 0..count` runs at most 2 times within MAX_LEN = 88
-    // (a dim=1 count=2 store needs 56 + 8 + 16 = 80 bytes; count=3 needs 92 > 88).
-    // All loops are bounded by MAX_LEN = HEADER_LEN + 32 = 56 + 32 = 88.
-    // Therefore the required unwind bound is MAX_LEN + 1 = 89. The previous bound of 40
-    // was LESS than MAX_LEN (40 < 88) and its comment "// > MAX_LEN" was factually wrong;
-    // that bound fired an unwinding assertion in the nightly Kani lane (an INCOMPLETE proof,
-    // not a counterexample). See the sq-gnvfc fix for the sibling harness for the same
-    // pattern. NOTE: raising the bound may make this harness slower (more unwinding steps);
-    // that is acceptable — the lane's per-harness timeout keeps it visible, and an honest
-    // timeout beats a false incomplete proof.
-    #[kani::unwind(89)] // MAX_LEN + 1 = 88 + 1; bounds every loop in the harness cone
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(EmbeddingProvenance::from_bytes, any_provenance)]
+    #[kani::stub(Fingerprint::from_bytes_opt, any_fingerprint)]
+    // The index loop is the longest: a version-1 body of MAX_LEN - 32 = 56 bytes holds at most
+    // four 12-byte (dim = 1) entries. The 4-byte magic comparison needs five steps.
+    #[kani::unwind(6)]
     fn open_from_bytes_never_panics() {
-        // A symbolic length in `0..=MAX_LEN`, then a symbolic buffer of that length.
+        let buf: [u8; MAX_LEN] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= MAX_LEN);
-        let mut bytes = vec![0u8; len];
-        for b in bytes.iter_mut() {
-            *b = kani::any();
-        }
-        // The property is simply: this call returns (it must not panic / OOB / UB). We do
-        // not constrain the result — both `Ok` and `Err` are correct outcomes; the harness
-        // proves the validator is TOTAL over the bounded input domain.
-        let _ = VectorStore::open_from_bytes(bytes);
+        // We do not constrain the result — both `Ok` and `Err` are correct outcomes; the
+        // harness proves the validator is TOTAL over the bounded input domain.
+        let _ = VectorStore::open_from_bytes(buf[..len].to_vec());
     }
 
     /// PROPERTY (focused): a buffer that already carries the magic + version-2 tag still
-    /// never panics in the size-arithmetic + index-validation tail. Fixing the prefix
-    /// shrinks the symbolic surface so Kani spends its budget on the arithmetic/loop logic
-    /// (the part the corpus is least likely to have exhausted) rather than on the magic byte.
+    /// never panics in the size-arithmetic + index-validation tail, and never reaches the
+    /// provenance parser. The rest of the header (dim, count, fingerprint) and the body stay
+    /// symbolic.
     #[kani::proof]
-    // (sq-gnvfc) The harness buffer is HEADER_LEN + 16 = 72 concrete bytes. The
-    // setup loop `bytes[8..].iter_mut()` runs 64 iterations, and every other per-element pass
-    // over the full 72-byte buffer (aligned copy, the fingerprint scan, the index loop) needs
-    // at most 72 steps; 73 > 72 bounds them all. The old bound of 40 < 64 fired an unwinding
-    // assertion (an INCOMPLETE proof, not a counterexample) on the setup loop.
-    #[kani::unwind(73)]
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(EmbeddingProvenance::from_bytes, unreachable_provenance)]
+    #[kani::stub(Fingerprint::from_bytes_opt, any_fingerprint)]
+    #[kani::unwind(6)]
     fn open_validated_v2_tail_never_panics() {
-        let mut bytes = vec![0u8; HEADER_LEN + 16];
+        let mut bytes = kani::any::<[u8; HEADER_LEN + 16]>().to_vec();
         bytes[0..4].copy_from_slice(&SPQV_MAGIC);
         bytes[4..8].copy_from_slice(&2u32.to_le_bytes()); // version 2
-        // dim and count are symbolic so the checked-overflow + size-mismatch + index loop
-        // are all exercised; the fingerprint block and the trailing bytes stay symbolic too.
-        for b in bytes[8..].iter_mut() {
-            *b = kani::any();
-        }
         let _ = VectorStore::open_from_bytes(bytes);
     }
 
@@ -1753,14 +1766,10 @@ mod kani_proofs {
     // size / fingerprint validation) is unreachable within `MAX_LEN` and every in-domain
     // buffer is rejected at the first size check.
     //
-    // The self-check is split in two because a `#[kani::proof]` form of the accept-path pin
-    // does NOT terminate practically under Kani 0.67 (measured locally: > 20 min, dominated by
-    // CBMC's memory-model churn in the `AlignedBytes` raw-pointer copy + the error-arm
-    // `format!`/alloc machinery — the same cost class that keeps the two totality harnesses
-    // above over the nightly lane's per-harness budget). Splitting loses nothing: the input is
-    // fully CONCRETE, so native execution checks the identical property, and the buffer lies
-    // INSIDE the symbolic harnesses' domain, so their (eventual) no-panic/no-UB verdict covers
-    // it symbolically too.
+    // The self-check is split in two so that the accept path runs through the real, unstubbed
+    // callees. Splitting loses nothing: the input is fully CONCRETE, so native execution checks
+    // the identical property, and the buffer lies INSIDE the symbolic harnesses' domain, so
+    // their no-panic/no-UB verdict covers it symbolically too.
     //
     //   part 1 (here, compile-time, evaluated whenever Kani builds this crate): the bounded
     //   domain is big enough to CONTAIN a well-formed store — `MAX_LEN >= HEADER_LEN`. A

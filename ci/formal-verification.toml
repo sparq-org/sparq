@@ -45,19 +45,18 @@ schema = 1
 id = "vectors-spqv-validator"
 name = "sparq-vectors (.spqv validator)"
 crate = "sparq-vectors"
-features = ""
+features = "-Z stubbing"
 harnesses = [
   "open_from_bytes_never_panics",
   "open_validated_v2_tail_never_panics",
+  "provenance_from_bytes_never_panics",
 ]
-proves = ["crates/sparq-vectors/src/store.rs"]
+proves = [
+  "crates/sparq-vectors/src/store.rs",
+  "crates/sparq-vectors/src/spqv_provenance.rs",
+]
 nightly = true
-# Both totality harnesses exceed the 20m per-harness CBMC budget on a standard
-# GitHub runner (TIMEOUT every nightly run — see the kani.yml step summaries).
-# Gating a PR on a proof that has never completed in CI would hard-block every
-# store.rs PR on a pre-existing solver-budget problem, not on the PR's content.
-pr_gate = false
-pr_gate_blocked_by = "sq-og8u8"
+pr_gate = true
 
 [[suite]]
 id = "core-dict-id-partition"
@@ -79,19 +78,15 @@ pr_gate = true
 id = "core-dict-validator-totality"
 name = "sparq-core (dict mmap validator totality)"
 crate = "sparq-core"
-features = "--features mmap"
+features = "--features mmap -Z stubbing"
 harnesses = [
-  "validate_dict_bytes_never_panics",
-  "validate_dict_bytes_sized_tail_never_panics",
+  "validate_dict_bytes_accepts_only_exact_sizes",
+  "validate_dict_bytes_one_term_never_panics",
+  "validate_dict_bytes_two_terms_never_panics",
 ]
 proves = ["crates/sparq-core/src/dict.rs"]
 nightly = true
-# Same 20m-per-harness CBMC budget overrun as the .spqv validator suite (TIMEOUT
-# every nightly run). dict.rs PRs still get a gating proof leg from the
-# core-dict-id-partition suite above; the totality pair stays nightly-only until
-# the harnesses are bounded.
-pr_gate = false
-pr_gate_blocked_by = "sq-og8u8"
+pr_gate = true
 
 [[suite]]
 id = "engine-vectorized-reducers"
