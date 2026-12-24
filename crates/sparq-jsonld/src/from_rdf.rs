@@ -90,7 +90,7 @@ const DEFAULT_GRAPH: &str = "@default";
 /// record §3.1), so it models the RDF term algebra itself rather than borrowing a
 /// store's types; callers convert from their own quad model (the conformance lane
 /// converts from `oxrdf`, the engine cutover bead `sq-oy1f.41` from `sparq-core`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RdfTerm {
     /// An IRI (absolute; resolution is the caller's concern).
     Iri(String),
@@ -160,7 +160,7 @@ impl RdfTerm {
 
 /// One RDF quad over [`RdfTerm`]s. `graph: None` places the triple in the default
 /// graph; `Some(Iri(_) | BlankNode(_))` in that named graph.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RdfQuad {
     /// The subject (IRI or blank node; a literal subject is ignored by [`from_rdf`]).
     pub subject: RdfTerm,
