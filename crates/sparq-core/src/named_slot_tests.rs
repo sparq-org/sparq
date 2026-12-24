@@ -388,7 +388,7 @@ fn a_restore_marks_the_unopened_slots_of_an_older_store() {
     let tmp = tempdir();
     let (graph, _) = create(&tmp.0, 3);
     drop(graph);
-    // Full bases without markers, as saved before markers existed; one is unreadable too.
+    // Full bases without markers, as saved before markers existed.
     let old = tempdir();
     let dir = old.0.join("store");
     Graph::open(&tmp.0).unwrap().save(&dir).unwrap();
@@ -400,7 +400,11 @@ fn a_restore_marks_the_unopened_slots_of_an_older_store() {
         )
         .unwrap();
     }
+    // One of them cannot be opened. It is being replaced, so that does not stop the restore.
+    let damaged = dir.join(NAMED_SUBDIR).join("1").join("dict-meta.bin");
+    std::fs::write(damaged, b"").unwrap();
     let mut graph = Graph::open(&dir).unwrap();
+    assert!(graph.named()[1].1.try_graph().is_err());
     let mut fresh = Graph::new();
     fresh.apply_delta(&[triple(7, 7)], &[]).unwrap();
     graph.restore_in_place(fresh).unwrap();

@@ -2599,9 +2599,13 @@ impl Graph {
     /// The graph refuses every write and is not [directory-backed](Self::is_directory_backed).
     /// It can be saved to another directory.
     ///
+    /// As for [`open`](Self::open), named graphs open on first access, so an unreadable one, or
+    /// one whose own directory needs recovery, is reported then:
+    /// [`open_all_named`](Self::open_all_named) opens them all and returns that error.
+    ///
     /// # Errors
-    /// Returns an error for unavailable locks, unreadable store files or logs, or pending
-    /// directory recovery.
+    /// Returns an error for unavailable locks, unreadable root files or logs, or pending
+    /// recovery of the root directory.
     #[cfg(feature = "mmap")]
     pub fn open_read_only(dir: &std::path::Path) -> std::io::Result<Graph> {
         let owned = claim_store(dir, Claim::ReadOnly, |_, _| Ok(()))?;
