@@ -146,7 +146,7 @@ impl DatasetState {
     /// anything: [`DeltaEnvelope::decode`] does that.
     pub fn apply(&mut self, envelope: &DeltaEnvelope) -> Result<(), CrdtError> {
         self.check(envelope)?;
-        self.apply_checked(envelope);
+        self.absorb(envelope);
         Ok(())
     }
 
@@ -165,7 +165,7 @@ impl DatasetState {
 
     /// The mutation half of [`DatasetState::apply`], after
     /// [`DatasetState::check`] accepted the same envelope.
-    pub(crate) fn apply_checked(&mut self, envelope: &DeltaEnvelope) {
+    pub(crate) fn absorb(&mut self, envelope: &DeltaEnvelope) {
         for dot in envelope.removes().iter().flat_map(|remove| &remove.dots) {
             self.drop_live(dot);
             self.context.insert(dot.clone());
@@ -231,7 +231,7 @@ impl From<&Snapshot> for DatasetState {
 impl From<&DeltaEnvelope> for DatasetState {
     fn from(envelope: &DeltaEnvelope) -> Self {
         let mut state = DatasetState::new();
-        state.apply_checked(envelope);
+        state.absorb(envelope);
         state
     }
 }

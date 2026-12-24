@@ -259,7 +259,7 @@ impl Replica {
     }
 
     fn incorporate(&mut self, envelope: &DeltaEnvelope) {
-        self.state.apply_checked(envelope);
+        self.state.absorb(envelope);
         self.frontier.insert(envelope.id());
     }
 
