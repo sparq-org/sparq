@@ -294,6 +294,9 @@ fn check_vector(name: &str, frame: &[u8], want: &str) {
     );
 }
 
+/// The entries of a CBOR map.
+type Fields = Vec<(u64, Vec<u8>)>;
+
 #[test]
 fn requests_round_trip_and_match_their_vectors() {
     for (req, want) in requests() {
@@ -338,7 +341,7 @@ fn malformed_frames_are_rejected() {
         ]
     };
     let topic = || enc_bytes(TOPIC.as_bytes());
-    let status = |f: &dyn Fn(&mut Vec<(u64, Vec<u8>)>)| {
+    let status = |f: &dyn Fn(&mut Fields)| {
         let mut entries = head(0, 1, 4);
         entries.push((4, enc_map(vec![(1, topic())])));
         f(&mut entries);

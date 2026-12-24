@@ -1,6 +1,6 @@
 ---
 name: e2ee-ng
-description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, or authoring epoch transitions for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. This crate is the capability/envelope/epoch layer ONLY — sync, broker protocol, CRDT, and materialization are NOT implemented here, and it does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
+description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, or authoring epoch transitions for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. Also covers the client/broker protocol (broker_protocol module) and the opaque broker crate sparq-e2ee-ng-broker with its daemon sparq-e2ee-ng-brokerd. The sync client, CRDT, and materialization are NOT implemented here, and it does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
 ---
 
 # sparq-e2ee-ng — E2EE-NG profile primitives (capability / envelope / epoch)
@@ -24,10 +24,10 @@ else is built on.
 > selection + the soundness review are gated by **`sq-qhy4`**. This crate does
 > **not** claim cryptographic soundness or zero-knowledge, and it does **not**
 > turn SPARQL into ciphertext-side evaluation: the profile keeps querying *local*
-> over decrypted, materialized state. It is the **primitives** layer only — the
-> sync, broker-protocol, CRDT, and materialization layers (design §6, §8.4–8.5)
-> are **not** in this crate. Encryption + key material live **only** behind this
-> crate: `sparq-core` / `sparq-engine` / `sparq-substrate` never link a cipher.
+> over decrypted, materialized state. It has the primitives and the client/broker
+> protocol (design §8.4); the sync client, CRDT, and materialization layers (design
+> §6, §8.5) are **not** in this crate. Encryption + key material live **only** behind
+> this crate: `sparq-core` / `sparq-engine` / `sparq-substrate` never link a cipher.
 
 ## Quickstart
 
@@ -77,6 +77,77 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
 # Ok::<(), sparq_e2ee_ng::Error>(())
 ```
 
+## Talk to a broker
+
+`broker_protocol` has the messages and `BrokerClient`, a session without IO. The caller moves
+frames through a `BrokerTransport`. This runs against a broker in the same process; for a remote
+one, wrap a TLS stream in `StreamTransport::new(stream, max_frame)`.
+
+```rust
+use std::sync::{Arc, Mutex};
+use sparq_e2ee_ng::broker_protocol::{
+    AdmissionGrant, BrokerClient, BrokerTransport, Incoming, OpaqueBlock, PublishEvent, Request, Response,
+};
+use sparq_e2ee_ng_broker::{Broker, BrokerConfig, MemoryTransport};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn call(link: &mut impl BrokerTransport, client: &mut BrokerClient, (id, frame): (u64, Vec<u8>)) -> Result<Response> {
+    link.send(&frame)?;
+    loop {
+        match client.receive(&link.recv()?.ok_or("no answer in time")?)? {
+            Incoming::Reply { request_id, response: Response::Error(e) } if request_id == id => {
+                return Err(format!("refused: {e:?}").into())
+            }
+            Incoming::Reply { request_id, response } if request_id == id => return Ok(response),
+            _announcement => {}
+        }
+    }
+}
+
+let broker = Arc::new(Mutex::new(Broker::new(BrokerConfig::default())?));
+let mut link = MemoryTransport::connect(broker, || 1_000)?;     // the clock: unix seconds
+let mut client = BrokerClient::new(8 << 20);                    // largest frame we accept
+let hello = client.hello();
+call(&mut link, &mut client, hello)?;
+
+// The admin signs who may publish to the topic. The grant names no repository or branch.
+let grant = AdmissionGrant::sign(&admin, topic, epoch, Some(&publisher.public()), validity)?;
+let open = client.open_with_grant(grant, &publisher)?;          // readers: Request::OpenRepo { auth: None, .. }
+call(&mut link, &mut client, open)?;
+
+let root = OpaqueBlock::from_envelope(&env)?;                   // `env` from `seal_block_random`
+let event = PublishEvent::sign(&publisher, topic, epoch, root.commit_id(), root.id());
+let put = client.request(&Request::BlocksPut { topic, blocks: vec![root] })?;
+call(&mut link, &mut client, put)?;
+let publish = client.request(&Request::PublishEvent(event))?;
+call(&mut link, &mut client, publish)?;
+```
+
+- Every request may be repeated: `abandon` the id of a lost one and send it again.
+- `TopicSyncReq` pages through announcements and block ids after a `Cursor`; `TopicSub` pushes
+  `Incoming::Event`s. Where frames can be lost, resume from the cursor of a `SyncResp`, not of
+  an event. `more: false` means the broker has nothing further, not that you have everything.
+- Ask again for the `deferred` ids of a `Blocks` or `Commits` answer; they did not fit.
+- `BrokerClient` checks answers against requests, block and commit ids, and announcement
+  signatures. Checking grants, opening blocks and following parents stay with you.
+- To rotate, send `Request::EpochAdvance`. Subscribers of the old topic get `TopicRetired`
+  without the new topic, which they must learn from their new capability.
+
+Run the daemon (needs a TLS proxy in front; `--help` lists the limits):
+
+```sh
+cargo run -p sparq-e2ee-ng-broker -- --listen 127.0.0.1:9425 \
+  --journal ./broker.journal --admin-key <64 hex digits>
+```
+
+Without `--journal` it stores in memory only, and without `--admin-key` anyone who can connect
+can create topics. The journal is one append-only file: a change is acknowledged after it is
+synced to disk, and damage other than an incomplete last record stops the start. All blocks
+are also held in memory. Unpinned blocks expire after `--unpinned-ttl-secs`; full quotas refuse
+uploads and never evict. The log has no topic, key, block or commit id. The broker itself still
+sees them, with sizes, timing and which topic replaces which.
+
 ## Features / public API surface
 
 - **`ids`** — 32-byte public identifiers (`RepoId`/`BranchId`/`TopicId`/`BlockId`/
@@ -124,6 +195,9 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
   supplies its explicit id and nonce. The result is still root-first. Supply
   distinct block ids and never reuse a nonce under the same derived block key
   for different plaintexts; use the randomized APIs for production.
+- **`broker_protocol`** — `Request`/`Response`/`WireLimits`/`ErrorCode`, `OpaqueBlock`,
+  `Cursor`; the signed `AdmissionGrant`/`OpenAuth`/`PublishEvent`/`EpochAdvance`; and
+  `BrokerClient`, `Incoming`, `BrokerTransport`, `StreamTransport`, `FrameBuffer`.
 - **`epoch`** — `EpochTransition` (`sign`/`verify`, monotonic-epoch check,
   `HistoryPolicy::{ForwardOnly, HistoryRekeyed}`) — the revocation mechanism.
 
@@ -140,9 +214,11 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
   `CAPABILITY_WRAP_AAD` (so a capability wrapping cannot be confused with a DEK or
   bare-`K_read` wrapping made under a caller-chosen label), the capability is
   `validate`d before it is wrapped, and the plaintext is zeroized rather than
-  handed to you. `PublicGrant::encode` (what
-  a broker sees) carries **no** secret field and `PublicGrant::decode` **rejects** a
+  handed to you. `PublicGrant::encode`
+  carries **no** secret field and `PublicGrant::decode` **rejects** a
   secret field if one is present.
+- **`PublicGrant` and `EpochTransition` are for members, not for a broker.** Both name the
+  repository and branch. Give a broker an `AdmissionGrant` and an `EpochAdvance` instead.
 - **The opaque header is AD-bound, not serialized.** `open_block` needs the same
   `BlockContext` (repo/branch/epoch/kind) used to seal; those fields are
   authenticated but never appear in `BlockEnvelope` (design §5). A wrong context
@@ -166,8 +242,7 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
   that disagrees with the topics it carries.
 - **`max_epoch` is enforced only where you call `check_epoch`.** `verify` checks
   the admin signature, not the epoch: a signed grant past its `max_epoch` still
-  verifies. This crate never sees a "current epoch", so whoever admits a grant
-  (the broker/sync tier) must also call `PublicGrant::check_epoch(current)`,
+  verifies. This crate never sees a "current epoch", so a client that admits a grant must also call `PublicGrant::check_epoch(current)`,
   which accepts the inclusive range `epoch ..= max_epoch` (unbounded above when
   `max_epoch` is `None`) and otherwise fails with `Error::EpochOutOfRange`.
 - **A branch set is authorization, not key distribution.** A grant is scoped to one
@@ -198,6 +273,7 @@ read.validate()?; write.validate()?; adm.validate()?;                     // sep
 ## Learn more
 
 - Design record: [`research/e2ee-nextgraph-variant-gpt56-2026-07.md`](../../research/e2ee-nextgraph-variant-gpt56-2026-07.md)
+- Broker crate: [`crates/sparq-e2ee-ng-broker`](../../crates/sparq-e2ee-ng-broker/README.md).
 - Complementary simpler baseline (Profile CS) + threat-model handoff: design §3, §9.
 - The vetted-crypto, standards-interop sibling for *signing* RDF (not confidentiality):
   [`verifiable-credentials`](../verifiable-credentials/SKILL.md).

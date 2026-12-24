@@ -110,13 +110,16 @@ fn a_client_that_does_not_read_is_disconnected() {
     )));
     slow.ok(r.open());
     let (_, get) = slow.client.request(&r.get(&[big.id()])).unwrap();
-    s.set_write_timeout(Some(PATIENCE)).unwrap();
-    // Ask again and again, never read. Writing fails once the server gave up;
-    // it must not wait for ever, nor collect answers.
-    let start = Instant::now();
-    while slow.link.send(&get).is_ok() {
-        assert!(start.elapsed() < PATIENCE);
-    }
+    s.set_write_timeout(Some(PATIENCE / 4)).unwrap();
+    // Ask again and again, never read. Once the server gives up, writing fails
+    // because the connection is gone, not because this end ran out of patience.
+    let error = loop {
+        if let Err(e) = slow.link.send(&get) {
+            break e.kind();
+        }
+    };
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+    assert!(matches!(error, BrokenPipe | ConnectionReset), "{error:?}");
     p.ok(r.pin(true)); // others are served
 }
 
