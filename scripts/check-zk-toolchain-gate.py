@@ -281,6 +281,7 @@ DEPENDENCIES: PyYAML (installed with `python3 -m pip` by the lanes that call thi
 from __future__ import annotations
 
 import argparse
+import functools
 import re
 import shutil
 import sys
@@ -467,6 +468,7 @@ class Finding:
 # --------------------------------------------------------------------------- #
 
 
+@functools.lru_cache(maxsize=None)
 def strip_noncode(text: str) -> str:
     """`text` with comments and literal CONTENTS blanked, newlines preserved.
 
@@ -572,7 +574,8 @@ FN_HEAD_RE = re.compile(
 )
 
 
-def fn_spans(text: str) -> list[tuple[int, int, str]]:
+@functools.lru_cache(maxsize=None)
+def fn_spans(text: str) -> tuple[tuple[int, int, str], ...]:
     """(start, end, name) 0-based line spans of the top-level `fn` items in `text`.
 
     Used to scope CHECK C1 to ONE test function instead of a whole module: a test
@@ -588,12 +591,12 @@ def fn_spans(text: str) -> list[tuple[int, int, str]]:
         if m:
             span = _brace_span(code, i)
             if isinstance(span, str):
-                return spans
+                return tuple(spans)
             spans.append((span[0], span[1], m.group(1)))
             i = span[1] + 1
             continue
         i += 1
-    return spans
+    return tuple(spans)
 
 
 def _reaching(bodies: dict[str, str], seed: re.Pattern[str]) -> set[str]:
@@ -617,6 +620,7 @@ def _reaching(bodies: dict[str, str], seed: re.Pattern[str]) -> set[str]:
     return hits
 
 
+@functools.lru_cache(maxsize=None)
 def comment_start(line: str) -> int:
     """Index of the first `//` that begins a real comment, or -1.
 
@@ -1264,7 +1268,8 @@ def _asserts_status(code: str, name: str) -> bool:
     return False
 
 
-def lint_file(rel: str, text: str, honour_exempt: bool = True) -> list[Finding]:
+@functools.lru_cache(maxsize=None)
+def lint_file(rel: str, text: str, honour_exempt: bool = True) -> tuple[Finding, ...]:
     """The acquisition lint (A*) and the spawn-result rules (C2, C3) over one file.
 
     `honour_exempt=False` reports annotated lines too; discovery uses that, because
@@ -1370,7 +1375,7 @@ def lint_file(rel: str, text: str, honour_exempt: bool = True) -> list[Finding]:
             report(ln, "C3", f"`{bind.group(1)}`, the result of this `live_tool(` spawn, "
                    "has no supported success or positive expected-diagnostic assertion in "
                    "the statements that follow; an unwrap proves only that the process started")
-    return findings
+    return tuple(findings)
 
 
 # --------------------------------------------------------------------------- #

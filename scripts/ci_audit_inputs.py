@@ -59,18 +59,25 @@ def _load_ci_select():
 cs = _load_ci_select()
 
 # The crate sub-trees the audit greps (design §4.2: "src/tests/benches/build.rs").
-# `examples/` is deliberately EXCLUDED: `cargo test -p C` compiles examples but
-# never runs an example `main()`, so an example's runtime file read is not a
-# test input. (An example carrying its own `#[test]` would live under tests/ by
+# `examples/` is scanned only for COMPILE-time inputs: `cargo test -p C` compiles
+# examples but never runs an example `main()`, so an example's runtime file read is
+# not a test input. (An example carrying its own `#[test]` would live under tests/ by
 # convention.)
-_SCAN_SUBDIRS = ("src", "tests", "benches")
+_SCAN_SUBDIRS = ("src", "tests", "benches", "examples")
 _SCAN_FILES = ("build.rs",)
 
-# include_str!/include_bytes! — target is relative to the SOURCE FILE's dir.
-_INCLUDE_RE = re.compile(r"include_(?:str|bytes)!\(\s*\"([^\"]+)\"")
+# include!/include_str!/include_bytes! — target is relative to the SOURCE FILE's dir.
+_INCLUDE_RE = re.compile(r"include(?:_str|_bytes)?!\s*[(\[{]\s*r?#*\"([^\"]+)\"")
+# #[path = "..."] mod x; (also inside cfg_attr) — another crate's source compiled into this one.
+_PATH_ATTR_RE = re.compile(r"#\s*\[\s*(?:cfg_attr\s*\([^\]\"]*(?:\"[^\"]*\"[^\]\"]*)*?)?\bpath\s*=\s*r?#*\"([^\"]+)\"")
 # env!("CARGO_MANIFEST_DIR") — target segments follow, relative to the CRATE dir.
 _MANIFEST_RE = re.compile(r"env!\(\s*\"CARGO_MANIFEST_DIR\"\s*\)")
 _STR_RE = re.compile(r"\"([^\"\n]+)\"")
+# Climbing from the crate dir: `.parent()`, `.ancestors().nth(N)` or a bare "../..".
+_CLIMB_RE = re.compile(r"\.parent\(\)|\.ancestors\(\)\s*\.nth\(\s*(\d+)\s*\)|\"/?((?:\.\./)*\.\.)/?\"")
+# What a literal may put before its `../`: a format placeholder for the base, a slash, or both.
+_BASE_PREFIX_RE = re.compile(r"^(?:\{[^}]*\})?/?(?=\.\./)")
+_COMMENT_LINE_RE = re.compile(r"^\s*//.*$", re.MULTILINE)
 # A `.join(` whose next non-space char is not a quote == a runtime (non-literal)
 # path segment: the statically-resolved path is only a PREFIX of the real read.
 _DYNAMIC_JOIN_RE = re.compile(r"\.join\(\s*[^\"\s)]")
@@ -83,7 +90,7 @@ class Ref:
     crate: str  # the reading crate (workspace-member name)
     src: str  # repo-relative source file the reference lives in
     resolved: str  # repo-relative POSIX target ('.' == the workspace root)
-    kind: str  # "include" | "manifest_join"
+    kind: str  # "include" | "path_attr" | "manifest_join" | "named_path"
     dynamic: bool  # True => `resolved` is a prefix (a non-literal join followed)
 
 
@@ -203,6 +210,44 @@ def _rel(repo_root: str, abspath: str) -> str:
     return PurePosixPath(os.path.relpath(abspath, repo_root)).as_posix()
 
 
+def _path_attr_target(src_dir: str, target: str) -> str:
+    """The file a `#[path]` attribute names.
+
+    Inside inline modules the path starts one directory deeper per module, so try those
+    depths too. The directory names do not matter: only a target that climbs back out of
+    them can leave the crate.
+    """
+    bases = [os.path.join(src_dir, *["_"] * depth) for depth in range(4)]
+    candidates = [os.path.normpath(os.path.join(base, target)) for base in bases]
+    return next((c for c in candidates if os.path.isfile(c)), candidates[0])
+
+
+def _named_paths(text: str, crate_dir: str, src_dir: str) -> set[str]:
+    """Existing paths that string literals name by climbing out with `..`, or from a
+    directory above the crate that the file climbed to.
+
+    This does not follow variables. It resolves each literal from every directory it could
+    start from: the crate directory (also a test's working directory) and the source
+    file's. A path that resolves nowhere is not a read of a committed file, and neither is
+    the crate's directory or one above it (often a dot-segment IRI such as "a/../..").
+    Include and `#[path]` targets are left out: they resolve from the source file alone.
+    """
+    text = _PATH_ATTR_RE.sub("", _INCLUDE_RE.sub("", _COMMENT_LINE_RE.sub("", text)))
+    literals = {_BASE_PREFIX_RE.sub("", seg).split("{", 1)[0].rstrip() for seg in _STR_RE.findall(text)}
+    named = [seg for seg in literals if _pathlike(seg) and seg.strip("./")]  # not a bare "../.."
+    found: set[str] = set()
+    for seg in named:
+        if "../" in seg:
+            found |= {os.path.normpath(os.path.join(base, seg)) for base in (crate_dir, src_dir)}
+    for m in re.finditer(r"\"CARGO_MANIFEST_DIR\"", text):
+        climbs = _CLIMB_RE.finditer(text[m.end():m.end() + 240].split(";", 1)[0])
+        climbed = sum(c.group(2).count("..") if c.group(2) else int(c.group(1) or 1) for c in climbs)
+        if climbed:
+            base = os.path.join(crate_dir, *[".."] * climbed)
+            found |= {os.path.normpath(os.path.join(base, seg)) for seg in named if "../" not in seg}
+    return {p for p in found if os.path.exists(p) and not (crate_dir + os.sep).startswith(p + os.sep)}
+
+
 def _pathlike(seg: str) -> bool:
     seg = seg.strip()
     if not seg or " " in seg:
@@ -248,6 +293,10 @@ def scan_refs(repo_root: str, crate_roots: dict[str, str]) -> list[Ref]:
             for m in _INCLUDE_RE.finditer(text):
                 resolved_abs = os.path.normpath(os.path.join(src_dir, m.group(1)))
                 add(crate_name, src_abs, resolved_abs, "include", dynamic=False)
+            for m in _PATH_ATTR_RE.finditer(text):
+                add(crate_name, src_abs, _path_attr_target(src_dir, m.group(1)), "path_attr", dynamic=False)
+            if _rel(crate_dir_abs, src_abs).startswith("examples/"):
+                continue
             for m in _MANIFEST_RE.finditer(text):
                 window = text[m.end():m.end() + 240]
                 window = window.split(";", 1)[0]
@@ -260,6 +309,9 @@ def scan_refs(repo_root: str, crate_roots: dict[str, str]) -> list[Ref]:
                 resolved_abs = os.path.normpath(joined)
                 dynamic = bool(_DYNAMIC_JOIN_RE.search(window))
                 add(crate_name, src_abs, resolved_abs, "manifest_join", dynamic)
+            for path in sorted(_named_paths(text, crate_dir_abs, src_dir)):
+                if not _rel(repo_root, path).startswith("../"):  # not a file of this repository
+                    add(crate_name, src_abs, path, "named_path", dynamic=False)
     return refs
 
 

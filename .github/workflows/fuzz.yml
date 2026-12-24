@@ -105,7 +105,7 @@ jobs:
       # test lane. Same in-repo, SHA-pin-free, best-effort step (absent paths no-op). See
       # scripts/ci-free-disk.sh.
       - name: Free runner disk before build
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       # cargo-fuzz REQUIRES nightly (libFuzzer sancov codegen / `-Zsanitizer`). Pin the
       # nightly channel by date so the lane is reproducible and a future nightly
       # regression cannot silently break it; bump the date deliberately.
