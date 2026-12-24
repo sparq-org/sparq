@@ -76,6 +76,15 @@ impl<'a> ExactTimeline<'a> {
         })
     }
 
+    /// The value in microseconds on the UTC timeline, rounded towards the past.
+    ///
+    /// Never decreases along [`compare_total`](Self::compare_total), so it can abbreviate
+    /// a sort key. Values in the same microsecond still need the full comparison.
+    pub fn whole_micros(self) -> i128 {
+        let digits = self.fraction.bytes().chain(std::iter::repeat(b'0')).take(6);
+        digits.fold(self.seconds, |value, digit| value * 10 + i128::from(digit - b'0'))
+    }
+
     /// Compares values under the XPath partial temporal order.
     ///
     /// Mixed timezone presence is indeterminate within the inclusive fourteen-hour

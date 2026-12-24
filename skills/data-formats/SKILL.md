@@ -55,7 +55,9 @@ dictionary entries survive deletion and compaction.
 representation, including the existing checked BCE range. For exact value decisions,
 use `temporal::ExactTimeline`, `ExactTemporal`, or `Graph::exact_temporal_value(id)`.
 These borrow the original fraction and compare integer seconds plus lexical digits,
-without allocation; work is linear in literal length. Legacy `Timeline`/`Temporal`
+without allocation; work is linear in literal length. `ExactTimeline::whole_micros()`
+gives an integer that never contradicts `compare_total`, for abbreviated sort keys; values
+in the same microsecond still need the full comparison. Legacy `Timeline`/`Temporal`
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
