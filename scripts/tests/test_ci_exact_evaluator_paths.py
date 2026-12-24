@@ -222,20 +222,100 @@ esac
                                         env=dict(os.environ, DOCS_REQUIRED=output))
                 self.assertEqual(result.returncode, 0 if accepted else 1)
 
-    def test_documentation_result_controls_required_check(self):
+    def test_compact_step_requires_both_suites_and_a_successful_cargo_run(self):
+        job = workflow_jobs(CI_FAST)["test-exact-compact"]
+        self.assertNotRegex(job, r"(?m)^    (?:if|continue-on-error):")
+        step = next(s for s in job.split("\n      - ")
+                    if s.startswith("name: Check the canonical predicate scan with the compact index\n"))
+        self.assertNotIn("continue-on-error:", step)
+        self.assertNotIn("        if:", step)
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        canonical = [
+            "max_spelling_controls_having_across_subjects",
+            "subject_cut_uses_object_then_iri_across_slots",
+            "tied_sequences_do_not_depend_on_the_slot_bound_or_page",
+            "masked_values_keep_their_encounter_order_through_release",
+            "construct_scans_charge_only_the_template_dependencies",
+            "quantity_aliases_follow_the_original_object_until_a_scope_boundary",
+            "distinct_inherits_the_first_complete_rank_even_if_the_key_is_hidden",
+            "raw_prefix_iris_and_long_iri_copies_keep_the_compact_order",
+            "a_primary_subject_key_does_not_replace_the_object_tie_break",
+            "an_iri_subject_guarantee_permits_a_complete_public_sort",
+            "fixed_subject_and_exported_copies_keep_quantity_order",
+            "visible_object_rank_uses_its_projected_position",
+            "no_identity_order_across_unknown_sources",
+            "subject_aliases_cover_pages_in_either_direction",
+            "private_pages_check_the_effective_order_operand",
+            "order_ignores_unrelated_lookups",
+            "fractional_and_iri_branches_can_order_pages",
+            "projected_page_keys_use_legal_scan_terms",
+            "private_cuts_respect_conjunctive_filter_constants",
+            "fixed_subject_and_trimmed_orders_reject_swapped_rows",
+            "restricted_pages_keep_the_varying_branch",
+            "unbound_columns_are_identical_on_ties",
+            "sample_subquery_starts_with_its_own_scope",
+            "bound_copies_share_public_sort_and_count_demand",
+            "unknown_examples_retry_both_rows",
+            "bound_fallbacks_keep_the_direct_matrix",
+            "distinct_subject_cuts",
+            "count_discards_ranks_but_keeps_distinct_membership",
+            "object_copies_use_one_public_tie_or_one_signed_key",
+            "error_and_zero_are_distinct_sort_keys",
+            "ordered_page_admission_examples",
+            "ordered_page_lookup_pairs_use_one_document",
+            "ordered_filters_keep_boolean_requirements_in_scope",
+            "ordered_values_try_the_last_pair_with_a_required_lookup",
+            "ordered_examples_follow_only_live_binding_consumers",
+            "independent_type_lookups_share_the_order_search",
+            "ordered_pages_enforce_signed_times_and_issuer_selection",
+        ]
+        expected = [f"test tests::bags::windows::canonical::{name} ... ok" for name in canonical]
+        expected.append("test tests::bags::windows::extrema::"
+                        "construct_cut_distinguishes_subjects_with_the_same_object ... ok")
+        expected.extend([
+            "test tests::bags::windows::aggregates::sum_and_avg_follow_the_engines_missing_variable_rule ... ok",
+            "test plan::eval::operands::order_checks_only_referenced_parameters ... ok",
+            "test plan::eval::operands::repeated_aliases_share_example_work ... ok",
+            "test plan::eval::operands::ordered_lookups_charge_distinct_trials ... ok",
+            "test plan::eval::operands::conflicting_filter_requirements_remove_priority ... ok",
+            "test plan::bounds::a_missing_domain_cannot_establish_tie_order ... ok",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text("""#!/bin/bash
+set -eu
+test "$SPARQ_EXPECT_COMPACT" = 1
+[[ " $* " == *" --features sparq-core/compact-index "* ]]
+printf '%s\\n' "$RESULT"
+exit "$STATUS"
+""")
+            cargo.chmod(0o755)
+            cases = [(expected, 0, True), ([], 0, False), (expected, 1, False)]
+            cases.extend((expected[:i] + expected[i + 1:], 0, False) for i in range(len(expected)))
+            for names, code, ok in cases:
+                with self.subTest(names=names, code=code):
+                    summary = f"test result: ok. {len(names)} passed; 0 failed;"
+                    env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}",
+                               RUNNER_TEMP=tmp, RESULT="\n".join([*names, summary]), STATUS=str(code))
+                    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True)
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+
+    def test_exact_and_documentation_results_control_required_check(self):
         aggregate = workflow_jobs(CI_FAST)["ci-fast"]
         self.assertIn("    name: ci-fast\n", aggregate)
         self.assertEqual(re.findall(r"^    if: .+$", aggregate, re.M), ["    if: always()"])
         self.assertIn("          NEEDS: ${{ toJSON(needs) }}\n", aggregate)
         needs = re.search(r"^    needs: \[(.+)\]$", aggregate, re.M).group(1).split(", ")
         script = textwrap.dedent(aggregate.split("        run: |\n", 1)[1])
-        for status in ("success", "failure", "cancelled", "skipped"):
-            with self.subTest(status=status):
-                results = {job: {"result": status if job == "evaluator-docs" else "success"} for job in needs}
-                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
-                                        env=dict(os.environ, NEEDS=json.dumps(results)))
-                self.assertEqual(result.returncode, 0 if status == "success" else 1, result.stderr)
-                self.assertIn(f"evaluator-docs: {status}", result.stdout)
+        for required in ("test-exact", "test-exact-compact", "evaluator-docs"):
+            self.assertIn(required, needs)
+            for status in ("success", "failure", "cancelled", "skipped"):
+                with self.subTest(job=required, status=status):
+                    results = {job: {"result": status if job == required else "success"} for job in needs}
+                    result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+                                            env=dict(os.environ, NEEDS=json.dumps(results)))
+                    self.assertEqual(result.returncode, 0 if status == "success" else 1, result.stderr)
+                    self.assertIn(f"{required}: {status}", result.stdout)
 
 
 class ExactEvaluatorSelection(unittest.TestCase):

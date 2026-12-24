@@ -672,7 +672,7 @@ struct Selection {
 fn build_select(
     select: Selection,
     r#where: GraphPattern,
-    mut group: Option<(Vec<Variable>, Vec<(Expression, Variable)>)>,
+    mut group: Option<Vec<(Expression, Option<Variable>)>>,
     having: Option<Expression>,
     order_by: Option<Vec<OrderExpression>>,
     offset_limit: Option<(usize, Option<usize>)>,
@@ -685,14 +685,33 @@ fn build_select(
     // GROUP BY
     let aggregates = state.aggregates.pop().unwrap_or_default();
     if group.is_none() && !aggregates.is_empty() {
-        group = Some((vec![], vec![]));
+        group = Some(vec![]);
     }
 
-    if let Some((clauses, binds)) = group {
-        for (expression, variable) in binds {
+    if let Some(conditions) = group {
+        // Apply the BIND scope rule in source order. An earlier bare key
+        // reserves its name, but a later read of a fresh alias is legal.
+        let mut visible = HashSet::new();
+        if conditions.iter().any(|(_, alias)| alias.is_some()) {
+            p.on_in_scope_variable(|v| {
+                visible.insert(v.clone());
+            });
+        }
+        let mut clauses = Vec::with_capacity(conditions.len());
+        for (expression, alias) in conditions {
+            if let (Expression::Variable(v), None) = (&expression, &alias) {
+                visible.insert(v.clone());
+                clauses.push(v.clone());
+                continue;
+            }
+            let key = alias.unwrap_or_else(variable);
+            if !visible.insert(key.clone()) {
+                return Err("GROUP BY is overriding an existing variable");
+            }
+            clauses.push(key.clone());
             p = GraphPattern::Extend {
                 inner: Box::new(p),
-                variable,
+                variable: key,
                 expression,
             };
         }
@@ -1329,11 +1348,11 @@ impl ParserState {
         self.recursion_depth = self.recursion_depth.saturating_sub(1);
     }
 
-    fn parse_iri(&self, iri: String) -> Result<Iri<String>, IriParseError> {
+    fn parse_iri(&self, iri: String) -> Option<Iri<String>> {
         if let Some(base_iri) = &self.base_iri {
-            base_iri.resolve(&iri)
+            crate::resolve_iri_reference(base_iri, &iri)
         } else {
-            Iri::parse(iri)
+            Iri::parse(iri).ok()
         }
     }
 
@@ -1687,19 +1706,7 @@ parser! {
             p
         }
 
-        rule GroupClause() -> (Vec<Variable>, Vec<(Expression,Variable)>) = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ {
-            let mut projections: Vec<(Expression,Variable)> = Vec::new();
-            let clauses = c.into_iter().map(|(e, vo)| {
-                if let Expression::Variable(v) = e {
-                    v
-                } else {
-                    let v = vo.unwrap_or_else(variable);
-                    projections.push((e, v.clone()));
-                    v
-                }
-            }).collect();
-            (clauses, projections)
-        }
+        rule GroupClause() -> Vec<(Expression, Option<Variable>)> = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ { c }
         rule GroupCondition_item() -> (Expression, Option<Variable>) = c:GroupCondition() _ { c }
 
         rule GroupCondition() -> (Expression, Option<Variable>) =
@@ -3041,7 +3048,7 @@ parser! {
         } / ANON() { anonymous_blank_node() }
 
         rule IRIREF() -> Iri<String> = "<" i:$((!['>'] [_])*) ">" {?
-            state.parse_iri(unescape_iriref(i)?).map_err(|_| "IRI parsing failed")
+            state.parse_iri(unescape_iriref(i)?).ok_or("IRI parsing failed")
         }
 
         rule PNAME_NS() -> &'input str = ns:$(PN_PREFIX()?) ":" {

@@ -1,0 +1,125 @@
+use super::*;
+use crate::artifacts::{extract, synthesize, Shape, SynthesisMode};
+use ark_ff::{Field, UniformRand};
+use ark_relations::lc;
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+// Compare every raw row before orienting the products. A prover and owner
+// that share the same extraction bug could still accept each other's keys.
+fn compare(cs: ConstraintSystemRef<Fr>) {
+    let actual = matrices(&cs);
+    cs.finalize();
+    let expected = extract(cs);
+    for (matrix, (a, b)) in actual.iter().zip(&expected.matrices).enumerate() {
+        assert_eq!(a.len(), b.len());
+        for (row, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x, y, "matrix {matrix}, row {row}");
+        }
+    }
+    assert_eq!(actual.len(), expected.matrices.len());
+}
+
+#[test]
+fn real_rows_match_arkworks() {
+    compare(synthesize(Shape::BASE).unwrap());
+    let mut req = crate::tests::request([1; 32]);
+    req.query = "SELECT ?v { ?s <urn:payments:amount> ?v }".into();
+    req.max_results = 8;
+    req.max_bytes = 1 << 18;
+    compare(synthesize(req.shape().unwrap()).unwrap());
+}
+
+#[test]
+fn unused_nested_lc_changes_duplicate_handling() {
+    for nested in [false, true] {
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Setup);
+        let y = cs.new_input_variable(|| Ok(Fr::ONE)).unwrap();
+        let x = cs.new_witness_variable(|| Ok(Fr::ONE)).unwrap();
+        let duplicate = cs
+            .new_lc(|| Lc(vec![(Fr::ONE, x), (Fr::ONE, y), (-Fr::ONE, x)]))
+            .unwrap();
+        cs.enforce_r1cs_constraint(|| lc!() + duplicate, || lc!() + duplicate, Lc::zero)
+            .unwrap();
+        if nested {
+            let _ = cs.new_lc(|| lc!() + duplicate + y).unwrap();
+        }
+        assert_eq!(matrices(&cs)[0][0].len(), if nested { 1 } else { 3 });
+        compare(cs);
+    }
+}
+
+#[test]
+fn shared_rows_and_coefficient_cache_boundary() {
+    let cs = ConstraintSystem::new_ref();
+    cs.set_mode(SynthesisMode::Setup);
+    let y = cs.new_input_variable(|| Ok(Fr::ONE)).unwrap();
+    let mut wide = Lc::zero();
+    for i in 0..MAX_COEFFICIENTS + 2 {
+        let x = cs.new_witness_variable(|| Ok(Fr::ONE)).unwrap();
+        wide.push((Fr::from(10 + i as u64), x));
+    }
+    let wide = cs.new_lc(|| wide).unwrap();
+    let shared = cs.new_lc(|| lc!() + (Fr::from(5), wide) + y).unwrap();
+    // A row is also an intermediate and is read with different weights.
+    cs.enforce_r1cs_constraint(
+        || lc!() + shared,
+        || lc!() - shared + (Fr::from(2), wide),
+        || lc!() + shared + (Fr::from(4), shared),
+    )
+    .unwrap();
+    cs.enforce_r1cs_constraint(|| lc!() + shared, Lc::zero, || lc!() + shared)
+        .unwrap();
+    compare(cs);
+}
+
+#[test]
+fn random_symbolic_systems_match_arkworks() {
+    let mut rng = StdRng::seed_from_u64(88317);
+    for test in 0..128 {
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Setup);
+        let mut vars = vec![
+            Variable::zero(),
+            Variable::one(),
+            cs.new_input_variable(|| Ok(Fr::ONE)).unwrap(),
+        ];
+        for _ in 0..6 {
+            vars.push(cs.new_witness_variable(|| Ok(Fr::ONE)).unwrap());
+        }
+        let combination = |rng: &mut StdRng, vars: &[Variable]| {
+            let mut out = Lc::zero();
+            for _ in 0..rng.gen_range(0..7) {
+                let v = vars[rng.gen_range(0..vars.len())];
+                let k = match rng.gen_range(0..6) {
+                    0 => Fr::zero(),
+                    1 => Fr::ONE,
+                    2 => -Fr::ONE,
+                    _ => Fr::rand(rng),
+                };
+                out.push((k, v));
+                if rng.gen_bool(0.25) {
+                    out.push((-k, v));
+                }
+            }
+            out
+        };
+        let base = vars.len();
+        if test % 4 != 0 {
+            for _ in 0..40 {
+                let v = cs.new_lc(|| combination(&mut rng, &vars)).unwrap();
+                vars.push(v);
+            }
+        }
+        if test % 4 == 1 {
+            vars.truncate(base);
+        }
+        for _ in 0..test % 33 {
+            let a = combination(&mut rng, &vars);
+            let b = combination(&mut rng, &vars);
+            let c = combination(&mut rng, &vars);
+            cs.enforce_r1cs_constraint(|| a, || b, || c).unwrap();
+        }
+        compare(cs);
+    }
+}

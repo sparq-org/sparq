@@ -320,3 +320,175 @@ Resource-only openings may use empty datatype and language backing capacities
 when assembled from ABI-safe raw witnesses inside constrained code. Empty
 datatype capacity excludes literals; the constructor still checks metadata and
 canonical backing padding. Term identifiers and the byte encoding remain pinned.
+
+## Experimental column companion
+
+For the experimental exact profile call `columns::issue(nquads, method_iri,
+&issuer_secret, salt)` with a dedicated issuer key and fresh random 32-byte
+salt. Keep the entire `columns::Credential` private. For exact proving use
+`sparq_zk_exact::Imported::import(&credential)?` once at wallet import. This
+calls `columns::open` and retains the checked projection and signature inputs.
+The VC root must also have type `columns::LICENCE`. The issuer signs
+the selected schema and both limbs of `columns::schema_digest(columns::LICENCE)`.
+The column suite uses `sparq_zk::sig::columns::{sign, verify, witness}` with
+nonce tag `EXACTSN1` and challenge tag `EXACTSC1`. Reissue earlier experimental
+column signatures. Other suites keep their original domains. The issuer asserts exhaustive partitioning of one default graph into
+timezone-free positive four-digit xsd:date birth dates and residual claims.
+See [the exact method](../../crates/sparq-zk-exact/README.md) for trust assumptions.
+
+Use `columns::issue_with_times(nquads, method, &secret, salt, times)` to sign
+`ProofTimes { created, expires }` as optional signed Unix milliseconds.
+The projection also signs a separate unsalted graph digest, root validity
+endpoints, the usable holder key or absence, and every status entry. Use
+zoned `xsd:dateTime` endpoints with up to three fractional digits.
+For binding, give the sole subject one `cred:confidenceMethod` of type
+`sec:Multikey` with one `sec:publicKeyMultibase` typed `sec:multibase`.
+Use `metadata::multikey` and `columns::parse_multikey` for the canonical codec.
+Use at most four BitstringStatusListEntry nodes on the root. Each needs
+an HTTP(S) list IRI, a decimal string index fitting u32, a revocation or
+suspension string and optional integer size one. Reissue prior column credentials.
+For local comparisons `columns::dataset(&[&credential], &request_digest, entry_iri)`
+materializes the merged default graph, scoped credential graphs and issuer graph.
+
+For the experimental exact profile use `sparq_zk::sig::columns_holder::{sign,
+verify, witness}` only for holder binding. The nonce and challenge domains
+are `EXACTHN1` and `EXACTHC1`. The witness helper computes challenge inputs.
+Check the signature separately. Regenerate holder-binding setup artifacts.
+
+## Revealed column signatures
+
+For the experimental, externally unaudited linkable method use
+`columns::link::SigningKey::ed25519(seed)` or `SigningKey::ml_dsa44(seed)`
+with an independent random secret seed. Pin `key.public_key()` separately.
+Call `columns::link::issue(nquads, method, &key, salt, times)?` with fresh
+secret random salt. `link::open(&credential)?` verifies and returns the
+rebuilt opening and digest. Keep both private until consent.
+
+The key words hash framed suite and raw key bytes with SHA-256. The native
+signature covers SHA-256 of the suite name followed by the canonical
+big-endian digest under `LINKMSG1`. Use strict Ed25519 or pure ML-DSA-44
+with empty context. Each signature and digest is a stable handle. Every
+presentation from that credential is linkable by any verifier and the
+issuer. These are the only additional disclosures intended beyond the
+[hidden method](../zk-answers/SKILL.md#exact-bounded-answers). Only the
+ML-DSA-44 issuer signature is post-quantum. Groth16 soundness remains classical.
+
+## Signed tables
+
+Use the experimental, externally unaudited `LICENCE3` schema with
+`schnorr-poseidon2-columns-v3`, `ed25519-columns-link-v3` or
+`mldsa44-columns-link-v3`. The hidden and native message domains are
+`EXACTMS5` and `LINKMSG2`. The table domain remains `EXACTTB2`.
+Reissue companions and regenerate exact setup artifacts. Use
+`columns::issue_for(columns::WIDE_SCHEMA, input, method, &key, salt, times)?`
+for the larger `LICWIDE3` hidden profile. Keep `Opening::table`, `dates`,
+`date_digest()` and `subject_date` private. `columns::open` rebuilds each
+projection. The signed `subject_date` is zero unless there is exactly one
+root subject and that subject has exactly one date. All birth dates
+remain in the general date column.
+
+`columns::capacity(schema)` gives 64 triples for compact and 256 for wide.
+Use `columns::table::page_capacity(index, schema)` with `PAGES` for per-page
+bounds. Under `urn:payments:`, account, amount, returned, p, q and next
+allow eight triples each. Category and `https://schema.org/name` allow
+sixteen each. RDF first and rest each allow eight. All triples appear on
+page zero. The issuer rejects overflow and opaque literals including
+custom, RDF XMLLiteral and RDF JSON datatypes. A canonical holder key on
+the public key predicate has a dedicated exception.
+
+Allow 256 bytes per IRI and 128 UTF-8 bytes each for text and language
+tags. Use plain strings for the name predicate. For compact credentials
+`text_limit(predicate)` further limits names and the original four
+payment pages to twelve bytes. These payment pages also require IRIs of
+at most thirty bytes and exclude durations. Use ground subjects and
+objects for amount, returned and category under either schema.
+Integers and decimals at scale eighteen must have magnitude below
+`2^96` for compact or `2^123` for wide. Use at most eighteen written
+fractional digits. DateTimes allow up to three fractional digits and
+timezones through fourteen hours in either direction.
+
+Every issuer must validate these rules before signing. The exact circuit
+checks the numeric range and type restrictions on opened predicate pages.
+The issuer still attests the RDF spellings behind hashed terms, the
+correspondence between identifiers and values, and completeness of all
+projections. Rebuild them from the document when importing a credential.
+The issuer must enforce UTF-8 byte limits in every triple position and the
+timestamp profile before signing. For the wide schemas run the shared
+boundary fixtures with `cargo test -p sparq-zk-exact wide_issuers_and_importers`.
+
+Four further issuer schemas retain the wide table and lexical capacities.
+Pass the chosen schema word to `issue_for` and require that exact word
+in the request. Use direct hidden keys. A credential issued for one
+profile cannot be opened as another.
+
+- `TEXT_SCHEMA` (`TEXTMAP1`) signs complete private name views in
+  `Table::text`. Use `columns::issue_for` and reissue to opt in.
+  `columns::text::VIEWS` gives the order of the additional roots.
+  Each `View::map` unary result binds its complete RDF spelling through
+  `text::identity`. A failed cast or an invalid absolute IRI yields zero.
+  The other two views use `text::pack` with right and left padding to
+  `WIDE_TEXT_BYTES`. The issuer attests the correspondence of every
+  entry to the original page in canonical triple order. Issuance and
+  import require Unicode 17.0.0. Use Rust 1.97.1 with oxrdf 0.3.3 and
+  sparq-core 0.1.8. Indices 0 through 11 denote upper, lower, scalar
+  length, integer, boolean, decimal, double, float, dateTime, absolute
+  IRI, right-padded bytes and left-padded bytes in that order.
+  Casts trim XML whitespace. Integer uses i64, Boolean accepts true,
+  false, 1 and 0. Decimal requires an i128 mantissa before trimming
+  zeros and keeps a decimal point and at least one fractional digit.
+  Float and double retain i64 spellings. Otherwise they use XSD parsing,
+  direct rounding to the target precision, uppercase exponent formatting,
+  `INF`, `-INF` or `NaN`. DateTime validates with `ExactTimeline` and
+  keeps its trimmed spelling. Absolute IRI uses the untrimmed input.
+  Run `cargo test -p sparq-merkle-suite pinned_name_view` for fixed vectors.
+  Keep the data, counts, roots and any intermediate results private.
+  See [query limits](../zk-answers/references/exact-order.md#signed-name-views).
+- `REFERENCE_SCHEMA` (`IRIPATH2`) signs three additional roots for
+  `Table::references` over the wide name page. Issue separately for
+  [BASE resolution](../zk-answers/references/exact-order.md#relative-iris).
+  Reissue provisional `IRIPATH1` credentials. Each view uses the `IRIREF02`
+  root domain. Each root commits to prefix selectors and suffix digests.
+  The request supplies BASE, so the same signed row can yield different
+  IRIs. Issuance, parsed references, BASE prefix generation and resolution
+  use `sparq_core::resolve_iri_reference` with oxiri 0.2.11.
+  Literal dot segments in a relative path are removed after merging, even
+  when the reference supplies its own authority. Keep escaped dots intact.
+  `columns::reference::Resolver::new` validates the verifier's base.
+  Use `Resolver::resolve` for the native result and `candidates` for
+  the public result words. Import recomputes all three views.
+  `Table::roots_only` copies all schema roots without private rows.
+- `NUMERIC_SCHEMA` (`NUMERIC4`) admits two rows each on the account,
+  amount, p and q payment pages. Each needs an IRI subject. Accounts
+  have IRI objects. The other three have integer or decimal objects.
+  `table::quantity` and `table::account_iri` expose these guarantees.
+  `table::ordered_subject` identifies pages whose roots also bind full
+  IRI sort keys. For a validated `oxrdf::NamedNode`, use
+  `table::subject_key(&iri)` to obtain the same big-endian, zero-padded
+  words. It returns `None` beyond `WIDE_IRI_BYTES`.
+  Amount, p and q also bind `Table::quantity_keys` for
+  [numeric windows and tied ranks](../zk-answers/SKILL.md#query-profile).
+  Keep both arrays private. `table::quantity_key(&literal)` returns the
+  fixed `NUMERIC4` spelling key, or `None` outside the quantity domain.
+  Canonical integers from zero to 1073741823 follow every other spelling
+  in value order. Each key occupies `table::QUANTITY_WORDS` fields. Reissue
+  earlier numeric companions and regenerate their setup artifacts.
+- `INDEXED_SCHEMA` (`INDEXED3`) admits up to eight rows per subject
+  and eight per predicate outside the fixed pages. `Table::signed_roots`
+  appends two directory roots. The issuer attests complete consecutive
+  key intervals in both indexes. A private `Directory::lookup` returns
+  a `Window` with the whole predecessor group and authentication path.
+  The caller proves interval containment and checks the original scan
+  against every row. Keep these openings and paths private.
+
+Every signed page covers its index, length and zero-padded rows. The issuer
+asserts exhaustive coverage, comparison keys, canonical graph identity and
+set semantics. `columns::table::encode` separates RDF identity, type class
+and comparison value. It uses a domain-separated truncated SHA-256 of framed
+N-Triples terms or reversible identities for canonical fixed-point numbers,
+short text and IRIs, supported dateTimes and canonical timezone durations.
+`iri_base()` starts the short IRI range. `text_id(value, tag)` joins the packed
+text and language fields. Each uses up to twelve nine-bit units, one plus each
+UTF-8 byte with zero padding. Use `duration(minutes)` for the timezone offset
+and `columns::table::number` for computed numeric results. Keep original lexical
+forms for scanned values. Local blank identities receive distinct slot scopes
+during evaluation. See the [query limits](../zk-answers/SKILL.md#exact-bounded-answers).

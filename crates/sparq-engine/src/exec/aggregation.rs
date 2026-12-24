@@ -386,10 +386,11 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                 AggregateFunction::Count => Ok(Value::Num(Num::Int(vals.len() as i64))),
                 // SUM/AVG with operand-type promotion: int+int stays integer, decimals
                 // stay decimal (exact), floats/doubles promote. Any non-numeric or
-                // errored member makes the whole aggregate a type error (-> unbound).
+                // errored member invalidates the sum. AVG returns integer zero
+                // when COUNT is zero, before inspecting the sum (SPARQL 18.5.1.4).
                 AggregateFunction::Sum => Ok(sum_values(&vals, errored).map(num_canonical_term).unwrap_or(Value::Error)),
                 AggregateFunction::Avg => {
-                    if vals.is_empty() && !errored {
+                    if vals.is_empty() {
                         return Ok(Value::Num(Num::Int(0))); // AVG({}) = 0 per SPARQL
                     }
                     Ok(sum_values(&vals, errored)
@@ -614,10 +615,14 @@ pub(super) fn f32_promotion_may_tie(x: f64, y: f64) -> bool {
 }
 
 pub(super) fn dedup_values(vals: &mut Vec<Value>) {
-    let mut seen = WorkSet::new();
-    vals.retain(|v| seen.insert(value_key(v)));
+    // Hash, not `WorkSet`: the guest's `WorkSet` is a `BTreeSet`, and `Term` has no order.
+    let mut seen: FxHashSet<Option<Term>> = FxHashSet::default();
+    // DISTINCT compares RDF terms, including datatype and original spelling.
+    // A computed number or Boolean can denote the very same term as a scan.
+    vals.retain(|v| seen.insert(value_as_term(v)));
 }
 
+#[cfg(test)]
 pub(super) fn value_key(v: &Value) -> String {
     match v {
         Value::Term(t) => format!("T{t}"),

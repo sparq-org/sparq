@@ -22,14 +22,23 @@ pub(crate) fn check(
     method: &Declaration,
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
+    let exact =
+        method.iri == sparq_zk_exact::METHOD && method.suite == sparq_merkle_suite::columns::SUITE;
     // Original ASK also passed the carrier's positive algebra checks at
     // both endpoints. In particular, they exclude unary sign expressions.
-    let extended = method == &ZkRdfAskV3.declaration() || method == &ZkRdfMatches.declaration();
-    if extended && req.max_result_size == 0 {
-        return Err(Rejection::ResultSize);
-    }
-    let query = if extended {
+    let extended = method.is_extended_zkrdf();
+    if exact {
+        sparq_zk_exact::Plan::bounded(&req.query, 1, req.max_result_size).map_err(|e| match e {
+            sparq_zk_exact::Error::Capacity => Rejection::Capacity,
+            _ => Rejection::UnsupportedQuery,
+        })?;
+    } else if extended {
+        if req.max_result_size == 0 {
+            return Err(Rejection::ResultSize);
+        }
         zkrdf::admit(method, &req.query)?;
+    }
+    let query = if exact || extended {
         SparqlParser::new()
             .parse_query(&req.query)
             .map_err(|_| Rejection::UnsupportedQuery)?
@@ -48,11 +57,20 @@ pub(crate) fn check(
         }
     } else {
         let pattern = admitted_pattern(method, &query)?;
-        collect(pattern, method, &mut patterns)?;
+        if !exact {
+            collect(pattern, method, &mut patterns)?;
+        }
         pattern
     };
     if let Some(answer) = result {
         match (&query, answer) {
+            (Query::Construct { .. }, Answer::Construct { nquads }) if exact => {
+                let g = sparq_zk_exact::Construct::from_nquads(nquads)
+                    .map_err(|_| Rejection::ResultForm)?;
+                if g.len() > req.max_result_size as usize {
+                    return Err(Rejection::ResultSize);
+                }
+            }
             (Query::Ask { .. }, Answer::Ask(value)) => {
                 if method.result_kind == ResultKind::Contained && !value {
                     return Err(Rejection::RequiresCompleteDataset);
@@ -75,17 +93,29 @@ pub(crate) fn check(
                 {
                     return Err(Rejection::ResultForm);
                 }
-                let pattern = match pattern {
-                    G::Slice {
-                        inner,
-                        length: Some(n),
-                        ..
-                    } if extended && *n == rows.len() => inner.as_ref(),
-                    other => other,
-                };
-                let inner = match pattern {
-                    G::Distinct { inner } => inner.as_ref(),
-                    _ => pattern,
+                let inner = if exact {
+                    // An exact slice can return fewer rows than its limit.
+                    let mut inner = pattern;
+                    while let G::Distinct { inner: a }
+                    | G::Reduced { inner: a }
+                    | G::Slice { inner: a, .. } = inner
+                    {
+                        inner = a;
+                    }
+                    inner
+                } else {
+                    let pattern = match pattern {
+                        G::Slice {
+                            inner,
+                            length: Some(n),
+                            ..
+                        } if extended && *n == rows.len() => inner.as_ref(),
+                        other => other,
+                    };
+                    match pattern {
+                        G::Distinct { inner } => inner.as_ref(),
+                        _ => pattern,
+                    }
                 };
                 let G::Project {
                     variables: expected,
@@ -128,6 +158,11 @@ fn admitted_pattern<'a>(method: &Declaration, query: &'a Query) -> Outcome<&'a G
         }
         (true, ResultKind::Contained, Query::Select { .. }) => {
             return Err(Rejection::RequiresCompleteDataset);
+        }
+        (false, ResultKind::Exact, Query::Construct { pattern, .. })
+            if method.iri == sparq_zk_exact::METHOD =>
+        {
+            pattern
         }
         (false, ResultKind::Exact, Query::Ask { pattern, .. } | Query::Select { pattern, .. }) => {
             pattern

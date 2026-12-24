@@ -17,7 +17,7 @@ release — see the release watch below.
 Published sparq crates must keep these patches (§8 is a security control, §10 is load-bearing
 for `sparq-engine`), and a `[patch]` section never reaches crates.io consumers. So this tree
 is published as **`sparq-spargebra`** (library name still `spargebra`), and the workspace
-dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.6", path =
+dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.8", path =
 "vendor/spargebra", .. }`. Third-party crates that name upstream `spargebra` (oxigraph and
 friends in the bench/differential harnesses) reach it through the unpublished re-export shim
 `vendor/spargebra-shim`, which the root `[patch.crates-io]` points at. The fork is versioned
@@ -431,3 +431,46 @@ Under [SPARQL 1.1 grammar notes 3 and 6](https://www.w3.org/TR/sparql11-query/#g
 A comment and newline between the plus and the number also leave a path
 modifier. Neither `?` nor `*` starts a number. The existing variable check
 recognizes `?1` as a variable, while `? 1` and `*1` use path modifiers.
+
+## 17. Resolve relative IRI references consistently
+
+The fork exports `spargebra::resolve_iri_reference` starting with version
+`0.4.7`. The IRIREF rule uses it for parsed terms and relative BASE and
+PREFIX declarations in queries and updates. Query evaluation uses the
+same function for string operands of IRI and URI. UPDATE WHERE expressions
+do not yet receive the operation's BASE.
+It removes dot segments after merging relative paths, including when
+the reference supplies an authority or the base directory contains dot
+segments. Absolute RDF terms retain their spelling. If the merged path
+starts with `//` without an authority, resolution fails. Serializing such
+a path would introduce an authority. See
+[RFC 3986 section 5.2](https://www.rfc-editor.org/rfc/rfc3986#section-5.2)
+and the regression tests in `crates/sparq-engine/tests/query_base_scope.rs`.
+
+## 18. Bind variable aliases in GROUP BY
+
+Starting with `0.4.8`, the parser uses a bare variable directly only
+when it has no alias. For `GROUP BY (?x AS ?k)` it extends the input
+with `?k` bound to `?x`, then groups on `?k`. HAVING and projection
+can both use the key. The regression in
+`crates/sparq-engine/tests/aggregate_identity.rs` compares both forms
+against explicit typed answers.
+
+An alias must introduce a fresh variable, as for BIND. Given
+`VALUES (?x ?y) {(1 1)(2 1)}`, both `GROUP BY (?x AS ?y)` and
+`GROUP BY (?x AS ?k) (?y AS ?k)` are parse errors. This applies to
+expression aliases and unbound columns too. Use `GROUP BY ?x` to group
+on an existing variable. The same regression checks that an earlier key
+can be read and a variable hidden by a subquery can be reused.
+
+Check the keys in source order. A leading bare key reserves its name,
+so `GROUP BY ?k (?x AS ?k)` fails. The reverse order
+`GROUP BY (?x AS ?k) ?k` introduces a fresh alias and reads it again.
+It groups like `BIND(?x AS ?k)` followed by `GROUP BY ?k ?k`.
+
+## 19. Separate the ADJUST algebra from its grammar
+
+The optional `sep-0002-algebra` feature exposes `Function::Adjust` and
+its formatting for exhaustive visitors. Only `sep-0002` enables ADJUST
+syntax. It includes the algebra feature. A production build alongside
+the exact planner therefore keeps the default parser grammar.

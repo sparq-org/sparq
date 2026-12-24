@@ -1,0 +1,1095 @@
+//! Public range analysis. Join alternatives by union, including through
+//! aliases and correlated expressions. Filters never narrow a private domain.
+//! Any expression outside the guaranteed representation fails admission.
+use super::*;
+use ark_bn254::Fr;
+use ark_ff::{BigInteger, PrimeField};
+use table::{SCALE, TEXT_BYTES};
+
+type Domains = BTreeMap<Var, Domain>;
+const UNIT: u128 = SCALE as u128;
+const INPUT: u128 = (1 << 96) - 1;
+const OUTPUT: u128 = (1 << 125) - 1;
+
+// Possible integer values in unscaled units. Decimal magnitude and
+// precision remain independent, including for a decimal aggregate
+// whose empty case is the integer zero.
+#[derive(Clone, Copy)]
+struct Integers {
+    lo: i128,
+    hi: i128,
+}
+impl Integers {
+    const ZERO: Self = Self { lo: 0, hi: 0 };
+
+    fn bounded(magnitude: u128) -> Self {
+        let hi = (magnitude / UNIT) as i128;
+        Self { lo: -hi, hi }
+    }
+    fn union(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+    fn signed(self) -> Option<Self> {
+        let lo = self.lo.max(i128::from(i64::MIN));
+        let hi = self.hi.min(i128::from(i64::MAX));
+        (lo <= hi).then_some(Self { lo, hi })
+    }
+    fn outside(self) -> bool {
+        self.lo < i128::from(i64::MIN) || self.hi > i128::from(i64::MAX)
+    }
+    fn arithmetic(self, op: char, other: Self) -> Self {
+        match op {
+            '+' => Self {
+                lo: self.lo + other.lo,
+                hi: self.hi + other.hi,
+            },
+            '-' => Self {
+                lo: self.lo - other.hi,
+                hi: self.hi - other.lo,
+            },
+            '*' => {
+                let ends = [
+                    self.lo * other.lo,
+                    self.lo * other.hi,
+                    self.hi * other.lo,
+                    self.hi * other.hi,
+                ];
+                Self {
+                    lo: *ends.iter().min().unwrap(),
+                    hi: *ends.iter().max().unwrap(),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Domain {
+    // True only with positive evidence of absence. Missing analysis
+    // and the default domain must never discharge a tie.
+    unbound: bool,
+    // Maximum scaled magnitude and maximum written fractional digits.
+    magnitude: u128,
+    // An integer operand may trigger promotion on signed overflow.
+    integer: Option<Integers>,
+    // Keep decimal truncation separate from the signed integer interval.
+    // Otherwise casting i64::MIN invents a positive endpoint of 2^63.
+    decimal: Option<u128>,
+    // Nonzero if this expression can return an integral binary64. Track
+    // the longest chain of operations since integer overflow.
+    promoted: u8,
+    boolean: bool,
+    scale: u32,
+    text: usize,
+    string: bool,
+    iri: usize,
+    blank: bool,
+    unicode: bool,
+    tagged: bool,
+    opaque: bool,
+    duration: bool,
+    // Can be a literal whose lexical form isn't a string key.
+    typed: bool,
+}
+
+// The rounded AVG remainder is strictly below twice the divisor.
+// Both it and its complement use fourteen bits in eval::average.
+const MAX_AVG_COUNT: usize = 1 << 13;
+fn require(ok: bool) -> Result<()> {
+    ok.then_some(()).ok_or(NO)
+}
+impl Domain {
+    fn unbound() -> Self {
+        Self {
+            unbound: true,
+            ..Self::default()
+        }
+    }
+
+    fn union(self, b: Self) -> Self {
+        Self {
+            unbound: self.unbound && b.unbound,
+            magnitude: self.magnitude.max(b.magnitude),
+            integer: match (self.integer, b.integer) {
+                (Some(x), Some(y)) => Some(x.union(y)),
+                (a, b) => a.or(b),
+            },
+            decimal: self.decimal.max(b.decimal),
+            promoted: self.promoted.max(b.promoted),
+            boolean: self.boolean || b.boolean,
+            scale: self.scale.max(b.scale),
+            text: self.text.max(b.text),
+            string: self.string || b.string,
+            iri: self.iri.max(b.iri),
+            blank: self.blank || b.blank,
+            unicode: self.unicode || b.unicode,
+            tagged: self.tagged || b.tagged,
+            opaque: self.opaque || b.opaque,
+            duration: self.duration || b.duration,
+            typed: self.typed || b.typed,
+        }
+    }
+    fn typed() -> Self {
+        Self {
+            typed: true,
+            ..Self::default()
+        }
+    }
+    fn boolean() -> Self {
+        Self {
+            boolean: true,
+            ..Self::typed()
+        }
+    }
+    fn with_decimal(mut self, possible: bool) -> Self {
+        self.decimal = possible.then_some(self.magnitude);
+        self
+    }
+    fn in_tier(self) -> Option<Integers> {
+        self.integer.and_then(Integers::signed)
+    }
+    fn decimal_tier(self) -> bool {
+        self.decimal.is_some() || self.integer.is_some_and(Integers::outside)
+    }
+    fn exact_binary64(self) -> bool {
+        self.scale == 0 && self.magnitude <= (1 << 53) * UNIT
+    }
+    fn cast_range(self) -> Option<Integers> {
+        [
+            self.integer,
+            self.decimal.map(Integers::bounded),
+            (self.promoted != 0).then(|| Integers::bounded(self.magnitude)),
+            self.boolean.then_some(Integers { lo: 0, hi: 1 }),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(Integers::union)
+        .and_then(Integers::signed)
+    }
+    fn numeric(magnitude: u128, scale: u32) -> Result<Self> {
+        require(magnitude <= OUTPUT && scale <= 18)?;
+        Ok(Self {
+            magnitude,
+            integer: Some(Integers::bounded(magnitude)),
+            decimal: (scale != 0).then_some(magnitude),
+            scale,
+            ..Self::typed()
+        })
+    }
+    fn text(text: usize, unicode: bool) -> Self {
+        Self {
+            text,
+            unicode,
+            string: true,
+            ..Self::default()
+        }
+    }
+    fn iri(iri: usize) -> Self {
+        Self {
+            iri,
+            ..Self::default()
+        }
+    }
+    fn any() -> Self {
+        Self {
+            unbound: false,
+            magnitude: INPUT,
+            integer: Some(Integers::bounded(INPUT)),
+            decimal: Some(INPUT),
+            promoted: 0,
+            boolean: true,
+            scale: 18,
+            text: usize::MAX,
+            string: true,
+            iri: usize::MAX,
+            blank: true,
+            unicode: true,
+            tagged: true,
+            opaque: true,
+            duration: true,
+            typed: true,
+        }
+    }
+    fn term(t: &Term) -> Result<Self> {
+        let [_, k, v] = table::encode(t).map_err(|_| NO)?;
+        Ok(match t {
+            Term::NamedNode(i) => Self::iri(i.as_str().len()),
+            Term::Literal(l)
+                if l.language().is_some() || l.datatype() == oxrdf::vocab::xsd::STRING =>
+            {
+                let len = l.value().len().max(l.language().map_or(0, str::len));
+                Self {
+                    tagged: l.language().is_some(),
+                    ..Self::text(len, !l.value().is_ascii())
+                }
+            }
+            Term::Literal(l)
+                if [table::INT, table::DEC, table::DEC_ZERO]
+                    .iter()
+                    .any(|&i| k == Fr::from(i)) =>
+            {
+                let m = v.min(-v).into_bigint().to_bytes_le();
+                let mut number = Self::numeric(
+                    u128::from_le_bytes(m[..16].try_into().unwrap()),
+                    l.value().split_once('.').map_or(0, |(_, f)| f.len() as u32),
+                )?;
+                number.integer = (k == Fr::from(table::INT)).then(|| {
+                    let n = (number.magnitude / UNIT) as i128;
+                    let n = if v > -v { -n } else { n };
+                    Integers { lo: n, hi: n }
+                });
+                number.with_decimal(k != Fr::from(table::INT))
+            }
+            Term::Literal(l) => {
+                let opaque = k == Fr::from(table::OTHER);
+                require(
+                    !opaque
+                        || !l
+                            .datatype()
+                            .as_str()
+                            .starts_with("http://www.w3.org/2001/XMLSchema#"),
+                )?;
+                Self {
+                    opaque,
+                    boolean: k == Fr::from(table::BOOL),
+                    duration: k == Fr::from(table::DURATION),
+                    ..Self::typed()
+                }
+            }
+            _ => Self::default(),
+        })
+    }
+    fn math(self, op: char, b: Self) -> (u128, u32) {
+        let a = self.magnitude;
+        let scale = self.scale.max(b.scale);
+        match op {
+            '+' | '-' => (a + b.magnitude, scale),
+            '*' => {
+                // Bound the product using a rounded-up whole factor. The
+                // sum of written scales also bounds the engine mantissa.
+                let m = a
+                    .saturating_mul(b.magnitude.div_ceil(UNIT))
+                    .min(b.magnitude.saturating_mul(a.div_ceil(UNIT)));
+                (m, self.scale + b.scale)
+            }
+            '/' => {
+                // The smallest nonzero divisor is 10^-scale. This also
+                // bounds the shifted dividend for the engine's division.
+                (a.saturating_mul(10u128.pow(b.scale)), 18)
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+fn merge(mut a: Domains, b: &Domains) -> Domains {
+    for (&v, &d) in b {
+        a.entry(v)
+            .and_modify(|old| *old = old.union(d))
+            .or_insert(d);
+    }
+    a
+}
+struct Analysis<'a>(
+    &'a [Term],
+    &'a Node,
+    u64,
+    std::cell::RefCell<&'a mut ResourceReport>,
+    OrderExamples,
+);
+// What the consumer of this node needs. A projection can hide a sort
+// operand without erasing its rank. A predicate can observe its input
+// even if the final result is just a count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    Cardinality,
+    Rows,
+    Ordered,
+}
+
+pub(super) fn check(
+    program: &Program,
+    report: &mut ResourceReport,
+    folded: bool,
+    examples: OrderExamples,
+) -> Result<(usize, Option<usize>)> {
+    let need = if program.names.is_none() && !program.construct() {
+        Need::Cardinality
+    } else if program.ordered {
+        Need::Ordered
+    } else {
+        Need::Rows
+    };
+    let analysis = Analysis(
+        &program.params,
+        &program.root,
+        program.profile,
+        std::cell::RefCell::new(report),
+        examples,
+    );
+    let vars = if folded {
+        Domains::new()
+    } else {
+        analysis.node(&program.root, &Domains::new(), need)?
+    };
+    let tie = if program.ordered_result() {
+        let (source, key) = match &program.root.op {
+            Op::Slice(_, _, scan, a) => (a.as_ref(), *scan),
+            _ => (&program.root, None),
+        };
+        analysis.complete_order(
+            source,
+            &vars,
+            program.release_scan.or(key),
+            Some(program),
+            &program.output,
+        )?
+    } else {
+        None
+    };
+    Ok((
+        program
+            .output
+            .iter()
+            .filter(|v| vars.get(v).is_some_and(|d| d.blank))
+            .count(),
+        tie,
+    ))
+}
+impl Analysis<'_> {
+    // Every ordered release and every observable cut needs a complete
+    // rank on distinct output tuples. A cut cannot consult hidden rows
+    // on the verifier. Only a full release can use a visible object.
+    fn complete_order(
+        &self,
+        input: &Node,
+        vars: &Domains,
+        scan: Option<ScanOrder>,
+        release: Option<&Program>,
+        projection: &[Var],
+    ) -> Result<Option<usize>> {
+        let public_sort = release.is_some_and(|p| p.public_order.is_some());
+        if let Some(p) = release {
+            if p.limit <= 1 || (public_sort && !p.private) {
+                // A checked closed SELECT is compared to the original
+                // query in full. Its public sort also checks key identity.
+                return Ok(None);
+            }
+            if public_sort {
+                self.guard(
+                    projection
+                        .iter()
+                        .all(|v| !vars.get(v).is_some_and(|d| d.blank)),
+                    "order key may distinguish blank nodes",
+                )?;
+                if p.projection.is_some() || p.text.is_some() {
+                    // A reversible image ordered by that image alone.
+                    return Ok(None);
+                }
+            }
+        }
+        if input.inline_window() || scan.is_some_and(|k| k.refine || release.is_none()) {
+            return Ok(None);
+        }
+        if release.is_some() {
+            if let Some(i) = input.object_column() {
+                if vars.get(&projection[i]).is_some_and(|d| !d.blank) {
+                    return Ok(Some(i));
+                }
+            }
+        }
+        let covered = projection.iter().all(|v| {
+            vars.get(v).is_some_and(|d| {
+                d.unbound
+                    || ((public_sort || input.projects_order_key(*v))
+                        && !d.typed
+                        && !d.blank
+                        && !d.tagged)
+            })
+        });
+        let reason = if release.is_some() {
+            "ordered result has no complete tie order"
+        } else {
+            "slice input order is not determined"
+        };
+        self.guard(covered, reason)?;
+        Ok(None)
+    }
+
+    fn bound(&self, name: &str, actual: u128, limit: u128) -> Result<()> {
+        if actual > limit {
+            self.3
+                .borrow_mut()
+                .first_failure
+                .get_or_insert_with(|| format!("{name} {actual} > {limit}"));
+            return Err(NO);
+        }
+        Ok(())
+    }
+    fn guard(&self, allowed: bool, reason: &str) -> Result<()> {
+        if !allowed {
+            self.3
+                .borrow_mut()
+                .first_failure
+                .get_or_insert_with(|| reason.to_owned());
+            return Err(NO);
+        }
+        Ok(())
+    }
+    fn order(&self, x: Domain) -> Result<()> {
+        let len = if x.iri == usize::MAX {
+            sparq_merkle_suite::columns::WIDE_IRI_BYTES
+        } else {
+            x.iri
+        };
+        self.bound("private IRI order bytes", len as u128, 30)?;
+        self.short("private text order bytes", x)?;
+        self.guard(!x.duration, "private order key may contain a duration")
+    }
+    fn average_divisor(&self, count: usize) -> Result<()> {
+        self.bound("AVG divisor", count as u128, MAX_AVG_COUNT as u128)
+    }
+    fn short(&self, operand: &str, x: Domain) -> Result<()> {
+        let bytes = if x.text == usize::MAX { 128 } else { x.text };
+        self.bound(operand, bytes as u128, TEXT_BYTES as u128)?;
+        self.guard(!x.opaque, "text operand may contain an opaque literal")
+    }
+    fn signed(&self, name: &str, x: Integers) -> Result<()> {
+        self.bound(
+            &format!("{name} positive integer magnitude"),
+            x.hi.max(0) as u128,
+            i64::MAX as u128,
+        )?;
+        self.bound(
+            &format!("{name} negative integer magnitude"),
+            x.lo.min(0).unsigned_abs(),
+            i64::MIN.unsigned_abs() as u128,
+        )
+    }
+    fn result(&self, name: &str, m: u128, scale: u32, integer: Option<Integers>) -> Result<Domain> {
+        self.bound(&format!("{name} scaled magnitude"), m, OUTPUT)?;
+        self.bound(&format!("{name} fractional digits"), scale as u128, 18)?;
+        if let Some(range) = integer {
+            self.signed(name, range)?;
+        }
+        let mut d = Domain::numeric(m, scale)?;
+        d.integer = integer;
+        Ok(d)
+    }
+    fn input(&self) -> Domain {
+        if self.2 == sparq_merkle_suite::columns::SCHEMA {
+            Domain::any()
+        } else {
+            Domain {
+                magnitude: (1 << 123) - 1,
+                integer: Some(Integers::bounded((1 << 123) - 1)),
+                decimal: Some((1 << 123) - 1),
+                text: 128,
+                iri: 256,
+                ..Domain::any()
+            }
+        }
+    }
+    fn atom(&self, a: &Atom, vars: &Domains) -> Result<Domain> {
+        match a {
+            Atom::Var(v) => Ok(vars.get(v).copied().unwrap_or_default()),
+            Atom::Param(i) => Domain::term(&self.0[*i]),
+        }
+    }
+    fn compatible(&self, left: Domain, right: Domain) -> Result<()> {
+        self.guard(
+            (left.promoted == 0 || right.exact_binary64())
+                && (right.promoted == 0 || left.exact_binary64()),
+            "binary64 promotion requires an exactly representable integral peer",
+        )
+    }
+    fn test(&self, t: &Test, vars: &Domains) -> Result<()> {
+        match t {
+            Test::Not(t) => self.test(t, vars)?,
+            Test::And(a, b) | Test::Or(a, b) => {
+                self.test(a, vars)?;
+                self.test(b, vars)?;
+            }
+            Test::Exists(n) => {
+                self.node(n, vars, Need::Cardinality)?;
+            }
+            Test::Compare(c, a, b) => {
+                let (left, right) = (self.expr(a, vars)?, self.expr(b, vars)?);
+                if !matches!(c, Comparison::Same) {
+                    self.compatible(left, right)?;
+                }
+                if !matches!(c, Comparison::Same | Comparison::Eq) {
+                    if left.string && right.string {
+                        self.short("comparison left text bytes", left)?;
+                        self.short("comparison right text bytes", right)?;
+                    }
+                    self.guard(
+                        !left.duration || !right.duration,
+                        "comparison may order two durations",
+                    )?;
+                }
+            }
+            Test::Ebv(x) => {
+                self.expr(x, vars)?;
+            }
+            Test::In(x, items) => {
+                let left = self.expr(x, vars)?;
+                for item in items {
+                    self.compatible(left, self.expr(item, vars)?)?;
+                }
+            }
+            Test::Bound(_) => (),
+        }
+        Ok(())
+    }
+    fn expr(&self, e: &Expr, vars: &Domains) -> Result<Domain> {
+        let d = self.domain(e, vars)?;
+        self.3.borrow_mut().expressions.push(Width {
+            encoding: WidthEncoding::Term,
+            magnitude_scaled: d.magnitude,
+            fractional_digits: d.scale,
+            lexical_bytes: if d.text == usize::MAX { 128 } else { d.text },
+            iri_bytes: if d.iri == usize::MAX { 256 } else { d.iri },
+        });
+        Ok(d)
+    }
+    fn domain(&self, e: &Expr, vars: &Domains) -> Result<Domain> {
+        let eval = |x| self.expr(x, vars);
+        match e {
+            Expr::Term(a) => self.atom(a, vars),
+            Expr::Truth(t) => {
+                self.test(t, vars)?;
+                Ok(Domain::boolean())
+            }
+            Expr::If(t, a, b) => {
+                self.test(t, vars)?;
+                Ok(eval(a)?.union(eval(b)?))
+            }
+            Expr::Plus(a) => eval(a),
+            Expr::Math(op, a, b, fixed) => {
+                let (x, y) = (eval(a)?, eval(b)?);
+                let mut promoted = x.promoted.max(y.promoted);
+                if promoted != 0 {
+                    self.guard(
+                        matches!(op, '+' | '-') && promoted < 32,
+                        "unsupported arithmetic on a promoted binary64",
+                    )?;
+                    self.compatible(x, y)?;
+                    promoted += 1;
+                }
+                // The engine parses integer spellings outside i64 into
+                // scale-zero decimals. Only pairs inside i64 can overflow
+                // to a double. Each such endpoint product fits i128.
+                let integer = match (op, x.in_tier(), y.in_tier()) {
+                    ('/', _, _) => None,
+                    (_, Some(a), Some(b)) => {
+                        let range = a.arithmetic(*op, b);
+                        if range.outside() {
+                            promoted = promoted.max(1);
+                        }
+                        range.signed()
+                    }
+                    _ => None,
+                };
+                let (mut m, scale) = x.math(*op, y);
+                if promoted != 0 {
+                    // Each of the two integral conversions and one binary
+                    // operation incurs relative error <= 2^-53. For sums
+                    // use the sum of magnitudes, including cancellation.
+                    // Even 2^-50 of OUTPUT / UNIT is below 65536. Overflow
+                    // starts near 2^63. At most 31 additions of at most
+                    // 2^53 cannot reach zero (including negative zero).
+                    m = m.saturating_add(65536 * UNIT);
+                }
+                let mut d = self
+                    .result(&format!("{op} result"), m, scale, integer)?
+                    .with_decimal(*op == '/' || x.decimal_tier() || y.decimal_tier());
+                d.promoted = promoted;
+                let in_range = promoted == 0
+                    && !x.integer.is_some_and(Integers::outside)
+                    && !y.integer.is_some_and(Integers::outside);
+                require(*fixed.get_or_init(|| in_range) == in_range)?;
+                Ok(d)
+            }
+            Expr::Coalesce(args) => args
+                .iter()
+                .try_fold(Domain::default(), |d, a| Ok(d.union(eval(a)?))),
+            Expr::Call(f, args) => {
+                use Function::*;
+                let ds = args.iter().map(eval).collect::<Result<Vec<_>>>()?;
+                let x = ds[0];
+                match f {
+                    IsIri | IsLiteral | IsNumeric | IsBlank => Ok(Domain::boolean()),
+                    Abs | Round | Ceil | Floor => {
+                        let mut d = if *f == Abs {
+                            let range = x.in_tier().and_then(|r| {
+                                Integers {
+                                    lo: 0,
+                                    hi: r.lo.abs().max(r.hi.abs()),
+                                }
+                                .signed()
+                            });
+                            self.result("ABS", x.magnitude, x.scale, range)?
+                        } else {
+                            self.result(
+                                "rounding",
+                                x.magnitude.div_ceil(UNIT) * UNIT,
+                                0,
+                                x.in_tier(),
+                            )?
+                        }
+                        .with_decimal(x.decimal_tier());
+                        let min = x.in_tier().is_some_and(|r| r.lo == i128::from(i64::MIN));
+                        d.promoted = x.promoted.max(u8::from(*f == Abs && min));
+                        Ok(d)
+                    }
+                    Custom(dt) => {
+                        self.guard(
+                            !x.opaque && !x.string,
+                            "numeric cast input may be a string or opaque literal",
+                        )?;
+                        if dt.as_str().ends_with("#boolean") {
+                            return Ok(Domain::boolean());
+                        }
+                        let range = x.cast_range();
+                        let magnitude = range
+                            .map_or(0, |r| r.lo.unsigned_abs().max(r.hi.unsigned_abs()) * UNIT);
+                        self.result("integer cast", magnitude, 0, range)
+                    }
+                    Seconds => self.result("SECONDS", 60 * UNIT, 3, None),
+                    Year | Month | Day | Hours | Minutes => Domain::numeric(9999 * UNIT, 0),
+                    Timezone => Ok(Domain {
+                        duration: true,
+                        ..Domain::typed()
+                    }),
+                    Tz => Ok(Domain::text(6, false)),
+                    Datatype => {
+                        self.guard(!x.opaque, "DATATYPE input may contain an opaque literal")?;
+                        Ok(Domain::iri(usize::MAX))
+                    }
+                    Lang => {
+                        self.short("LANG input bytes", x)?;
+                        Ok(Domain::text(if x.tagged { TEXT_BYTES } else { 0 }, false))
+                    }
+                    _ => {
+                        for (i, d) in ds.iter().enumerate() {
+                            self.short(&format!("{f:?} argument {} bytes", i + 1), *d)?;
+                        }
+                        let mut text = Domain {
+                            tagged: x.tagged,
+                            ..Domain::text(x.text, x.unicode)
+                        };
+                        match f {
+                            StrLen => return Domain::numeric(TEXT_BYTES as u128 * UNIT, 0),
+                            LangMatches | Contains | StrStarts | StrEnds => {
+                                return Ok(Domain::boolean())
+                            }
+                            UCase | LCase => {
+                                self.guard(!x.unicode, "private case mapping may require Unicode")?
+                            }
+                            Str => {
+                                self.guard(!x.typed, "STR input may contain a typed literal")?;
+                                text = Domain::text(x.text.max(x.iri), x.unicode || x.iri > 0);
+                            }
+                            StrLang => text.tagged = true,
+                            EncodeForUri => text = Domain::text(x.text * 3, false),
+                            Concat => {
+                                text.text = ds.iter().map(|d| d.text).sum();
+                                text.unicode = ds.iter().any(|d| d.unicode);
+                            }
+                            Replace | SubStr | StrBefore | StrAfter => (),
+                            _ => return Err(NO),
+                        }
+                        self.short(&format!("{f:?} result bytes"), text)?;
+                        Ok(text)
+                    }
+                }
+            }
+        }
+    }
+    fn node(&self, n: &Node, outer: &Domains, need: Need) -> Result<Domains> {
+        let child = |a| self.node(a, outer, Need::Rows);
+        let ranked = |a| {
+            let input = if need == Need::Ordered {
+                Need::Ordered
+            } else {
+                Need::Rows
+            };
+            self.node(a, outer, input)
+        };
+        let mut out = Domains::new();
+        match &n.op {
+            Op::Scan(page, atoms) => {
+                let name = match atoms[1] {
+                    Atom::Param(i) => match &self.0[i] {
+                        Term::NamedNode(i) => i.as_str(),
+                        _ => return Err(NO),
+                    },
+                    _ => "",
+                };
+                let (mut subject, mut object) = if self.2 != sparq_merkle_suite::columns::SCHEMA {
+                    (
+                        Domain::iri(256),
+                        if name == table::NAME {
+                            Domain::text(128, true)
+                        } else {
+                            self.input()
+                        },
+                    )
+                } else {
+                    match table::text_limit(name) {
+                        Some(len) if *page != 0 && name != table::NAME => (
+                            Domain::iri(30),
+                            Domain {
+                                text: len,
+                                iri: 30,
+                                opaque: false,
+                                duration: false,
+                                ..Domain::any()
+                            },
+                        ),
+                        Some(len) => (Domain::iri(usize::MAX), Domain::text(len, true)),
+                        None => (Domain::iri(usize::MAX), Domain::any()),
+                    }
+                };
+                if name == sparq_merkle_suite::columns::DATE {
+                    object = Domain::typed();
+                }
+                if table::quantity(name, self.2) {
+                    object = Domain::numeric((1 << 123) - 1, 18)?;
+                }
+                if table::account_iri(name, self.2) {
+                    object = Domain::iri(256);
+                }
+                (subject.blank, object.blank) = scan_blanks(name, self.2);
+                for (a, d) in atoms.iter().zip([subject, Domain::iri(usize::MAX), object]) {
+                    if let Atom::Var(v) = a {
+                        out.insert(*v, d);
+                    }
+                }
+            }
+            Op::Values(rows) => {
+                for (v, a) in rows.iter().flatten() {
+                    let d = out.entry(*v).or_default();
+                    *d = d.union(self.atom(a, outer)?);
+                }
+                // No supplied cell in any row, including an empty table.
+                for v in &n.schema {
+                    out.entry(*v).or_insert_with(Domain::unbound);
+                }
+            }
+            Op::Binary(op, a, b) => {
+                if matches!(op, Binary::Minus)
+                    && a.schema
+                        .intersection(&b.schema)
+                        .any(|v| outer.contains_key(v))
+                {
+                    self.guard(
+                        a.schema
+                            .union(&b.schema)
+                            .all(|v| !outer.get(v).is_some_and(|d| d.blank)),
+                        "correlated MINUS may capture a blank node",
+                    )?;
+                }
+                out = merge(child(a)?, &child(b)?);
+                if let Binary::Optional(Some(t)) = op {
+                    self.test(t, &merge(out.clone(), outer))?;
+                }
+            }
+            Op::Filter(t, a) => {
+                out = ranked(a)?;
+                self.test(t, &merge(out.clone(), outer))?;
+            }
+            Op::Order(keys, a) => {
+                out = child(a)?;
+                let vars = merge(out.clone(), outer);
+                for (e, _) in keys {
+                    let value = self.expr(e, &vars)?;
+                    // The circuit encodes the blank family but no private
+                    // lexical labels. Check even keys hidden by projection.
+                    self.guard(
+                        need != Need::Ordered || a.live <= 1 || !value.blank,
+                        "order key may distinguish blank nodes",
+                    )?;
+                    if a.subject_page(e)
+                        .is_some_and(|page| table::ordered_subject(page, self.2))
+                    {
+                        continue;
+                    }
+                    self.order(value)?;
+                }
+            }
+            Op::Graph(atom, a) => {
+                out = child(a)?;
+                if let Atom::Var(v) = atom {
+                    out.insert(
+                        *v,
+                        Domain {
+                            blank: true,
+                            ..Domain::iri(usize::MAX)
+                        },
+                    );
+                }
+            }
+            Op::Project(a) => {
+                out = self.node(a, &Domains::new(), need)?;
+                for v in n.schema.difference(&a.schema) {
+                    out.insert(*v, Domain::unbound());
+                }
+            }
+            Op::Slice(start, end, scan_order, a) => {
+                // Independently validate the consumer before accepting a
+                // matrix that discards row identities.
+                if matches!(
+                    n.multiplicity,
+                    Multiplicity::Window {
+                        count_only: true,
+                        ..
+                    }
+                ) {
+                    self.guard(need == Need::Cardinality, "slice requires row identities")?;
+                }
+                let cut = end > start && *start < a.live && (*start != 0 || *end < a.live);
+                let chooses = cut && need != Need::Cardinality;
+                out = self.node(a, outer, if chooses { Need::Ordered } else { need })?;
+                // A single final tuple can label blanks by first occurrence
+                // within that tuple. For larger cuts, or a subquery reused in
+                // a join, require ground keys to avoid private label choices.
+                if need != Need::Cardinality
+                    && end > start
+                    && (*start != 0 || *end < a.bound)
+                    && !(std::ptr::eq(n, self.1) && end - start == 1)
+                {
+                    self.guard(
+                        n.projection
+                            .iter()
+                            .all(|v| !out.get(v).is_some_and(|d| d.blank)),
+                        "slice key may contain a blank node",
+                    )?;
+                }
+                // A cut is observable only if it can separate occurrences.
+                // A direct key over an IRI or plain string identifies the
+                // original term. Numeric or temporal value equality cannot.
+                if chooses {
+                    self.complete_order(a, &out, *scan_order, None, &n.projection)?;
+                    // A deterministic private first member can still expose
+                    // the absence of earlier members in an unordered bag.
+                    if !matches!(
+                        n.multiplicity,
+                        Multiplicity::Window {
+                            public_input: true,
+                            ..
+                        }
+                    ) {
+                        if let Err(reason) = a.row_order(self.0, self.2, self.4) {
+                            self.guard(false, reason)?;
+                        }
+                    }
+                }
+            }
+            Op::Distinct(_, a) => out = ranked(a)?,
+            Op::Hide(_, _, a) => out = child(a)?,
+            Op::Construct(items, a) => {
+                let vars = child(a)?;
+                for item in items {
+                    for (i, part) in item.iter().enumerate() {
+                        let blank = match part {
+                            Template::Fresh(_) => true,
+                            Template::Value(x) => self.atom(x, &vars)?.blank,
+                        };
+                        out.entry(i).or_default().blank |= blank;
+                    }
+                }
+            }
+            Op::Extend(v, e, a) => {
+                out = if matches!(e, Expr::Term(Atom::Var(_))) {
+                    self.node(a, outer, need)?
+                } else {
+                    ranked(a)?
+                };
+                out.insert(*v, self.expr(e, &merge(out.clone(), outer))?);
+            }
+            Op::Closure(s, o, x, y, zero, _, edge) => {
+                let endpoints = self.node(edge, &Domains::new(), Need::Rows)?;
+                // A nonempty path starts and ends on actual edge rows.
+                // At depth zero either the fixed endpoint or any node
+                // in the active graph can additionally occur on both sides.
+                let identity = if !zero {
+                    Domain::default()
+                } else if s.variable().is_none() {
+                    self.atom(s, outer)?
+                } else if o.variable().is_none() {
+                    self.atom(o, outer)?
+                } else {
+                    self.input()
+                        .union(self.atom(s, outer)?)
+                        .union(self.atom(o, outer)?)
+                };
+                for (atom, endpoint) in [(s, x), (o, y)] {
+                    if let Some(v) = atom.variable() {
+                        let edge_domain = endpoints
+                            .get(endpoint)
+                            .copied()
+                            .unwrap_or_else(|| self.input());
+                        let d = out.entry(v).or_default();
+                        *d = d.union(identity).union(edge_domain);
+                    }
+                }
+            }
+            Op::Group(keys, aggs, a) => {
+                let counts = keys.is_empty()
+                    && !aggs.is_empty()
+                    && aggs
+                        .iter()
+                        .all(|agg| agg.name == F::Count && agg.arg.is_none() && !agg.distinct);
+                let vars = if counts {
+                    self.node(a, outer, Need::Cardinality)?
+                } else {
+                    child(a)?
+                };
+                for v in keys {
+                    out.insert(*v, vars.get(v).copied().unwrap_or_default());
+                }
+                let count = a.live;
+                for agg in aggs {
+                    let x = agg
+                        .arg
+                        .as_ref()
+                        .map(|e| self.expr(e, &vars))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let single_choice = || {
+                        a.live <= 1
+                            || matches!(&agg.arg, Some(Expr::Term(Atom::Param(_))))
+                            || matches!(&agg.arg, Some(Expr::Term(Atom::Var(v))) if keys.contains(v))
+                    };
+                    let d = match &agg.name {
+                        F::Count => Domain::numeric(count as u128 * UNIT, 0)?,
+                        F::Sum | F::Avg => {
+                            self.guard(
+                                x.promoted == 0,
+                                "aggregate may consume a promoted binary64",
+                            )?;
+                            // An empty (or wholly unbound) group contributes
+                            // integer zero, even for decimal inputs. All
+                            // intermediate integer sums must fit as well.
+                            let range = x.integer.unwrap_or(Integers::ZERO).union(Integers::ZERO);
+                            let sum = self.result(
+                                &format!("{:?} sum ({} rows × {})", agg.name, count, x.magnitude),
+                                x.magnitude.saturating_mul(count as u128),
+                                x.scale,
+                                Some(Integers {
+                                    lo: range.lo * count as i128,
+                                    hi: range.hi * count as i128,
+                                }),
+                            )?;
+                            if agg.name == F::Avg {
+                                self.average_divisor(count)?;
+                                self.result("AVG", x.magnitude, 18, Some(Integers::ZERO))?
+                            } else {
+                                sum.with_decimal(x.decimal.is_some())
+                            }
+                        }
+                        F::Min | F::Max => {
+                            self.guard(
+                                x.promoted == 0,
+                                "aggregate may consume a promoted binary64",
+                            )?;
+                            self.order(x)?;
+                            self.guard(!x.blank, "aggregate choice may contain a blank node")?;
+                            x
+                        }
+                        F::Sample => {
+                            self.guard(!x.blank, "aggregate choice may contain a blank node")?;
+                            self.guard(
+                                single_choice() || agg.public_sample,
+                                "SAMPLE may distinguish private members",
+                            )?;
+                            x
+                        }
+                        F::GroupConcat { separator } => {
+                            self.short("GROUP_CONCAT input bytes", x)?;
+                            self.guard(
+                                !x.typed && x.iri == 0,
+                                "GROUP_CONCAT requires string arguments",
+                            )?;
+                            let sep = separator.as_deref().unwrap_or(" ");
+                            let size = count * x.text + count.saturating_sub(1) * sep.len();
+                            self.bound(
+                                "GROUP_CONCAT result bytes",
+                                size as u128,
+                                TEXT_BYTES as u128,
+                            )?;
+                            self.guard(
+                                single_choice() || a.inline_order(),
+                                "GROUP_CONCAT input order is not determined",
+                            )?;
+                            Domain::text(size, x.unicode || !sep.is_ascii())
+                        }
+                        _ => return Err(NO),
+                    };
+                    out.insert(agg.out, d);
+                }
+            }
+        }
+        out.retain(|v, _| n.schema.contains(v));
+        Ok(out)
+    }
+}
+
+#[test]
+fn divisor_at_the_remainder_boundary() {
+    let mut report = ResourceReport::default();
+    let program = Program::compile(
+        "SELECT ?x { VALUES ?x { 1 } }",
+        1,
+        1,
+        sparq_merkle_suite::columns::SCHEMA,
+        &mut report,
+    )
+    .unwrap();
+    let analysis = Analysis(
+        &program.params,
+        &program.root,
+        program.profile,
+        std::cell::RefCell::new(&mut report),
+        OrderExamples::default(),
+    );
+    assert!(analysis.average_divisor(8192).is_ok());
+    assert!(analysis.average_divisor(8193).is_err());
+    assert_eq!(
+        report.first_failure.as_deref(),
+        Some("AVG divisor 8193 > 8192")
+    );
+}
+
+#[test]
+fn a_missing_domain_cannot_establish_tie_order() {
+    let mut report = ResourceReport::default();
+    let program = Program::compile(
+        "SELECT ?x { ?s <urn:payments:p> ?x }",
+        1,
+        64,
+        sparq_merkle_suite::columns::NUMERIC_SCHEMA,
+        &mut report,
+    )
+    .unwrap();
+    let analysis = Analysis(
+        &program.params,
+        &program.root,
+        program.profile,
+        std::cell::RefCell::new(&mut report),
+        OrderExamples::default(),
+    );
+    assert!(!program.output.is_empty());
+    assert!(analysis
+        .complete_order(&program.root, &Domains::new(), None, None, &program.output)
+        .is_err());
+    assert_eq!(
+        report.first_failure.as_deref(),
+        Some("slice input order is not determined")
+    );
+}

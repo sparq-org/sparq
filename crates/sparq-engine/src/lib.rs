@@ -989,6 +989,8 @@ impl PreparedQuery {
     /// # Errors
     /// Rejects unsupported labels or announcements requiring different EBV rules.
     pub fn from_query_with_versions(query: Query, versions: Vec<String>) -> Result<Self, String> {
+        #[cfg(feature = "zk")]
+        zk::record_preparation();
         let prepared = Self {
             query,
             versions,
@@ -1136,6 +1138,8 @@ impl PreparedQuery {
 impl From<Query> for PreparedQuery {
     /// Wraps already-parsed (or programmatically built / rewritten) algebra.
     fn from(query: Query) -> PreparedQuery {
+        #[cfg(feature = "zk")]
+        zk::record_preparation();
         PreparedQuery {
             query,
             versions: Vec::new(),

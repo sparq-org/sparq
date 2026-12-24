@@ -24,6 +24,7 @@ enum Op<'a> {
     Column(usize),
     Bound(usize),
     Unbound,
+    Error,
     Bool(bool),
     Captured(&'a Term),
     Iri(&'a oxrdf::NamedNode),
@@ -186,7 +187,7 @@ impl<'a> Program<'a> {
                     self.emit(graph, arg, dst)?;
                     jumps.push(self.push(dst, Op::Jump(0)));
                 }
-                self.push(dst, Op::Unbound);
+                self.push(dst, Op::Error);
                 for jump in jumps {
                     self.code[jump].1 = Op::Coalesce(self.code.len());
                 }
@@ -323,6 +324,7 @@ pub(super) fn eval_scalar(
             Op::Column(col) => term_of(graph, local, row[col]).map_or(Value::Unbound, Value::Term),
             Op::Bound(col) => Value::Bool(row[col] != NO_ID),
             Op::Unbound => Value::Unbound,
+            Op::Error => Value::Error,
             Op::Bool(b) => Value::Bool(b),
             Op::Captured(t) => Value::Term(t.clone()),
             Op::Iri(n) => Value::Term(Term::NamedNode(n.clone())),
