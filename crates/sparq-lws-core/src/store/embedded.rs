@@ -89,6 +89,9 @@ use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqErro
 use super::sparql;
 use super::timestamp;
 
+mod snapshot;
+pub(super) use snapshot::Snapshots;
+
 /// The OS-thread name the [`Graph`]-owning actor runs under. Named so a `ps`/profiler/crash dump
 /// attributes engine CPU to the data path, and so the tests can assert that engine work really does
 /// run on the dedicated thread (not a tokio worker or blocking-pool thread).
@@ -513,12 +516,17 @@ impl EmbeddedSparqClient {
             .await
     }
 
-    /// Hand `graph` to a freshly-spawned [`GraphActor`] and wrap it as a client. The single place a
-    /// `Graph` is moved onto its owning thread, shared by both constructors.
-    fn over(graph: Graph) -> Result<Self, SparqError> {
+    /// Give an existing graph to a new actor. For example, use a fork of a
+    /// snapshot to check its wrapped keys before restoring it. Use
+    /// [Self::open_data_dir] for a live native store so retained pins are loaded.
+    pub fn over(graph: Graph) -> Result<Self, SparqError> {
+        Self::with_lifecycle(graph, super::Lifecycle::default())
+    }
+
+    fn with_lifecycle(graph: Graph, lifecycle: super::Lifecycle) -> Result<Self, SparqError> {
         Ok(Self {
             actor: Arc::new(GraphActor::spawn(graph)?),
-            lifecycle: Default::default(),
+            lifecycle: Arc::new(lifecycle),
             round_trips: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -546,35 +554,8 @@ impl EmbeddedSparqClient {
         q: String,
         max_bytes: usize,
     ) -> Result<Option<Vec<String>>, SparqError> {
-        self.dispatch(move |graph| {
-            let result =
-                sparq_engine::query(graph, &q).map_err(|e| engine_err("list_children", e))?;
-            let child_col = var_col(&result, "child").ok_or_else(|| {
-                SparqError::Backend("fatal: select-children result missing ?child column".into())
-            })?;
-            let mut children = Vec::with_capacity(result.rows.len());
-            let mut bytes = 0usize;
-            for row in &result.rows {
-                // A `SELECT ?child` row MUST carry a bound `child`. A missing/unbound value is a
-                // malformed result, NOT an empty list — surface it as a fatal error (the same
-                // fail-closed posture as the HTTP impl), because `list_children` feeds the
-                // empty-container DELETE check (a silently-shortened list could wrongly allow a
-                // non-empty container's delete).
-                let child =
-                    term_value(row.get(child_col).and_then(|c| c.as_ref())).ok_or_else(|| {
-                        SparqError::Backend(
-                            "fatal: select-children row missing the 'child' binding".into(),
-                        )
-                    })?;
-                bytes = bytes.saturating_add(child.len());
-                if bytes > max_bytes {
-                    return Ok(None);
-                }
-                children.push(child);
-            }
-            Ok(Some(children))
-        })
-        .await
+        self.dispatch(move |graph| graph_children(graph, &q, max_bytes))
+            .await
     }
 
     async fn dispatch<T, F>(&self, f: F) -> Result<T, SparqError>
@@ -637,6 +618,85 @@ impl EmbeddedSparqClient {
             })
             .await
     }
+}
+
+/// Every key a record in `graph` names as its bytes.
+fn graph_blob_keys(graph: &Graph) -> Result<std::collections::HashSet<String>, SparqError> {
+    let q = sparql::select_referenced_blob_keys();
+    let result =
+        sparq_engine::query(graph, &q).map_err(|e| engine_err("referenced_blob_keys", e))?;
+    let bk_col = var_col(&result, "bk").ok_or_else(|| {
+        SparqError::Backend("fatal: referenced-blob-keys result missing ?bk column".into())
+    })?;
+    let mut keys = std::collections::HashSet::with_capacity(result.rows.len());
+    for row in &result.rows {
+        // A missing `bk` binding is a malformed result — FATAL, never silently dropped: a
+        // shortened referenced set would make the reconciler treat a still-referenced blob as
+        // an orphan and DELETE live bytes. Fail-closed (the reconciler aborts the sweep).
+        let bk = term_value(row.get(bk_col).and_then(|c| c.as_ref())).ok_or_else(|| {
+            SparqError::Backend("fatal: referenced-blob-keys row missing the 'bk' binding".into())
+        })?;
+        keys.insert(bk);
+    }
+    Ok(keys)
+}
+
+/// Whether a record still names the bytes under `key`, asked in the actor job that publishes a
+/// hold on them: a snapshot between that job and the holder's own check then never names bytes
+/// already reclaimed. `dir` selects the hold directory, whose etag is the held resource. That
+/// resource answers in one lookup, and only once it moved on are all records asked.
+fn hold_names_live_bytes(graph: &Graph, dir: &str, key: &str) -> Result<bool, SparqError> {
+    let held = graph_meta(graph, dir)?.etag;
+    match graph_meta(graph, &sparql::select_meta(&held)?) {
+        Ok(now) if now.blob_key == key => return Ok(true),
+        Ok(_) | Err(SparqError::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    sparq_engine::ask(graph, &sparql::ask_blob_referenced(key))
+        .map_err(|e| engine_err("create_child/held", e))
+}
+
+/// Every key whose bytes are being reclaimed.
+fn graph_reclaiming(graph: &Graph) -> Result<Vec<String>, SparqError> {
+    let result = sparq_engine::query(graph, &sparql::select_reclaiming())
+        .map_err(|e| engine_err("reclaiming", e))?;
+    let col = var_col(&result, "k")
+        .ok_or_else(|| SparqError::Backend("fatal: reclaiming result missing ?k column".into()))?;
+    Ok(result
+        .rows
+        .iter()
+        .filter_map(|row| term_value(row.get(col).and_then(|c| c.as_ref())))
+        .collect())
+}
+
+/// The children `query` selects, or `None` once their IRIs pass `max_bytes`.
+fn graph_children(
+    graph: &Graph,
+    query: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<String>>, SparqError> {
+    let result = sparq_engine::query(graph, query).map_err(|e| engine_err("list_children", e))?;
+    let child_col = var_col(&result, "child").ok_or_else(|| {
+        SparqError::Backend("fatal: select-children result missing ?child column".into())
+    })?;
+    let mut children = Vec::with_capacity(result.rows.len());
+    let mut bytes = 0usize;
+    for row in &result.rows {
+        // A `SELECT ?child` row MUST carry a bound `child`. A missing/unbound value is a
+        // malformed result, NOT an empty list — surface it as a fatal error (the same
+        // fail-closed posture as the HTTP impl), because `list_children` feeds the
+        // empty-container DELETE check (a silently-shortened list could wrongly allow a
+        // non-empty container's delete).
+        let child = term_value(row.get(child_col).and_then(|c| c.as_ref())).ok_or_else(|| {
+            SparqError::Backend("fatal: select-children row missing the 'child' binding".into())
+        })?;
+        bytes = bytes.saturating_add(child.len());
+        if bytes > max_bytes {
+            return Ok(None);
+        }
+        children.push(child);
+    }
+    Ok(Some(children))
 }
 
 /// A graph a failed directory swap froze ([`Graph::is_frozen`]) is reported as failed, never
@@ -753,6 +813,12 @@ fn var_col(result: &sparq_engine::QueryResult, name: &str) -> Option<usize> {
     result.vars.iter().position(|v| v.as_str() == name)
 }
 
+/// Run a `select_meta` query and decode its row.
+fn graph_meta(graph: &Graph, query: &str) -> Result<ResourceMeta, SparqError> {
+    let result = sparq_engine::query(graph, query).map_err(|e| engine_err("select_meta", e))?;
+    meta_from_result(&result)
+}
+
 /// Decode a `select_meta` result into a [`ResourceMeta`]; no row ⇒ [`SparqError::NotFound`].
 fn meta_from_result(result: &sparq_engine::QueryResult) -> Result<ResourceMeta, SparqError> {
     // No row ⇒ the resource is not indexed (fail-closed: never invent metadata).
@@ -823,6 +889,10 @@ impl EmbeddedSparqClient {
         // its container-EXISTS guard matched). The builder's guarded `DELETE/INSERT … WHERE` is still
         // used VERBATIM, so the committed triples are identical to the HTTP path.
         let exists_q = sparql::ask_exists(container)?;
+        // A hold may only be published on bytes a record still names (see `hold_names_live_bytes`).
+        let hold = (super::is_hold_record(container) && !meta.blob_key.is_empty())
+            .then(|| sparql::select_meta(container).map(|dir| (dir, meta.blob_key.clone())))
+            .transpose()?;
         let previous_q = return_previous
             .then(|| sparql::select_meta(child))
             .transpose()?;
@@ -835,6 +905,11 @@ impl EmbeddedSparqClient {
                 .map_err(|e| engine_err("create_child/exists", e))?
             {
                 return Err(SparqError::NotFound);
+            }
+            if let Some((dir, key)) = hold {
+                if !hold_names_live_bytes(graph, &dir, &key)? {
+                    return Err(SparqError::NotFound);
+                }
             }
             let previous = if let Some(q) = previous_q {
                 let result = sparq_engine::query(graph, &q)
@@ -869,12 +944,7 @@ impl SparqClient for EmbeddedSparqClient {
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
         // SAME query as the HTTP/in-mem paths — the injection-safe `select_meta` builder VERBATIM.
         let q = sparql::select_meta(iri)?;
-        self.dispatch(move |graph| {
-            let result =
-                sparq_engine::query(graph, &q).map_err(|e| engine_err("select_meta", e))?;
-            meta_from_result(&result)
-        })
-        .await
+        self.dispatch(move |graph| graph_meta(graph, &q)).await
     }
 
     async fn put_meta(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
@@ -1189,19 +1259,7 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
-        let q = sparql::select_reclaiming();
-        self.dispatch(move |graph| {
-            let result = sparq_engine::query(graph, &q).map_err(|e| engine_err("reclaiming", e))?;
-            let col = var_col(&result, "k").ok_or_else(|| {
-                SparqError::Backend("fatal: reclaiming result missing ?k column".into())
-            })?;
-            Ok(result
-                .rows
-                .iter()
-                .filter_map(|row| term_value(row.get(col).and_then(|c| c.as_ref())))
-                .collect())
-        })
-        .await
+        self.dispatch(|graph| graph_reclaiming(graph)).await
     }
 
     async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
@@ -1421,28 +1479,7 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn referenced_blob_keys(&self) -> Result<std::collections::HashSet<String>, SparqError> {
-        let q = sparql::select_referenced_blob_keys();
-        self.dispatch(move |graph| {
-            let result = sparq_engine::query(graph, &q)
-                .map_err(|e| engine_err("referenced_blob_keys", e))?;
-            let bk_col = var_col(&result, "bk").ok_or_else(|| {
-                SparqError::Backend("fatal: referenced-blob-keys result missing ?bk column".into())
-            })?;
-            let mut keys = std::collections::HashSet::with_capacity(result.rows.len());
-            for row in &result.rows {
-                // A missing `bk` binding is a malformed result — FATAL, never silently dropped: a
-                // shortened referenced set would make the reconciler treat a still-referenced blob as
-                // an orphan and DELETE live bytes. Fail-closed (the reconciler aborts the sweep).
-                let bk = term_value(row.get(bk_col).and_then(|c| c.as_ref())).ok_or_else(|| {
-                    SparqError::Backend(
-                        "fatal: referenced-blob-keys row missing the 'bk' binding".into(),
-                    )
-                })?;
-                keys.insert(bk);
-            }
-            Ok(keys)
-        })
-        .await
+        self.dispatch(|graph| graph_blob_keys(graph)).await
     }
 
     /// Read the target and ACL candidates in one indivisible actor job. Short walks

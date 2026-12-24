@@ -310,7 +310,7 @@ pub fn open_auth_verdict(
 /// [`open_auth_verdict`] so the MAC-checked paths can reuse it on the value handed back
 /// by [`MacSession::mac_check_and_open`] — they must not re-open the sharing, or the
 /// bit they act on would be bound to the checked bit only by convention.
-fn verdict_bit(bit: Fp) -> Result<bool, MpcError> {
+pub(crate) fn verdict_bit(bit: Fp) -> Result<bool, MpcError> {
     if bit == Fp::zero() {
         Ok(false)
     } else if bit == Fp::one() {
