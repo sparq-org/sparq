@@ -900,6 +900,7 @@ def samples():
         ("zkrdf:v3", "contained", "zkrdf-bbs-sha256-v2", "disclosed", "hidden"),
         ("zkrdf-matches:ordered-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-ordered-v1", "disclosed", "hidden"),
         ("zkrdf-matches:typed-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-typed-v1", "hidden", "disclosed"),
+        ("zkrdf-matches:compact-v1", "authenticatedMatches", "zkrdf-matches-bbs-sha256-compact-v1", "hidden", "disclosed"),
     ):
         good = change(masked, resultKind=kind, suite=suite, mode=mode)
         yield name, ([good], [change(good, mode=other), change(good, resultKind="exact"),

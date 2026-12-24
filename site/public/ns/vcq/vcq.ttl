@@ -338,6 +338,9 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
 <urn:sparq:vcq:method:zkrdf-matches:typed-v1> rdfs:label "zkRDF Matches Proof Method, typed"@en ;
   rdfs:comment "As the ordered method, with constants and query-supplied operands compared across integer and timestamp datatypes."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration> .
+<urn:sparq:vcq:method:zkrdf-matches:compact-v1> rdfs:label "zkRDF Matches Proof Method, compact"@en ;
+  rdfs:comment "As the typed method, with filters and binds evaluated over disclosed terms and one aggregated range proof."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration> .
 <urn:sparq:vcq:method:zkrdf-matches:v1> rdfs:label "zkRDF Matches Proof Method, interim"@en ;
   rdfs:comment "Superseded by the ordered method. The IRI is reserved."@en ;
   owl:deprecated true ;

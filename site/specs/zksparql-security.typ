@@ -610,7 +610,7 @@ Presentation limits precede parsing. Table 6 limits default graphs to 256 triple
 
 = zkRDF proof method <sec-sec-zkrdf>
 
-This section covers the four methods in Table 2 of #cite("ZKSPARQL-ZKRDF"). Step, table and requirement numbers without a document name refer to that specification. Its suites use BLS12-381. The points BP1, P1, H and the message generators are assumed to be non-identity points without a known discrete-logarithm relation.
+This section covers the methods in Table 2 of #cite("ZKSPARQL-ZKRDF"). Step, table and requirement numbers without a document name refer to that specification. Its suites use BLS12-381. The points BP1, P1, H and the message generators are assumed to be non-identity points without a known discrete-logarithm relation.
 
 Assumptions ZR1–ZR8 are those of its section #link("../zksparql-zkrdf-method/#sec-zkrdf-assumptions")[`sec-zkrdf-assumptions`].
 
@@ -661,6 +661,22 @@ Rows, visible terms and the pattern of labels recur when a credential is used ag
 
 Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowance N(N−1)/2 keeps the comparison of duplicate solutions within the result size that the verifier requested. Exposure of a key starts with its publication (@sec-sec-adversaries). No suite keeps soundness, authenticity or the keyed row order against a quantum adversary. Hiding of withheld triples and hidden terms rests on ZR5 even for recorded proofs.
 
+== zkRDF compact matches <sec-sec-zkrdf-compact>
+
+Each visible expression reads only IRIs and literals of one solution (F1), which σ fixes, so it has the same value in every dataset
+that contains the views. An error in place of an argument's value leaves a result unchanged or makes it an error. E1 and E2 therefore only
+remove solutions, and false acceptance (Definition 7) needs the same events as for typed matches.
+
+The aggregated range proof shows two integers d, d′ in 0…2^65−1 with `d=M−X` and `d′=Y−M` modulo r. Both `d+d′` and `Y−X` are below
+`2^66<r`. They are therefore equal, and X≤M≤Y. The points N of the range keys tie each M to the response of its label. The factor β merges the two
+equations with an error of at most 1/r per challenge query.
+
+#cite("BULLETPROOFS") proves completeness, special honest-verifier zero knowledge and witness-extended emulation under the
+discrete logarithm assumption for its interactive aggregated range proof. Its Fiat–Shamir form is simulation-extractable in the random oracle
+model under that assumption #cite("DG-2023"), and #cite("AFK-2022") bounds the knowledge error by (Q+1)·κ for Q queries and interactive error κ.
+The transcript contains the complete statement, as #cite("DMWG-2023") requires. ZR1 assumes the
+composition with the signature proofs through shared masks and one challenge, which these results do not cover.
+
 = References <sec-sec-references>
 
 #references((
@@ -701,6 +717,8 @@ Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowan
     #link("../zksparql-zkrdf-method/")[`zksparql-zkrdf-method`].]),
 ("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers]. Unofficial Proposal Draft, 24 December 2026.
     #link("../zksparql-zkvm-method/")[`zksparql-zkvm-method`].]),
+("AFK-2022", [Attema, T.; Fehr, S.; Klooß, M. #emph[Fiat–Shamir Transformation of Multi-round Interactive Proofs].
+    TCC 2022, LNCS 13747. https://doi.org/10.1007/978-3-031-22318-1_5.]),
 ("BCJZ-2021", [Brendel, J.; Cremers, C.; Jackson, D.; Zhao, M. #emph[The Provable Security
     of Ed25519: Theory and Practice]. IEEE Symposium on Security and Privacy, 2021.
     https://doi.org/10.1109/SP40001.2021.00042.]),
@@ -711,6 +729,9 @@ Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowan
     https://doi.org/10.1007/BFb0054319.]),
 ("BROWN-2005", [Brown, D. R. L. #emph[Generic Groups, Collision Resistance, and ECDSA].
     Designs, Codes and Cryptography 35, 2005. https://doi.org/10.1007/s10623-003-6154-z.]),
+("BULLETPROOFS", [Bünz, B.; Bootle, J.; Boneh, D.; Poelstra, A.; Wuille, P.; Maxwell, G. #emph[Bulletproofs: Short
+    Proofs for Confidential Transactions and More]. IEEE Symposium on Security and Privacy, 2018.
+    https://doi.org/10.1109/SP.2018.00020.]),
 ("CDS94", [Cramer, R.; Damgård, I.; Schoenmakers, B. #emph[Proofs of partial knowledge and
     simplified design of witness hiding protocols]. CRYPTO 1994, LNCS 839, Springer.
     https://doi.org/10.1007/3-540-48658-5_19.]),
@@ -723,6 +744,10 @@ Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowan
 ("CS-2025", [Crites, E.; Stewart, A. #emph[On Reed–Solomon Proximity Gaps Conjectures].
     CRYPTO 2026, LNCS, Springer.
     https://doi.org/10.1007/978-3-032-35398-6_5.]),
+("DG-2023", [Dao, Q.; Grubbs, P. #emph[Spartan and Bulletproofs are Simulation-Extractable (for Free!)]. EUROCRYPT 2023,
+    LNCS 14005. https://doi.org/10.1007/978-3-031-30617-4_18.]),
+("DMWG-2023", [Dao, Q.; Miller, J.; Wright, O.; Grubbs, P. #emph[Weak Fiat–Shamir Attacks on Modern Proof Systems].
+    IEEE Symposium on Security and Privacy, 2023. https://doi.org/10.1109/SP46215.2023.10179408.]),
 ("FIPS180-4", [NIST. #emph[Secure Hash Standard (SHS)]. FIPS PUB 180-4, August 2015.]),
 ("GROTH16", [Groth, J. #emph[On the Size of Pairing-Based Non-interactive Arguments].
     EUROCRYPT 2016. https://eprint.iacr.org/2016/260.]),

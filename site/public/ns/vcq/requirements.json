@@ -523,6 +523,7 @@
     {"id": "ZKRDF-23", "document": "zksparql-zkrdf-method", "section": "sec-zkrdf-commit", "classes": ["P", "V"], "level": "MUST"},
     {"id": "ZKRDF-24", "document": "zksparql-zkrdf-method", "section": "sec-zkrdf-statement", "classes": ["P", "V"], "level": "MUST"},
     {"id": "ZKRDF-25", "document": "zksparql-zkrdf-method", "section": "sec-zkrdf-challenge", "classes": ["P", "V"], "level": "MUST"},
+    {"id": "ZKRDF-45", "document": "zksparql-zkrdf-method", "section": "sec-zkrdf-aggregate", "classes": ["P", "V"], "level": "MUST"},
     {"id": "ZKRDF-6", "document": "zksparql-zkrdf-method", "section": "sec-zkrdf-evaluation", "classes": ["V"], "level": "MUST"},
     {"id": "ZKRDF-40", "document": "zksparql-zkrdf-method", "section": "sec-zkrdf-multiplicity", "classes": ["V"], "level": "MUST"},
     {"id": "ZKRDF-42", "document": "zksparql-zkrdf-method", "section": "sec-zkrdf-prove", "classes": ["Holder service"], "level": "MUST"},
