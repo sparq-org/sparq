@@ -367,7 +367,7 @@ fn main() {
                             let mut relation = base.clone();
                             let admitted = tee(0, &creds, &q.text, &mut relation);
                             line["method"] =
-                                "urn:sparq:vcq:method:risc0-authenticated-rdf:v5".into();
+                                "urn:sparq:vcq:method:risc0-authenticated-rdf:v6".into();
                             line["stage"] =
                                 "native execution of the guest relation; no receipt".into();
                             line["admitted"] = admitted.into();

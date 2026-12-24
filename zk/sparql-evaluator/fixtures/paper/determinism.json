@@ -23,6 +23,10 @@
     {
       "id": "regex-replace-captures",
       "query": "SELECT (REPLACE(\"abba\", \"(a)\", \"$1$1\") AS ?r) WHERE {}"
+    },
+    {
+      "id": "credential-graph-issuers",
+      "query": "SELECT DISTINCT ?g ?i WHERE { GRAPH ?g { ?s ?p ?o } GRAPH <https://w3id.org/sparq/vcq#verifiedIssuers> { ?g <https://w3id.org/sparq/vcq#verifiedIssuer> ?i } }"
     }
   ]
 }

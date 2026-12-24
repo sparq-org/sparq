@@ -160,6 +160,9 @@ directory must be new. It executes every main configuration and a configuration
 from each sweep class repeatedly, checking identities, journal hashes, user and
 padded cycles, segment counts, and every phase count. Rejected cases must abort
 consistently; the SDK returns no session counts or journal for those cases.
+The native `authenticated_rdf_seeds` test checks the same property for the
+hash-map seeds: journals must be equal on threads with different seeds,
+including the suites that parse JSON-LD or selective-disclosure proofs.
 The production exact image also executes both its original and named-dataset
 entries repeatedly, comparing their journals with native evaluation. The same
 check executes the published P-256 alumni credential on the production V5
@@ -184,8 +187,8 @@ suite and RDF query fixtures. It also compares bounded canonicalisation and
 the canonical output reconstructed from the ordered bounded issuer. That diagnostic image is never accepted as an
 authenticated-RDF evaluator image.
 Additional operator cases in `fixtures/paper/determinism.json` force general
-DISTINCT and aggregate paths, cyclic planning, blank-node table encoding and
-capture replacement. The simple indexed DISTINCT query in the paper sweep can
+DISTINCT and aggregate paths, cyclic planning, blank-node table encoding,
+capture replacement and the join of credential graphs with the issuer graph. The simple indexed DISTINCT query in the paper sweep can
 use an index shortcut. These guards also run repeatedly under the observer.
 The example's additive `--set determinism` option selects these cases; its
 existing main and sweep selections and configuration filters are unchanged.
@@ -396,7 +399,9 @@ All RDFC suites use Appendix A for blank-node hashing and signature
 input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
 The V5 commitment and query mapping retain their original encoding.
 The issuer must match the method's table entry. All proof configuration triples
-must share one blank node as subject. Credential graphs may not use the reserved
+must share one blank node as subject. Each credential has exactly one
+`VerifiableCredential` node with one issuer IRI and at least one
+`credentialSubject`, all in the default graph. Credential graphs may not use the reserved
 predicate `https://w3id.org/sparq/vcq#verifiedIssuer`.
 
 The following V5 suites use hidden mode only. In each case the guest derives
@@ -422,12 +427,12 @@ context or shared signature code changes.
   For public evidence use `evaluate_disclosed` with all-statement derived proofs
   from the [answer adapter](../../proof-methods/answers/README.md).
 
-The default mapping builds a V3 default-graph union with scoped blank nodes.
-For the low-level Solid profile, use `Mapping::VerifiedIssuerGraphs`. It
-assigns each sorted credential its own named graph. After checking the input
-documents, the guest writes issuer links using the reserved predicate in
-`https://w3id.org/sparq/vcq#verifiedIssuers`. The default graph is then empty.
-The mapping is part of the policy digest.
+The mapping (`Mapping::VerifiedIssuerGraphs`, the only one) assigns each
+sorted credential its own named graph with scoped blank nodes. The graph name
+is itself a blank node that no credential contains. After checking
+the input documents, the guest writes issuer links using the reserved predicate
+in `https://w3id.org/sparq/vcq#verifiedIssuers`. The default graph is the merge
+of the credential graphs. The mapping is part of the policy digest.
 `VerifierAgreed` and `HolderDeclared` authority bind distinct
 authenticated provenance values. It makes no credential status, holder binding or
 wallet-completeness claim. See the
@@ -437,7 +442,7 @@ zkp-14.5 adds source for a separately pinned V5 guest
 (`methods/guest-authrdf`, methods feature `authenticated-rdf`, off by default).
 The host feature `authenticated-rdf` (off by default) adds a low-level API:
 `authenticated_rdf::{prove_with_artifact, verify_with_artifact}` against an
-independently accepted V5 guest. The host refuses `GRAPH` with the default mapping, including within subqueries and EXISTS. The API also exposes
+independently accepted V5 guest. The host admits `GRAPH` over the credential graphs and the issuer graph and refuses `DESCRIBE`, `FROM` and `FROM NAMED`. The API also exposes
 `embedded_authrdf_artifact()`,
 `embedded_authrdf_pin()` and the `export_authrdf_guest` example. The exact V1–V3
 guest keeps its flags, target, manifest, lock and constants. At source

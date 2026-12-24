@@ -133,3 +133,60 @@ fn evaluate_inner<E: From<Rejected>>(
         result,
     })
 }
+
+// Everything below is compiled only for the V5 relation. It is appended here, and
+// `evaluate_inner` is left unchanged, so that the exact guest, which compiles this
+// file without `authenticated-rdf`, keeps its code and source positions.
+
+/// Evaluates an admitted query over a dataset that the V5 relation built, and
+/// encodes the result as [`evaluate`] does.
+///
+/// The caller validates the request and applies [`admit_query`] with the
+/// profile that fits the blank nodes of `graph`.
+///
+/// # Errors
+/// Rejects evaluation errors and result or canonicalization capacity exhaustion.
+#[cfg(feature = "authenticated-rdf")]
+pub(crate) fn evaluate_prepared(
+    prepared: &PreparedQuery,
+    graph: &sparq_core::Graph,
+    policy: &Policy,
+) -> Result<CanonicalResult, Rejected> {
+    let max_rows = policy.dataset.max_rows;
+    let budget = query_budget(max_rows);
+    let canonical = &policy.canonicalization;
+    let table = || {
+        query_prepared_with_budget_detailed(graph, prepared, &budget)
+            .map_err(|_| Rejected("V3 query evaluation or resource budget rejected"))
+    };
+    let rejected = |_: QueryFailure| Rejected("V3 graph evaluation or resource budget rejected");
+    let result = match prepared.query() {
+        spargebra::Query::Select { pattern, .. } => {
+            let table = table()?;
+            if table.rows.len() > max_rows as usize {
+                return Err(Rejected("V3 result row capacity"));
+            }
+            let order = if ordered(pattern) {
+                RowOrder::Sequence
+            } else {
+                RowOrder::Bag
+            };
+            result::select(table, order, canonical)?
+        }
+        spargebra::Query::Ask { .. } => CanonicalResult::Ask(!table()?.rows.is_empty()),
+        spargebra::Query::Construct { .. } => result::graph(
+            construct_prepared_with_budget_detailed(graph, prepared, &budget).map_err(rejected)?,
+            canonical,
+        )?,
+        spargebra::Query::Describe { .. } => {
+            let DescribePolicy::OutgoingBlankNodeClosure = policy.describe;
+            result::graph(
+                describe_prepared_with_budget_detailed(graph, prepared, &budget)
+                    .map_err(rejected)?,
+                canonical,
+            )?
+        }
+    };
+    result::check_output(&result, canonical)?;
+    Ok(result)
+}

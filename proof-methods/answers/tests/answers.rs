@@ -31,7 +31,7 @@ fn compare(query: &str, wallet: &Wallet, keys: &[IssuerKey], circuit: Option<&Ci
                 assert_eq!(res, Err(reason));
                 continue;
             }
-            QueryProfile::DefaultGraph if method.declaration().mode == Mode::Hidden => {
+            _ if method.declaration().iri == "urn:sparq:vcq:method:risc0-authenticated-rdf:v6" => {
                 assert_eq!(res, Err(Rejection::BackendUnavailable));
                 continue;
             }
@@ -662,6 +662,7 @@ fn graph_scopes_merge_and_verified_issuer_join() {
         let doc = format!(
             r#"_:vc <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
 _:vc <https://www.w3.org/2018/credentials#issuer> <{issuer}> .
+_:vc <https://www.w3.org/2018/credentials#credentialSubject> _:x .
 _:x <urn:record> <urn:item{i}> .
 <urn:common> <urn:flag> "same" .
 "#
@@ -673,47 +674,48 @@ _:x <urn:record> <urn:item{i}> .
         });
         wallet.ed25519.push(credential(&doc, &key, &vm));
     }
-    let eval = |q: &str| {
-        let req = request(q, &keys, &[&FullDisclosure]);
-        let p = prove(&FullDisclosure, &req, &wallet, &options()).unwrap();
-        verify(
-            &FullDisclosure,
-            &req,
-            &p.encode(),
-            &verifier(&Store::default()),
-        )
-        .unwrap()
-        .result
-    };
-    let join = "PREFIX vcq: <https://w3id.org/sparq/vcq#> ASK {
+    // The zkVM relation builds the same dataset shape as full disclosure.
+    let vm = ZkVm::development();
+    let methods: [&dyn ProofMethod; 2] = [&FullDisclosure, &vm];
+    for method in methods {
+        let eval = |q: &str| {
+            let req = request(q, &keys, &[method]);
+            let p = prove(method, &req, &wallet, &options()).unwrap();
+            verify(method, &req, &p.encode(), &verifier(&Store::default()))
+                .unwrap()
+                .result
+        };
+        let join = "PREFIX vcq: <https://w3id.org/sparq/vcq#> ASK {
         GRAPH ?g { ?s <urn:record> <urn:item0> }
         GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <did:web:bank0.example> } }";
-    assert_eq!(eval(join), Answer::Ask(true));
-    assert_eq!(eval(&join.replace("bank0", "bank1")), Answer::Ask(false));
-    assert_eq!(
-        eval("ASK { ?s <urn:record> <urn:item0>, <urn:item1> }"),
-        Answer::Ask(false)
-    );
-    assert_eq!(
-        eval("ASK { ?g <https://w3id.org/sparq/vcq#verifiedIssuer> ?i }"),
-        Answer::Ask(false)
-    );
-    let Answer::Select { rows, .. } =
-        eval("SELECT ?g WHERE { GRAPH ?g { <urn:common> <urn:flag> ?flag } }")
-    else {
-        panic!()
-    };
-    assert_eq!(rows.len(), 2);
-    assert_ne!(rows[0], rows[1]);
-    assert!(
-        rows.iter()
-            .all(|r| r[0].as_ref().unwrap().starts_with("_:"))
-    );
-    let Answer::Select { rows, .. } = eval("SELECT ?flag WHERE { <urn:common> <urn:flag> ?flag }")
-    else {
-        panic!()
-    };
-    assert_eq!(rows.len(), 1);
+        assert_eq!(eval(join), Answer::Ask(true));
+        assert_eq!(eval(&join.replace("bank0", "bank1")), Answer::Ask(false));
+        assert_eq!(
+            eval("ASK { ?s <urn:record> <urn:item0>, <urn:item1> }"),
+            Answer::Ask(false)
+        );
+        assert_eq!(
+            eval("ASK { ?g <https://w3id.org/sparq/vcq#verifiedIssuer> ?i }"),
+            Answer::Ask(false)
+        );
+        let Answer::Select { rows, .. } =
+            eval("SELECT ?g WHERE { GRAPH ?g { <urn:common> <urn:flag> ?flag } }")
+        else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0], rows[1]);
+        assert!(
+            rows.iter()
+                .all(|r| r[0].as_ref().unwrap().starts_with("_:"))
+        );
+        let Answer::Select { rows, .. } =
+            eval("SELECT ?flag WHERE { <urn:common> <urn:flag> ?flag }")
+        else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 1);
+    }
 }
 
 #[test]
@@ -726,7 +728,8 @@ fn reserved_assertions_and_issuer_substitution_are_refused_even_when_signed() {
         key: Key::Ed25519(key.verifying_key().to_bytes()),
     }];
     let req = request(POSITIVE, &keys, &[&FullDisclosure]);
-    let doc = "<urn:c> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:c> <https://www.w3.org/2018/credentials#issuer> <https://bank.example/> .\n";
+    let doc = "<urn:c> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:c> <https://www.w3.org/2018/credentials#issuer> <https://bank.example/> .\n<urn:c> <https://www.w3.org/2018/credentials#credentialSubject> <urn:s> .\n";
+    let vm = ZkVm::development();
     for invalid in [
         doc.replace("bank.example/", "bank.example"),
         format!("{doc}<urn:c> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:forged> .\n"),
@@ -739,6 +742,23 @@ fn reserved_assertions_and_issuer_substitution_are_refused_even_when_signed() {
             prove(&FullDisclosure, &req, &wallet, &options()),
             Err(Rejection::Credential)
         );
+    }
+    // The zkVM relation also requires a subject and keeps the reserved predicate out.
+    let vm_req = request(POSITIVE, &keys, &[&vm]);
+    let subject = "<urn:c> <https://www.w3.org/2018/credentials#credentialSubject> <urn:s> .\n";
+    for (document, admitted) in [
+        (doc.to_string(), true),
+        (doc.replace(subject, ""), false),
+        (
+            format!("{doc}<urn:c> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:i> .\n"),
+            false,
+        ),
+    ] {
+        let wallet = Wallet {
+            ed25519: vec![credential(&document, &key, method)],
+            ..Default::default()
+        };
+        assert_eq!(prove(&vm, &vm_req, &wallet, &options()).is_ok(), admitted);
     }
 }
 
@@ -772,8 +792,8 @@ fn v5_binds_the_original_request_and_agreed_dataset() {
     assert_eq!(prove(&wrong, &req, &wallet, &opts), Err(Rejection::Pin));
     let graph = request("ASK { GRAPH ?g { ?s ?p ?o } }", &keys, &[&vm]);
     assert_eq!(
-        prove(&vm, &graph, &wallet, &opts),
-        Err(Rejection::UnsupportedQuery)
+        prove(&vm, &graph, &wallet, &opts).unwrap().result,
+        Answer::Ask(true)
     );
 }
 

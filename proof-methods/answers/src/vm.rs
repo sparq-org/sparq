@@ -190,13 +190,13 @@ impl ProofMethod for ZkVm {
     fn declaration(&self) -> Declaration {
         let (iri, mode, disclosure) = if self.runner.is_some() {
             (
-                "urn:sparq:vcq:method:risc0-authenticated-rdf:v5",
+                "urn:sparq:vcq:method:risc0-authenticated-rdf:v6",
                 Mode::Hidden,
                 Disclosure::OnlyResult,
             )
         } else {
             (
-                "urn:sparq:vcq:method:development-replay:v5",
+                "urn:sparq:vcq:method:development-replay:v6",
                 Mode::Disclosed,
                 Disclosure::Credentials,
             )
@@ -206,7 +206,9 @@ impl ProofMethod for ZkVm {
             mode,
             disclosure,
             result_kind: result_kind(self.suite),
-            profile: QueryProfile::DefaultGraph,
+            // The relation builds one graph per credential, the issuer graph and
+            // their default-graph merge, so GRAPH is admitted.
+            profile: QueryProfile::CredentialGraphs,
             suite: self.suite.name(),
             verification_key: self.image_id.iter().flat_map(|n| n.to_le_bytes()).collect(),
             parameters: BTreeMap::new(),

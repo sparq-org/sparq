@@ -270,6 +270,7 @@ fn rdfc_issuers_sign_escaped_bytes_for_v5() {
 
     let canonical = concat!(
         "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+        "<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n",
         "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:i> .\n",
         "<urn:vc> <urn:p> \"\\uFFFE\\uFFFF\" .\n",
     );
@@ -529,6 +530,7 @@ fn json_and_v5_bind_the_same_mldsa44_verification_method() {
     )];
     let doc = parse(concat!(
         "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+        "<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n",
         "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n",
     ));
     let key = sparq_vc::MlDsa44SigningKey::from_seed(&[6; 32]);
@@ -537,6 +539,7 @@ fn json_and_v5_bind_the_same_mldsa44_verification_method() {
     let mut vc = serde_json::json!({
         "@context": [url, {"alias": {"@id": "urn:", "@prefix": true}}],
         "id": "urn:vc", "type": "VerifiableCredential", "issuer": "urn:issuer",
+        "credentialSubject": {"id": "urn:subject"},
         "proof": {
             "type": "DataIntegrityProof", "cryptosuite": sparq_vc::MLDSA44_RDFC_2024,
             "verificationMethod": method, "proofPurpose": "assertionMethod",

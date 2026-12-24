@@ -30,10 +30,13 @@
 //! source `7fe88955` produced one verified genuine V5 receipt with the same
 //! approved guest `c35f5e4b`. It covers only one public synthetic
 //! verifier-agreed SELECT bag case. It shows neither that every valid witness
-//! fits the ceiling nor that the other five declared tuples have retained
+//! fits the ceiling nor that the other declared tuples have retained
 //! proofs.
 //!
-//! [`check_query_profile`] rejects `GRAPH` under the default mapping, `DESCRIBE`, and dataset clauses (`FROM`,
+//! The guest evaluates every query over the relation's input dataset: one named
+//! graph per credential, the `vcq:verifiedIssuers` graph and a default graph that
+//! is the merge of the credential graphs. `GRAPH` is admitted.
+//! [`check_query_profile`] rejects `DESCRIBE` and dataset clauses (`FROM`,
 //! `FROM NAMED`). Proving and both verification paths apply it to the request.
 //!
 //! Experimental, not externally audited. Neither provenance establishes
@@ -50,13 +53,10 @@ pub use open_issuers::OpenIssuerRequest;
 use crate::v3::CheckedFailure;
 use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_with_limit, verify_receipt};
 use serde::{Deserialize, Serialize};
-use spargebra::{
-    Query,
-    algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression},
-};
+use spargebra::Query;
 use sparq_proved_evaluator_model::authenticated_rdf::{
     Cryptosuite, Journal, Request, SignatureMode, Witness, bind_journal, check_revealed_signatures,
-    dataset_commitment, validate_request,
+    contains_graph, dataset_commitment, validate_request,
 };
 use std::{
     convert::Infallible,
@@ -106,21 +106,23 @@ pub fn prove_with_artifact(
 
 pub(crate) const GRAPH_REFUSAL: &str = "GRAPH is outside the V5 query profile";
 
-/// Checks the query against the verifier-selected mapping.
+/// Checks the query against the V5 query profile.
+///
+/// The relation always builds the credential graphs and the issuer graph, so
+/// `GRAPH` is admitted.
 ///
 /// # Errors
-/// Rejects an unparsable query, `DESCRIBE`, dataset clauses and unmapped `GRAPH`.
+/// Rejects an unparsable query, `DESCRIBE` and dataset clauses.
 pub fn check_query_profile(request: &Request) -> Result<(), Error> {
-    check_mapping(
-        &request.query,
-        request.policy.mapping
-            == sparq_proved_evaluator_model::authenticated_rdf::Mapping::VerifiedIssuerGraphs,
-    )
+    let sparq_proved_evaluator_model::authenticated_rdf::Mapping::VerifiedIssuerGraphs =
+        request.policy.mapping;
+    check_mapping(&request.query, true)
 }
 
+/// As [`check_query_profile`], refusing `GRAPH` unless `graphs` is set.
 #[cfg(feature = "vcq-authenticated")]
-pub(crate) fn check_query_text_profile(query: &str) -> Result<(), Error> {
-    check_mapping(query, false)
+pub(crate) fn check_query_text_profile(query: &str, graphs: bool) -> Result<(), Error> {
+    check_mapping(query, graphs)
 }
 
 fn check_mapping(query: &str, named: bool) -> Result<(), Error> {
@@ -145,86 +147,6 @@ fn check_mapping(query: &str, named: bool) -> Result<(), Error> {
         ));
     }
     Ok(())
-}
-
-fn contains_graph(pattern: &GraphPattern) -> bool {
-    use GraphPattern as G;
-    match pattern {
-        G::Graph { .. } => true,
-        G::Bgp { .. } | G::Path { .. } | G::Values { .. } => false,
-        G::Join { left, right }
-        | G::Union { left, right }
-        | G::Minus { left, right }
-        | G::Lateral { left, right } => contains_graph(left) || contains_graph(right),
-        G::LeftJoin {
-            left,
-            right,
-            expression,
-        } => {
-            contains_graph(left)
-                || contains_graph(right)
-                || expression.as_ref().is_some_and(expression_contains_graph)
-        }
-        G::Filter { inner, expr }
-        | G::Extend {
-            inner,
-            expression: expr,
-            ..
-        } => contains_graph(inner) || expression_contains_graph(expr),
-        G::OrderBy { inner, expression } => {
-            contains_graph(inner)
-                || expression.iter().any(|order| {
-                    let (OrderExpression::Asc(expr) | OrderExpression::Desc(expr)) = order;
-                    expression_contains_graph(expr)
-                })
-        }
-        G::Group {
-            inner, aggregates, ..
-        } => {
-            contains_graph(inner)
-                || aggregates.iter().any(|(_, aggregate)| match aggregate {
-                    AggregateExpression::CountSolutions { .. } => false,
-                    AggregateExpression::FunctionCall { expr, .. } => {
-                        expression_contains_graph(expr)
-                    }
-                })
-        }
-        G::Project { inner, .. }
-        | G::Distinct { inner }
-        | G::Reduced { inner }
-        | G::Slice { inner, .. }
-        | G::Service { inner, .. } => contains_graph(inner),
-    }
-}
-
-fn expression_contains_graph(expression: &Expression) -> bool {
-    use Expression as E;
-    match expression {
-        E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
-        E::Exists(pattern) => contains_graph(pattern),
-        E::UnaryPlus(expr) | E::UnaryMinus(expr) | E::Not(expr) => expression_contains_graph(expr),
-        E::Or(a, b)
-        | E::And(a, b)
-        | E::Equal(a, b)
-        | E::SameTerm(a, b)
-        | E::Greater(a, b)
-        | E::GreaterOrEqual(a, b)
-        | E::Less(a, b)
-        | E::LessOrEqual(a, b)
-        | E::Add(a, b)
-        | E::Subtract(a, b)
-        | E::Multiply(a, b)
-        | E::Divide(a, b) => expression_contains_graph(a) || expression_contains_graph(b),
-        E::In(expr, choices) => {
-            expression_contains_graph(expr) || choices.iter().any(expression_contains_graph)
-        }
-        E::If(a, b, c) => {
-            expression_contains_graph(a)
-                || expression_contains_graph(b)
-                || expression_contains_graph(c)
-        }
-        E::Coalesce(args) | E::FunctionCall(_, args) => args.iter().any(expression_contains_graph),
-    }
 }
 
 fn checked_journal(

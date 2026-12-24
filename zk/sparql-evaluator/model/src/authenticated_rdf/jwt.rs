@@ -205,7 +205,7 @@ fn expand(bytes: &[u8], issuer: &str) -> Result<CanonicalInput, String> {
     let (root, _) = check_document(&input, issuer).map_err(|e| e.0)?;
     if !input.iter().any(|q| {
         q.subject == root
-            && q.predicate.as_str() == "https://www.w3.org/2018/credentials#credentialSubject"
+            && q.predicate.as_str() == VC_SUBJECT
             && matches!(q.object, Term::NamedNode(_) | Term::BlankNode(_))
     }) {
         return Err("missing vc+jwt credential subject".into());
