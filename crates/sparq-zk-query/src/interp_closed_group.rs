@@ -3,9 +3,8 @@
 //! Groups use RDF term identity, including blank-node credential scope, and
 //! cover the whole supplied table. Expression errors are an explicit input
 //! lane; the plan integration must wire it from checked expression outputs.
-//! Exact sums reserve one scaled u128 per member and one u32 for the count.
-//! The full aggregate therefore fits in 160 bits, including either sign.
-//! GROUP_CONCAT has a separate, lexical operator.
+//! Integer and decimal aggregates mirror the shared exact scaled numeric bucket.
+//! Generated private plans consume checked lexical openings instead of this key-only adapter.
 
 use crate::interp::{row_key, Cell, EncodeTerm, Row, Table, Word};
 use crate::interp_closed_order::{order_cell, order_pair, table_shape, term_relation};
@@ -198,14 +197,31 @@ fn same_group(a: &[Cell], b: &[Cell], columns: &[usize]) -> bool {
     columns.iter().all(|&c| a[c].same_term(b[c]))
 }
 
-fn aggregate(
+pub(crate) fn partitions(input: &Table, columns: &[usize]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = vec![];
+    for i in 0..input.rows.len() {
+        if let Some(members) = groups
+            .iter_mut()
+            .find(|g| same_group(&input.rows[i], &input.rows[g[0]], columns))
+        {
+            members.push(i);
+        } else {
+            groups.push(vec![i]);
+        }
+    }
+    if input.rows.is_empty() && columns.is_empty() {
+        groups.push(vec![]);
+    }
+    groups
+}
+
+pub(crate) fn selected_members(
     input: &Table,
     members: &[usize],
     errors: &[Vec<bool>],
     index: usize,
     spec: Aggregate,
-    codec: &impl NumericCodec,
-) -> Result<Cell, Error> {
+) -> Vec<usize> {
     use AggregateKind as K;
     let value = |i: usize| spec.column.map_or(Cell::default(), |c| input.rows[i][c]);
     let mut selected = vec![];
@@ -225,6 +241,20 @@ fn aggregate(
             selected.push(i);
         }
     }
+    selected
+}
+
+fn aggregate(
+    input: &Table,
+    members: &[usize],
+    errors: &[Vec<bool>],
+    index: usize,
+    spec: Aggregate,
+    codec: &impl NumericCodec,
+) -> Result<Cell, Error> {
+    use AggregateKind as K;
+    let value = |i: usize| spec.column.map_or(Cell::default(), |c| input.rows[i][c]);
+    let selected = selected_members(input, members, errors, index, spec);
     let vals: Vec<_> = selected
         .iter()
         .copied()
@@ -321,6 +351,14 @@ pub fn group(
     use AggregateKind as K;
     let width = spec.input_width;
     table_shape(input, width)?;
+    if input.rows.len() > 64
+        && spec
+            .aggregates
+            .iter()
+            .any(|a| matches!(a.kind, K::Sum | K::Avg))
+    {
+        return Err(Error::Capacity("integer accumulator capacity".into()));
+    }
     if errors.len() != input.rows.len() || errors.iter().any(|r| r.len() != spec.aggregates.len()) {
         return Err(Error::Invalid("aggregate error lane shape".into()));
     }
@@ -351,20 +389,7 @@ pub fn group(
     if let Some(h) = spec.having {
         h.rhs.validate()?;
     }
-    let mut groups: Vec<Vec<usize>> = vec![];
-    for i in 0..input.rows.len() {
-        if let Some(members) = groups
-            .iter_mut()
-            .find(|g| same_group(&input.rows[i], &input.rows[g[0]], &spec.columns))
-        {
-            members.push(i);
-        } else {
-            groups.push(vec![i]);
-        }
-    }
-    if input.rows.is_empty() && spec.columns.is_empty() {
-        groups.push(vec![]);
-    }
+    let groups = partitions(input, &spec.columns);
     let mut rows = vec![];
     for members in groups {
         let mut row: Row = spec

@@ -7,8 +7,8 @@ mod fixtures;
 mod support;
 
 use fixtures::{
-    assert_digest_refused, assert_engine, assert_execution_refused, assert_result_refused,
-    dataset, iri, FixtureEncoder, Workspace,
+    assert_digest_refused, assert_engine, assert_execution_refused, assert_result_refused, dataset,
+    iri, FixtureEncoder, Workspace,
 };
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
@@ -344,9 +344,13 @@ fn row_ceiling_does_not_change_equal_path_programs() {
     assert_eq!(default.hash(), exact.hash());
     let independent = with_row_bounds(
         default.clone(),
-        Bounds { rows_per_table: 8, ..B },
+        Bounds {
+            rows_per_table: 8,
+            ..B
+        },
         &rows,
-    ).unwrap();
+    )
+    .unwrap();
     assert_ne!(default.hash(), independent.hash());
     let rounded = lower(
         STAR,
@@ -547,7 +551,12 @@ fn execute(plan: &Plan, data: &[CredentialCells], mut trace: Trace) {
         .rows
         .pop()
         .is_some());
-    assert_execution_refused(&prover, &render(&trace), "missing_table_row", "operator length");
+    assert_execution_refused(
+        &prover,
+        &render(&trace),
+        "missing_table_row",
+        "operator length",
+    );
 }
 
 #[test]

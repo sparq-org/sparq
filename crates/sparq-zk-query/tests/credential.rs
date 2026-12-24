@@ -248,18 +248,258 @@ fn suite_signature_opening_and_named_admission_guards_are_observable() {
         .result,
         ResultValue::Ask(true)
     );
-    assert!(
-        matches!(evaluate(&lower("ASK {?s <urn:p> ?x FILTER(?x = 1)}", B).unwrap(), &cells, &SuiteEncoder),
-        Err(Error::Unsupported(reason)) if reason == "floating-point comparison")
-    );
-    let plan=lower("ASK {?s <urn:p> ?x FILTER(?x >= \"2024-01-01Z\"^^<http://www.w3.org/2001/XMLSchema#date>)}",B).unwrap();
-    let zoned = authenticated::sign(
-        "<urn:a> <urn:p> \"2024-01-01Z\"^^<http://www.w3.org/2001/XMLSchema#date> .",
-        0,
-    );
+    for expr in ["?x = 1", "?x IN (0, 1)", "?x > 0.5", "?x < 2"] {
+        let query = format!("ASK {{?s <urn:p> ?x FILTER({expr})}}");
+        let plan = lower(&query, B).unwrap();
+        assert_eq!(
+            evaluate(&plan, &cells, &SuiteEncoder).unwrap().result,
+            ResultValue::Ask(true),
+            "{query}"
+        );
+    }
+    let query = r#"ASK {?s <urn:p> ?x FILTER(?x >= "2024-01-01Z"^^<http://www.w3.org/2001/XMLSchema#date>)}"#;
+    let rdf = r#"<urn:a> <urn:p> "2024-01-01Z"^^<http://www.w3.org/2001/XMLSchema#date> ."#;
+    let zoned = authenticated::sign(rdf, 0);
+    let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
+        &lower(query, B).unwrap(),
+        &[zoned.cells(0).unwrap()],
+        &SuiteEncoder,
+        fixture_support::dataset(rdf).1,
+    )
+    .unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(true));
+    fixture_support::assert_engine(query, rdf, &trace.result);
+}
+
+#[test]
+fn noncompact_ordering_requires_the_vocabulary_for_bound_cells() {
+    let rdf =
+        r#"<urn:s> <urn:p> "0.0000000000000000001"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#;
+    let query = "ASK { ?s <urn:p> ?x FILTER(?x > 0) }";
+    let plan = lower(query, B).unwrap();
+    let cells = [authenticated::sign(rdf, 0).cells(0).unwrap()];
     assert_eq!(
-        evaluate(&plan, &[zoned.cells(0).unwrap()], &SuiteEncoder).unwrap_err(),
-        Error::Capacity("literal comparison range".into())
+        evaluate(&plan, &cells, &SuiteEncoder).unwrap_err(),
+        Error::Invalid("missing RDF vocabulary".into())
+    );
+    let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
+        &plan,
+        &cells,
+        &SuiteEncoder,
+        fixture_support::dataset(rdf).1,
+    )
+    .unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(true));
+    fixture_support::assert_engine(query, rdf, &trace.result);
+}
+
+#[test]
+fn date_time_stamp_compares_with_date_time_using_the_signed_lexical() {
+    use sparq_zk_query::capacity::OpeningProfile;
+    let query = r#"ASK { ?s <urn:p> ?x FILTER(?x < "2025-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }"#;
+    let plan = lower(query, B)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    for date in [
+        "2024-01-01T00:00:00Z",
+        "2025-01-01T05:45:00.001+05:45",
+        "2024-01-01T00:00:00",
+        "invalid",
+    ] {
+        let rdf = format!(
+            r#"<urn:s> <urn:p> "{date}"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> ."#
+        );
+        let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
+            &plan,
+            &[authenticated::sign(&rdf, 0)
+                .cells_with_profile(0, OpeningProfile::Wide)
+                .unwrap()],
+            &SuiteEncoder,
+            fixture_support::dataset(&rdf).1,
+        )
+        .unwrap();
+        fixture_support::assert_engine(query, &rdf, &trace.result);
+    }
+}
+
+fn check_wide_queries(rdf: &str, queries: &[&str]) {
+    use sparq_zk_query::{capacity::OpeningProfile, interp::evaluate_with_vocabulary};
+    let data = [authenticated::sign(rdf, 0)];
+    let cells = [data[0].cells_with_profile(0, OpeningProfile::Wide).unwrap()];
+    for pattern in queries {
+        let query = format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {pattern}");
+        let plan = lower(&query, B)
+            .unwrap()
+            .with_opening_profile(OpeningProfile::Wide);
+        let trace = evaluate_with_vocabulary(
+            &plan,
+            &cells,
+            &SuiteEncoder,
+            fixture_support::dataset(rdf).1,
+        )
+        .unwrap();
+        fixture_support::assert_engine(&query, rdf, &trace.result);
+        prover_toml_authenticated(
+            &plan,
+            &data,
+            &trace,
+            [7; 32],
+            [3; 32],
+            authenticated::issuer_root(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn decimal_comparisons_preserve_the_key_boundary_and_long_tails() {
+    // The last representable unit and its successor straddle the key limit.
+    let last = "883423532389192164791648750371459257913741948437809479.060803100646309887";
+    let first_large = "883423532389192164791648750371459257913741948437809479.060803100646309888";
+    let rdf = format!(
+        r#"<urn:a> <urn:p> "+000{last}00"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<urn:b> <urn:p> "{first_large}"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<urn:c> <urn:p> "-0.00000000000000000101"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<urn:d> <urn:p> "{}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        "9".repeat(96)
+    );
+    check_wide_queries(
+        &rdf,
+        &[
+            &format!(r#"SELECT ?s {{ ?s <urn:p> ?x FILTER(?x > "{last}"^^xsd:decimal) }}"#),
+            "SELECT ?s { ?s <urn:p> ?x FILTER(?x < -0.000000000000000001) }",
+        ],
+    );
+}
+
+#[test]
+fn floating_round_matches_the_engine_at_half_and_its_neighbors() {
+    for (datatype, below, negative) in [
+        ("float", "0.49999997", "-0.50000006"),
+        ("double", "0.49999999999999994", "-0.5000000000000001"),
+    ] {
+        let values = [below, "-0.5", negative, "2.5"];
+        let rdf = values
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                format!(
+                    r#"<urn:s{i}> <urn:p> "{x}"^^<http://www.w3.org/2001/XMLSchema#{datatype}> ."#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        check_wide_queries(&rdf, &["SELECT ?s (ROUND(?x) AS ?r) { ?s <urn:p> ?x }"]);
+    }
+}
+
+#[test]
+fn promoted_decimal_membership_distinguishes_float_underflow() {
+    let rdf = format!(
+        r#"<urn:a> <urn:p> "0.{}1"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<urn:b> <urn:p> "0.{}1"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#,
+        "0".repeat(69),
+        "0".repeat(72)
+    );
+    check_wide_queries(
+        &rdf,
+        &[
+            "SELECT ?s { ?s <urn:p> ?x FILTER(?x = 1e-73) }",
+            "SELECT ?s { ?s <urn:p> ?x FILTER(?x IN (1e-70, 0)) }",
+            r#"SELECT ?s { ?s <urn:p> ?x FILTER(?x = "0"^^xsd:float) }"#,
+        ],
+    );
+}
+
+#[test]
+fn sample_aliases_pin_the_lexical_width_before_the_scan() {
+    let stamp = format!(
+        r#""2024-01-01T00:00:00.{}1Z"^^xsd:dateTimeStamp"#,
+        "0".repeat(300)
+    );
+    let instant = r#""2024-01-01T00:00:00Z"^^xsd:dateTime"#;
+    let group =
+        format!("{{ SELECT (SAMPLE(?x) AS ?m) {{ ?s <urn:p> ?o VALUES ?x {{ {stamp} }} }} }}");
+    let queries = [
+        format!("ASK {{ {group} FILTER(?m = {instant}) }}"),
+        format!("ASK {{ {group} FILTER(?m IN ({instant})) }}"),
+        format!("SELECT ?e {{ {group} BIND(?m = {instant} AS ?e) }}"),
+        format!("SELECT ?m {{ {group} VALUES ?m {{ UNDEF }} FILTER(?m != {instant}) }}"),
+    ];
+    for query in &queries {
+        let hash = |q: &str| {
+            lower(
+                &format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {q}"),
+                B,
+            )
+            .unwrap()
+            .hash()
+        };
+        assert_ne!(
+            hash(query),
+            hash(&query.replace(&"0".repeat(300), "")),
+            "{query}"
+        );
+    }
+    for rdf in ["<urn:a> <urn:p> <urn:b> .", "<urn:a> <urn:q> <urn:b> ."] {
+        check_wide_queries(rdf, &queries.each_ref().map(String::as_str));
+    }
+}
+
+#[test]
+fn stamps_compare_by_instant_in_filters_lists_and_captures() {
+    let rdf = r#"<urn:a> <urn:ts> "2024-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .
+<urn:a> <urn:ts2> "2024-01-01T01:00:00+01:00"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .
+<urn:a> <urn:q> <urn:b> .
+<urn:c> <urn:q> <urn:b> ."#;
+    check_wide_queries(
+        rdf,
+        &[
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x = "2024-01-01T00:00:00Z"^^xsd:dateTime) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x != "2030-01-01T00:00:00Z"^^xsd:dateTime) }"#,
+            "SELECT ?s { ?s <urn:ts> ?x . ?s <urn:ts2> ?y FILTER(?x = ?y) }",
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x IN ("2024-01-01T00:00:00Z"^^xsd:dateTime)) }"#,
+            r#"SELECT ?s { ?s <urn:q> ?o FILTER NOT EXISTS {
+            ?s <urn:ts> ?x FILTER(?x = "2024-01-01T00:00:00Z"^^xsd:dateTime) } }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER EXISTS {
+            ?s <urn:q> ?o FILTER(?x IN ("bad","2024-01-01T01:00:00+01:00"^^xsd:dateTime)) } }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER("2024-01-01T01:00:00+01:00"^^xsd:dateTimeStamp = ?x) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER("2024-01-01T00:00:00.000Z"^^xsd:dateTime = ?x) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x IN ("2024-01-01T01:00:00+01:00"^^xsd:dateTimeStamp)) }"#,
+        ],
+    );
+}
+
+#[test]
+fn stamps_require_a_timezone_and_preserve_fractional_order() {
+    let rdf = r#"<urn:a> <urn:ts> "2024-01-01T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .
+<urn:b> <urn:ts> "2024-01-01T00:00:00.0001Z"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .
+<urn:c> <urn:ts> "invalid"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> ."#;
+    check_wide_queries(
+        rdf,
+        &[
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x != "2024-01-01T00:00:00Z"^^xsd:dateTime) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x NOT IN ("2024-01-01T00:00:00Z"^^xsd:dateTime)) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x = "2024-01-01T00:00:00.00010Z"^^xsd:dateTime) }"#,
+            r#"SELECT ?s { ?s <urn:ts> ?x FILTER(?x <= "2024-01-01T00:00:00.0001Z"^^xsd:dateTimeStamp) }"#,
+        ],
+    );
+}
+
+#[test]
+fn public_stamp_comparisons_open_the_correct_lexicals() {
+    check_wide_queries(
+        "<urn:a> <urn:q> <urn:b> .",
+        &[
+            r#"SELECT ?x { VALUES ?x { "2024-01-01T00:00:00Z"^^xsd:dateTimeStamp }
+            FILTER(?x = "2024-01-01T00:00:00Z"^^xsd:dateTimeStamp) }"#,
+            r#"SELECT ?x { VALUES (?x ?y) { ("2024-01-01T00:00:00Z"^^xsd:dateTimeStamp
+            "2025-01-01T00:00:00Z"^^xsd:dateTime) } FILTER(?x < ?y) }"#,
+            r#"SELECT ?x { VALUES (?x ?y) { ("2024-01-01T00:00:00Z"^^xsd:dateTimeStamp
+            "2024-01-01T01:00:00+01:00"^^xsd:dateTime) } FILTER(?y = ?x) }"#,
+            r#"SELECT ?x { VALUES ?x { "2024-01-01T00:00:00Z"^^xsd:dateTimeStamp }
+            FILTER(?x IN ("2024-01-01T05:45:00+05:45"^^xsd:dateTime)) }"#,
+        ],
     );
 }
 
@@ -303,7 +543,7 @@ fn per_credential_limits_are_checked_before_the_result_and_bind_the_statement() 
 }
 
 #[test]
-fn suite_value_keys_preserve_false_ebv_and_refuse_pending_lexical_ebv() {
+fn suite_value_keys_and_public_lexical_ebv_match_the_engine() {
     use sparq_zk_query::interp::EncodeTerm;
     let integer = oxrdf::Literal::new_typed_literal(
         "0",
@@ -320,11 +560,12 @@ fn suite_value_keys_preserve_false_ebv_and_refuse_pending_lexical_ebv() {
             ResultValue::Ask(false)
         );
     }
-    let plan = lower("ASK {VALUES ?x {\"word\"@en} FILTER(?x)}", B).unwrap();
-    assert_eq!(
-        evaluate(&plan, &[], &SuiteEncoder).unwrap_err(),
-        Error::Unsupported("language-tagged effective boolean value".into())
-    );
+    for text in [r#""word"@en"#, r#"""@en"#] {
+        let query = format!("ASK {{VALUES ?x {{{text}}} FILTER(?x)}}");
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+        fixture_support::assert_engine(&query, "", &trace.result);
+    }
 }
 
 #[test]
@@ -780,18 +1021,13 @@ fn table_identity_keeps_kind_scope_and_excludes_value_metadata() {
 
 #[test]
 fn private_value_read_bounds_do_not_restrict_unrelated_source_identity() {
-    for (literal, error) in [
-        (
-            format!(
-                "\"{}1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "0".repeat(32)
-            ),
-            Error::Capacity("read scalar lexical bytes".into()),
+    for literal in [
+        format!(
+            "\"{}1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            "0".repeat(32)
         ),
-        (
-            "\"1\"^^<http://www.w3.org/2001/XMLSchema#long>".into(),
-            Error::Unsupported("N0 credential value datatype".into()),
-        ),
+        "\"1\"^^<http://www.w3.org/2001/XMLSchema#long>".into(),
+        "\"1\"^^<http://www.w3.org/2001/XMLSchema#float>".into(),
     ] {
         let data = vec![authenticated::sign(
             &format!("<urn:s> <urn:p> {literal} ."),
@@ -812,18 +1048,16 @@ fn private_value_read_bounds_do_not_restrict_unrelated_source_identity() {
         .is_ok());
         let value = lower("ASK {?s <urn:p> ?x FILTER(?x >= 1)}", B).unwrap();
         let trace = evaluate(&value, &cells, &SuiteEncoder).unwrap();
-        assert_eq!(
-            prover_toml_authenticated(
-                &value,
-                &data,
-                &trace,
-                [7; 32],
-                [3; 32],
-                authenticated::issuer_root()
-            )
-            .unwrap_err(),
-            error
-        );
+        assert_eq!(trace.result, ResultValue::Ask(true));
+        prover_toml_authenticated(
+            &value,
+            &data,
+            &trace,
+            [7; 32],
+            [3; 32],
+            authenticated::issuer_root(),
+        )
+        .unwrap();
     }
 }
 
@@ -975,5 +1209,47 @@ fn issuer_suites_require_a_time_zone_on_the_creation_time() {
                 .cells_with_profile(0, OpeningProfile::Extended)
                 .unwrap();
         }
+    }
+}
+
+#[test]
+fn numeric_tests_keep_validity_separate_from_scalar_capacity() {
+    let source = format!(
+        r#"<urn:a> <urn:p> "{}"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:b> <urn:p> "not-a-number"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:c> <urn:p> "NaN"^^<http://www.w3.org/2001/XMLSchema#double> .
+<urn:d> <urn:p> "9223372036854775807"^^<http://www.w3.org/2001/XMLSchema#long> ."#,
+        "9".repeat(65)
+    );
+    let data = [authenticated::canonical_sign(&source, 0)];
+    let policy = authenticated::canonical_policy();
+    let public = sparq_zk_query::envelope_policy::derive(&policy)
+        .unwrap()
+        .into();
+    let dataset =
+        sparq_zk_query::credential::assemble_issuer_dataset(&data, &policy.trust_members, [7; 32])
+            .unwrap();
+    for query in [
+        "SELECT ?s WHERE { ?s <urn:p> ?x FILTER(isNumeric(?x)) }",
+        "SELECT ?s WHERE { ?s <urn:p> ?x FILTER(isNumeric(?x) = true) }",
+        "SELECT ?s WHERE { ?s <urn:p> ?x FILTER(isNumeric(?x) IN (true)) }",
+        "SELECT ?s WHERE { ?s <urn:p> ?x FILTER(BOUND(?x) && isLiteral(?x)) }",
+        "SELECT ?s (isNumeric(?x) AS ?ok) WHERE { ?s <urn:p> ?x }",
+    ] {
+        let plan = lower(
+            query,
+            Bounds {
+                quads_per_credential: 8,
+                ..B
+            },
+        )
+        .unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        fixture_support::assert_engine(query, &source, &trace.result);
+        sparq_zk_query::witness::prover_toml_authenticated_with_envelope(
+            &plan, &data, &trace, [7; 32], [3; 32], &public,
+        )
+        .unwrap();
     }
 }

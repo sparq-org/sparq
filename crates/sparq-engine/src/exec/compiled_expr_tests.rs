@@ -227,9 +227,8 @@ fn compiled_bind_is_byte_identical() {
 
 #[test]
 fn boolean_order_is_transitive_across_invalid_spellings() {
-    let terms = ["false", "1", "f"].map(|text| {
-        Value::Term(oxrdf::Literal::new_typed_literal(text, xsd::BOOLEAN).into())
-    });
+    let terms = ["false", "1", "f"]
+        .map(|text| Value::Term(oxrdf::Literal::new_typed_literal(text, xsd::BOOLEAN).into()));
     for (i, a) in terms.iter().enumerate() {
         for (j, b) in terms.iter().enumerate() {
             assert_eq!(compare_values(a, b), Some(i.cmp(&j)));

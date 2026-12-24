@@ -37,20 +37,16 @@ fn function_lowering_types_and_refusals() {
     );
     let d = lower(&expression("DATATYPE(1+2.0)")).unwrap();
     assert_eq!(d.nodes[d.root].gadget, Gadget::NumericDatatype);
-    assert!(
-        lower(&expression("LANGMATCHES(LANG(\"x\"@en),\"en\")"))
-            .unwrap()
-            .nodes
-            .iter()
-            .any(|n| n.gadget == Gadget::AsString)
-    );
-    assert!(
-        lower(&expression("YEAR(?n)"))
-            .unwrap()
-            .nodes
-            .iter()
-            .any(|n| n.gadget == Gadget::ReadTemporal)
-    );
+    assert!(lower(&expression("LANGMATCHES(LANG(\"x\"@en),\"en\")"))
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|n| n.gadget == Gadget::AsString));
+    assert!(lower(&expression("YEAR(?n)"))
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|n| n.gadget == Gadget::ReadTemporal));
     for (text, name) in [
         ("NOW()", "NOW"),
         ("STRLEN(\"x\")", "STRLEN"),
@@ -239,9 +235,37 @@ fn date_functions_generated_against_engine() {
     }
 }
 #[test]
+fn mixed_timezone_boundary_matches_engine() {
+    let utc = "2024-01-01T00:00:00Z";
+    for (local, ordered) in [
+        ("2024-01-01T00:00:00.001", false),
+        ("2024-01-01T14:00:00", false),
+        ("2024-01-01T14:00:00.001", true),
+    ] {
+        for (a, op, b) in [(utc, "<", local), (local, ">", utc)] {
+            let query = format!(
+                r#"PREFIX xsd:<http://www.w3.org/2001/XMLSchema#>
+                SELECT ("{a}"^^xsd:dateTime {op} "{b}"^^xsd:dateTime AS ?v) {{}}"#
+            );
+            let ir = from_spargebra(&parsed(&query), &slots()).unwrap();
+            lower(&ir).unwrap();
+            let expected = ordered.then(|| mirror::bool_term(true));
+            let rows = sparq_engine::query(&sparq_core::Graph::new(), &query)
+                .unwrap()
+                .rows;
+            assert_eq!(rows, vec![vec![expected.clone()]], "{query}");
+            assert_eq!(
+                mirror::eval(&ir, &BTreeMap::new()),
+                expected.ok_or(Error::Sparql),
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
 fn iri_public_base_resolution_against_engine() {
-    let base = NamedNode::new("http://example.org/a/b").unwrap();
-    for value in [
+    let values = [
         "../c",
         "?q",
         "#f",
@@ -252,7 +276,13 @@ fn iri_public_base_resolution_against_engine() {
         "bad space",
         "bad%XZ",
         "http://host:no",
-    ] {
+    ];
+    for (base, value) in values
+        .map(|value| ("http://example.org/a/b", value))
+        .into_iter()
+        .chain([("urn:/a/b", "..//x")])
+    {
+        let base = NamedNode::new(base).unwrap();
         let query = format!(
             "BASE <{}> SELECT (IRI({}) AS ?v) {{}}",
             base.as_str(),
@@ -260,11 +290,10 @@ fn iri_public_base_resolution_against_engine() {
         );
         let ir = from_spargebra_with_context(&parsed(&query), &slots(), &[], Some(&base)).unwrap();
         let dag = lower(&ir).unwrap();
-        assert!(
-            dag.constants
-                .iter()
-                .any(|p| p.value == Term::NamedNode(base.clone()))
-        );
+        assert!(dag
+            .constants
+            .iter()
+            .any(|p| p.value == Term::NamedNode(base.clone())));
         let expected = match mirror::eval(&ir, &BTreeMap::new()) {
             Ok(t) => Some(t),
             Err(Error::Sparql) => None,
@@ -341,14 +370,13 @@ fn builtin_temporal_multi_projection_entries() {
             .rows;
         assert_eq!(rows, vec![expected], "{}", case["id"]);
         assert_eq!(
-            serde_json::json!(
-                rows.iter()
-                    .map(|r| r
-                        .iter()
-                        .map(|t| t.as_ref().map(ToString::to_string))
-                        .collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-            ),
+            serde_json::json!(rows
+                .iter()
+                .map(|r| r
+                    .iter()
+                    .map(|t| t.as_ref().map(ToString::to_string))
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>()),
             case["expected_rows"]
         );
     }
@@ -531,7 +559,7 @@ fn noir_function_samples_match_host_mirror() {
             mirror::typed("NaN", "double"),
             mirror::typed("-INF", "float"),
             mirror::typed("281474976710656", "integer"),
-            mirror::typed("5192296858534827.628530496329220095", "decimal"),
+            mirror::typed("42535295865117307932.921825928971026431", "decimal"),
             mirror::typed("bad", "integer"),
         ] {
             compare_engine(&format!("{name}({term})"), None);
@@ -569,11 +597,9 @@ fn noir_function_samples_match_host_mirror() {
     cases.push((ExprOp::IsNumeric, vec![mirror::typed("1200", "byte")]));
     cases.push((
         ExprOp::Lang,
-        vec![
-            Literal::new_language_tagged_literal("chat", "fr")
-                .unwrap()
-                .into(),
-        ],
+        vec![Literal::new_language_tagged_literal("chat", "fr")
+            .unwrap()
+            .into()],
     ));
     cases.push((
         ExprOp::StrDt,
@@ -626,11 +652,7 @@ fn noir_function_samples_match_host_mirror() {
             cases.push((op.clone(), vec![mirror::typed(value, "dateTime")]));
         }
     }
-    for (text, base) in [
-        ("urn:a/../b", "http://example.org/"),
-        ("http://other/a/../b", "http://example.org/"),
-        ("../c", "urn:a/b"),
-    ] {
+    for &(base, text, _) in IRI_RESOLUTIONS {
         cases.push((
             ExprOp::Iri,
             vec![
@@ -719,46 +741,42 @@ fn noir_function_samples_match_host_mirror() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains(&format!("{} tests passed", cases.len()))
-    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("{} tests passed", cases.len())));
     crate::support::complete(gate);
 }
 
-#[test]
-fn iri_absolute_and_rootless_base_references() {
-    let base = NamedNode::new("http://example.org/").unwrap();
-    let query = "BASE <http://example.org/> SELECT (IRI(\"urn:a/../b\") AS ?v) {}";
-    let ir = from_spargebra_with_context(&parsed(query), &slots(), &[], Some(&base)).unwrap();
-    let expected: Term = NamedNode::new("urn:a/../b").unwrap().into();
-    assert_eq!(mirror::eval(&ir, &BTreeMap::new()), Ok(expected.clone()));
-    assert_eq!(
-        sparq_engine::query(&sparq_core::Graph::new(), query)
-            .unwrap()
-            .rows,
-        vec![vec![Some(expected)]]
-    );
-}
+// Share these cases with the generated Noir tests so the independent
+// host mirror is checked against engine results for the same references.
+const IRI_RESOLUTIONS: &[(&str, &str, &str)] = &[
+    ("http://example.org/", "urn:a/../b", "urn:a/../b"),
+    (
+        "http://example.org/",
+        "http://other/a/../b",
+        "http://other/a/../b",
+    ),
+    ("urn:a/b", "../c", "urn:c"),
+    ("urn:a/b", "x", "urn:a/x"),
+    ("urn:base:", "x", "urn:x"),
+    ("http://é.org/", "x", "http://é.org/x"),
+    ("http://[::1]/", "x", "http://[::1]/x"),
+    ("http://example.org/a/b", "é", "http://example.org/a/é"),
+    ("http://example.org/", "http://[::1]/", "http://[::1]/"),
+];
 
 #[test]
-fn iri_relative_rootless_base_capacity() {
-    let base = NamedNode::new("urn:a/b").unwrap();
-    let query = "BASE <urn:a/b> SELECT (IRI(\"../c\") AS ?v) {}";
-    let ir = from_spargebra_with_context(&parsed(query), &slots(), &[], Some(&base)).unwrap();
-    assert_eq!(mirror::eval(&ir, &BTreeMap::new()), Err(Error::Capacity));
-}
-
-#[test]
-fn iri_relative_base_capacity_table() {
-    for base in ["http://é.org/", "http://[::1]/", "urn:a/b"] {
+fn iri_absolute_and_relative_references_match_engine() {
+    for &(base, text, expected) in IRI_RESOLUTIONS {
         let base = NamedNode::new(base).unwrap();
-        let ir = Expr::Call {
-            op: ExprOp::Iri,
-            args: vec![
-                Expr::Constant(Literal::new_simple_literal("x").into()),
-                Expr::Constant(base.into()),
-            ],
-        };
-        assert_eq!(mirror::eval(&ir, &BTreeMap::new()), Err(Error::Capacity));
+        let query = format!(
+            "BASE {base} SELECT (IRI({}) AS ?v) {{}}",
+            Literal::new_simple_literal(text)
+        );
+        let ir = from_spargebra_with_context(&parsed(&query), &slots(), &[], Some(&base)).unwrap();
+        let expected: Term = NamedNode::new(expected).unwrap().into();
+        let rows = sparq_engine::query(&sparq_core::Graph::new(), &query)
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![vec![Some(expected.clone())]], "{query}");
+        assert_eq!(mirror::eval(&ir, &BTreeMap::new()), Ok(expected), "{query}");
     }
 }

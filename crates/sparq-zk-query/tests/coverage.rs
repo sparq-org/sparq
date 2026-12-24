@@ -1,26 +1,30 @@
 #[path = "support/authenticated.rs"]
 mod authenticated;
+#[path = "support/corpus_sources.rs"]
+mod corpus_sources;
+#[path = "support/corpus.rs"]
+mod descriptors;
 #[path = "support/fixture.rs"]
 mod fixture_support;
 #[path = "../../sparq-zk-compose/tests/support/mod.rs"]
 mod support;
+use corpus_sources::{corpus, fragments, merged_manifest, root};
+use descriptors::{bounds, corpus_plan, B};
 use fixture_support::{dataset, FixtureEncoder, Workspace};
 use serde_json::Value;
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
     capacity::Bounds,
-    interp::{evaluate, Cell, CredentialCells, ResultValue, Trace},
+    codegen::Package,
+    credential::Credential,
+    interp::{evaluate_with_vocabulary, Cell, CredentialCells, ResultValue, Trace},
     lower::lower,
+    plan::{GenerationMode, Plan},
     witness::prover_toml,
 };
 
-#[path = "support/coverage_manifest.rs"]
-mod inventory;
-use inventory::{bounds, corpus, merged_manifest, root, B};
-
 #[test]
 fn compiler_manifest_preserves_case_bounds_and_operator_plan_hashes() {
-    let claims = inventory::compiler_cases();
     let corpus = corpus();
     for (id, quads, rows) in [
         ("reject-construct", 16, 16),
@@ -28,23 +32,27 @@ fn compiler_manifest_preserves_case_bounds_and_operator_plan_hashes() {
         ("seq-private", 4, 4),
         ("concat-private", 3, 2),
     ] {
-        let claim = claims.iter().find(|c| c["id"] == id).unwrap();
         let fixture = corpus["cases"]
             .as_array()
             .unwrap()
             .iter()
             .find(|f| f["id"] == id)
             .unwrap();
-        assert_eq!(claim["query"], fixture["query"]);
-        assert_eq!(claim["bounds"]["quadsPerCredential"], quads);
-        assert_eq!(claim["bounds"]["rowsPerTable"], rows);
-        let plan = lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
+        let b = bounds(fixture).unwrap();
+        assert_eq!(b.quads_per_credential, quads);
+        assert_eq!(b.rows_per_table, rows);
+        let (plan, mode) = corpus_plan(fixture).unwrap();
+        assert_eq!(mode, GenerationMode::Operator);
         let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
         assert_eq!(
             package.name,
-            format!("query_{}", claim["planHash"].as_str().unwrap())
+            format!("query_{}", descriptors::plan_hash(&plan, mode))
         );
     }
+}
+
+fn corpus_package(plan: &Plan, mode: GenerationMode) -> Package {
+    descriptors::package(plan, mode).unwrap()
 }
 
 fn package_optional_cases() -> impl Iterator<Item = (Value, sparq_zk_query::plan::Plan)> {
@@ -86,7 +94,7 @@ fn optional_exists_package_witness_controls() {
         return;
     };
     for (case, plan) in package_optional_cases() {
-        let (data, trace) = host_fixture(&case, &plan);
+        let (data, trace, _) = host_fixture(&case, &plan);
         let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
         let workspace = Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -152,10 +160,10 @@ fn manifest_covers_the_corpus_without_overstating_and_never_lowers_the_floor() {
         match entry["status"].as_str().unwrap() {
             "passing" => {
                 assert_eq!(fixture["expected"]["kind"], "result");
-                lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
+                corpus_plan(fixture).unwrap();
             }
             "refused" => assert_eq!(
-                lower(fixture["query"].as_str().unwrap(), bounds(fixture))
+                lower(fixture["query"].as_str().unwrap(), bounds(fixture).unwrap())
                     .unwrap_err()
                     .to_string(),
                 entry["refusal"].as_str().unwrap()
@@ -218,6 +226,35 @@ fn manifest_covers_the_corpus_without_overstating_and_never_lowers_the_floor() {
                 .any(|c| c["id"] == *id && c["status"] == "passing"),
             "coverage floor: {id}"
         );
+    }
+}
+
+#[test]
+fn expression_fixtures_retain_circuit_evidence_alongside_isolated_controls() {
+    let manifest = merged_manifest();
+    for fixture in fragments()["expr.json"]["fixtures"].as_array().unwrap() {
+        for (group, key, claims) in [
+            ("features", "id", "features"),
+            ("functions", "name", "probes"),
+        ] {
+            let inventory = manifest[group].as_array().unwrap();
+            for claim in fixture[claims].as_array().unwrap() {
+                let entry = inventory.iter().find(|row| row[key] == *claim);
+                // Named probes also include operators and syntax forms.
+                if group == "functions" && entry.is_none() {
+                    continue;
+                }
+                let entry = entry.unwrap_or_else(|| panic!("unknown {group} claim {claim}"));
+                assert!(
+                    entry["positive_cases"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&fixture["id"]),
+                    "missing circuit evidence for {claim} in {}",
+                    fixture["id"]
+                );
+            }
+        }
     }
 }
 
@@ -418,7 +455,9 @@ fn corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
     ) else {
         return;
     };
-    execute_corpus_cases(|fixture| !is_property_path_case(fixture) && !is_construct(fixture));
+    execute_corpus_cases(|fixture| {
+        !is_property_path_case(fixture) && !is_construct(fixture) && !is_expression_case(fixture)
+    });
     support::complete(gate);
 }
 
@@ -516,7 +555,10 @@ fn order_lane_group_operand_controls() {
     let Some(gate) = support::gate("order_lane_group_operand_controls", &["nargo", "bb"]) else {
         return;
     };
-    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("operand-"));
+    execute_corpus_cases(|fixture| {
+        let id = fixture["id"].as_str().unwrap();
+        id.starts_with("operand-") || id == "aggregate-group-having"
+    });
     support::complete(gate);
 }
 
@@ -596,6 +638,638 @@ fn order_lane_local_structural_controls() {
     support::complete(gate);
 }
 
+fn expression_family(fixture: &Value) -> Option<&'static str> {
+    if fixture["id"] == "optional-filter-correlated" {
+        return Some("merged");
+    }
+    if fragments()["expr.json"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|case| case["id"] == fixture["id"])
+    {
+        return Some("promoted");
+    }
+    let id = fixture["id"].as_str().unwrap().strip_prefix("expr-")?;
+    if id.starts_with("signed-") {
+        assert!(fixture["signed_profile"].is_string());
+        return Some(match id {
+            "signed-filter"
+            | "signed-in"
+            | "signed-filter-mixed"
+            | "signed-in-mixed"
+            | "signed-filter-reject"
+            | "signed-filter-limit"
+            | "signed-in-wide"
+            | "signed-in-type" => "private_predicates",
+            name if name.starts_with("signed-scalars-") => "private_scalars",
+            name if name.starts_with("signed-totals-") => "private_totals",
+            name if name.starts_with("signed-wide-") => "private_wide",
+            name if name.starts_with("signed-edges-") => "private_edges",
+            name if name.starts_with("signed-tally-") => "private_tally",
+            name if name.starts_with("signed-members-") => "private_members",
+            name if name.starts_with("signed-guards-") => "private_guards",
+            name if name.starts_with("signed-compare-") => "private_compare",
+            name if name.starts_with("signed-widths-") => "private_widths",
+            name if name.starts_with("signed-lex-") => "private_lex",
+            name if name.starts_with("signed-truth-") => "private_truth",
+            name if name.starts_with("signed-absent-") => "private_absent",
+            name if name.starts_with("signed-choice-") => "private_choice",
+            name if name.starts_with("signed-correlated-") => "private_correlated",
+            name if name.starts_with("signed-search-") => "private_search",
+            name if name.starts_with("signed-beyond-") => "private_beyond",
+            name if name.starts_with("signed-order-") => "private_order",
+            name if name.starts_with("signed-outer-") => "private_outer",
+            name if name.starts_with("signed-limits-") => "private_limits",
+            name if name.starts_with("signed-stamp-") => "private_stamp",
+            name if name.starts_with("signed-optional-") => "private_optional",
+            name if name.starts_with("signed-slots-") => "private_slots",
+            name if name.starts_with("signed-instants-") => "private_instants",
+            name if name.starts_with("signed-pairs-") => "private_pairs",
+            name if name.starts_with("signed-buckets-") => "private_buckets",
+            name if name.starts_with("signed-origins-") => "private_origins",
+            "signed-branches-capture" => "private_branches_capture",
+            name if name.starts_with("signed-branches-") => "private_branches",
+            name if name.starts_with("signed-signedlist-") => "private_signedlist",
+            name if name.starts_with("signed-exacteq-") => "private_exacteq",
+            "signed-lexical" => "private_text",
+            "signed-chain" | "signed-iri" | "signed-relative" => "private_iri",
+            "signed-date" | "signed-date-cast" => "private_calendar",
+            "signed-pairs" | "signed-construct" | "signed-two" => "private_strings",
+            "signed-hashes" => "private_hashes",
+            "signed-case" => "private_case",
+            "signed-math" | "signed-zero" | "signed-division" => "private_math",
+            "signed-ieee" | "signed-product" | "signed-scale" | "signed-round"
+            | "signed-round-ieee" => "private_numeric",
+            "signed-cast" | "signed-numcast" | "signed-special" => "private_casts",
+            "signed-sum" | "signed-sum-error" | "signed-key" | "signed-group-error"
+            | "signed-groups" | "signed-total" | "signed-total-scale" | "signed-total-ieee" => {
+                "private_groups"
+            }
+            name if name.starts_with("signed-extrema") => "private_groups",
+            "signed-pattern" | "signed-substitution" => "private_pattern",
+            _ => "signed",
+        });
+    }
+    Some(match id {
+        "fixed" | "hashes" => "constants",
+        "kinds" | "test-filter" | "identity" | "branch" | "in" => "conditions",
+        "arithmetic" | "arithmetic-filter" | "filter-width" | "divide-filter" | "rounding"
+        | "precision" | "bind-error" | "mixed" => "arithmetic",
+        "group" | "group-key" | "group-promoted" => "grouping",
+        "calendar" | "timestamp" => "temporal",
+        "casts" | "constructors" => "casts",
+        "lexical" | "case" | "parts" => "strings",
+        "search" | "private-selection" => "search",
+        _ => panic!("unassigned expression case {id}"),
+    })
+}
+
+fn is_expression_case(fixture: &Value) -> bool {
+    expression_family(fixture).is_some()
+}
+
+// Keep the tool acquisition and completion calls explicit in each live
+// test for the gate inventory. Every family uses the same controls.
+fn execute_expression_family(family: &str) {
+    execute_corpus_cases(|fixture| expression_family(fixture) == Some(family));
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_promoted() {
+    let Some(gate) = support::gate("expression_corpus_promoted", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("promoted");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_constants() {
+    let Some(gate) = support::gate("expression_corpus_constants", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("constants");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_conditions() {
+    let Some(gate) = support::gate("expression_corpus_conditions", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("conditions");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_signed() {
+    let Some(gate) = support::gate("expression_corpus_signed", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("signed");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_text() {
+    let Some(gate) = support::gate("expression_corpus_private_text", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_text");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_iri() {
+    let Some(gate) = support::gate("expression_corpus_private_iri", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_iri");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_calendar() {
+    let Some(gate) = support::gate("expression_corpus_private_calendar", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_calendar");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_strings() {
+    let Some(gate) = support::gate("expression_corpus_private_strings", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_strings");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_hashes() {
+    let Some(gate) = support::gate("expression_corpus_private_hashes", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_hashes");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_case() {
+    let Some(gate) = support::gate("expression_corpus_private_case", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_case");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_pattern() {
+    let Some(gate) = support::gate("expression_corpus_private_pattern", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_pattern");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_predicates() {
+    let Some(gate) = support::gate("expression_corpus_private_predicates", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_predicates");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_totals() {
+    let Some(gate) = support::gate("expression_corpus_private_totals", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_totals");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_scalars() {
+    let Some(gate) = support::gate("expression_corpus_private_scalars", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_scalars");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_wide() {
+    let Some(gate) = support::gate("expression_corpus_private_wide", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_wide");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_edges() {
+    let Some(gate) = support::gate("expression_corpus_private_edges", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_edges");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_tally() {
+    let Some(gate) = support::gate("expression_corpus_private_tally", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_tally");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_members() {
+    let Some(gate) = support::gate("expression_corpus_private_members", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_members");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_guards() {
+    let Some(gate) = support::gate("expression_corpus_private_guards", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_guards");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_compare() {
+    let Some(gate) = support::gate("expression_corpus_private_compare", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_compare");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_widths() {
+    let Some(gate) = support::gate("expression_corpus_private_widths", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_widths");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_lex() {
+    let Some(gate) = support::gate("expression_corpus_private_lex", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_lex");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_truth() {
+    let Some(gate) = support::gate("expression_corpus_private_truth", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_truth");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_absent() {
+    let Some(gate) = support::gate("expression_corpus_private_absent", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_absent");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_choice() {
+    let Some(gate) = support::gate("expression_corpus_private_choice", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_choice");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_merged() {
+    let Some(gate) = support::gate("expression_corpus_merged", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("merged");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_correlated() {
+    let Some(gate) = support::gate("expression_corpus_private_correlated", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_correlated");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_search() {
+    let Some(gate) = support::gate("expression_corpus_private_search", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_search");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_beyond() {
+    let Some(gate) = support::gate("expression_corpus_private_beyond", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_beyond");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_order() {
+    let Some(gate) = support::gate("expression_corpus_private_order", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_order");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_outer() {
+    let Some(gate) = support::gate("expression_corpus_private_outer", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_outer");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_limits() {
+    let Some(gate) = support::gate("expression_corpus_private_limits", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_limits");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_stamp() {
+    let Some(gate) = support::gate("expression_corpus_private_stamp", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_stamp");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_optional() {
+    let Some(gate) = support::gate("expression_corpus_private_optional", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_optional");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_slots() {
+    let Some(gate) = support::gate("expression_corpus_private_slots", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_slots");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_instants() {
+    let Some(gate) = support::gate("expression_corpus_private_instants", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_instants");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_pairs() {
+    let Some(gate) = support::gate("expression_corpus_private_pairs", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_pairs");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_buckets() {
+    let Some(gate) = support::gate("expression_corpus_private_buckets", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_buckets");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_origins() {
+    let Some(gate) = support::gate("expression_corpus_private_origins", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_origins");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_branches() {
+    let Some(gate) = support::gate("expression_corpus_private_branches", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_branches");
+    support::complete(gate);
+}
+
+// The correlated plan expands the entire expression for every outer slot.
+// Run it independently so a retry doesn't recompile the other branch cases.
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_branches_capture() {
+    let Some(gate) = support::gate(
+        "expression_corpus_private_branches_capture",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    execute_expression_family("private_branches_capture");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_signedlist() {
+    let Some(gate) = support::gate("expression_corpus_private_signedlist", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_signedlist");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_exacteq() {
+    let Some(gate) = support::gate("expression_corpus_private_exacteq", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_exacteq");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_math() {
+    let Some(gate) = support::gate("expression_corpus_private_math", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_math");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_numeric() {
+    let Some(gate) = support::gate("expression_corpus_private_numeric", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_numeric");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_casts() {
+    let Some(gate) = support::gate("expression_corpus_private_casts", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_casts");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_groups() {
+    let Some(gate) = support::gate("expression_corpus_private_groups", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_groups");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_arithmetic() {
+    let Some(gate) = support::gate("expression_corpus_arithmetic", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("arithmetic");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_grouping() {
+    let Some(gate) = support::gate("expression_corpus_grouping", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("grouping");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_temporal() {
+    let Some(gate) = support::gate("expression_corpus_temporal", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("temporal");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_casts() {
+    let Some(gate) = support::gate("expression_corpus_casts", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("casts");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_strings() {
+    let Some(gate) = support::gate("expression_corpus_strings", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("strings");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_search() {
+    let Some(gate) = support::gate("expression_corpus_search", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("search");
+    support::complete(gate);
+}
+
 fn is_construct(fixture: &Value) -> bool {
     fixture["expected"]["result"]["Graph"].is_object()
 }
@@ -624,6 +1298,41 @@ fn is_property_path_case(fixture: &Value) -> bool {
         })
 }
 
+// Rebind the public statement too. Dropping only the result would test
+// release equality without exercising completeness of the producing operator.
+fn omit_answer(plan: &Plan, trace: &Trace) -> Option<(Trace, &'static str)> {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let mut changed = trace.clone();
+    match &mut changed.result {
+        ResultValue::Select { rows, .. } if !rows.is_empty() => rows.clear(),
+        ResultValue::Ask(value) if *value => *value = false,
+        _ => return None,
+    }
+    let mut node = plan.result_node();
+    let diagnostic = loop {
+        changed.tables[node as usize].rows.clear();
+        match &plan.nodes()[node as usize].operator {
+            Operator::Project(input)
+            | Operator::Distinct(input)
+            | Operator::Slice { input, .. } => {
+                node = *input;
+            }
+            Operator::Scan(_) => break "scan completeness or capacity",
+            Operator::Join(..) => break "join completeness or capacity",
+            // Every group uses partitions, including COUNT without a lexical read.
+            Operator::Closed(ClosedOperator::Group { keys, .. }) => {
+                break if keys.is_empty() {
+                    "global group"
+                } else {
+                    "missing group"
+                };
+            }
+            _ => break "operator length",
+        }
+    };
+    Some((changed, diagnostic))
+}
+
 fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
     let corpus = corpus();
     let manifest = merged_manifest();
@@ -641,28 +1350,45 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             .iter()
             .find(|c| c["id"] == fixture["id"])
             .unwrap();
-        let query = fixture["query"].as_str().unwrap();
         // In addition to the ratcheted claims, exercise every currently admitted
         // positive fixture so new lowering cannot bypass the differential runner.
         if fixture["expected"]["kind"] != "result" {
             continue;
         }
-        let plan = match lower(query, bounds(fixture)) {
+        let (plan, mode) = match corpus_plan(fixture) {
             Ok(plan) => plan,
             Err(_) if entry["status"] != "passing" => continue,
             Err(e) => panic!("{}: {e}", fixture["id"]),
         };
-        eprintln!("Executing {}", fixture["id"]);
-        let (data, trace) = host_fixture(fixture, &plan);
-        let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
+        let (data, trace, credential) = host_fixture(fixture, &plan);
+        eprintln!("Executing {} ({mode:?})", fixture["id"]);
+        let package = corpus_package(&plan, mode);
         let workspace = workspaces
-            .entry(plan.hash())
+            .entry(plan.hash_for(mode))
             .or_insert_with(|| Workspace::new(&package));
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
-        let input = prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();
+        let render = |t: &Trace, digest| {
+            if mode == GenerationMode::Suite {
+                signed_input(&plan, credential.as_ref().unwrap(), t, digest)
+            } else {
+                prover_toml(&plan, &data, &FixtureEncoder, t, [digest; 32], [3; 32]).unwrap()
+            }
+        };
+        let input = render(&trace, 7);
         driver
             .execute(&input, "corpus")
             .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
+        if mode == GenerationMode::Suite {
+            if let Some((changed, diagnostic)) = omit_answer(&plan, &trace) {
+                fixture_support::assert_execution_refused(
+                    &driver,
+                    &render(&changed, 7),
+                    "omitted_rows",
+                    diagnostic,
+                );
+                eprintln!("Omitted trace and answer rejected for {}", fixture["id"]);
+            }
+        }
         for (n, table) in trace.tables.iter().enumerate() {
             let mut changed = trace.clone();
             if table.rows.is_empty() {
@@ -675,11 +1401,24 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             } else {
                 changed.tables[n].rows[0][0].enc[31] ^= 1;
             }
-            let input =
+            let mutated =
                 prover_toml(&plan, &data, &FixtureEncoder, &changed, [7; 32], [3; 32]).unwrap();
+            // Replacing just the table keeps the honest signed openings in
+            // place even when the altered cell no longer has a known preimage.
+            let mutated = if mode == GenerationMode::Suite {
+                let name = format!("t{n} = ");
+                let old = input.lines().find(|l| l.starts_with(&name)).unwrap();
+                let new = mutated.lines().find(|l| l.starts_with(&name)).unwrap();
+                assert_ne!(old, new);
+                input.replacen(old, new, 1)
+            } else {
+                mutated
+            };
+            let error = driver.execute(&mutated, "altered_table").unwrap_err();
             assert!(
-                driver.execute(&input, "altered_table").is_err(),
-                "{}, node {n}",
+                matches!(&error, sparq_zk_compose::driver::DriverError::Tool { tool, stderr }
+                    if tool == "nargo execute" && !stderr.is_empty()),
+                "{}, node {n}: {error}",
                 fixture["id"]
             );
         }
@@ -691,8 +1430,7 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             if let Some(index) = rows.iter().position(|row| row != &rows[0]) {
                 rows.swap(0, index);
                 // Keep the bag, rebind the public statement, and leave all private inputs intact.
-                let input =
-                    prover_toml(&plan, &data, &FixtureEncoder, &swapped, [7; 32], [3; 32]).unwrap();
+                let input = render(&swapped, 7);
                 fixture_support::assert_execution_refused(
                     &driver,
                     &input,
@@ -702,6 +1440,10 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             }
         }
         fixture_support::assert_result_refused(&driver, &trace, |changed| {
+            let query = fixture["query"].as_str().unwrap();
+            if !query.starts_with("CONSTRUCT {}") {
+                return render(changed, 7);
+            }
             let render = |p: &sparq_zk_query::plan::Plan, t: &Trace| {
                 prover_toml(p, &data, &FixtureEncoder, t, [7; 32], [3; 32])
             };
@@ -712,15 +1454,25 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
                 // and witness. Rebind the extra row and run the ORIGINAL circuit.
                 assert!(matches!(altered, Err(sparq_zk_query::Error::Capacity(_))));
                 let query = format!("CONSTRUCT {{ ?absent ?absent ?absent }}{body}");
-                let slot = lower(&query, bounds(fixture)).unwrap();
-                let mut substitute = evaluate(&slot, &data, &FixtureEncoder).unwrap();
+                let slot = lower(&query, bounds(fixture).unwrap()).unwrap();
+                let mut substitute =
+                    sparq_zk_query::interp::evaluate(&slot, &data, &FixtureEncoder).unwrap();
                 assert_eq!(render(&slot, &substitute).unwrap(), input);
                 substitute.result = changed.result.clone();
                 return render(&slot, &substitute).unwrap();
             }
             altered.unwrap()
         });
-        let alternate = prover_toml(&plan, &data, &FixtureEncoder, &trace, [8; 32], [3; 32]).unwrap();
+        let alternate = if uses_named_graph(&plan) {
+            // Graph identities are derived from the request digest. Open
+            // an honest second view before substituting the old binding.
+            let other = graph_trace(&plan, &data, 8);
+            let input = render(&other, 8);
+            driver.execute(&input, "alternate_graph_request").unwrap();
+            input
+        } else {
+            render(&trace, 8)
+        };
         fixture_support::assert_digest_refused(&driver, &input, &alternate);
         executed += 1;
         eprintln!("Corpus execution and controls passed for {}", fixture["id"]);
@@ -752,16 +1504,16 @@ fn compiler_agreement_for_every_passing_plan() {
             .iter()
             .find(|f| f["id"] == entry["id"])
             .unwrap();
-        let plan = lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
-        programs.entry(plan.hash()).or_insert(plan);
+        let (plan, mode) = corpus_plan(fixture).unwrap();
+        programs.entry(plan.hash_for(mode)).or_insert((plan, mode));
     }
     assert!(
         !programs.is_empty(),
         "compiler ratchet has no passing plans"
     );
     let mut compared = std::collections::BTreeMap::new();
-    for (hash, plan) in &programs {
-        let package = sparq_zk_query::codegen::generate_operator_fixture(plan).unwrap();
+    for (hash, (plan, mode)) in &programs {
+        let package = corpus_package(plan, *mode);
         let workspace = Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
         let artifact = driver.compile().unwrap();
@@ -810,10 +1562,42 @@ fn compiler_agreement_for_every_passing_plan() {
     support::complete(gate);
 }
 
+fn signed_input(plan: &Plan, credential: &Credential, trace: &Trace, digest: u8) -> String {
+    sparq_zk_query::witness::prover_toml_suite_fixture(
+        plan,
+        std::slice::from_ref(credential),
+        trace,
+        [digest; 32],
+        [3; 32],
+        authenticated::issuer_root(),
+    )
+    .unwrap()
+}
+
+fn uses_named_graph(plan: &Plan) -> bool {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    plan.nodes().iter().any(|node| {
+        matches!(
+            node.operator,
+            Operator::Closed(ClosedOperator::Graph { .. } | ClosedOperator::GraphScan { .. })
+        )
+    })
+}
+
+fn graph_trace(plan: &Plan, cells: &[CredentialCells], digest: u8) -> Trace {
+    sparq_zk_query::credential_graphs::evaluate_cells_for_request(
+        plan,
+        cells,
+        &FixtureEncoder,
+        [digest; 32],
+    )
+    .unwrap()
+}
+
 fn host_fixture(
     fixture: &Value,
     plan: &sparq_zk_query::plan::Plan,
-) -> (Vec<CredentialCells>, Trace) {
+) -> (Vec<CredentialCells>, Trace, Option<Credential>) {
     let query = fixture["query"].as_str().unwrap();
     let rdf = fixture
         .get("dataset")
@@ -825,20 +1609,33 @@ fn host_fixture(
         });
     // The operator fixture permits an empty slot. The credential suite
     // requires a nonempty document, so there is nothing to sign in this case.
-    let cells = if rdf.is_empty() {
-        dataset(&rdf).0
+    let (cells, signed) = if rdf.is_empty() {
+        assert!(fixture.get("signed_profile").is_none());
+        (dataset(&rdf).0, None)
     } else {
         let credential = authenticated::sign(&rdf, 0);
         assert_eq!(
             credential.issuer_root().unwrap(),
             authenticated::issuer_root()
         );
-        vec![credential.cells(0).unwrap()]
+        let cells = if fixture.get("signed_profile").is_some() {
+            credential
+                .cells_with_profile(0, plan.opening_profile())
+                .unwrap()
+        } else {
+            credential.cells(0).unwrap()
+        };
+        (vec![cells], Some(credential))
     };
-    let mut trace = evaluate(plan, &cells, &FixtureEncoder)
-        .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
+    let (_, vocabulary) = dataset(&rdf);
+    let named_graph = uses_named_graph(plan);
+    let mut trace = if named_graph {
+        graph_trace(plan, &cells, 7)
+    } else {
+        evaluate_with_vocabulary(plan, &cells, &FixtureEncoder, vocabulary.clone())
+            .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]))
+    };
     if let Some(expected) = fixture["expected"]["result"]["Graph"]["ntriples"].as_str() {
-        let (_, vocabulary) = dataset(&rdf);
         let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
         assert_eq!(
             answer,
@@ -852,7 +1649,15 @@ fn host_fixture(
             trace.witness_result(plan).unwrap()
         );
         fixture_support::assert_engine_graph(query, &rdf, &answer);
-        return (cells, trace);
+        return (cells, trace, signed);
+    }
+    if is_expression_case(fixture) {
+        let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
+        assert_eq!(
+            answer.encode_for_plan(plan).unwrap(),
+            trace.witness_result(plan).unwrap(),
+            "{query}"
+        );
     }
     let sequence = fixture["expected"]["result"]["Select"]["order"] == "Sequence";
     use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
@@ -882,16 +1687,97 @@ fn host_fixture(
     if !sequence {
         assert_expected(&trace, fixture);
     }
-    fixture_support::assert_engine(query, &rdf, &trace.result);
-    (cells, trace)
+    if named_graph {
+        // Mirror the single signed credential in the merged default graph
+        // and one presentation-local named graph for the engine oracle.
+        let mut quads = rdf.clone();
+        for triple in oxttl::NTriplesParser::new().for_reader(rdf.as_bytes()) {
+            quads.push_str(&format!("\n{} _:g0 .", triple.unwrap()));
+        }
+        let graph = sparq_core::Graph::load_dataset(&quads, "nquads").unwrap();
+        fixture_support::assert_engine_on_graph(query, &graph, &trace.result, &FixtureEncoder);
+    } else {
+        fixture_support::assert_engine(query, &rdf, &trace.result);
+    }
+    (cells, trace, signed)
+}
+
+#[test]
+fn graph_trace_rebinds_hidden_graphs_without_changing_the_projected_answer() {
+    use sparq_zk_query::credential::credential_graph;
+    let corpus = corpus();
+    let fixture = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "expr-signed-origins-graph")
+        .unwrap();
+    let (plan, mode) = corpus_plan(fixture).unwrap();
+    assert_eq!(mode, GenerationMode::Suite);
+    assert!(uses_named_graph(&plan));
+    let (cells, trace, _) = host_fixture(fixture, &plan);
+    let alternate = graph_trace(&plan, &cells, 8);
+    assert_eq!(trace.result, alternate.result);
+    let contains = |view: &Trace, digest| {
+        let graph = credential_graph([digest; 32], 0).unwrap();
+        view.tables
+            .iter()
+            .any(|table| table.rows.iter().any(|row| row.contains(&graph)))
+    };
+    assert!(contains(&trace, 7) && !contains(&trace, 8));
+    assert!(contains(&alternate, 8) && !contains(&alternate, 7));
+}
+
+#[test]
+fn every_corpus_capture_addresses_an_input_slot() {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let mut checked = 0;
+    for fixture in corpus()["cases"].as_array().unwrap() {
+        let Ok((plan, mode)) = corpus_plan(fixture) else {
+            continue;
+        };
+        if plan.form() == sparq_zk_query::plan::ResultForm::Select {
+            assert_eq!(
+                sparq_zk_query::statement::Layout::new(&plan).rows,
+                plan.result_schema().capacity as usize,
+                "{}",
+                fixture["id"]
+            );
+        }
+        for node in plan.nodes() {
+            if let Operator::Closed(ClosedOperator::Capture { input, row, .. }) = node.operator {
+                let capacity = plan.nodes()[input as usize].output.capacity;
+                assert!(row < capacity, "{}: {row} >= {capacity}", fixture["id"]);
+                checked += 1;
+            }
+        }
+        corpus_package(&plan, mode);
+    }
+    assert!(checked > 0);
 }
 
 #[test]
 fn admitted_corpus_suite_inputs_match_both_host_oracles() {
     for fixture in corpus()["cases"].as_array().unwrap() {
         if fixture["expected"]["kind"] == "result" {
-            if let Ok(plan) = lower(fixture["query"].as_str().unwrap(), bounds(fixture)) {
-                let _checked = host_fixture(fixture, &plan);
+            if let Ok((plan, mode)) = corpus_plan(fixture) {
+                let (data, trace, credential) = host_fixture(fixture, &plan);
+                if mode == GenerationMode::Suite {
+                    let signed = credential.as_ref().unwrap();
+                    let honest = signed_input(&plan, signed, &trace, 7);
+                    if let Some((changed, _)) = omit_answer(&plan, &trace) {
+                        let omitted = signed_input(&plan, signed, &changed, 7);
+                        let table = format!("t{} = ", plan.result_node());
+                        for field in ["result = ", "statement_binding = ", &table] {
+                            let before = honest.lines().find(|l| l.starts_with(field)).unwrap();
+                            let after = omitted.lines().find(|l| l.starts_with(field)).unwrap();
+                            assert!(before != after, "{} kept {field}", fixture["id"]);
+                        }
+                    }
+                } else {
+                    prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32])
+                        .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
+                }
             }
         }
     }

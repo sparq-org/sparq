@@ -66,6 +66,7 @@ pub enum OpeningProfile {
     Solid,
     LongObjects,
     Extended,
+    /// Resource, object and datatype IRIs use up to 256 bytes, language tags up to 128.
     Wide,
     EcdsaRdfc2019(EcdsaBounds),
 }
@@ -125,20 +126,20 @@ impl OpeningProfile {
             Self::Wide => (256, 256, 128),
             Self::EcdsaRdfc2019(_) => (64, 65, 128),
         };
+        let (datatype, language) = match self {
+            Self::Wide => (256, 128),
+            Self::EcdsaRdfc2019(_) => (53, 16),
+            _ => (
+                crate::credential::DATATYPE_CAPACITY as u32,
+                crate::credential::LANGUAGE_CAPACITY as u32,
+            ),
+        };
         OpeningLimits {
             resource,
             object,
             scalar: 32,
-            datatype: match self {
-                Self::Wide => crate::credential::RESOURCE_CAPACITY as u32,
-                Self::EcdsaRdfc2019(_) => 53,
-                _ => 41,
-            },
-            language: match self {
-                Self::Wide => 128,
-                Self::EcdsaRdfc2019(_) => 16,
-                _ => 1,
-            },
+            datatype,
+            language,
             created: 32,
             method,
         }

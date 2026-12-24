@@ -1,5 +1,11 @@
 //! Admission from the workspace SPARQL parser. Refusals always name the construct.
 
+mod closed;
+mod closed_arith;
+mod closed_graph;
+mod closed_group;
+mod closed_join;
+mod construct;
 pub mod expr;
 #[cfg(test)]
 mod expr_functions_semantics;
@@ -17,14 +23,9 @@ mod expr_test_support;
 #[cfg(test)]
 mod expr_tests;
 mod n0;
-mod construct;
-mod closed;
-mod closed_group;
-mod closed_graph;
-mod closed_join;
-mod closed_arith;
 mod order;
 mod paths;
+mod scalar;
 
 use crate::{capacity::Bounds, plan::*, Error};
 use spargebra::{
@@ -64,6 +65,11 @@ pub(crate) fn lower_with_table_rows(
             "FROM".into()
         }));
     }
+    let scalar_query = spargebra::Query::Select {
+        dataset: None,
+        pattern: GraphPattern::default(),
+        base_iri: parsed.base_iri().cloned(),
+    };
     let mut template = Vec::new();
     let (mut pattern, form) = match parsed {
         spargebra::Query::Select { pattern, .. } => (pattern, ResultForm::Select),
@@ -88,7 +94,9 @@ pub(crate) fn lower_with_table_rows(
     }
     let mut builder = Builder {
         blanks: Default::default(),
+        optional_rows: Default::default(),
         private_members: false,
+        scalar_query,
         plan: Plan {
             bounds,
             capacity,
@@ -105,6 +113,8 @@ pub(crate) fn lower_with_table_rows(
             result: 0,
             form,
             template: Vec::new(),
+            scalar_program: false,
+            folded_terms: vec![],
             disclosure,
         },
     };
@@ -147,11 +157,12 @@ pub(crate) fn lower_with_table_rows(
             }
         }
     }
+    crate::lexical::pin_dimensions(&mut builder.plan);
     // The ceiling is provisional until the verifier's table buckets are installed.
     if let Some(rows) = table_rows {
         return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
     }
-    builder.plan.size_member_scans()?;
+    builder.plan.size_member_scans(false)?;
     builder.plan.read_capacities()?;
     builder.plan.check_graph_capacity()?;
     Ok(builder.plan)
@@ -159,9 +170,33 @@ pub(crate) fn lower_with_table_rows(
 
 struct Builder {
     blanks: std::collections::BTreeMap<String, Var>,
+    // Keep unrounded prefix sums while lowering a bag of OPTIONAL branches.
+    optional_rows: std::collections::BTreeMap<NodeId, u32>,
     private_members: bool,
+    scalar_query: spargebra::Query,
     plan: Plan,
 }
+
+// Each output occurrence comes from a distinct occurrence of this input.
+fn row_bound_input(operator: &Operator) -> Option<NodeId> {
+    use crate::plan_closed::ClosedOperator as C;
+    match *operator {
+        Operator::Filter(input, _)
+        | Operator::Project(input)
+        | Operator::Distinct(input)
+        | Operator::Slice { input, .. }
+        | Operator::Closed(
+            C::Compute { input, .. }
+            | C::Extend { input, .. }
+            | C::BindBoolean { input, .. }
+            | C::Filter { input, .. }
+            | C::Substitute { input, .. }
+            | C::Minus { left: input, .. },
+        ) => Some(input),
+        _ => None,
+    }
+}
+
 impl Builder {
     // Correlated predicates generate one branch per input slot. They must
     // see the private input bound while lowering the body of a reduction.
@@ -190,10 +225,11 @@ impl Builder {
         id
     }
     fn push(&mut self, mut operator: Operator, variables: Vec<Var>) -> Result<NodeId, Error> {
+        use crate::plan_closed::ClosedOperator as C;
         // All FILTER paths, including optimized GRAPH scans, arrive here.
         match &mut operator {
             Operator::Filter(_, expr) => crate::disclosure::fold(expr, &mut self.plan),
-            Operator::Closed(crate::plan_closed::ClosedOperator::Filter { predicate, .. }) => {
+            Operator::Closed(C::Filter { predicate, .. }) => {
                 crate::disclosure::fold_closed(predicate, &mut self.plan);
             }
             _ => (),
@@ -205,11 +241,48 @@ impl Builder {
             return Err(Error::Capacity("plan structure".into()));
         }
         let id = self.plan.nodes.len() as NodeId;
+        // Only propagate the tighter bounds from compact OPTIONAL branches.
+        // Existing capture layouts keep their original public buckets.
+        let ceiling = self.plan.capacity.rows_per_table;
+        let rows = |id| {
+            self.optional_rows
+                .get(&id)
+                .copied()
+                .unwrap_or(ceiling)
+                .min(ceiling)
+        };
+        let count = match &operator {
+            // Preserve duplicates. Round each output, never the partial sum.
+            Operator::Closed(C::Union { left, right }) => rows(*left) + rows(*right),
+            Operator::Join(left, right) if rows(*left).min(rows(*right)) < ceiling => {
+                // A default-graph scan can match each quad at most once.
+                let bound = |id: NodeId| match self.plan.nodes[id as usize].operator {
+                    Operator::Scan(_) | Operator::Closed(C::DatasetScan { .. }) => {
+                        rows(id).min(self.plan.quad_bound())
+                    }
+                    _ => rows(id),
+                };
+                bound(*left) * bound(*right)
+            }
+            _ => row_bound_input(&operator).map_or(ceiling, rows),
+        };
+        let capacity = if count < ceiling {
+            self.optional_rows.insert(id, count);
+            // A predicate on a known singleton needs only one opening.
+            // Verifier-selected buckets and the result ABI are unchanged.
+            if count == 1 {
+                1
+            } else {
+                crate::capacity::row_bucket(count)?
+            }
+        } else {
+            ceiling
+        };
         self.plan.nodes.push(Node {
             operator,
             output: Schema {
                 variables,
-                capacity: self.plan.capacity.rows_per_table,
+                capacity,
                 order: CanonicalOrder::TermEncoding,
             },
         });
@@ -332,7 +405,10 @@ impl Builder {
             }
             G::Filter { expr, inner } => {
                 let input = self.pattern(inner, false)?;
-                let expression = self.expression(expr)?;
+                if let Some(filtered) = self.computed_filter(input, expr)? {
+                    return Ok(filtered);
+                }
+                let expression = self.filter_expression(expr, input)?;
                 self.push(Operator::Filter(input, expression), self.schema(input))
             }
             G::Project { inner, variables } => {

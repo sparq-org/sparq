@@ -33,6 +33,8 @@ fn main() {
         "double",
         "float",
         "dateTime",
+        "dateTimeStamp",
+        "dayTimeDuration",
         "boolean",
         "string",
         "date",

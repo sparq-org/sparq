@@ -2,6 +2,7 @@ use sparq_zk_query::{
     capacity::Bounds,
     lower::lower,
     plan::{Operator, Parameter},
+    plan_closed::ClosedOperator,
     Error,
 };
 
@@ -48,6 +49,70 @@ fn shape_hash_ignores_constant_values_and_variable_names() {
 }
 
 #[test]
+fn scalar_shape_binds_folded_rdf_results() {
+    let first = lower(r#"SELECT (UCASE("alice") AS ?v) {}"#, BOUNDS).unwrap();
+    let other = lower(r#"SELECT (UCASE("betty") AS ?v) {}"#, BOUNDS).unwrap();
+    assert_ne!(first.hash(), other.hash());
+    let equivalent = lower(r#"SELECT (UCASE("Alice") AS ?out) {}"#, BOUNDS).unwrap();
+    assert_eq!(first.hash(), equivalent.hash());
+}
+
+#[test]
+fn values_join_cannot_specialize_a_column_left_open_by_undef() {
+    let closed = r#"SELECT (UCASE(?x) AS ?v) { ?s <urn:p> ?x VALUES ?x {"alice" "bob"} }"#;
+    let open = closed.replace(r#""bob""#, "UNDEF");
+    let closed = lower(closed, BOUNDS).unwrap();
+    let open = lower(&open, BOUNDS).unwrap();
+    assert_ne!(open.hash(), closed.hash());
+    let alice = Parameter::Term(oxrdf::Literal::new_simple_literal("ALICE").into());
+    assert!(closed.parameters().contains(&alice));
+    assert!(!open.parameters().contains(&alice));
+}
+
+#[test]
+fn private_iri_binds_base_and_shares_uri_alias() {
+    let query = "BASE <urn:a/> SELECT (IRI(?x) AS ?i) { ?s <urn:p> ?x }";
+    let iri = lower(query, BOUNDS).unwrap();
+    let uri = lower(&query.replace("IRI(", "URI("), BOUNDS).unwrap();
+    let changed = lower(&query.replace("urn:a/", "urn:b/"), BOUNDS).unwrap();
+    assert_eq!(iri.hash(), uri.hash());
+    assert_ne!(iri.hash(), changed.hash());
+}
+
+#[test]
+fn private_arithmetic_binds_constants_and_operator_order() {
+    let hash = |expr: &str| {
+        let query = format!("ASK {{ ?s <urn:p> ?x FILTER({expr}) }}");
+        lower(&query, BOUNDS).unwrap().hash()
+    };
+    let original = hash("?x - 2 - 1 = 2");
+    assert_ne!(original, hash("?x - 3 - 1 = 2"));
+    assert_ne!(original, hash("?x - (2 - 1) = 2"));
+    assert_ne!(original, hash("?x - 2 + 1 = 2"));
+    assert_ne!(hash("?x IN (1 / 0, 1)"), hash("?x IN (1 / 0, 2)"));
+}
+
+#[test]
+fn aggregate_if_uses_one_set_of_condition_parameters() {
+    let plan = lower(
+        "SELECT (SUM(IF(?x / 3 > 1, ?x, 0)) AS ?t)
+                (AVG(DISTINCT IF(?x / 3 > 1, ?x, 0)) AS ?a) { ?s <urn:p> ?x }",
+        BOUNDS,
+    )
+    .unwrap();
+    for n in [1, 3] {
+        let parameter = Parameter::Term(oxrdf::Literal::from(n).into());
+        assert_eq!(
+            plan.parameters()
+                .iter()
+                .filter(|p| **p == parameter)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn plan_has_topological_inputs_and_parameterized_values_and_slice() {
     let p=lower("SELECT DISTINCT ?s WHERE { ?s <urn:p> ?x . ?s <urn:q> ?y VALUES ?x {1 2} FILTER(?x IN (1,2)) } LIMIT 1 OFFSET 2",BOUNDS).unwrap();
     for (i, n) in p.nodes().iter().enumerate() {
@@ -58,7 +123,7 @@ fn plan_has_topological_inputs_and_parameterized_values_and_slice() {
     assert!(p
         .nodes()
         .iter()
-        .any(|n| matches!(n.operator, Operator::Join(..))));
+        .any(|n| matches!(n.operator, Operator::Closed(ClosedOperator::Join { .. }))));
     assert!(p.parameters().contains(&Parameter::Index(2)));
     assert!(p.parameters().contains(&Parameter::Index(1)));
     assert_eq!(p.result_schema().variables.len(), 1);
@@ -130,6 +195,27 @@ fn solid_credential_and_quad_buckets_are_public_and_bounded() {
 }
 
 #[test]
+fn scalar_profile_reaches_the_public_limits_without_enlarging_small_plans() {
+    use sparq_zk_query::capacity::OpeningProfile;
+    let query = "SELECT (BOUND(?x) AS ?v) WHERE { ?s <urn:p> ?x }";
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 64,
+    };
+    let plan = lower(query, bounds).unwrap();
+    let wide = plan.clone().with_opening_profile(OpeningProfile::Wide);
+    assert_ne!(wide.hash(), plan.hash());
+    assert_eq!(wide.capacity().rows_per_table, 64);
+    assert_eq!(wide.credential_quad_capacities(), vec![256; 4]);
+    sparq_zk_query::codegen::generate(&wide).unwrap();
+    assert_eq!(
+        lower(query, BOUNDS).unwrap().capacity(),
+        BOUNDS.capacity().unwrap()
+    );
+}
+
+#[test]
 fn exclusions_and_stage_refusals_are_named() {
     // Exercise check_exclusions through the public lowering path, including nested calls.
     for (query, name, permanent) in [
@@ -151,7 +237,7 @@ fn exclusions_and_stage_refusals_are_named() {
         ("SELECT (UUID() AS ?x) WHERE {}", "UUID", true),
         ("SELECT (STRUUID() AS ?x) WHERE {}", "STRUUID", true),
         ("SELECT (BNODE() AS ?x) WHERE {}", "BNODE", true),
-        ("ASK {FILTER(ABS(1)=1)}", "ABS", false),
+        (r#"ASK {FILTER(MD5("x")="y")}"#, "MD5", false),
         (
             "SELECT * WHERE {?s ?p ?o} ORDER BY STR(?s) LIMIT 1",
             "ORDER BY expression",
@@ -300,5 +386,161 @@ fn optional_envelope_consumers_are_part_of_circuit_identity() {
             "consumer selection reused another key"
         );
         assert_eq!(plan.canonical_bytes(), plan.clone().canonical_bytes());
+    }
+}
+
+#[test]
+fn compact_optional_bounds_preserve_the_existing_exists_capture_hash() {
+    use sparq_zk_query::{plan::GenerationMode, statement::hex};
+    let plan = lower(
+        "ASK { VALUES ?i { <urn:other> } FILTER EXISTS {
+           { SELECT ?g WHERE { ?g <urn:issuerOf> ?i } }
+         } }",
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 16,
+            rows_per_table: 4,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        hex(plan.hash_for(GenerationMode::Operator)),
+        "0x772e5ed06195de37368eae6a588635725b1a95de6a633e93d9e10760bed7f3a3"
+    );
+}
+
+#[test]
+fn extended_plan_capability_bytes_are_stable() {
+    let prefix = b"sparq.noir-query.plan\0";
+    // A public term can enlarge a read even without any scalar operation.
+    let wide = format!(
+        r#"ASK {{ VALUES ?x {{ "{}" }} FILTER(?x < "z") }}"#,
+        "a".repeat(66)
+    );
+    for (query, expected) in [
+        ("ASK {}", &[6][..]),
+        (wide.as_str(), &[18, 2, 0, 0, 0]),
+        (
+            "SELECT (UCASE(?x) AS ?v) { ?s <urn:p> ?x }",
+            &[18, 13, 0, 0, 0],
+        ),
+        (
+            "SELECT (ABS(?x) AS ?v) { ?s <urn:p> ?x }",
+            &[18, 21, 0, 0, 0],
+        ),
+        (
+            "SELECT (UCASE(?x) AS ?u) (ABS(?x) AS ?v) { ?s <urn:p> ?x }",
+            &[18, 29, 0, 0, 0],
+        ),
+        (
+            "SELECT (SUM(?x) AS ?v) { ?s <urn:p> ?x }",
+            &[18, 53, 24, 0, 0],
+        ),
+        (
+            "SELECT (SUM(?x + 1) AS ?v) { ?s <urn:p> ?x }",
+            &[18, 183, 24, 0, 0],
+        ),
+        (
+            "ASK { ?s <urn:p> ?x FILTER(?x + 2 = 7) }",
+            &[18, 71, 0, 0, 0],
+        ),
+    ] {
+        let bytes = lower(query, BOUNDS).unwrap().canonical_bytes();
+        let payload = bytes.strip_prefix(prefix).expect("plan domain");
+        assert_eq!(&payload[..expected.len()], expected, "{query}");
+    }
+}
+
+/// Full encodings pin the legacy operators and the order of every extended
+/// header field, including member bounds and per-column lexical dimensions.
+#[test]
+fn stored_operator_bytes_cover_legacy_and_combined_features() {
+    use sparq_zk_query::plan::GenerationMode;
+    use std::fmt::Write;
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let mode = GenerationMode::Operator;
+    for (query, expected) in [
+        (
+            "SELECT ?x WHERE { ?s <urn:p> ?x }",
+            concat!(
+                "73706172712e6e6f69722d71756572792e706c616e0006000100000004000000020000000400000040000000",
+                "4100000020000000290000000100000020000000200000000400000000000100000001000000000200000002",
+                "0000000002000000000000000100000009000000000001000000000001000000020000000001000000010000",
+                "000400000000",
+            ),
+        ),
+        (
+            "SELECT ?x WHERE { ?s <urn:p> ?x } ORDER BY ?x",
+            concat!(
+                "73706172712e6e6f69722d71756572792e706c616e0007000001000000000000000000000000000000000001",
+                "0000000400000002000000040000004000000041000000200000002900000001000000200000002000000004",
+                "0000000000010000000100000000020000000200000000020000000000000001000000090000000000010000",
+                "00000001000000020000000001000000010000000400000000",
+            ),
+        ),
+        (
+            "SELECT (ABS(?x) AS ?a) { ?s <urn:p> ?x } ORDER BY ?x LIMIT 1",
+            concat!(
+                "73706172712e6e6f69722d71756572792e706c616e001215090000d5bfd129e8fcd6ea921f73933d94b928ed",
+                "0396854b7ad644c66b8c2ad497a2690000000002000000000000000100000001000000010000000200000001",
+                "0000000100000041000000400000001000000002000000ffffffff4100000040000000100000000000000000",
+                "0000000000000000000001000000040000000200000004000000400000004100000020000000290000000100",
+                "0000200000002000000004000000000002000000030000000001010300000004000000000200000000000000",
+                "0100000009000000000001000000000001000000040000000003000000000000000100000002000000081900",
+                "000014000000000100000002000000074e01000000000001000000020000000101000000020000000a010000",
+                "0001000000020000000000000100000002000000",
+            ),
+        ),
+        (
+            "SELECT ?s (SUM(?x + 1) AS ?v) (GROUP_CONCAT(?x) AS ?g) { ?s <urn:p> ?x } GROUP BY ?s",
+            concat!(
+                "73706172712e6e6f69722d71756572792e706c616e0012b71a0000d5bfd129e8fcd6ea921f73933d94b928ed",
+                "0396854b7ad644c66b8c2ad497a26901000000010000002f0000002231225e5e3c687474703a2f2f7777772e",
+                "77332e6f72672f323030312f584d4c536368656d6123696e74656765723e0200000000000000010000000100",
+                "0000010000000300000001000000010000004100000040000000100000000200000002000000440000004000",
+                "00001000000003000000ffffffff410000004000000010000000000000000000000000000000000000010000",
+                "0004000000020000000400000040000000410000002000000029000000010000002000000020000000040000",
+                "0000000600000002000000000007000000040000000002000000000000000100000009000000000001000000",
+                "0000010000000400000000030000000000000001000000020000000820000000140000000001000000020000",
+                "00074602000000000001000000000101000000010200000000020000000000000004000000081d0000000b01",
+                "00000001000000000000000100000004000000c2010200000000000200000000030000000000000004000000",
+                "050000000b010000000200000001000000000000000100000000010000002002000000000400000000000000",
+                "040000000500000006000000080f000000030300000006000000000400000000020000000005000000000000",
+                "0004000000050000000600000007000000080f00000003040000000700000000050000000002000000000300",
+                "00000000000006000000070000000405000000",
+            ),
+        ),
+        (
+            "SELECT (UCASE(?x) AS ?v) { ?s <urn:p> ?x }",
+            concat!(
+                "73706172712e6e6f69722d71756572792e706c616e00120d0000005e079b37d17399ae3e22b2ae1963c60c2e",
+                "754f20e131c002c23fc2c84f71f38d0000000000000000010000000100000001000000410000004000000010",
+                "0000000000000000000000000000000000000100000004000000020000000400000040000000410000002000",
+                "0000290000000100000020000000200000000400000000000200000001000000000300000002000000000200",
+                "0000000000000100000009000000000001000000000001000000020000000003000000000000000100000002",
+                "0000000819000000140000000001000000020000000740010000000000010000000200000000010000000200",
+                "00000401000000",
+            ),
+        ),
+    ] {
+        let plan = lower(query, bounds).unwrap();
+        let bytes = plan.canonical_bytes_for(mode);
+        let mut actual = String::new();
+        for byte in &bytes {
+            write!(&mut actual, "{byte:02x}").unwrap();
+        }
+        assert_eq!(actual, expected, "{query}");
+        let offset = b"sparq.noir-query.plan\0".len();
+        if bytes[offset] == 18 {
+            for bit in 0..32 {
+                let mut altered = bytes.clone();
+                altered[offset + 1 + bit / 8] ^= 1 << (bit % 8);
+                assert!(!plan.recognizes_shape(mode, &altered), "{query}, bit {bit}");
+            }
+        }
     }
 }

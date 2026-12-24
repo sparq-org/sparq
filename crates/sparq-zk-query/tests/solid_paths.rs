@@ -10,7 +10,7 @@ use sparq_zk_query::{
     codegen,
     credential::{Credential, SuiteEncoder},
     credential_graphs as graphs,
-    interp::{ResultValue, Trace},
+    interp::{Cell, ResultValue, Trace},
     plan::{Operator, Plan},
     plan_closed::{self, ClosedOperator, Predicate},
     witness_closed,
@@ -365,10 +365,7 @@ fn canonical_renderer_executes_all_six_solid_targets() {
                 "duplicate {target} witness field {name}"
             );
         }
-        assert!(
-            names.iter().any(|name| name.starts_with("closed_reads_")),
-            "{target}"
-        );
+        assert_target_reads(target, &plan, &names);
         for line in signature.lines() {
             let (name, _) = line.trim().split_once(':').unwrap();
             assert!(
@@ -695,7 +692,9 @@ fn engine(target: &str, data: &[Credential]) -> Option<bool> {
             if q.predicate.as_str() == graphs::ISSUER {
                 rdf += &format!(
                     "_:g{i} <{}> {} <{}> .\n",
-                    graphs::VERIFIED_ISSUER, q.object, sparq_zk_query::credential::VERIFIED_ISSUERS
+                    graphs::VERIFIED_ISSUER,
+                    q.object,
+                    sparq_zk_query::credential::VERIFIED_ISSUERS
                 );
             }
         }
@@ -751,8 +750,10 @@ fn membership(p: &Predicate) -> bool {
 }
 #[test]
 fn canonical_membership_matches_only_the_same_term() {
-    let Some(gate) = support::gate("canonical_membership_matches_only_the_same_term", &["nargo"])
-    else {
+    let Some(gate) = support::gate(
+        "canonical_membership_matches_only_the_same_term",
+        &["nargo"],
+    ) else {
         return;
     };
     use sparq_zk_query::{credential::assemble_issuer_dataset, interp::evaluate_dataset};
@@ -771,7 +772,11 @@ fn canonical_membership_matches_only_the_same_term() {
         let (data, policy) = canonical_fixtures(target, case);
         let dataset = assemble_issuer_dataset(&data, &policy.trust_members, DIGEST).unwrap();
         let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
-        assert_eq!(released_for(target, &trace.result), Some(expected), "{case}");
+        assert_eq!(
+            released_for(target, &trace.result),
+            Some(expected),
+            "{case}"
+        );
         assert_eq!(engine(target, &data), Some(expected), "engine {case}");
         if case == "excluded-lang" {
             continue;
@@ -797,8 +802,8 @@ fn canonical_membership_matches_only_the_same_term() {
     }
     support::complete(gate);
 }
-/// The integer column is unequal to each string and IRI constant. The
-/// method rejects the positive FILTER, accepts its negation and binds false.
+/// Comparing an integer with a plain string raises an expression error.
+/// An IRI comparison returns false. Negation and BIND distinguish them.
 #[test]
 fn membership_controls_with_a_typed_column() {
     let Some(gate) = support::gate("membership_controls_with_a_typed_column", &["nargo"]) else {
@@ -852,24 +857,24 @@ fn membership_controls_with_a_typed_column() {
             let ResultValue::Select { rows, .. } = &trace.result else {
                 panic!("SELECT result")
             };
-            // The engine still reports an error for integer versus plain
-            // string. Pin both outcomes in the positions that expose it.
             let expected = engine_rows(text);
+            assert_eq!(rows.len(), expected.len(), "{text}");
+            let false_cell = released_cell(oxrdf::Literal::from(false).into());
             if text == &bind {
-                let value = released_cell(oxrdf::Literal::from(false).into());
-                assert_eq!(rows, &vec![vec![value]], "{text}");
                 assert_eq!(expected.len(), 1, "{text}");
                 if engine_error {
                     assert!(expected[0].get("b").is_none(), "{text}");
+                    assert_eq!(rows[0], [Cell::default()], "{text}");
                 } else {
                     assert_eq!(expected[0]["b"]["value"], "false", "{text}");
+                    assert_eq!(rows[0], [false_cell], "{text}");
                 }
-            } else if text == &filter {
-                assert!(rows.is_empty() && expected.is_empty(), "{text}");
+            } else if text == &filter || engine_error {
+                assert!(expected.is_empty(), "{text}");
             } else {
-                assert_eq!(rows.len(), 1, "{text}");
+                assert_eq!(expected.len(), 1, "{text}");
+                assert_eq!(expected[0]["s"]["value"], "urn:s", "{text}");
                 assert_eq!(trace.result, passing, "{text}");
-                assert_eq!(expected.len(), usize::from(!engine_error), "{text}");
             }
             let honest =
                 witness_closed::prover_toml(&p, &data, &trace, DIGEST, [3; 32], issuer_root());
@@ -878,25 +883,32 @@ fn membership_controls_with_a_typed_column() {
             let root = workspace.0.path();
             execute(&gate, root, &package.name, &honest.unwrap(), "membership")
                 .unwrap_or_else(|e| panic!("{text}: {e}"));
-            if text != &bind {
-                let mut forged = trace.clone();
-                if text == &filter {
-                    forged.result = passing.clone();
-                } else if let ResultValue::Select { rows, .. } = &mut forged.result {
+            let mut forged = trace.clone();
+            if rows.is_empty() {
+                forged.result = passing.clone();
+            } else if let ResultValue::Select { rows, .. } = &mut forged.result {
+                if text == &bind {
+                    rows[0][0] = if engine_error {
+                        false_cell
+                    } else {
+                        Cell::default()
+                    };
+                } else {
                     rows.clear();
                 }
-                assert!(
-                    execute(
-                        &gate,
-                        root,
-                        &package.name,
-                        &render(&p, &data, &forged, true),
-                        "membership_forged"
-                    )
-                    .is_err(),
-                    "{text}"
-                );
             }
+            assert_ne!(forged.result, trace.result, "{text}");
+            assert!(
+                execute(
+                    &gate,
+                    root,
+                    &package.name,
+                    &render(&p, &data, &forged, true),
+                    "membership_forged"
+                )
+                .is_err(),
+                "{text}"
+            );
         }
     }
     support::complete(gate);
@@ -940,9 +952,7 @@ fn canonical_table_buckets_refuse_outer_and_body_overflow() {
         let dataset = assemble_issuer_dataset(&data, &policy.trust_members, DIGEST).unwrap();
         evaluate_dataset(plan, &dataset, &SuiteEncoder)
     };
-    let refused = |result: Result<Trace, sparq_zk_query::Error>| {
-        matches!(result, Err(sparq_zk_query::Error::Capacity(m)) if m == "per-table operator output")
-    };
+    let refused = |result: Result<Trace, sparq_zk_query::Error>| matches!(result, Err(sparq_zk_query::Error::Capacity(m)) if m == "per-table operator output");
     // Outer R4, body R32.
     let plan = canonical_plan(target, Size::Request);
     let rows: Vec<_> = plan.nodes().iter().map(|n| n.output.capacity).collect();
@@ -1220,10 +1230,20 @@ fn exercise(gate: &support::LiveToolchain, target: &str, auth: bool) {
                 "hidden_row",
             )
             .unwrap_err();
-            assert!(
-                error.contains("operator length") || error.contains("operator rows"),
-                "{error}"
-            );
+            if matches!(
+                &p.nodes()[source].operator,
+                Operator::Closed(ClosedOperator::Group { keys, .. }) if keys.is_empty()
+            ) {
+                // On empty input the only row we can hide is the required
+                // global group. The partition check rejects its removal.
+                assert_eq!(trace.tables[source].rows.len(), 1);
+                assert!(error.contains("Assertion failed: global group"), "{error}");
+            } else {
+                assert!(
+                    error.contains("operator length") || error.contains("operator rows"),
+                    "{error}"
+                );
+            }
             let mut ids = vec![];
             for n in p.nodes() {
                 if let Operator::Closed(
@@ -1446,9 +1466,19 @@ fn target_capacity_and_reserved_issuer_controls() {
         assert_eq!(p.credential_quad_capacities(), vec![64; 4]);
         assert_eq!(p.capacity().rows_per_table, 4);
         assert_eq!(p.bounds().rows_per_table, 32);
-        assert!(p.nodes().iter().all(|n| matches!(n.output.capacity,4|32)));
-        assert!(p.nodes().iter().filter(|n| n.output.capacity==32).all(|n|
-            n.output.variables.iter().any(|v| matches!(p.variable_names()[*v as usize].as_str(),"c"|"d"|"m"))));
+        assert!(p
+            .nodes()
+            .iter()
+            .all(|n| matches!(n.output.capacity, 4 | 32)));
+        assert!(p
+            .nodes()
+            .iter()
+            .filter(|n| n.output.capacity == 32)
+            .all(|n| n
+                .output
+                .variables
+                .iter()
+                .any(|v| matches!(p.variable_names()[*v as usize].as_str(), "c" | "d" | "m"))));
     }
     let mut reversed = fixtures("recycled-sum", "honest");
     reversed.reverse();
@@ -1514,11 +1544,66 @@ fn target_capacity_and_reserved_issuer_controls() {
         .contains("verifiedIssuer"));
 }
 
+// The recycled queries aggregate a private column. Even an operand
+// discarded by MIN has to open against its original input row.
+fn aggregate_read(plan: &Plan) -> (String, usize, usize) {
+    use sparq_zk_query::interp_closed_group::AggregateKind::{Min, Sum};
+    plan.nodes()
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| {
+            let Operator::Closed(ClosedOperator::Group {
+                input, aggregates, ..
+            }) = &n.operator
+            else {
+                return None;
+            };
+            let a = aggregates.iter().find(|a| matches!(a.kind, Min | Sum))?;
+            assert!(a.lexical);
+            let col = plan.nodes()[*input as usize]
+                .output
+                .variables
+                .iter()
+                .position(|v| Some(*v) == a.operand)?;
+            Some((format!("lexical_{i}_{col}"), *input as usize, col))
+        })
+        .expect("a lexical aggregate input")
+}
+
+fn assert_target_reads(target: &str, plan: &Plan, names: &std::collections::BTreeSet<&str>) {
+    if target.starts_with("recycled-") {
+        let (operand, _, _) = aggregate_read(plan);
+        assert!(
+            names.contains(operand.as_str()),
+            "{target} missing {operand}"
+        );
+    }
+    // HAVING consumes its group in a core FILTER. The other targets
+    // consume values in a closed predicate or BIND.
+    if target == "recycled-having" {
+        let filter = plan
+            .nodes()
+            .iter()
+            .position(|node| {
+                matches!(node.operator, Operator::Filter(input, _)
+                if matches!(plan.nodes()[input as usize].operator,
+                    Operator::Closed(ClosedOperator::Group { .. })))
+            })
+            .expect("HAVING filter");
+        assert!(names.contains(format!("reads_{filter}").as_str()));
+    } else {
+        assert!(
+            names.iter().any(|name| name.starts_with("closed_reads_")),
+            "{target}"
+        );
+    }
+}
+
 fn required_value_read(
     target: &str,
     p: &Plan,
     trace: &Trace,
-) -> (usize, u32, sparq_zk_query::interp::Cell) {
+) -> (String, sparq_zk_query::interp::Cell) {
     if target == "insurance-closed" {
         let d = p.variable_names().iter().position(|v| v == "d").unwrap() as u32;
         p.nodes()
@@ -1536,35 +1621,17 @@ fn required_value_read(
                 let row = trace.tables[*input as usize].rows.first()?;
                 // This real claim is rejected by the date FILTER in NOT EXISTS.
                 assert!(trace.tables[i].rows.is_empty());
-                Some((i, *input, row[col]))
+                Some((format!("closed_reads_{i}_{input}"), row[col]))
             })
             .expect("a non-output claim date read")
     } else {
-        p.nodes()
-            .iter()
-            .enumerate()
-            .find_map(|(i, n)| {
-                let Operator::Closed(ClosedOperator::Group {
-                    input, aggregates, ..
-                }) = &n.operator
-                else {
-                    return None;
-                };
-                let a = aggregates
-                    .iter()
-                    .find(|a| a.kind == sparq_zk_query::interp_closed_group::AggregateKind::Min)?;
-                let col = p.nodes()[*input as usize]
-                    .output
-                    .variables
-                    .iter()
-                    .position(|v| Some(*v) == a.operand)?;
-                let rows = &trace.tables[*input as usize].rows;
-                let smallest = rows.iter().map(|r| r[col].key).min()?;
-                let largest = rows.iter().map(|r| r[col]).max_by_key(|c| c.key)?;
-                assert!(largest.key > smallest);
-                Some((i, *input, largest))
-            })
-            .expect("a non-minimum aggregate operand read")
+        assert_eq!(target, "recycled-min");
+        let (field, input, col) = aggregate_read(p);
+        let rows = &trace.tables[input].rows;
+        let smallest = rows.iter().map(|r| r[col].key).min().unwrap();
+        let largest = rows.iter().map(|r| r[col]).max_by_key(|c| c.key).unwrap();
+        assert!(largest.key > smallest);
+        (field, largest)
     }
 }
 
@@ -1584,26 +1651,30 @@ fn required_closed_value_reads_fail_at_actual_query_sites() {
         let workspace = tempfile::tempdir().unwrap();
         write_package(&package, workspace.path());
         let honest = render(&p, &data, &trace, true);
-        execute(&gate, workspace.path(), &package.name, &honest, "reads_honest")
-            .unwrap_or_else(|e| panic!("{target}: {e}"));
-        let (node, input, cell) = required_value_read(target, &p, &trace);
+        execute(
+            &gate,
+            workspace.path(),
+            &package.name,
+            &honest,
+            "reads_honest",
+        )
+        .unwrap_or_else(|e| panic!("{target}: {e}"));
+        let (field, cell) = required_value_read(target, &p, &trace);
+        let lexical = field.starts_with("lexical_");
+        let key_marker = |bytes: &[u8]| {
+            if lexical {
+                format!("key = {bytes:?}")
+            } else {
+                format!("key={}", serde_json::to_string(bytes).unwrap())
+            }
+        };
         let key = cell.key[1..].to_vec();
-        let marker = format!(
-            "key=[{}]",
-            key.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
-        );
+        let marker = key_marker(&key);
         let mut forged = key;
         let payload = if target == "insurance-closed" { 8 } else { 30 };
         forged[payload] ^= 1;
-        let changed_marker = format!(
-            "key=[{}]",
-            forged
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let prefix = format!("closed_reads_{node}_{input} = ");
+        let changed_marker = key_marker(&forged);
+        let prefix = format!("{field} = ");
         let line = honest
             .lines()
             .find(|line| line.starts_with(&prefix))
@@ -1619,10 +1690,12 @@ fn required_closed_value_reads_fail_at_actual_query_sites() {
             "forged_rejected_value_key",
         )
         .unwrap_err();
-        assert!(
-            error.contains("key disagrees with lexical form"),
-            "{target}: {error}"
-        );
+        let expected = if lexical {
+            "lexical opening differs from input cell"
+        } else {
+            "key disagrees with lexical form"
+        };
+        assert!(error.contains(expected), "{target}: {error}");
     }
     support::complete(gate);
 }
@@ -1716,10 +1789,19 @@ mod post_quantum {
                 let document = format!("{}{holder}", c.credential.document);
                 let issuer = ISSUERS
                     .iter()
-                    .position(|i| document.contains(&format!("<{}> <{}> <{i}>", "urn:credential", graphs::ISSUER)))
+                    .position(|i| {
+                        document.contains(&format!(
+                            "<{}> <{}> <{i}>",
+                            "urn:credential",
+                            graphs::ISSUER
+                        ))
+                    })
                     .expect("fixture issuer");
                 let c = keys.issue(&document, issuer, Fr::from(700 + n as u64));
-                (sparq_merkle_suite::poseidon::field_bytes(c.signed_message().unwrap()), c)
+                (
+                    sparq_merkle_suite::poseidon::field_bytes(c.signed_message().unwrap()),
+                    c,
+                )
             })
             .collect();
         out.sort_unstable_by_key(|(m, _)| *m);
@@ -1761,9 +1843,15 @@ mod post_quantum {
         let members = keys.members();
         let plan = plan(target, suite, true);
         let dataset = credential_pq::assemble_dataset(&data, &members, DIGEST).unwrap();
-        let trace = sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
         assert_eq!(released_for(target, &trace.result), Some(true), "{target}");
-        Case { plan, data, members, trace }
+        Case {
+            plan,
+            data,
+            members,
+            trace,
+        }
     }
     pub fn render(case: &Case, trace: &Trace) -> Result<String, sparq_zk_query::Error> {
         prover_toml_pq(
@@ -1847,13 +1935,23 @@ mod post_quantum {
             );
             // A wrong holder preimage has no witness.
             let wrong = input.replacen(
-                &format!("secret = \"{}\"", sparq_zk::field::field_to_hex(&Fr::from(HOLDER_SECRET))),
+                &format!(
+                    "secret = \"{}\"",
+                    sparq_zk::field::field_to_hex(&Fr::from(HOLDER_SECRET))
+                ),
                 "secret = \"0x02\"",
                 1,
             );
             assert_ne!(wrong, input, "{target}");
             assert!(
-                execute(gate, workspace.0.path(), &package.name, &wrong, "pq_wrong_holder").is_err(),
+                execute(
+                    gate,
+                    workspace.0.path(),
+                    &package.name,
+                    &wrong,
+                    "pq_wrong_holder"
+                )
+                .is_err(),
                 "{target}"
             );
             if let Some(root) = &export {
@@ -1863,7 +1961,8 @@ mod post_quantum {
                 if suite == IssuerSuite::MlDsa44 {
                     let signatures = credential_pq::released_signatures(&case.data).unwrap();
                     let bytes: usize = signatures.iter().map(|s| s.signature.len()).sum();
-                    std::fs::write(dir.join("released_signature_bytes"), bytes.to_string()).unwrap();
+                    std::fs::write(dir.join("released_signature_bytes"), bytes.to_string())
+                        .unwrap();
                 }
             }
             eprintln!("{} target {target}: execution accepted; altered result and wrong holder secret refused", suite.name());
@@ -1907,7 +2006,8 @@ mod post_quantum {
             ..Default::default()
         });
         let dataset = credential_pq::assemble_dataset(&data, &members, DIGEST).unwrap();
-        let trace = sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
         Case {
             plan,
             data,
@@ -1981,7 +2081,8 @@ mod post_quantum {
     pub fn change_release(case: &Case, input: &str, message: bool) -> String {
         use sparq_zk_query::statement::{binding, hex, Layout, Statement};
         let plan = &case.plan;
-        let envelope = sparq_zk_query::witness::pq_envelope_inputs(&policy(), &case.members).unwrap();
+        let envelope =
+            sparq_zk_query::witness::pq_envelope_inputs(&policy(), &case.members).unwrap();
         let signatures = credential_pq::released_signatures(&case.data).unwrap();
         let revealed = credential_pq::verify_released(&signatures).unwrap();
         let statement = Statement {
@@ -2025,7 +2126,8 @@ mod post_quantum {
     fn member_plans_change_only_their_own_hash() {
         let target = TARGETS[0];
         let default = canonical_plan(target, Size::Small);
-        // Captured from main (18700d3bb), insurance-count with bounds 2/8/2.
+        // The insurance-count shape at 2/8/2 is unchanged from 18700d3bb.
+        // The third numeric read checks ?v2 = 0 alongside the two range tests.
         use sha2::{Digest, Sha256};
         assert_eq!(
             blake3::Hash::from(default.hash()).to_hex().as_str(),
@@ -2033,13 +2135,17 @@ mod post_quantum {
         );
         let package = codegen::generate(&default).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
+        assert!(source.contains("ops_closed_expr::evaluate_opened("));
         assert_eq!(
             format!("{:x}", Sha256::digest(source)),
-            "98339ca57226f56d16462b98a686ed3049a1ab8193b8d3645b6b586ec79d44a2"
+            "20d0b86aca3c0c586a67a9f4e85b8fd9f9da2b6138fbca2b01e6d2e86322024a"
         );
         assert_eq!(
             default.hash(),
-            default.clone().with_issuer_suite(IssuerSuite::Schnorr).hash()
+            default
+                .clone()
+                .with_issuer_suite(IssuerSuite::Schnorr)
+                .hash()
         );
         let a = default.clone().with_issuer_suite(IssuerSuite::HashBased);
         let b = default.clone().with_issuer_suite(IssuerSuite::MlDsa44);
@@ -2048,7 +2154,9 @@ mod post_quantum {
         assert_ne!(a.hash(), b.hash());
         assert_eq!(
             codegen::generate(&default).unwrap().files,
-            codegen::generate(&default.clone().with_issuer_suite(IssuerSuite::Schnorr)).unwrap().files
+            codegen::generate(&default.clone().with_issuer_suite(IssuerSuite::Schnorr))
+                .unwrap()
+                .files
         );
     }
     /// The default member at the same bounds, without holder binding: the
@@ -2056,7 +2164,11 @@ mod post_quantum {
     #[test]
     fn default_member_renders_at_member_bounds() {
         let export = std::env::var_os("SPARQ_PQ_EXPORT").map(std::path::PathBuf::from);
-        let targets = if export.is_some() { &TARGETS[..] } else { &TARGETS[..1] };
+        let targets = if export.is_some() {
+            &TARGETS[..]
+        } else {
+            &TARGETS[..1]
+        };
         for &target in targets {
             let (data, policy) = canonical_fixtures(target, "honest");
             let plan = plan(target, IssuerSuite::Schnorr, false);
@@ -2101,7 +2213,8 @@ fn hash_based_member_executes_all_six_solid_targets() {
 }
 #[test]
 fn ml_dsa_member_executes_all_six_solid_targets() {
-    let Some(gate) = support::gate("ml_dsa_member_executes_all_six_solid_targets", &["nargo"]) else {
+    let Some(gate) = support::gate("ml_dsa_member_executes_all_six_solid_targets", &["nargo"])
+    else {
         return;
     };
     post_quantum::run(&gate, sparq_zk_query::plan::IssuerSuite::MlDsa44);

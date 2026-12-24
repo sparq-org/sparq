@@ -182,7 +182,8 @@ fn join_values_membership_and_ask_are_gadget_calls() {
     for op in ["join", "values", "ask"] {
         assert!(source.contains(&format!("ops_core::{op}(")));
     }
-    assert!(source.contains("ops_core_expr::evaluate_indexed("));
+    assert!(source.contains("ops_core_expr::evaluate_opened("));
+    assert!(source.contains("ops_core_reads::check_identity_profiled("));
     assert_eq!(p.files.len(), 3);
 }
 
@@ -432,6 +433,42 @@ fn status_slot_count_matches_the_noir_consumer() {
     assert!(source.contains(&expected), "{expected}");
 }
 
+#[test]
+fn only_opened_constants_can_change_read_dimensions() {
+    use sparq_zk_query::codegen::{generate_operator_fixture, generate_suite_fixture};
+    for compile in [generate, generate_operator_fixture, generate_suite_fixture] {
+        let program = |query: String| {
+            let plan = lower(&query, B).unwrap();
+            compile(&plan).unwrap()
+        };
+        let read = |n| {
+            program(format!(
+                r#"ASK {{ VALUES ?x {{ "{}" }} FILTER(?x < "z") }}"#,
+                "a".repeat(n)
+            ))
+        };
+        assert_ne!(read(1).name, read(66).name);
+        let graph = |n| {
+            program(format!(
+                r#"SELECT ?x {{ VALUES ?x {{ "{}" }} FILTER EXISTS {{
+                    GRAPH ?g {{ VALUES ?v {{ 1 }} FILTER(?x < "z") }} }} }}"#,
+                "a".repeat(n)
+            ))
+        };
+        assert_ne!(graph(1).name, graph(66).name);
+        for pattern in [
+            r#"ASK { ?s <urn:ID> ?x FILTER(?x < "z") }"#,
+            r#"ASK { VALUES (?x ?unused) { ("a" "ID") } FILTER(?x < "z") }"#,
+            r#"ASK { VALUES ?unused { "ID" } BIND("z" AS ?x) FILTER(?x < "a") }"#,
+        ] {
+            let short = program(pattern.replace("ID", "b"));
+            let long = program(pattern.replace("ID", &"b".repeat(80)));
+            assert_eq!(short.name, long.name, "{pattern}");
+            assert_eq!(short.files, long.files, "{pattern}");
+        }
+    }
+}
+
 /// Admitted corpus plans with the same hash generate identical source in every mode.
 #[test]
 fn equal_plan_hashes_generate_identical_programs() {
@@ -572,4 +609,16 @@ fn constant_classes_and_generation_modes_change_the_plan_hash() {
         3
     );
     assert_eq!(p.hash(), modes[2]);
+}
+
+#[test]
+fn fixed_operand_package_is_identical_with_ordered_json() {
+    use sha2::{Digest, Sha256};
+    let plan = lower(r#"SELECT (CONCAT(?x, "é"@fr) AS ?v) { ?s <urn:p> ?x }"#, B).unwrap();
+    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    let digest = Sha256::digest(serde_json::to_vec(&package.files).unwrap());
+    assert_eq!(
+        format!("{digest:x}"),
+        "012eed7cf104172e8ae6d8ca02ba6dedd8ebabddc77126bdb22bdea36afa7eeb"
+    );
 }

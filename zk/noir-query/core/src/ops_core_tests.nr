@@ -401,10 +401,61 @@ fn expression_compare_case(a: TermCell, b: TermCell, comparison: u8) {
 }
 #[test(should_fail_with = "literal comparison range")]
 fn expression_comparison_refuses_unrepresentable_keys() { expression_compare_case(expression_cell(0x7f,0,1),expression_cell(1,2,2),0); }
-#[test(should_fail_with = "floating-point comparison not yet supported")]
-fn expression_comparison_refuses_the_pending_float_lane() { expression_compare_case(expression_cell(2,0,1),expression_cell(1,2,2),0); }
-#[test(should_fail_with = "mixed timezone comparison not yet supported")]
-fn expression_comparison_refuses_mixed_timezone_classes() { expression_compare_case(expression_cell(3,0,1),expression_cell(4,2,2),1); }
+fn checked_float(bits: u64, single: bool) -> TermCell {
+    let nan = (bits & 0x7fffffffffffffff) > 0x7ff0000000000000;
+    let (class, key) = crate::term_key::float_key(true, nan, bits);
+    let mut cell = expression_cell(class, 0, 1);
+    cell.dt = if single { crate::suite_constants::DT_FLOAT } else { crate::suite_constants::DT_DOUBLE };
+    cell.key = key;
+    cell
+}
+
+fn compare_result(a: TermCell, b: TermCell, op: u8) -> crate::ops_core::Boolean {
+    crate::ops_core_expr::evaluate(Table { rows: [[a]], len: 1 }, [b],
+        [expr_step(0,0,0,0,0), expr_step(1,0,0,0,0), expr_step(2,0,1,0,op)])[0]
+}
+
+#[test]
+fn expression_comparison_promotes_once_at_ieee_midpoints() {
+    let relation = |a: TermCell, b: TermCell, op: u8| crate::ops_key_number::compare(a, b, op).0.value;
+    let signed = |n: Field| expression_cell(1, n, 2);
+    for negative in [false, true] {
+        let delta: Field = if negative { -1 } else { 1 };
+        let mask: u64 = if negative { 0x8000000000000000 } else { 0 };
+        for single in [false, true] {
+            let power: Field = if single { 16777216 } else { 9007199254740992 };
+            let bits: u64 = if single { 0x4170000000000000 } else { 0x4340000000000000 };
+            let first = checked_float(bits | mask, single);
+            let midway = signed((power + 1) * delta);
+            assert(relation(first, midway, 0));
+            assert(relation(midway, first, 0));
+            assert(!relation(first, signed((power - 1) * delta), 0));
+            let next = checked_float((bits + (if single { 1 << 29 } else { 1 })) | mask, single);
+            assert(!relation(next, midway, 0));
+            assert(relation(midway, next, if negative { 3 } else { 1 }));
+        }
+    }
+    let nan = checked_float(0x7ff8000000000000, false);
+    let compared = compare_result(nan, nan, 0);
+    assert(!compared.value & !compared.is_error);
+    assert(relation(signed(2), checked_float(0x4000000000000000, false), 0));
+    assert(relation(signed(0), checked_float(1, false), 1));
+    assert(relation(signed(1), checked_float(0x7ff0000000000000, false), 1));
+}
+
+#[test]
+fn expression_comparison_checks_mixed_timezone_interval() {
+    let a = expression_cell(3, 1, 1);
+    let edge = expression_cell(4, 50400001, 2);
+    let later = expression_cell(4, 50400002, 3);
+    for op in 0..5 {
+        assert(compare_result(a, edge, op as u8).is_error);
+        assert(compare_result(edge, a, op as u8).is_error);
+    }
+    assert(compare_result(a, later, 1).value);
+    assert(compare_result(later, a, 3).value);
+}
+
 #[test]
 fn expression_opaque_literal_equality_requires_identity() {
     let a = expression_cell(0,0,1);
@@ -417,6 +468,17 @@ fn expression_opaque_literal_equality_requires_identity() {
 #[test(should_fail_with = "string comparison capacity")]
 fn expression_comparison_refuses_prefix_only_ordering() { expression_compare_case(expression_cell(7,1,1),expression_cell(7,2,2),1); }
 #[test]
+fn expression_prefix_and_complete_string_order_handles_nul_ties() {
+    let short = expression_cell(6, 65, 1);
+    let mut prefix = short;
+    prefix.key_class = 7;
+    prefix.key = short.key + crate::ops_closed_numeric::PREFIX;
+    assert(compare_result(short, prefix, 1).value);
+    assert(compare_result(prefix, short, 3).value);
+    assert(compare_result(prefix, expression_cell(6, 66, 3), 1).value);
+}
+
+#[test]
 fn expression_string_prefix_class_has_exact_identity_equality() {
     expression_compare_case(expression_cell(7,1,1),expression_cell(7,1,1),0);
     let result=crate::ops_core_expr::evaluate(Table {rows:[[expression_cell(7,0,1)]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
@@ -426,9 +488,14 @@ fn expression_string_prefix_class_has_exact_identity_equality() {
 fn expression_ebv_refuses_unrepresentable_values() {
     let _result=crate::ops_core_expr::evaluate(Table {rows:[[expression_cell(0x7f,0,1)]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
 }
-#[test(should_fail_with = "floating-point EBV not yet supported")]
-fn expression_ebv_refuses_the_pending_float_lane() {
-    let _result=crate::ops_core_expr::evaluate(Table {rows:[[expression_cell(2,0,1)]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
+#[test]
+fn expression_ebv_checks_signed_zero_and_nan() {
+    for bits in [0, 0x8000000000000000, 0x7ff8000000000000, 1, 0x7ff0000000000000] {
+        let c = checked_float(bits, false);
+        let result = crate::ops_core_expr::evaluate(Table {rows:[[c]],len:1},[unbound()],[expr_step(0,0,0,0,0)]);
+        assert(result[0].value == ((bits == 1) | (bits == 0x7ff0000000000000)));
+        assert(!result[0].is_error);
+    }
 }
 #[test(should_fail_with = "expression parameter")]
 fn expression_parameter_reference_is_bounded() {
@@ -441,7 +508,7 @@ fn expression_cannot_reference_a_future_step() {
 #[test(should_fail_with = "expression opcode")]
 fn expression_refuses_unknown_instructions() {
     let _result=crate::ops_core_expr::evaluate(Table {rows:[[unbound()]],len:1},[unbound()],
-        [expr_step(7,0,0,0,0),expr_step(9,0,0,0,0)]);
+        [expr_step(7,0,0,0,0),expr_step(18,0,0,0,0)]);
 }
 
 #[test(should_fail_with = "operator length")]
@@ -653,25 +720,16 @@ fn expression_plain_and_language_string_equality_uses_its_type_class() {
     }
 }
 #[test]
-fn expression_string_numeric_equality_is_false() {
-    for plain in [plain_string_cell(6),plain_string_cell(7)] {
-        for pair in [[plain,expression_cell(1,1,12)],[expression_cell(1,1,12),plain]] {
-            let result=mixed_string_equality(pair[0],pair[1]);
-            assert(!result.value & !result.is_error);
+fn expression_string_equality_rejects_incompatible_typed_literals() {
+    for plain in [plain_string_cell(6), plain_string_cell(7)] {
+        for class in [1, 3, 4, 5, 8] {
+            let other = expression_cell(class, 1, 12);
+            for pair in [[plain, other], [other, plain]] {
+                let result = mixed_string_equality(pair[0], pair[1]);
+                assert(!result.value & result.is_error);
+            }
         }
     }
-}
-#[test]
-fn expression_string_date_equality_is_false() {
-    for plain in [plain_string_cell(6),plain_string_cell(7)] {
-        let result=mixed_string_equality(plain,expression_cell(8,1,12));
-        assert(!result.value & !result.is_error);
-    }
-}
-#[test]
-fn expression_string_boolean_equality_is_false() {
-    let result=mixed_string_equality(plain_string_cell(7),expression_cell(5,1,12));
-    assert(!result.value & !result.is_error);
 }
 #[test]
 fn expression_string_iri_equality_is_false_without_error() {
@@ -693,15 +751,26 @@ fn expression_padding_does_not_evaluate_values() {
     assert(!result[0].value & result[0].is_error);
     assert(!result[1].value & result[1].is_error);
 }
-#[test(should_fail_with="expression capacity")]
-fn expression_active_rows_keep_their_value_capacity() {
-    let huge=expression_cell(1,1000000000000000000,11);
-    let _result=crate::ops_core_expr::evaluate(Table {rows:[[unbound()]],len:1},[huge],[expr_step(1,0,0,0,0)]);
+#[test]
+fn expression_signed_integer_boundary_keeps_ebv_and_order() {
+    let high = expression_cell(1, 9223372036854775807, 11);
+    let low = expression_cell(1, -9223372036854775808, 12);
+    let zero = expression_cell(1, 0, 13);
+    let table = Table { rows: [[high], [low], [zero]], len: 3 };
+    let load = expr_step(0, 0, 0, 0, 0);
+    let truth = crate::ops_core_expr::evaluate(table, [high], [load]);
+    let compare = crate::ops_core_expr::evaluate(
+        table, [high], [load, expr_step(1, 0, 0, 0, 0), expr_step(2, 0, 1, 0, 1)],
+    );
+    for i in 0..3 {
+        assert(!truth[i].is_error & (truth[i].value == (i != 2)));
+        assert(!compare[i].is_error & (compare[i].value == (i != 0)));
+    }
 }
 #[test(should_fail_with="expression opcode")]
 fn expression_empty_input_still_checks_its_instruction_structure() {
     let _result=crate::ops_core_expr::evaluate(empty::<2,1>(),[unbound()],
-        [expr_step(7,0,0,0,0),expr_step(9,0,0,0,0)]);
+        [expr_step(7,0,0,0,0),expr_step(18,0,0,0,0)]);
 }
 
 
@@ -1058,7 +1127,7 @@ fn rows_plain_string_identity_ignores_unused_key_classes() {
             crate::ops_core_expr::Step{op:6,a:0,b:1,parameter:0,comparison:0},
             crate::ops_core_expr::Step{op:5,a:2,b:2,parameter:0,comparison:0}]);
         assert(not_in[0].value&!not_in[0].is_error);
-        let mixed=mixed_string_equality(a,expression_cell(1,1,12));assert(!mixed.value&!mixed.is_error);
+        let mixed=mixed_string_equality(a,expression_cell(1,1,12));assert(!mixed.value&mixed.is_error);
     }
 }
 
@@ -1077,7 +1146,7 @@ fn rows_plain_string_numeric_class_is_not_a_numeric_value() {
     let number=expression_cell(1,1,12);let mut string=number;
     string.dt=crate::suite_constants::DT_STRING;string.enc=11;
     let result=mixed_string_equality(string,number);
-    assert(!result.value&!result.is_error);
+    assert(!result.value & result.is_error);
 }
 #[test]
 fn rows_plain_string_range_class_still_compares_identity() {

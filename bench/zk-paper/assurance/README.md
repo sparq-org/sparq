@@ -141,7 +141,8 @@ The hosted ZK query profile runs the first check and includes the ground ASK
 test in its scan filter. The wiring check needs only Cargo and Python. Its
 closed grammar derives imports, ABI order and visibility, table maps and
 expected calls from 14 exported plans, including four authenticated examples.
-It requires rejection of 16 deliberate wiring edits. Its scope is the selected
+It requires rejection of 19 deliberate wiring edits, including changes to
+the comparison family, read index and operand order. Its scope is the selected
 scans, joins, projections, VALUES, comparisons and absence checks. The checker
 trusts the plan export and gadget implementations.
 

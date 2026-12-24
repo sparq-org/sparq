@@ -45,6 +45,34 @@ fn bounded_credential_openings_match_legacy() {
         [0x09090909090909090909090909090909;2],compact(created()),compact(method()),pk(),0);
     same_opening(hidden,old);same_opening(revealed,old);
 }
+fn with_bounded_method(raw: TermOpening<128>) -> OpenedCredential<1> {
+    crate::suite::open_bounded_credential_revealed(compact_quads(), [crate::suite::leaf_salt(7, 0)], 7, 1,
+        [0x09090909090909090909090909090909; 2], compact(created()), compact(raw), pk(), 0)
+}
+#[test]
+fn bounded_method_matches_the_legacy_iri_and_padding() {
+    for raw in [method(), absent::<128>()] {
+        let old = crate::suite::open_credential_revealed(quads(), [crate::suite::leaf_salt(7, 0)], 7, 1,
+            [0x09090909090909090909090909090909; 2], created(), raw, pk(), 0);
+        let bounded = with_bounded_method(raw);
+        same_opening(bounded, old);
+        assert(bounded.verification_method().identity() == old.verification_method().identity());
+    }
+}
+#[test(should_fail_with="verification method must be an IRI")]
+fn bounded_method_rejects_blank_nodes() {
+    let mut raw = method(); raw.kind = 2;
+    let _opened = with_bounded_method(raw);
+}
+#[test(should_fail_with="verification method must be an IRI")]
+fn bounded_method_rejects_literals() {
+    let _opened = with_bounded_method(created());
+}
+#[test(should_fail_with="non-literal metadata")]
+fn bounded_method_rejects_a_key() {
+    let mut raw = method(); raw.key[30] = 1;
+    let _opened = with_bounded_method(raw);
+}
 #[test]
 fn bounded_unknown_creation_matches_legacy() {
     let old=crate::suite::open_credential_revealed(quads(),[crate::suite::leaf_salt(7,0)],7,1,

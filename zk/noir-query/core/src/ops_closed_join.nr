@@ -6,38 +6,92 @@ use crate::ops_closed_common::compatible;
 pub fn join<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
     left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
     pairs:[[u32;2];R],out:Table<R,V>) {
-    // Every compatible source pair contributes once to the u32 count.
+    checked_join(left, right, ac, bc, pairs, false, out);
+}
+
+// An unmatched OPTIONAL row carries the public right capacity as a
+// sentinel. It must be the only result for that left occurrence.
+pub fn optional<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
+    left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
+    pairs:[[u32;2];R],out:Table<R,V>) {
+    checked_join(left, right, ac, bc, pairs, true, out);
+}
+
+fn checked_join<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
+    left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
+    pairs:[[u32;2];R],optional:bool,out:Table<R,V>) {
+    // Every left occurrence contributes at most max(1, B) rows.
     std::static_assert((A as u64) * (B as u64) <= 0xffffffff, "closed join pair count");
     check_table(left);check_table(right);check_table(out);
     for v in 0..V {assert((ac[v]<=VA)&(bc[v]<=VB),"join column");}
-    let mut count:u32=0;
-    // Count every compatible pair, independently of the inverse-map witness.
-    for i in 0..A {for j in 0..B {
-        let (matches,_,_)=compatible(left.rows[i],right.rows[j],ac,bc);
-        count=count+((i<left.len)&(j<right.len)&matches) as u32;
-    }}
+    let mut count: u32 = 0;
+    let mut unmatched = [false; A];
+    // Count independently of the inverse map. An inactive right slot
+    // cannot suppress the fallback for a left occurrence.
+    for i in 0..A {
+        let mut found = false;
+        for j in 0..B {
+            let (matches, _, _) = compatible(left.rows[i], right.rows[j], ac, bc);
+            let active = (i < left.len) & (j < right.len) & matches;
+            count = count + active as u32;
+            found = found | active;
+        }
+        unmatched[i] = optional & (i < left.len) & !found;
+        count = count + unmatched[i] as u32;
+    }
     assert(count<=R,"operator capacity");
     assert(out.len==count,"operator length");
     for r in 0..R {
-        let active=r<out.len;
-        let valid=(pairs[r][0]<left.len)&(pairs[r][1]<right.len);
+        let active = r < out.len;
+        let fallback = optional & (pairs[r][1] == B);
+        let valid = (pairs[r][0] < left.len) & ((pairs[r][1] < right.len) | fallback);
         assert(!active|valid,"join pair index");
         assert(active|((pairs[r][0]==0)&(pairs[r][1]==0)),"join pair padding");
-        if (A>0)&(B>0) {
-            let ai=if active & (pairs[r][0]<A) {pairs[r][0]}else{0};
-            let bi=if active & (pairs[r][1]<B) {pairs[r][1]}else{0};
-            let (matches,_,row)=compatible(left.rows[ai],right.rows[bi],ac,bc);
-            assert(!active|matches,"join pair compatibility");
-            assert(!active|equal_row(row,out.rows[r]),"operator rows");
+        if A > 0 {
+            let ai = if active & (pairs[r][0] < A) { pairs[r][0] } else { 0 };
+            assert(!active | (fallback == unmatched[ai]), "join fallback");
+            let mut row = crate::ops_closed_common::project_row(left.rows[ai], ac);
+            if B > 0 {
+                let bi = if active & (pairs[r][1] < B) { pairs[r][1] } else { 0 };
+                let (matches, _, merged) = compatible(left.rows[ai], right.rows[bi], ac, bc);
+                assert(!active | fallback | matches, "join pair compatibility");
+                if !fallback { row = merged; }
+            }
+            assert(!active | equal_row(row, out.rows[r]), "operator rows");
         }
-        if r>0 {
-            // Canonical identity order makes equal bindings contiguous. Strict
-            // pair order in each run prevents reuse and fixes stable payloads.
-            let previous=pairs[r-1][0] as u64*B as u64+pairs[r-1][1] as u64;
-            let current=pairs[r][0] as u64*B as u64+pairs[r][1] as u64;
+        if r > 0 {
+            // The sentinel needs its own position after the last real pair.
+            let stride = B as u64 + 1;
+            let previous = pairs[r-1][0] as u64 * stride + pairs[r-1][1] as u64;
+            let current = pairs[r][0] as u64 * stride + pairs[r][1] as u64;
             assert(!active|!same_row(out.rows[r-1],out.rows[r])|(previous<current),"join pair order");
         }
     }
+}
+
+fn optional_pair(pairs: [[u32; 2]; 2]) {
+    let a = Table { len: 2, rows: [[iri(1)], [iri(2)]] };
+    let b = Table { len: 1, rows: [[iri(1), iri(3)]] };
+    let out = Table { len: 2, rows: [[iri(1), iri(3)], [iri(2), crate::table::unbound()]] };
+    optional(a, b, [0, 1], [0, 1], pairs, out);
+}
+
+#[test]
+fn indexed_optional_keeps_unmatched_rows() { optional_pair([[0, 0], [1, 1]]); }
+
+#[test(should_fail_with = "join fallback")]
+fn indexed_optional_rejects_false_fallback() { optional_pair([[0, 1], [1, 1]]); }
+
+#[test(should_fail_with = "join fallback")]
+fn indexed_optional_rejects_false_match() { optional_pair([[0, 0], [1, 0]]); }
+
+#[test(should_fail_with = "join pair index")]
+fn indexed_optional_rejects_invalid_sentinel() { optional_pair([[0, 0], [1, 2]]); }
+
+#[test(should_fail_with = "join pair order")]
+fn indexed_optional_rejects_reusing_an_unmatched_occurrence() {
+    let a = Table { len: 2, rows: [[iri(1)], [iri(1)]] };
+    optional(a, crate::table::empty::<1, 1>(), [0], [0], [[0, 1], [0, 1]], a);
 }
 
 fn iri(n:Field)->TermCell {TermCell{bound:true,kind:1,enc:n,key_class:0,key:0,dt:0,lang:0,scope:0}}

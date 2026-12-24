@@ -2,25 +2,19 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { compile_program, createFileManager } from '@noir-lang/noir_wasm';
 import { Barretenberg, BackendType, UltraHonkBackend } from '@aztec/bb.js';
+import { equalArtifacts, equalKeys } from '../../../js/zk-query/scripts/compiler-agreement.mjs';
 
-function artifactAgreement(program, native) {
-  assert.deepEqual(program.abi, native.abi, 'native and WebAssembly ABI');
-  assert.deepEqual(Buffer.from(program.bytecode, 'base64'), Buffer.from(native.bytecode, 'base64'),
-    'native and WebAssembly bytecode');
-}
-function keyAgreement(key, native) {
-  assert.deepEqual(key, native, 'native and WebAssembly verification key');
-}
 function controls() {
   const artifact = { abi: { parameters: [] }, bytecode: Buffer.from([1, 2]).toString('base64') };
-  artifactAgreement(artifact, structuredClone(artifact));
-  assert.throws(() => artifactAgreement(artifact, { ...artifact, abi: { parameters: [1] } }), /ABI/);
-  assert.throws(() => artifactAgreement(artifact, { ...artifact, bytecode: 'AQM=' }), /bytecode/);
-  keyAgreement(Buffer.from([1, 2]), Buffer.from([1, 2]));
-  assert.throws(() => keyAgreement(Buffer.from([1, 2]), Buffer.from([1, 3])), /verification key/);
+  equalArtifacts(artifact, structuredClone(artifact));
+  assert.throws(() => equalArtifacts(artifact, { ...artifact, abi: { parameters: [1] } }), /ABI/);
+  assert.throws(() => equalArtifacts(artifact, { ...artifact, bytecode: 'AQM=' }), /bytecode/);
+  equalKeys(Buffer.from([1, 2]), Buffer.from([1, 2]));
+  assert.throws(() => equalKeys(Buffer.from([1, 2]), Buffer.from([1, 3])), /verification key/);
 }
 controls();
 if (process.argv[2] === '--self-test') process.exit(0);
@@ -36,7 +30,7 @@ const nativeDigest = createHash('sha256').update(fs.readFileSync(nativeArtifact)
 const record = fields => fs.writeFileSync(path.join(cache, 'compiler-agreement.json'),
   JSON.stringify({ program: path.basename(packageDir), native_artifact_digest: nativeDigest, ...fields }));
 const { program } = await compile_program(createFileManager(cache), path.resolve(packageDir), () => {}, () => {});
-artifactAgreement(program, native);
+equalArtifacts(program, native);
 fs.writeFileSync(path.join(cache, 'compiled.json'), JSON.stringify(program));
 if (nativeKey === '--compile-only') {
   record({ status: 'bytecode_only', abi: 'identical', bytecode: 'identical', key: 'pending' });
@@ -49,9 +43,15 @@ const options = { backend: BackendType.Wasm, threads: 1 };
 if (crsPath) options.crsPath = crsPath;
 const api = await Barretenberg.new(options);
 try {
+  // Size the CRS from the independently compiled program. The default
+  // WebAssembly SRS can be smaller than an admitted private group or sort.
+  const bytecode = gunzipSync(Buffer.from(program.bytecode, 'base64'));
+  const [, dyadic] = await api.acirGetCircuitSizes(bytecode, true, false);
+  assert(Number.isSafeInteger(dyadic) && dyadic > 0, 'WebAssembly circuit size');
+  if (dyadic + 1 > api.getDefaultSrsSize()) await api.initSRSChonk(dyadic + 1);
   const backend = new UltraHonkBackend(program.bytecode, api);
   const key = Buffer.from(await backend.getVerificationKey({ verifierTarget: 'noir-recursive' }));
-  keyAgreement(key, fs.readFileSync(nativeKey));
+  equalKeys(key, fs.readFileSync(nativeKey));
 } finally {
   await api.destroy();
 }

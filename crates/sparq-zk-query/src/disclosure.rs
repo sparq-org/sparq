@@ -150,7 +150,12 @@ impl Plan {
 
     /// Rebuild each expression solely from the proved columns, in dependency
     /// order. Never use the presentation's proposed value as an operand.
-    pub(crate) fn expand_row(&self, base: &[Cell], params: &[Option<Cell>]) -> Result<Row, Error> {
+    pub(crate) fn expand_row(
+        &self,
+        base: &[Cell],
+        params: &[Option<Cell>],
+        terms: &crate::lexical::Terms,
+    ) -> Result<Row, Error> {
         let mut vars = self.result_schema().variables.clone();
         let mut row = base.to_vec();
         for op in &self.disclosure.bindings {
@@ -170,7 +175,13 @@ impl Plan {
                     ..
                 } => (
                     *variable,
-                    interp::closed::boolean::<true>(predicate, 0, &vars, &row, params, &[], self)?,
+                    interp::closed::Predicates {
+                        params,
+                        tables: &[],
+                        plan: self,
+                        terms: Some(terms),
+                    }
+                    .boolean::<true>(predicate, 0, &vars, &row)?,
                 ),
                 _ => unreachable!("projection binding"),
             };
@@ -284,9 +295,13 @@ pub(crate) fn fold_closed(p: &mut Predicate, plan: &mut Plan) {
         if let Ok(params) =
             interp::parameter_cells(&plan.parameters, &crate::credential::SuiteEncoder)
         {
-            if let Ok((value, false)) =
-                interp::closed::predicate_value::<false>(p, 0, &[], &[], &params, &[], plan)
-            {
+            let values = interp::closed::Predicates {
+                params: &params,
+                tables: &[],
+                plan,
+                terms: None,
+            };
+            if let Ok((value, false)) = values.value::<false>(p, 0, &[], &[]) {
                 *p = Predicate::Expression(folded_boolean(plan, value));
             }
         }

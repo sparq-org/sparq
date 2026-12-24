@@ -154,6 +154,12 @@ RDF term identity is key-independent: use `TermCell::identity()` in Noir and
 parameters and released terms use identity; blank nodes also compare credential
 scope. `enc` stays for commitments; value consumers keep full key checks.
 
+In Noir, `suite_constants::DT_DATETIMESTAMP` identifies an
+`xsd:dateTimeStamp` literal. Its Poseidon2 cell has no compact order key.
+For ordering against an `xsd:dateTime` parameter, the query circuit checks
+the lexical opening against the row and requires a timezone on the stamp.
+Keep the opening even when the cell matches a public parameter.
+
 ## Noir constructors and openings
 
 Import `sparq_noir_query_core` from `zk/noir-query/core`. Its `term::open_term`
@@ -257,6 +263,13 @@ open_digest_credential_revealed}` or their `_mixed_` forms with
 `TERM_DOMAIN` hash over its typed byte frame; the object keeps its bytes. The
 signed root binds `P(kind, framed, 0)`, so leaves, root and identities equal the
 byte opening. Reopen a resource's bytes with `term::open_lexical` if a read needs them.
+
+For `open_digest_credential_revealed` and `open_digest_credential_keyed`,
+let Noir infer the object datatype and language capacities from the digest
+rows. These two capacities can differ from those of the creation and method
+openings. The query adapter uses `ops_core_profile::BoundedQuadOpening<R, L, D, G>`
+for explicit object limits and `QuadOpening<R, L>` for compact credentials.
+Use the same object bounds for all rows, padding and expression reads.
 
 Both fixture entry points expose the issuer-key coordinates and verifier-agreed
 configuration digest halves. Hidden mode returns nothing; revealed mode releases

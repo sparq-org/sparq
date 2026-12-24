@@ -1,16 +1,21 @@
 // Research grade and not externally audited. Every manifest claim is visited.
 import assert from 'node:assert/strict';
 import { hash, randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
 
+// Compare the whole artifact, but keep the assertion payload bounded.
+// Node's diagnostic diff can otherwise expand every byte of both programs.
 export function equalArtifacts(wasm, native) {
-  assert.deepEqual(wasm.abi, native.abi, 'compiler ABI differs');
-  assert.deepEqual(Buffer.from(wasm.bytecode, 'base64'), Buffer.from(native.bytecode, 'base64'), 'compiler bytecode differs');
+  assert(isDeepStrictEqual(wasm.abi, native.abi), 'compiler ABI differs');
+  assert(Buffer.from(wasm.bytecode, 'base64').equals(Buffer.from(native.bytecode, 'base64')), 'compiler bytecode differs');
 }
-export function equalKeys(wasm, native) { assert.deepEqual(Buffer.from(wasm), Buffer.from(native), 'compiler key differs'); }
+export function equalKeys(wasm, native) {
+  assert(Buffer.from(wasm).equals(Buffer.from(native)), 'compiler verification key differs');
+}
 
 // The optional cache holds completed evidence only. A stale or damaged entry
 // falls through to the same checks as a cold run.
@@ -108,16 +113,61 @@ export function checkPrograms(claims, { directory, prepare, check, cache }) {
   return results;
 }
 
+export function corpusPrograms(root) {
+  const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
+  const manifest = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.json')));
+  const corpus = JSON.parse(readFileSync(join(root, 'zk/sparql-evaluator/fixtures/conformance/cases.json')));
+  corpus.cases.push(...JSON.parse(readFileSync(join(root, 'zk/noir-query', manifest.evidence.compiler_fixtures))));
+  const replaced = new Set();
+  for (const name of readdirSync(join(root, 'zk/noir-query/coverage.d')).sort()) if (name.endsWith('.json')) {
+    const fragment = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.d', name)));
+    corpus.cases.push(...(fragment.fixtures ?? []));
+    for (const row of fragment.cases ?? []) {
+      assert(!replaced.has(row.id), 'conflicting coverage fragment');
+      replaced.add(row.id);
+      const index = manifest.cases.findIndex(c => c.id === row.id);
+      if (index >= 0) {
+        if (row.fixture) assert.equal(row.fixture.query, undefined, 'cannot replace shared query');
+        manifest.cases[index] = row;
+      } else {
+        assert.equal(row.fixture?.expected?.kind, 'result', 'missing local fixture');
+        corpus.cases.push({ ...row.fixture, id: row.id });
+        manifest.cases.push(row);
+      }
+    }
+  }
+  const fixtures = new Map();
+  for (const fixture of corpus.cases) {
+    assert(!fixtures.has(fixture.id), `duplicate coverage fixture: ${fixture.id}`);
+    fixtures.set(fixture.id, fixture);
+  }
+  return {
+    claims: manifest.cases.filter(c => c.status === 'passing'),
+    prepare(claim) {
+      const fixture = fixtures.get(claim.id);
+      assert(fixture, 'manifest fixture absent');
+      const { id, query, rows, quads, rows_per_table, signed_profile } = fixture;
+      const descriptor = { id, query, rows, quads, rows_per_table, signed_profile };
+      const generated = JSON.parse(host.hostCall('testCorpusFixture', JSON.stringify(descriptor)));
+      assert.equal(generated.name, `query_${generated.planHash}`, 'fixture plan and program identity');
+      return { descriptor, generated };
+    },
+  };
+}
+
 export async function agreement({ root, directory, nargo, bb }) {
   const summaryPath = join(directory, 'compiler-agreement.json');
   rmSync(summaryPath, { force: true });
   const { compilerControl } = await import('./compiler-control.mjs');
   const { wasmProverFits } = await import('../wasm-prover.mjs');
-  const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
   await compilerControl({ directory, nargo, bb, equalArtifacts, equalKeys });
   const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
+  const { claims, prepare } = corpusPrograms(root);
+  // Rust and JavaScript enumerate the fixtures independently. Compare
+  // both the native plan and the exact source before using cached evidence.
   const { compilerCases } = await import('./compiler-fixtures.mjs');
-  const claims = compilerCases(root);
+  const native = new Map(compilerCases(root).map(c => [c.id, c]));
+  assert.deepEqual([...native.keys()].sort(), claims.map(c => c.id).sort(), 'native and WebAssembly fixture inventories differ');
   const sources = JSON.parse(readFileSync(new URL('../assets/sources.json', import.meta.url))).files;
   const crsPins = readFileSync(new URL('../assets/crs.pins.json', import.meta.url));
   const crsPoints = JSON.parse(crsPins)['bn254_g1.dat'].bytes / 64 - 1;
@@ -166,10 +216,10 @@ export async function agreement({ root, directory, nargo, bb }) {
   const results = checkPrograms(claims, {
     directory,
     prepare(claim) {
-      const { query, bounds, planHash } = claim;
-      assert(query, 'manifest fixture absent');
-      const generated = JSON.parse(host.hostCall('testOperatorFixture', JSON.stringify({ query, bounds, generateOnly: true })));
-      assert.equal(generated.name, `query_${planHash}`, 'native and WebAssembly operator plans differ');
+      const { generated } = prepare(claim);
+      const record = native.get(claim.id);
+      assert.equal(generated.planHash, record.planHash, 'native and WebAssembly operator plans differ');
+      assert.equal(hash('sha256', JSON.stringify(generated.files)), record.digest, 'native and WebAssembly sources differ');
       return { name: generated.name, files: { ...sources, ...generated.files } };
     },
     check,

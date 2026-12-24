@@ -89,6 +89,14 @@ fn open_nonliteral_cell<let L: u32, let D: u32, let G: u32, let P: u32>(
         padding()
     }
 }
+// Verification methods and predicates both admit only an IRI or padding.
+// The generic literal arm would hash a datatype that must be empty here.
+pub(crate) fn open_bounded_method<let L: u32, let D: u32, let G: u32>(
+    raw: BoundedTermOpening<L, D, G>,
+) -> TermCell {
+    assert(!raw.bound | (raw.kind == 1), "verification method must be an IRI");
+    open_nonliteral_cell::<L, D, G, 1>(raw, 0)
+}
 pub(crate) fn open_credential_quads<let N: u32, let L: u32>(raw: [[TermOpening<L>; 4]; N], credential: u32) -> [[TermCell; 4]; N] {
     let mut quads = [[padding(); 4]; N];
     for i in 0..N {

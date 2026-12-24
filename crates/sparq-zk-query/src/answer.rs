@@ -65,9 +65,14 @@ impl Answer {
         plan.check_release(variables, rows)?;
         if !plan.disclosure.bindings.is_empty() {
             let params = interp::parameter_cells(plan.parameters(), &SuiteEncoder)?;
+            let Self::Select { rows: released, .. } = self else {
+                return Err(Error::Invalid("result form".into()));
+            };
+            let vocabulary: Vec<_> = released.iter().flatten().flatten().cloned().collect();
+            let terms = crate::lexical::Terms::new(plan, &vocabulary, &SuiteEncoder)?;
             for row in rows.iter() {
                 let base = plan.base_row(row);
-                if plan.expand_row(&base, &params)? != *row {
+                if plan.expand_row(&base, &params, &terms)? != *row {
                     return Err(Error::Invalid("released expression".into()));
                 }
             }
@@ -196,17 +201,9 @@ impl Answer {
             // COUNT, SUM and AVG can produce terms absent from the source.
             // Check the exact RDF identity before returning any such spelling.
             // This also avoids enumerating every possible count of a large join.
-            if cell.kind == 3 {
-                let [text, datatype, _] = cell.opening.parts();
-                use oxrdf::vocab::xsd;
-                let numeric = [xsd::INTEGER, xsd::DECIMAL]
-                    .into_iter()
-                    .find(|dt| dt.as_str() == datatype);
-                if let Some(dt) = numeric {
-                    let term: Term = oxrdf::Literal::new_typed_literal(text, dt).into();
-                    if released_cell(encoder.encode(&term)?) == *cell {
-                        return Ok(Some(term));
-                    }
+            if let Some(term) = cell.opening.term(cell.kind) {
+                if released_cell(encoder.encode(&term)?) == *cell {
+                    return Ok(Some(term));
                 }
             }
             catalog
@@ -352,7 +349,7 @@ pub(crate) fn permutation(
     schema: &[Var],
     projection: &[Var],
     keys: &[crate::plan::SortKey],
-    derived: &interp::DerivedTerms,
+    derived: &crate::lexical::Terms,
 ) -> Vec<usize> {
     let mut order: Vec<_> = (0..rows.len()).collect();
     order.sort_by_cached_key(|&i| {
@@ -380,6 +377,15 @@ pub(crate) fn permutation(
         });
     }
     order
+}
+
+pub(crate) fn aggregate_less(a: Cell, b: Cell, terms: &crate::lexical::Terms) -> bool {
+    compare_terms(
+        &ReleasedKey::new(&a, a.lexical(terms), false),
+        &ReleasedKey::new(&b, b.lexical(terms), false),
+    )
+    .expect("scalar keys")
+    .is_lt()
 }
 
 impl CompareTerm for ReleasedKey<'_> {
@@ -418,6 +424,9 @@ impl CompareTerm for ReleasedKey<'_> {
         cmp_plain_decimal(&self.exact_lexical()?, &other.exact_lexical()?)
     }
     fn strict_cmp(&self, other: &Self) -> Option<Ordering> {
+        if let (Some(a), Some(b)) = (self.temporal, other.temporal) {
+            return Some(a.compare_total(b));
+        }
         match self.kind {
             LiteralKind::DateTime | LiteralKind::Date => {
                 Some(self.temporal?.compare_total(other.temporal?))

@@ -308,7 +308,9 @@ pub fn assert_result_refused(
                     .find(|cell| !cell.same_term(original))
                     .unwrap();
                 rows.sort_by_key(|row| {
-                    row.iter().map(|c| (c.bound, c.enc, c.kind, c.scope)).collect::<Vec<_>>()
+                    row.iter()
+                        .map(|c| (c.bound, c.enc, c.kind, c.scope))
+                        .collect::<Vec<_>>()
                 });
                 // Rebind each changed public answer with the honest operator tables.
                 let input = render(&changed);
@@ -330,7 +332,9 @@ pub fn assert_digest_refused(
     alternate: &str,
 ) {
     fn binding(toml: &str) -> &str {
-        toml.lines().find(|line| line.starts_with("statement_binding = ")).unwrap()
+        toml.lines()
+            .find(|line| line.starts_with("statement_binding = "))
+            .unwrap()
     }
     assert_ne!(binding(input), binding(alternate));
     // Keep the alternate request's derived graph names and reuse the original binding.
@@ -472,7 +476,7 @@ pub fn n0_cases() -> Vec<N0Case> {
 }
 
 #[allow(dead_code)]
-pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
+pub fn mixed_string_queries() -> Vec<(String, bool)> {
     let mut cases = vec![];
     for lhs in [
         "\"a\"",
@@ -489,11 +493,7 @@ pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
             ("<urn:a>", true),
         ] {
             for (left, right) in [(lhs, rhs), (rhs, lhs)] {
-                cases.push((
-                    format!("ASK {{ FILTER(!({left} = {right})) }}"),
-                    true,
-                    expected,
-                ));
+                cases.push((format!("ASK {{ FILTER(!({left} = {right})) }}"), expected));
             }
         }
     }
@@ -510,11 +510,7 @@ pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
         ("\"a\"@en", "\"a\"@en", false),
         ("\"a\"@en", "\"a\"@fr", true),
     ] {
-        cases.push((
-            format!("ASK {{ FILTER(!({lhs} = {rhs})) }}"),
-            expected,
-            expected,
-        ));
+        cases.push((format!("ASK {{ FILTER(!({lhs} = {rhs})) }}"), expected));
     }
     cases
 }

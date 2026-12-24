@@ -94,7 +94,7 @@ syncBuiltinESMExports();
 `);
     }
     return ['build-circuits.mjs', [
-      '--cache', join(directory, cache), '--cases', selection,
+      '--cache', join(directory, cache), ...(selected === null ? [] : ['--cases', selection]),
       ...(update ? ['--write-pins'] : []),
     ], { failPlan, keyWrite, preload }];
   };
@@ -192,6 +192,54 @@ test('changing the source pin requires every existing catalogue plan', t => {
   assertPass(f.build({ update: true }));
   assert.notEqual(f.table().sourceBundleSha256, JSON.parse(previous['catalogue.json']).sourceBundleSha256);
   assertPass(f.build({ selected: [cases[1]] }));
+});
+
+test('a full refresh replaces every stored example after a plan encoding change', t => {
+  const f = fixture(t);
+  const previous = f.snapshot();
+  writeFileSync(join(f.directory, 'wasm', 'plan-version'), 'revised');
+  f.source('revised group aggregation');
+
+  const partial = f.build({ update: true, selected: [cases[0]] });
+  assert.notEqual(partial.status, 0);
+  assert.match(partial.stderr, /must rebuild every catalogue plan/);
+  assert.deepEqual(f.snapshot(), previous);
+
+  const preload = join(f.directory, 'reject-retirement.mjs');
+  writeFileSync(preload, `
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const remove = fs.rmSync;
+let fail = true;
+fs.rmSync = (path, options) => {
+  if (fail && path.endsWith('.vk.hex')) {
+    fail = false;
+    throw new Error('fixture retirement failure');
+  }
+  return remove(path, options);
+};
+syncBuiltinESMExports();
+`);
+  const interrupted = f.build({ update: true, selected: null, preload });
+  assert.notEqual(interrupted.status, 0);
+  assert.match(interrupted.stderr, /fixture retirement failure/);
+  assert.deepEqual(f.snapshot(), previous);
+
+  assertPass(f.build({ update: true, selected: null }));
+  const entries = f.table().entries;
+  assert.deepEqual(entries.map(e => e.example), cases);
+  for (const entry of JSON.parse(previous['catalogue.json']).entries) {
+    assert.equal(f.hasAsset(entry.acir), false);
+    assert.equal(f.hasAsset(entry.vk), false);
+  }
+  for (const entry of entries) {
+    assert.equal(entry.planHash, sha256('revised' + entry.example.query));
+    assert.equal(entry.packageName, 'query_' + entry.planHash);
+    assert.equal(sha256(f.readAsset(entry.acir)), entry.acirSha256);
+    assert.equal(sha256(Buffer.from(f.readAsset(entry.vk).toString().trim(), 'hex')), entry.vkSha256);
+  }
+  assertPass(f.build({ selected: null }));
+  assert.deepEqual(f.calls(), []);
 });
 
 test('a generator-only ABI change refuses a partial refresh with stale omitted plans', t => {

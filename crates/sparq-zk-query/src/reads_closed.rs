@@ -55,56 +55,76 @@ fn identity_strings(p: &Predicate) -> bool {
         Predicate::Membership { .. } => true,
     }
 }
-pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
-    if plan.text_filter(&plan.nodes()[node].operator).is_some() {
-        return vec![];
-    }
+pub(crate) fn sites(
+    plan: &Plan,
+    node: usize,
+    text: Option<&crate::plan_reads::TextFilter>,
+) -> Vec<ReadSite> {
     let mut inputs = vec![];
     let mut identities = false;
     let mut typed = BTreeMap::new();
-    match &plan.nodes()[node].operator {
-        Operator::Closed(
-            C::Filter {
-                input,
-                predicate: p,
-                context,
+    if let Some(filter) = text {
+        inputs.push(filter.input);
+        identities = true;
+        for step in &filter.steps {
+            if let crate::plan_reads::TextStep::Ordinary(p) = step {
+                profiles(p, plan, &mut typed);
+                identities &= identity_strings(p);
             }
-            | C::BindBoolean {
-                input,
-                predicate: p,
+        }
+    } else {
+        match &plan.nodes()[node].operator {
+            Operator::Closed(
+                C::Filter {
+                    input,
+                    predicate: p,
+                    context,
+                }
+                | C::BindBoolean {
+                    input,
+                    predicate: p,
+                    context,
+                    ..
+                },
+            ) => {
+                profiles(p, plan, &mut typed);
+                identities = identity_strings(p);
+                inputs.push(*input);
+                inputs.extend(context);
+            }
+            Operator::Closed(C::LeftJoin {
+                left,
+                right,
+                condition: Some(e),
                 context,
-                ..
-            },
-        ) => {
-            profiles(p, plan, &mut typed);
-            identities = identity_strings(p);
-            inputs.push(*input);
-            inputs.extend(context);
+            }) => {
+                crate::codegen::read_profiles(e, plan.parameters(), &mut typed);
+                identities = crate::codegen::identity_string_reads(e);
+                inputs.extend([*left, *right]);
+                inputs.extend(context);
+            }
+            Operator::Closed(C::Compute { input, bindings }) => {
+                for (_, expr) in bindings {
+                    crate::codegen::term_reads(expr, plan.parameters(), &mut typed, 0);
+                }
+                inputs.push(*input);
+            }
+            Operator::Closed(C::Group {
+                input, aggregates, ..
+            }) => {
+                use crate::interp_closed_group::AggregateKind as A;
+                typed.extend(
+                    aggregates
+                        .iter()
+                        .filter(|a| {
+                            !a.lexical && matches!(a.kind, A::Sum | A::Avg | A::Min | A::Max)
+                        })
+                        .filter_map(|a| a.operand.map(|v| (v, READ_ALL))),
+                );
+                inputs.push(*input);
+            }
+            _ => (),
         }
-        Operator::Closed(C::LeftJoin {
-            left,
-            right,
-            condition: Some(e),
-            context,
-        }) => {
-            crate::codegen::read_profiles(e, plan.parameters(), &mut typed);
-            identities = crate::codegen::identity_string_reads(e);
-            inputs.extend([*left, *right]);
-            inputs.extend(context);
-        }
-        Operator::Closed(C::Group {
-            input, aggregates, ..
-        }) => {
-            use crate::interp_closed_group::AggregateKind as A;
-            typed.extend(
-                aggregates
-                    .iter()
-                    .filter(|a| matches!(a.kind, A::Sum | A::Avg | A::Min | A::Max))
-                    .filter_map(|a| a.operand.map(|v| (v, READ_ALL))),
-            );
-            inputs.push(*input);
-        }
-        _ => (),
     }
     inputs.sort_unstable();
     inputs.dedup();
@@ -120,6 +140,11 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
                 .enumerate()
                 .filter_map(|(i, v)| {
                     let profile = *typed.get(v)?;
+                    // As for an ordinary FILTER, a materialized predicate
+                    // can only supply a Boolean or an unbound cell. Infer
+                    // this per input so a shared variable keeps its other
+                    // producer's checks.
+                    let profile = crate::codegen::column_profile(plan, input, *v, profile);
                     Some((i, profile & !strip))
                 })
                 .unzip();
@@ -147,32 +172,111 @@ mod tests {
             quads_per_credential: 2,
             rows_per_table: 4,
         };
-        for query in [
-            "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
-            "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
+        for (query, [ordinary, ordered, numbers], constants, closed_sites) in [
+            (
+                "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
+                [1, 0, 1],
+                2,
+                1,
+            ),
+            (
+                "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
                 VALUES (?n ?flag) { (UNDEF true) }
                 FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
             } }",
-            "SELECT (SUM(?n) AS ?sum) WHERE { ?s <urn:p> ?n }",
-            "ASK { GRAPH ?g { ?s <urn:p> ?n } FILTER (?n + 1 > 3) }",
+                [4, 0, 4],
+                8,
+                8,
+            ),
+            (
+                "SELECT ?s (SUM(?n) AS ?sum) WHERE { ?s <urn:p> ?n } GROUP BY ?s",
+                [1, 0, 1],
+                0,
+                0,
+            ),
+            (
+                "SELECT (SUM(?n) AS ?sum) (MIN(?n) AS ?lo) WHERE { ?s <urn:p> ?n }",
+                [0, 1, 1],
+                0,
+                0,
+            ),
+            (
+                "SELECT (MAX(?n) AS ?hi) (MIN(?n) AS ?lo) WHERE { ?s <urn:p> ?n }",
+                [0, 1, 0],
+                0,
+                0,
+            ),
+            (
+                "ASK { GRAPH ?g { ?s <urn:p> ?n } FILTER (?n + 1 > 3) }",
+                [1, 0, 1],
+                2,
+                0,
+            ),
         ] {
             let plan = lower(query, bounds).unwrap();
-            let names: Vec<_> = (0..plan.nodes().len())
-                .flat_map(|i| sites(&plan, i).into_iter().map(move |site| site.name(i)))
+            let mut names: Vec<_> = (0..plan.nodes().len())
+                .flat_map(|i| {
+                    sites(&plan, i, None)
+                        .into_iter()
+                        .map(move |site| site.name(i))
+                })
                 .collect();
-            assert!(!names.is_empty(), "{query}");
+            assert_eq!(names.len(), closed_sites, "{query}");
+            // The arithmetic predicate materializes a Boolean column.
+            // The following ordinary FILTER must authenticate that value.
+            if constants > 0 && names.is_empty() {
+                let filter = plan
+                    .nodes()
+                    .iter()
+                    .position(|node| matches!(node.operator, Operator::Filter(..)))
+                    .expect("filter over computed predicate");
+                names.push(format!("reads_{filter}"));
+            }
             for (package, expected) in [
                 (generate(&plan).unwrap(), names.as_slice()),
                 (generate_suite_fixture(&plan).unwrap(), names.as_slice()),
                 (generate_operator_fixture(&plan).unwrap(), &[][..]),
             ] {
                 let source = &package.files[&format!("{}/src/main.nr", package.name)];
+                // The numerical path authenticates the complete per-row
+                // preimage against its input cell even in operator fixtures.
+                assert_eq!(
+                    source.matches("ops_lexical::open(").count(),
+                    ordinary,
+                    "{query}"
+                );
+                // A column shared by a total and an extremum has one
+                // opening. Only extrema need the private blank label.
+                assert_eq!(
+                    source.matches("ops_lexical::open_ordered(").count(),
+                    ordered,
+                    "{query}"
+                );
+                assert_eq!(
+                    source.matches("ops_extrema::read(").count(),
+                    ordered,
+                    "{query}"
+                );
+                assert_eq!(
+                    source.matches("ops_number::known(").count(),
+                    constants,
+                    "{query}"
+                );
+                assert_eq!(
+                    source.matches("ops_number::read(").count(),
+                    numbers,
+                    "{query}"
+                );
                 let calls: Vec<_> = source
                     .lines()
                     .filter(|line| line.contains("ops_core_reads::"))
                     .collect();
                 assert_eq!(calls.len(), expected.len(), "{query}: {calls:?}");
-                assert_eq!(source.matches("closed_reads_").count(), 2 * expected.len());
+                let closed = expected
+                    .iter()
+                    .filter(|s| s.starts_with("closed_reads_"))
+                    .count();
+                assert_eq!(source.matches("closed_reads_").count(), 2 * closed);
                 for name in expected {
                     assert_eq!(source.matches(&format!("{name}: ")).count(), 1, "{query}");
                     let arg = format!(", {name},");
@@ -187,6 +291,28 @@ mod tests {
     }
 
     #[test]
+    fn closed_if_reads_the_materialized_boolean_with_its_own_profile() {
+        let query = "SELECT ?s (IF(?x, 1, 0) AS ?v) { ?s <urn:p> ?x }";
+        let plan = lower(
+            query,
+            Bounds {
+                credentials: 1,
+                quads_per_credential: 4,
+                rows_per_table: 4,
+            },
+        )
+        .unwrap();
+        let reads = (0..plan.nodes().len())
+            .flat_map(|i| sites(&plan, i, None))
+            .collect::<Vec<_>>();
+        let [site] = reads.as_slice() else {
+            panic!("expected one predicate read")
+        };
+        assert_eq!(site.profiles, [crate::codegen::READ_BOOLEAN]);
+        assert_eq!(site.columns.len(), 1);
+    }
+
+    #[test]
     fn mixed_arithmetic_requires_full_reads_on_each_input() {
         let bounds = Bounds {
             credentials: 1,
@@ -197,7 +323,7 @@ mod tests {
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
                 false,
-                "a4ada07aeaeb7844fe3a7c161f180506bfae4dd628e7e6807f2a90c014f9c054",
+                "0f05795610bec6400aa9b5c4bb2c262d7735ed86f0e7cb00803fd54f6e1317ab",
             ),
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
@@ -205,7 +331,7 @@ mod tests {
                     FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
                 } }",
                 true,
-                "272ab5d52afa6c9c424044cfbfa5b7089201a45c3a5bfe865a7377347cee63b8",
+                "3ef05a9ac575bee122dcdb4a91ab3ea6517269f8d2343a878616931b95ba87be",
             ),
         ] {
             let plan = lower(query, bounds).unwrap();
@@ -216,14 +342,17 @@ mod tests {
                 .find_map(|(i, node)| match &node.operator {
                     Operator::Closed(C::Filter {
                         input,
-                        predicate: Predicate::Or(..) | Predicate::And(..),
+                        predicate:
+                            Predicate::Expression(
+                                crate::plan::Expr::Or(..) | crate::plan::Expr::And(..),
+                            ),
                         context,
                     }) => Some((i, *input, *context)),
                     _ => None,
                 })
                 .unwrap();
             assert_eq!(context.is_some(), contextual);
-            let sites = sites(&plan, node);
+            let sites = sites(&plan, node, None);
             assert_eq!(sites.len(), 1 + usize::from(contextual));
             for table in [Some(input), context].into_iter().flatten() {
                 let site = sites.iter().find(|site| site.input == table).unwrap();

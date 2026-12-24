@@ -8,7 +8,7 @@ mod support;
 use serde_json::{json, Value};
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
-    capacity::Bounds,
+    capacity::{Bounds, OpeningProfile},
     credential::SuiteEncoder,
     interp::{evaluate, CredentialCells},
     lower::lower,
@@ -346,26 +346,175 @@ fn long_object_profile_executes_a_suite_multikey_opening() {
         authenticated::issuer_root(),
     )
     .unwrap();
-    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    check_signed_object_opening(&plan, &input, 0);
+}
+
+fn check_signed_object_opening(plan: &sparq_zk_query::plan::Plan, input: &str, byte: usize) {
+    let package = sparq_zk_query::codegen::generate_suite_fixture(plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
     let artifact = driver.compile().unwrap();
-    Layout::new(&plan)
+    Layout::new(plan)
         .audit_authenticated_artifact(
             &serde_json::from_slice(&std::fs::read(artifact).unwrap()).unwrap(),
         )
         .unwrap();
-    driver
-        .execute(&input, "long_object_multikey_honest")
-        .unwrap();
-    let mut altered = parse(&input);
-    altered["credential_0"][0]["object"]["lexical"][0] = json!(98);
+    driver.execute(input, "signed_object_honest").unwrap();
+    let mut altered = parse(input);
+    let target = &mut altered["credential_0"][0]["object"]["lexical"][byte];
+    *target = json!(target.as_u64().unwrap() ^ 1);
     assert!(
         driver
-            .execute(&render(&altered), "long_object_multikey_changed")
+            .execute(&render(&altered), "signed_object_changed")
             .is_err(),
-        "altered suite Multikey lexical accepted"
+        "altered signed object byte {byte} accepted"
     );
+}
+
+fn wide_iri_witness() -> (sparq_zk_query::plan::Plan, String) {
+    use sparq_zk_query::interp::ResultValue;
+    let iri = format!("<urn:{}>", "r".repeat(252));
+    let source = format!("{iri} {iri} {iri} .");
+    let credential = authenticated::sign(&source, 0);
+    let cells = credential
+        .cells_with_profile(0, OpeningProfile::Wide)
+        .unwrap();
+    let query = "ASK { ?s ?p ?o FILTER(isIRI(?o)) }";
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        },
+    )
+    .unwrap()
+    .with_opening_profile(OpeningProfile::Wide);
+    let trace = evaluate(&plan, &[cells], &SuiteEncoder).unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(true));
+    fixture_support::assert_engine(query, &source, &trace.result);
+    let input = prover_toml_authenticated(
+        &plan,
+        &[credential],
+        &trace,
+        [7; 32],
+        [3; 32],
+        authenticated::issuer_root(),
+    )
+    .unwrap();
+    (plan, input)
+}
+
+#[test]
+fn wide_profile_authenticates_full_length_iris_in_all_positions() {
+    wide_iri_witness();
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn wide_profile_checks_the_last_signed_iri_byte() {
+    let Some(gate) = support::gate(
+        "wide_profile_checks_the_last_signed_iri_byte",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let (plan, input) = wide_iri_witness();
+    check_signed_object_opening(&plan, &input, 255);
+    support::complete(gate);
+}
+
+const NUMERIC_FILTER: &str = "ASK { ?s <urn:p> ?x FILTER(isNumeric(?x)) }";
+const NUMERIC_BIND: &str =
+    "ASK { ?s <urn:p> ?x BIND(isNumeric(?x) AS ?n) FILTER(sameTerm(?n, true)) }";
+
+fn wide_numeric_witnesses(query: &str, suffix: char) -> (sparq_zk_query::plan::Plan, Vec<String>) {
+    let tag = format!("x{}-abcd-abc{suffix}", "-abcdefgh".repeat(13));
+    assert_eq!(tag.len(), 128);
+    let datatype = format!("urn:{}{suffix}", "d".repeat(251));
+    let unsigned = "http://www.w3.org/2001/XMLSchema#unsignedLong";
+    let mut witnesses = vec![];
+    let mut plans = vec![];
+    for (object, expected) in [
+        (format!(r#""{}"@{tag}"#, "λ".repeat(64)), false),
+        (format!(r#""1"^^<{datatype}>"#), false),
+        (format!(r#""18446744073709551615"^^<{unsigned}>"#), true),
+        (format!(r#""18446744073709551616"^^<{unsigned}>"#), false),
+    ] {
+        let (plan, input) = issuer_ask_with_profile(
+            query,
+            &format!("<urn:s> <urn:p> {object} ."),
+            2,
+            expected,
+            OpeningProfile::Wide,
+        )
+        .unwrap();
+        plans.push(plan);
+        witnesses.push(input);
+    }
+    let plan = plans.pop().unwrap();
+    assert!(plans.iter().all(|p| p.hash() == plan.hash()));
+    (plan, witnesses)
+}
+
+#[test]
+fn wide_numeric_test_uses_one_plan_across_signed_datatypes() {
+    for query in [NUMERIC_FILTER, NUMERIC_BIND] {
+        wide_numeric_witnesses(query, 'd');
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn wide_numeric_test_binds_signed_literal_metadata() {
+    let Some(gate) = support::gate(
+        "wide_numeric_test_binds_signed_literal_metadata",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    for (query, read_prefix) in [(NUMERIC_FILTER, "reads_"), (NUMERIC_BIND, "closed_reads_")] {
+        check_numeric_metadata(query, read_prefix);
+    }
+    support::complete(gate);
+}
+
+fn check_numeric_metadata(query: &str, read_prefix: &str) {
+    let (plan, witnesses) = wide_numeric_witnesses(query, 'd');
+    let (other, changed) = wide_numeric_witnesses(query, 'e');
+    assert_eq!(plan.hash(), other.hash());
+    let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    for input in &witnesses {
+        driver.execute(input, "literal_metadata").unwrap();
+    }
+    for (i, field, last) in [(0, "language", 127), (1, "datatype", 255)] {
+        let mut forged = parse(&witnesses[i]);
+        let reads = forged
+            .iter_mut()
+            .find(|(k, _)| k.starts_with(read_prefix))
+            .unwrap()
+            .1;
+        change_field(&mut reads[0][0][field][last]);
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&forged),
+            "altered_read_metadata",
+            "read opening differs from input cell",
+        );
+
+        // Changing one byte can reorder the signed quad hashes. Use the
+        // canonical order of the altered document with the original signature.
+        let mut forged = parse(&witnesses[i]);
+        forged["credential_0"] = parse(&changed[i]).remove("credential_0").unwrap();
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&forged),
+            "altered_signed_metadata",
+            "challenge reduction not bound to its preimage",
+        );
+    }
 }
 
 fn incorrect_key_signed_witness(
@@ -680,6 +829,45 @@ fn read_site_keys_bind_complete_consumer_inputs_and_lexical_openings() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
+fn numeric_validity_checks_the_signed_lexical_form() {
+    let Some(gate) = support::gate(
+        "numeric_validity_checks_the_signed_lexical_form",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let witness = |value: &str, expected| {
+        let source =
+            format!(r#"<urn:s> <urn:p> "{value}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#);
+        issuer_ask_witness(NUMERIC_FILTER, &source, 2, expected).unwrap()
+    };
+    let (plan, valid) = witness(&"9".repeat(65), true);
+    let (other, invalid) = witness("x", false);
+    assert_eq!(plan.hash(), other.hash());
+    let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    driver.execute(&valid, "valid_numeric").unwrap();
+    driver.execute(&invalid, "invalid_numeric").unwrap();
+    let mut forged = parse(&valid);
+    let (_, reads) = forged
+        .iter_mut()
+        .find(|(name, _)| name.starts_with("reads_"))
+        .unwrap();
+    reads[0][0]["lexical"][0] = json!(120);
+    let error = driver
+        .execute(&render(&forged), "forged_numeric")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("numeric class disagrees with lexical form"),
+        "{error}"
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
 fn mixed_arithmetic_predicate_executes_with_authenticated_reads() {
     let Some(gate) = support::gate(
         "mixed_arithmetic_predicate_executes_with_authenticated_reads",
@@ -732,7 +920,10 @@ fn execute_issuer_ask(plan: &sparq_zk_query::plan::Plan, input: &str, check_cont
     // final statement check. Default graph queries reach the latter.
     use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
     let reason = if plan.nodes().iter().any(|node| {
-        matches!(node.operator, Operator::Closed(ClosedOperator::GraphSeed { .. }))
+        matches!(
+            node.operator,
+            Operator::Closed(ClosedOperator::GraphSeed { .. })
+        )
     }) {
         "operator rows"
     } else {
@@ -770,6 +961,41 @@ fn issuer_ask_witness(
     rows_per_table: u32,
     expected: bool,
 ) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
+    issuer_witness(query, source, rows_per_table, Some(expected))
+}
+
+fn issuer_witness(
+    query: &str,
+    source: &str,
+    rows_per_table: u32,
+    expected: Option<bool>,
+) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
+    issuer_with_profile(
+        query,
+        source,
+        rows_per_table,
+        expected,
+        OpeningProfile::default(),
+    )
+}
+
+fn issuer_ask_with_profile(
+    query: &str,
+    source: &str,
+    rows_per_table: u32,
+    expected: bool,
+    profile: OpeningProfile,
+) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
+    issuer_with_profile(query, source, rows_per_table, Some(expected), profile)
+}
+
+fn issuer_with_profile(
+    query: &str,
+    source: &str,
+    rows_per_table: u32,
+    expected: Option<bool>,
+    profile: OpeningProfile,
+) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
     use sparq_zk_query::{
         credential::assemble_issuer_dataset,
         interp::{evaluate_dataset, ResultValue},
@@ -778,12 +1004,6 @@ fn issuer_ask_witness(
 
     let data = [authenticated::canonical_sign(source, 0)];
     let graph = issuer_graph(&data[0].credential.document);
-    fixture_support::assert_engine_on_graph(
-        query,
-        &graph,
-        &ResultValue::Ask(expected),
-        &SuiteEncoder,
-    );
     let plan = lower(
         query,
         Bounds {
@@ -791,12 +1011,20 @@ fn issuer_ask_witness(
             quads_per_credential: 4,
             rows_per_table,
         },
-    )?;
+    )?
+    .with_opening_profile(profile);
     let digest = [7; 32];
     let policy = authenticated::canonical_policy();
     let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest)?;
-    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
-    assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+    let mut trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
+    if let Some(expected) = expected {
+        assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+        fixture_support::assert_engine_on_graph(query, &graph, &trace.result, &SuiteEncoder);
+    } else {
+        let (_, terms) = fixture_support::dataset(&data[0].credential.document);
+        let answer = trace.release(&plan, &terms, &SuiteEncoder)?;
+        fixture_support::assert_engine_sequence_on_graph(query, &graph, &answer);
+    }
 
     let input = prover_toml_enveloped(
         &plan,
@@ -811,6 +1039,111 @@ fn issuer_ask_witness(
         },
     )?;
     Ok((plan, input))
+}
+
+const ISSUER_PREFIX: &str = "PREFIX vcq: <https://w3id.org/sparq/vcq#>";
+
+#[test]
+fn synthetic_subjects_are_rejected_before_ordering() {
+    for body in [
+        "GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?issuer }",
+        "GRAPH ?view { ?g ?predicate ?issuer }",
+        "GRAPH vcq:verifiedIssuers { OPTIONAL { ?g ?p ?issuer } }",
+        "GRAPH vcq:verifiedIssuers { ?issuer ^vcq:verifiedIssuer+ ?g }",
+        "GRAPH vcq:verifiedIssuers { ?g !<urn:excluded> ?issuer }",
+        "GRAPH vcq:verifiedIssuers { ?issuer <urn:absent>* ?g }",
+    ] {
+        for (key, bind) in [("?g", ""), ("?k", "BIND(?g AS ?k)")] {
+            let query = format!(
+                "{ISSUER_PREFIX} SELECT ?issuer {{ {body} {bind} }} ORDER BY {key} LIMIT 1"
+            );
+            assert!(
+                matches!(issuer_witness(&query, OUTSIDE, 4, None),
+                    Err(sparq_zk_query::Error::Unsupported(reason)) if reason == "graph name as lexical operand"
+                ),
+                "{query}"
+            );
+        }
+    }
+}
+
+fn issuer_lexical_queries() -> [&'static str; 6] {
+    [
+        "SELECT ?issuer { GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?issuer } } ORDER BY ?issuer LIMIT 1",
+        "SELECT (GROUP_CONCAT(?g) AS ?s) { GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?issuer } }",
+        "SELECT (GROUP_CONCAT(?k) AS ?s) { GRAPH vcq:verifiedIssuers { ?g ?p ?issuer } BIND(?g AS ?k) }",
+        "SELECT (GROUP_CONCAT(?g) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } }",
+        "SELECT (GROUP_CONCAT(?k) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } BIND(?g AS ?k) }",
+        "SELECT (GROUP_CONCAT(?k) AS ?s) { { SELECT (?g AS ?k) { GRAPH ?g { ?s1 <urn:p> ?o } } } }",
+    ]
+}
+
+fn issuer_lexical_inputs() -> impl Iterator<Item = (sparq_zk_query::plan::Plan, String)> {
+    issuer_lexical_queries()
+        .map(|query| {
+            let full = format!("{ISSUER_PREFIX} {query}");
+            let (plan, input) =
+                issuer_witness(&full, OUTSIDE, 4, None).unwrap_or_else(|e| panic!("{full}: {e}"));
+            let parsed = parse(&input);
+            if query.contains("GROUP_CONCAT") {
+                let members = parsed
+                    .iter()
+                    .find(|(k, _)| k.starts_with("members_"))
+                    .unwrap();
+                assert_eq!(members.1[0]["bound"], false, "{query}");
+                assert_eq!(members.1[0]["lexical_len"], 0);
+            } else {
+                let keys = parsed.iter().find(|(k, _)| k.starts_with("keys_")).unwrap();
+                assert_eq!(keys.1[0][0]["lexical_len"], "urn:issuer".len());
+            }
+            (plan, input)
+        })
+        .into_iter()
+}
+
+#[test]
+fn issuer_lexical_inputs_follow_the_engine() {
+    assert_eq!(
+        issuer_lexical_inputs().count(),
+        issuer_lexical_queries().len()
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn signed_issuer_lexical_inputs_and_unused_blank_reads() {
+    let Some(gate) = support::gate(
+        "signed_issuer_lexical_inputs_and_unused_blank_reads",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    for (plan, input) in issuer_lexical_inputs() {
+        let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+        let workspace = fixture_support::Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        driver.execute(&input, "issuer_lexical").unwrap();
+        let mut changed = parse(&input);
+        let reason =
+            if let Some((_, reads)) = changed.iter_mut().find(|(k, _)| k.starts_with("members_")) {
+                reads[0]["lexical_len"] = json!(1);
+                "non-zero padding"
+            } else {
+                let keys = changed
+                    .iter_mut()
+                    .find(|(k, _)| k.starts_with("keys_"))
+                    .unwrap();
+                keys.1[0][0]["lexical"][0] = json!(120);
+                "lexical opening differs from input cell"
+            };
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&changed),
+            "changed_issuer",
+            reason,
+        );
+    }
+    support::complete(gate);
 }
 
 const OUTSIDE: &str = "<urn:a> <urn:p> <urn:yes> .";
@@ -1020,31 +1353,73 @@ const ADD_ONE: &str = "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 2) }";
 const ADD_PUBLIC_INT: &str = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
     ASK { <urn:s> <urn:p> ?n FILTER (?n + "1"^^xsd:int = 2) }"#;
 
-fn assert_private_subtype_refused(query: &str, source: &str) {
-    assert_eq!(
-        arithmetic_witness(query, source).map(|_| ()),
-        Err(sparq_zk_query::Error::Unsupported(
-            "N0 credential value datatype".into()
-        ))
-    );
+const OPTIONAL_ADD: &str = "ASK { <urn:s> <urn:p> ?n OPTIONAL { VALUES ?y { <urn:ok> }
+    FILTER (EXISTS {} && (?n + 1 = 2)) } FILTER(BOUND(?y)) }";
+
+#[test]
+fn mixed_predicates_check_private_arithmetic_in_every_boolean_position() {
+    let captured = "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
+        VALUES ?flag { true } FILTER (?flag && !(?n + 1 < 2)) } }";
+    let bound = "ASK { <urn:s> <urn:p> ?n BIND((?n + 1 >= 2 || false) AS ?ok) FILTER(?ok) }";
+    let double = PRIVATE_INT.replace("#int>", "#double>");
+    let small = double.replace(r#""1""#, r#""0.5""#);
+    let invalid = PRIVATE_INT.replace(r#""1""#, r#""invalid""#);
+    for query in [OPTIONAL_ADD, captured, bound] {
+        let mut previous = None;
+        for (data, expected) in [
+            (PRIVATE_INT, true),
+            (&double, true),
+            (&small, false),
+            (&invalid, false),
+        ] {
+            let (plan, _) = issuer_ask_witness(query, data, 2, expected).unwrap();
+            if let Some(hash) = previous.replace(plan.hash()) {
+                assert_eq!(hash, plan.hash());
+            }
+        }
+    }
 }
 
 #[test]
 fn closed_arithmetic_checks_private_reads_before_proving() {
-    use sparq_zk_query::Error;
-    // A matching numeric key alone does not make a credential cell public.
     let different = PRIVATE_INT.replace(r#""1""#, r#""01""#);
-    assert_private_subtype_refused(ADD_ONE, PRIVATE_INT);
-    assert_private_subtype_refused(ADD_PUBLIC_INT, &different);
     let long = format!(
         r#"<urn:s> <urn:p> "{}1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
-        "0".repeat(sparq_zk_query::credential::SCALAR_CAPACITY)
+        "0".repeat(
+            sparq_zk_query::capacity::OpeningProfile::default()
+                .limits()
+                .object as usize
+                - 1
+        )
     );
-    assert_eq!(
-        arithmetic_witness(ADD_ONE, &long).map(|_| ()),
-        Err(Error::Capacity("read scalar lexical bytes".into()))
-    );
-    arithmetic_witness(ADD_PUBLIC_INT, PRIVATE_INT).unwrap();
+    let float = PRIVATE_INT.replace("#int>", "#float>");
+    let invalid = PRIVATE_INT.replace(r#""1""#, r#""wrong""#);
+    for query in [ADD_ONE, ADD_PUBLIC_INT] {
+        let plan = lower(
+            query,
+            Bounds {
+                credentials: 1,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap();
+        for source in [PRIVATE_INT, &different, &long, &float, &invalid] {
+            let (actual, input) = issuer_ask_witness(query, source, 2, source != invalid).unwrap();
+            assert_eq!(actual.hash(), plan.hash());
+            let openings = parse(&input);
+            let value = openings
+                .iter()
+                .find(|(name, _)| name.starts_with("lexical_"))
+                .unwrap();
+            let spelling = source.split('"').nth(1).unwrap();
+            assert_eq!(value.1[0]["lexical_len"], json!(spelling.len()));
+            assert_eq!(
+                &value.1[0]["lexical"].as_array().unwrap()[..spelling.len()],
+                json!(spelling.as_bytes()).as_array().unwrap()
+            );
+        }
+    }
 }
 
 #[test]
@@ -1056,14 +1431,31 @@ fn closed_arithmetic_executes_exact_public_subtype_read() {
     ) else {
         return;
     };
-    let optional = "ASK { <urn:s> <urn:p> ?n OPTIONAL { VALUES ?y { <urn:ok> }
-        FILTER (EXISTS {} && (?n + 1 = 2)) } }";
-    assert_private_subtype_refused(optional, PRIVATE_INT);
+    let (optional, witness) = arithmetic_witness(OPTIONAL_ADD, PRIVATE_INT).unwrap();
+    execute_issuer_ask(&optional, &witness, true);
     let (plan, input) = arithmetic_witness(ADD_PUBLIC_INT, PRIVATE_INT).unwrap();
     let package = sparq_zk_query::codegen::generate(&plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
     driver.execute(&input, "exact_public_subtype").unwrap();
+    // A signed operand still needs a private opening even if its RDF
+    // identity also occurs as a public constant in the same expression.
+    let mut altered = parse(&input);
+    let (_, reads) = altered
+        .iter_mut()
+        .find(|(name, _)| name.starts_with("lexical_"))
+        .unwrap();
+    assert_eq!(reads[0]["lexical"][0], json!(49));
+    reads[0]["lexical"][0] = json!(50);
+    let error = driver
+        .execute(&render(&altered), "altered_numeric_lexical")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("lexical opening differs from input cell"),
+        "{error}"
+    );
     support::complete(gate);
 }
 
@@ -1497,7 +1889,8 @@ fn canonical_envelope_program_keeps_raw_evidence_outside_sealed_views() {
             rows_per_table: 2,
         },
     )
-    .unwrap().with_opening_profile(sparq_zk_query::capacity::OpeningProfile::LongObjects);
+    .unwrap()
+    .with_opening_profile(sparq_zk_query::capacity::OpeningProfile::LongObjects);
     let package = sparq_zk_query::codegen::generate_enveloped(&plan).unwrap();
     assert_eq!(
         package.files,
@@ -1527,17 +1920,38 @@ fn canonical_envelope_program_keeps_raw_evidence_outside_sealed_views() {
     assert!(Layout::new(&plan)
         .audit_authenticated_artifact(&missing)
         .is_err());
-    let policy=authenticated::canonical_policy();
+    let policy = authenticated::canonical_policy();
     for property in [
-        "<urn:credential> <https://www.w3.org/2018/credentials#validFrom> <urn:not-a-time> .".to_string(),
-        format!("<urn:credential> <https://www.w3.org/2018/credentials#validUntil> \"{}\" .", "x".repeat(80)),
+        "<urn:credential> <https://www.w3.org/2018/credentials#validFrom> <urn:not-a-time> ."
+            .to_string(),
+        format!(
+            "<urn:credential> <https://www.w3.org/2018/credentials#validUntil> \"{}\" .",
+            "x".repeat(80)
+        ),
     ] {
-        let data=[authenticated::canonical_sign(&property,0)];
-        let dataset=sparq_zk_query::credential::assemble_issuer_dataset(&data,&policy.trust_members,[7;32]).unwrap();
-        let trace=sparq_zk_query::interp::evaluate_dataset(&plan,&dataset,&SuiteEncoder).unwrap();
-        let input=sparq_zk_query::witness::prover_toml_enveloped(&plan,&data,&trace,[7;32],[3;32],
-            sparq_zk_query::witness::EnvelopeInput{policy:&policy,evidence:&Default::default(),revealed:None}).unwrap();
-        driver.execute(&input,"unrequested_validity").unwrap();
+        let data = [authenticated::canonical_sign(&property, 0)];
+        let dataset = sparq_zk_query::credential::assemble_issuer_dataset(
+            &data,
+            &policy.trust_members,
+            [7; 32],
+        )
+        .unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        let input = sparq_zk_query::witness::prover_toml_enveloped(
+            &plan,
+            &data,
+            &trace,
+            [7; 32],
+            [3; 32],
+            sparq_zk_query::witness::EnvelopeInput {
+                policy: &policy,
+                evidence: &Default::default(),
+                revealed: None,
+            },
+        )
+        .unwrap();
+        driver.execute(&input, "unrequested_validity").unwrap();
     }
     support::complete(gate);
 }
@@ -1564,7 +1978,11 @@ fn canonical_status_depth_binds_the_snapshot_and_padding() {
             rows_per_table: 2,
         },
     )
-    .unwrap().with_envelope_features(sparq_zk_query::plan::EnvelopeFeatures {status:true,..Default::default()});
+    .unwrap()
+    .with_envelope_features(sparq_zk_query::plan::EnvelopeFeatures {
+        status: true,
+        ..Default::default()
+    });
     let package = sparq_zk_query::codegen::generate(&plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -1839,7 +2257,9 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
     use sparq_zk::field::field_to_be_bytes_32;
     use sparq_zk_query::{
         answer::Answer,
-        credential::{assemble_issuer_dataset, credential_graph, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+        credential::{
+            assemble_issuer_dataset, credential_graph, VERIFIED_ISSUER, VERIFIED_ISSUERS,
+        },
         interp::{evaluate_dataset, ResultValue},
         plan::{Operator, Parameter, Slot},
         plan_closed::ClosedOperator,
@@ -2314,8 +2734,8 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
         ("status purpose row", "purpose_row", unrelated_purpose),
         ("status property capacity", "list_row", 16),
     ] {
-        let mut changed=parsed.clone();
-        changed["envelope_0"]["status"][0][field]=json!(row);
+        let mut changed = parsed.clone();
+        changed["envelope_0"]["status"][0][field] = json!(row);
         controls.push((name, changed));
     }
     let other_holder = sig::SecretKey::from_seed(29);
@@ -2478,7 +2898,7 @@ fn wide_private_order_checks_signed_language_and_permutation() {
         &driver,
         &render(&altered),
         "changed_key",
-        "sequence lexical opening",
+        "lexical opening differs from input cell",
     );
 
     // The same public program reads a full-width datatype IRI and an
@@ -2497,7 +2917,7 @@ fn wide_private_order_checks_signed_language_and_permutation() {
         &driver,
         &render(&changed),
         "changed_datatype",
-        "sequence lexical opening",
+        "lexical opening differs from input cell",
     );
     support::complete(gate);
 }
@@ -2557,7 +2977,19 @@ fn wide_order_witness_opens_four_full_signed_credentials() {
 
 fn signed_concat_input(query: &str, part: &str) -> (sparq_zk_query::plan::Plan, String) {
     let rdf = format!("<urn:a> <urn:p> \"{part}\" .\n<urn:b> <urn:p> \"{part}\" .\n");
-    let credentials = [authenticated::sign(&rdf, 0)];
+    signed_pair_input(query, &rdf, sparq_zk_query::capacity::OpeningProfile::Solid)
+}
+
+fn signed_numeric_input(query: &str, rdf: &str) -> (sparq_zk_query::plan::Plan, String) {
+    signed_pair_input(query, rdf, sparq_zk_query::capacity::OpeningProfile::Wide)
+}
+
+fn signed_pair_input(
+    query: &str,
+    rdf: &str,
+    profile: sparq_zk_query::capacity::OpeningProfile,
+) -> (sparq_zk_query::plan::Plan, String) {
+    let credentials = [authenticated::sign(rdf, 0)];
     let plan = lower(
         query,
         Bounds {
@@ -2566,12 +2998,17 @@ fn signed_concat_input(query: &str, part: &str) -> (sparq_zk_query::plan::Plan, 
             rows_per_table: 2,
         },
     )
-    .unwrap();
-    let cells = [credentials[0].cells(0).unwrap()];
+    .unwrap()
+    .with_opening_profile(profile);
+    let cells = [credentials[0].cells_with_profile(0, profile).unwrap()];
     let mut trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
-    let (_, terms) = fixture_support::dataset(&rdf);
+    let (_, terms) = fixture_support::dataset(rdf);
     let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
-    fixture_support::assert_engine_sequence(query, &rdf, &answer);
+    fixture_support::assert_engine_sequence(query, rdf, &answer);
+    assert_eq!(
+        answer.encode_for_plan(&plan).unwrap(),
+        trace.witness_result(&plan).unwrap()
+    );
     let witness = prover_toml_authenticated(
         &plan,
         &credentials,
@@ -2584,22 +3021,58 @@ fn signed_concat_input(query: &str, part: &str) -> (sparq_zk_query::plan::Plan, 
     (plan, witness)
 }
 
+fn concat_predicates() -> Vec<String> {
+    let threshold = format!("{} {}c", "b".repeat(40), "b".repeat(39));
+    vec![
+        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
+            FILTER (?s < "z") }"#
+            .into(),
+        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
+            HAVING ("z" > GROUP_CONCAT(?p))"#
+            .into(),
+        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
+            FILTER (?s > "a" && ?s < "z") }"#
+            .into(),
+        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
+            HAVING (GROUP_CONCAT(?p) > "a" && GROUP_CONCAT(?p) < "z" && COUNT(?p) = 2)"#
+            .into(),
+        format!(
+            r#"SELECT (GROUP_CONCAT(?p) AS ?s)
+            {{ ?x <urn:p> ?p VALUES ?m {{ "{threshold}" }} }}
+            HAVING (GROUP_CONCAT(?p) < SAMPLE(?m))"#
+        ),
+        // On the second input the first disjunct errors and the second
+        // is false, so the FILTER must reject the row even under NOT.
+        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
+            VALUES ?m { <urn:wrong-type> } FILTER (!(?s < ?m) || ?s < "z") }"#
+            .into(),
+    ]
+}
+
 #[test]
 fn recovered_concat_literals_feed_compound_predicates() {
-    for query in [
-        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
-            FILTER (?s > "a" && ?s < "z") }"#,
-        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
-            HAVING (GROUP_CONCAT(?p) > "a" && GROUP_CONCAT(?p) < "z")"#,
-    ] {
-        let (_, witness) = signed_concat_input(query, "abc");
-        let parsed = parse(&witness);
-        assert!(
-            parsed
+    for query in &concat_predicates() {
+        for part in ["abc".to_owned(), "b".repeat(40), "z".repeat(40)] {
+            let (_, witness) = signed_concat_input(query, &part);
+            let parsed = parse(&witness);
+            let reads: Vec<_> = parsed
                 .iter()
-                .any(|(k, v)| { k.contains("reads_") && v[0][0]["lexical_len"] == 7 }),
-            "{query}"
-        );
+                .filter(|(k, _)| k.starts_with("texts_"))
+                .collect();
+            assert!(
+                reads
+                    .iter()
+                    .any(|(_, v)| v[0]["lexical_len"] == 2 * part.len() + 1),
+                "{query}"
+            );
+            // Repeated uses of ?s share one opening. Only a second variable
+            // adds another private spelling, and COUNT stays on its own lane.
+            assert_eq!(
+                reads.len(),
+                if query.contains("?m") { 2 } else { 1 },
+                "{query}"
+            );
+        }
     }
 }
 
@@ -2610,33 +3083,413 @@ fn signed_concat_feeds_filter_and_having() {
     else {
         return;
     };
-    for query in [
-        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
-            FILTER (?s < "z") }"#,
-        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
-            HAVING ("z" > GROUP_CONCAT(?p))"#,
-    ] {
+    for query in &concat_predicates() {
         let (plan, input) = signed_concat_input(query, &"b".repeat(40));
         let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
         let workspace = fixture_support::Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
-        driver.execute(&input, "kept").unwrap();
-        let mut changed = parse(&input);
-        let read = changed
-            .iter_mut()
-            .find(|(k, _)| k.starts_with("texts_"))
-            .unwrap()
-            .1;
-        assert_eq!(read[0]["lexical_len"], 81);
-        read[0]["lexical"][80] = json!(99);
-        fixture_support::assert_execution_refused(
-            &driver,
-            &render(&changed),
-            "changed_concat",
-            "sequence lexical opening",
-        );
+        driver
+            .execute(&input, "kept")
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let parsed = parse(&input);
+        let mut checked = 0;
+        for (key, value) in &parsed {
+            if key.starts_with("texts_") && value[0]["lexical_len"] == 81 {
+                let mut changed = parsed.clone();
+                changed[key][0]["lexical"][80] = json!(120);
+                fixture_support::assert_execution_refused(
+                    &driver,
+                    &render(&changed),
+                    "changed_concat",
+                    "lexical opening differs from input cell",
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, if query.contains("SAMPLE") { 2 } else { 1 });
         let (_, rejected) = signed_concat_input(query, &"z".repeat(40));
         driver.execute(&rejected, "dropped").unwrap();
+    }
+    support::complete(gate);
+}
+
+fn numeric_pair(x: &str, tx: &str, y: &str, ty: &str) -> String {
+    let typed =
+        |value: &str, dt: &str| format!(r#""{value}"^^<http://www.w3.org/2001/XMLSchema#{dt}>"#);
+    format!(
+        "<urn:a> <urn:p> {} .\n<urn:b> <urn:p> {} .\n",
+        typed(x, tx),
+        typed(y, ty)
+    )
+}
+
+const EXACT_SUM: &str = "SELECT (SUM(DISTINCT ?v) AS ?s) (AVG(?v) AS ?a) WHERE { ?x <urn:p> ?v }";
+
+#[test]
+fn numeric_operand_openings_cover_integer_subtypes() {
+    for dt in [
+        "integer",
+        "nonPositiveInteger",
+        "negativeInteger",
+        "long",
+        "int",
+        "short",
+        "byte",
+        "nonNegativeInteger",
+        "unsignedLong",
+        "unsignedInt",
+        "unsignedShort",
+        "unsignedByte",
+        "positiveInteger",
+    ] {
+        let x = if matches!(dt, "nonPositiveInteger" | "negativeInteger") {
+            "-2"
+        } else {
+            "2"
+        };
+        let (_, witness) = signed_numeric_input(
+            EXACT_SUM,
+            &numeric_pair(x, dt, "0.0000000000000000007", "decimal"),
+        );
+        assert_eq!(
+            parse(&witness)
+                .keys()
+                .filter(|key| key.starts_with("lexical_"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn signed_totals_preserve_scale_and_integer_range() {
+    let Some(gate) = support::gate(
+        "signed_totals_preserve_scale_and_integer_range",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let (plan, input) = signed_numeric_input(
+        EXACT_SUM,
+        &numeric_pair("2", "int", "0.0000000000000000007", "decimal"),
+    );
+    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    driver.execute(&input, "exact").unwrap();
+    let mut parsed = parse(&input);
+    let operands = parsed
+        .iter_mut()
+        .find(|(k, _)| k.starts_with("lexical_"))
+        .unwrap()
+        .1;
+    let tiny = operands
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|v| v["lexical_len"] == 21)
+        .unwrap();
+    tiny["lexical"][20] = json!(56);
+    fixture_support::assert_execution_refused(
+        &driver,
+        &render(&parsed),
+        "changed_number",
+        "lexical opening differs from input cell",
+    );
+    for (name, rdf) in [
+        ("double", numeric_pair("1.5E0", "double", "0", "integer")),
+        (
+            "overflow",
+            numeric_pair("9223372036854775807", "integer", "1", "integer"),
+        ),
+        (
+            "invalid",
+            numeric_pair("128", "byte", "1", "positiveInteger"),
+        ),
+        (
+            "duplicate",
+            numeric_pair(
+                "340282366920938463464",
+                "integer",
+                "340282366920938463464",
+                "integer",
+            ),
+        ),
+        (
+            "negative",
+            numeric_pair("-7", "negativeInteger", "4", "unsignedInt"),
+        ),
+    ] {
+        let (_, input) = signed_numeric_input(EXACT_SUM, &rdf);
+        driver.execute(&input, name).unwrap();
+    }
+    let sum = "SELECT (SUM(?v) AS ?s) { ?x <urn:p> ?v }";
+    let plan = lower(sum, plan.bounds())
+        .unwrap()
+        .with_opening_profile(plan.opening_profile());
+    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    // Exercise the original grouped decimal spelling and key boundaries
+    // through the signed accumulator, including scale beyond a comparison key.
+    for (name, value, datatype) in [
+        ("min", i128::MIN.to_string(), "integer"),
+        ("max", i128::MAX.to_string(), "integer"),
+        ("scaled_zero", format!("0.{}", "0".repeat(32)), "decimal"),
+        ("whole", "-123.00".into(), "decimal"),
+        ("fraction", "1.203".into(), "decimal"),
+        ("trim", "-0.0000000000000000010".into(), "decimal"),
+        ("beyond", "0.0000000000000000001".into(), "decimal"),
+        ("decimal_min", i128::MIN.to_string(), "decimal"),
+        ("negative", format!("-0.{}1", "0".repeat(63)), "decimal"),
+        ("full_width", format!(".{}1", "0".repeat(254)), "decimal"),
+    ] {
+        let rdf = numeric_pair(&value, datatype, "0", "integer");
+        let (actual, input) = signed_numeric_input(sum, &rdf);
+        assert_eq!(actual.hash(), plan.hash(), "{name}");
+        driver.execute(&input, name).unwrap();
+    }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn signed_joined_numeric_operands_preserve_occurrences() {
+    let Some(gate) = support::gate(
+        "signed_joined_numeric_operands_preserve_occurrences",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let rdf = numeric_pair("2", "integer", "3", "integer");
+    for (query, columns, slots) in [
+        (
+            "SELECT (SUM(?v) AS ?s) (SUM(?w) AS ?t) {
+                ?x <urn:p> ?v . ?y <urn:p> ?w
+            }",
+            2,
+            2,
+        ),
+        (
+            "SELECT (SUM(?v) AS ?s) { VALUES ?v { UNDEF 2 } ?x <urn:p> ?v }",
+            1,
+            4,
+        ),
+    ] {
+        let (plan, input) =
+            signed_pair_input(query, &rdf, sparq_zk_query::capacity::OpeningProfile::Solid);
+        let parsed = parse(&input);
+        assert!(parsed.keys().any(|key| key.starts_with("closed_pairs_")));
+        let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+        let workspace = fixture_support::Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        driver.execute(&input, "joined").unwrap();
+        let mut checked = 0;
+        for (key, reads) in &parsed {
+            if key.starts_with("lexical_") {
+                assert_eq!(reads.as_array().unwrap().len(), slots);
+                let mut changed = parsed.clone();
+                changed[key][0]["lexical"][0] = json!(55);
+                fixture_support::assert_execution_refused(
+                    &driver,
+                    &render(&changed),
+                    "changed_source",
+                    "lexical opening differs from input cell",
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, columns);
+    }
+    support::complete(gate);
+}
+
+const OPTIONAL_COUNT: &str = "SELECT (COUNT(*) AS ?n) { ?a <urn:p> ?b OPTIONAL { ?c <urn:p> ?d } }";
+const MIXED_FILTER: &str = r#"SELECT ?v WHERE {
+    { SELECT (GROUP_CONCAT(?x) AS ?v) { VALUES ?x { "a" } } }
+    UNION { VALUES ?v { 1 } } FILTER (?v < 2) }"#;
+const EXTREMA: &str = "SELECT (MIN(?v) AS ?m) (MAX(?v) AS ?n) { ?s <urn:p> ?v }";
+const BLANK_ORDER: &str = "SELECT ?s { ?s <urn:p> ?v } ORDER BY ?v LIMIT 2";
+const BLANK_KEYS: &str = "<urn:later> <urn:p> _:z .\n<urn:earlier> <urn:p> _:a .\n";
+const SMALL_GROUP: Bounds = Bounds {
+    credentials: 1,
+    quads_per_credential: 2,
+    rows_per_table: 2,
+};
+
+fn mixed_pairs() -> Vec<String> {
+    let lit = |v: &str, dt: &str| format!(r#""{v}"^^<http://www.w3.org/2001/XMLSchema#{dt}>"#);
+    let one = lit("1", "integer");
+    [
+        (one.clone(), lit("2.5E0", "double")),
+        (one.clone(), "<urn:a>".into()),
+        (one.clone(), r#""a""#.into()),
+        (one.clone(), lit("true", "boolean")),
+        (one.clone(), lit("2026-01-01T12:23:04Z", "dateTime")),
+        (r#""b""#.into(), r#""a"@en"#.into()),
+        (one, lit("2026-01-01", "date")),
+        (r#""x"^^<urn:t>"#.into(), lit("5", "integer")),
+    ]
+    .map(|(a, b)| format!("<urn:a> <urn:p> {a} .\n<urn:b> <urn:p> {b} .\n"))
+    .into()
+}
+
+fn engine_group(
+    query: &str,
+    rdf: &str,
+) -> (
+    sparq_zk_query::plan::Plan,
+    Vec<CredentialCells>,
+    sparq_zk_query::interp::Trace,
+) {
+    let plan = lower(query, SMALL_GROUP).unwrap_or_else(|e| panic!("{query}: {e}"));
+    let (data, terms) = fixture_support::dataset(rdf);
+    let mut trace =
+        evaluate(&plan, &data, &SuiteEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
+    fixture_support::assert_engine(query, rdf, &trace.result);
+    let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+    fixture_support::assert_engine_sequence(query, rdf, &answer);
+    assert_eq!(
+        answer.encode_for_plan(&plan).unwrap(),
+        trace.witness_result(&plan).unwrap()
+    );
+    prover_toml(&plan, &data, &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
+    (plan, data, trace)
+}
+
+#[test]
+fn totals_promote_doubles_and_integer_overflow_like_the_engine() {
+    for members in ["1.5e0", "9223372036854775807 1", "-9223372036854775808 -1"] {
+        let query =
+            format!("SELECT (SUM(?x) AS ?s) (AVG(?x) AS ?a) {{ VALUES ?x {{ {members} }} }}");
+        engine_group(&query, "");
+    }
+}
+
+#[test]
+fn mixed_concat_sources_compare_each_bound_rdf_value() {
+    for comparison in [
+        "?v < 2",
+        "2 > ?v",
+        "!(?v >= 2)",
+        r#"?v < "b""#,
+        "?v = 1",
+        "?v IN (1, 2)",
+        r#"COALESCE(?v, "z") IN (1, 2)"#,
+        r#"?v IN (IF(BOUND(?v), "a", "b"))"#,
+    ] {
+        engine_group(&MIXED_FILTER.replace("?v < 2", comparison), "");
+    }
+    engine_group(
+        &MIXED_FILTER.replace("FILTER (?v < 2)", "VALUES ?w { 2 } FILTER (?v < ?w)"),
+        "",
+    );
+    let prefix = "x".repeat(45);
+    let query = MIXED_FILTER
+        .replace("\"a\"", &format!(r#""{prefix}b""#))
+        .replace("?v < 2", &format!(r#"?v < "{prefix}c""#));
+    engine_group(&query, "");
+}
+
+#[test]
+fn mixed_extrema_return_the_original_terms_in_engine_order() {
+    for rdf in mixed_pairs() {
+        engine_group(EXTREMA, &rdf);
+    }
+}
+
+#[test]
+fn private_blank_keys_order_distinct_labels_like_the_engine() {
+    engine_group(BLANK_ORDER, BLANK_KEYS);
+    engine_group(&BLANK_ORDER.replace("BY ?v", "BY DESC(?v)"), BLANK_KEYS);
+}
+
+#[test]
+fn optional_work_is_checked_before_cells_and_credentials() {
+    use sparq_zk_query::{
+        credential_graphs, statement::EnvelopeInputs, witness as renderer, witness_closed, Error,
+    };
+    let rdf = "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:d> .\n";
+    let (small, mut cells, trace) = engine_group(OPTIONAL_COUNT, rdf);
+    engine_group(&OPTIONAL_COUNT.replace("?c <urn:p>", "?c <urn:q>"), rdf);
+    let large = lower(
+        OPTIONAL_COUNT,
+        Bounds {
+            quads_per_credential: 128,
+            ..SMALL_GROUP
+        },
+    )
+    .unwrap();
+    let mut bad = authenticated::sign(rdf, 0);
+    bad.credential.document = "invalid RDF".into();
+    let credentials = [bad];
+    cells[0].quads[0][3] = cells[0].quads[0][0];
+    cells[0].quads[0][3].kind = 0;
+    let digest = [7; 32];
+    let salt = [3; 32];
+    let root = authenticated::issuer_root();
+    let envelope = EnvelopeInputs::issuer_only(root);
+    let failures = |plan| {
+        [
+            credential_graphs::evaluate_cells_for_request(plan, &cells, &SuiteEncoder, digest)
+                .unwrap_err(),
+            credential_graphs::evaluate_for_request(plan, &credentials, digest).unwrap_err(),
+            prover_toml(plan, &cells, &SuiteEncoder, &trace, digest, salt).unwrap_err(),
+            witness_closed::prover_toml(plan, &credentials, &trace, digest, salt, root)
+                .unwrap_err(),
+            renderer::prover_toml_authenticated(plan, &credentials, &trace, digest, salt, root)
+                .unwrap_err(),
+            renderer::prover_toml_suite_fixture(plan, &credentials, &trace, digest, salt, root)
+                .unwrap_err(),
+            renderer::prover_toml_revealed(plan, &credentials, &trace, digest, salt, &envelope)
+                .unwrap_err(),
+            renderer::prover_toml_suite_fixture_revealed(
+                plan,
+                &credentials,
+                &trace,
+                digest,
+                salt,
+                &envelope,
+            )
+            .unwrap_err(),
+        ]
+    };
+    for (earlier, ordinary) in failures(&large).into_iter().zip(failures(&small)) {
+        assert_eq!(earlier, Error::Capacity("join work".into()));
+        assert_ne!(ordinary, earlier);
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn mixed_group_and_private_order_witness_controls() {
+    let Some(gate) = support::gate(
+        "mixed_group_and_private_order_witness_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    for (query, inputs) in [
+        (MIXED_FILTER, vec![String::new()]),
+        (BLANK_ORDER, vec![BLANK_KEYS.into()]),
+        (EXTREMA, mixed_pairs()),
+    ] {
+        let plan = lower(query, SMALL_GROUP).unwrap();
+        let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
+        let workspace = fixture_support::Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        for (i, rdf) in inputs.into_iter().enumerate() {
+            let (actual, data, trace) = engine_group(query, &rdf);
+            assert_eq!(actual.hash(), plan.hash());
+            let render = |t: &sparq_zk_query::interp::Trace| {
+                prover_toml(&plan, &data, &SuiteEncoder, t, [7; 32], [3; 32]).unwrap()
+            };
+            driver
+                .execute(&render(&trace), &format!("case_{i}"))
+                .unwrap();
+            fixture_support::assert_result_refused(&driver, &trace, render);
+        }
     }
     support::complete(gate);
 }

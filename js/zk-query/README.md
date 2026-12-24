@@ -9,7 +9,9 @@ reveal more through their answers. Queries, capacities and released results are 
 
 Use `verify` on the full RDF result. For eligible catalogue plans it
 recomputes projected bindings, checks unsliced order on disclosed keys
-and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
+and checks terminal DISTINCT uniqueness. REDUCED retains duplicates.
+Ordering on private blank-node keys can reveal the relative order of
+credential labels. A blank member makes GROUP_CONCAT unbound for its group.
 The `released-bindings` example combines these checks. Its constant filter
 is folded at plan time. Issue a fresh request for the updated catalogue key.
 Hidden inputs, removed rows and sliced results still require circuit checks.
@@ -28,9 +30,10 @@ if (!checked.verified) throw new Error(checked.reason);
 
 The verifier stores its own request and supplies that copy to `verify`.
 
-The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
-The catalogue pins the keys for the resulting programs. Finish outstanding requests
-with the package version that issued them, or issue fresh requests after upgrading.
+The expression circuit update replaces all catalogue verification keys. The
+recycled-content MIN, SUM and HAVING examples also have new plan hashes.
+Finish outstanding requests with the package version that issued them, or
+issue fresh requests after upgrading, even when the plan hash is unchanged.
 A holder using the refreshed catalogue refuses a request with an older plan hash with
 `stored request reconstruction differs`.
 

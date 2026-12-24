@@ -11,6 +11,18 @@ test('compiler agreement rejects changed bytecode, ABI and independently derived
   assert.throws(() => equalKeys(Buffer.from([1]), Buffer.from([2])), /key differs/);
 });
 
+test('compiler mismatches report the failed comparison without formatting the artifacts', () => {
+  const bytes = Buffer.alloc(1024);
+  const artifact = data => ({ abi: { parameters: [] }, bytecode: data.toString('base64') });
+  const changed = Buffer.from(bytes);
+  changed[changed.length - 1] = 1;
+  for (const other of [changed, bytes.subarray(1)]) {
+    assert.throws(() => equalArtifacts(artifact(bytes), artifact(other)), { message: 'compiler bytecode differs' });
+    assert.throws(() => equalKeys(bytes, other), { message: 'compiler verification key differs' });
+  }
+  assert.throws(() => equalArtifacts(artifact(bytes), { ...artifact(bytes), abi: {} }), { message: 'compiler ABI differs' });
+});
+
 test('the WebAssembly prover bound is a dyadic size, and larger programs refuse up front', async () => {
   assert.equal(WASM_PROVER_DYADIC_LIMIT, 2 ** 21);
   assert.equal(wasmProverFits(WASM_PROVER_DYADIC_LIMIT), true);

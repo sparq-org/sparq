@@ -438,11 +438,11 @@ For two distinct literal terms, equality raises an expression error if either
 literal has an unsupported datatype or its lexical form is invalid for its
 datatype. Negation preserves that error. Well-typed literals compare by value
 with numeric promotion. Language strings require identical text and language tag.
-Disjoint supported families compare false, as does an IRI or blank node compared
-with a literal. These rules apply to FILTER, IN, BIND and released expressions.
-The engine still reports an error for some plain-string comparisons with
-numbers, dates or booleans. Identity tokens cannot supply lexical input to
-string functions.
+An IRI or blank node compares unequal to a literal. A language string compares
+unequal to a plain string or number. Comparing a plain string with a number,
+date or boolean raises an expression error. These rules apply to FILTER, IN,
+BIND and released expressions. Identity tokens cannot supply lexical input
+to string functions.
 
 The query proof tests default to `SPARQ_NOIR_QUERY_PROOF_PROFILE=full`.
 `smoke` selects a small authenticated ASK sample for hosted CI. Unknown values
@@ -730,10 +730,12 @@ and makes no credential-authentication claim. `evaluate_cells_for_request` keeps
 credential boundaries and request-scoped graph names; use the witness digest.
 `evaluate_for_request` is the complete-credential fixture evaluator. Value-read
 relations check every active candidate, including rejected NOT EXISTS rows and
-non-minimum aggregate operands. Boolean BIND leaves errors unbound. SUM and AVG accumulate signed
-integer and decimal values with 18 fractional digits. The accumulator covers
-the sum of a scaled 128-bit magnitude for every possible input row.
-Larger operands produce an unbound numeric aggregate for that group.
+non-minimum aggregate operands. Boolean BIND leaves errors unbound. Private SUM and AVG
+use the [promoting accumulator](noir-expressions.md#aggregates), including
+in keyed groups. Missing inputs contribute no member. A failed expression,
+a blank member or a nonnumeric literal makes the affected total unbound.
+Other aggregates keep their own selections. MIN and MAX preserve the chosen
+RDF term. COUNT and extrema skip failed expressions.
 
 Arithmetic comparisons in FILTER and OPTIONAL accept exact integer and decimal
 keys. The built-in XSD integer subtypes promote to integer, including in
@@ -746,14 +748,16 @@ The holder refuses an unsupported private datatype before proving with
 
 Unary signs apply only after lexical validation. An invalid numeric operand
 raises a SPARQL expression error, which a surrounding AND or OR can mask.
-Representable float and double operands refuse with `floating-point arithmetic`.
-An unrepresentable key, including a variable bound to NaN, triggers a
-numeric capacity refusal.
+Use constants or finite public `VALUES` inputs for floats, doubles and
+predicates beyond the exact key range. Lowering binds each public outcome
+in the scalar plan. The private exact arithmetic relation requires
+representable integers or decimals.
 
-A successful numeric result compares unequal to an IRI, blank node, string
-(including a language string), boolean or temporal literal in either operand
-order. Ordering against these terms produces a type error, as does using
-a resource inside arithmetic. Errors inside the arithmetic still propagate.
+A successful numeric result compares unequal to an IRI, blank node or language
+string. Equality against a plain string, boolean or temporal literal raises an
+expression error in either operand order. Ordering against these terms produces
+a type error, as does using a resource inside arithmetic. Errors inside the
+arithmetic still propagate.
 
 The closed profile admits correlated EXISTS and NOT EXISTS in boolean FILTER,
 BIND and OPTIONAL conditions, implicit-group MIN/COUNT expressions, exact
@@ -771,15 +775,11 @@ would exceed the node budget, public VALUES counts can bound the number
 of captures in GRAPH. Oversized plans refuse with `plan structure`.
 An independent subquery applies ORDER BY before OFFSET and LIMIT. Its outer
 consumer sees the selected multiset. A hidden key is opened privately against
-the whole input. Plan version 17 records five feature flags in order for
-private ordering, GROUP_CONCAT, path origins, complete member tables
-and evaluated aggregate operands.
-It records the scan list and multiplicities, then lexical width, datatype
-and language bounds. Only constants reachable at a lexical read affect
-these widths. Unextended versions 6 and 7 retain their previous encoding.
-For stored bytes use `plan.recognizes_shape(mode, bytes)` with the matching
-plan shape. This also recognizes legacy headers 10, 11, 15 and 16.
-The verifier still derives the current plan hash and uses the current key.
+the whole input. [Version 18](noir-expressions.md#plan-encoding)
+binds expression capabilities, member tables, read dimensions and layout
+features in one extended encoding. Unextended versions 6 and 7 retain their
+previous bytes. Check stored bytes with `plan.recognizes_shape(mode, bytes)`.
+The verifier derives the plan hash and key from the current plan.
 The wide profile admits datatype IRIs of up to 256 bytes and language tags
 of up to 128 bytes. The request and public constants determine these widths.
 For ORDER BY, the verifier uses `sparq_core::temporal::ExactTemporal` for
@@ -797,16 +797,24 @@ binary64. The circuit checks the selected value against both rounding midpoints.
 
 Full key ties use the projected row in column order. Compare each column
 by bound flag, term encoding, kind and credential scope, all ascending.
-The occurrence index breaks ties between identical projections. A sorted
+The occurrence index breaks ties between identical projections. For example,
+`1`, `1.0` and `1E0` have equal numeric keys. The engine may visit a complete
+tie in a different order, so a slice through it can select different rows.
+Use another explicit ORDER BY key to resolve such ties across implementations.
+MIN and MAX use the same total order on bound operands. For complete ties,
+MIN takes the first occurrence in canonical input order and MAX the last. A sorted
 CONSTRUCT uses template variables in order of first appearance. GROUP_CONCAT
 visits direct inline VALUES in source order. For other inputs it checks a
 permutation sorted by the operand's UTF-8 bytes. Its DISTINCT test uses RDF
 identity and unbound arguments contribute neither text nor a separator.
 SPARQL leaves member order unspecified, so scan order in another evaluation
-can give a different concatenation.
+can give a different concatenation. A blank member makes that group's
+concatenation unbound. The circuit uses an empty opening for a blank,
+including a synthetic graph name. ORDER BY, MIN and MAX compare raw
+credential blank labels. The rows released can reveal their relative order.
 The compiler follows ORDER BY and GROUP_CONCAT operands through aliases.
-A request-scoped graph name uses a dedicated encoding, so a lexical read of
-that column fails during lowering. Unrelated public constants do not widen
+A request-scoped graph name uses a dedicated encoding, so ordering that
+column fails during lowering. Unrelated public constants do not widen
 private reads. Graph scans and scoped paths retain every match before a
 slice, including matches in the issuer graph when the pattern admits it.
 
@@ -837,6 +845,14 @@ even when the outer statement has only one Boolean slot.
 The compiler rejects bounds that overflow the row counter
 or cannot be rounded to a table bucket. The indexed join checks the source
 pair count against the counter width, so either input can exceed 32 rows.
+When one side of an unconditional OPTIONAL is a scan whose entire key the
+other side binds, the circuit counts all compatible pairs and unmatched
+left occurrences independently of the output. Each output identifies its
+source pair. The right table capacity denotes an unmatched left occurrence.
+The circuit checks index bounds, the fallback condition, the resulting
+row and strict pair order for equal rows. Other OPTIONAL shapes charge an
+output pass per pair and per fallback candidate plus canonical sorting.
+The compiler checks these public bounds before opening credentials.
 Release checks numeric aggregate spellings against the result cell, including
 SUM and AVG values absent from the original graph.
 A fixed-start path can reach at most two endpoints per quad.

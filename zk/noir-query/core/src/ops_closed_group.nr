@@ -23,9 +23,10 @@ fn same_group<let V: u32, let G: u32>(a: [TermCell; V], b: [TermCell; V], column
     same
 }
 
-// Each member contributes a signed scaled magnitude below 2^128.
-// A table has fewer than 2^32 rows, so every partial sum has magnitude
-// below 2^160. Neither the signed sum nor its offset encoding wraps.
+// At most 64 signed, scaled inputs of less than 2^128 leave every
+// partial sum below 2^134 in magnitude, so field addition is exact.
+// This compact adapter serves exact public bags. Generated private
+// groups use the lexical number tower in ops_number.
 fn numeric_key(c: TermCell, types: NumericTypes) -> (Field, bool) {
     let integer = c.dt == types.integer_dt;
     let exact = (c.kind == 3) & (c.key_class == 1) & (integer | (c.dt == types.decimal_dt));
@@ -38,15 +39,6 @@ fn numeric_key(c: TermCell, types: NumericTypes) -> (Field, bool) {
         assert((magnitude as u128) % (SCALE as u128) == 0, "aggregate integer key is fractional");
     }
     (if active { key - OFFSET } else { 0 }, !active)
-}
-
-fn average(sum: Field, count: u32) -> Field {
-    let negative = (sum + OFFSET).lt(OFFSET);
-    let magnitude = if negative { -sum } else { sum };
-    let (q, r) = crate::expr_arith::divmod(magnitude, count as Field);
-    // The checked remainder is smaller than a u32 count.
-    let rounded = q + ((r as u64) * 2 >= count as u64) as Field;
-    if negative { -rounded } else { rounded }
 }
 
 fn numeric<Env>(key: Field, decimal: bool, types: NumericTypes, encode: fn[Env](Field, bool) -> TermCell) -> TermCell {
@@ -64,14 +56,32 @@ struct Prepared<let A: u32> {
     errors: [bool; A], extremum: [bool; A],
 }
 
+// DISTINCT is per group and uses RDF identity for the operand.
+// A missing operand must not mask another row's expression error.
+pub(crate) fn selection<let A: u32, let V: u32, let G: u32>(
+    input: Table<A, V>, columns: [u32; G], values: [TermCell; A],
+    errors: [bool; A], spec: Aggregate,
+) -> [bool; A] {
+    let mut selected = [false; A];
+    for i in 0..A {
+        let mut duplicate = false;
+        if spec.distinct {
+            for j in 0..i {
+                let same = if spec.kind == 0 { same_row(input.rows[i], input.rows[j]) }
+                    else { same_term(values[i], values[j]) & (errors[i] == errors[j]) };
+                duplicate = duplicate | (same_group(input.rows[i], input.rows[j], columns) & same);
+            }
+        }
+        selected[i] = (i < input.len) & !duplicate;
+    }
+    selected
+}
+
 fn aggregate<Env, let A: u32>(
     members: [bool; A], data: Prepared<A>, spec: Aggregate, types: NumericTypes,
     encode: fn[Env](Field, bool) -> TermCell,
 ) -> TermCell {
-    let mut count: u32 = 0;
-    let mut sum: Field = 0;
-    let mut decimal_input = false;
-    let mut error = false;
+    let mut count: u32 = 0; let mut sum: Field = 0; let mut decimal_input = false; let mut error = false;
     let mut chosen = unbound(); let mut found = false;
     for i in 0..A {
         let selected = members[i] & data.selected[i];
@@ -94,7 +104,12 @@ fn aggregate<Env, let A: u32>(
     if ((spec.kind == 2) | (spec.kind == 5)) & !error {
         let decimal = decimal_input | ((spec.kind == 5) & (count > 0));
         if (spec.kind == 5) & (count > 0) {
-            sum = average(sum, count);
+            // Match the engine's decimal division, rounding ties away from zero.
+            let negative = (OFFSET + sum).lt(OFFSET);
+            let magnitude = if negative { 0 - sum } else { sum };
+            let (quotient, remainder) = crate::expr_to_term::div_small(magnitude, count as u64);
+            let rounded = quotient + ((remainder * 2 >= count as u64) as Field);
+            sum = if negative { 0 - rounded } else { rounded };
         }
         result = numeric(OFFSET + sum, decimal, types, encode);
     }
@@ -110,15 +125,13 @@ fn having_keeps<let W: u32>(row: [TermCell; W], having: Having) -> bool {
         check_cell(b);
         let compatible = a.bound & b.bound & (a.kind==3)&(b.kind==3)&(a.key_class==1)&(b.key_class==1);
         if compatible {
-            a.key.assert_max_bit_size::<240>();
-            b.key.assert_max_bit_size::<240>();
-            let equal = a.key == b.key;
-            let less = a.key.lt(b.key);
-            keep = if having.comparison == 0 { equal }
-                else if having.comparison == 1 { less }
-                else if having.comparison == 2 { less | equal }
-                else if having.comparison == 3 { !less & !equal }
-                else { !less };
+            for c in [a, b] {
+                c.key.assert_max_bit_size::<240>();
+            }
+            let (lt, eq, gt) = term_relation(a, b);
+            keep = ((having.comparison == 0) & eq)
+                | ((having.comparison == 1) & lt) | ((having.comparison == 2) & !gt)
+                | ((having.comparison == 3) & gt) | ((having.comparison == 4) & !lt);
         }else{keep=false;}
     }
     keep
@@ -154,6 +167,9 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
     check_table(input);
     for c in columns { assert(c < V, "GROUP BY column"); }
     for m in 0..M {
+        // The compact accumulator is selected only for small public integer bags.
+        // Larger private scans can still feed COUNT and SAMPLE.
+        assert((A <= 64) | ((specs[m].kind != 2) & (specs[m].kind != 5)), "integer accumulator capacity");
         assert(specs[m].kind <= 7, "aggregate kind");
         assert(specs[m].kind != 7, "GROUP_CONCAT lexical opening required");
         assert(if specs[m].kind == 0 { specs[m].column == V } else { specs[m].column < V }, "aggregate column");
@@ -172,25 +188,20 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
     }
     let mut prepared = [Prepared { values: [unbound(); A], selected: [false; A], numbers: [0; A],
         errors: [false; A], extremum: [false; A] }; M];
-    // Keep the pair loops in the plan's aggregate loop. Otherwise Noir
-    // expands them in isolation before it knows the public kind and
-    // DISTINCT flag, even for COUNT(*) with no operand.
+    // Keep the extrema loop here so Noir sees the public aggregate
+    // kind before it expands pairwise comparisons, including for COUNT.
     for m in 0..M {
         let mut data = prepared[m];
         let spec = specs[m];
-        for i in 0..A { for v in 0..V {
-            if v == spec.column { data.values[i] = input.rows[i][v]; }
-        } }
+        let mut errs = [false; A];
         for i in 0..A {
-            let mut duplicate = false;
-            if spec.distinct {
-                for j in 0..i {
-                    let same = if spec.kind == 0 { same_row(input.rows[i], input.rows[j]) }
-                        else { same_term(data.values[i], data.values[j]) & (errors[i][m] == errors[j][m]) };
-                    duplicate = duplicate | (same_group(input.rows[i], input.rows[j], columns) & same);
-                }
+            errs[i] = errors[i][m];
+            for v in 0..V {
+                if v == spec.column { data.values[i] = input.rows[i][v]; }
             }
-            data.selected[i] = (i < input.len) & !duplicate;
+        }
+        data.selected = selection(input, columns, data.values, errs, spec);
+        for i in 0..A {
             let present = data.selected[i] & data.values[i].bound & !errors[i][m];
             // Missing bindings are skipped. A failed expression poisons
             // SUM and AVG. Extrema use the remaining bound values.
@@ -222,20 +233,31 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
         prepared[m] = data;
     }
     let mut count: u32 = 0;
-    for i in 0..A + 1 {
-        let mut source = [unbound(); V];
-        for j in 0..A { if j == i { source = input.rows[j]; } }
-        let mut duplicate = false;
-        for j in 0..A { duplicate = duplicate | ((j < i) & (j < input.len) & same_group(source, input.rows[j], columns)); }
-        let active = ((i < input.len) & !duplicate) | ((G == 0) & (input.len == 0) & (i == A));
-        let mut keep = true;
-        if having.enabled & active {
-            let mut keys = [unbound(); G];
-            for g in 0..G { keys[g] = source[columns[g]]; }
-            let (row, _): ([TermCell; W], bool) = group_row(input, keys, columns, specs, prepared, types, encode);
-            keep = having_keeps(row, having);
+    if G == 0 {
+        // The global group exists even over the empty input. There are no
+        // duplicate keys to search for, and HAVING can only remove that row.
+        count = 1;
+        if having.enabled {
+            let (row, _): ([TermCell; W], bool) = group_row(
+                input, [unbound(); G], columns, specs, prepared, types, encode,
+            );
+            count = having_keeps(row, having) as u32;
         }
-        count = count + (active & keep) as u32;
+    } else {
+        for i in 0..A {
+            let source = input.rows[i];
+            let mut duplicate = false;
+            for j in 0..i { duplicate = duplicate | same_group(source, input.rows[j], columns); }
+            let active = (i < input.len) & !duplicate;
+            let mut keep = true;
+            if having.enabled & active {
+                let mut keys = [unbound(); G];
+                for g in 0..G { keys[g] = source[columns[g]]; }
+                let (row, _): ([TermCell; W], bool) = group_row(input, keys, columns, specs, prepared, types, encode);
+                keep = having_keeps(row, having);
+            }
+            count = count + (active & keep) as u32;
+        }
     }
     assert(count <= R, "operator capacity");
     check_table(out);
@@ -253,4 +275,24 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
             assert((prior >= r) | !same, "duplicate output group");
         }
     } }
+}
+
+
+#[test]
+fn avg_accumulates_full_width_rows() {
+    // The engine promotes an overflowing integer SUM to double even in
+    // AVG. Repeated exact decimals preserve the decimal result.
+    let key = OFFSET + 999999999999999999 * SCALE;
+    let types = NumericTypes {
+        integer_dt: crate::suite_constants::DT_INTEGER,
+        decimal_dt: crate::suite_constants::DT_DECIMAL,
+    };
+    let value = crate::ops_closed_numeric::encode(key, true);
+    let data = Prepared {
+        values: [value; 64], selected: [true; 64], numbers: [numeric_key(value, types).0; 64],
+        errors: [false; 64], extremum: [false; 64],
+    };
+    let spec = Aggregate { kind: 5, column: 0, distinct: false };
+    let averaged = aggregate([true; 64], data, spec, types, crate::ops_closed_numeric::encode);
+    assert(equal_row([averaged], [value]));
 }

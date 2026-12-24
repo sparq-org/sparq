@@ -1,7 +1,7 @@
 //! Host mirror of the shared exact expression bucket over checked suite keys.
 //! Values use signed scaled magnitudes; errors and capacity refusals remain distinct.
 use crate::{
-    interp::{Cell, Word, DECIMAL_DATATYPE, INTEGER_DATATYPES, LANGUAGE_STRING_DATATYPE},
+    interp::{Cell, Word, DECIMAL_DATATYPE, INTEGER_DATATYPES},
     plan::{Compare, Slot, Var},
     Error,
 };
@@ -30,7 +30,8 @@ fn offset() -> Fr {
         .unwrap()
 }
 const SCALE: i128 = 1_000_000_000_000_000_000;
-const LIMIT: i128 = 1i128 << 112;
+pub(crate) const EXACT_BITS: u32 = 125;
+const LIMIT: i128 = 1i128 << EXACT_BITS;
 fn checked(n: i128) -> Result<i128, Error> {
     if n.unsigned_abs() >= LIMIT as u128 {
         Err(Error::Capacity("numeric capacity".into()))
@@ -40,7 +41,7 @@ fn checked(n: i128) -> Result<i128, Error> {
 }
 fn signed(n: Fr, negative: bool) -> Result<i128, Error> {
     let bytes = field_to_be_bytes_32(&n);
-    if bytes[..18] != [0; 18] {
+    if bytes[..16] != [0; 16] || bytes[16] >= 128 {
         return Err(Error::Capacity(
             "numeric capacity or exact precision".into(),
         ));
@@ -140,10 +141,7 @@ impl Integer {
                 if c.key_class == key_class::DOUBLE {
                     return Err(Error::Unsupported("floating-point arithmetic".into()));
                 }
-                if matches!(c.kind, 1 | 2)
-                    || c.dt == *LANGUAGE_STRING_DATATYPE
-                    || matches!(c.key_class, 3..=8)
-                {
+                if c.identity_only() {
                     return Ok(Operand::NonNumeric);
                 }
                 let integer = INTEGER_DATATYPES.contains(&c.dt);

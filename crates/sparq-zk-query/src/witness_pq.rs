@@ -216,6 +216,7 @@ pub(crate) fn open(
     salt: Word,
     input: PqInput<'_>,
 ) -> Result<Opening, Error> {
+    plan.check_final_shape()?;
     let member = plan.issuer_suite();
     if plan.commitment_hash() != CommitmentHash::Sha256
         || plan.opening_profile().ecdsa_bounds().is_some()

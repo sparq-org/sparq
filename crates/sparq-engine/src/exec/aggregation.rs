@@ -404,7 +404,10 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                 AggregateFunction::GroupConcat { separator } => {
                     // A blank node has no SPARQL string value. Its local
                     // dictionary spelling must never enter a result literal.
-                    if vals.iter().any(|v| matches!(v, Value::Term(Term::BlankNode(_)))) {
+                    if vals
+                        .iter()
+                        .any(|v| matches!(v, Value::Term(Term::BlankNode(_))))
+                    {
                         return Ok(Value::Error);
                     }
                     let sep = separator.clone().unwrap_or_else(|| " ".to_string());

@@ -1,7 +1,7 @@
 mod closed_native;
-mod support;
 #[path = "support/fixture.rs"]
 mod fixtures;
+mod support;
 use closed_native::Workspace;
 use fixtures::FixtureEncoder;
 use sparq_zk_compose::driver::ProgramProver;
@@ -361,10 +361,16 @@ fn subqueries_project_scope_distinct_and_canonical_slice() {
         let nested = evaluate(&plan, &cells, &FixtureEncoder).unwrap();
         fixtures::assert_engine(&query, rdf, &nested.result);
     }
-    assert!(lower("SELECT ?x WHERE {BIND(ABS(1) AS ?x)}", B)
-        .unwrap_err()
-        .to_string()
-        .contains("ABS"));
+}
+
+#[test]
+fn scalar_bind_preserves_mapping_on_type_error() {
+    for operand in ["1", "-1", r#""bad""#] {
+        let query = format!("SELECT ?x WHERE {{BIND(ABS({operand}) AS ?x)}}");
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
+        fixtures::assert_engine(&query, "", &trace.result);
+    }
 }
 
 #[test]
@@ -816,7 +822,8 @@ fn credential_graphs_are_separate_and_default_merge_deduplicates() {
 fn closed_corpus_admission_inventory() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let corpus: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json")).unwrap(),
+        &std::fs::read(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json"))
+            .unwrap(),
     )
     .unwrap();
     let bounds = Bounds {
@@ -923,12 +930,14 @@ fn closed_positive_corpus_executes_with_expected_engine_result_and_controls() {
     };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let corpus: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json")).unwrap(),
+        &std::fs::read(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json"))
+            .unwrap(),
     )
     .unwrap();
-    let rdf =
-        std::fs::read_to_string(root.join("../../zk/sparql-evaluator/fixtures/conformance/core.nt"))
-            .unwrap();
+    let rdf = std::fs::read_to_string(
+        root.join("../../zk/sparql-evaluator/fixtures/conformance/core.nt"),
+    )
+    .unwrap();
     let admitted = [
         "union-keeps-duplicates",
         "optional-unbound-versus-empty",
@@ -1204,7 +1213,7 @@ fn check_literal_types() {
 #[test]
 fn graph_evaluation_refuses_a_lost_credential_boundary() {
     let p = lower("SELECT ?g {?s <urn:p> ?x GRAPH ?g {?s <urn:p> ?x}}", B).unwrap();
-    let error = sparq_zk_query::interp::evaluate(&p, &fixtures::fixture(), &FixtureEncoder)
-        .unwrap_err();
+    let error =
+        sparq_zk_query::interp::evaluate(&p, &fixtures::fixture(), &FixtureEncoder).unwrap_err();
     assert!(error.to_string().contains("complete credential graph view"));
 }

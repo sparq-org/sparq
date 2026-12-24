@@ -335,6 +335,56 @@ fn differential(seed: u64) {
 }
 
 #[test]
+fn boolean_binds_keep_their_table_bounds_across_joins() {
+    let query = "SELECT ?result {
+        ?s <urn:p> ?x BIND(?x >= 1 AS ?a)
+        ?s <urn:q> ?y BIND(?y < 4 AS ?b)
+        BIND((?a && ?b) AS ?result)
+    }";
+    let rdf = r#"<urn:a> <urn:p> "1"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:a> <urn:q> "2"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:b> <urn:p> "error" .
+<urn:b> <urn:q> "5"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+    let (data, vocabulary) = dataset(rdf);
+    let plan = lower(query, BOUNDS).unwrap();
+    // Two scans, one join, three BINDs and a projection.
+    let plan = sparq_zk_query::plan_closed::with_row_bounds(plan, BOUNDS, &[4; 7]).unwrap();
+    let result =
+        sparq_zk_query::interp::evaluate_with_vocabulary(&plan, &data, &FixtureEncoder, vocabulary)
+            .unwrap()
+            .result;
+    assert_engine(query, rdf, &result);
+    sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+}
+
+#[test]
+fn private_branch_and_comparison_operands_keep_their_rdf_type() {
+    use sparq_zk_query::interp::evaluate_with_vocabulary;
+    let rdf = r#"<urn:a> <urn:p> "abc"@en .
+<urn:b> <urn:p> ""@en .
+<urn:c> <urn:p> "NaN"^^<http://www.w3.org/2001/XMLSchema#float> .
+<urn:d> <urn:p> "4"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+    let (data, vocabulary) = dataset(rdf);
+    for body in [
+        r#"FILTER(BOUND(?x) && ?x)"#,
+        r#"FILTER(UCASE(?x))"#,
+        r#"BIND(?x AS ?y) FILTER(COALESCE(?y, 1))"#,
+        r#"FILTER(IF(COALESCE(?x, false), true, false))"#,
+        r#"FILTER(?x < "b"@en)"#,
+        r#"FILTER(CONCAT(?x, ?x) < UCASE(?x) || ?x < "b"@en)"#,
+        r#"FILTER(?x IN (1 / 0, "abc"@en, 4))"#,
+    ] {
+        let query = format!("SELECT ?s {{ ?s <urn:p> ?x {body} }}");
+        let plan = lower(&query, BOUNDS).unwrap();
+        let result = evaluate_with_vocabulary(&plan, &data, &FixtureEncoder, vocabulary.clone())
+            .unwrap()
+            .result;
+        assert_engine(&query, rdf, &result);
+        sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    }
+}
+
+#[test]
 fn language_filters_agree_with_engine() {
     let rdf = r#"<urn:d> <urn:p> "a"@en ."#;
     let (data, _) = dataset(rdf);
@@ -352,11 +402,11 @@ fn language_filters_agree_with_engine() {
 
 #[test]
 fn mixed_string_equality_checks_method_and_engine_results() {
-    for (query, expected, engine_expected) in fixture_support::mixed_string_queries() {
+    for (query, expected) in fixture_support::mixed_string_queries() {
         let plan = lower(&query, BOUNDS).unwrap();
         let result = evaluate(&plan, &[], &FixtureEncoder).unwrap().result;
         assert_eq!(result, ResultValue::Ask(expected), "{query}");
-        fixture_support::assert_engine(&query, "", &ResultValue::Ask(engine_expected));
+        fixture_support::assert_engine(&query, "", &result);
     }
 }
 
@@ -380,12 +430,14 @@ fn malformed_numeric_and_boolean_ebv_is_false_without_a_sparql_error() {
 }
 
 #[test]
-fn zero_bytes_in_strings_preserve_ebv_and_identity_without_implying_lexical_order() {
+fn zero_bytes_in_public_strings_preserve_ebv_identity_and_order() {
     for (query, expected) in [
         (r#"ASK { FILTER("\u0000") }"#, true),
         (r#"ASK { FILTER(!"\u0000") }"#, false),
         (r#"ASK { FILTER("" = "\u0000") }"#, false),
         (r#"ASK { FILTER("a" = "a\u0000") }"#, false),
+        (r#"ASK { FILTER("a" < "a\u0000") }"#, true),
+        (r#"ASK { FILTER("a\u0000" < "a") }"#, false),
     ] {
         let expected = ResultValue::Ask(expected);
         fixture_support::assert_engine(query, "", &expected);
@@ -396,12 +448,6 @@ fn zero_bytes_in_strings_preserve_ebv_and_identity_without_implying_lexical_orde
             expected
         );
     }
-    let query = r#"ASK { FILTER("a" < "a\u0000") }"#;
-    fixture_support::assert_engine(query, "", &ResultValue::Ask(true));
-    assert_eq!(
-        evaluate(&lower(query, BOUNDS).unwrap(), &[], &FixtureEncoder).unwrap_err(),
-        sparq_zk_query::Error::Unsupported("string comparison capacity".into())
-    );
 }
 
 #[test]

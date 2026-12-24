@@ -29,11 +29,10 @@ Keep the verifier's own stored request. Its query, audience, bounds, challenge,
 issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain
 public parameters, while capacities select a compiled shape.
-The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
+The expression circuit update replaces every catalogue verification key.
+The recycled-content MIN, SUM and HAVING plans also have new hashes.
 Finish outstanding requests with the issuing package version or issue fresh requests
-after upgrading.
-Reissue requests for the one-row authenticated smoke profile after its plan
-identity migration. Its verification key remains the same.
+after upgrading, even for the one-row authenticated smoke profile.
 
 Set `policy.signatureMode` to `'revealed'` when creating the stored request to
 disclose each credential's issuer Schnorr signature, signed digest word and
@@ -92,7 +91,8 @@ Pass credentials in presentation order. In either signature mode, repeating
 the same issuer IRI and canonical quads causes `CREDENTIAL_NOT_ADMITTED_ERROR`,
 even if the issuer changes the tree salt or signing key.
 In FILTER, membership and released bindings, a language-tagged literal compares
-unequal to a plain string or a well-typed number. For two distinct literal terms,
+unequal to a plain string or a well-typed number. A plain string compared with
+a number, boolean or date raises an expression error. For two distinct literal terms,
 an ill-typed literal or an unsupported datatype causes an expression error.
 Default graph patterns read the merged credential claims. In issuer-scoped
 queries, join the credential graph label to an assertion in the reserved graph.
@@ -119,8 +119,14 @@ slice requires a catalogue entry with the corresponding circuit. Numeric keys
 compare exact decimals with the rounded values of float and double literals.
 NaN precedes negative infinity in ascending numeric order. Complete ties
 use the canonical projected row, then occurrence index for identical rows.
+MIN and MAX use the same term order, breaking equal keys by canonical input order.
+The engine can order ties such as `1`, `1.0` and `1E0` differently. Add an
+explicit tie-breaking key for reproducible slices across implementations.
 GROUP_CONCAT preserves direct inline VALUES order and otherwise sorts by
-the UTF-8 bytes of the operand. When a concatenation
+the UTF-8 bytes of the operand. The engine can visit the same members in a
+different order. A blank member makes the result unbound for its group.
+Blank-node keys in ORDER BY, MIN and MAX can reveal the
+relative order of their raw labels through the released rows. When a concatenation
 feeds another concatenation or a private sort, the compiler sizes the read
 from the public member count, spelling bound and UTF-8 separator length.
 ORDER BY separates dates and dateTimes, using the full fractional part and
@@ -183,11 +189,17 @@ A source checkout builds bindings and pinned CRS with
 means serial. Generated sources, the library bundle and the toolchain pins
 together select the cache entry. Rebuilt programs and keys are checked against
 the committed pins. A changed source bundle requires a full catalogue selection
-for `--write-pins`. With an unchanged bundle, omitted plans must still match
+for `--write-pins`. If the plan encoding changed, omit `--cases` so the builder
+regenerates each stored example in place and rejects duplicate plan hashes.
+With an unchanged bundle, omitted plans must still match
 their generated build-input pins. The builder publishes under a lock after
 every selected build succeeds and the catalogue revision still matches.
 After rebuilding, regenerate every plan, key and fixture together; the catalogue
 test rejects stale assets and examples whose Rust-derived plan differs.
+Run `node js/zk-query/scripts/check-package.mjs` after the host rebuild.
+It checks that the pinned CRS covers each key, including native-only plans.
+If the native compiler extended its local CRS, verify the longer prefix,
+update `crs.pins.json` and its catalogue digest, and rebuild the host.
 The toolchain workflow's package job rebuilds the catalogue, runs the offline
 live bridge and verifies its own completion ledger. The fast JavaScript job
 checks pinned native proof verification and the portable operator prover.
@@ -204,6 +216,12 @@ salt as `backend: { type: 'native', presentationSaltHex }` (or the corresponding
 WebAssembly option). The salt is a full hexadecimal byte string, goes only into
 private witness inputs, and is checked against the stored commitment in Rust.
 Omitting this prover option draws a fresh random presentation salt.
+
+The request field `openingProfile` defaults to `solid`. The Rust generator also
+accepts `long-objects`, `extended` and `wide`. The `wide` profile allows 256-byte
+IRIs, including datatype IRIs, 256-byte object lexicals and 128-byte language
+tags. Changing the profile changes the plan hash. Availability in Node depends
+on the selected catalogue entry.
 
 The consumer catalogue examples in
 [`consumer-cases.mjs`](../../js/zk-query/scripts/consumer-cases.mjs) include the
@@ -230,3 +248,9 @@ completeness value in its credential: its outer tables use the smallest two-row 
 medication scan and filter retain their full list capacity. The pinned plan
 admits up to sixteen exclusion constants. A dataset exceeding
 any table bucket refuses; the query expressions are unchanged.
+
+The test-only host call `testCorpusFixture` generates the same coverage
+program as the native runner from the fixture ID, query and optional
+`signed_profile` and `rows_per_table` fields. A signed profile selects
+credential authentication. The response includes `planHash`, `name` and
+`files`. The live agreement test checks all three against native generation.

@@ -207,28 +207,33 @@ fn capacity_named_dependency_and_exact_type_boundaries() {
         group(&input, &errors(&input, 1), &s, &codec).unwrap_err(),
         Error::Unsupported("GROUP_CONCAT lexical opening required".into())
     );
-    {
-        let datatype = "double";
-        let c = Encoder
-            .encode(
-                &oxrdf::Literal::new_typed_literal(
-                    "1",
-                    oxrdf::NamedNode::new(format!("http://www.w3.org/2001/XMLSchema#{datatype}"))
-                        .unwrap(),
-                )
-                .into(),
-            )
-            .unwrap();
-        let input = canonical(vec![vec![iri("urn:a"), c]]);
-        let result = group(
-            &input,
-            &errors(&input, 1),
-            &spec(AggregateKind::Sum, false),
-            &codec,
-        )
+    // Without an opening the standalone key adapter cannot evaluate a
+    // floating value. Its type error affects only the total.
+    let double = Encoder
+        .encode(&oxrdf::Literal::from(1.0_f64).into())
         .unwrap();
-        assert!(!result.rows[0][1].bound);
-    }
+    let floating = canonical(vec![vec![iri("urn:a"), double]]);
+    let mut exact = spec(AggregateKind::Sum, false);
+    exact.aggregates.push(agg(AggregateKind::Count, false));
+    assert_eq!(
+        group(&floating, &errors(&floating, 2), &exact, &codec)
+            .unwrap()
+            .rows,
+        vec![vec![iri("urn:a"), Cell::default(), int(1)]]
+    );
+    let input = canonical(vec![
+        vec![iri("urn:a"), int(0)],
+        vec![iri("urn:a"), int(0)],
+        vec![iri("urn:a"), int(1)],
+    ]);
+    let average = group(
+        &input,
+        &errors(&input, 1),
+        &spec(AggregateKind::Avg, false),
+        &codec,
+    )
+    .unwrap();
+    assert_eq!(average.rows[0][1].key, key("0.333333333333333333"));
 }
 
 #[test]
@@ -425,6 +430,8 @@ fn differential_empty_distinct_average_sample_and_errors() {
         ),
         ("9223372036854775807", "SUM(?x)", AggregateKind::Sum),
         ("1 3", "AVG(?x)", AggregateKind::Avg),
+        ("-2 0 0", "AVG(?x)", AggregateKind::Avg),
+        ("9223372036854775807 -1", "SUM(?x)", AggregateKind::Sum),
         ("-1 1", "AVG(?x)", AggregateKind::Avg),
         ("7 7", "SAMPLE(?x)", AggregateKind::Sample),
         ("1 1 UNDEF 2", "COUNT(DISTINCT ?x)", AggregateKind::Count),
@@ -473,8 +480,8 @@ fn aggregate_members_skip_unbound_but_preserve_expression_errors() {
         );
         assert_eq!(expected.rows, vec![vec![engine_value]]);
         assert_eq!(
-            group(&input, &errors(&input, 1), &s, &codec).unwrap().rows,
-            expected.rows
+            group(&input, &errors(&input, 1), &s, &codec).unwrap(),
+            expected
         );
     }
     let empty_values = canonical(vec![vec![Cell::default()]]);
@@ -524,30 +531,30 @@ fn failed_addition_is_an_error_even_with_other_bound_group_members() {
 #[test]
 fn out_of_range_members_leave_only_the_numeric_aggregate_unbound() {
     let n = "883423532389192164791648750371459257913741948437809479";
-    let term = |lexical: &str| {
-        Encoder
-            .encode(
-                &oxrdf::Literal::new_typed_literal(
-                    lexical,
-                    oxrdf::NamedNode::new("http://www.w3.org/2001/XMLSchema#integer").unwrap(),
-                )
-                .into(),
-            )
-            .unwrap()
-    };
-    let high = term(n);
-    let low = term(&format!("-{n}"));
     let codec = IntegerCodec::new(Encoder).unwrap();
     let mut s = spec(AggregateKind::Sum, false);
     s.columns.clear();
     s.aggregates.push(agg(AggregateKind::Avg, false));
     s.aggregates.push(agg(AggregateKind::Count, false));
-    for values in [vec![high, high], vec![high, high, low], vec![low]] {
-        let input = canonical(values.iter().map(|&c| vec![iri("urn:a"), c]).collect());
-        let row = &group(&input, &errors(&input, 3), &s, &codec).unwrap().rows[0];
+    for values in [format!("{n} {n}"), format!("{n} {n} -{n}"), format!("-{n}")] {
+        let pattern = format!("{{ VALUES ?x {{ {values} }} }}");
+        let input = canonical(
+            engine(
+                "",
+                &format!("SELECT (<urn:a> AS ?g) ?x {pattern}"),
+                &["g", "x"],
+            )
+            .rows,
+        );
+        let expected = engine(
+            "",
+            &format!("SELECT (SUM(?x) AS ?s) (AVG(?x) AS ?a) (COUNT(?x) AS ?n) {pattern}"),
+            &["s", "a", "n"],
+        );
         assert_eq!(
-            row,
-            &[Cell::default(), Cell::default(), int(values.len() as i64)]
+            group(&input, &errors(&input, 3), &s, &codec).unwrap(),
+            expected,
+            "{values}"
         );
     }
 }
@@ -626,7 +633,7 @@ fn decimal_total_crosses_the_scalar_capacity_and_still_checks_errors() {
     let term = Encoder
         .encode(
             &oxrdf::Literal::new_typed_literal(
-                "2596148429267413.814265248164610048",
+                "21267647932558653966.460912964485513216",
                 oxrdf::NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#decimal"),
             )
             .into(),
@@ -637,7 +644,7 @@ fn decimal_total_crosses_the_scalar_capacity_and_still_checks_errors() {
     s.columns.clear();
     let sum = group(&input, &errors(&input, 1), &s, &codec).unwrap();
     let expected = codec
-        .encode_numeric(key("5192296858534827.628530496329220096"), true)
+        .encode_numeric(key("42535295865117307932.921825928971026432"), true)
         .unwrap();
     assert_eq!(sum.rows, vec![vec![expected]]);
     let mut invalid = input;

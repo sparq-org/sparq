@@ -31,6 +31,10 @@ pub struct GroupAggregate {
     pub variable: Var,
     pub kind: crate::interp_closed_group::AggregateKind,
     pub operand: Option<Var>,
+    /// Companion Compute column bound when the expression selected a missing variable.
+    pub missing: Option<Var>,
+    /// Open RDF terms for totals and extrema beyond the comparison key.
+    pub lexical: bool,
     pub distinct: bool,
     /// An absent computed value signals expression failure. Absent
     /// variable bindings are skipped without an error.
@@ -38,8 +42,9 @@ pub struct GroupAggregate {
 }
 
 impl GroupAggregate {
-    pub(crate) fn needs_error_mask(aggregates: &[Self]) -> bool {
-        aggregates.iter().any(|a| a.evaluated)
+    pub(crate) fn total(&self) -> bool {
+        use crate::interp_closed_group::AggregateKind as K;
+        matches!(self.kind, K::Sum | K::Avg)
     }
 }
 
@@ -112,6 +117,11 @@ pub enum ClosedOperator {
     Union {
         left: NodeId,
         right: NodeId,
+    },
+    /// Independently computed columns over one input, preserving multiplicity.
+    Compute {
+        input: NodeId,
+        bindings: Vec<(Var, Expr)>,
     },
     Extend {
         input: NodeId,
@@ -194,6 +204,7 @@ impl ClosedOperator {
             Self::Join { left, right }
             | Self::Minus { left, right }
             | Self::Union { left, right } => vec![*left, *right],
+            Self::Compute { input, .. } => vec![*input],
             Self::Extend { input, context, .. } => {
                 let mut ids = vec![*input];
                 ids.extend(context);
@@ -226,6 +237,16 @@ impl ClosedOperator {
             | Self::GraphSeed { context, .. } => vec![*context],
             Self::Graph { input, context, .. } => vec![*input, *context],
         }
+    }
+
+    pub(crate) fn orders_operand(&self, v: Var) -> bool {
+        matches!(self, Self::Group { aggregates, .. } if aggregates.iter().any(|a| {
+            a.operand == Some(v) && a.lexical && !a.total()
+        }))
+    }
+
+    pub(crate) fn numeric_group(&self) -> bool {
+        matches!(self, Self::Group { aggregates, .. } if aggregates.iter().any(|a| a.lexical))
     }
 
     /// A tagged, length-prefixed encoding; constants remain public parameter slots, and an
@@ -322,8 +343,7 @@ impl ClosedOperator {
                 keys,
                 aggregates,
             } => {
-                let evaluated = GroupAggregate::needs_error_mask(aggregates);
-                w.byte(if evaluated { 21 } else { 11 });
+                w.byte(11);
                 w.id(*input);
                 w.id(keys.len() as u32);
                 for key in keys {
@@ -332,12 +352,17 @@ impl ClosedOperator {
                 w.id(aggregates.len() as u32);
                 for a in aggregates {
                     w.id(a.variable);
-                    w.byte(a.kind as u8);
+                    // Scalar plans encode the expression-error policy in
+                    // the high bit. Earlier variable-only plans retain their tag.
+                    assert!((a.kind as u8) < 64, "aggregate kind overlaps flags");
+                    w.byte(
+                        (a.kind as u8) | (u8::from(a.lexical) << 6) | (u8::from(a.evaluated) << 7),
+                    );
                     w.optional(a.operand);
-                    w.byte(u8::from(a.distinct));
-                    if evaluated {
-                        w.byte(u8::from(a.evaluated));
+                    if a.evaluated {
+                        w.optional(a.missing);
                     }
+                    w.byte(u8::from(a.distinct));
                 }
             }
             Self::LeftJoin {
@@ -352,7 +377,7 @@ impl ClosedOperator {
                 w.optional(*context);
                 w.byte(u8::from(condition.is_some()));
                 if let Some(e) = condition {
-                    w.expr(e);
+                    w.expr::<false>(e);
                 }
             }
             Self::Minus { left, right } => {
@@ -364,6 +389,15 @@ impl ClosedOperator {
                 w.byte(2);
                 w.id(*left);
                 w.id(*right);
+            }
+            Self::Compute { input, bindings } => {
+                w.byte(20);
+                w.id(*input);
+                w.id(bindings.len() as u32);
+                for (target, expr) in bindings {
+                    w.id(*target);
+                    w.expr::<false>(expr);
+                }
             }
             Self::Extend {
                 input,
@@ -486,7 +520,7 @@ impl Predicate {
         }
     }
 }
-struct Writer<'a>(Vec<u8>, &'a [crate::plan::Parameter]);
+use crate::plan::Encoding as Writer;
 impl Writer<'_> {
     fn byte(&mut self, n: u8) {
         self.0.push(n);
@@ -506,69 +540,6 @@ impl Writer<'_> {
             self.id(credential);
         }
     }
-    fn slot(&mut self, s: &Slot) {
-        match s {
-            Slot::Variable(v) => {
-                self.byte(0);
-                self.id(*v);
-            }
-            Slot::Parameter(p) => {
-                self.byte(1);
-                self.id(*p);
-            }
-        }
-    }
-    fn expr(&mut self, e: &Expr) {
-        use crate::plan::Compare;
-        match e {
-            Expr::Term(s) => {
-                self.byte(0);
-                self.slot(s);
-                if let Slot::Parameter(p) = s {
-                    self.byte(crate::plan::class_byte(self.1, *p));
-                }
-            }
-            Expr::Compare(op, a, b) => {
-                self.byte(1);
-                self.byte(match op {
-                    Compare::Equal => 0,
-                    Compare::Less => 1,
-                    Compare::LessOrEqual => 2,
-                    Compare::Greater => 3,
-                    Compare::GreaterOrEqual => 4,
-                });
-                self.expr(a);
-                self.expr(b);
-            }
-            Expr::And(a, b) | Expr::Or(a, b) => {
-                self.byte(if matches!(e, Expr::And(..)) { 2 } else { 3 });
-                self.expr(a);
-                self.expr(b);
-            }
-            Expr::Not(a) => {
-                self.byte(4);
-                self.expr(a);
-            }
-            Expr::InList {
-                value,
-                start,
-                count,
-            } => {
-                self.byte(6);
-                self.expr(value);
-                self.id(*start);
-                self.id(*count);
-            }
-            Expr::In(a, bs) => {
-                self.byte(5);
-                self.expr(a);
-                self.id(bs.len() as u32);
-                for b in bs {
-                    self.expr(b);
-                }
-            }
-        }
-    }
     fn predicate(&mut self, p: &Predicate, with_context: bool, combined: bool) {
         match p {
             Predicate::Arithmetic(e) => {
@@ -585,7 +556,7 @@ impl Writer<'_> {
             Predicate::Expression(e) => {
                 // Contextual predicates evaluate a row-aligned overlay of checked tables.
                 self.byte(if with_context { 9 } else { 0 });
-                self.expr(e);
+                self.expr::<false>(e);
             }
             Predicate::Exists(ids) => {
                 self.byte(1);
@@ -719,7 +690,7 @@ pub fn with_row_bounds(
     for (&index, (_, original)) in &mut plan.member_domains {
         *original = plan.nodes[index].output.capacity;
     }
-    plan.size_member_scans()?;
+    plan.size_member_scans(true)?;
     if captures
         .iter()
         .any(|&(input, width)| plan.nodes[input].output.capacity != width)
@@ -727,21 +698,6 @@ pub fn with_row_bounds(
         return Err(Error::Capacity(
             "OPTIONAL row bucket requires matching capture skeleton".into(),
         ));
-    }
-    for i in 0..plan.nodes.len() {
-        if let crate::plan::Operator::Join(left, right) = plan.nodes[i].operator {
-            if [
-                plan.nodes[left as usize].output.capacity,
-                plan.nodes[right as usize].output.capacity,
-                plan.nodes[i].output.capacity,
-            ]
-            .into_iter()
-            .any(|r| r > 4)
-            {
-                plan.nodes[i].operator =
-                    crate::plan::Operator::Closed(ClosedOperator::Join { left, right });
-            }
-        }
     }
     // The shared public result ABI uses this bucket. Other tables carry their
     // own capacities above; the request ceiling remains in plan.bounds.

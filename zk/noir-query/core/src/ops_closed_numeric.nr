@@ -11,8 +11,8 @@ pub fn read(key:Field,decimal:bool)->(Lane<Numeric>,bool){
     (Lane{value,capacity},false)
 }
 pub fn encode(key:Field,decimal:bool)->TermCell {
-    let value=crate::expr_to_term::aggregate::<crate::ops_closed_extend::SuiteEncoder>(key,decimal);
-    let mut c=crate::ops_closed_extend::table_cell(value);
+    let value = crate::expr_to_term::aggregate::<crate::ops_closed_extend::SuiteEncoder>(key, decimal);
+    let mut c = crate::ops_closed_extend::table_cell(value);
     c.key=c.key-PREFIX;c.lang=0;c
 }
 

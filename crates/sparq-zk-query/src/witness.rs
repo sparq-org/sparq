@@ -1,13 +1,15 @@
 //! Render the interpreter's complete table trace for generated-package execution.
 
 use crate::{
+    capacity::OpeningLimits,
     interp::{row_key, Cell, CredentialCells, EncodeTerm, ResultValue, Trace},
     plan::{Operator, Parameter, Plan, ResultForm, Schema, Slot},
     Error,
 };
 use std::{collections::HashMap, fmt::Write};
 
-/// A research execution input. The method layer supplies its stored request digest.
+/// A research execution input, including private pair indices for indexed joins.
+/// The method layer supplies its stored request digest.
 pub fn prover_toml(
     plan: &Plan,
     credentials: &[CredentialCells],
@@ -42,7 +44,8 @@ fn prover_toml_with_scan_dataset(
     presentation_salt: [u8; 32],
     scan_dataset: impl FnOnce() -> Vec<Option<[Cell; 3]>>,
 ) -> Result<String, Error> {
-    for (&id, term) in &trace.computed {
+    plan.check_final_shape()?;
+    for (&id, term) in &trace.lexical.derived {
         if encoder.encode(term)?.enc != id {
             return Err(Error::Invalid("derived term identity".into()));
         }
@@ -179,26 +182,35 @@ fn prover_toml_with_scan_dataset(
     )
     .unwrap();
     let widths = plan.read_capacities()?;
-    let metadata = plan.read_metadata();
     for (i, (t, node)) in trace.tables.iter().zip(plan.nodes()).enumerate() {
         writeln!(out, "t{i} = {}", table(&t.rows, &node.output)?).unwrap();
-        if let Some(site) = plan.text_filter(&node.operator) {
-            let Parameter::Term(term) = &plan.parameters()[site.parameter as usize] else {
-                unreachable!("string filter constant")
-            };
-            let read = |cell| lexical_read(cell, widths[i], metadata, &trace.computed);
-            let reference = read(encoder.encode(term)?);
+        if let Some(site) = &widths[i].text {
+            use crate::plan_reads::TextOperand;
+            let read =
+                |cell: Cell| lexical_read(cell.string_operand(), widths[i].widths, &trace.lexical);
             let n = plan.nodes()[site.input as usize].output.capacity as usize;
             let members = &trace.tables[site.input as usize].rows;
-            let values = array((0..n).map(|r| {
-                read(
-                    members
-                        .get(r)
-                        .map(|row| row[site.column])
-                        .unwrap_or_default(),
-                )
-            }));
-            writeln!(out, "reference_{i} = {reference}\ntexts_{i} = {values}").unwrap();
+            for (k, operand) in site.operands.iter().enumerate() {
+                let name = operand.name(i, k);
+                let value = match *operand {
+                    TextOperand::Parameter(id) => {
+                        let Parameter::Term(term) = &plan.parameters()[id as usize] else {
+                            unreachable!("string filter constant")
+                        };
+                        read(encoder.encode(term)?)?
+                    }
+                    TextOperand::Column(col) => read_array((0..n).map(|r| {
+                        read(
+                            members
+                                .get(r)
+                                .and_then(|row| row.get(col))
+                                .copied()
+                                .unwrap_or_default(),
+                        )
+                    }))?,
+                };
+                writeln!(out, "{name} = {value}").unwrap();
+            }
         }
         if let Operator::Concat { input, column, .. } = &node.operator {
             let params = crate::interp::parameter_cells(plan.parameters(), encoder)?;
@@ -208,20 +220,20 @@ fn prover_toml_with_scan_dataset(
                 &trace.tables[*input as usize].rows,
                 &params,
                 *column,
-                &trace.computed,
+                &trace.lexical,
             );
             let src = &plan.nodes()[*input as usize];
             let n = src.concat_capacity();
             order.extend(members.len()..n);
             writeln!(out, "permutation_{i} = {order:?}").unwrap();
-            let reads = array(order.into_iter().map(|index| {
+            let reads = read_array(order.into_iter().map(|index| {
                 let c = members
                     .get(index)
                     .and_then(|row| row.get(*column))
                     .copied()
                     .unwrap_or_default();
-                lexical_read(c, widths[i], metadata, &trace.computed)
-            }));
+                lexical_read(c.concat_operand(), widths[i].widths, &trace.lexical)
+            }))?;
             writeln!(out, "members_{i} = {reads}").unwrap();
         }
         if let Operator::Ordered { input, keys, .. } = &node.operator {
@@ -232,21 +244,61 @@ fn prover_toml_with_scan_dataset(
                 &plan.nodes()[*input as usize].output.variables,
                 &node.output.variables,
                 keys,
-                &trace.computed,
+                &trace.lexical,
             );
             permutation.extend(rows.len()..n);
             writeln!(out, "permutation_{i} = {permutation:?}").unwrap();
-            let reads = array(permutation.iter().map(|&index| {
-                array(keys.iter().map(|k| {
+            let reads = read_array(permutation.iter().map(|&index| {
+                read_array(keys.iter().map(|k| {
                     let c = k
                         .column
                         .and_then(|col| rows.get(index)?.get(col))
                         .copied()
                         .unwrap_or_default();
-                    lexical_read(c, widths[i], metadata, &trace.computed)
+                    lexical_read(c, widths[i].widths, &trace.lexical)
                 }))
-            }));
+            }))?;
             writeln!(out, "keys_{i} = {reads}").unwrap();
+        }
+        use crate::plan_closed::ClosedOperator as C;
+        if let Operator::Closed(op @ (C::Compute { input, .. } | C::Group { input, .. })) =
+            &node.operator
+        {
+            let schema = &plan.nodes()[*input as usize].output;
+            for (variable, column) in &crate::lexical::columns(op, &schema.variables) {
+                let ordered = op.orders_operand(*variable);
+                let (source, col, _) = plan.lexical_source(*input, *column);
+                let rows = &trace.tables[source as usize].rows;
+                let limits = widths[*input as usize].operand(*column);
+                let dimensions =
+                    [limits.object, limits.datatype, limits.language].map(|x| x as usize);
+                let source_schema = &plan.nodes()[source as usize].output;
+                let capacity = source_schema.capacity as usize;
+                if ordered {
+                    // The circuit verifies this permutation and derives the
+                    // ranks. Ties are settled in the original member order.
+                    let mut order = crate::answer::permutation(
+                        rows,
+                        &source_schema.variables,
+                        &[],
+                        &[crate::plan::SortKey {
+                            column: Some(col),
+                            absolute: false,
+                            descending: false,
+                        }],
+                        &trace.lexical,
+                    );
+                    order.extend(rows.len()..capacity);
+                    writeln!(out, "ranks_{i}_{column} = {order:?}").unwrap();
+                }
+                let openings = read_array((0..capacity).map(|r| {
+                    let cell = rows.get(r).map(|row| row[col]).unwrap_or_default();
+                    // Only order keys (including MIN/MAX) use private blank labels.
+                    let term = if ordered { cell } else { cell.concat_operand() };
+                    lexical_read(term, dimensions, &trace.lexical)
+                }))?;
+                writeln!(out, "lexical_{i}_{column} = {openings}").unwrap();
+            }
         }
     }
     if plan
@@ -256,6 +308,7 @@ fn prover_toml_with_scan_dataset(
     {
         append_scan_hints(plan, encoder, trace, &scan_dataset(), &mut out)?;
     }
+    crate::witness_closed::append_join_pairs(plan, trace, &mut out)?;
     Ok(out)
 }
 
@@ -454,7 +507,7 @@ pub fn prover_toml_revealed(
     presentation_salt: [u8; 32],
     envelope: &crate::statement::EnvelopeInputs,
 ) -> Result<String, Error> {
-    let revealed = revealed_inputs(credentials)?;
+    let revealed = revealed_inputs(plan, credentials)?;
     envelope::render_canonical(
         plan,
         credentials,
@@ -520,7 +573,7 @@ pub fn prover_toml_suite_fixture_revealed(
     presentation_salt: [u8; 32],
     envelope: &crate::statement::EnvelopeInputs,
 ) -> Result<String, Error> {
-    let revealed = revealed_inputs(credentials)?;
+    let revealed = revealed_inputs(plan, credentials)?;
     prover_toml_authenticated_mode(
         plan,
         credentials,
@@ -536,8 +589,10 @@ pub fn prover_toml_suite_fixture_revealed(
 }
 
 fn revealed_inputs(
+    plan: &Plan,
     credentials: &[crate::credential::Credential],
 ) -> Result<crate::statement::RevealedInputs, Error> {
+    plan.check_final_shape()?;
     let signatures = crate::statement::RevealedSignature::collect(credentials)?;
     crate::statement::RevealedInputs::verify(&signatures)
 }
@@ -555,6 +610,7 @@ fn prover_toml_authenticated_mode(
     envelope: &crate::statement::EnvelopeInputs,
     authentication: Authentication<'_>,
 ) -> Result<String, Error> {
+    plan.check_final_shape()?;
     let Authentication {
         revealed,
         canonical_envelope,
@@ -815,7 +871,7 @@ fn render_slots(
         .encode(&oxrdf::Literal::new_simple_literal("").into())?
         .dt;
     for (i, node) in plan.nodes().iter().enumerate() {
-        if plan.text_filter(&node.operator).is_some() {
+        if widths[i].text.is_some() {
             continue;
         }
         if let Operator::Filter(input, expr) = &node.operator {
@@ -824,28 +880,32 @@ fn render_slots(
             if columns.is_empty() {
                 continue;
             }
+            let opening = widths[input].limits(&columns);
             let mut reads = Vec::new();
             for r in 0..plan.nodes()[input].output.capacity as usize {
                 let mut row = Vec::new();
                 for &column in &columns {
                     let cell = trace.tables[input].rows.get(r).map(|row| row[column]);
                     let term = if let Some(cell) = cell.filter(|c| {
-                        c.bound
-                            && c.kind == 3
-                            && !public_literals.contains(c)
-                            && !(crate::codegen::identity_string_reads(expr)
-                                && c.dt == string_datatype)
+                        needs_opening(
+                            *c,
+                            &public_literals,
+                            crate::codegen::identity_string_reads(expr),
+                            string_datatype,
+                        )
                     }) {
-                        Some(crate::witness_closed::recover(cell, &literals, trace).map_err(|e| {
-                            match e {
-                                Error::Capacity(_) => e,
-                                _ => Error::Invalid("expression read opening".into()),
-                            }
-                        })?)
+                        Some(
+                            crate::witness_closed::recover(cell, &literals, trace).map_err(
+                                |e| match e {
+                                    Error::Capacity(_) => e,
+                                    _ => Error::Invalid("expression read opening".into()),
+                                },
+                            )?,
+                        )
                     } else {
                         None
                     };
-                    row.push(value_read_opening(term.as_ref(), widths[i])?);
+                    row.push(object_opening(term.as_ref(), opening)?);
                 }
                 reads.push(serde_json::Value::Array(row));
             }
@@ -857,32 +917,70 @@ fn render_slots(
             .unwrap();
         }
     }
+    // Code generation checks closed reads in every authenticated mode,
+    // including a signed suite fixture without a credential graph registry.
     crate::witness_closed::append_reads(plan, &literals, trace, &mut out)?;
     Ok(out)
 }
 
-// Identity-only source terms do not need the narrower scalar parser profile.
-// Admit those bounds only when a private lexical opening is consumed as a value.
-pub(crate) fn value_read_opening(
+// The signed object, its padding and any later value read share the request's
+// public dimensions. Proof metadata has its own fixed ABI.
+// Equality with a public cell establishes the key. Neither a class 0x7f
+// key nor a dateTimeStamp carries an order, so retain its lexical bytes.
+pub(crate) fn needs_opening(
+    cell: Cell,
+    parameters: &[Cell],
+    identity_strings: bool,
+    string_datatype: crate::interp::Word,
+) -> bool {
+    cell.bound
+        && cell.kind == 3
+        && (cell.key_class == 0x7f
+            || cell.dt == *crate::interp::STAMP_DATATYPE
+            || !parameters.contains(&cell))
+        && !(identity_strings && cell.dt == string_datatype)
+}
+
+pub(crate) fn object_opening(
     term: Option<&oxrdf::Term>,
-    capacity: usize,
+    opening: OpeningLimits,
 ) -> Result<serde_json::Value, Error> {
-    if let Some(oxrdf::Term::Literal(literal)) = term {
-        match literal.datatype().as_str() {
-            "http://www.w3.org/2001/XMLSchema#string" => {}
-            "http://www.w3.org/2001/XMLSchema#integer"
-            | "http://www.w3.org/2001/XMLSchema#decimal"
-            | "http://www.w3.org/2001/XMLSchema#date"
-            | "http://www.w3.org/2001/XMLSchema#dateTime"
-            | "http://www.w3.org/2001/XMLSchema#boolean" => {
-                if literal.value().len() > crate::credential::SCALAR_CAPACITY {
-                    return Err(Error::Capacity("read scalar lexical bytes".into()));
-                }
-            }
-            _ => return Err(Error::Unsupported("N0 credential value datatype".into())),
-        }
+    term_opening(
+        term,
+        opening.object as usize,
+        opening.datatype as usize,
+        opening.language as usize,
+    )
+}
+
+fn quad_openings(
+    quads: Vec<oxrdf::Quad>,
+    capacity: u32,
+    opening: OpeningLimits,
+) -> Result<serde_json::Value, Error> {
+    use serde_json::{json, Value};
+    if quads.len() > capacity as usize {
+        return Err(Error::Capacity("credential quad openings".into()));
     }
-    term_opening_with_capacity(term, capacity)
+    let object = |term: Option<&oxrdf::Term>| -> Result<Value, Error> {
+        let mut raw = object_opening(term, opening)?;
+        raw.as_object_mut().unwrap().remove("bound");
+        Ok(raw)
+    };
+    let mut raw = Vec::with_capacity(capacity as usize);
+    for q in quads {
+        raw.push(json!({
+            "subject": resource_digest(Some(&oxrdf::Term::from(q.subject)))?,
+            "predicate": resource_digest(Some(&oxrdf::Term::NamedNode(q.predicate)))?,
+            "object": object(Some(&q.object))?,
+        }));
+    }
+    let resource = resource_digest(None)?;
+    raw.resize(
+        capacity as usize,
+        json!({"subject": resource, "predicate": resource, "object": object(None)?}),
+    );
+    Ok(Value::Array(raw))
 }
 
 /// A credential subject or predicate as `{kind, framed}`: the suite's framed term
@@ -928,57 +1026,23 @@ fn metadata_opening(
     }
     Ok(opening)
 }
-fn lexical_read(
-    cell: Cell,
-    capacity: usize,
-    (datatype, language): (usize, usize),
-    derived: &crate::interp::DerivedTerms,
-) -> String {
-    let [_, dt, lang] = cell.opening.parts();
-    let text = cell.lexical(derived);
-    let pad = |s: &str, n| {
-        let mut bytes = s.as_bytes().to_vec();
-        bytes.resize(n, 0);
-        bytes
-    };
-    json_toml(&serde_json::json!({
-        "bound": cell.bound, "kind": cell.kind, "key": &cell.key[1..],
-        "lexical": pad(text, capacity), "lexical_len": text.len(),
-        "datatype": pad(dt, datatype), "datatype_len": dt.len(),
-        "language": pad(lang, language), "language_len": lang.len(),
-    }))
+fn read_array(items: impl Iterator<Item = Result<String, Error>>) -> Result<String, Error> {
+    Ok(array(items.collect::<Result<Vec<_>, _>>()?))
 }
 
-// Both issuer families use the same object ABI for every active and
-// padded slot. Only their signature and metadata evidence differ.
-fn quad_openings(
-    quads: Vec<oxrdf::Quad>,
-    capacity: u32,
-    limits: crate::capacity::OpeningLimits,
-) -> Result<serde_json::Value, Error> {
-    let mut rows = Vec::with_capacity(capacity as usize);
-    let mut quads = quads.into_iter();
-    for _ in 0..capacity {
-        let quad = quads.next();
-        let mut object = term_opening(
-            quad.as_ref().map(|q| &q.object),
-            limits.object as usize,
-            limits.datatype as usize,
-            limits.language as usize,
-        )?;
-        object.as_object_mut().unwrap().remove("bound");
-        let subject = quad.as_ref().map(|q| oxrdf::Term::from(q.subject.clone()));
-        let predicate = quad.map(|q| oxrdf::Term::NamedNode(q.predicate));
-        rows.push(serde_json::json!({
-            "subject": resource_digest(subject.as_ref())?,
-            "predicate": resource_digest(predicate.as_ref())?,
-            "object": object,
-        }));
-    }
-    if quads.next().is_some() {
-        return Err(Error::Capacity("credential quad count".into()));
-    }
-    Ok(serde_json::Value::Array(rows))
+fn lexical_read(
+    cell: Cell,
+    widths: [usize; 3],
+    derived: &crate::lexical::Terms,
+) -> Result<String, Error> {
+    let parts = derived
+        .get(cell)
+        .map(crate::interp::Lexical::spellings)
+        .unwrap_or_else(|| cell.opening.parts());
+    let fields = opening_fields(cell.bound, cell.kind, parts, &cell.key[1..], widths)?;
+    Ok(json_toml(&serde_json::Value::Object(
+        fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+    )))
 }
 
 fn term_opening_with_capacity(
@@ -998,6 +1062,20 @@ fn term_opening(
     datatype: usize,
     language: usize,
 ) -> Result<serde_json::Value, Error> {
+    let fields = term_opening_fields(term, capacity, datatype, language)?;
+    Ok(serde_json::Value::Object(
+        fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+    ))
+}
+
+// Keep the canonical field order for generated Noir independent of
+// serde_json's map implementation. Witnesses use the same field values.
+pub(crate) fn term_opening_fields(
+    term: Option<&oxrdf::Term>,
+    capacity: usize,
+    datatype: usize,
+    language: usize,
+) -> Result<[(&'static str, serde_json::Value); 9], Error> {
     let (kind, text, dt, lang, key) = match term {
         None => (0, "", "", "", [0; 31]),
         Some(oxrdf::Term::NamedNode(n)) => (1, n.as_str(), "", "", [0; 31]),
@@ -1011,6 +1089,22 @@ fn term_opening(
         ),
         Some(oxrdf::Term::Triple(_)) => return Err(Error::Excluded("triple term".into())),
     };
+    opening_fields(
+        term.is_some(),
+        kind,
+        [text, dt, lang],
+        &key,
+        [capacity, datatype, language],
+    )
+}
+
+fn opening_fields(
+    bound: bool,
+    kind: u8,
+    [text, dt, lang]: [&str; 3],
+    key: &[u8],
+    [capacity, datatype, language]: [usize; 3],
+) -> Result<[(&'static str, serde_json::Value); 9], Error> {
     let pad = |text: &str, capacity: usize| -> Result<Vec<u8>, Error> {
         if text.len() > capacity {
             return Err(Error::Capacity("term opening bytes".into()));
@@ -1019,10 +1113,17 @@ fn term_opening(
         bytes.resize(capacity, 0);
         Ok(bytes)
     };
-    Ok(
-        serde_json::json!({"bound":term.is_some(),"kind":kind,"lexical":pad(text,capacity)?,"lexical_len":text.len(),
-        "datatype":pad(dt,datatype)?,"datatype_len":dt.len(),"language":pad(lang,language)?,"language_len":lang.len(),"key":key.as_slice()}),
-    )
+    Ok([
+        ("bound", bound.into()),
+        ("datatype", pad(dt, datatype)?.into()),
+        ("datatype_len", dt.len().into()),
+        ("key", key.to_vec().into()),
+        ("kind", kind.into()),
+        ("language", pad(lang, language)?.into()),
+        ("language_len", lang.len().into()),
+        ("lexical", pad(text, capacity)?.into()),
+        ("lexical_len", text.len().into()),
+    ])
 }
 fn json_toml(value: &serde_json::Value) -> String {
     match value {
@@ -1043,13 +1144,13 @@ fn json_toml(value: &serde_json::Value) -> String {
 mod envelope;
 #[path = "witness_pq.rs"]
 pub(crate) mod pq;
-pub use pq::{envelope_inputs as pq_envelope_inputs, prover_toml_pq, HashHolderWitness, PqInput};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use envelope::{authenticated_issuers, authorize, render_authorized, CanonicalInput};
 pub use envelope::{
     prover_toml_enveloped, CredentialEvidence, EnvelopeInput, EnvelopeWitness, HolderWitness,
     StatusWitness,
 };
+pub use pq::{envelope_inputs as pq_envelope_inputs, prover_toml_pq, HashHolderWitness, PqInput};
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Render only after the native request has authorized the signing keys.

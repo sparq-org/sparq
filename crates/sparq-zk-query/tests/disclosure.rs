@@ -24,7 +24,13 @@ const B: Bounds = Bounds {
 fn release(query: &str, rdf: &str) -> (Plan, Answer) {
     let plan = lower(query, B).unwrap();
     let (data, terms) = fixture::dataset(rdf);
-    let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+    let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
+        &plan,
+        &data,
+        &SuiteEncoder,
+        terms.clone(),
+    )
+    .unwrap();
     fixture::assert_engine(query, rdf, &trace.result);
     let answer = Answer::release(&trace.result, &plan, &terms, &SuiteEncoder).unwrap();
     let ResultValue::Select { variables, rows } = answer.encode_for_plan(&plan).unwrap() else {
@@ -44,6 +50,21 @@ fn rows(answer: &mut Answer) -> &mut Vec<Vec<Option<Term>>> {
         panic!()
     };
     rows
+}
+
+#[test]
+fn released_ordering_uses_the_proved_lexical_value() {
+    let query = "SELECT ?x (?x > 0 AS ?positive) WHERE { ?s <urn:p> ?x }";
+    let rdf =
+        r#"<urn:a> <urn:p> "0.0000000000000000001"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#;
+    let (plan, mut answer) = release(query, rdf);
+    assert_eq!(plan.result_schema().variables.len(), 1);
+    assert_eq!(rows(&mut answer)[0][1], Some(Literal::from(true).into()));
+    rows(&mut answer)[0][1] = Some(Literal::from(false).into());
+    assert_eq!(
+        answer.encode_for_plan(&plan),
+        Err(Error::Invalid("released expression".into()))
+    );
 }
 
 #[test]
@@ -230,7 +251,7 @@ fn hidden_numeric_keys_bind_the_private_comparator() {
     for plan in [&direct, &absolute, &inline] {
         assert!(plan
             .canonical_bytes()
-            .starts_with(b"sparq.noir-query.plan\0\x11"));
+            .starts_with(b"sparq.noir-query.plan\0\x12"));
     }
     assert_ne!(direct.canonical_bytes(), absolute.canonical_bytes());
 }
@@ -362,7 +383,10 @@ fn explicit_buckets_preserve_private_reduction_inputs() {
         "ASK { <urn:s0> <urn:p>+ ?o }",
     ] {
         for ceiling in [4, 16] {
-            let bounds = Bounds { rows_per_table: ceiling, ..B };
+            let bounds = Bounds {
+                rows_per_table: ceiling,
+                ..B
+            };
             let plan = lower(query, bounds).unwrap();
             let buckets = vec![2; plan.nodes().len()];
             let explicit =
@@ -501,34 +525,33 @@ fn closed_filter_folds_only_successful_public_arithmetic() {
     assert_eq!(three.hash(), four.hash());
     assert_eq!(generate(&three).unwrap(), generate(&four).unwrap());
     assert_ne!(three.parameters(), four.parameters());
-    let overflow = lower(
-        "SELECT ?x WHERE { VALUES ?x { 1 3 UNDEF } FILTER(?x + 0 < 9000000000000000 + 2) }",
-        B,
-    )
-    .unwrap();
+    let (wide, _, n) = filter("?x + 0 < 9000000000000000 + 2");
+    assert_eq!(n, 2);
+    assert_eq!(three.hash(), wide.hash());
+    assert_ne!(three.parameters(), wide.parameters());
+    // This larger decimal exceeds the scaled arithmetic range even with
+    // the expanded integer profile. The public fallback binds its results.
+    let (overflow, mut answer) = release(
+        "SELECT ?x WHERE { VALUES ?x { 1 3 UNDEF } FILTER(?x + 0 < 90000000000000000000.0 + 2) }",
+        "",
+    );
     assert_ne!(three.hash(), overflow.hash());
-    assert!(matches!(
-        evaluate(&overflow, &[], &SuiteEncoder),
-        Err(Error::Capacity(_))
-    ));
+    assert_eq!(rows(&mut answer).len(), 2);
     let (_, predicate, n) = filter("!(1 + 2 = 3 && 4 - 1 = 2)");
     assert_eq!(n, 3);
     assert!(matches!(
         predicate,
         Predicate::Expression(Expr::Term(Slot::Parameter(_)))
     ));
-    for expr in [
-        "9000000000000000 + 1 = 0",
-        "?x + 0 < 0.000000000000000001 * 0.1",
-        "?x * 5000000000000000 < 1 + 2",
-        "1 + 2 = 3 || ?x * 5000000000000000 < 3",
+    for (expr, count) in [
+        ("9000000000000000 + 1 = 0", 0),
+        ("?x + 0 < 0.000000000000000001 * 0.1", 0),
+        ("?x * 5000000000000000 < 1 + 2", 0),
+        ("1 + 2 = 3 || ?x * 5000000000000000 < 3", 1),
     ] {
         let q = format!("SELECT ?x WHERE {{ VALUES ?x {{ 3 }} FILTER({expr}) }}");
-        let plan = lower(&q, B).unwrap();
-        assert!(
-            matches!(evaluate(&plan, &[], &SuiteEncoder), Err(Error::Capacity(_))),
-            "{q}"
-        );
+        let (_, mut answer) = release(&q, "");
+        assert_eq!(rows(&mut answer).len(), count, "{q}");
     }
 }
 

@@ -48,28 +48,34 @@ pub(crate) fn recompute<let L: u32>(text: BoundedVec<u8, L>, dt: Field) -> (u8, 
     if integer | (dt == DT_DECIMAL) { decimal(text, dt, integer) }
     else if (dt == DT_DOUBLE) | (dt == DT_FLOAT) {
         let (valid, nan, bits) = crate::term_float::parse(text, dt == DT_FLOAT);
-        if !valid { class_key(CLASS_NONE, 0) }
-        else if nan { class_key(CLASS_UNREPRESENTABLE, 0) }
-        else {
-            let bits = if (bits & 0x7fffffffffffffff) == 0 { 0 } else { bits };
-            let key = if (bits >> 63) == 1 { !bits } else { bits ^ 0x8000000000000000 };
-            class_key(CLASS_DOUBLE, key as Field * 0x100000000000000000000000000000000000000000000)
-        }
+        float_key(valid, nan, bits)
     }
     else if dt == DT_BOOLEAN {
         let yes = equals(text, "true".as_bytes()) | equals(text, "1".as_bytes());
         let no = equals(text, "false".as_bytes()) | equals(text, "0".as_bytes());
         class_key(if yes | no { CLASS_BOOLEAN } else { CLASS_NONE }, if yes { 0x10000000000000000000000000000000000000000000000000000000000 } else { 0 })
     }
-    else if dt == DT_STRING {
-        let mut prefix: Field = 0;
-        let mut nul = false;
-        for i in 0..L { if i < text.len() { nul = nul | (text.get_unchecked(i) == 0); } }
-        for i in 0..30 { prefix = prefix * 256 + at(text, i) as Field; }
-        class_key(if (text.len() > 30) | nul { CLASS_STRING_PREFIX } else { CLASS_STRING }, prefix)
-    }
+    else if dt == DT_STRING { string_key(text) }
     else if (dt == DT_DATETIME) | (dt == DT_DATE) { temporal(text, dt == DT_DATE) }
     else { class_key(CLASS_NONE, 0) }
+}
+
+pub(crate) fn float_key(valid: bool, nan: bool, bits: u64) -> (u8, Field) {
+    if !valid { class_key(CLASS_NONE, 0) }
+    else if nan { class_key(CLASS_UNREPRESENTABLE, 0) }
+    else {
+        let bits = if (bits & 0x7fffffffffffffff) == 0 { 0 } else { bits };
+        let key = if (bits >> 63) == 1 { !bits } else { bits ^ 0x8000000000000000 };
+        class_key(CLASS_DOUBLE, key as Field * 0x100000000000000000000000000000000000000000000)
+    }
+}
+
+pub(crate) fn string_key<let L: u32>(text: BoundedVec<u8, L>) -> (u8, Field) {
+    let mut prefix: Field = 0;
+    let mut nul = false;
+    for i in 0..L { if i < text.len() { nul = nul | (text.get_unchecked(i) == 0); } }
+    for i in 0..30 { prefix = prefix * 256 + at(text, i) as Field; }
+    class_key(if (text.len() > 30) | nul { CLASS_STRING_PREFIX } else { CLASS_STRING }, prefix)
 }
 
 pub(crate) fn equals<let L: u32, let N: u32>(text: BoundedVec<u8, L>, expected: [u8; N]) -> bool {
@@ -90,42 +96,70 @@ pub(crate) fn equals<let L: u32, let N: u32>(text: BoundedVec<u8, L>, expected: 
     same & (N <= L)
 }
 
+// A generated canonical mantissa has no nonzero digits past scale
+// 18 exactly when its trimmed scale is at most 18. A u128 scaled by
+// at most 10^18 is strictly smaller than the comparison-key offset.
+pub(crate) fn computed_key(negative: bool, magnitude: u128, scale: u32) -> Field {
+    if scale > 18 { class_key(CLASS_UNREPRESENTABLE, 0).1 }
+    else {
+        let mut scaled = magnitude as Field;
+        for i in 0..18 { if i >= scale { scaled = scaled * 10; } }
+        let offset = crate::ops_closed_numeric::OFFSET;
+        class_key(CLASS_DECIMAL, if negative { offset - scaled } else { offset + scaled }).1
+    }
+}
+
 pub(crate) fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: bool) -> (u8, Field) {
+    decimal_order(text, dt, integer).0
+}
+
+// An overflowing magnitude is beyond all ordinary comparison keys. A
+// nonzero suffix past scale 18 breaks ties in the direction of the sign.
+pub(crate) fn decimal_order<let L: u32>(
+    text: BoundedVec<u8, L>, dt: Field, integer: bool,
+) -> ((u8, Field), Field, bool) {
     let negative = at(text, 0) == 45;
     let start = if negative | (at(text, 0) == 43) { 1 } else { 0 };
     let mut valid = text.len() > start;
     let mut dot = false;
-    let mut digits: u32 = 0;
+    let mut seen_digit = false;
+    let mut whole: u32 = 0;
     let mut fraction: u32 = 0;
-    let mut place: u64 = 1000000000000000000;
     let mut magnitude: Field = 0;
     let mut nonzero = false;
-    let mut overflow = false;
-    let limit: Field = 0x800000000000000000000000000000000000000000000000000000000000;
+    let mut tail = false;
+    // At scale 18 the largest key has 54 whole digits. The retained
+    // prefix, including fractional padding, is below 10^72 and fits
+    // in a Field. Check it against the key limit once after the scan.
     for i in 0..L {
         if (i >= start) & (i < text.len()) {
             let b = text.get_unchecked(i);
             let is_digit = digit(b);
             valid = valid & (is_digit | ((b == 46) & !dot & !integer));
             if is_digit {
-                digits = digits + 1;
+                seen_digit = true;
                 nonzero = nonzero | (b != 48);
-                let d = (b - 48) as Field;
-                let mut next = magnitude;
-                if dot {
-                    fraction = fraction + 1;
-                    place = place / 10;
-                    if fraction <= 18 { next = magnitude + d * place as Field; }
-                    else { overflow = overflow | (b != 48); }
-                } else { next = magnitude * 10 + d * 1000000000000000000; }
-                let in_range = field_lt(next, limit);
-                overflow = overflow | !in_range;
-                magnitude = if in_range { next } else { 0 };
+                if dot { fraction = fraction + 1; }
+                else if nonzero { whole = whole + 1; }
+                if (whole <= 54) & (fraction <= 18) {
+                    magnitude = magnitude * 10 + (b - 48) as Field;
+                }
+                tail = tail | ((fraction > 18) & (b != 48));
             }
             dot = dot | (b == 46);
         }
     }
-    valid = valid & (digits > 0);
+    for i in 0..18 { if i >= fraction { magnitude = magnitude * 10; } }
+    let limit = crate::ops_closed_numeric::OFFSET;
+    let large = (whole > 54) | !field_lt(magnitude, limit);
+    finish_decimal(dt, negative, valid & seen_digit, nonzero,
+        if large { limit } else { magnitude }, large | tail)
+}
+
+pub(crate) fn finish_decimal(
+    dt: Field, negative: bool, mut valid: bool, nonzero: bool, magnitude: Field, overflow: bool,
+) -> ((u8, Field), Field, bool) {
+    let limit = crate::ops_closed_numeric::OFFSET;
     let neg = negative & nonzero;
     if dt == DT_NONPOSITIVEINTEGER { valid = valid & (neg | !nonzero); }
     if dt == DT_NEGATIVEINTEGER { valid = valid & neg; }
@@ -141,9 +175,44 @@ pub(crate) fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: b
     if dt == DT_UNSIGNEDSHORT { bound = 65535; valid = valid & !neg; }
     if dt == DT_UNSIGNEDBYTE { bound = 255; valid = valid & !neg; }
     if bound != 0 { valid = valid & !overflow & !field_lt(bound * 1000000000000000000, magnitude); }
-    if !valid { class_key(CLASS_NONE, 0) }
-    else if overflow { class_key(CLASS_UNREPRESENTABLE, 0) }
-    else { class_key(CLASS_DECIMAL, if negative { limit - magnitude } else { limit + magnitude }) }
+    let rank = if negative { limit - magnitude } else { limit + magnitude };
+    let key = if !valid { class_key(CLASS_NONE, 0) }
+        else if overflow { class_key(CLASS_UNREPRESENTABLE, 0) }
+        else { class_key(CLASS_DECIMAL, rank) };
+    (key, rank, negative)
+}
+
+#[test]
+fn decimal_key_preserves_the_rank_at_the_last_scaled_unit() {
+    let limit = crate::ops_closed_numeric::OFFSET;
+    let last = BoundedVec::<u8, 80>::from_array(
+        "+000883423532389192164791648750371459257913741948437809479.06080310064630988700".as_bytes(),
+    );
+    let (key, rank, _) = decimal_order(last, DT_DECIMAL, false);
+    assert((key.0 == CLASS_DECIMAL) & (rank == limit + limit - 1));
+    let first_large = BoundedVec::<u8, 80>::from_array(
+        "-883423532389192164791648750371459257913741948437809479.060803100646309888".as_bytes(),
+    );
+    let (large, low, neg) = decimal_order(first_large, DT_DECIMAL, false);
+    assert((large.0 == CLASS_UNREPRESENTABLE) & (low == 0) & neg);
+    let many = BoundedVec::<u8, 96>::from_array([57; 96]);
+    let (huge, high, _) = decimal_order(many, DT_INTEGER, true);
+    assert((huge.0 == CLASS_UNREPRESENTABLE) & (high == limit + limit));
+}
+
+#[test]
+fn decimal_key_checks_the_suffix_after_the_retained_digits() {
+    let limit = crate::ops_closed_numeric::OFFSET;
+    let small = BoundedVec::<u8, 24>::from_array("-.00000000000000000101".as_bytes());
+    let (key, rank, neg) = decimal_order(small, DT_DECIMAL, false);
+    assert((key.0 == CLASS_UNREPRESENTABLE) & (rank == limit - 1) & neg);
+    let bad = BoundedVec::<u8, 24>::from_array("-.0000000000000000010x".as_bytes());
+    assert(decimal(bad, DT_DECIMAL, false).0 == CLASS_NONE);
+    let padded = BoundedVec::<u8, 96>::from_array(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000127".as_bytes(),
+    );
+    assert(decimal(padded, DT_BYTE, true).0 == CLASS_DECIMAL);
+    assert(decimal(padded, DT_POSITIVEINTEGER, true).0 == CLASS_DECIMAL);
 }
 
 fn pair<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> (bool, u32) {
@@ -151,7 +220,7 @@ fn pair<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> (bool, u32) {
     let b = at(text, i + 1);
     (digit(a) & digit(b), if digit(a) & digit(b) { (a - 48) as u32 * 10 + (b - 48) as u32 } else { 0 })
 }
-pub(crate) fn temporal<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field) {
+fn temporal<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field) {
     let (class, key, _) = temporal_zone(text, date);
     (class, key)
 }
@@ -162,20 +231,38 @@ pub(crate) fn date_time_zone<let L: u32>(text: BoundedVec<u8, L>) -> (u8, bool) 
     (class, zoned)
 }
 
-struct Calendar {
-    valid: bool, negative: bool, year_len: u32, year: u32,
-    month: u32, day: u32, hour: u32, minute: u32, second: u32,
-    millis: u32, precise: bool, fraction_digits: u32, zoned: bool, offset: i64,
+fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field, bool) {
+    let c = calendar(text, date);
+    (c.class, c.key, c.zoned)
 }
 
-// The suite's compact payload and ORDER BY share all lexical checks.
-// Retain the fraction span even when the suite key cannot store the value.
-fn calendar<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> Calendar {
+/// The same lexical validation feeds both the credential value key and
+/// component access. A local dateTime can have an unrepresentable key.
+pub(crate) struct Calendar {
+    pub class: u8,
+    pub key: Field,
+    pub zoned: bool,
+    pub offset: i64,
+    pub year: i64,
+    pub year_len: u32,
+    pub month: u32,
+    pub day: u32,
+    pub month_days: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub fraction: u32,
+    pub millis: u32,
+    pub zone: u32,
+}
+
+pub(crate) fn calendar<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> Calendar {
     let negative = at(text, 0) == 45;
     let start = if negative { 1 } else { 0 };
     let mut year_end = L;
     let mut year_len: u32 = 0;
     let mut year: u32 = 0;
+    let mut local_year: i64 = 0;
     let mut modulo: u32 = 0;
     let mut valid = true;
     for i in 0..L {
@@ -187,6 +274,7 @@ fn calendar<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> Calendar {
                 let d = if digit(b) { (b - 48) as u32 } else { 0 };
                 modulo = (modulo * 10 + d) % 400;
                 if year_len < 4 { year = year * 10 + d; }
+                if year_len < 12 { local_year = local_year * 10 + d as i64; }
                 year_len = year_len + 1;
             }
         }
@@ -250,63 +338,25 @@ fn calendar<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> Calendar {
             offset = (h as i64 * 60 + m as i64) * if at(text, zone) == 45 { -1 } else { 1 };
         }
     } else { valid = valid & (zone == text.len()); }
-    Calendar { valid, negative, year_len, year, month, day, hour, minute, second,
-        millis, precise, fraction_digits, zoned, offset }
-}
-
-fn civil_days(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    // Hinnant civil-date conversion with Euclidean division for BCE years.
-    let era = if y < 0 { (y - 399) / 400 } else { y / 400 };
-    let yoe = y - era * 400;
-    let mp = (month as i64 + 9) % 12;
-    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day as i64 - 1 - 719468
-}
-
-pub(crate) struct Timeline {
-    pub(crate) valid: bool,
-    pub(crate) seconds: Field,
-    pub(crate) zoned: bool,
-    pub(crate) fraction: u32,
-    pub(crate) digits: u32,
-}
-
-// ExactTimeline uses checked i64 seconds. Every representable instant
-// has at most twelve year digits. Even a malformed twelve-digit calendar
-// fits the i64 day conversion. In the field the three biased second counts
-// are far below the modulus, and underflow wraps above the allowed range.
-pub(crate) fn timeline<let L: u32>(text: BoundedVec<u8, L>, date: bool, stamp: bool) -> Timeline {
-    let c = calendar(text, date);
-    let mut year: i64 = 0;
-    for i in 0..12 {
-        let b = at(text, i + c.negative as u32);
-        if (i < c.year_len) & digit(b) { year = year * 10 + (b - 48) as i64; }
-    }
-    let civil = civil_days(if c.negative { -year } else { year }, c.month, c.day);
-    let bias: Field = 0x8000000000000000;
-    let days = (((civil as u64) ^ 0x8000000000000000) as Field) - bias;
-    let midnight = days * 86400 + bias;
-    let wall = midnight + (c.hour * 3600 + c.minute * 60 + c.second) as Field;
-    let offset = (((c.offset as u64) ^ 0x8000000000000000) as Field) - bias;
-    let seconds = wall - offset * 60;
-    let limit = bias * 2;
-    let valid = c.valid & (c.year_len <= 12) & (!stamp | c.zoned)
-        & midnight.lt(limit) & wall.lt(limit) & seconds.lt(limit);
-    Timeline { valid, seconds, zoned: c.zoned, digits: c.fraction_digits,
-        fraction: c.negative as u32 + c.year_len + 16 }
-}
-
-fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field, bool) {
-    let Calendar { valid, negative, year_len, year, month, day, hour, minute, second,
-        millis, precise, fraction_digits: _, zoned, offset } = calendar(text, date);
     let representable = !negative & (year_len == 4) & (year > 0) & (hour != 24) & precise & !(date & zoned);
-    let civil = civil_days(year as i64, month, day);
+    let civil = civil_day(year as i64, month, day);
     let value = if date { civil } else { (civil * 86400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64 - offset * 60) * 1000 + millis as i64 };
     let biased = (value as u64) ^ 0x8000000000000000;
     let (class, key) = if !valid { class_key(CLASS_NONE, 0) }
     else if !representable { class_key(CLASS_UNREPRESENTABLE, 0) }
     else { class_key(if date { CLASS_DATE } else if zoned { CLASS_DATE_TIME } else { CLASS_LOCAL_DATE_TIME }, biased as Field * 0x100000000000000000000000000000000000000000000) };
-    (class, key, zoned)
+    Calendar {
+        class, key, zoned, offset, year: if negative { -local_year } else { local_year },
+        year_len, month, day, month_days: days, hour, minute, second, fraction: date_end + 10, millis, zone,
+    }
+}
+
+pub(crate) fn civil_day(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y < 0 { (y - 399) / 400 } else { y / 400 };
+    let yoe = y - era * 400;
+    let mp = (month as i64 + 9) % 12;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day as i64 - 1 - 719468
 }
 
 #[test]

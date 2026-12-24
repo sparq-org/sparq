@@ -229,9 +229,6 @@ fn check_lexical_sources() {
         "SELECT ?g { GRAPH ?g { ?s <urn:p> ?o } } ORDER BY ?g",
         "SELECT ?s { GRAPH ?g { ?s <urn:p> ?o } } ORDER BY ?g LIMIT 1",
         "SELECT ?s { { SELECT ?s (?g AS ?k) { GRAPH ?g { ?s <urn:p> ?o } } } } ORDER BY ?k",
-        "SELECT (GROUP_CONCAT(?g) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } }",
-        "SELECT (GROUP_CONCAT(?k) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } BIND(?g AS ?k) }",
-        "SELECT (GROUP_CONCAT(?k) AS ?s) { { SELECT (?g AS ?k) { GRAPH ?g { ?s1 <urn:p> ?o } } } }",
     ] {
         assert!(
             matches!(
@@ -260,7 +257,7 @@ fn private_concat_order_uses_the_full_result_and_public_member_bound() {
         .with_opening_profile(OpeningProfile::Wide);
     assert!(plan
         .canonical_bytes()
-        .starts_with(b"sparq.noir-query.plan\0\x11"));
+        .starts_with(b"sparq.noir-query.plan\0\x12"));
     for (prefix, expected) in [("a", 2), ("z", 0)] {
         let part = prefix.repeat(128);
         let rdf = format!("<urn:a> <urn:p> \"{part}\" .\n<urn:b> <urn:p> \"{part}\" .\n");
@@ -276,36 +273,10 @@ fn private_concat_order_uses_the_full_result_and_public_member_bound() {
 }
 
 #[test]
-fn nested_concat_checks_framed_lengths_before_reading_credentials() {
-    let bounds = Bounds {
-        credentials: 1,
-        quads_per_credential: 64,
-        rows_per_table: 64,
-    };
-    let mut query = "SELECT (GROUP_CONCAT(?x) AS ?s0) { ?a <urn:p> ?x }".to_owned();
-    // A join can replicate the previous string once per matching triple.
-    for i in 1..=4 {
-        assert!(lower(&query, bounds).is_ok());
-        query = format!(
-            "SELECT (GROUP_CONCAT(?s{}) AS ?s{i}) {{ {{ {query} }} ?a <urn:p> ?x }}",
-            i - 1
-        );
-    }
-    assert!(matches!(
-        lower(&query, bounds),
-        Err(sparq_zk_query::Error::Capacity(reason)) if reason == "GROUP_CONCAT lexical bytes"
-    ));
-    // Same query, smaller public member bucket.
-    assert!(lower(&query, SMALL).is_ok());
-}
-
-#[test]
 fn private_read_metadata_width_is_public_and_part_of_the_plan_hash() {
     let query = |size: usize, ch: &str| {
         let dt = ch.repeat(size - 4);
-        format!(
-            r#"SELECT ?s {{ VALUES (?s ?k) {{ (1 "z"^^<urn:{dt}>) (2 "a") }} }} ORDER BY ?k"#
-        )
+        format!(r#"SELECT ?s {{ VALUES (?s ?k) {{ (1 "z"^^<urn:{dt}>) (2 "a") }} }} ORDER BY ?k"#)
     };
     let wide = lower(&query(256, "a"), SMALL).unwrap();
     let same_shape = lower(&query(256, "b"), SMALL).unwrap();
@@ -318,6 +289,20 @@ fn private_read_metadata_width_is_public_and_part_of_the_plan_hash() {
         lower(&query(257, "a"), SMALL),
         Err(sparq_zk_query::Error::Capacity(reason)) if reason == "public lexical operand"
     ));
+}
+
+#[test]
+fn selected_order_operand_reuses_the_public_width() {
+    let program = |value: String| {
+        let query = format!(
+            r#"SELECT ?s {{ ?s <urn:p> ?o
+               BIND(IF(BOUND(?o), "{value}", "b") AS ?k) }} ORDER BY ?k"#
+        );
+        generate(&lower(&query, SMALL).unwrap()).unwrap()
+    };
+    let wide = program("a".repeat(140));
+    assert_eq!(wide, program("b".repeat(140)));
+    assert_ne!(wide.name, program("a".repeat(12)).name);
 }
 
 // Each query has a deterministic release of at most two rows even
@@ -484,6 +469,25 @@ fn reduced_members_before_set_or_global_group_release() {
 }
 
 #[test]
+fn sum_keeps_the_leading_zero_at_full_operand_width() {
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate};
+    let text = format!(".{}1", "0".repeat(254));
+    let query = format!(
+        r#"SELECT (SUM(?v) AS ?sum) {{ VALUES ?v {{ "{text}"^^<http://www.w3.org/2001/XMLSchema#decimal> }} }}"#
+    );
+    let plan = lower(&query, SMALL)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    let mut trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+    let answer = trace.release(&plan, &[], &SuiteEncoder).unwrap();
+    fixture::assert_engine_sequence(&query, "", &answer);
+    assert_eq!(
+        answer.encode_for_plan(&plan).unwrap(),
+        trace.witness_result(&plan).unwrap()
+    );
+}
+
+#[test]
 fn grouped_numeric_results_release_without_source_literals() {
     use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate};
     let query = "SELECT ?g (SUM(?v) AS ?s) (AVG(?v) AS ?a) {
@@ -600,6 +604,46 @@ fn public_predicates_bound_private_join_members_and_group_keys() {
 }
 
 #[test]
+fn expanded_join_pairs_account_for_every_group_member() {
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate, witness::prover_toml};
+    let query = "SELECT ?g (SUM(?n) AS ?s) (MIN(?n) AS ?lo) (MAX(?n) AS ?hi) {
+        ?x <urn:g> ?g ; <urn:n> ?n
+    } GROUP BY ?g HAVING (COUNT(*) > 1)";
+    let rdf = (0..8).map(|i| format!(
+        "<urn:s> <urn:g> <urn:g{i}> .\n<urn:s> <urn:n> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#int> .\n"
+    )).collect::<String>();
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 16,
+            rows_per_table: 8,
+        },
+    )
+    .unwrap();
+    let (data, _) = fixture::dataset(&rdf);
+    let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+    fixture::assert_engine(query, &rdf, &trace.result);
+    let text = prover_toml(&plan, &data, &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
+    let pairs = text
+        .lines()
+        .find(|l| l.starts_with("closed_pairs_"))
+        .unwrap();
+    let mut pairs: Vec<[u32; 2]> = serde_json::from_str(pairs.split_once('=').unwrap().1).unwrap();
+    pairs.sort_unstable();
+    let expected: Vec<_> = (0..8).flat_map(|a| (0..8).map(move |b| [a, b])).collect();
+    assert_eq!(pairs, expected);
+    let mut opened = text.lines().filter(|l| l.starts_with("lexical_"));
+    let numbers = opened.next().unwrap();
+    assert!(
+        opened.next().is_none(),
+        "totals and extrema share the source"
+    );
+    assert_eq!(numbers.matches("lexical_len = ").count(), 16);
+    assert_eq!(numbers.matches("bound = true").count(), 8);
+}
+
+#[test]
 fn a_scan_key_bound_by_the_other_side_keeps_each_matching_row_once() {
     use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate};
     let bounds = Bounds {
@@ -682,4 +726,164 @@ fn unrepresentable_join_bags_are_rejected_from_the_public_request() {
         lower(query, large),
         Err(sparq_zk_query::Error::Capacity(reason)) if reason == "private member rows"
     ));
+}
+
+#[test]
+fn private_decimal_sum_can_grow_a_leading_zero_before_ordering() {
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate, witness::prover_toml};
+    let query = "SELECT ?g (SUM(?x) AS ?s) { ?g <urn:p> ?x } GROUP BY ?g ORDER BY ?s LIMIT 1";
+    let plan = lower(query, SMALL).unwrap();
+    let width = plan.opening_profile().limits().object as usize;
+    let text = format!("-.{}1", "0".repeat(width - 3));
+    let rdf = format!(
+        "<urn:a> <urn:p> \"{text}\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n\
+         <urn:b> <urn:p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+    );
+    let (data, terms) = fixture::dataset(&rdf);
+    let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+    let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+    fixture::assert_engine_sequence(query, &rdf, &answer);
+    let witness = prover_toml(&plan, &data, &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
+    let keys = witness
+        .lines()
+        .find(|line| line.starts_with("keys_"))
+        .unwrap();
+    assert!(keys.contains(&format!("lexical_len = {}", width + 1)));
+}
+
+#[test]
+fn integer_values_groups_open_the_same_operands_as_private_groups() {
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate, witness::prover_toml};
+    for values in ["1 2 2 UNDEF", "UNDEF UNDEF", "-1 0 3", ""] {
+        let query = format!(
+            "SELECT (SUM(?x) AS ?s) (AVG(?x) AS ?a) (MIN(?x) AS ?lo) (MAX(?x) AS ?hi)
+             WHERE {{ VALUES ?x {{ {values} }} }}"
+        );
+        let plan = lower(&query, SMALL).unwrap();
+        let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+        fixture::assert_engine(&query, "", &trace.result);
+        let witness = prover_toml(&plan, &[], &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
+        let mut columns = witness.lines().filter(|line| line.starts_with("lexical_"));
+        assert!(columns.next().is_some(), "{query}");
+        assert!(columns.next().is_none(), "{query}");
+    }
+}
+
+#[test]
+fn grouped_promotion_and_private_windows_match_engine() {
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate, witness::prover_toml};
+    // Keep the public shape fixed as private operands move between numeric
+    // families, exceed the integer range, or invalidate a group's total.
+    let query = "SELECT ?g (SUM(?v) AS ?s) (AVG(?v) AS ?a) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi)
+                 WHERE { ?g <urn:p> ?v } GROUP BY ?g ORDER BY DESC(?s) ?g LIMIT 2";
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        },
+    )
+    .unwrap()
+    .with_opening_profile(OpeningProfile::Wide);
+    let mut widths = None;
+    for (a, b) in [
+        (("2147483647", "int"), ("0.125", "decimal")),
+        (("9223372036854775807", "integer"), ("1", "positiveInteger")),
+        (("-0.25", "decimal"), ("3.125", "float")),
+        (("1.5", "float"), ("1.25", "double")),
+        (("invalid", "integer"), ("4", "long")),
+    ] {
+        let literal = |(s, dt)| format!(r#""{s}"^^<http://www.w3.org/2001/XMLSchema#{dt}>"#);
+        let rdf = format!(
+            "<urn:a> <urn:p> {} .\n<urn:a> <urn:p> {} .\n<urn:b> <urn:p> {} .\n<urn:c> <urn:p> {} .\n",
+            literal(a), literal(b), literal(("1","integer")), literal(("-2","integer"))
+        );
+        let (data, terms) = fixture::dataset(&rdf);
+        let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+        let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+        fixture::assert_engine_sequence(query, &rdf, &answer);
+        assert_eq!(
+            answer.encode_for_plan(&plan).unwrap(),
+            trace.witness_result(&plan).unwrap()
+        );
+        let witness = prover_toml(&plan, &data, &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
+        let opened = witness
+            .lines()
+            .filter(|line| line.starts_with("lexical_"))
+            .collect::<Vec<_>>();
+        assert_eq!(opened.len(), 1, "all four aggregates read the same column");
+        let shape = opened[0].matches("lexical_len").count();
+        assert_eq!(shape, 4);
+        assert_eq!(*widths.get_or_insert(shape), shape);
+    }
+}
+
+#[test]
+fn complete_numeric_ties_agree_as_a_bag_and_slice_canonically() {
+    use sparq_zk_query::{answer::Answer, credential::SuiteEncoder, interp::evaluate};
+    let rdf = "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n\
+               <urn:b> <urn:p> \"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n\
+               <urn:c> <urn:p> \"1E0\"^^<http://www.w3.org/2001/XMLSchema#double> .\n";
+    let (mut data, terms) = fixture::dataset(rdf);
+    let ordered = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v";
+    let release = |query: &str, data: &[_]| {
+        let plan = lower(query, SMALL).unwrap();
+        let mut trace = evaluate(&plan, data, &SuiteEncoder).unwrap();
+        if query == ordered {
+            // The engine may choose any order within the complete window.
+            fixture::assert_engine(query, rdf, &trace.result);
+        }
+        let Answer::Select { rows, .. } = trace.release(&plan, &terms, &SuiteEncoder).unwrap()
+        else {
+            unreachable!()
+        };
+        rows
+    };
+    let canonical = release(ordered, &data);
+    assert_eq!(canonical.len(), 3);
+    use sparq_zk_query::interp::EncodeTerm;
+    let keys = canonical
+        .iter()
+        .map(|row| SuiteEncoder.encode(row[0].as_ref().unwrap()).unwrap().enc);
+    assert!(keys.is_sorted());
+    for _ in 0..3 {
+        data[0].quads.rotate_left(1);
+        assert_eq!(release(ordered, &data), canonical);
+        let query = format!("{ordered} OFFSET 1 LIMIT 1");
+        assert_eq!(release(&query, &data), canonical[1..2]);
+    }
+}
+
+#[test]
+fn concatenation_preserves_the_engine_member_bag_in_canonical_order() {
+    use sparq_zk_query::{answer::Answer, credential::SuiteEncoder, interp::evaluate};
+    let rdf = "<urn:a> <urn:p> \"z\" .\n<urn:b> <urn:p> \"a\" .\n<urn:c> <urn:p> \"z\" .\n";
+    let query = r#"SELECT (GROUP_CONCAT(?v; SEPARATOR="|") AS ?s) WHERE { ?s0 <urn:p> ?v }"#;
+    let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
+    let expected = sparq_engine::query(&graph, query).unwrap();
+    let (mut data, terms) = fixture::dataset(rdf);
+    let plan = lower(query, SMALL).unwrap();
+    let members = |rows: &[Vec<Option<oxrdf::Term>>]| {
+        assert_eq!(rows.len(), 1);
+        let [Some(oxrdf::Term::Literal(value))] = rows[0].as_slice() else {
+            panic!("expected a single GROUP_CONCAT literal");
+        };
+        value
+            .value()
+            .split('|')
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut bag = members(&expected.rows);
+    bag.sort();
+    for _ in 0..3 {
+        data[0].quads.rotate_left(1);
+        let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+        let Answer::Select { rows, .. } = trace.release(&plan, &terms, &SuiteEncoder).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(members(&rows), bag);
+    }
 }

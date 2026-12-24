@@ -250,6 +250,7 @@ pub fn prover_toml_enveloped(
     salt: Word,
     input: EnvelopeInput<'_>,
 ) -> Result<String, Error> {
+    plan.check_final_shape()?;
     let EnvelopeInput {
         policy,
         evidence,
@@ -287,6 +288,7 @@ pub(crate) fn render_canonical(
     salt: Word,
     input: CanonicalInput<'_>,
 ) -> Result<String, Error> {
+    plan.check_final_shape()?;
     plan.envelope_features().check(input.public)?;
     authenticated_issuers(credentials, input.public)?;
     render_authorized(plan, credentials, trace, digest, salt, input)

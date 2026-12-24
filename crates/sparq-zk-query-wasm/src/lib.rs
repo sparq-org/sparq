@@ -52,6 +52,7 @@ pub fn host_call(operation: &str, input: &str) -> std::result::Result<String, St
         }
         "statusSnapshot" => envelope::status_snapshot(input)?,
         "plan" => request::plan_info(input)?,
+        "testCorpusFixture" => fixtures::corpus(input)?,
         "testOperatorFixture" => fixtures::operator(input)?,
         "layout" => {
             let input: Value = codec::parse(input)?;

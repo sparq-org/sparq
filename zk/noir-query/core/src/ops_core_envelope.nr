@@ -1,6 +1,6 @@
 //! Generated wiring between raw witnesses and the owned envelope consumer.
 use crate::envelope::{PublicPolicy, HolderEvidence, Membership, BoundedStatusEvidence, SlotStatusEvidence, Snapshot, ValidityOpening};
-use crate::ops_core_profile::QuadOpening;
+use crate::ops_core_profile::{BoundedQuadOpening, QuadOpening};
 use crate::ops_core_suite::{OpenedCredential, BoundedCredentialProof};
 use std::collections::bounded_vec::BoundedVec;
 
@@ -93,12 +93,22 @@ pub fn open_slot_selected<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
     digest:[u8;32],mode:u8,revealed_message:Field,revealed_key:Field,
     policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
 ) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C]) {
-    open_slot_inner::<N,R,L,M,C,H,S,V,F,1>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed_message,revealed_key,policy,evidence,holders)
+    open_slot_bounded::<N,R,L,M,C,H,S,V,F,41,1>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed_message,revealed_key,policy,evidence,holders)
+}
+
+pub fn open_slot_bounded<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
+    let H:u32,let S:u32,let V:u32,let F:u32,let D:u32,let G:u32>(
+    raw:[BoundedQuadOpening<R,L,D,G>;N],proof:BoundedCredentialProof<N>,
+    count:u32,active:bool,quad_bound:u32,credential_index:u32,
+    digest:[u8;32],mode:u8,revealed_message:Field,revealed_key:Field,
+    policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
+) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C]) {
+    open_slot_inner::<N,R,L,M,C,H,S,V,F,1,D,G>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed_message,revealed_key,policy,evidence,holders)
 }
 
 fn open_slot_inner<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
-    let H:u32,let S:u32,let V:u32,let F:u32,let SELECTED:u32>(
-    raw:[QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
+    let H:u32,let S:u32,let V:u32,let F:u32,let SELECTED:u32,let D:u32,let G:u32>(
+    raw:[BoundedQuadOpening<R,L,D,G>;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,
     digest:[u8;32],mode:u8,revealed_message:Field,revealed_key:Field,
     policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
@@ -109,7 +119,7 @@ fn open_slot_inner<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
         revealed_message,revealed_key);
     let mut issuer=crate::term::padding();let mut used=[false;C];
     if active {
-        let c=crate::ops_core_suite::authenticate_profile_bounded_mode::<N,R,L,M>(
+        let c=crate::ops_core_suite::authenticate_profile_bounded_mode::<N,R,L,M,D,G>(
             raw,proof,count,quad_bound,credential_index,mode,revealed_message,revealed_key);
         issuer=crate::envelope::check_issuer(c,policy.issuer_root,policy.issuer_depth,proof.pk,
             Membership{index:proof.issuer_index,siblings:proof.issuer_siblings});
@@ -128,7 +138,7 @@ fn open_slot_inner<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
                 until:BoundedVec::from_parts_unchecked(evidence.validity.until,evidence.validity.until_len)});
         }
         if F==1 {crate::envelope::check_freshness(c,policy.freshness_required,policy.earliest_created);}
-        view=crate::ops_core_suite::from_authenticated_bounded::<N,R,L,0>(c,raw,credential_index,digest);
+        view=crate::ops_core_suite::from_authenticated_profile::<N,R,L,0,D,G>(c,raw,credential_index,digest);
     }
     (view,issuer,used)
 }
@@ -145,7 +155,7 @@ pub fn open_slot<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32>(
     digest:[u8;32],mode:u8,revealed_message:Field,revealed_key:Field,
     policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
 ) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C]) {
-    open_slot_inner::<N,R,L,M,C,1,1,1,1,0>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed_message,revealed_key,policy,evidence,holders)
+    open_slot_inner::<N,R,L,M,C,1,1,1,1,0,41,1>(raw,proof,count,active,quad_bound,credential_index,digest,mode,revealed_message,revealed_key,policy,evidence,holders)
 }
 
 fn feature_test_policy() -> PublicPolicy {

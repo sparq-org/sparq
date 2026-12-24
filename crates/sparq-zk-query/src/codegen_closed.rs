@@ -19,7 +19,174 @@ fn term(p: u32, ids: &[u32]) -> String {
         ids.iter().position(|x| *x == p).expect("term parameter")
     )
 }
+// Pin the public argument's exact RDF spelling in the plan, and check the
+// same opening against the parameter supplied by the verifier. Use its
+// actual dimensions to keep a short search pattern inexpensive.
+fn fixed_operand(expr: &Expr, plan: &Plan, ids: &[u32], rows: u32) -> Result<String, Error> {
+    let Expr::Term(Slot::Parameter(p)) = expr else {
+        unreachable!("public lexical operand")
+    };
+    let value = crate::lexical::constant(expr, plan);
+    let [l, d, g] = crate::lexical::dimensions(value).map(|n| n.max(1));
+    let parts = crate::witness::term_opening_fields(Some(value), l, d, g)?
+        .into_iter()
+        .map(|(key, value)| format!("{key}: {value}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!(
+        "[core::ops_lexical::constant::<{l}, {d}, {g}>({}, core::suite_entry::BoundedTermOpening {{ {parts} }}); {rows}]",
+        term(*p, ids)
+    ))
+}
+
+// These subtrees can contain only arithmetic operators and parameter
+// slots whose RDF spellings are part of the verifier's plan encoding.
+// Compute both rounded images here, avoiding a parser per literal per row.
+fn known_amount(e: &Expr, plan: &Plan) -> Option<String> {
+    use crate::numeric::{amount, Operand};
+    use sparq_substrate::numeric::Num;
+    let mut private = false;
+    e.visit_variables(&mut |_| private = true);
+    if private {
+        return None;
+    }
+    let result = amount(e, &|slot| {
+        let Slot::Parameter(id) = slot else {
+            unreachable!()
+        };
+        assert!(plan.folded_terms.contains(id));
+        let Parameter::Term(term) = &plan.parameters[*id as usize] else {
+            unreachable!("folded operand")
+        };
+        Operand::constant(term)
+    });
+    // A valid literal outside i128 still participates in exact comparisons.
+    // Emit its checked lexical operand instead of folding it into an error.
+    if result.beyond.is_some() {
+        return None;
+    }
+    let value = result.number.unwrap_or(Num::Int(0));
+    let (mant, scale) = value.to_dec().map_or((0, 0), |d| (d.mant, d.scale));
+    let (raw, digits) = result.decimal.map_or((0, 0), |d| (d.mant, d.scale));
+    Some(format!(
+        "core::ops_number::folded(core::ops_number::known({}, {}, {}, {}, {scale}, {}, {}), {}, {}, {}, {}, {digits})",
+        result.number.is_some(),
+        value.rank(),
+        mant < 0,
+        mant.unsigned_abs(),
+        value.f32().to_bits(),
+        value.f64().to_bits(),
+        result.identity,
+        result.decimal.is_some(),
+        raw < 0,
+        raw.unsigned_abs(),
+    ))
+}
+
+// Keep the arithmetic tree in value space until its last comparison.
+// Its inputs have already been tied to the signed columns or to folded
+// parameters. No intermediate RDF spelling or private program is needed.
+fn numeric_tree(
+    e: &Expr,
+    plan: &Plan,
+    ids: &[u32],
+    column: &impl Fn(Var) -> String,
+) -> Result<String, Error> {
+    if matches!(e, Expr::Term(Slot::Parameter(_)) | Expr::Call(..)) {
+        if let Some(known) = known_amount(e, plan) {
+            return Ok(known);
+        }
+    }
+    let visit = |arg| numeric_tree(arg, plan, ids, column);
+    let term = |arg: &Expr| -> Result<String, Error> {
+        match arg {
+            Expr::Term(Slot::Parameter(_)) => Ok(format!(
+                "core::ops_value::constant({}[0])",
+                fixed_operand(arg, plan, ids, 1)?
+            )),
+            Expr::Term(Slot::Variable(v)) => {
+                let name = column(*v);
+                Ok(format!(
+                    "core::ops_value::read(opened_{name}[r], number_{name}[r])"
+                ))
+            }
+            _ => unreachable!("direct term operand"),
+        }
+    };
+    let prefix = "core::ops_number";
+    Ok(match e {
+        Expr::Term(Slot::Variable(v)) => format!("{prefix}::operand(number_{}[r])", column(*v)),
+        Expr::Term(Slot::Parameter(_)) => format!(
+            "{prefix}::operand({prefix}::read({})[0])",
+            fixed_operand(e, plan, ids, 1)?
+        ),
+        Expr::Call(op, args) => format!(
+            "{prefix}::combine({}, {}, {})",
+            visit(&args[0])?,
+            visit(&args[1])?,
+            *op as u8 - TermOp::Add as u8
+        ),
+        Expr::Compare(op, a, b) if matches!((&**a, &**b), (Expr::Term(_), Expr::Term(_))) => {
+            format!(
+                "core::ops_value::compare({}, {}, {})",
+                term(a)?,
+                term(b)?,
+                *op as u8
+            )
+        }
+        Expr::Compare(op, a, b) => {
+            format!(
+                "{prefix}::relation({}, {}, {})",
+                visit(a)?,
+                visit(b)?,
+                *op as u8
+            )
+        }
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            let op = if matches!(e, Expr::And(..)) {
+                "and"
+            } else {
+                "or"
+            };
+            format!(
+                "core::expr_core::logical_{op}({}, {})",
+                visit(a)?,
+                visit(b)?
+            )
+        }
+        Expr::Not(a) => format!("core::expr_core::logical_not({})", visit(a)?),
+        Expr::In(a, list) => {
+            let mut bindings = String::new();
+            let mut result = "core::expr_core::truth(false, false)".to_string();
+            let mut direct = false;
+            let mut promoted = false;
+            for arg in list {
+                let test = if matches!((&**a, arg), (Expr::Term(_), Expr::Term(_))) {
+                    if !direct {
+                        write!(bindings, "let rdf = {}; ", term(a)?).unwrap();
+                        direct = true;
+                    }
+                    format!("core::ops_value::compare(rdf, {}, 0)", term(arg)?)
+                } else {
+                    if !promoted {
+                        write!(bindings, "let needle = {}; ", visit(a)?).unwrap();
+                        promoted = true;
+                    }
+                    format!("{prefix}::member(needle, {})", visit(arg)?)
+                };
+                result = format!("core::expr_core::logical_or({result}, {test})");
+            }
+            format!("{{ {bindings}{result} }}")
+        }
+        Expr::InList { .. } => unreachable!("arithmetic IN has an expression list"),
+    })
+}
+
 fn steps(e: &Expr, vars: &[Var], ids: &[u32], plan: &Plan) -> String {
+    array(instructions(e, vars, ids, plan).iter().map(Step::source))
+}
+
+fn instructions(e: &Expr, vars: &[Var], ids: &[u32], plan: &Plan) -> Vec<Step> {
     let mut out = vec![];
     let indices = plan
         .parameters
@@ -28,8 +195,214 @@ fn steps(e: &Expr, vars: &[Var], ids: &[u32], plan: &Plan) -> String {
         .filter_map(|(i, p)| matches!(p, Parameter::Index(_)).then_some(i as u32))
         .collect::<Vec<_>>();
     expression(e, vars, ids, &indices, &mut out);
-    array(out.iter().map(Step::source))
+    out
 }
+// A chain of IF(same identity, constant, next) over one column can use
+// one bounded lookup. More complex trees use the same step program as FILTER.
+fn public_column(expr: &Expr, input: NodeId, schema: &[Var], ids: &[u32]) -> Option<String> {
+    let constant = |e: &Expr| match e {
+        Expr::Term(Slot::Parameter(p)) => Some(term(*p, ids)),
+        Expr::Term(Slot::Variable(v)) if !schema.contains(v) => {
+            Some("core::table::unbound()".into())
+        }
+        _ => None,
+    };
+    let mut rest = expr;
+    let mut pairs = vec![];
+    let mut column = None;
+    while let Expr::Call(TermOp::If, args) = rest {
+        let [Expr::Call(TermOp::Matches, test), value, next] = args.as_slice() else {
+            return None;
+        };
+        let [Expr::Term(Slot::Variable(var)), key] = test.as_slice() else {
+            return None;
+        };
+        let index = schema.iter().position(|v| v == var)?;
+        if column.replace(index).is_some_and(|prior| prior != index) {
+            return None;
+        }
+        pairs.push(array([constant(key)?, constant(value)?]));
+        rest = next;
+    }
+    let default = constant(rest)?;
+    Some(if let Some(column) = column {
+        format!(
+            "ops_core_expr::lookup(t{input}, {column}, {}, {default})",
+            array(pairs)
+        )
+    } else {
+        format!("ops_core_expr::constant(t{input}, {default})")
+    })
+}
+
+// An ordering with a known string result can only compare strings.
+// In particular, a case expansion need not become a numeric parser input.
+fn text_order(plan: &Plan, input: NodeId, e: &Expr) -> Option<(Compare, Var, Var)> {
+    let Expr::Call(TermOp::NumericPredicate, args) = e else {
+        return None;
+    };
+    let Expr::Compare(op, a, b) = &args[1] else {
+        return None;
+    };
+    let (Expr::Term(Slot::Variable(x)), Expr::Term(Slot::Variable(y))) = (&**a, &**b) else {
+        return None;
+    };
+    let string = |v| {
+        matches!(
+            plan.producer(input, v),
+            Some(
+                TermOp::Str
+                    | TermOp::Lang
+                    | TermOp::EncodeForUri
+                    | TermOp::Tz
+                    | TermOp::StrBefore
+                    | TermOp::StrAfter
+                    | TermOp::Concat
+                    | TermOp::StrLang
+                    | TermOp::SubStr
+                    | TermOp::Sha256
+                    | TermOp::Sha384
+                    | TermOp::Sha512
+                    | TermOp::UCase
+                    | TermOp::LCase
+                    | TermOp::Replace
+                    | TermOp::CastString
+            )
+        )
+    };
+    (*op != Compare::Equal && (string(*x) || string(*y))).then_some((*op, *x, *y))
+}
+
+// A context has at most one row. Its binding is constant across a
+// join only if the other side cannot supply a local alternative. In
+// particular an unbound shared capture can match different local values.
+fn captured_column(plan: &Plan, mut input: NodeId, column: Var) -> bool {
+    let has = |id: NodeId, v: Var| plan.nodes[id as usize].output.variables.contains(&v);
+    loop {
+        input = match &plan.nodes[input as usize].operator {
+            Operator::Closed(C::Capture { .. }) => return true,
+            Operator::Closed(C::Extend {
+                input: previous,
+                variable,
+                value,
+                context,
+            }) => {
+                if *variable == column {
+                    return matches!((value, context), (Slot::Variable(v), Some(outer))
+                        if has(*outer, *v) && !has(*previous, *v));
+                }
+                *previous
+            }
+            Operator::Join(left, right) | Operator::Closed(C::Join { left, right }) => {
+                match (has(*left, column), has(*right, column)) {
+                    (true, false) => *left,
+                    (false, true) => *right,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+    }
+}
+
+fn lexical_columns(
+    op: &C,
+    input: NodeId,
+    i: usize,
+    wiring: &mut Wiring<'_>,
+    out: &mut String,
+) -> Result<BTreeMap<Var, usize>, Error> {
+    let plan = wiring.plan;
+    let bindings = match op {
+        C::Compute { bindings, .. } => bindings.as_slice(),
+        _ => &[],
+    };
+    let columns = crate::lexical::columns(op, &plan.nodes[input as usize].output.variables);
+    for (&variable, column) in &columns {
+        let limits = wiring.widths[input as usize].operand(*column);
+        let (source, col, side) = plan.lexical_source(input, *column);
+        let rows = plan.nodes[source as usize].output.capacity;
+        let ordered = op.orders_operand(variable);
+        if ordered {
+            writeln!(wiring.inputs, "    ranks_{i}_{column}: [u32; {rows}],").unwrap();
+        }
+        let name = format!("lexical_{i}_{column}");
+        writeln!(
+            wiring.inputs,
+            "    {name}: [core::suite_entry::BoundedTermOpening<{}, {}, {}>; {rows}],",
+            limits.object, limits.datatype, limits.language
+        )
+        .unwrap();
+        let reader = if ordered { "open_ordered" } else { "open" };
+        let open = format!("core::ops_lexical::{reader}(t{source}, {col}, {name})");
+        let mut numeric = matches!(op, C::Group { aggregates, .. }
+            if aggregates.iter().any(|a| a.total() && a.operand == Some(variable)));
+        for (_, e) in bindings {
+            if e.lexical().is_some_and(|(op, _)| op.number())
+                && text_order(plan, input, e).is_none()
+            {
+                e.visit_variables(&mut |v| numeric |= columns[&v] == *column);
+            }
+        }
+        if let Some(side) = side {
+            let gather = format!("t{input}, {column}, closed_pairs_{input}, {side}");
+            if ordered {
+                // Both readers authenticate the same occurrence map. They
+                // share a single opening even when a total needs the column.
+                writeln!(out, "    let opened_{i}_{column} = {open};").unwrap();
+                writeln!(out, "    let ranked_{i}_{column} = core::ops_extrema::joined(opened_{i}_{column}, ranks_{i}_{column}, t{source}.len, {gather});").unwrap();
+                if numeric {
+                    writeln!(out, "    let number_{i}_{column} = core::ops_number::joined(opened_{i}_{column}, {gather}).1;").unwrap();
+                }
+            } else if numeric {
+                writeln!(out, "    let (opened_{i}_{column}, number_{i}_{column}) = core::ops_number::joined({open}, {gather});").unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "    let opened_{i}_{column} = core::ops_lexical::joined({open}, {gather});"
+                )
+                .unwrap();
+            }
+        } else {
+            writeln!(out, "    let opened_{i}_{column} = {open};").unwrap();
+            if ordered {
+                writeln!(
+                    out,
+                    "    let ranked_{i}_{column} = core::ops_extrema::read(opened_{i}_{column}, ranks_{i}_{column}, t{source}.len);"
+                )
+                .unwrap();
+            }
+        }
+        if numeric && side.is_none() {
+            let parsed = if captured_column(plan, input, variable) {
+                // The gather checks the entire captured cell at each
+                // occurrence and supplies empty values for padding.
+                format!(
+                    "joined([opened_{i}_{column}[0]], t{input}, {column}, [[0, 0]; {rows}], 0).1"
+                )
+            } else {
+                format!("read(opened_{i}_{column})")
+            };
+            writeln!(
+                out,
+                "    let number_{i}_{column} = core::ops_number::{parsed};"
+            )
+            .unwrap();
+        }
+        if bindings.iter().any(|(_, e)| {
+            e.lexical()
+                .is_some_and(|(op, v)| op.calendar() && columns[&v] == *column)
+        }) {
+            writeln!(
+                out,
+                "    let date_{i}_{column} = core::ops_calendar::parse(opened_{i}_{column});"
+            )
+            .unwrap();
+        }
+    }
+    Ok(columns)
+}
+
 pub(super) fn generate(
     op: &C,
     i: usize,
@@ -39,20 +412,29 @@ pub(super) fn generate(
 ) -> Result<(), Error> {
     let plan = wiring.plan;
     if wiring.mode != GenerationMode::Operator {
-        emit_reads(i, plan, wiring.widths[i], &mut wiring.inputs, out);
+        emit_reads(i, wiring, out)?;
     }
     let schema = |id: NodeId| plan.nodes[id as usize].output.variables.as_slice();
     let vars = &plan.nodes[i].output.variables;
     let cols = |id: NodeId| columns(schema(id), vars);
+    let mut indexed_join = |left, right, method: &str| {
+        writeln!(
+            wiring.inputs,
+            "    closed_pairs_{i}: [[u32; 2]; {}],",
+            plan.nodes[i].output.capacity
+        )
+        .unwrap();
+        writeln!(out, "    core::ops_closed_join::{method}(t{left}, t{right}, {}, {}, closed_pairs_{i}, t{i});", cols(left), cols(right)).unwrap();
+    };
     match op {
-        C::Join { left, right } => {
-            writeln!(
-                wiring.inputs,
-                "    closed_pairs_{i}: [[u32; 2]; {}],",
-                plan.nodes[i].output.capacity
-            )
-            .unwrap();
-            writeln!(out,"    core::ops_closed_join::join(t{left}, t{right}, {}, {}, closed_pairs_{i}, t{i});",cols(*left),cols(*right)).unwrap();
+        C::Join { left, right } => indexed_join(*left, *right, "join"),
+        C::LeftJoin {
+            left,
+            right,
+            condition,
+            ..
+        } if plan.indexed_optional(*left, *right, condition.as_ref()) => {
+            indexed_join(*left, *right, "optional")
         }
         C::CredentialProfile {
             lexical_capacity,
@@ -90,8 +472,9 @@ pub(super) fn generate(
                     writeln!(out,"    core::ops_closed_issuer_standin::issuer_identity(dataset_{}, {offset}, {n}, credential_proof_{c}.pk, credential_flags[{c}], {registry});",capacities.len()-1).unwrap();
                     offset += n;
                 }
-                let messages =
-                    array((0..plan.capacity().credentials).map(|c| format!("opened_{c}.message()")));
+                let messages = array(
+                    (0..plan.capacity().credentials).map(|c| format!("opened_{c}.message()")),
+                );
                 writeln!(out,"    core::ops_closed_dataset::canonical_credentials({messages}, credential_count);").unwrap();
             }
             let source = &wiring.source;
@@ -158,7 +541,10 @@ pub(super) fn generate(
             input,
             keys,
             aggregates,
-        } => group_source(*input, keys, aggregates, i, plan, out),
+        } => {
+            lexical_columns(op, *input, i, wiring, out)?;
+            group_source(*input, keys, aggregates, i, wiring, out);
+        }
         C::Union { left, right } => writeln!(
             out,
             "    core::ops_closed_union::union(t{left}, t{right}, {}, {}, t{i});",
@@ -172,6 +558,163 @@ pub(super) fn generate(
             columns(schema(*right), schema(*left))
         )
         .unwrap(),
+        C::Compute { input, bindings } => {
+            let columns = lexical_columns(op, *input, i, wiring, out)?;
+            let mut targets = Vec::new();
+            let mut values = Vec::new();
+            for (v, expr) in bindings {
+                let target = vars.iter().position(|x| x == v).expect("computed column");
+                targets.push(target.to_string());
+                if let Some((op, variable)) = expr.lexical() {
+                    let opened = |v: Var| format!("opened_{i}_{}", columns[&v]);
+                    let args = expr.extra_arguments();
+                    let rhs = |number: bool| -> Result<String, Error> {
+                        Ok(match &args[0] {
+                            Expr::Term(Slot::Variable(v)) if number => {
+                                format!("number_{i}_{}", columns[v])
+                            }
+                            Expr::Term(Slot::Variable(v)) => opened(*v),
+                            param => {
+                                let rows = plan.nodes[*input as usize].output.capacity;
+                                let fixed = fixed_operand(param, plan, ids, rows)?;
+                                if number {
+                                    format!("core::ops_number::read({fixed})")
+                                } else {
+                                    fixed
+                                }
+                            }
+                        })
+                    };
+                    if op == TermOp::LiteralComparison {
+                        let (cmp, literal) = crate::lexical::comparison(args, plan);
+                        let source = opened(variable);
+                        let bytes = literal.value().as_bytes();
+                        let code = cmp as u8;
+                        if literal.datatype() == oxrdf::vocab::xsd::STRING {
+                            values.push(format!(
+                                "core::ops_text::compare_literal({source}, {bytes:?}, {code})"
+                            ));
+                        } else {
+                            let n = sparq_substrate::numeric::as_numeric(literal);
+                            let single = n.map_or(0, |v| v.f32().to_bits());
+                            let double = n.map_or(0, |v| v.f64().to_bits());
+                            values.push(format!("core::ops_number::compare_literal({source}, {bytes:?}, {code}, {}, {single}, {double})", n.is_some()));
+                        }
+                        continue;
+                    }
+                    if let Some((cmp, x, y)) = text_order(plan, *input, expr) {
+                        values.push(format!(
+                            "core::ops_text::order({}, {}, {})",
+                            opened(x),
+                            opened(y),
+                            cmp as u8,
+                        ));
+                        continue;
+                    }
+                    if op == TermOp::NumericPredicate {
+                        let tree = if matches!(args[0], Expr::Term(_)) {
+                            let name = format!("{i}_{}", columns[&variable]);
+                            format!("core::ops_value::ebv(core::ops_value::read(opened_{name}[r], number_{name}[r]))")
+                        } else {
+                            numeric_tree(&args[0], plan, ids, &|v| format!("{i}_{}", columns[&v]))?
+                        };
+                        let rows = plan.nodes[*input as usize].output.capacity;
+                        let name = format!("predicate_{i}_{target}");
+                        writeln!(
+                            out,
+                            "    let mut {name} = [core::table::unbound(); {rows}];"
+                        )
+                        .unwrap();
+                        writeln!(out, "    for r in 0..{rows} {{ {name}[r] = core::ops_number::predicate({tree}); }}").unwrap();
+                        values.push(name);
+                        continue;
+                    }
+                    if op.number() {
+                        let left = format!("number_{i}_{}", columns[&variable]);
+                        values.push(if op.binary_number() {
+                            format!(
+                                "core::ops_number::binary({left}, {}, {}, scales)",
+                                rhs(true)?,
+                                op as u8
+                            )
+                        } else {
+                            format!("core::ops_number::project({left}, {}, scales)", op as u8)
+                        });
+                        continue;
+                    }
+                    if op.pattern() {
+                        values.push(crate::pattern::generate(op, &opened(variable), args, plan));
+                        continue;
+                    }
+                    if op.case_mapping() {
+                        values.push(format!(
+                            "core::ops_text::change_case({}, case_table, {})",
+                            opened(variable),
+                            op == TermOp::UCase
+                        ));
+                        continue;
+                    }
+                    if op == TermOp::MakeIri {
+                        let base = crate::lexical::base_iri(args, plan);
+                        let mut bytes = base.as_bytes().to_vec();
+                        if bytes.is_empty() {
+                            bytes.push(0);
+                        }
+                        values.push(format!(
+                            "core::ops_lexical::make_iri({}, {bytes:?}, {})",
+                            opened(variable),
+                            base.len()
+                        ));
+                        continue;
+                    }
+                    if op == TermOp::SubStr {
+                        let range = crate::lexical::slice(args, plan);
+                        let (first, end) = range.unwrap_or_default();
+                        values.push(format!(
+                            "core::ops_text::substring({}, {first}, {end}, {})",
+                            opened(variable),
+                            range.is_some()
+                        ));
+                        continue;
+                    }
+                    if op.text_pair() {
+                        values.push(format!(
+                            "core::ops_text::binary({}, {}, {})",
+                            opened(variable),
+                            rhs(false)?,
+                            op as u8
+                        ));
+                        continue;
+                    }
+                    let (module, source) = if op.calendar() {
+                        ("ops_calendar", "date")
+                    } else if op.digest() {
+                        ("ops_digest", "opened")
+                    } else {
+                        ("ops_lexical", "opened")
+                    };
+                    values.push(format!(
+                        "core::{module}::project({source}_{i}_{}, {})",
+                        columns[&variable], op as u8
+                    ));
+                    continue;
+                }
+                values.push(
+                    public_column(expr, *input, schema(*input), ids).unwrap_or_else(|| {
+                        let program = steps(expr, schema(*input), ids, plan);
+                        format!("ops_core_expr::terms(t{input}, parameters, indices, {program})")
+                    }),
+                );
+            }
+            writeln!(
+                out,
+                "    core::ops_closed_extend::computed(t{input}, {}, {}, {}, t{i});",
+                cols(*input),
+                array(targets),
+                array(values)
+            )
+            .unwrap();
+        }
         C::Extend {
             input,
             variable,
@@ -215,6 +758,7 @@ pub(super) fn generate(
         )
         .unwrap(),
         C::Capture { input, row, parent } => {
+            plan.check_capture(*input, *row)?;
             let (ctx, pc, has) = match parent {
                 Some(p) => (format!("t{p}"), cols(*p), true),
                 None => (
@@ -317,7 +861,7 @@ pub(super) fn generate(
             predicate,
             context,
         } => {
-            let value = predicate_source(predicate, *input, *context, i, &mut 0, plan, ids, out);
+            let value = predicate_source(predicate, *input, *context, i, &mut 0, wiring, ids, out);
             let target = vars
                 .iter()
                 .position(|v| v == variable)
@@ -335,7 +879,8 @@ pub(super) fn generate(
             context,
         } => {
             let mut next = 0;
-            let value = predicate_source(predicate, *input, *context, i, &mut next, plan, ids, out);
+            let value =
+                predicate_source(predicate, *input, *context, i, &mut next, wiring, ids, out);
             writeln!(out, "    ops_core::filter(t{input}, {value}, t{i});").unwrap();
         }
     }
@@ -348,10 +893,11 @@ fn predicate_source(
     context: Option<NodeId>,
     node: usize,
     next: &mut usize,
-    plan: &Plan,
+    wiring: &Wiring<'_>,
     ids: &[u32],
     out: &mut String,
 ) -> String {
+    let plan = wiring.plan;
     let name = format!("closed_predicate_{node}_{}", *next);
     *next += 1;
     let expression_input = || {
@@ -422,20 +968,36 @@ fn predicate_source(
         }
         Predicate::Expression(e) => {
             let (source, vars) = expression_input();
+            let program = instructions(e, &vars, ids, plan);
+            let opened = if context.is_none() && wiring.mode != GenerationMode::Operator {
+                wiring.widths[node]
+                    .sites
+                    .iter()
+                    .find(|site| site.input == input)
+                    .and_then(|site| {
+                        let reads = parameter_reads(&program, &site.columns, ids, plan)?;
+                        Some(format!(", {}, {reads}", site.name(node)))
+                    })
+            } else {
+                None
+            };
             let function = if context.is_some() {
                 "evaluate_overlaid"
+            } else if opened.is_some() {
+                "evaluate_opened"
             } else {
                 "evaluate_indexed"
             };
             writeln!(
                 out,
-                "    let {name} = core::ops_closed_expr::{function}({source}, parameters, indices, {});",
-                steps(e, &vars, ids, plan)
+                "    let {name} = core::ops_closed_expr::{function}({source}, parameters, indices, {}{});",
+                array(program.iter().map(Step::source)),
+                opened.unwrap_or_default()
             )
             .unwrap();
         }
         Predicate::Not(a) => {
-            let a = predicate_source(a, input, context, node, next, plan, ids, out);
+            let a = predicate_source(a, input, context, node, next, wiring, ids, out);
             writeln!(
                 out,
                 "    let {name} = core::ops_closed_common::combine({a}, {a}, 0);"
@@ -443,8 +1005,8 @@ fn predicate_source(
             .unwrap();
         }
         Predicate::And(a, b) | Predicate::Or(a, b) => {
-            let a = predicate_source(a, input, context, node, next, plan, ids, out);
-            let b = predicate_source(b, input, context, node, next, plan, ids, out);
+            let a = predicate_source(a, input, context, node, next, wiring, ids, out);
+            let b = predicate_source(b, input, context, node, next, wiring, ids, out);
             writeln!(
                 out,
                 "    let {name} = core::ops_closed_common::combine({a}, {b}, {});",
@@ -460,40 +1022,81 @@ fn predicate_source(
     name
 }
 
+fn aggregate_spec(a: &crate::plan_closed::GroupAggregate, column: usize) -> String {
+    format!(
+        "core::ops_closed_group::Aggregate {{ kind: {}, column: {column}, distinct: {} }}",
+        a.kind as u8, a.distinct
+    )
+}
+
 fn group_source(
     input: NodeId,
     keys: &[Var],
     aggregates: &[crate::plan_closed::GroupAggregate],
     i: usize,
-    plan: &Plan,
+    wiring: &Wiring<'_>,
     out: &mut String,
 ) {
-    let vars = &plan.nodes[input as usize].output.variables;
-    let column = |v: Var| {
-        vars.iter()
-            .position(|x| *x == v)
-            .unwrap_or(vars.len().max(1))
+    use crate::interp_closed_group::AggregateKind as K;
+    let source = &wiring.plan.nodes[input as usize].output;
+    let sentinel = source.abi_width();
+    let column = |v| {
+        source
+            .variables
+            .iter()
+            .position(|&x| x == v)
+            .expect("group column")
     };
-    let columns = array(keys.iter().map(|v| column(*v).to_string()));
-    let specs = array(aggregates.iter().map(|a| {
-        format!(
-            "core::ops_closed_group::Aggregate {{ kind: {}, column: {}, distinct: {} }}",
-            a.kind as u8,
-            a.operand.map(column).unwrap_or(vars.len().max(1)),
-            a.distinct
-        )
-    }));
-    let (name, extra) = if crate::plan_closed::GroupAggregate::needs_error_mask(aggregates) {
-        let mask = array(aggregates.iter().map(|a| a.evaluated.to_string()));
-        ("group_evaluated", format!(", {mask}"))
-    } else {
-        ("group", String::new())
-    };
+    let columns = array(keys.iter().map(|&v| column(v).to_string()));
+    let group = "core::ops_closed_group_plan";
     writeln!(
         out,
-        "    core::ops_closed_group_plan::{name}(t{input}, t{i}, {columns}, {specs}{extra});"
+        "    let groups_{i} = {group}::partitions(t{input}, t{i}, {columns});"
     )
     .unwrap();
+    let mut per_group = String::new();
+    let mut shared = BTreeMap::new();
+    let mut extrema = BTreeMap::new();
+    let mut results = Vec::new();
+    for (m, a) in aggregates.iter().enumerate() {
+        let c = a.operand.map(column).unwrap_or(sentinel);
+        let spec = aggregate_spec(a, c);
+        let missing = a.missing.map(column).unwrap_or(sentinel);
+        let id = *shared
+            .entry((c, a.distinct, a.evaluated, missing, a.total(), a.lexical))
+            .or_insert(m);
+        let selection = format!("selection_{i}_{id}");
+        let value = format!("value_{i}_{id}");
+        if id == m {
+            writeln!(out, "    let {selection} = {group}::members(t{input}, {columns}, {spec}, {}, {missing});", a.evaluated).unwrap();
+            if a.total() {
+                writeln!(out, "    let {value} = core::ops_number::accumulate(number_{i}_{c}, {selection}, groups_{i});").unwrap();
+            } else if !a.lexical {
+                writeln!(per_group, "        let group_{selection} = {group}::in_group({selection}, groups_{i}[g]);").unwrap();
+            }
+        }
+        results.push(if a.total() {
+            let width = wiring.widths[input as usize].operand(c).object;
+            format!(
+                "core::ops_number::aggregate::<{width}>({value}[g], {}, scales)",
+                a.kind == K::Avg
+            )
+        } else if a.lexical {
+            let maximum = a.kind == K::Max;
+            let result = extrema.entry((id, maximum)).or_insert_with(|| {
+                let name = format!("value_{i}_{m}");
+                writeln!(out, "    let {name} = core::ops_extrema::extremum(ranked_{i}_{c}, {selection}, groups_{i}, {maximum});").unwrap();
+                name
+            });
+            format!("{result}[g]")
+        } else {
+            format!("{group}::count_or_sample(t{input}, group_{selection}, {spec})")
+        });
+    }
+    writeln!(out, "    {group}::check_promoted(t{i}, {columns}, |g| {{").unwrap();
+    out.push_str(&per_group);
+    writeln!(out, "        {}", array(results)).unwrap();
+    writeln!(out, "    }});").unwrap();
 }
 
 fn scan_source(
@@ -716,16 +1319,79 @@ fn ensure_graphs(wiring: &mut Wiring<'_>, out: &mut String) {
     }
 }
 
-fn emit_reads(i: usize, plan: &Plan, lexical: usize, inputs: &mut String, out: &mut String) {
-    for site in crate::reads_closed::sites(plan, i) {
+pub(super) fn text_filter(
+    site: &crate::plan_reads::TextFilter,
+    i: usize,
+    wiring: &mut Wiring<'_>,
+    ids: &[u32],
+    out: &mut String,
+) -> Result<(), Error> {
+    use crate::plan_reads::{TextOperand, TextStep as S};
+    let plan = wiring.plan;
+    let input = site.input;
+    let n = plan.nodes[input as usize].output.capacity;
+    let [l, d, g] = wiring.widths[i].widths;
+    let ty = format!("core::suite_entry::BoundedTermOpening<{l}, {d}, {g}>");
+    if wiring.mode != GenerationMode::Operator {
+        emit_reads(i, wiring, out)?;
+    }
+    for (k, operand) in site.operands.iter().enumerate() {
+        let name = operand.name(i, k);
+        let rhs = match *operand {
+            TextOperand::Column(c) => {
+                writeln!(wiring.inputs, "    {name}: [{ty}; {n}],").unwrap();
+                format!("core::ops_concat::string_column(t{input}, {c}, {name})")
+            }
+            TextOperand::Parameter(p) => {
+                writeln!(wiring.inputs, "    {name}: {ty},").unwrap();
+                format!(
+                    "[core::ops_concat::string_parameter({}, {name}); {n}]",
+                    term(p, ids)
+                )
+            }
+        };
+        writeln!(out, "    let operand_{i}_{k} = {rhs};").unwrap();
+    }
+    let mut next = 0;
+    for (k, step) in site.steps.iter().enumerate() {
+        let combine = |a, b, op| {
+            format!("core::ops_closed_common::combine(test_{i}_{a}, test_{i}_{b}, {op})")
+        };
+        let rhs = match step {
+            S::Ordinary(p) => predicate_source(p, input, None, i, &mut next, wiring, ids, out),
+            S::Not(a) => combine(a, a, 0),
+            S::And(a, b) => combine(a, b, 1),
+            S::Or(a, b) => combine(a, b, 2),
+            S::Compare(op, a, b) => {
+                let descending = matches!(op, Compare::Greater | Compare::GreaterOrEqual);
+                let inclusive = matches!(op, Compare::LessOrEqual | Compare::GreaterOrEqual);
+                format!("core::ops_concat::compare_openings(operand_{i}_{a}, operand_{i}_{b}, {descending}, {inclusive})")
+            }
+        };
+        writeln!(out, "    let test_{i}_{k} = {rhs};").unwrap();
+    }
+    let last = site.steps.len() - 1;
+    writeln!(
+        out,
+        "    ops_core::filter(t{input}, test_{i}_{last}, t{i});"
+    )
+    .unwrap();
+    Ok(())
+}
+
+fn emit_reads(i: usize, wiring: &mut Wiring<'_>, out: &mut String) -> Result<(), Error> {
+    let plan = wiring.plan;
+    let inputs = &mut wiring.inputs;
+    for site in &wiring.widths[i].sites {
         let name = site.name(i);
-        writeln!(
+        emit_read_input(
             inputs,
-            "    {name}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",
-            site.columns.len(),
-            plan.nodes[site.input as usize].output.capacity
-        )
-        .unwrap();
+            &name,
+            plan,
+            wiring.widths,
+            site.input,
+            &site.columns,
+        )?;
         let columns = array(site.columns.iter().map(usize::to_string));
         if site.profiled() {
             let checker = if site.identity_strings {
@@ -754,4 +1420,5 @@ fn emit_reads(i: usize, plan: &Plan, lexical: usize, inputs: &mut String, out: &
             .unwrap();
         }
     }
+    Ok(())
 }

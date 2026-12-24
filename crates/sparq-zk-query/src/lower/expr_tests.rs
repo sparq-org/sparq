@@ -6,8 +6,8 @@ use super::expr::*;
 use super::expr_semantics::{self as mirror, Error};
 use oxrdf::Term;
 use spargebra::{
-    Query,
     algebra::{Expression, GraphPattern},
+    Query,
 };
 
 #[path = "../../../sparq-zk-compose/src/toolchain.rs"]
@@ -246,14 +246,13 @@ fn builtin_edge_entries_in_scope() {
         );
         let golden = &case["expected_rows"];
         assert_eq!(
-            serde_json::json!(
-                rows.iter()
-                    .map(|r| r
-                        .iter()
-                        .map(|t| t.as_ref().map(ToString::to_string))
-                        .collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-            ),
+            serde_json::json!(rows
+                .iter()
+                .map(|r| r
+                    .iter()
+                    .map(|t| t.as_ref().map(ToString::to_string))
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>()),
             *golden,
             "{}",
             case["id"]
@@ -261,16 +260,12 @@ fn builtin_edge_entries_in_scope() {
         included.push((case["id"].as_str().unwrap(), "equal"));
     }
     assert!(included.iter().any(|(id, _)| *id == "division-error"));
-    assert!(
-        included
-            .iter()
-            .any(|(id, _)| *id == "unary-plus-identity-error-byte-stored")
-    );
-    assert!(
-        included
-            .iter()
-            .any(|(id, _)| *id == "unary-plus-valid-identity-large")
-    );
+    assert!(included
+        .iter()
+        .any(|(id, _)| *id == "unary-plus-identity-error-byte-stored"));
+    assert!(included
+        .iter()
+        .any(|(id, _)| *id == "unary-plus-valid-identity-large"));
     eprintln!("builtin expression scope: {included:?}");
 }
 
@@ -313,9 +308,11 @@ fn noir_samples_match_host_mirror() {
         .join("../../zk/noir-query/core")
         .canonicalize()
         .unwrap();
-    for subcommand in ["check", "test"] {
+    // Exercise the expression modules here. The other core modules have
+    // their own filtered gates, including the large ordering suites.
+    for command in [&["check"][..], &["test", "--test-threads", "1", "expr_"]] {
         let out = crate::support::live_tool(&gate, "nargo")
-            .arg(subcommand)
+            .args(command)
             .arg("--program-dir")
             .arg(&core)
             .output()
@@ -361,7 +358,7 @@ fn noir_samples_match_host_mirror() {
         ("bad", "integer", "1", "integer"),
         ("1200", "byte", "2", "integer"),
         (
-            "5192296858534827.628530496329220095",
+            "42535295865117307932.921825928971026431",
             "decimal",
             "1",
             "integer",
@@ -424,9 +421,7 @@ fn noir_samples_match_host_mirror() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains(&format!("{} tests passed", cases.len()))
-    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("{} tests passed", cases.len())));
     // A raw cell has no implementation of the checked-opening contract.
     std::fs::write(scratch.0.join("src/lib.nr"),
         "use core::expr_core::variable;\nuse core::expr_term_contract::TermCell;\npub fn raw(cell:TermCell) { let _=variable::<TermCell,4>(cell); }\n").unwrap();
@@ -451,18 +446,7 @@ fn literal_dispatch_recommendation_table() {
             let expected =
                 expected.map(|v| mirror::bool_term(if op == ExprOp::Eq { v } else { !v }));
             assert_eq!(actual, expected, "{left} {} {right}", op.name());
-            let text = format!("({left}) {} ({right})", op.name());
-            if matches!((left, right), ("\"1\"", "1") | ("1", "\"1\""))
-                || right.ends_with("^^xsd:date")
-            {
-                // The engine still leaves these plain-string comparisons unbound.
-                let query = format!(
-                    "PREFIX xsd:<http://www.w3.org/2001/XMLSchema#> SELECT ({text} AS ?v) {{}}"
-                );
-                assert_eq!(engine(&query, ""), vec![vec![None]], "{text}");
-            } else {
-                compare_engine(&text, None);
-            }
+            compare_engine(&format!("({left}) {} ({right})", op.name()), None);
         }
     }
 }
@@ -477,9 +461,15 @@ impl LiteralPairCases {
             ("\"a\"@en", "\"a\"@en", Ok(true)),
             ("\"a\"@en", "\"b\"@en", Ok(false)),
             ("\"a\"@en", "\"a\"@fr", Ok(false)),
-            ("\"1\"", "1", Ok(false)),
-            ("1", "\"1\"", Ok(false)),
-            ("\"2026-11-13\"", "\"2026-11-13\"^^xsd:date", Ok(false)),
+            ("\"1\"", "1", Err(Error::Sparql)),
+            ("1", "\"1\"", Err(Error::Sparql)),
+            ("\"1\"@en", "1", Ok(false)),
+            ("true", "\"true\"", Err(Error::Sparql)),
+            (
+                "\"2026-11-13\"",
+                "\"2026-11-13\"^^xsd:date",
+                Err(Error::Sparql),
+            ),
             ("\"abc\"^^xsd:integer", "\"a\"", Err(Error::Sparql)),
             ("true", "\"128\"^^xsd:byte", Err(Error::Sparql)),
             ("\"1.2.3\"^^xsd:decimal", "\"a\"", Err(Error::Sparql)),
@@ -536,10 +526,10 @@ fn cell_alias_binding_keeps_rdf_identity() {
 #[test]
 fn numeric_inputs_cannot_shrink_past_capacity() {
     for text in [
-        "\"5192296858534827.628530496329220096\"^^xsd:decimal * 0",
-        "\"5192296858534827.628530496329220096\"^^xsd:decimal = 1",
-        "FLOOR(\"5192296858534827.628530496329220096\"^^xsd:decimal)",
-        "IF(\"5192296858534827.628530496329220096\"^^xsd:decimal,true,false)",
+        "\"42535295865117307932.921825928971026432\"^^xsd:decimal * 0",
+        "\"42535295865117307932.921825928971026432\"^^xsd:decimal = 1",
+        "FLOOR(\"42535295865117307932.921825928971026432\"^^xsd:decimal)",
+        "IF(\"42535295865117307932.921825928971026432\"^^xsd:decimal,true,false)",
     ] {
         assert_eq!(
             mirror::eval(&expression(text), &BTreeMap::new()),
@@ -573,7 +563,7 @@ fn invalid_derived_facets_precede_numeric_capacity() {
 
 #[test]
 fn computed_capacity_survives_boolean_forms_and_empty_membership() {
-    let cap = "(\"5192296858534827.628530496329220095\"^^xsd:decimal + 0.000000000000000001)";
+    let cap = "(\"42535295865117307932.921825928971026431\"^^xsd:decimal + 0.000000000000000001)";
     for text in [
         format!("{cap} IN ()"),
         format!("{cap} NOT IN ()"),

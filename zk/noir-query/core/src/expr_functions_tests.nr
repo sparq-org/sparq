@@ -290,8 +290,13 @@ fn language_matching_examples_and_nul() {
     tagged.lang = 1;
     check_bool(
         term_fn::lang_matches((lane(tagged), false), (lane(text("en".as_bytes())), false)),
-        false,
         true,
+        false,
+    );
+    check_bool(
+        term_fn::lang_matches((lane(text("".as_bytes())), false), (lane(text("".as_bytes())), false)),
+        true,
+        false,
     );
 }
 #[test]
@@ -420,13 +425,15 @@ fn iri_resolution_examples_and_capacity() {
         base,
     );
     assert(!e);
-    assert(v.capacity);
+    assert(!v.capacity);
+    check_text(v.value.lexical, "http://[::1]/".as_bytes());
     let (v, e) = term_fn::iri(
         (lane(short(KIND_LITERAL, DT_STRING, "é".as_bytes())), false),
         base,
     );
     assert(!e);
-    assert(v.capacity);
+    assert(!v.capacity);
+    check_text(v.value.lexical, "http://example.org/a/é".as_bytes());
 }
 fn check_number(
     a: (Lane<crate::expr_core::Numeric>, bool),
@@ -549,6 +556,32 @@ fn numeric_exact_functions_and_boundaries() {
     assert_eq(v.value.len, 0);
     assert_eq(v.value.bytes[0], 0);
 }
+#[test]
+fn numeric_ieee_round_half_towards_positive_infinity() {
+    // Match the engine at the predecessor of 0.5, both sides of a
+    // negative tie, an exponent carry, and the last fractional bit.
+    for sample in [
+        (FLOAT, 0x3effffff, 0),
+        (FLOAT, 0x3f000000, 0x3f800000),
+        (FLOAT, 0xbf000000, 0x80000000),
+        (FLOAT, 0xbf000001, 0xbf800000),
+        (FLOAT, 0x3fc00000, 0x40000000),
+        (FLOAT, 0xc0200000, 0xc0000000),
+        (FLOAT, 0x4affffff, 0x4b000000),
+        (DOUBLE, 0x3fdfffffffffffff, 0),
+        (DOUBLE, 0x3fe0000000000000, 0x3ff0000000000000),
+        (DOUBLE, 0xbfe0000000000000, 0x8000000000000000),
+        (DOUBLE, 0xbfe0000000000001, 0xbff0000000000000),
+        (DOUBLE, 0x4004000000000000, 0x4008000000000000),
+        (DOUBLE, 0xc004000000000000, 0xc000000000000000),
+        (DOUBLE, 0x432fffffffffffff, 0x4330000000000000),
+    ] {
+        let (ty, input, expected) = sample;
+        let rounded = numeric_fn::numeric((lane(floating(ty, input)), false), ROUND);
+        check_number(rounded, ty, false, 0, expected);
+    }
+}
+
 #[test]
 fn numeric_ieee_functions_special_values() {
     for function in [ABS, ROUND, CEIL, FLOOR] {
@@ -911,6 +944,8 @@ fn date_xml_whitespace_and_language_well_formedness() {
         text("zh-cmn-Hans-CN".as_bytes()),
         text("x-private".as_bytes()),
         text("i-klingon".as_bytes()),
+        text("en-a-foo-a-bar".as_bytes()),
+        text("de-1901-1901".as_bytes()),
         text("en-a-foo-x-bar".as_bytes()),
     ] {
         let mut raw: BoundedVec<u8, 64> = BoundedVec::new();
@@ -924,8 +959,6 @@ fn date_xml_whitespace_and_language_well_formedness() {
     for tag in [
         text("abcd-USA".as_bytes()),
         text("en-a".as_bytes()),
-        text("en-a-foo-a-bar".as_bytes()),
-        text("de-1901-1901".as_bytes()),
         text("en-123456789".as_bytes()),
     ] {
         let mut raw: BoundedVec<u8, 64> = BoundedVec::new();
@@ -1005,27 +1038,66 @@ fn iri_absolute_string_preserves_lexical_form() {
 }
 
 #[test]
-fn iri_relative_rootless_base_is_capacity() {
+fn iri_relative_path_cannot_create_an_authority() {
+    let (v, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "..//x".as_bytes())), false),
+        small_text("urn:/a/b".as_bytes()),
+    );
+    assert(e);
+    assert(!v.capacity);
+}
+
+#[test]
+fn iri_relative_rootless_base() {
     let (v, e) = term_fn::iri(
         (lane(short(KIND_LITERAL, DT_STRING, "../c".as_bytes())), false),
         small_text("urn:a/b".as_bytes()),
     );
     assert(!e);
-    assert(v.capacity, "rootless base capacity");
+    assert(!v.capacity);
+    check_text(v.value.lexical, "urn:c".as_bytes());
 }
 
 #[test]
-fn iri_relative_base_capacity_table() {
-    for base in [
+fn iri_relative_base_table() {
+    let bases = [
         small_text("http://é.org/".as_bytes()),
         small_text("http://[::1]/".as_bytes()),
         small_text("urn:a/b".as_bytes()),
-    ] {
-        let (v, e) = term_fn::iri(
-            (lane(short(KIND_LITERAL, DT_STRING, "x".as_bytes())), false),
-            base,
-        );
-        assert(!e);
-        assert(v.capacity);
+        small_text("urn:base:".as_bytes()),
+    ];
+    let expected = [
+        small_text("http://é.org/x".as_bytes()),
+        small_text("http://[::1]/x".as_bytes()),
+        small_text("urn:a/x".as_bytes()),
+        small_text("urn:x".as_bytes()),
+    ];
+    for i in 0..4 {
+        let (v, e) = term_fn::iri((lane(short(KIND_LITERAL, DT_STRING, [120])), false), bases[i]);
+        assert(!e & !v.capacity);
+        assert_eq(v.value.lexical.len, expected[i].len);
+        assert_eq(v.value.lexical.bytes, expected[i].bytes);
     }
+}
+
+#[test]
+fn iri_brackets_and_dot_segments() {
+    let base = small_text("https://h/a/b".as_bytes());
+    let (v, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "./c/../x?q#f".as_bytes())), false), base,
+    );
+    assert(!e & !v.capacity);
+    check_text(v.value.lexical, "https://h/a/x?q#f".as_bytes());
+    let (_, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "http://[1::2::3]/".as_bytes())), false), base,
+    );
+    assert(e);
+    let (_, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "http://[::ffff:1.2.3.4]/".as_bytes())), false), base,
+    );
+    assert(!e);
+    let (_, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "x#f#bad".as_bytes())), false), base,
+    );
+    assert(e);
 }

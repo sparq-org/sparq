@@ -11,6 +11,7 @@ pub(crate) fn evaluate(
     rv: &[Var],
     vars: &[Var],
     capacity: usize,
+    unmatched: Option<u32>,
 ) -> Result<Vec<(Row, [u32; 2])>, Error> {
     let get = |schema: &[Var], row: &[Cell], v: &Var| {
         schema
@@ -20,6 +21,7 @@ pub(crate) fn evaluate(
     };
     let mut result = vec![];
     for (i, a) in left.rows.iter().enumerate() {
+        let start = result.len();
         for (j, b) in right.rows.iter().enumerate() {
             let mut matches = true;
             let row: Row = vars
@@ -38,6 +40,13 @@ pub(crate) fn evaluate(
             if matches {
                 result.push((row, [i as u32, j as u32]));
             }
+            if result.len() > capacity {
+                return Err(Error::Capacity("closed join output".into()));
+            }
+        }
+        if let Some(sentinel) = unmatched.filter(|_| result.len() == start) {
+            let projected = vars.iter().map(|v| get(lv, a, v)).collect();
+            result.push((projected, [i as u32, sentinel]));
             if result.len() > capacity {
                 return Err(Error::Capacity("closed join output".into()));
             }

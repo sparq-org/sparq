@@ -233,7 +233,7 @@ fn sum_numeric_range_overflow() {
     group(data, Table { rows: [[encode(OFFSET + large * 2 * SCALE, false)]], len: 1 }, [], [Aggregate { kind: 2, column: 0, distinct: false }], [[false]; 2], types(), no_having(), encode);
 }
 #[test(should_fail)]
-fn avg_rejects_field_division_for_nonterminating_decimal() {
+fn avg_rejects_field_division() {
     group(Table { rows: [[num(0)], [num(0)], [num(1)]], len: 3 }, Table { rows: [[encode(OFFSET + SCALE / 3, true)]], len: 1 }, [],
         [Aggregate { kind: 5, column: 0, distinct: false }], [[false]; 3], types(), no_having(), encode);
 }
@@ -381,15 +381,15 @@ fn distinct_count_cannot_claim_bag_count() {
 }
 
 #[test]
-fn avg_empty_and_failed_operands_differ() {
+fn avg_distinguishes_missing_variables_from_expression_errors() {
     for explicit_error in [false, true] {
-        let result = if explicit_error { unbound() } else { num(0) };
-        group(Table { rows: [[unbound()]], len: 1 }, Table { rows: [[result]], len: 1 }, [],
+        let expected = if explicit_error { unbound() } else { num(0) };
+        group(Table { rows: [[unbound()]], len: 1 }, Table { rows: [[expected]], len: 1 }, [],
             [Aggregate { kind: 5, column: 0, distinct: false }], [[explicit_error]], types(), no_having(), encode);
     }
 }
 #[test(should_fail_with = "operator rows")]
-fn sum_cannot_silently_omit_a_failed_expression() {
+fn sum_cannot_silently_omit_an_expression_error() {
     group(Table { rows: [[unbound()], [num(2)]], len: 2 }, Table { rows: [[num(2)]], len: 1 }, [],
         [Aggregate { kind: 2, column: 0, distinct: false }], [[true], [false]], types(), no_having(), encode);
 }
@@ -447,4 +447,15 @@ fn aggregate_nonterminating_average_rounds_half_up() {
     group(Table { rows: [[num(0 - 2)], [num(0)], [num(0)]], len: 3 },
         Table { rows: [[encode(OFFSET - 666666666666666667, true)]], len: 1 }, [],
         [Aggregate { kind: 5, column: 0, distinct: false }], [[false]; 3], types(), no_having(), encode);
+}
+
+#[test]
+fn avg_rounds_at_decimal_scale() {
+    let spec = Aggregate { kind: 5, column: 0, distinct: false };
+    group(Table { rows: [[num(0)], [num(0)], [num(1)]], len: 3 },
+        Table { rows: [[encode(OFFSET + 333333333333333333, true)]], len: 1 }, [],
+        [spec], [[false]; 3], types(), no_having(), encode);
+    group(Table { rows: [[num(0 - 2)], [num(0)], [num(0)]], len: 3 },
+        Table { rows: [[encode(OFFSET - 666666666666666667, true)]], len: 1 }, [],
+        [spec], [[false]; 3], types(), no_having(), encode);
 }

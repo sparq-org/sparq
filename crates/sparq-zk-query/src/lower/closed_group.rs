@@ -13,28 +13,11 @@ use spargebra::{
 impl Builder {
     pub(super) fn closed_group(
         &mut self,
-        input: NodeId,
+        mut input: NodeId,
         variables: &[Variable],
         aggregates: &[(Variable, AggregateExpression)],
-        graph: Option<u32>,
+        lexical: bool,
     ) -> Result<NodeId, Error> {
-        // Evaluate each distinct expression once, on every member, before
-        // grouping. Existing variable operands still skip absent bindings.
-        let mut input = input;
-        let mut computed = std::collections::HashMap::new();
-        for (_, agg) in aggregates {
-            if let AggregateExpression::FunctionCall { name, expr, .. } = agg {
-                if matches!(name, AggregateFunction::GroupConcat { .. })
-                    || matches!(expr, Expression::Variable(_))
-                    || computed.contains_key(expr)
-                {
-                    continue;
-                }
-                let var = self.variable(&format!("#aggregate#{}", self.plan.nodes.len()));
-                input = self.extend_expression(input, var, expr, None, graph)?;
-                computed.insert(expr, var);
-            }
-        }
         let keys: Vec<_> = variables
             .iter()
             .map(|v| self.variable(v.as_str()))
@@ -70,7 +53,7 @@ impl Builder {
                 }
             }
         }
-        let input = if schema == original {
+        input = if schema == original {
             input
         } else {
             self.push(Operator::Project(input), schema.clone())?
@@ -78,8 +61,11 @@ impl Builder {
         let mut output = keys.clone();
         let mut specs = vec![];
         let mut concatenations = vec![];
+        // Reuse the same operand and missing-value marker across totals.
+        // DISTINCT changes group membership only after projection.
+        let mut operands = std::collections::HashMap::new();
         for (v, agg) in aggregates {
-            let mut evaluated = false;
+            let mut missing = None;
             let (kind, operand, distinct) = match agg {
                 AggregateExpression::CountSolutions { distinct } => (K::CountAll, None, *distinct),
                 AggregateExpression::FunctionCall {
@@ -99,13 +85,9 @@ impl Builder {
                                 return Err(Error::Unsupported("GROUP_CONCAT operand".into()));
                             };
                             let var = self.variable(arg.as_str());
-                            let column = schema
-                                .iter()
-                                .position(|v| *v == var)
-                                .expect("projected aggregate operand");
                             concatenations.push((
                                 self.variable(v.as_str()),
-                                column,
+                                var,
                                 *distinct,
                                 separator.clone().unwrap_or_else(|| " ".into()),
                             ));
@@ -113,13 +95,30 @@ impl Builder {
                         }
                         _ => return Err(Error::Unsupported(format!("aggregate {name}"))),
                     };
-                    let var = if let Expression::Variable(arg) = expr {
+                    let key = (expr, matches!(kind, K::Sum | K::Avg));
+                    let operand = if let Expression::Variable(arg) = expr {
                         self.variable(arg.as_str())
+                    } else if let Some(&(var, marker)) = operands.get(&key) {
+                        missing = marker;
+                        var
                     } else {
-                        evaluated = true;
-                        computed[expr]
+                        let var = self.variable(&format!("#operand-{}-{}", input, specs.len()));
+                        let value = self.computed_value(&mut input, expr)?;
+                        let flag = if matches!(kind, K::Sum | K::Avg) {
+                            self.missing_member(expr, &value)
+                        } else {
+                            None
+                        };
+                        input = self.bind_column(input, var, value)?;
+                        if let Some(flag) = flag {
+                            let bit = self.variable(&format!("#missing-{var}"));
+                            input = self.bind_column(input, bit, flag)?;
+                            missing = Some(bit);
+                        }
+                        operands.insert(key, (var, missing));
+                        var
                     };
-                    (kind, Some(var), *distinct)
+                    (kind, Some(operand), *distinct)
                 }
             };
             let variable = self.variable(v.as_str());
@@ -128,10 +127,16 @@ impl Builder {
                 variable,
                 kind,
                 operand,
+                evaluated: matches!(agg, AggregateExpression::FunctionCall { expr, .. }
+                    if !matches!(expr, Expression::Variable(_))),
+                lexical: lexical && matches!(kind, K::Sum | K::Avg | K::Min | K::Max),
+                missing,
                 distinct,
-                evaluated,
             });
         }
+        // Compute may have inserted columns before the keys and concat operands.
+        self.plan.scalar_program |= lexical;
+        let schema = self.schema(input);
         let columns: Vec<_> = keys
             .iter()
             .map(|key| {
@@ -157,7 +162,11 @@ impl Builder {
                 output.clone(),
             )?
         };
-        for (variable, column, distinct, separator) in concatenations {
+        for (variable, operand, distinct, separator) in concatenations {
+            let column = schema
+                .iter()
+                .position(|v| *v == operand)
+                .expect("concat operand");
             output.push(variable);
             id = self.push(
                 Operator::Concat {

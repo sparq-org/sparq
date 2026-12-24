@@ -21,6 +21,25 @@ fn sum(out:Table<4,1>){crate::ops_closed_group_plan::group(input(),out,[],[Aggre
 #[test(should_fail_with="operator rows")] fn group_bridge_hidden_sum_operand(){sum(append(empty(),[int(1)],true));}
 #[test(should_fail_with="operator rows")] fn group_bridge_wrong_encoding(){let mut c=int(3);c.enc=c.enc+1;sum(append(empty(),[c],true));}
 #[test(should_fail_with="numeric language")] fn group_bridge_wrong_language(){let mut c=int(3);c.lang=0;sum(append(empty(),[c],true));}
+#[test(should_fail_with = "aggregate integer key is fractional")]
+fn group_bridge_rejects_fractional_integer_result() {
+    let _invalid = encode(OFFSET + 1, false);
+}
+
+#[test(should_fail_with = "suite numeric key prefix")]
+fn group_bridge_missing_numeric_prefix() {
+    let mut c = int(3);
+    c.key = c.key - PREFIX;
+    let _invalid = crate::ops_closed_group_plan::normalize(c);
+}
+
+#[test(should_fail_with = "suite numeric key prefix")]
+fn group_bridge_extra_numeric_prefix() {
+    let mut c = int(3);
+    c.key = c.key + PREFIX;
+    let _invalid = crate::ops_closed_group_plan::normalize(c);
+}
+
 #[test] fn group_bridge_empty_sum_is_zero(){crate::ops_closed_group_plan::group(empty::<4,1>(),append(empty::<4,1>(),[int(0)],true),[],[Aggregate{kind:2,column:0,distinct:false}]);}
 fn iri(n:Field)->TermCell{TermCell{bound:true,kind:1,enc:n,key_class:0,key:0,dt:0,lang:0,scope:0}}
 fn dataset()->crate::ops_core::Dataset<4>{crate::ops_core::Dataset{rows:[[iri(1),iri(2),iri(3)],[unbound();3],[iri(1),iri(2),iri(3)],[unbound();3]],active:[true,false,true,false],graphs:[unbound();4]}}
@@ -175,7 +194,7 @@ fn evaluated_sums(first: TermCell) {
     let out: Table<1, 2> = append(empty(), [first, int(0)], true);
     let args = [Aggregate { kind: 2, column: 0, distinct: false },
                 Aggregate { kind: 2, column: 1, distinct: false }];
-    crate::ops_closed_group_plan::group_evaluated(rows, out, [], args, [true, false]);
+    crate::ops_closed_group_plan::expressions(rows, out, [], args, [true, false]);
 }
 
 #[test]

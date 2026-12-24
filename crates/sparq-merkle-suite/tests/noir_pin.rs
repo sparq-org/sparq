@@ -100,6 +100,8 @@ fn every_noir_constant_equals_its_rust_source() {
         "double",
         "float",
         "dateTime",
+        "dateTimeStamp",
+        "dayTimeDuration",
         "boolean",
         "string",
         "date",

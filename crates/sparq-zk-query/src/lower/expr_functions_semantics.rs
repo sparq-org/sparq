@@ -1,5 +1,5 @@
 //! Independent value semantics for the term, temporal and numeric function group.
-use super::expr::{ExprOp, LaneType, constant_type};
+use super::expr::{constant_type, ExprOp, LaneType};
 use super::expr_semantics::{self as base, Error, Number, Result, XSD};
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
@@ -103,9 +103,13 @@ fn numeric(term: &Term, op: &ExprOp) -> Result {
                     _ => negative && r != 0,
                 };
                 let v = (q + BigInt::from(u8::from(inc))) * SCALE;
-                if negative { -v } else { v }
+                if negative {
+                    -v
+                } else {
+                    v
+                }
             };
-            if v.abs() >= (BigInt::from(1) << 112) {
+            if v.abs() >= (BigInt::from(1) << crate::closed_arith::EXACT_BITS) {
                 return Err(Error::Capacity);
             }
             Number::Exact(v, ty)
@@ -300,10 +304,17 @@ pub(super) fn compare_dates(a: &Term, b: &Term, op: &ExprOp) -> std::result::Res
     if a.is_date != b.is_date {
         return Err(Error::Sparql);
     }
-    if a.offset.is_some() != b.offset.is_some() {
-        return Err(Error::Capacity);
+    let x = (seconds(&a), &a.fraction);
+    let y = (seconds(&b), &b.fraction);
+    // A missing timezone spans the closed interval from -14:00 to +14:00.
+    const WINDOW: i64 = 14 * 3600;
+    if a.offset.is_some() != b.offset.is_some()
+        && (x.0 + WINDOW, x.1) >= y
+        && (y.0 + WINDOW, y.1) >= x
+    {
+        return Err(Error::Sparql);
     }
-    let order = (seconds(&a), &a.fraction).cmp(&(seconds(&b), &b.fraction));
+    let order = x.cmp(&y);
     Ok(match op {
         ExprOp::Eq => order.is_eq(),
         ExprOp::Ne => !order.is_eq(),
@@ -378,46 +389,12 @@ fn resolve(source: &Term, base: &Term) -> Result {
     let Term::NamedNode(base) = base else {
         return Err(Error::Sparql);
     };
-    if text
-        .bytes()
-        .any(|b| b <= 32 || b == 127 || b"<>\"{}|\\^`".contains(&b))
-    {
-        return Err(Error::Sparql);
-    }
-    if !text.is_ascii() || text.contains(['[', ']']) {
-        return Err(Error::Capacity);
-    }
-    let query = format!(
-        "BASE <{base}> SELECT * WHERE {{ <{text}> <urn:p> <urn:o> }}",
-        base = base.as_str()
-    );
-    let spargebra::Query::Select { pattern, .. } = spargebra::SparqlParser::new()
-        .parse_query(&query)
-        .map_err(|_| Error::Sparql)?
-    else {
-        unreachable!();
-    };
-    let spargebra::algebra::GraphPattern::Project { inner, .. } = pattern else {
-        return Err(Error::Sparql);
-    };
-    let spargebra::algebra::GraphPattern::Bgp { patterns } = *inner else {
-        return Err(Error::Sparql);
-    };
-    let Some(spargebra::term::TriplePattern {
-        subject: spargebra::term::TermPattern::NamedNode(n),
-        ..
-    }) = patterns.first()
-    else {
-        return Err(Error::Sparql);
-    };
-    let base_path = base.as_str().split_once(':').map_or("", |(_, path)| path);
-    let base_capacity = !base.as_str().is_ascii()
-        || base.as_str().contains(['[', ']'])
-        || !base_path.starts_with('/');
-    if NamedNode::new(text).is_err() && base_capacity {
-        return Err(Error::Capacity);
-    }
-    Ok(n.clone().into())
+    // The engine preserves absolute spellings, including dot segments.
+    // Only relative references are resolved against the public base.
+    let iri = oxiri::Iri::parse(text.to_owned())
+        .or_else(|_| oxiri::Iri::parse(base.as_str())?.resolve(text))
+        .map_err(|_| Error::Sparql)?;
+    Ok(NamedNode::new_unchecked(iri.into_inner()).into())
 }
 pub(super) fn function(op: &ExprOp, args: &[std::result::Result<Term, Error>]) -> Result {
     let a = args[0].as_ref().map_err(|e| *e)?;

@@ -2,7 +2,10 @@
 use crate::expr_term_contract::{CheckedOpening, TermCell};
 
 pub global SCALE: Field = 1000000000000000000;
-pub global EXACT_LIMIT: Field = 5192296858534827628530496329220096; // 2^112
+// Scaled signed 64-bit operands and their sums fit before promotion.
+// Products below 2^(2 * EXACT_BITS) must remain below the field modulus.
+pub global EXACT_BITS: u32 = 125;
+pub global EXACT_LIMIT: Field = ((1 as u128) << (EXACT_BITS as u128)) as Field;
 pub global INTEGER: u8 = 0;
 pub global DECIMAL: u8 = 1;
 pub global FLOAT: u8 = 2;
@@ -75,7 +78,7 @@ pub fn floating(ty: u8, bits: u64) -> Numeric {
 pub fn check_numeric(value: Numeric) {
     assert(value.ty <= DOUBLE, "numeric tag");
     if value.ty <= DECIMAL {
-        value.magnitude.assert_max_bit_size::<112>();
+        value.magnitude.assert_max_bit_size::<EXACT_BITS>();
         assert(value.bits == 0, "inactive bits");
         assert(!value.negative | (value.magnitude != 0), "exact signed zero");
         if value.ty == INTEGER {

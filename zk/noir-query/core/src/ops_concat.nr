@@ -16,7 +16,8 @@ fn collect<let A: u32, let V: u32, let G: u32, let W: u32, let L: u32, let S: u3
     input: Table<A,V>, group: [TermCell;W], keys: [u32;G], column: u32, distinct: bool,
     separator: [u8;S], reads: [BoundedTermOpening<L,D,T>;A],
 ) -> TermCell {
-    let mut text: BoundedVec<u8, A * (L + S)> = BoundedVec::new();
+    let mut bytes: [u8; A * (L + S)] = [0; A * (L + S)];
+    let mut len = 0;
     let mut included = [false; A];
     let mut started = false;
     let mut invalid = false;
@@ -38,14 +39,24 @@ fn collect<let A: u32, let V: u32, let G: u32, let W: u32, let L: u32, let S: u3
             }
         }
         included[i] = take;
-        if take & started {
-            for j in 0..S { text.push(separator[j]); }
+        // At most L + S bytes per member. Write zero at the next
+        // free position when skipping a byte, preserving canonical
+        // padding without copying the entire buffer on each branch.
+        for j in 0..S {
+            let emit = take & started;
+            assert(len < A * (L + S));
+            bytes[len] = if emit { separator[j] } else { 0 };
+            len = len + emit as u32;
         }
         for j in 0..L {
-            if take & (j < reads[i].lexical_len) { text.push(reads[i].lexical[j]); }
+            let emit = take & (j < reads[i].lexical_len);
+            assert(len < A * (L + S));
+            bytes[len] = if emit { reads[i].lexical[j] } else { 0 };
+            len = len + emit as u32;
         }
         started = started | take;
     }
+    let text = BoundedVec::from_parts_unchecked(bytes, len);
     if invalid { crate::table::unbound() } else { string_cell(text) }
 }
 
@@ -64,7 +75,11 @@ pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
     for key in keys { assert(key < V, "concat key"); }
     let members = crate::ops_sequence::permuted(input, permutation);
     for i in 0..A {
-        crate::ops_sequence::check_read(members.rows[i][column], reads[i]);
+        let member = members.rows[i][column];
+        // STR fails on blanks, including synthetic graph subjects with no
+        // credential spelling. Require canonical padding for the unused read.
+        let operand = if member.kind == 2 { crate::table::unbound() } else { member };
+        crate::ops_lexical::check_read(operand, reads[i]);
         if inline {
             assert(permutation[i] == i, "concat public sequence");
         } else if i > 0 {
@@ -89,32 +104,53 @@ pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
     }
 }
 
-// Relational FILTER and HAVING on a concatenation require the full bytes.
-// Both arguments are opened against their exact term identities. A missing
-// value or a type error drops the row.
-pub fn string_filter<let A: u32, let V: u32, let R: u32, let L: u32, let D: u32, let T: u32>(
-    input: Table<A,V>, column: u32, parameter: TermCell,
-    descending: bool, inclusive: bool, reference: BoundedTermOpening<L,D,T>,
-    reads: [BoundedTermOpening<L,D,T>; A], out: Table<R,V>,
-) {
-    assert(column < V, "string filter column");
-    crate::ops_sequence::check_read(parameter, reference);
-    let dt = crate::suite_constants::DT_STRING;
-    assert(parameter.bound & (parameter.kind == 3) & (parameter.dt == dt), "string filter constant");
-    let mut keep = [false; A];
+// Return a checked opening for each argument once. The column sentinel is
+// the ABI width and denotes an absent variable. Non-strings yield an
+// expression error, so neither their key nor their spelling is consumed.
+pub fn string_column<let A: u32, let V: u32, let L: u32, let D: u32, let T: u32>(
+    input: Table<A,V>, column: u32, reads: [BoundedTermOpening<L,D,T>; A],
+) -> [BoundedTermOpening<L,D,T>; A] {
+    assert(column <= V, "string filter column");
     for i in 0..A {
-        let cell = input.rows[i][column];
-        crate::ops_sequence::check_read(cell, reads[i]);
-        let (lt, eq) = crate::ops_sequence::lexical_order(reads[i], reference);
-        let valid = cell.bound & (cell.kind == 3) & (cell.dt == dt);
-        keep[i] = valid & (if eq { inclusive } else { lt != descending });
+        let cell = if column < V { input.rows[i][column] } else { crate::table::unbound() };
+        check_string(cell, reads[i]);
     }
-    crate::table::assert_selection(input, keep, out);
+    reads
+}
+
+fn check_string<let L: u32, let D: u32, let T: u32>(
+    cell: TermCell, raw: BoundedTermOpening<L,D,T>,
+) {
+    let valid = cell.bound & (cell.kind == 3) & (cell.dt == crate::suite_constants::DT_STRING);
+    crate::ops_lexical::check_read(if valid { cell } else { crate::table::unbound() }, raw);
+}
+
+pub fn string_parameter<let L: u32, let D: u32, let T: u32>(
+    parameter: TermCell, raw: BoundedTermOpening<L,D,T>,
+) -> BoundedTermOpening<L,D,T> {
+    check_string(parameter, raw);
+    raw
+}
+
+// Both openings were checked against their source cells. Preserve the
+// error bit for logical NOT, AND and OR before applying the selection.
+pub fn compare_openings<let A: u32, let L: u32, let D: u32, let T: u32>(
+    left: [BoundedTermOpening<L,D,T>; A], right: [BoundedTermOpening<L,D,T>; A],
+    descending: bool, inclusive: bool,
+) -> [crate::ops_core::Boolean; A] {
+    let mut result = [crate::ops_core::Boolean { value: false, is_error: true }; A];
+    for i in 0..A {
+        let (lt, eq) = crate::ops_sequence::lexical_order(left[i], right[i]);
+        let valid = left[i].bound & right[i].bound;
+        let value = if eq { inclusive } else { lt != descending };
+        result[i] = crate::ops_core::Boolean { value: valid & value, is_error: !valid };
+    }
+    result
 }
 
 #[test]
 fn order_concat_profile_wide_language() {
-    let mut credentials: [crate::ops_core_profile::QuadOpening<256,256>; 1] = std::mem::zeroed();
+    let mut credentials: [crate::ops_core_profile::BoundedQuadOpening<256,256,256,128>; 1] = std::mem::zeroed();
     let mut object = credentials[0].object;
     object.kind = 3;
     let dt = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".as_bytes();

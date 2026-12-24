@@ -15,13 +15,15 @@ use std::collections::BTreeSet;
 
 /// The initial issuer registry uses the shared membership relation.
 pub const ISSUER_DEPTH: u32 = 4;
-/// Maximum object lexical backing in the wide opening profile.
-pub const LEXICAL_CAPACITY: usize = 256;
-/// Maximum resource lexical backing in the wide opening profile.
-pub const RESOURCE_CAPACITY: usize = 256;
-/// Scalar lexical backing used by value-key checks.
-pub const SCALAR_CAPACITY: usize = 32;
-/// Datatype and language backing in the bounded credential profile.
+/// Maximum object lexical backing across credential profiles.
+pub const LEXICAL_CAPACITY: usize = crate::capacity::OpeningProfile::Wide.limits().object as usize;
+/// Maximum resource lexical backing across credential profiles.
+pub const RESOURCE_CAPACITY: usize =
+    crate::capacity::OpeningProfile::Wide.limits().resource as usize;
+/// Maximum credential scalar lexical backing. The actual key check
+/// uses the selected opening profile's object bound.
+pub const SCALAR_CAPACITY: usize = LEXICAL_CAPACITY;
+/// Datatype and language backing of compact objects and credential metadata.
 pub const DATATYPE_CAPACITY: usize = 41;
 pub const LANGUAGE_CAPACITY: usize = 1;
 /// Creation and verification-method witness backing capacities.
@@ -480,6 +482,7 @@ pub fn assemble_dataset(
         counts,
         graph_request: Some(request_digest),
         issuer_graph: Some(issuer_graph),
+        vocabulary: vec![],
     })
 }
 
@@ -488,6 +491,7 @@ pub(crate) fn messages_for_plan(
     plan: &crate::plan::Plan,
     credentials: &[Credential],
 ) -> Result<Vec<Word>, Error> {
+    plan.check_final_shape()?;
     if credentials.len() > plan.bounds().credentials as usize {
         return Err(Error::Capacity("credential dataset".into()));
     }
@@ -556,7 +560,9 @@ pub fn assemble_issuer_dataset(
         Credential::authorization_path_for_member(&member, trust_members)?;
         issuers.push(SuiteEncoder.encode(&Term::NamedNode(member.issuer))?);
     }
-    assemble_dataset(&opened, &issuers, request_digest)
+    let mut dataset = assemble_dataset(&opened, &issuers, request_digest)?;
+    dataset.vocabulary = crate::lexical::vocabulary(credentials.iter().map(|c| c.quads()))?;
+    Ok(dataset)
 }
 
 /// Salted commitment to the ordered suite messages. This low-level encoding

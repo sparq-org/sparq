@@ -5,7 +5,7 @@ use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 use oxrdf::{Literal, NamedNode, Term};
 
-use super::expr::{Expr, ExprOp, LaneType, constant_type};
+use super::expr::{constant_type, Expr, ExprOp, LaneType};
 
 pub(super) const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const SCALE: i128 = 1_000_000_000_000_000_000;
@@ -105,7 +105,7 @@ pub(super) fn number(term: &Term) -> std::result::Result<Number, Error> {
             if ty == LaneType::Integer && !integer_facets(&value, &dt) {
                 return Err(Error::Sparql);
             }
-            if value.abs() >= (BigInt::from(1) << 112) {
+            if value.abs() >= (BigInt::from(1) << crate::closed_arith::EXACT_BITS) {
                 return Err(Error::Capacity);
             }
             Ok(Number::Exact(value, ty))
@@ -294,6 +294,14 @@ fn compare(a: &Term, b: &Term, op: &ExprOp) -> std::result::Result<bool, Error> 
             if !same {
                 check_literal(a, at)?;
                 check_literal(b, bt)?;
+                let temporal = |ty| matches!(ty, LaneType::Date | LaneType::DateTime);
+                if at != bt
+                    && left.language().is_none()
+                    && right.language().is_none()
+                    && !(temporal(at) && temporal(bt))
+                {
+                    return Err(Error::Sparql);
+                }
             }
             return Ok(if *op == ExprOp::Eq { same } else { !same });
         }
@@ -358,7 +366,7 @@ fn arithmetic(a: &Term, b: &Term, op: &ExprOp) -> Result {
                 n / y
             }
         };
-        if z.abs() >= (BigInt::from(1) << 112) {
+        if z.abs() >= (BigInt::from(1) << crate::closed_arith::EXACT_BITS) {
             return Err(Error::Capacity);
         }
         Number::Exact(z, ty)

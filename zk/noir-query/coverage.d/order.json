@@ -3161,6 +3161,99 @@
       }
     },
     {
+      "id": "operand-decimal-scale",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (SUM(DISTINCT ?v) AS ?s) (AVG(?v) AS ?a) WHERE { ?x <urn:p> ?v }",
+        "dataset": "<urn:a> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#int> .\n<urn:b> <urn:p> \"0.0000000000000000007\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s",
+                "a"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"2.0000000000000000007\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                  "\"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "operand-invalid-subtype",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (SUM(DISTINCT ?v) AS ?s) (AVG(?v) AS ?a) WHERE { ?x <urn:p> ?v }",
+        "dataset": "<urn:a> <urn:p> \"128\"^^<http://www.w3.org/2001/XMLSchema#byte> .\n<urn:b> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#positiveInteger> .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s",
+                "a"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  null,
+                  null
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "operand-wide-integer",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (SUM(DISTINCT ?v) AS ?s) (AVG(?v) AS ?a) WHERE { VALUES ?v { \"340282366920938463464\"^^<http://www.w3.org/2001/XMLSchema#integer> \"340282366920938463464\"^^<http://www.w3.org/2001/XMLSchema#integer> } }",
+        "dataset": "",
+        "rows": 2,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s",
+                "a"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"340282366920938463464\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                  "\"340282366920938463464.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "operand-expression-error",
       "status": "passing",
       "fixture": {
@@ -3243,6 +3336,9 @@
         "operand-large-decimal",
         "operand-rounded-average",
         "operand-large-integer",
+        "operand-decimal-scale",
+        "operand-invalid-subtype",
+        "operand-wide-integer",
         "operand-expression-error"
       ],
       "rejection_cases": [

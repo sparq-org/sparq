@@ -156,7 +156,8 @@ fn constant_default_opening_matches_the_general_suite_constructor(){
 }
 
 /// Preserve the closed profile's selected literal bound on shared profile openings.
-pub fn profile_literal_capacity<let N:u32,let R:u32,let L:u32>(raw:[crate::ops_core_profile::QuadOpening<R,L>;N],count:u32,limit:u32){
+pub fn profile_literal_capacity<let N:u32,let R:u32,let L:u32,let D:u32,let G:u32>(
+    raw:[crate::ops_core_profile::BoundedQuadOpening<R,L,D,G>;N],count:u32,limit:u32){
     assert(count<=N,"closed credential count");
     for i in 0..N {assert((i>=count)|(raw[i].object.kind!=3)|(raw[i].object.lexical_len<=limit),"closed credential literal capacity");}
 }

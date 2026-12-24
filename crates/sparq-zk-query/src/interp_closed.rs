@@ -12,6 +12,7 @@ pub(super) fn evaluate(
     default_graph: &[[Cell; 4]],
     input_dataset: &Dataset,
     params: &[Option<Cell>],
+    lexical: &mut crate::lexical::Terms,
 ) -> Result<Vec<Row>, Error> {
     let needs_graphs = crate::credential_graphs::is_profile(plan)
         || matches!(
@@ -19,14 +20,14 @@ pub(super) fn evaluate(
             C::GraphScan { .. }
                 | C::GraphSeed { .. }
                 | C::Graph { .. }
-                | C::Scan { credential: Some(_), .. }
+                | C::Scan {
+                    credential: Some(_),
+                    ..
+                }
                 | C::PathReach { scope: Some(_), .. }
                 | C::PathNegated { scope: Some(_), .. }
         );
-    if needs_graphs
-        && !input_dataset.counts.is_empty()
-        && input_dataset.graph_request.is_none()
-    {
+    if needs_graphs && !input_dataset.counts.is_empty() && input_dataset.graph_request.is_none() {
         return Err(Error::Unsupported(
             "complete credential graph view; use evaluate_cells_for_request or evaluate_for_request"
                 .into(),
@@ -36,8 +37,11 @@ pub(super) fn evaluate(
         if index == plan.capacity.credentials {
             Ok(input_dataset.issuer_graph)
         } else {
-            crate::credential::credential_graph(input_dataset.graph_request.unwrap_or_default(), index)
-                .map(Some)
+            crate::credential::credential_graph(
+                input_dataset.graph_request.unwrap_or_default(),
+                index,
+            )
+            .map(Some)
         }
     };
     let rows = |id: NodeId| &tables[id as usize].rows;
@@ -45,10 +49,12 @@ pub(super) fn evaluate(
     let vars = &node.output.variables;
     let selected_graph = |index| {
         let graph = graph_name(index)?;
-        Ok::<_, Error>(input_dataset
-            .quads
-            .iter()
-            .filter(move |q| graph.is_some_and(|g| q[3].same_term(g))))
+        Ok::<_, Error>(
+            input_dataset
+                .quads
+                .iter()
+                .filter(move |q| graph.is_some_and(|g| q[3].same_term(g))),
+        )
     };
     let path_source = |scope: Option<(NodeId, u32)>| {
         let triple = |q: &[Cell; 4]| [q[0], q[1], q[2]];
@@ -81,9 +87,29 @@ pub(super) fn evaluate(
         (all, row)
     };
     Ok(match op {
-        C::Join {left,right} => crate::interp_closed_join::evaluate(&tables[*left as usize],schema(*left),&tables[*right as usize],schema(*right),vars,node.output.capacity as usize)?.into_iter().map(|(row,_)|row).collect(),
+        C::Join { left, right }
+        | C::LeftJoin {
+            left,
+            right,
+            condition: None,
+            ..
+        } => crate::interp_closed_join::evaluate(
+            &tables[*left as usize],
+            schema(*left),
+            &tables[*right as usize],
+            schema(*right),
+            vars,
+            node.output.capacity as usize,
+            matches!(op, C::LeftJoin { .. }).then_some(plan.nodes[*right as usize].output.capacity),
+        )?
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect(),
         C::CredentialProfile { literal_types, .. } => {
-            crate::credential_graphs::check_literal_types(*literal_types, &complete_credentials(input_dataset)?)?;
+            crate::credential_graphs::check_literal_types(
+                *literal_types,
+                &complete_credentials(input_dataset)?,
+            )?;
             vec![vec![]]
         }
         C::GraphScan {
@@ -91,7 +117,12 @@ pub(super) fn evaluate(
             selector,
             context,
         } => {
-            let slots = [pattern[0].clone(), pattern[1].clone(), pattern[2].clone(), selector.clone()];
+            let slots = [
+                pattern[0].clone(),
+                pattern[1].clone(),
+                pattern[2].clone(),
+                selector.clone(),
+            ];
             scan_rows(
                 &slots,
                 vars,
@@ -144,7 +175,7 @@ pub(super) fn evaluate(
                 schema(*input),
                 keys,
                 aggregates,
-                node.output.capacity as usize,
+                lexical,
             )?
             .rows
         }
@@ -176,7 +207,7 @@ pub(super) fn evaluate(
         C::LeftJoin {
             left,
             right,
-            condition,
+            condition: Some(condition),
             context,
         } => {
             let mut output = vec![];
@@ -199,14 +230,15 @@ pub(super) fn evaluate(
                         .collect();
                     if compatible {
                         let (eval_vars, eval_row) = context_row(*context, vars, &merged);
-                        let (pass, error) = condition
-                            .as_ref()
-                            .map(|e| {
-                                eval::<false>(e, &eval_vars, &eval_row, params, &plan.parameters)
-                                    .and_then(Value::ebv)
-                            })
-                            .transpose()?
-                            .unwrap_or((true, false));
+                        let (pass, error) = eval_opened::<false>(
+                            condition,
+                            &eval_vars,
+                            &eval_row,
+                            params,
+                            &plan.parameters,
+                            Some(lexical),
+                        )?
+                        .ebv()?;
                         if pass && !error {
                             matched = true;
                             output.push(merged);
@@ -216,6 +248,37 @@ pub(super) fn evaluate(
                 if !matched {
                     output.push(vars.iter().map(|v| lookup(schema(*left), a, *v)).collect());
                 }
+            }
+            output
+        }
+        C::Compute { input, bindings } => {
+            let source = schema(*input);
+            let mut output = vec![];
+            for row in rows(*input) {
+                let mut result: Row = vars.iter().map(|v| lookup(source, row, *v)).collect();
+                for (var, expr) in bindings {
+                    let column = vars.iter().position(|v| v == var).expect("computed column");
+                    result[column] = if let Some((op, variable)) = expr.lexical() {
+                        lexical.evaluate(
+                            op,
+                            lookup(source, row, variable),
+                            expr.extra_arguments(),
+                            plan,
+                            |v| lookup(source, row, v),
+                        )?
+                    } else {
+                        eval_opened::<false>(
+                            expr,
+                            source,
+                            row,
+                            params,
+                            &plan.parameters,
+                            Some(lexical),
+                        )?
+                        .cell()?
+                    };
+                }
+                output.push(result);
             }
             output
         }
@@ -302,8 +365,7 @@ pub(super) fn evaluate(
             };
             let present = *credential == plan.capacity.credentials
                 || (*credential as usize) < input_dataset.counts.len();
-            if present && graph.is_some_and(|graph| !selected.bound || selected.same_term(graph))
-            {
+            if present && graph.is_some_and(|graph| !selected.bound || selected.same_term(graph)) {
                 rows(*context).clone()
             } else {
                 vec![]
@@ -315,7 +377,9 @@ pub(super) fn evaluate(
             name,
             selector,
         } => {
-            let Some(graph) = graph_name(*name)? else { return Ok(vec![]) };
+            let Some(graph) = graph_name(*name)? else {
+                return Ok(vec![]);
+            };
             let mut output = vec![];
             if let Some(c) = rows(*context).first() {
                 for row in rows(*input) {
@@ -363,8 +427,13 @@ pub(super) fn evaluate(
             let mut output = vec![];
             for (i, r) in rows(*input).iter().enumerate() {
                 let (eval_vars, eval_row) = context_row(*context, schema(*input), r);
-                let bound =
-                    boolean::<false>(predicate, i, &eval_vars, &eval_row, params, tables, plan)?;
+                let bound = Predicates {
+                    params,
+                    tables,
+                    plan,
+                    terms: Some(lexical),
+                }
+                .boolean::<false>(predicate, i, &eval_vars, &eval_row)?;
                 output.push(
                     vars.iter()
                         .map(|v| {
@@ -387,8 +456,13 @@ pub(super) fn evaluate(
             let mut output = vec![];
             for (i, r) in rows(*input).iter().enumerate() {
                 let (vars, row) = context_row(*context, schema(*input), r);
-                let (v, e) =
-                    predicate_value::<false>(predicate, i, &vars, &row, params, tables, plan)?;
+                let (v, e) = Predicates {
+                    params,
+                    tables,
+                    plan,
+                    terms: Some(lexical),
+                }
+                .value::<false>(predicate, i, &vars, &row)?;
                 if v && !e {
                     output.push(r.clone());
                 }
@@ -397,88 +471,103 @@ pub(super) fn evaluate(
         }
     })
 }
-pub(crate) fn boolean<const RELEASED: bool>(
-    p: &Predicate,
-    index: usize,
-    vars: &[Var],
-    row: &[Cell],
-    params: &[Option<Cell>],
-    tables: &[Table],
-    plan: &Plan,
-) -> Result<Cell, Error> {
-    let (value, error) = predicate_value::<RELEASED>(p, index, vars, row, params, tables, plan)?;
-    if error {
-        Ok(Cell::default())
-    } else {
-        crate::credential::SuiteEncoder.encode(&oxrdf::Literal::from(value).into())
-    }
+
+pub(crate) struct Predicates<'a> {
+    pub params: &'a [Option<Cell>],
+    pub tables: &'a [Table],
+    pub plan: &'a Plan,
+    pub terms: Option<&'a crate::lexical::Terms>,
 }
 
-pub(crate) fn predicate_value<const RELEASED: bool>(
-    p: &Predicate,
-    index: usize,
-    vars: &[Var],
-    row: &[Cell],
-    params: &[Option<Cell>],
-    tables: &[Table],
-    plan: &Plan,
-) -> Result<(bool, bool), Error> {
-    Ok(match p {
-        Predicate::Arithmetic(e) => e.evaluate(vars, row, params)?,
-        Predicate::Expression(e) => {
-            eval::<RELEASED>(e, vars, row, params, &plan.parameters)?.ebv()?
+impl Predicates<'_> {
+    pub(crate) fn boolean<const RELEASED: bool>(
+        &self,
+        p: &Predicate,
+        index: usize,
+        vars: &[Var],
+        row: &[Cell],
+    ) -> Result<Cell, Error> {
+        let (value, error) = self.value::<RELEASED>(p, index, vars, row)?;
+        if error {
+            Ok(Cell::default())
+        } else {
+            crate::credential::SuiteEncoder.encode(&oxrdf::Literal::from(value).into())
         }
-        Predicate::Exists(ids) => (!tables[ids[index] as usize].rows.is_empty(), false),
-        Predicate::Membership {
-            variable,
-            start,
-            count,
-        } => {
-            let Parameter::Index(count) = plan.parameters[*count as usize] else {
-                return Err(Error::Invalid("membership length parameter".into()));
-            };
-            if count as usize > crate::plan::IN_CAPACITY {
-                return Err(Error::Capacity("IN list".into()));
+    }
+
+    pub(crate) fn value<const RELEASED: bool>(
+        &self,
+        p: &Predicate,
+        index: usize,
+        vars: &[Var],
+        row: &[Cell],
+    ) -> Result<(bool, bool), Error> {
+        let Self {
+            params,
+            tables,
+            plan,
+            terms,
+        } = *self;
+        Ok(match p {
+            Predicate::Arithmetic(e) => e.evaluate(vars, row, params)?,
+            Predicate::Expression(e) => {
+                eval_opened::<RELEASED>(e, vars, row, params, &plan.parameters, terms)?.ebv()?
             }
-            let cell = vars
-                .iter()
-                .position(|v| v == variable)
-                .map_or(Cell::default(), |i| row[i]);
-            let found = (*start..*start + count)
-                .any(|p| params[p as usize].is_some_and(|c| cell.same_term(c)));
-            (cell.bound && found, false)
-        }
-        Predicate::SemiJoin(id) => {
-            let schema = &plan.nodes[*id as usize].output.variables;
-            let found = tables[*id as usize].rows.iter().any(|b| {
-                vars.iter().zip(row).all(|(v, l)| {
-                    let r = lookup(schema, b, *v);
-                    !l.bound || !r.bound || l.same_term(r)
-                })
-            });
-            (found, false)
-        }
-        Predicate::Not(a) => {
-            let (v, e) = predicate_value::<RELEASED>(a, index, vars, row, params, tables, plan)?;
-            (!v, e)
-        }
-        Predicate::And(a, b) | Predicate::Or(a, b) => {
-            let (a, ae) = predicate_value::<RELEASED>(a, index, vars, row, params, tables, plan)?;
-            let (b, be) = predicate_value::<RELEASED>(b, index, vars, row, params, tables, plan)?;
-            if matches!(p, Predicate::And(..)) {
-                (a && b, (ae || be) && !(!a && !ae || !b && !be))
-            } else {
-                (a || b, (ae || be) && !(a && !ae || b && !be))
+            Predicate::Exists(ids) => (!tables[ids[index] as usize].rows.is_empty(), false),
+            Predicate::Membership {
+                variable,
+                start,
+                count,
+            } => {
+                let Parameter::Index(count) = plan.parameters[*count as usize] else {
+                    return Err(Error::Invalid("membership length parameter".into()));
+                };
+                if count as usize > crate::plan::IN_CAPACITY {
+                    return Err(Error::Capacity("IN list".into()));
+                }
+                let cell = vars
+                    .iter()
+                    .position(|v| v == variable)
+                    .map_or(Cell::default(), |i| row[i]);
+                let found = (*start..*start + count)
+                    .any(|p| params[p as usize].is_some_and(|c| cell.same_term(c)));
+                (cell.bound && found, false)
             }
-        }
-    })
+            Predicate::SemiJoin(id) => {
+                let schema = &plan.nodes[*id as usize].output.variables;
+                let found = tables[*id as usize].rows.iter().any(|b| {
+                    vars.iter().zip(row).all(|(v, l)| {
+                        let r = lookup(schema, b, *v);
+                        !l.bound || !r.bound || l.same_term(r)
+                    })
+                });
+                (found, false)
+            }
+            Predicate::Not(a) => {
+                let (v, e) = self.value::<RELEASED>(a, index, vars, row)?;
+                (!v, e)
+            }
+            Predicate::And(a, b) | Predicate::Or(a, b) => {
+                let (a, ae) = self.value::<RELEASED>(a, index, vars, row)?;
+                let (b, be) = self.value::<RELEASED>(b, index, vars, row)?;
+                if matches!(p, Predicate::And(..)) {
+                    (a && b, (ae || be) && !(!a && !ae || !b && !be))
+                } else {
+                    (a || b, (ae || be) && !(a && !ae || b && !be))
+                }
+            }
+        })
+    }
 }
 
 fn complete_credentials(dataset: &Dataset) -> Result<Vec<CredentialCells>, Error> {
     let mut credentials = vec![CredentialCells { quads: vec![] }; dataset.counts.len()];
     let named = dataset.quads.iter().any(|q| q[3].bound);
     for q in &dataset.quads {
-        if dataset.issuer_graph.is_some_and(|graph| q[3].same_term(graph)) {
+        if dataset
+            .issuer_graph
+            .is_some_and(|graph| q[3].same_term(graph))
+        {
             continue;
         }
         if q[3].bound {

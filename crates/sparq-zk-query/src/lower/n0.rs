@@ -2,7 +2,6 @@
 
 use super::Builder;
 use crate::{plan::*, Error};
-use sparq_merkle_suite::keys::key_class;
 use spargebra::{
     algebra::{
         AggregateExpression, AggregateFunction as Agg, Expression, Function, GraphPattern,
@@ -10,6 +9,7 @@ use spargebra::{
     },
     term::{NamedNodePattern, TermPattern, Variable},
 };
+use sparq_merkle_suite::keys::key_class;
 
 impl Builder {
     pub(super) fn slot(&mut self, term: &TermPattern) -> Result<Slot, Error> {
@@ -124,32 +124,61 @@ impl Builder {
                     )
                 }
             }
-            E::FunctionCall(f, _) => return Err(Error::Unsupported(f.to_string())),
+            E::Bound(v) => {
+                let var = self.variable(v.as_str());
+                self.call(TermOp::Bound, vec![Expr::Term(Slot::Variable(var))])
+            }
+            E::SameTerm(a, b) => {
+                let args = vec![self.expression(a)?, self.expression(b)?];
+                self.call(TermOp::SameTerm, args)
+            }
+            E::FunctionCall(f, args) => {
+                let op = match f {
+                    Function::IsIri => TermOp::Iri,
+                    Function::IsBlank => TermOp::Blank,
+                    Function::IsLiteral => TermOp::Literal,
+                    Function::IsNumeric => TermOp::Numeric,
+                    _ => {
+                        return self
+                            .constant_scalar(e)?
+                            .ok_or_else(|| Error::Unsupported(f.to_string()))
+                    }
+                };
+                let arg = self.expression(&args[0])?;
+                self.call(op, vec![arg])
+            }
             E::Exists(_) => return Err(Error::Unsupported("EXISTS / NOT EXISTS".into())),
-            E::SameTerm(_, _) => return Err(Error::Unsupported("sameTerm".into())),
-            E::Bound(_) => return Err(Error::Unsupported("BOUND".into())),
-            E::If(_, _, _) => return Err(Error::Unsupported("IF".into())),
-            E::Coalesce(_) => return Err(Error::Unsupported("COALESCE".into())),
+            E::If(c, yes, no) => {
+                let args = vec![
+                    self.expression(c)?,
+                    self.expression(yes)?,
+                    self.expression(no)?,
+                ];
+                self.call(TermOp::If, args)
+            }
+            E::Coalesce(args) => self.coalesce(args, Self::expression)?,
             E::Add(_, _)
             | E::Subtract(_, _)
             | E::Multiply(_, _)
             | E::Divide(_, _)
             | E::UnaryPlus(_)
             | E::UnaryMinus(_) => {
-                return Err(Error::Unsupported(format!("arithmetic expression {e}")))
+                return self
+                    .constant_scalar(e)?
+                    .ok_or_else(|| Error::Unsupported(format!("arithmetic expression {e}")))
             }
         })
     }
 }
 
-enum SignedConstant {
+pub(super) enum SignedConstant {
     Value(oxrdf::Literal),
     Invalid,
 }
 
 // Adjacent signs are part of a literal. Fold actual unary operators only
 // on public constants, keeping the lexical form observable through BIND.
-fn signed_constant(e: &Expression) -> Option<SignedConstant> {
+pub(super) fn signed_constant(e: &Expression) -> Option<SignedConstant> {
     use Expression as E;
     let (negative, child) = match e {
         E::UnaryPlus(e) => (false, e.as_ref()),

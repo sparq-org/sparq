@@ -48,7 +48,52 @@
         "aggregate-min-max",
         "aggregate-average-value",
         "aggregate-sample-unambiguous",
-        "exists-joined-group-key"
+        "exists-joined-group-key",
+        "expr-group",
+        "expr-group-key",
+        "expr-group-promoted",
+        "expr-signed-groups",
+        "expr-signed-group-error",
+        "expr-signed-key",
+        "expr-signed-sum",
+        "expr-signed-sum-error",
+        "expr-signed-total",
+        "expr-signed-total-scale",
+        "expr-signed-total-ieee",
+        "expr-signed-extrema",
+        "expr-signed-extrema-scale",
+        "expr-signed-extrema-nan",
+        "expr-signed-extrema-text",
+        "expr-signed-extrema-iri",
+        "expr-signed-extrema-date",
+        "expr-signed-extrema-type",
+        "expr-signed-scalars-fraction-0",
+        "expr-signed-scalars-fraction-1",
+        "expr-signed-scalars-fraction-2",
+        "expr-signed-totals-count",
+        "expr-signed-totals-group",
+        "expr-signed-totals-distinct",
+        "expr-signed-totals-missing",
+        "expr-signed-totals-failed",
+        "expr-signed-totals-wide",
+        "expr-signed-wide-negative",
+        "expr-signed-wide-positive",
+        "expr-signed-wide-near",
+        "expr-signed-edges-boolean",
+        "expr-signed-tally-join",
+        "expr-signed-tally-once",
+        "expr-signed-tally-constant",
+        "expr-signed-tally-filtered",
+        "expr-signed-guards-member",
+        "expr-signed-absent-skip",
+        "expr-signed-absent-nested",
+        "expr-signed-absent-error",
+        "expr-signed-choice-scale",
+        "expr-signed-choice-floor",
+        "expr-signed-choice-max",
+        "expr-signed-origins-sample-p",
+        "expr-signed-origins-sample-q",
+        "expr-signed-origins-sample-filter"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -83,7 +128,11 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#bind",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "noir:ops_closed_bind_tests::bind_error_keeps_an_unbound_solution"
+        "noir:ops_closed_bind_tests::bind_error_keeps_an_unbound_solution",
+        "expr-bind-error",
+        "expr-mixed",
+        "expr-signed-wide-relation",
+        "expr-signed-members-mixed"
       ],
       "rejection_cases": [
         "noir:ops_closed_bind_tests::bind_boolean_wrong_result"
@@ -109,8 +158,17 @@
     {
       "id": "casts",
       "spec": "https://www.w3.org/TR/sparql11-query/#FunctionMapping",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts",
+        "expr-timestamp",
+        "expr-signed-date-cast",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special",
+        "expr-signed-edges-decimal",
+        "expr-signed-lex-nbsp"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -135,7 +193,16 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#func-date-time",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "date-comparison"
+        "date-comparison",
+        "expr-calendar",
+        "expr-signed-date",
+        "expr-signed-scalars-seconds",
+        "expr-signed-compare-range",
+        "expr-signed-stamp-ordering",
+        "expr-signed-stamp-reverse",
+        "expr-signed-origins-sample-p",
+        "expr-signed-origins-sample-q",
+        "expr-signed-origins-sample-filter"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -156,7 +223,15 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "error-or-true",
-        "error-and-false"
+        "error-and-false",
+        "expr-branch",
+        "expr-signed-branch",
+        "expr-signed-guards-ebv",
+        "expr-signed-truth-abs",
+        "expr-signed-truth-product",
+        "expr-signed-truth-date",
+        "expr-signed-truth-cast",
+        "expr-signed-truth-filter-abs"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -211,7 +286,88 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#evaluation",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "filter-error-removes-only-error-row"
+        "filter-error-removes-only-error-row",
+        "expr-in",
+        "expr-arithmetic-filter",
+        "expr-filter-width",
+        "expr-divide-filter",
+        "expr-signed-filter",
+        "expr-signed-in",
+        "expr-signed-zero",
+        "expr-signed-division",
+        "expr-signed-filter-mixed",
+        "expr-signed-in-mixed",
+        "expr-signed-filter-reject",
+        "expr-signed-in-wide",
+        "expr-signed-filter-limit",
+        "expr-signed-in-type",
+        "expr-signed-wide-small",
+        "expr-signed-wide-large",
+        "expr-signed-wide-concat",
+        "expr-signed-wide-capture",
+        "expr-signed-members-filter",
+        "expr-signed-members-numbers",
+        "expr-signed-compare-sum",
+        "expr-signed-compare-concat",
+        "expr-signed-compare-case",
+        "expr-signed-truth-cast",
+        "expr-signed-truth-filter-abs",
+        "expr-signed-correlated-promotion",
+        "expr-signed-correlated-decimal",
+        "expr-signed-correlated-merge",
+        "expr-signed-correlated-capture",
+        "expr-signed-order-scale",
+        "expr-signed-order-magnitude",
+        "expr-signed-order-zone",
+        "expr-signed-order-calendar",
+        "expr-signed-order-epoch",
+        "expr-signed-order-pair",
+        "expr-signed-order-bound",
+        "expr-signed-order-columns",
+        "expr-signed-order-shared",
+        "expr-signed-outer-abs",
+        "expr-signed-outer-not-abs",
+        "expr-signed-outer-not-round",
+        "expr-signed-outer-not-conjunction",
+        "expr-signed-limits-alignment",
+        "expr-signed-limits-noncompact",
+        "expr-signed-stamp-ordering",
+        "expr-signed-stamp-reverse",
+        "expr-signed-optional-bucket",
+        "expr-signed-slots-filtered-4",
+        "expr-signed-slots-filtered-8",
+        "expr-signed-slots-alias",
+        "expr-signed-instants-equal",
+        "expr-signed-instants-unequal",
+        "expr-signed-instants-columns",
+        "expr-signed-instants-member",
+        "expr-signed-instants-missing",
+        "expr-signed-instants-precision",
+        "expr-signed-instants-offset",
+        "expr-signed-instants-later",
+        "expr-signed-instants-fraction",
+        "expr-signed-pairs-ordering",
+        "expr-signed-pairs-public",
+        "expr-signed-pairs-reverse",
+        "expr-signed-buckets-alias",
+        "expr-signed-buckets-capture",
+        "expr-signed-origins-graph",
+        "expr-signed-branches-needle-if",
+        "expr-signed-branches-needle-coalesce",
+        "expr-signed-branches-member",
+        "expr-signed-branches-variable",
+        "expr-signed-branches-both",
+        "expr-signed-branches-mixed",
+        "expr-signed-branches-error",
+        "expr-signed-branches-capture",
+        "expr-signed-signedlist-stamp",
+        "expr-signed-signedlist-fraction",
+        "expr-signed-exacteq-equal",
+        "expr-signed-exacteq-not",
+        "expr-signed-exacteq-list",
+        "expr-signed-exacteq-columns",
+        "expr-signed-exacteq-constant",
+        "expr-signed-exacteq-float"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -222,7 +378,37 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "in-match-survives-error",
-        "not-in-absent"
+        "not-in-absent",
+        "expr-test-filter",
+        "expr-identity",
+        "expr-branch",
+        "expr-in",
+        "expr-mixed",
+        "expr-signed-branch",
+        "expr-signed-in",
+        "expr-signed-in-mixed",
+        "expr-signed-in-wide",
+        "expr-signed-in-type",
+        "expr-signed-scalars-unused",
+        "expr-signed-totals-missing",
+        "expr-signed-members-mixed",
+        "expr-signed-guards-skip",
+        "expr-signed-guards-used",
+        "expr-signed-guards-ebv",
+        "expr-signed-guards-quotient",
+        "expr-signed-guards-member",
+        "expr-signed-compare-range",
+        "expr-signed-lex-member",
+        "expr-signed-truth-abs",
+        "expr-signed-truth-product",
+        "expr-signed-truth-date",
+        "expr-signed-absent-skip",
+        "expr-signed-absent-nested",
+        "expr-signed-absent-error",
+        "expr-signed-beyond-order",
+        "expr-signed-beyond-member",
+        "expr-signed-beyond-mixed",
+        "expr-signed-beyond-literal"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -253,8 +439,11 @@
     {
       "id": "hash_functions",
       "spec": "https://www.w3.org/TR/sparql11-query/#func-hash",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-hashes",
+        "expr-signed-hashes"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -327,7 +516,54 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#func-numerics",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "numeric-unary"
+        "numeric-unary",
+        "expr-arithmetic",
+        "expr-rounding",
+        "expr-fixed",
+        "expr-bind-error",
+        "expr-arithmetic-filter",
+        "expr-filter-width",
+        "expr-mixed",
+        "expr-divide-filter",
+        "expr-precision",
+        "expr-group-key",
+        "expr-signed-filter",
+        "expr-signed-math",
+        "expr-signed-round",
+        "expr-signed-round-ieee",
+        "expr-signed-product",
+        "expr-signed-ieee",
+        "expr-signed-zero",
+        "expr-signed-division",
+        "expr-signed-scale",
+        "expr-signed-filter-mixed",
+        "expr-signed-filter-reject",
+        "expr-signed-filter-limit",
+        "expr-signed-scalars-float",
+        "expr-signed-totals-failed",
+        "expr-signed-wide-plus",
+        "expr-signed-wide-small",
+        "expr-signed-wide-large",
+        "expr-signed-wide-capture",
+        "expr-signed-wide-relation",
+        "expr-signed-guards-quotient",
+        "expr-signed-compare-sum",
+        "expr-signed-choice-scale",
+        "expr-signed-choice-floor",
+        "expr-signed-correlated-promotion",
+        "expr-signed-correlated-decimal",
+        "expr-signed-correlated-merge",
+        "expr-signed-correlated-capture",
+        "expr-signed-beyond-order",
+        "expr-signed-beyond-member",
+        "expr-signed-beyond-mixed",
+        "expr-signed-beyond-literal",
+        "expr-signed-outer-abs",
+        "expr-signed-outer-not-abs",
+        "expr-signed-outer-not-round",
+        "expr-signed-outer-not-conjunction",
+        "expr-signed-limits-alignment",
+        "expr-signed-limits-noncompact"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -352,6 +588,7 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#OptionalMatching",
       "status": "partial_fixture_coverage",
       "positive_cases": [
+        "optional-filter-correlated",
         "exists-optional-capture",
         "exists-optional-capture-filtered-result",
         "not-exists-optional-capture",
@@ -510,8 +747,37 @@
     {
       "id": "string_functions",
       "spec": "https://www.w3.org/TR/sparql11-query/#func-strings",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed",
+        "expr-constructors",
+        "expr-case",
+        "expr-parts",
+        "expr-search",
+        "expr-private-selection",
+        "expr-signed-lexical",
+        "expr-signed-pairs",
+        "expr-signed-construct",
+        "expr-signed-two",
+        "expr-signed-chain",
+        "expr-signed-case",
+        "expr-signed-pattern",
+        "expr-signed-substitution",
+        "expr-signed-scalars-ranges",
+        "expr-signed-scalars-patterns",
+        "expr-signed-scalars-substring",
+        "expr-signed-totals-wide",
+        "expr-signed-wide-concat",
+        "expr-signed-edges-invalid",
+        "expr-signed-compare-concat",
+        "expr-signed-compare-case",
+        "expr-signed-widths-replace",
+        "expr-signed-search-end",
+        "expr-signed-search-line",
+        "expr-signed-limits-dimension",
+        "expr-signed-slots-pattern",
+        "expr-signed-slots-aliased-width"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -545,8 +811,24 @@
     {
       "id": "term_functions",
       "spec": "https://www.w3.org/TR/sparql11-query/#func-isIRI",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter",
+        "expr-identity",
+        "expr-fixed",
+        "expr-constructors",
+        "expr-lexical",
+        "expr-signed-branch",
+        "expr-signed-lexical",
+        "expr-signed-construct",
+        "expr-signed-iri",
+        "expr-signed-relative",
+        "expr-signed-edges-relative",
+        "expr-signed-edges-authority",
+        "expr-signed-lex-tags",
+        "expr-signed-lex-authority"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -681,24 +963,66 @@
     {
       "name": "BOUND",
       "group": "functional_forms",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-test-filter",
+        "expr-identity",
+        "expr-branch",
+        "expr-signed-branch",
+        "expr-signed-optional-bucket",
+        "expr-signed-branches-mixed",
+        "expr-signed-branches-capture"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "IF",
       "group": "functional_forms",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-branch",
+        "expr-signed-branch",
+        "expr-signed-scalars-unused",
+        "expr-signed-totals-missing",
+        "expr-signed-guards-skip",
+        "expr-signed-guards-used",
+        "expr-signed-guards-ebv",
+        "expr-signed-guards-quotient",
+        "expr-signed-guards-member",
+        "expr-signed-compare-range",
+        "expr-signed-truth-abs",
+        "expr-signed-truth-product",
+        "expr-signed-truth-date",
+        "expr-signed-absent-nested",
+        "expr-signed-absent-error",
+        "expr-signed-branches-needle-if",
+        "expr-signed-branches-mixed",
+        "expr-signed-branches-error",
+        "expr-signed-branches-capture"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "COALESCE",
       "group": "functional_forms",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-branch",
+        "expr-signed-branch",
+        "expr-signed-scalars-unused",
+        "expr-signed-guards-skip",
+        "expr-signed-guards-used",
+        "expr-signed-absent-skip",
+        "expr-signed-absent-nested",
+        "expr-signed-branches-needle-coalesce",
+        "expr-signed-branches-member",
+        "expr-signed-branches-variable",
+        "expr-signed-branches-both",
+        "expr-signed-branches-error",
+        "expr-signed-branches-capture"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -708,7 +1032,9 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "in-match-survives-error",
-        "not-in-absent"
+        "not-in-absent",
+        "expr-in",
+        "expr-mixed"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -749,312 +1075,478 @@
     {
       "name": "isIRI",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "isURI",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "isBlank",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "isLiteral",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "isNumeric",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STR",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-lexical",
+        "expr-signed-lexical"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "LANG",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-lexical",
+        "expr-signed-lexical"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "DATATYPE",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-lexical",
+        "expr-signed-lexical"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "IRI",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed",
+        "expr-signed-iri",
+        "expr-signed-relative",
+        "expr-signed-edges-relative",
+        "expr-signed-edges-authority",
+        "expr-signed-lex-authority"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "URI",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed",
+        "expr-signed-iri",
+        "expr-signed-lex-authority"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRDT",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed",
+        "expr-constructors",
+        "expr-signed-construct"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRLANG",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-constructors",
+        "expr-signed-construct",
+        "expr-signed-lex-tags"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "sameTerm",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter",
+        "expr-identity",
+        "expr-signed-branch"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRLEN",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-case",
+        "expr-signed-lexical",
+        "expr-signed-chain"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SUBSTR",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-parts",
+        "expr-signed-pairs",
+        "expr-signed-scalars-substring"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "UCASE",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-case",
+        "expr-private-selection",
+        "expr-signed-case",
+        "expr-signed-compare-case"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "LCASE",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-case",
+        "expr-signed-case"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRSTARTS",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search",
+        "expr-signed-pairs"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRENDS",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search",
+        "expr-signed-pairs"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "CONTAINS",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search",
+        "expr-signed-pairs",
+        "expr-signed-two"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRBEFORE",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-parts",
+        "expr-signed-pairs",
+        "expr-signed-two"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRAFTER",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-parts",
+        "expr-signed-pairs"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "ENCODE_FOR_URI",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-case",
+        "expr-signed-lexical",
+        "expr-signed-chain"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "CONCAT",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed",
+        "expr-parts",
+        "expr-signed-pairs",
+        "expr-signed-two",
+        "expr-signed-totals-wide",
+        "expr-signed-wide-concat",
+        "expr-signed-compare-concat",
+        "expr-signed-widths-replace"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "LANGMATCHES",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-constructors",
+        "expr-signed-construct",
+        "expr-signed-scalars-ranges",
+        "expr-signed-edges-invalid"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "REGEX",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search",
+        "expr-signed-pattern",
+        "expr-signed-substitution",
+        "expr-signed-scalars-patterns",
+        "expr-signed-edges-invalid",
+        "expr-signed-search-end",
+        "expr-signed-search-line"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "REPLACE",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search",
+        "expr-private-selection",
+        "expr-signed-pattern",
+        "expr-signed-substitution",
+        "expr-signed-scalars-patterns",
+        "expr-signed-edges-invalid",
+        "expr-signed-widths-replace",
+        "expr-signed-search-line"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "ABS",
       "group": "numeric_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-rounding",
+        "expr-signed-round",
+        "expr-signed-round-ieee",
+        "expr-signed-scalars-float",
+        "expr-signed-truth-abs",
+        "expr-signed-truth-filter-abs",
+        "expr-signed-outer-abs",
+        "expr-signed-outer-not-abs",
+        "expr-signed-outer-not-conjunction"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "ROUND",
       "group": "numeric_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-rounding",
+        "expr-signed-round",
+        "expr-signed-round-ieee",
+        "expr-signed-outer-not-round"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "CEIL",
       "group": "numeric_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-rounding",
+        "expr-signed-round",
+        "expr-signed-round-ieee"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "FLOOR",
       "group": "numeric_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-rounding",
+        "expr-signed-round",
+        "expr-signed-round-ieee",
+        "expr-signed-choice-floor"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "YEAR",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar",
+        "expr-signed-date"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "MONTH",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar",
+        "expr-signed-date"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "DAY",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar",
+        "expr-signed-date"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "HOURS",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar",
+        "expr-signed-date"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "MINUTES",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar",
+        "expr-signed-date"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SECONDS",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar",
+        "expr-signed-date",
+        "expr-signed-scalars-seconds"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "TIMEZONE",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar",
+        "expr-signed-date"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "TZ",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar",
+        "expr-signed-date",
+        "expr-signed-pairs-ordering"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1077,80 +1569,149 @@
     {
       "name": "SHA256",
       "group": "hash_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-hashes"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SHA384",
       "group": "hash_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-hashes"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SHA512",
       "group": "hash_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-hashes"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:integer",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:decimal",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special",
+        "expr-signed-edges-decimal",
+        "expr-signed-lex-nbsp",
+        "expr-signed-truth-cast",
+        "expr-signed-exacteq-equal",
+        "expr-signed-exacteq-not",
+        "expr-signed-exacteq-list",
+        "expr-signed-exacteq-columns"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:float",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:double",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:string",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:boolean",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:dateTime",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-timestamp",
+        "expr-signed-date-cast",
+        "expr-signed-truth-date",
+        "expr-signed-instants-equal",
+        "expr-signed-instants-unequal",
+        "expr-signed-instants-columns",
+        "expr-signed-instants-member",
+        "expr-signed-instants-missing",
+        "expr-signed-instants-precision",
+        "expr-signed-instants-offset",
+        "expr-signed-instants-later",
+        "expr-signed-instants-fraction",
+        "expr-signed-pairs-ordering",
+        "expr-signed-pairs-public",
+        "expr-signed-pairs-reverse",
+        "expr-signed-branches-needle-if",
+        "expr-signed-branches-needle-coalesce",
+        "expr-signed-branches-member",
+        "expr-signed-branches-variable",
+        "expr-signed-branches-both",
+        "expr-signed-branches-mixed",
+        "expr-signed-branches-error",
+        "expr-signed-branches-capture",
+        "expr-signed-signedlist-stamp",
+        "expr-signed-signedlist-fraction"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1197,40 +1758,119 @@
     {
       "name": "COUNT",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group-key"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SUM",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group",
+        "expr-group-promoted",
+        "expr-signed-groups",
+        "expr-signed-group-error",
+        "expr-signed-total",
+        "expr-signed-total-scale",
+        "expr-signed-total-ieee",
+        "expr-signed-totals-count",
+        "expr-signed-totals-group",
+        "expr-signed-totals-distinct",
+        "expr-signed-totals-missing",
+        "expr-signed-totals-failed",
+        "expr-signed-tally-join",
+        "expr-signed-tally-once",
+        "expr-signed-tally-constant",
+        "expr-signed-tally-filtered",
+        "expr-signed-guards-member",
+        "expr-signed-absent-skip",
+        "expr-signed-absent-nested",
+        "expr-signed-absent-error",
+        "expr-signed-choice-scale",
+        "expr-signed-choice-floor"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "MIN",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group",
+        "expr-signed-groups",
+        "expr-signed-extrema",
+        "expr-signed-extrema-scale",
+        "expr-signed-extrema-nan",
+        "expr-signed-extrema-text",
+        "expr-signed-extrema-iri",
+        "expr-signed-extrema-date",
+        "expr-signed-extrema-type",
+        "expr-signed-scalars-fraction-0",
+        "expr-signed-scalars-fraction-1",
+        "expr-signed-scalars-fraction-2",
+        "expr-signed-wide-negative",
+        "expr-signed-wide-positive",
+        "expr-signed-wide-near",
+        "expr-signed-edges-boolean"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "MAX",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group",
+        "expr-signed-groups",
+        "expr-signed-extrema",
+        "expr-signed-extrema-scale",
+        "expr-signed-extrema-nan",
+        "expr-signed-extrema-text",
+        "expr-signed-extrema-iri",
+        "expr-signed-extrema-date",
+        "expr-signed-extrema-type",
+        "expr-signed-scalars-fraction-0",
+        "expr-signed-scalars-fraction-1",
+        "expr-signed-scalars-fraction-2",
+        "expr-signed-totals-wide",
+        "expr-signed-wide-negative",
+        "expr-signed-wide-positive",
+        "expr-signed-wide-near",
+        "expr-signed-edges-boolean",
+        "expr-signed-choice-max"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "AVG",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group",
+        "expr-group-promoted",
+        "expr-signed-groups",
+        "expr-signed-group-error",
+        "expr-signed-total",
+        "expr-signed-total-scale",
+        "expr-signed-total-ieee",
+        "expr-signed-totals-count",
+        "expr-signed-totals-group",
+        "expr-signed-totals-distinct",
+        "expr-signed-tally-join",
+        "expr-signed-tally-once",
+        "expr-signed-tally-constant",
+        "expr-signed-tally-filtered",
+        "expr-signed-absent-skip",
+        "expr-signed-absent-nested",
+        "expr-signed-absent-error"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1363,8 +2003,7 @@
     },
     {
       "id": "optional-filter-correlated",
-      "status": "refused",
-      "refusal": "arithmetic expression ?score + \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "minus-removes-compatible",
@@ -1938,6 +2577,822 @@
     },
     {
       "id": "path-negated-both-orientations",
+      "status": "passing"
+    },
+    {
+      "id": "expr-kinds",
+      "status": "passing"
+    },
+    {
+      "id": "expr-test-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-identity",
+      "status": "passing"
+    },
+    {
+      "id": "expr-branch",
+      "status": "passing"
+    },
+    {
+      "id": "expr-in",
+      "status": "passing"
+    },
+    {
+      "id": "expr-arithmetic",
+      "status": "passing"
+    },
+    {
+      "id": "expr-rounding",
+      "status": "passing"
+    },
+    {
+      "id": "expr-fixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-hashes",
+      "status": "passing"
+    },
+    {
+      "id": "expr-bind-error",
+      "status": "passing"
+    },
+    {
+      "id": "expr-arithmetic-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-filter-width",
+      "status": "passing"
+    },
+    {
+      "id": "expr-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-divide-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-precision",
+      "status": "passing"
+    },
+    {
+      "id": "expr-group",
+      "status": "passing"
+    },
+    {
+      "id": "expr-group-key",
+      "status": "passing"
+    },
+    {
+      "id": "expr-group-promoted",
+      "status": "passing"
+    },
+    {
+      "id": "expr-calendar",
+      "status": "passing"
+    },
+    {
+      "id": "expr-casts",
+      "status": "passing"
+    },
+    {
+      "id": "expr-timestamp",
+      "status": "passing"
+    },
+    {
+      "id": "expr-constructors",
+      "status": "passing"
+    },
+    {
+      "id": "expr-lexical",
+      "status": "passing"
+    },
+    {
+      "id": "expr-case",
+      "status": "passing"
+    },
+    {
+      "id": "expr-parts",
+      "status": "passing"
+    },
+    {
+      "id": "expr-search",
+      "status": "passing"
+    },
+    {
+      "id": "expr-private-selection",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branch",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-groups",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-group-error",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-in",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-lexical",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-date",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-date-cast",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pairs",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-construct",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-two",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-hashes",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-chain",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-iri",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-relative",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-case",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pattern",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-substitution",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-math",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-round",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-round-ieee",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-product",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-ieee",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-zero",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-division",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-key",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-sum",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-sum-error",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-cast",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-numcast",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scale",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-special",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-filter-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-in-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-total",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-total-scale",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-total-ieee",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-scale",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-nan",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-text",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-iri",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-date",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-type",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-filter-reject",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-in-wide",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-filter-limit",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-in-type",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-seconds",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-ranges",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-patterns",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-substring",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-unused",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-float",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-fraction-0",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-fraction-1",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-fraction-2",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-count",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-group",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-distinct",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-missing",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-failed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-wide",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-plus",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-negative",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-positive",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-near",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-small",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-large",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-concat",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-capture",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-relation",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-decimal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-relative",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-authority",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-boolean",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-invalid",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-tally-join",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-tally-once",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-tally-constant",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-tally-filtered",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-members-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-members-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-members-numbers",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-skip",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-used",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-ebv",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-quotient",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-member",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-compare-range",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-compare-sum",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-compare-concat",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-compare-case",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-widths-replace",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-lex-tags",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-lex-authority",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-lex-nbsp",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-lex-member",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-truth-abs",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-truth-product",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-truth-date",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-truth-cast",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-truth-filter-abs",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-absent-skip",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-absent-nested",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-absent-error",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-choice-scale",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-choice-floor",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-choice-max",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-correlated-promotion",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-correlated-decimal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-correlated-merge",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-correlated-capture",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-search-end",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-search-line",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-beyond-order",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-beyond-member",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-beyond-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-beyond-literal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-order-scale",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-order-magnitude",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-order-zone",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-order-calendar",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-order-epoch",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-order-pair",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-order-bound",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-order-columns",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-order-shared",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-outer-abs",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-outer-not-abs",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-outer-not-round",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-outer-not-conjunction",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-limits-alignment",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-limits-noncompact",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-limits-dimension",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-stamp-ordering",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-stamp-reverse",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-optional-bucket",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-filtered-4",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-filtered-8",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-alias",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-pattern",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-slots-aliased-width",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-equal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-unequal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-columns",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-member",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-missing",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-precision",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-offset",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-later",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-instants-fraction",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pairs-ordering",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pairs-public",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pairs-reverse",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-buckets-alias",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-buckets-capture",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-origins-sample-p",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-origins-sample-q",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-origins-sample-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-origins-graph",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-needle-if",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-needle-coalesce",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-member",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-variable",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-both",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-error",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branches-capture",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-signedlist-stamp",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-signedlist-fraction",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-equal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-not",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-list",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-columns",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-constant",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-exacteq-float",
       "status": "passing"
     }
   ],

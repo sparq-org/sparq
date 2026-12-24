@@ -131,6 +131,15 @@ class Parser:
         return name
 
     def expr(self):
+        if self.eat("("):
+            family = self.number()
+            self.take(",")
+            column = self.number()
+            self.take(",")
+            reverse = self.take()
+            require(reverse in ("true", "false"), "read operand order")
+            self.take(")")
+            return (family, column, reverse)
         if self.peek().isdecimal():
             return self.number()
         if self.eat("["):
@@ -240,7 +249,9 @@ def obligations(p):
         "core::ops_core",
         "core::ops_core_statement",
     ]
-    if any(n["op"][0] in ("filter", "closed") for n in nodes):
+    # In this inventory the closed operator is a negated semijoin. It
+    # combines checked predicates without emitting expression steps.
+    if any(n["op"][0] == "filter" for n in nodes):
         imports.append("core::ops_core_expr")
     # `unbound()` is imported exactly when some scan slot is a variable.
     if any("v" in x for n in nodes if n["op"][0] == "scan" for x in n["op"][1]):
@@ -446,12 +457,16 @@ def obligations(p):
                     )
 
                 neg = f"predicate_{i}"
+                # The two load steps have no read. Greater compares an
+                # opened column (read index zero) to the integer on its right.
+                reads = [f"reads_{i}", [(0, 0, "false"), (0, 0, "false"), (2, 0, "false")]]
                 check(
-                    "ops_core_expr::evaluate_indexed",
+                    "ops_core_expr::evaluate_opened" if auth else "ops_core_expr::evaluate_indexed",
                     f"t{a}",
                     "parameters",
                     "indices",
                     [step(0, col), step(1, right["p"]), step(2, 0, b=1, comparison=3)],
+                    *(reads if auth else []),
                     lhs=neg,
                 )
             check(core + "filter", f"t{a}", neg, t)
@@ -505,6 +520,9 @@ def controls():
     )
     yield "signed", "visibility", "issuer_root: pub Field", "issuer_root: Field"
     yield "signed", "policy", "select_policy::<0,0,0,0>", "select_policy::<0,1,0,0>"
+    yield "signed_filter", "read-family", "(2, 0, false)", "(1, 0, false)"
+    yield "signed_filter", "read-column", "(2, 0, false)", "(2, 1, false)"
+    yield "signed_filter", "read-order", "(2, 0, false)", "(2, 0, true)"
     yield "signed_filter", "read-profile", "[1], [6], parameters", "[1], [2], parameters"
     yield (
         "signed_filter",
@@ -565,7 +583,7 @@ def main(sites):
         except Reject as e:
             row.update(status="detected", reason=str(e))
         faults.append(row)
-    eq(len({r["id"] for r in faults}), 16, "fault inventory")
+    eq(len({r["id"] for r in faults}), 19, "fault inventory")
     snapshot("validator_controls", faults)
     print([(r["case"], r["status"], r.get("reason", "")) for r in records])
     print([(r["id"], r["status"]) for r in faults])

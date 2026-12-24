@@ -63,18 +63,17 @@ fn evaluate_rows<let R:u32,let V:u32,let P:u32,let E:u32>(input:Table<R,V>,param
                     c=parameters[step.parameter];
                 }
                 values[s]=integer(c);
-                let other_literal = (c.dt == crate::suite_constants::DT_LANGSTRING)
-                    | (c.dt == crate::suite_constants::DT_STRING)
-                    | (c.key_class == 3) | (c.key_class == 4) | (c.key_class == 5) | (c.key_class == 8);
-                nonnumeric[s] = c.bound & ((c.kind == 1) | (c.kind == 2) | ((c.kind == 3) & other_literal));
+                nonnumeric[s] = c.bound & crate::expr_compare::identity_only(
+                    c.kind, c.dt == crate::suite_constants::DT_LANGSTRING,
+                );
             }
             else {assert((step.a<s)&(step.b<s),"integer topology");let a=values[step.a];let b=values[step.b];
                 if step.op==2 {values[s]=add(a,b);}else if step.op==3 {values[s]=subtract(a,b);}else {assert(step.op==4,"integer opcode");values[s]=multiply(a,b);}}
         }
         assert((left<E)&(right<E),"integer roots");
         let numeric=compare(values[left],values[right],op);
-        // Only raw supported terms can compare unequal to a successful number.
-        // Failed arithmetic and unbound operands still propagate errors.
+        // A different literal family raises an error, even under negation.
+        // Only resources and language-tagged strings compare by identity.
         let unlike=(nonnumeric[left] & !values[right].1) | (nonnumeric[right] & !values[left].1);
         output[r]=if (op==crate::expr_compare::EQ) & unlike {
             Boolean{value:false,is_error:false}

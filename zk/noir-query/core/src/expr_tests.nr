@@ -296,8 +296,14 @@ fn strings_booleans_and_dates() {
         false,
     );
     b.temporal.key_class = 4;
-    let (v, e) = value_compare((lane(a), false), (lane(b), false), LT);
-    assert(!e & v.capacity);
+    // A missing timezone makes the comparison indeterminate through
+    // fourteen hours. The next millisecond establishes a strict order.
+    for key in [1, 50400000, 50400001] {
+        b.temporal.key = key;
+        let ordered = key == 50400001;
+        check_bool(value_compare((lane(a), false), (lane(b), false), LT), ordered, !ordered);
+        check_bool(value_compare((lane(b), false), (lane(a), false), GT), ordered, !ordered);
+    }
 }
 #[test]
 fn arithmetic_examples_and_boundaries() {
@@ -579,16 +585,14 @@ fn literal_dispatch_matches_recommendation() {
     let mut tagged_other_lang = tagged;
     tagged_other_lang.term.enc = 14;
     tagged_other_lang.string.lang = 2;
-    // Unequal supported literals have a defined negation.
+    // A language-tagged string is distinct from a plain string or number.
     for pair in [
         [plain, tagged],
         [tagged, plain],
         [tagged, tagged_other_text],
         [tagged, tagged_other_lang],
-        [plain, scalar(NUMERIC)],
-        [scalar(NUMERIC), plain],
-        [plain, scalar(DATE)],
-        [scalar(DATE), plain],
+        [tagged, scalar(NUMERIC)],
+        [scalar(NUMERIC), tagged],
     ] {
         check_bool(
             value_compare((lane(pair[0]), false), (lane(pair[1]), false), EQ),
@@ -602,6 +606,13 @@ fn literal_dispatch_matches_recommendation() {
             true,
             false,
         );
+    }
+    for other in [scalar(NUMERIC), scalar(DATE), scalar(BOOLEAN)] {
+        for pair in [[plain, other], [other, plain]] {
+            let result = value_compare((lane(pair[0]), false), (lane(pair[1]), false), EQ);
+            check_bool(result, false, true);
+            check_bool(logical_not(result), false, true);
+        }
     }
     check_bool(
         value_compare((lane(tagged), false), (lane(tagged), false), EQ),
@@ -640,7 +651,7 @@ fn empty_membership_retains_capacity() {
 
 #[test]
 fn exact_capacity_boundary_is_literal() {
-    let max: Field = 5192296858534827628530496329220095;
+    let max: Field = 42535295865117307932921825928971026431;
     let input = (lane(exact(DECIMAL, false, max)), false);
     let (sum, e) = binary(input, (lane(exact(DECIMAL, false, 1)), false), ADD);
     assert(!e);
