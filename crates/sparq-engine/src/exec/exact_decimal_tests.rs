@@ -350,3 +350,59 @@ fn interpreted_comparisons_keep_exact_values_beyond_the_tower() {
         });
     }
 }
+
+#[test]
+fn cached_ties_are_exact_on_both_sides_of_the_integer_boundary() {
+    use Ordering::{Equal, Greater, Less};
+    let bindings = Bindings::unsorted(Vec::new(), Vec::new());
+    for (a, a_type, b, b_type, order) in [
+        ("500", xsd::INTEGER, "+0500.000", xsd::DECIMAL, Equal),
+        ("500", xsd::INTEGER, "5E2", xsd::FLOAT, Equal),
+        ("0.1", xsd::DECIMAL, "0.1", xsd::DOUBLE, Equal),
+        ("0", xsd::INTEGER, "-0.0", xsd::DECIMAL, Equal),
+        ("0.123456789012345", xsd::DECIMAL, "0.123456789012346", xsd::DECIMAL, Less),
+        // Too many digits for the cache, although both round to 500.
+        ("500.00000000000000000001", xsd::DECIMAL, "500", xsd::INTEGER, Greater),
+        ("9007199254740991", xsd::INTEGER, "9007199254740991.0", xsd::DECIMAL, Equal),
+        ("9007199254740992", xsd::INTEGER, "9007199254740993", xsd::INTEGER, Less),
+        ("9007199254740992", xsd::INTEGER, "+09007199254740992", xsd::INTEGER, Equal),
+        // The integer promotes to double and rounds down to it.
+        ("9007199254740993", xsd::INTEGER, "9007199254740992", xsd::DOUBLE, Equal),
+    ] {
+        let (a, b) = (Literal::new_typed_literal(a, a_type), Literal::new_typed_literal(b, b_type));
+        for (a, b, order) in [(&a, &b, order), (&b, &a, order.reverse())] {
+            let graph = Graph::load_str(&format!("<urn:s> <urn:a> {a} ; <urn:b> {b} ."), "turtle").unwrap();
+            let both = "?s <urn:a> ?a ; <urn:b> ?b";
+            for (op, holds) in [
+                ("=", order.is_eq()),
+                ("!=", order.is_ne()),
+                ("<", order.is_lt()),
+                ("<=", order.is_le()),
+                (">", order.is_gt()),
+                (">=", order.is_ge()),
+            ] {
+                // Stored, computed, constant and negated operands take different cache probes.
+                for (pattern, test) in [
+                    (both.to_owned(), format!("?a {op} ?b")),
+                    (both.to_owned(), format!("-?b {op} -?a")),
+                    ("?s <urn:a> ?a".to_owned(), format!("?a {op} {b}")),
+                    ("?s <urn:b> ?b".to_owned(), format!("{a} {op} ?b")),
+                    (format!("?s <urn:a> ?a BIND(COALESCE(?none, {b}) AS ?b)"), format!("?a {op} ?b")),
+                ] {
+                    let filter = format!("SELECT ?s {{ {pattern} FILTER({test}) }}");
+                    let rows = crate::query(&graph, &filter).unwrap().rows.len();
+                    assert_eq!(rows, usize::from(holds), "{filter}");
+                }
+            }
+            // The interpreter has its own comparison entry points.
+            let [x, y] = [a, b].map(|l| Box::new(Expression::Literal(l.clone())));
+            for (expr, holds) in [
+                (Expression::Equal(x.clone(), y.clone()), order.is_eq()),
+                (Expression::Less(x, y), order.is_lt()),
+            ] {
+                let value = eval_expr(&graph, &LocalVocab::default(), &bindings, &[], &expr).unwrap();
+                assert!(matches!(value, Value::Bool(v) if v == holds), "{expr:?}: {value:?}");
+            }
+        }
+    }
+}
