@@ -39,7 +39,7 @@ load-filter = ["dep:oxrdf"]
 # at ~zero code change. SAFE because sparq-hdt is native-only and never in the sparq-wasm
 # graph (`cargo tree -p sparq-wasm -e normal` shows no sparq-hdt), so the C dep can never
 # reach the wasm bundle. The default flate2 backend stays pure-Rust miniz_oxide.
-zlib-ng = ["flate2/zlib-ng"]
+zlib-ng = ["sparq-codec/zlib-ng"]
 
 # Opt-in HDT ingestion (T24a). This is a SEPARATE crate so the core engine — and in
 # particular the wasm build — carries zero HDT code or dependencies; HDT support is
@@ -64,17 +64,9 @@ oxrdf = { workspace = true, optional = true }
 # feature (above) turns on `hdt/nt` to reach `Hdt::read_nt`; `Hdt::write` is
 # available on the lean read path too.
 hdt = { version = "0.7", default-features = false }
-# GZipped-HDT auto-detection (`.hdt.gz`): magic-byte sniff + streaming decode.
-# The default backend (miniz_oxide) is pure Rust; flate2 is already used
-# elsewhere in the workspace (sparq-cli, and previously this crate's dev-deps).
-flate2 = "1"
-# H5: extra compressed-HDT containers publishers ship. Both decode in a
-# STREAMING fashion (the decompressed `.hdt` is never fully materialized), matching
-# the existing gzip path; selection is by MAGIC BYTES, not file name.
-#   zstd  — `.hdt.zst` (magic 28 B5 2F FD). `zstd::stream::read::Decoder`.
-#   bzip2 — `.hdt.bz2` (magic "BZh").       `bzip2::read::MultiBzDecoder`.
-zstd.workspace = true
-bzip2 = "0.6"
+# Compressed containers (`.hdt.gz` / `.hdt.zst` / `.hdt.bz2`): streaming decode, detected by
+# magic bytes, and the matching writers for `save`.
+sparq-codec = { path = "../sparq-codec", version = "0.1.9" }
 # CRC8/CRC32-C verification in the direct decoder (decode.rs). Same
 # crate (and the same CRC params) the wrapped `hdt` reader uses for the bitmap /
 # sequence sections, so the direct path validates byte-for-byte identically.
@@ -92,6 +84,10 @@ rayon = { workspace = true }
 # (`Hdt::read_nt`), used ONLY to build .hdt round-trip fixtures / benchmark inputs
 # from N-Triples ground truth in-process.
 hdt = { version = "0.7", default-features = false, features = ["nt"] }
+# The tests and benches compress their own fixtures, independently of sparq-codec.
+flate2 = "1"
+bzip2 = "0.6"
+zstd.workspace = true
 # sq-117n: per-test unique, auto-cleaned scratch dirs. The roundtrip
 # tests build `.hdt` archives by writing an N-Triples file to disk and reading it
 # back with `Hdt::read_nt`; using FIXED `CARGO_TARGET_TMPDIR` subdir names let

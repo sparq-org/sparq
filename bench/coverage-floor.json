@@ -24,6 +24,10 @@
       "floor": 0,
       "note": "test-driver crate: the W3C suites run as the BINARIES (cargo run), so `cargo llvm-cov --package` (which runs cargo test) sees only a few unit tests. Low % is expected; floor 0."
     },
+    "sparq-codec": {
+      "floor": 98,
+      "note": "The compressed-file readers and writers of sparq-cli and sparq-hdt, measured with default features (`zlib-ng` only swaps the gzip backend). Measured line% 100.00 (114/114) from tests/codec.rs; floor = floor(measured) - 2 margin. Local seed; CI's --check-robust is the ratchet of record."
+    },
     "sparq-core": {
       "floor": 90,
       "nightly_floor": 90,

@@ -80,7 +80,7 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
   template `{col}`/`{_row}` via `--template`, per-column predicates, `xsd` datatype inference,
   per-row `rdf:type`) or an **R2RML mapping** (`--mapping <r2rml.ttl>`, CSV logical tables bound
   by `rr:tableName` = file stem) into a loaded graph (`--query` runs SPARQL in the same shot) or
-  an N-Triples stream (`--out out.nt[.gz|.zst]`). Streaming end-to-end (no whole-file buffering).
+  an N-Triples stream (`--out out.nt[.gz|.zst|.bz2]`). Streaming end-to-end (no whole-file buffering).
   (sq-u1z86) adds cross-CSV **joins** (`rr:parentTriplesMap` + `rr:joinCondition`, run as
   a keyed hash join over a one-pass parent index), **named-graph** output (`rr:graphMap`/`rr:graph`
   → N-Quads + a dataset load, so `GRAPH ?g { … }` works) and `--row-provenance`
@@ -97,7 +97,7 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
   result-equivalent pre-execution rewrite of #1735 — `FILTER(?v = <iri>)` constant folding +
   `!bound` anti-join; sq-7d3dj.30.13), so the shipped binary and every canonical
   benchmark run the same plans. The engine **library** defaults stay lean (both OFF there).
-- **Transparent decompression** — `.gz` / `.bz2` / `.zst` inputs detected by content.
+- **Transparent decompression** — gzip, bzip2 and zstd inputs detected by content, not name.
   The gzip path defaults to the pure-Rust `miniz_oxide` backend; the opt-in, native-only
   `zlib-ng` cargo feature (`cargo build -p sparq-cli --features zlib-ng`, or
   `--features hdt,zlib-ng` to extend it to `.hdt.gz`) swaps in the faster zlib-ng C

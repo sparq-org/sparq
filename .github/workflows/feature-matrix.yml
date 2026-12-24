@@ -110,7 +110,7 @@
 #
 # SCOPE — what this lane deliberately does NOT cover, and why (each is a separate gate
 # or a documented exclusion, NOT an oversight):
-#   • `zlib-ng` (sparq-cli / sparq-server / sparq-parse / sparq-hdt): swaps flate2's
+#   • `zlib-ng` (sparq-cli / sparq-server / sparq-parse / sparq-hdt / sparq-codec): swaps flate2's
 #     backend for the zlib-ng C library — needs a C toolchain/cmake and is a pure
 #     perf backend with no first-party Rust code of its own, so compiling it here buys
 #     no rot-protection for sparq's own source. Left out to keep the lane fast + free

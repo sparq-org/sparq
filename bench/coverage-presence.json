@@ -23,6 +23,10 @@
       "had_integration_dir": true,
       "min_tests": 2
     },
+    "sparq-codec": {
+      "had_integration_dir": true,
+      "min_tests": 9
+    },
     "sparq-conformance": {
       "had_integration_dir": true,
       "min_tests": 10

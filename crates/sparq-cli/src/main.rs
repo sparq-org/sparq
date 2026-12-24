@@ -524,7 +524,7 @@ fn cmd_scaling(args: &[String]) {
 }
 
 /// Streaming-ingest throughput experiment (for the Wikidata-vs-RDFox comparison).
-/// Decompresses (.gz/.bz2) and parses N-Triples from a stream, never holding the
+/// Decompresses (gzip/bzip2/zstd) and parses N-Triples from a stream, never holding the
 /// whole document on disk or in memory:
 ///   parse  — decompress + parse + count only (constant memory, unbounded): the
 ///            raw front-end ceiling.
@@ -535,39 +535,18 @@ fn cmd_ingest(args: &[String]) {
     let path = match args.get(2) {
         Some(p) => p.clone(),
         None => {
-            eprintln!("usage: sparq-cli ingest <file[.gz|.bz2]> [parse|intern|full] [max_millions]");
+            eprintln!("usage: sparq-cli ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]");
             std::process::exit(2);
         }
     };
     let mode = args.get(3).map(String::as_str).unwrap_or("parse");
     let cap: u64 = args.get(4).and_then(|s| s.parse::<u64>().ok()).map(|m| m * 1_000_000).unwrap_or(u64::MAX);
 
-    let file = std::fs::File::open(&path).unwrap_or_else(|e| {
+    let reader = open_reader(&path).unwrap_or_else(|e| {
         eprintln!("open {path}: {e}");
         std::process::exit(1);
     });
-    // `+ Send` so the build can run decompression on its own (overlapping) thread.
-    let decoded: Box<dyn Read + Send> = if path.ends_with(".bz2") {
-        Box::new(bzip2::read::MultiBzDecoder::new(file))
-    } else if path.ends_with(".gz") {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
-    } else if path.ends_with(".zst") || path.ends_with(".zstd") {
-        // zstd decompresses ~12x faster than bzip2, so it stops being the ingestion
-        // bottleneck; recompress a .bz2 source once with `zstd -9 -T0` to use it.
-        // (sq-fo528) Accept frames produced with zstd's large-window mode.
-        let mut decoder = zstd::stream::read::Decoder::new(file).unwrap_or_else(|e| {
-            eprintln!("zstd decode {path}: {e}");
-            std::process::exit(1);
-        });
-        decoder.window_log_max(31).unwrap_or_else(|e| {
-            eprintln!("zstd decode {path}: {e}");
-            std::process::exit(1);
-        });
-        Box::new(decoder)
-    } else {
-        Box::new(file)
-    };
-    let reader = std::io::BufReader::with_capacity(1 << 22, decoded);
+    let reader = std::io::BufReader::with_capacity(1 << 22, reader);
 
     let mut dict = sparq_core::dict::Dict::new();
     let mut triples: Vec<[u32; 3]> = Vec::new();
@@ -867,7 +846,7 @@ fn cmd_compact(args: &[String]) {
 #[cfg(feature = "diff")]
 fn diff_format(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
-    let (uncompressed, _) = split_compression(&lower);
+    let (uncompressed, _) = sparq_codec::split_extension(&lower);
     match std::path::Path::new(uncompressed)
         .extension()
         .and_then(std::ffi::OsStr::to_str)
@@ -948,7 +927,7 @@ fn cmd_diff(args: &[String]) {
     }
 }
 
-/// `build <file[.gz|.bz2]> <format> <dir> [chunk_millions]` — EXTERNAL-MEMORY build:
+/// `build <file[.gz|.bz2|.zst]> <format> <dir> [chunk_millions]` — EXTERNAL-MEMORY build:
 /// stream the (optionally compressed) document straight to on-disk, memory-mapped indexes
 /// via disk-backed sort/merge, so a dataset whose indexes exceed RAM can be constructed on
 /// a small machine. `chunk_millions` (default 16) sets the in-memory run size (16M triples
@@ -965,7 +944,7 @@ fn cmd_build(args: &[String]) {
             // sq-vkz7: `SPARQ_BUILD_COMPRESSED=1` makes the external build emit
             // block-compressed (SPQCPRM1) perms in ONE pass — skipping a later `recompress`.
             eprintln!(
-                "usage: sparq-cli build <file[.gz|.bz2]> <format> <dir> [chunk_millions]\n  \
+                "usage: sparq-cli build <file[.gz|.bz2|.zst]> <format> <dir> [chunk_millions]\n  \
                  (set SPARQ_BUILD_COMPRESSED=1 to write block-compressed perms directly, no recompress pass)"
             );
             std::process::exit(2);
@@ -979,32 +958,11 @@ fn cmd_build(args: &[String]) {
     }
     let chunk = args.get(5).and_then(|s| s.parse::<usize>().ok()).unwrap_or(16) * 1_000_000;
 
-    let file = std::fs::File::open(path).unwrap_or_else(|e| {
+    let reader = open_reader(path).unwrap_or_else(|e| {
         eprintln!("open {path}: {e}");
         std::process::exit(1);
     });
-    // `+ Send` so the build can run decompression on its own (overlapping) thread.
-    let decoded: Box<dyn Read + Send> = if path.ends_with(".bz2") {
-        Box::new(bzip2::read::MultiBzDecoder::new(file))
-    } else if path.ends_with(".gz") {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
-    } else if path.ends_with(".zst") || path.ends_with(".zstd") {
-        // zstd decompresses ~12x faster than bzip2, so it stops being the ingestion
-        // bottleneck; recompress a .bz2 source once with `zstd -9 -T0` to use it.
-        // (sq-fo528) Accept frames produced with zstd's large-window mode.
-        let mut decoder = zstd::stream::read::Decoder::new(file).unwrap_or_else(|e| {
-            eprintln!("zstd decode {path}: {e}");
-            std::process::exit(1);
-        });
-        decoder.window_log_max(31).unwrap_or_else(|e| {
-            eprintln!("zstd decode {path}: {e}");
-            std::process::exit(1);
-        });
-        Box::new(decoder)
-    } else {
-        Box::new(file)
-    };
-    let reader = std::io::BufReader::with_capacity(1 << 22, decoded);
+    let reader = std::io::BufReader::with_capacity(1 << 22, reader);
 
     let t = Instant::now();
     // (sq-5atq) Quad formats (N-Quads / TriG) build OUT-OF-CORE *with* their named
@@ -1124,7 +1082,8 @@ fn cmd_probe_compress(args: &[String]) {
     if map.len() <= 200_000_000 {
         use std::io::Write;
         let tg = Instant::now();
-        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc =
+            sparq_codec::Writer::new(Vec::new(), Some(sparq_codec::Codec::Gzip)).unwrap();
         enc.write_all(&map).unwrap();
         let gz = enc.finish().unwrap().len();
         println!(
@@ -1745,38 +1704,21 @@ fn die_unknown_format(format: &str) -> ! {
     std::process::exit(2);
 }
 
-enum Compression {
-    Gzip,
-    Bzip2,
-    Zstd,
-}
-
-fn split_compression(path: &str) -> (&str, Option<Compression>) {
-    match path.rsplit_once('.') {
-        Some((stem, "gz")) => (stem, Some(Compression::Gzip)),
-        Some((stem, "bz2")) => (stem, Some(Compression::Bzip2)),
-        Some((stem, "zst" | "zstd")) => (stem, Some(Compression::Zstd)),
-        _ => (path, None),
-    }
-}
-
-/// Opens a (possibly compressed) RDF document as a streaming reader. `.gz`/`.bz2`/`.zst[d]` are
-/// decompressed transparently on the fly — the decompressed bytes are never all held at once.
-fn open_reader(path: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+/// Opens a possibly compressed document as a streaming reader. gzip, bzip2 and zstd are
+/// recognised by content and decompressed on the fly: the decompressed bytes are never all held
+/// at once. `Send` lets the loaders run decompression on its own (overlapping) thread.
+fn open_reader(path: &str) -> std::io::Result<Box<dyn Read + Send>> {
     #[cfg(test)]
     post_load_tests::record(post_load_tests::Event::Reader);
-    let file = std::fs::File::open(path)?;
-    Ok(match split_compression(path).1 {
-        Some(Compression::Gzip) => Box::new(flate2::read::MultiGzDecoder::new(file)),
-        Some(Compression::Bzip2) => Box::new(bzip2::read::MultiBzDecoder::new(file)),
-        Some(Compression::Zstd) => {
-            // (sq-fo528) Accept frames produced with zstd's large-window mode.
-            let mut decoder = zstd::stream::read::Decoder::new(file)?;
-            decoder.window_log_max(31)?;
-            Box::new(decoder)
-        }
-        None => Box::new(file),
-    })
+    Ok(Box::new(sparq_codec::open(path)?))
+}
+
+/// Whether `path` is a regular file holding uncompressed data. A pipe is left unread, and so is
+/// a descriptor path: on some systems `/dev/stdin` shares its position with every later open.
+fn is_plain_file(path: &str) -> std::io::Result<bool> {
+    Ok(std::fs::metadata(path)?.is_file()
+        && !is_descriptor_or_device_path(std::path::Path::new(path))
+        && sparq_codec::open(path)?.codec().is_none())
 }
 
 #[cfg(test)]
@@ -1945,7 +1887,6 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         let reader = open_reader(path).unwrap_or_else(|e| die(e.to_string()));
         sparq_core::Graph::load_reader_parallel(reader, format).unwrap_or_else(|e| die(e))
     } else {
-        use std::io::Read;
         // N-Quads / TriG (and — sq-oy1f.4 — JSON-LD, whose `@graph` carries named
         // graphs) load as a DATASET so GRAPH queries and full-dataset re-serialisation (`dump …
         // jsonld`) see the named graphs instead of folding them into the default graph.
@@ -1959,14 +1900,15 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
         let dataset = matches!(format, "nquads" | "n-quads" | "trig" | "application/trig");
         // Hand the core loader the file so it can read ranges in parallel and
         // release the input before merging dictionaries and building indexes.
-        if !dataset && split_compression(path).1.is_none() {
+        if !dataset && is_plain_file(path).unwrap_or_else(|e| die(e.to_string())) {
             return sparq_core::Graph::load_file(path, format)
                 .unwrap_or_else(|e| die(e.to_string()));
         }
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         open_reader(path)
-            .and_then(|mut r| r.read_to_string(&mut text))
+            .and_then(|mut r| r.read_to_end(&mut bytes))
             .unwrap_or_else(|e| die(e.to_string()));
+        let text = String::from_utf8(bytes).unwrap_or_else(|e| die(e.to_string()));
         if dataset {
             sparq_core::Graph::load_dataset(&text, format).unwrap_or_else(|e| die(e))
         } else {
@@ -2110,6 +2052,7 @@ mod post_load_tests {
         use std::io::Write;
         let base = std::env::temp_dir().join(format!("sparq-graph-{}.ttl", std::process::id()));
         let gzip = base.with_extension("ttl.gz");
+        let misnamed = base.with_extension("gzipped.ttl");
         let triples = "<urn:s> <urn:p> \"猫\" .\n<urn:s> <urn:p> <urn:o> .\n";
         let turtle = "@prefix : <http://ex/> .\n:s :p \"é\" ; :q :o, :o .\n";
         let quad = "<urn:s> <urn:p> <urn:o> <urn:g> .\n";
@@ -2133,18 +2076,19 @@ mod post_load_tests {
                 flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
             encoder.write_all(text.as_bytes()).unwrap();
             std::fs::write(&gzip, encoder.finish().unwrap()).unwrap();
+            std::fs::copy(&gzip, &misnamed).unwrap();
             let expected = if matches!(format, "nquads" | "n-quads" | "trig") {
                 sparq_core::Graph::load_dataset(text, format)
             } else {
                 sparq_core::Graph::load_str(text, format)
             }
             .unwrap();
-            for path in [&base, &gzip] {
+            for (path, compressed) in [(&base, false), (&gzip, true), (&misnamed, true)] {
                 let graph = load_quiet_raw(path.to_str().unwrap(), format);
                 let events = EVENTS.take();
                 assert_eq!(
                     events.contains(&Event::Reader),
-                    reader || path == &gzip,
+                    reader || compressed,
                     "{path:?} {format}"
                 );
                 assert_eq!(diff_triples(&graph), diff_triples(&expected));
@@ -2164,6 +2108,7 @@ mod post_load_tests {
         }
         std::fs::remove_file(base).unwrap();
         std::fs::remove_file(gzip).unwrap();
+        std::fs::remove_file(misnamed).unwrap();
     }
 
     fn scan_bytes(graph: &sparq_core::Graph) -> Vec<u8> {

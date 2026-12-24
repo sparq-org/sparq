@@ -83,7 +83,7 @@ hdt-write = ["hdt", "sparq-hdt?/write"]
 # enabled (so `--features hdt,zlib-ng`); with `hdt` off it is a no-op and pulls nothing.
 # SAFE because the CLI is native-only and never in the sparq-wasm graph, so the C dep can
 # never reach the wasm bundle. The default flate2 backend stays pure-Rust miniz_oxide.
-zlib-ng = ["flate2/zlib-ng", "sparq-hdt?/zlib-ng"]
+zlib-ng = ["sparq-codec/zlib-ng", "sparq-hdt?/zlib-ng"]
 # (sq-vczh2, epic sq-2m6zm, design research/llm-ergonomic-sparql-surface.md §4) `terse`
 # (default OFF) adds the `terse <terse-query>` subcommand: it transpiles a *terse* query (the
 # `K:<name>` keyword layer over canonical SPARQL) and prints the CANONICAL SPARQL it expands to PLUS
@@ -215,21 +215,18 @@ sparq-hdt = { path = "../sparq-hdt", version = "0.1.9", optional = true }
 sparq-terse = { path = "../sparq-terse", version = "0.1.9", optional = true }
 oxttl.workspace = true
 oxrdf.workspace = true
-# Streaming decompression: gzip + bzip2, and zstd (the fast, parallel-friendly bulk
-# format — ~12x faster to decompress than bzip2, so decompression stops being the
-# ingestion bottleneck; recompress a .bz2 source once with `zstd -9 -T0`).
-flate2 = "1"
-bzip2 = "0.6"
-zstd.workspace = true
+# Streaming gzip, bzip2 and zstd, for every compressed input and output. zstd is the format for
+# bulk loads: recompress a .bz2 source once with `zstd -9 -T0`, so that decompression stops
+# being the ingestion bottleneck.
+sparq-codec = { path = "../sparq-codec", version = "0.1.9" }
 # Direct mmap for the compression probe (measure-first sizing of permutation indexes).
 memmap2 = { workspace = true }
 
 [dev-dependencies]
 # cli_contract.rs generates gzip/zstd/bzip2 copies of the same N-Triples
-# fixture in a tempdir to assert the CLI's compressed-input auto-detection. These are
-# already regular deps above (the CLI decodes the same three codecs), so declaring them
-# as dev-deps adds nothing to the dependency tree — it just lets the integration test
-# link them. (hdt_cli.rs uses flate2 the same way under the `hdt` feature.)
+# fixture in a tempdir to assert the CLI's compressed-input auto-detection. sparq-codec
+# already links all three, so declaring them as dev-deps adds nothing to the dependency
+# tree — it just lets the integration test use them. (hdt_cli.rs uses flate2 the same way under the `hdt` feature.)
 flate2 = "1"
 bzip2 = "0.6"
 zstd.workspace = true

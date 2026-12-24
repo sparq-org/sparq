@@ -5277,6 +5277,7 @@ dependencies = [
  "oxttl 0.2.3",
  "rayon",
  "serde_json",
+ "sparq-codec",
  "sparq-core",
  "sparq-engine",
  "sparq-hdt",
@@ -5285,6 +5286,16 @@ dependencies = [
  "sparq-server",
  "sparq-spargebra",
  "sparq-terse",
+ "zstd",
+]
+
+[[package]]
+name = "sparq-codec"
+version = "0.1.9"
+dependencies = [
+ "bzip2",
+ "flate2",
+ "tempfile",
  "zstd",
 ]
 
@@ -5539,6 +5550,7 @@ dependencies = [
  "proptest",
  "rayon",
  "serde_json",
+ "sparq-codec",
  "sparq-core",
  "tempfile",
  "zstd",

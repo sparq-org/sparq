@@ -1805,6 +1805,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-codec"
+version = "0.1.9"
+dependencies = [
+ "bzip2",
+ "flate2",
+ "zstd",
+]
+
+[[package]]
 name = "sparq-core"
 version = "0.1.9"
 dependencies = [
@@ -1892,13 +1901,11 @@ dependencies = [
 name = "sparq-hdt"
 version = "0.1.9"
 dependencies = [
- "bzip2",
  "crc",
- "flate2",
  "hdt",
  "rayon",
+ "sparq-codec",
  "sparq-core",
- "zstd",
 ]
 
 [[package]]

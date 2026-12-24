@@ -56,7 +56,7 @@ export direction over `save` (sq-8ju74).
 - HDT term shapes covered: IRIs, blank nodes, plain / language-tagged / datatyped
   literals (lang tags normalized to lowercase, matching sparq's other loaders).
 - **Compressed containers** (`.hdt.gz` / `.hdt.zst` / `.hdt.bz2`): detected by magic bytes —
-  not file names — in every entry point and stream-decompressed on the fly. The default
+  not file names — in every entry point and stream-decompressed by `sparq-codec`. The default
   flate2 backend is pure-Rust `miniz_oxide`; the opt-in, native-only `zlib-ng` cargo
   feature (`cargo build -p sparq-hdt --features zlib-ng`) swaps in the faster zlib-ng
   C backend for gzip inflate at zero code change. Off by default and never reaches the

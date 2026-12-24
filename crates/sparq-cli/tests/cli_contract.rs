@@ -301,6 +301,83 @@ fn compressed_input_autodetect_gzip_zstd_bzip2_load_identically() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every command that reads RDF goes by the content of a file, not by its name.
+#[test]
+fn misnamed_inputs_load_by_content_in_every_command() {
+    use std::io::Write;
+    let dir = scratch("misnamed");
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(NT.as_bytes()).unwrap();
+    let gz = gz.finish().unwrap();
+    let zst = zstd::stream::encode_all(NT.as_bytes(), 3).unwrap();
+    let files: [(&str, &[u8]); 4] = [
+        ("gzip.nt", &gz),
+        ("zstd.nt.gz", &zst),
+        ("plain.nt.gz", NT.as_bytes()),
+        ("plain.nt.zst", NT.as_bytes()),
+    ];
+    let q = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+    for (name, bytes) in files {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        for format in ["ntriples", "turtle", "nquads"] {
+            let (code, stdout, stderr) = run3(&["query", s(&path), format, q, "--count"]);
+            assert_eq!(code, 0, "{name} {format}: {stderr}");
+            assert!(stdout.contains("3 solutions"), "{name} {format}: {stdout}");
+        }
+        let (code, stdout, stderr) = run3(&["ingest", s(&path)]);
+        assert_eq!(code, 0, "{name}: {stderr}");
+        assert!(stdout.contains("triples ingested : 3"), "{name}: {stdout}");
+        let index = dir.join(format!("{name}.idx"));
+        let (code, _, stderr) = run3(&["build", s(&path), "ntriples", s(&index)]);
+        assert_eq!(code, 0, "{name}: {stderr}");
+        let (code, stdout, stderr) = run3(&["query-mmap", s(&index), q, "--count"]);
+        assert_eq!(code, 0, "{name}: {stderr}");
+        assert!(stdout.contains("3 solutions"), "{name}: {stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An empty or cut-off compressed file must fail, never load as an empty graph.
+#[test]
+fn truncated_compressed_inputs_fail() {
+    let dir = scratch("truncated");
+    let names = [("a.gz", &b"\x1f"[..]), ("a.bz2", b"BZ"), ("a.zst", b"\x28\xb5")];
+    for (name, head) in names {
+        for bytes in [&b""[..], head] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            for format in ["ntriples", "turtle", "nquads"] {
+                let (code, _, stderr) = run3(&["query", s(&path), format, "ASK {}"]);
+                assert_eq!(code, 1, "{name} {bytes:?} {format}: {stderr}");
+                assert!(stderr.contains("error loading"), "{stderr}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Detection must not lose the bytes it looked at when the input cannot be opened twice.
+#[cfg(target_os = "linux")]
+#[test]
+fn piped_input_loads_plain_or_compressed() {
+    use std::io::Write;
+    for bytes in [NT.as_bytes().to_vec(), zstd::stream::encode_all(NT.as_bytes(), 3).unwrap()] {
+        for format in ["ntriples", "turtle", "nquads"] {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_sparq-cli"))
+                .args(["query", "/dev/stdin", format, "SELECT * { ?s ?p ?o }", "--count"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{format}");
+            assert!(out.stdout.starts_with(b"3 solutions"), "{format}: {out:?}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Happy paths — index round-trip: save -> query-mmap ; build -> query-mmap
 // ---------------------------------------------------------------------------
