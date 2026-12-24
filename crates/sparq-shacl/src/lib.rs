@@ -12,6 +12,7 @@ mod functions;
 // a pure traversal over `GraphView` + `Dict` the crate already uses.
 #[cfg(feature = "imports")]
 pub mod imports;
+mod limits;
 pub mod model;
 mod node_expr;
 pub mod path;
@@ -32,6 +33,9 @@ pub mod rules12;
 // (and the default + wasm bundles) carry zero parser code when off.
 #[cfg(feature = "scs")]
 pub mod scs;
+// (sq-lsp7k.2.3) Validation results as query rows, behind `validate-service`.
+#[cfg(feature = "validate-service")]
+pub mod service;
 mod sparql;
 #[cfg(feature = "sparql-rl")]
 pub mod sparql_rl;

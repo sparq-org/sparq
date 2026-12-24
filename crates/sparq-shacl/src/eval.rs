@@ -123,6 +123,9 @@ pub(crate) fn validate_graph(
     let mut v = Validator::new(data, shapes, severity);
     let mut out = Vec::new();
     for &sid in &shapes.targeted {
+        if v.limits.stopped(out.len()) {
+            break;
+        }
         // (sq-7d3dj.33.1) Enumerate this shape's focus nodes ONCE, then
         // prepare its indexed or grouped `sh:sparql` plan for the focus walk.
         // Non-batchable constraints and uncovered foci use individual queries.
@@ -161,6 +164,8 @@ pub(crate) fn validate_graph(
     // Unlike the shapes-graph targets above this is discovered per-data-graph, so
     // it is handled here rather than as a per-shape `Target`.
     v.validate_data_shape_targets(shapes, &mut out);
+    // The last focus node can exceed the result cap.
+    v.limits.stopped(out.len());
     #[cfg(test)]
     CLOSED_CACHE_ENTRIES.with(|n| n.set(v.closed.len()));
     (out, v.diagnostics)
@@ -413,6 +418,7 @@ struct Validator<'a> {
     ranges: PredicateRanges<'a>,
     shapes: &'a ShapesModel,
     severity: SeverityPolicy,
+    limits: crate::limits::Limits,
     /// (focus, shape) pairs currently being validated — the recursion guard for
     /// cyclic sh:node / sh:property references (re-entry counts as conforming).
     stack: Vec<(Term, usize)>,
@@ -536,6 +542,7 @@ impl<'a> Validator<'a> {
             ranges: PredicateRanges::new(data, 0),
             shapes,
             severity,
+            limits: crate::functions::limits(),
             stack: Vec::new(),
             memo: vec![FxHashMap::default(); shapes.shapes.len()],
             min_reentry: usize::MAX,
@@ -986,7 +993,7 @@ impl<'a> Validator<'a> {
         // `components` / `component_meta` are gone. (sq-7d3dj.33.4)
         let shapes: &'a ShapesModel = self.shapes;
         let shape = &shapes.shapes[sid];
-        if shape.deactivated {
+        if shape.deactivated || self.limits.stopped(out.len()) {
             return;
         }
         // (sq-1jemy) Make nested shape evaluation TRANSPARENT to the
@@ -2552,6 +2559,9 @@ impl<'a> Validator<'a> {
         }
         self.ranges = PredicateRanges::new(self.data.graph(), ids.len());
         for &id in ids {
+            if self.limits.stopped(out.len()) {
+                break;
+            }
             let term = OnceCell::new();
             let focus = Focus::Indexed(id, &term);
             for &(child, components) in &properties {
@@ -2598,9 +2608,17 @@ impl<'a> Validator<'a> {
             // append results even when this is the only targeted shape.
             let sole_batch =
                 self.shapes.targeted.len() == 1 && self.data.pred_id(&sh("shape")).is_none();
-            plan.emit_targets(&mut ranges, sole_batch, ids, constraint, stamp, out);
+            for ids in ids.chunks(self.limits.stride(ids.len())) {
+                if self.limits.stopped(out.len()) {
+                    break;
+                }
+                plan.emit_targets(&mut ranges, sole_batch, ids, constraint, stamp, out);
+            }
         } else if let Some(test) = prepared.indexed_exists(ranges.data, constraint) {
             for &id in ids {
+                if self.limits.stopped(out.len()) {
+                    break;
+                }
                 if let Some((node, fields)) = test.solution(&mut ranges, id, constraint) {
                     out.push(stamp(node, fields));
                 }

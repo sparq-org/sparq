@@ -388,6 +388,7 @@ fn iteration(
         );
         let view = GraphView::new(&snapshot);
         let (output, failures) = crate::functions::with_validation(&snapshot, shapes, severity, || {
+            let limits = crate::functions::limits();
             let mut output = Vec::new();
             let mut sparql_dataset = None;
             for rule in &rules[start..end] {
@@ -408,6 +409,9 @@ fn iteration(
                     .collect()
                 };
                 for focus in foci {
+                    if limits.stopped(output.len()) {
+                        return Err("Rule evaluation stopped".into());
+                    }
                     if focus.as_ref().is_some_and(|focus| {
                         !crate::eval::conditions_met(
                             &snapshot,
@@ -513,6 +517,7 @@ fn derive(
         .iter()
         .flat_map(|r| r.expected.iter().cloned())
         .collect();
+    let limits = crate::functions::limits();
     let mut out = FxHashSet::default();
     for (sid, shape) in model.shapes.iter().enumerate() {
         if shape.deactivated {
@@ -526,6 +531,9 @@ fn derive(
         }
         let foci = property_foci(&snapshot, shapes, model, sid, &mut FxHashSet::default())?;
         for focus in crate::view::dedup(foci) {
+            if limits.stopped(out.len()) {
+                return Err("Rule evaluation stopped".into());
+            }
             let Ok(subject) = NamedOrBlankNode::try_from(focus.clone()) else {
                 continue;
             };

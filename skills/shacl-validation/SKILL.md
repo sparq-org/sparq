@@ -238,6 +238,44 @@ pub struct ShapesGraphResolution {
 }
 ```
 
+**Validation results as query rows** *(opt-in feature `validate-service`, sq-lsp7k.2.3)* —
+`sparq_shacl::service::ValidateService` answers `SERVICE <urn:sparq:shacl:validate>` in process
+(the engine's `service-local` handlers), so results join, filter and aggregate with the data:
+
+```rust
+use sparq_shacl::service::ValidateService;
+let data = std::sync::Arc::new(data);
+let mut services = sparq_engine::LocalServiceRegistry::new();
+ValidateService::new(data.clone())         // one per query: it validates once per shapes graph
+    .with_shapes(std::sync::Arc::new(shapes)) // or `?v sh:shapesGraph <g>` in the query
+    .with_budget(budget.clone())           // the engine does not pass its own budget on
+    .register(&mut services);              // `.with_domain(FactDomain::…)` with `shacl-af`
+sparq_engine::with_local_services(&services, || sparq_engine::query_with_budget(&data, r#"
+    PREFIX sh: <http://www.w3.org/ns/shacl#>
+    SELECT ?team (COUNT(?v) AS ?n) WHERE {
+      SERVICE <urn:sparq:shacl:validate> { ?v sh:focusNode ?f ; sh:resultSeverity sh:Violation }
+      ?f <http://ex.org/team> ?team
+    } GROUP BY ?team"#, &budget))?;
+```
+
+- The group is a flat list of patterns about ONE result: `sh:focusNode`, `sh:resultPath`,
+  `sh:value`, `sh:resultMessage`, `sh:resultSeverity`, `sh:sourceShape`, `sh:sourceConstraint`,
+  `sh:sourceConstraintComponent`, `rdf:type`. Any other predicate, a second subject, `OPTIONAL`,
+  `FILTER` or a path is a query error. Write those around the `SERVICE`.
+- An absent path, value or source constraint leaves its variable UNBOUND and keeps the row. A
+  constant, a blank node or a repeated variable is a test that an absent value fails, so
+  `sh:value []` keeps only results with a value. Do that, or test `BOUND(?x)`, before joining
+  the data on a value or path: an unbound variable joins with everything.
+- `sh:resultMessage` gives one row per message; count results with `COUNT(DISTINCT ?v)`.
+- A path other than a single predicate is a blank node. With `sh:shapesGraph <g>` it is the
+  `sh:path` node in `GRAPH <g>`.
+- Shapes with an ill-formed or unsupported construct are an error, as rows carry no diagnostics.
+- A deadline or cancellation stops validation at the next focus node or inside a shape's query,
+  with the usual `query budget exceeded (…)` error. `max_rows` also caps the results.
+- **The service validates the default graph it was created with.** `FROM`, `GRAPH` and a dataset
+  view around it do not restrict it, so give it only data the query's author may read.
+  `sparq-server` does not register it for that reason. `sparq-cli --features shacl` does.
+
 **Generated SCS 1.2 + extended parser — the `sparq-shaclc` crate** *(opt-in by
 being a separate crate; epic sq-tonhr)* — rdf-shuttle-generated strict/extended
 parsers from one Shuttle grammar, COEXISTING with (not replacing) the `scs`

@@ -1,4 +1,5 @@
 //! Query-local SHACL function definitions and processing failures.
+use crate::limits::Limits;
 use crate::model::sh;
 use crate::report::SeverityPolicy;
 use crate::view::GraphView;
@@ -14,6 +15,7 @@ const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 struct Context {
     source: Arc<Graph>,
     severity: SeverityPolicy,
+    limits: Limits,
     graph_name: Term,
     messages: rustc_hash::FxHashMap<Term, Vec<Term>>,
     data: Option<Arc<Graph>>,
@@ -66,6 +68,13 @@ fn with_context<T>(context: &Arc<Context>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// The limits of the enclosing validation, also on an engine worker thread.
+pub(crate) fn limits() -> Limits {
+    CONTEXT
+        .with(|c| c.borrow().last().map(|ctx| ctx.limits.clone()))
+        .unwrap_or_else(Limits::current)
+}
+
 pub(crate) fn with_validation<T>(
     data: &Graph,
     source: &Graph,
@@ -82,6 +91,7 @@ pub(crate) fn with_validation<T>(
     let context = Arc::new(Context {
         source,
         severity,
+        limits: limits(),
         messages,
         graph_name: oxrdf::BlankNode::default().into(),
         data: (!functions.is_empty()).then(|| Arc::new(fork_data(data))),
@@ -208,13 +218,11 @@ pub(crate) fn query(
     query: &PreparedQuery,
     shapes_graph: bool,
 ) -> Result<QueryResult, String> {
-    with_dataset(data, shapes_graph, |data| {
-        sparq_engine::query_prepared(data, query)
-    })
+    with_dataset(data, shapes_graph, |data| limits().query(data, query))
 }
 
 pub(crate) fn ask(data: &Graph, query: &PreparedQuery) -> Result<bool, String> {
-    with_dataset(data, false, |data| sparq_engine::ask_prepared(data, query))
+    with_dataset(data, false, |data| limits().ask(data, query))
 }
 
 #[cfg(feature = "sparql-rl")]

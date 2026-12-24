@@ -50,6 +50,8 @@ regex = "1"
 # does NOT depend on sparq-shacl, so there is no dependency cycle either way.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sparq-engine = { path = "../sparq-engine", version = "0.1.9" }
+# Behind `validate-service`. Already in the engine's native dependency graph.
+rayon = { version = "1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 sparq-engine = { path = "../sparq-engine", version = "0.1.9", default-features = false }
@@ -82,6 +84,9 @@ scs = []
 # already uses (zero new dependencies); the base validation path carries no
 # assembly code when off.
 imports = []
+# sq-lsp7k.2.3: validation results as rows of `SERVICE <urn:sparq:shacl:validate>`,
+# through the engine's local SERVICE handlers. The caller registers the service.
+validate-service = ["sparq-engine/service-local", "dep:rayon"]
 
 [dev-dependencies]
 # sq-z1xv8 — the shared ratchet-floor constants. DEV-ONLY (zero-dep,
