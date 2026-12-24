@@ -44,22 +44,20 @@ jobs:
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny
-      # Run advisories only; capture the human-readable report. `|| true` so we
-      # can branch on the exit code ourselves (and still fail the job at the end).
+      # Run advisories only; keep the exit code so the later steps branch on it (the
+      # job still fails at the end). The report goes through files: it is far larger
+      # than one environment variable or an issue body may be.
       - name: Run cargo-deny advisories
         id: deny
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set +e
-          REPORT="$(python3 scripts/rust-dependency-graphs.py deny-advisories 2>&1)"
-          CODE=$?
-          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
-          {
-            echo 'report<<DENY_EOF'
-            echo "$REPORT"
-            echo 'DENY_EOF'
-          } >> "$GITHUB_OUTPUT"
-          echo "$REPORT"
-          exit 0
+          code=0
+          python3 scripts/rust-dependency-graphs.py watch-advisories > "$RUNNER_TEMP/deny-report.txt" 2>&1 || code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/deny-report.txt"
+          python3 scripts/advisory-issue-body.py "$RUNNER_TEMP/deny-report.txt" \
+            --run-url "$RUN_URL" > "$RUNNER_TEMP/advisory-issue.md"
       - name: Open or update the tracking issue
         if: steps.deny.outputs.exit_code != '0'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -67,23 +65,7 @@ jobs:
           script: |
             const label = 'security:dependency-vuln';
             const title = 'Dependency vulnerability advisory detected';
-            const report = process.env.DENY_REPORT || '(no report captured)';
-            const body = [
-              '`cargo deny check advisories` reported one or more findings on the',
-              'scheduled dependency-monitoring run.',
-              '',
-              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-              '',
-              '<details><summary>cargo-deny report</summary>',
-              '',
-              '```',
-              report,
-              '```',
-              '',
-              '</details>',
-              '',
-              '_This issue is maintained idempotently by `.github/workflows/dependency-monitoring.yml`._',
-            ].join('\n');
+            const body = require('fs').readFileSync(`${process.env.RUNNER_TEMP}/advisory-issue.md`, 'utf8');
 
             // Ensure the label exists (ignore "already exists").
             try {
@@ -114,8 +96,6 @@ jobs:
                 ...context.repo, title, body, labels: [label],
               });
             }
-        env:
-          DENY_REPORT: ${{ steps.deny.outputs.report }}
       - name: Fail the job if advisories were found
         if: steps.deny.outputs.exit_code != '0'
         run: |

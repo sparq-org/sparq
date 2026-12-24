@@ -14971,7 +14971,8 @@ mod tests {
 
     #[test]
     fn decimal_comparison_binary64_normal_boundary() {
-        assert_eq!(f64::MIN_POSITIVE, 2.0_f64.powi(f64::MIN_EXP - 1));
+        // Exponent field 1, fraction 0: 2^-1022. `powi` has unspecified precision.
+        assert_eq!(f64::MIN_POSITIVE.to_bits(), 1 << (f64::MANTISSA_DIGITS - 1));
         // Adjacent 15-digit decimal values bracketing 2^-1022. The first normal
         // one is the boundary for this decimal grid; check it and either neighbor.
         for (digits, unsafe_value) in [
