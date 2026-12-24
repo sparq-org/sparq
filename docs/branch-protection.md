@@ -41,8 +41,9 @@ not on pull requests:
 | `container-scan.yml`, `vectorized-feature-off.yml` | push to `main` (path-filtered) + `workflow_dispatch` (container-scan also nightly) |
 
 When a scheduled run fails on `main`, `nightly-alerts.yml` opens or updates one
-`[nightly]` issue for that workflow with the failing jobs, and notes the recovery there
-once they pass. Close the issue by hand.
+`[nightly]` issue for that workflow. The description lists the jobs that failed and have
+not passed since; comments report newly failing jobs and each fuzz finding. Close the
+issue by hand.
 
 To run a heavy suite on a branch before merging, dispatch it on that branch, e.g.
 `gh workflow run ci.yml --ref <branch>`. **Add the `bench` label to a PR to run

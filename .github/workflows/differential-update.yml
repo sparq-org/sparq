@@ -37,7 +37,7 @@
 # the `FIRST FAILING CASE:` block — a complete deterministic repro incl. the exact
 # `update-fuzz --seed-start N --seed-count 1` replay command and the full update
 # sequence) and reports the finding (scripts/ci_report_finding.py), exactly like
-# differential.yml. nightly-alerts.yml copies that report into the lane's one open issue.
+# differential.yml. nightly-alerts.yml posts that report on the lane's one open issue.
 #
 # ADJUDICATED DIVERGENCES: the comparator consults bench/differential-divergences.json
 # for classes whose id starts with `update-`. One is adjudicated today —

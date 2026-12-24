@@ -36,7 +36,7 @@
 # deterministic repro (VIOLATION/ENGINE-FAILURE seed lines + the FIRST FAILING
 # CASE block with replay command, queries, and graph) — as an artifact, and
 # (2) reports the failing seeds, replay command and first case
-# (scripts/ci_report_finding.py). nightly-alerts.yml copies that report into the
+# (scripts/ci_report_finding.py). nightly-alerts.yml posts that report on the
 # lane's one open issue.
 #
 # TRIGGER — NIGHTLY/HEAVY tier ONLY (schedule + workflow_dispatch), like

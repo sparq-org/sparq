@@ -25,7 +25,7 @@
 # ON FAILURE, each shard: (1) uploads the fuzzer log — which contains the full
 # deterministic repro (seed + query + graph) — as an artifact, and (2) reports the
 # failing seeds, replay command and first case (scripts/ci_report_finding.py).
-# nightly-alerts.yml copies that report into the lane's one open issue.
+# nightly-alerts.yml posts that report on the lane's one open issue.
 #
 # ADJUDICATED DIVERGENCES: the comparator consumes bench/differential-divergences.json
 # — the machine-readable registry of the two adjudicated cross-engine semantic

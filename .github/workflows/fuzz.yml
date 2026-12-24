@@ -10,8 +10,8 @@
 # required PR check is ci-fast (docs/branch-protection.md). To fuzz a branch before
 # merging: `gh workflow run fuzz.yml --ref <branch>`.
 #
-# A nightly crash reaches the lane's open issue through nightly-alerts.yml, which copies
-# in the report scripts/ci_report_finding.py makes from the run log.
+# A nightly crash reaches the lane's open issue through nightly-alerts.yml, which posts
+# the report scripts/ci_report_finding.py makes from the run log.
 #
 # The fuzz crate is OUTSIDE the cargo workspace (root `Cargo.toml` `exclude = [...,
 # "fuzz"]`) and needs NIGHTLY (libFuzzer codegen), so it never touches the stable

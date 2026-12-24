@@ -6,7 +6,9 @@ Hermetic: a small in-memory GitHub answers in place of `gh`.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -24,6 +26,7 @@ import nightly_alert  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 from lib import bot_issues  # noqa: E402
 
+REAL_GH = bot_issues.gh
 yaml = yaml_or_local_skip()
 WORKFLOWS = {p.name: yaml.safe_load(p.read_text(encoding="utf-8"))
              for p in sorted((ROOT / ".github" / "workflows").glob("*.yml"))}
@@ -44,12 +47,17 @@ class GitHub:
 
     def __init__(self):
         self.runs, self.jobs, self.issues, self.comments = {}, {}, [], []
+        self.refuse = set()  # path suffixes of writes that fail
 
-    def run(self, run_id, conclusion, *jobs, attempt=1, path=".github/workflows/kani.yml"):
+    def run(self, run_id, conclusion, *jobs, attempt=1, lane="kani.yml", listed=True):
         self.jobs[run_id] = jobs
-        return {"id": run_id, "run_attempt": attempt, "conclusion": conclusion, "path": path,
-                "created_at": "2026-12-24T03:17:00Z", "html_url": f"https://x.test/{run_id}",
-                "head_sha": "0" * 40}
+        run = {"id": run_id, "run_attempt": attempt, "conclusion": conclusion,
+               "path": f".github/workflows/{lane}", "workflow_id": lane.split(".")[0],
+               "created_at": f"2026-12-{run_id:02}T03:17:00Z", "head_sha": "0" * 40,
+               "html_url": f"https://x.test/{run_id}"}
+        if listed:
+            self.runs[run_id] = run
+        return run
 
     def file(self, title, body="", login=bot_issues.BOT, **extra):
         self.issues.append({"number": len(self.issues) + 1, "title": title, "body": body,
@@ -61,11 +69,13 @@ class GitHub:
         path, _, query = url.removeprefix("repos/o/r/").partition("?")
         if "--paginate" in argv:
             assert "--slurp" in argv and "per_page=100" in query, argv
-            key = "jobs" if path.endswith("/jobs") else None
+            key = {"jobs": "jobs", "runs": "workflow_runs"}.get(path.split("/")[-1])
             items = self.listing(path, query)
             pages = [items[i:i + 2] for i in range(0, len(items), 2)] or [[]]
             return json.dumps([{key: p} if key else p for p in pages])
         method, fields = argv[argv.index("-X") + 1], json.loads(stdin)
+        if method in self.refuse:
+            raise subprocess.CalledProcessError(1, "gh")
         if (method, path) == ("POST", "issues"):
             return json.dumps(self.file(**fields))
         number = int(path.split("/")[1])
@@ -73,24 +83,36 @@ class GitHub:
             self.issues[number - 1].update(fields)
         else:
             assert (method, path) == ("POST", f"issues/{number}/comments")
+            if "COMMENT" in self.refuse:
+                raise subprocess.CalledProcessError(1, "gh")
             self.comments.append((number, fields["body"]))
         return "{}"
 
     def listing(self, path, query):
-        if path == "issues":
-            assert "state=open" in query
-            return self.issues[::-1]  # newest first, like GitHub
-        kind, number = path.split("/")[-3:-1] if "jobs" in path else path.split("/")[:2]
-        if "jobs" in path:
-            return [{"id": int(number) * 100 + i, "name": j["name"],
-                     "conclusion": j["conclusion"], "html_url": f"https://x.test/job/{i}",
-                     "steps": [{"name": j["step"], "conclusion": "failure"}] if j["step"] else []}
-                    for i, j in enumerate(self.jobs[int(number)])]
-        assert kind == "check-runs", path
-        run_id, index = divmod(int(number), 100)
-        return [{"annotation_level": "warning", "message": "a warning"}] + [
-            {"annotation_level": "failure", "message": m}
-            for m in self.jobs[run_id][index]["errors"]]
+        match path.split("/"):
+            case ["issues"]:
+                assert "state=open" in query
+                return self.issues[::-1]  # newest first, like GitHub
+            case ["issues", number, "comments"]:
+                return [{"user": {"login": bot_issues.BOT}, "body": body}
+                        for n, body in self.comments if n == int(number)]
+            case ["actions", "workflows", lane, "runs"]:
+                assert "event=schedule&branch=main&status=completed" in query
+                since = query.split("created=%3E%3D")[1].split("&")[0]
+                return [r for r in reversed(self.runs.values())
+                        if r["workflow_id"] == lane and r["created_at"] >= since]
+            case ["actions", "runs", number, "jobs"]:
+                return [{"id": int(number) * 100 + i, "name": j["name"],
+                         "conclusion": j["conclusion"],
+                         "html_url": f"https://x.test/{number}/job/{i}",
+                         "steps": [{"name": j["step"], "conclusion": "failure"}] * bool(j["step"])}
+                        for i, j in enumerate(self.jobs[int(number)])]
+            case ["check-runs", number, "annotations"]:
+                run_id, index = divmod(int(number), 100)
+                return [{"annotation_level": "warning", "message": "a warning"}] + [
+                    {"annotation_level": "failure", "message": m}
+                    for m in self.jobs[run_id][index]["errors"]]
+        raise AssertionError(path)
 
 
 class AlertCase(unittest.TestCase):
@@ -104,76 +126,202 @@ class AlertCase(unittest.TestCase):
     def handle(self, *args, **kwargs):
         return nightly_alert.handle(self.github.run(*args, **kwargs))
 
+    @property
+    def body(self):
+        return self.github.issues[0]["body"]
+
+    def assertComments(self, *expected):
+        self.assertEqual(len(self.github.comments), len(expected), self.github.comments)
+        for (_, comment), text in zip(self.github.comments, expected):
+            self.assertIn(text, comment)
+
 
 class Lifecycle(AlertCase):
     def test_failure_opens_one_issue_naming_the_failing_jobs(self):
         self.handle(1, "failure", job("ok", "success"),
                     job("proofs (a)", "failure", "bound too small",
                         "Process completed with exit code 1.", step="run kani"),
+                    job("lint", "failure", "Process completed with exit code 2.", step="clippy"),
                     job("sibling", "cancelled", "The operation was canceled."))
         [issue] = self.github.issues
-        self.assertEqual(issue["title"], "[nightly] kani.yml is failing on main")
-        self.assertIn("[`proofs (a)`](https://x.test/job/1) failed in step `run kani`",
-                      issue["body"])
-        self.assertIn("bound too small", issue["body"])
-        for absent in ("sibling", "exit code", "a warning", "`ok`"):
-            self.assertNotIn(absent, issue["body"])
-        self.assertEqual(self.github.comments, [])
+        self.assertEqual(issue["title"], "[nightly] kani.yml failures on main")
+        self.assertIn("[`proofs (a)`](https://x.test/1/job/1) failed\n", self.body)
+        self.assertIn("bound too small", self.body)
+        self.assertIn("Failed step: clippy", self.body)
+        for absent in ("sibling", "exit code", "a warning", "`ok`", "Error text"):
+            self.assertNotIn(absent, self.body)
+        self.assertComments()
 
-    def test_same_run_and_older_runs_change_nothing(self):
+    def test_a_dry_run_writes_nothing(self):
+        run = self.github.run(1, "failure", job("a", "failure", Findings.SEED.format(1)))
+        self.assertIn("=== comment ===", nightly_alert.handle(run, dry_run=True))
+        self.assertEqual((self.github.issues, self.github.comments), ([], []))
+
+    def test_the_same_run_twice_changes_nothing(self):
         self.handle(5, "failure", job("a", "failure"))
-        before = json.dumps(self.github.issues)
-        self.assertIn("already recorded", self.handle(5, "failure", job("a", "failure")))
-        self.assertIn("already recorded", self.handle(4, "failure", job("b", "failure")))
-        self.assertEqual((json.dumps(self.github.issues), self.github.comments), (before, []))
+        self.handle(6, "failure", job("b", "failure"))
+        before = json.dumps([self.github.issues, self.github.comments])
+        self.handle(6, "failure", job("b", "failure"))
+        self.assertEqual(json.dumps([self.github.issues, self.github.comments]), before)
 
-    def test_a_lane_that_stays_red_updates_without_commenting(self):
-        self.handle(1, "failure", job("a", "failure"))
-        self.handle(2, "failure", job("a", "failure"))
-        [issue] = self.github.issues
-        self.assertIn("https://x.test/2", issue["body"])
-        self.assertIn("**Failing since:** [2026-12-24](https://x.test/1) (2 failing", issue["body"])
-        self.assertEqual(self.github.comments, [])
+    def test_only_jobs_new_to_the_episode_are_commented_on(self):
+        for run_id, name in enumerate("abab", 1):
+            other = "b" if name == "a" else "a"
+            self.handle(run_id, "failure", job(name, "failure"), job(other, "success"))
+        self.assertComments("Newly failing in [2026-12-02](https://x.test/2): `b`.")
+        self.assertIn("https://x.test/4", self.body)
+        self.assertIn("**Failing since:** [2026-12-01](https://x.test/1)", self.body)
 
-    def test_changed_failures_comment_once(self):
-        self.handle(1, "failure", job("a", "failure"), job("b", "failure"))
-        self.handle(2, "failure", job("b", "failure"), job("c", "failure"))
-        [(number, comment)] = self.github.comments
-        self.assertEqual(number, 1)
-        self.assertIn("Newly failing: `c`. No longer failing: `a`.", comment)
+    def test_another_shard_of_a_failing_job_is_listed_without_a_comment(self):
+        self.handle(1, "failure", job("miri (shard 1/24)", "failure"), job("g1 lws", "failure"))
+        self.handle(2, "failure", job("miri (shard 7/24)", "failure"), job("g12 lws", "failure"))
+        self.assertComments()
+        self.assertIn("`miri (shard 7/24)`", self.body)
+        self.handle(3, "failure", job("miri doctests", "failure"), job("g3 geo", "failure"))
+        self.assertComments("`g3 geo`, `miri doctests`")
 
-    def test_recovery_is_recorded_once_and_leaves_the_issue_open(self):
+    def test_recovery_changes_the_status_only_and_a_relapse_comments(self):
         self.handle(1, "failure", job("a", "failure"))
         self.handle(2, "success", job("a", "success"))
         self.handle(3, "success", job("a", "success"))
-        [issue] = self.github.issues
-        self.assertNotIn("state", issue)
-        self.assertIn("passes again", issue["body"])
-        self.assertEqual(len(self.github.comments), 1)
+        self.assertIn("passes again", self.body)
+        self.assertNotIn("`a`", self.body.split("-->")[1])
+        self.assertNotIn("state", self.github.issues[0])
+        self.assertComments()
         self.handle(4, "failure", job("a", "failure"))
-        self.assertIn("(1 failing run(s) recorded)", issue["body"])
-        self.assertIn("Failing again", self.github.comments[-1][1])
-        self.assertEqual((len(self.github.issues), len(self.github.comments)), (1, 2))
+        self.assertIn("**Failing since:** [2026-12-04]", self.body)
+        self.assertComments("Failing again in [2026-12-04](https://x.test/4): `a`.")
+        self.assertEqual(len(self.github.issues), 1)
 
-    def test_a_pass_that_skipped_the_failing_job_is_not_a_recovery(self):
-        self.handle(1, "failure", job("heavy", "failure"))
-        for run, jobs in ((2, [job("heavy", "skipped")]), (3, [job("plan", "success")])):
-            self.assertIn("not a recovery", self.handle(run, "success", *jobs))
-        self.assertIn("is failing", self.github.issues[0]["body"])
-        self.assertEqual(self.github.comments, [])
+    def test_a_job_leaves_the_list_only_by_passing(self):
+        self.handle(1, "failure", job("mutants", "failure"))
+        self.handle(2, "failure", job("mutants", "skipped"), job("wasm", "failure"))
+        self.assertIn("`mutants`](https://x.test/1/job/0) failed on 2026-12-01, not run since",
+                      self.body)
+        self.handle(3, "success", job("wasm", "success"))
+        self.assertIn("passed, but without every job", self.body)
+        self.assertIn("not run since", self.body)
+        self.handle(4, "success", job("mutants", "success"))
+        self.assertIn("passes again", self.body)
+
+    def test_a_job_that_cannot_fail_the_run_does_not_block_recovery(self):
+        advisory = job("advisory", "failure", "red but tolerated")
+        self.handle(1, "failure", advisory, job("gate", "failure"))
+        self.handle(2, "success", advisory, job("gate", "success"))
+        self.assertIn("passes again", self.body)
 
     def test_a_rerun_that_passes_is_a_recovery(self):
         self.handle(1, "failure", job("a", "failure"))
         self.handle(1, "success", job("a", "success"), attempt=2)
-        self.assertIn("Recovered", self.github.comments[0][1])
+        self.assertIn("passes again", self.body)
 
     def test_passing_lane_without_an_issue_does_nothing(self):
         self.handle(1, "success", job("a", "success"))
         self.assertEqual(self.github.issues, [])
 
 
+class OutOfOrder(AlertCase):
+    """Run 1 (weekly, long) completes after the nightly run 2."""
+
+    def late(self, newer, *jobs):
+        self.github.run(2, *newer)
+        return self.handle(1, "failure", *jobs)
+
+    def test_no_issue_for_a_job_a_newer_run_passed(self):
+        self.assertIn("newer run", self.late(("success", job("a", "success")), job("a", "failure")))
+        self.assertEqual(self.github.issues, [])
+
+    def test_a_job_only_the_older_run_ran_is_added(self):
+        self.late(("success", job("a", "success"), job("weekly", "skipped")),
+                  job("a", "failure"), job("weekly", "failure"))
+        self.assertIn("`weekly`](https://x.test/1/job/1) failed on 2026-12-01, not run", self.body)
+        self.assertNotIn("`a`", self.body)
+        self.assertIn("**Latest run:** [2026-12-02](https://x.test/2), `success`", self.body)
+        self.handle(3, "success", job("weekly", "success"))
+        self.assertIn("passes again", self.body)
+
+    def test_an_older_run_does_not_override_a_newer_verdict(self):
+        self.handle(2, "failure", job("a", "failure"), job("slow", "cancelled", Cancelled.TIMEOUT))
+        self.handle(1, "failure", job("a", "success"), job("slow", "success"),
+                    job("weekly", "failure"))
+        for name in ("a", "slow", "weekly"):
+            self.assertIn(f"[`{name}`]", self.body)
+        self.assertComments("Newly failing in [2026-12-01](https://x.test/1): `weekly`.")
+
+
+class Findings(AlertCase):
+    SEED = "Finding {0:012x}\n1 failing seed(s): {0}\nReplay: run {0} 1\nFIRST FAILING CASE:\nq{0}"
+
+    def night(self, run_id, *seeds, conclusion="failure"):
+        jobs = [job("shard", "failure", self.SEED.format(s)) for s in seeds]
+        self.handle(run_id, conclusion, *(jobs or [job("shard", "success")]),
+                    lane="differential.yml")
+
+    def test_every_finding_is_its_own_comment_and_survives(self):
+        self.night(1, 11)
+        self.night(2, 22)
+        self.night(3, 11)
+        self.night(4, conclusion="success")
+        self.assertComments("Replay: run 11 1\nFIRST FAILING CASE:\nq11", "Replay: run 22 1")
+        self.assertIn("**Findings:** 2", self.body)
+        self.assertNotIn("Replay", self.body)
+
+    def test_a_moving_lane_never_claims_a_recovery(self):
+        self.night(1, 11)
+        self.night(2, conclusion="success")
+        self.assertIn("a later window passed; the findings below still need a replay", self.body)
+        self.assertNotIn("passes again", self.body)
+        self.night(3, 11)  # the same finding is not news
+        self.assertEqual(len(self.github.comments), 1)
+
+    def test_a_failure_without_a_finding_still_comments(self):
+        self.night(1, 11)
+        self.handle(2, "failure", job("build", "failure", "no space"), lane="differential.yml")
+        self.assertComments("Replay", "Newly failing in [2026-12-02](https://x.test/2): `build`.")
+        self.assertIn("no space", self.body)
+
+    def test_several_shards_each_keep_their_finding(self):
+        self.night(1, *range(1, 25))
+        self.assertEqual(len(self.github.comments), 24)
+        self.assertNotIn("Error text", self.body)
+        self.assertNotIn("Replay", self.body)
+
+
+class FailedWrites(AlertCase):
+    def test_a_lost_comment_is_an_error_and_the_retry_posts_it_once(self):
+        self.handle(1, "failure", job("a", "failure"))
+        for refused in ("COMMENT", "PATCH"):
+            self.github.refuse = {refused}
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.handle(2, "failure", job("b", "failure"))
+        self.github.refuse = set()
+        self.handle(2, "failure", job("b", "failure"))
+        self.assertComments("Newly failing")
+        self.assertIn("`b`", self.body)
+
+    def test_a_finding_lost_while_opening_the_issue_is_posted_by_the_retry(self):
+        finding = job("shard", "failure", Findings.SEED.format(7))
+        self.github.refuse = {"COMMENT"}
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.handle(1, "failure", finding)
+        self.github.refuse = set()
+        self.handle(1, "failure", finding)
+        self.assertEqual(len(self.github.issues), 1)
+        self.assertComments("Replay: run 7 1")
+
+    def test_a_failing_gh_is_never_an_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp, "gh")
+            fake.write_text("#!/bin/sh\necho '[[]]'\nexit 1\n", encoding="utf-8")
+            fake.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": f"{tmp}:{os.environ['PATH']}"}), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                REAL_GH("api", "--paginate", "x")
+
+
 class Cancelled(AlertCase):
     SUPERSEDED = "Canceling since a higher priority waiting request for kani exists"
+    TIMEOUT = "The job has exceeded the maximum execution time of 2h0m0s"
 
     def test_superseded_or_stopped_runs_are_not_failures(self):
         self.handle(1, "cancelled", job("a", "cancelled", self.SUPERSEDED))
@@ -182,32 +330,34 @@ class Cancelled(AlertCase):
         self.assertEqual(self.github.issues, [])
 
     def test_a_job_timeout_is_a_failure_although_github_says_cancelled(self):
-        self.handle(1, "cancelled", job(
-            "slow", "cancelled", "The job has exceeded the maximum execution time of 2h0m0s"))
-        self.assertIn("timed out", self.github.issues[0]["body"])
+        self.handle(1, "cancelled", job("slow", "cancelled", self.TIMEOUT))
+        self.assertIn("exceeded the maximum execution time", self.body)
 
     def test_a_failed_job_in_a_cancelled_run_is_a_failure(self):
         self.handle(1, "cancelled", job("bad", "failure", "boom"),
                     job("rest", "cancelled", self.SUPERSEDED))
-        self.assertIn("`bad`", self.github.issues[0]["body"])
-        self.assertNotIn("`rest`", self.github.issues[0]["body"])
+        self.assertIn("`bad`", self.body)
+        self.assertNotIn("`rest`", self.body)
+
+    def test_a_run_without_a_failed_job_is_listed_itself(self):
+        self.handle(1, "startup_failure")
+        self.assertIn("[`(the run itself)`](https://x.test/1) failed", self.body)
+        self.handle(2, "success", job("a", "success"))
+        self.assertIn("passes again", self.body)
 
     def test_other_conclusions(self):
         self.handle(1, "timed_out", job("a", "timed_out"))
-        self.handle(2, "startup_failure", path=".github/workflows/miri.yml@main")
-        self.handle(3, "skipped", path=".github/workflows/fuzz.yml")
-        self.assertEqual([i["title"].split()[1] for i in self.github.issues],
-                         ["kani.yml", "miri.yml"])
-        self.assertIn("No job reported a failure", self.github.issues[1]["body"])
+        self.handle(3, "skipped", lane="fuzz.yml")
+        self.assertEqual(len(self.github.issues), 1)
 
 
 class Lookup(AlertCase):
     def test_every_page_is_read_and_only_the_bots_issues_count(self):
         self.handle(1, "failure", job("a", "failure"))
-        body = self.github.issues.pop()["body"]
-        self.github.file("look-alike", body, login="someone")
-        self.github.file("a pull request", body, pull_request={})
-        issue = self.github.file("the real one", body)
+        title, body = "[nightly] kani.yml failures on main", self.github.issues.pop()["body"]
+        self.github.file(title, body, login="someone")
+        self.github.file(title, body, pull_request={})
+        issue = self.github.file(title, body)
         for n in range(4):
             self.github.file(f"noise {n}")
         self.handle(2, "failure", job("a", "failure"))
@@ -216,11 +366,22 @@ class Lookup(AlertCase):
 
     def test_lanes_with_a_common_prefix_stay_apart(self):
         for name in ("differential-update", "differential"):
-            self.handle(1, "failure", job("a", "failure"), path=f".github/workflows/{name}.yml")
+            self.handle(1, "failure", job("a", "failure"), lane=f"{name}.yml")
         self.assertEqual(len(self.github.issues), 2)
 
+    def test_a_malformed_record_affects_its_own_lane_only(self):
+        broken = "<!-- nightly-alert {broken} -->"
+        self.github.file("[nightly] miri.yml failures on main", broken)
+        self.handle(1, "failure", job("a", "failure"))
+        self.assertEqual((len(self.github.issues), self.github.issues[0]["body"]), (2, broken))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.handle(1, "failure", job("b", "failure"), lane="miri.yml")
+        self.assertIn("::warning::#1 has no readable record", out.getvalue())
+        self.assertEqual(len(self.github.issues), 2)
+        self.assertIn("`b`", self.body)
+
     def test_an_unreadable_listing_files_nothing(self):
-        run = self.github.run(1, "failure", job("a", "failure"))
         listing = self.github.listing
 
         def broken(path, query):
@@ -229,7 +390,7 @@ class Lookup(AlertCase):
             return listing(path, query)
         self.github.listing = broken
         with self.assertRaises(subprocess.CalledProcessError):
-            nightly_alert.handle(run)
+            self.handle(1, "failure", job("a", "failure"))
         self.assertEqual(self.github.issues, [])
 
     def test_benchmark_issues_use_the_same_lookup(self):
@@ -261,16 +422,28 @@ class HostileText(AlertCase):
         self.assertIn("````text\n```\n@everyone\n````", body)
         header = next(line for line in body.split("\n") if line.startswith("<!--"))
         self.assertEqual(header.index("-->"), len(header) - 3)
-        state = nightly_alert.recorded(self.github.issues[0])
-        self.assertEqual((state["lane"], state["jobs"]), ("kani.yml", [name]))
-        self.assertIn("already", self.handle(1, "failure", job(name, "failure")))
+        issue, state = nightly_alert.find_issue("kani.yml")
+        self.assertEqual((issue["number"], list(state["jobs"])), (1, [name]))
+        self.assertEqual(nightly_alert.find_issue("miri.yml"), (None, {}))
 
     def test_a_huge_failure_fits_in_one_issue(self):
         self.handle(1, "failure", *[
             job(f"shard {i} " + "n" * 90, "failure", "e" * 4096, step="s" * 90) for i in range(99)])
         body = self.github.issues[0]["body"]
         self.assertLess(len(body), 65536)
-        self.assertIn("49 more on the run page", body)
+        self.assertIn("- and 49 more, on [2026-12-01](https://x.test/1)", body)
+        shown = body.count("eeee\n```")
+        self.assertGreater(shown, 0)
+        # Every one of these errors is cut or left out, and said to be.
+        self.assertIn("missing or cut here for 99 job(s)", body)
+
+    def test_error_text_left_out_for_length_is_counted(self):
+        self.handle(1, "failure", *[
+            job(f"shard {i:02}", "failure", f"start {i:02} " + "e" * 3000) for i in range(30)])
+        body = self.github.issues[0]["body"]
+        shown = sum(f"start {i:02}" in body for i in range(30))
+        self.assertTrue(0 < shown < 30)
+        self.assertIn(f"missing or cut here for {30 - shown} job(s): follow the job links", body)
 
 
 class Finding(unittest.TestCase):
@@ -279,7 +452,32 @@ class Finding(unittest.TestCase):
            "@SUMMARY 0..9 : checked=9\n\nFIRST FAILING CASE:\n" + CASE + "\n")
 
     def report(self, log, replay="run {seed} {count}", limit=3500):
-        return ci_report_finding.report(log, replay, "100", "900", limit)
+        return ci_report_finding.report("t", log, replay, "100", "900", limit)
+
+    def key(self, log, title="t"):
+        found = nightly_alert.FINDING_RE.match(
+            ci_report_finding.report(title, log, "", "0", "9", 3500))
+        return found[1]
+
+    def test_a_finding_is_identified_by_lane_and_seeds(self):
+        log = self.LOG.replace("@SUMMARY", "fuzz[path] seeds")
+        self.assertEqual(self.key(log), self.key(log.replace("checked=9", "checked=8")))
+        self.assertNotEqual(self.key(log), self.key(log.replace("57", "58")))
+        self.assertNotEqual(self.key(log), self.key(log, "other shard"))
+
+    def test_a_crash_is_identified_by_its_site(self):
+        def crash(target="parse_n3", site="src/n3.rs:4:2", digest="0" * 40):
+            return (f"#{digest[:3]} NEW\nthread '<unnamed>' (71) panicked at {site}:\nboom\n"
+                    f"SUMMARY: libFuzzer: deadly signal\nartifact_prefix='x'; Test unit written "
+                    f"to /fuzz/artifacts/{target}/crash-{digest}\nBase64: Zm9v\n" + "tail\n" * 2000)
+        self.assertEqual(self.key(crash()), self.key(crash(digest="1" * 40)))
+        self.assertNotEqual(self.key(crash()), self.key(crash(site="src/n3.rs:9:9")))
+        self.assertNotEqual(self.key(crash()), self.key(crash(target="parse_ttl")))
+        self.assertNotEqual(self.key("no known shape 1"), self.key("no known shape 2"))
+        text = self.report(crash())
+        for line in ("panicked at src/n3.rs:4:2", "crash-" + "0" * 40, "Base64: Zm9v"):
+            self.assertIn(line, text)
+        self.assertLessEqual(len(text), 3500)
 
     def test_seeds_replay_summary_and_case(self):
         for prefix in ("fuzz[path] seeds", "update-fuzz seeds", "metamorph seeds"):
@@ -313,14 +511,21 @@ class Finding(unittest.TestCase):
                 argv, env=env, check=True, capture_output=True, text=True).stdout)
             log.write_text("100%\n::error::forged\n```\n", encoding="utf-8")
             out = subprocess.run(argv, env=env, check=True, capture_output=True, text=True).stdout
-            self.assertEqual(out, "::error title=a%2C b%3A c::End of the log:%0A100%25%0A"
-                                  "::error::forged%0A```\n")
+            self.assertRegex(out, r"^::error title=a%2C b%3A c::Finding [0-9a-f]{12}%0A"
+                                  r"End of the log:%0A100%25%0A::error::forged%0A```\n$")
             self.assertIn("````text\n", summary.read_text(encoding="utf-8"))
 
 
 class Wiring(unittest.TestCase):
+    OWN_ISSUE = {"dependency-monitoring"}  # keeps its advisories in an issue it maintains
+
     def test_every_scheduled_workflow_is_watched(self):
         scheduled = {doc["name"] for doc in WORKFLOWS.values() if "schedule" in triggers(doc)}
+        self.assertLessEqual(self.OWN_ISSUE, scheduled)
+        for name in self.OWN_ISSUE:
+            self.assertIn({"contents": "read", "issues": "write"}, [
+                j.get("permissions") for j in WORKFLOWS[f"{name}.yml"]["jobs"].values()])
+        scheduled -= self.OWN_ISSUE
         watched = triggers(ALERTS)["workflow_run"]["workflows"]
         self.assertEqual(scheduled - set(watched), set(),
                          "a scheduled workflow is silent when it fails: add its name to the "
@@ -342,15 +547,50 @@ class Wiring(unittest.TestCase):
             "contents": "read", "actions": "read", "checks": "read", "issues": "write"})
         checkout, step = alert["steps"]
         self.assertFalse({"ref", "repository"} & set(checkout["with"]))
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertEqual(step["env"]["RUN_ID"], "${{ github.event.workflow_run.id }}")
+        self.assertEqual(alert["concurrency"], {
+            "group": "nightly-alerts-${{ github.event.workflow_run.workflow_id }}",
+            "cancel-in-progress": False})
         self.assertNotIn("${{", step["run"])
         self.assertNotIn("continue-on-error", step)
 
-    def test_fuzz_lanes_report_the_log_they_write_without_a_write_token(self):
-        for name in ("differential", "differential-update", "metamorph", "fuzz"):
-            text = (ROOT / f".github/workflows/{name}.yml").read_text(encoding="utf-8")
+    def test_moving_lanes_report_what_they_write_without_a_write_token(self):
+        reporting = {}
+        for name, doc in WORKFLOWS.items():
+            for lane_job in doc["jobs"].values():
+                for step in lane_job.get("steps", []):
+                    if "ci_report_finding.py" in step.get("run", ""):
+                        reporting[name] = step
+        self.assertEqual(set(reporting), nightly_alert.MOVING)
+        for name, step in reporting.items():
+            self.assertEqual(step["if"], "failure()", name)
+            text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
             self.assertNotRegex(text, r"(?m)^\s+(issues|contents): write", name)
-            [log] = re.findall(r'ci_report_finding\.py --log "\$RUNNER_TEMP/(\S+)"', text)
+            [log] = re.findall(r'--log "\$RUNNER_TEMP/(\S+)"', step["run"])
             self.assertGreaterEqual(text.count(log), 2, f"{name}: nothing writes {log}")
+
+    def test_replay_commands_reproduce_the_shard(self):
+        for name, env, replay in (
+            ("differential", {"MODE": "SPARQ_FUZZ_MMAP", "CATEGORY": "path"},
+             "SPARQ_FUZZ_MMAP=1 cargo run -p sparq-bench --release -- fuzz 42 1 path"),
+            ("differential", {"MODE": "", "CATEGORY": "path"},
+             "cargo run -p sparq-bench --release -- fuzz 42 1 path"),
+            ("differential-update", {},
+             "cargo run -p sparq-bench --release -- update-fuzz --seed-start 42 --seed-count 1"),
+            ("metamorph", {}, "cargo run -p sparq-metamorph --bin metamorph-driver -- 42 1"),
+        ):
+            [step] = [s for j in WORKFLOWS[f"{name}.yml"]["jobs"].values() for s in j["steps"]
+                      if "ci_report_finding.py" in s.get("run", "")]
+            with tempfile.TemporaryDirectory() as tmp:
+                [log] = re.findall(r'--log "\$RUNNER_TEMP/(\S+)"', step["run"])
+                Path(tmp, log).write_text(Finding.LOG, encoding="utf-8")
+                out = subprocess.run(
+                    ["bash", "-euc", step["run"]], cwd=ROOT, check=True, capture_output=True,
+                    text=True, env={**os.environ, "RUNNER_TEMP": tmp, "SHARD": "s", "START": "0",
+                                    "COUNT": "9", "GITHUB_STEP_SUMMARY": f"{tmp}/summary", **env},
+                ).stdout
+            self.assertIn(f"%0AReplay: {replay}%0A", out, name)
 
 
 if __name__ == "__main__":
