@@ -3585,9 +3585,9 @@ impl AppState {
                 }
             }
         }
-        // sq-lsp7k.9.3: drop the completion index of the replaced graph now, so it does not
-        // keep the old store in memory until the next request. An index is matched by the
-        // store version it was built from, not by number, so this is not needed for correctness.
+        // sq-lsp7k.9.3: free the completion index of the replaced graph now, not at the next
+        // request. It is matched by the store version it was built from, not by number, so
+        // this is not needed for correctness.
         #[cfg(feature = "complete")]
         {
             *self
