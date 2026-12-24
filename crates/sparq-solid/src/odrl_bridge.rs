@@ -846,13 +846,9 @@ fn recipient_principal_allowed(p: &str) -> bool {
 /// one-shot grant as [`materialize_permission`]: one `party auth:<mode> target` triple
 /// from the [`Permit`] that [`sparq_policy::decide`] issued for this exact request.
 ///
-/// It used to persist recipient, assignee and dateTime constraints as re-checked
-/// `auth:ConditionalGrant` heads. A head re-checks identity and clock but not the rest
-/// of the decision, so it could grant a session the evaluator would deny (a prohibition
-/// on another party or a later time, an assignee and a recipient that must both hold).
-/// Until the enforcement path evaluates each request through `decide` (issue #6743),
-/// nothing is stored that the decision did not settle for good: a permission with a clock upper
-/// bound, or a prohibition that could still start applying, grants nothing here.
+/// Only a [lasting permit](Permit::lasting) produces a stored grant. Use
+/// [`crate::PodStore::attach_odrl_policy`] for recipient sets, time windows and
+/// policies with prohibitions that need evaluation on each request.
 ///
 /// The free-function form does not reindex a [`crate::PodStore`]; use
 /// [`crate::PodStore::materialize_odrl_permission_conditional`].
@@ -878,8 +874,8 @@ pub fn materialize_permission_conditional(
 /// agent and for anonymous sessions. Its assignee and constraints are not re-checked per
 /// session, so the stored deny does not depend on who triggered materialization and
 /// covers every session `decide` would deny. The cost is an over-deny: a prohibition
-/// scoped to one party also denies every other party on that asset. Re-checking the
-/// party per request is issue #6743.
+/// scoped to one party also denies every other party on that asset. Use
+/// [`crate::PodStore::attach_odrl_policy`] to check the party on each request.
 ///
 /// The one-shot [`materialize_prohibition`] deny for this request is stored as well. A
 /// deny composes through the same `∪ allow ∖ ∪ deny` enforcement
