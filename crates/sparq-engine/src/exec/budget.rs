@@ -477,11 +477,18 @@ pub(crate) fn failure() -> Option<QueryFailure> {
         .or_else(|| EXCEEDED.with(Cell::get).map(QueryFailure::Budget))
 }
 
-#[cfg(feature = "parallel")]
+#[cfg(any(feature = "parallel", not(any(target_arch = "wasm32", feature = "vectorized"))))]
 pub(in crate::exec) fn record_worker_failure(cause: BudgetExceeded) {
     EXCEEDED.with(|slot| {
         if slot.get().is_none() { slot.set(Some(cause)); }
     });
+}
+
+/// Records what stopped a loop that polls a [`snapshot`], and gives the error of [`check`].
+#[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
+pub(in crate::exec) fn worker_error(cause: BudgetExceeded) -> String {
+    record_worker_failure(cause);
+    format!("query budget exceeded ({cause})")
 }
 
 /// Discard the entire parallel output on error. The calling operator's
