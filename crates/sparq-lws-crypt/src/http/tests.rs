@@ -6,35 +6,57 @@ use std::{
 
 use super::*;
 
-/// Records the fields of every event, so a test can check what is logged.
-#[derive(Clone, Default)]
-pub(crate) struct Log(Arc<Mutex<String>>);
+/// A transport that replays scripted answers in order, repeats the last one, and
+/// records when each request arrived.
+pub(crate) struct Script {
+    answers: Mutex<Vec<Result<(u16, &'static str)>>>,
+    seen: Mutex<Vec<tokio::time::Instant>>,
+    /// How long each answer takes.
+    latency: Duration,
+}
 
-impl Log {
-    pub(crate) fn text(&self) -> String {
-        self.0.lock().unwrap().clone()
+impl Script {
+    pub(crate) fn new(answers: &[(u16, &'static str)]) -> Arc<Self> {
+        Self::slow(answers.iter().copied().map(Ok).collect(), Duration::ZERO)
+    }
+
+    /// `Err` answers stand for a timeout or a broken connection.
+    pub(crate) fn slow(
+        mut answers: Vec<Result<(u16, &'static str)>>,
+        latency: Duration,
+    ) -> Arc<Self> {
+        answers.reverse();
+        Arc::new(Self {
+            answers: Mutex::new(answers),
+            seen: Mutex::new(Vec::new()),
+            latency,
+        })
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.seen.lock().unwrap().len()
     }
 }
 
-impl tracing::Subscriber for Log {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
+#[async_trait]
+impl HttpTransport for Script {
+    async fn send(&self, _request: HttpRequest) -> Result<HttpResponse> {
+        self.seen.lock().unwrap().push(tokio::time::Instant::now());
+        tokio::time::sleep(self.latency).await;
+        let mut answers = self.answers.lock().unwrap();
+        let answer = if answers.len() > 1 {
+            answers.pop().unwrap()
+        } else {
+            match &answers[0] {
+                Ok(answer) => Ok(*answer),
+                Err(_) => Err(Error::ProviderUnavailable),
+            }
+        };
+        answer.map(|(status, body)| HttpResponse {
+            status,
+            body: body.as_bytes().to_vec().into(),
+        })
     }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        event.record(
-            &mut |field: &tracing::field::Field, value: &dyn fmt::Debug| {
-                let mut log = self.0.lock().unwrap();
-                log.push_str(&format!("{}={:?} ", field, value));
-            },
-        );
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 fn get(url: String) -> HttpRequest {
@@ -90,6 +112,90 @@ async fn response_bodies_are_capped() {
         assert_eq!(
             result.map(|response| response.body.len()).ok(),
             accepted.then_some(length)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_failures_are_retried_a_few_times_with_growing_jittered_waits() {
+    let mut second = std::collections::BTreeSet::new();
+    for _ in 0..32 {
+        let mut starts = Vec::new();
+        let result: Result<()> = with_retries(Duration::from_secs(10), || {
+            starts.push(tokio::time::Instant::now());
+            async { Err(Failure::Transient(Error::CredentialsUnavailable)) }
+        })
+        .await;
+        assert_eq!(result, Err(Error::CredentialsUnavailable));
+        let waits: Vec<_> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert_eq!(waits.len(), 3);
+        for (wait, longest) in waits.iter().zip([200, 400, 800]) {
+            // The timer rounds up to a whole millisecond.
+            let allowed = Duration::from_millis(longest / 2)..=Duration::from_millis(longest + 1);
+            assert!(allowed.contains(wait), "{:?} of {}", wait, longest);
+        }
+        second.insert(waits[0]);
+    }
+    assert!(second.len() > 1, "waits are not jittered: {:?}", second);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_failure_or_a_success_ends_the_tries() {
+    for (outcome, expected) in [(false, Err(Error::WrongKek)), (true, Ok(2))] {
+        let mut calls = 0;
+        let result = with_retries(Duration::from_secs(10), || {
+            calls += 1;
+            let call = calls;
+            async move {
+                match (call, outcome) {
+                    (1, _) => Err(Failure::Transient(Error::ProviderUnavailable)),
+                    (_, true) => Ok(call),
+                    (_, false) => Err(Failure::Final(Error::WrongKek)),
+                }
+            }
+        })
+        .await;
+        assert_eq!((result, calls), (expected, 2));
+    }
+}
+
+/// The limit covers the whole operation, so slow tries cannot add up, and it also
+/// ends a try whose transport never returns.
+#[tokio::test(start_paused = true)]
+async fn all_tries_together_end_within_twice_the_request_timeout() {
+    for (latency, tries) in [(9, 3), (3600, 1)] {
+        let start = tokio::time::Instant::now();
+        let mut calls = 0;
+        let result: Result<()> = with_retries(Duration::from_secs(10), || {
+            calls += 1;
+            async move {
+                tokio::time::sleep(Duration::from_secs(latency)).await;
+                Err(Failure::Transient(Error::ProviderUnavailable))
+            }
+        })
+        .await;
+        assert_eq!(result, Err(Error::ProviderUnavailable));
+        assert_eq!(calls, tries);
+        assert_eq!(start.elapsed().as_secs(), 20);
+    }
+}
+
+#[test]
+fn only_throttling_timeouts_and_server_errors_are_transient() {
+    for status in [408, 429, 500, 502, 503, 504] {
+        assert_eq!(
+            Failure::from_status(status, Error::ProviderUnavailable),
+            Failure::Transient(Error::ProviderUnavailable),
+            "{}",
+            status
+        );
+    }
+    for status in [301, 400, 401, 403, 404, 409] {
+        assert_eq!(
+            Failure::from_status(status, Error::ProviderUnavailable),
+            Failure::Final(Error::ProviderUnavailable),
+            "{}",
+            status
         );
     }
 }

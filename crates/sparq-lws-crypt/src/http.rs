@@ -4,9 +4,10 @@
 //! deployment can route key operations through its own client, without either
 //! provider depending on a vendor SDK.
 
-use std::{fmt, time::Duration};
+use std::{fmt, future::Future, time::Duration};
 
 use async_trait::async_trait;
+use aws_lc_rs::rand;
 use base64::Engine;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -15,6 +16,10 @@ use crate::{Error, Result};
 /// Largest response body read from any endpoint. Key-service and credential
 /// answers are a few kilobytes, so anything longer is not one of them.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// Tries of one key operation, counting the first.
+const MAX_ATTEMPTS: u32 = 4;
+/// Longest wait before the second try. It doubles for each later one.
+const RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// One request to a cloud key-management or instance-metadata endpoint.
 ///
@@ -178,6 +183,71 @@ fn transport_failure(error: &reqwest::Error) -> Error {
     };
     tracing::warn!(reason, "key service request failed");
     Error::ProviderUnavailable
+}
+
+/// How one try of a key operation failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// The service may answer the same request later.
+    Transient(Error),
+    /// Another try would get the same answer.
+    Final(Error),
+}
+
+impl Failure {
+    /// Classify a refusal by status: throttling, a request timeout and server errors
+    /// pass, and every other status is an answer about the request itself.
+    pub(crate) fn from_status(status: u16, error: Error) -> Self {
+        match status {
+            408 | 429 | 500..=599 => Self::Transient(error),
+            _ => Self::Final(error),
+        }
+    }
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Final(error)
+    }
+}
+
+/// Run one key operation, trying again a few times after a transient failure. The
+/// whole operation, waits included, ends within twice the per-request `timeout`.
+pub(crate) async fn with_retries<T, F>(
+    timeout: Duration,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T>
+where
+    F: Future<Output = std::result::Result<T, Failure>>,
+{
+    let tries = async {
+        let mut delay = RETRY_DELAY;
+        for _ in 1..MAX_ATTEMPTS {
+            match attempt().await {
+                Ok(value) => return Ok(value),
+                Err(Failure::Final(error)) => return Err(error),
+                Err(Failure::Transient(_)) => tokio::time::sleep(jittered(delay)?).await,
+            }
+            delay *= 2;
+        }
+        attempt()
+            .await
+            .map_err(|(Failure::Transient(error) | Failure::Final(error))| error)
+    };
+    tokio::time::timeout(timeout.saturating_mul(2), tries)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!("key operation exceeded its time limit");
+            Err(Error::ProviderUnavailable)
+        })
+}
+
+/// Between half of `delay` and all of it, so that servers throttled together do not
+/// all return together.
+fn jittered(delay: Duration) -> Result<Duration> {
+    let mut byte = [0];
+    rand::fill(&mut byte).map_err(|_| Error::ProviderUnavailable)?;
+    Ok(delay / 2 + delay * u32::from(byte[0]) / 510)
 }
 
 /// Record why a key or credential endpoint refused a request. The status and the

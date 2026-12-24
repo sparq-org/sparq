@@ -13,7 +13,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine};
 use zeroize::Zeroizing;
 
 use crate::{
-    http::{self, HttpRequest, HttpTransport, ReqwestTransport, SecretJson},
+    http::{self, Failure, HttpRequest, HttpTransport, ReqwestTransport, SecretJson},
     wire, Error, KeyContext, KeyProvider, Result, SecretKey, WrappedKey,
 };
 
@@ -107,9 +107,11 @@ pub struct AzureKeyVaultOptions {
     pub key_url: String,
     /// The wrapping algorithm used for new data keys.
     pub algorithm: WrapAlgorithm,
-    /// Optional user-assigned managed-identity client id.
+    /// Client id of a user-assigned managed identity. Left unset,
+    /// [`AzureKeyVaultKeyProvider::from_env`] takes it from `AZURE_CLIENT_ID`.
     pub client_id: Option<String>,
-    /// Per-request timeout for both transports.
+    /// Per-request timeout for both transports. One key operation, with its retries,
+    /// ends within twice this.
     pub timeout: Duration,
 }
 
@@ -173,9 +175,13 @@ impl fmt::Debug for AzureKeyVaultKeyProvider {
 impl AzureKeyVaultKeyProvider {
     /// Build a provider over the default `reqwest` transports, reading the
     /// identity source from `IDENTITY_ENDPOINT`/`IDENTITY_HEADER` when both are
-    /// set and falling back to the instance metadata identity endpoint.
-    pub fn from_env(options: AzureKeyVaultOptions) -> Result<Self> {
-        let source = identity_source_from_env(|key| std::env::var(key).ok());
+    /// set and falling back to the instance metadata identity endpoint. A non-empty
+    /// `AZURE_CLIENT_ID` names the user-assigned identity to use, unless
+    /// `options.client_id` already does.
+    pub fn from_env(mut options: AzureKeyVaultOptions) -> Result<Self> {
+        let var = |key: &str| std::env::var(key).ok();
+        let source = identity_source_from_env(var);
+        options.client_id = options.client_id.or_else(|| client_id_from_env(var));
         let timeout = options.timeout;
         Self::with_transports(
             options,
@@ -194,8 +200,6 @@ impl AzureKeyVaultKeyProvider {
         metadata: Box<dyn HttpTransport>,
     ) -> Result<Self> {
         let (prefix, host, key_url) = key_prefix(&options.key_url)?;
-        // The vault answers with a lowercase host, so request and compare with the
-        // same spelling whatever case the configuration used.
         options.key_url = key_url;
         let resource = if host
             .trim_end_matches('.')
@@ -244,7 +248,7 @@ impl AzureKeyVaultKeyProvider {
             .ok_or(Error::WrongKek)
     }
 
-    async fn token(&self) -> Result<String> {
+    async fn token(&self) -> std::result::Result<String, Failure> {
         let now = self.now()?;
         if let Some((token, expiry)) = self.token.lock().ok().and_then(|slot| slot.clone()) {
             if expiry > now.saturating_add(TOKEN_SKEW) {
@@ -288,7 +292,10 @@ impl AzureKeyVaultKeyProvider {
         if response.status != 200 {
             let code = json.as_ref().ok().and_then(|json| json.text("error"));
             http::log_refusal(PROVIDER_ID, "token", response.status, code);
-            return Err(Error::CredentialsUnavailable);
+            return Err(Failure::from_status(
+                response.status,
+                Error::CredentialsUnavailable,
+            ));
         }
         let json = json.map_err(|_| Error::CredentialsUnavailable)?;
         let token = json
@@ -320,6 +327,19 @@ impl AzureKeyVaultKeyProvider {
         algorithm: WrapAlgorithm,
         value: &[u8],
     ) -> Result<SecretJson> {
+        http::with_retries(self.options.timeout, || {
+            self.vault_once(key_url, operation, algorithm, value)
+        })
+        .await
+    }
+
+    async fn vault_once(
+        &self,
+        key_url: &str,
+        operation: &str,
+        algorithm: WrapAlgorithm,
+        value: &[u8],
+    ) -> std::result::Result<SecretJson, Failure> {
         let token = self.token().await?;
         let response = self
             .service
@@ -333,7 +353,8 @@ impl AzureKeyVaultKeyProvider {
                 ],
                 body: operation_body(algorithm, value)?,
             })
-            .await?;
+            .await
+            .map_err(Failure::Transient)?;
         let json = SecretJson::parse(&response.body);
         if response.status != 200 {
             let code = json
@@ -346,12 +367,12 @@ impl AzureKeyVaultKeyProvider {
             // support; 401/403/404 and 429 are identity, policy or throttling
             // faults. None of those may be reported as a tampering signal.
             return Err(if response.status == 400 && operation == UNWRAP {
-                Error::AuthenticationFailed
+                Failure::Final(Error::AuthenticationFailed)
             } else {
-                Error::ProviderUnavailable
+                Failure::from_status(response.status, Error::ProviderUnavailable)
             });
         }
-        json
+        Ok(json?)
     }
 }
 
@@ -438,6 +459,13 @@ pub(crate) fn identity_source_from_env(
     }
 }
 
+/// Read the user-assigned identity's client id from an environment lookup.
+pub(crate) fn client_id_from_env(var: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    var("AZURE_CLIENT_ID")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 /// Encode one wrap or unwrap request. The value can hold a plaintext data key, so
 /// the body is sized up front and written in place; neither field needs escaping.
 fn operation_body(algorithm: WrapAlgorithm, value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
@@ -465,19 +493,20 @@ fn commitment(context: &KeyContext) -> Result<[u8; CONTEXT_COMMITMENT]> {
 }
 
 /// Split `https://<host>/keys/<name>[/<version>]` into the `…/keys/<name>/` prefix
-/// every acceptable key id must carry, the vault host, and the request URL with its
-/// host lowercased.
+/// every acceptable key id must carry, the vault host without its port, and the
+/// request URL. Both URLs spell the host as the vault does: lowercase, with no
+/// default port.
 fn key_prefix(key_url: &str) -> Result<(String, String, String)> {
     split_key_url(key_url).ok_or(Error::InvalidEndpoint)
 }
 
 fn split_key_url(key_url: &str) -> Option<(String, String, String)> {
-    http::parse_origin(key_url)?;
+    let url = http::parse_origin(key_url)?;
     let mut parts = key_url.strip_prefix("https://")?.split('/');
-    let host = parts.next()?.to_ascii_lowercase();
+    let authority = parts.next()?;
     let (keys, name, version) = (parts.next()?, parts.next()?, parts.next());
     // The raw text is checked, not the parsed URL: parsing resolves dot segments.
-    let host_is_plain = host
+    let authority_is_plain = authority
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'));
     let name_is_plain = !name.is_empty()
@@ -485,14 +514,19 @@ fn split_key_url(key_url: &str) -> Option<(String, String, String)> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
     if keys != "keys"
-        || !host_is_plain
+        || !authority_is_plain
         || !name_is_plain
         || version.is_some_and(|version| !is_version(version))
         || parts.next().is_some()
     {
         return None;
     }
-    let key = format!("https://{}/keys/{}", host, name);
+    let host = url.host_str()?.to_owned();
+    // Parsing has already dropped a default port.
+    let port = url
+        .port()
+        .map_or_else(String::new, |port| format!(":{}", port));
+    let key = format!("https://{}{}/keys/{}", host, port, name);
     let request = version.map_or_else(|| key.clone(), |version| format!("{}/{}", key, version));
     Some((format!("{}/", key), host, request))
 }

@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use zeroize::Zeroizing;
 
 use crate::{
-    http::{self, HttpRequest, HttpTransport, ReqwestTransport, SecretJson},
+    http::{self, Failure, HttpRequest, HttpTransport, ReqwestTransport, SecretJson},
     Error, KeyContext, KeyProvider, Result, SecretKey, WrappedKey,
 };
 
@@ -126,7 +126,8 @@ pub struct AwsKmsOptions {
     /// `amazonaws.com` domain. A key in another partition's domain, such as
     /// `arn:aws-cn:`, needs an explicit endpoint.
     pub endpoint: String,
-    /// Per-request timeout for the service transport.
+    /// Per-request timeout for both transports. One key operation, with its retries,
+    /// ends within twice this.
     pub timeout: Duration,
 }
 
@@ -243,9 +244,9 @@ impl AwsKmsKeyProvider {
         }
     }
 
-    async fn credentials(&self) -> Result<AwsCredentials> {
+    async fn credentials(&self) -> std::result::Result<AwsCredentials, Failure> {
         if let AwsCredentialSource::Environment = &self.source {
-            return environment_credentials(|key| std::env::var(key).ok());
+            return Ok(environment_credentials(|key| std::env::var(key).ok())?);
         }
         let now = self.now()?;
         if let Some((credentials, expiry)) = self.cached.lock().ok().and_then(|slot| slot.clone()) {
@@ -254,7 +255,7 @@ impl AwsKmsKeyProvider {
             }
         }
         let AwsCredentialSource::Container { url, token } = &self.source else {
-            return Err(Error::CredentialsUnavailable);
+            return Err(Error::CredentialsUnavailable.into());
         };
         let mut headers = vec![("accept".into(), "application/json".into())];
         if let Some(token) = token {
@@ -274,7 +275,10 @@ impl AwsKmsKeyProvider {
         if response.status != 200 {
             let code = json.as_ref().ok().and_then(|json| json.text("code"));
             http::log_refusal(PROVIDER_ID, "credentials", response.status, code);
-            return Err(Error::CredentialsUnavailable);
+            return Err(Failure::from_status(
+                response.status,
+                Error::CredentialsUnavailable,
+            ));
         }
         let json = json.map_err(|_| Error::CredentialsUnavailable)?;
         let field = |name: &str| json.text(name).map(str::to_owned);
@@ -295,13 +299,27 @@ impl AwsKmsKeyProvider {
     }
 
     async fn call(&self, target: &str, payload: Vec<u8>) -> Result<SecretJson> {
+        http::with_retries(self.options.timeout, || self.call_once(target, &payload)).await
+    }
+
+    /// One try, signed afresh because a signature is only valid for a few minutes.
+    async fn call_once(
+        &self,
+        target: &str,
+        payload: &[u8],
+    ) -> std::result::Result<SecretJson, Failure> {
         let credentials = self.credentials().await?;
+        let payload = payload.to_vec();
         let request = sign(&self.options, &credentials, target, payload, self.now()?)?;
-        let response = self.service.send(request).await?;
+        let response = self
+            .service
+            .send(request)
+            .await
+            .map_err(Failure::Transient)?;
         if response.status != 200 {
             return Err(kms_error(target, response.status, &response.body));
         }
-        SecretJson::parse(&response.body)
+        Ok(SecretJson::parse(&response.body)?)
     }
 
     fn encryption_context(context: &KeyContext) -> serde_json::Value {
@@ -431,7 +449,8 @@ fn environment_credentials(mut var: impl FnMut(&str) -> Option<String>) -> Resul
 /// wrapped under another key with `IncorrectKeyException`, which is what a
 /// repointed alias produces. Everything else is an availability or policy fault
 /// and must not be reported as a tampering signal.
-fn kms_error(target: &str, status: u16, body: &[u8]) -> Error {
+/// KMS reports throttling as a 400, so its code decides that a retry can help.
+fn kms_error(target: &str, status: u16, body: &[u8]) -> Failure {
     let json = SecretJson::parse(body).ok();
     let kind = json
         .as_ref()
@@ -440,9 +459,10 @@ fn kms_error(target: &str, status: u16, body: &[u8]) -> Error {
     let operation = target.rsplit('.').next().unwrap_or(target);
     http::log_refusal(PROVIDER_ID, operation, status, kind);
     match (status, kind) {
-        (400, Some("InvalidCiphertextException")) => Error::AuthenticationFailed,
-        (400, Some("IncorrectKeyException")) => Error::WrongKek,
-        _ => Error::ProviderUnavailable,
+        (400, Some("InvalidCiphertextException")) => Failure::Final(Error::AuthenticationFailed),
+        (400, Some("IncorrectKeyException")) => Failure::Final(Error::WrongKek),
+        (400, Some("ThrottlingException")) => Failure::Transient(Error::ProviderUnavailable),
+        _ => Failure::from_status(status, Error::ProviderUnavailable),
     }
 }
 

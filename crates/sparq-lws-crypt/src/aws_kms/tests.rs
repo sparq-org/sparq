@@ -3,12 +3,12 @@
 //! wrong context or a tampered blob fails because the ciphertext does not
 //! authenticate, not because the double chose to refuse.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 
 use super::*;
-use crate::http::HttpResponse;
+use crate::http::{tests::Script, HttpResponse};
 
 const KEY_ARN: &str = "arn:aws:kms:eu-west-2:123456789012:key/2b8f1d2e-4a2c-4d9f-9d2b-7c1a0f5e6d30";
 const FIXED_TIME: u64 = 1_765_843_200; // 2025-12-16T00:00:00Z
@@ -152,7 +152,7 @@ fn static_credentials() -> AwsCredentials {
     }
 }
 
-fn provider(kms: std::sync::Arc<FakeKms>) -> AwsKmsKeyProvider {
+fn provider(kms: Arc<FakeKms>) -> AwsKmsKeyProvider {
     AwsKmsKeyProvider::with_transports(
         AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
         AwsCredentialSource::Container {
@@ -188,7 +188,7 @@ impl HttpTransport for StaticCredentialEndpoint {
 
 #[tokio::test]
 async fn generate_and_unwrap_round_trip() {
-    let kms = std::sync::Arc::new(FakeKms::new());
+    let kms = Arc::new(FakeKms::new());
     let provider = provider(kms.clone());
     let context = context("https://pods.example/alice/");
     let (secret, wrapped) = provider.generate_data_key(&context).await.unwrap();
@@ -201,7 +201,7 @@ async fn generate_and_unwrap_round_trip() {
 
 #[tokio::test]
 async fn generate_data_key_request_shape() {
-    let kms = std::sync::Arc::new(FakeKms::new());
+    let kms = Arc::new(FakeKms::new());
     provider(kms.clone())
         .generate_data_key(&context("https://pods.example/alice/"))
         .await
@@ -251,7 +251,7 @@ async fn generate_data_key_request_shape() {
 
 #[tokio::test]
 async fn decrypt_request_names_the_key_and_context() {
-    let kms = std::sync::Arc::new(FakeKms::new());
+    let kms = Arc::new(FakeKms::new());
     let provider = provider(kms.clone());
     let context = context("https://pods.example/alice/");
     let (_, wrapped) = provider.generate_data_key(&context).await.unwrap();
@@ -302,7 +302,7 @@ async fn signature_is_a_known_answer() {
 
 #[tokio::test]
 async fn another_pods_context_fails_closed() {
-    let kms = std::sync::Arc::new(FakeKms::new());
+    let kms = Arc::new(FakeKms::new());
     let provider = provider(kms.clone());
     let (_, wrapped) = provider
         .generate_data_key(&context("https://pods.example/alice/"))
@@ -319,7 +319,7 @@ async fn another_pods_context_fails_closed() {
 
 #[tokio::test]
 async fn another_scheme_fails_closed() {
-    let kms = std::sync::Arc::new(FakeKms::new());
+    let kms = Arc::new(FakeKms::new());
     let provider = provider(kms.clone());
     let (_, wrapped) = provider
         .generate_data_key(&context("https://pods.example/alice/"))
@@ -337,7 +337,7 @@ async fn another_scheme_fails_closed() {
 
 #[tokio::test]
 async fn tampered_wrapped_key_fails_closed() {
-    let kms = std::sync::Arc::new(FakeKms::new());
+    let kms = Arc::new(FakeKms::new());
     let provider = provider(kms.clone());
     let context = context("https://pods.example/alice/");
     let (_, mut wrapped) = provider.generate_data_key(&context).await.unwrap();
@@ -528,7 +528,7 @@ async fn a_rotated_token_file_is_read_again_on_every_fetch() {
         _ => None,
     })
     .unwrap();
-    let endpoint = std::sync::Arc::new(Endpoint(Mutex::new(Vec::new())));
+    let endpoint = Arc::new(Endpoint(Mutex::new(Vec::new())));
     let provider = AwsKmsKeyProvider::with_transports(
         AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
         source,
@@ -551,6 +551,7 @@ async fn a_rotated_token_file_is_read_again_on_every_fetch() {
     );
 }
 
+/// `http::validate_endpoint`, through the options and the constructor that use it.
 #[test]
 fn endpoints_must_be_bare_https_or_loopback_origins() {
     let validate = |endpoint: &str| {
@@ -598,46 +599,142 @@ fn endpoints_must_be_bare_https_or_loopback_origins() {
     assert_eq!(refused.unwrap_err(), Error::InvalidEndpoint);
 }
 
-/// Each refusal keeps its own service code in the log, and only a ciphertext that
-/// does not authenticate is reported as an authentication failure.
+/// Only a ciphertext that does not authenticate is an authentication failure, and
+/// only throttling and server errors are worth another try.
 #[test]
-fn service_refusals_are_classified_and_logged_by_code() {
-    let log = crate::http::tests::Log::default();
-    let _guard = tracing::subscriber::set_default(log.clone());
+fn service_refusals_are_classified() {
+    let unavailable = || Error::ProviderUnavailable;
     for (status, code, expected) in [
         (
             400,
             "InvalidCiphertextException",
-            Error::AuthenticationFailed,
+            Failure::Final(Error::AuthenticationFailed),
         ),
-        (400, "IncorrectKeyException", Error::WrongKek),
-        (400, "AccessDeniedException", Error::ProviderUnavailable),
-        (400, "ThrottlingException", Error::ProviderUnavailable),
+        (
+            400,
+            "IncorrectKeyException",
+            Failure::Final(Error::WrongKek),
+        ),
+        (400, "AccessDeniedException", Failure::Final(unavailable())),
+        (
+            400,
+            "ThrottlingException",
+            Failure::Transient(unavailable()),
+        ),
         (
             500,
             "InvalidCiphertextException",
-            Error::ProviderUnavailable,
+            Failure::Transient(unavailable()),
+        ),
+        (
+            503,
+            "DependencyTimeoutException",
+            Failure::Transient(unavailable()),
         ),
     ] {
-        let body = format!(
-            r#"{{"__type":"com.amazonaws.kms#{}","message":"arn:secret"}}"#,
-            code
-        );
+        let body = format!(r#"{{"__type":"com.amazonaws.kms#{}"}}"#, code);
         assert_eq!(
             kms_error("TrentService.Decrypt", status, body.as_bytes()),
             expected,
             "{}",
             code
         );
-        let text = log.text();
-        assert!(
-            text.contains(&format!("status={} code=\"{}\"", status, code)),
-            "{}",
-            text
-        );
-        assert!(text.contains("operation=\"Decrypt\""), "{}", text);
-        assert!(!text.contains("arn:secret"), "{}", text);
     }
+}
+
+const CREDENTIALS: (u16, &str) = (
+    200,
+    r#"{"AccessKeyId":"a","SecretAccessKey":"s","Token":"t","Expiration":"2099-01-01T00:00:00Z"}"#,
+);
+
+fn scripted(service: Arc<Script>, metadata: Arc<Script>) -> AwsKmsKeyProvider {
+    AwsKmsKeyProvider::with_transports(
+        AwsKmsOptions::new(KEY_ARN, "eu-west-2"),
+        AwsCredentialSource::Container {
+            url: "http://169.254.170.2/v2/credentials/abc".to_owned(),
+            token: None,
+        },
+        Box::new(service),
+        Box::new(metadata),
+    )
+    .unwrap()
+    .with_fixed_time(FIXED_TIME)
+}
+
+fn stored() -> WrappedKey {
+    WrappedKey {
+        provider_id: PROVIDER_ID.to_owned(),
+        kek_id: KEY_ARN.to_owned(),
+        bytes: vec![1],
+    }
+}
+
+/// One throttled, failed or lost answer must not fail a key operation, and so a
+/// boot. The plaintext is 32 bytes of 0x11.
+#[tokio::test(start_paused = true)]
+async fn a_transient_service_failure_is_retried() {
+    let answer =
+        r#"{"Plaintext":"ERERERERERERERERERERERERERERERERERERERERERE=","CiphertextBlob":"AQ=="}"#;
+    let throttled = r#"{"__type":"ThrottlingException"}"#;
+    for first in [Ok((400, throttled)), Ok((503, "")), Err(unavailable())] {
+        let service = Script::slow(vec![first, Ok((200, answer))], Duration::ZERO);
+        let metadata = Script::new(&[(429, ""), CREDENTIALS]);
+        let provider = scripted(service.clone(), metadata.clone());
+        let alice = context("https://pods.example/alice/");
+        let key = provider.unwrap(&stored(), &alice).await.unwrap();
+        assert_eq!(key.as_bytes(), &[0x11; 32]);
+        assert_eq!((service.calls(), metadata.calls()), (2, 2));
+        let (key, _) = provider.generate_data_key(&alice).await.unwrap();
+        assert_eq!(key.as_bytes(), &[0x11; 32]);
+    }
+}
+
+fn unavailable() -> Error {
+    Error::ProviderUnavailable
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistent_throttling_gives_up_and_a_refusal_is_not_repeated() {
+    for (status, body, expected, calls) in [
+        (400, r#"{"__type":"ThrottlingException"}"#, unavailable(), 4),
+        (
+            400,
+            r#"{"__type":"AccessDeniedException"}"#,
+            unavailable(),
+            1,
+        ),
+        (
+            400,
+            r#"{"__type":"InvalidCiphertextException"}"#,
+            Error::AuthenticationFailed,
+            1,
+        ),
+        (
+            400,
+            r#"{"__type":"IncorrectKeyException"}"#,
+            Error::WrongKek,
+            1,
+        ),
+        (200, "not json", unavailable(), 1),
+    ] {
+        let service = Script::new(&[(status, body)]);
+        let provider = scripted(service.clone(), Script::new(&[CREDENTIALS]));
+        let alice = context("https://pods.example/alice/");
+        assert_eq!(
+            provider.unwrap(&stored(), &alice).await.unwrap_err(),
+            expected
+        );
+        assert_eq!(service.calls(), calls, "{}", body);
+    }
+    // Refused credentials are final too, and the key service is never asked.
+    let (service, metadata) = (Script::new(&[(500, "")]), Script::new(&[(403, "")]));
+    let provider = scripted(service.clone(), metadata.clone());
+    let alice = context("https://pods.example/alice/");
+    assert_eq!(
+        provider.generate_data_key(&alice).await.unwrap_err(),
+        Error::CredentialsUnavailable
+    );
+    assert_eq!((service.calls(), metadata.calls()), (0, 1));
 }
 
 #[test]

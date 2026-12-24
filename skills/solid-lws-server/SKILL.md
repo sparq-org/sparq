@@ -552,7 +552,8 @@ identity's credentials from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or the E
 EKS Pod Identity container credential endpoint; instance-metadata and web-identity
 credentials are not implemented. `azure-kv` calls `wrapKey`/`unwrapKey` with a managed
 identity (`IDENTITY_ENDPOINT`/`IDENTITY_HEADER`, else instance metadata, with
-`AZURE_CLIENT_ID` selecting a user-assigned identity); because those operations take no
+a non-empty `AZURE_CLIENT_ID` selecting a user-assigned identity, which App Service and
+Container Apps require for one); because those operations take no
 additional authenticated data, the server seals a commitment to the pod and scheme inside
 the wrapped block and refuses a data key it issued when presented under another pod's
 context. Both providers hold the configured key reference in every wrapped-key record and refuse a record
@@ -563,7 +564,9 @@ A token file named by `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` is read again on 
 credential fetch, so rotation needs no restart. When no key record exists yet, a cloud
 provider must wrap and unwrap a throwaway key before anything is written: a wrong key,
 endpoint or grant refuses the boot and leaves the directory readable by provider `none`.
-A refused call logs a warning with the HTTP status and the service's error code.
+A refused call logs a warning with the HTTP status and the service's error code. Throttling,
+server errors and lost connections are tried again a few times within a fixed time limit;
+an authentication, permission or wrong-key answer fails at once.
 Native boot constructs one decorator per exclusive index, before sharing it with
 the router and reconciler. Boot checks every record's provider and local KEK
 identity, then unwraps one existing DEK plus every current DEK,

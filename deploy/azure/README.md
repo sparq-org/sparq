@@ -173,8 +173,11 @@ Build the LWS image with `--features crypt-azure-kv` and set
 `SOLID_SERVER_CRYPT_PROVIDER=azure-kv` plus `SOLID_SERVER_CRYPT_AZURE_KEY_URL` to the
 versionless key URL (`https://<vault>/keys/<name>`). The server calls `wrapKey`/`unwrapKey`
 with a managed identity; `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` chooses `RSA-OAEP-256`
-(default) or `A256KW`, the latter for an AES key on Managed HSM. Pass the user-assigned
-identity's client id in `AZURE_CLIENT_ID` when the workload has more than one identity.
+(default) or `A256KW`, the latter for an AES key on Managed HSM. Set
+`AZURE_CLIENT_ID` to the client id of the user-assigned identity that holds the grant below.
+App Service and Container Apps always need it: without it they answer for the system-assigned
+identity, even when only a user-assigned one is attached. A virtual machine needs it when it
+has more than one identity.
 
 **Choosing the algorithm.** Both keep data keys confidential and bind each genuine wrapped key
 to its pod and storage scheme. Only `A256KW` also authenticates it. `RSA-OAEP-256` is

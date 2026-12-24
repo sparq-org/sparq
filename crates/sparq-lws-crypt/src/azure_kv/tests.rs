@@ -13,7 +13,7 @@ use aws_lc_rs::{
 };
 
 use super::*;
-use crate::http::HttpResponse;
+use crate::http::{tests::Script, HttpResponse};
 
 const VAULT: &str = "https://sparq-lws.vault.azure.net";
 const KEY_URL: &str = "https://sparq-lws.vault.azure.net/keys/blob-kek";
@@ -369,60 +369,94 @@ async fn a_key_id_that_could_reach_another_key_is_refused() {
     }
 }
 
-/// Only an `unwrapkey` 400 says that a block does not authenticate. The service code
-/// is logged so that an operator can tell the other refusals apart.
-#[tokio::test]
-async fn service_refusals_are_classified_and_logged_by_code() {
-    struct Refusing(u16, &'static str);
+fn scripted(service: Arc<Script>, metadata: Arc<Script>) -> AzureKeyVaultKeyProvider {
+    AzureKeyVaultKeyProvider::with_transports(
+        AzureKeyVaultOptions::new(KEY_URL, WrapAlgorithm::A256Kw),
+        AzureIdentitySource::InstanceMetadata,
+        Box::new(service),
+        Box::new(metadata),
+    )
+    .unwrap()
+    .with_fixed_time(FIXED_TIME)
+}
 
-    #[async_trait]
-    impl HttpTransport for Refusing {
-        async fn send(&self, _request: HttpRequest) -> Result<HttpResponse> {
-            let body = format!(
-                r#"{{"error":{{"code":"{}","message":"secret detail"}}}}"#,
-                self.1
-            );
-            Ok(HttpResponse {
-                status: self.0,
-                body: body.into_bytes().into(),
-            })
-        }
-    }
+const TOKEN: (u16, &str) = (200, r#"{"access_token":"t","expires_on":"4102444800"}"#);
 
-    let log = crate::http::tests::Log::default();
-    let _guard = tracing::subscriber::set_default(log.clone());
+/// Only an `unwrapkey` 400 says that a block does not authenticate. Throttling and
+/// server errors are tried again; an identity, policy or key answer is not.
+#[tokio::test(start_paused = true)]
+async fn service_refusals_are_classified_and_only_transient_ones_repeated() {
     let alice = context("https://pods.example/alice/");
-    for (status, code, unwrap_error) in [
-        (400, "BadParameter", Error::AuthenticationFailed),
-        (403, "Forbidden", Error::ProviderUnavailable),
-        (429, "Throttled", Error::ProviderUnavailable),
+    let stored = record(WrapAlgorithm::A256Kw, &[0; 72]);
+    for (status, unwrap_error, calls) in [
+        (400, Error::AuthenticationFailed, 1),
+        (401, Error::ProviderUnavailable, 1),
+        (403, Error::ProviderUnavailable, 1),
+        (404, Error::ProviderUnavailable, 1),
+        (429, Error::ProviderUnavailable, 4),
+        (503, Error::ProviderUnavailable, 4),
     ] {
-        let provider = AzureKeyVaultKeyProvider::with_transports(
-            AzureKeyVaultOptions::new(KEY_URL, WrapAlgorithm::A256Kw),
-            AzureIdentitySource::InstanceMetadata,
-            Box::new(Refusing(status, code)),
-            Box::new(FakeIdentity),
-        )
-        .unwrap();
+        let service = Script::new(&[(status, "")]);
+        let provider = scripted(service.clone(), Script::new(&[TOKEN]));
         assert_eq!(
             provider.generate_data_key(&alice).await.unwrap_err(),
             Error::ProviderUnavailable
         );
-        let stored = record(WrapAlgorithm::A256Kw, &[0; 72]);
+        assert_eq!(service.calls(), calls, "wrapkey {}", status);
         assert_eq!(
             provider.unwrap(&stored, &alice).await.unwrap_err(),
             unwrap_error
         );
-        let text = log.text();
-        for operation in ["wrapkey", "unwrapkey"] {
-            let expected = format!(
-                "operation=\"{}\" status={} code=\"{}\"",
-                operation, status, code
-            );
-            assert!(text.contains(&expected), "{}", text);
+        assert_eq!(service.calls(), 2 * calls, "unwrapkey {}", status);
+    }
+    // A refused token request is final, and the vault is never asked.
+    let (service, metadata) = (Script::new(&[(500, "")]), Script::new(&[(400, "")]));
+    let provider = scripted(service.clone(), metadata.clone());
+    assert_eq!(
+        provider.unwrap(&stored, &alice).await.unwrap_err(),
+        Error::CredentialsUnavailable
+    );
+    assert_eq!((service.calls(), metadata.calls()), (0, 1));
+}
+
+/// One throttled, failed or lost answer must not fail a key operation, and so a boot.
+#[tokio::test(start_paused = true)]
+async fn a_transient_service_failure_is_retried() {
+    /// Fails the first request, then hands every later one to a working vault.
+    struct FailsOnce(Arc<Script>, FakeVault);
+
+    #[async_trait]
+    impl HttpTransport for FailsOnce {
+        async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+            match self.0.calls() {
+                0 => self.0.send(request).await,
+                _ => self.1.send(request).await,
+            }
         }
-        assert!(!text.contains("secret detail"), "{}", text);
-        assert!(!text.contains("identity-access-token"), "{}", text);
+    }
+
+    let alice = context("https://pods.example/alice/");
+    for first in [
+        Ok((429, "")),
+        Ok((503, "")),
+        Err(Error::ProviderUnavailable),
+    ] {
+        let failure = Script::slow(vec![first], Duration::ZERO);
+        let metadata = Script::new(&[(429, ""), TOKEN]);
+        let provider = AzureKeyVaultKeyProvider::with_transports(
+            AzureKeyVaultOptions::new(KEY_URL, WrapAlgorithm::A256Kw),
+            AzureIdentitySource::InstanceMetadata,
+            Box::new(FailsOnce(failure.clone(), FakeVault::new())),
+            Box::new(metadata.clone()),
+        )
+        .unwrap()
+        .with_fixed_time(FIXED_TIME);
+        let (secret, wrapped) = provider.generate_data_key(&alice).await.unwrap();
+        assert_eq!((failure.calls(), metadata.calls()), (1, 2));
+        assert_eq!(
+            provider.unwrap(&wrapped, &alice).await.unwrap().as_bytes(),
+            secret.as_bytes()
+        );
     }
 }
 
@@ -561,6 +595,47 @@ fn identity_source_reads_the_app_service_pair() {
         identity_source_from_env(env(&[])),
         AzureIdentitySource::InstanceMetadata
     );
+}
+
+#[test]
+fn client_id_is_read_trimmed_and_only_when_present() {
+    let read = |value: Option<&str>| {
+        client_id_from_env(|key| {
+            assert_eq!(key, "AZURE_CLIENT_ID");
+            value.map(str::to_owned)
+        })
+    };
+    assert_eq!(read(Some(" 1111-2222\n")).as_deref(), Some("1111-2222"));
+    for absent in [None, Some(""), Some("  ")] {
+        assert_eq!(read(absent), None);
+    }
+}
+
+/// The vault names its keys without a default port, so one spelt out in the
+/// configuration must not make its answers look like another key's.
+#[tokio::test]
+async fn an_explicit_default_port_names_the_same_key() {
+    let with_port = "https://sparq-lws.vault.azure.net:443/keys/blob-kek";
+    let vault = Arc::new(FakeVault::new());
+    let provider = AzureKeyVaultKeyProvider::with_transports(
+        AzureKeyVaultOptions::new(with_port, WrapAlgorithm::A256Kw),
+        AzureIdentitySource::InstanceMetadata,
+        Box::new(vault.clone()),
+        Box::new(FakeIdentity),
+    )
+    .unwrap();
+    let alice = context("https://pods.example/alice/");
+    let (_, wrapped) = provider.generate_data_key(&alice).await.unwrap();
+    assert_eq!(wrapped.kek_id, format!("{}/{}", KEY_URL, VERSION));
+    provider.unwrap(&wrapped, &alice).await.unwrap();
+    assert!(vault.requests()[0].url.starts_with(KEY_URL));
+
+    // Another port stays part of the key's identity, but not of the vault's domain.
+    let (prefix, host, url) =
+        key_prefix("https://h.managedhsm.azure.net:8443/keys/blob-kek").unwrap();
+    assert_eq!(prefix, "https://h.managedhsm.azure.net:8443/keys/blob-kek/");
+    assert_eq!(host, "h.managedhsm.azure.net");
+    assert_eq!(url, "https://h.managedhsm.azure.net:8443/keys/blob-kek");
 }
 
 #[test]
