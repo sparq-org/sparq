@@ -150,13 +150,13 @@ pub struct Params {
     pub hash: Hash,
 }
 
-// The default favours proving time first and proof size second, measured on the
-// rewritten (fifth-power / digit) circuits: a lower starting rate halves the first
-// encoding, at the price of more queries.
+// The default weighs proving time, verification time and proof size together on the
+// rewritten circuits. Rate 2 proves slightly faster with larger proofs; a higher
+// rate or a lower knee shrinks proofs at a steep proving cost.
 impl Default for Params {
     fn default() -> Self {
         Self {
-            rate: 2,
+            rate: 3,
             folds: [3, 3],
             knee: 0.25,
             hash: Hash::Blake3,
