@@ -362,6 +362,8 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     /// Snapshot of every record IRI and the blob key it names, including retained bodies.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     async fn blob_records(&self) -> Result<Vec<(String, String)>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.blob_records");
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
         self.inner.blob_records().await

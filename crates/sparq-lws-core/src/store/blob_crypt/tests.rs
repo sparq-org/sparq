@@ -812,7 +812,51 @@ async fn boot_with_only_retired_keys_still_refuses_a_wrong_kek() {
         .encrypt_blobs(wrong.clone(), CryptScheme::Solid, f.options())
         .await;
     assert!(matches!(result, Err(BlobError::Backend(ref e)) if e == "wrong KEK"));
-    assert_eq!(wrong.unwraps.load(Ordering::SeqCst), 1);
+    // The record names another KEK, so nothing is unwrapped.
+    assert_eq!(wrong.unwraps.load(Ordering::SeqCst), 0);
+}
+
+/// A sweep on every insert must not walk the whole cache: that is quadratic in the pods.
+#[tokio::test]
+async fn filling_and_expiring_the_key_cache_visits_each_key_once() {
+    const PODS: u64 = 64;
+    let f = Fixture::new();
+    let store = f.encrypted().await;
+    let iri = |pod: u64| format!("https://pod.example/{pod}/file");
+    for pod in 0..PODS {
+        f.clock.0.store(pod, Ordering::SeqCst);
+        store
+            .write(&iri(pod), Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+    }
+    let cached = async |store: &Encrypted| store.blob.keys.lock().await.len() as u64;
+    assert_eq!(cached(&store).await, PODS);
+    assert_eq!(store.blob.swept.load(Ordering::SeqCst), 0);
+    // Half have expired when the next key is inserted, and only those are visited.
+    let half = DEFAULT_DEK_TTL.as_secs() + PODS / 2 - 1;
+    f.clock.0.store(half, Ordering::SeqCst);
+    store
+        .write(BOB, Bytes::from_static(BODY), "text/plain")
+        .await
+        .unwrap();
+    assert_eq!(cached(&store).await, PODS / 2 + 1);
+    assert_eq!(store.blob.swept.load(Ordering::SeqCst), PODS / 2);
+    // A failed read releases its own slot without a sweep.
+    f.provider.refuse.store(true, Ordering::SeqCst);
+    assert!(store.read(&iri(0)).await.is_err());
+    f.provider.refuse.store(false, Ordering::SeqCst);
+    assert_eq!(cached(&store).await, PODS / 2 + 1);
+    assert_eq!(store.blob.swept.load(Ordering::SeqCst), PODS / 2);
+    // An expired key is unwrapped again, and the entry it left behind erases nothing.
+    assert_eq!(store.read(&iri(0)).await.unwrap().body, BODY);
+    assert_eq!(cached(&store).await, PODS / 2 + 2);
+    drop(store);
+
+    // Boot fills the cache without a sweep.
+    let store = f.encrypted().await;
+    assert_eq!(cached(&store).await, PODS + 1);
+    assert_eq!(store.blob.swept.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

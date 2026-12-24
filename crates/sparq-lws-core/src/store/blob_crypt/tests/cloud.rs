@@ -17,6 +17,8 @@ type CloudStore = CompositeStore<InMemorySparqClient, EncryptingBlobStore<Backen
 struct Cloud {
     /// The version new Azure wraps get.
     version: Arc<AtomicU64>,
+    /// Operations called on the key service.
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
     /// Calls to refuse, by operation.
     denied: Arc<std::sync::Mutex<Option<&'static str>>>,
 }
@@ -55,6 +57,7 @@ impl HttpTransport for Cloud {
                 path.rsplit_once('/').unwrap().1.to_owned()
             }
         };
+        self.calls.lock().unwrap().push(operation.clone());
         if self
             .denied
             .lock()
@@ -253,6 +256,94 @@ async fn changes_keys(
         .unwrap();
     assert!(current);
     assert_eq!(store.read(BOB).await.unwrap().body, BODY);
+}
+
+/// Boot unwraps one record however many pods there are, and the others on first use. A
+/// record of another key still refuses the boot, before any call.
+async fn boots_with_one_unwrap(
+    provider: impl Fn(&str, Option<&str>) -> Shared,
+    cloud: &Cloud,
+    (old, new): (&str, &str),
+    unwrap: &str,
+) {
+    const PODS: usize = 20;
+    let f = Fixture::new();
+    let iri = |pod: usize| format!("https://pod.example/{pod}/file");
+    let store = open(&f, provider(old, None)).await.unwrap();
+    for pod in 0..PODS {
+        store
+            .write(&iri(pod), Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+    }
+    // Make one record the newest, as records of one second otherwise tie.
+    let mut newest = store.blob.records.all().await.unwrap().swap_remove(7);
+    newest.created += 60;
+    store.blob.records.update(&newest).await.unwrap();
+    drop(store);
+
+    let calls = || std::mem::take(&mut *cloud.calls.lock().unwrap());
+    calls();
+    let store = open(&f, provider(old, None)).await.unwrap();
+    assert_eq!(calls(), [unwrap]);
+    let cached: Vec<_> = store.blob.keys.lock().await.keys().copied().collect();
+    assert_eq!(cached, [newest.id().unwrap()]);
+    for _ in 0..2 {
+        for pod in 0..PODS {
+            assert_eq!(store.read(&iri(pod)).await.unwrap().body, BODY);
+        }
+    }
+    assert_eq!(calls(), vec![unwrap; PODS - 1]);
+    drop(store);
+
+    // A key that no longer unwraps refuses the boot.
+    *cloud.denied.lock().unwrap() = Some(if unwrap == "unwrapkey" {
+        "unwrapkey"
+    } else {
+        "Decrypt"
+    });
+    assert!(open(&f, provider(old, None)).await.is_err());
+    *cloud.denied.lock().unwrap() = None;
+
+    // Move all records but the oldest-listed one, which alone must refuse the new key.
+    let store = open(&f, provider(new, Some(old))).await.unwrap();
+    let stale = store
+        .blob
+        .records
+        .all()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| record.dek_id != newest.dek_id)
+        .unwrap();
+    assert_eq!(post(&store, "rewrap", None).await, 204);
+    store.blob.records.update(&stale).await.unwrap();
+    drop(store);
+    calls();
+    let refused = open(&f, provider(new, None)).await;
+    assert!(matches!(refused, Err(BlobError::Backend(ref e)) if e == "wrong KEK"));
+    assert!(calls().is_empty());
+}
+
+#[cfg(feature = "crypt-aws-kms")]
+#[tokio::test]
+async fn aws_boot_does_not_unwrap_a_key_per_pod() {
+    let cloud = Cloud::default();
+    let provider = |key: &str, previous: Option<&str>| cloud.aws(key, previous);
+    let keys = ("alias/old", "alias/new");
+    boots_with_one_unwrap(provider, &cloud, keys, "TrentService.Decrypt").await;
+}
+
+#[cfg(feature = "crypt-azure-kv")]
+#[tokio::test]
+async fn azure_boot_does_not_unwrap_a_key_per_pod() {
+    let cloud = Cloud::default();
+    let provider = |key: &str, previous: Option<&str>| cloud.azure(key, previous);
+    let keys = (
+        "https://old.vault.azure.net/keys/kek",
+        "https://new.managedhsm.azure.net/keys/kek",
+    );
+    boots_with_one_unwrap(provider, &cloud, keys, "unwrapkey").await;
 }
 
 #[cfg(feature = "crypt-aws-kms")]

@@ -67,6 +67,11 @@ pub(crate) async fn serve<S: Store + 'static>(
         {
             return StatusCode::BAD_REQUEST;
         }
+        match admin.has_pod(root, &pod).await {
+            Ok(true) => {}
+            Ok(false) => return StatusCode::NOT_FOUND,
+            Err(error) => return failed(path, &error),
+        }
         match path {
             ROTATE => admin.rotate_dek(&pod).await,
             REENCRYPT => {
@@ -88,11 +93,12 @@ pub(crate) async fn serve<S: Store + 'static>(
     };
     match result {
         Ok(()) => StatusCode::NO_CONTENT,
-        Err(ServerError::NotFound) => StatusCode::NOT_FOUND,
-        Err(error) => {
-            // The caller sees only the status, so the reason must reach the operator here.
-            tracing::warn!(operation = path, %error, "key maintenance failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+        Err(error) => failed(path, &error),
     }
+}
+
+/// The caller sees only the status, so the reason must reach the operator in the log.
+fn failed(operation: &str, error: &ServerError) -> StatusCode {
+    tracing::warn!(operation, %error, "key maintenance failed");
+    StatusCode::INTERNAL_SERVER_ERROR
 }

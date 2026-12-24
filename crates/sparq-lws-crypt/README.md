@@ -94,7 +94,7 @@ The native `sparq-lws-core/crypt` decorator stores wrapped DEKs in reserved inde
 outside HTTP and blob GC: `WrappedKey::to_bytes()`, random `dek_id`, pod, scheme (`lws`/`solid`),
 creation time, current flag and `reserved_seals`. It durably reserves `2^16` attempts before use;
 restart/expiry skips unused attempts, rotation starts a fresh key at `2^31`, and per-pod reservations
-and per-id unwraps share one TTL policy. Boot validates keys (a cloud provider with no key records yet must first wrap and unwrap a throwaway key), then upgrades blobs to major 2, which provider `none` cannot reopen. Back up index, blobs and key material together. For a KEK change, set the provider's previous-key setting (`SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` for `local`, default unset) until the [rewrap](../../skills/solid-lws-server/references/blob-encryption.md#rotation-and-recovery) succeeds.
+and per-id unwraps share one TTL policy. Boot checks which KEK every record names and unwraps the newest (`local`: also every current key; a cloud provider with no key records yet must first wrap and unwrap a throwaway key), then upgrades blobs to major 2, which provider `none` cannot reopen. Back up index, blobs and key material together. For a KEK change, set the provider's previous-key setting (`SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` for `local`, default unset) until the [rewrap](../../skills/solid-lws-server/references/blob-encryption.md#rotation-and-recovery) succeeds.
 
 ### Threat model
 

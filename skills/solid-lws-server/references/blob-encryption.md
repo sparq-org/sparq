@@ -47,12 +47,17 @@ A cloud provider with no key records yet must wrap and unwrap one throwaway key 
 the index or the format marker is written. If the key, endpoint, credentials or grants
 are wrong, startup is refused, names the settings to check, and leaves the directory
 readable by provider `none`. A refused call also logs the HTTP status and the service's
-error code. Boot checks every record's provider and local KEK identity,
-then unwraps one existing DEK plus every current DEK,
-without repeating the probe if it is current. Pod pointers are built from records
-without unwrapping other keys; those keys unwrap on first read through the shared
-TTL cache and single-flight. A record outside the configured set of KEKs returns
-`WrongKek` (reported as `wrong KEK`), including when only retired records remain.
+error code.
+
+Boot compares every record's provider and KEK identity with the configuration, without
+unwrapping. A record outside the configured set of KEKs refuses startup with
+`WrongKek` (reported as `wrong KEK`), including when only retired records remain. Boot
+then unwraps the newest record, which proves that the key, the credentials and the
+unwrap grant work. `local` also unwraps every pod's current DEK. A cloud provider does not:
+that would take a service call for each pod before the server is ready. The other keys
+unwrap on first use through the shared TTL cache and single-flight, so a cloud record that
+is damaged, or whose key version is disabled, shows as an error for that pod alone. While
+moving to another key, the first new data key or the rewrap proves the grants on the new one.
 Back up the KEK before enabling encryption.
 
 The library assembler is `CompositeStore::encrypt_blobs(provider, scheme, options)`.
@@ -72,7 +77,7 @@ after opening the envelope. A mismatch returns an error without returning bytes.
 The body cache stores the pod authenticated for each entry; a lookup from another
 pod returns an error and evicts the entry. Inserting a DEK sweeps expired cached
 keys; active key flights keep their shared slots.
-Completed failed lookups release idle key and pod slots. Unscoped `get` opens
+A failed call releases the key and pod slots it leaves empty. Unscoped `get` opens
 using the blob key and the wrapped record's context; resource callers use
 `get_scoped` to provide the pod for the additional comparison.
 Parsed ACL entries additionally track the blob pointer read for that parse. Both
@@ -133,7 +138,7 @@ maintenance requests return 409 while one job is in progress.
 
 | POST path | Effect |
 | --- | --- |
-| `/admin/crypt/rotate-dek?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 204 means subsequent seals use a new DEK. Old bodies stay readable. Repeating rotation creates another key. A pod with neither a key nor a stored body returns 404. |
+| `/admin/crypt/rotate-dek?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 204 means subsequent seals use a new DEK. Old bodies stay readable. Repeating rotation creates another key. |
 | `/admin/crypt/rewrap` | A 204 means every current and retired DEK is wrapped under the active KEK. No resource blob is read or rewritten by the key operation. A 500 means it stopped at a record it could not move: the log names the cause, that record is unchanged, and a repeat continues. |
 | `/admin/crypt/reencrypt?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 202 accepts a background pass. The server log says when it starts and whether it ended complete or incomplete. |
 
@@ -144,6 +149,14 @@ If the Solid base is `https://pods.example/tenant/solid`, the first segment
 already determines the pod for every resource under that base. Use
 `https://pods.example/tenant/` for both operations with the default policy.
 Missing or incompatible scopes return 400. Rewrap takes no parameters.
+
+A well-formed identity of a pod this storage does not know, such as a mistyped one,
+returns 404 and changes nothing. The pod of the storage root itself is always known, and
+that covers a fixed scope and LWS. Any other pod is known when it has one of: an index
+entry for its container or for a resource of that name directly below the origin, a data
+key, or a trashed resource or retained version. The check does not scan the live
+resources. Every write over HTTP creates the pod's container. A Rust caller that writes
+to the store without creating containers is known once it has written an encrypted body.
 
 Whether a KEK change needs a rewrap depends on the provider:
 
@@ -189,8 +202,7 @@ The reconciler can collect unpublished encrypted objects.
 The server writes a line to standard error when a pass starts and another when it
 ends, each naming the pod: `blob re-encryption started`, then `blob re-encryption
 complete` or `blob re-encryption incomplete` with the reason. A start without an end
-means that the process stopped during the pass. Check the pod in the line: a pass
-over a mistyped pod finds nothing to do and completes. Repeat an incomplete pass once
+means that the process stopped during the pass. Repeat an incomplete pass once
 its cause is gone.
 
 A pass that logs completion leaves none of the pod's plaintext bodies in the
@@ -222,8 +234,8 @@ storage errors or pausing concurrent writes. Also repeat after reinstating or
 restoring an older snapshot.
 
 Rust adapters forward `Store::crypt_admin` and `BlobStore::key_admin`.
-`CryptAdmin` provides `accepts_pod`, `rotate_dek`, `rewrap` and `reencrypt` over the
-shared store. `rotate_dek` returns `NotFound` for an unknown pod. `KeyAdmin` manages
+`CryptAdmin` provides `accepts_pod`, `has_pod`, `rotate_dek`, `rewrap` and `reencrypt` over
+the shared store. `has_pod` is the 404 rule above; `rotate_dek` itself creates a key for any pod. `KeyAdmin` manages
 keys and provides `has_dek` and `read_for_reseal`.
 An outer `CountingBlobStore` counts each such read as a blob get, including
 verification of an already current envelope.

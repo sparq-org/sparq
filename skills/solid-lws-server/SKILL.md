@@ -548,7 +548,7 @@ generation. A later independent request can retry after a failed call.
 | `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW` (Managed HSM). Only `A256KW` authenticates wrapped keys; see the threat model below. Any other value aborts the boot. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
-| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Integer bytes across all index WALs. Unset or `0` runs no size check, and shutdown still compacts. With a positive value a directory-backed embedded server checks once per minute, independently of encryption, and compacts while running. Index requests wait meanwhile, for a time that grows with the number of resources and can exceed the request timeout. Compaction needs free space for a second copy of the index, on the same device as the index directory, and is otherwise skipped with a warning. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
+| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Integer bytes across all index WALs. Unset or `0` runs no size check, and shutdown still compacts. With a positive value a directory-backed embedded server checks once per minute, independently of encryption, and compacts while running. Index requests wait meanwhile, for a time that grows with the number of resources and can exceed the request timeout. Compaction needs free space for a second copy of the index, on the same device as the index directory, which must not be a mount point itself, and is otherwise skipped with a warning. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
 
 Each provider reads only its own key variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
 (and `ReEncrypt` for a rewrap from the previous key) with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
@@ -572,11 +572,12 @@ A refused call logs a warning with the HTTP status and the service's error code.
 server errors and lost connections are tried again a few times within a fixed time limit;
 an authentication, permission or wrong-key answer fails at once.
 Native boot constructs one decorator per exclusive index, before sharing it with
-the router and reconciler. Boot checks every record's provider and local KEK
-identity, then unwraps one existing DEK plus every current DEK,
-without repeating the probe if it is current. Other DEKs unwrap lazily on first
-read through the same TTL cache and single-flight. A wrapped record naming an
-unconfigured local KEK fails startup with `WrongKek` (reported as `wrong KEK`).
+the router and reconciler. Boot checks every record's provider and KEK
+identity against the configuration, then unwraps the newest record. `local` also
+unwraps every current DEK; a cloud provider does not, so startup needs one unwrap
+call however many pods there are. Other DEKs unwrap on first
+use through the same TTL cache and single-flight. A wrapped record naming an
+unconfigured KEK fails startup with `WrongKek` (reported as `wrong KEK`).
 The protocol's fixed wrapping-context `scheme` is `solid` or `lws`.
 
 The native `crypt` build reserves three admin POST paths. They require an
@@ -589,8 +590,8 @@ for a URL root. A Solid base of `https://pods.example/tenant/solid` uses
 The pass retries concurrent snapshot changes and reports incomplete migration
 if writes keep winning, a hold or a retained online snapshot keeps a plaintext body
 or cleanup fails. The server log names the pod when a pass starts and when it ends
-as complete or incomplete. Rotating a pod with neither a key nor a stored body
-returns 404. Native Solid startup on an exclusive
+as complete or incomplete. Both per-pod calls return 404 for a pod
+with [no stored data](references/blob-encryption.md#rotation-and-recovery). Native Solid startup on an exclusive
 index and each pass retry pending reclaims even with history off. Startup limits
 the time it spends on them.
 To move to another KEK, restart with the new key and the provider's previous-key

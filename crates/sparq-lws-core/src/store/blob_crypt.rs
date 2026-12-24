@@ -5,7 +5,7 @@
 //! the integration boundary and the crypt crate README for the envelope format.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -313,14 +313,21 @@ pub struct EncryptingBlobStore<B, K: KeyProvider> {
     options: CryptOptions,
     keys: Mutex<HashMap<[u8; 16], KeySlot>>,
     pods: Mutex<HashMap<String, PodSlot>>,
+    /// Cached keys in order of expiry, so that a sweep visits only the expired ones.
+    expiries: std::sync::Mutex<VecDeque<(Duration, [u8; 16])>>,
+    #[cfg(test)]
+    swept: AtomicU64,
 }
 
 impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
-    /// Open over an exclusive index, validating one existing key and every current key.
-    /// With no existing key, a provider other than `local` must first wrap and unwrap a
-    /// throwaway key; if it cannot, nothing has been written.
-    /// Other keys are unwrapped on their first read, through the shared TTL cache.
-    /// Errors include a wrong local KEK. Wrapped-key records never contain plaintext keys.
+    /// Open over an exclusive index. Every record must name the provider and one of its
+    /// configured KEKs, which is checked without unwrapping. Unwrapping the newest record
+    /// then proves that the provider works. `local` also unwraps every current key; for a
+    /// remote provider that would be a request for each pod before the server is ready.
+    /// With no record, a provider other than `local` must wrap and unwrap a throwaway key;
+    /// if it cannot, nothing has been written.
+    /// Other keys are unwrapped on their first use, through the shared TTL cache.
+    /// Errors include a wrong KEK. Wrapped-key records never contain plaintext keys.
     pub async fn new(
         inner: B,
         provider: K,
@@ -347,9 +354,13 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
             options,
             keys: Mutex::new(HashMap::new()),
             pods: Mutex::new(HashMap::new()),
+            expiries: Default::default(),
+            #[cfg(test)]
+            swept: AtomicU64::new(0),
         };
-        let mut validated = false;
-        for record in this.records.all().await? {
+        let local = this.provider.id() == "local";
+        let records = this.records.all().await?;
+        for record in &records {
             if record.scheme != scheme.as_str() {
                 return Err(invalid_record());
             }
@@ -357,40 +368,30 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
             if wrapped.provider_id != this.provider.id() {
                 return Err(crypt_error(sparq_lws_crypt::Error::WrongProvider));
             }
-            let id = record.id()?;
+            this.provider.check_kek(&wrapped).map_err(crypt_error)?;
             if record.current {
                 let slot = this.pod_slot(&record.pod).await;
-                if slot
-                    .lock()
-                    .await
-                    .value
-                    .replace(PodKey::Current(id))
-                    .is_some()
-                {
+                let current = PodKey::Current(record.id()?);
+                if slot.lock().await.value.replace(current).is_some() {
                     return Err(invalid_record());
                 }
             }
-            if validated && !record.current {
-                this.provider.check_kek(&wrapped).map_err(crypt_error)?;
-                continue;
-            }
-            let key = this
-                .provider
-                .unwrap(&wrapped, &record.context())
-                .await
-                .map_err(crypt_error)?;
-            validated = true;
-            let cached = CachedDek {
-                dek: Dek::new(key, id, record.reserved_seals).map_err(crypt_error)?,
-                record,
-                expires: this.expires(),
-            };
-            this.key_slot(id).await.lock().await.value = Some(cached);
-            this.sweep_expired_keys().await;
         }
-        // No record has shown that a remote key works, so prove it before writing anything.
-        if !validated && this.provider.id() != "local" {
+        let newest = records
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, record)| (record.created, record.current))
+            .map(|(position, _)| position);
+        // No record can show that a remote key works, so prove it before writing anything.
+        if newest.is_none() && !local {
             this.probe_provider().await.map_err(crypt_error)?;
+        }
+        for (position, record) in records.into_iter().enumerate() {
+            if Some(position) == newest || local && record.current {
+                let id = record.id()?;
+                let cached = this.unwrap_record(id, record).await?;
+                this.cache_key(id, &mut *this.key_slot(id).await.lock().await, cached);
+            }
         }
         // A directory has no byte-plane object. Reopening preserves its child edges.
         this.records
@@ -428,24 +429,61 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
         self.options.clock.now().saturating_add(self.options.ttl)
     }
 
+    async fn unwrap_record(&self, id: [u8; 16], record: KeyRecord) -> Result<CachedDek, BlobError> {
+        let wrapped = WrappedKey::from_bytes(&record.wrapped).map_err(crypt_error)?;
+        let key = self
+            .provider
+            .unwrap(&wrapped, &record.context())
+            .await
+            .map_err(crypt_error)?;
+        Ok(CachedDek {
+            dek: Dek::new(key, id, record.reserved_seals).map_err(crypt_error)?,
+            record,
+            expires: self.expires(),
+        })
+    }
+
+    fn cache_key(&self, id: [u8; 16], state: &mut SlotState<CachedDek>, cached: CachedDek) {
+        self.expiries().push_back((cached.expires, id));
+        state.value = Some(cached);
+    }
+
+    fn expiries(&self) -> std::sync::MutexGuard<'_, VecDeque<(Duration, [u8; 16])>> {
+        self.expiries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Erase the keys that have expired. Each cached key is visited once after its expiry,
+    /// not once for every key inserted, so filling the cache takes linear time.
     async fn sweep_expired_keys(&self) {
         let now = self.options.clock.now();
-        self.keys.lock().await.retain(|_, slot| {
-            let Ok(mut state) = slot.state.try_lock() else {
-                return true;
+        let mut keys = self.keys.lock().await;
+        let mut expiries = self.expiries();
+        let mut busy = Vec::new();
+        while expiries.front().is_some_and(|(expires, _)| *expires <= now) {
+            let Some(entry) = expiries.pop_front() else {
+                break;
             };
-            if state.value.as_ref().is_some_and(|c| now >= c.expires) {
-                state.value = None;
+            #[cfg(test)]
+            self.swept.fetch_add(1, Ordering::SeqCst);
+            if !release_slot(&mut keys, &entry.1, |cached| now < cached.expires) {
+                busy.push(entry);
             }
-            // Keep slots that have active or queued callers on the same flight.
-            state.value.is_some() || Arc::strong_count(slot) > 1
-        });
-        self.pods.lock().await.retain(|_, slot| {
-            let Ok(state) = slot.state.try_lock() else {
-                return true;
-            };
-            state.value.is_some() || Arc::strong_count(slot) > 1
-        });
+        }
+        // In use at this moment: look again after the next insert.
+        for entry in busy.into_iter().rev() {
+            expiries.push_front(entry);
+        }
+    }
+
+    /// Drop the slots that a failed call or a rewrap may have left without a value. Not
+    /// a scan: a call that is cancelled leaves its slot to the next use of the key or pod.
+    async fn release_empty(&self, id: Option<[u8; 16]>, pod: Option<&str>) {
+        if let Some(id) = id {
+            release_slot(&mut *self.keys.lock().await, &id, |_| true);
+        }
+        if let Some(pod) = pod {
+            release_slot(&mut *self.pods.lock().await, pod, |_| true);
+        }
     }
 
     async fn key_slot(&self, id: [u8; 16]) -> KeySlot {
@@ -488,24 +526,12 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
         cached.failure = None;
         let refreshed = async {
             let record = self.records.load(&id).await?;
-            let key = self
-                .provider
-                .unwrap(
-                    &WrappedKey::from_bytes(&record.wrapped).map_err(crypt_error)?,
-                    &record.context(),
-                )
-                .await
-                .map_err(crypt_error)?;
-            Ok(CachedDek {
-                dek: Dek::new(key, id, record.reserved_seals).map_err(crypt_error)?,
-                record,
-                expires: self.expires(),
-            })
+            self.unwrap_record(id, record).await
         }
         .await;
         match refreshed {
             Ok(value) => {
-                cached.value = Some(value);
+                self.cache_key(id, cached, value);
                 self.sweep_expired_keys().await;
                 Ok(())
             }
@@ -559,11 +585,12 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
         *current = Some(PodKey::Pending(id));
         // The reservation commits BEFORE a caller can use this key for its first seal.
         self.records.insert(&record).await?;
-        self.key_slot(id).await.lock().await.value = Some(CachedDek {
+        let cached = CachedDek {
             dek: Dek::new(key, id, 0).map_err(crypt_error)?,
             record,
             expires: self.expires(),
-        });
+        };
+        self.cache_key(id, &mut *self.key_slot(id).await.lock().await, cached);
         self.sweep_expired_keys().await;
         *current = Some(PodKey::Current(id));
         Ok(id)
@@ -590,10 +617,13 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
             }
             result
         };
+        let id = current
+            .value
+            .map(|(PodKey::Pending(id) | PodKey::Current(id))| id);
         drop(current);
         drop(pod);
         if result.is_err() {
-            self.sweep_expired_keys().await;
+            self.release_empty(id, Some(&scope.0)).await;
         }
         result
     }
@@ -727,10 +757,38 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
             tracing::warn!(blob_key = key, "UnknownDataKey");
         }
         if result.is_err() {
-            self.sweep_expired_keys().await;
+            self.release_empty(Some(id), None).await;
         }
         result
     }
+}
+
+/// Erase a slot's value unless `keep` accepts it, and remove the slot once it is empty and
+/// no caller holds it, active or queued on the same flight. False if it is locked now.
+fn release_slot<Q, N, T>(
+    slots: &mut HashMap<N, Arc<Slot<T>>>,
+    name: &Q,
+    keep: impl FnOnce(&T) -> bool,
+) -> bool
+where
+    N: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
+    let Some(slot) = slots.get(name) else {
+        return true;
+    };
+    let Ok(mut state) = slot.state.try_lock() else {
+        return false;
+    };
+    if !state.value.as_ref().is_some_and(keep) {
+        state.value = None;
+    }
+    let unused = state.value.is_none() && Arc::strong_count(slot) == 1;
+    drop(state);
+    if unused {
+        slots.remove(name);
+    }
+    true
 }
 
 fn envelope_key(key: &str) -> bool {

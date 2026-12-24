@@ -48,36 +48,23 @@ impl<B: BlobStore, K: KeyProvider> KeyAdmin for EncryptingBlobStore<B, K> {
     }
 
     async fn has_dek(&self, scope: &BlobScope) -> Result<bool, BlobError> {
+        let slot = self.pods.lock().await.get(&scope.0).cloned();
+        if let Some(slot) = slot {
+            if matches!(slot.lock().await.value, Some(PodKey::Current(_))) {
+                return Ok(true);
+            }
+        }
+        // A pod can be left with retired keys only.
         let records = self.records.all().await?;
         Ok(records.iter().any(|record| record.pod == scope.0))
     }
 
     async fn rewrap(&self) -> Result<(), BlobError> {
         for record in self.records.all().await? {
-            // Same lock order as seal. Reload under both locks so a reservation
-            // extension or retirement after enumeration cannot be rolled back.
-            let pod = self.pod_slot(&record.pod).await;
-            let _writer = pod.lock().await;
             let id = record.id()?;
-            let slot = self.key_slot(id).await;
-            let mut cached = slot.lock().await;
-            let mut latest = self.records.load(&id).await?;
-            let old = WrappedKey::from_bytes(&latest.wrapped).map_err(crypt_error)?;
-            let new = self
-                .provider
-                .rewrap(&old, &latest.context())
-                .await
-                .map_err(crypt_error)?;
-            if old != new {
-                latest.wrapped = new.to_bytes().map_err(crypt_error)?;
-                // Remove stale wrapping before the commit await, even on cancellation.
-                let mut saved = cached.value.take();
-                self.records.update(&latest).await?;
-                if let Some(c) = &mut saved {
-                    c.record = latest;
-                }
-                cached.value = saved;
-            }
+            let result = self.rewrap_record(id, &record.pod).await;
+            self.release_empty(Some(id), Some(&record.pod)).await;
+            result?;
         }
         self.sweep_expired_keys().await;
         Ok(())
@@ -92,13 +79,47 @@ impl<B: BlobStore, K: KeyProvider> KeyAdmin for EncryptingBlobStore<B, K> {
     }
 }
 
+impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
+    async fn rewrap_record(&self, id: [u8; 16], pod: &str) -> Result<(), BlobError> {
+        // Same lock order as seal. Reload under both locks so a reservation
+        // extension or retirement after enumeration cannot be rolled back.
+        let pod = self.pod_slot(pod).await;
+        let _writer = pod.lock().await;
+        let slot = self.key_slot(id).await;
+        let mut cached = slot.lock().await;
+        let mut latest = self.records.load(&id).await?;
+        let old = WrappedKey::from_bytes(&latest.wrapped).map_err(crypt_error)?;
+        let new = self
+            .provider
+            .rewrap(&old, &latest.context())
+            .await
+            .map_err(crypt_error)?;
+        if old != new {
+            latest.wrapped = new.to_bytes().map_err(crypt_error)?;
+            // Remove stale wrapping before the commit await, even on cancellation.
+            let mut saved = cached.value.take();
+            self.records.update(&latest).await?;
+            if let Some(c) = &mut saved {
+                c.record = latest;
+            }
+            cached.value = saved;
+        }
+        Ok(())
+    }
+}
+
 /// Encrypted composite store shared by the two native protocol adapters.
 #[async_trait]
 pub trait CryptAdmin: Send + Sync {
     /// Whether the configured scope policy can produce this pod at this root.
     fn accepts_pod(&self, root: &str, pod: &BlobScope) -> bool;
-    /// Switch subsequent writes to a fresh DEK. `NotFound` for a pod that has neither
-    /// a key nor a record naming a body, as for a mistyped one.
+    /// Whether this storage knows the pod, so that a mistyped one is not reported as done.
+    /// True for the pod of the storage root itself, and for one that has a data key, an
+    /// index entry for its own IRI, or a retained version or trashed resource. Every
+    /// write through a protocol adapter leaves one of those. Live resources are not scanned.
+    async fn has_pod(&self, root: &str, pod: &BlobScope) -> ServerResult<bool>;
+    /// Switch subsequent writes to a fresh DEK. Creates a key for a pod without one, so
+    /// check [`has_pod`](Self::has_pod) first.
     async fn rotate_dek(&self, scope: &BlobScope) -> ServerResult<()>;
     /// Move all key records to the provider's active KEK version.
     async fn rewrap(&self) -> ServerResult<()>;
@@ -301,22 +322,31 @@ impl<S: SparqClient, B: BlobStore> CryptAdmin for CompositeStore<S, B> {
         }
     }
 
-    async fn rotate_dek(&self, scope: &BlobScope) -> ServerResult<()> {
-        let keys = self.keys()?;
-        if !keys.has_dek(scope).await.map_err(storage)? {
-            let mut known = false;
-            for (iri, _) in self.sparq.blob_records().await.map_err(map_sparq)? {
-                known =
-                    names_body(&iri) && matches!(self.body_scope(&iri).await, Ok(s) if s == *scope);
-                if known {
-                    break;
-                }
-            }
-            if !known {
-                return Err(ServerError::NotFound);
+    async fn has_pod(&self, root: &str, pod: &BlobScope) -> ServerResult<bool> {
+        // Covers every configured identity: `accepts_pod` admits no other for those.
+        if *pod == self.blob_scope.scope(root) || *pod == BlobScopePolicy::Lws.scope(root) {
+            return Ok(true);
+        }
+        // The pod's container, or a resource directly below the origin.
+        for iri in [pod.0.as_str(), pod.0.trim_end_matches('/')] {
+            if self.sparq.exists(iri).await.map_err(map_sparq)? {
+                return Ok(true);
             }
         }
-        keys.rotate_dek(scope).await.map_err(storage)
+        if self.keys()?.has_dek(pod).await.map_err(storage)? {
+            return Ok(true);
+        }
+        let owns = |original: &str| self.blob_scope.scope(original) == *pod;
+        let trash = self.sparq.trash_entries().await.map_err(map_sparq)?;
+        if trash.iter().any(|entry| owns(&entry.fields.original)) {
+            return Ok(true);
+        }
+        let versions = self.sparq.versions(None).await.map_err(map_sparq)?;
+        Ok(versions.iter().any(|version| owns(&version.original)))
+    }
+
+    async fn rotate_dek(&self, scope: &BlobScope) -> ServerResult<()> {
+        self.keys()?.rotate_dek(scope).await.map_err(storage)
     }
 
     async fn rewrap(&self) -> ServerResult<()> {

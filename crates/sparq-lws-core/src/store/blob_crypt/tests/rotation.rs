@@ -207,6 +207,15 @@ async fn shutdown_ends_a_pass_between_snapshots() {
             .await
             .unwrap();
     }
+    // The protocol adapters create the pod's container with its first resource.
+    let container = ResourceMeta {
+        content_type: "text/turtle".into(),
+        blob_key: String::new(),
+        etag: String::new(),
+        last_modified: None,
+        append_seq: 0,
+    };
+    f.index.put_meta(POD, container).await.unwrap();
     let store = f.encrypted().await;
     // Pause the first seal, inside the first snapshot.
     f.provider.pause.store(true, Ordering::SeqCst);
@@ -284,31 +293,98 @@ async fn shutdown_ends_the_removal_of_leftovers_and_the_claim_drain() {
 }
 
 #[tokio::test]
-async fn rotating_an_unknown_pod_is_refused_without_creating_a_key() {
+async fn an_unknown_pod_is_refused_without_a_key_a_pass_or_a_scan() {
+    use crate::store::history::{HistoryConfig, TrashFields};
+
     let f = Fixture::new();
-    f.plain()
+    let plain = f
+        .plain()
+        .with_history(HistoryConfig {
+            versions: true,
+            trash: true,
+            ..Default::default()
+        })
+        .unwrap();
+    for iri in [
+        "https://pod.example/alice/",
+        "https://pod.example/note",
+        "https://pod.example/binned/file",
+        "https://pod.example/versioned/file",
+    ] {
+        for body in ["first", "second"] {
+            plain
+                .write(iri, Bytes::from_static(body.as_bytes()), "text/plain")
+                .await
+                .unwrap();
+        }
+    }
+    let fields = |iri: &str| TrashFields {
+        original: iri.into(),
+        trashed_at: crate::clock::now(),
+        deleted_by: None,
+        deleter_could_read: true,
+    };
+    let binned = "https://pod.example/binned/file";
+    plain
+        .trash_resource(binned, None, fields(binned))
+        .await
+        .unwrap();
+    let counters = BackendCounters::new();
+    let store = CompositeStore::new(
+        CountingSparqClient::new((*f.index).clone(), counters.clone()),
+        f.backend.clone(),
+    )
+    .encrypt_blobs(f.provider.clone(), CryptScheme::Solid, f.options())
+    .await
+    .unwrap();
+    let post = |operation: &'static str, pod: &'static str| {
+        let store = &store;
+        async move {
+            let query = format!("pod=https://pod.example/{pod}");
+            let path = format!("/admin/crypt/{operation}");
+            let status =
+                crate::crypt_http::serve(store, "https://pod.example/", &path, Some(&query)).await;
+            store.lifecycle.wait_for_crypt().await;
+            status.as_u16()
+        }
+    };
+    counters.take_methods();
+    for operation in ["rotate-dek", "reencrypt"] {
+        for pod in ["alcie/", "file/"] {
+            assert_eq!(post(operation, pod).await, 404, "{operation} {pod}");
+        }
+    }
+    assert!(store.blob.records.all().await.unwrap().is_empty());
+    assert!(!counters.take_methods().contains_key("index.blob_records"));
+
+    // Pods still in plaintext: a container, a resource at the root, trash and versions.
+    let pods = ["alice/", "note/", "binned/", "versioned/", ""];
+    for pod in pods {
+        assert_eq!(post("reencrypt", pod).await, 202, "{pod}");
+        assert_eq!(post("rotate-dek", pod).await, 204, "{pod}");
+    }
+    assert!(!has_plaintext(&f).await);
+    assert!(store.blob.records.all().await.unwrap().len() >= pods.len());
+}
+
+#[tokio::test]
+async fn a_pod_is_known_by_its_keys_alone() {
+    let f = Fixture::new();
+    let store = f.encrypted().await;
+    let (root, pod) = ("https://pod.example/", BlobScope(POD.into()));
+    assert!(!store.has_pod(root, &pod).await.unwrap());
+    store
         .write(ALICE, Bytes::from_static(BODY), "text/plain")
         .await
         .unwrap();
-    let store = f.encrypted().await;
-    let rotate = |pod: &'static str| {
-        let store = &store;
-        async move {
-            let query = format!("pod=https://pod.example/{pod}/");
-            let path = "/admin/crypt/rotate-dek";
-            crate::crypt_http::serve(store, "https://pod.example/", path, Some(&query))
-                .await
-                .as_u16()
-        }
-    };
-    assert_eq!(rotate("alcie").await, 404);
-    assert!(store.blob.records.all().await.unwrap().is_empty());
-    // A pod still in plaintext has a record, and an emptied one a key.
-    assert_eq!(rotate("alice").await, 204);
     store.delete(ALICE, None).await.unwrap();
-    assert_eq!(rotate("alice").await, 204);
-    assert_eq!(rotate("alcie").await, 404);
-    assert_eq!(store.blob.records.all().await.unwrap().len(), 2);
+    assert!(store.has_pod(root, &pod).await.unwrap());
+    let mut record = current(&store, POD).await;
+    record.current = false;
+    store.blob.records.update(&record).await.unwrap();
+    drop(store);
+    let store = f.encrypted().await;
+    assert!(store.has_pod(root, &pod).await.unwrap());
 }
 
 #[tokio::test]
