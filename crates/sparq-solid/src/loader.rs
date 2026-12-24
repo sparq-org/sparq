@@ -1387,11 +1387,12 @@ type Enumerated<'g> = (FxHashSet<String>, Vec<(&'g str, &'g Graph)>);
 /// it). The materializer and the store's provenance pruning both use this, so trusted
 /// creator/owner facts are stated for exactly the resources the view holds.
 ///
-/// `graphs` are the stored graphs to consider ([`Source`]). `meter`, when given, is the input budget of the materialization this enumeration feeds:
-/// the resources it walks are charged against it ([`crate::AuthBudget`]) BEFORE their
-/// container chains are built, so a pod cannot be made to spend unbounded memory here on
-/// the way to a budget that only bounds what comes after. A caller with no budget to charge
-/// (the store's own provenance pruning, over names it already holds) passes `None`.
+/// `graphs` are the stored graphs to consider ([`Source`]). `meter`, when given, is the input
+/// budget of the materialization this enumeration feeds: the resources it walks are charged
+/// against it ([`crate::AuthBudget`]) BEFORE their container chains are built, so a pod cannot
+/// be made to spend unbounded memory here on the way to a budget that only bounds what comes
+/// after. A caller with no budget to charge (the store's own provenance pruning, over names it
+/// already holds) passes `None`.
 fn enumerate<'g>(
     graphs: impl Iterator<Item = (&'g str, &'g Graph)>,
     suffix: &str,

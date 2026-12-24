@@ -816,7 +816,7 @@ mod tests {
     /// The design record's acceptance property (§7, §8 P4): changing a document leaves every
     /// origin's slice of the auth view as it was, residue aside, unless the document is at that
     /// origin or in its closure, and changes no slice but those of [`own_origins`] of the
-    /// document and of its dependents. Each input document of the pod, stored or only
+    /// document and of its dependents, and of a resource that ends with it. Each input document of the pod, stored or only
     /// referenced, is removed, made inadmissible, and given grant-relevant statements about
     /// each of its nodes; and the resource with no path that has no control document gets one,
     /// admissible or not.
@@ -895,6 +895,9 @@ mod tests {
                     quad(n, &format!("{ACP}deny"), &format!("{ACL}Read")),
                 ));
             }
+            let name = Term::NamedNode(NamedNode::new_unchecked(doc.as_str()));
+            let stored = |g: &Graph| g.named_graph(&name).is_some();
+            let held = stored(&graph);
             for variant in &variants {
                 let after = slices(variant, system);
                 let graph = Graph::load_dataset(variant, "nquads").expect("loads");
@@ -902,6 +905,9 @@ mod tests {
                 let mut reached = FxHashSet::default();
                 if reads_as_control(doc, suffix) {
                     reached.extend(own_origins(doc));
+                } else if stored(&graph) != held {
+                    // A group document is a resource too.
+                    reached.insert(iri_origin(doc));
                 }
                 for d in index.dependents(&changed, doc) {
                     reached.extend(own_origins(d));

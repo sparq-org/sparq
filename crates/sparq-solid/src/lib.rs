@@ -626,9 +626,11 @@ impl PodStore {
         self.auth_budget
     }
 
-    /// (Re-)materialize the WAC auth view from the `.acl` graphs. Call again after any
-    /// ACL/group-document change (v1 maintenance = full re-run; measured ~1 s on the
-    /// ~1.1k-graph fixture in release — see the design doc's baseline section).
+    /// (Re-)materialize the WAC auth view from the `.acl` graphs: a run over the whole
+    /// store. Call again after changing an ACL or group document directly
+    /// ([`PodStore::graph_unchecked_mut`]); the store's own write entry points rebuild the
+    /// view themselves, where they can only for the origins the write affects
+    /// ([`MaterializeStats::scoped_origins`]).
     ///
     /// Re-materializing bumps the epoch and drops the whole session cache, so
     /// revocations take effect immediately.
@@ -1400,8 +1402,8 @@ impl PodStore {
         Ok(self.record_rebuild(stats))
     }
 
-    /// The single re-index seam (`self.auth` is assigned NOWHERE else — the #1577 sweep).
-    /// Rebuilds the auth view and persistent structural ACL index in lock-step, and
+    /// The single whole re-index seam (`self.auth` is assigned nowhere else, and patched only
+    /// by [`PodStore::install_scoped`] — the #1577 sweep). Rebuilds the auth view and persistent structural ACL index in lock-step, and
     /// invalidates the session cache at `scope`:
     ///
     /// - [`ReindexScope::Full`] clears every session's cached set (a change that could touch

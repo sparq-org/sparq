@@ -404,6 +404,16 @@ fn assert_equals_fresh(store: &PodStore, acp: bool, what: &str) {
         loader::referenced_group_docs(&store.graph),
         "the group documents differ ({what})"
     );
+    let accepted = if acp {
+        FxHashSet::default()
+    } else {
+        loader::accepted_group_docs(&store.graph)
+    };
+    assert_eq!(
+        *store.input_group_docs(),
+        accepted,
+        "the group documents read differ ({what})"
+    );
     let controlled = loader::controlled_resources(&store.graph);
     assert_eq!(
         store

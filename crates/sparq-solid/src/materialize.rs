@@ -629,7 +629,7 @@ fn materialize_rules<'rules>(
     let mut run = evaluate(&Source::Store(graph), system, context, limits, work, rules)?;
     let mut clock = Clock::start();
     let view = view_triples(&run.dict, &run.closure);
-    install_view(graph, &view, work.materialize_deadline())?;
+    install_auth_view(graph, &view, work.materialize_deadline())?;
     let mut stats = MaterializeStats {
         auth_triples: view.len(),
         strata_facts: run.strata_facts.clone(),
@@ -902,7 +902,7 @@ pub(crate) fn view_triples(dict: &Dict, closure: &[[sparq_core::dict::Id; 3]]) -
 
 /// Install `view` as `<urn:sparq:auth>`, replacing any previous view and every other reserved
 /// graph.
-fn install_view(
+fn install_auth_view(
     graph: &mut Graph,
     view: &[[Term; 3]],
     deadline: MaterializeDeadline,
@@ -1066,7 +1066,8 @@ mod tests {
         assert!(!before.is_empty());
         let mut budget = default_auth_budget();
         budget.max_materialize_time = Some(std::time::Duration::ZERO);
-        let error = install_view(&mut graph, &[], MaterializeDeadline::new(budget)).unwrap_err();
+        let error =
+            install_auth_view(&mut graph, &[], MaterializeDeadline::new(budget)).unwrap_err();
         assert_eq!(
             auth_allowance_refusal(&error),
             Some(AuthAllowance::Deadline)
@@ -1122,7 +1123,7 @@ mod tests {
         let src = format!("{}\n{}\n{}", input, COMMON_RULES, WAC_RULES);
         let mut dict = Dict::new();
         let closure = reason_n3(&mut dict, &src)?;
-        install_view(
+        install_auth_view(
             graph,
             &view_triples(&dict, &closure),
             MaterializeDeadline::new(default_auth_budget()),
@@ -1151,7 +1152,7 @@ mod tests {
             &[&accepts, ACP_B, ACP_C],
             NegationCycles::SinglePass,
         )?;
-        install_view(
+        install_auth_view(
             graph,
             &view_triples(&dict, &closure.facts),
             MaterializeDeadline::new(default_auth_budget()),

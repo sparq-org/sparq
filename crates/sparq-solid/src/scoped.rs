@@ -821,10 +821,19 @@ impl Candidates {
 /// `view` by the origin each triple is about (see the module docs). `None` when a triple is
 /// about none.
 fn partition(view: Vec<Triple>) -> Option<FxHashMap<String, Slice>> {
-    let iri = |t: &Term| match t {
-        Term::NamedNode(n) => Some(n.as_str().to_owned()),
-        _ => None,
-    };
+    fn iri(t: &Term) -> Option<&str> {
+        match t {
+            Term::NamedNode(n) => Some(n.as_str()),
+            _ => None,
+        }
+    }
+    /// The slice of `origin`, copying its name only for a new one.
+    fn at<'s>(slices: &'s mut FxHashMap<String, Slice>, origin: &str) -> &'s mut Slice {
+        if !slices.contains_key(origin) {
+            slices.insert(origin.to_owned(), Slice::default());
+        }
+        slices.get_mut(origin).expect("just inserted")
+    }
     let graph_p = format!("{AUTH_NS}graph");
     let mut slices: FxHashMap<String, Slice> = FxHashMap::default();
     // The conditional grant nodes' origins, their triples, and the matchers' facts.
@@ -835,30 +844,31 @@ fn partition(view: Vec<Triple>) -> Option<FxHashMap<String, Slice>> {
         let Term::NamedNode(p) = &t[1] else {
             return None;
         };
-        let origin = match p.as_str() {
-            WITHHELD | REJECTED_ACL | ACCEPTED_ACL => iri(&t[0])?,
-            p if Mode::from_pred(p).is_some() => iri(&t[2])?,
+        let about = match p.as_str() {
+            WITHHELD | REJECTED_ACL | ACCEPTED_ACL => &t[0],
+            p if Mode::from_pred(p).is_some() => &t[2],
             p if MATCHER_FACTS.contains(&p) => {
-                facts.entry(iri(&t[0])?).or_default().push(t);
+                let matcher = iri(&t[0])?;
+                match facts.get_mut(matcher) {
+                    Some(facts) => facts.push(t),
+                    None => drop(facts.insert(matcher.to_owned(), vec![t])),
+                }
                 continue;
             }
             p => {
                 if p == graph_p {
-                    origins.insert(iri(&t[0])?, iri_origin(&iri(&t[2])?).to_owned());
+                    origins.insert(iri(&t[0])?.to_owned(), iri_origin(iri(&t[2])?).to_owned());
                 }
                 nodes.push(t);
                 continue;
             }
         };
-        let slice = slices.entry(iri_origin(&origin).to_owned()).or_default();
-        slice.triples.insert(t);
+        at(&mut slices, iri_origin(iri(about)?)).triples.insert(t);
     }
     for t in nodes {
-        let slice = slices
-            .entry(origins.get(&iri(&t[0])?)?.clone())
-            .or_default();
+        let slice = at(&mut slices, origins.get(iri(&t[0])?)?);
         if matches!(&t[1], Term::NamedNode(p) if p.as_str() == EXCEPT_MATCHER) {
-            slice.matchers.insert(iri(&t[2])?);
+            slice.matchers.insert(iri(&t[2])?.to_owned());
         }
         slice.triples.insert(t);
     }

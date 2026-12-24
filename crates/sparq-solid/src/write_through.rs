@@ -289,10 +289,10 @@ impl PodStore {
         }
 
         // Re-materialize; roll back to the prior content on any error. sq-b7k7u
-        // (issue #1571): the whole WAC/ACP view is still re-derived, but the session cache
-        // uses diff-based invalidation — `reindex_with` diffs old vs new AuthIndex per-origin
-        // and invalidates exactly the origins whose buckets changed (sq-b7k7u
-        // fix). Every other pod's cached view stays warm if its grants are unaffected.
+        // (issue #1571): a scoped rebuild (#5579) invalidates the session cache at the
+        // origins it derived again; when the whole view is, `reindex_with` diffs old vs new
+        // AuthIndex per-origin and invalidates exactly the origins whose buckets changed.
+        // Every other pod's cached view stays warm if its grants are unaffected.
         // The rollback path stays a full clear (conservative).
         let scope = crate::ReindexScope::Origin;
         if let Err(e) = self.rebuild_checked(acp, scope, checked) {
@@ -404,8 +404,9 @@ impl PodStore {
     /// `put_acl`/`delete_acl` pass [`crate::ReindexScope::Origin`], which is **diff-based**:
     /// `reindex_with` diffs the old vs new `AuthIndex` per-origin and invalidates exactly the
     /// origins whose buckets changed — NOT merely the written ACL's own origin (a write at
-    /// origin A can affect origin B's grants; the diff catches every such case). ACP re-materializes under the store's trusted context (the provenance and
-    /// credentials of the last ACP materialization), like [`PodStore::materialize_acp`].
+    /// origin A can affect origin B's grants; the diff catches every such case). ACP
+    /// re-materializes under the store's trusted context (the provenance and credentials of
+    /// the last ACP materialization), like [`PodStore::materialize_acp`].
     pub(crate) fn rebuild_checked(
         &mut self,
         acp: bool,
