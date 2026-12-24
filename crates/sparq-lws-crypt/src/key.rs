@@ -133,3 +133,29 @@ pub trait KeyProvider: Send + Sync {
         Err(crate::Error::ProviderUnavailable)
     }
 }
+
+/// Shared ownership forwards unchanged, so a runtime can select one of several
+/// compiled-in providers behind `Arc<dyn KeyProvider>` without a wrapper type.
+#[async_trait]
+impl<P: KeyProvider + ?Sized> KeyProvider for std::sync::Arc<P> {
+    fn id(&self) -> &str {
+        (**self).id()
+    }
+
+    async fn generate_data_key(&self, context: &KeyContext) -> Result<(SecretKey, WrappedKey)> {
+        (**self).generate_data_key(context).await
+    }
+
+    async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey> {
+        (**self).unwrap(wrapped, context).await
+    }
+
+    // Without these two, a shared provider would silently use the trait's defaults.
+    fn check_kek(&self, wrapped: &WrappedKey) -> Result<()> {
+        (**self).check_kek(wrapped)
+    }
+
+    async fn rewrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<WrappedKey> {
+        (**self).rewrap(wrapped, context).await
+    }
+}

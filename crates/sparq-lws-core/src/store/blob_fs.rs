@@ -274,7 +274,10 @@ mod tests {
             .unwrap();
         file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
             .unwrap();
-        let stats = BlobStore::stat(&*store.blob, orphan).await.unwrap().unwrap();
+        let stats = BlobStore::stat(&*store.blob, orphan)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stats.last_modified, Some(SystemTime::UNIX_EPOCH));
         assert_eq!(stats.generation, None);
         fs::write(directory.0.join("tmp/unpublished"), b"in flight").unwrap();

@@ -318,7 +318,9 @@ impl NotificationHub {
     pub async fn notify(&self, resource: &str, activity: ActivityType, parent: Option<&str>) {
         #[cfg(feature = "crdt-sync")]
         if activity == ActivityType::Create {
-            if let Some(room) = parent { self.crdt_changes.created(room, resource); }
+            if let Some(room) = parent {
+                self.crdt_changes.created(room, resource);
+            }
         }
         // 1. The resource's own subscribers: the resource-level activity, `object` = the resource.
         let resource_body: Arc<str> = Arc::from(activity::build_notification_string(

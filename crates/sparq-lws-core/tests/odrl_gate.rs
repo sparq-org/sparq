@@ -276,7 +276,11 @@ async fn untargeted_graph_is_untouched() {
     assert!(body_text(resp_b).await.contains(SECRET_MARKER));
 
     let resp_anon = h.get_anon("/alice/pub/other").await;
-    assert_eq!(resp_anon.status(), StatusCode::OK, "public WAC grant stands");
+    assert_eq!(
+        resp_anon.status(),
+        StatusCode::OK,
+        "public WAC grant stands"
+    );
 }
 
 /// Feature-on-but-unattached: with no gate attached the behaviour is identical to the default
@@ -309,9 +313,17 @@ async fn collection_rules_govern_member_reads() {
     let req_b = Requester::new(REQ_B);
 
     let member = h.get_as(&req_b, "/alice/pub/doc").await;
-    assert_eq!(member.status(), StatusCode::FORBIDDEN, "the member is governed");
+    assert_eq!(
+        member.status(),
+        StatusCode::FORBIDDEN,
+        "the member is governed"
+    );
     assert!(!body_text(member).await.contains(SECRET_MARKER));
 
     let outside = h.get_as(&req_b, "/alice/pub/other").await;
-    assert_eq!(outside.status(), StatusCode::OK, "a doc outside the collection is untouched");
+    assert_eq!(
+        outside.status(),
+        StatusCode::OK,
+        "a doc outside the collection is untouched"
+    );
 }

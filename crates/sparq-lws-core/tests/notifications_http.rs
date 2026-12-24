@@ -122,8 +122,7 @@ impl Harness {
         content_type: Option<&str>,
         body: Body,
     ) -> axum::http::Response<Body> {
-        let access =
-            mint_access_token_for(&self.issuer_key, &self.client_key.thumbprint, web_id);
+        let access = mint_access_token_for(&self.issuer_key, &self.client_key.thumbprint, web_id);
         let htu = format!("{BASE_URL}{path}");
         let proof = mint_dpop_proof(&self.client_key, method, &htu, &access);
         let mut builder = Request::builder()

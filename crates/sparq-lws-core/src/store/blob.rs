@@ -114,7 +114,12 @@ pub trait BlobStore: Send + Sync {
     async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError>;
 
     /// Write resource bytes for a pod. Ordinary backends ignore the scope.
-    async fn put_scoped(&self, _scope: &BlobScope, key: &str, body: Bytes) -> Result<(), BlobError> {
+    async fn put_scoped(
+        &self,
+        _scope: &BlobScope,
+        key: &str,
+        body: Bytes,
+    ) -> Result<(), BlobError> {
         self.put(key, body).await
     }
 

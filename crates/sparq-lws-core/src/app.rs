@@ -416,15 +416,19 @@ where
                 .route(
                     crate::crdt::SOLID_TICKETS,
                     post(crate::crdt::solid_ticket::<S>).layer(
-                        axum::middleware::from_fn_with_state(
-                            auth.clone(), auth_middleware::<J, R>,
-                        ),
+                        axum::middleware::from_fn_with_state(auth.clone(), auth_middleware::<J, R>),
                     ),
                 )
-                .route(crate::crdt::SOLID_SOCKET, get(crate::crdt::solid_socket::<S>))
+                .route(
+                    crate::crdt::SOLID_SOCKET,
+                    get(crate::crdt::solid_socket::<S>),
+                )
                 .with_state(crdt)
                 .layer(axum::extract::DefaultBodyLimit::max(8192))
-                .layer(axum::middleware::from_fn_with_state(cors.clone(), cors_middleware)),
+                .layer(axum::middleware::from_fn_with_state(
+                    cors.clone(),
+                    cors_middleware,
+                )),
         );
     }
 

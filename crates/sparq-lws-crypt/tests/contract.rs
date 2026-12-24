@@ -236,12 +236,19 @@ async fn unwrap_binds_both_context_fields() {
 async fn rewrap_authenticates_context_and_preserves_only_the_dek() {
     let (previous, old) = provider(&[1; 32]);
     let (active, new) = provider(&[2; 32]);
-    let both = LocalKeyProvider::from_file(active.path())
-        .unwrap()
-        .with_previous_file(previous.path())
-        .unwrap();
+    // Shared ownership, as in the server: the wrapper must forward every method.
+    let both: Arc<dyn KeyProvider> = Arc::new(
+        LocalKeyProvider::from_file(active.path())
+            .unwrap()
+            .with_previous_file(previous.path())
+            .unwrap(),
+    );
     let ctx = context();
     let (key, wrapped) = old.generate_data_key(&ctx).await.unwrap();
+    let (_stranger, foreign) = provider(&[3; 32]);
+    let (_, unknown) = foreign.generate_data_key(&ctx).await.unwrap();
+    assert_eq!(both.check_kek(&unknown), Err(Error::WrongKek));
+    both.check_kek(&wrapped).unwrap();
     let rotated = both.rewrap(&wrapped, &ctx).await.unwrap();
     assert_ne!(rotated.bytes, wrapped.bytes);
     assert_eq!(

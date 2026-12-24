@@ -123,7 +123,11 @@ impl Store for GatedStore {
                 self.gate.snapshot_delete_seen.notify_one();
                 return Err(sparq_lws_core::error::ServerError::Forbidden);
             }
-            if self.gate.missing_snapshot_meta.swap(false, Ordering::SeqCst) {
+            if self
+                .gate
+                .missing_snapshot_meta
+                .swap(false, Ordering::SeqCst)
+            {
                 self.inner.delete(iri, Some(ROOM)).await?;
                 self.gate.listing.store(true, Ordering::SeqCst);
                 self.gate.snapshot_delete_seen.notify_one();

@@ -235,10 +235,11 @@ pub use embedded::EmbeddedSparqClient;
 #[cfg(all(feature = "http-sparq", not(target_arch = "wasm32")))]
 pub use http::{HttpSparqClient, SparqHttpError};
 pub use limits::{
-    in_service_pool, is_data_key_record, is_hold_record, is_pooled_blob_key, is_service_marker, InMemoryStoreLimits,
-    StoreUsage, DEFAULT_IN_MEMORY_MAX_POOL_BYTES, DEFAULT_IN_MEMORY_MAX_POOL_RESOURCE_COUNT,
-    DEFAULT_IN_MEMORY_MAX_RESOURCE_COUNT, DEFAULT_IN_MEMORY_MAX_TOTAL_BYTES, POOLED_BLOB_KEY_MARK,
-    SERVICE_MARKER_FRAGMENT, SERVICE_POOL_PATH, STORE_CALL_TIMEOUT,
+    in_service_pool, is_data_key_record, is_hold_record, is_pooled_blob_key, is_service_marker,
+    InMemoryStoreLimits, StoreUsage, DEFAULT_IN_MEMORY_MAX_POOL_BYTES,
+    DEFAULT_IN_MEMORY_MAX_POOL_RESOURCE_COUNT, DEFAULT_IN_MEMORY_MAX_RESOURCE_COUNT,
+    DEFAULT_IN_MEMORY_MAX_TOTAL_BYTES, POOLED_BLOB_KEY_MARK, SERVICE_MARKER_FRAGMENT,
+    SERVICE_POOL_PATH, STORE_CALL_TIMEOUT,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use reconcile::spawn_periodic;
@@ -2141,9 +2142,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
                 }
                 other => map_sparq(other),
             })?;
-        if origin.content_type != HELD_TYPE
-            || !origin.blob_key.is_empty()
-            || origin.etag.is_empty()
+        if origin.content_type != HELD_TYPE || !origin.blob_key.is_empty() || origin.etag.is_empty()
         {
             return Err(ServerError::Storage(
                 "held record has no recorded original IRI".into(),
@@ -2364,7 +2363,9 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
 
     async fn read_plan(&self, target: &str, acl_candidates: &[String]) -> ServerResult<ReadPlan> {
         if limits::is_data_key_record(target)
-            || acl_candidates.iter().any(|iri| limits::is_data_key_record(iri))
+            || acl_candidates
+                .iter()
+                .any(|iri| limits::is_data_key_record(iri))
         {
             return Err(ServerError::NotFound);
         }
@@ -2489,10 +2490,10 @@ fn fnv1a_chain<'a>(bytes: impl Iterator<Item = &'a u8>) -> u64 {
 #[cfg(test)]
 mod tests {
     #[cfg(not(target_arch = "wasm32"))]
+    mod blob_lifecycle;
+    #[cfg(not(target_arch = "wasm32"))]
     #[path = "../../../tests/common/mod.rs"]
     pub(super) mod common;
-    #[cfg(not(target_arch = "wasm32"))]
-    mod blob_lifecycle;
     use super::*;
     use crate::store::blob::InMemoryBlobStore;
     use crate::store::sparq::InMemorySparqClient;

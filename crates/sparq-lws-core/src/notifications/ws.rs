@@ -2261,10 +2261,12 @@ mod tests {
                 sent: sent.clone(),
             };
             stream_notifications(socket, s, topic, BOB.to_string(), None, claim).await;
-            assert!(matches!(sent.lock().unwrap().as_slice(),
+            assert!(
+                matches!(sent.lock().unwrap().as_slice(),
                              [Message::Close(Some(frame))]
                                  if frame.code == 1008 && frame.reason == REVOKED),
-                    "a ready frame backlog starved the timer or its decision");
+                "a ready frame backlog starved the timer or its decision"
+            );
             assert_eq!(
                 received.load(Ordering::SeqCst),
                 0,

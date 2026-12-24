@@ -50,7 +50,10 @@ async fn drop_then_reopen_loop(dir: Directory) {
     for i in 0..500 {
         let open = |phase| {
             EmbeddedSparqClient::open(&dir.0).unwrap_or_else(|error| {
-                panic!("iteration {i}, {phase}({}) failed: {error}", dir.0.display())
+                panic!(
+                    "iteration {i}, {phase}({}) failed: {error}",
+                    dir.0.display()
+                )
             })
         };
         let c = open("open before write");
@@ -295,7 +298,10 @@ async fn save_compacts_the_open_directory_and_aliases_without_losing_later_write
         // Compaction folds each named graph's overlay into its base and reopens its log.
         c.dispatch(|graph| {
             assert!(graph.is_directory_backed());
-            assert!(graph.named().iter().all(|(_, sub)| sub.is_directory_backed()));
+            assert!(graph
+                .named()
+                .iter()
+                .all(|(_, sub)| sub.is_directory_backed()));
             assert_eq!(graph.pending_delta_len(), 0);
             Ok(())
         })
@@ -320,7 +326,10 @@ async fn save_compacts_the_open_directory_and_aliases_without_losing_later_write
         assert_eq!(independent.get_meta(CHILD).await.unwrap(), meta("before"));
         assert!(!independent.exists(later).await.unwrap());
         assert_eq!(independent.list_children(PARENT).await.unwrap(), [CHILD]);
-        independent.put_meta(CHILD, meta("snapshot-only")).await.unwrap();
+        independent
+            .put_meta(CHILD, meta("snapshot-only"))
+            .await
+            .unwrap();
         assert_eq!(reopened.get_meta(CHILD).await.unwrap(), meta("after"));
     }
 }
@@ -345,7 +354,10 @@ async fn refused_inside_only_compaction_keeps_reads_and_writes_available() {
     )));
     std::fs::create_dir(&parent.0).unwrap();
     let dir = Directory(parent.0.join("store"));
-    Graph::load_str("", "ntriples").unwrap().save(&dir.0).unwrap();
+    Graph::load_str("", "ntriples")
+        .unwrap()
+        .save(&dir.0)
+        .unwrap();
     // A pending default-graph delta requires the root directory swap, which needs the
     // outside lock. Named-only compaction can finish without renaming the root.
     let mut seed = Graph::open(&dir.0).unwrap();
@@ -495,9 +507,11 @@ async fn leave_frame(c: &EmbeddedSparqClient, update: String, partial: bool) {
     c.dispatch(move |g| {
         fn quads(g: &Graph) -> std::collections::HashSet<(Option<oxrdf::Term>, [oxrdf::Term; 3])> {
             let mut quads = std::collections::HashSet::new();
-            for (slot, graph) in std::iter::once((None, g))
-                .chain(g.named().iter().map(|(name, sub)| (Some(name.clone()), sub)))
-            {
+            for (slot, graph) in std::iter::once((None, g)).chain(
+                g.named()
+                    .iter()
+                    .map(|(name, sub)| (Some(name.clone()), sub)),
+            ) {
                 for ids in graph.iter_ids() {
                     quads.insert((slot.clone(), ids.map(|id| graph.dict().term(id))));
                 }
@@ -538,7 +552,10 @@ async fn leave_frame(c: &EmbeddedSparqClient, update: String, partial: bool) {
                 .iter()
                 .find(|r| matches!(&r.1, Some(oxrdf::Term::NamedNode(n)) if n.as_str() == PARENT))
                 .unwrap();
-            let i = g.graph.named().iter()
+            let i = g
+                .graph
+                .named()
+                .iter()
                 .position(|(name, _)| Some(name) == slot.as_ref())
                 .unwrap();
             let (ins, del) = if *insert {
@@ -546,9 +563,7 @@ async fn leave_frame(c: &EmbeddedSparqClient, update: String, partial: bool) {
             } else {
                 (&[][..], std::slice::from_ref(triple))
             };
-            g.graph
-                .apply_delta_to_named(i, ins, del)
-                .unwrap();
+            g.graph.apply_delta_to_named(i, ins, del).unwrap();
         }
         g.graph.poison_txn();
         g.stopped = true;
@@ -1213,7 +1228,10 @@ async fn durable_child_creation_does_not_fork_the_container() {
     let client = dir.open();
     client.put_meta(PARENT, meta("container")).await.unwrap();
     let sibling = "https://pod.example/c/sibling";
-    client.create_child(PARENT, sibling, meta("sibling")).await.unwrap();
+    client
+        .create_child(PARENT, sibling, meta("sibling"))
+        .await
+        .unwrap();
     client
         .dispatch(|_| {
             NAMED_GRAPH_FORKS.with(|count| count.set(0));
@@ -1221,7 +1239,10 @@ async fn durable_child_creation_does_not_fork_the_container() {
         })
         .await
         .unwrap();
-    client.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    client
+        .create_child(PARENT, CHILD, meta("child"))
+        .await
+        .unwrap();
     client
         .dispatch(|_| {
             assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 0);
@@ -2093,7 +2114,10 @@ async fn public_write_and_read_results_wait_for_group_commit() {
     for fail in [false, true] {
         let dir = Directory::empty();
         let client = dir.open();
-        client.put_meta(CHILD, meta("durable-before-public")).await.unwrap();
+        client
+            .put_meta(CHILD, meta("durable-before-public"))
+            .await
+            .unwrap();
         let (started, ready) = oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         client
@@ -2152,7 +2176,11 @@ async fn public_write_and_read_results_wait_for_group_commit() {
             last.unwrap();
         }
         drop(client);
-        let key = if fail { "durable-before-public" } else { "last-public" };
+        let key = if fail {
+            "durable-before-public"
+        } else {
+            "last-public"
+        };
         assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta(key));
     }
 }
@@ -2275,7 +2303,9 @@ async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() 
                 assert_eq!(live.len(), 1);
                 let pending = store.sparq.reclaiming().await.unwrap();
                 assert_eq!(
-                    pending.into_iter().collect::<std::collections::HashSet<_>>(),
+                    pending
+                        .into_iter()
+                        .collect::<std::collections::HashSet<_>>(),
                     keys.difference(&live).cloned().collect()
                 );
                 store.finish_reclaims().await.unwrap();

@@ -758,8 +758,14 @@ fn commit_in(
             };
             #[cfg(test)]
             NAMED_GRAPH_FORKS.with(|count| count.set(count.get() + working.named().len()));
-            sparq_engine::update_in_place_algebra_capturing(&mut working, &update, None, None, &budget)
-                .map_err(|e| engine_err(op, e))?
+            sparq_engine::update_in_place_algebra_capturing(
+                &mut working,
+                &update,
+                None,
+                None,
+                &budget,
+            )
+            .map_err(|e| engine_err(op, e))?
         }
     };
     #[cfg(test)]
@@ -772,7 +778,10 @@ fn commit_in(
     result.map_err(|error| {
         if error.applied {
             graph.stopped = true;
-            let reason = format!("indeterminate commit: {}; restart to recover", error.message);
+            let reason = format!(
+                "indeterminate commit: {}; restart to recover",
+                error.message
+            );
             graph.stop_reason = Some(reason.clone());
             engine_err(op, reason)
         } else {
@@ -875,10 +884,8 @@ impl EmbeddedSparqClient {
         // all-or-nothing, so a re-write never leaves a half-deleted record (the safe public default
         // for a direct library consumer, per the sparq-engine docs).
         let u = meta_update(iri, &meta)?;
-        self.dispatch(move |graph| {
-            commit(graph, &u, "put_meta")
-        })
-        .await
+        self.dispatch(move |graph| commit(graph, &u, "put_meta"))
+            .await
     }
 
     // A maintenance replacement also checks the entire previous snapshot and
@@ -1269,10 +1276,8 @@ impl SparqClient for EmbeddedSparqClient {
 
     async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
         let u = sparql::update_end_reclaim(blob_key);
-        self.dispatch(move |graph| {
-            commit(graph, &u, "end_reclaim")
-        })
-        .await
+        self.dispatch(move |graph| commit(graph, &u, "end_reclaim"))
+            .await
     }
 
     async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
@@ -1431,10 +1436,8 @@ impl SparqClient for EmbeddedSparqClient {
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
         super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
         let u = sparql::update_remove_child(container, child)?;
-        self.dispatch(move |graph| {
-            commit(graph, &u, "remove_child")
-        })
-        .await
+        self.dispatch(move |graph| commit(graph, &u, "remove_child"))
+            .await
     }
 
     async fn list_children(&self, container: &str) -> Result<Vec<String>, SparqError> {
@@ -1651,7 +1654,10 @@ mod tests {
             let Err(SparqError::Backend(msg)) = read else {
                 panic!("a frozen graph was served: {read:?}");
             };
-            assert!(msg.contains("frozen") && msg.contains("injected swap failure"), "{msg}");
+            assert!(
+                msg.contains("frozen") && msg.contains("injected swap failure"),
+                "{msg}"
+            );
             let dir = std::env::temp_dir().join(format!("sparq-lws-frozen-{}", std::process::id()));
             assert!(c.save(&dir).await.is_err(), "a frozen graph was saved");
             assert!(!dir.exists(), "a refused save wrote {}", dir.display());

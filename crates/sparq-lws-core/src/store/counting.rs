@@ -1011,14 +1011,13 @@ impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
         let guard = self.counters.op_guard();
         self.counters.blob_others.fetch_add(1, Ordering::Relaxed);
         let stream = self.inner.list_stream().await?;
-        Ok(futures_util::stream::unfold(
-            (stream, guard),
-            |(mut stream, guard)| async move {
+        Ok(
+            futures_util::stream::unfold((stream, guard), |(mut stream, guard)| async move {
                 let entry = stream.next().await?;
                 Some((entry, (stream, guard)))
-            },
+            })
+            .boxed(),
         )
-        .boxed())
     }
 
     async fn stat(&self, key: &str) -> Result<Option<BlobEntry>, BlobError> {

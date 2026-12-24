@@ -887,7 +887,8 @@ async fn conditional_child_creation<S: SparqClient>(index: S) {
         .write(parent, Bytes::new(), "text/turtle")
         .await
         .unwrap();
-    store.write(DOC, Bytes::from_static(b"existing"), "text/turtle")
+    store
+        .write(DOC, Bytes::from_static(b"existing"), "text/turtle")
         .await
         .unwrap();
     let existing = store.meta(DOC).await.unwrap();

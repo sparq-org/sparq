@@ -736,7 +736,8 @@ mod tests {
         }
         async fn list_stream(
             &self,
-        ) -> Result<futures_util::stream::BoxStream<'_, Result<BlobEntry, BlobError>>, BlobError> {
+        ) -> Result<futures_util::stream::BoxStream<'_, Result<BlobEntry, BlobError>>, BlobError>
+        {
             let mut entries = self.0.list().await?;
             entries.sort_by(|a, b| a.key.cmp(&b.key));
             Ok(futures_util::stream::iter(entries.into_iter().map(Ok))
