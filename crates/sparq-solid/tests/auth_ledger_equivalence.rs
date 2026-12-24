@@ -26,9 +26,17 @@ pub(crate) struct Case {
     pub requests: Vec<(Option<String>, Option<String>, String, Mode)>,
 }
 
+/// These cases pin views and the size and count caps, so they run without the wall-clock
+/// limit: on a loaded machine it would refuse the largest ones.
+fn untimed_store(source: &str) -> PodStore {
+    let mut store = PodStore::new(Graph::load_dataset(source, "nquads").unwrap());
+    store.set_auth_budget(sparq_solid::default_auth_budget().without_deadline());
+    store
+}
+
 impl Case {
     pub fn run(&self) -> PodStore {
-        let mut store = PodStore::new(Graph::load_dataset(&self.source, "nquads").unwrap());
+        let mut store = untimed_store(&self.source);
         if self.acp {
             store
                 .materialize_acp_with_credentials(&self.provenance, &self.credentials)
@@ -446,7 +454,7 @@ fn resource_pod(names: impl IntoIterator<Item = String>) -> String {
 }
 
 fn cap_snapshot(source: &str) -> Value {
-    let mut store = PodStore::new(Graph::load_dataset(source, "nquads").unwrap());
+    let mut store = untimed_store(source);
     match store.materialize_wac() {
         Ok(_) => json!({"views": views(store.graph())}),
         Err(error) => {
