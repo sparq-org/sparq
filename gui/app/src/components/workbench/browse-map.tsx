@@ -17,8 +17,8 @@ import {
 } from "@/lib/geo-points";
 import { cn } from "@/lib/utils";
 
-const WIDTH = 640;
-const HEIGHT = 320;
+const WIDTH = 512;
+const HEIGHT = 256;
 const PLACE_RESOURCES = 20;
 
 const placeName = (place: PlaceSet["places"][number]) =>
@@ -93,7 +93,7 @@ export function BrowseMap({
               return (
                 <g key={long}>
                   <line x1={x} x2={x} y1={0} y2={HEIGHT} stroke="var(--border)" />
-                  <text x={x + 3} y={HEIGHT - 4} fontSize={9} className="fill-muted-foreground">
+                  <text x={x + 3} y={HEIGHT - 4} fontSize={10} className="fill-muted-foreground">
                     {formatDegrees(long, "long")}
                   </text>
                 </g>
@@ -104,7 +104,7 @@ export function BrowseMap({
               return (
                 <g key={lat}>
                   <line x1={0} x2={WIDTH} y1={y} y2={y} stroke="var(--border)" />
-                  <text x={3} y={y - 3} fontSize={9} className="fill-muted-foreground">
+                  <text x={3} y={y - 3} fontSize={10} className="fill-muted-foreground">
                     {formatDegrees(lat, "lat")}
                   </text>
                 </g>
