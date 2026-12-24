@@ -163,6 +163,13 @@ encodings, labels and associated data.
   relay.
 ]
 
+#req("CORE-6", ng)[
+  Every sealed block and every wrapped secret carries a commitment to its key. Before decrypting, a
+  receiver #must derive the key commitment from its own key, as @sec-annex-a defines, and compare all of it
+  in constant time with the one received. If they differ, the receiver #must reject the block or wrapped
+  secret under that key, in the same way as when decryption fails.
+]
+
 = Profile CS: encrypted files, local queries <sec-cs>
 
 == Files of a collection <sec-cs-files>
@@ -474,7 +481,9 @@ branch.
   capability, as `BR-11` requires. The client #must also check that the capability is for the expected
   repository, that the time is within field 7, that the current epoch is not before field 4 or after field
   17, and that the epoch and topic for each branch are those of the transition record, if the epoch has
-  one.
+  one. The read secrets in a capability are for the epoch in field 4 only. The client #mustnot use them in
+  any other epoch, even if field 17 is absent or later. Fields 4 and 17 say when the grant may be used, not
+  which epochs its secrets open.
 ]
 
 == Relay <sec-relay>
@@ -591,7 +600,7 @@ This table shows what protects each part of Alice's delta:
 
   "Does not decrypt" means under the right read secret: the one whose digest is in the transition record of
   the commit's epoch root or, if the commit has no epoch root, in the grants for epoch 0. A commit that
-  opens only under another secret is invalid, for that commit identifier only (`BR-6`).
+  opens under another secret is invalid, for that commit identifier only (`BR-6`).
 
   If a commit names several operation objects, the client #must skip all of them. Skipping happens at the
   commit's place in the replay order. It does not affect which commits count, and the client #must report
@@ -604,9 +613,9 @@ commit identifier and does not replace the original. It is a copy under the wron
 an unreadable operation object.
 
 A snapshot object that matches its root digest but does not decrypt or decode under the right read secret
-does not affect whether its commit counts, but no client can start from it. An object of which a block is missing or does not match
-its digest has not been received yet (`BR-6`). The exception is the transition record: if it cannot be
-read, its commit is invalid (@sec-annex-a).
+does not affect whether its commit counts, but no client can start from it. An object of which a block is
+missing or does not match its digest has not been received yet (`BR-6`). The exception is the transition
+record: if it cannot be read, its commit is invalid (@sec-annex-a).
 
 A new epoch begins with a transition commit. The administrator signs it. It carries the
 transition record, belongs to the new epoch and is sealed under the new read secret. Its parents belong
@@ -773,6 +782,19 @@ digests do not show who else knows the secret or that it is random, and they giv
 stolen administrator key, whose holder can sign the digest of any secret. Someone who holds a digest can test
 a guess, which is useless against a random 256-bit secret (`CORE-2`).
 
+== Key commitments
+
+By `CORE-6`, a sealed block or wrapped secret opens under one key only, and so has one plaintext. Even its
+author cannot make a block that shows different content to the holders of different read secrets. This
+rests on the collision resistance of SHA-256. A key commitment does not show who sealed a block or who chose
+the key; signatures do that. It also does not stop anyone who can read a commit from sealing its record
+again as a new block under another secret, which is why `ED-5` names the right one.
+
+A storage host or relay sees the key commitment of every block. To anyone without the key it looks random.
+It depends on the block identifier, so it does not show which blocks share a read secret. Two different
+blocks with the same object identifier, block identifier and position do show whether they have the same key,
+but identifiers are random (`CORE-2`).
+
 == Compromise of a key <sec-compromise>
 
 #table(
@@ -895,15 +917,21 @@ preceded by its length as two big-endian octets. Integers in `info` are eight bi
 #table(
   columns: 4,
   align: (left, left, left, left),
-  table.header[Key][Label][Input key][Parts of `info`],
+  table.header[Output][Label][Input key][Parts of `info`],
   [object key], [`object-key v0`], [`K_read`], [scope 1, scope 2, epoch, object identifier],
   [block key], [`block-key v0`], [object key], [block identifier, block position],
+  [block key commitment], [`block-key-commitment v0`], [object key], [block identifier, block position],
   [wrap key], [`recipient-wrap v0`], [X25519 shared secret],
+    [recipient public key, ephemeral public key],
+  [wrap key commitment], [`recipient-wrap-commitment v0`], [X25519 shared secret],
     [recipient public key, ephemeral public key],
   [read-secret digest], [`read-secret-digest v0`], [`K_read`], [repository, branch, epoch],
 )
 
-The read-secret digest is not a key. Grants and transition records carry it to name a read secret.
+The commitments and the read-secret digest are not keys. A key commitment has the input key and the `info`
+of the key it commits to, under another label. As the object key depends on the read secret, the scopes, the
+epoch and the object, so does the commitment of a block. Grants and transition records carry the read-secret
+digest to name a read secret.
 
 == Blocks and objects
 
@@ -918,7 +946,8 @@ block = {
   6: tstr,               ; suite
   7: bstr .size 24,      ; nonce
   8: bstr,               ; ciphertext and tag
-  9: uint                ; padding class in octets
+  9: uint,               ; padding class in octets
+  10: bstr .size 32      ; block key commitment
 }
 associated-data = {      ; not transmitted
   1: 0, 2: tstr,         ; version, suite
@@ -927,7 +956,8 @@ associated-data = {      ; not transmitted
   6: id, 7: id,          ; object identifier, block identifier
   8: uint, 9: uint,      ; position, count
   10: 1 / 2 / 3,         ; kind: commit, operation, snapshot or resource
-  11: uint               ; padding class
+  11: uint,              ; padding class
+  12: bstr .size 32      ; block key commitment, field 10 of the block
 }
 node = {                 ; plaintext of an inner block
   1: 0, 2: uint,         ; version, level (1 = children are leaves)
@@ -938,7 +968,7 @@ node = {                 ; plaintext of an inner block
 ```
 
 A receiver takes fields 3, 4, 5 and 10 of the associated data from its own context, because the block
-does not carry scopes, epoch or kind.
+does not carry scopes, epoch or kind. It compares the key commitment before it decrypts (`CORE-6`).
 
 The padded plaintext is the plaintext length as four big-endian octets, the plaintext, and zero octets
 up to the padding class, which is the smallest of 256, 1024, 4096, 16384, 65536, 262144, 1048576 and
@@ -957,11 +987,13 @@ wrapped-secret = {
   1: 0,                  ; version
   2: bstr .size 32,      ; ephemeral X25519 public key
   3: bstr .size 24,      ; nonce
-  4: bstr                ; ciphertext and tag
+  4: bstr,               ; ciphertext and tag
+  5: bstr .size 32       ; wrap key commitment
 }
 ```
 
-The associated data names the purpose. For capabilities it is
+The associated data names the purpose and does not contain the key commitment, which is compared before
+decryption (`CORE-6`). For capabilities it is
 `urn:jeswr:w3id:e2ee-ng:draft:2026-07 capability-wrap v0`. An implementation #must reject an X25519 shared
 secret of all zeros.
 

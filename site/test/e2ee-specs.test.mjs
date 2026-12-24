@@ -57,7 +57,7 @@ test("the encryption spec fixes what decides which commits count", () => {
   assert.match(e2ee, /the root block declares more blocks than the limit for an operation object/);
   assert.match(e2ee, /A commit with any other content token is invalid/);
   assert.match(e2ee, /the one whose digest is in the transition record of\s+the commit's epoch root/);
-  assert.match(e2ee, /A commit that\s+opens only under another secret is invalid, for that commit identifier only/);
+  assert.match(e2ee, /A commit that\s+opens under another secret is invalid, for that commit identifier only/);
   assert.match(e2ee, /Valid commits with the same content digest/);
   assert.match(e2ee, /A rejection #must apply to the rejected commit\s+identifier only/);
 });
@@ -68,6 +68,24 @@ test("a read secret is accepted only if the administrator signed its digest", ()
   assert.match(e2ee, /the secret against field 11/);
   assert.match(e2ee, /#must come from a source other than the capability/);
   assert.match(e2ee, /no protection against a stolen administrator key/);
+});
+
+test("a sealed block or wrapped secret opens under one key only", () => {
+  const rule = e2ee.slice(e2ee.indexOf('#req("CORE-6"'), e2ee.indexOf("= Profile CS"));
+  assert.match(rule, /Before decrypting, a\s+receiver #must derive the key commitment from its own key/);
+  assert.match(rule, /the receiver #must reject the block or wrapped\s+secret/);
+  const block = e2ee.match(/ block = \{[^}]*\}/)[0];
+  const associated = e2ee.match(/ associated-data = \{[^}]*\}/)[0];
+  const wrapped = e2ee.match(/ wrapped-secret = \{[^}]*\}/)[0];
+  assert.match(block, /10: bstr \.size 32 +; block key commitment/);
+  assert.match(associated, /12: bstr \.size 32 +; block key commitment/);
+  assert.match(wrapped, /5: bstr \.size 32 +; wrap key commitment/);
+  assert.match(e2ee, /`block-key-commitment v0`\], \[object key\], \[block identifier, block position\]/);
+  assert.match(e2ee, /`recipient-wrap-commitment v0`\], \[X25519 shared secret\]/);
+});
+
+test("a read secret is for the epoch of its grant only", () => {
+  assert.match(e2ee, /are for the epoch in field 4 only\. The client #mustnot use them in\s+any other epoch/);
 });
 
 test("replication is an optional feature of a SPARQL service", () => {
