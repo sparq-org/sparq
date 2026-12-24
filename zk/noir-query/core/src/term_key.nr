@@ -147,42 +147,74 @@ pub(crate) fn decimal_order<let L: u32>(
     text: BoundedVec<u8, L>, dt: Field, integer: bool,
 ) -> ((u8, Field), Field, bool) {
     let negative = at(text, 0) == 45;
-    let start = if negative | (at(text, 0) == 43) { 1 } else { 0 };
-    let mut valid = text.len() > start;
+    let signed = negative | (at(text, 0) == 43);
+    let length = text.len();
+    let mut live = true;
     let mut dot = false;
-    let mut seen_digit = false;
-    let mut whole: u32 = 0;
-    let mut fraction: u32 = 0;
-    let mut magnitude: Field = 0;
-    let mut nonzero = false;
-    let mut tail = false;
-    // At scale 18 the largest key has 54 whole digits. The retained
-    // prefix, including fractional padding, is below 10^72 and fits
-    // in a Field. Check it against the key limit once after the scan.
+    // A valid form is an optional sign, digits and at most one point.
+    let mut accepted = signed as Field;
+    let mut count: Field = 0;
+    let mut digits: [Field; L] = [0; L];
+    let mut active: [bool; L] = [false; L];
+    // Whether byte i is in the text with no point up to it, and whether a
+    // point occurred up to it.
+    let mut whole: [bool; L] = [false; L];
+    let mut pointed: [bool; L] = [false; L];
     for i in 0..L {
-        if (i >= start) & (i < text.len()) {
-            let b = text.get_unchecked(i);
-            let is_digit = digit(b);
-            valid = valid & (is_digit | ((b == 46) & !dot & !integer));
-            if is_digit {
-                seen_digit = true;
-                nonzero = nonzero | (b != 48);
-                if dot { fraction = fraction + 1; }
-                else if nonzero { whole = whole + 1; }
-                if (whole <= 54) & (fraction <= 18) {
-                    magnitude = magnitude * 10 + (b - 48) as Field;
-                }
-                tail = tail | ((fraction > 18) & (b != 48));
-            }
-            dot = dot | (b == 46);
-        }
+        live = live & (length != i);
+        let b = text.get_unchecked(i);
+        let d = (b as u16 + 208) as u8;
+        let is_digit = live & (d < 10);
+        let point = live & !dot & (b == 46);
+        dot = dot | point;
+        count = count + is_digit as Field;
+        accepted = accepted + point as Field;
+        active[i] = is_digit;
+        digits[i] = if is_digit { d as Field } else { 0 };
+        whole[i] = live & !dot;
+        pointed[i] = dot;
     }
-    for i in 0..18 { if i >= fraction { magnitude = magnitude * 10; } }
+    let valid = (accepted + count == length as Field) & (count != 0) & (!integer | !dot);
+    // At scale 18 the largest key has 54 whole digits. Keep the last 54
+    // whole digits and the first 18 fractional ones, which stay below
+    // 10^72 with their padding. Sum the digits on either side of them.
+    let mut magnitude: Field = 0;
+    let mut leading: Field = 0;
+    let mut trailing: Field = 0;
+    let mut places: Field = 0;
+    for i in 0..L {
+        let early = if i + 54 < L { whole[i + 54] } else { false };
+        let late = if i >= 19 { pointed[i - 19] } else { false };
+        let d = digits[i];
+        let kept = active[i] & !early & !late;
+        magnitude = magnitude * if kept { 10 } else { 1 } + if early | late { 0 } else { d };
+        leading = leading + if early { d } else { 0 };
+        trailing = trailing + if late { d } else { 0 };
+        places = places + (kept & pointed[i]) as Field;
+    }
+    let padding = (18 - places).to_le_bits::<5>();
+    let mut factor: Field = 10;
+    for i in 0..5 {
+        magnitude = magnitude * if padding[i] { factor } else { 1 };
+        factor = factor * factor;
+    }
     let limit = crate::ops_closed_numeric::OFFSET;
-    let large = (whole > 54) | !field_lt(magnitude, limit);
-    finish_decimal(dt, negative, valid & seen_digit, nonzero,
-        if large { limit } else { magnitude }, large | tail)
+    let large = (leading != 0) | !below(magnitude, limit);
+    finish_decimal(dt, negative, valid, (magnitude != 0) | (leading != 0) | (trailing != 0),
+        if large { limit } else { magnitude }, large | (trailing != 0))
 }
+
+// Compare two integers below 2^240 by the sign of their difference.
+fn below(a: Field, b: Field) -> bool {
+    // Safety: exactly one of the two differences is in range, because the
+    // other wraps to a value near the field modulus.
+    let less = unsafe { field_lt_hint(a, b) };
+    let gap = if less { b - a - 1 } else { a - b };
+    gap.assert_max_bit_size::<240>();
+    less
+}
+
+unconstrained fn field_lt_hint(a: Field, b: Field) -> bool { a.lt(b) }
 
 pub(crate) fn finish_decimal(
     dt: Field, negative: bool, mut valid: bool, nonzero: bool, magnitude: Field, overflow: bool,
@@ -202,7 +234,7 @@ pub(crate) fn finish_decimal(
     if dt == DT_UNSIGNEDINT { bound = 4294967295; valid = valid & !neg; }
     if dt == DT_UNSIGNEDSHORT { bound = 65535; valid = valid & !neg; }
     if dt == DT_UNSIGNEDBYTE { bound = 255; valid = valid & !neg; }
-    if bound != 0 { valid = valid & !overflow & !field_lt(bound * 1000000000000000000, magnitude); }
+    if bound != 0 { valid = valid & !overflow & !below(bound * 1000000000000000000, magnitude); }
     let rank = if negative { limit - magnitude } else { limit + magnitude };
     let key = if !valid { class_key(CLASS_NONE, 0) }
         else if overflow { class_key(CLASS_UNREPRESENTABLE, 0) }
