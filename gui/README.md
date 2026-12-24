@@ -166,6 +166,20 @@ snapshot of the asserted store and runs `reasonN3`; derived ground triples are l
 query-time closure. [SONNET-4.6] This is the honest live-wasm boundary: formula and quoted-graph
 conclusions are not inserted because the in-tab store represents ground triples only.
 
+## Query builder
+
+The **Builder tool** draws a query pattern and always shows the SPARQL it stands for; that text is
+what runs. Three rules keep it honest:
+
+- Anything on the canvas that cannot be written is left out of the query and named under it.
+- Typed SPARQL is shown on the canvas only when the canvas can hold all of it. Otherwise the canvas
+  is frozen and the text stays as typed.
+- Pickers list what occurs in the store, with counts. Entries that only a SHACL shape declares are
+  marked.
+
+The draft is saved with the workspace (`Workspace.builderDraft`). The workspace record treats it as
+opaque text; its format and version belong to `app/src/lib/builder-draft.ts`.
+
 ## Shared TS client
 
 The frontend consumes the framework-agnostic `@sparq/client`
