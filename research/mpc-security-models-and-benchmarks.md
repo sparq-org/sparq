@@ -589,8 +589,9 @@ composition is the contribution AND the principal research risk.**
   `RandomnessModel`; the current dealer reports `TrustedDealerSim`, `deployable() == false`);
   the PRSS generator and a dealer-less shuffle on its seeds have landed behind the seam
   (`prss::PrssRandomness`), semi-honest only, with a simulated seed setup and
-  `deployable() == false`. Mask generation by coin toss, dealer-less VSS and the distributed
-  `r ≠ 0` test remain open (sq-yyro; §4a of that record is the authoritative list). The coin in
+  `deployable() == false`. Mask generation by coin toss, dealer-less VSS with abort and an
+  unauthenticated `r ≠ 0` test have landed too (`coin_toss::CoinTossRandomness`, in one process);
+  an authenticated `r ≠ 0` test remains open (sq-yyro; §4a of that record is the authoritative list). The coin in
   `coin.rs` is a different one: it is the public challenge of the batched IT-MAC check.
   (b) The MPC core needs NO trusted setup
   (information-theoretic — a genuine trust-minimality advantage), but the collaborative-ZK

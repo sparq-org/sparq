@@ -115,7 +115,8 @@
 use crate::field::{Fp, P};
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::randomness::{
-    checked_shared_nonzero_mask, checked_vss_own_input, DistributedRandomness,
+    checked_shared_nonzero_mask, checked_vss_own_input, require_source_matches,
+    DistributedRandomness,
 };
 use crate::shamir::{self, ShamirBackend, ShamirDealer, Share};
 
@@ -1510,18 +1511,11 @@ pub fn disclose_threshold_verdict(
     sum_shares: &[Share],
     public_threshold: u64,
 ) -> Result<PartialResult, MpcError> {
-    // Read party params from the backend's existing accessors — do NOT
-    // mint a throwaway dealer just to read n/t (that would OS-seed a CSPRNG on the
-    // error path for nothing; the real dealer is created below only if we proceed).
+    // Refuse before a dealer is minted: that would OS-seed a CSPRNG on the error path for
+    // nothing.
     check_party_count(backend.parties(), backend.threshold())?;
     check_public_threshold(public_threshold)?;
-    let verdict = threshold_verdict_through(
-        &mut backend.dealer(),
-        backend,
-        sum_shares,
-        public_threshold,
-    )?;
-    Ok(verdict_partial(verdict))
+    disclose_threshold_verdict_through(&mut backend.dealer(), backend, sum_shares, public_threshold)
 }
 
 /// A public threshold must be below `2^`[`RABBIT_VALUE_BITS`].
@@ -1545,6 +1539,29 @@ pub(crate) fn check_public_threshold(public_threshold: u64) -> Result<(), MpcErr
         )));
     }
     Ok(())
+}
+
+/// [`disclose_threshold_verdict`] with all its randomness and re-sharing taken from `source`,
+/// so that no dealer is involved when `source` has none
+/// ([`crate::coin_toss::CoinTossRandomness`]). It opens the same values under the same model:
+/// parties that follow the protocol, with an honest majority. A source that shares
+/// verifiably does not change that, because no step checks that a party re-shared the right
+/// number.
+///
+/// Refuses a source for another `(n, t)` than the backend's, before anything is drawn. A
+/// source that cannot share a party's own value, such as [`crate::prss::PrssRandomness`],
+/// makes this fail with that source's error.
+pub fn disclose_threshold_verdict_through(
+    source: &mut dyn DistributedRandomness,
+    backend: &ShamirBackend,
+    sum_shares: &[Share],
+    public_threshold: u64,
+) -> Result<PartialResult, MpcError> {
+    check_party_count(backend.parties(), backend.threshold())?;
+    check_public_threshold(public_threshold)?;
+    require_source_matches(source, backend)?;
+    let verdict = threshold_verdict_through(source, backend, sum_shares, public_threshold)?;
+    Ok(verdict_partial(verdict))
 }
 
 /// The protocol of [`disclose_threshold_verdict`], after its checks on public values.
@@ -3184,6 +3201,29 @@ mod randomness_seam_tests {
             ]
         );
         assert_eq!(dealer.draw_fp().value(), 1949082811853919459);
+    }
+
+    /// The verdict takes a source of the backend's `(n, t)` only, and gives the same answer
+    /// from one without a dealer.
+    #[test]
+    fn a_verdict_without_a_dealer_needs_a_source_that_matches() {
+        use crate::coin_toss::CoinTossRandomness;
+        let backend = ShamirBackend::new(3).unwrap();
+        let sum = backend.dealer().share(Fp::new(100_001));
+        for n in [2, 4, 5] {
+            let mut source = CoinTossRandomness::new(n).unwrap();
+            match disclose_threshold_verdict_through(&mut source, &backend, &sum, 100_000) {
+                Err(MpcError::Protocol(m)) => assert!(m.contains("would not compose"), "{m}"),
+                other => panic!("n = {n}: expected a refusal, got {other:?}"),
+            }
+        }
+        for threshold in [100_000, 100_001] {
+            let mut source = CoinTossRandomness::new(3).unwrap();
+            assert_eq!(
+                disclose_threshold_verdict_through(&mut source, &backend, &sum, threshold).unwrap(),
+                disclose_threshold_verdict(&backend, &sum, threshold).unwrap()
+            );
+        }
     }
 
     /// The COMPLETE draw sequence of one comparison, not just its length: every

@@ -970,7 +970,11 @@ pub fn rerandomise_sharings(
 /// polynomial and there is nothing to reject. Like the PRSS check it names the
 /// POSITION only: the two values compared are a share and a function of `t + 1`
 /// shares, so printing either would put secret-shared data in a log.
-fn require_shufflable_column(col: &SecretColumn, n: usize, t: usize) -> Result<(), MpcError> {
+pub(crate) fn require_shufflable_column(
+    col: &SecretColumn,
+    n: usize,
+    t: usize,
+) -> Result<(), MpcError> {
     // The layout a switch moves is PUBLIC metadata, so it has to be uniform before
     // the permutation is drawn: reference width and point vector come from entry 0.
     let width = col.first().map(|e| e.len()).unwrap_or(0);

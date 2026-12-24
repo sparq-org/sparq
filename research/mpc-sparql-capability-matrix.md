@@ -170,8 +170,10 @@ cells on the loopback tier; the shaped LAN/WAN multiplier awaits the privileged/
   `research/mpc-distributed-randomness-design.md` + the `randomness` module —
   `DistributedRandomness` / `RandomnessModel`, current dealer reports
   `TrustedDealerSim`, `deployable() == false`). The PRSS generator has landed behind the seam
-  (`prss.rs`, semi-honest, simulated seed setup, also `deployable() == false`); mask generation
-  by coin toss, dealer-less VSS and the distributed `r ≠ 0` test are still OPEN.
+  (`prss.rs`, semi-honest, simulated seed setup, also `deployable() == false`), and so has a source
+  for any `n` without a setup (`coin_toss.rs`): checked sharing of a holder's own input with abort,
+  joint masks, and an unauthenticated distributed `r ≠ 0` test. It runs in one process and is also
+  `deployable() == false`. An authenticated `r ≠ 0` test is still OPEN.
 
 ### 1.3 The two-regime split (load-bearing; from architecture convention #4)
 
@@ -689,8 +691,10 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    `research/mpc-distributed-randomness-design.md` + the `randomness` module seam —
    PRSS-vs-coin-toss decision, dealer-less VSS, the `r = 0` threat; current dealer labelled
    `RandomnessModel::TrustedDealerSim`). The PRSS generator is built behind the
-   `DistributedRandomness` trait (`prss.rs`, semi-honest, simulated seed setup). Mask generation
-   by coin toss, dealer-less VSS and the distributed `r ≠ 0` test are OPEN.
+   `DistributedRandomness` trait (`prss.rs`, semi-honest, simulated seed setup), and so are mask
+   generation by coin toss, dealer-less VSS with abort and an unauthenticated `r ≠ 0` test
+   (`coin_toss.rs`, in one process). The authenticated `r ≠ 0` test, a wire format and a
+   deployment gate are OPEN.
 7. **Network transport + round/byte instrumentation (tier-1 modelled, tier-2/3 real).** Make
    the round-count/comm cost — the dominant real-world cost — observable; prerequisite for ANY
    per-config performance verdict. **DONE (CLOSED):** tier-1 modelled counters

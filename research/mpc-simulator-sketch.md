@@ -425,8 +425,10 @@ standalone-security proof.
   protocol realizes `F`". Every lemma above is scoped accordingly.
 - **O2 — Trusted dealer.** `ShamirDealer::share` deals from cleartext; the mask `r` in Lemmas A and
   C is drawn by the one process that plays all parties. A deployment needs distributed input
-  sharing (VSS) and dealer-less randomness (PRSS / `sq-yyro`). Until then **there is no sharing
-  protocol to simulate** — `F_share` has no candidate realization.
+  sharing (VSS) and dealer-less randomness (PRSS / `sq-yyro`). A candidate realization of `F_share`
+  now exists (`crate::vss`, reached through `crate::coin_toss`). Tests check exactly, by linear
+  algebra, that the view of `t` parties in one honest sharing does not depend on the value. No
+  simulator is written for it, and the lemmas above still describe the dealer path.
 - **O3 — `degree_reduce` view simulation.** The BGW/GRR re-share-and-recombine round is executed
   centrally. Its per-party messages (each party's fresh degree-`t` re-sharing of its degree-`2t`
   share) are the bulk of the real transcript in the comparator, and none of them are modelled here.
@@ -523,7 +525,7 @@ verifier only and does **not** discharge this.
 In dependency order, the minimum viable set:
 
 1. **A distributed protocol to prove things about** — replace the trusted dealer with VSS/PRSS input
-   sharing and a party mesh (O2, O4). Until this exists, every statement is about a hypothetical.
+   sharing and a party mesh (O2, O4). The input sharing exists in one process; the mesh does not.
 2. **Per-party view simulators** for `F_share`, `F_mult` (including `degree_reduce`), `F_randbit`
    (O1, O3). Standard BGW/GRR arguments; the work is writing them for *sparq's* concrete parameters.
 3. **Compose §3's transcript lemmas with (2)** into per-operator standalone-security statements for

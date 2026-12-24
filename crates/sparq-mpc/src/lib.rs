@@ -259,8 +259,8 @@ pub mod rng;
 // randomness QUALITY (CSPRNG); this fixes WHO draws it — the contract a PRSS /
 // honest-majority coin-toss / dealer-less VSS source must satisfy to replace the
 // single-trusted-dealer simulation. `ShamirDealer` reports
-// `RandomnessModel::TrustedDealerSim`; `crate::prss` is the first dealer-less
-// GENERATOR behind it. NO variant is `deployable()` — acceptance stays fail-closed.
+// `RandomnessModel::TrustedDealerSim`; `crate::prss` and `crate::coin_toss` are the
+// dealer-less sources behind it. NO variant is `deployable()` — acceptance stays fail-closed.
 // See research/mpc-distributed-randomness-design.md.
 pub mod randomness;
 // sq-yyro follow-on (#3531): PRSS — replicated-PRF pseudo-random secret
@@ -270,6 +270,11 @@ pub mod randomness;
 // real; the SETUP is a simulated one-time trusted setup, dealer-less VSS is still
 // refused, and the source is still NOT `deployable()`. See the module docs.
 pub mod prss;
+// #3533 / #3532: checked sharing of a holder's own input without a trusted dealer, and the
+// randomness source built on it, for any party count. See the module docs for what each
+// step rests on.
+pub mod coin_toss;
+mod vss;
 // sq-m34i (MPC WI-1): Reed-Solomon consistency-checked + robust
 // (Berlekamp-Welch) reconstruction over Fp — detect-and-abort / correct tampered
 // shares when redundancy is present. Addresses malicious-security gap (D) for share
@@ -404,10 +409,10 @@ pub use hidden_path::planner::{
 // = 2^20` (the `DECOMP_*` constants, retained for the authenticated (tamper-evident)
 // twin / tests).
 pub use compare::{
-    disclose_threshold_verdict, open_verdict, secure_equal_to_bit, secure_greater_than,
-    secure_threshold, COMPARE_BITS, COMPARE_MAX_EXCLUSIVE, DECOMP_MASK_BITS,
-    DECOMP_STAT_SECURITY_BITS, DECOMP_VALUE_BITS, DECOMP_VALUE_MAX_EXCLUSIVE, RABBIT_MASK_BITS,
-    RABBIT_VALUE_BITS, RABBIT_VALUE_MAX_EXCLUSIVE,
+    disclose_threshold_verdict, disclose_threshold_verdict_through, open_verdict,
+    secure_equal_to_bit, secure_greater_than, secure_threshold, COMPARE_BITS,
+    COMPARE_MAX_EXCLUSIVE, DECOMP_MASK_BITS, DECOMP_STAT_SECURITY_BITS, DECOMP_VALUE_BITS,
+    DECOMP_VALUE_MAX_EXCLUSIVE, RABBIT_MASK_BITS, RABBIT_VALUE_BITS, RABBIT_VALUE_MAX_EXCLUSIVE,
 };
 // sq-ka8m: the tamper-evident (honest-majority, with-abort) comparison
 // surface — IT-MAC-carried decompose+compare chain, verdict MAC-checked before open.
@@ -448,8 +453,8 @@ pub use term_encode::{encode_term, Collision, EncodeError, KeyEncoder, DOMAIN_TA
 // sq-6y92: the federated-pipeline driver surface (architecture §4.3).
 pub use pipeline::{
     audit_signed_response, federation_holder_id, run_federated, run_federated_signed,
-    run_federated_with, signed_run_terms, verify_signed_response, FederatedQuery, FederatedResponse, Flatmate,
-    OperatorRouting, Routing, SignedFederatedResponse,
+    run_federated_through, run_federated_with, signed_run_terms, verify_signed_response,
+    FederatedQuery, FederatedResponse, Flatmate, OperatorRouting, Routing, SignedFederatedResponse,
 };
 // #7380: signed input commitments. Evidence for an audit, not a proof (module docs).
 pub use signed_outcome::{
@@ -480,6 +485,7 @@ pub use dp::{
 };
 pub use rng::{MpcRng, SecureRng};
 // sq-yyro: the dealer-less correlated-randomness seam surface.
+pub use coin_toss::CoinTossRandomness;
 pub use randomness::{DistributedRandomness, RandomnessModel};
 pub use robust::{
     reconstruct_robust, reconstruct_robust_attributed, reconstruct_strict, RobustReconstruction,

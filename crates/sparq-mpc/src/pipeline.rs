@@ -84,6 +84,7 @@ use crate::holder::Holder;
 use crate::join::{DisclosedKeyJoin, GlobalJoin, JoinPlan};
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::proof::ProofStatement;
+use crate::randomness::DistributedRandomness;
 use crate::shamir::ShamirBackend;
 use crate::signed_outcome::{
     accept_commitments, commit_inputs, query_digest, result_digest, statement_digest,
@@ -260,10 +261,39 @@ pub fn run_federated_with(
     let private_inputs = private_inputs(backend, flatmates)?;
     evaluate(
         backend,
+        None,
         flatmates,
         &private_inputs,
         query,
         threshold_protocol,
+    )
+}
+
+/// [`run_federated`] with every sharing, mask and re-sharing taken from `source`.
+///
+/// With [`crate::coin_toss::CoinTossRandomness`] no trusted dealer takes part: each holder
+/// shares its own salary, the parties check that its shares are consistent, and all parties
+/// contribute to every mask. This removes the dealer and nothing else. The security tier is
+/// that of [`run_federated`]: the comparison relies on parties that follow the protocol, all
+/// of them are simulated in one process, and the bound on a salary is checked by its holder.
+///
+/// Refuses a source for another `(n, t)` than the backend's. A source that cannot share a
+/// holder's own input fails with its own error.
+pub fn run_federated_through(
+    backend: &ShamirBackend,
+    source: &mut dyn DistributedRandomness,
+    flatmates: &[Flatmate<'_>],
+    query: &FederatedQuery<'_>,
+) -> Result<FederatedResponse, MpcError> {
+    require_enough_parties(backend, flatmates)?;
+    let private_inputs = private_inputs(backend, flatmates)?;
+    evaluate(
+        backend,
+        Some(source),
+        flatmates,
+        &private_inputs,
+        query,
+        &ThresholdProtocol::Default,
     )
 }
 
@@ -309,9 +339,11 @@ fn private_inputs(
     Ok(inputs)
 }
 
-/// Steps 1 to 6 of [`run_federated`], for private inputs that are already evaluated.
+/// Steps 1 to 6 of [`run_federated`], for private inputs that are already evaluated. Without
+/// a `source`, each holder's input and the comparison have a fresh dealer of their own.
 fn evaluate(
     backend: &ShamirBackend,
+    mut source: Option<&mut dyn DistributedRandomness>,
     flatmates: &[Flatmate<'_>],
     private_inputs: &[u64],
     query: &FederatedQuery<'_>,
@@ -342,20 +374,31 @@ fn evaluate(
     let mut salary_shares = Vec::with_capacity(flatmates.len());
     for &salary in private_inputs {
         // One private integer per holder (its salary), shared across the parties.
-        salary_shares
-            .extend(backend.share_values_through(&mut backend.dealer(), &[Fp::new(salary)])?);
+        let salary = [Fp::new(salary)];
+        salary_shares.extend(match &mut source {
+            Some(source) => backend.share_values_through(&mut **source, &salary)?,
+            None => backend.share_values_through(&mut backend.dealer(), &salary)?,
+        });
     }
     let summed = backend.run_secure(&salary_shares)?;
     // run_secure returns exactly one result sharing (the cumulative sum).
     let sum_sharing = summed.first().ok_or_else(|| {
         MpcError::Protocol("run_federated: run_secure returned no result sharing".into())
     })?;
-    let verdict_partial = wan::disclose_threshold_verdict_with(
-        backend,
-        sum_sharing,
-        query.threshold,
-        threshold_protocol,
-    )?;
+    let verdict_partial = match source {
+        Some(source) => crate::compare::disclose_threshold_verdict_through(
+            source,
+            backend,
+            sum_sharing,
+            query.threshold,
+        )?,
+        None => wan::disclose_threshold_verdict_with(
+            backend,
+            sum_sharing,
+            query.threshold,
+            threshold_protocol,
+        )?,
+    };
     let over_threshold = verdict_from_partial(&verdict_partial)?;
 
     // === Step 5 (reconstruct): the disclosed result + the verdict bit are the ===
@@ -495,6 +538,7 @@ pub fn run_federated_signed(
 
     let mut response = evaluate(
         backend,
+        None,
         flatmates,
         &private_inputs,
         query,
@@ -934,7 +978,11 @@ mod tests {
                 ThresholdProtocol::Default
                     | ThresholdProtocol::Family(ComparisonFamily::BitDecomposition)
             );
-            assert_eq!(refusal.contains("(Rabbit)"), default, "{protocol:?}: {refusal}");
+            assert_eq!(
+                refusal.contains("(Rabbit)"),
+                default,
+                "{protocol:?}: {refusal}"
+            );
         }
     }
 
@@ -1157,9 +1205,15 @@ mod tests {
         let committed = [30_000, 28_000, 26_000, 24_000];
         let (signed, terms, q) = signed_run(committed, 1);
         let backend = ShamirBackend::new_seeded(4, 0x7380).unwrap();
-        let mut response =
-            evaluate(&backend, &four_flatmates(committed), &[0; 4], &q, &Default::default())
-                .unwrap();
+        let mut response = evaluate(
+            &backend,
+            None,
+            &four_flatmates(committed),
+            &[0; 4],
+            &q,
+            &Default::default(),
+        )
+        .unwrap();
         response.statement.challenge = signed.response.statement.challenge.clone();
         assert!(!response.over_threshold);
         let commitments = signed.outcome.commitments.clone();
@@ -1252,6 +1306,54 @@ mod tests {
                 "tuple {salaries:?}: disclosed result must equal union-store eval"
             );
         }
+    }
+
+    /// The whole run without a dealer: the same answers as with one, and no dealer is made.
+    #[test]
+    fn a_run_without_a_dealer_agrees_with_the_dealer_run() {
+        let backend = ShamirBackend::new(4).unwrap();
+        for salaries in [
+            [25_000, 25_000, 25_000, 25_001],
+            [25_000, 25_000, 25_000, 25_000],
+            [0, 0, 0, 0],
+        ] {
+            let q = fed_query(100_000);
+            let with_dealer = run_federated(&backend, &four_flatmates(salaries), &q).unwrap();
+            let mut source = crate::coin_toss::CoinTossRandomness::new(4).unwrap();
+            crate::shamir::dealer_mints::reset();
+            let without =
+                run_federated_through(&backend, &mut source, &four_flatmates(salaries), &q)
+                    .unwrap();
+            assert_eq!(crate::shamir::dealer_mints::count(), 0);
+            assert_eq!(
+                without.over_threshold,
+                salaries.iter().sum::<u64>() > 100_000
+            );
+            assert_eq!(without.over_threshold, with_dealer.over_threshold);
+            assert_eq!(without.disclosed_result, with_dealer.disclosed_result);
+            assert_eq!(without.verdict_partial, with_dealer.verdict_partial);
+        }
+    }
+
+    /// The bound on a holder's input is the same without a dealer, and a source for another
+    /// party count or without input sharing is refused.
+    #[test]
+    fn a_run_without_a_dealer_keeps_the_refusals() {
+        use crate::coin_toss::CoinTossRandomness;
+        let backend = ShamirBackend::new(4).unwrap();
+        let q = fed_query(100_000);
+        let run = |source: &mut dyn DistributedRandomness, salaries| {
+            run_federated_through(&backend, source, &four_flatmates(salaries), &q).map(|_| ())
+        };
+        let err = run(&mut CoinTossRandomness::new(4).unwrap(), [1 << 59; 4]).unwrap_err();
+        assert!(matches!(&err, MpcError::Protocol(m) if m.contains("private input exceeds")));
+        let err = run(&mut CoinTossRandomness::new(5).unwrap(), [1; 4]).unwrap_err();
+        assert!(matches!(&err, MpcError::Protocol(m) if m.contains("would not compose")));
+        let mut prss = crate::prss::PrssRandomness::with_simulated_setup(4).unwrap();
+        assert!(matches!(
+            run(&mut prss, [1; 4]),
+            Err(MpcError::NotYetImplemented { .. })
+        ));
     }
 
     /// An empty federation is a fail-closed Protocol error, not a panic.
