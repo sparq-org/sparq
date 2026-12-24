@@ -667,6 +667,17 @@ thread_local! {
 /// Preserve atomic in-memory updates; journal captured effects for directory-backed graphs.
 /// Never publish a durable graph's fork: it carries neither WAL nor transaction journal.
 fn commit(graph: &mut ActorGraph, sparql: &str, op: &str) -> Result<(), SparqError> {
+    commit_in(graph, sparql, op, None)
+}
+
+/// [`commit`], evaluating a request that needs a full fork on a fork of `scope` instead: the
+/// named graphs the caller has shown are the only ones that can change its outcome.
+fn commit_in(
+    graph: &mut ActorGraph,
+    sparql: &str,
+    op: &str,
+    scope: Option<Vec<oxrdf::Term>>,
+) -> Result<(), SparqError> {
     if graph.stopped {
         return Err(SparqError::Backend(ACTOR_STOPPED.into()));
     }
@@ -681,7 +692,7 @@ fn commit(graph: &mut ActorGraph, sparql: &str, op: &str) -> Result<(), SparqErr
     {
         Some(effects) => effects,
         None => {
-            let mut working = match sparq_engine::update_graph_scope(&update) {
+            let mut working = match sparq_engine::update_graph_scope(&update).or(scope) {
                 Some(names) => graph.graph.fork_scoped(&names),
                 None => graph.graph.fork(),
             };
@@ -1138,7 +1149,8 @@ impl SparqClient for EmbeddedSparqClient {
 
     async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
         let referenced = sparql::ask_blob_referenced(blob_key);
-        let update = sparql::update_begin_reclaim(blob_key);
+        // The ask just found no reference, and nothing commits in between.
+        let update = sparql::update_mark_reclaiming(blob_key);
         let appends = sparql::ask_exists(&super::append_dir(blob_key))?;
         self.dispatch(move |graph| {
             if sparq_engine::ask(graph, &referenced)
@@ -1157,7 +1169,7 @@ impl SparqClient for EmbeddedSparqClient {
     async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
         // Asked and named in ONE actor job: nothing commits in between.
         let referenced = sparql::ask_blob_referenced(blob_key);
-        let u = sparql::update_begin_reclaim(blob_key);
+        let u = sparql::update_mark_reclaiming(blob_key);
         self.dispatch(move |graph| {
             if sparq_engine::ask(graph, &referenced).map_err(|e| engine_err("referenced", e))? {
                 return Ok(false);

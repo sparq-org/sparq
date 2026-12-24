@@ -74,7 +74,10 @@ either
 
 - `?r solidx:ownAcl ?acl . ?auth solidx:inDoc ?acl . … ?auth acl:accessTo ?r` — `ownAcl` is
   loader-emitted by naming convention, `<R>` ↦ `<R + ".acl">` (`loader.rs:229-232`), so
-  `origin(?acl) = origin(?r)` by construction; or
+  `origin(?acl) = origin(?r)` by construction, except for a resource with no path below its
+  authority: `<https://a.ex>` ↦ `<https://a.ex.acl>`, which `iri_origin` files at another
+  origin. `ControlDeps::closure` therefore takes, at each origin, the control documents of
+  the resources there as well as those stored there; or
 - `?r solidx:inheritedAcl ?acl . ?r solidx:inheritsFrom ?c . … ?auth acl:default ?c` —
   `inheritedAcl` walks `solidx:parent` (`wac.n3:27-33`), and `parent` is emitted by the
   loader from `parent_iri`, **only when the parent is itself a resource**.
@@ -286,9 +289,22 @@ A `put_acl` today costs:
 Pod-scoping term 2 alone leaves 1, 3 and 4 at `O(all)`. Terms 1 and 4 have their own fixes
 (§8 P2, P6) and term 3 needs the splice (§5.4). **No implementation bead should land before
 a profile attributes the write path across these four.** If term 2 does not dominate, the
-priority order changes and this design is the wrong first move. The repo has no solid write
-benchmark today (`crates/sparq-bench/benches` has none; `crates/sparq-solid/examples/bench.rs`
-is a read-path harness) — building one is P0.
+priority order changes and this design is the wrong first move. Building that profile is P0:
+`MaterializeStats` now times the four terms (`assemble_millis`, `reason_millis`,
+`install_millis`, `index_millis`) and `crates/sparq-solid/examples/acl_write_bench.rs`
+reports them for a `put_acl` over a configurable number of pods.
+
+The fields map onto the terms with two folds, which a reading of the profile must undo:
+
+- `assemble_millis` is term 1 **plus** the store's resource enumeration
+  (`loader::resources`, run before the materialization): a separate `O(all resources)` walk
+  that builds every container chain, and that P2 would not fix. To separate them, time the
+  free `materialize_wac`/`materialize_acp` on the same dataset: it does no enumeration.
+- `index_millis` is term 4 **plus** the store's post-install bookkeeping: provenance
+  pruning, static-coverage recording and bridged-grant replay.
+
+They are folded, not split into more fields, so `millis` stays the sum of the three phases
+the materialization itself runs and the free functions report the same fields as the store.
 
 ### 5.2 The document dependency graph
 

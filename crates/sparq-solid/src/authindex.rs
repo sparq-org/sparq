@@ -318,11 +318,7 @@ impl Withheld {
             .strip_suffix(crate::loader::ACL_SUFFIX)
             .or_else(|| graph.strip_suffix(crate::loader::ACR_SUFFIX))
             .unwrap_or(graph);
-        let blocked = |g: &str| {
-            self.acp.contains(g)
-                || g.match_indices('/')
-                    .any(|(i, _)| self.acp.contains(&g[..=i]))
-        };
+        let blocked = |g: &str| crate::loader::at_or_below(g, |c| self.acp.contains(c));
         if !self.acp.is_empty() && (blocked(graph) || blocked(governed)) {
             return true;
         }

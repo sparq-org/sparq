@@ -29,6 +29,8 @@ const LWS: &str = "https://www.w3.org/ns/lws#";
 const DID: &str = "https://www.w3.org/ns/did#";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const ACQ: &str = "http://www.w3.org/ns/solid/sparql#endpoint";
+const NOTIFY: &str = "http://www.w3.org/ns/solid/notifications#";
+const SUBSCRIPTION: &str = "https://pod.example/.notifications/WebSocketChannel2023/";
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/storage-description/"
@@ -44,7 +46,10 @@ async fn solid(catalog: ServiceCatalog, public: bool) -> Router {
 }
 
 async fn solid_history(catalog: ServiceCatalog, public: bool, history: HistoryConfig) -> Router {
-    let store = store().with_history(history).unwrap();
+    solid_store(store().with_history(history).unwrap(), catalog, public).await
+}
+
+async fn solid_store(store: Memory, catalog: ServiceCatalog, public: bool) -> Router {
     store
         .write(ROOT, Bytes::new(), "text/turtle")
         .await
@@ -128,6 +133,7 @@ fn offline(mut value: Value) -> Value {
             let name = match url {
                 "https://www.w3.org/ns/cid/v1" => "cid-context.jsonld",
                 "https://www.w3.org/ns/lws/v1" => "lws-context.jsonld",
+                "https://jeswr.org/ns/solid-sd/context/v1" => "solid-sd-context.jsonld",
                 "https://www.w3.org/ns/solid/notifications-context/v1" => {
                     return json!({
                         "id": "@id", "type": "@type",
@@ -159,7 +165,7 @@ fn expected_description(name: &str, solid: bool) -> Value {
             "id": format!("{ROOT}#crdt-sync"),
             "type": format!("{SSD}CrdtSyncService"),
             "serviceEndpoint": format!("{ROOT}{namespace}/tickets"),
-            "profile": format!("{SSD}y-protocol-v1"),
+            "conformsTo": [format!("{SSD}y-protocol-v1")],
             "roomTemplate": format!("wss://pod.example/{namespace}/socket?room={{room}}")
         }));
     }
@@ -221,6 +227,79 @@ fn assert_service(graph: &[Triple], fragment: &str, ty: &str, endpoint: &str) {
     );
 }
 
+fn shacl(graph: &[Triple], shapes: &str) -> Result<(), String> {
+    let shapes = sparq_core::Graph::load_str(shapes, "turtle").unwrap();
+    let data = serialize_triples(RdfFormat::Turtle, graph).unwrap();
+    let data = sparq_core::Graph::load_str(std::str::from_utf8(&data).unwrap(), "turtle").unwrap();
+    let report = sparq_shacl::validate(&data, &shapes);
+    if report.conforms {
+        Ok(())
+    } else {
+        Err(report.to_text())
+    }
+}
+
+// The draft service-description shapes, applied to every rendering in both modes.
+fn solid_sd_shapes(graph: &[Triple]) -> Result<(), String> {
+    shacl(
+        graph,
+        include_str!("fixtures/storage-description/solid-sd-shapes.ttl"),
+    )
+}
+
+// The upstream JLWS shape's identifiers differ from the pinned W3C profile. Retain every
+// constraint except JLWS's StorageDescription entry, which W3C LWS does not define.
+fn jlws_shape() -> String {
+    let required = r#"    sh:property [
+        sh:path did:service ;
+        sh:qualifiedValueShape [
+            sh:class jlws:StorageDescription ;"#;
+    let shape = include_str!("fixtures/jlws-storage-description.ttl");
+    let start = shape
+        .find(required)
+        .expect("JLWS StorageDescription constraint");
+    let close = "\n    ] ;\n";
+    let end = start + shape[start..].find(close).expect("end of the constraint") + close.len();
+    format!("{}{}", &shape[..start], &shape[end..])
+        .replace("https://w3id.org/jeswr/lws#", LWS)
+        .replace(
+            "https://w3id.org/jeswr/lws/access-profile/odrl-1",
+            &format!("{LWS}AccessProfile"),
+        )
+}
+
+fn patch_supports(graph: &[Triple]) -> Vec<(String, Vec<String>)> {
+    let literals = |subject: &oxrdf::NamedOrBlankNode, property: &str| {
+        let mut values = graph
+            .iter()
+            .filter(|t| &t.subject == subject && t.predicate.as_str() == property)
+            .map(|t| match &t.object {
+                oxrdf::Term::Literal(l) => l.value().to_owned(),
+                other => panic!("non-literal {property}: {other}"),
+            })
+            .collect::<Vec<_>>();
+        values.sort();
+        values
+    };
+    let mut supports = graph
+        .iter()
+        .filter(|t| {
+            t.predicate.as_str() == RDF_TYPE
+                && t.object == NamedNode::new(format!("{SSD}PatchSupport")).unwrap().into()
+        })
+        .map(|t| {
+            let source = literals(&t.subject, &format!("{SSD}source"));
+            assert_eq!(source.len(), 1, "one source per PatchSupport");
+            (
+                source[0].clone(),
+                literals(&t.subject, &format!("{SSD}patchType")),
+            )
+        })
+        .collect::<Vec<_>>();
+    supports.sort();
+    supports
+}
+
 #[tokio::test]
 async fn lws_public_catalog_and_shape() {
     let app = lws(ServiceCatalog::default(), false).await;
@@ -231,14 +310,12 @@ async fn lws_public_catalog_and_shape() {
     let doc: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(doc["@context"][0], "https://www.w3.org/ns/cid/v1");
     assert_eq!(doc["@context"][1], "https://www.w3.org/ns/lws/v1");
-    assert!(doc["@context"][2].is_object());
     assert_eq!(
         doc["conformsTo"],
         json!(["https://www.w3.org/TR/lws10-core/"])
     );
     for (ty, endpoint) in [
         ("StorageRoot", ROOT),
-        ("StorageDescription", ROOT),
         ("AuthorizationServer", "https://pod.example"),
         ("AccessGrantService", "https://pod.example/.lws/grants/"),
         ("AccessRequestService", "https://pod.example/.lws/requests/"),
@@ -257,29 +334,12 @@ async fn lws_public_catalog_and_shape() {
             .unwrap_or_else(|| panic!("missing {ty}"));
         assert_eq!(service["serviceEndpoint"], endpoint, "{ty}");
     }
+    assert_eq!(
+        doc["@context"][2],
+        "https://jeswr.org/ns/solid-sd/context/v1"
+    );
+    assert!(!String::from_utf8_lossy(&body).contains("StorageDescription"));
     let caps = doc["capability"].as_array().unwrap();
-    let patch = caps
-        .iter()
-        .find(|c| c["type"] == format!("{SSD}PatchSupport"))
-        .unwrap();
-    assert_eq!(
-        patch["mediaType"]["application/json"],
-        json!(["application/json-patch+json"])
-    );
-    assert_eq!(
-        patch["mediaType"]["application/ld+json"],
-        json!(["application/json-patch+json"])
-    );
-    assert_eq!(
-        patch["mediaType"]["application/linkset+json"],
-        json!(["application/json-patch+json"])
-    );
-    assert_eq!(patch["mediaType"].as_object().unwrap().len(), 3);
-    assert!(patch["mediaType"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .all(|ty| !ty.contains('*')));
     assert!(caps
         .iter()
         .any(|c| c["type"] == format!("{SSD}RecursiveDelete")));
@@ -337,30 +397,33 @@ async fn lws_public_catalog_and_shape() {
         RdfFormat::JsonLd,
         &serde_json::to_vec(&offline(doc)).unwrap(),
     );
-    let turtle = serialize_triples(RdfFormat::Turtle, &expanded).unwrap();
-    let data =
-        sparq_core::Graph::load_str(std::str::from_utf8(&turtle).unwrap(), "turtle").unwrap();
-    // The upstream shape's JLWS identifiers differ from the pinned W3C profile.
-    // Retain every constraint, mapping only vocabulary/profile identifiers.
-    let shape = include_str!("fixtures/jlws-storage-description.ttl")
-        .replace("https://w3id.org/jeswr/lws#", LWS)
-        .replace(
-            "https://w3id.org/jeswr/lws/access-profile/odrl-1",
-            &format!("{LWS}AccessProfile"),
-        );
-    let shapes = sparq_core::Graph::load_str(&shape, "turtle").unwrap();
-    let report = sparq_shacl::validate(&data, &shapes);
-    assert!(report.conforms, "{}", report.to_text());
-    // A negative control proves this is a targeted validation, rather than an empty report.
+    // Each source media type keeps its patch types once read as RDF.
+    let json_patch = vec!["application/json-patch+json".to_owned()];
+    assert_eq!(
+        patch_supports(&expanded),
+        [
+            "application/json",
+            "application/ld+json",
+            "application/linkset+json"
+        ]
+        .map(|source| (source.to_owned(), json_patch.clone()))
+    );
+    shacl(&expanded, &jlws_shape()).unwrap();
+    solid_sd_shapes(&expanded).unwrap();
+    // Negative controls prove these are targeted validations, rather than empty reports.
+    // Each relies on entries present in every feature build.
     let invalid = expanded
         .iter()
         .filter(|t| t.predicate.as_str() != "http://purl.org/dc/terms/conformsTo")
         .cloned()
         .collect::<Vec<_>>();
-    let invalid = serialize_triples(RdfFormat::Turtle, &invalid).unwrap();
-    let invalid =
-        sparq_core::Graph::load_str(std::str::from_utf8(&invalid).unwrap(), "turtle").unwrap();
-    assert!(!sparq_shacl::validate(&invalid, &shapes).conforms);
+    assert!(shacl(&invalid, &jlws_shape()).is_err());
+    let without_source = expanded
+        .iter()
+        .filter(|t| t.predicate.as_str() != format!("{SSD}source"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(solid_sd_shapes(&without_source).is_err());
     let (status, _, body) = call(
         &app,
         "GET",
@@ -462,14 +525,15 @@ async fn solid_negotiation_graph_and_goldens() {
         document["@context"][0],
         "https://www.w3.org/ns/solid/notifications-context/v1"
     );
+    // The legacy compact keys remain on the node that is also the notification service entry.
+    let channels = document["notificationChannel"].as_array().unwrap();
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0]["id"], SUBSCRIPTION);
     assert_eq!(
-        document["notificationChannel"],
-        json!([{
-            "id": "https://pod.example/.notifications/WebSocketChannel2023/",
-            "channelType": "http://www.w3.org/ns/solid/notifications#WebSocketChannel2023",
-            "subscriptionService": "https://pod.example/.notifications/WebSocketChannel2023/"
-        }])
+        channels[0]["channelType"],
+        "http://www.w3.org/ns/solid/notifications#WebSocketChannel2023"
     );
+    assert_eq!(channels[0]["subscriptionService"], SUBSCRIPTION);
     let graph = triples(
         RdfFormat::JsonLd,
         &serde_json::to_vec(&offline(document)).unwrap(),
@@ -487,9 +551,10 @@ async fn solid_negotiation_graph_and_goldens() {
         canonical(&graph),
         canonical(&triples(
             RdfFormat::JsonLd,
-            &serde_json::to_vec(&offline(
-                expected_description(&format!("solid{suffix}.jsonld"), true)
-            ))
+            &serde_json::to_vec(&offline(expected_description(
+                &format!("solid{suffix}.jsonld"),
+                true
+            )))
             .unwrap()
         ))
     );
@@ -498,24 +563,64 @@ async fn solid_negotiation_graph_and_goldens() {
         canonical(&expected_solid_turtle(&format!("solid{suffix}.ttl")))
     );
     assert_service(&graph, "storage-root", &format!("{LWS}StorageRoot"), ROOT);
-    assert_service(
-        &graph,
-        "storage-description",
-        &format!("{LWS}StorageDescription"),
-        "https://pod.example/.well-known/solid",
-    );
-    assert_service(
-        &graph,
-        "notifications",
-        &format!("{SSD}SolidNotificationService"),
-        "https://pod.example/.notifications/WebSocketChannel2023/",
-    );
-    assert!(has(
-        &graph,
-        &format!("{ROOT}#notifications"),
-        &format!("{SSD}channelType"),
-        "http://www.w3.org/ns/solid/notifications#WebSocketChannel2023"
-    ));
+    assert!(!graph.iter().any(|t| t.object
+        == NamedNode::new(format!("{LWS}StorageDescription"))
+            .unwrap()
+            .into()));
+    // Patch types are a subset of what Accept-Patch announces for a Turtle resource.
+    let turtle = store();
+    turtle
+        .write(&format!("{ROOT}doc.ttl"), Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    let (status, headers, _) = call(
+        &solid_store(turtle, ServiceCatalog::default(), true).await,
+        "HEAD",
+        "/doc.ttl",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "text/turtle");
+    let accepted = headers["accept-patch"]
+        .to_str()
+        .unwrap()
+        .split(',')
+        .map(|t| t.trim().to_owned())
+        .collect::<Vec<_>>();
+    let supports = patch_supports(&graph);
+    assert_eq!(supports.len(), 1);
+    assert_eq!(supports[0].0, "text/turtle");
+    assert!(!supports[0].1.is_empty());
+    assert!(supports[0].1.iter().all(|t| accepted.contains(t)));
+    assert!(!graph
+        .iter()
+        .any(|t| t.predicate.as_str() == format!("{SSD}format")));
+    solid_sd_shapes(&graph).unwrap();
+    // Negative controls: the shapes reject the retired channel type and nested patch formats.
+    let retired = graph
+        .iter()
+        .map(|t| {
+            let mut t = t.clone();
+            if t.predicate.as_str() == format!("{NOTIFY}channelType") {
+                t.predicate = NamedNode::new(format!("{SSD}channelType")).unwrap();
+            }
+            t
+        })
+        .collect::<Vec<_>>();
+    assert!(solid_sd_shapes(&retired).is_err());
+    let nested = graph
+        .iter()
+        .map(|t| {
+            let mut t = t.clone();
+            if t.predicate.as_str() == format!("{SSD}source") {
+                t.predicate = NamedNode::new(format!("{SSD}format")).unwrap();
+            }
+            t
+        })
+        .collect::<Vec<_>>();
+    assert!(solid_sd_shapes(&nested).is_err());
     for capability in ["PatchSupport", "AccessControl"] {
         assert!(graph.iter().any(|t| t.predicate.as_str() == RDF_TYPE
             && t.object
@@ -668,8 +773,8 @@ async fn notification_discovery_triples_are_preserved() {
         };
         let graph = triples(format, &body);
         assert!(!graph.is_empty(), "discovery graph must not be empty");
-        let notify = "http://www.w3.org/ns/solid/notifications#";
-        let endpoint = "https://pod.example/.notifications/WebSocketChannel2023/";
+        let notify = NOTIFY;
+        let endpoint = SUBSCRIPTION;
         assert!(has(
             &graph,
             ROOT,
@@ -688,12 +793,23 @@ async fn notification_discovery_triples_are_preserved() {
             &format!("{notify}subscriptionService"),
             endpoint
         ));
+        // One node is both the subscription object and the service entry.
+        assert!(has(&graph, ROOT, &format!("{DID}service"), endpoint));
         assert!(has(
             &graph,
-            &format!("{ROOT}#notifications"),
-            &format!("{SSD}channelType"),
-            "http://www.w3.org/ns/solid/notifications#WebSocketChannel2023"
+            endpoint,
+            RDF_TYPE,
+            &format!("{SSD}SolidNotificationService")
         ));
+        assert!(has(
+            &graph,
+            endpoint,
+            &format!("{DID}serviceEndpoint"),
+            endpoint
+        ));
+        assert!(!graph
+            .iter()
+            .any(|t| t.predicate.as_str() == format!("{SSD}channelType")));
     }
 }
 
@@ -755,6 +871,8 @@ async fn extra_registration_reaches_both_descriptions_and_changes_etags() {
 #[tokio::test]
 async fn advertised_patch_and_recursive_delete_operations_are_served() {
     let app = lws(ServiceCatalog::default(), true).await;
+    // Accept-Patch announced per source media type, checked against the advertised capabilities.
+    let mut announced = std::collections::BTreeMap::<String, String>::new();
     for media in [
         "application/json",
         "application/ld+json",
@@ -787,6 +905,10 @@ async fn advertised_patch_and_recursive_delete_operations_are_served() {
         let (status, headers, _) = call(&app, "OPTIONS", path, &[], "").await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(headers["accept-patch"], "application/json-patch+json");
+        announced.insert(
+            media.into(),
+            headers["accept-patch"].to_str().unwrap().into(),
+        );
         let (_, _, body) = call(&app, "GET", path, &[], "").await;
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["value"], 2);
         let (status, _, _) = call(
@@ -798,6 +920,27 @@ async fn advertised_patch_and_recursive_delete_operations_are_served() {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, headers, _) = call(&app, "OPTIONS", &format!("{path}.meta"), &[], "").await;
+        announced.insert(
+            "application/linkset+json".into(),
+            headers["accept-patch"].to_str().unwrap().into(),
+        );
+    }
+    let (_, _, body) = call(&app, "GET", "/", &[("accept", "application/lws+cid")], "").await;
+    let description = triples(
+        RdfFormat::JsonLd,
+        &serde_json::to_vec(&offline(serde_json::from_slice(&body).unwrap())).unwrap(),
+    );
+    let supports = patch_supports(&description);
+    assert_eq!(supports.len(), 3);
+    for (source, patch_types) in supports {
+        let header = &announced[&source];
+        assert!(
+            patch_types
+                .iter()
+                .all(|t| header.split(',').any(|a| a.trim() == t)),
+            "{source}: {patch_types:?} not within {header}"
+        );
     }
     let (status, headers, _) = call(
         &app,
@@ -849,26 +992,16 @@ async fn advertised_patch_and_recursive_delete_operations_are_served() {
 }
 
 fn history_shapes(graph: &[Triple], lws_mode: bool) -> Result<(), String> {
-    let shape = include_str!("fixtures/jlws-storage-description.ttl")
-        .replace("https://w3id.org/jeswr/lws#", LWS)
-        .replace(
-            "https://w3id.org/jeswr/lws/access-profile/odrl-1",
-            &format!("{LWS}AccessProfile"),
-        );
     let shape = format!(
         "{}\n{}",
-        if lws_mode { &shape } else { "" },
+        if lws_mode {
+            jlws_shape()
+        } else {
+            String::new()
+        },
         include_str!("fixtures/history-shapes.ttl")
     );
-    let shapes = sparq_core::Graph::load_str(&shape, "turtle").unwrap();
-    let data = serialize_triples(RdfFormat::Turtle, graph).unwrap();
-    let data = sparq_core::Graph::load_str(std::str::from_utf8(&data).unwrap(), "turtle").unwrap();
-    let report = sparq_shacl::validate(&data, &shapes);
-    if report.conforms {
-        Ok(())
-    } else {
-        Err(report.to_text())
-    }
+    shacl(graph, &shape)
 }
 
 #[tokio::test]
@@ -899,6 +1032,7 @@ async fn history_catalog_endpoints_templates_capabilities_and_shapes() {
                 &serde_json::to_vec(&offline(doc)).unwrap(),
             );
             history_shapes(&graph, lws_mode).unwrap();
+            solid_sd_shapes(&graph).unwrap();
             let prefix = if lws_mode { ".lws/" } else { "." };
             for (enabled, fragment, service_type, capability) in [
                 (versions, "versions", "VersioningService", "Versioning"),

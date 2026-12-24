@@ -742,7 +742,7 @@ pub(crate) fn graph_triples(g: &Graph) -> Vec<[Term; 3]> {
         .collect()
 }
 
-fn graph_iri(name: &Term) -> Option<&str> {
+pub(crate) fn graph_iri(name: &Term) -> Option<&str> {
     match name {
         Term::NamedNode(n) => Some(n.as_str()),
         _ => None,
@@ -848,11 +848,7 @@ pub(crate) fn assemble_facts(
         FxHashSet::default()
     };
     // A blocked resource, or one below a blocked container.
-    let is_blocked = |r: &str| {
-        !blocked.is_empty()
-            && (blocked.contains(r)
-                || r.match_indices('/').any(|(i, _)| blocked.contains(&r[..=i])))
-    };
+    let is_blocked = |r: &str| !blocked.is_empty() && at_or_below(r, |c| blocked.contains(c));
     macro_rules! generated {
         ($triple:expr) => {{
             meter.reserve(&mut out, 1, Dim::Facts)?;
@@ -1159,7 +1155,7 @@ pub(crate) fn assemble_input(
 /// truth for the mapping — [`collect_agents`] uses it to decide which named graphs the
 /// materializer merges in, and [`referenced_group_docs`] uses it to tell the write path
 /// which graphs are auth-view inputs.
-fn group_doc_of(group_iri: &str) -> &str {
+pub(crate) fn group_doc_of(group_iri: &str) -> &str {
     group_iri.split('#').next().unwrap_or(group_iri)
 }
 
@@ -1345,7 +1341,7 @@ pub(crate) fn controlled_resources(graph: &Graph) -> FxHashSet<&str> {
 }
 
 /// The resource an access-control document `iri` governs.
-fn control_target(iri: &str) -> &str {
+pub(crate) fn control_target(iri: &str) -> &str {
     iri.strip_suffix(ACL_SUFFIX)
         .or_else(|| iri.strip_suffix(ACR_SUFFIX))
         .unwrap_or(iri)
@@ -1353,10 +1349,10 @@ fn control_target(iri: &str) -> &str {
 
 /// Whether the stored graph `iri` is a resource of the auth view by itself: outside the
 /// reserved and skolem spaces, not an access-control document, and below an authority. A bare
-/// `scheme://` names no authority, so it is not a container of any pod root, and neither it
-/// nor its control document takes part in the auth view. (The parent rule's textual scrape
-/// of `https://pod.ex/` yields `https://`; [`parent_iri`] already stops at the authority
-/// root.)
+/// `scheme://` or `scheme:/` names no authority, so it is not a container of any pod root,
+/// and neither it nor its control document takes part in the auth view. (The parent rule's
+/// textual scrape of `https://pod.ex/` yields `https://`; [`parent_iri`] already stops at the
+/// authority root.)
 fn is_resource_graph(iri: &str) -> bool {
     !iri.starts_with(RESERVED_PREFIX)
         && !iri.starts_with(SKOLEM_PREFIX)
@@ -1575,11 +1571,13 @@ pub(crate) fn resources(
     Ok(enumerate(graph, ACR_SUFFIX, Some(meter))?.0)
 }
 
-/// Whether `iri` is exactly a bare `scheme://` with no authority — above every authority
-/// root. The `://` must follow the scheme itself (an opaque IRI such as
+/// Whether `iri` is exactly a bare `scheme://` or `scheme:/` with no authority — above
+/// every authority root. The slashes must follow the scheme itself (an opaque IRI such as
 /// `urn:example:x://` does not match).
 fn is_authority_less(iri: &str) -> bool {
-    let Some(scheme) = iri.strip_suffix("://") else { return false };
+    let Some(scheme) = iri.strip_suffix("://").or_else(|| iri.strip_suffix(":/")) else {
+        return false;
+    };
     let mut chars = scheme.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
@@ -1590,6 +1588,13 @@ fn is_authority_less(iri: &str) -> bool {
 /// containment all use.
 pub fn parent_iri(iri: &str) -> Option<&str> {
     parent_iris(iri).next()
+}
+
+/// Whether `iri` is, or is below, a container `held` names: `iri` itself or one of its
+/// [`parent_iris`], so the walk follows the container hierarchy and stops at the authority
+/// root, as inheritance does.
+pub(crate) fn at_or_below(iri: &str, held: impl Fn(&str) -> bool) -> bool {
+    held(iri) || parent_iris(iri).any(held)
 }
 
 /// Walk borrowed ancestors, finding the authority boundary once and scanning each
@@ -2005,6 +2010,9 @@ mod tests {
         assert!(!super::is_authority_less("urn:x:y"));
         assert!(!super::is_authority_less("urn:example:resource://"));
         assert!(super::is_authority_less("HTTPS://"));
+        assert!(super::is_authority_less("https:/"));
+        assert!(!super::is_authority_less("urn:x/"));
+        assert!(!super::is_authority_less("https:/x/"));
     }
 
     #[test]
