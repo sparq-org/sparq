@@ -94,14 +94,24 @@ inside the decision path.
 
 | Id | Property | Current tier | Target tier |
 |----|----------|--------------|-------------|
-| A-1 | **Fail-closed structure**: every `decide_one` path with `status != Resolved` yields `allow == false` and empty `granted_modes`; `allow == true` implies `status == Resolved` and the mode is in `granted_modes` | Unit + conformance tests | PROVED (bounded) — Kani over bounded index/auth/session states |
-| A-2 | **Container-default walk**: own ACL beats ancestors; else *nearest* ancestor with a control doc governs by `acl:default`; walk terminates (`parent_iri` strictly shortens) | Unit tests | PROVED (bounded) for termination; EXHAUSTIVELY TESTED (bounded domain) for nearest-ancestor over a small segment alphabet (Kani string costs are prohibitive) |
-| A-3 | **Deny-wins / monotonicity**: `accessible` equals `∪ allows ∖ ∪ denies`; monotone in the allow set, antitone in the deny set (adding an allow never revokes; a deny always wins over a matching allow) | Implicit in conformance corpus | PROVED (bounded) — Kani over bounded grant vectors |
+| A-1 | **Fail-closed structure**: every `decide_one` path with `status != Resolved` yields `allow == false` and empty `granted_modes`; `allow == true` implies `status == Resolved` and the mode is in `granted_modes` | PROVED (complete domain): the deny constructor. EXHAUSTIVELY TESTED (bounded domain): every `decide_one` path | reached; see the note below |
+| A-2 | **Container-default walk**: own ACL beats ancestors; else *nearest* ancestor with a control doc governs by `acl:default`; walk terminates (`parent_iri` strictly shortens) | EXHAUSTIVELY TESTED (bounded domain): termination over short strings, nearest-ancestor over a small segment alphabet | reached; see the note below |
+| A-3 | **Deny-wins / monotonicity**: `accessible` equals `∪ allows ∖ ∪ denies`; monotone in the allow set, antitone in the deny set (adding an allow never revokes; a deny always wins over a matching allow) | EXHAUSTIVELY TESTED (bounded domain): every multiset of at most two grants | reached; see the note below |
 | A-4 | **Spec decision-parity** (full WAC/ACP semantics vs the Solid specs) | CONFORMANCE-PINNED (sq-3jtd.8/.9 corpora) | Stays conformance-pinned — see §6 ledger (no machine-readable spec semantics to prove against) |
 
+A-1 to A-3 were first planned as Kani proofs. The index is hash maps keyed by IRI strings, and
+harnesses over it (one symbolic allow against one symbolic deny, one ACL present or absent, a
+nine-character IRI) reach no verdict in the time a lane can give them. Kani therefore proves only
+the two pieces with neither: `deny_constructor_never_allows` over every `AclStatus`
+(`decide.rs`), and `a_window_without_a_clock_fails_closed` over every combination of present
+bounds (`authindex.rs`). The rest is plain `#[test]`s that enumerate their domain completely and
+run in every `cargo test`: `fail_closed_exhaustive_tests` in `decide.rs`,
+`set_algebra_exhaustive_tests` in `authindex.rs`, and `tests/container_walk_exhaustive.rs`. Each
+states its domain, and what lies outside it is not covered. `decide_one` and `accessible`
+themselves are thus **tested, not proved**.
+
 Value: this is the authorization boundary — the highest-consequence pure logic in the repo.
-Tractability: excellent (pure, finite enums, single deny constructor). A-1..A-3 are **Phase-1
-bead sq-sqtk2.1**.
+A-1..A-3 are **Phase-1 bead sq-sqtk2.1**.
 
 ### 3.2 Surface B — SPARQL evaluation (`crates/sparq-substrate` + `crates/sparq-engine`)
 
@@ -192,9 +202,9 @@ Effort tiers: S (≤1 agent-day), M (a few agent-days), L (weeks), R (research/e
 
 | Property | Tool | Effort | Resulting TCB (what you must trust) |
 |----------|------|--------|--------------------------------------|
-| A-1 fail-closed | Kani | M | Kani/CBMC + harness bounds + harness-as-spec |
-| A-2 container walk | Kani (termination) + exhaustive `#[test]` (semantics) | S–M | Kani/CBMC + the enumerated domain's representativeness |
-| A-3 deny-wins/monotonicity | Kani | S–M | Kani/CBMC + harness bounds |
+| A-1 fail-closed | Kani (deny constructor) + exhaustive `#[test]` (decision paths) | M | Kani/CBMC + the enumerated domain's representativeness |
+| A-2 container walk | exhaustive `#[test]` (termination and semantics) | S–M | the enumerated domain's representativeness |
+| A-3 deny-wins/monotonicity | exhaustive `#[test]` | S–M | the enumerated domain's representativeness + reference-as-spec |
 | A-4 spec parity | — (stays conformance) | — | Corpus fidelity to the Solid specs |
 | B-1 compare laws | Kani over a model `CompareTerm` impl | M | Kani/CBMC + **model fidelity to the trait's real impls** + bounds |
 | B-2 reducers ≡ reference | Kani | S | Kani/CBMC + slice-length bound + in-harness reference-as-spec |
@@ -276,6 +286,7 @@ adversarial. Two complementary shapes, use whichever the suite needs (usually bo
 | `sparq-core/src/dict.rs` (#1480 id harnesses) | `assume`-restricted, complete-domain, no loop | `domain_id_partition_regions_are_all_nonempty` — four-region non-emptiness + `cover!`s that the round-trip assume-domain reaches its `INLINE_MAX` boundary and zero |
 | `sparq-core/src/dict.rs` (mmap validators, sq-ueuk) | bounded symbolic byte buffer, `unwind(28)` | `domain_dict_validator_accepts_the_empty_dict` — accept path reachable in-domain; deep-record accept path pinned by the existing `validate_dict_bytes_seam_accepts_valid_and_rejects_corruption` unit test |
 | `sparq-vectors/src/store.rs` | bounded symbolic byte buffer, `unwind(40)` | SPLIT form (see below): compile-time `MAX_LEN >= HEADER_LEN` binding in `kani_proofs` + the `domain_bounded_buffer_contains_an_accepted_store` unit test (a concrete minimal well-formed `.spqv` validates `Ok` on every `cargo test`) |
+| `sparq-solid/src/decide.rs`, `authindex.rs` (sq-sqtk2.1) | complete enum domain / presence of two bounds; no loop and no `assume` | a `kani::cover!` in each harness; the exhaustive tests that carry A-1 to A-3 pin their case counts and that access is granted somewhere |
 
 **The store suite needed the SPLIT form — and surfaced an honesty correction.** A
 `#[kani::proof]` accept-path pin for `open_from_bytes` does not terminate practically under
@@ -343,10 +354,12 @@ One line per surface: what is PROVED / DIFFERENTIALLY TESTED / CONFORMANCE-PINNE
 TCB. Entries marked *(Phase 1, pending `sq-sqtk2.N`)* are **not true yet** — they become
 citable only when the bead's PR merges; everything unmarked is true today.
 
-- **WAC/ACP authorization (`sparq-solid`)** — PROVED (bounded): fail-closed structure,
-  deny-wins algebra, walk termination *(Phase 1, pending `sq-sqtk2.1`)*; EXHAUSTIVELY TESTED:
-  nearest-ancestor walk over a bounded alphabet *(same bead)*; CONFORMANCE-PINNED: WAC + ACP
-  decision parity corpora (today). TCB: Kani/CBMC + harness bounds + corpus fidelity.
+- **WAC/ACP authorization (`sparq-solid`)** — PROVED (complete domain): the deny constructor
+  never allows, and a time window without a clock admits nothing; EXHAUSTIVELY TESTED (bounded
+  domains, §3.1): fail-closed structure of every decision path, deny-wins algebra, walk
+  termination, nearest-ancestor walk; CONFORMANCE-PINNED: WAC + ACP decision parity corpora and
+  the access decisions of the upstream Solid test suites. TCB: Kani/CBMC + the enumerated
+  domains' representativeness + corpus fidelity.
 - **SPARQL term ordering (`sparq-substrate`)** — PROVED (bounded, over a model
   `CompareTerm`): reflexivity/antisymmetry/transitivity/within-class totality *(Phase 1,
   pending `sq-sqtk2.4`)*; CONFORMANCE-PINNED: W3C ORDER BY behavior (today). TCB: Kani/CBMC +

@@ -1205,3 +1205,159 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod fail_closed_exhaustive_tests {
+    //! sq-sqtk2.1, property A-1 of research/mechanized-proof-program.md, EXHAUSTIVELY TESTED
+    //! over a bounded domain (a test, not a proof): only a `Resolved` decision allows or
+    //! carries modes, and it allows exactly the modes it carries.
+    //!
+    //! THE DOMAIN: every choice of control documents on a resource, its container and the
+    //! root; the view present or missing; a name within or past the view's length cap; every
+    //! set of allowed modes against four sets of denied ones; three sessions; the resource,
+    //! a malformed name and a resource of another host; and the four requested modes.
+    use super::*;
+
+    const R: &str = "https://pod.ex/c/r";
+    const ALICE: &str = "https://alice.ex/card#me";
+    const MODES: [(Mode, &str); 4] = [
+        (Mode::Read, "Read"),
+        (Mode::Write, "Write"),
+        (Mode::Append, "Append"),
+        (Mode::Control, "Control"),
+    ];
+
+    /// The auth index of a view that allows and denies Alice the modes in two bit sets.
+    fn auth(allow: usize, deny: usize) -> AuthIndex {
+        let mut nq = String::new();
+        for (bits, prefix) in [(allow, ""), (deny, "deny")] {
+            for (i, (_, name)) in MODES.iter().enumerate() {
+                if bits >> i & 1 == 1 {
+                    let p = if prefix.is_empty() {
+                        name.to_lowercase()
+                    } else {
+                        format!("{prefix}{name}")
+                    };
+                    nq += &format!(
+                        "<{ALICE}> <https://sparq.dev/ns/auth#{p}> <{R}> <{AUTH_GRAPH}> .\n"
+                    );
+                }
+            }
+        }
+        AuthIndex::from_graph(&Graph::load_dataset(&nq, "nquads").expect("loads"))
+    }
+
+    #[test]
+    fn only_a_resolved_decision_carries_access() {
+        let deny_sets = [0b0000, 0b0001, 0b0011, 0b1111];
+        let auths: Vec<_> = (0..16)
+            .flat_map(|allow| deny_sets.map(|deny| (allow & !deny, auth(allow, deny))))
+            .collect();
+        let owners = [
+            (R, AclScope::AccessTo),
+            ("https://pod.ex/c/", AclScope::Default),
+            ("https://pod.ex/", AclScope::Default),
+        ];
+        let reserved = crate::pair_principal(ALICE, "https://app.ex");
+        let sessions = [Some(ALICE), None, Some(reserved.as_str())];
+        let mut seen = [0usize; 4];
+        let mut allowed = 0;
+        for docs in 0..8usize {
+            for materialized in [true, false] {
+                let governing = (0..3).find(|i| docs >> i & 1 == 1).map(|i| owners[i]);
+                let mut nq: String = (0..3)
+                    .filter(|i| docs >> i & 1 == 1)
+                    .map(|i| format!("<urn:s> <urn:p> <urn:o> <{}.acl> .\n", owners[i].0))
+                    .collect();
+                if materialized {
+                    nq += &format!("<urn:s> <urn:p> <urn:o> <{AUTH_GRAPH}> .\n");
+                }
+                let graph = Graph::load_dataset(&nq, "nquads").expect("loads");
+                for capped in [false, true] {
+                    let mut budget = crate::default_auth_budget();
+                    if capped {
+                        budget.max_resource_iri_bytes = R.len() - 1;
+                    }
+                    let index = AclIndex::build(&graph, budget);
+                    for (held, auth) in &auths {
+                        for agent in sessions {
+                            let session = Session {
+                                agent,
+                                ..Session::default()
+                            };
+                            for resource in [R, "https://pod.ex/ ", "https://else.ex/r"] {
+                                // The first condition that holds decides.
+                                let status = if capped && resource.len() >= R.len() {
+                                    AclStatus::NoAcl
+                                } else if resource.ends_with(' ') {
+                                    AclStatus::Transient
+                                } else if resource != R || governing.is_none() {
+                                    AclStatus::NoAcl
+                                } else if !materialized {
+                                    AclStatus::Unloaded
+                                } else {
+                                    AclStatus::Resolved
+                                };
+                                let holds = status == AclStatus::Resolved && agent == Some(ALICE);
+                                let modes: Vec<Mode> = (0..4)
+                                    .filter(|i| holds && held >> i & 1 == 1)
+                                    .map(|i| MODES[i].0)
+                                    .collect();
+                                for (mode, _) in MODES {
+                                    let d = decide_one(&index, auth, &session, resource, mode);
+                                    let case = format!("{docs} {materialized} {capped} {held} {agent:?} {resource} {mode:?}");
+                                    assert_eq!(d.status, status, "{case}");
+                                    assert_eq!(d.granted_modes, modes, "{case}");
+                                    assert_eq!(d.allow, modes.contains(&mode), "{case}");
+                                    let found =
+                                        matches!(status, AclStatus::Resolved | AclStatus::Unloaded);
+                                    let governed_by = d.governing_acl.as_ref().zip(d.scope);
+                                    assert_eq!(
+                                        governed_by
+                                            .map(|(acl, scope)| (acl.as_str().to_owned(), scope)),
+                                        governing
+                                            .filter(|_| found)
+                                            .map(|(r, scope)| (format!("{r}.acl"), scope)),
+                                        "{case}"
+                                    );
+                                    seen[status as usize] += 1;
+                                    allowed += usize::from(d.allow);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every status is reached, and the property is not one about denials only.
+        assert_eq!(seen.iter().sum::<usize>(), 8 * 2 * 2 * 64 * 3 * 3 * 4);
+        assert!(
+            seen.iter().all(|n| *n > 0) && allowed > 0,
+            "{seen:?} {allowed}"
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! sq-sqtk2.1: the part of A-1 the solver finishes. The decision paths themselves are
+    //! `fail_closed_exhaustive_tests` above.
+    use super::*;
+
+    /// Complete over `AclStatus`: the constructor of every uncertainty path carries nothing.
+    #[kani::proof]
+    fn deny_constructor_never_allows() {
+        let status = match kani::any::<u8>() % 4 {
+            0 => AclStatus::Resolved,
+            1 => AclStatus::NoAcl,
+            2 => AclStatus::Unloaded,
+            _ => AclStatus::Transient,
+        };
+        let d = WacDecision::deny(status);
+        assert!(!d.allow && d.granted_modes.is_empty());
+        assert!(d.governing_acl.is_none() && d.scope.is_none());
+        assert!(d.status == status);
+        kani::cover!(status == AclStatus::Unloaded);
+        kani::cover!(status == AclStatus::Transient);
+    }
+}

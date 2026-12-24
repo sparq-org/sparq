@@ -659,10 +659,11 @@ is promised as semver-stable is the maintainer's decision and is recorded in
    document, and no session reads it through `query_as`.
 2. **Containers come from the IRI.** `https://pod.ex/a/b` is in `https://pod.ex/a/`, which is
    in `https://pod.ex/`. A container with a stored document below it is a resource even
-   without a graph of its own. `ldp:contains` is data and is never read.
+   without a graph of its own. `ldp:contains` is data: no access decision reads it.
 3. **Control documents are named by suffix.** `<R>.acl` (WAC) or `<R>.acr` (ACP) governs `R`.
    A WAC resource without one takes the `acl:default` rules of the nearest container that has
-   one. The control document itself is read and written with Control on `R`.
+   one. Control on `R` gives Read and Write on `<R>.acl`. It gives nothing on `<R>.acr`: under
+   ACP, ask for Control on `R` before reading or writing its control document.
 4. **Nothing is granted before `materialize_wac` / `materialize_acp` succeeds.** `accessible`
    is empty, `query_as` returns no rows, and `decide` denies with `AclStatus::Unloaded`.
 5. **`query_as`, `accessible` and `decide` agree.** For every stored graph, `query_as` sees it

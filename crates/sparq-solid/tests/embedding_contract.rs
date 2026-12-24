@@ -45,14 +45,11 @@ fn pod() -> PodStore {
     let root = "https://pod.ex/.acl";
     let shared = "https://pod.ex/shared/.acl";
     let own = "https://pod.ex/shared/own.acl";
-    let mut nq = grant(
-        root,
-        "a",
-        "default",
-        "https://pod.ex/",
-        ALICE,
-        &["Read", "Write", "Control"],
-    );
+    let mut nq = String::new();
+    for (id, link) in [("a", "accessTo"), ("b", "default")] {
+        let modes = ["Read", "Write", "Control"];
+        nq += &grant(root, id, link, "https://pod.ex/", ALICE, &modes);
+    }
     for (id, link) in [("a", "accessTo"), ("b", "default")] {
         nq += &grant(
             shared,
@@ -69,7 +66,7 @@ fn pod() -> PodStore {
         "accessTo",
         "https://pod.ex/shared/own",
         ALICE,
-        &["Read"],
+        &["Read", "Write"],
     );
     nq += &says(
         "https://pod.ex/private",
@@ -146,7 +143,7 @@ fn access_follows_the_graph_name() {
 }
 
 /// Clause 3: `<R>.acl` governs `<R>` in place of what `R` inherits, and is itself read and
-/// written with Control on `<R>`.
+/// written with Control on `<R>`. Control on `<R>` gives nothing on `<R>.acr`.
 #[test]
 fn a_control_document_is_named_by_its_resource() {
     let mut store = pod();
@@ -161,12 +158,47 @@ fn a_control_document_is_named_by_its_resource() {
         "https://pod.ex/shared/.acl"
     );
     assert_eq!(governing("https://pod.ex/private"), "https://pod.ex/.acl");
-    // Alice has Read on `own` from its own ACL, and not the Write the root would give.
+    // Bob reads the rest of `shared/`, and not `own`.
+    assert!(
+        !store
+            .decide(&BOB, "https://pod.ex/shared/own", Mode::Read)
+            .allow
+    );
+    // Alice holds on `own` what its own ACL gives, and not the Control the root ACL gives.
     let own = store.decide(&ALICE, "https://pod.ex/shared/own", Mode::Read);
-    assert_eq!(own.granted_modes, [Mode::Read]);
-    assert!(names(&store, &BOB, Mode::Read)
+    assert_eq!(own.granted_modes, [Mode::Read, Mode::Write]);
+    let control = |store: &PodStore, doc| {
+        let held = |r| store.decide(&ALICE, r, Mode::Read).granted_modes;
+        assert!(held("https://pod.ex/").contains(&Mode::Control));
+        held(doc)
+    };
+    assert_eq!(
+        control(&store, "https://pod.ex/.acl"),
+        [Mode::Read, Mode::Write]
+    );
+    assert!(!names(&store, &BOB, Mode::Read)
         .iter()
-        .all(|g| !g.ends_with(".acl")));
+        .any(|g| g.ends_with(".acl")));
+
+    let doc = "https://pod.ex/.acr";
+    let mut nq = says("https://pod.ex/", "https://pod.ex/", "root");
+    for (s, p, o) in [
+        ("", "accessControl", "#c"),
+        ("#c", "apply", "#p"),
+        ("#p", "allow", "http://www.w3.org/ns/auth/acl#Control"),
+        ("#p", "anyOf", "#m"),
+        ("#m", "agent", ALICE.agent.unwrap()),
+    ] {
+        let o = if o.starts_with('#') {
+            format!("{doc}{o}")
+        } else {
+            o.to_owned()
+        };
+        nq += &format!("<{doc}{s}> <http://www.w3.org/ns/solid/acp#{p}> <{o}> <{doc}> .\n");
+    }
+    let mut acp = PodStore::new(Graph::load_dataset(&nq, "nquads").expect("loads"));
+    acp.materialize_acp().unwrap();
+    assert!(control(&acp, doc).is_empty());
 }
 
 /// Clause 4: nothing is granted before a `materialize_*` call, and the refusal says so.
@@ -213,8 +245,9 @@ fn the_entry_points_agree() {
 
 /// Clause 6: a resource that is not stored is refused, also where its container would give
 /// the mode. A creation is asked of the container, and Append and Write are asked apart.
+/// `decide_removal` answers for the resource alone.
 #[test]
-fn a_creation_is_asked_of_the_container() {
+fn creation_and_removal_involve_the_container() {
     let mut store = pod();
     store.materialize_wac().unwrap();
     assert!(
@@ -231,4 +264,13 @@ fn a_creation_is_asked_of_the_container() {
     assert!(!create(&BOB, "new", Mode::Write));
     assert!(!create(&BOB, "new.acl", Mode::Append));
     assert!(!create(&Session::default(), "new", Mode::Append));
+
+    let own = "https://pod.ex/shared/own";
+    assert!(store.decide_removal(&ALICE, own).allow);
+    assert!(
+        !store
+            .decide(&ALICE, "https://pod.ex/shared/", Mode::Write)
+            .allow
+    );
+    assert!(!store.decide_removal(&BOB, "https://pod.ex/shared/n").allow);
 }

@@ -100,8 +100,8 @@
 #   cargo kani -p <crate> [--features …] --harness H  (one bounded proof)
 # Kani injects the `kani` cfg + the `kani` crate itself during model checking, so the harness
 # needs no dependency entry; under a normal build the `#[cfg(kani)]` module is stripped (the
-# `kani` cfg is registered in sparq-vectors/Cargo.toml AND sparq-core/Cargo.toml [lints.rust]
-# so `-D warnings` is happy).
+# `kani` cfg is registered in each such crate's Cargo.toml [lints.rust] so `-D warnings` is
+# happy).
 #
 # UNTESTED-HERE (proof soundness): the harness BODIES were written against Kani's documented API
 # and are validated on the first CI run — if a run surfaces an unwind-bound or API mismatch, fix
@@ -185,7 +185,7 @@ jobs:
       # two scheduled safety lanes together held most of the account's standard-runner
       # admissions while PR-head checks queued. Each suite keeps its own 90-minute backstop,
       # its per-harness KANI_HARNESS_TIMEOUT and its KANI_STEP_BUDGET, so verdict semantics
-      # are untouched; only the ADMISSION rate changes (worst case 3 waves x 90 min = 4.5 h,
+      # are untouched; only the ADMISSION rate changes (worst case 4 waves x 90 min = 6 h,
       # well inside the nightly cycle). The per-workflow and combined miri+kani ceilings are
       # machine-checked by scripts/tests/test_nightly_runner_reservation.py.
       max-parallel: 2
@@ -290,6 +290,14 @@ jobs:
             features: ""
             harnesses: >-
               domain_corpus_exhibits_a_surviving_escalation
+          # sq-sqtk2.1: the two decision-core harnesses that finish in seconds. The rest of
+          # the core is covered by bounded exhaustive tests in `cargo test -p sparq-solid`.
+          - name: "sparq-solid (fail-closed decision constructors)"
+            crate: sparq-solid
+            features: ""
+            harnesses: >-
+              deny_constructor_never_allows
+              a_window_without_a_clock_fails_closed
     # PINNED-TOOLCHAIN ESCAPE — REQUIRED here, not belt-and-braces. The repo root
     # carries a `rust-toolchain.toml` pinning STABLE, and rustup resolves that file
     # (precedence 4) ABOVE the `rustup default <toolchain>` that `dtolnay/rust-toolchain`

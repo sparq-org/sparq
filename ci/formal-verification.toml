@@ -170,6 +170,25 @@ proves = ["crates/sparq-wac-oracle/src/escalation_corpus.rs"]
 nightly = true
 pr_gate = true
 
+[[suite]]
+id = "solid-decision-core"
+name = "sparq-solid (fail-closed decision constructors)"
+crate = "sparq-solid"
+features = ""
+# Only what finishes in seconds. The index and string-walk properties of the same files do
+# not (IRI strings and hash maps are too costly for the solver) and are bounded exhaustive
+# tests: see research/mechanized-proof-program.md section 3.1.
+harnesses = [
+  "deny_constructor_never_allows",
+  "a_window_without_a_clock_fails_closed",
+]
+proves = [
+  "crates/sparq-solid/src/decide.rs",
+  "crates/sparq-solid/src/authindex.rs",
+]
+nightly = true
+pr_gate = true
+
 # ---------------------------------------------------------------------------
 # Scheduled formal lanes watched by the no-verdict alarm (formal-alarm.yml /
 # scripts/formal_lane_alarm.py). `max_verdict_age_hours` — the longest a lane may

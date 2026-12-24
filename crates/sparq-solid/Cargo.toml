@@ -218,3 +218,7 @@ sparq-core = { path = "../sparq-core", version = "0.1.9", default-features = fal
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
 wasm-bindgen-test = "0.3"
+
+# The `kani` cfg is set only by `cargo kani`, for the `#[cfg(kani)]` proof modules.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
