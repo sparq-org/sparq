@@ -144,18 +144,29 @@ fn native_quads(bytes: &[u8]) -> Option<(usize, Option<Row>)> {
     }
 }
 
+/// A line the ordinary loader's grammar accepts where the streaming parser stopped.
+struct Retried {
+    /// Where streaming resumes.
+    end: usize,
+    /// The line's row, if it holds one.
+    row: Option<Row>,
+    /// The last streamed row is a misreading of this line; `row` replaces it.
+    misread: bool,
+}
+
 /// Retry the line that stopped the streaming parser at `at` with the ordinary loader's
 /// grammar, so whether a document loads does not depend on its size or on metering.
-/// Returns where streaming resumes and the line's row, if it holds one.
 /// `rows` counts the statements streamed since `start`. The ordinary grammar must also
-/// account for each of them, so an unfinished earlier line is never skipped.
+/// account for each of them, so an unfinished earlier line is never skipped. It may find one
+/// fewer before this line: the streaming parser then misread this line's statement before
+/// failing on the rest of it (it ends the label `_:a..b` at `_:a`).
 fn native_line(
     source: &[u8],
     start: usize,
     at: usize,
     rows: usize,
     native: NativeRows,
-) -> Option<(usize, Option<Row>)> {
+) -> Option<Retried> {
     let newline = |byte: &u8| matches!(byte, b'\n' | b'\r');
     let line = source[start..at]
         .iter()
@@ -164,10 +175,15 @@ fn native_line(
     let end = source[at..]
         .iter()
         .position(newline)
-        .map_or(source.len(), |i| at + i + 1);
+        .map_or(source.len(), |i| {
+            // Keep a CRLF whole, so diagnostics after the line count it once.
+            at + i + 1 + usize::from(source[at + i..].starts_with(b"\r\n"))
+        });
     let (found, row) = native(&source[line..end])?;
     let (total, _) = native(&source[start..end])?;
-    (found <= 1 && total == rows + found).then_some((end, row))
+    let earlier = total - found;
+    let misread = rows == earlier + 1 && found == 1;
+    (found <= 1 && (rows == earlier || misread)).then_some(Retried { end, row, misread })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -266,11 +282,15 @@ fn load_serial_parts(
             let mut start = offset;
             'run: loop {
                 let mut rows = 0;
+                // The last row waits until its line is known to have parsed whole.
+                let mut held: Option<Row> = None;
                 for statement in $parser.for_slice(&bytes[start..]) {
                     let error = match statement {
                         Ok(statement) => {
                             rows += 1;
-                            push($row(statement))?;
+                            if let Some(row) = held.replace($row(statement)) {
+                                push(row)?;
+                            }
                             continue;
                         }
                         Err(error) => error,
@@ -278,14 +298,23 @@ fn load_serial_parts(
                     let at = start + error.location().start.offset as usize;
                     let retried =
                         native.and_then(|native| native_line(bytes, start, at, rows, native));
-                    let Some((end, row)) = retried else {
-                        return Err(LoadError::Parse(error_at(error, source, start)));
-                    };
-                    if let Some(row) = row {
+                    if retried.as_ref().is_some_and(|line| line.misread) {
+                        held = None;
+                    }
+                    if let Some(row) = held {
                         push(row)?;
                     }
-                    start = end;
+                    let Some(line) = retried else {
+                        return Err(LoadError::Parse(error_at(error, source, start)));
+                    };
+                    if let Some(row) = line.row {
+                        push(row)?;
+                    }
+                    start = line.end;
                     continue 'run;
+                }
+                if let Some(row) = held {
+                    push(row)?;
                 }
                 break;
             }
@@ -790,6 +819,112 @@ mod tests {
             let got = Graph::load_metered_with_base(source, "ntriples", base, &mut ledger);
             let expected = Graph::load_str_with_base(source, "ntriples", base);
             assert_eq!(got.ok().map(|g| snapshot(&g)), expected.ok().map(|g| snapshot(&g)));
+        }
+    }
+
+    /// Every ordered pair of these lines, under each line ending, loads or fails as the
+    /// ordinary loader does and yields the same graph, whichever admission path runs and
+    /// wherever the parser chunks fall.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn line_formats_accept_exactly_what_the_ordinary_loader_accepts() {
+        let lines = [
+            "",
+            " \t",
+            "# comment",
+            "<urn:s> <urn:p> <urn:o> .",
+            "<urn:s> <urn:p> <urn:o> <urn:g> . # comment",
+            "_:b<urn:p>_:b.",
+            // Accepted by the ordinary grammar only.
+            "<http://ex/%zz> <urn:p> <urn:o> .",
+            "<urn:s> <urn:p> <<( <urn:a> <urn:b> <http://ex/%zz> )>> .",
+            "VERSION \"1.2\"",
+            "\tVERSION \"1.2\" # comment",
+            // The streaming parser ends these labels early and reports the shorter term.
+            "<urn:s> <urn:p> _:a..b .",
+            "<urn:s> <urn:p> <urn:o> _:a..b.",
+            // Refused by both.
+            "\u{feff}<urn:s> <urn:p> <urn:o> .",
+            "\u{feff}",
+            "\u{feff}<http://ex/%zz> <urn:p> <urn:o> .",
+            "VERSION 1.2",
+            "VERSION \"1.2\" <urn:s> <urn:p> <urn:o> .",
+            "<urn:s> <urn:p>",
+            "<http://ex/%zz> <urn:p>",
+            "<urn:o> .",
+            "<urn:s> <urn:p> \"open",
+            "close\" .",
+            "<urn:s> <urn:p> <urn:o>",
+            "<urn:s> <urn:p> <urn:o> . <http://ex/%zz> <urn:p> <urn:o> .",
+            "<http://ex/%zz> <urn:p> <urn:o> . <urn:s> <urn:p> <urn:o> .",
+            "<rel> <urn:p> <urn:o> .",
+            "\"v\" <urn:p> <urn:o> .",
+        ];
+        let rows = |graph: Result<Graph, String>| graph.ok().map(|graph| snapshot(&graph));
+        let mut accepted = 0;
+        for (first, second) in lines
+            .iter()
+            .flat_map(|first| lines.iter().map(move |second| (first, second)))
+        {
+            for newline in ["\n", "\r\n", "\r"] {
+                let source = format!("{first}{newline}{second}{newline}<urn:z> <urn:p> <urn:o> .");
+                for format in ["ntriples", "nquads"] {
+                    let expected = rows(Graph::load_dataset(&source, format));
+                    accepted += usize::from(expected.is_some());
+                    let mut serial = Ledger::new(Limits::default());
+                    let got = Graph::load_metered(&source, format, &mut serial);
+                    assert_eq!(
+                        rows(got.map_err(|e| e.to_string())),
+                        expected,
+                        "{format}: {source:?}"
+                    );
+                    if format == "ntriples" {
+                        let mut ledger = Ledger::new(Limits::default());
+                        let got = Graph::load_metered_with_base(
+                            &source,
+                            format,
+                            "https://pod.ex/x",
+                            &mut ledger,
+                        );
+                        assert_eq!(rows(got.map_err(|e| e.to_string())), expected, "{source:?}");
+                        continue;
+                    }
+                    for target in 1..=4 {
+                        let mut ledger = Ledger::new(Limits::default());
+                        ledger.charge(Dim::SourceBytes, source.len()).unwrap();
+                        ledger.close_document();
+                        let chunks = Graph::parse_nquads_chunks_report(source.as_bytes(), target);
+                        let got = finish_parallel(&source, chunks, &mut ledger);
+                        assert_eq!(
+                            rows(got.map_err(|e| e.to_string())),
+                            expected,
+                            "{target} chunks: {source:?}"
+                        );
+                        if expected.is_some() {
+                            for dim in [Dim::SourceBytes, Dim::Facts, Dim::Bytes, Dim::Nodes] {
+                                assert_eq!(ledger.spent(dim), serial.spent(dim), "{source:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted > 0);
+    }
+
+    /// A syntax error after a retried line is reported where it would be had the streaming
+    /// parser read that line itself.
+    #[test]
+    fn errors_after_a_retried_line_keep_their_position() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let [retried, streamed] = ["VERSION \"1.2\"", "#ERSION \"1.2\""].map(|line| {
+                let source = format!("{line}{newline}{line}{newline}<urn:s> <urn:p> !");
+                Graph::load_metered(&source, "ntriples", &mut Ledger::new(Limits::default()))
+                    .err()
+                    .unwrap()
+                    .to_string()
+            });
+            assert_eq!(retried, streamed, "{newline:?}");
         }
     }
 
