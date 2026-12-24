@@ -874,7 +874,7 @@ fn registry_requests_are_sized_before_expansion() {
     // An oversized circuit is refused from its dimensions, and says so.
     let mut large = pq_request(
         issuers,
-        "PREFIX e:<https://example.org/> ASK { ?a e:amount ?b . ?a ?p ?q FILTER(?b = ?q) }",
+        "PREFIX : <urn:payments:> ASK { ?a :amount ?b . ?c :amount ?d FILTER(?b < ?d && ?a != ?c) }",
     );
     large.max_credentials = 4;
     let report = large.explain();
