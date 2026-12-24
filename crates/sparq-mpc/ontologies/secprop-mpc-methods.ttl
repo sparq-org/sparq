@@ -106,7 +106,8 @@ mpc:hidden-value-join-v1
 
 # ════════════════════════════════════════════════════════════════════════════
 # mpc:auth-compare-v1 — the IT-MAC comparison chain (src/auth_compare.rs
-# malicious_greater_than / malicious_threshold). Threads an information-theoretic
+# experimental_tamper_evident_greater_than / experimental_tamper_evident_threshold).
+# Threads an information-theoretic
 # MAC through every gate and checks both operands of each gate and the verdict before
 # opening it, at the minimal n = 2t+1. NOT annotated secx:Malicious: the guarantee is in
 # the trusted-dealer model and has no external review (honesty rule 1).

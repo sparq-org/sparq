@@ -123,6 +123,7 @@ pub const MAX_SUSPECT_FITS: usize = 4096;
 ///   reconstruct at all; same precondition as plain Lagrange).
 /// - `n > MAX_ROBUST_SHARES` → [`MpcError::Protocol`] before distinct-point
 ///   validation, interpolation, or decoding.
+/// - A repeated evaluation point, or one outside `1..p` → [`MpcError::Protocol`].
 /// - `n == degree + 1` (NO redundancy) → plain Lagrange interpolation. Tampering
 ///   is **undetectable** here and we do NOT claim otherwise (see module docs):
 ///   never returns [`MpcError::Tampered`].
@@ -1446,6 +1447,7 @@ mod tests {
             vec![share(1), share(2)],
             vec![share(1), share(2), share(2)],
             vec![share(0), share(1), share(2)],
+            vec![share(P), share(1), share(2)],
             vec![share(1), share(2), share(P + 1)],
             (1..=MAX_ROBUST_SHARES as u64 + 1).map(share).collect(),
         ] {

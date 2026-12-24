@@ -202,7 +202,11 @@ fn auth_greater_than_bits(
 ///
 /// Both operands must be `< 2^`[`COMPARE_BITS`] (fail-closed). `n >= 2t+1`
 /// (fail-closed).
-pub fn malicious_greater_than(backend: &ShamirBackend, a: Fp, b: Fp) -> Result<bool, MpcError> {
+pub fn experimental_tamper_evident_greater_than(
+    backend: &ShamirBackend,
+    a: Fp,
+    b: Fp,
+) -> Result<bool, MpcError> {
     check_party_count(backend.parties(), backend.threshold())?;
     check_in_range("a", a)?;
     check_in_range("b", b)?;
@@ -212,8 +216,9 @@ pub fn malicious_greater_than(backend: &ShamirBackend, a: Fp, b: Fp) -> Result<b
     greater_than_in_session(&mut session, a, b)
 }
 
-/// The protocol steps of [`malicious_greater_than`], on a session the caller owns so that a
-/// test can count the MAC checks they spend. The caller has already bounded the inputs.
+/// The protocol steps of [`experimental_tamper_evident_greater_than`], on a session the
+/// caller owns so that a test can see which values it checks and opens. The caller has
+/// already bounded the inputs.
 fn greater_than_in_session(session: &mut MacSession, a: Fp, b: Fp) -> Result<bool, MpcError> {
     let key = session.mac_key();
     let a_bits = share_auth_bits(session, a);
@@ -233,8 +238,8 @@ fn greater_than_in_session(session: &mut MacSession, a: Fp, b: Fp) -> Result<boo
 /// The threshold is public, so its bits are public CONSTANTS and the per-bit products
 /// against it collapse to FREE local affine maps on the authenticated secret bits — no
 /// authenticated multiplication is spent on the threshold side, only on the `eq`/`gt`
-/// chain. Same security tier and pipeline as [`malicious_greater_than`].
-pub fn malicious_threshold(
+/// chain. Same security tier and pipeline as [`experimental_tamper_evident_greater_than`].
+pub fn experimental_tamper_evident_threshold(
     backend: &ShamirBackend,
     secret: Fp,
     threshold: Fp,
@@ -248,7 +253,7 @@ pub fn malicious_threshold(
     threshold_in_session(&mut session, secret, threshold)
 }
 
-/// The protocol steps of [`malicious_threshold`]; see [`greater_than_in_session`].
+/// The protocol steps of [`experimental_tamper_evident_threshold`]; see [`greater_than_in_session`].
 fn threshold_in_session(
     session: &mut MacSession,
     secret: Fp,
@@ -374,7 +379,9 @@ mod tests {
                     (idx as u64).wrapping_mul(131).wrapping_add(n as u64),
                 )
                 .unwrap();
-                let got = malicious_greater_than(&backend, Fp::new(a), Fp::new(b)).unwrap();
+                let got =
+                    experimental_tamper_evident_greater_than(&backend, Fp::new(a), Fp::new(b))
+                        .unwrap();
                 assert_eq!(
                     got,
                     a > b,
@@ -400,7 +407,8 @@ mod tests {
                 let backend =
                     ShamirBackend::new_seeded(n, (idx as u64).wrapping_mul(71).wrapping_add(9))
                         .unwrap();
-                let got = malicious_threshold(&backend, Fp::new(s), Fp::new(thr)).unwrap();
+                let got = experimental_tamper_evident_threshold(&backend, Fp::new(s), Fp::new(thr))
+                    .unwrap();
                 assert_eq!(
                     got,
                     s > thr,
@@ -411,7 +419,7 @@ mod tests {
     }
 
     /// ACCEPTANCE (the witness, end-to-end): a tampered operand bit that flows into
-    /// the verdict makes the full [`malicious_greater_than`] pipeline ABORT
+    /// the verdict makes the full [`experimental_tamper_evident_greater_than`] pipeline ABORT
     /// fail-closed — it never returns a wrong boolean. We pick `a = 1, b = 0` so the
     /// verdict is decided at bit 0 with `eq = 1` (the bit is not masked by a zeroed
     /// `eq`), and corrupt bit 0 of `a` into a consistent sharing of a DIFFERENT value
@@ -450,7 +458,7 @@ mod tests {
             let mut dealer = backend.dealer();
             let mut session = dealer.new_mac_session();
             assert!(entry(&mut session, Fp::new(6), Fp::new(5)).unwrap());
-            assert_eq!(session.sigma_opens_for_test(), 1);
+            assert_eq!(session.values_checked_and_opened_for_test(), [(1, 1)]);
             assert!(session.last_check_for_test().chis.len() > COMPARE_BITS);
         }
     }
@@ -878,11 +886,11 @@ mod tests {
         // Operand at/over 2^COMPARE_BITS.
         let over = Fp::new(1u64 << COMPARE_BITS);
         assert!(matches!(
-            malicious_greater_than(&backend, over, Fp::new(1)),
+            experimental_tamper_evident_greater_than(&backend, over, Fp::new(1)),
             Err(MpcError::Protocol(_))
         ));
         assert!(matches!(
-            malicious_threshold(&backend, over, Fp::new(1)),
+            experimental_tamper_evident_threshold(&backend, over, Fp::new(1)),
             Err(MpcError::Protocol(_))
         ));
     }
@@ -901,8 +909,8 @@ mod tests {
         ];
         let backend = ShamirBackend::new_seeded(5, 1).unwrap();
         let refusals = [
-            malicious_greater_than(&backend, Fp::new(DISTINCTIVE), Fp::new(1)),
-            malicious_greater_than(&backend, Fp::new(1), Fp::new(DISTINCTIVE)),
+            experimental_tamper_evident_greater_than(&backend, Fp::new(DISTINCTIVE), Fp::new(1)),
+            experimental_tamper_evident_greater_than(&backend, Fp::new(1), Fp::new(DISTINCTIVE)),
         ];
         for refusal in refusals {
             let msg = match refusal.unwrap_err() {

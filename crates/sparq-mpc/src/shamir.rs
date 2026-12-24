@@ -770,6 +770,10 @@ pub(crate) struct CheckTranscript {
     pub(crate) masked_combination: Fp,
     /// The opened `s·σ`.
     pub(crate) masked_sigma: Fp,
+    /// How many of the caller's values the check covered, besides the gate operands.
+    pub(crate) values: usize,
+    /// How many values were opened through the strict open after the check passed.
+    pub(crate) opened: usize,
 }
 
 impl std::fmt::Debug for MacSession<'_> {
@@ -1043,7 +1047,6 @@ impl MacSession<'_> {
     ///
     /// What gets authenticated is the value the honest parties' shares define **now**.
     /// Any deviation in the protocol that produced `[v]` is outside this session.
-    /// `[OPUS-4.8]`
     pub fn authenticate_existing(
         &mut self,
         value_shares: &[Share],
@@ -1154,6 +1157,10 @@ impl MacSession<'_> {
             .map(|v| self.open_strict(OpenSite::Value, v.value_shares()))
             .collect();
         self.aborted = opened.is_err();
+        #[cfg(test)]
+        if let (Ok(opened), Some(check)) = (&opened, self.transcript.last_mut()) {
+            check.opened = opened.len();
+        }
         opened
     }
 
@@ -1227,6 +1234,8 @@ impl MacSession<'_> {
             chis,
             masked_combination: w,
             masked_sigma,
+            values: values.len(),
+            opened: 0,
         });
         if masked_sigma != Fp::zero() {
             return Err(MpcError::MacCheckFailed {
@@ -1278,6 +1287,17 @@ impl MacSession<'_> {
     #[cfg(test)]
     pub(crate) fn sigma_opens_for_test(&self) -> u64 {
         self.transcript.len() as u64
+    }
+
+    /// **Test-only.** For each check so far, how many of the caller's values it covered and
+    /// how many it then opened. An open that skips the check, or a check that leaves out the
+    /// value about to be opened, shows up as a missing or zero entry.
+    #[cfg(test)]
+    pub(crate) fn values_checked_and_opened_for_test(&self) -> Vec<(usize, usize)> {
+        self.transcript
+            .iter()
+            .map(|check| (check.values, check.opened))
+            .collect()
     }
 
     /// **Test-only.** What the most recent batched check made public.

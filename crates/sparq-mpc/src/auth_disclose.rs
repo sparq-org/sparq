@@ -1681,21 +1681,25 @@ mod tests {
             let mut session = dealer.new_mac_session();
             let auth_v = session.authenticate_existing(&share_sum(&backend, v)).unwrap();
             assert_eq!(auth_secret_is_zero(&mut session, &auth_v).unwrap(), v == 0);
-            assert_eq!(session.sigma_opens_for_test(), 1);
+            assert_eq!(session.values_checked_and_opened_for_test(), [(1, 1)]);
         }
     }
 
-    /// The whole production pipeline checks every value it opens: the decomposition's
-    /// two (`the_rabbit_decomposition_spends_one_check_per_open_round`), one for the range
-    /// proof's zero-test and one for the verdict.
+    /// The whole production pipeline checks every value it opens, in this order: the
+    /// squares of all mask bits as one batch, the masked sum, the range proof's zero-test
+    /// product and the verdict.
     #[test]
-    fn the_pipeline_mac_checks_the_range_proof_and_the_verdict() {
+    fn the_pipeline_mac_checks_every_value_it_opens() {
         let backend = ShamirBackend::new_seeded(3, 6).unwrap();
         let mut dealer = backend.dealer();
         let mut session = dealer.new_mac_session();
         let sum = share_sum(&backend, 12_345);
         assert!(threshold_over_sum_in_session(&mut session, &sum, 12_344).unwrap());
-        assert_eq!(session.sigma_opens_for_test(), 2 + 1 + 1);
+        let bits = RABBIT_MASK_BITS;
+        assert_eq!(
+            session.values_checked_and_opened_for_test(),
+            [(bits, bits), (1, 1), (1, 1), (1, 1)]
+        );
     }
 
     // ---- tamper helper (test-only) ---------------------------------------------

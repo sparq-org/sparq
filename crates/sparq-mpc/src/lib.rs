@@ -104,12 +104,12 @@
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 // sq-km34.1: IT-MAC authenticated secret sharing — the FOUNDATION design
-// §3 builds honest-majority malicious-with-abort security on (tamper-evident today). `AuthenticatedShare = ([x],[α·x])`
+// §3 builds honest-majority malicious-with-abort security on. `AuthenticatedShare = ([x],[α·x])`
 // layered over the degree-t Shamir sharing, plus the session-global secret-shared
 // MAC key `[α]` (no party knows α; never reconstructed) and the FREE linear ops
 // (add/scale/sub/add-constant applied to both [x] and [α·x]). Foundation only —
-// MAC-carrying multiplication (sq-km34.2), the batched MAC-check (sq-km34.4), and
-// the registry/per-operator wiring (sq-km34.7) are SEPARATE beads. See the module
+// MAC-carrying multiplication and the batched MAC-check are in `shamir::MacSession`;
+// the registry/per-operator wiring (sq-km34.7) is a SEPARATE bead. See the module
 // docs and research/mpc-malicious-security-design.md §2.1–2.2.
 pub mod authenticated;
 pub mod backend;
@@ -388,12 +388,15 @@ pub use compare::{
 };
 // sq-ka8m: the tamper-evident (honest-majority, with-abort) comparison
 // surface — IT-MAC-carried decompose+compare chain, verdict MAC-checked before open.
-// See the `auth_compare` module security tier for the model.
-pub use auth_compare::{malicious_greater_than, malicious_threshold, open_auth_verdict};
+// The names do not claim the malicious tier: the guarantee is stated in the
+// trusted-dealer model and is not externally reviewed (see the module docs).
+pub use auth_compare::{
+    experimental_tamper_evident_greater_than, experimental_tamper_evident_threshold,
+    open_auth_verdict,
+};
 // sq-6fv7: the IT-MAC-hardened disclose path over an EXISTING sum — the
 // three decomposition opens (a², c=sum+r, verdict) routed through the MAC-check.
-// The name does not claim the malicious tier: the guarantee is stated in the
-// trusted-dealer model and is not externally reviewed (see the module docs).
+// Named like the `auth_compare` pair, for the same reason.
 pub use auth_disclose::experimental_tamper_evident_disclose_threshold_verdict;
 pub use field::Fp;
 pub use holder::{Holder, HolderResult};
