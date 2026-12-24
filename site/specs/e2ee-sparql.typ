@@ -784,6 +784,11 @@ a guess, which is useless against a random 256-bit secret (`CORE-2`).
 
 == Key commitments
 
+Common authenticated ciphers, including XChaCha20-Poly1305, do not by themselves stop someone from making
+one ciphertext that opens under two keys, and there are practical attacks that use this #cite("ADGKLS22").
+This specification uses the general remedy from the same work: the encryption key and a commitment are
+derived from one input key by two separate functions, and the commitment is sent with the ciphertext.
+
 By `CORE-6`, a sealed block or wrapped secret opens under one key only, and so has one plaintext. Even its
 author cannot make a block that shows different content to the holders of different read secrets. This
 rests on the collision resistance of SHA-256. A key commitment does not show who sealed a block or who chose
@@ -1070,7 +1075,7 @@ capability = {
   ? 16: bstr .size 32,   ; parent capability identifier
   ? 17: uint,            ; last epoch in which the grant may be used
   ? 18: [+ {1: id, 2: id}],   ; further branches with their topics
-  ? 19: [+ {1: id, 2: bstr .size 32}]
+  ? 19: [+ {1: id, 2: bstr .size 32}],
                          ; read secrets of the branches in field 18 (secret)
   ? 20: [+ bstr .size 32]     ; read-secret digests
 }
@@ -1151,6 +1156,9 @@ transition = {
   ("NEXTGRAPH", [NextGraph. #emph[Sync Protocol] and #emph[Encryption].
     https://docs.nextgraph.org/en/protocol/, https://docs.nextgraph.org/en/encryption/. Consulted
     July 2026.]),
+  ("ADGKLS22", [Albertini, A.; Duong, T.; Gueron, S.; Kölbl, S.; Luykx, A.; Schmieg, S. #emph[How to
+    Abuse and Fix Authenticated Encryption Without Key Commitment]. USENIX Security 2022.
+    https://eprint.iacr.org/2020/1456.]),
   ("CGPR15", [Cash, D.; Grubbs, P.; Perry, J.; Ristenpart, T. #emph[Leakage-Abuse Attacks Against
     Searchable Encryption]. ACM CCS 2015. https://doi.org/10.1145/2810103.2813700.]),
   ("NKW15", [Naveed, M.; Kamara, S.; Wright, C. V. #emph[Inference Attacks on Property-Preserving
