@@ -2,10 +2,10 @@
 
 # E2EE-queryable RDF, variant NG: encrypted local-first repositories
 
-**Status:** design and embedded specification draft, implemented as an opt-in,
-research-grade crate, `crates/sparq-e2ee-ng`: `capability`, `envelope`, `object` and `epoch`
-(§4, §8.2, §8.3), `repo` (commit graph and causal replay, §4, §6), `broker_protocol` (§8.4)
-and `sync` (§6). None of it has been externally reviewed (`sq-qhy4`). **Date:** 2026-07-11.
+**Status:** design and embedded specification draft, partly implemented as an opt-in,
+research-grade crate, `crates/sparq-e2ee-ng`: the `capability`, `envelope`, `object` and
+`epoch` modules (§4, §8.2, §8.3). None of it has been externally reviewed (`sq-qhy4`).
+**Date:** 2026-07-11.
 **Program:** `sq-tag1q`. This is a complementary design to the client-only survey in
 [`e2ee-queryable-options.md`](./e2ee-queryable-options.md), not a claim about shipped
 sparq or NextGraph compatibility.
@@ -263,8 +263,7 @@ matching usage skills.
 The crate boundary matters: encryption and networking must not enter `sparq-core`,
 `sparq-engine`, or `sparq-substrate`; local materialization uses their existing public
 ingestion surfaces. The crate now exists as `crates/sparq-e2ee-ng`, outside the default
-members, with the modules named in the status line above; its module documentation says what
-each one covers. That the code exists is not evidence that it has the security properties
+members, and implements the parts named in the status line above. That the code exists is not evidence that it has the security properties
 designed here: those remain unproven and unaudited.
 
 ## 8. Embedded draft specification (not published)
