@@ -2247,6 +2247,50 @@ mod tests {
 
     #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
     #[test]
+    fn filtered_union_seeds_only_a_single_iri_and_preserves_the_bag() {
+        let arm = "?d ex:p ?s, ?a . ?a ex:name ?n FILTER(?a != ?s && ?s != ?n)";
+        // A planner refusal still uses ordinary SIP. A blank subject
+        // must leave the key as a variable on both sides of the join.
+        for (key, budget, rewritten, stats) in [
+            ("ex:k", 4096, false, (true, 2, 1)),
+            ("ex:k", 1, true, (true, 2, 1)),
+            ("_:k", 4096, false, (false, 0, 0)),
+        ] {
+            let g = Graph::load_str(
+                &format!(
+                    "{PFX} {key} a ex:T ; ex:id 0 ; ex:name ex:self .
+                     ex:d ex:p {key}, ex:a . ex:a ex:name {key}, ex:other ."
+                ),
+                "turtle",
+            )
+            .unwrap();
+            for (form, rows) in [
+                ("SELECT * WHERE", 2),
+                ("SELECT DISTINCT ?s WHERE", 1),
+                ("ASK", 1),
+            ] {
+                let q = format!(
+                    "{PFX} {form} {{ ?s a ex:T ; ex:id 0 . {{ {arm} }} UNION {{ {arm} }} }}"
+                );
+                crate::with_dp_planner_budget(budget, || {
+                    let previous = sip::set_enabled(false);
+                    let expected = general_bag(&g, &q);
+                    sip::set_enabled(previous);
+                    assert_eq!(expected.len(), rows, "{key} {q}");
+                    sip::reset_stats();
+                    UNION_REWRITTEN.take();
+                    let before = fired();
+                    assert_eq!(bag(&g, &q), expected, "{key} {q}");
+                    assert_eq!(UNION_REWRITTEN.take(), rewritten, "{key} {budget} {q}");
+                    assert_eq!(fired() > before, stats.0 && !rewritten);
+                    assert_eq!(sip::stats(), stats);
+                });
+            }
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    #[test]
     fn indexed_ask_only_accepts_complete_union_solutions() {
         let mut data = format!(
             "{PFX} ex:a a ex:Person ; ex:id 1 ; ex:name 1 . ex:b ex:name ex:d .
