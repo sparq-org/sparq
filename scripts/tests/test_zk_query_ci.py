@@ -572,6 +572,22 @@ class ShardExecution(unittest.TestCase):
                 self.assertEqual(profile.main(), 1)  # The stub produced no new records.
                 self.assertEqual(len(run.call_args.args[0]), expected)
 
+    def test_a_failed_package_build_fails_only_the_units_that_need_it(self):
+        error = profile.subprocess.CalledProcessError(1, "npm")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+             mock.patch.object(profile.subprocess, "run"), \
+             mock.patch.object(profile.Runner, "prepare_package", side_effect=[error, error, None]) as package:
+            unit = next(u for u in profile.full_units(ROOT) if u.kind == "js")
+            runner = profile.Runner(ROOT, Path(tmp), "revision", "1/1", 1, time.monotonic() + 60)
+            runner.prepare([unit])
+            self.assertEqual(package.call_count, 2)
+            runner.attempt(unit, os.sched_getaffinity(0), True)
+            record = profile.load_records(Path(tmp))[0][unit.id]
+            self.assertEqual(record["status"], "failed")
+            self.assertIn("package was not prepared", record["error"])
+            runner.prepare([unit])
+            self.assertEqual(runner.package_error, "")
+
     def test_an_absent_toolchain_opt_out_is_refused(self):
         with mock.patch.object(sys, "argv", ["zk_query_ci.py", "full", "--evidence", "/nonexistent"]), \
              mock.patch.dict(os.environ, {"SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN": "1"}), self.assertRaises(ValueError):

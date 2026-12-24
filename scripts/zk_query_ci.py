@@ -632,6 +632,7 @@ class Runner:
         self.root, self.evidence, self.commit, self.shard = root, evidence, commit, shard
         self.timeout, self.deadline = timeout, deadline
         self.binaries: dict[str, dict[str, Path]] = {}
+        self.package_error = ""
         self.lock = threading.Lock()
         self.running: dict[str, dict] = {}
         self.work = evidence / "work"
@@ -651,17 +652,28 @@ class Runner:
         for features in sorted({u.features for u in units if u.kind in {"live", "cases", "host"}}):
             self.binaries[features] = test_binaries(self.root, features)
         if "js" in kinds:
-            lock = (self.root / "Cargo.lock").read_text()
-            version = re.search(r'name = "wasm-bindgen"\nversion = "([^"]+)"', lock)[1]
-            tool = shutil.which("wasm-bindgen")
-            if not tool or version not in subprocess.run([tool, "--version"], text=True, capture_output=True).stdout.split():
-                subprocess.run(["cargo", "install", "wasm-bindgen-cli", "--version", f"={version}", "--locked"],
-                               cwd=self.root, check=True)
-            subprocess.run(["npm", "ci", "--prefix", "js/zk-query", "--ignore-scripts"], cwd=self.root, check=True)
-            subprocess.run(["node", "js/zk-query/scripts/build.mjs"], cwd=self.root, check=True)
-            subprocess.run(["node", "js/zk-query/scripts/sources.mjs"], cwd=self.root, check=True)
-            subprocess.run(["cargo", "build", "--locked", "-p", "sparq-zk-query", "--example", "compiler_fixtures"],
+            # A failed package build or download must not cost the shard its other units.
+            for attempt in (1, 2):
+                try:
+                    self.prepare_package()
+                    self.package_error = ""
+                    break
+                except subprocess.CalledProcessError as error:
+                    self.package_error = f"the package was not prepared: {error}"
+                    print(f"Package preparation attempt {attempt} failed: {error}", flush=True)
+
+    def prepare_package(self) -> None:
+        lock = (self.root / "Cargo.lock").read_text()
+        version = re.search(r'name = "wasm-bindgen"\nversion = "([^"]+)"', lock)[1]
+        tool = shutil.which("wasm-bindgen")
+        if not tool or version not in subprocess.run([tool, "--version"], text=True, capture_output=True).stdout.split():
+            subprocess.run(["cargo", "install", "wasm-bindgen-cli", "--version", f"={version}", "--locked"],
                            cwd=self.root, check=True)
+        subprocess.run(["npm", "ci", "--prefix", "js/zk-query", "--ignore-scripts"], cwd=self.root, check=True)
+        subprocess.run(["node", "js/zk-query/scripts/build.mjs"], cwd=self.root, check=True)
+        subprocess.run(["node", "js/zk-query/scripts/sources.mjs"], cwd=self.root, check=True)
+        subprocess.run(["cargo", "build", "--locked", "-p", "sparq-zk-query", "--example", "compiler_fixtures"],
+                       cwd=self.root, check=True)
 
     def list_tests(self, binary: Path, *flags: str) -> list[str]:
         output = subprocess.run([binary, "--list", *flags], text=True, capture_output=True, check=True).stdout
@@ -724,6 +736,8 @@ class Runner:
             result = {"listing": names,
                       "passed": [e["name"] for e in events if e.get("type") == "test" and e.get("event") == "ok"]}
         elif unit.kind == "js":
+            if self.package_error:
+                raise ValueError(self.package_error)
             self.execute(job, ["node", "js/zk-query/scripts/compiler-agreement-part.mjs", job["tmp"] / "agreement"],
                          root, {**selection, "SPARQ_NARGO": shutil.which("nargo"), "SPARQ_BB": shutil.which("bb")})
             result = {"cases": read_cases(cases.read_text())}
