@@ -127,6 +127,34 @@ fn all_indexed_within_and_contains_run_zero_residual_checks() {
     }
 }
 
+/// A geometry that contains the region is not certifiable: a triangle whose box covers
+/// the region need not contain it, so the residual DE-9IM check judges every candidate.
+#[test]
+fn converse_containments_keep_the_residual_check() {
+    let g = Graph::load_str(
+        "@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n@prefix ex: <http://ex/> .\n\
+         ex:covers geo:asWKT \"POLYGON((-1 -1, 5 -1, 5 5, -1 5, -1 -1))\"^^geo:wktLiteral .\n\
+         ex:box_only geo:asWKT \"POLYGON((-1 -1, 5 -1, -1 5, -1 -1))\"^^geo:wktLiteral .\n\
+         ex:inside geo:asWKT \"POINT(2 2)\"^^geo:wktLiteral .\n\
+         ex:far geo:asWKT \"POLYGON((50 50, 60 50, 60 60, 50 60, 50 50))\"^^geo:wktLiteral .\n",
+        "turtle",
+    )
+    .unwrap();
+    for filter in [
+        format!("geof:sfWithin(\"{DIAMOND}\"^^geo:wktLiteral, ?wkt)"),
+        format!("geof:sfContains(?wkt, \"{DIAMOND}\"^^geo:wktLiteral)"),
+    ] {
+        let q = format!("{PREFIXES} SELECT ?f WHERE {{ ?f geo:asWKT ?wkt . FILTER({filter}) }}");
+        let (rows, checks_posthoc, checks_pushed) = differential(&g, &q);
+        assert_eq!(
+            rows,
+            vec![vec!["<http://ex/covers>".to_string()]],
+            "query: {q}"
+        );
+        assert_eq!((checks_posthoc, checks_pushed), (4, 3), "query: {q}");
+    }
+}
+
 /// Mixed corpus (indexed grid + two literals the index never saw): identical
 /// answers; the not-indexed in-region binding is KEPT (judged by the residual
 /// FILTER), the not-indexed out-of-region one DROPPED; the residual input shrank.

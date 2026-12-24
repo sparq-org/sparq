@@ -377,6 +377,60 @@ fn contains_constant_first_orientation_now_pushes_down() {
     );
 }
 
+/// Only a geometry WITHIN the constant region is certifiable. The converse containments
+/// (a geometry that contains the region) and the other relations push down as a superset:
+/// the provider is asked for the window, never for an exact set.
+#[test]
+fn converse_containments_and_other_relations_are_never_certified() {
+    let g = all_indexed_graph();
+    let region = format!("\"{REGION}\"^^<{WKT}>");
+    let geof = "http://www.opengis.net/def/function/geosparql/";
+    for call in [
+        format!("<{SF_WITHIN}>({region}, ?g)"),
+        format!("<{SF_CONTAINS}>(?g, {region})"),
+        format!("<{geof}sfIntersects>({region}, ?g)"),
+        format!("<{geof}sfIntersects>(?g, {region})"),
+        format!("<{geof}sfEquals>(?g, {region})"),
+        format!("<{geof}ehInside>(?g, {region})"),
+    ] {
+        let p = Arc::new(DiamondProvider::new(&g, INDEXED, true, true));
+        let (exact_calls, superset_calls) = (p.exact_calls.clone(), p.superset_calls.clone());
+        let checks = Arc::new(AtomicUsize::new(0));
+        let mut reg = FunctionRegistry::new();
+        for name in [
+            "sfWithin",
+            "sfContains",
+            "sfIntersects",
+            "sfEquals",
+            "ehInside",
+        ] {
+            let checks = checks.clone();
+            reg.register(format!("{geof}{name}"), move |_: &[Term]| {
+                checks.fetch_add(1, Ordering::Relaxed);
+                Ok(Literal::from(true).into())
+            });
+        }
+        let q = format!("SELECT ?s WHERE {{ ?s <http://ex/geom> ?g . FILTER({call}) }}");
+        let rows = with_spatial_index(p, || with_functions(&reg, || query(&g, &q))).unwrap();
+        assert_eq!(
+            superset_calls.load(Ordering::Relaxed),
+            1,
+            "{call} must consult the index"
+        );
+        assert_eq!(
+            exact_calls.load(Ordering::Relaxed),
+            0,
+            "{call} must not ask for a certificate"
+        );
+        // Three of the four points lie in the window, and the FILTER judges each.
+        assert_eq!(
+            (rows.len(), checks.load(Ordering::Relaxed)),
+            (3, 3),
+            "{call}"
+        );
+    }
+}
+
 /// A provider that declines exact certification (`candidates_exact -> None`) falls
 /// back to the superset + residual-FILTER path: identical answers, superset consulted,
 /// residual FILTER still runs (even on the all-indexed corpus).

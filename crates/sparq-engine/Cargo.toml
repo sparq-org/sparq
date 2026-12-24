@@ -76,9 +76,9 @@ spqcprm2 = ["sparq-core/spqcprm2"]
 cs-anchor-incidence = []
 # [FABLE-5] (sq-lk3aw.4) EXACT-candidate spatial pushdown: adds the
 # `SpatialProvider::candidates_exact` certification seam (`SpatialExactQuery`) and
-# teaches the spatial FILTER pushdown to (a) recognise the previously-unpushable
-# `geof:sfContains(REGION, ?g)` constant-region-first operand order and (b) SKIP the
-# residual `geof:` DE-9IM refinement when the provider CERTIFIES an exact answer set
+# teaches the spatial FILTER pushdown, for `geof:sfWithin(?g, REGION)` and
+# `geof:sfContains(REGION, ?g)`, to SKIP the residual `geof:` DE-9IM refinement when the
+# provider CERTIFIES an exact answer set
 # AND every surviving row's binding is certified (a not-indexed binding always keeps
 # the residual FILTER — see `apply_spatial_pushdown_exact`'s soundness argument).
 # Result-identical by construction (differential vs the post-hoc path); driven
