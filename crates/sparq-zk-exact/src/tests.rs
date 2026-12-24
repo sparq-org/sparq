@@ -1113,37 +1113,34 @@ fn bounded_packing_and_zero_fill() {
 }
 
 #[test]
-fn canonical_challenge_and_response() {
-    use crate::r1cs::{challenge_scalar, enforce_scalar, Wire};
+fn canonical_challenge_bits() {
+    // The signature check multiplies the key by the canonical bits of the
+    // base-field challenge h = e + kL. Both ends of every quotient decompose
+    // to exactly that integer. The modulus itself has no canonical bits.
+    use crate::r1cs::Wire;
     use ark_ed_on_bn254::Fr as Scalar;
-    use ark_ff::PrimeField;
+    use ark_ff::{BigInteger, PrimeField};
     use ark_r1cs_std::prelude::*;
     use ark_relations::gr1cs::ConstraintSystem;
     let order = Fr::from_bigint(Scalar::MODULUS).unwrap();
-    let check = |e: Fr, k: u64| {
-        let cs = ConstraintSystem::new_ref();
-        let private = |x: Fr| Wire::new_witness(cs.clone(), || Ok(x)).unwrap();
-        challenge_scalar(
-            &private(e + order * Fr::from(k)),
-            &private(e),
-            &private(k.into()),
-        )
-        .unwrap();
-        cs.is_satisfied().unwrap()
-    };
     let limit = -order * Fr::from(7);
-    assert!(check(limit - Fr::from(1), 7));
-    assert!(check(order - Fr::from(1), 6));
-    assert!(!check(limit, 7));
-    assert!(!check(order, 0));
-    assert!(!check(Fr::from(0), 8));
-    let cs = ConstraintSystem::new_ref();
-    let noncanonical = Wire::new_witness(cs.clone(), || Ok(order)).unwrap();
-    let (bits, _) = noncanonical
-        .to_bits_le_with_top_bits_zero(Scalar::MODULUS_BIT_SIZE as usize)
-        .unwrap();
-    enforce_scalar(&bits).unwrap();
-    assert!(!cs.is_satisfied().unwrap());
+    let mut values = vec![limit - Fr::from(1), -Fr::from(1), Fr::from(0)];
+    for k in 0..8u64 {
+        values.extend([order * Fr::from(k), order * Fr::from(k + 1) - Fr::from(1)]);
+    }
+    for h in values {
+        let cs = ConstraintSystem::new_ref();
+        let bits = Wire::new_witness(cs.clone(), || Ok(h))
+            .unwrap()
+            .to_bits_le()
+            .unwrap();
+        let expected = h.into_bigint().to_bits_le();
+        assert_eq!(bits.len(), 254);
+        for (b, e) in bits.iter().zip(expected) {
+            assert_eq!(b.value().unwrap(), e);
+        }
+        assert!(cs.is_satisfied().unwrap());
+    }
 }
 
 #[test]

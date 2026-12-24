@@ -2,9 +2,7 @@
 //! belongs to one fresh constraint system. It cannot affect another proof,
 //! setup, matrix construction, or the independent gadget oracle.
 use super::*;
-use ark_ec::{twisted_edwards::TECurveConfig, CurveGroup};
-use ark_ed_on_bn254::EdwardsAffine;
-use ark_ff::{Field, Zero};
+use ark_ff::Field;
 use ark_relations::gr1cs::SynthesisError;
 use std::any::TypeId;
 
@@ -16,8 +14,6 @@ struct Hints;
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Hits {
     pub sponge: usize,
-    pub variable: usize,
-    pub fixed: usize,
 }
 
 #[cfg(test)]
@@ -123,121 +119,4 @@ pub(super) fn sponge(cs: &Cs, words: &[Wire]) -> Result<Wire> {
         }
     }
     Err(SynthesisError::AssignmentMissing)
-}
-
-fn point(cs: &Cs, h: EdwardsAffine) -> Result<Point> {
-    Ok(Point::new(
-        Wire::new_witness(cs.clone(), || Ok(h.x))?,
-        Wire::new_witness(cs.clone(), || Ok(h.y))?,
-    ))
-}
-
-// Constant operands have a different allocation pattern. Let arkworks
-// handle those cases, including the first addition to the identity.
-fn plus(p: &Point, q: &Point, hint: EdwardsAffine) -> Result<Point> {
-    if p.is_constant() || q.is_constant() {
-        return Ok(p + q);
-    }
-    let cs = p.cs();
-    let (x, y) = (p.x.value()?, p.y.value()?);
-    let (a, b) = (q.x.value()?, q.y.value()?);
-    let v = x * b;
-    let w = y * a;
-    for t in [(y - EdwardsConfig::COEFF_A * x) * (a + b), v, w, v * w] {
-        let _ = cs.new_witness_variable(|| Ok(t))?;
-    }
-    point(&cs, hint)
-}
-
-fn twice(p: &Point, hint: EdwardsAffine) -> Result<Point> {
-    let cs = p.cs();
-    let (x, y) = (p.x.value()?, p.y.value()?);
-    for t in [x * y, x.square(), y.square()] {
-        let _ = cs.new_witness_variable(|| Ok(t))?;
-    }
-    point(&cs, hint)
-}
-
-// Little-endian double-and-add. Select the projective accumulator with
-// field arithmetic and keep the original Boolean selection gadget below.
-pub(crate) fn variable(key: &Point, bits: &[Bit]) -> Result<Point> {
-    if !enabled(&key.cs()) || bits.iter().any(|b| b.is_constant()) {
-        return key.scalar_mul_le(bits.iter());
-    }
-    #[cfg(test)]
-    record(&key.cs(), |hits| hits.variable += 1);
-    let mut acc = EdwardsProjective::zero();
-    // AffineVar::value calls an asserting constructor. Preserve its checks
-    // while reporting malformed coordinates as synthesis failures.
-    let point = EdwardsAffine::new_unchecked(key.x.value()?, key.y.value()?);
-    if !point.is_on_curve() || !point.is_in_correct_subgroup_assuming_on_curve() {
-        return Err(SynthesisError::Unsatisfiable);
-    }
-    let mut power = EdwardsProjective::from(point);
-    let mut steps = Vec::with_capacity(2 * bits.len());
-    for bit in bits {
-        let tmp = acc + power;
-        let choice = Fr::from(bit.value()?);
-        let select = |a: Fr, b: Fr| a + (b - a) * choice;
-        acc = EdwardsProjective::new_unchecked(
-            select(acc.x, tmp.x),
-            select(acc.y, tmp.y),
-            select(acc.t, tmp.t),
-            select(acc.z, tmp.z),
-        );
-        power.double_in_place();
-        steps.extend([tmp, power]);
-    }
-    let hints = EdwardsProjective::normalize_batch(&steps);
-    let mut sum = Point::zero();
-    let mut multiple = key.clone();
-    for (b, h) in bits.iter().zip(hints.chunks_exact(2)) {
-        let tmp = plus(&sum, &multiple, h[0])?;
-        sum = b.select(&tmp, &sum)?;
-        multiple = twice(&multiple, h[1])?;
-    }
-    Ok(sum)
-}
-
-// Use arkworks' two-bit lookups for each public pair of powers. Batch the
-// public table normalization and then the private prefix sums separately.
-pub(super) fn fixed(base: EdwardsProjective, bits: &[Bit]) -> Result<Point> {
-    #[cfg(test)]
-    record(&bits.cs(), |hits| hits.fixed += 1);
-    let mut p = base;
-    let mut powers = Vec::with_capacity(3 * (bits.len() / 2));
-    for _ in bits.chunks_exact(2) {
-        let b = p.double();
-        powers.extend([p, b, p + b]);
-        p = b.double();
-    }
-    let table = EdwardsProjective::normalize_batch(&powers);
-    let mut acc = EdwardsProjective::zero();
-    let mut steps = Vec::with_capacity(bits.len() / 2);
-    for (pair, h) in bits.chunks_exact(2).zip(table.chunks_exact(3)) {
-        let low = Fr::from(pair[0].value()?);
-        let high = Fr::from(pair[1].value()?);
-        let lookup = |a: Fr, b: Fr, c: Fr, d: Fr| {
-            let lo = a + (b - a) * low;
-            let hi = c + (d - c) * low;
-            lo + (hi - lo) * high
-        };
-        acc += EdwardsAffine::new_unchecked(
-            lookup(Fr::ZERO, h[0].x, h[1].x, h[2].x),
-            lookup(Fr::ONE, h[0].y, h[1].y, h[2].y),
-        );
-        steps.push(acc);
-    }
-    let hints = EdwardsProjective::normalize_batch(&steps);
-    let mut sum = Point::zero();
-    for ((pair, h), prefix) in bits.chunks_exact(2).zip(table.chunks_exact(3)).zip(hints) {
-        let x = Wire::two_bit_lookup(pair, &[Fr::ZERO, h[0].x, h[1].x, h[2].x])?;
-        let y = Wire::two_bit_lookup(pair, &[Fr::ONE, h[0].y, h[1].y, h[2].y])?;
-        sum = plus(&sum, &Point::new(x, y), prefix)?;
-    }
-    if let [bit] = bits.chunks_exact(2).remainder() {
-        let tmp = &sum + p;
-        sum = bit.select(&tmp, &sum)?;
-    }
-    Ok(sum)
 }

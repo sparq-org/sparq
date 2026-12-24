@@ -7,6 +7,7 @@ use crate::{
 use ark_bn254::Fr;
 use ark_ec::{AffineRepr, PrimeGroup};
 use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
+use ark_ff::PrimeField;
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
 use sparq_merkle_suite::columns::{
@@ -22,7 +23,7 @@ pub struct Signature {
 }
 
 impl Signature {
-    fn verify(
+    pub(crate) fn verify(
         &self,
         cs: Cs,
         active: &Bit,
@@ -31,32 +32,38 @@ impl Signature {
         message: &Wire,
         challenge_domain: u64,
     ) -> Result<()> {
-        // For an unused signature use a fixed generator and zero responses.
-        // Active keys and nonces must both be nonidentity subgroup members.
+        // An unused slot verifies the generator with h = 0, s = 0 and R = O.
+        // `variable` proves the key is a nonidentity prime-order point.
         let dummy = EdwardsAffine::generator();
-        let key = Point::new_witness(cs.clone(), || Ok(point))?;
-        key.enforce_not_equal(&Point::zero())?;
-        key.x
-            .enforce_equal(&active.select(&coords[0], &Wire::Constant(dummy.x))?)?;
-        key.y
-            .enforce_equal(&active.select(&coords[1], &Wire::Constant(dummy.y))?)?;
-        let r = Point::new_witness(cs.clone(), || Ok(self.nonce))?;
+        let key = Point::new(
+            active.select(&coords[0], &Wire::Constant(dummy.x))?,
+            active.select(&coords[1], &Wire::Constant(dummy.y))?,
+        );
+        // h is the challenge hash as a canonical field element, h < p.
+        // [h]K = [h mod ℓ]K = [e]K for the native e. Canonical bits keep
+        // this exactly the native relation.
+        let order = Fr::from_bigint(Scalar::MODULUS).expect("scalar order fits");
+        let h = private(&cs, self.e + order * self.quotient)?;
+        let bits = h.to_bits_le()?;
+        // Any integer s' ≡ s (mod ℓ) gives [s']G = [s]G, and its reduction
+        // is a canonical native response, so s needs no range check.
+        let lhs = fixed(
+            EdwardsProjective::generator(),
+            &representative(cs.clone(), self.response)?,
+        )?;
+        // R = [s]G - [h]K is a prime-order point, as the native verifier
+        // requires. Active slots reject R = O as before.
+        let r = lhs - variable(&key, point, &bits)?;
         r.is_neq(&Point::zero())?.enforce_equal(active)?;
         let challenge = sponge(&[
             constant(challenge_domain),
-            r.x.clone(),
-            r.y.clone(),
-            key.x.clone(),
-            key.y.clone(),
+            r.x,
+            r.y,
+            key.x,
+            key.y,
             message.clone(),
         ])?;
-        let e = challenge_scalar(
-            &active.select(&challenge, &constant(0))?,
-            &private(&cs, self.e)?,
-            &private(&cs, self.quotient)?,
-        )?;
-        let lhs = fixed(EdwardsProjective::generator(), &scalar(cs, self.response)?)?;
-        lhs.enforce_equal(&(r + hints::variable(&key, &e)?))
+        active.select(&challenge, &constant(0))?.enforce_equal(&h)
     }
 }
 
@@ -459,7 +466,8 @@ impl ConstraintSynthesizer<Fr> for Relation {
             d = slot.live.select(&sponge(&data)?, &d)?;
         }
         let bits = d.to_bits_le()?;
-        let k = fixed(BASES[0], &scalar(cs, self.blinder)?)?
+        // Any integer representative of the blinder commits to the same K.
+        let k = fixed(BASES[0], &representative(cs, self.blinder)?)?
             + fixed(BASES[1], &bits[128..])?
             + fixed(BASES[2], &bits[..128])?;
         words.push(Wire::from(answer));

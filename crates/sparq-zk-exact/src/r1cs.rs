@@ -6,7 +6,10 @@ use ark_ff::{BigInteger, PrimeField};
 use ark_r1cs_std::{fields::fp::FpVar, groups::curves::twisted_edwards::AffineVar, prelude::*};
 use ark_relations::gr1cs::{ConstraintSystemRef, Result};
 
+mod curve;
 pub(crate) mod hints;
+
+pub use curve::{fixed, representative, variable};
 
 pub type Cs = ConstraintSystemRef<Fr>;
 pub type Wire = FpVar<Fr>;
@@ -62,34 +65,6 @@ pub fn sponge(words: &[Wire]) -> Result<Wire> {
     Ok(x[0].clone())
 }
 
-pub fn scalar(cs: Cs, value: Scalar) -> Result<Vec<Bit>> {
-    let values = value.into_bigint();
-    let bits = (0..Scalar::MODULUS_BIT_SIZE)
-        .map(|i| Bit::new_witness(cs.clone(), || Ok(values.get_bit(i as usize))))
-        .collect::<Result<Vec<_>>>()?;
-    enforce_scalar(&bits)?;
-    Ok(bits)
-}
-
-pub fn enforce_scalar(bits: &[Bit]) -> Result<()> {
-    let mut max = Scalar::MODULUS;
-    max.0[0] -= 1;
-    Bit::enforce_smaller_or_equal_than_le(bits, max)?;
-    Ok(())
-}
-
-pub fn fixed(base: EdwardsProjective, bits: &[Bit]) -> Result<Point> {
-    if hints::enabled(&bits.cs()) && bits.iter().all(|b| !b.is_constant()) {
-        return hints::fixed(base, bits);
-    }
-    let multiples = std::iter::successors(Some(base), |p| Some(p.double()))
-        .take(bits.len())
-        .collect::<Vec<_>>();
-    let mut acc = Point::zero();
-    acc.precomputed_base_scalar_mul_le(bits.iter().zip(&multiples))?;
-    Ok(acc)
-}
-
 // Derive the packed word from bounded calendar components. Missing slots
 // use a valid dummy date internally and contribute exactly zero.
 pub fn date(cs: Cs, value: u32, live: &Bit, cutoff: &Wire) -> Result<(Wire, Bit)> {
@@ -133,23 +108,6 @@ pub fn date(cs: Cs, value: u32, live: &Bit, cutoff: &Wire) -> Result<(Wire, Bit)
     let delta = cutoff + Fr::from(1u64 << 27) - &code;
     let (bits, _) = delta.to_bits_le_with_top_bits_zero(28)?;
     Ok((code, present & &bits[27]))
-}
-
-/// Canonical Schnorr challenge decomposition in the base field.
-pub fn challenge_scalar(base: &Wire, e: &Wire, quotient: &Wire) -> Result<Vec<Bit>> {
-    let order = Fr::from_bigint(Scalar::MODULUS).expect("scalar order fits");
-    let (bits, _) = e.to_bits_le_with_top_bits_zero(Scalar::MODULUS_BIT_SIZE as usize)?;
-    enforce_scalar(&bits)?;
-    let (q, _) = quotient.to_bits_le_with_top_bits_zero(3)?;
-    (e + quotient * order).enforce_equal(base)?;
-    // At the largest quotient additionally require e <= p - 7L - 1.
-    let last = Bit::kary_and(&q)?;
-    let masked = bits.iter().map(|b| b & &last).collect::<Vec<_>>();
-    Bit::enforce_smaller_or_equal_than_le(
-        &masked,
-        (-order * Fr::from(7) - Fr::from(1)).into_bigint(),
-    )?;
-    Ok(bits)
 }
 
 /// Canonical compressed Edwards encoding, split into y and its high flag.

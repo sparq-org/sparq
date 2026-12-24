@@ -411,7 +411,7 @@ fn hints_only_run_in_portable_assignment() {
     let fast = relation.clone().assignment_cs(true).unwrap();
     let plain = relation.assignment_cs(false).unwrap();
     let h = hints::hits(&fast.0);
-    assert!(h.sponge > 0 && h.fixed > 0 && h.variable > 0, "{h:?}");
+    assert!(h.sponge > 0, "{h:?}");
     assert_eq!(hints::hits(&plain.0), hints::Hits::default());
     assert_eq!(
         fast.0.borrow().unwrap().witness_assignment().unwrap(),

@@ -111,10 +111,7 @@ fn fresh_blinding_and_wrong_witness() {
         let a = prover.prove(&key, relation.clone()).unwrap();
         let hits = crate::witness::LAST_HINTS.take().unwrap();
         match prover {
-            Prover::Portable(_) => assert!(
-                hits.sponge > 0 && hits.fixed > 0 && hits.variable > 0,
-                "{hits:?}"
-            ),
+            Prover::Portable(_) => assert!(hits.sponge > 0, "{hits:?}"),
             Prover::Arkworks => assert_eq!(hits, crate::r1cs::hints::Hits::default()),
         }
         let b = prover.prove(&key, relation.clone()).unwrap();
