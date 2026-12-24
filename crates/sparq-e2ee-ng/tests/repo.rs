@@ -1601,6 +1601,60 @@ fn a_commit_is_read_under_the_secret_of_its_own_transition() {
     header.attach(other, &copy.operations).unwrap();
 }
 
+/// Two commits name the same second id of a known commit, and the one that waited
+/// for it first is still waiting for something else.
+#[test]
+fn a_second_id_reaches_everyone_who_waits_for_it() {
+    let mut writer = new_repo();
+    let a = write(&mut writer, 0, b"a");
+    let b = write(&mut writer, 0, b"b");
+    let again = a.reseal();
+    let on = |parents: Vec<CommitId>, clock| {
+        let draft = CommitDraft {
+            parents,
+            clock,
+            ..new_repo().draft(vec![]).unwrap()
+        };
+        Sealed::new(&draft, &publisher(1))
+    };
+    let c = on(vec![again.id(), b.id()], 3);
+    let d = on(vec![again.id()], 2);
+
+    let mut repo = new_repo();
+    admit_all(&mut repo, &[&a, &c, &again, &d]);
+    assert_eq!(repo.quarantined(), 2);
+    let report = repo.admit(b.open());
+    assert_eq!(report.accepted, sorted(vec![b.id(), c.id(), d.id()]));
+    assert_eq!((repo.quarantined(), repo.missing().count()), (0, 0));
+}
+
+/// The order that lets a repair end however small the quarantine is.
+#[test]
+fn the_first_missing_commit_is_an_ancestor_of_the_newest() {
+    let mut writer = new_repo();
+    let a = write(&mut writer, 0, b"a");
+    let b = write(&mut writer, 0, b"b");
+    let c = write(&mut writer, 0, b"c");
+    let mut other = new_repo();
+    let x = write(&mut other, 1, b"x");
+    let y = write(&mut other, 1, b"y");
+
+    for (one, two) in [([&c, &b], [&y, &x]), ([&y, &x], [&c, &b])] {
+        let mut repo = new_repo();
+        repo.admit(one[0].open());
+        assert_eq!(next_missing(&repo), Some(one[1].id()));
+        repo.admit(two[0].open());
+        assert_eq!(next_missing(&repo), Some(two[1].id()));
+        assert_eq!(repo.missing().count(), 2);
+    }
+    // Through a parent that is in quarantine itself.
+    let mut repo = new_repo();
+    admit_all(&mut repo, &[&b, &y, &c]);
+    assert_eq!(next_missing(&repo), Some(a.id()));
+    let missing: BTreeSet<_> = repo.missing().collect();
+    assert_eq!(missing, BTreeSet::from([a.id(), x.id()]));
+}
+
 /// Two transitions out of epoch 0, each naming a commit the other does not.
 /// Returned as (shared, [(own commit, transition, child); 2]), winner first.
 fn rivals() -> (Sealed, [[Sealed; 3]; 2]) {
@@ -2285,10 +2339,14 @@ fn shuffle<T>(items: &mut [T], mut seed: u64) {
     }
 }
 
-/// Fetch what is missing until nothing is.
+/// Fetch what is missing until nothing is, which takes at most one walk down the
+/// history for each commit that settles.
 fn repair(repo: &mut Repo, all: &[Sealed], by_id: &HashMap<CommitId, usize>) {
+    let mut fetched = 0;
     while let Some(id) = next_missing(repo) {
         repo.admit(all[by_id[&id]].open());
+        fetched += 1;
+        assert!(fetched <= all.len() * all.len(), "the repair does not end");
     }
 }
 
@@ -2307,8 +2365,8 @@ proptest! {
         for (n, seed) in seeds.into_iter().enumerate() {
             let mut arrivals: Vec<usize> = (0..w.all.len()).chain(0..w.all.len()).collect();
             shuffle(&mut arrivals, seed);
-            // One replica has almost no quarantine.
-            let max_quarantined = if n == 0 { 2 } else { 4096 };
+            // Two replicas have almost no quarantine.
+            let max_quarantined = [1, 2, 4096][n];
             let mut repo = new_repo_with(RepoLimits { max_quarantined, ..RepoLimits::default() });
             let mut along = Materialized::new(Log::default());
             for i in arrivals {

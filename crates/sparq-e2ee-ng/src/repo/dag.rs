@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 /// never which commits are valid.
 #[derive(Debug, Clone, Copy)]
 pub struct RepoLimits {
-    /// Commits held while a parent is missing.
+    /// Commits held while a parent is missing. At least 1 to repair anything.
     pub max_quarantined: usize,
     /// Their approximate total size in bytes.
     pub max_quarantined_bytes: usize,
@@ -373,11 +373,29 @@ impl Repo {
     }
 
     /// Commits to fetch: parents of quarantined commits that are not here.
+    ///
+    /// The first one is an ancestor of the commit quarantined last. If commits get
+    /// [evicted](Report::evicted), admit only the first one and ask again: that ends
+    /// with any limit, while other orders can evict and fetch the same commits
+    /// forever.
     pub fn missing(&self) -> impl Iterator<Item = CommitId> + '_ {
-        self.waiters
-            .keys()
-            .filter(|id| !self.quarantine.contains_key(id))
-            .copied()
+        let first = self.first_missing();
+        let rest = self.waiters.keys().copied();
+        let rest = rest.filter(move |id| !self.quarantine.contains_key(id) && Some(*id) != first);
+        first.into_iter().chain(rest)
+    }
+
+    /// Go from the newest quarantined commit to a missing ancestor. Every commit
+    /// fetched this way settles or is itself an ancestor of the newest one.
+    fn first_missing(&self) -> Option<CommitId> {
+        let mut at = *self.by_age.last_key_value()?.1;
+        loop {
+            let missing = &self.quarantine[&at].missing;
+            match missing.iter().find(|p| !self.quarantine.contains_key(p)) {
+                Some(id) => return Some(*id),
+                None => at = *missing.first()?,
+            }
+        }
     }
 
     /// Number of quarantined commits.
@@ -629,7 +647,7 @@ impl Repo {
                 Step::Settle(id, settled) => (id, settled),
                 Step::Place(id, entry) => {
                     let content = entry.body.content;
-                    match self.place(id, entry, report) {
+                    match self.place(id, entry, &mut work, report) {
                         Placed::Settled(settled) => {
                             self.unsettled.remove(&content);
                             (id, settled)
@@ -698,7 +716,13 @@ impl Repo {
     }
 
     /// Decide about a commit from its parents, or say which are missing.
-    fn place(&mut self, id: CommitId, entry: Entry, report: &mut Report) -> Placed {
+    fn place(
+        &mut self,
+        id: CommitId,
+        entry: Entry,
+        work: &mut Vec<Step>,
+        report: &mut Report,
+    ) -> Placed {
         let Entry { body, aliases } = &entry;
         let (commit, content) = (&body.commit, body.content);
         if let Some((root, _)) = self.fact(&content) {
@@ -747,7 +771,20 @@ impl Repo {
             return Placed::Waiting(entry, missing);
         }
         Placed::Settled(match self.judge(body, &parents) {
-            Ok(root) => self.insert(id, entry, parents, root, report),
+            Ok(root) => {
+                // Others may wait for the same ids, and they are known from now on.
+                work.extend(entry.aliases.iter().map(|(alias, content)| {
+                    let status = Status::Duplicate;
+                    Step::Settle(
+                        *alias,
+                        Settled::Known {
+                            content: *content,
+                            status,
+                        },
+                    )
+                }));
+                self.insert(id, entry, parents, root, report)
+            }
             Err(settled) => settled,
         })
     }
@@ -978,8 +1015,8 @@ impl Repo {
                 cost,
             },
         );
-        // Oldest first: when a client walks back from a head, the newest entries
-        // are the ones closest to the known history, so it still makes progress.
+        // Oldest first, never by the commit's own claims, so that commits which can
+        // never be placed do not stay. See `missing` for why this makes progress.
         while self.quarantine.len() > self.limits.max_quarantined
             || self.quarantined_bytes > self.limits.max_quarantined_bytes
         {
