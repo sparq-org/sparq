@@ -1790,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base16ct",
  "digest 0.10.7",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "fs4",
  "hashbrown 0.17.1",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1843,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-service"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxrdf 0.3.3",
  "quick-xml",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-geo"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "geo",
  "geo-types",
@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-hdt"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bzip2",
  "crc",
@@ -1903,11 +1903,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "sparq-reason"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxiri",
  "oxrdf 0.3.3",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shacl"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-solid"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "oxrdf 0.3.3",
  "rustc-hash",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf 0.3.3",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-terse"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "sparq-spargebra",
 ]
@@ -2588,27 +2588,27 @@ checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 
 [[package]]
 name = "zstd"
-version = "0.13.3"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "7.2.4"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f49c4d5f0abb602a93fb8736af2a4f4dd9512e36f7f570d66e65ff867ed3b9d"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.0.16+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e19ebc2adc8f83e43039e79776e3fda8ca919132d68a1fed6a5faca2683748"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

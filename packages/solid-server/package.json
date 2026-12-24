@@ -1,6 +1,6 @@
 {
   "name": "@sparq-org/solid-server",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Local-development Solid/LDP server with WebAssembly and optional native Solid/LWS modes.",
   "license": "MIT",
   "type": "module",
@@ -37,7 +37,7 @@
     "@solid/access-token-verifier": "^2.1.2"
   },
   "peerDependencies": {
-    "fastify": "^5.12.5"
+    "fastify": "^5.12.9"
   },
   "peerDependenciesMeta": {
     "fastify": {
@@ -45,8 +45,8 @@
     }
   },
   "devDependencies": {
-    "fastify": "^5.12.5",
-    "jose": "^6.2.12"
+    "fastify": "^5.12.9",
+    "jose": "^6.3.1"
   },
   "repository": {
     "type": "git",

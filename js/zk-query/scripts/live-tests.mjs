@@ -28,7 +28,7 @@ const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
 const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
 const cases = JSON.parse(readFileSync(new URL('../test/fixtures/n0.json', import.meta.url)));
 const issuer = testIssuerKeygen('00'.repeat(32));
-const profiles = [{ name: 'authenticated-smoke', query: 'ASK {}', bounds: { credentials: 1, quadsPerCredential: 2, rowsPerTable: 1 }, sources: [canonicalGraph('')] }, ...cases];
+const profiles = [{ name: 'authenticated-smoke', query: 'ASK {}', bounds: { credentials: 1, quadsPerCredential: 3, rowsPerTable: 1 }, sources: [canonicalGraph('')] }, ...cases];
 const runtimeHash = liveRuntimeHash(root);
 const pending = [];
 for (const [index, sample] of profiles.entries()) {

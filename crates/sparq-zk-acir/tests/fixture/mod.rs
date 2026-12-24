@@ -10,7 +10,7 @@ use sparq_zk_query::{
     envelope_policy::{self, PolicyInput},
     interp::{self, EncodeTerm, ResultValue, Trace},
     lower,
-    plan::{EnvelopeFeatures, Plan},
+    plan::{CommitmentHash, EnvelopeFeatures, Plan},
     plan_closed,
     statement::{self, Layout, Statement},
     witness::{self, EnvelopeWitness},
@@ -80,6 +80,9 @@ pub fn plan(x: &Value) -> Result<Plan, Error> {
             validity: e["validity"] == true,
             freshness: e["freshness"] == true,
         });
+    if x["commitmentHash"] == "poseidon2" {
+        p = p.with_commitment_hash(CommitmentHash::Poseidon2);
+    }
     if let Some(a) = e["tableRowBounds"].as_array() {
         p = plan_closed::with_row_bounds(
             p,
@@ -146,7 +149,7 @@ impl Fixture {
             let key = sig::SecretKey::from_seed(seed);
             let mut source = doc.to_owned();
             if !doc.contains("credentials#VerifiableCredential>") {
-                source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n");
+                source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n");
             }
             if plan.envelope_features().status {
                 let index =
@@ -160,7 +163,7 @@ impl Fixture {
                         &sig::SecretKey::from_seed(23).public_key(),
                     )
                     .unwrap();
-                    source+=&format!("<urn:vc> <{VC}credentialSubject> <urn:subject> .\n<urn:subject> <{VC}confidenceMethod> <urn:holder:key> .\n<urn:holder:key> <{TYPE}> <https://w3id.org/security#Multikey> .\n<urn:holder:key> <https://w3id.org/security#publicKeyMultibase> \"{key}\" .\n");
+                    source+=&format!("<urn:subject> <{VC}confidenceMethod> <urn:holder:key> .\n<urn:holder:key> <{TYPE}> <https://w3id.org/security#Multikey> .\n<urn:holder:key> <https://w3id.org/security#publicKeyMultibase> \"{key}\" .\n");
                 }
             }
             let credential = poseidon::issue(&source, &config, &key, Fr::from(i as u32 + 101))
@@ -212,10 +215,11 @@ impl Fixture {
         Ok(())
     }
     fn public_for(&self, trace: &Trace) -> Result<Vec<u8>, Error> {
-        self.statement(
-            credential::dataset_commitment(&self.credentials, SALT)?,
-            trace.witness_result(&self.plan)?,
-        )
+        self.statement(self.commitment()?, trace.witness_result(&self.plan)?)
+    }
+
+    pub fn commitment(&self) -> Result<[u8; 32], Error> {
+        credential::dataset_commitment_with(&self.credentials, SALT, self.plan.commitment_hash())
     }
 
     // Keep the raw trace path above for circuit controls. Campaign admission
@@ -223,7 +227,7 @@ impl Fixture {
     pub fn check_release(&self, terms: &[oxrdf::Term]) -> Result<Duration, Error> {
         let vocabulary = release_vocabulary(&self.credentials, terms)?;
         let answer = Answer::release(&self.trace.result, &self.plan, &vocabulary, &SuiteEncoder)?;
-        let commitment = credential::dataset_commitment(&self.credentials, SALT)?;
+        let commitment = self.commitment()?;
         let start = Instant::now();
         let expected = self.statement(commitment, answer.encode_for_plan(&self.plan)?)?;
         if expected != self.public {
@@ -278,6 +282,12 @@ impl Fixture {
     pub fn altered_result(&self) -> Trace {
         let mut trace = self.trace.clone();
         match &mut trace.result {
+            ResultValue::Construct(rows) => {
+                if rows.pop().is_none() {
+                    let term = oxrdf::NamedNode::new_unchecked("urn:extra");
+                    rows.push(vec![SuiteEncoder.encode(&term.into()).unwrap(); 3]);
+                }
+            }
             ResultValue::Ask(value) => *value = !*value,
             ResultValue::Select { variables, rows } => {
                 if rows.pop().is_none() {

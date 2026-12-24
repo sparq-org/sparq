@@ -20,6 +20,7 @@ fixtures = ["dep:ed25519-dalek"]
 
 [dev-dependencies]
 sparq-vcq-disclosed = { path = ".", features = ["fixtures"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [[example]]
 name = "measure"

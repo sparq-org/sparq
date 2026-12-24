@@ -1,6 +1,7 @@
 //! Research-grade, externally unaudited SPARQL answer methods.
 //! Use [`prove`] and [`verify`] for the protocol. A backend checks only its own evidence.
 
+mod attested;
 mod circuit;
 mod disclosure;
 mod query;
@@ -9,22 +10,30 @@ pub mod sd;
 mod vm;
 mod zkrdf;
 
+pub use attested::{
+    DisclosedReevaluation, Enclave, EnclaveRequest, EnclaveResponse, MAX_AGE_RANGE_MS, NitroPolicy,
+    TeeAttestation, TeePlatform, TeeProof,
+};
 pub use circuit::Circuit;
 pub use disclosure::{
-    FULL_DISCLOSURE as FullDisclosure, FULL_DISCLOSURE_ECDSA as FullDisclosureEcdsa,
+    FULL_DISCLOSURE as FullDisclosure, FULL_DISCLOSURE_BBS as FullDisclosureBbs,
+    FULL_DISCLOSURE_ECDSA as FullDisclosureEcdsa,
+    FULL_DISCLOSURE_ECDSA_SD as FullDisclosureEcdsaSd, FULL_DISCLOSURE_JWT as FullDisclosureVcJwt,
+    FULL_DISCLOSURE_MERKLE as FullDisclosureMerkle,
     FULL_DISCLOSURE_MLDSA44 as FullDisclosureMlDsa44, SELECTIVE_DISCLOSURE as SelectiveDisclosure,
     SELECTIVE_DISCLOSURE_BBS as SelectiveDisclosureBbs, sign_ed25519, sign_mldsa44, sign_p256,
+    sign_vc_jwt,
 };
 pub use request::{IssuerKey, Key, Request};
 pub use sparq_proved_evaluator_model::authenticated_rdf::{
-    Cryptosuite as VmSuite, SignedCredential,
+    Cryptosuite as VmSuite, SignedCredential, verify_vc_jwt,
 };
 pub use sparq_query_protocol::{
     Challenge32, ChallengeOutcome, ChallengeStore, ChallengeStoreError,
 };
 pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
-pub use zkrdf::ZkRdf;
+pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfMatches};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
@@ -63,6 +72,11 @@ pub enum Rejection {
     InvalidProof,
     Capacity,
     BackendUnavailable,
+    /// The holder would need more than `limit` ([`sparq_zkrdf::MAX_SELECTIONS`])
+    /// choices of one BBS credential per issuer.
+    SelectionLimit {
+        limit: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,11 +120,13 @@ pub struct Declaration {
 }
 
 impl Declaration {
-    // Derive the flag from the disclosure already bound by the request digest.
+    // ECDSA-SD authenticates a view even when the holder selects every statement.
     fn is_open_world(&self) -> bool {
         match self.disclosure {
             Disclosure::MatchingStatements | Disclosure::MaskedStatements => true,
-            Disclosure::OnlyResult | Disclosure::Signatures | Disclosure::Credentials => false,
+            Disclosure::OnlyResult | Disclosure::Signatures | Disclosure::Credentials => {
+                self.suite == sd::SUITE
+            }
         }
     }
 }
@@ -120,6 +136,7 @@ impl Declaration {
 pub struct Wallet {
     pub ed25519: Vec<SignedCredential>,
     pub ecdsa: Vec<SignedCredential>,
+    pub vc_jwt: Vec<SignedCredential>,
     pub mldsa44: Vec<SignedCredential>,
     pub merkle: Vec<SignedCredential>,
     pub bbs: Vec<sd::BaseCredential>,
@@ -133,6 +150,10 @@ pub struct Wallet {
 #[serde(deny_unknown_fields)]
 pub enum Answer {
     Ask(bool),
+    /// Default-graph N-Triples from authenticated CONSTRUCT matches.
+    Construct {
+        nquads: String,
+    },
     Select {
         variables: Vec<String>,
         rows: Vec<Vec<Option<String>>>,
@@ -157,7 +178,13 @@ pub struct AnswerPresentation {
 
 impl AnswerPresentation {
     pub fn encode(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("serializable answer")
+        // The outer commitment is randomized along with the masked view.
+        if self.method == sparq_zkrdf::ask_v3_iri() || self.method == sparq_zkrdf::matches_iri() {
+            sparq_zkrdf::encode_presentation(self)
+        } else {
+            serde_json::to_vec(self)
+        }
+        .expect("serializable answer")
     }
 
     fn check_result(&self, commitment: Digest, result: Answer) -> Outcome<()> {
@@ -249,6 +276,26 @@ fn check_statement(
     Ok(())
 }
 
+fn envelope(
+    request: &Request,
+    digest: Digest,
+    declaration: &Declaration,
+    evidence: Evidence,
+) -> AnswerPresentation {
+    AnswerPresentation {
+        method: declaration.iri.into(),
+        suite: declaration.suite.into(),
+        request_digest: digest,
+        challenge: request.challenge,
+        audience: request.audience.clone(),
+        mode: declaration.mode,
+        commitment: evidence.commitment,
+        result_kind: declaration.result_kind,
+        result: evidence.result,
+        proof: multibase(&evidence.proof),
+    }
+}
+
 /// Prepare a presentation using the same admission rules as the relying party.
 pub fn prove(
     method: &dyn ProofMethod,
@@ -270,21 +317,21 @@ pub fn prove(
         salt
     });
     let evidence = method.make_evidence(request, digest, wallet, salt, options.now)?;
-    let answer = AnswerPresentation {
-        method: declaration.iri.into(),
-        suite: declaration.suite.into(),
-        request_digest: digest,
-        challenge: request.challenge,
-        audience: request.audience.clone(),
-        mode: declaration.mode,
-        commitment: evidence.commitment,
-        result_kind: declaration.result_kind,
-        result: evidence.result,
-        proof: multibase(&evidence.proof),
+    let answer = envelope(request, digest, &declaration, evidence);
+    // The original ASK adapter exposes its precise local errors.
+    // New masked methods coalesce all wallet-dependent failures.
+    let public_error = |error| {
+        if declaration.disclosure == Disclosure::MaskedStatements
+            && declaration != ZkRdf.declaration()
+        {
+            zkrdf::HOLDER_REFUSAL
+        } else {
+            error
+        }
     };
-    check_statement(request, &declaration, &answer)?;
+    check_statement(request, &declaration, &answer).map_err(public_error)?;
     if answer.encode().len() > request.max_presentation_bytes as usize {
-        return Err(Rejection::PresentationSize);
+        return Err(public_error(Rejection::PresentationSize));
     }
     Ok(answer)
 }
@@ -301,6 +348,16 @@ pub fn verify(
         return Err(Rejection::PresentationSize);
     }
     let p: AnswerPresentation = serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)?;
+    // The original carriers could not decode either matches variant.
+    // Select this rule locally, before inspecting the untrusted digest.
+    let declaration = method.declaration();
+    if (p.result_kind == ResultKind::AuthenticatedMatches
+        || matches!(p.result, Answer::Construct { .. }))
+        && declaration != ZkRdfMatches.declaration()
+        && declaration != ZkRdfAskV3.declaration()
+    {
+        return Err(Rejection::Malformed);
+    }
     if p.request_digest != request.digest()? {
         return Err(Rejection::RequestDigest);
     }
@@ -311,7 +368,6 @@ pub fn verify(
     if p.audience != request.audience || p.audience != verifier.audience {
         return Err(Rejection::Audience);
     }
-    let declaration = method.declaration();
     admit(request, &declaration, &p.method, &p.suite)?;
     check_statement(request, &declaration, &p)?;
     let proof = decode(&p.proof)?;

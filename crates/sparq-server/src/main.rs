@@ -820,9 +820,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Graph::load_str("", "turtle").map_err(|e| format!("init: {e}"))?
         }
         (Some(path), false) => {
-            let text = std::fs::read_to_string(path)?;
             eprintln!("loading {path} ({format}) ...");
-            Graph::load_str(&text, &format).map_err(|e| format!("failed to load {path}: {e}"))?
+            Graph::load_file(path, &format).map_err(|e| format!("failed to load {path}: {e}"))?
         }
         (None, false) => {
             eprintln!("no data file given — starting with an empty default graph");

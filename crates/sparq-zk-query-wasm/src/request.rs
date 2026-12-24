@@ -244,6 +244,9 @@ impl Policy {
             .map_err(err)?
             .with_opening_profile(self.profile()?)
             .with_envelope_features(self.envelope_features());
+        if plan.form() == ResultForm::Construct {
+            return Err("CONSTRUCT is outside the Node catalogue".into());
+        }
         if let Some(rows) = &self.table_row_bounds {
             plan = sparq_zk_query::plan_closed::with_row_bounds(plan, bounds, rows).map_err(err)?;
         }

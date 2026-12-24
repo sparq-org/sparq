@@ -327,6 +327,8 @@ def obligations(p):
         check(
             "core::" + st + "check_suite_dataset",
             [call("opened_0.message")],
+            [call("issuer_0.enc")],
+            [call("opened_0.content")],
             "credential_count",
             "presentation_salt",
             "input_commitment",
