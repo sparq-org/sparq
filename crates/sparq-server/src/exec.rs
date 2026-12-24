@@ -130,7 +130,44 @@ pub fn prepare_with_dataset(
     sparql: &str,
     over: &DatasetOverride,
 ) -> Result<Prepared, PrepareError> {
-    let (mut parsed, version) = sparq_engine::parse_versioned_query(SparqlParser::new(), sparql)
+    prepare_parsed(ParsedQuery::parse(sparql), over)
+}
+
+/// Keep the original text and its parse together for one request. POST
+/// classification needs the syntax outcome before dataset selection.
+pub(crate) struct ParsedQuery<'a> {
+    pub(crate) text: &'a str,
+    result: Result<(Query, Vec<String>), sparq_engine::VersionedParseError>,
+}
+
+#[cfg(all(test, feature = "server"))]
+thread_local! {
+    pub(crate) static QUERY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> ParsedQuery<'a> {
+    pub(crate) fn parse(text: &'a str) -> Self {
+        #[cfg(all(test, feature = "server"))]
+        QUERY_PARSES.set(QUERY_PARSES.get() + 1);
+        Self {
+            text,
+            result: sparq_engine::parse_versioned_query(SparqlParser::new(), text),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn syntax_rejected(&self) -> bool {
+        self.result.as_ref().is_err_and(|e| e.is_syntax())
+    }
+}
+
+pub(crate) fn prepare_parsed(
+    input: ParsedQuery<'_>,
+    over: &DatasetOverride,
+) -> Result<Prepared, PrepareError> {
+    let sparql = input.text;
+    let (mut parsed, version) = input
+        .result
         .map_err(|e| PrepareError::Malformed(e.to_string()))?;
     let form = match parsed {
         Query::Select { .. } => QueryForm::Select,
@@ -469,6 +506,23 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn syntax_rejected_matches_the_query_grammar_before_preparation() {
+        for text in [
+            "VERSION 'unsupported' ASK {}",
+            "PREFIX ex: <urn:> VERSION '1.2' SELECT * { ?s ex:p ?o }",
+            "VERSION '1.1' CLEAR DEFAULT",
+            "SELECT * WHERE {",
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(text).syntax_rejected(),
+                SparqlParser::new().parse_query(text).is_err(),
+                "{text}"
+            );
+        }
     }
 
     // Protocol dataset rewriting must retain query VERSION metadata.

@@ -56,7 +56,7 @@ use sparq_serve::{
 };
 
 use crate::exec::{
-    apply_update_dataset, prepare_with_dataset, DatasetOverride, PrepareError, QueryForm,
+    apply_update_dataset, prepare_parsed, DatasetOverride, ParsedQuery, PrepareError, QueryForm,
     UpdateDatasetError, UsingOverride,
 };
 use crate::negotiate::{
@@ -1750,11 +1750,10 @@ pub(crate) fn unauthorized() -> Response {
 /// `update=` form field and `application/sparql-update` Content-Type are gated as writes
 /// unconditionally at their call sites (they ARE updates by protocol definition), without
 /// consulting this function.
-pub(crate) fn payload_mutates(sparql: &str) -> bool {
-    // Provably a read-only query => a read (`is_ok`). Otherwise (parses as an update, OR
-    // parses as neither) => fail-safe to a write (`is_err`). The two non-read cases share one
-    // branch on purpose: both must be gated as a write, so distinguishing them changes nothing.
-    spargebra::SparqlParser::new().parse_query(sparql).is_err()
+fn payload_mutates(query: &ParsedQuery<'_>) -> bool {
+    // Preserve the parser's syntax decision. VERSION metadata errors
+    // after a successful query parse still belong to preparation.
+    query.syntax_rejected()
 }
 
 /// (sq-gos8) Maps the auth-classifier [`Operation`] to the structured-audit
@@ -3802,7 +3801,10 @@ pub fn router(state: AppState) -> Router {
     // string — it never echoes the request path, so the body stays leak-free (no internal
     // paths, no stack info, no request internals), matching the existing error contract.
     let routes = routes.fallback(unmatched_route);
-    let routes = routes.with_state(state.clone());
+    // The middleware and its State extractor each clone their state per
+    // request. Only the counters need to be shared with the observer.
+    let metrics = state.metrics.clone();
+    let routes = routes.with_state(state);
     // The metrics middleware wraps the WHOLE hardened stack so shed requests
     // (429), body-limit rejections (413) and panics (500) are counted with the
     // status the client actually saw.
@@ -3814,7 +3816,7 @@ pub fn router(state: AppState) -> Router {
     #[cfg(feature = "response-compression")]
     let routes = routes.layer(CompressionLayer::new().gzip(true).zstd(true));
     routes.layer(axum::middleware::from_fn_with_state(
-        state,
+        metrics,
         crate::metrics::track,
     ))
 }
@@ -5127,7 +5129,9 @@ pub fn harden(routes: Router, config: &ServerConfig) -> Router {
             // panic-catcher, the load-shed 429 mapper and `json_error_bodies`), guaranteeing the
             // headers land on success, streamed, error and panic responses alike. See
             // `security_headers` / `SECURITY_HEADERS`.
-            .layer(axum::middleware::map_response(security_headers))
+            // Neither response transform extracts request parts. Tower can
+            // apply both without cloning the inner route on every request.
+            .map_response(security_headers)
             // Load-shed converts "concurrency limit reached" into an immediate error
             // (mapped to 429) instead of queueing unboundedly.
             .layer(HandleErrorLayer::new(|err: BoxError| async move {
@@ -5150,7 +5154,9 @@ pub fn harden(routes: Router, config: &ServerConfig) -> Router {
             .concurrency_limit(config.max_concurrent)
             // Normalise plain-text error bodies (e.g. extractor rejections like the
             // body-size 413) into the structured JSON shape used everywhere else.
-            .layer(axum::middleware::map_response(json_error_bodies))
+            .and_then(|resp| async move {
+                Ok::<_, std::convert::Infallible>(json_error_bodies(resp).await)
+            })
             .layer(DefaultBodyLimit::max(config.max_body_bytes)),
     );
     // sq-o7o0 (ASVS V14.5.3): OPT-IN first-party CORS. When the allowlist is
@@ -5886,7 +5892,7 @@ async fn sparql_endpoint(
                     let explain = explain_mode(&url_params, None, &headers);
                     let resp = run_query(
                         &state,
-                        q,
+                        ParsedQuery::parse(q),
                         &headers,
                         method == Method::HEAD,
                         explain,
@@ -5993,7 +5999,8 @@ async fn handle_post(
             Ok(s) => s,
             Err(_) => return bad_request("request body is not valid UTF-8"),
         };
-        let op = if payload_mutates(s) {
+        let query = ParsedQuery::parse(s);
+        let op = if payload_mutates(&query) {
             Operation::Write
         } else {
             Operation::Read
@@ -6043,7 +6050,7 @@ async fn handle_post(
             }
         };
         let explain = explain_mode(url_params, None, headers);
-        let resp = run_query(state, s, headers, false, explain, pin, url_dataset).await;
+        let resp = run_query(state, query, headers, false, explain, pin, url_dataset).await;
         #[cfg(feature = "audit-log")]
         if let Some(a) = audit {
             a.emit(&resp);
@@ -6064,7 +6071,8 @@ async fn handle_post(
         // an `update=` form field is rejected with an explicit 400 BEFORE any auth/work (matching
         // Oxigraph's "SPARQL updates are not compatible with the QUERY HTTP method"). A normal
         // `POST` (`is_query == false`) keeps accepting `update=` as a write below.
-        if is_query && params.contains_key("update") {
+        let update = params.get("update");
+        if is_query && update.is_some() {
             return bad_request(
                 "SPARQL updates are not compatible with the QUERY HTTP method; use POST for an \
                  'update=' form field",
@@ -6078,15 +6086,15 @@ async fn handle_post(
         // this fixes. Only the ambiguous `query=`/generic path falls through to content
         // inspection — a `query=` whose value parses as an UPDATE is still gated as a write
         // (an UPDATE smuggled through the query parameter).
-        let op = if params.contains_key("update") {
+        let query = params
+            .get("query")
+            .filter(|_| update.is_none())
+            .map(|text| ParsedQuery::parse(text));
+        let op = if update.is_some() || query.as_ref().is_some_and(payload_mutates) {
             Operation::Write
         } else {
-            match params.get("query") {
-                Some(q) if payload_mutates(q) => Operation::Write,
-                Some(_) => Operation::Read,
-                // Neither parameter present: not a write, let the query handler return its 400.
-                None => Operation::Read,
-            }
+            // A missing parameter still reaches the query handler's 400.
+            Operation::Read
         };
         // sq-0bxp: audit the url-encoded form request (fingerprint the update= or
         // query= payload it carries).
@@ -6124,7 +6132,7 @@ async fn handle_post(
         }
         // The SPARQL 1.1 Protocol url-encoded UPDATE operation (`update=` form) submits through
         // the same sequenced writer as `application/sparql-update`.
-        if let Some(u) = params.get("update") {
+        if let Some(u) = update {
             // (sq-ci2d6) `?generation` is a READ pin (default build, bounded to the
             // ring's concurrency-retention window); an update always applies to the current
             // generation, so pinning one is an HONEST refusal, never a silent ignore.
@@ -6156,7 +6164,7 @@ async fn handle_post(
             audit_access_finish(state, aa, &resp);
             return resp;
         }
-        let resp = match params.get("query") {
+        let resp = match query {
             Some(q) => {
                 let pin = match resolve_pin(state, url_params, Some(&params)) {
                     Ok(pin) => pin,
@@ -6610,7 +6618,7 @@ pub(crate) async fn run_update(state: &AppState, update: String) -> Response {
 /// uninstrumented stretch gets a 503 on time.
 async fn run_query(
     state: &AppState,
-    sparql: &str,
+    query: ParsedQuery<'_>,
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
@@ -6618,7 +6626,7 @@ async fn run_query(
     dataset: &DatasetOverride,
 ) -> Response {
     let number = gen.number();
-    let resp = run_query_pinned(state, sparql, headers, head_only, explain, gen, dataset).await;
+    let resp = run_query_pinned(state, query, headers, head_only, explain, gen, dataset).await;
     with_generation_header(resp, number)
 }
 
@@ -6671,7 +6679,7 @@ fn run_inline_ask(execute: impl FnOnce() -> Response) -> Response {
 
 async fn run_query_pinned(
     state: &AppState,
-    sparql: &str,
+    query: ParsedQuery<'_>,
     headers: &HeaderMap,
     head_only: bool,
     explain: ExplainMode,
@@ -6680,7 +6688,8 @@ async fn run_query_pinned(
     // (`default-graph-uri` / `named-graph-uri`); empty for the common in-query / no-dataset case.
     dataset: &DatasetOverride,
 ) -> Response {
-    let prepared = match prepare_with_dataset(sparql, dataset) {
+    let sparql = query.text;
+    let prepared = match prepare_parsed(query, dataset) {
         Ok(p) => p,
         // (sq-cz89/sq-j9zs) The parser echoes the offending query token verbatim;
         // withhold it from the body (it is caller input, but an info-leak contract regardless)
@@ -10014,7 +10023,7 @@ pub(crate) fn json_error(status: StatusCode, msg: &str) -> Response {
         .unwrap()
 }
 
-/// `map_response` middleware: rewrites plain-text error bodies produced *inside* the
+/// Rewrites plain-text error bodies produced *inside* the
 /// stack (e.g. axum's body-limit 413 rejection) into the structured JSON error shape.
 /// Non-error responses and already-JSON errors pass through untouched; original headers
 /// (e.g. `Allow` on a 405) are preserved.
@@ -10111,7 +10120,7 @@ fn not_acceptable_response(head_only: bool) -> Response {
 // and the federation descriptors. Query results are not cached by default (no `Cache-Control:
 // public`/`ETag` is ever set), so there is nothing to tighten — see the omission note in
 // `skills/http-server/SKILL.md`. Applied to EVERY response (success, streamed, and error —
-// it runs on the response path of the same map_response stack `json_error_bodies` uses), so an
+// it runs on the response path of the same middleware stack `json_error_bodies` uses), so an
 // error envelope is hardened identically to a 200.
 //
 // Headers are only INSERTED when absent, so a handler that sets a more specific value (e.g. a
@@ -10133,7 +10142,7 @@ pub(crate) const SECURITY_HEADERS: &[(header::HeaderName, &str)] = &[
 /// set onto every response — success, streamed and error alike. Each header is only set when
 /// absent, so a handler may override a specific one without this clobbering it. Header names
 /// and values are all static and pre-validated, so the `from_static` conversions never fail.
-async fn security_headers(mut resp: Response) -> Response {
+fn security_headers(mut resp: Response) -> Response {
     let headers = resp.headers_mut();
     for (name, value) in SECURITY_HEADERS {
         if !headers.contains_key(name) {
@@ -11065,7 +11074,10 @@ mod auth_tests {
             "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
             "DESCRIBE <http://ex/s>",
         ] {
-            assert!(!payload_mutates(q), "{q:?} must be a read");
+            assert!(
+                !payload_mutates(&ParsedQuery::parse(q)),
+                "{q:?} must be a read"
+            );
         }
         // Writes (updates) mutate.
         for u in [
@@ -11076,13 +11088,81 @@ mod auth_tests {
             "CLEAR DEFAULT",
             "LOAD <http://ex/d> INTO GRAPH <http://ex/g>",
         ] {
-            assert!(payload_mutates(u), "{u:?} must be a write");
+            assert!(
+                payload_mutates(&ParsedQuery::parse(u)),
+                "{u:?} must be a write"
+            );
         }
         // Garbage that parses as neither is fail-closed to a write.
         assert!(
-            payload_mutates("this is not sparql"),
+            payload_mutates(&ParsedQuery::parse("this is not sparql")),
             "unparsable must fail closed to a write"
         );
+    }
+
+    #[test]
+    fn classification_and_preparation_use_the_saved_algebra() {
+        let ordered = "SELECT ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 2 OFFSET 1";
+        for (text, versions) in [("VERSION '1.2' ASK {}", &["1.2"][..]), (ordered, &[])] {
+            let expected = spargebra::SparqlParser::new().parse_query(text).unwrap();
+            let mut query = ParsedQuery::parse(text);
+            // A direct parser call would bypass QUERY_PARSES. Make any reparse fail.
+            query.text = "invalid SPARQL";
+            assert!(!payload_mutates(&query));
+            let prepared = prepare_parsed(query, &DatasetOverride::default()).unwrap();
+            assert_eq!(prepared.query.query(), &expected);
+            assert_eq!(prepared.query.versions(), versions);
+        }
+    }
+
+    #[tokio::test]
+    async fn post_reuses_the_classification_parse_after_dataset_selection() {
+        use crate::exec::QUERY_PARSES;
+
+        let state = AppState::with_config(
+            Graph::load_str("<urn:s> <urn:p> <urn:o> .", "nt").unwrap(),
+            ServerConfig {
+                auth_token: Some("write".into()),
+                ..Default::default()
+            },
+        );
+        let ask = "VERSION '1.1' ASK { ?s ?p ?o }";
+        let form = format!("query=ASK+%7B%7D&query={ask}&default-graph-uri=urn:missing");
+        let denied = StatusCode::UNAUTHORIZED;
+        let bad = StatusCode::BAD_REQUEST;
+        let mixed = "query=ASK+{}&update=CLEAR+ALL";
+        for (ct, body, query_method, status, parses, answer) in [
+            (SPARQL_QUERY_CT, ask, false, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, &form, false, StatusCode::OK, 1, Some(false)),
+            (FORM_CT, &form, true, StatusCode::OK, 1, Some(true)),
+            (FORM_CT, "query=VERSION+'9'+ASK+{}", false, bad, 1, None),
+            (SPARQL_QUERY_CT, "DROP ALL", false, denied, 1, None),
+            (FORM_CT, "query=invalid", false, denied, 1, None),
+            (FORM_CT, mixed, false, denied, 0, None),
+            (FORM_CT, "update=CLEAR+ALL", true, bad, 0, None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+            QUERY_PARSES.set(0);
+            let response = handle_post(
+                &state,
+                &headers,
+                &Bytes::copy_from_slice(body.as_bytes()),
+                &HashMap::new(),
+                &DatasetOverride::default(),
+                &UsingOverride::default(),
+                query_method,
+            )
+            .await;
+            assert_eq!(response.status(), status, "{body}");
+            assert_eq!(QUERY_PARSES.get(), parses, "{body}");
+            if let Some(value) = answer {
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                assert_eq!(bytes, results::ask_to_json(value), "{body}");
+            }
+        }
     }
 
     #[test]
@@ -11963,7 +12043,7 @@ mod inline_ask_tests {
                 let run = |state| {
                     run_query(
                         state,
-                        ask,
+                        ParsedQuery::parse(ask),
                         &headers,
                         head,
                         ExplainMode::Off,
@@ -12039,7 +12119,7 @@ mod inline_ask_tests {
         );
         let response = run_query(
             &state,
-            HIT,
+            ParsedQuery::parse(HIT),
             &HeaderMap::new(),
             false,
             ExplainMode::Off,
@@ -12354,6 +12434,33 @@ mod not_acceptable_head_tests {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn request_metrics_share_counters_without_retaining_extra_app_state() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let config = ServerConfig {
+        max_body_bytes: 1,
+        ..ServerConfig::default()
+    };
+    let state = AppState::with_config(Graph::default(), config);
+    let app = router(state.clone());
+    // Each AppState holds both handles. Only the outer observer needs another
+    // reference to the counters, independently of the subscription state.
+    assert!(Arc::strong_count(&state.metrics) > Arc::strong_count(&state.subs));
+
+    let req = axum::http::Request::post("/sparql")
+        .header(header::CONTENT_TYPE, "application/sparql-query")
+        .body(Body::from("ASK {}"))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let text = state.metrics().render(0, 0);
+    assert!(text.contains(r#"sparq_http_requests_total{endpoint="/sparql",status="413"} 1"#));
+    assert!(text.contains("sparq_query_duration_seconds_count 1\n"));
+}
+
 /// (sq-qcnn.19) `json_error_bodies` async middleware — three distinct code
 /// paths that the unit tests here pin directly (the integration tests only exercise the
 /// middleware indirectly via the full stack and do not exercise every branch):
@@ -12372,6 +12479,72 @@ mod json_error_bodies_middleware_tests {
     async fn body_str(resp: Response) -> String {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn response_mapping_does_not_clone_the_route_or_copy_success_bytes() {
+        use axum::body::{to_bytes, Body, Bytes};
+        use axum::{error_handling::HandleErrorLayer, routing::get, Router};
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        struct Probe(Arc<AtomicUsize>);
+
+        impl Clone for Probe {
+            fn clone(&self) -> Self {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Self(self.0.clone())
+            }
+        }
+
+        for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+            let clones = Arc::new(AtomicUsize::new(0));
+            let probe = Probe(clones.clone());
+            let message = Bytes::from_static(b"message");
+            let route = Router::new().route(
+                "/",
+                get(move || {
+                    let _ = &probe;
+                    let body = message.clone();
+                    async move { (status, [(header::X_FRAME_OPTIONS, "SAMEORIGIN")], body) }
+                }),
+            );
+            // Compare with the same routing and error-adapter clones, excluding setup.
+            let control = route
+                .clone()
+                .layer(HandleErrorLayer::new(|_: Infallible| async {}));
+            let app = super::harden(route, &super::ServerConfig::default());
+            let request = || axum::http::Request::new(Body::empty());
+            clones.store(0, Ordering::Relaxed);
+            let original = control.oneshot(request()).await.unwrap();
+            let baseline = clones.swap(0, Ordering::Relaxed);
+            let response = app.oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), original.status());
+            assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+            let expected = if status.is_success() {
+                original
+            } else {
+                super::json_error(status, "message")
+            };
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                expected.headers()[header::CONTENT_TYPE]
+            );
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let expected = to_bytes(expected.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(body, expected);
+            if status.is_success() {
+                // Both handlers return the same static bytes. A copy loses that identity.
+                assert_eq!(body.as_ptr(), expected.as_ptr());
+            }
+            assert_eq!(clones.load(Ordering::Relaxed), baseline);
+        }
     }
 
     #[tokio::test]
