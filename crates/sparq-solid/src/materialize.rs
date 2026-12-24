@@ -40,6 +40,9 @@ const WAC_RULES: &str = include_str!("../rules/wac.n3");
 const ACP_A: &str = include_str!("../rules/acp-a.n3");
 const ACP_B: &str = include_str!("../rules/acp-b.n3");
 const ACP_C: &str = include_str!("../rules/acp-c.n3");
+/// Every rule source the WAC and ACP materializations compile.
+#[cfg(test)]
+pub(crate) const RULE_SOURCES: [&str; 5] = [COMMON_RULES, WAC_RULES, ACP_A, ACP_B, ACP_C];
 
 /// Which reasoning allowance an authorization materialization reached.
 ///
@@ -441,7 +444,7 @@ const EXCEPT_MATCHER: &str = "https://sparq.dev/ns/auth#exceptMatcher";
 /// `provUndecided` marks a provenance matcher instance whose resource has no recorded
 /// creator/owner: the session layer reads it as the third truth value (an allow that needs
 /// the exception decided does not apply, a deny that needs it does).
-const MATCHER_FACTS: [&str; 4] = [
+pub(crate) const MATCHER_FACTS: [&str; 4] = [
     "https://sparq.dev/ns/solidx#acceptsAgentP",
     "https://sparq.dev/ns/solidx#acceptsClientP",
     "https://sparq.dev/ns/solidx#acceptsIssuerP",

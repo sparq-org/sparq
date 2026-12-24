@@ -74,7 +74,10 @@ either
 
 - `?r solidx:ownAcl ?acl . ?auth solidx:inDoc ?acl . … ?auth acl:accessTo ?r` — `ownAcl` is
   loader-emitted by naming convention, `<R>` ↦ `<R + ".acl">` (`loader.rs:229-232`), so
-  `origin(?acl) = origin(?r)` by construction; or
+  `origin(?acl) = origin(?r)` by construction, except for a resource with no path below its
+  authority: `<https://a.ex>` ↦ `<https://a.ex.acl>`, which `iri_origin` files at another
+  origin. `ControlDeps::closure` therefore takes, at each origin, the control documents of
+  the resources there as well as those stored there; or
 - `?r solidx:inheritedAcl ?acl . ?r solidx:inheritsFrom ?c . … ?auth acl:default ?c` —
   `inheritedAcl` walks `solidx:parent` (`wac.n3:27-33`), and `parent` is emitted by the
   loader from `parent_iri`, **only when the parent is itself a resource**.
