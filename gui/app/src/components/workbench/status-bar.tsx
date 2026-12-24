@@ -75,7 +75,7 @@ export function StatusBar() {
   const osReported = diskBytes !== null;
   const displayBytes = osReported ? diskBytes : storeBytes;
   return (
-    <footer className="sq-statusbar flex h-7 shrink-0 items-center gap-4 border-t px-3 font-mono text-[11px] text-muted-foreground">
+    <footer className="sq-statusbar flex h-7 shrink-0 items-center gap-4 whitespace-nowrap border-t px-3 font-mono text-[11px] text-muted-foreground">
       <span
         className="tabular text-primary"
         title="Wall-clock latency of the last query (performance.now) — measured, not a benchmark"
@@ -85,8 +85,9 @@ export function StatusBar() {
       <span className="tabular" title="Rows / triples returned by the last run">
         {lastRowCount === null ? "— rows" : `${lastRowCount.toLocaleString()} rows`}
       </span>
-      <span title="Where queries run">target: local · in-tab WASM</span>
+      <span className="min-w-0 truncate" title="Where queries run">target: local · in-tab WASM</span>
       <span
+        className="min-w-0 truncate"
         title={
           nativeLoaderAvailable
             ? "Imports decode through the native engine (compressed + native-only HDT)"
@@ -95,7 +96,7 @@ export function StatusBar() {
       >
         loader: <span className="text-[var(--success)]">{nativeLoaderAvailable ? "native" : "in-tab"}</span>
       </span>
-      <span title="Where the workspace persists">backend: {backendLabel(backend)}</span>
+      <span className="min-w-0 truncate" title="Where the workspace persists">backend: {backendLabel(backend)}</span>
 
       {/* (sq-w3dmj) A failed workspace save is SURFACED, not swallowed — e.g. the localStorage
           quota exhausted by a large snapshot. Without this the app keeps its in-memory state but

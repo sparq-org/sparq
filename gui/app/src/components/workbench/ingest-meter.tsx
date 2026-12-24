@@ -34,7 +34,7 @@ export function IngestMeter({ className }: { className?: string }) {
   }, [ingest]);
   if (!ingest) return null;
 
-  const elapsed = `${(Math.max(0, now - ingest.startedAt) / 1000).toFixed(1)} s`;
+  const elapsed = `${(Math.max(0, now - ingest.startedAt) / 1000).toFixed(1)} s so far`;
   const percent = step?.percent ?? null;
   const parts = [
     step && (percent === null ? step.name : `${step.name} ${percent}%`),
@@ -44,7 +44,7 @@ export function IngestMeter({ className }: { className?: string }) {
     <span
       className={cn("flex items-center gap-2 text-muted-foreground", className)}
       title={
-        `Importing ${ingest.label}: ${elapsed} so far (measured). ` +
+        `Importing ${ingest.label}: ${elapsed} (measured). ` +
         (percent === null
           ? "The size of this step is not known in advance."
           : "The percentage and the time left are for this step alone.")

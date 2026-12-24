@@ -89,7 +89,7 @@ export function StreamIndicator() {
         className="flex items-center gap-1.5 hover:text-foreground"
       >
         <Radio className="size-3 text-primary" aria-hidden />
-        <span className="whitespace-nowrap">
+        <span>
           stream: {feedSummary(view.feed)} · {view.windows.length.toLocaleString()} window
           {view.windows.length === 1 ? "" : "s"}
         </span>

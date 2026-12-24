@@ -114,13 +114,14 @@ test("picking the same file again is the same source, and keeps track of its old
 });
 
 test("after a replacing import, other files own nothing any more", async () => {
-  const { load, pick, reread, quads } = setUp();
+  const { load, pick, reread, quads, state } = setUp();
   const disk = new FakeDisk("a.nt", "a\nb");
   const id = await pick(disk);
   await load("b\nc", null, "replace");
+  state.store += "\na"; // by an UPDATE
   disk.content = "d";
   assert.deepEqual(await reread(id), { added: 1, removed: 0 });
-  assert.deepEqual(quads(), ["b", "c", "d"]);
+  assert.deepEqual(quads(), ["a", "b", "c", "d"]);
 });
 
 for (const [name, spoil, message] of [
