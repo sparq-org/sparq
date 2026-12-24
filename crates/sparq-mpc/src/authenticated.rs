@@ -1,13 +1,13 @@
 // sq-km34.1: IT-MAC authenticated secret sharing — the FOUNDATION design
-// §3 builds honest-majority malicious-with-abort MPC on (not delivered today). Layered over the existing degree-t
+// §3 builds honest-majority malicious-with-abort MPC on. Layered over the existing degree-t
 // Shamir sharing (`crate::shamir`). This module is the CARRIER (the `[[x]]` pair
 // + the free linear ops); the MAC-carrying multiplication (sq-km34.3,
 // `MacSession::auth_mul`) and the batched MAC-check (sq-km34.4,
 // `MacSession::mac_check`) live in `crate::shamir`, and the registry wiring
 // (sq-km34.7) is a SEPARATE bead that has NOT landed.
 //! Authenticated (IT-MAC) secret sharing over the honest-majority Shamir backend
-//! — the foundation malicious-with-abort security would build on; today's paths
-//! are tamper-evident only.
+//! — the carrier that the checked paths ([`crate::auth_compare`],
+//! [`crate::auth_disclose`]) are built on.
 //!
 //! Design (authoritative): `research/mpc-malicious-security-design.md` §2.1–2.2
 //! (the construction) and §2.3 (free linear ops). Skill `mpc-protocols`:
@@ -65,34 +65,28 @@
 //! - The **batched MAC-check** at open time — **sq-km34.4** (design §2.5). Without
 //!   it an authenticated share is not tamper-*evident*; this module builds the
 //!   carrier, not the check. It HAS landed, in `crate::shamir` as
-//!   [`MacSession::mac_check`](crate::shamir::MacSession::mac_check).
+//!   [`MacSession::mac_check_and_open`](crate::shamir::MacSession::mac_check_and_open),
+//!   and it covers both operands of every multiplication as well as the opened values.
 //! - **Registry / per-operator** reporting (`new_malicious`,
 //!   `authenticated_abort` descriptor) — **sq-km34.7** (design §4), which has NOT
 //!   landed. This module does NOT touch [`crate::backend`], and the security tier
 //!   [`crate::backend`] reports to a federation is still the semi-honest one: a
 //!   caller only gets the authenticated guarantee by explicitly running the
-//!   `MacSession` path and calling `mac_check` before it acts on an opened value.
+//!   `MacSession` path and opening through `mac_check_and_open`.
 //!
 //! ## Security tier (stated, not over-claimed)
 //!
-//! This foundation is the carrier design §3 targets for **honest-majority,
-//! malicious-with-abort** security; today's paths reach only tamper-evident-with-abort
-//! (see [`crate::auth_compare`]'s security tier). On its own it changes NO advertised
-//! guarantee: it adds the MAC sharing alongside the value sharing and keeps the
-//! linear ops free and correct. Tamper DETECTION on opened values needs a path where
-//! the multiplication carries the MAC
-//! ([`MacSession::auth_mul`](crate::shamir::MacSession::auth_mul), sq-km34.3) AND
-//! the batched check
-//! ([`MacSession::mac_check`](crate::shamir::MacSession::mac_check), sq-km34.4)
-//! fires before any opened value is acted on. Both have landed, so that
-//! tamper-evident path EXISTS. Malicious security does NOT: it additionally needs
-//! multiplication-gate verification binding BOTH operands, because `auth_mul`
-//! adopts a value tamper on its second operand, and that is not implemented. The
-//! tamper-evident path is opt-in: on any path that does not run it (the plain
-//! [`ShamirBackend`](crate::shamir::ShamirBackend) aggregate, the semi-honest
-//! join/compare surfaces) the parties are still trusted to follow the protocol,
-//! and the backend's advertised tier is unchanged pending sq-km34.7. Nothing here
-//! is externally audited (sq-qhy4); MPC remains research-grade.
+//! On its own this module changes NO advertised guarantee: it adds the MAC sharing
+//! alongside the value sharing and keeps the linear ops free and correct. The guarantee
+//! comes from a path that multiplies with
+//! [`MacSession::auth_mul`](crate::shamir::MacSession::auth_mul) and opens through
+//! [`MacSession::mac_check_and_open`](crate::shamir::MacSession::mac_check_and_open),
+//! whose docs state it: active deviation by up to `t` compute parties leads to an abort, in
+//! the trusted-dealer model. That path is opt-in. On any path that does not run it (the
+//! plain [`ShamirBackend`](crate::shamir::ShamirBackend) aggregate, the semi-honest
+//! join/compare surfaces) the parties are still trusted to follow the protocol, and the
+//! backend's advertised tier is unchanged pending sq-km34.7. Nothing here is externally
+//! audited (sq-qhy4); MPC remains research-grade.
 //!
 //! ## Why `α` is NEVER reconstructed (a structural, not documentary, guarantee)
 //!

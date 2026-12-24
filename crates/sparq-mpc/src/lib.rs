@@ -132,12 +132,13 @@ pub mod compare;
 // sq-ka8m (sq-mnv5 residual; design Hole 4): the TAMPER-EVIDENT
 // (honest-majority, with-abort) IT-MAC twin of `compare`. Carries an IT-MAC through
 // the WHOLE decompose+compare chain (`MacSession::auth_mul`, §2.4 route (a)) and
-// MAC-checks the boolean verdict BEFORE opening it (`MacSession::mac_check`, §2.5),
-// so a tamper that leaves a checked value inconsistent with its MAC aborts
-// fail-closed — at the minimal n=2t+1 where RS redundancy is zero (soundness from
-// the secret α). NOT AXIS-1 `Malicious` today: `auth_mul` adopts a second-operand
-// value tamper. `OperatorClass::Comparison` is still reported semi-honest-only. See
-// the module docs and `research/mpc-malicious-security-design.md`.
+// MAC-checks the verdict and both operands of every gate BEFORE opening it
+// (`MacSession::mac_check_and_open`, §2.5), so a deviation by up to `t` compute parties
+// aborts fail-closed — at the minimal n=2t+1 where RS redundancy is zero (soundness from
+// the secret α). In the trusted-dealer model only, and not externally reviewed, so it is
+// not offered as AXIS-1 `Malicious`; `OperatorClass::Comparison` describes the
+// semi-honest `compare` path and stays semi-honest-only. See the module docs and
+// `research/mpc-malicious-security-design.md`.
 pub mod auth_compare;
 // sq-6fv7 (sq-ka8m residual): the IT-MAC-HARDENED twin of
 // `compare::disclose_threshold_verdict` — the federation £100k path that operates
@@ -147,28 +148,16 @@ pub mod auth_compare;
 // the boolean `verdict`) were still semi-honest (no integrity check). This module
 // routes all three through the §2.5 batched IT-MAC check: the existing sum is
 // authenticated (`MacSession::authenticate_existing`), the mask bits come from an
-// AUTHENTICATED square protocol, the masked open and the verdict are MAC-checked
-// BEFORE they are acted on, so a tamper on any of those three OPENS aborts
-// fail-closed at the minimal n=2t+1. Honest-majority; see the tier correction below
-// before reading that as malicious-with-abort — it is not.
+// AUTHENTICATED square protocol, and the masked open and the verdict are MAC-checked
+// BEFORE they are acted on, together with both operands of every multiplication so far.
 // sq-km34.6: the production path is now the AUTHENTICATED RABBIT chain —
 // every product/reduce in the solved-bits / LTBits / ripple-add / ripple-sub wrap
 // recovery is a `MacSession::auth_mul`, lifting the authenticated (tamper-evident)
 // path's magnitude from the masked-open 2^20 to the full 2^60 (parity with the
 // semi-honest `compare` path).
-// Read the module docs' "What the MAC-check does NOT cover" before making any
-// tamper-detection claim: `auth_mul` ADOPTS a value tamper on its second operand and
-// `mac_check` only covers values that are opened, so "any tamper aborts" is NOT the
-// delivered property. Stronger than a caveat — it is EXPLOITABLE: the
-// range proof's zero-test mask sits in that adopted slot, so zeroing it switches the
-// range proof off and the path returns a WRONG VERDICT instead of aborting (witness
-// `a_zeroed_zero_test_mask_defeats_the_range_proof_and_flips_the_verdict`). The
-// delivered tier is therefore honest-majority TAMPER-EVIDENT-with-abort on the opened
-// values, NOT AXIS-1 `Malicious`; do not deploy it as the integrity tier until
-// `MacSession` gains multiplication-gate verification binding BOTH operands. Review
-// round 2 acted on that: the public entry point is now named
-// `experimental_tamper_evident_disclose_threshold_verdict`, so the API surface no
-// longer claims the tier the code misses. See the module docs.
+// Trusted-dealer model, not externally reviewed, and `[sum]` is taken as given: see the
+// module docs' "Security tier". The entry point keeps the name
+// `experimental_tamper_evident_disclose_threshold_verdict` for that reason.
 pub mod auth_disclose;
 // sq-sxm: the (security model × N × query class) benchmark MATRIX
 // harness + its deterministic communication/round/multiplication counter — the
@@ -250,6 +239,8 @@ pub mod secprop;
 // implementation detail (not a public API), so its key schedule can be
 // ZeroizeOnDrop-scrubbed (which ecosystem rand_chacha cannot do from our side).
 mod chacha;
+// #4129: the commit-then-reveal public coin behind the batched MAC check.
+mod coin;
 // sq-1vt: the CSPRNG masking seam (production SecureRng + test-only
 // InsecureTestRng). The real protocol's secret-sharing randomness lives here.
 pub mod rng;
@@ -397,19 +388,12 @@ pub use compare::{
 };
 // sq-ka8m: the tamper-evident (honest-majority, with-abort) comparison
 // surface — IT-MAC-carried decompose+compare chain, verdict MAC-checked before open.
-// NOT AXIS-1 `Malicious` today; see the `auth_compare` module security tier.
+// See the `auth_compare` module security tier for the model.
 pub use auth_compare::{malicious_greater_than, malicious_threshold, open_auth_verdict};
 // sq-6fv7: the IT-MAC-hardened disclose path over an EXISTING sum — the
 // three decomposition opens (a², c=sum+r, verdict) routed through the MAC-check.
-// Review round 2 — RENAMED from `malicious_disclose_threshold_verdict`.
-// The old name asserted a tier the code does not deliver (a demonstrated wrong-verdict
-// path under its own named adversarial setting), and a doc caveat on a `malicious_*`
-// drop-in is not containment. The break predates the sq-km34.6 Rabbit lift — the
-// pre-lift masked-open path fed `auth_secret_is_zero` the same adopted second-operand
-// mask twice — so reverting would hide it, not fix it; the fix is a `MacSession`
-// change (see the module docs). No alias is kept under the old name: an alias would
-// preserve exactly the misleading surface. Nothing in the workspace depends on
-// `sparq-mpc` (`publish = false`), so no caller is silently retargeted.
+// The name does not claim the malicious tier: the guarantee is stated in the
+// trusted-dealer model and is not externally reviewed (see the module docs).
 pub use auth_disclose::experimental_tamper_evident_disclose_threshold_verdict;
 pub use field::Fp;
 pub use holder::{Holder, HolderResult};
@@ -450,7 +434,9 @@ pub use oblivious_join::{
 pub use rng::{MpcRng, SecureRng};
 // sq-yyro: the dealer-less correlated-randomness seam surface.
 pub use randomness::{DistributedRandomness, RandomnessModel};
-pub use robust::{reconstruct_robust, reconstruct_robust_attributed, RobustReconstruction};
+pub use robust::{
+    reconstruct_robust, reconstruct_robust_attributed, reconstruct_strict, RobustReconstruction,
+};
 // sq-km34.1: `MacSession` mints the session-global `[α]` and produces
 // authenticated sharings; `ShamirDealer::new_mac_session` is the entry point.
 pub use shamir::{MacSession, ShamirBackend, Share};

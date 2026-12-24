@@ -29,7 +29,14 @@ half on the *adversary* axis (AXIS-1: semi-honest → malicious).
   `mpc-protocols` skill (authenticated-Shamir / SPDZ-family / "malicious comes free in honest
   majority").
 
-**The achieved tier, stated up front (and not over-claimed):** this design delivers
+**Implementation status (2026-12-24).** §2.1 to §2.5 are implemented in `shamir.rs`,
+`authenticated.rs` and `coin.rs`, and used by the comparison and threshold-disclosure paths
+(`auth_compare.rs`, `auth_disclose.rs`). The equality join (§3) does not use them, and no backend
+advertises them. What is delivered is active security with **selective** abort *in the
+trusted-dealer model*, without external review (`sq-qhy4`); the unanimous-abort tier below is the
+target, not the current state. `MacSession::mac_check_and_open` carries the exact statement.
+
+**The targeted tier, stated up front (and not over-claimed):** this design delivers
 **honest-majority, malicious-with-abort (unanimous abort)** security for the operators it
 covers. It does **NOT** deliver dishonest-majority (that is a different construction — full
 SPDZ with offline OT/SHE triples, the truthfully-refused `sq-j5ok` slot), and it does **NOT**
@@ -316,6 +323,17 @@ Either way, the invariant is: **every multiplication produces an authenticated r
 `([z], [α·z])`**, and the degree-reduce re-sharing is no longer trusted — its correctness is
 *checked* via the MAC at output.
 
+**Route (a) must also check its operands.** The MAC carry `[α·x]·[y]` reads `[y]` but not
+`[α·y]`. If `[y]` holds `y + δ`, for example because the gate that produced it was attacked, the
+result is `x·(y + δ)` with a matching MAC, and checking `[[z]]` alone cannot tell. An error in
+`[x]`'s MAC does propagate, but as `ε·y`, which vanishes when `y = 0`, so checking only the output
+would make the abort depend on a secret. `auth_mul` therefore records **both** operands, and the
+§2.5 check verifies `m = α·v` for each of them. This covers every gate output that matters: an
+output is either an operand of a later gate, and recorded there, or it is opened, and checked
+there. Pinned by `shamir::tests::a_wrong_product_aborts_from_either_operand_slot`,
+`shamir::tests::the_abort_does_not_depend_on_the_other_operand` and
+`auth_compare::tests::a_tampered_second_operand_cannot_flip_the_verdict`.
+
 ### 2.5 The batched MAC-check at OUTPUT time (the one place that catches everything)
 
 Authentication is only as good as the check. The check happens **once, just before any value is
@@ -323,71 +341,62 @@ opened** (the equality verdict `m`, the aggregate sum, the comparison boolean �
 `reconstruct_disclosed` / `reconstruct_degree` is about to reveal). The SPDZ batched check,
 adapted to Shamir-over-`F_p`:
 
-1. Suppose the parties are about to open values `y_1..y_k` (in `secure_equal` there is one
-   per pair: the masked product `m`). Each has an authenticated sharing `[[y_j]] = ([y_j],
-   [m_{y_j}])` with `m_{y_j} = α·y_j`.
-2. Draw public random challenge coefficients `χ_1..χ_k ∈ F_p` (Fiat–Shamir / a jointly-tossed
-   coin), derived *after* shares are fixed, so a party cannot adapt to it. **As implemented
-   (sq-km34.4):** Fiat–Shamir — a domain-separated SHA-512 transcript over `(n, t, k)` and both
-   halves `([y_j], [α·y_j])` of every authenticated sharing under check, expanded to one `χ_j`
-   per value and folded into `F_p`. That makes "after the shares are fixed" *structural*: the
-   coin is a function of exactly those shares, so it cannot precede them and re-randomises under
-   any tamper — where a draw from the dealer's private RNG gave that by call ordering only.
+1. Collect the batch: every multiplication operand recorded since the last check (§2.4) and the
+   values `y_1..y_k` about to be opened. Write `v_j`, `m_j` for their values and MACs. An honest
+   run has `m_j = α·v_j`. Take a fresh authenticated random mask `[[ρ]]`.
+2. Agree on public random challenges `χ_j ∈ F_p`. The shares are fixed first. Each party commits
+   to a fresh 32-byte seed by hash, and reveals it only once it holds all `n` commitments; `χ` is
+   a hash of all the seeds (`coin.rs`). A missing or mismatching reveal aborts.
+3. Open `W = Σ_j χ_j·v_j + ρ`. Most `v_j` are secret intermediates, which is why the mask is
+   needed.
+4. Each party locally forms its share of `[σ] = Σ_j χ_j·[m_j] + [m_ρ] − W·[α]` (all linear, so
+   free, §2.3). It equals `Σ_j χ_j·(m_j − α·v_j)`, which is `0` in an honest run.
+5. Open `s·σ` for a fresh random nonzero `[s]`. **`s·σ ≠ 0` ⇒ ABORT** (`MpcError::MacCheckFailed`):
+   nothing is opened, and the session refuses all further use.
+6. Only after the check passes, open `y_1..y_k` and return them.
 
-   **What is NOT implemented (scope, honesty).** The transcript is the *complete* share
-   vectors, which exist in one place only because the backend is an in-process simulation of
-   all `n` parties; a real party holds only its own share, and broadcasting the vectors would
-   reconstruct the opened values and leak MAC-sharing material. So the implemented coin is
-   **not jointly derivable by the protocol parties and does not remove the trusted dealer** —
-   it is scoped to the trusted-dealer simulation, and the tests (one `MacSession` holding every
-   share) are correspondingly silent on the distributed property. A genuinely public coin needs
-   the step this crate does not yet have: each party broadcasts a *binding commitment* to its
-   own fixed shares (or the parties run commit-then-reveal coin tossing), then
-   `χ = H(commitments)`, with specified broadcast, verification and abort behaviour — a
-   different transcript needing its own soundness argument.
+Every open is **strict**: a share off the degree-`t` polynomial aborts. The error-correcting open
+is unsafe here. At `n = 2t+1` with `t ≥ 2`, `t` coordinated wrong shares can steer it to a value of
+the adversary's choice, and steering `W` cancels a deviation in the `v_j`.
 
-   **Grinding (correction).** An earlier revision of this section claimed testing a candidate
-   `χ` requires the secret `α`. That is false in general: with the MACs left unchanged
-   (`δ_m = 0`) the deficit is `σ = −α·Σ_j χ_j·δ_{y,j}`, so `σ = 0` iff `Σ_j χ_j·δ_{y,j} = 0` —
-   a relation between the hash-derived `χ` and the attacker's own deviations, checkable without
-   `α`. The `≥ 1 − 1/p` bound below therefore holds against a deviation fixed *before* `χ` is
-   known; an adversary that can vary the transcript and re-derive the coin grinds at `≈ 1/p`
-   per trial, i.e. `≈ p ≈ 2^61` expected work. In a 61-bit field that is a **computational**
-   bound, not the information-theoretic one step 5 states. The distributed protocol above must
-   therefore bind each contribution before `χ` is derived; until it exists with a written
-   argument over a stated adversary model, the ideal-public-coin claim is not made here.
-3. Open the values `y_j` (the actual results). Compute the public linear combination
-   `y = Σ_j χ_j·y_j`.
-4. Each party locally forms its share of `[σ] = Σ_j χ_j·[m_{y_j}] − y·[α]` (all linear → free,
-   §2.3), then the parties **open `σ`**.
-5. **Accept iff `σ == 0`.** Because `σ = Σ_j χ_j·(α·y_j) − (Σ_j χ_j·y_j)·α = 0` for honest
-   values; any party that tampered with a share/open/re-sharing changed some `y_j` *without* a
-   consistent matching change to `m_{y_j}` (it cannot, not knowing `α`), so `σ ≠ 0` with
-   probability `≥ 1 − 1/p ≈ 1 − 2^-61` over the random `χ`. (The single-MAC soundness is `1/p`;
-   the random-linear-combination batching keeps it `≈ 1/p`, the field-size statistical
-   parameter.) This is the ideal-coin bound, and it is stated against a deviation fixed before
-   `χ` is known — see step 2's grinding note for what the Fiat–Shamir instantiation actually
-   gives.
-6. **`σ ≠ 0` ⇒ ABORT** (`MpcError::Tampered` / a new `MpcError::MacCheckFailed`). No value is
-   trusted; the protocol returns an error rather than a wrong/leaky answer.
+**Error probability.** A deviation that leaves some `m_j ≠ α·v_j`, or corrupts an open, survives
+one check with probability at most `3/p ≈ 2^-59`: `1/p` for satisfying `m = α·v` by guessing `α`,
+`1/p` for errors that cancel under `χ`, and `1/p` for an error in the `s·σ` reduce that hits
+`−s·σ`. The assumptions are at most `t` static corruptions with `n ≥ 2t+1`, authenticated
+broadcast, and a trusted dealer for the inputs, masks, MAC key and re-sharings. A corrupted party's
+power inside a gate is then to add a value independent of the secrets to each reduced product
+(Genkin et al., STOC'14).
 
-**Why this closes all four holes:** the check binds the *opened values* to the *MAC sharing*,
-which was carried correctly through every linear op (free) and every multiplication (the MAC
-was re-multiplied, §2.4). A tampered open (Hole 1), a wrong re-sharing (Hole 2), an inconsistent
-input or biased mask that changes the effective value (Hole 3), or any product/reduce in the
-comparison chain (Hole 4) all change `y_j` away from the value whose MAC was authenticated, and
-the check fires. Crucially, **the check itself works at `n = 2t+1`** — it needs no RS
-redundancy, because soundness comes from the *secret* `α`, not from over-determination of the
-codeword. That is exactly why RS (`robust.rs`) could not close Hole 1 and the MAC can.
+**Why a coin toss, and why no extension field.** An earlier implementation derived `χ` by hashing
+the share vectors. No single party holds those vectors, and a hash that can be recomputed offline
+lets an adversary search for a favourable `χ`: with the MACs left unchanged, `σ = 0` iff
+`Σ_j χ_j·δ_j = 0`, which is testable without `α`. In a 61-bit field that search is feasible for a
+strong adversary, so the bound was computational. Commit-then-reveal removes the search instead of
+making it larger. A party that dislikes `χ` can only withhold its reveal, which aborts the run
+visibly before anything is opened, so every guess costs a live abort. `F_p` therefore stays large
+enough, and an extension field, which would raise the cost of every MAC operation, is not needed.
+The shares need no commitment: the honest parties' `t+1` shares already determine every value
+under check.
 
-**Confidentiality-before-open discipline (coZK 2025/1026).** The MAC-check at step 4–5 opens
-`σ`, a value that is **zero for honest executions and reveals nothing about the inputs** (it is
-a random-coefficient combination of MACs minus the same of values; identically zero when
-correct). So unlike opening `m` on an inconsistent witness, the check itself is leakage-free,
-and — critically — it runs **before** the result `y_j` is *acted on*, so a detected tamper
-aborts *before* the inconsistent-witness leak path of 2025/1026 can be exploited. This is the
-direct mitigation of the §4.1 (D × A) malicious-confidentiality interaction the security-models
-doc flags.
+**What is NOT implemented (scope, honesty).** The coin is written per party but tossed in process;
+`transport.rs` carries no coin messages, and nothing supplies the authenticated broadcast it
+assumes. The dealer is still trusted.
+
+**Why this closes all four holes:** a tampered open (Hole 1) is rejected by the strict open, or
+leaves the value and its MAC inconsistent. A wrong re-sharing (Hole 2) leaves a gate output with
+`m ≠ α·v`, and that output is checked as an operand or as an opened value. An input or mask changed
+after it was authenticated (Hole 3) fails as an operand; one that was wrong when the dealer dealt
+it does not, because the dealer is trusted. Every gate in the comparison chain (Hole 4) is covered
+in both slots. Crucially, **the check itself works at `n = 2t+1`** — it needs no RS redundancy,
+because soundness comes from the *secret* `α`, not from over-determination of the codeword. That is
+exactly why RS (`robust.rs`) could not close Hole 1 and the MAC can.
+
+**Confidentiality-before-open discipline (coZK 2025/1026).** The check opens two values. `W` is
+uniform because of `ρ`. `s·σ` is `0` in an honest run, and random and nonzero otherwise, so a
+failing check does not reveal `σ`, which can depend on secrets. The result `y_j` is opened only
+after the check passes, so a detected tamper aborts *before* the inconsistent-witness leak path of
+2025/1026 can be exploited. This is the direct mitigation of the §4.1 (D × A)
+malicious-confidentiality interaction the security-models doc flags.
 
 ---
 
@@ -403,7 +412,8 @@ this design at the honest-majority default `t = ⌊(n−1)/2⌋`:
 | **Comparison** (sq-rrz4, currently `semi_honest_only` `shamir.rs:250`) | not in-crypto (insecure test stand-in `oblivious.rs:962`) | **Malicious, abort** *when built on authenticated mul/reduce*: every gate in the bit-decomp chain authenticated, boolean verdict MAC-checked before open. | depends on sq-rrz4 landing first; abort only; round-per-depth (WAN-wrong, sq-38zk) |
 | **Hidden join (set-returning)** | semi-honest, all-pairs | **Malicious, abort** for *correctness of the match bits*; combine with sq-jnkm (oblivious result-size + match-bit aggregation) for the confidentiality side | obliviousness (L1/L2) is a separate axis; abort only |
 
-**The achieved security tier, named precisely (honesty anchor):**
+**The targeted security tier, named precisely (honesty anchor; see "Implementation status" at the
+top for what is delivered today):**
 **Honest-majority, malicious-with-abort, unanimous abort.** On the three-axis registry
 (`backend.rs`):
 - AXIS-1 `AdversaryModel::Malicious` (the upgrade — today every operator is `SemiHonest`).
@@ -553,8 +563,8 @@ sq-pwr — ids recorded in the report:
    or in **both** (coordinated) is caught by the §2.5 check. Depends on (1),(2), and
    sq-dvuc (CLOSED).
 4. **Batched MAC-check at open (the catch-everything step).** §2.5: random-challenge batched
-   check before `reconstruct_degree` / `reconstruct_disclosed`; `MpcError::MacCheckFailed` on
-   mismatch; leakage-free `σ` open. Acceptance: a single batched check amortises `|L|·|R|`
+   check of both operands of every gate and of the values, before `reconstruct_degree` /
+   `reconstruct_disclosed`; `MpcError::MacCheckFailed` on mismatch; masked opens only. Acceptance: a single batched check amortises `|L|·|R|`
    equality opens. Depends on (1)–(3).
 5. **Malicious-secure equality / hidden join (sq-km34 core).** Wire (1)–(4) into `secure_equal`
    / `HiddenValueJoin` (`join.rs:411`,`:443`): authenticate `m = d·r`, MAC-check before open.
@@ -594,9 +604,9 @@ each multiplication by a SECOND, independent mult-then-reduce over the input MAC
 multiplying the reduced product by `[α]`, which would make the MAC track a tampered value —
 §2.4) so the trusted re-sharing becomes MAC-covered; then, just before
 any value is opened (the equality verdict, the sum, the comparison boolean), run **one batched
-random-challenge MAC-check** — open a leakage-free `σ = Σχ_j·[m_{y_j}] − (Σχ_j·y_j)·[α]` and
-abort iff `σ ≠ 0`. Because soundness comes from the secret `α` (`≈ 1 − 2^-61` per check over
-`F_p`) and **not** from Reed–Solomon over-determination, this works at the minimal `n = 2t+1`
+random-challenge MAC-check** over both operands of every multiplication and the values themselves
+(§2.5), and abort unless it passes. Because soundness comes from the secret `α` (error at most
+`3/p ≈ 2^-59` per check) and **not** from Reed–Solomon over-determination, this works at the minimal `n = 2t+1`
 where the degree-`2t` equality open has zero RS redundancy — closing the one real semi-honest
 hole (and the coZK-2025/1026 confidentiality interaction, by aborting *before* an inconsistent
 value is acted on), promoting `secure_equal` from `SemiHonestOnly → Abort`, and yielding

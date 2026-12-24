@@ -252,6 +252,45 @@ pub fn reconstruct_robust_attributed(
     Err(tampered_error(shares, degree, e_max))
 }
 
+/// Open a degree-`degree` sharing, aborting unless **every** share lies on one polynomial.
+///
+/// This detects, and never corrects. [`reconstruct_robust`] repairs up to
+/// `⌊(n − degree − 1)/2⌋` wrong shares, and past that budget it can settle on a polynomial
+/// the adversary chose: at `n = 2t + 1`, `t ≥ 2`, `t` coordinated wrong shares are enough.
+/// Here up to `n − degree − 1` wrong shares are always detected, because two different
+/// degree-`degree` polynomials agree on at most `degree` points. For a degree-`t` sharing
+/// with an honest majority that covers all `t` corrupted parties, unconditionally.
+///
+/// The batched MAC check ([`crate::shamir::MacSession::mac_check_and_open`]) opens through
+/// this function: its soundness needs the opened value to be the one the honest parties'
+/// shares define. With no redundancy (`n = degree + 1`) there is nothing to compare, as for
+/// [`reconstruct_robust`].
+pub fn reconstruct_strict(shares: &[Share], degree: usize) -> Result<Fp, MpcError> {
+    let n = shares.len();
+    if n <= degree {
+        return Err(MpcError::Protocol(format!(
+            "strict reconstruction: {n} shares cannot determine a degree-{degree} sharing"
+        )));
+    }
+    if n > MAX_ROBUST_SHARES {
+        return Err(MpcError::Protocol(format!(
+            "strict reconstruction: share count {n} exceeds MAX_ROBUST_SHARES={MAX_ROBUST_SHARES}"
+        )));
+    }
+    check_distinct_points(shares)?;
+    let q = lagrange_at_zero_poly(&shares[..=degree])?;
+    if !disagreeing_points(shares, &q).is_empty() {
+        return Err(MpcError::Tampered {
+            detail: format!(
+                "strict open: the {n} shares do not lie on one degree-{degree} polynomial; \
+                 aborting without correcting or attributing"
+            ),
+            cheaters: Vec::new(),
+        });
+    }
+    Ok(eval_poly(&q, Fp::zero()))
+}
+
 /// Best-effort cheater attribution for the abort path (bead sq-6u6b).
 ///
 /// Within [`MAX_SUSPECT_FITS`], interpolate every `degree+1`-point reference
@@ -1355,5 +1394,56 @@ mod tests {
         // e = 0 cannot absorb the tampered share (the points are not all on one
         // degree-1 line) → the key-equation system is inconsistent → None.
         assert!(berlekamp_welch(&shares, 1, 0).is_none());
+    }
+
+    /// The strict open detects every error pattern of weight up to `t` at `n = 2t + 1`,
+    /// including the one that steers the correcting open to a value nobody shared.
+    #[test]
+    fn strict_open_never_corrects() {
+        let t = 2usize;
+        // f(x) = 1000 + 3x + 4x²
+        let q = [fp(1000), fp(3), fp(4)];
+        let honest: Vec<Share> = (1..=5u64)
+            .map(|x| Share {
+                x,
+                y: eval_poly(&q, fp(x)),
+            })
+            .collect();
+        assert_eq!(reconstruct_strict(&honest, t).unwrap(), fp(1000));
+
+        for i in 0..5 {
+            for j in 0..5 {
+                let mut bad = honest.clone();
+                bad[i].y = bad[i].y.add(fp(12));
+                bad[j].y = bad[j].y.add(fp(6));
+                assert!(
+                    matches!(reconstruct_strict(&bad, t), Err(MpcError::Tampered { .. })),
+                    "wrong shares {i} and {j} must abort"
+                );
+            }
+        }
+        // (x − 4)(x − 5) at parties 1 and 2: the correcting open accepts f(0) + 20.
+        let mut steered = honest;
+        steered[0].y = steered[0].y.add(fp(12));
+        steered[1].y = steered[1].y.add(fp(6));
+        assert_eq!(reconstruct_robust(&steered, t).unwrap(), fp(1020));
+        assert!(reconstruct_strict(&steered, t).is_err());
+    }
+
+    /// Structural refusals match the correcting open's.
+    #[test]
+    fn strict_open_refuses_malformed_share_sets() {
+        let share = |x: u64| Share { x, y: fp(1) };
+        for bad in [
+            vec![share(1), share(2)],
+            vec![share(1), share(2), share(2)],
+            (1..=MAX_ROBUST_SHARES as u64 + 1).map(share).collect(),
+        ] {
+            assert!(matches!(
+                reconstruct_strict(&bad, 2),
+                Err(MpcError::Protocol(_))
+            ));
+        }
+        assert!(reconstruct_strict(&[share(1)], usize::MAX).is_err());
     }
 }

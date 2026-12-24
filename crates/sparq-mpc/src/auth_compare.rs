@@ -34,35 +34,33 @@
 //!   ([`crate::authenticated`] `auth_*`).
 //!
 //! Then, **before the verdict is opened**, run ONE batched random-challenge MAC-check
-//! ([`crate::shamir::MacSession::mac_check`], §2.5) over the verdict (and any other
-//! value the verdict's integrity depends on): open a leakage-free
-//! `σ = Σ χ_j·[m_{y_j}] − (Σ χ_j·y_j)·[α]` and **abort iff `σ ≠ 0`**. A tamper that
-//! leaves some checked value `y_j` inconsistent with its MAC cannot be fixed up without
-//! knowing the secret `α`, so the check fires with probability `≈ 1 − 2^{−61}` over
-//! `F_p`. This does NOT cover every gate: `auth_mul` adopts a value tamper on its
-//! SECOND operand (see the security tier below).
-//! Crucially this works at the minimal `n = 2t+1` — soundness comes from the secret
-//! `α`, not from RS over-determination (design §2.5, the reason RS could not close
-//! Hole 1 / Hole 4 but the MAC can).
+//! ([`crate::shamir::MacSession::mac_check_and_open`], §2.5) over the verdict and both
+//! operands of every multiplication in the chain, and **abort unless it passes**. A tamper
+//! that leaves any of them inconsistent with its MAC cannot be fixed up without knowing
+//! the secret `α`. This works at the minimal `n = 2t+1` — soundness comes from the secret
+//! `α`, not from RS over-determination (design §2.5, the reason RS could not close Hole 1 /
+//! Hole 4 but the MAC can).
 //!
-//! ## Security tier (stated precisely, no over-claim)
+//! ## Security tier
 //!
-//! **Honest-majority, tamper-evident-with-abort on the opened values; the abort is local detection, not an agreed unanimous or identifiable abort.**
-//! This is NOT AXIS-1 `Malicious` today, whatever design §3 targets:
-//! [`crate::shamir::MacSession::auth_mul`] carries the output MAC as
-//! `[α·z] = reduce([α·x]·[y])`, so it ADOPTS a value tamper on its second operand
-//! (witness `mac_check_adopts_a_second_operand_tamper_but_catches_a_first_operand_one`
-//! in [`crate::auth_disclose`]). Every gate of this chain is an `auth_mul`, so an
-//! actively deviating party has a route to a wrong verdict without an abort. Closing it
-//! needs multiplication-gate verification binding BOTH operands in `MacSession`. On the
-//! three-axis registry, `ShamirBackend` still reports `OperatorClass::Comparison` as
-//! [`crate::backend::SecurityDescriptor::semi_honest_only`]: AXIS-1 `SemiHonest`,
-//! AXIS-2 `Abort(Selective)` (a failed MAC-check is detected locally, but nothing
-//! establishes that every honest party agrees to abort, so this is NOT unanimous or
-//! identifiable abort, NOT GOD), AXIS-3 `HonestMajority` (degrades / refuses if
-//! `n ≤ 2t`). It does NOT enter the dishonest-majority SPDZ regime (route (b) /
-//! sq-j5ok). The exact integer operands are NEVER opened — only the 1-bit verdict,
-//! and only after the MAC-check passes.
+//! **Honest majority, active deviation by up to `t` compute parties, selective abort, in
+//! the trusted-dealer model**, except with probability at most `3/p` (about `2^-59`) per
+//! check. The statement and its assumptions are on
+//! [`crate::shamir::MacSession::mac_check_and_open`].
+//!
+//! On the three-axis registry `ShamirBackend` still reports `OperatorClass::Comparison` as
+//! [`crate::backend::SecurityDescriptor::semi_honest_only`]: AXIS-1 `SemiHonest`, AXIS-2
+//! `Abort(Selective)`, AXIS-3 `HonestMajority` (refuses if `n ≤ 2t`). The class describes
+//! the operator the backend routes to, which is the semi-honest [`crate::compare`]; and
+//! this chain is not offered as AXIS-1 `Malicious` while a trusted
+//! [`crate::shamir::ShamirDealer`] deals its inputs, key and check randomness and the
+//! construction has no external review (sq-qhy4).
+//!
+//! A failed check is detected locally; nothing establishes that every honest party agrees
+//! to abort, so it is not unanimous or identifiable abort, and not guaranteed output
+//! delivery. It does NOT enter the dishonest-majority SPDZ regime (route (b) / sq-j5ok).
+//! The exact integer operands are NEVER opened — only the 1-bit verdict, and only after
+//! the MAC-check passes.
 
 use crate::authenticated::{auth_add, auth_add_constant, auth_scale, auth_sub, AuthenticatedShare};
 use crate::compare::COMPARE_BITS;
@@ -183,31 +181,27 @@ fn auth_greater_than_bits(
     Ok(gt)
 }
 
-/// **Tamper-evident secure greater-than over two SECRET operands** (not yet
-/// malicious-secure; see the module security tier), opening only
-/// the verdict bit — and **only after a batched IT-MAC check passes**.
+/// **Tamper-evident secure greater-than over two SECRET operands** (see the module
+/// security tier for the model), opening only the verdict bit — and **only after a batched
+/// IT-MAC check passes**.
 ///
 /// Returns the boolean `a > b` (1 if `a > b`, else 0). The operands `a`, `b` are
 /// passed as cleartext here ONLY because this routine plays ALL parties in one
 /// process — it secret-shares their BITS as authenticated values internally and never
 /// reconstructs them, exactly as the dealer that shares them does. The ONLY value ever
-/// opened (besides the leakage-free `σ` of the MAC-check, which is identically 0 on an
-/// honest run) is the 1-bit verdict.
+/// opened, besides the two masked opens of the MAC-check, is the 1-bit verdict.
 ///
 /// ## Pipeline
 ///
 /// 1. Bit-decompose both operands into [`COMPARE_BITS`] authenticated bits.
 /// 2. Run the authenticated MSB-first comparator (`auth_greater_than_bits`) — every
 ///    gate a [`MacSession::auth_mul`].
-/// 3. **MAC-check the verdict** ([`MacSession::mac_check`]) BEFORE opening it — a
-///    tamper that leaves the verdict inconsistent with its MAC makes `σ ≠ 0` and
-///    this ABORTS with [`MpcError::MacCheckFailed`]. A value tamper on the second
-///    operand of a step-2 `auth_mul` is adopted, not caught (module security tier).
-/// 4. Open the (now MAC-verified) verdict.
+/// 3. **MAC-check the verdict and every gate operand**, then open the verdict
+///    ([`MacSession::mac_check_and_open`]). A deviation in any gate, in either operand
+///    slot, aborts with [`MpcError::MacCheckFailed`] and opens nothing.
 ///
 /// Both operands must be `< 2^`[`COMPARE_BITS`] (fail-closed). `n >= 2t+1`
-/// (fail-closed). Honest-majority, **tamper-evident-with-abort** (design §3 targets
-/// malicious-with-abort; see the module security tier).
+/// (fail-closed).
 pub fn malicious_greater_than(backend: &ShamirBackend, a: Fp, b: Fp) -> Result<bool, MpcError> {
     check_party_count(backend.parties(), backend.threshold())?;
     check_in_range("a", a)?;
@@ -221,18 +215,14 @@ pub fn malicious_greater_than(backend: &ShamirBackend, a: Fp, b: Fp) -> Result<b
     let b_bits = share_auth_bits(&mut session, b);
     let verdict = auth_greater_than_bits(&mut session, &a_bits, &b_bits, &key)?;
 
-    // MAC-CHECK BEFORE OPEN (design §2.5). Every authenticated multiplication in the
-    // chain folded its MAC into `verdict`; the verdict's MAC is α·verdict iff no gate
-    // was tampered. The batched check opens a leakage-free σ and aborts on σ != 0,
-    // BEFORE the verdict is acted on (the coZK-2025/1026 confidentiality discipline).
-    // `mac_check_and_open` hands back the verdict it just authenticated, so the bit we
-    // act on is the very bit the check covered — and it is opened exactly once.
+    // MAC-CHECK BEFORE OPEN (design §2.5): this verifies both operands of every gate above
+    // as well as the verdict, then opens the verdict, and hands back the very bit the
+    // check covered.
     let opened = session.mac_check_and_open(std::slice::from_ref(&verdict))?;
     verdict_bit(opened[0])
 }
 
-/// **Tamper-evident secure greater-than against a PUBLIC threshold** (not yet
-/// malicious-secure; see the module security tier) — the £100k
+/// **Tamper-evident secure greater-than against a PUBLIC threshold** — the £100k
 /// flatmate path. Returns `secret > threshold`, MAC-checked before open.
 ///
 /// The threshold is public, so its bits are public CONSTANTS and the per-bit products
@@ -296,8 +286,11 @@ fn auth_greater_than_public_bits(
 /// sharing `[verdict]` (the MAC is consumed by the check, never opened). The result is
 /// a degree-`t` sharing of a 0/1; this reconstructs it (robust where redundancy
 /// exists, like every other open) and returns the boolean. A non-boolean
-/// reconstruction is refused rather than coerced. This is the ONLY value the
-/// tamper-evident comparison path opens; the operands are never reconstructed.
+/// reconstruction is refused rather than coerced.
+///
+/// **This runs no MAC check.** Call it only on a verdict that
+/// [`MacSession::mac_check`] has already passed in the same session. The entry points of
+/// this module do not use it: they open through [`MacSession::mac_check_and_open`].
 pub fn open_auth_verdict(
     backend: &ShamirBackend,
     verdict: &AuthenticatedShare,
@@ -332,6 +325,8 @@ mod tests {
     //! - `tamper_in_*_is_caught`: a tampered gate / forged share / wrong re-sharing on
     //!   the authenticated chain makes the batched MAC-check ABORT
     //!   (`MpcError::MacCheckFailed`) — the witness that the upgrade is real.
+    //! - `a_tampered_second_operand_cannot_flip_the_verdict`: the slot whose tamper the
+    //!   gate's own MAC does not reveal (#4190).
     //! - `only_the_verdict_is_opened`: the operands are never reconstructed.
     use super::*;
     use crate::field::P;
@@ -406,19 +401,8 @@ mod tests {
     /// `eq`), and corrupt bit 0 of `a` into a consistent sharing of a DIFFERENT value
     /// without fixing its MAC (the canonical Hole-2 deviation).
     ///
-    /// HONESTY about WHICH guard fires: a *value*-only tamper on a chain INPUT (vs the
-    /// final product) is partially "healed" by downstream multiplications — `auth_mul`
-    /// carries the MAC forward as `[α·z] = [α·x]·[y]`, so a subsequent product over the
-    /// tampered value can re-establish a MAC that matches the tampered value, yet the
-    /// verdict then carries a NON-BIT value (here `2`, not `0`/`1`). So the abort comes
-    /// from whichever fail-closed guard fires FIRST on the corrupted execution — the
-    /// batched MAC-check (`σ != 0`, when the inconsistency survives to the open) OR the
-    /// non-boolean-verdict guard in [`open_auth_verdict`]. Either is a fail-closed
-    /// abort; the load-bearing property is that NO wrong boolean is returned. A tamper
-    /// of the FINAL product / verdict (the SPDZ in-model deviation — a wrong
-    /// `degree_reduce` re-sharing or a forged open share AFTER the MAC is committed) is
-    /// caught specifically by the MAC-check — see `tamper_in_the_verdict_is_caught` /
-    /// `auth_mul_chain_is_correct_and_tamper_evident`.
+    /// The bit is an operand of the chain's first gates, so the MAC-check itself rejects
+    /// it. The non-boolean guard in [`verdict_bit`] is a second line, not what fires here.
     #[test]
     fn tamper_in_an_operand_bit_aborts_fail_closed() {
         // Drive the chain manually so we can corrupt bit 0 of `a` mid-pipeline, then
@@ -433,18 +417,77 @@ mod tests {
         a_bits[0] = tamper_value(&a_bits[0]); // value+δ, MAC untouched
 
         let verdict = auth_greater_than_bits(&mut session, &a_bits, &b_bits, &key).unwrap();
-        // The public pipeline: MAC-check, then open. The corrupted execution must
-        // ABORT at one of the two — never return Ok(<wrong boolean>).
-        let outcome = session
-            .mac_check(std::slice::from_ref(&verdict))
-            .and_then(|()| open_auth_verdict(&backend, &verdict));
+        let outcome = session.mac_check_and_open(std::slice::from_ref(&verdict));
         assert!(
-            matches!(
-                outcome,
-                Err(MpcError::MacCheckFailed { .. }) | Err(MpcError::Protocol(_))
-            ),
-            "a tampered deciding operand bit must abort fail-closed (MAC-check or \
-             non-boolean-verdict guard), got {outcome:?}"
+            matches!(outcome, Err(MpcError::MacCheckFailed { .. })),
+            "a tampered deciding operand bit must abort at the MAC check, got {outcome:?}"
+        );
+    }
+
+    /// ACCEPTANCE (#4190): bit 0 of `b` is lowered from `1` to `0`, so `1 > 1` becomes
+    /// `1 > 0`. Every value downstream stays boolean, and `¬b` enters its gate in the
+    /// SECOND `auth_mul` slot, whose tamper the output's own MAC adopts. The verdict's MAC
+    /// is therefore consistent with the wrong answer; the check on the operands is what
+    /// aborts.
+    #[test]
+    fn a_tampered_second_operand_cannot_flip_the_verdict() {
+        let backend = ShamirBackend::new_seeded(5, 0x4190).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let key = session.mac_key();
+        let a = session.authenticated_share(Fp::one());
+        let b = session.authenticated_share(Fp::one());
+        let lowered: Vec<Share> = b
+            .value_shares()
+            .iter()
+            .map(|s| Share {
+                x: s.x,
+                y: s.y.sub(Fp::one()),
+            })
+            .collect();
+        let b = AuthenticatedShare::new(lowered, b.mac_shares().to_vec()).unwrap();
+
+        // The comparator's gate at the deciding bit: a ∧ ¬b.
+        let a_gt_b = auth_and_not(&mut session, &a, &b, &key).unwrap();
+        let flipped = backend.reconstruct(a_gt_b.value_shares()).unwrap();
+        assert_eq!(flipped, Fp::one(), "the tamper flips 1 > 1 to true");
+        assert_eq!(
+            backend.reconstruct(a_gt_b.mac_shares()).unwrap(),
+            session.alpha_for_test().mul(flipped),
+            "and the output's own MAC agrees with the wrong value"
+        );
+        let checked = session.mac_check_and_open(std::slice::from_ref(&a_gt_b));
+        assert!(
+            matches!(checked, Err(MpcError::MacCheckFailed { .. })),
+            "a tampered second operand must abort, got {checked:?}"
+        );
+
+        // The same deviation inside the full comparator.
+        drop(session);
+        let mut session = dealer.new_mac_session();
+        let key = session.mac_key();
+        let a_bits = share_auth_bits(&mut session, Fp::one());
+        let mut b_bits = share_auth_bits(&mut session, Fp::one());
+        b_bits[0] = {
+            let lowered = b_bits[0]
+                .value_shares()
+                .iter()
+                .map(|s| Share {
+                    x: s.x,
+                    y: s.y.sub(Fp::one()),
+                })
+                .collect();
+            AuthenticatedShare::new(lowered, b_bits[0].mac_shares().to_vec()).unwrap()
+        };
+        let verdict = auth_greater_than_bits(&mut session, &a_bits, &b_bits, &key).unwrap();
+        assert!(
+            open_auth_verdict(&backend, &verdict).unwrap(),
+            "unchecked, the comparator would report 1 > 1"
+        );
+        let checked = session.mac_check_and_open(std::slice::from_ref(&verdict));
+        assert!(
+            matches!(checked, Err(MpcError::MacCheckFailed { .. })),
+            "the comparator must abort, got {checked:?}"
         );
     }
 
