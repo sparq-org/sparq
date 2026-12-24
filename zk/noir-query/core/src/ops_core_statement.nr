@@ -78,9 +78,6 @@ pub fn check_suite_dataset<let C: u32>(
     count: u32, salt: [u8; 32], commitment: [u8; 32],
 ) {
     assert(count <= C, "credential count");
-    let mut bytes: [u8; 48 + C * 32] = [0; 48 + C * 32];
-    for i in 0..16 { bytes[i] = SUITE_DATASET_DOMAIN[i]; }
-    for i in 0..32 { bytes[16 + i] = salt[i]; }
     for c in 0..C {
         assert((c < count) | (messages[c] == 0), "message padding");
         // Occupied slots form a prefix in holder order.
@@ -88,10 +85,87 @@ pub fn check_suite_dataset<let C: u32>(
             assert((c >= count) | (issuers[earlier] != issuers[c]) | (contents[earlier] != contents[c]),
                 "duplicate credential content");
         }
-        let encoded: [u8; 32] = messages[c].to_be_bytes();
-        for i in 0..32 { bytes[48 + c * 32 + i] = encoded[i]; }
     }
-    assert(hash_sha256::sha256_var(bytes, 48 + count * 32) == commitment, "suite dataset commitment");
+    let digest = dataset_digest(messages, count, salt);
+    for i in 0..8 { assert(digest[i] as Field == be_word(commitment, 4 * i), "suite dataset commitment"); }
+}
+
+fn be_word<let N: u32>(bytes: [u8; N], start: u32) -> Field {
+    let mut word: Field = 0;
+    for i in 0..4 { word = word * 256 + bytes[start + i] as Field; }
+    word
+}
+
+unconstrained fn word_hint(word: Field) -> u32 { word as u32 }
+
+// SHA-256 of the domain, the salt and count messages. The caller has checked
+// that count is at most C and that every later message is zero, so the
+// padding of each possible length can be added at its fixed place.
+fn dataset_digest<let C: u32>(messages: [Field; C], count: u32, salt: [u8; 32]) -> [u32; 8] {
+    let mut words = [[0 as Field; 16]; (C * 32 + 120) / 64];
+    for i in 0..4 { words[0][i] = be_word(SUITE_DATASET_DOMAIN, 4 * i); }
+    for i in 0..8 { words[0][4 + i] = be_word(salt, 4 * i); }
+    for c in 0..C {
+        let encoded: [u8; 32] = messages[c].to_be_bytes();
+        for i in 0..8 {
+            let at = 12 + 8 * c + i;
+            words[at / 16][at % 16] = be_word(encoded, 4 * i);
+        }
+    }
+    let mut last = [false; (C * 32 + 120) / 64];
+    for c in 0..C + 1 {
+        let chosen = count == c;
+        let at = 12 + 8 * c;
+        let block = (c * 32 + 56) / 64;
+        words[at / 16][at % 16] = words[at / 16][at % 16] + chosen as Field * 0x80000000;
+        words[block][15] = words[block][15] + chosen as Field * (8 * (48 + 32 * c)) as Field;
+        last[block] = last[block] | chosen;
+    }
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut digest = state;
+    for block in 0..(C * 32 + 120) / 64 {
+        let mut input: [u32; 16] = [0; 16];
+        for i in 0..16 {
+            // Safety: the word's type bounds it and the sum fixes its value.
+            input[i] = unsafe { word_hint(words[block][i]) };
+            assert(input[i] as Field == words[block][i], "suite dataset word");
+        }
+        state = std::hash::sha256_compression(input, state);
+        if last[block] { digest = state; }
+    }
+    digest
+}
+
+#[test]
+fn dataset_digest_matches_the_byte_hash() {
+    dataset_digests::<1>();
+    dataset_digests::<2>();
+    dataset_digests::<3>();
+    dataset_digests::<4>();
+    dataset_digests::<5>();
+}
+
+fn dataset_digests<let C: u32>() {
+    let mut salt: [u8; 32] = [0; 32];
+    for i in 0..32 { salt[i] = (i * 37 + 200) as u8; }
+    for count in 0..C + 1 {
+        let mut messages = [0; C];
+        let mut bytes: [u8; 48 + C * 32] = [0; 48 + C * 32];
+        for i in 0..16 { bytes[i] = SUITE_DATASET_DOMAIN[i]; }
+        for i in 0..32 { bytes[16 + i] = salt[i]; }
+        for c in 0..C {
+            if c < count {
+                messages[c] = -(c as Field * 0x123456789abcdef0123456789abcdef + 1);
+                let encoded: [u8; 32] = messages[c].to_be_bytes();
+                for i in 0..32 { bytes[48 + c * 32 + i] = encoded[i]; }
+            }
+        }
+        let digest = dataset_digest(messages, count, salt);
+        let expected = hash_sha256::sha256_var(bytes, 48 + count * 32);
+        for i in 0..8 { assert(digest[i] as Field == be_word(expected, 4 * i)); }
+    }
 }
 
 /// Canonical policy words. Policy enforcement is supplied by the envelope consumer.
