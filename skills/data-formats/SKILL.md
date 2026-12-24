@@ -134,6 +134,8 @@ to checkpoint. Direct
 frames first. `finish_txn()` checkpoints when retained journal bytes reach the internal
 `JOURNAL_CHECKPOINT_BYTES` limit (128 KiB), bounding recovery work while amortizing
 checkpoint writes across small updates. A single frame can exceed that limit.
+Until `finish_txn()`, `check_writable()`, a second commit and the engine's update entry
+points all refuse. After an interrupted materialization, reopen the store.
 
 For an actor or other serial writer, call `begin_group()?`, run journaled updates
 with their usual materialization and `finish_txn()`, then `commit_group()?` before
@@ -846,7 +848,8 @@ Rules that follow:
   directory already holds `g`'s state: `g.restore_in_place(other)` replaces it with another
   image (the supported in-place rewrite), `g.compact()` folds the log into its base, and
   `g.is_backed_by(dir)` tells the case apart. A fork of `g` cannot save over `g`'s directory
-  either.
+  either. A save or external build over another store's directory replaces it, write-ahead
+  log included; an unreplayed transaction journal there still refuses it.
 - **Ownership is per root, checked when a directory is claimed.** Every store directory
   carries a marker file, `sparq-store` (`root <id>` or `child <id>`, the id a random identity
   kept for the store's life), written before anything else. Opening, saving or building at a

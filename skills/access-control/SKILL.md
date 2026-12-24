@@ -34,8 +34,9 @@ On a directory-backed dataset, authorization materialization creates `<urn:sparq
 with `ensure_named` and logs only the inserted and deleted triples relative to the
 previous view. An unchanged view adds no WAL frames. Absent reserved slots are not dropped.
 The dataset retains its durable root and named-graph manifest across repeated rebuilds.
-`PodStore::new` removes reserved input graphs through durable drops when possible;
-if removal cannot complete, it serves a fork as before.
+`PodStore::new` removes reserved input graphs through durable drops. A store that must be
+reopened first (frozen, or with an unfinished journal frame), or whose drops fail, stays
+attached with every request denied; an ordinary read-only input is served from a fork.
 `put_acl`/`delete_acl` and their ACP variants refuse directory-backed stores because
 slot replacement and rollback require an in-memory dataset. Use the session-checked
 SPARQL update methods for durable rule edits.
@@ -335,9 +336,11 @@ Materialize the authorization view from the access-control documents, then enfor
   access to its condition; a blind `INSERT DATA`/`DELETE DATA` needs none. The WHERE is
   evaluated once: a `GRAPH ?var` write target is authorized against the graphs that
   evaluation instantiates, before anything is written. In a multi-operation request a
-  denial in any operation leaves the store untouched; on a directory-backed store such an
-  operation must still be sent on its own (a multi-operation request that includes one is
-  refused there). Every update entry point
+  denial in any operation leaves the store untouched; on a directory-backed store the whole
+  request, graph creations and removals included, is one journal frame. Two directory-backed
+  cases still need such an operation sent on its own: an in-memory root over
+  directory-backed named graphs, and a request that drops a name stored more than once.
+  Every update entry point
   takes one path: the update runs on a fork, what it actually wrote is authorized against
   the view in force (so a later operation cannot reach a graph an earlier one named), rules
   it leaves are materialized on the fork first (rules that cannot be **refuse the update**),
@@ -361,10 +364,8 @@ Materialize the authorization view from the access-control documents, then enfor
   unless an allowlisted base is installed via `sparq_engine::with_load_base`). A caller
   wanting a hard ceiling on those must add it itself. A budget can only add a failure mode,
   never widen authorization; an unlimited budget is byte-for-byte `update_as`. Failure
-  semantics are `update_as`'s, including its engine-inherited **non-atomicity on error**
-  across a `;`-separated multi-operation request (a single operation's WHERE is fully
-  evaluated before any of its delta lands, so the common over-budget case mutates
-  nothing).
+  semantics are `update_as`'s: exhausting the budget anywhere in a `;`-separated request
+  discards all of it.
 - `store.put_acl(acl_iri, content, format) -> AclWriteOutcome` /
   `store.delete_acl(acl_iri)` (+ `…_acp` variants) — **authoritative ACL write-through**
   (issue #992 FR-3, sq-snopa.5): the LDP `PUT`/`DELETE /resource.acl` STORAGE

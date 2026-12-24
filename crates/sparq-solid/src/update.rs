@@ -32,9 +32,8 @@
 //!   evaluation, so the graphs authorized are exactly the graphs written. A destination
 //!   that is not a writable named graph denies the update before it writes anything.
 //!   The whole request runs on a fork and is committed only once every operation has
-//!   been authorized, so a denial in any operation leaves the store untouched. On a
-//!   directory-backed store such an operation must still be the whole request: a request
-//!   with several operations that includes one is refused there;
+//!   been authorized, so a denial in any operation leaves the store untouched. A
+//!   directory-backed store commits the whole request as one journal frame;
 //! - a target whose graph name cannot be determined statically — a `CLEAR`/`DROP` of
 //!   `ALL`/`NAMED` graphs — is treated *conservatively*: the actor must be able to write
 //!   **every** named graph currently in the store, or the whole update is denied.
@@ -275,6 +274,31 @@ fn store_named_graphs(graph: &sparq_core::Graph) -> Vec<NamedNode> {
         .collect()
 }
 
+/// Whether `upd` drops a graph name that `graph` stores more than once.
+pub(crate) fn drops_repeated_name(graph: &sparq_core::Graph, upd: &Update) -> bool {
+    let mut dropped = FxHashSet::default();
+    let mut all = false;
+    for op in &upd.operations {
+        if let GraphUpdateOperation::Drop { graph: target, .. } = op {
+            match target {
+                GraphTarget::NamedNode(n) => {
+                    dropped.insert(n.as_str());
+                }
+                GraphTarget::NamedGraphs | GraphTarget::AllGraphs => all = true,
+                GraphTarget::DefaultGraph => {}
+            }
+        }
+    }
+    if !all && dropped.is_empty() {
+        return false;
+    }
+    let mut seen = FxHashSet::default();
+    graph.named().iter().any(|(name, _)| match name {
+        Term::NamedNode(n) if all || dropped.contains(n.as_str()) => !seen.insert(n.as_str()),
+        _ => false,
+    })
+}
+
 /// The outcome of [`check`]: either the (deduped) set of graph names the permitted
 /// update may touch — used to decide re-materialization — or a deny reason.
 pub(crate) struct Permit {
@@ -474,15 +498,18 @@ pub(crate) fn check(
     let mut reqs = analyze(upd);
 
     // A `GRAPH ?var` target is authorized while its operation runs on the fork, so a denial
-    // in any operation discards the whole request. On a directory-backed store the commit of a
-    // multi-operation request is not yet one durable unit when it creates or removes graphs, so
-    // there such an operation must still be the whole request. The check covers every named
-    // graph (a dataset with any durable one counts), and a graph the request creates is durable
-    // only under a directory-backed root (`Graph::ensure_named`), which this already refuses.
-    if reqs.var_graphs && upd.operations.len() > 1 && graph.is_directory_backed() {
+    // in any operation discards the whole request. The root's journal then commits the
+    // request as one frame. Durable named graphs under an in-memory root (a rebuilt default
+    // graph) have no such journal, so there the operation must still be the whole request.
+    if reqs.var_graphs
+        && upd.operations.len() > 1
+        && graph.is_directory_backed()
+        && graph.persist_dir().is_none()
+    {
         return Err(
-            "update denied: on a directory-backed store, a DELETE/INSERT … WHERE with a \
-             variable GRAPH target must be sent as a request of its own"
+            "update denied: without a directory-backed default graph to journal it, a \
+             DELETE/INSERT … WHERE with a variable GRAPH target must be sent as a request \
+             of its own"
                 .to_owned(),
         );
     }
@@ -531,6 +558,21 @@ pub(crate) fn check(
     // footing as an `.acl` write.
     if reqs.graphs.iter().any(|(g, _)| affects_auth_view(g.as_str(), group_docs)) {
         reqs.rematerialize_hint = true;
+    }
+
+    // Replaying a drop is idempotent only for a name stored once: a dataset saved with
+    // several graphs of one name uncovers the next one.
+    if reqs.var_graphs
+        && upd.operations.len() > 1
+        && graph.is_directory_backed()
+        && drops_repeated_name(graph, upd)
+    {
+        return Err(
+            "update denied: the request drops a graph name this dataset stores more than \
+             once, so its DELETE/INSERT … WHERE with a variable GRAPH target must be sent \
+             as a request of its own"
+                .to_owned(),
+        );
     }
 
     let rematerialize = reqs.rematerialize_hint || reqs.wildcard.is_some();

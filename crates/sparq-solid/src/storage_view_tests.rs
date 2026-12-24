@@ -226,3 +226,81 @@ fn persistent_view_write_failure_disables_grants_even_when_cleanup_is_refused() 
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn constructor_forks_only_ordinary_read_only_images() {
+    let (dir, mut store) = pod("frozen-reader");
+    store
+        .graph_unchecked_mut()
+        .apply_delta_nquads(
+            &format!("<{DOC}.acl#r> <{ACL}mode> <{ACL}Write> <{DOC}.acl> ."),
+            "",
+        )
+        .unwrap();
+    drop(store);
+    let request = format!(
+        "CLEAR GRAPH <{DOC}> ; INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} \
+         WHERE {{ VALUES ?g {{ <{DOC}> }} }}"
+    );
+    let session = Session {
+        agent: Some(ALICE),
+        ..Session::default()
+    };
+    for frozen in [true, false] {
+        let mut graph = Graph::open_read_only(&dir).unwrap();
+        if frozen {
+            graph.freeze_for_test("directory swap failed");
+        }
+        let mut pod = PodStore::new(graph);
+        assert_eq!(pod.graph().is_frozen(), frozen);
+        assert_eq!(pod.materialize_wac().is_ok(), !frozen);
+        assert_eq!(pod.decide(&session, DOC, Mode::Read).allow, !frozen);
+        assert_eq!(pod.update_as(&session, &request).is_ok(), !frozen);
+        let child = pod.graph().named_graph(&named(DOC)).unwrap();
+        let rows: Vec<_> = child
+            .iter_ids()
+            .map(|ids| ids.map(|id| child.dict().term(id).to_string()))
+            .collect();
+        if frozen {
+            assert_eq!(
+                rows,
+                [[
+                    format!("<{DOC}#it>"),
+                    "<https://ex.dev/p>".into(),
+                    "\"value\"".into()
+                ]]
+            );
+        } else {
+            assert_eq!(rows, [["<urn:s>", "<urn:p>", "<urn:new>"]]);
+        }
+    }
+    let recovered = Graph::open(&dir).unwrap();
+    let child = recovered.named_graph(&named(DOC)).unwrap();
+    assert_eq!(child.len(), 1);
+    assert!(child.id_of(&named("urn:new")).is_none());
+    drop(recovered);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A frame left unfinished through the raw graph keeps its directory: serving an in-memory
+/// fork instead would accept writes the reopened store does not have.
+#[test]
+fn constructor_keeps_a_store_with_an_unfinished_frame_attached() {
+    let (dir, store) = pod("unfinished");
+    let session = Session {
+        agent: Some(ALICE),
+        ..Session::default()
+    };
+    let mut graph = store.graph;
+    graph
+        .commit_txn_ops(&[sparq_core::TxnOp::Drop(named(DOC))])
+        .unwrap();
+    let mut store = PodStore::new(graph);
+    assert!(store.graph().is_directory_backed());
+    assert!(store.materialize_wac().is_err());
+    assert!(!store.decide(&session, DOC, Mode::Read).allow);
+    assert!(store.update_as(&session, "INSERT DATA {}").is_err());
+    drop(store);
+    assert!(Graph::open(&dir).unwrap().named_graph(&named(DOC)).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}

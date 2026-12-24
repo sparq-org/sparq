@@ -1061,6 +1061,7 @@ fn apply_update_in_place(
     mut sink: EffectSink,
     mut authorize: Option<&mut WriteAuthorizer<'_>>,
 ) -> Result<(), String> {
+    graph.check_writable()?;
     for op in &upd.operations {
         match op {
             GraphUpdateOperation::InsertData { data } => {
@@ -1228,6 +1229,12 @@ pub fn apply_effects_checked(
     graph: &mut Graph,
     effects: &[UpdateEffect],
 ) -> Result<(), ApplyError> {
+    // An earlier update interrupted after its commit point (a caught panic) must be
+    // recovered by a reopen before another one runs.
+    graph.check_writable().map_err(|message| ApplyError {
+        applied: false,
+        message,
+    })?;
     // (sq-ycle) (1) RESOLVE + (2) COMMIT: the single durable commit point for the body.
     let ops = resolve_effect_ops(graph, effects);
     graph
@@ -1716,6 +1723,30 @@ mod tests {
             "retractions then the existence record: {:?}",
             dropped
         );
+    }
+
+    /// An update interrupted after its commit point leaves the store to its reopen.
+    #[cfg(feature = "parallel")] // mmap comes from the sparq-core dev-dep
+    #[test]
+    fn an_unfinished_frame_refuses_every_update_until_the_reopen() {
+        let dir = std::env::temp_dir().join(format!("sparq_unfinished_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::new().save(&dir).unwrap();
+        let mut graph = Graph::open(&dir).unwrap();
+        let effects = captured("", "INSERT DATA { <urn:s> <urn:p> <urn:first> }");
+        let frame = resolve_effect_ops(&graph, &effects);
+        graph.commit_txn_ops(&frame).unwrap();
+        let second = "INSERT DATA { <urn:s> <urn:p> <urn:second> }";
+        assert!(!apply_effects_checked(&mut graph, &captured("", second)).unwrap_err().applied);
+        assert!(update_in_place(&mut graph, second).is_err());
+        assert!(graph.is_empty());
+        drop(graph);
+        let mut graph = Graph::open(&dir).unwrap();
+        assert_eq!(graph.len(), 1);
+        update_in_place(&mut graph, second).unwrap();
+        assert_eq!(graph.len(), 2);
+        drop(graph);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Committed empty graph creation survives a reopen before materialization.

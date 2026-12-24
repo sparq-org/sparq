@@ -507,18 +507,17 @@ impl PodStore {
     /// # Ok::<(), String>(())
     /// ```
     ///
-    /// A graph that refuses writes (opened read-only, or frozen) is replaced by an in-memory
-    /// [`fork`](Graph::fork) of it. A directory-backed input removes reserved slots through
-    /// durable drops, retaining its root; if that cannot complete, it uses a fork instead.
+    /// A graph opened read-only is replaced by an in-memory [`fork`](Graph::fork) of it. A
+    /// directory-backed input removes reserved slots through durable drops. A store that must
+    /// be reopened first (frozen, or with an unfinished journal frame), or whose drops fail,
+    /// is kept as it is: every request is denied and every update refused.
     /// Only views materialized by this store are served.
     pub fn new(mut graph: Graph) -> PodStore {
-        if graph.check_writable().is_err() {
+        if graph.check_writable().is_err() && !graph.is_frozen() && !graph.is_directory_backed() {
             graph = graph.fork();
         }
-        if loader::strip_reserved_graphs(&mut graph).is_err() {
-            graph = graph.fork();
-            loader::strip_reserved_graphs(&mut graph).expect("a fork is in memory");
-        }
+        let view_dropped = graph.check_writable().is_err()
+            || loader::strip_reserved_graphs(&mut graph).is_err();
         PodStore {
             graph,
             auth: Arc::new(AuthIndex::default()),
@@ -529,7 +528,7 @@ impl PodStore {
             cache: session_cache::SessionCache::new(), // sq-cnuqd: bounded + sharded
             #[cfg(feature = "odrl-bridge")]
             bridge_ledger: odrl_bridge::BridgeLedger::new(),
-            view_dropped: false,
+            view_dropped,
             last_rebuild: None,
             #[cfg(feature = "odrl-bridge")]
             odrl: odrl_enforce::OdrlEnforcement::default(),
@@ -2156,11 +2155,15 @@ impl PodStore {
     ///   (never permissive), at the cost of denying some updates a per-solution check
     ///   might allow.
     ///
+    /// A request commits as a whole or not at all, however many operations it has. On a
+    /// directory-backed store its triple changes, graph creations and graph removals are one
+    /// journal frame, so a crash cannot leave part of it either.
+    ///
     /// On a permitted update that touched an `.acl`/`.acr`/group document — a static
     /// control-doc write, a static write to a graph the current access-control documents
     /// reference via `acl:agentGroup` (a **group document**, which has no naming
-    /// convention and so is recognized by that reference), any precisely-resolved
-    /// variable-graph update, or any graph-wildcard update — the auth view is
+    /// convention and so is recognized by that reference), a variable-graph write that
+    /// reached one of these, or any graph-wildcard update — the auth view is
     /// **re-materialized** automatically (WAC by default; pass
     /// [`PodStore::update_as_acp`] for ACP pods), so a changed rule takes effect on the
     /// next call.
@@ -2237,13 +2240,8 @@ impl PodStore {
     /// refusing the operations. Authorization is unchanged — a budget can only turn a
     /// permitted update into an error, never a denied one into a write.
     ///
-    /// Failure semantics are otherwise exactly [`PodStore::update_as`]'s, including its
-    /// engine-inherited **non-atomicity on error**: a budget that trips part-way through a
-    /// multi-operation (`;`-separated) request leaves the earlier operations' prefix
-    /// applied. A single operation's WHERE is fully evaluated before any of its delta is
-    /// applied, so the common case — one over-budget `DELETE/INSERT … WHERE` — mutates
-    /// nothing. A caller needing all-or-nothing request semantics should wrap this in its
-    /// own fork/commit, exactly as it must around [`PodStore::update_as`].
+    /// Failure semantics are otherwise exactly [`PodStore::update_as`]'s: a budget that trips
+    /// part-way through a multi-operation (`;`-separated) request discards all of it.
     ///
     /// An unlimited budget is byte-for-byte [`PodStore::update_as`].
     ///

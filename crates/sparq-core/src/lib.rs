@@ -2328,6 +2328,7 @@ impl Graph {
         dir: &std::path::Path,
         layout: ImageLayout,
     ) -> std::io::Result<()> {
+        remove_replaced_wal(dir)?;
         let named_dir = dir.join(NAMED_SUBDIR);
         let manifest = dir.join(NAMED_MANIFEST);
         if self.named.is_empty() {
@@ -3949,10 +3950,15 @@ impl Graph {
             if let Err(e) = self.begin_durable_write() {
                 return Err((false, format!("txn journal commit failed: {}", e)));
             }
+            // An interrupted materialization leaves its frame open: only a reopen redoes it.
+            if tree.materializing() {
+                return Err((false, UNFINISHED_FRAME.to_owned()));
+            }
             // An empty batch needs no journal frame.
             if ops.is_empty() {
                 return Ok(());
             }
+            self.check_slot_headroom(ops).map_err(|e| (false, e))?;
             if let Some(j) = &self.txn {
                 tree.prepare_journal(j).map_err(|e| (false, e.to_string()))?;
             }
@@ -3977,6 +3983,31 @@ impl Graph {
         Ok(())
     }
 
+    /// Refuses a frame that creates named graphs when slot ids are nearly exhausted. An
+    /// allocation that fails after the commit point would fail again on every replay, and an
+    /// interrupted recovery consumes further ids.
+    #[cfg(feature = "mmap")]
+    fn check_slot_headroom(&self, ops: &[TxnOp]) -> Result<(), String> {
+        if self.next_slot < u32::MAX - SLOT_HEADROOM {
+            return Ok(());
+        }
+        let mut dropped = std::collections::HashSet::new();
+        for op in ops {
+            match op {
+                TxnOp::Drop(name) => {
+                    dropped.insert(name);
+                }
+                TxnOp::Create(name) | TxnOp::Insert { slot: Some(name), .. }
+                    if dropped.contains(name) || self.named_graph_index(name).is_none() =>
+                {
+                    return Err(NO_SLOT_LEFT.to_owned());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Starts a group of journaled updates on this graph. Nested groups are refused.
     /// Materialize and finish each update as usual, but withhold all results (including
     /// reads of those updates) until [`commit_group`](Self::commit_group) succeeds.
@@ -3998,7 +4029,7 @@ impl Graph {
     /// the tree; discard the handle and reopen to recover. There is no rollback of memory.
     /// Refuses unfinished materialization. Checkpoints if the retained journal is due.
     pub fn commit_group(&mut self) -> Result<(), String> {
-        self.check_writable()?;
+        self.refuse_if_detached()?;
         #[cfg(feature = "mmap")]
         if self.txn.is_some() {
             let tree = std::sync::Arc::clone(&self.tree);
@@ -4529,10 +4560,7 @@ impl Graph {
     fn claim_named_slot(&mut self, named_dir: &std::path::Path) -> Result<u32, String> {
         loop {
             let slot = self.next_slot;
-            self.next_slot = slot.checked_add(1).ok_or_else(|| {
-                "no named-graph slot id is left in this store; re-save it with save() to renumber"
-                    .to_string()
-            })?;
+            self.next_slot = slot.checked_add(1).ok_or_else(|| NO_SLOT_LEFT.to_owned())?;
             let path = named_dir.join(slot.to_string());
             match fault_point("reserve-slot", &path).and_then(|()| std::fs::create_dir(&path)) {
                 Ok(()) => return Ok(slot),
@@ -5186,12 +5214,18 @@ impl Graph {
     }
 
     /// `Err` when this graph refuses writes: it was opened read-only (`Graph::open_read_only`),
-    /// or a failed directory swap froze it ([`is_frozen`](Self::is_frozen)). A caller that
+    /// a failed directory swap froze it ([`is_frozen`](Self::is_frozen)), or its tree has a
+    /// committed journal frame that is not materialized yet. A caller that
     /// replaces a graph with a rebuilt copy (an update or reasoning pass that returns a new
     /// graph) checks this first, so a read-only graph is never silently swapped for a writable
     /// in-memory one.
     pub fn check_writable(&self) -> Result<(), String> {
-        self.refuse_if_detached()
+        self.refuse_if_detached()?;
+        #[cfg(feature = "mmap")]
+        if self.tree.materializing() {
+            return Err(UNFINISHED_FRAME.to_owned());
+        }
+        Ok(())
     }
 
     fn refuse_if_detached(&self) -> Result<(), String> {
@@ -5221,10 +5255,13 @@ impl Graph {
     /// (sq-ft7u) The directory this graph is durably backed by (its `--persist` dir),
     /// or `None` for an in-memory graph. To restore that directory while this graph is open
     /// from it, use [`restore_in_place`](Self::restore_in_place), which swaps it under the lock
-    /// this graph holds and releases the graph's files itself.
-    #[cfg(feature = "mmap")]
+    /// this graph holds and releases the graph's files itself. Always `None` without the
+    /// `mmap` feature.
     pub fn persist_dir(&self) -> Option<std::path::PathBuf> {
-        self.wal.dir()
+        #[cfg(feature = "mmap")]
+        return self.wal.dir();
+        #[cfg(not(feature = "mmap"))]
+        None
     }
 
     /// Adopts legacy staging for an absent store directory and recovers its recorded swap.
@@ -5748,7 +5785,18 @@ fn finish_external_build(dir: &std::path::Path, scratch: ScratchDir) -> std::io:
     }
     TripleStore::open(dir, None)?.save_pred_stats(dir)?;
     drop(scratch);
+    remove_replaced_wal(dir)?;
     fsync_files_in(dir)
+}
+
+/// Removes the write-ahead log of the store a save or build has just overwritten: its
+/// records describe the old base, and the next open would replay them over the new one.
+#[cfg(feature = "mmap")]
+fn remove_replaced_wal(dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(Wal::path(dir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// The lock on `dir` to hold while a build writes it ([`dir_lock`]), and its resolved path.
@@ -7263,6 +7311,18 @@ fn staging_sibling(dir: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     name.push(suffix);
     dir.with_file_name(name)
 }
+
+/// Slot ids kept back from journaled frames ([`Graph::check_slot_headroom`]).
+#[cfg(feature = "mmap")]
+const SLOT_HEADROOM: u32 = 1 << 24;
+
+#[cfg(feature = "mmap")]
+const NO_SLOT_LEFT: &str =
+    "no named-graph slot id is left in this store; re-save it with save() to renumber";
+
+#[cfg(feature = "mmap")]
+const UNFINISHED_FRAME: &str = "a committed journal frame is not materialized yet; \
+     finish it, or reopen the store to recover it";
 
 /// Finds an unreplayed transaction journal in this graph tree.
 #[cfg(feature = "mmap")]
@@ -16752,7 +16812,7 @@ mod tests {
 
     /// Copies a directory tree for recovery fixtures.
     #[cfg(feature = "mmap")]
-    fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    pub(super) fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
         std::fs::create_dir_all(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;

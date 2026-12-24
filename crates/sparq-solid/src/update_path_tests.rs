@@ -771,3 +771,182 @@ fn panicking_rollback_hook_restores_the_request_budget() {
 fn panicking_post_commit_hook_restores_the_request_budget() {
     panicking_rebuild_hook(false);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn durable_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sparq-pod-{tag}-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    dir
+}
+
+/// A multi-operation request with variable graph targets, recovered from each stage a crash
+/// can leave: a torn frame, a frame alone, and a frame its checkpoint already covers.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_variable_graph_request_recovers_membership_and_contents_together() {
+    const NEW: &str = "https://pod.ex/notes/new";
+    const EMPTY: &str = "https://pod.ex/notes/empty";
+    let tmp = durable_dir("redo");
+    let named = |iri: &str| Term::NamedNode(NamedNode::new_unchecked(iri));
+    let mut memory = pod();
+    for (name, value) in [(NEW, "first"), (EMPTY, "old")] {
+        let old = Graph::load_str(&format!("<urn:s> <urn:p> <urn:{value}> ."), "nt").unwrap();
+        memory.graph_unchecked_mut().add_named(named(name), old).unwrap();
+    }
+    memory.materialize_wac().unwrap();
+    let live = tmp.join("live");
+    memory.graph().save(&live).unwrap();
+    let mut store = PodStore::new(Graph::open(&live).unwrap());
+    store.materialize_wac().unwrap();
+    let [torn, pending] = ["torn", "pending"].map(|stage| tmp.join(stage));
+    store.graph().save_compressed(&torn).unwrap();
+    store.graph().save(&pending).unwrap();
+    let before = snapshot(store.graph()).0;
+    let request = format!(
+        "DROP GRAPH <{NEW}> ; DROP GRAPH <{EMPTY}> ; \
+         INSERT DATA {{ GRAPH <{N1}> {{ <urn:s> <urn:next> <{NEW}> }} }} ; \
+         INSERT {{ GRAPH ?g {{ <urn:s> <{TITLE}> ?title }} }} \
+         WHERE {{ GRAPH <{N1}> {{ <urn:s> <urn:next> ?g . <{N1}#it> <{TITLE}> ?title }} }} ; \
+         DROP GRAPH <{N1}> ; CREATE GRAPH <{EMPTY}>"
+    );
+    for pod in [&mut memory, &mut store] {
+        pod.update_as(&session(ALICE), &request).unwrap();
+    }
+    let after = snapshot(store.graph()).0;
+    assert_eq!(after, snapshot(memory.graph()).0, "the durable store differs from the request");
+    let notes: Vec<_> = after
+        .iter()
+        .filter(|line| line.contains("/notes/") && !line.starts_with("<urn:sparq:auth>"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            &format!("<{NEW}> <urn:s> <{TITLE}> \"old\""),
+            &format!("graph <{EMPTY}>"),
+            &format!("graph <{NEW}>"),
+        ]
+    );
+    let frame = std::fs::read(live.join("txn.log")).unwrap();
+    drop(store); // checkpoints and retires the frame
+    assert!(std::fs::read(live.join("txn.log")).unwrap().is_empty());
+    std::fs::write(live.join("txn.log"), &frame).unwrap();
+    std::fs::write(pending.join("txn.log"), &frame).unwrap();
+    std::fs::write(torn.join("txn.log"), &frame[..frame.len() - 1]).unwrap();
+    for (dir, expected) in [(&live, &after), (&pending, &after), (&torn, &before)] {
+        assert_eq!(&snapshot(&Graph::open_read_only(dir).unwrap()).0, expected, "{dir:?}");
+        for _ in 0..2 {
+            assert_eq!(&snapshot(&Graph::open(dir).unwrap()).0, expected, "{dir:?}");
+        }
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+/// Dropping one of several graphs of a name is not repeatable on recovery, so a variable
+/// target cannot share a request with it. Other requests keep their behavior.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_repeated_name_is_not_dropped_beside_a_variable_target() {
+    let dir = durable_dir("repeated");
+    let mut seed = pod();
+    let copy = Graph::load_str("<urn:s> <urn:p> <urn:second> .", "nt").unwrap();
+    let n1 = Term::NamedNode(NamedNode::new_unchecked(N1));
+    seed.graph_unchecked_mut().add_named(n1.clone(), copy).unwrap();
+    seed.graph().save(&dir).unwrap();
+    let mut store = PodStore::new(Graph::open(&dir).unwrap());
+    store.materialize_wac().unwrap();
+    let copies = |s: &PodStore| s.graph().named().iter().filter(|(n, _)| *n == n1).count();
+    let before = snapshot(store.graph()).0;
+    let write = format!(
+        "INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} WHERE {{ VALUES ?g {{ <{N1}> }} }}"
+    );
+    let drop_n1 = format!("DROP GRAPH <{N1}>");
+    for request in [format!("{drop_n1} ; {write}"), format!("{write} ; {drop_n1}")] {
+        let e = store.update_as(&session(ALICE), &request).unwrap_err();
+        assert!(e.contains("more than once"), "{e}");
+        assert_eq!(snapshot(store.graph()).0, before);
+    }
+    for (request, repeated) in [
+        ("DROP NAMED", true),
+        ("DROP ALL", true),
+        ("CLEAR NAMED", false),
+        ("DROP DEFAULT", false),
+        ("DROP GRAPH <urn:other>", false),
+    ] {
+        let parsed = spargebra::SparqlParser::new().parse_update(request).unwrap();
+        assert_eq!(crate::update::drops_repeated_name(store.graph(), &parsed), repeated, "{request}");
+    }
+    store.update_as(&session(ALICE), &format!("CLEAR GRAPH <{N1}> ; {write}")).unwrap();
+    assert_eq!(copies(&store), 2);
+    store.update_as(&session(ALICE), &drop_n1).unwrap();
+    assert_eq!(copies(&store), 1);
+    // The name is unique again.
+    store.update_as(&session(ALICE), &format!("{drop_n1} ; {write}")).unwrap();
+    assert_eq!(copies(&store), 1);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A permission the request itself writes does not cover its later operations.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_durable_request_is_authorized_by_the_rules_before_it() {
+    const LOCKED: &str = "https://pod.ex/locked";
+    let dir = durable_dir("prior-rules");
+    let acl = "http://www.w3.org/ns/auth/acl#";
+    let mut seed = pod();
+    seed.graph_unchecked_mut()
+        .apply_delta_nquads(
+            &format!(
+                "<{LOCKED}> <urn:p> <urn:old> <{LOCKED}> .\n\
+                 <{LOCKED}.acl#r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{acl}Authorization> <{LOCKED}.acl> .\n\
+                 <{LOCKED}.acl#r> <{acl}accessTo> <{LOCKED}> <{LOCKED}.acl> .\n\
+                 <{LOCKED}.acl#r> <{acl}agent> <{ALICE}> <{LOCKED}.acl> .\n\
+                 <{LOCKED}.acl#r> <{acl}mode> <{acl}Control> <{LOCKED}.acl> ."
+            ),
+            "",
+        )
+        .unwrap();
+    seed.graph().save(&dir).unwrap();
+    let mut store = PodStore::new(Graph::open(&dir).unwrap());
+    store.materialize_wac().unwrap();
+    let before = snapshot(store.graph()).0;
+    let grant = format!(
+        "INSERT DATA {{ GRAPH <{LOCKED}.acl> {{ <{LOCKED}.acl#r> <{acl}mode> <{acl}Write> }} }}"
+    );
+    let write = format!(
+        "INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} WHERE {{ VALUES ?g {{ <{LOCKED}> }} }}"
+    );
+    let e = store
+        .update_as(&session(ALICE), &format!("{grant} ; {write}"))
+        .expect_err("the second operation needs a permission only the first one gives");
+    assert!(e.contains(LOCKED), "{e}");
+    assert_eq!(snapshot(store.graph()).0, before);
+    store.update_as(&session(ALICE), &grant).unwrap();
+    store.update_as(&session(ALICE), &write).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Durable named graphs under a rebuilt in-memory default graph have no common journal.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn without_a_root_journal_a_variable_target_is_sent_on_its_own() {
+    let dir = durable_dir("rootless");
+    pod().graph().save(&dir).unwrap();
+    let mut graph = Graph::open(&dir).unwrap();
+    graph.rebuild_default(|_, _| ()).unwrap();
+    let mut store = PodStore::new(graph);
+    store.materialize_wac().unwrap();
+    let before = snapshot(store.graph()).0;
+    let write = format!(
+        "INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} WHERE {{ VALUES ?g {{ <{N1}> }} }}"
+    );
+    let e = store
+        .update_as(&session(ALICE), &format!("CLEAR GRAPH <{N1}> ; {write}"))
+        .unwrap_err();
+    assert!(e.contains("a request of its own"), "{e}");
+    assert_eq!(snapshot(store.graph()).0, before);
+    store.update_as(&session(ALICE), &write).unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
