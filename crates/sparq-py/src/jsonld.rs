@@ -2,7 +2,7 @@
 //! functions `expand` / `compact` / `flatten` / `frame`, whose signatures and option names
 //! follow pyld. Documents cross the Python boundary through the `json` module.
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 use sparq_core::Graph as CoreGraph;
@@ -107,6 +107,8 @@ struct Options {
     jsonld: JsonLdOptions,
     frame: FrameOptions,
     loader: Option<PyLoader>,
+    /// The names given with a value.
+    given: Vec<String>,
 }
 
 impl Options {
@@ -182,11 +184,30 @@ impl Options {
                     )))
                 }
             }
+            o.given.push(key);
         }
         Ok(o)
     }
 
-    /// Runs `op` without the GIL, turning a processor error into a [`JsonLdError`].
+    /// The first given option that has no effect on `Graph.serialize` in `form`.
+    fn unused_by(&self, form: &JsonLdDocument<'_>) -> Option<&str> {
+        let framed = matches!(form, JsonLdDocument::Framed(_));
+        let templated = framed || matches!(form, JsonLdDocument::Compacted(_));
+        let used = |name: &str| match name {
+            "rdfDirection" => true,
+            "base" | "compactToRelative" | "compactArrays" | "processingMode" | "ordered"
+            | "documentLoader" => templated,
+            "embed" | "explicit" | "omitDefault" | "requireAll" => framed,
+            _ => false,
+        };
+        self.given
+            .iter()
+            .map(String::as_str)
+            .find(|name| !used(name))
+    }
+
+    /// Runs `op` without the GIL, turning a processor error into a [`JsonLdError`]. An
+    /// exception of the loader that is not an `Exception` (`KeyboardInterrupt`) passes through.
     fn run<T: Send>(
         &self,
         py: Python<'_>,
@@ -207,7 +228,10 @@ impl Options {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
-                raised.set_cause(py, cause);
+                match cause {
+                    Some(e) if !e.is_instance_of::<PyException>(py) => return e,
+                    cause => raised.set_cause(py, cause),
+                }
             }
             raised
         })
@@ -329,8 +353,17 @@ pub fn serialize_graph(
         require_jsonld()?;
     }
     let (needs_context, needs_frame) = (
-        matches!(format, "jsonld-compact" | "jsonld-compact-pretty"),
-        matches!(format, "jsonld-framed" | "jsonld-framed-pretty"),
+        matches!(
+            format,
+            "jsonld-compact"
+                | "json-ld-compact"
+                | "jsonld-compact-pretty"
+                | "json-ld-compact-pretty"
+        ),
+        matches!(
+            format,
+            "jsonld-framed" | "json-ld-framed" | "jsonld-framed-pretty" | "json-ld-framed-pretty"
+        ),
     );
     for (name, given, needed) in [
         ("context", context.is_some(), needs_context),
@@ -348,13 +381,6 @@ pub fn serialize_graph(
         return Ok(py.detach(|| write(g)));
     }
     let options = Options::parse(options)?;
-    if options.frame != FrameOptions::default() || options.jsonld.expand_context.is_some() {
-        return refuse(
-            "Graph.serialize does not take omitGraph, pruneBlankNodeIdentifiers, frameDefault \
-             or expandContext"
-                .to_string(),
-        );
-    }
     let template = context
         .or(frame)
         .map(to_json)
@@ -367,10 +393,14 @@ pub fn serialize_graph(
         }
         "jsonld-flattened" => (JsonLdDocument::Flattened, false),
         "jsonld-pretty-flattened" => (JsonLdDocument::Flattened, true),
-        "jsonld-compact" => (JsonLdDocument::Compacted(&template), false),
-        "jsonld-compact-pretty" => (JsonLdDocument::Compacted(&template), true),
-        "jsonld-framed" => (JsonLdDocument::Framed(&template), false),
-        "jsonld-framed-pretty" => (JsonLdDocument::Framed(&template), true),
+        "jsonld-compact" | "json-ld-compact" => (JsonLdDocument::Compacted(&template), false),
+        "jsonld-compact-pretty" | "json-ld-compact-pretty" => {
+            (JsonLdDocument::Compacted(&template), true)
+        }
+        "jsonld-framed" | "json-ld-framed" => (JsonLdDocument::Framed(&template), false),
+        "jsonld-framed-pretty" | "json-ld-framed-pretty" => {
+            (JsonLdDocument::Framed(&template), true)
+        }
         _ => {
             return refuse(format!(
                 "unknown serialization format '{format}' (known: turtle | turtle-pretty | trig | \
@@ -380,6 +410,11 @@ pub fn serialize_graph(
             ))
         }
     };
+    if let Some(name) = options.unused_by(&form) {
+        return refuse(format!(
+            "JSON-LD option '{name}' has no effect on Graph.serialize to '{format}'"
+        ));
+    }
     options.run(py, |o, loader| {
         let out = serialize::graph_to_jsonld_document(g, form, &o.jsonld, loader)?;
         Ok(if pretty {

@@ -207,6 +207,10 @@ selection fail, before base-relative compaction. JSON-LD 1.0 compatibility mode
 retains the legacy behavior without that error, including a property whose IRI
 spelling becomes a compact IRI under a frame's context.
 
+Compaction keeps the data where the recommendation would change it: a value whose
+`@direction` a `@language` container cannot give back uses another term or the full IRI,
+and an IRI that no relative reference resolves back to stays absolute.
+
 ### Document loading is deny-by-default
 
 Remote `@context` / `@import` / remote-document references are dereferenced **only**

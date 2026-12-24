@@ -363,6 +363,12 @@ fn dump_jsonld_base_applies_to_input_and_output() {
     let relative = dump_ok(&[&compact[..], &["--jsonld-base", "http://ex/dir/doc"]].concat());
     assert!(relative.contains(r#""@id":"s","p":"o""#), "{relative}");
 
+    // An IRI that no relative reference resolves back to stays absolute.
+    let nested = write(&dir, "n.ttl", "<http://ex/web/1/http://ex.org/x> <http://ex/p> <http://ex/a/../b> .");
+    let args = ["dump", s(&nested), "turtle", "jsonld-compact", "--context", s(&ctx), "--jsonld-base", "http://ex/"];
+    let out = dump_ok(&args);
+    assert!(out.contains(r#""@id":"http://ex/web/1/http://ex.org/x","p":"http://ex/a/../b""#), "{out}");
+
     let err = dump_fails(2, &[&compact[..], &["--jsonld-base", "dir/doc"]].concat());
     assert!(err.contains("not an absolute IRI"), "{err}");
     let err = dump_fails(2, &["dump", s(&ttl), "turtle", "nquads", "--jsonld-base", "http://ex/"]);
@@ -525,5 +531,54 @@ mod remote {
         assert_eq!(code, 1, "{err}");
         assert!(err.contains("not in --allow-remote-contexts"), "{err}");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_suffix_entry_does_not_reach_private_addresses() {
+        let (host, hits) = serve(|_| response("200 OK", "Content-Type: application/ld+json\r\n", CONTEXT));
+        let url = format!("http://{host}/c");
+        let (code, _, err) = dump("remote-suffix", &url, ".0.0.1");
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("has a private address"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(dump("remote-suffix", &url, ".0.0.1,127.0.0.1").0, 0);
+    }
+
+    #[test]
+    fn redirects_and_document_size_are_bounded() {
+        let (host, hits) = serve(|path| match path {
+            "/loop" => response("302 Found", "Location: /loop\r\n", ""),
+            _ => response("200 OK", "", &" ".repeat((16 << 20) + 1)),
+        });
+        let (code, _, err) = dump("remote-loop", &format!("http://{host}/loop"), &host);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("redirect"), "{err}");
+        assert!(hits.load(Ordering::SeqCst) <= 6);
+        let (code, _, err) = dump("remote-large", &format!("http://{host}/large"), &host);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("limit"), "{err}");
+    }
+
+    /// A proxy from the environment would resolve the destination past the host check.
+    #[test]
+    fn ignores_an_environment_proxy() {
+        let (host, _) = serve(|_| response("200 OK", "Content-Type: application/ld+json\r\n", CONTEXT));
+        let (proxy, proxied) = serve(|_| response("502 Bad Gateway", "", ""));
+        let dir = scratch("remote-proxy");
+        let data = write(&dir, "g.ttl", TTL);
+        let ctx = write(&dir, "ctx.jsonld", &format!(r#"{{"@context":"http://{host}/c"}}"#));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sparq-cli"));
+        for name in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
+            command.env(name, format!("http://{proxy}"));
+        }
+        let out = command
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
+            .args(["dump", s(&data), "turtle", "jsonld-compact", "--context", s(&ctx)])
+            .args(["--allow-remote-contexts", &host])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(proxied.load(Ordering::SeqCst), 0);
     }
 }

@@ -204,7 +204,7 @@ fn read_object(path: &str, kind: &str, what: &str) -> JsonLdValue {
 #[cfg(feature = "remote-contexts")]
 mod remote {
     use sparq_engine::serialize::{DocumentLoader, JsonLdError, JsonLdErrorCode, RemoteDocument};
-    use sparq_engine_service::service::{allowlist_entry_permits, resolve_vetted};
+    use sparq_engine_service::service::{allowlist_entry_permits, resolve_vetted, EgressRefusal};
     use std::time::Duration;
 
     /// Largest context document accepted.
@@ -212,7 +212,8 @@ mod remote {
     const ACCEPT: &str = "application/ld+json, application/json;q=0.9";
 
     /// Fetches contexts over HTTP(S) from the listed hosts only. Every dialled host, a
-    /// redirect's included, is checked before its name is resolved.
+    /// redirect's included, is checked before its name is resolved. A host listed only by a
+    /// `.suffix` entry is not dialled at a private address; one listed by name is.
     pub struct HttpLoader(ureq::Agent);
 
     #[derive(Debug)]
@@ -225,13 +226,29 @@ mod remote {
             _config: &ureq::config::Config,
             _timeout: ureq::unversioned::transport::NextTimeout,
         ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-            let listed = |host: &str, port| {
+            let default_port = if uri.scheme_str() == Some("https") {
+                443
+            } else {
+                80
+            };
+            let by_suffix = uri.host().is_some_and(|host| {
+                let port = uri.port_u16().unwrap_or(default_port);
                 self.0
                     .iter()
-                    .any(|e| allowlist_entry_permits(e, host, port))
+                    .any(|e| e.starts_with('.') && allowlist_entry_permits(e, host, port))
+            });
+            let by_name = |host: &str, port| {
+                self.0
+                    .iter()
+                    .any(|e| !e.starts_with('.') && allowlist_entry_permits(e, host, port))
             };
-            resolve_vetted(uri, listed, true, |_| {
-                format!("the host of {uri} is not in --allow-remote-contexts")
+            resolve_vetted(uri, by_name, !by_suffix, |refusal| {
+                match refusal {
+                EgressRefusal::PrivateOnly { host_port } => format!(
+                    "{host_port} has a private address: list the host itself in --allow-remote-contexts"
+                ),
+                _ => format!("the host of {uri} is not in --allow-remote-contexts"),
+            }
             })
         }
     }

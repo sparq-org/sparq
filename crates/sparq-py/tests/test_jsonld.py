@@ -61,6 +61,14 @@ def test_serialize_compact_and_framed(graph):
     assert "\n" in pretty and json.loads(pretty) == doc
 
 
+@pytest.mark.parametrize("kwargs", [{"context": CONTEXT}, {"frame": {"@context": CONTEXT}}])
+def test_serialize_format_aliases(graph, kwargs):
+    form = "compact" if "context" in kwargs else "framed"
+    for suffix in ("", "-pretty"):
+        out = graph.serialize(format=f"json-ld-{form}{suffix}", **kwargs)
+        assert out == graph.serialize(format=f"jsonld-{form}{suffix}", **kwargs)
+
+
 def test_serialize_options():
     graph = sparq.Graph.load(
         '<http://ex/d/s> <http://ex/p> "x"^^<https://www.w3.org/ns/i18n#ar_rtl> .'
@@ -84,7 +92,9 @@ def test_serialize_options():
     ({"format": "turtle", "context": {}}, "takes no `context`"),
     ({"format": "turtle", "options": {}}, "takes no `options`"),
     ({"format": "jsonld", "options": {"bse": "http://ex/"}}, "unsupported JSON-LD option 'bse'"),
-    ({"format": "jsonld", "options": {"omitGraph": True}}, "does not take omitGraph"),
+    ({"format": "jsonld", "options": {"base": "http://ex/"}}, "'base' has no effect"),
+    ({"format": "jsonld-compact", "context": {}, "options": {"embed": True}}, "'embed' has no effect"),
+    ({"format": "jsonld-framed", "frame": {}, "options": {"omitGraph": True}}, "'omitGraph' has no effect"),
 ])
 def test_serialize_rejects_bad_arguments(graph, kwargs, message):
     with pytest.raises(ValueError, match=message):
@@ -168,6 +178,14 @@ def test_loader_exception_is_the_cause():
     with pytest.raises(sparq.JsonLdError) as e:
         sparq.expand({"@context": REMOTE}, {"documentLoader": loader})
     assert isinstance(e.value.__cause__, KeyError)
+
+
+def test_loader_interrupt_is_not_a_jsonld_error():
+    def loader(url, options):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        sparq.expand({"@context": REMOTE}, {"documentLoader": loader})
 
 
 def test_bad_options_and_values():

@@ -446,6 +446,69 @@ mod tests {
         assert!(graph_to_jsonld_compact(&g, &context).contains(value));
     }
 
+    /// A language map takes only values whose direction expansion gives back.
+    #[test]
+    fn language_maps_keep_direction() {
+        let g = turtle(
+            "<http://ex/s> <http://ex/p> \"a\"@ar--rtl, \"b\"@ar--ltr, \"c\"@ar, \"d\"@en .",
+        );
+        let options = JsonLdOptions::default();
+        for (context, map) in [
+            (r#"{"p":{"@id":"http://ex/p","@container":"@language"}}"#, r#""ar":"c","en":"d""#),
+            (r#"{"p":{"@id":"http://ex/p","@container":["@language","@set"]}}"#, r#""ar":["c"],"en":["d"]"#),
+            (r#"{"@direction":"rtl","p":{"@id":"http://ex/p","@container":"@language"}}"#, r#""ar":"a""#),
+            (r#"{"p":{"@id":"http://ex/p","@container":"@language","@direction":"ltr"}}"#, r#""ar":"b""#),
+        ] {
+            let frame = format!(r#"{{"@context":{context},"@id":"http://ex/s"}}"#);
+            let (context, frame) = (parse_context_json(context).unwrap(), parse_context_json(&frame).unwrap());
+            for form in [JsonLdDocument::Compacted(&context), JsonLdDocument::Framed(&frame)] {
+                let out = document(&g, form, &options).unwrap();
+                assert!(out.contains(&format!(r#""p":{{{map}}}"#)), "{out}");
+                let expanded = sparq_jsonld::expand(
+                    &parse_context_json(&out).unwrap(),
+                    &options,
+                    &NoopLoader,
+                );
+                let mut text = String::new();
+                expanded.unwrap().write(&mut text);
+                for value in [
+                    r#""@value":"a","@language":"ar","@direction":"rtl""#,
+                    r#""@value":"b","@language":"ar","@direction":"ltr""#,
+                    r#""@value":"c","@language":"ar"}"#,
+                    r#""@value":"d","@language":"en"}"#,
+                ] {
+                    assert!(text.contains(value), "{value} not in {text} from {out}");
+                }
+            }
+        }
+    }
+
+    /// A node or datatype that a value object cannot hold in full stays as it is.
+    #[test]
+    fn rdf_direction_converts_only_what_a_value_object_holds() {
+        const PREFIXES: &str = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . \
+             @prefix i: <https://www.w3.org/ns/i18n#> . @prefix e: <http://ex/> . ";
+        for (object, kept) in [
+            (r#"[ rdf:value "q" ; rdf:direction "rtl" ; e:note "keep me" ]"#, "keep me"),
+            (r#"[ a e:T ; rdf:value "q" ; rdf:direction "rtl" ]"#, "http://ex/T"),
+            (r#"[ rdf:value "q", "r" ; rdf:direction "rtl" ]"#, r#""r""#),
+            (r#"[ rdf:value 5 ; rdf:direction "rtl" ]"#, "#value"),
+            (r#"[ rdf:value "q" ; rdf:direction "up" ]"#, "#direction"),
+            (r#"[ rdf:value "q" ; rdf:direction "rtl", "ltr" ]"#, "#direction"),
+            (r#""a"^^i:ar_up"#, "i18n#ar_up"),
+            (r#""a"^^i:toolonglanguage_rtl"#, "i18n#toolonglanguage_rtl"),
+        ] {
+            let g = turtle(&format!("{PREFIXES} e:s e:p {object} ."));
+            let mut options = JsonLdOptions::default();
+            options.rdf_direction = match object.starts_with('[') {
+                true => RdfDirection::CompoundLiteral,
+                false => RdfDirection::I18nDatatype,
+            };
+            let out = document(&g, JsonLdDocument::Expanded, &options).unwrap();
+            assert!(out.contains(kept) && !out.contains("@direction"), "{object}: {out}");
+        }
+    }
+
     #[test]
     fn rdf_direction_reads_i18n_datatypes_and_compound_literals() {
         let i18n =

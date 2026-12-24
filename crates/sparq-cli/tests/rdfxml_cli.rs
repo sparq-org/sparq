@@ -38,6 +38,17 @@ fn run(args: &[&str]) -> (i32, String, String) {
 const QUERY: &str =
     "SELECT ?o { <http://ex/onto#Cat> <http://www.w3.org/2000/01/rdf-schema#subClassOf> ?o }";
 
+/// `rdfxml` is in the default feature set. The tests below are compiled out without the
+/// feature, so they cannot notice it leaving the defaults.
+#[test]
+fn rdfxml_is_a_default_feature() {
+    let default = include_str!("../Cargo.toml")
+        .lines()
+        .find(|line| line.starts_with("default = ["))
+        .unwrap();
+    assert!(default.contains("\"rdfxml\""), "{default}");
+}
+
 #[cfg(feature = "rdfxml")]
 #[test]
 fn query_and_build_read_rdfxml() {
