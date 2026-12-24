@@ -5314,7 +5314,7 @@ where
         let signal_tx = signal_tx.clone();
         let close_rx = close_tx.subscribe();
 
-        tokio::spawn(async move {
+        tokio::spawn(crate::self_wake::absorb_self_wakes(async move {
             let mut builder = hyper::server::conn::http1::Builder::new();
             // The header-read deadline is the slow-loris guard. It REQUIRES a timer (hyper panics
             // otherwise / silently no-ops on the auto builder), which is the bug in the stock
@@ -5350,7 +5350,7 @@ where
                 }
             }
             drop(close_rx);
-        });
+        }));
     }
 
     // Drain: `close_tx.closed()` resolves once every connection task's `close_tx.subscribe()`
@@ -5470,7 +5470,7 @@ where
         let signal_tx = signal_tx.clone();
         let close_rx = close_tx.subscribe();
         let tls_acceptor = tls_acceptor.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::self_wake::absorb_self_wakes(async move {
             if let Some(acceptor) = tls_acceptor {
                 // A peer that never completes TLS must not prevent shutdown from draining. The
                 // HTTP header timer starts after this handshake, where hyper can parse headers.
@@ -5511,7 +5511,7 @@ where
                 .await;
             }
             drop(close_rx);
-        });
+        }));
     }
 
     tracing::trace!(
