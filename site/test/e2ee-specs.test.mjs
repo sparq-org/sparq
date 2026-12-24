@@ -58,6 +58,13 @@ test("the encryption spec fixes what decides which commits count", () => {
   assert.match(e2ee, /A commit with any other content token is invalid/);
 });
 
+test("a read secret is accepted only if the administrator signed its digest", () => {
+  assert.match(e2ee, /each read secret against its digest in field 20/);
+  assert.match(e2ee, /the secret against field 11/);
+  assert.match(e2ee, /#must come from a source other than the capability/);
+  assert.match(e2ee, /no protection against a stolen administrator key/);
+});
+
 test("replication is an optional feature of a SPARQL service", () => {
   const section = crdt.slice(crdt.indexOf("<sec-service>"));
   assert.match(section, /CRDT-SVC-1/);

@@ -398,15 +398,15 @@ fetch. A person removed from access control alone can still decrypt any copy the
   #must carry a different read secret for each branch it covers and for no other branch.
 ]
 
-#req("BR-4", "proposal")[
-  #strong[Use of a capability.] Before use, the holder #must verify field 14 of the capability against the
-  administrator key it already trusts, and its repository, branch, epoch and topic. Before its first write
-  under a received read secret, it #must open with that secret a commit of the epoch that counts. Only
-  the client that created a read secret #may write the first commit under it.
+#req("BR-4", ng)[
+  #strong[Check of a read secret.] The administrator signs a digest of the read secret of each branch, in
+  every read grant and in every transition record (@sec-annex-a). A client that receives a capability #must
+  check the signature in field 14 with the administrator key it expects, each read secret against its
+  digest in field 20, and the other rules of @sec-annex-a for capabilities. A client that learns the read
+  secret of a new epoch #must check the signature of the transition record with the same key and the secret
+  against field 11. If a check fails, the client #mustnot use the secret or any other part of the
+  capability.
 ]
-
-The first commit of a later epoch is the transition commit (@sec-admission). In epoch 0, whoever created
-the repository writes a first commit, which can be empty, before inviting others.
 
 There is no capability for part of a branch. To share a part of a dataset, a client creates another
 branch.
@@ -422,10 +422,10 @@ branch.
 
 #req("BR-6", "proposal")[
   #strong[Synchronisation.] A client #must hold a commit back until it holds all of the commit's
-  parents and all blocks of its operation object, unless `ED-5` skips that object. A rejected or incomplete commit #mustnot change the
-  dataset. The amount of data that is fetched for one object or held back #must be bounded, since anyone
-  who can publish can send large objects and incomplete commits. The client #should show rejected
-  commits to the user, since a silent rejection looks like missing data.
+  parents and all blocks of its operation object, unless `ED-5` skips that object. A rejected or
+  incomplete commit #mustnot change the dataset. The amount of data that is fetched for one object or held
+  back #must be bounded, since anyone who can publish can send large objects and incomplete commits. The
+  client #should show rejected commits to the user, since a silent rejection looks like missing data.
 ]
 
 #req("BR-7", "proposal")[
@@ -463,10 +463,19 @@ branch.
   a channel that the relay does not control.
 ]
 
+#req("BR-12", "proposal")[
+  #strong[Use of a capability.] The expected administrator key #must come from a source other than the
+  capability, as `BR-11` requires. The client #must also check that the capability is for the expected
+  repository, that the time is within field 7, that the current epoch is not before field 4 or after field
+  17, and that the epoch and topic for each branch are those of the transition record, if the epoch has
+  one. If a transition commit opens with a read secret that does not match its
+  field 11, the client #must treat that copy of the commit as not received.
+]
+
 == Relay <sec-relay>
 
-A relay offers four operations on opaque data: store blocks, fetch blocks by identifier, announce a
-commit on a topic, and subscribe to a topic from a cursor. It acts on three signed records:
+A relay offers four operations on opaque data: store blocks, fetch blocks by identifier or by
+digest, announce a commit on a topic, and subscribe to a topic from a cursor. It acts on three signed records:
 
 #table(
   columns: 3,
@@ -484,7 +493,9 @@ answer anyone who knows a topic, so a topic identifier is shared only with membe
 
 #req("RL-1", "proposal")[
   A relay #must store and return the exact octets of each block, #must treat a repeated store of the
-  same block as a success, and #must reject a different block under an existing identifier.
+  same block as a success, and #must reject a different block under an existing identifier. It #must serve
+  every stored block by its identifier and also by its digest (@sec-annex-a), so that a client can fetch an
+  operation or snapshot object by the root digest that its commit names.
 ]
 
 #req("RL-2", "proposal")[
@@ -492,8 +503,8 @@ answer anyone who knows a topic, so a topic identifier is shared only with membe
   administrator admitted. The three records #mustnot contain a repository or branch identifier.
   Clients #mustnot send a relay in clear anything beyond these records, the connection and peer
   identifiers of the relay protocol, and the rows of the table in @sec-boundary that are marked as
-  visible. Grants and the transition records of @sec-annex-a contain both identifiers, so they stay in
-  ciphertext.
+  visible. Grants and the transition records of @sec-annex-a contain both identifiers and the digests of
+  read secrets, so they stay in ciphertext.
 ]
 
 #req("RL-3", "proposal")[
@@ -743,6 +754,12 @@ not written yet by naming its future dots, and mint dots or sequence numbers tha
 replica, which can stop replicas from converging. The author signature identifies the key that did it.
 SPARQL-CRDT assumes honest replicas, and encryption does not remove that assumption.
 
+The signed digests of `BR-4` show that the administrator chose a read secret for this branch and epoch.
+Whoever delivers a capability, and any other member, cannot replace the secret with one of their own. The
+digests do not show who else knows the secret or that it is random, and they give no protection against a
+stolen administrator key, whose holder can sign the digest of any secret. Someone who holds a digest can test
+a guess, which is useless against a random 256-bit secret (`CORE-2`).
+
 == Compromise of a key <sec-compromise>
 
 #table(
@@ -870,7 +887,10 @@ preceded by its length as two big-endian octets. Integers in `info` are eight bi
   [block key], [`block-key v0`], [object key], [block identifier, block position],
   [wrap key], [`recipient-wrap v0`], [X25519 shared secret],
     [recipient public key, ephemeral public key],
+  [read-secret digest], [`read-secret-digest v0`], [`K_read`], [repository, branch, epoch],
 )
+
+The read-secret digest is not a key. Grants and transition records carry it to name a read secret.
 
 == Blocks and objects
 
@@ -1000,13 +1020,14 @@ capability = {
   ? 11: bstr .size 32,   ; publisher private key (secret)
   ? 12: bstr .size 32,   ; administrator private key (secret)
   13: bstr .size 32,     ; random nonce
-  ? 14: bstr .size 64,   ; administrator signature
+  14: bstr .size 64,     ; administrator signature
   ? 15: bstr .size 32,   ; publisher public key
   ? 16: bstr .size 32,   ; parent capability identifier
   ? 17: uint,            ; last epoch in which the grant may be used
   ? 18: [+ {1: id, 2: id}],   ; further branches with their topics
   ? 19: [+ {1: id, 2: bstr .size 32}]
                          ; read secrets of the branches in field 18 (secret)
+  ? 20: [+ bstr .size 32]     ; read-secret digests
 }
 authority = "read" / "publish" / "admin"
 ```
@@ -1015,14 +1036,20 @@ The signature covers all public fields except field 14. The capability identifie
 of the same octets. The following also #must hold:
 
 - Field 10 is present exactly when `read` is granted, fields 11 and 15 exactly when `publish` is granted,
-  and field 12 exactly when `admin` is granted. Fields 11 and 12 are never both present.
+  and field 12 exactly when `admin` is granted. Fields 11 and 12 are never both present. Field 11 is the
+  private key of field 15, and field 12 is the private key of the key that verifies field 14.
 - Field 19 is present exactly when `read` is granted and field 18 is present. It then names exactly the
   branches of field 18. No two read secrets are equal.
+- Field 20 is present exactly when `read` is granted. It has one digest for each branch: first that of the
+  primary branch, then those of the branches of field 18 in their order. Each is computed with fields 2 and
+  4 and its own branch, and is the digest of the read secret that the capability carries for that branch.
 - Fields 18 and 19 are ascending by branch identifier, the primary branch has the lowest identifier, and
   no two branches share a topic.
 - In field 7, not before is not later than not after. Field 17 is not less than field 4.
-- A delegated grant has field 16 and does not widen the branches, authorities, validity or last epoch of its
-  parent. The capability delivered with it contains no secret that the grant does not cover.
+- A delegated grant has field 16. Its parent is a valid grant signed by the same administrator key, and the
+  digests of the branches that it keeps are those of the parent if it grants `read`. It does not widen the
+  branches, authorities, validity or last epoch of its parent. The capability delivered with it contains no
+  secret that the grant does not cover.
 
 A relay and the holder check the validity window against their clocks. Clients #mustnot use it to decide
 which commits count.
@@ -1036,7 +1063,8 @@ transition = {
   6: id, 7: id,          ; old topic, new topic
   8: [* bstr .size 32],  ; publisher public keys of the new epoch
   9: "forward-only" / "history-rekeyed",
-  10: bstr .size 64      ; administrator signature over fields 1 to 9
+  10: bstr .size 64,     ; administrator signature over fields 1 to 9 and 11
+  11: bstr .size 32      ; digest of the new read secret, computed with fields 2, 3 and 5
 }
 ```
 
