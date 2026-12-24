@@ -109,17 +109,9 @@ The portable prover chooses window widths from public bases, batches doublings, 
 
 ## 📚 Exchange and disclosures
 
-Keep the original `StoredRequest::create(template, &owner, session)?`. Read via `StoredRequest::read(bytes, issuers, &approved)?` or `StoredRequest::read_pinned(bytes, list_bytes, &approved)?`, then `present_many(&approved, origin, &wallet, &inputs, slot, select)`. Authenticate the origin independently. Selection authorizes local processing.
-Use `service::ReleaseSlot { at, clock: &service::UtcClock, consent: &confirm }` with an absolute Unix second. Only a complete, self-verified candidate reaches `confirm(request, evidence)`. Return true to allow disclosure. Decline with `None` before wallet lookup.
-Call `verify` on the original with the owner key, domain and durable shared `AcceptOnce` store. Credit only `Acceptance::session`.
-The Unix store requires private storage, flock, directory sync and an authoritative monotone clock. Draft UTC seconds are inclusive.
-The comparison adapter uses one bearer and half-open windows. Companion registration under VCQ-AUT-1 remains open.
+Keep the original `StoredRequest::create(template, &owner, session)?`. Read via `StoredRequest::read(bytes, issuers, &approved)?` or `StoredRequest::read_pinned(bytes, list_bytes, &approved)?`, then `present_many(&approved, origin, &wallet, &inputs, slot, select)`. Authenticate the origin independently. Selection authorizes local processing. Use `service::ReleaseSlot { at, clock: &service::UtcClock, consent: &confirm }` with an absolute Unix second. Only a complete, self-verified candidate reaches `confirm(request, evidence)`. Return true to allow disclosure. Decline with `None` before wallet lookup. Call `verify` on the original with the owner key, domain and durable shared `AcceptOnce` store. Credit only `Acceptance::session`. The Unix store requires private storage, flock, directory sync and an authoritative monotone clock. Draft UTC seconds are inclusive. The comparison adapter uses one bearer and half-open windows. Companion registration under VCQ-AUT-1 remains open.
 
-The hidden method’s target disclosure is request, answer, result kind and fact of presentation. The presentation carries the full pinned list. Agreed commitments link exchanges.
-Silence or diagnostics may disclose unsupported query, checks, suite or plan, bad encoding, request, key or policy, unavailable or invalid credentials, capacity, commitment or proof failure, withheld consent, time window or deadline, origin mismatch, replay or store failure.
-Holder read, presentation and proving return only `Error::Refused`. Keep local diagnostics private.
-Schedule release at a fixed public slot allowing for cold validation. Refuse missed deadlines. Use local proving and unlinkable transport. The service gates release on its trusted clock.
-It cannot hide missed slots, external transport timing, network identity, wallet search, silence or cross-query inference.
+The hidden method’s target disclosure is request, answer, result kind and fact of presentation. The presentation carries the full pinned list. Agreed commitments link exchanges. Silence or diagnostics may disclose unsupported query, checks, suite or plan, bad encoding, request, key or policy, unavailable or invalid credentials, capacity, commitment or proof failure, withheld consent, time window or deadline, origin mismatch, replay or store failure. Holder read, presentation and proving return only `Error::Refused`. Keep local diagnostics private. Schedule release at a fixed public slot allowing for cold validation. Refuse missed deadlines. Use local proving and unlinkable transport. The service gates release on its trusted clock. It cannot hide missed slots, external transport timing, network identity, wallet search, silence or cross-query inference.
 
 ## License
 

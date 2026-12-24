@@ -6,11 +6,18 @@ Spartan-style zero-knowledge sumcheck plus a hiding WHIR multilinear commitment
 It is a vendored, trimmed copy of the R1CS layer of ProveKit 1.2.1 (MIT, see
 `LICENSE-PROVEKIT`) on top of the crates.io crate `provekit-whir = "=0.3.0"`.
 
-API: `Circuit::from_rows` → `Key::new(Arc<Circuit>, Params)` → `Key::prove(z, context)`
-/ `Key::verify(public, context, proof)`. Run `examples/bench.rs` on a circuit file for
-timings and sizes.
+## 🚀 Quickstart
 
-## Differences from upstream ProveKit
+```rust,ignore
+let circuit = std::sync::Arc::new(Circuit::from_rows(&a, &b, &c, num_variables, num_public)?);
+let key = Key::new(circuit, Params::default())?;
+let proof = key.prove(&z, context)?;
+key.verify(&public, context, &proof)?;
+```
+
+Run `examples/bench.rs` on a circuit file for timings and sizes.
+
+## ✨ Differences from upstream ProveKit
 
 - **Opening masks for every circuit.** The sumcheck reveals `Az(α)`, `Bz(α)`, `Cz(α)`.
   ProveKit's Noir compiler appends three random witnesses and gates that make these
@@ -30,7 +37,7 @@ timings and sizes.
   (circuit hash, params, sizes) and the derived WHIR config; the instance binds the
   key digest, the caller's `context` and the public inputs.
 
-## Proof format
+## 📚 Proof format
 
 Every proof for a key has exactly `Key::proof_bytes()` bytes:
 `[u32 BE narg_len][narg][u32 BE hints_len][hints][zero padding]`. The NARG length is
@@ -50,3 +57,7 @@ grid of parameters to catch it).
   example `-C target-cpu=native`); the crate cannot set this itself.
 - Circuits smaller than the WHIR minimum size (as in ProveKit) are padded up, so
   proving a tiny circuit costs about as much as a mid-sized one.
+
+## License
+
+MIT. The vendored parts keep ProveKit's MIT notice in `LICENSE-PROVEKIT`.
