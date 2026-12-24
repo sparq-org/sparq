@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use sparq_e2ee_ng::capability::Capability;
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::Secret32;
 use sparq_e2ee_sync::{Access, Branch, Client, Error, MemoryStore, Settings};
@@ -167,7 +168,11 @@ fn a_secret_that_the_admin_did_not_sign_is_never_used() {
     insert(&mut a, 1, 1);
     sync(&mut a, &broker);
     let forged = |mut access: Access| {
-        access.capability.read_secret = Some(Secret32::random());
+        let signed = access.capability.grant.clone();
+        let publisher = access.capability.publisher_key().unwrap();
+        let other = Capability::new_write(signed.clone(), Secret32::random(), &publisher);
+        access.capability = other.unwrap();
+        access.capability.grant = signed;
         access
     };
     let open = |access: Access| {

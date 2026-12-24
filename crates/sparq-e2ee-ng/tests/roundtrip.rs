@@ -43,6 +43,10 @@ fn signed_read_cap() -> Capability {
     cap
 }
 
+fn primary_secret(cap: &Capability) -> Option<[u8; 32]> {
+    cap.read_secret_for(&cap.grant.branch, cap.grant.epoch).map(|s| *s.expose())
+}
+
 fn sample_grant() -> PublicGrant {
     base_grant(
         RepoId::from_bytes([1u8; 32]),
@@ -366,20 +370,6 @@ fn read_write_admin_separation() {
 }
 
 #[test]
-fn publisher_and_admin_keys_never_combined() {
-    // Manually construct an invalid capability and confirm validate() rejects it.
-    let mut cap = Capability {
-        grant: sample_grant(),
-        read_secret: None,
-        extra_read_secrets: Vec::new(),
-        publisher_sk: Some([1u8; 32]),
-        admin_sk: Some([2u8; 32]),
-    };
-    cap.grant.authority = vec![Authority::Publish, Authority::Admin];
-    assert!(matches!(cap.validate(), Err(Error::Separation(_))));
-}
-
-#[test]
 fn publisher_secret_must_match_signed_publisher_pub() {
     let key_a = SecretSigningKey::from_seed([2u8; 32]);
     let key_b = SecretSigningKey::from_seed([4u8; 32]);
@@ -448,9 +438,9 @@ fn capability_secret_roundtrip() {
     let bytes = write.encode_secret();
     let decoded = Capability::decode_secret(&bytes, &admin.public(), lim()).unwrap();
     assert_eq!(decoded.grant, write.grant);
-    assert_eq!(decoded.read_secret.as_ref().unwrap().expose(), &[9u8; 32]);
-    assert_eq!(decoded.publisher_sk, Some(publisher.to_seed()));
-    assert!(decoded.admin_sk.is_none());
+    assert_eq!(primary_secret(&decoded), Some([9u8; 32]));
+    assert_eq!(decoded.publisher_key().unwrap().to_seed(), publisher.to_seed());
+    assert!(decoded.admin_key().is_none());
     decoded.grant.verify(&admin.public()).unwrap();
 }
 
@@ -480,9 +470,9 @@ fn wrap_capability_roundtrip_recovers_every_secret_field() {
 
     let opened = unwrap_capability(&recipient, &wrapped, &admin.public(), lim()).unwrap();
     assert_eq!(opened.grant, write.grant);
-    assert_eq!(opened.read_secret.as_ref().unwrap().expose(), &[9u8; 32]);
-    assert_eq!(opened.publisher_sk, Some(publisher.to_seed()));
-    assert!(opened.admin_sk.is_none());
+    assert_eq!(primary_secret(&opened), Some([9u8; 32]));
+    assert_eq!(opened.publisher_key().unwrap().to_seed(), publisher.to_seed());
+    assert!(opened.admin_key().is_none());
     opened.grant.verify(&admin.public()).unwrap();
 }
 
@@ -522,26 +512,6 @@ fn wrap_capability_wrong_recipient_fails_closed() {
     assert!(matches!(
         unwrap_capability(&attacker, &wrapped, &admin().public(), lim()),
         Err(Error::Decrypt)
-    ));
-}
-
-#[test]
-fn wrap_capability_rejects_a_capability_that_violates_separation() {
-    // A hand-built capability combining publisher and admin keys must fail at
-    // wrap time, not produce bytes whose only possible outcome is a rejected
-    // unwrap on the far side.
-    let mut cap = Capability {
-        grant: sample_grant(),
-        read_secret: None,
-        extra_read_secrets: Vec::new(),
-        publisher_sk: Some([1u8; 32]),
-        admin_sk: Some([2u8; 32]),
-    };
-    cap.grant.authority = vec![Authority::Publish, Authority::Admin];
-    let recipient = RecipientSecretKey::from_bytes([5u8; 32]);
-    assert!(matches!(
-        wrap_capability(&cap, &admin().public(), &recipient.public()),
-        Err(Error::Separation(_))
     ));
 }
 
@@ -1023,20 +993,13 @@ fn read_secrets_must_match_the_branch_set() {
         Err(Error::Separation(_))
     ));
 
-    // Fields are public: validate() catches what a caller mutated in place, in
-    // both directions of the read-authority rule.
-    let mut cap = with(branch_set_secrets()).unwrap();
-    cap.extra_read_secrets.swap(0, 1);
-    assert!(matches!(cap.validate(), Err(Error::Separation(_))));
-    let mut adm =
-        Capability::new_admin(branch_set_grant(), &SecretSigningKey::from_seed([1; 32])).unwrap();
-    adm.extra_read_secrets = vec![secret(0x20, 2), secret(0x30, 3)];
+    // The grant is public, so a caller can exchange it: the read-authority rule
+    // holds in both directions.
+    let mut read = with(branch_set_secrets()).unwrap();
+    let mut adm = Capability::new_admin(branch_set_grant(), &admin()).unwrap();
+    std::mem::swap(&mut read.grant, &mut adm.grant);
+    assert!(matches!(read.validate(), Err(Error::Separation(_))));
     assert!(matches!(adm.validate(), Err(Error::Separation(_))));
-    let recipient = RecipientSecretKey::from_bytes([5u8; 32]);
-    assert!(matches!(
-        wrap_capability(&adm, &admin().public(), &recipient.public()),
-        Err(Error::Separation(_))
-    ));
 }
 
 /// Delegating a capability to a subset leaves the dropped branches' secrets out
@@ -1078,8 +1041,8 @@ fn capability_delegation_drops_secrets_of_dropped_branches() {
 
     // Down to one branch: an ordinary single-branch capability.
     let single = narrow(&child, Some(vec![b(0x30)]), &[Read]).unwrap();
-    assert!(single.extra_read_secrets.is_empty());
     assert_eq!(secret_of(&single, 0x30), Some([0x73; 32]));
+    assert!(!single.encode_secret().windows(32).any(|w| w == [0x72; 32]));
     // A dropped branch cannot be recovered from the child.
     assert!(matches!(
         narrow(&single, Some(vec![b(0x20)]), &[Read]),
@@ -1088,10 +1051,11 @@ fn capability_delegation_drops_secrets_of_dropped_branches() {
 
     // Inheriting keeps everything; dropping `read` drops every read secret.
     let same = narrow(&parent, None, &[Read, Publish]).unwrap();
-    assert_eq!(same.extra_read_secrets.len(), 2);
-    assert_eq!(same.publisher_sk, Some(publisher.to_seed()));
+    assert_eq!([0x10, 0x20, 0x30].map(|b| secret_of(&same, b).unwrap()[0]), [0x71, 0x72, 0x73]);
+    assert_eq!(same.publisher_key().unwrap().to_seed(), publisher.to_seed());
     let publish_only = narrow(&parent, None, &[Publish]).unwrap();
-    assert!(publish_only.read_secret.is_none() && publish_only.extra_read_secrets.is_empty());
+    let bytes = publish_only.encode_secret();
+    assert!([0x71, 0x72, 0x73].iter().all(|s| !bytes.windows(32).any(|w| w == [*s; 32])));
     assert!(publish_only.grant.read_secret_digests.is_empty());
 
     // Authority the parent lacks, an admin key, and an inconsistent parent.
@@ -1100,10 +1064,10 @@ fn capability_delegation_drops_secrets_of_dropped_branches() {
     assert!(matches!(narrow(&adm, None, &[Admin]), Err(Error::Delegation(_))));
     // The parent is validated as a whole, not just the part the child keeps.
     let kept = || Some(vec![b(0x20)]);
-    parent.extra_read_secrets[1].secret = parent.extra_read_secrets[0].secret.clone();
-    assert!(matches!(narrow(&parent, kept(), &[Read]), Err(Error::Separation(_))));
-    parent.extra_read_secrets.pop();
-    assert!(matches!(narrow(&parent, kept(), &[Read]), Err(Error::Separation(_))));
+    let other = vec![secret(0x10, 0x71), secret(0x20, 0x72), secret(0x30, 0x99)];
+    let mut forged = Capability::new_write_set(branch_set_grant(), other, &publisher).unwrap();
+    forged.grant = parent.grant.clone();
+    assert!(matches!(narrow(&forged, kept(), &[Read]), Err(Error::Integrity(_))));
     let mut bad_suite =
         Capability::new_read_set(branch_set_grant(), branch_set_secrets()).unwrap();
     bad_suite.grant.suite = "urn:example:not-a-suite".to_string();
@@ -1160,54 +1124,48 @@ fn checked(cap: &Capability) -> Result<(), Error> {
 
 #[test]
 fn only_the_secrets_the_admin_signed_for_are_accepted() {
-    let signed = || {
-        let publisher = SecretSigningKey::from_seed([2u8; 32]);
-        let mut cap =
-            Capability::new_write_set(branch_set_grant(), branch_set_secrets(), &publisher)
-                .unwrap();
-        cap.grant.sign(&admin());
-        cap
+    let publisher = SecretSigningKey::from_seed([2u8; 32]);
+    let secrets = |s: [u8; 3]| vec![secret(0x10, s[0]), secret(0x20, s[1]), secret(0x30, s[2])];
+    let with = |s| Capability::new_write_set(branch_set_grant(), secrets(s), &publisher).unwrap();
+    let mut honest = with([0x71, 0x72, 0x73]);
+    honest.grant.sign(&admin());
+    checked(&honest).unwrap();
+    // Other secrets delivered with the grant that the admin signed.
+    let deliver = |mut cap: Capability| {
+        cap.grant = honest.grant.clone();
+        checked(&cap)
     };
-    checked(&signed()).unwrap();
 
-    // Another secret for one branch, primary or not.
-    let mut cap = signed();
-    cap.read_secret = Some(Secret32([0x99; 32]));
-    assert!(matches!(checked(&cap), Err(Error::Integrity(_))));
-    let mut cap = signed();
-    cap.extra_read_secrets[1].secret = Secret32([0x99; 32]);
-    assert!(matches!(checked(&cap), Err(Error::Integrity(_))));
-
-    // The right secrets on the wrong branches.
-    let mut cap = signed();
-    let primary = cap.read_secret.replace(cap.extra_read_secrets[0].secret.clone());
-    cap.extra_read_secrets[0].secret = primary.unwrap();
-    assert!(matches!(checked(&cap), Err(Error::Integrity(_))));
+    // Another secret for one branch, primary or not, and the right secrets on the
+    // wrong branches.
+    for s in [[0x99, 0x72, 0x73], [0x71, 0x72, 0x99], [0x72, 0x71, 0x73]] {
+        assert!(matches!(deliver(with(s)), Err(Error::Integrity(_))), "{s:?}");
+    }
 
     // A secret too few, a secret too many.
-    let mut cap = signed();
-    cap.extra_read_secrets.pop();
-    assert!(matches!(checked(&cap), Err(Error::Separation(_))));
-    let mut cap = signed();
-    cap.extra_read_secrets.push(secret(0x40, 0x74));
-    assert!(matches!(checked(&cap), Err(Error::Separation(_))));
+    let mut all = vec![sb(0x10, 0xA1), sb(0x20, 0xA2), sb(0x30, 0xA3), sb(0x40, 0xA4)];
+    let mut held = secrets([0x71, 0x72, 0x73]);
+    held.push(secret(0x40, 0x74));
+    for n in [4, 2] {
+        all.truncate(n);
+        held.truncate(n);
+        let mut grant = branch_set_grant();
+        grant.set_branch_scope(all.clone()).unwrap();
+        let cap = Capability::new_write_set(grant, held.clone(), &publisher).unwrap();
+        assert!(matches!(deliver(cap), Err(Error::Separation(_))), "{n}");
+    }
 
     // Naming the other secret in the grant as well breaks the signature.
-    let resealed = Capability::new_write_set(
-        branch_set_grant(),
-        vec![secret(0x10, 0x71), secret(0x20, 0x72), secret(0x30, 0x99)],
-        &SecretSigningKey::from_seed([2u8; 32]),
-    )
-    .unwrap();
-    let mut cap = signed();
-    cap.extra_read_secrets = resealed.extra_read_secrets.clone();
-    cap.grant.read_secret_digests = resealed.grant.read_secret_digests.clone();
+    let mut cap = with([0x71, 0x72, 0x99]);
+    let digests = cap.grant.read_secret_digests.clone();
+    cap.grant = honest.grant.clone();
+    cap.grant.read_secret_digests = digests;
     assert!(matches!(checked(&cap), Err(Error::BadSignature)));
 
     // Another publisher key does not match the signed public key.
-    let mut cap = signed();
-    cap.publisher_sk = Some([4u8; 32]);
-    assert!(matches!(checked(&cap), Err(Error::Separation(_))));
+    let other = SecretSigningKey::from_seed([4u8; 32]);
+    let cap = Capability::new_write_set(branch_set_grant(), branch_set_secrets(), &other);
+    assert!(matches!(deliver(cap.unwrap()), Err(Error::Separation(_))));
 }
 
 #[test]

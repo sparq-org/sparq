@@ -266,6 +266,26 @@ fn one_envelope_in_two_commits_is_one_envelope() {
     assert!(m.state().state().is_empty());
 }
 
+/// A snapshot keeps which envelopes it covers, not their contents, so a second
+/// envelope with a covered identity is no conflict there. It must still change
+/// nothing, as on a replica that has the first one.
+#[test]
+fn a_covered_identity_cannot_be_used_again() {
+    let mut full = new_repo();
+    let first = add(&full, 1, 1, 1);
+    write(&mut full, vec![first.encode()]);
+    let base = materialize(&full).snapshot(&full).unwrap().unwrap();
+    let authority = full.authority().clone();
+    let mut pruned = Repo::restore(trust(), authority, base, RepoLimits::default()).unwrap();
+
+    let again = envelope(&state(&full), (Epoch(0), 1, 1), None, Some(quad(1)));
+    assert_eq!(again.id(), first.id());
+    let c = write(&mut full, vec![again.encode()]);
+    admit(&mut pruned, &c);
+    assert_eq!(quads(&full), [quad(1)]);
+    assert_eq!(quads(&pruned), [quad(1)]);
+}
+
 // ----- epochs and snapshots ---------------------------------------------------------
 
 #[test]
