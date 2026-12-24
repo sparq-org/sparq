@@ -57,7 +57,8 @@ pub struct ResourceReport {
     pub work: usize,
     pub encoded_bytes: usize,
     /// Serialized setup size for a checked request, including the source.
-    /// Zero means unmeasured in a plan preview or after an earlier failure.
+    /// Zero means unmeasured in a plan preview or after an earlier failure,
+    /// and is the value for every post-quantum request, which has no setup.
     pub setup_bytes: usize,
     /// Comparison key bits and equality variables, including repetitions.
     /// The early guard charges 160 bytes per bit, independently of setup sizing.

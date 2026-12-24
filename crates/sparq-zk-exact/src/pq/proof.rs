@@ -55,6 +55,10 @@ fn key(shape: &Shape) -> Result<Arc<Key>> {
         return Err(Error::Capacity);
     }
     let mut keys = KEYS.lock().map_err(|_| Error::Plan)?;
+    // Another thread may have compiled the same shape in the meantime.
+    if let Some(e) = keys.iter().find(|e| e.shape.same_template(shape)) {
+        return Ok(e.key.clone());
+    }
     while keys.len() >= CACHED_KEYS
         || keys.iter().map(|e| e.bytes).sum::<usize>() + bytes > CACHED_BYTES
     {
@@ -73,7 +77,8 @@ fn key(shape: &Shape) -> Result<Arc<Key>> {
 /// Compiled shapes are kept for reuse, keyed by query and parameters. A later
 /// request of a kept shape is answered faster, so its timing can reveal that
 /// this process has handled the same query before. A holder that must not show
-/// this calls `forget_keys` after each request.
+/// this calls `forget_keys` after each request, once no other is in progress:
+/// a request that is still compiling keeps its shape afterwards.
 pub fn forget_keys() {
     KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }

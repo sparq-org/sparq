@@ -71,6 +71,10 @@ pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
             return Ok(*bytes);
         }
         let bytes = preview_bytes(&shape, &synthesize(shape.clone())?)?;
+        // Post-quantum shapes stay only in the cache that `forget_keys` clears.
+        if shape.pq {
+            return Ok(bytes);
+        }
         if cache.len() == 8 {
             cache.remove(0);
         }
@@ -269,7 +273,6 @@ pub(crate) fn raw_matrix_digest(shape: Shape) -> Digest {
     extract(compile(shape)).digest()
 }
 
-/// Locally synthesized matrices for the transparent post-quantum method.
 /// The matrices of a post-quantum shape and their size under the rule that
 /// bounds a setup. The size is checked before the rows are expanded.
 pub(crate) fn pq_template(shape: &Shape) -> crate::Result<(usize, Template)> {

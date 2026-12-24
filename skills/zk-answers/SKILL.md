@@ -494,7 +494,7 @@ reports physical and live rows, expression widths, result rows, answer bytes
 and the first failure. `Request::explain()` includes the full envelope in
 `encoded_bytes` and the serialized holder artifact in `setup_bytes`.
 A zero `setup_bytes` means sizing has not run, as in a plan preview or an
-early failure. Set `max_bytes` for the presentation. Admission charges 160 bytes
+early failure, or that the request is post-quantum and has no setup. Set `max_bytes` for the presentation. Admission charges 160 bytes
 per key bit in `comparison_bits`, including repeated orders, cuts and aggregate comparisons. This
 early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source

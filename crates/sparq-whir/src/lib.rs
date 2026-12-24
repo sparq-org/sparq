@@ -385,7 +385,7 @@ impl Key {
     }
 
     /// SHA-256 binding the circuit matrices, the params, the derived WHIR layout and
-    /// proof length, and the crate version label.
+    /// proof length, and the protocol label.
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
