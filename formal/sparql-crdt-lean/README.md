@@ -29,11 +29,11 @@ are lists up to permutation.
 | --- | --- |
 | `CRDT-STATE-1` | `join_wf` and `join_unique`: the join preserves both invariants. `Rep.join_canonical` does the same for the finite form, including normalised contexts and nonempty entries. |
 | `CRDT-JOIN-1` | `join_assoc`, `join_comm`, `join_idem`, `join_bot`; `le_antisymm`, `le_trans` and `join_le_iff`, which makes the join the least upper bound; `le_iff`, which states the order by observations. |
-| `CRDT-MUT-1` to `3` | `update_eq_sup`: the delta of an operation is the join of its `add` and `remove` fragments. `visible_update`: applied at its origin it deletes, then inserts. `replace`: a quad in both sets keeps the new dot only. `mint_unique`: one dot per inserted quad. |
+| `CRDT-MUT-1` to `3` | `update_eq_sup`: the delta of an operation is the join of its `add` and `remove` fragments. `visible_update`: applied at its origin it deletes, then inserts. `insert_replaces`: an inserted quad is left with its new dots only. `update_replace`: also deleting an inserted quad changes nothing. `update_plain`: at the origin, suppressing the replaced dots changes neither the visible dataset nor the context. `mint_unique`: one dot per inserted quad. |
 | `CRDT-UPD-BATCH-1` | `batch`: joining the fragments of successive operations preserves the ordered result. |
 | `CRDT-DOT-1` | `Reachable.agree`, `Reachable.unique`, `Reachable.next_unused`: see below. |
 | `CRDT-SEC-2` | `convergence`: two finite histories with the same set of deltas give equal states, for any order, grouping, duplication or interleaved state joins. `convergence_seq` is the case of two delivery sequences and `convergence_visible` compares the datasets. `Reachable.converged` and `Reachable.quiescent` state it for running replicas. |
-| `CRDT-INTENT-1` | `observed_remove` and `add_wins` in both orders. `Reachable.visible_iff`: a quad is visible exactly when an incorporated delta adds it with a dot that no incorporated delta removes. |
+| `CRDT-INTENT-1` | `observed_remove` and `add_wins` in both orders, for an addition and a removal from any two snapshots. `add_keeps`: an addition leaves dots live that its origin had not observed. `Reachable.visible_iff`: a quad is visible exactly when an incorporated delta adds it with a dot that no incorporated delta removes or replaces. |
 | `CRDT-CTX-1` | `normalise_denote` and `normalise_normal`: one ordered pass preserves the denoted set and reaches normal form. `normal_unique`: that form is unique. `contains_iff`: `contains` is membership in the denoted set. |
 | Refinement | `denote_join`: the computed join denotes the abstract join. `Rep.convergence`: the finite results coincide as maps and sets. `envelope_update`: the `adds` and `removes` of an envelope denote the delta of its operation. |
 
@@ -50,6 +50,14 @@ therefore needed for the intention claims, not for convergence. It is derived:
 deltas, snapshots and grouped fragments over a network that may lose, repeat,
 delay and reorder them. In every reachable system, any two states agree on the
 quad of a shared dot, and the next dot of a replica is unknown everywhere.
+
+### Replacement and delivery order
+
+An addition lists the dots that it replaces. `update_plain` compares this with an
+addition that lists none, and only at the origin. Elsewhere the two can differ:
+in the `late` example a replica receives the second addition of a quad, removes the
+quad and then receives the first addition. The quad stays absent, but would come
+back if the second addition had not listed the first one's dot.
 
 ## What is not covered
 

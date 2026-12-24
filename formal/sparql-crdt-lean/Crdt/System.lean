@@ -29,6 +29,12 @@ theorem mint_one {r : R} {n : Nat} {ins : List Q} {q q' : Q} {d : Dot R}
   obtain rfl : i = j := by omega
   exact Option.some.inj (e ▸ e')
 
+theorem mint_inserted (r : R) (n : Nat) (ins : List Q) (q : Q) :
+    Inserted (mint r n ins) q ↔ q ∈ ins := by
+  refine ⟨fun ⟨d, i, e, _⟩ => List.mem_of_getElem? e, fun m => ?_⟩
+  obtain ⟨i, lt, e⟩ := List.getElem_of_mem m
+  exact ⟨⟨r, n + 1 + i, by omega⟩, i, by simp [lt, e], rfl, rfl⟩
+
 /-- `CRDT-MUT-1`: a duplicate-free insertion list mints one dot per quad. -/
 theorem mint_unique {r : R} {n : Nat} {ins : List Q} (nd : ins.Nodup) {q : Q} (h : q ∈ ins) :
     ∃ d, ∀ d', mint r n ins q d' ↔ d' = d := by
@@ -239,10 +245,7 @@ theorem Reachable.operate_visible (r : R) (del : Q → Prop) (ins : List Q) (q :
     ((s.operate r del ins).state r).visible q ↔ ((s.state r).visible q ∧ ¬del q) ∨ q ∈ ins := by
   have e : (s.operate r del ins).state r = s.state r ⊔ s.delta r del ins := by
     simp [Sys.operate, Sys.merge, Sys.post]
-  rw [e, Sys.delta, visible_update (h.wf r) (h.unique r) (h.inv.fresh r ins)]
-  refine or_congr Iff.rfl ⟨fun ⟨d, i, e, _⟩ => List.mem_of_getElem? e, fun m => ?_⟩
-  obtain ⟨i, lt, e⟩ := List.getElem_of_mem m
-  exact ⟨⟨r, s.count r + 1 + i, by omega⟩, i, by simp [lt, e], rfl, rfl⟩
+  rw [e, Sys.delta, visible_update (h.wf r) (h.unique r) (h.inv.fresh r ins), mint_inserted]
 
 /-- `CRDT-SEC-2` for a running system: replicas that have incorporated the same
     deltas, by any route, are in the same state. -/
@@ -258,7 +261,7 @@ theorem Reachable.quiescent (all : ∀ r x, s.made x → s.seen r x) (r r' : R) 
     fun m => all r x ((h.inv.state r').1 x m)⟩
 
 /-- What a replica shows, in terms of the deltas it has incorporated: a quad is
-    visible when one of them adds it with a dot that none of them removes. -/
+    visible when one of them adds it with a dot that none of them removes or replaces. -/
 theorem Reachable.visible_iff (r : R) (q : Q) :
     (s.state r).visible q ↔ ∃ d, (∃ x, s.seen r x ∧ x.live q d) ∧
       ∀ x, s.seen r x → ¬(x.ctx d ∧ ∀ p, ¬x.live p d) := by
@@ -273,11 +276,18 @@ theorem Reachable.visible_iff (r : R) (q : Q) :
 end
 
 omit [DecidableEq R] in
-/-- The dots that an operation removes are the ones live under its deleted quads. -/
+/-- The dots that an operation suppresses are the ones live at its origin under
+    the quads that it deletes or inserts. -/
 theorem delta_removes (s : Sys Q R) (r : R) (del : Q → Prop) (ins : List Q) (d : Dot R)
     (n : ∀ q, ¬(s.delta r del ins).live q d) :
-    (s.delta r del ins).ctx d ↔ ∃ q, del q ∧ (s.state r).live q d :=
-  ⟨fun | .inl ⟨q, l⟩ => (n q l).elim | .inr h => h, .inr⟩
+    (s.delta r del ins).ctx d ↔ ∃ q, (del q ∨ q ∈ ins) ∧ (s.state r).live q d := by
+  have e q : Inserted (mint r (s.count r) ins) q ↔ q ∈ ins := mint_inserted r _ ins q
+  constructor
+  · rintro (⟨q, l⟩ | ⟨q, m, l⟩)
+    · exact (n q l).elim
+    · exact ⟨q, m.imp id (e q).1, l⟩
+  · rintro ⟨q, m, l⟩
+    exact .inr ⟨q, m.imp id (e q).2, l⟩
 
 end Sys
 end Crdt

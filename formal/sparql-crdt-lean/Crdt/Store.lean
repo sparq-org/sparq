@@ -253,14 +253,15 @@ theorem denote_ofEnvelope (adds : List (Q × Dot R)) (removes : List (Q × List 
     simp [Ctx.denote]
 
 /-- The envelope of an operation stands for its delta: `adds` pairs the inserted
-    quads with their new dots, `removes` lists the dots in the snapshot `x`. -/
+    quads with their new dots, `removes` lists the dots that the snapshot `x` has
+    for the deleted and the inserted quads. -/
 theorem envelope_update (x : Rep Q R) (del : List Q) (adds : List (Q × Dot R)) :
-    (ofEnvelope adds (del.map fun q => (q, x.dots q))).denote =
+    (ofEnvelope adds ((del ++ adds.map (·.1)).map fun q => (q, x.dots q))).denote =
       update x.denote (· ∈ del) fun q d => (q, d) ∈ adds := by
   rw [denote_ofEnvelope]
   ext
   · rfl
-  · simp only [update, denote, List.mem_map]
+  · simp only [update, effect, Inserted, denote, List.mem_map, List.mem_append]
     grind
 
 theorem ofEnvelope_canonical (adds : List (Q × Dot R)) (removes : List (Q × List (Dot R))) :

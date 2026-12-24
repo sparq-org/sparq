@@ -8,10 +8,10 @@ namespace Crdt.Examples
 def dot (r n : Nat) (h : 0 < n := by decide) : Dot Nat := ⟨r, n, h⟩
 
 /-- Quads are numbers here. Replica 0 adds 7 and replica 1 removes what it saw,
-    while replica 0 adds 7 again and replica 2 adds 8. -/
+    while replica 0 adds 7 again, replacing its first dot, and replica 2 adds 8. -/
 def first := Rep.ofEnvelope [(7, dot 0 1)] []
 def removal := Rep.ofEnvelope [] [(7, first.dots 7)]
-def again := Rep.ofEnvelope [(7, dot 0 2)] []
+def again := Rep.ofEnvelope [(7, dot 0 2)] [(7, first.dots 7)]
 def other := Rep.ofEnvelope [(8, dot 2 1)] []
 
 def run (ds : List (Rep Nat Nat)) := ds.foldl Rep.join Rep.empty
@@ -39,6 +39,16 @@ example : Rep.Same (run [first, removal, again])
 /-- Deleting and inserting one quad leaves it visible with the new dot. -/
 example : ((run [first]).join (Rep.ofEnvelope [(7, dot 1 1)] [(7, first.dots 7)])).dots 7 =
     [dot 1 1] := by decide
+
+/-- Replica 1 receives the second addition alone, removes the quad and only then
+    receives the first addition. -/
+def late (second : Rep Nat Nat) :=
+  run [second, Rep.ofEnvelope [] [(7, (run [second]).dots 7)], first]
+
+/-- The replaced dot is already suppressed when it arrives. If the second
+    addition did not list the dot that it replaces, the quad would come back. -/
+example : (late again).visible = [] ∧
+    (late (Rep.ofEnvelope [(7, dot 0 2)] [])).visible = [7] := by decide
 
 /-- `basis` is not a removal context: joining it would delete quad 8, which the
     operation did not name. -/
@@ -99,18 +109,19 @@ example : ∃ s : Sys Nat Bool, Reachable s ∧ (∀ r x, s.made x → s.seen r 
       rcases (r₆.inv.state false).1 x m with ((h | h) | h) | h
       · exact h
       · subst h
-        rcases c with ⟨q, l⟩ | ⟨q, no, _⟩
+        rcases c with ⟨q, l⟩ | ⟨q, _, l⟩
         · exact n q l
-        · exact no
+        · exact l
       · subst h
         rcases c with ⟨q, i, e, _⟩ | ⟨q, _, l⟩
         · simp at e
         · refine (r₂.next_unused false rfl ?_).1 true (r₂.wf true q _ l)
           simp [s₂, s₁, operate, merge, post, init]
       · subst h
-        rcases c with ⟨q, l⟩ | ⟨q, no, _⟩
+        rcases c with ⟨q, l⟩ | ⟨q, _, l⟩
         · exact n q l
-        · exact no
+        · refine (r₃.next_unused false rfl ?_).1 false (r₃.wf false q _ l)
+          simp [s₃, s₂, s₁, operate, merge, post, init]
   exact ⟨s₆, r₆, all, eq, fun | false => vis | true => eq ▸ vis⟩
 
 end Crdt.Examples

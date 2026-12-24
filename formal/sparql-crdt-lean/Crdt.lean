@@ -10,8 +10,12 @@ import Lean
 #print axioms Crdt.State.join_le_iff
 #print axioms Crdt.update_eq_sup
 #print axioms Crdt.visible_update
+#print axioms Crdt.update_plain
+#print axioms Crdt.insert_replaces
+#print axioms Crdt.update_replace
 #print axioms Crdt.add_wins
 #print axioms Crdt.observed_remove
+#print axioms Crdt.add_keeps
 #print axioms Crdt.observed_remove_causal
 #print axioms Crdt.convergence
 #print axioms Crdt.convergence_seq
