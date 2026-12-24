@@ -1,0 +1,13 @@
+{
+  "_comment": "NO-CEILING fixture: the allowlist tolerates the record but has lost its seed_count, so nothing would stop it growing. MUST fail.",
+  "schemaVersion": 2,
+  "records": {
+    "demo.unmigrated": {
+      "value": 10,
+      "unit": "count",
+      "environment": "canonical",
+      "source": "not yet bound",
+      "note": "un-migrated canonical record."
+    }
+  }
+}

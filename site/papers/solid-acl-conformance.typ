@@ -74,9 +74,9 @@ property of the authorization engine.
   bound that may only rise.
 - *Both floors are rows of one cross-family ratchet, guarded against drift* (§5) — the project
   registers #headline("conformance.suite_count") conformance suites across crates in one central
-  scoreboard with a combined floor of #headline("conformance.cross_family_total"), and a guard
-  test reads each crate-local floor constant textually and asserts it equals the value the
-  scoreboard declares — so the WAC and ACP rows cannot silently diverge from what CI enforces.
+  scoreboard with a combined floor of #headline("conformance.cross_family_total"). The WAC and
+  ACP rows import the same floor constants their CI runners assert, so they cannot diverge from
+  what CI enforces, and a guard test pins the values so that neither can be lowered silently.
 
 == Two models, one decision interface <interface>
 
@@ -155,41 +155,35 @@ registry of every conformance suite it gates — across crates — each row carr
 the runner that executes it, the CI job that enforces it, and its ratchet floor. The scoreboard
 registers #headline("conformance.suite_count") suites with a combined floor of
 #headline("conformance.cross_family_total") passing assertions; the two access-control corpora are
-the two newest rows:
+two of those rows, shown here beside the other suites whose floors this paper cites one by one:
+
+// The rows and their total come from this one list, so they cannot disagree.
+#let floor_rows = (
+  ([W3C SPARQL (query + update + syntax)], [W3C SPARQL],
+    headline("conformance.sparql_floor")),
+  ([Inference (rdf-mt / OWL 2 RL / N3 / entailment)], [W3C RDF Semantics + OWL + N3],
+    headline("conformance.inference_floor")),
+  ([W3C SHACL core], [W3C SHACL], headline("conformance.shacl_core_floor")),
+  ([W3C SHACL-SPARQL], [W3C SHACL], headline("conformance.shacl_sparql_floor")),
+  ([OGC GeoSPARQL topology], [OGC GeoSPARQL], headline("conformance.geosparql_topology_floor")),
+  ([Solid WAC decision parity], [Solid WAC], headline("conformance.solid_wac_floor")),
+  ([Solid ACP decision parity], [Solid ACP], headline("conformance.solid_acp_floor")),
+)
 
 #figure(
   table(
     columns: 3,
     align: (left, left, right),
     table.header[Suite][Family][Floor],
-    [W3C SPARQL (query + update + syntax)],
-    [W3C SPARQL],
-    [#headline("conformance.sparql_floor")],
-    [Inference (rdf-mt / OWL 2 RL / N3 / entailment)],
-    [W3C RDF Semantics + OWL + N3],
-    [#headline("conformance.inference_floor")],
-    [W3C SHACL core],
-    [W3C SHACL],
-    [#headline("conformance.shacl_core_floor")],
-    [W3C SHACL-SPARQL],
-    [W3C SHACL],
-    [#headline("conformance.shacl_sparql_floor")],
-    [OGC GeoSPARQL topology],
-    [OGC GeoSPARQL],
-    [#headline("conformance.geosparql_topology_floor")],
-    [Solid WAC decision parity],
-    [Solid WAC],
-    [#headline("conformance.solid_wac_floor")],
-    [Solid ACP decision parity],
-    [Solid ACP],
-    [#headline("conformance.solid_acp_floor")],
-    table.cell(colspan: 2)[*Total (#headline("conformance.suite_count") suites)*],
-    [*#headline("conformance.cross_family_total")*],
+    ..floor_rows.map(((suite, family, floor)) => (suite, family, [#floor])).flatten(),
+    table.cell(colspan: 2)[*Total of the rows shown*],
+    [*#floor_rows.map(row => row.at(2)).sum()*],
   ),
   caption: [
-    The cross-family conformance ratchet: every suite the project gates, in one registry, each
-    with a monotone floor. The two access-control corpora (last two rows) are suites among
-    #headline("conformance.suite_count") spanning six spec families. Each floor is a deterministic
+    Part of the cross-family conformance ratchet: suites from the one registry, each with a
+    monotone floor; the two access-control corpora are the last two rows. The total covers only
+    the rows shown; the whole scoreboard has #headline("conformance.suite_count") suites with a
+    combined floor of #headline("conformance.cross_family_total"). Each floor is a deterministic
     integer CI enforces and that may only rise.
   ],
 )
@@ -197,10 +191,10 @@ the two newest rows:
 The scoreboard is a _reporting_ registry, not a merged runner: each suite's runner stays in the
 crate where its dependencies live — the WAC and ACP corpora run as crate-local tests in the Solid
 crate, so the central scoreboard crate does not take the Solid crate as a dependency. Consolidation
-happens at the reporting layer. To keep the central declaration honest, a guard test reads each
-crate-local runner's floor constant _textually_ and asserts it equals the value copied into the
-scoreboard — so the two can never silently diverge: if a corpus raises its floor, the guard fails
-until the registry is updated to match. The cross-family total is therefore the sum of
+happens at the reporting layer. To keep the central declaration honest, the WAC and ACP floors are
+constants in a small shared crate that both the crate-local runner and the scoreboard import, so
+the two cannot diverge. A guard test also pins each value: if a floor is changed there, the guard
+fails until its pinned value is changed too. The cross-family total is therefore the sum of
 independently CI-enforced, drift-guarded floors, not a hand-maintained number.
 
 == Related work and honest positioning

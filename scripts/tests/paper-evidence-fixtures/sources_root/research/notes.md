@@ -7,3 +7,5 @@ The measured heuristic-grading arm reached its stated accuracy on the fixture ta
 verbatim quote below is what a doc-anchor binding pins:
 
 The demo arm passed the fixture oracle set exactly as designed.
+
+The demo corpus has **3** documents and 7 authors.
