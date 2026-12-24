@@ -6,13 +6,14 @@ use common::*;
 use sparq_e2ee_ng::broker_protocol::{
     BrokerTransport, ErrorCode, OpaqueBlock, PublishEvent, Response, WireLimits,
 };
-use sparq_e2ee_ng::ids::{BlockId, CommitId, Epoch, TopicId};
+use sparq_e2ee_ng::ids::{BlockId, CommitId, Epoch, LogId, TopicId};
 use sparq_e2ee_ng::repo::{FrontierLabel, RepoLimits};
 use sparq_e2ee_ng::sign::SecretSigningKey;
 use sparq_e2ee_ng_broker::{Broker, BrokerConfig, MemoryTransport};
 use sparq_e2ee_sync::{
-    Client, Connection, ConnectionLimits, Error, MemoryStore, Settings, SyncReport,
+    Client, Connection, ConnectionLimits, Error, MemoryStore, Settings, Store, SyncReport,
 };
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -39,8 +40,8 @@ impl<T: BrokerTransport, F: FnMut(&mut Response)> BrokerTransport for Lying<T, F
     }
 }
 
-fn sync_with(
-    client: &mut Client<MemoryStore>,
+fn sync_with<S: Store>(
+    client: &mut Client<S>,
     broker: &SharedBroker,
     lie: impl FnMut(&mut Response),
 ) -> Result<SyncReport, Error> {
@@ -53,6 +54,27 @@ fn sync_with(
         ..ConnectionLimits::default()
     };
     client.sync(&mut Connection::open(link, limits)?, NOW)
+}
+
+/// Deny that a commit exists.
+fn hide(commit: CommitId) -> impl FnMut(&mut Response) {
+    move |response| match response {
+        Response::SyncResp { events, .. } => events.retain(|e| e.commit != commit),
+        Response::Blocks { found, missing, .. } => {
+            let (gone, rest) = std::mem::take(found)
+                .into_iter()
+                .partition(|b| b.commit_id() == commit);
+            *found = rest;
+            missing.extend(gone.iter().map(OpaqueBlock::id));
+        }
+        Response::Commits { found, missing, .. } => {
+            found.retain(|b| b.commit_id() != commit);
+            if !missing.contains(&commit) {
+                missing.push(commit);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A writer that remembers what the dataset was at every frontier.
@@ -235,24 +257,7 @@ fn a_withheld_commit_is_reported_when_a_later_one_builds_on_it() {
     honest.edit(5);
     sync(&mut honest.client, &broker);
 
-    let hide = |response: &mut Response| match response {
-        Response::SyncResp { events, .. } => events.retain(|e| e.commit != hidden),
-        Response::Blocks { found, missing, .. } => {
-            let (gone, rest) = std::mem::take(found)
-                .into_iter()
-                .partition(|b| b.commit_id() == hidden);
-            *found = rest;
-            missing.extend(gone.iter().map(OpaqueBlock::id));
-        }
-        Response::Commits { found, missing, .. } => {
-            found.retain(|b| b.commit_id() != hidden);
-            if !missing.contains(&hidden) {
-                missing.push(hidden);
-            }
-        }
-        _ => {}
-    };
-    let report = sync_with(&mut reader, &broker, hide).unwrap();
+    let report = sync_with(&mut reader, &broker, hide(hidden)).unwrap();
     assert!(report.gaps.missing.contains(&hidden), "{report:?}");
     assert_eq!(report.accepted.len(), 1);
     honest.check(&reader);
@@ -476,4 +481,116 @@ fn access_ends_with_its_validity() {
     assert_eq!(report.refused[&Epoch::ZERO], ErrorCode::NotAdmitted);
     // What is here stays readable, since nobody can take that back.
     assert_eq!(rows(&a).len(), 1);
+}
+
+/// The parent is known by its digest, which is enough to ask for it.
+#[test]
+fn a_commit_that_is_not_listed_is_asked_for() {
+    let world = World::new(2);
+    let broker = broker();
+    let mut a = world.client(0);
+    let hidden = insert(&mut a, 1, 1);
+    let newest = insert(&mut a, 2, 2);
+    sync(&mut a, &broker);
+    let mut b = world.client(1);
+    let hide = |response: &mut Response| {
+        if let Response::SyncResp {
+            events, block_ids, ..
+        } = response
+        {
+            assert!(events.iter().any(|e| e.commit == hidden));
+            events.retain(|e| e.commit == newest);
+            block_ids.clear();
+        }
+    };
+    let report = sync_with(&mut b, &broker, hide).unwrap();
+    assert!(report.complete && report.gaps.is_empty(), "{report:?}");
+    assert_eq!(rows(&b), rows(&a));
+}
+
+/// A broker that forgets a topic starts another log for it.
+#[test]
+fn a_topic_is_filled_again_when_its_log_is_new() {
+    let world = World::new(1);
+    let broker = broker();
+    let mut a = world.client(0);
+    insert(&mut a, 1, 1);
+    let (new_log, uploads) = (Cell::new(None), Cell::new(0));
+    let link = Lying {
+        link: link(&broker),
+        lie: |response: &mut Response| match (response, new_log.get()) {
+            (Response::Stored { .. }, _) => uploads.set(uploads.get() + 1),
+            (
+                Response::SyncResp {
+                    events,
+                    block_ids,
+                    cursor,
+                    ..
+                },
+                Some(log),
+            ) => {
+                cursor.log = log;
+                events.clear();
+                block_ids.clear();
+            }
+            _ => {}
+        },
+    };
+    let mut connection = Connection::open(link, ConnectionLimits::default()).unwrap();
+    for (log, uploaded) in [(None, 1), (None, 1), (Some(LogId::random()), 2)] {
+        new_log.set(log);
+        assert!(a.sync(&mut connection, NOW).unwrap().complete);
+        assert_eq!(uploads.get(), uploaded);
+    }
+}
+
+/// Two copies of a store make the same edit. It is one commit with two ids, and
+/// later commits can name either.
+#[test]
+fn a_commit_that_was_sealed_twice_counts_once() {
+    let world = World::new(3);
+    let (broker, disk) = (broker(), Disk::default());
+    let mut a = world.open(disk.clone(), 0);
+    let first = insert(&mut a, 1, 1);
+    let mut copy = world.open(disk.copy(), 0);
+    assert_ne!(insert(&mut a, 2, 2), insert(&mut copy, 2, 2));
+    insert(&mut copy, 3, 3);
+    let disks = [Disk::default(), Disk::default()];
+    let [mut b, mut c] = [1, 2].map(|i: usize| world.open(disks[i - 1].clone(), i));
+    sync(&mut a, &broker);
+    sync(&mut b, &broker);
+    // Now each of the two has a child.
+    insert(&mut b, 4, 4);
+    sync(&mut b, &broker);
+    sync(&mut copy, &broker);
+    sync(&mut b, &broker);
+    // Here, the first commit comes last.
+    sync_with(&mut c, &broker, hide(first)).unwrap();
+    assert!(rows(&c).is_empty());
+    sync(&mut c, &broker);
+    assert_eq!(rows(&copy).len(), 3);
+    for client in [&b, &c] {
+        assert_eq!(rows(client), rows(&copy));
+    }
+    // It is all there after a restart as well.
+    drop((b, c));
+    for (i, disk) in disks.into_iter().enumerate() {
+        let client = world.open(disk, i + 1);
+        assert_eq!(rows(&client), rows(&copy));
+        assert!(client.gaps().is_empty(), "{:?}", client.gaps());
+    }
+}
+
+#[test]
+fn a_broker_keeps_what_a_member_published() {
+    let world = World::new(2);
+    let broker = broker();
+    let mut a = world.client(0);
+    insert(&mut a, 1, 1);
+    sync(&mut a, &broker);
+    let later = NOW + BrokerConfig::default().unpinned_ttl_secs + 1;
+    broker.lock().unwrap().collect_garbage(later).unwrap();
+    let mut b = world.client(1);
+    sync(&mut b, &broker);
+    assert_eq!(rows(&b).len(), 1);
 }
