@@ -32,19 +32,43 @@ pub const DEPTH: usize = 20;
 /// Holder commitment domain.
 pub const HOLDER: u64 = u64::from_be_bytes(*b"REGHOLD1");
 
-/// The holder's secret as a field element. The Baby Jubjub scalar field is
-/// smaller than BN254's, so this embedding is injective.
-pub fn holder_secret(key: &sparq_zk::sig::SecretKey) -> Fr {
-    use ark_ff::{BigInteger, PrimeField};
-    Fr::from_le_bytes_mod_order(&key.0.into_bigint().to_bytes_le())
+/// A post-quantum holder secret. It is generated on its own and must never
+/// be derived from, or reused as, a discrete-log key: a classic holder key
+/// published as a curve point would give a quantum adversary this secret.
+#[derive(Clone)]
+pub struct HolderSecret(Fr);
+
+impl HolderSecret {
+    /// Derive the secret from 32 bytes of fresh randomness.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        use ark_ff::PrimeField;
+        let mut h = Sha256::new_with_prefix(b"REGHSEC1");
+        h.update(seed);
+        let wide: [u8; 32] = h.finalize().into();
+        let mut h = Sha256::new_with_prefix(b"REGHSEC2");
+        h.update(seed);
+        let mut bytes = wide.to_vec();
+        bytes.extend_from_slice(&h.finalize());
+        Self(Fr::from_le_bytes_mod_order(&bytes))
+    }
+    /// The secret as a field element, for the proof witness only.
+    pub fn value(&self) -> Fr {
+        self.0
+    }
+}
+
+impl Drop for HolderSecret {
+    fn drop(&mut self) {
+        self.0 = Fr::from(0);
+    }
 }
 
 /// Holder value placed in the credential's confidence method: the Multikey
 /// coordinates are (P2(HOLDER, secret), 0). It is a hash commitment, not a
 /// curve point; this member proves knowledge of its opening inside the proof.
-pub fn holder_key(key: &sparq_zk::sig::SecretKey) -> sparq_zk::sig::PublicKey {
+pub fn holder_key(key: &HolderSecret) -> sparq_zk::sig::PublicKey {
     let mut value = sparq_zk::sig::PublicKey(Default::default());
-    value.0.x = hash(&[HOLDER.into(), holder_secret(key)]);
+    value.0.x = hash(&[HOLDER.into(), key.0]);
     value.0.y = Fr::from(0);
     value
 }
@@ -55,7 +79,7 @@ pub const HOLDER_CODEC: u32 = 0x300005;
 pub const HOLDER_PREFIX: [u8; 4] = [0x85, 0x80, 0xc0, 0x01];
 
 /// `publicKeyMultibase` (base16, "f") of a holder commitment.
-pub fn holder_multikey(key: &sparq_zk::sig::SecretKey) -> String {
+pub fn holder_multikey(key: &HolderSecret) -> String {
     let mut text = String::from("f");
     for byte in HOLDER_PREFIX
         .iter()
@@ -149,7 +173,7 @@ impl Key {
     }
     pub fn verify_root(&self, root: &Root) -> bool {
         self.check(
-            &root_input(&root.method, root.schema, root.epoch, root.root),
+            &root_input(&root.method, root.schema, root.epoch, root.size, root.root),
             &root.signature,
         )
     }
@@ -164,12 +188,13 @@ fn message_input(m: Fr) -> [u8; 64] {
     bytes
 }
 
-fn root_input(method: &str, schema: u64, epoch: u64, root: Fr) -> Vec<u8> {
+fn root_input(method: &str, schema: u64, epoch: u64, size: u32, root: Fr) -> Vec<u8> {
     let mut h = Sha256::new_with_prefix(b"REGROOT1");
     frame(&mut h, SUITE.as_bytes());
     frame(&mut h, method.as_bytes());
     h.update(schema.to_be_bytes());
     h.update(epoch.to_be_bytes());
+    h.update(size.to_be_bytes());
     h.update(field_bytes(root));
     h.finalize().to_vec()
 }
@@ -180,6 +205,9 @@ pub struct Root {
     pub method: String,
     pub schema: u64,
     pub epoch: u64,
+    /// Leaves under this root, as attested by the issuer. It bounds the
+    /// anonymity set; holders refuse roots below their own floor.
+    pub size: u32,
     pub root: Fr,
     pub signature: Vec<u8>,
 }
@@ -324,12 +352,14 @@ impl Registry {
     /// Sign the current root for one verification method and profile.
     pub fn sign(&self, secret: &SigningKey, method: &str, schema: u64, epoch: u64) -> Root {
         let root = self.root();
+        let size = self.len() as u32;
         Root {
             method: method.into(),
             schema,
             epoch,
+            size,
             root,
-            signature: secret.sign(&root_input(method, schema, epoch, root)),
+            signature: secret.sign(&root_input(method, schema, epoch, size, root)),
         }
     }
 }
@@ -357,6 +387,10 @@ mod tests {
         let mut bad = root.clone();
         bad.epoch = 4;
         assert!(!pk.verify_root(&bad));
+        let mut bad = root.clone();
+        bad.size += 1;
+        assert!(!pk.verify_root(&bad));
+        assert_eq!(root.size, 5);
         let mut bad = root.clone();
         bad.method = "urn:key:2".into();
         assert!(!pk.verify_root(&bad));

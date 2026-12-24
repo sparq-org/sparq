@@ -134,6 +134,7 @@ fn registry_admission() {
     };
     for change in [
         |root: &mut registry::Root| root.epoch += 1,
+        |root: &mut registry::Root| root.size += 1,
         |root: &mut registry::Root| root.root += Fr::from(1),
         |root: &mut registry::Root| root.signature[0] ^= 1,
         |root: &mut registry::Root| root.method.push('x'),
@@ -170,7 +171,7 @@ fn registry_admission() {
 }
 
 fn pq_binding(seed: u8) -> String {
-    let pk = registry::holder_multikey(&keypair_from_seed(&[seed; 32]));
+    let pk = registry::holder_multikey(&registry::HolderSecret::from_seed([seed; 32]));
     format!(
         r#"<urn:driver> <https://www.w3.org/2018/credentials#confidenceMethod> _:method .
 _:method <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#Multikey> .
@@ -186,11 +187,18 @@ fn registry_holder_binding() {
     let mut r = pq_request(issuers, QUERY);
     r.checks.holder_binding = Some(vec![]);
     let plan = r.admit(r.verification_key).unwrap();
-    let keys = [keypair_from_seed(&[9; 32])];
+    let keys = [registry::HolderSecret::from_seed([9; 32])];
     let inputs = Inputs {
-        keys: &keys,
+        holder_secrets: &keys,
         ..Default::default()
     };
+    // The discrete-log key list is never searched for this method.
+    let classic = [keypair_from_seed(&[9; 32])];
+    let classic = Inputs {
+        keys: &classic,
+        ..Default::default()
+    };
+    assert!(Relation::select(&r, &plan, &[&wallet[0]], &classic).is_err());
     let rel = Relation::select(&r, &plan, &[&wallet[0]], &inputs).unwrap();
     assert_ne!(rel.slots[0].holder_secret, Fr::from(0));
     assert!(satisfied_pq(rel.clone()));
@@ -199,9 +207,9 @@ fn registry_holder_binding() {
     assert!(!satisfied_pq(wrong));
     // Without the secret, or with another holder's, there is no selection.
     assert!(Relation::select(&r, &plan, &[&wallet[0]], &Inputs::default()).is_err());
-    let other = [keypair_from_seed(&[8; 32])];
+    let other = [registry::HolderSecret::from_seed([8; 32])];
     let other = Inputs {
-        keys: &other,
+        holder_secrets: &other,
         ..Default::default()
     };
     assert!(Relation::select(&r, &plan, &[&wallet[0]], &other).is_err());
@@ -447,10 +455,27 @@ fn registry_proofs_verify_and_bind_everything() {
     )
     .is_err());
     assert!(prove(&r, &r.domain, &wallet, &inputs, pick(0), |_, _| false).is_err());
+    // The holder's anonymity floor applies to every listed root.
+    let floor = Inputs {
+        min_registry: 5,
+        ..Default::default()
+    };
+    assert!(prove(&r, &r.domain, &wallet, &floor, pick(0), |_, _| true).is_err());
+    let floor = Inputs {
+        min_registry: 4,
+        ..Default::default()
+    };
+    prove(&r, &r.domain, &wallet, &floor, pick(0), |_, _| true).unwrap();
     // A Groth16 key digest is not a post-quantum key.
     let mut wrong_key = r.clone();
     wrong_key.verification_key = [1; 32];
     assert!(verify(&wrong_key, &yes).is_err());
+    // No Groth16 verifier key admits a post-quantum request.
+    let v = crate::Setup::generate().unwrap().verifier().unwrap();
+    assert!(matches!(
+        crate::service::StoredRequest::create(r.clone(), &v, [3; 32]),
+        Err(Error::Plan)
+    ));
 }
 
 #[test]

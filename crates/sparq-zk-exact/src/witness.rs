@@ -105,6 +105,7 @@ impl Imported {
         let (opening, message) = columns::registry::open(c).map_err(|_| Error::Credential)?;
         if root.method != c.method
             || root.schema != c.schema
+            || membership.index >= root.size
             || membership.root(message) != root.root
             || !c.key.verify_root(root)
         {
@@ -222,6 +223,11 @@ pub struct Inputs<'a> {
     pub keys: &'a [sig::SecretKey],
     pub snapshots: &'a [crate::Snapshot],
     pub agreement: Option<&'a Agreement>,
+    /// Post-quantum holder secrets, kept apart from the discrete-log keys.
+    pub holder_secrets: &'a [columns::registry::HolderSecret],
+    /// Post-quantum method: refuse any listed registry root that attests
+    /// fewer leaves than this. Holders should set their own floor.
+    pub min_registry: u32,
 }
 
 impl Relation {
@@ -304,11 +310,11 @@ impl Relation {
                 let pk = o.holder.ok_or(Error::Credential)?;
                 if !signed.contains(&pk) {
                     let key = inputs
-                        .keys
+                        .holder_secrets
                         .iter()
                         .find(|k| columns::registry::holder_key(k) == pk)
                         .ok_or(Error::Credential)?;
-                    slot.holder_secret = columns::registry::holder_secret(key);
+                    slot.holder_secret = key.value();
                     signed.push(pk);
                 }
             } else if req.checks.binds(&o.issuer) {

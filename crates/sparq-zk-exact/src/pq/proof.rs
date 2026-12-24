@@ -17,6 +17,8 @@ type Key = sparq_whir::Key;
 type Keys = Mutex<Vec<(Shape, Arc<Key>)>>;
 static KEYS: LazyLock<Keys> = LazyLock::new(Default::default);
 const CACHED_KEYS: usize = 8;
+/// Largest compiled shape either party derives a key for.
+const MAX_ROWS: usize = 1 << 21;
 
 fn key(shape: &Shape) -> Result<Arc<Key>> {
     if let Some((_, k)) = KEYS
@@ -31,6 +33,9 @@ fn key(shape: &Shape) -> Result<Arc<Key>> {
     let [a, b, c] = t.matrices.as_slice() else {
         return Err(Error::Plan);
     };
+    if a.len() > MAX_ROWS || t.variables > MAX_ROWS {
+        return Err(Error::Capacity);
+    }
     let circuit =
         sparq_whir::Circuit::from_rows(a, b, c, t.variables, 1).map_err(|_| Error::Plan)?;
     let k = Arc::new(Key::new(Arc::new(circuit), Default::default()).map_err(|_| Error::Plan)?);
@@ -68,6 +73,12 @@ pub fn prove(
         return Err(Error::Refused);
     }
     let plan = req.admit(verification_key(req)?)?;
+    // The holder's own anonymity floor on every listed registry root.
+    if !req.issuers.iter().all(|k| {
+        matches!(&k.key, crate::IssuerKey::Registry { root, .. } if root.size >= inputs.min_registry)
+    }) {
+        return Err(Error::Refused);
+    }
     let indices = select(req).ok_or(Error::Refused)?;
     if indices.len() < req.min_credentials as usize || indices.len() > req.max_credentials as usize
     {

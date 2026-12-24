@@ -416,9 +416,12 @@ exact method, with the same disclosures, and needs no setup.
    other key kinds) and calls `StoredRequest::create_pq`. `max_bytes` must cover
    `sparq_zk_exact::pq::PROOF_BOUND`.
 3. The holder reads with `StoredRequest::read_pq` and independently resolved issuers,
-   imports with `Imported::import_registry`, and presents with `present_pq`. For holder
-   binding, put `registry::holder_multikey(&secret)` in the credential and pass the
-   secret in `Inputs::keys`.
+   imports with `Imported::import_registry`, and presents with `present_pq`. Set
+   `Inputs::min_registry` to the smallest anonymity set you accept: each root
+   attests its leaf count (`Root::size`), and a small root identifies the holder.
+   For holder binding, generate a fresh `registry::HolderSecret` (never derived from
+   a classic key), put `registry::holder_multikey(&secret)` in the credential and
+   pass the secret in `Inputs::holder_secrets`.
 4. The verifier calls `verify_pq` on the stored request.
 
 Agreements (`input_commitment`) and linkable suites are refused under this method.

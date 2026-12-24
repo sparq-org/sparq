@@ -126,6 +126,7 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
                 IssuerKey::Registry { key, root } => {
                     root.method == k.method
                         && root.schema == k.schema
+                        && root.size > 0
                         && key.valid()
                         && key.verify_root(root)
                 }
@@ -741,6 +742,10 @@ impl Request {
         // Source spelling can change independently of structural equality.
         report.setup_bytes = if shape.pq {
             // No structured reference string: both parties compile locally.
+            // A Groth16 verifier key never admits a post-quantum request.
+            if expected.is_some() {
+                return Err(Error::Plan);
+            }
             0
         } else if let Some((registered, fixed)) = expected {
             if registered != &shape {

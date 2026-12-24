@@ -175,11 +175,16 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
                 emit(
                     &node,
                     VCQ,
+                    "registrySize",
+                    typed(&root.size.to_string(), XSD, "nonNegativeInteger"),
+                );
+                emit(
+                    &node,
+                    VCQ,
                     "registrySignature",
                     typed(&mb(&root.signature), SEC, "multibase"),
                 );
-                entry["registry"] =
-                    json!({"root":digest,"epoch":root.epoch,"signature":mb(&root.signature)});
+                entry["registry"] = json!({"root":digest,"epoch":root.epoch,"size":root.size,"signature":mb(&root.signature)});
             }
             trusted.push(entry);
         }
@@ -606,7 +611,11 @@ impl StoredRequest {
             query: text(&doc["query"])?.into(),
         };
         // The post-quantum key is a digest of locally compiled matrices.
+        // Reject non-canonical bytes before any local compilation.
         let pin = if r.is_pq() {
+            if request_bytes(&r)?.0 != bytes {
+                return Err(Error::Encoding);
+            }
             crate::pq::verification_key(&r)?
         } else {
             pin
