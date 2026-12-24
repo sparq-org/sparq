@@ -539,6 +539,8 @@ std::thread_local! {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) static CHECKED_UNIQUENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    pub(super) static KEYED_STAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
     pub(super) static MERGED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1397,5 +1399,133 @@ fn scan_runs_batch_polls_across_keys_and_within_products() {
                 });
             }
         }
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32"),
+    not(feature = "yannakakis")
+))]
+#[test]
+fn keyed_star_matches_materialized_joins_in_order() {
+    use crate::QueryBudget;
+    use sparq_core::store::{Perm, BUILT};
+
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..PAR_THRESHOLD {
+        ttl.push_str(&format!(":s{i} :y {i} .\n"));
+        if i < 35000 {
+            ttl.push_str(&format!(":s{i} :x {i} .\n"));
+        }
+        if i % 8 == 0 {
+            ttl.push_str(&format!(":s{i} :dense :yes .\n"));
+        }
+        if i % 24 == 1 {
+            ttl.push_str(&format!(":s{i} :b :no .\n"));
+        }
+        if i % 3 == 0 {
+            ttl.push_str(&format!(":s{i} :a :yes .\n"));
+        }
+        if i % 23 == 0 {
+            ttl.push_str(&format!(":s{i} :b :yes .\n"));
+        }
+        if i < 2200 {
+            ttl.push_str(&format!(":s{i} :c :yes .\n"));
+        }
+        if i < 1600 {
+            ttl.push_str(&format!(":s{i} :tie :yes .\n"));
+            ttl.push_str(&format!(":p{i} :link :s{} .\n", (i * 37 % 1400) * 3));
+        }
+    }
+    // A single matching key has a product large enough to cancel mid-run.
+    for i in 0..64 {
+        ttl.push_str(&format!(":s0 :x :u{i} ; :y :v{i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let live = QueryBudget::cancelled_by(Default::default());
+    // A row cap retains materialization and the original DP tree.
+    let capped = QueryBudget {
+        max_rows: Some(g.len()),
+        ..Default::default()
+    };
+    let pso = BUILT.contains(&Perm::Pso);
+    let pair = "?s :x ?u ; :b :yes ; :y ?v ; :a :yes";
+    let incoming = "?s :a :yes ; :y ?v . ?u :link ?s . ?s :c :yes";
+    let tie = "?s :a :yes ; :y ?v . ?u :link ?s . ?s :tie :yes";
+    let disjoint = "?s :x ?u ; :b :no ; :y ?v ; :a :yes";
+    let dense = "?s :x ?u ; :dense :yes ; :y ?v ; :a :yes";
+    let shared = "?s :x ?u ; :b :yes ; :y ?u ; :a :yes";
+    for (vars, body, eligible) in [
+        ("?s ?u ?v", pair, true),
+        ("?s", pair, true),
+        ("?u ?s ?v", incoming, true),
+        ("?s ?u ?v", disjoint, true),
+        ("?u ?s ?v", tie, false),
+        ("?s ?u ?v", dense, false),
+        ("?s ?u", shared, false),
+    ] {
+        let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ {body} }}");
+        KEYED_STAR.take();
+        let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+        assert!(!KEYED_STAR.take());
+        assert_eq!(expected.rows.is_empty(), body == disjoint);
+        let got = crate::query_with_budget(&g, &q, &live).unwrap();
+        assert_eq!(KEYED_STAR.take(), eligible && pso, "{q}");
+        assert_eq!(got.vars, expected.vars);
+        assert!(got.rows == expected.rows, "{q}");
+    }
+
+    if pso {
+        let q = format!("PREFIX : <urn:> SELECT ?s WHERE {{ {pair} }}");
+        let err = bind_join_run_grouping::cancel_at(1024..4096, 0, |budget| {
+            crate::query_with_budget(&g, &q, budget).unwrap_err()
+        });
+        assert!(KEYED_STAR.take());
+        assert_eq!(err, "query budget exceeded (cancelled)");
+    }
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn keyed_star_random_ranges_preserve_products_and_probe_order() {
+    let mut state = 53_u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 32) as Id
+    };
+    for n in 0..64 {
+        let mut keys = || {
+            let mut rows: Vec<_> = (0..n).map(|_| [1, 2, 1 + next() % 32]).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        };
+        let (a, b) = (keys(), keys());
+        let mut data = || {
+            let mut rows: Vec<_> = (0..n).map(|i| [1, 1 + next() % 32, i + 3]).collect();
+            rows.sort_unstable();
+            rows
+        };
+        let (x, y) = (data(), data());
+        let mut single = Vec::new();
+        let mut paired = Vec::new();
+        for &[_, key, value] in &x {
+            if a.contains(&[1, 2, key]) && b.contains(&[1, 2, key]) {
+                single.push(Row::from_slice(&[value, key]));
+                for other in &y {
+                    if other[1] == key {
+                        paired.push(Row::from_slice(&[key, value, other[2]]));
+                    }
+                }
+            }
+        }
+        assert_eq!(merge_keyed_star(&a, &b, &x, None), single);
+        assert_eq!(merge_keyed_star(&a, &b, &x, Some(&y)), paired);
     }
 }

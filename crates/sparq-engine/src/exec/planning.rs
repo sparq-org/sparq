@@ -431,6 +431,13 @@ pub(super) fn eval_bgp_dp(
         BgpOutput::PlainSelect(vars) => Some(vars),
         BgpOutput::General(_) => None,
     };
+    // Plain SELECT has no optional or seeded inputs. A zero range count
+    // from the store rules out every solution before tree enumeration.
+    if let Some(vars) = plain_select {
+        if budget::active() && prepared.iter().any(|p| p.est == 0) {
+            return Some(Ok(Bindings::unsorted(vars.to_vec(), Vec::new())));
+        }
+    }
     let (tree, single_key, access) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
     let result = if let DpAccess::Indexed(cost) = access {
         let result = eval_plain_tree(graph, prepared, &tree, cost);
@@ -821,6 +828,9 @@ fn try_root_leaf(
     let (i, child, leaf) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), child) => (*i, child, l),
         (child, Leaf(i)) => (*i, child, r),
+        #[cfg(not(target_arch = "wasm32"))]
+        _ => return Ok(try_keyed_star(graph, prepared, tree)),
+        #[cfg(target_arch = "wasm32")]
         _ => return Ok(None),
     };
     let p = &prepared[i];
@@ -831,7 +841,11 @@ fn try_root_leaf(
     }
     #[cfg(test)]
     bind_join_run_grouping::observe_dp_join(false);
-    let driver = eval_join_tree(graph, prepared, child, &[], None);
+    #[cfg(not(target_arch = "wasm32"))]
+    let keyed = try_keyed_star(graph, prepared, child);
+    #[cfg(target_arch = "wasm32")]
+    let keyed = None;
+    let driver = keyed.unwrap_or_else(|| eval_join_tree(graph, prepared, child, &[], None));
     budget::check(0)?;
     let n = driver.rows.len();
     if n == 0 {

@@ -2613,12 +2613,13 @@ fn dp_interruptible_select_matches_generic_bags() {
         ..Default::default()
     };
     for g in [g.fork(), g.into_compressed()] {
-        for (vars, body, rows) in [
-            ("*", "?k ex:seed ?v . ?k ex:payload ?x, ?y", 128),
+        for (vars, body, rows, joins) in [
+            ("*", "?k ex:seed ?v . ?k ex:payload ?x, ?y", 128, (2, 0)),
             (
                 "*",
                 "?k ex:payload ?x . ?other ex:payload ?x . ?k ex:seed ?v",
                 64,
+                (2, 0),
             ),
             // Each payload has one owner. Only the middle leaf can
             // repeat a join key, so hiding ?other still permits probes.
@@ -2626,8 +2627,22 @@ fn dp_interruptible_select_matches_generic_bags() {
                 "?k ?x",
                 "?k ex:payload ?x . ?other ex:payload ?x . ?k ex:seed 31",
                 2,
+                (2, 0),
             ),
-            ("*", "?k ex:payload ?x . ?k ex:seed 99 . ?k ex:payload ?y", 0),
+            // Nonempty but disjoint ranges still need the joins. A missing
+            // combination of known terms needs no plan under a deadline.
+            (
+                "*",
+                "?k ex:payload 54 . ?k ex:seed 31 . ?k ex:payload ?y",
+                0,
+                (0, 2),
+            ),
+            (
+                "*",
+                "?k ex:payload ?x . ?k ex:seed 99 . ?k ex:payload ?y",
+                0,
+                (0, 0),
+            ),
         ] {
             let q = format!("PREFIX ex: <http://ex/> SELECT {vars} WHERE {{ {body} }}");
             let run = |b: &QueryBudget, joins| {
@@ -2642,9 +2657,9 @@ fn dp_interruptible_select_matches_generic_bags() {
                 ..deadline.clone()
             };
             let expected = run(&capped, (0, 2));
-            assert_eq!(run(&deadline, (2, 0)), expected);
+            assert_eq!(run(&deadline, joins), expected);
             assert_eq!(
-                run(&QueryBudget::cancelled_by(Default::default()), (2, 0)),
+                run(&QueryBudget::cancelled_by(Default::default()), joins),
                 expected
             );
         }

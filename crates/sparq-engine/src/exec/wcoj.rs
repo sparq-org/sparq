@@ -3753,6 +3753,171 @@ fn needs_pso(p: &Prepared) -> bool {
     matches!(p.id_pat, [None, Some(_), None])
 }
 
+/// Two constant-object arms are sets of subject IDs. Intersect them
+/// before emitting payloads, keeping the order of the chosen DP tree.
+/// Called only for plain, interruptible projections with single-key splits.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+pub(super) fn try_keyed_star(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+) -> Option<Bindings> {
+    use crate::dp::JoinTree::{Join, Leaf};
+    use sparq_core::store::Perm;
+
+    let Join(l, r) = tree else { return None };
+    let leaf = |node: &crate::dp::JoinTree| match node {
+        Leaf(i) => Some(&prepared[*i]),
+        _ => None,
+    };
+    let (a, b, x, y) = match (l.as_ref(), r.as_ref()) {
+        // An ordered payload pair and an independent key intersection.
+        (Join(x, y), Join(a, b)) => (leaf(a)?, leaf(b)?, leaf(x)?, Some(leaf(y)?)),
+        // Two serial hash joins below a final leaf lookup.
+        (Leaf(i), Join(x, b)) => (&prepared[*i], leaf(b)?, leaf(x)?, None),
+        _ => return None,
+    };
+    let [Some(key), None, None] = &a.pos_vars else {
+        return None;
+    };
+    // A fresh base with both predicate orders gives exact range sizes
+    // and deduplicated keys. Do not infer this from a reopened image.
+    if b.pos_vars != a.pos_vars
+        || !needs_pso(x)
+        || !can_project_scans()
+        || !graph.has_raw_memory_indexes()
+        || !graph.store().has_exact_pred_stats()
+    {
+        return None;
+    }
+    let (order, vars, sorted_by) = if let Some(y) = y {
+        // The smaller key range bounds the number of seeks on either side.
+        let n = a.est.min(b.est);
+        if !needs_pso(y)
+            || x.pos_vars[0].as_ref() != Some(key)
+            || y.pos_vars[0].as_ref() != Some(key)
+            || x.est.max(y.est) < PAR_THRESHOLD
+            || !x.prefer_bind(n)
+            || !y.prefer_bind(n)
+        {
+            return None;
+        }
+        let vars = vec![key.clone(), x.pos_vars[2].clone()?, y.pos_vars[2].clone()?];
+        (Perm::Pso, vars, Some(key.clone()))
+    } else {
+        // Even if every triple matches, x builds both hash tables and
+        // the unique subjects probe them in ascending order. Within
+        // a key the original PSO postings are in subject order, just as
+        // in POS. Keep the hash result's column order and metadata.
+        if x.pos_vars[2].as_ref() != Some(key)
+            || x.est >= a.est.min(b.est)
+            || a.est.max(b.est) >= PAR_THRESHOLD
+        {
+            return None;
+        }
+        (Perm::Pos, vec![x.pos_vars[0].clone()?, key.clone()], None)
+    };
+    // The common key is first in the unbound suffix. The unbound
+    // sentinel would require a compatibility join.
+    let range = |p: &Prepared, perm| {
+        let scan = graph.store().scan_perm(&p.id_pat, perm)?;
+        let std::borrow::Cow::Borrowed(rows) = scan.rows else {
+            return None;
+        };
+        let col = p.id_pat.iter().flatten().count();
+        rows.first()
+            .is_none_or(|row| row[col] != NO_ID)
+            .then_some(rows)
+    };
+    let left = range(a, Perm::Pos)?;
+    let right = range(b, Perm::Pos)?;
+    let payload = range(x, order)?;
+    let second = match y {
+        Some(y) => Some(range(y, Perm::Pso)?),
+        None => None,
+    };
+    #[cfg(test)]
+    wcoj_tests::KEYED_STAR.set(true);
+
+    let rows = merge_keyed_star(left, right, payload, second);
+    Some(Bindings::new(vars, rows, sorted_by))
+}
+
+/// Intersect the two unique subject ranges and one payload on the same
+/// ID. With two payloads, seek the second only for surviving subjects and
+/// expand in the original left-major order.
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(target_arch = "wasm32")
+))]
+pub(super) fn merge_keyed_star(
+    mut left: &[[Id; 3]],
+    mut right: &[[Id; 3]],
+    mut payload: &[[Id; 3]],
+    mut second: Option<&[[Id; 3]]>,
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut steps = 0usize;
+    // Charge misses as well as rows in a single large product.
+    let mut stop = |n| {
+        steps += 1;
+        steps.is_multiple_of(1024) && budget::exhausted(n)
+    };
+    'keys: while let (Some(u), Some(v), Some(p)) = (left.first(), right.first(), payload.first()) {
+        if stop(rows.len()) {
+            break;
+        }
+        let key = u[2].max(v[2]).max(p[1]);
+        if u[2] < key {
+            left = &left[bind_seek(left, 2, key)..];
+            continue;
+        }
+        if v[2] < key {
+            right = &right[bind_seek(right, 2, key)..];
+            continue;
+        }
+        if p[1] < key {
+            payload = &payload[bind_seek(payload, 1, key)..];
+            continue;
+        }
+
+        left = &left[1..];
+        right = &right[1..];
+        let (matches, rest) = payload.split_at(equal_run_len(payload, |r| r[1] == key));
+        payload = rest;
+        if let Some(rhs) = &mut second {
+            *rhs = &rhs[bind_seek(rhs, 1, key)..];
+            let Some(first) = rhs.first() else { break };
+            if first[1] != key {
+                continue;
+            }
+            let n = equal_run_len(rhs, |r| r[1] == key);
+            for x in matches {
+                for y in &rhs[..n] {
+                    if stop(rows.len()) {
+                        break 'keys;
+                    }
+                    rows.push(Row::from_slice(&[key, x[2], y[2]]));
+                }
+            }
+            *rhs = &rhs[n..];
+        } else {
+            for x in matches {
+                if stop(rows.len()) {
+                    break 'keys;
+                }
+                rows.push(Row::from_slice(&[x[2], key]));
+            }
+        }
+    }
+    rows
+}
+
 /// Check the layout without opening or decoding either range during planning.
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
 pub(super) fn ordered_scan_pair(graph: &Graph, left: &Prepared, right: &Prepared) -> bool {
