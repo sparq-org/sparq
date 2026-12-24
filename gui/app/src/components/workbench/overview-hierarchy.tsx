@@ -11,6 +11,7 @@ import {
   activateOnKey,
   CountBar,
   IriText,
+  ShowMoreButton,
   staleProps,
   TaskError,
   useMarks,
@@ -125,11 +126,13 @@ export function ClassHierarchyView({
               ))}
             </tbody>
           </table>
-          {rows.length > rowLimit ? (
-            <Button size="sm" variant="ghost" className="m-2" onClick={() => setRowLimit((n) => n + TREE_ROWS)}>
-              Show more ({(rows.length - rowLimit).toLocaleString()} left)
-            </Button>
-          ) : null}
+          <ShowMoreButton
+            className="m-2"
+            hasMore={rows.length > rowLimit}
+            onMore={() => setRowLimit((n) => n + TREE_ROWS)}
+          >
+            classes
+          </ShowMoreButton>
         </div>
       </div>
     </div>

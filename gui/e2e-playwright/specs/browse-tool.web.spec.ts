@@ -174,10 +174,12 @@ test("long results page, long facets show more, and totals stay exact", async ({
   await expect(panel.locator("[data-browse-page]")).toHaveText("Page 3 of 3");
   await expect(panel.locator("[data-browse-result]")).toHaveCount(10);
   await expect(panel.getByRole("button", { name: "Next page" })).toBeDisabled();
+  await expect(panel.getByRole("button", { name: "Next page" })).toBeFocused();
 
   await expect(panel.locator('[data-facet="class"] li')).toHaveCount(12);
   await panel.getByRole("button", { name: "Show more Classes" }).click();
   await expect(panel.locator('[data-facet="class"] li')).toHaveCount(30);
+  await expect(panel.getByRole("button", { name: "All shown: Classes" })).toBeFocused();
 });
 
 test("results and entities open in Graph view, Query and Forms", async ({ page }) => {
@@ -236,4 +238,149 @@ test("browsing changes nothing: the store survives a reload as it was loaded", a
   await waitForEngineReady(page);
   await page.locator('[data-tool="browse"]').click();
   await expect(total(panel)).toHaveText("13 resources");
+});
+
+test("blank nodes that refer to each other are each shown once per result, up to a limit", async ({ page }) => {
+  const nodes = Array.from({ length: 12 }, (_, i) => `_:n${i}`);
+  const everyPair = nodes.flatMap((s) => nodes.filter((o) => o !== s).map((o) => `${s} ex:knows ${o} .`));
+  const panel = await openBrowse(page, everyPair.join("\n"));
+  await expect(panel.locator("[data-browse-result]")).toHaveCount(12);
+  // One result shows all 12 × 11 statements; 12 results stop at the page's limit and say so.
+  const first = panel.locator("[data-browse-result]").first();
+  await expect(first.locator("[data-blank-statement]")).toHaveCount(132);
+  await expect(first).toContainText("blank node (shown above)");
+  await expect(panel.locator("[data-blank-statement]")).toHaveCount(1_000);
+  await expect(panel.locator("[data-results-truncated]")).toBeVisible();
+});
+
+test("an entity shows each nested statement once, and says when nesting goes deeper", async ({ page }) => {
+  const nest = (n: number): string => (n === 0 ? '"end"' : `[ ex:in ${nest(n - 1)} ]`);
+  const panel = await openBrowse(
+    page,
+    `ex:a ex:p _:b ; ex:q _:c . _:c ex:r _:b . _:b ex:name "n" .
+     ex:three ex:p ${nest(3)} . ex:five ex:p ${nest(5)} .`,
+  );
+  const open = async (name: string) => {
+    await panel.locator(`[data-browse-results] [data-entity-link="${EX}${name}"]`).click();
+    const entity = panel.locator(`[data-entity-page="${EX}${name}"]`);
+    await expect(entity.locator("[data-entity-out-total]")).toBeVisible();
+    return entity;
+  };
+  const a = await open("a");
+  // ex:name under ex:p, then ex:r and ex:name under ex:q.
+  await expect(a.locator("[data-blank-statement]")).toHaveCount(3);
+  await expect(a.locator("[data-blanks-truncated]")).toHaveCount(0);
+  await a.locator("[data-entity-back]").click();
+
+  const three = await open("three");
+  await expect(three).toContainText("end");
+  await expect(three.locator("[data-blanks-truncated]")).toHaveCount(0);
+  await three.locator("[data-entity-back]").click();
+
+  const five = await open("five");
+  await expect(five.locator("[data-blank-statement]")).toHaveCount(3);
+  await expect(five.locator("[data-blanks-truncated]")).toBeVisible();
+});
+
+test("a resource with several latitudes is not placed, and the map says why", async ({ page }) => {
+  const panel = await openBrowse(
+    page,
+    `ex:two wgs:lat 10, 20 ; wgs:long 30, 40 . ex:same wgs:lat 10, "10.0" ; wgs:long 5 .`,
+  );
+  const map = panel.locator("[data-browse-map]");
+  await expect(map.locator("[data-place]")).toHaveCount(1);
+  await expect(map.locator('[data-place="10,5"]')).toHaveAccessibleName("ex:same at 10°N 5°E");
+  await expect(map.locator("[data-map-skipped]")).toHaveText(
+    "Not drawn: 1 with more than one latitude or longitude.",
+  );
+});
+
+test("cut classes and a cut graph are said to be cut", async ({ page }) => {
+  const many = Array.from({ length: 205 }, (_, i) => `ex:big ex:v ${i} .`).join("\n");
+  const panel = await openBrowse(page, `ex:big a ex:A, ex:B, ex:C, ex:D, ex:E, ex:F .\n${many}`);
+  await expect(panel.locator("[data-browse-result]")).toContainText("ex:A, ex:B, ex:C, ex:D and 2 more");
+  await panel.locator(`[data-browse-results] [data-entity-link="${EX}big"]`).click();
+  await panel.locator("[data-open-graph]").click();
+  await expect(page.locator("[data-graph-truncated]")).toContainText("first 200 triples; more match");
+});
+
+test("more resources behind blank nodes than are listed is said", async ({ page }) => {
+  const parents = Array.from({ length: 101 }, (_, i) => `ex:parent${i} ex:has _:b .`).join("\n");
+  const panel = await openBrowse(page, `ex:target ex:name "t" . _:b ex:to ex:target .\n${parents}`);
+  await panel.locator("[data-browse-search]").fill("ex:target");
+  await panel.locator("[data-browse-search]").press("Enter");
+  await panel.locator(`[data-browse-results] [data-entity-link="${EX}target"]`).click();
+  await expect(panel.locator("[data-parents-truncated]")).toBeVisible();
+  await expect(panel.locator(`[data-entity-in] [data-entity-link]`)).toHaveCount(100);
+});
+
+test("text replaced in Graph view can be put back", async ({ page }) => {
+  const panel = await openBrowse(page);
+  const mine = "CONSTRUCT WHERE { ?mine ?p ?o }";
+  await page.locator('[data-tool="graph-view"]').click();
+  await page.locator("#graph-view-query").fill(mine);
+  for (const name of ["ann", "bea"]) {
+    await page.locator('[data-tool="browse"]').click();
+    if (name === "bea") await panel.locator("[data-entity-back]").click();
+    await panel.locator(`[data-browse-results] [data-entity-link="${EX}${name}"]`).click();
+    await panel.locator("[data-open-graph]").click();
+    await expect(page.locator("#graph-view-query")).toHaveValue(new RegExp(`<${EX}${name}>`));
+  }
+  // The first generated query was never edited, so one press goes back past it.
+  await page.getByRole("button", { name: "Restore previous query" }).click();
+  await expect(page.locator("#graph-view-query")).toHaveValue(mine);
+  await expect(page.locator("#graph-view-query")).toBeFocused();
+  await expect(page.getByRole("button", { name: "Restore previous query" })).toHaveCount(0);
+});
+
+test("opening in Forms keeps edits to the same resource and asks before dropping others", async ({ page }) => {
+  const SH = "http://www.w3.org/ns/shacl#";
+  const shape = `ex:Shape a <${SH}NodeShape> ; <${SH}targetClass> ex:Dog, ex:Person ;
+    <${SH}property> [ <${SH}path> rdfs:label ; <${SH}name> "Label" ; <${SH}maxCount> 1 ] .`;
+  const panel = await openBrowse(page, EXPLORE_QUADS + shape);
+  const label = page.locator('[data-tool-panel="forms"] [data-form-field="Label"]').getByRole("textbox").first();
+  const openInForms = async (name: string) => {
+    await page.locator('[data-tool="browse"]').click();
+    const back = panel.locator("[data-entity-back]");
+    if (await back.isVisible()) await back.click();
+    await panel.locator(`[data-browse-results] [data-entity-link="${EX}${name}"]`).click();
+    await panel.locator("[data-open-forms]").click();
+  };
+  await openInForms("rex");
+  await expect(label).toHaveValue("Rex");
+  await label.fill("Rexy");
+  await openInForms("rex");
+  await expect(label).toHaveValue("Rexy");
+
+  await openInForms("bea");
+  const leave = page.locator("[data-form-leave]");
+  await expect(leave).toContainText(`${EX}bea`);
+  await leave.getByRole("button", { name: "Keep editing" }).click();
+  await expect(leave).toHaveCount(0);
+  await expect(label).toHaveValue("Rexy");
+
+  await openInForms("bea");
+  await leave.getByRole("button", { name: "Discard edits and continue" }).click();
+  await expect(label).toHaveValue("Bea");
+  // Nothing was edited since, so the next one opens without a question.
+  await openInForms("rex");
+  await expect(label).toHaveValue("Rex");
+});
+
+test("the person's own query outlasts any number of handed-over ones", async ({ page }) => {
+  const panel = await openBrowse(page);
+  await page.locator('[data-tool="query"]').click();
+  await page.locator("#repl-query").fill("SELECT ?mine { ?mine ?p ?o }");
+  for (const kind of ["Dog", "Cat", "Animal", "Person", "City", "Dog", "Cat", "Animal", "Person"]) {
+    await page.locator('[data-tool="browse"]').click();
+    await facet(panel, "class", `${EX}${kind}`).click();
+    await expect(panel.locator("[data-browse-filter]")).toHaveText(`class ex:${kind}`);
+    await panel.locator("[data-results-query]").click();
+    await expect(page.locator("#repl-query")).toHaveValue(new RegExp(`<${EX}${kind}>`));
+    await page.locator('[data-tool="browse"]').click();
+    await facet(panel, "class", `${EX}${kind}`).click();
+  }
+  await page.locator('[data-tool="query"]').click();
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(page.getByRole("option", { name: /SELECT \?mine/ })).toBeVisible();
 });

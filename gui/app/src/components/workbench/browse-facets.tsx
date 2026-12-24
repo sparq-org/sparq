@@ -9,8 +9,7 @@ import { Check, ListFilter } from "lucide-react";
 import type { SparqlTerm } from "@sparq/client";
 
 import { termText } from "@/components/workbench/browse-terms";
-import { staleProps, TaskError } from "@/components/workbench/explore-ui";
-import { Button } from "@/components/ui/button";
+import { ShowMoreButton, staleProps, TaskError } from "@/components/workbench/explore-ui";
 import {
   blankValueCountQuery,
   classFacetQuery,
@@ -152,7 +151,13 @@ function IriFacet({
           );
         })}
       </ul>
-      {facet.data?.truncated ? <MoreButton onClick={() => setLimit((n) => n + FACET_STEP)} what={title} /> : null}
+      <ShowMoreButton
+        className="mt-1 h-6"
+        hasMore={facet.data?.truncated ?? false}
+        onMore={() => setLimit((n) => n + FACET_STEP)}
+      >
+        <span className="sr-only">{title}</span>
+      </ShowMoreButton>
     </section>
   );
 }
@@ -225,7 +230,13 @@ function ValueFacet({
           </li>
         ))}
       </ul>
-      {data?.values.truncated ? <MoreButton onClick={() => setLimit((n) => n + FACET_STEP)} what="values" /> : null}
+      <ShowMoreButton
+        className="mt-1 h-6"
+        hasMore={data?.values.truncated ?? false}
+        onMore={() => setLimit((n) => n + FACET_STEP)}
+      >
+        <span className="sr-only">values</span>
+      </ShowMoreButton>
     </div>
   );
 }
@@ -260,13 +271,5 @@ function FacetButton({
       </span>
       <span className="sr-only">{count === 1 ? "resource" : "resources"}</span>
     </button>
-  );
-}
-
-function MoreButton({ onClick, what }: { onClick: () => void; what: string }) {
-  return (
-    <Button size="sm" variant="ghost" className="mt-1 h-6" onClick={onClick}>
-      Show more <span className="sr-only">{what}</span>
-    </Button>
   );
 }

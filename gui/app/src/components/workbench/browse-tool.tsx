@@ -11,12 +11,12 @@ import { EntityPage } from "@/components/workbench/browse-entity";
 import { BrowseFacets, type ReadSelection } from "@/components/workbench/browse-facets";
 import { BrowseMap } from "@/components/workbench/browse-map";
 import {
-  groupBlankStatements,
   termText,
   TermView,
   type OpenEntity,
 } from "@/components/workbench/browse-terms";
 import {
+  CutNotice,
   ExploreHeader,
   staleProps,
   TaskError,
@@ -37,12 +37,14 @@ import {
   type BrowseFilter,
   type TextMatches,
 } from "@/lib/browse-query";
+import { groupBlankStatements, unfoldTerms } from "@/lib/blank-nodes";
 import { useEngine } from "@/lib/engine-context";
 import { bounded, chooseLabels, countOf, iriOf, labelsQuery } from "@/lib/explore-query";
 import { buildMatchingValuesQuery } from "@/lib/full-text-query";
 import { collectPlaces, positionsQuery } from "@/lib/geo-points";
 import { abbreviateIri } from "@/lib/iri-label";
-import { AUTO_READ_MAX_QUADS, useStoreTask } from "@/lib/store-reader";
+import { useStoreTask } from "@/lib/store-reader";
+import { AUTO_READ_MAX_QUADS } from "@/lib/store-task";
 import { loadedTextSearch } from "@/lib/text-wasm";
 import { termValue, type SparqlResults, type SparqlTerm } from "@sparq/client";
 
@@ -51,6 +53,8 @@ const ROW_DETAILS = 2_000;
 const MAP_POSITIONS = 500;
 const TEXT_VALUES = 500;
 const GRAPH_TRIPLES = 200;
+/** Classes named on one result row. */
+const ROW_TYPES = 4;
 
 function filterText(filter: BrowseFilter, name: (iri: string) => string = abbreviateIri): string {
   switch (filter.kind) {
@@ -151,8 +155,14 @@ export function BrowseTool() {
       const iris = rows.flatMap((term) => (term.type === "uri" ? [term.value] : []));
       const labels = iris.length > 0 ? await select(labelsQuery(selection.scope, iris, ROW_DETAILS)) : [];
       const types = new Map<string, string[]>();
+      let truncated = false;
       if (iris.length > 0) {
-        for (const row of await select(typesQuery(selection.scope, iris, ROW_DETAILS))) {
+        const typeRows = bounded(
+          await select(typesQuery(selection.scope, iris, ROW_DETAILS + 1)),
+          ROW_DETAILS,
+        );
+        truncated = typeRows.truncated;
+        for (const row of typeRows.rows) {
           const s = iriOf(row, "s");
           const c = iriOf(row, "c");
           if (s !== null && c !== null) types.set(s, [...(types.get(s) ?? []), c]);
@@ -160,9 +170,12 @@ export function BrowseTool() {
       }
       const blanks =
         iris.length < rows.length
-          ? await select(pageBlankNodesQuery(selection, PAGE_SIZE, offset, ROW_DETAILS))
+          ? await select(pageBlankNodesQuery(selection, PAGE_SIZE, offset, ROW_DETAILS + 1))
           : [];
-      return { rows, labels: chooseLabels(labels), types, blanks: groupBlankStatements(blanks) };
+      const statements = bounded(blanks, ROW_DETAILS);
+      const unfolded = unfoldTerms(rows, groupBlankStatements(statements.rows));
+      truncated ||= statements.truncated || unfolded.truncated;
+      return { values: unfolded.values, labels: chooseLabels(labels), types, truncated };
     };
   }, [selection, shownPage]);
   const results = useStoreTask(pageTask, active);
@@ -258,9 +271,11 @@ export function BrowseTool() {
           <div className="flex min-w-0 flex-1 flex-col">
             <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b px-3 py-1.5 text-xs">
               <p role="status" className="font-medium" data-browse-total>
-                {total.data === null || total.pending || resolved.pending
-                  ? "Counting…"
-                  : `${total.data.toLocaleString()} ${total.data === 1 ? "resource" : "resources"}`}
+                {(total.error ?? resolved.error) !== null
+                  ? "Not counted"
+                  : total.data === null || total.pending || resolved.pending
+                    ? "Counting…"
+                    : `${total.data.toLocaleString()} ${total.data === 1 ? "resource" : "resources"}`}
               </p>
               <ul className="flex flex-wrap gap-1" aria-label="Active filters" data-browse-filters>
                 {filters.map((filter) => (
@@ -291,7 +306,8 @@ export function BrowseTool() {
                     onClick={() =>
                       workbench?.openWith({
                         tool: "graph-view",
-                        query: neighbourhoodQuery(selection, PAGE_SIZE, shownPage * PAGE_SIZE, GRAPH_TRIPLES),
+                        query: neighbourhoodQuery(selection, PAGE_SIZE, shownPage * PAGE_SIZE, GRAPH_TRIPLES + 1),
+                        limit: GRAPH_TRIPLES,
                       })
                     }
                     title="Show this page of results as a graph"
@@ -313,10 +329,10 @@ export function BrowseTool() {
               ) : null}
             </div>
             {selection?.matchesTruncated ? (
-              <p className="border-b bg-warning/10 px-3 py-1 text-[11px]" data-text-truncated>
+              <CutNotice data-text-truncated>
                 The text index matched more than {TEXT_VALUES} values; results cover the first{" "}
                 {TEXT_VALUES}. Search for something more specific to see them all.
-              </p>
+              </CutNotice>
             ) : null}
             <TaskError message={resolved.error ?? total.error ?? results.error ?? map.error} />
 
@@ -350,27 +366,33 @@ export function BrowseTool() {
                 ) : null}
                 {results.data ? (
                   <div {...staleProps(resolved.pending || results.pending)}>
+                    {results.data.truncated ? (
+                      <CutNotice data-results-truncated>
+                        Some statements or classes of these results are left out. The Query tool can
+                        show them all.
+                      </CutNotice>
+                    ) : null}
                     <ul data-browse-results>
-                      {results.data.rows.map((term) => (
-                        <li key={termKey(term)} className="border-b px-3 py-1.5 text-xs" data-browse-result>
-                          <TermView
-                            term={term}
-                            labels={results.data!.labels}
-                            onOpen={open}
-                            blanks={results.data!.blanks}
-                          />
-                          {term.type === "uri" ? (
-                            <p className="flex gap-3 text-[11px] text-muted-foreground">
-                              <span className="truncate">{term.value}</span>
-                              <span className="ml-auto shrink-0">
-                                {(results.data!.types.get(term.value) ?? []).slice(0, 4).map(abbreviateIri).join(", ")}
-                              </span>
-                            </p>
-                          ) : null}
-                        </li>
-                      ))}
+                      {results.data.values.map((value) => {
+                        const { term } = value;
+                        const types = term.type === "uri" ? (results.data!.types.get(term.value) ?? []) : [];
+                        return (
+                          <li key={termKey(term)} className="border-b px-3 py-1.5 text-xs" data-browse-result>
+                            <TermView value={value} labels={results.data!.labels} onOpen={open} />
+                            {term.type === "uri" ? (
+                              <p className="flex gap-3 text-[11px] text-muted-foreground">
+                                <span className="truncate">{term.value}</span>
+                                <span className="ml-auto shrink-0">
+                                  {types.slice(0, ROW_TYPES).map(abbreviateIri).join(", ")}
+                                  {types.length > ROW_TYPES ? ` and ${types.length - ROW_TYPES} more` : ""}
+                                </span>
+                              </p>
+                            ) : null}
+                          </li>
+                        );
+                      })}
                     </ul>
-                    {results.data.rows.length === 0 ? (
+                    {results.data.values.length === 0 ? (
                       <p className="p-4 text-sm text-muted-foreground" data-browse-none>
                         No resource matches every filter.
                       </p>
@@ -382,12 +404,14 @@ export function BrowseTool() {
                     aria-label="Result pages"
                     className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-muted-foreground"
                   >
+                    {/* aria-disabled, not disabled: focus stays on the button at either end. */}
                     <Button
                       size="icon-sm"
                       variant="ghost"
                       aria-label="Previous page"
-                      disabled={shownPage === 0}
-                      onClick={() => setPage(shownPage - 1)}
+                      className="aria-disabled:opacity-50"
+                      aria-disabled={shownPage === 0}
+                      onClick={() => setPage(Math.max(0, shownPage - 1))}
                     >
                       <ChevronLeft aria-hidden />
                     </Button>
@@ -398,8 +422,9 @@ export function BrowseTool() {
                       size="icon-sm"
                       variant="ghost"
                       aria-label="Next page"
-                      disabled={shownPage >= lastPage}
-                      onClick={() => setPage(shownPage + 1)}
+                      className="aria-disabled:opacity-50"
+                      aria-disabled={shownPage >= lastPage}
+                      onClick={() => setPage(Math.min(lastPage, shownPage + 1))}
                     >
                       <ChevronRight aria-hidden />
                     </Button>

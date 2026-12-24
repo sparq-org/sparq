@@ -8,6 +8,7 @@ import { ArrowRight, Compass } from "lucide-react";
 
 import {
   CountBar,
+  CutNotice,
   IriText,
   staleProps,
   TaskError,
@@ -94,11 +95,14 @@ function PredicateDetail({ iri, explorer }: { iri: string; explorer: Explorer })
     if (!reader) return null;
     return async (signal: AbortSignal) => {
       const [totals] = await reader.select(endTotalsQuery(scope, iri), signal);
-      const declared = await reader.select(declaredQuery(scope, iri, DECLARED_LIMIT), signal);
+      const declared = bounded(
+        await reader.select(declaredQuery(scope, iri, DECLARED_LIMIT + 1), signal),
+        DECLARED_LIMIT,
+      );
       const end = async (query: string) =>
         bounded(countedIris(await reader.select(query, signal), "c"), END_LIMIT);
       const declaredAs = (kind: string) =>
-        declared.flatMap((row) => {
+        declared.rows.flatMap((row) => {
           const c = iriOf(row, "c");
           return c !== null && row["kind"]?.value === kind ? [c] : [];
         });
@@ -107,6 +111,7 @@ function PredicateDetail({ iri, explorer }: { iri: string; explorer: Explorer })
         objects: countOf(totals, "objects"),
         domain: declaredAs("domain"),
         range: declaredAs("range"),
+        declaredTruncated: declared.truncated,
         subjectClasses: await end(observedClassesQuery(scope, iri, "subject", END_LIMIT + 1)),
         objectClasses: await end(observedClassesQuery(scope, iri, "object", END_LIMIT + 1)),
         datatypes: await end(observedDatatypesQuery(scope, iri, END_LIMIT + 1)),
@@ -148,6 +153,11 @@ function PredicateDetail({ iri, explorer }: { iri: string; explorer: Explorer })
       <TaskError message={error} />
       {data ? (
         <div {...staleProps(pending)}>
+          {data.declaredTruncated ? (
+            <CutNotice data-declared-truncated>
+              Only the first {DECLARED_LIMIT} declared domains and ranges are shown.
+            </CutNotice>
+          ) : null}
           <div className="grid items-start gap-3 lg:grid-cols-[1fr_auto_1fr]">
             <EndPanel title="Subjects" total={data.subjects} declaredName="rdfs:domain" declared={data.domain} caption={caption}>
               <EndList title="Classes seen" end={data.subjectClasses} caption={caption} empty="No subject has a class." />

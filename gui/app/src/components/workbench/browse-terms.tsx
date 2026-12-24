@@ -5,8 +5,9 @@
 // node has no name to open, so its statements are shown in place.
 
 import * as React from "react";
-import { formatTerm, type SparqlBinding, type SparqlTerm } from "@sparq/client";
+import { formatTerm, type SparqlTerm } from "@sparq/client";
 
+import type { UnfoldedTerm } from "@/lib/blank-nodes";
 import { abbreviateIri } from "@/lib/iri-label";
 
 export type OpenEntity = (iri: string) => void;
@@ -14,34 +15,16 @@ export type OpenEntity = (iri: string) => void;
 const XSD_STRING = "http://www.w3.org/2001/XMLSchema#string";
 const LONG_TEXT = 300;
 
-/** Statements by blank-node label. Labels hold only within one store epoch. */
-export type BlankStatements = ReadonlyMap<string, { p: string; o: SparqlTerm }[]>;
-
-/** Groups `?s ?p ?o` rows with a blank `?s`. */
-export function groupBlankStatements(rows: readonly SparqlBinding[]): BlankStatements {
-  const byLabel = new Map<string, { p: string; o: SparqlTerm }[]>();
-  for (const { s, p, o } of rows) {
-    if (s?.type !== "bnode" || p?.type !== "uri" || !o) continue;
-    const statements = byLabel.get(s.value);
-    if (statements) statements.push({ p: p.value, o });
-    else byLabel.set(s.value, [{ p: p.value, o }]);
-  }
-  return byLabel;
-}
+const FOLDED = { repeated: "blank node (shown above)", omitted: "blank node (statements left out)" };
 
 export function TermView({
-  term,
+  value: { term, statements, folded },
   labels,
   onOpen,
-  blanks,
-  path = [],
 }: {
-  term: SparqlTerm;
+  value: UnfoldedTerm;
   labels: ReadonlyMap<string, string>;
   onOpen: OpenEntity;
-  blanks?: BlankStatements;
-  /** Blank nodes this value is nested in, so a cycle ends. */
-  path?: readonly string[];
 }) {
   switch (term.type) {
     case "uri":
@@ -60,36 +43,28 @@ export function TermView({
       return <LiteralView value={term.value} note={literalNote(term)} />;
     case "triple":
       return <code className="break-all">{formatTerm(term)}</code>;
-    case "bnode": {
-      const statements = blanks?.get(term.value);
-      if (!statements || path.includes(term.value)) {
+    case "bnode":
+      if (!statements) {
         return (
           <span className="text-muted-foreground" title={`_:${term.value}`}>
-            {path.includes(term.value) ? "blank node (shown above)" : "blank node"}
+            {folded ? FOLDED[folded] : "blank node"}
           </span>
         );
       }
       return (
         <dl className="space-y-0.5 border-l-2 pl-2" aria-label="Blank node" data-blank-node>
-          {statements.map(({ p, o }, i) => (
-            <div key={i} className="flex flex-wrap gap-x-2">
+          {statements.map(({ p, value }, i) => (
+            <div key={i} className="flex flex-wrap gap-x-2" data-blank-statement>
               <dt className="text-muted-foreground" title={p}>
                 {abbreviateIri(p)}
               </dt>
               <dd className="min-w-0">
-                <TermView
-                  term={o}
-                  labels={labels}
-                  onOpen={onOpen}
-                  blanks={blanks}
-                  path={[...path, term.value]}
-                />
+                <TermView value={value} labels={labels} onOpen={onOpen} />
               </dd>
             </div>
           ))}
         </dl>
       );
-    }
   }
 }
 

@@ -156,3 +156,31 @@ test("with inference on, the counts are those of the closure the Query tool read
   await expect(panel.locator(`[data-class-count="${EX}Dog"]`)).toHaveText("3");
   await expect(panel.locator("[data-explore-scope]")).toBeDisabled();
 });
+
+test("a cut list of declared domains says so", async ({ page }) => {
+  const domains = Array.from({ length: 51 }, (_, i) => `ex:p rdfs:domain ex:D${i} .`).join("\n");
+  await replaceStore(page, EXPLORE_PREFIXES, `${domains} ex:a ex:p 1 .`);
+  await page.locator('[data-tool="overview"]').click();
+  const panel = panelOf(page);
+  await panel.locator('[data-overview-view="predicates"]').click();
+  await panel.locator(`[data-predicate="${EX}p"]`).click();
+  await expect(panel.locator("[data-declared-truncated]")).toBeVisible();
+});
+
+test("a store above the size limit is read only after agreeing", async ({ page }) => {
+  // 501 × 500 generated statements, just above the limit.
+  const values = (name: string, n: number) =>
+    `VALUES ?${name} { ${Array.from({ length: n }, (_, i) => i).join(" ")} }`;
+  await runInQueryTool(
+    page,
+    `CLEAR ALL ; INSERT { ?s a <${EX}Many> } WHERE { ${values("a", 501)} ${values("b", 500)}
+     BIND(IRI(CONCAT("${EX}", STR(?a), "-", STR(?b))) AS ?s) }`,
+    "update",
+  );
+  await page.locator('[data-tool="overview"]').click();
+  const panel = panelOf(page);
+  await expect(panel.locator("[data-explore-large]")).toContainText("250,500 quads");
+  await expect(panel.locator("[data-class-table]")).toHaveCount(0);
+  await panel.getByRole("button", { name: "Read the store anyway" }).click();
+  await expect(panel.locator(`[data-class-count="${EX}Many"]`)).toHaveText("250,500");
+});

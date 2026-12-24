@@ -6,13 +6,8 @@
 import * as React from "react";
 import { ArrowLeft, DatabaseZap, FilePenLine, Network } from "lucide-react";
 
-import {
-  groupBlankStatements,
-  TermView,
-  type BlankStatements,
-  type OpenEntity,
-} from "@/components/workbench/browse-terms";
-import { staleProps, TaskError, type Explorer } from "@/components/workbench/explore-ui";
+import { TermView, type OpenEntity } from "@/components/workbench/browse-terms";
+import { ShowMoreButton, staleProps, TaskError, type Explorer } from "@/components/workbench/explore-ui";
 import { useWorkbench } from "@/components/workbench/workbench-context";
 import { Button } from "@/components/ui/button";
 import {
@@ -26,6 +21,7 @@ import {
 } from "@/lib/browse-query";
 import { bounded, chooseLabels, countOf, iriOf, labelsQuery, type Bounded } from "@/lib/explore-query";
 import { abbreviateIri } from "@/lib/iri-label";
+import { groupBlankStatements, unfoldTerms, unreadBlankNodes, type UnfoldedTerm } from "@/lib/blank-nodes";
 import { useStoreTask } from "@/lib/store-reader";
 import type { SparqlBinding, SparqlTerm } from "@sparq/client";
 
@@ -38,14 +34,15 @@ const GRAPH_TRIPLES = 200;
 
 interface EntityData {
   types: Bounded<string>;
-  out: SparqlBinding[];
+  out: [string, UnfoldedTerm[]][];
+  outShown: number;
   outTotal: number;
   incoming: SparqlBinding[];
   inTotal: number;
-  blanks: BlankStatements;
   blanksTruncated: boolean;
   /** Named resources behind each blank node that points here. */
   parents: ReadonlyMap<string, string[]>;
+  parentsTruncated: boolean;
   labels: ReadonlyMap<string, string>;
 }
 
@@ -98,17 +95,34 @@ export function EntityPage({
       const [inCount] = await select(entityCountQuery(scope, iri, "in"));
 
       const blankRows: SparqlBinding[] = [];
-      let level = out;
+      const read = new Set<string>();
+      let unread = unreadBlankNodes(out, read);
       let blanksTruncated = false;
-      for (let depth = 1; depth <= BLANK_DEPTH && level.some((r) => r["o"]?.type === "bnode"); depth++) {
-        level = await select(entityBlankNodesQuery(scope, iri, depth, BLANK_STATEMENTS + 1));
-        blanksTruncated ||= level.length > BLANK_STATEMENTS;
-        blankRows.push(...level.slice(0, BLANK_STATEMENTS));
+      for (let depth = 1; unread.length > 0; depth++) {
+        const level = bounded(
+          await select(entityBlankNodesQuery(scope, iri, depth, BLANK_STATEMENTS + 1)),
+          BLANK_STATEMENTS,
+        );
+        blanksTruncated ||= level.truncated;
+        if (depth > BLANK_DEPTH) {
+          // One level past the last one shown, only to learn whether it says anything.
+          blanksTruncated ||= level.rows.some((r) => r["s"]?.type === "bnode" && !read.has(r["s"].value));
+          break;
+        }
+        blankRows.push(...level.rows);
+        unread.forEach((label) => read.add(label));
+        unread = unreadBlankNodes(level.rows, read);
       }
+      const outGroups = groupByPredicate(out, "o");
+      const unfolded = unfoldTerms(outGroups.flatMap(([, terms]) => terms), groupBlankStatements(blankRows));
+      let next = 0;
 
       const parents = new Map<string, string[]>();
+      let parentsTruncated = false;
       if (incoming.some((r) => r["s"]?.type === "bnode")) {
-        for (const row of await select(blankSourceParentsQuery(scope, iri, inLimit))) {
+        const found = bounded(await select(blankSourceParentsQuery(scope, iri, inLimit + 1)), inLimit);
+        parentsTruncated = found.truncated;
+        for (const row of found.rows) {
           const label = row["s"]?.type === "bnode" ? row["s"].value : null;
           const parent = iriOf(row, "parent");
           if (label !== null && parent !== null) parents.set(label, [...(parents.get(label) ?? []), parent]);
@@ -123,13 +137,14 @@ export function EntityPage({
       const labels = chooseLabels(await select(labelsQuery(scope, [...shown], LABEL_ROWS)));
       return {
         types,
-        out,
+        out: outGroups.map(([p, terms]) => [p, terms.map(() => unfolded.values[next++])]),
+        outShown: out.length,
         outTotal: countOf(outCount),
         incoming,
         inTotal: countOf(inCount),
-        blanks: groupBlankStatements(blankRows),
-        blanksTruncated,
+        blanksTruncated: blanksTruncated || unfolded.truncated,
         parents,
+        parentsTruncated,
         labels,
       };
     };
@@ -150,7 +165,7 @@ export function EntityPage({
           <p className="flex flex-wrap gap-x-3" data-entity-types>
             <span className="text-muted-foreground">Type</span>
             {data.types.rows.map((type) => (
-              <TermView key={type} term={{ type: "uri", value: type }} labels={data.labels} onOpen={onOpen} />
+              <TermView key={type} value={{ term: { type: "uri", value: type } }} labels={data.labels} onOpen={onOpen} />
             ))}
             {data.types.truncated ? <span className="text-muted-foreground">first {TYPES}</span> : null}
           </p>
@@ -160,7 +175,7 @@ export function EntityPage({
             size="sm"
             variant="outline"
             onClick={() =>
-              workbench?.openWith({ tool: "graph-view", query: entityGraphQuery(scope, iri, GRAPH_TRIPLES) })
+              workbench?.openWith({ tool: "graph-view", query: entityGraphQuery(scope, iri, GRAPH_TRIPLES + 1), limit: GRAPH_TRIPLES })
             }
             data-open-graph
           >
@@ -195,16 +210,16 @@ export function EntityPage({
           ) : null}
           <table className="w-full table-fixed border-collapse" data-entity-out>
             <tbody>
-              {groupByPredicate(data.out, "o").map(([p, terms]) => (
+              {data.out.map(([p, values]) => (
                 <tr key={p} className="border-b align-top">
                   <th scope="row" className="w-1/3 py-1 pr-3 text-left font-normal break-words text-muted-foreground" title={p}>
                     {abbreviateIri(p)}
                   </th>
                   <td className="py-1">
                     <ul className="space-y-0.5">
-                      {terms.map((term, i) => (
+                      {values.map((value, i) => (
                         <li key={i}>
-                          <TermView term={term} labels={data.labels} onOpen={onOpen} blanks={data.blanks} />
+                          <TermView value={value} labels={data.labels} onOpen={onOpen} />
                         </li>
                       ))}
                     </ul>
@@ -214,9 +229,11 @@ export function EntityPage({
             </tbody>
           </table>
           {data.blanksTruncated ? (
-            <p className="py-1 text-muted-foreground">Some nested blank-node statements are left out.</p>
+            <p className="py-1 text-muted-foreground" data-blanks-truncated>
+              Some nested blank-node statements are left out.
+            </p>
           ) : null}
-          <ShowMore shown={data.out.length} total={data.outTotal} onMore={() => setOutLimit((n) => n + STATEMENTS * 5)} />
+          <ShowMore shown={data.outShown} total={data.outTotal} onMore={() => setOutLimit((n) => n + STATEMENTS * 5)} />
 
           <h4 className="mt-4 text-xs font-medium">
             Linked from <span className="tabular text-muted-foreground" data-entity-in-total>{data.inTotal.toLocaleString()}</span>
@@ -232,14 +249,14 @@ export function EntityPage({
                     <ul className="space-y-0.5">
                       {terms.map((term, i) => (
                         <li key={i}>
-                          <TermView term={term} labels={data.labels} onOpen={onOpen} />
+                          <TermView value={{ term }} labels={data.labels} onOpen={onOpen} />
                           {term.type === "bnode" && data.parents.has(term.value) ? (
                             <span className="inline-flex flex-wrap gap-x-2 pl-1">
                               of
                               {data.parents.get(term.value)!.map((parent) => (
                                 <TermView
                                   key={parent}
-                                  term={{ type: "uri", value: parent }}
+                                  value={{ term: { type: "uri", value: parent } }}
                                   labels={data.labels}
                                   onOpen={onOpen}
                                 />
@@ -254,6 +271,11 @@ export function EntityPage({
               ))}
             </tbody>
           </table>
+          {data.parentsTruncated ? (
+            <p className="py-1 text-muted-foreground" data-parents-truncated>
+              Some resources behind the blank nodes are left out.
+            </p>
+          ) : null}
           <ShowMore shown={data.incoming.length} total={data.inTotal} onMore={() => setInLimit((n) => n + STATEMENTS * 5)} />
         </div>
       ) : error === null ? (
@@ -267,17 +289,14 @@ export function EntityPage({
 const MAX_SHOWN = 4_000;
 
 function ShowMore({ shown, total, onMore }: { shown: number; total: number; onMore: () => void }) {
-  if (shown >= total) return null;
+  const hasMore = shown < total;
   return (
-    <p className="flex items-center gap-2 py-1.5 text-muted-foreground">
-      First {shown.toLocaleString()} of {total.toLocaleString()}.
-      {shown < MAX_SHOWN ? (
-        <Button size="sm" variant="outline" onClick={onMore}>
-          Show more
-        </Button>
-      ) : (
-        <span>Use the Query tool to see the rest.</span>
-      )}
-    </p>
+    <div className="flex items-center gap-2 py-1.5 text-muted-foreground">
+      {hasMore ? `First ${shown.toLocaleString()} of ${total.toLocaleString()}.` : null}
+      <ShowMoreButton hasMore={hasMore && shown < MAX_SHOWN} onMore={onMore}>
+        statements
+      </ShowMoreButton>
+      {hasMore && shown >= MAX_SHOWN ? <span>Use the Query tool to see the rest.</span> : null}
+    </div>
   );
 }

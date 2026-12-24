@@ -230,6 +230,51 @@ export function IriText({ iri, caption, className }: { iri: string; caption: str
   );
 }
 
+/**
+ * "Show more" for a cut list. Once pressed it stays, saying when everything is shown, so keyboard
+ * focus is not lost with it.
+ */
+export function ShowMoreButton({
+  hasMore,
+  onMore,
+  className,
+  children,
+}: {
+  hasMore: boolean;
+  onMore: () => void;
+  className?: string;
+  /** What there is more of. */
+  children: React.ReactNode;
+}) {
+  const [pressed, setPressed] = React.useState(false);
+  if (!hasMore && !pressed) return null;
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      className={cn("aria-disabled:opacity-50", className)}
+      aria-disabled={!hasMore}
+      onClick={() => {
+        if (!hasMore) return;
+        setPressed(true);
+        onMore();
+      }}
+      data-show-more
+    >
+      {hasMore ? "Show more" : "All shown:"} {children}
+    </Button>
+  );
+}
+
+/** Says that a list is cut. */
+export function CutNotice({ children, ...rest }: React.ComponentProps<"p">) {
+  return (
+    <p className="border-b bg-warning/10 px-3 py-1 text-[11px]" {...rest}>
+      {children}
+    </p>
+  );
+}
+
 /** A thin bar for ranked counts. The number beside it carries the value. */
 export function CountBar({ count, max }: { count: number; max: number }) {
   return (
