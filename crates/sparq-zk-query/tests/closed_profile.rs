@@ -1,9 +1,9 @@
 //! Credential profile and generated-runner contract controls.
 
 mod closed_native;
-mod support;
 #[path = "support/fixture.rs"]
 mod fixtures;
+mod support;
 use sparq_zk_query::credential_graphs::evaluate_cells as evaluate;
 use sparq_zk_query::{
     capacity::Bounds,
@@ -301,13 +301,45 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
     }
 }
 #[test]
-fn duplicate_credentials_have_distinct_graphs_and_position_is_not_queryable() {
+fn only_distinct_credentials_receive_distinct_graphs() {
     let credential = signed(
         triple("<urn:s>", &ex("massGrams"), &int(1)),
         "urn:issuer",
         10,
     );
-    let data = graphs::canonical_credentials(vec![credential.clone(), credential]).unwrap();
+    let duplicate = vec![credential.clone(), credential.clone()];
+    assert_eq!(
+        graphs::canonical_credentials(duplicate.clone()).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
+    assert_eq!(
+        graphs::cells(&duplicate).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
+    let second = signed(
+        triple("<urn:s>", &ex("massGrams"), &int(1)),
+        "urn:issuer",
+        11,
+    );
+    assert_ne!(
+        credential.signed_message().unwrap(),
+        second.signed_message().unwrap()
+    );
+    let reissued = vec![credential.clone(), second];
+    assert_eq!(
+        graphs::cells(&reissued).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
+    assert_eq!(
+        graphs::canonical_credentials(reissued).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
+    let different = signed(
+        triple("<urn:s>", &ex("massGrams"), &int(2)),
+        "urn:issuer",
+        11,
+    );
+    let data = graphs::canonical_credentials(vec![credential, different]).unwrap();
     let query = format!("SELECT ?g {{GRAPH ?g {{?s {} ?x}}}}", ex("massGrams"));
     let p = graphs::lower(
         &query,
@@ -416,19 +448,37 @@ fn compact_profile_credential_executes() {
     let witness =
         witness_closed::prover_toml(&p, &credentials, &trace, [7; 32], [3; 32], issuer_root())
             .unwrap();
-    execute_bounded(&gate, temp.path(), &pkg.name, &witness, "compact_authenticated").unwrap();
+    execute_bounded(
+        &gate,
+        temp.path(),
+        &pkg.name,
+        &witness,
+        "compact_authenticated",
+    )
+    .unwrap();
     let raw_line = witness
         .lines()
         .find(|line| line.starts_with("credential_0 = "))
         .unwrap();
-    for (field, label) in [("subject", "nonliteral position"),("predicate", "predicate kind")] {
-        let start = raw_line.find(&format!("{field} = {{")).expect("resource digest opening");
+    for (field, label) in [
+        ("subject", "nonliteral position"),
+        ("predicate", "predicate kind"),
+    ] {
+        let start = raw_line
+            .find(&format!("{field} = {{"))
+            .expect("resource digest opening");
         let position = start + raw_line[start..].find("kind = 1").expect("resource kind");
         let mut raw = raw_line.to_owned();
         raw.replace_range(position..position + 8, "kind = 3");
         let changed = witness.replace(raw_line, &raw);
-        let error = execute_bounded(&gate, temp.path(), &pkg.name, &changed, "compact_wrong_position")
-            .unwrap_err();
+        let error = execute_bounded(
+            &gate,
+            temp.path(),
+            &pkg.name,
+            &changed,
+            "compact_wrong_position",
+        )
+        .unwrap_err();
         assert!(error.contains(label), "{error}");
     }
     let raw_key = |n| {
@@ -492,7 +542,7 @@ fn value_reads_follow_the_column_datatype_profile() {
         quads_per_credential: 8,
         rows_per_table: 2,
     };
-    // A string in a column compared only with an integer constant is a type error: FILTER
+    // Ordering a string against an integer constant is a type error. FILTER
     // drops its row (also under `!`) and BIND leaves the variable unbound. Its key is not
     // checked, the host does not refuse, and the program executes natively.
     let data = triple("<urn:s>", "<urn:p>", "\"abc\"")
@@ -553,6 +603,75 @@ fn value_reads_follow_the_column_datatype_profile() {
         )
         .unwrap();
         execute_bounded(&gate, temp.path(), &pkg.name, &input, tag).unwrap();
+    }
+    support::complete(gate);
+}
+
+#[test]
+fn negated_literal_comparisons_check_cross_family_openings() {
+    let Some(gate) = support::gate("negated literal comparisons", &["nargo"]) else {
+        return;
+    };
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    for condition in [
+        "!(?x = 1)",
+        "?x NOT IN ('1970-01-01T00:00:00Z'^^xsd:dateTime)",
+    ] {
+        let query = format!("PREFIX xsd: <{XSD}> ASK {{ ?s <urn:p> ?x FILTER({condition}) }}");
+        let plan = graphs::bind_issuer_registry(
+            graphs::lower(&query, bounds).unwrap(),
+            &issuer_registry(),
+        )
+        .unwrap();
+        let package = codegen::generate_suite_fixture(&plan).unwrap();
+        let workspace = closed_native::Workspace::new(&package);
+        let root = workspace.0.path();
+        for (text, expected) in [("1970-01-01", true), ("x", false)] {
+            let value = format!("\"{text}\"^^<{XSD}date>");
+            let credentials = [signed(
+                triple("<urn:s>", "<urn:p>", &value),
+                "urn:issuer",
+                3,
+            )];
+            let trace = graphs::evaluate(&plan, &credentials).unwrap();
+            assert_eq!(trace.result, ResultValue::Ask(expected), "{query} {value}");
+            let witness = witness_closed::prover_toml(
+                &plan,
+                &credentials,
+                &trace,
+                [7; 32],
+                [3; 32],
+                issuer_root(),
+            )
+            .unwrap();
+            execute_bounded(&gate, root, &package.name, &witness, "honest").unwrap();
+
+            // Change only the lexical read. The signed source and row stay intact.
+            let read = witness
+                .lines()
+                .find(|s| s.starts_with("closed_reads_"))
+                .unwrap();
+            let typed = "key=[8,128,";
+            let (_, rows) = read.split_once(" = [[{").unwrap();
+            let (first, _) = rows.split_once('}').unwrap();
+            assert!(first.contains("bound=true") && first.contains("kind=3"));
+            let none = "key=[0,0,";
+            let (from, to) = if expected {
+                (typed, none)
+            } else {
+                (none, typed)
+            };
+            assert!(first.contains(from), "{query} {value}");
+            let changed = read.replacen(first, &first.replacen(from, to, 1), 1);
+            let wrong = witness.replacen(read, &changed, 1);
+            let error =
+                execute_bounded(&gate, root, &package.name, &wrong, "wrong_class").unwrap_err();
+            assert!(error.contains("key disagrees with lexical form"), "{error}");
+        }
     }
     support::complete(gate);
 }
@@ -751,7 +870,14 @@ fn literal_families_are_plan_bound_and_cover_unused_rows() {
         )
         .unwrap()
     };
-    execute_bounded(&gate, temp.path(), &package.name, &render(&valid), "types_honest").unwrap();
+    execute_bounded(
+        &gate,
+        temp.path(),
+        &package.name,
+        &render(&valid),
+        "types_honest",
+    )
+    .unwrap();
     let error = execute_bounded(
         &gate,
         temp.path(),

@@ -45,7 +45,7 @@ fn row_order(c: &Circuit, a: &[TermWire], b: &[TermWire]) -> (W, W) {
     for (x, y) in a.iter().zip(b) {
         for j in [0, 2, 1, 7] {
             let lt = match j {
-                0 => c.mul(c.not(x[j]), y[j]),
+                0 => c.and_not(y[j], x[j]),
                 2 => c.field_lt(x[j], y[j]),
                 _ => c.lt(x[j], y[j], 32),
             };
@@ -94,7 +94,7 @@ fn table(
         let row = Row { live, cells };
         if let Some(last) = out.last() {
             order(c, last, &row, set);
-            c.forbid(c.not(last.live), live);
+            c.zero_unless(last.live, live);
         }
         out.push(row);
     }
@@ -164,7 +164,16 @@ fn check_indices(
         let first = if set {
             // All hits have the same identity. The reverse hit must be
             // the earliest one and supplies the remaining payload.
-            c.range(c.mul(row.live, c.sub(position, source)), n.ilog2() + 1);
+            // Every source lies in [0, n]: an inactive output row fixes
+            // it to n, and the hit count below forces each live output row's
+            // source to equal some candidate position. So position - source
+            // lies in (-n, n), and any width w with n < 2^w far below the
+            // field order separates its signs. Widths under eight use the
+            // byte-wide table bb already builds instead of a table of their own.
+            c.range(
+                c.mul(row.live, c.sub(position, source)),
+                (n.ilog2() + 1).max(8),
+            );
             c.mul(row.live, c.eq(position, source))
         } else {
             c.implies(row.live, source, position);
@@ -196,11 +205,7 @@ fn route(c: &Circuit, candidates: Rows, out: &[Row], set: bool) {
             selected |= take;
             let flag = c.bit(take);
             flags.push(flag);
-            let first = if set {
-                c.mul(flag, c.not(seen[j]))
-            } else {
-                flag
-            };
+            let first = if set { c.and_not(flag, seen[j]) } else { flag };
             for (a, b) in row.cells.iter().zip(&dst.cells) {
                 for k in 0..8 {
                     c.implies(
@@ -274,7 +279,7 @@ impl Context<'_> {
             // A negated property set binds only the endpoints. Its inverse
             // and the bag union of directions are lowered by the planner.
             for &p in excluded {
-                live = c.mul(live, c.not(same(c, q.cells[1], self.terms[p as usize])));
+                live = c.and_not(live, same(c, q.cells[1], self.terms[p as usize]));
             }
             let values = q
                 .cells
@@ -312,7 +317,7 @@ impl Context<'_> {
             for b in self.input(right) {
                 let live = compatibility(c, a, sa, b, sb);
                 if optional {
-                    unmatched = c.mul(unmatched, c.not(live));
+                    unmatched = c.and_not(unmatched, live);
                 }
                 let cells = schema
                     .iter()
@@ -409,7 +414,7 @@ impl Context<'_> {
                                     .map_or(hit, |y| c.or(hit, c.mul(a.cells[i][0], y[0])))
                             });
                             let remove = c.mul(overlap, compatibility(c, a, sa, b, sb));
-                            live = c.mul(live, c.not(remove));
+                            live = c.and_not(live, remove);
                         }
                         Row {
                             live,
@@ -446,7 +451,7 @@ impl Context<'_> {
                     .map(|(i, r)| {
                         let mut out = r.clone();
                         if i > 0 {
-                            out.live = c.mul(out.live, c.not(same_row(c, r, &rows[i - 1])));
+                            out.live = c.and_not(out.live, same_row(c, r, &rows[i - 1]));
                         }
                         out
                     })
@@ -464,7 +469,7 @@ impl Context<'_> {
                     .enumerate()
                     .map(|(i, row)| {
                         let j = c.constant(i as u32);
-                        let mut live = c.mul(row.live, c.not(c.lt(j, offset, 32)));
+                        let mut live = c.and_not(row.live, c.lt(j, offset, 32));
                         if let Some(n) = end {
                             live = c.mul(live, c.lt(j, n, 33));
                         }
@@ -667,6 +672,7 @@ pub(crate) fn evaluate(
     c.section.set("answer");
     let result = ctx.input(plan.result_node());
     match plan.form() {
+        ResultForm::Construct => return Err(Error::Unsupported("CONSTRUCT".into())),
         ResultForm::Ask => c.constrain(public.result[0], result[0].live),
         ResultForm::Select => {
             let width = plan.result_schema().abi_width();
@@ -753,10 +759,12 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
         let num = c.mul(enabled, c.is(t[3], 1));
         let x = c.mul(num, c.linear(&[(ONE, t[4])], -scalar::bias()));
         scalar::magnitude(c, x)?;
-        // Comparisons use only the supported scalar profile. In
-        // particular a mixed temporal pair must refuse even under OR.
         let literal = c.mul(enabled, c.is(t[1], 3));
-        let admitted = c.sum([1, 3, 5, 6, 7, 8].map(|k| c.is(t[3], k)));
+        let mut admitted = c.sum([1, 3, 5, 6, 7, 8].map(|k| c.is(t[3], k)));
+        if op == Compare::Equal {
+            // Public language-tagged and opaque literals carry no scalar key.
+            admitted = c.add(admitted, c.is(t[3], 0));
+        }
         if c.val(literal) == ONE && c.val(admitted) != ONE {
             return Err(Error::Unsupported("ACIR comparison literal class".into()));
         }
@@ -769,22 +777,22 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
             );
         }
     }
-    let temporal = |t: TermWire| c.add(c.is(t[3], 3), c.is(t[3], 8));
-    let both = c.mul(enabled, c.mul(temporal(a), temporal(b)));
-    c.implies(both, a[3], b[3]);
-    c.implies(both, a[5], b[5]);
+    // A date and a dateTime have different classes, so their ordering is undefined.
     let class = |n| c.mul(c.is(a[3], n), c.is(b[3], n));
     let value = c.sum([class(1), class(3), class(5), class(8)]);
     let (defined, yes) = match op {
         Compare::Equal => {
-            let string = |t: TermWire| c.or(c.is(t[3], 6), c.is(t[3], 7));
-            let rdf = c.or(
-                c.not(c.mul(c.is(a[1], 3), c.is(b[1], 3))),
-                c.mul(string(a), string(b)),
-            );
+            let language = c.constant(sparq_merkle_suite::poseidon::hash_bytes(
+                sparq_merkle_suite::poseidon::DATATYPE_DOMAIN,
+                oxrdf::vocab::rdf::LANG_STRING.as_str().as_bytes(),
+            ));
+            let opaque = |t: TermWire| c.and_not(c.is(t[3], 0), c.eq(t[5], language));
+            let literals = c.mul(c.is(a[1], 3), c.is(b[1], 3));
+            let unknown = c.mul(literals, c.or(opaque(a), opaque(b)));
+            let identical = same(c, a, b);
             (
-                c.or(value, rdf),
-                c.select(rdf, same(c, a, b), c.eq(a[4], b[4])),
+                c.or(identical, c.not(unknown)),
+                c.select(c.mul(literals, value), c.eq(a[4], b[4]), identical),
             )
         }
         _ => {
@@ -797,7 +805,7 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
                 }
                 c.forbid(enabled, prefix);
             }
-            let lt = |x: W, y: W| c.lt(x, y, 248);
+            let lt = |x: W, y: W| c.lt(x, y, Circuit::KEY_BITS);
             (
                 c.or(value, class(6)),
                 match op {
@@ -813,7 +821,7 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
     let ok = c.mul(enabled, defined);
     Ok(Truth {
         yes: c.mul(ok, yes),
-        no: c.mul(ok, c.not(yes)),
+        no: c.and_not(ok, yes),
     })
 }
 
@@ -842,13 +850,33 @@ impl Context<'_> {
         }
         Ok(result)
     }
+    // Keyless literals in VALUES can use public parameters in place of
+    // private openings. Match every cell field, including datatype and tag.
+    fn equality_read(&self, cell: TermWire) -> TermWire {
+        let c = self.c;
+        let public = self.terms.iter().fold(c.zero(), |found, param| {
+            let equal = cell
+                .iter()
+                .zip(param)
+                .fold(c.one(), |eq, (&x, &y)| c.mul(eq, c.eq(x, y)));
+            c.or(found, equal)
+        });
+        choose(c, c.mul(public, c.is(cell[3], 0)), [c.zero(); 8], cell)
+    }
+
     fn expr(&self, row: &Row, sa: &[Var], e: &Expr) -> Result<Truth, Error> {
         let c = self.c;
         let eval = |e| self.expr(row, sa, e);
         let read = |s: &Slot| -> Result<TermWire, Error> {
             let cell = self.slot(row, sa, s);
             if matches!(s, Slot::Variable(_)) {
-                self.reads.check(c, cell, row.live, self.plan)?;
+                let checked = match e {
+                    Expr::Compare(Compare::Equal, ..) | Expr::In(..) | Expr::InList { .. } => {
+                        self.equality_read(cell)
+                    }
+                    _ => cell,
+                };
+                self.reads.check(c, checked, row.live, self.plan)?;
             }
             Ok(cell)
         };
@@ -888,7 +916,7 @@ impl Context<'_> {
                 )?;
                 let zero = c.eq(x[4], c.constant(Fr::from(5) * crate::circuit::pow2(240)));
                 Truth {
-                    yes: c.mul(x[0], c.not(zero)),
+                    yes: c.and_not(x[0], zero),
                     no: c.mul(x[0], zero),
                 }
             }
@@ -1012,7 +1040,7 @@ impl Context<'_> {
                     .iter()
                     .fold(r.live, |hit, k| c.mul(hit, same(c, cell(i, k), cell(j, k))));
                 if j < i {
-                    live = c.mul(live, c.not(member));
+                    live = c.and_not(live, member);
                 }
                 members.push(member);
             }
@@ -1053,7 +1081,7 @@ impl Context<'_> {
                     } else {
                         same(c, t, operand(j))
                     };
-                    take = c.mul(take, c.not(c.mul(duplicate, prior)));
+                    take = c.and_not(take, c.mul(duplicate, prior));
                 }
             }
             if matches!(a.kind, Kind::CountAll | Kind::Count) {
@@ -1076,7 +1104,7 @@ impl Context<'_> {
                 continue;
             }
             self.reads.check(c, t, rows[i].live, self.plan)?;
-            error = c.or(error, c.mul(take, c.not(t[0])));
+            error = c.or(error, c.and_not(take, t[0]));
             take = c.mul(take, t[0]);
             require_class(
                 c,
@@ -1102,9 +1130,9 @@ impl Context<'_> {
                 }
                 Kind::Min | Kind::Max => {
                     let lt = if a.kind == Kind::Min {
-                        c.lt(t[4], value[4], 248)
+                        c.lt(t[4], value[4], Circuit::KEY_BITS)
                     } else {
-                        c.lt(value[4], t[4], 248)
+                        c.lt(value[4], t[4], Circuit::KEY_BITS)
                     };
                     let tie = c.mul(c.eq(t[4], value[4]), c.field_lt(t[2], value[2]));
                     let best = c.or(c.not(value[0]), c.or(lt, tie));
@@ -1131,7 +1159,7 @@ impl Context<'_> {
                 // a bounded scaled quotient. The product of this magnitude
                 // and a u32 count cannot wrap in the circuit field.
                 let divisor = c.add(count, empty);
-                let sum = c.mul(total, c.not(error));
+                let sum = c.and_not(total, error);
                 let mean = average(c, sum, divisor)?;
                 value = scalar::numeric(c, &self.reads, mean, present)?;
             }
@@ -1156,7 +1184,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixed_temporal_comparisons_are_refused_at_the_read() {
+    fn equality_and_membership_reopen_the_temporal_key_class() {
+        use oxrdf::{vocab::xsd, Literal, Term};
+        use sparq_zk_query::{capacity::Bounds, lower::lower};
+
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 1,
+            rows_per_table: 1,
+        };
+        let plan = lower("ASK {}", bounds).unwrap();
+        let date = Literal::new_typed_literal("1970-01-01", xsd::DATE);
+        let time = Literal::new_typed_literal("1970-01-01T00:00:00Z", xsd::DATE_TIME);
+        for (literal, other) in [(date.clone(), Literal::from(1)), (time, date)] {
+            let value = Term::from(literal.clone());
+            let variable = Box::new(Expr::Term(Slot::Variable(0)));
+            let equal = Expr::Compare(
+                Compare::Equal,
+                variable.clone(),
+                Box::new(Expr::Term(Slot::Parameter(0))),
+            );
+            let member = Expr::InList {
+                value: variable,
+                start: 0,
+                count: 0,
+            };
+            for expr in [equal, member] {
+                let negated = Expr::Not(Box::new(expr));
+                for (missing_class, missing_key) in [(false, false), (true, false), (true, true)] {
+                    let c = Circuit::default();
+                    let mut cell = term::object(&c, Some(&value), 32).unwrap().cell;
+                    let param = term::object(&c, Some(&other.clone().into()), 32)
+                        .unwrap()
+                        .cell;
+                    let ctx = Context {
+                        plan: &plan,
+                        c: &c,
+                        tables: vec![],
+                        terms: vec![param; IN_CAPACITY],
+                        indices: vec![c.one()],
+                        reads: scalar::Reads::default(),
+                    };
+                    ctx.reads.record(&c, cell, &value);
+                    // Preserve the RDF identity and datatype. Check the class
+                    // separately and together with a matching empty key.
+                    if missing_class {
+                        cell[3] = c.zero();
+                    }
+                    if missing_key {
+                        cell[4] = c.zero();
+                    }
+                    let row = Row {
+                        live: c.one(),
+                        cells: vec![cell],
+                    };
+                    let result = ctx.expr(&row, &[0], &negated).unwrap();
+                    if missing_class {
+                        assert_eq!(
+                            c.check(),
+                            Err(Error::Invalid("ACIR constraint in scalar".into()))
+                        );
+                    } else {
+                        c.check().unwrap();
+                        assert_eq!((c.val(result.yes), c.val(result.no)), (ONE, ZERO));
+                    }
+                }
+            }
+            // The direct profile refuses ill-typed private literals at admission.
+            let invalid = Literal::new_typed_literal("x", literal.datatype());
+            assert_eq!(
+                term::object(&Circuit::default(), Some(&invalid.into()), 32).err(),
+                Some(Error::Unsupported("ACIR ill-typed literal".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_temporal_equality_is_false_and_ordering_is_an_expression_error() {
         let c = Circuit::default();
         let value = |text: &str, datatype: oxrdf::NamedNodeRef<'_>| {
             let literal = oxrdf::Literal::new_typed_literal(text, datatype);
@@ -1167,11 +1271,22 @@ mod tests {
         };
         let date = value("2026-01-01", oxrdf::vocab::xsd::DATE);
         let time = value("2026-01-01T00:00:00Z", oxrdf::vocab::xsd::DATE_TIME);
-        compare(&c, Compare::Equal, date, date, c.one()).unwrap();
-        compare(&c, Compare::Less, date, time, c.zero()).unwrap();
+        let same = compare(&c, Compare::Equal, date, date, c.one()).unwrap();
+        assert_eq!(c.val(same.yes), ONE);
+        let different = compare(&c, Compare::Equal, date, time, c.one()).unwrap();
+        assert_eq!(c.val(different.no), ONE);
+        for (left, right) in [(date, time), (time, date)] {
+            for op in [
+                Compare::Less,
+                Compare::LessOrEqual,
+                Compare::Greater,
+                Compare::GreaterOrEqual,
+            ] {
+                let result = compare(&c, op, left, right, c.one()).unwrap();
+                assert_eq!((c.val(result.yes), c.val(result.no)), (ZERO, ZERO));
+            }
+        }
         c.check().unwrap();
-        compare(&c, Compare::Less, date, time, c.one()).unwrap();
-        assert!(c.check().is_err());
     }
 
     #[test]

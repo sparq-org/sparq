@@ -5,16 +5,19 @@ mod support;
 
 #[path = "support/authenticated.rs"]
 mod authenticated;
+#[path = "support/backend.rs"]
+mod backend;
 use authenticated::{canonical_fixture as fixture, canonical_policy};
 use fixture_support::{integer, iri};
 use sparq_query_protocol::*;
 use sparq_zk_query::credential::SuiteEncoder as FixtureEncoder;
 use sparq_zk_query::{
     answer::Answer,
-    capacity::{Bounds, BucketPolicy},
+    capacity::{Bounds, BucketPolicy, EcdsaBounds, OpeningProfile},
+    ecdsa::{self, TrustMember},
     envelope_policy::PolicyInput,
     method::{Compiler, Prepared},
-    request::{IssuerPolicy, Request, SignatureMode, PROFILE},
+    request::{IssuerPolicy, Request, SignatureMode, ECDSA_SUITE, PROFILE},
     Error,
 };
 use std::{collections::HashSet, sync::Mutex};
@@ -35,13 +38,15 @@ fn stored(
     audience: &str,
     anchor: Option<[u8; 32]>,
 ) -> StoredRequest {
+    use sparq_zk_query::plan::ResultForm;
+    let (form, contract) = match prepared.plan.form() {
+        ResultForm::Ask => (QueryForm::Ask, ResultContract::AskBoolean),
+        ResultForm::Select => (QueryForm::Select, ResultContract::SelectSequence),
+        ResultForm::Construct => (QueryForm::Construct, ResultContract::GraphRdfc10),
+    };
     StoredRequest::new(StoredRequestSpec {
         requirements: QueryRequirements::new(RequirementsSpec {
-            contract: if matches!(prepared.plan.form(), sparq_zk_query::plan::ResultForm::Ask) {
-                ResultContract::AskBoolean
-            } else {
-                ResultContract::SelectSequence
-            },
+            contract,
             mode: EvaluationMode::ExactBounded,
             authority: if anchor.is_some() {
                 ScopeAuthority::VerifierAgreedAnchor
@@ -69,11 +74,7 @@ fn stored(
         audience: id(audience),
         not_before: NOW - 60,
         not_after: NOW + 3600,
-        form: if matches!(prepared.plan.form(), sparq_zk_query::plan::ResultForm::Ask) {
-            QueryForm::Ask
-        } else {
-            QueryForm::Select
-        },
+        form,
         base_iri: None,
         describe_policy: None,
     })
@@ -101,10 +102,14 @@ fn authenticated_request_with_policy(
     )
 }
 fn authenticated_stored(stored: &StoredRequest) -> StoredRequest {
+    stored_for_suite(stored, sparq_zk_query::request::SUITE)
+}
+
+fn stored_for_suite(stored: &StoredRequest, suite: &str) -> StoredRequest {
     let mut spec = request_spec(stored);
     let mut requirements = requirements_spec(&spec.requirements);
     requirements.source_evidence = Some(SourceEvidence::IssuerAuthenticated);
-    requirements.accepted_suites = vec![id(sparq_zk_query::request::SUITE)];
+    requirements.accepted_suites = vec![id(suite)];
     spec.requirements = QueryRequirements::new(requirements).unwrap();
     StoredRequest::new(spec).unwrap()
 }
@@ -119,6 +124,193 @@ impl ChallengeStore for Store {
             ChallengeOutcome::AlreadyConsumed
         })
     }
+}
+
+fn p256_issuer() -> (p256::ecdsa::SigningKey, [TrustMember; 1]) {
+    let generator = p256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
+    let member = TrustMember {
+        issuer: oxrdf::NamedNode::new("urn:issuer").unwrap(),
+        verification_method: oxrdf::NamedNode::new("urn:method").unwrap(),
+        key: generator
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap(),
+    };
+    (generator, [member])
+}
+
+#[test]
+fn ecdsa_request_pins_both_lengths_and_suite() {
+    use sparq_zk_query::request::descriptor;
+    let query = "ASK {}";
+    let bytes = EcdsaBounds {
+        document_bytes: 1024,
+        config_bytes: 512,
+    };
+    let plan = sparq_zk_query::lower::lower(query, B)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::EcdsaRdfc2019(bytes));
+    let key = vec![1];
+    let prepared = Prepared {
+        descriptor: descriptor(&plan, &key).unwrap(),
+        plan,
+        verification_key: key.clone(),
+        artifact: serde_json::Value::Null,
+    };
+    let (_, members) = p256_issuer();
+    let original = authenticated_stored(&stored(&prepared, query, 7, "urn:verifier", None));
+    let make = |spec, limits| Request::new_ecdsa(spec, B, key.clone(), &members, limits);
+    assert!(make(original.clone(), bytes).is_err());
+    let stored = stored_for_suite(&original, ECDSA_SUITE);
+    let request = make(stored.clone(), bytes).unwrap();
+    assert!(request.canonical_rdf().contains("documentBytes"));
+    assert!(request.canonical_rdf().contains("configBytes"));
+    assert!(make(
+        stored.clone(),
+        EcdsaBounds {
+            config_bytes: 513,
+            ..bytes
+        }
+    )
+    .is_err());
+    assert!(make(
+        stored,
+        EcdsaBounds {
+            document_bytes: 1025,
+            ..bytes
+        }
+    )
+    .is_err());
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn ecdsa_prepared_shape_and_signed_lexical_forms() {
+    use p256::ecdsa::{signature::Signer, Signature};
+    let Some(gate) = support::gate(
+        "ecdsa_prepared_shape_and_signed_lexical_forms",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(work.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let query = r#"ASK { <urn:s> <urn:p> "\uFFFF"@en }"#;
+    let bounds = Bounds {
+        credentials: 2,
+        ..B
+    };
+    let bytes = EcdsaBounds {
+        document_bytes: 448,
+        config_bytes: 528,
+    };
+    let slots = [4, 8];
+    let rows = vec![
+        2;
+        sparq_zk_query::lower::lower(query, bounds)
+            .unwrap()
+            .nodes()
+            .len()
+    ];
+    let prepared = compiler
+        .prepare_with_table_rows(
+            query,
+            bounds,
+            Some(&slots),
+            OpeningProfile::EcdsaRdfc2019(bytes),
+            Default::default(),
+            Some(&rows),
+        )
+        .unwrap();
+    let (key, members) = p256_issuer();
+    let spec = stored_for_suite(
+        &stored(&prepared, query, 7, "urn:verifier", None),
+        ECDSA_SUITE,
+    );
+    let make = |quad_bounds: Option<&[u32]>, table_rows: Option<&[u32]>| {
+        Request::new_ecdsa_with_bounds(
+            spec.clone(),
+            bounds,
+            prepared.verification_key.clone(),
+            &members,
+            bytes,
+            quad_bounds,
+            table_rows,
+        )
+    };
+    assert!(make(None, Some(&rows)).is_err());
+    assert!(make(Some(&slots), None).is_err());
+    let req = make(Some(&slots), Some(&rows)).unwrap();
+    assert_eq!(req.plan().unwrap(), prepared.plan);
+    assert_eq!(req.table_row_bounds(), Some(rows.as_slice()));
+    let mut policy = BucketPolicy::default();
+    policy.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(policy);
+
+    // Use the same Appendix A lines as the bounded canonicalizer, in the default graph.
+    let lines = include_str!("../../sparq-canon/tests/fixtures/appendix-a-literals.nq")
+        .replace(" <urn:graph>", "");
+    let issue = |subject: &str, assertions: &str, time: &str| {
+        let document = format!(concat!(
+            "<urn:{0}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+            "<urn:{0}> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n",
+            "<urn:{0}> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n{1}"
+        ), subject, assertions);
+        let proof_config = ecdsa::configuration(&members[0].verification_method, Some(time));
+        let signature: Signature = key.sign(&ecdsa::hash_data(&document, &proof_config));
+        ecdsa::Credential {
+            document,
+            proof_config,
+            key: members[0].key,
+            signature: signature.to_bytes().into(),
+        }
+    };
+    let good = [
+        issue("a", "", "2024-02-29T24:00:00Z"),
+        issue("b", &lines, "2026-01-02T03:04:05.123456Z"),
+    ];
+    let invalid = [issue("a", "", "2026-02-29T03:04:05.123456Z")];
+    let local = [issue("a", "", "2024-02-29T24:00:00")];
+    for mode in [SignatureMode::Hidden, SignatureMode::Revealed] {
+        let request = req.clone().with_signature_mode(mode).unwrap();
+        let prove =
+            |data: &[ecdsa::Credential]| compiler.prove_ecdsa(&request, data, [5; 32], || NOW);
+        for refused in [&invalid, &local] {
+            assert_eq!(
+                prove(refused).unwrap_err(),
+                Error::Invalid("RDFC created".into())
+            );
+        }
+        assert_eq!(
+            prove(&good[1..]).unwrap_err(),
+            Error::Capacity("per-credential quad count".into())
+        );
+        let presentation = prove(&good).unwrap();
+        if mode == SignatureMode::Revealed {
+            assert_eq!(
+                presentation.revealed_signatures[1].hash_data,
+                ecdsa::hash_data(&good[1].document, &good[1].proof_config)
+            );
+        }
+        assert_eq!(
+            compiler
+                .verify_ecdsa(
+                    &request,
+                    &presentation,
+                    request.stored().audience(),
+                    &Store::default(),
+                    || NOW
+                )
+                .unwrap(),
+            Answer::Ask(true)
+        );
+    }
+    support::complete(gate);
 }
 
 #[test]
@@ -218,12 +410,22 @@ fn minimum_row_bucket_retains_the_exact_native_key() {
     let compiler = Compiler::new(root.path(), zk)
         .unwrap()
         .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
-    let exact_bounds = Bounds { credentials: 1, quads_per_credential: 4, rows_per_table: 2 };
+    let exact_bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
     let exact = compiler.prepare("ASK {}", exact_bounds).unwrap();
-    let rounded = compiler.prepare(
-        "ASK {}",
-        Bounds { quads_per_credential: 2, rows_per_table: 1, ..exact_bounds },
-    ).unwrap();
+    let rounded = compiler
+        .prepare(
+            "ASK {}",
+            Bounds {
+                quads_per_credential: 2,
+                rows_per_table: 1,
+                ..exact_bounds
+            },
+        )
+        .unwrap();
     assert_eq!(
         generate(&exact.plan).unwrap().name,
         "query_65423409a3f6f97b63f4dcb828687478d49782023f2669b79bf0d963d412f033"
@@ -234,11 +436,11 @@ fn minimum_row_bucket_retains_the_exact_native_key() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&exact.verification_key)),
-        "48ebe803f2f63ec459017a4194b37edb581266bcd29927cd60b52284d61d7b95"
+        "b69c7b11e3accdb2488c810281ae29fe3132b3fe93d40dd7f582cc7708a60d4a"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&rounded.verification_key)),
-        "2c30c23982d48a84a39b908e5a001fc2c984a5bd86077f0b1a348437b4594695"
+        "473d8f434289daee5e8e27687a574e3f20a2cf6264e9e4aa81e8d3b87b9c0857"
     );
     support::complete(gate);
 }
@@ -912,7 +1114,10 @@ fn n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers() {
             sparq_zk_query::interp::evaluate_dataset(&prepared.plan, &dataset, &FixtureEncoder)
                 .unwrap();
         // The default graph is the merge of the signed credential documents.
-        let source: String = data.iter().map(|c| c.credential.document.as_str()).collect();
+        let source: String = data
+            .iter()
+            .map(|c| c.credential.document.as_str())
+            .collect();
         if case.name != "slice" {
             fixture_support::assert_engine_with_encoder(
                 case.query,
@@ -935,6 +1140,7 @@ fn n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers() {
         let prove_seconds = start.elapsed().as_secs_f64();
         let mut changed = presentation.clone();
         match &mut changed.result {
+            Answer::Construct { ntriples } => ntriples.clear(),
             Answer::Ask(value) => *value = !*value,
             Answer::Select { rows, .. } => {
                 rows.pop();
@@ -1465,6 +1671,77 @@ fn stored_request_reconstructs_the_verifier_selected_opening_profile() {
 }
 
 #[test]
+fn construct_preparation_and_request_use_the_final_projection_bucket() {
+    use sparq_zk_compose::driver::ProofArtifacts;
+    use sparq_zk_query::{
+        driver::{BackendWitness, NativeBackend},
+        plan::Plan,
+        statement::Layout,
+    };
+    use std::path::Path;
+
+    // Exercise public preparation without a toolchain. Only accepted plans reach compile.
+    struct Admission;
+    impl NativeBackend for Admission {
+        fn compile(&self, plan: &Plan, _: &Path) -> Result<(serde_json::Value, Vec<u8>), Error> {
+            assert_eq!(Layout::new(plan).rows, 6);
+            Ok((serde_json::Value::Null, plan.hash().to_vec()))
+        }
+        fn prove(
+            &self,
+            _: &Plan,
+            _: BackendWitness<'_>,
+            _: &Path,
+        ) -> Result<ProofArtifacts, Error> {
+            unreachable!()
+        }
+        fn verify(&self, _: &[u8], _: &[u8], _: &[u8], _: &Path) -> Result<bool, Error> {
+            unreachable!()
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let compiler = Compiler::native(tmp.path(), Admission).unwrap();
+    let query = "CONSTRUCT { <urn:a> <urn:p> ?v . <urn:b> <urn:p> ?v . <urn:c> <urn:p> ?v }
+                 WHERE { VALUES ?v { 1 } }";
+    let bounds = Bounds {
+        rows_per_table: 32,
+        ..B
+    };
+    let prepare = |rows: Option<&[u32]>| {
+        compiler.prepare_with_table_rows(
+            query,
+            bounds,
+            None,
+            Default::default(),
+            Default::default(),
+            rows,
+        )
+    };
+    let narrow = [32, 32, 2];
+    let prepared = prepare(Some(&narrow)).unwrap();
+    let stored = authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None));
+    let request = |rows: Option<&[u32]>| {
+        Request::new_authenticated_with_envelope_profile_and_table_rows(
+            stored.clone(),
+            bounds,
+            prepared.verification_key.clone(),
+            canonical_policy(),
+            None,
+            Default::default(),
+            rows,
+        )
+    };
+    let plan = request(Some(&narrow)).unwrap().plan().unwrap();
+    assert_eq!(plan.hash(), prepared.plan.hash());
+    assert_eq!(Layout::new(&plan).rows, 6);
+    for rows in [None, Some([2, 2, 32].as_slice()), Some([32; 3].as_slice())] {
+        let expected = Error::Capacity("CONSTRUCT row-template pairs".into());
+        assert_eq!(prepare(rows).unwrap_err(), expected);
+        assert_eq!(request(rows).unwrap_err(), expected);
+    }
+}
+
+#[test]
 fn stored_request_reconstructs_per_table_row_bounds() {
     use sparq_zk_query::{capacity::OpeningProfile, plan::EnvelopeFeatures, plan_closed};
     let query = "SELECT ?s WHERE { ?s <urn:p> ?o FILTER NOT EXISTS { ?s <urn:q> ?x } }";
@@ -1514,7 +1791,10 @@ fn stored_request_reconstructs_per_table_row_bounds() {
     assert!(request.canonical_rdf().contains("tableRowBounds"));
     assert_eq!(EnvelopeFeatures::default(), request.envelope_features());
     // A verifier that drops or widens the stored buckets rebuilds a different plan.
-    assert_eq!(make(None).unwrap_err(), Error::Invalid("method descriptor".into()));
+    assert_eq!(
+        make(None).unwrap_err(),
+        Error::Invalid("method descriptor".into())
+    );
     assert_eq!(
         make(Some(&vec![16; rows.len()])).unwrap_err(),
         Error::Invalid("method descriptor".into())
@@ -1647,8 +1927,12 @@ fn holder_defaults_to_the_catalogue_row_policy() {
             verification_key: key.clone(),
             artifact: serde_json::Value::Null,
         };
-        authenticated_request(stored(&prepared, query, 9, "urn:verifier", None), bounds, key)
-            .unwrap()
+        authenticated_request(
+            stored(&prepared, query, 9, "urn:verifier", None),
+            bounds,
+            key,
+        )
+        .unwrap()
     };
     let allowed = make(1);
     let denied = make(2);
@@ -2050,7 +2334,10 @@ fn native_acceptance_cases_use_the_complete_method_dataset() {
         .unwrap();
         let trace =
             sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &FixtureEncoder).unwrap();
-        let source: String = data.iter().map(|c| c.credential.document.as_str()).collect();
+        let source: String = data
+            .iter()
+            .map(|c| c.credential.document.as_str())
+            .collect();
         if case.name != "slice" {
             fixture_support::assert_engine_with_encoder(
                 case.query,
@@ -2584,5 +2871,250 @@ fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
         }
         assert_eq!(store.0.lock().unwrap().len(), 1);
     }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn construct_proof_binds_the_canonical_graph() {
+    let Some(gate) = support::gate(
+        "construct_proof_binds_the_canonical_graph",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(tmp.path(), &zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let query = "CONSTRUCT { _:n <urn:q> ?s . ?s <urn:r> _:n } WHERE { ?s <urn:p> ?o }";
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let prepared = compiler.prepare(query, bounds).unwrap();
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let request = authenticated_request(
+        stored(&prepared, query, 7, "urn:verifier", None),
+        bounds,
+        prepared.verification_key,
+    )
+    .unwrap();
+    let data = [authenticated::canonical_sign(
+        "<urn:a> <urn:p> <urn:b> .",
+        0,
+    )];
+    let mut spec = request_spec(request.stored());
+    let mut requirements = requirements_spec(&spec.requirements);
+    requirements.resources = ResourceBounds::new(1, 1 << 24).unwrap();
+    spec.requirements = QueryRequirements::new(requirements).unwrap();
+    let limited = authenticated_request(
+        StoredRequest::new(spec).unwrap(),
+        bounds,
+        request.key().to_vec(),
+    )
+    .unwrap();
+    assert!(matches!(
+        compiler.prove(&limited, &data, &[], &FixtureEncoder, [3; 32], || NOW),
+        Err(Error::Capacity(reason)) if reason == "released result"
+    ));
+    let p = compiler
+        .prove(&request, &data, &[], &FixtureEncoder, [3; 32], || NOW)
+        .unwrap();
+    let ntriples = "<urn:a> <urn:r> _:c14n0 .\n_:c14n0 <urn:q> <urn:a> .\n";
+    let wire: serde_json::Value = serde_json::from_slice(&p.encoded().unwrap()).unwrap();
+    assert_eq!(wire["resultGraph"], ntriples);
+    assert!(wire.get("result").is_none());
+    let store = Store::default();
+    let check = |p: &sparq_zk_query::method::Presentation| {
+        compiler.verify(
+            &request,
+            p,
+            &FixtureEncoder,
+            &id("urn:verifier"),
+            &store,
+            || NOW,
+        )
+    };
+    let mut altered = p.clone();
+    altered.result = Answer::Construct {
+        ntriples: ntriples.replace("urn:a", "urn:b"),
+    };
+    assert!(check(&altered).is_err());
+    assert_eq!(
+        check(&p).unwrap(),
+        Answer::Construct {
+            ntriples: ntriples.into()
+        }
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires nargo, bb and, with the provekit feature, the pinned ProveKit CLI"]
+fn independent_ask_proofs_and_witness_controls() {
+    let Some(gate) = support::gate(
+        "independent_ask_proofs_and_witness_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    backend::check_ask();
+    support::complete(gate);
+}
+
+fn pq_request_round_trip(suite: sparq_zk_query::plan::IssuerSuite) {
+    use sparq_merkle_suite::{hbs, mldsa, Fr};
+    use sparq_zk_query::{
+        credential_pq::{PqCredential, PqPolicy},
+        plan::IssuerSuite,
+    };
+    let query = "ASK { <urn:a> <urn:p> <urn:b> }";
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let document = authenticated::canonical_sign("<urn:a> <urn:p> <urn:b> .", 0)
+        .credential
+        .document;
+    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n", suite.name());
+    let salt = Fr::from(101u64);
+    let credential = match suite {
+        IssuerSuite::HashBased => {
+            let mut signer = sparq_zk::hbs::SecretKey::generate(
+                sparq_zk::hbs::Params::SUITE,
+                Fr::from(19u64),
+                17,
+                0,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+            PqCredential::hash_based(
+                hbs::issue(&document, &config, &mut signer, salt).unwrap(),
+                signer.public_key(),
+            )
+        }
+        IssuerSuite::MlDsa44 => {
+            let signer = mldsa::signing_key([23; 32]);
+            PqCredential::ml_dsa(
+                mldsa::issue(&document, &config, &signer, salt).unwrap(),
+                mldsa::public_key(&signer),
+            )
+        }
+        IssuerSuite::Schnorr => unreachable!(),
+    };
+    let policy = PqPolicy {
+        suite,
+        members: vec![credential.trust_member().unwrap()],
+        envelope: PolicyInput::default(),
+    };
+    let work = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(work.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let profile = OpeningProfile::Solid;
+    let prepared = compiler
+        .prepare_pq(query, bounds, &policy, None, profile, None)
+        .unwrap();
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let base = stored(&prepared, query, 7, "urn:verifier", None);
+    let spec = stored_for_suite(&base, &format!("urn:sparq:cryptosuite:{}", suite.name()));
+    let make = |spec, policy| {
+        Request::new_pq(
+            spec,
+            bounds,
+            prepared.verification_key.clone(),
+            policy,
+            None,
+            profile,
+            None,
+        )
+    };
+    assert!(make(authenticated_stored(&base), policy.clone()).is_err());
+    let request = make(spec.clone(), policy.clone()).unwrap();
+    // The request materializes the implicit uniform quad bounds.
+    let rebuilt = request.plan().unwrap();
+    assert_eq!(rebuilt.canonical_bytes(), prepared.plan.canonical_bytes());
+    assert_eq!(
+        rebuilt.credential_quad_bounds(),
+        prepared.plan.credential_quad_bounds()
+    );
+    assert_eq!(request.issuer_suite(), suite);
+    assert!(request.canonical_rdf().contains("issuerSuite"));
+    let opposite = if suite == IssuerSuite::HashBased {
+        SignatureMode::Revealed
+    } else {
+        SignatureMode::Hidden
+    };
+    assert!(request.clone().with_signature_mode(opposite).is_err());
+    let presentation = compiler
+        .prove_pq(&request, &[credential], [3; 32], &[], &[], || NOW)
+        .unwrap();
+    assert_eq!(presentation.result, Answer::Ask(true));
+    let store = Store::default();
+    let verify = |r: &Request, p: &_| compiler.verify_pq(r, p, &id("urn:verifier"), &store, || NOW);
+    let mut changed = presentation.clone();
+    if suite == IssuerSuite::HashBased {
+        assert!(changed.revealed_signatures.is_empty());
+        // There is no released key. Substitute a different verifier-owned key
+        // and rebind the request digest so only the proof can reject it.
+        let mut other = policy;
+        other.members[0].key_word += Fr::from(1u64);
+        let request = make(spec, other).unwrap();
+        assert_ne!(request.digest(), presentation.request_digest);
+        changed.request_digest = request.digest();
+        assert_eq!(
+            verify(&request, &changed),
+            Err(Error::Invalid("query proof".into()))
+        );
+    } else {
+        assert_eq!(changed.revealed_signatures.len(), 1);
+        changed.revealed_signatures[0].message[31] ^= 1;
+        let invalid = Err(Error::Invalid("revealed credential signature".into()));
+        assert_eq!(verify(&request, &changed), invalid);
+        changed = presentation.clone();
+        changed.revealed_signatures[0].signature[0] ^= 1;
+        assert_eq!(verify(&request, &changed), invalid);
+        changed = presentation.clone();
+        changed.revealed_signatures[0].key[0] ^= 1;
+        assert_eq!(
+            verify(&request, &changed),
+            Err(Error::Invalid("revealed issuer key is untrusted".into()))
+        );
+        changed.revealed_signatures.clear();
+        assert_eq!(
+            verify(&request, &changed),
+            Err(Error::Invalid("query proof".into()))
+        );
+    }
+    assert_eq!(verify(&request, &presentation).unwrap(), Answer::Ask(true));
+    assert!(verify(&request, &presentation).is_err());
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn pq_hash_based_request_round_trip() {
+    let Some(gate) = support::gate("pq_hash_based_request_round_trip", &["nargo", "bb"]) else {
+        return;
+    };
+    pq_request_round_trip(sparq_zk_query::plan::IssuerSuite::HashBased);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn pq_ml_dsa_request_round_trip() {
+    let Some(gate) = support::gate("pq_ml_dsa_request_round_trip", &["nargo", "bb"]) else {
+        return;
+    };
+    pq_request_round_trip(sparq_zk_query::plan::IssuerSuite::MlDsa44);
     support::complete(gate);
 }

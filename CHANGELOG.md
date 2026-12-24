@@ -7,7 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-19
+
+A patch release that makes the published `@sparq-org/sparq` wasm and wasm-node bundles
+evaluate REGEX/REPLACE, the hash builtins, NOW/RAND/UUID/STRUUID and the `xsd:date` cast. It
+also carries every change merged since 0.1.8, listed below. This entry does not mean the
+release is published: verify the tagged run and every registry and release artifact.
+crates.io publication still waits on the bootstrap.
+
 ### Added
+
+- **@sparq-org/sparq (wasm, wasm-node):** the published bundles now evaluate
+  `REGEX`/`REPLACE`, `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512` and
+  `NOW`/`RAND`/`UUID`/`STRUUID`. New opt-in features: `sparq-wasm` `digest` and
+  `volatile-builtins`, and `sparq-engine` `wasm-volatile-builtins`, which reads
+  the clock from the host `Date` and entropy from `crypto.getRandomValues`. The
+  lean bundle is unchanged.
+
+- **sparq-engine:** the `xsd:date` constructor cast. A string must be a valid
+  date lexical; a dateTime keeps its local date and timezone.
 
 - **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
   magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
@@ -26,6 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused for LWS because it does not assure exclusive index ownership.
 
 ### Fixed
+
+- **sparq-server / sparq-engine:** the server's default build enables the equality-FILTER
+  value join. `FILTER(?a = ?b)` across otherwise disconnected pattern groups (the SP2Bench
+  q05a/q12a shape) runs as a hash join under the query deadline instead of a cross product,
+  including for ASK and LIMIT. The join polls the deadline and cancellation flag; a row or
+  byte budget still selects the original plan.
 
 - **sparq-core / sparq-engine:** the numeric cache skips decimals that can lose
   precision or underflow, so FILTER agrees with BIND (#7322). Opening an older
@@ -2211,7 +2235,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/sparq-org/sparq/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/sparq-org/sparq/compare/v0.1.5...v0.1.6

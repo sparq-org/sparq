@@ -597,14 +597,17 @@ impl Writer<'_> {
     }
 }
 
-/// Per-node row limits from two public numbers: `body` for every table of an
-/// EXISTS or NOT EXISTS body and `outer` for every other table. Pass the result
-/// to [`with_row_bounds`] with `max(outer, body)` as the request ceiling.
+/// Use `body` for tables in EXISTS and NOT EXISTS bodies and `outer` elsewhere.
+/// A larger limit preserves the compiled bucket of a capture input. A smaller
+/// limit that would invalidate the captures is rejected by [`with_row_bounds`].
+/// Pass the result to [`with_row_bounds`] with `max(outer, body)` as the ceiling.
 pub fn exists_row_bounds(plan: &crate::plan::Plan, outer: u32, body: u32) -> Vec<u32> {
+    use crate::plan::Operator;
+
     let mut rows = vec![outer; plan.nodes.len()];
     let mut stack = vec![];
     for node in &plan.nodes {
-        if let crate::plan::Operator::Closed(
+        if let Operator::Closed(
             ClosedOperator::Filter { predicate, .. }
             | ClosedOperator::BindBoolean { predicate, .. },
         ) = &node.operator
@@ -621,9 +624,17 @@ pub fn exists_row_bounds(plan: &crate::plan::Plan, outer: u32, body: u32) -> Vec
         // A captured outer row belongs to the outer side.
         if !matches!(
             plan.nodes[id].operator,
-            crate::plan::Operator::Closed(ClosedOperator::Capture { .. })
+            Operator::Closed(ClosedOperator::Capture { .. })
         ) {
             stack.extend(plan.nodes[id].operator.inputs());
+        }
+    }
+    // Resolve both limits first. A nested capture can read a body table,
+    // and widening its input would require another branch for each new slot.
+    for node in &plan.nodes {
+        if let Operator::Closed(ClosedOperator::Capture { input, .. }) = node.operator {
+            let input = input as usize;
+            rows[input] = rows[input].min(plan.nodes[input].output.capacity);
         }
     }
     rows
@@ -738,6 +749,7 @@ pub fn with_row_bounds(
         rows_per_table: plan.result_schema().capacity,
         ..capacity
     };
+    plan.check_graph_capacity()?;
     Ok(plan)
 }
 

@@ -1,24 +1,25 @@
-//! RDF-level P-256 profile of W3C vc-di-ecdsa sections 3.4–3.6.
+//! RDF-level profiles of W3C vc-di-ecdsa (P-256) and vc-di-bbs (baseline).
 //! The input has already been expanded to RDF. The one mandatory pointer
 //! `/issuer` selects root types, the issuer edge and the issuer's properties.
 
+mod bbs;
+pub use bbs::{BBS_SUITE, Bbs2023, issue_bbs};
+
 use super::*;
-use crate::disclosure::{configuration, credential_root, relabel};
+use crate::disclosure::{configuration, credential_root};
 use ciborium::Value as Cbor;
-use hmac::{Hmac, Mac};
-use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple, vocab::rdf};
-use p256::ecdsa::{
-    Signature, SigningKey, VerifyingKey,
-    signature::{Signer, Verifier},
-};
+use oxrdf::{Term, Triple};
+use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use sha2::{Digest as _, Sha256};
+use sparq_proved_evaluator_model::authenticated_rdf::RDFC_LIMITS;
+use sparq_proved_evaluator_model::authenticated_rdf::sd::{
+    self as shared, ECDSA_BASE as BASE, ECDSA_DERIVED as DERIVED, P256, canonical_ids, components,
+    hmac_key, ordered, pointers, pseudonyms, scoped_key,
+};
+use sparq_vc::ecdsa::compressed_p256_key;
 use sparq_zk::vc_bridge_sd::{SdCryptosuite, SdPresentation, SelectiveDisclosureVerifier};
-use std::collections::{HashMap, HashSet};
 
 pub const SUITE: &str = "ecdsa-sd-2023";
-const BASE: &[u8] = &[0xd9, 0x5d, 0x00];
-const DERIVED: &[u8] = &[0xd9, 0x5d, 0x01];
-const P256: &[u8] = &[0x80, 0x24];
 const INVALID: Rejection = Rejection::InvalidProof;
 
 /// Issuer-to-holder material only. The HMAC key never travels in a derived proof.
@@ -29,59 +30,39 @@ pub struct BaseCredential {
     pub proof_value: String,
 }
 
-fn canonical_ids(doc: &[Triple]) -> Outcome<HashMap<String, String>> {
-    sparq_canon::issue_triples(doc).map_err(|_| Rejection::Credential)
-}
-
-type Labels = HashMap<String, Digest>;
-
-fn pseudonyms(doc: &[Triple], key: &[u8]) -> Outcome<Labels> {
-    let mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| INVALID)?;
-    Ok(canonical_ids(doc)?
-        .into_iter()
-        .map(|(label, id)| {
-            let mut h = mac.clone();
-            h.update(id.as_bytes());
-            (label, h.finalize().into_bytes().into())
-        })
-        .collect())
-}
-
-// Replace only RDF blank node terms. Literal contents can themselves look like labels.
-fn ordered<'a>(doc: &'a [Triple], labels: &Labels) -> Outcome<Vec<(String, &'a Triple)>> {
-    let mut rows = Vec::new();
-    for triple in doc {
-        let t = relabel(triple, |node| {
-            let digest = labels.get(node.as_str()).ok_or(INVALID)?;
-            BlankNode::new(multibase(digest)).map_err(|_| INVALID)
-        })?;
-        rows.push((format!("{t} .\n"), triple));
-    }
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    if rows.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(INVALID);
-    }
-    Ok(rows)
-}
-
-fn mandatory(doc: &[Triple]) -> Outcome<impl Fn(&Triple) -> bool + use<>> {
-    let (root, issuer) = credential_root(doc)?;
-    let issuer = NamedOrBlankNode::NamedNode(issuer);
-    Ok(move |t: &Triple| {
-        (t.subject == root
-            && (t.predicate == rdf::TYPE || t.predicate.as_str() == crate::disclosure::ISSUER))
-            || t.subject == issuer
+pub(crate) fn default_graph_quads(doc: &[Triple]) -> Outcome<Vec<oxrdf::Quad>> {
+    shared::default_graph_quads(doc).map_err(|e| match e {
+        shared::STATEMENT_CAPACITY => Rejection::Capacity,
+        _ => Rejection::Credential,
     })
 }
 
+// The view commitment and transport retain the original V5 encoding.
+pub(crate) fn canonical(doc: &[Triple]) -> Outcome<String> {
+    sparq_canon::canonicalize_quads_bounded_with::<Sha256>(&default_graph_quads(doc)?, &RDFC_LIMITS)
+        .map_err(|_| Rejection::Credential)
+}
+
+impl From<sparq_proved_evaluator_model::Rejected> for Rejection {
+    fn from(error: sparq_proved_evaluator_model::Rejected) -> Self {
+        if error == shared::STATEMENT_CAPACITY {
+            Rejection::Capacity
+        } else {
+            INVALID
+        }
+    }
+}
+
+fn mandatory(doc: &[Triple]) -> Outcome<impl Fn(&Triple) -> bool + use<>> {
+    shared::mandatory(doc, credential_root(doc)?).map_err(|_| Rejection::Credential)
+}
+
 fn sign_data(config: &[Triple], public: &[u8], mandatory: &[u8]) -> Outcome<Vec<u8>> {
-    let nq = sparq_canon::canonicalize_triples(config)
-        .map_err(|_| INVALID)?
-        .to_nquads();
-    let mut bytes = Sha256::digest(nq).to_vec();
-    bytes.extend_from_slice(public);
-    bytes.extend(Sha256::digest(mandatory));
-    Ok(bytes)
+    Ok(shared::signed_data(
+        &Sha256::digest(canonical(config)?).into(),
+        public,
+        mandatory,
+    ))
 }
 
 fn encode(header: &[u8], parts: [Cbor; 5]) -> Outcome<Vec<u8>> {
@@ -90,27 +71,36 @@ fn encode(header: &[u8], parts: [Cbor; 5]) -> Outcome<Vec<u8>> {
     Ok(proof)
 }
 
-fn components(bytes: &[u8], header: &[u8]) -> Outcome<[Cbor; 5]> {
-    let mut input = bytes.strip_prefix(header).ok_or(INVALID)?;
-    let value: Cbor =
-        ciborium::de::from_reader_with_recursion_limit(&mut input, 6).map_err(|_| INVALID)?;
-    if !input.is_empty() {
-        return Err(INVALID);
+fn compressed_map(doc: &[Triple], value: impl Fn(&str) -> Outcome<Cbor>) -> Outcome<Cbor> {
+    let mut map = BTreeMap::new();
+    for (label, id) in canonical_ids(doc)? {
+        let index = id
+            .strip_prefix("c14n")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(INVALID)?;
+        map.insert(index, value(&label)?);
     }
-    value
-        .into_array()
-        .map_err(|_| INVALID)?
-        .try_into()
-        .map_err(|_| INVALID)
+    Ok(Cbor::Map(
+        map.into_iter().map(|(i, v)| (i.into(), v)).collect(),
+    ))
+}
+
+fn derived(
+    revealed: &[Triple],
+    config: &[Triple],
+    header: &[u8],
+    parts: [Cbor; 5],
+) -> Outcome<SignedCredential> {
+    Ok(SignedCredential {
+        document: canonical(revealed)?,
+        proof_config: canonical(config)?,
+        signature: encode(header, parts)?,
+    })
 }
 
 fn sign(key: &SigningKey, bytes: &[u8]) -> Cbor {
     let sig: Signature = key.sign(bytes);
     Cbor::Bytes(sig.to_bytes().to_vec())
-}
-
-fn pointers() -> Cbor {
-    Cbor::Array(vec![Cbor::Text("/issuer".into())])
 }
 
 /// Issue a base proof with a fresh proof-scoped signing key and HMAC key.
@@ -126,10 +116,11 @@ pub fn issue(
     OsRng.fill_bytes(&mut hmac_key);
     let mut public = P256.to_vec();
     public.extend_from_slice(scoped.verifying_key().to_encoded_point(true).as_bytes());
+    let labels = pseudonyms(doc, &hmac_key)?;
     let is_mandatory = mandatory(doc)?;
     let mut required = String::new();
     let mut signatures = Vec::new();
-    for (line, t) in ordered(doc, &pseudonyms(doc, &hmac_key)?)? {
+    for (line, t) in ordered(doc, &labels)? {
         if is_mandatory(t) {
             required.push_str(&line);
         } else {
@@ -156,13 +147,24 @@ pub fn issue(
 }
 
 impl BaseCredential {
+    pub(crate) fn private_credential(&self, suite: VmSuite) -> Outcome<SignedCredential> {
+        let config = configuration(
+            &self.verification_method,
+            suite.name(),
+            self.created.as_deref(),
+        )?;
+        Ok(SignedCredential {
+            document: canonical(&self.document)?,
+            proof_config: canonical(&config)?,
+            signature: decode(&self.proof_value)?,
+        })
+    }
+
     /// Derive a credential containing mandatory statements plus the selected RDF statements.
     pub fn derive(&self, select: impl Fn(&Triple) -> bool) -> Outcome<SignedCredential> {
         let [base, public, hmac, sigs, required] = components(&decode(&self.proof_value)?, BASE)?;
-        let key = hmac.as_bytes().filter(|k| k.len() == 32).ok_or(INVALID)?;
-        if required != pointers() {
-            return Err(INVALID);
-        }
+        scoped_key(&public)?;
+        let key = hmac_key(&hmac, &required)?;
         let labels = pseudonyms(&self.document, key)?;
         let is_mandatory = mandatory(&self.document)?;
         let mut sigs = sigs.into_array().map_err(|_| INVALID)?.into_iter();
@@ -184,37 +186,22 @@ impl BaseCredential {
         if sigs.next().is_some() {
             return Err(INVALID);
         }
-        let mut map = BTreeMap::new();
-        for (label, id) in canonical_ids(&revealed)? {
-            let index = id
-                .strip_prefix("c14n")
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or(INVALID)?;
-            map.insert(
-                index,
-                Cbor::Bytes(labels.get(&label).ok_or(INVALID)?.to_vec()),
-            );
-        }
-        let map = Cbor::Map(map.into_iter().map(|(i, v)| (i.into(), v)).collect());
+        let map = compressed_map(&revealed, |label| {
+            Ok(Cbor::Bytes(labels.get(label).ok_or(INVALID)?.to_vec()))
+        })?;
         let config = configuration(&self.verification_method, SUITE, self.created.as_deref())?;
-        Ok(SignedCredential {
-            document: sparq_canon::canonicalize_triples(&revealed)
-                .map_err(|_| INVALID)?
-                .to_nquads(),
-            proof_config: sparq_canon::canonicalize_triples(&config)
-                .map_err(|_| INVALID)?
-                .to_nquads(),
-            signature: encode(
-                DERIVED,
-                [
-                    base,
-                    public,
-                    Cbor::Array(signatures),
-                    map,
-                    Cbor::Array(indexes),
-                ],
-            )?,
-        })
+        derived(
+            &revealed,
+            &config,
+            DERIVED,
+            [
+                base,
+                public,
+                Cbor::Array(signatures),
+                map,
+                Cbor::Array(indexes),
+            ],
+        )
     }
 }
 
@@ -232,19 +219,10 @@ impl SelectiveDisclosureVerifier for EcdsaSd2023 {
         if !self.supports(p.suite) {
             return Err("unsupported cryptosuite".into());
         }
-        verify_derived(p).map_err(|_| "invalid ecdsa-sd-2023 disclosure".into())
+        verify_derived(p)
+            .map(|_| ())
+            .map_err(|_| "invalid ecdsa-sd-2023 disclosure".into())
     }
-}
-
-fn index(v: &Cbor) -> Outcome<usize> {
-    v.as_integer()
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or(INVALID)
-}
-
-fn check_signature(key: &VerifyingKey, sig: &Cbor, message: &[u8]) -> Outcome<()> {
-    let signature = Signature::from_slice(sig.as_bytes().ok_or(INVALID)?).map_err(|_| INVALID)?;
-    key.verify(message, &signature).map_err(|_| INVALID)
 }
 
 pub(crate) fn verification_method(config: &[Triple]) -> Outcome<&str> {
@@ -259,88 +237,107 @@ pub(crate) fn verification_method(config: &[Triple]) -> Outcome<&str> {
         .ok_or(Rejection::Issuer)
 }
 
-fn check_config(config: &[Triple]) -> Outcome<()> {
+fn check_config(config: &[Triple], suite: &str) -> Outcome<()> {
     let created = config
         .iter()
         .find_map(|t| match (t.predicate.as_str(), &t.object) {
             ("http://purl.org/dc/terms/created", Term::Literal(time)) => Some(time.value()),
             _ => None,
         });
-    let expected = configuration(verification_method(config)?, SUITE, created)?;
-    let canonical = |t: &[Triple]| {
-        sparq_canon::canonicalize_triples(t)
-            .map(|g| g.lines)
-            .map_err(|_| INVALID)
-    };
+    let expected = configuration(verification_method(config)?, suite, created)?;
     if canonical(config)? != canonical(&expected)? {
         return Err(INVALID);
     }
     Ok(())
 }
 
-fn verify_derived(p: &SdPresentation<'_>) -> Outcome<()> {
-    check_config(p.proof_config)?;
-    let [base, public, sigs, map, indexes] = components(p.derived_proof_value, DERIVED)?;
-    let public = public
-        .as_bytes()
-        .filter(|k| k.len() == 35 && k.starts_with(P256))
-        .ok_or(INVALID)?;
-    let scoped = VerifyingKey::from_sec1_bytes(&public[2..]).map_err(|_| INVALID)?;
-    if p.issuer_pk.len() != 33 {
-        return Err(INVALID);
-    }
-    let issuer = VerifyingKey::from_sec1_bytes(p.issuer_pk).map_err(|_| INVALID)?;
-    let doc = sparq_canon::canonicalize_triples(p.disclosed_credential)
-        .map_err(|_| INVALID)?
-        .triples;
-    let mut labels = Labels::new();
-    let mut unique = HashSet::new();
-    for (k, v) in map.as_map().ok_or(INVALID)? {
-        let digest: Digest = v
-            .as_bytes()
-            .ok_or(INVALID)?
-            .as_slice()
-            .try_into()
-            .map_err(|_| INVALID)?;
-        if !unique.insert(digest)
-            || labels
-                .insert(format!("c14n{}", index(k)?), digest)
-                .is_some()
-        {
-            return Err(INVALID);
-        }
-    }
-    if labels.len() != canonical_ids(&doc)?.len() {
-        return Err(INVALID);
-    }
-    let indexes = indexes
-        .as_array()
-        .ok_or(INVALID)?
-        .iter()
-        .map(index)
-        .collect::<Outcome<Vec<_>>>()?;
-    if indexes.windows(2).any(|w| w[0] >= w[1]) || indexes.last().is_some_and(|i| *i >= doc.len()) {
-        return Err(INVALID);
-    }
-    let mut sigs = sigs.as_array().ok_or(INVALID)?.iter();
-    let is_mandatory = mandatory(&doc)?;
-    let mut mandatory = String::new();
-    for (i, (line, t)) in ordered(&doc, &labels)?.iter().enumerate() {
-        if indexes.binary_search(&i).is_ok() != is_mandatory(t) {
-            return Err(INVALID);
-        }
-        if is_mandatory(t) {
-            mandatory.push_str(line);
-        } else {
-            check_signature(&scoped, sigs.next().ok_or(INVALID)?, line.as_bytes())?;
-        }
-    }
-    if sigs.next().is_some() {
-        return Err(INVALID);
-    }
-    check_signature(
-        &issuer,
-        &base,
-        &sign_data(p.proof_config, public, mandatory.as_bytes())?,
+// Return the exact Multikey bytes authenticated by the issuer signature.
+pub(crate) fn verify_derived(p: &SdPresentation<'_>) -> Outcome<Vec<u8>> {
+    check_config(p.proof_config, SUITE)?;
+    shared::verify_ecdsa_view(
+        p.disclosed_credential,
+        &Sha256::digest(canonical(p.proof_config)?).into(),
+        p.derived_proof_value,
+        &compressed_p256_key(p.issuer_pk).map_err(|_| INVALID)?,
     )
+    .map_err(|_| INVALID)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::ecdsa::VerifyingKey;
+
+    #[test]
+    fn default_graph_quads_rejects_nested_triple_terms() {
+        let doc = crate::disclosure::parse(concat!(
+            "<urn:s> <urn:p> <urn:o> .\n",
+            "<urn:s> <urn:p> <<( <urn:a> <urn:b> <<( <urn:x> <urn:y> <urn:z> )>> )>> .\n",
+        ))
+        .unwrap();
+        assert_eq!(default_graph_quads(&doc), Err(Rejection::Credential));
+    }
+
+    #[test]
+    fn derived_ecdsa_checks_both_compressed_keys_and_signed_mandatory_indexes() {
+        // The generator has the smaller y, so the compact encoding decodes
+        // to the same point as the compressed encoding.
+        let mut scalar = [0; 32];
+        scalar[31] = 1;
+        let key = SigningKey::from_slice(&scalar).unwrap();
+        let point = key.verifying_key().to_encoded_point(true);
+        let mut compact = point.as_bytes().to_vec();
+        compact[0] = 5;
+        assert_eq!(
+            VerifyingKey::from_sec1_bytes(&compact).unwrap(),
+            *key.verifying_key()
+        );
+
+        let config = configuration("urn:key", SUITE, None).unwrap();
+        let doc = crate::disclosure::parse(concat!(
+            "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+            "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:i> .\n",
+            "<urn:vc> <urn:extra> \"mandatory\" .\n",
+        )).unwrap();
+        // The issuer signs an additional mandatory statement and the exact
+        // scoped key bytes, including when testing a different encoding.
+        let lines = sparq_canon::canonicalize_triples(&doc).unwrap().to_nquads();
+        let check = |issuer_pk: &[u8], scoped: &[u8]| {
+            let public = [P256, scoped].concat();
+            let base = sign(
+                &key,
+                &sign_data(&config, &public, lines.as_bytes()).unwrap(),
+            );
+            let proof = encode(
+                DERIVED,
+                [
+                    base,
+                    Cbor::Bytes(public),
+                    Cbor::Array(vec![]),
+                    Cbor::Map(vec![]),
+                    Cbor::Array(vec![0.into(), 1.into(), 2.into()]),
+                ],
+            )
+            .unwrap();
+            verify_derived(&SdPresentation {
+                suite: SdCryptosuite::EcdsaSd2023,
+                disclosed_credential: &doc,
+                proof_config: &config,
+                derived_proof_value: &proof,
+                issuer_pk,
+            })
+        };
+        check(point.as_bytes(), point.as_bytes()).unwrap();
+        let mut base = issue(&doc, "urn:key", None, &key).unwrap();
+        let mut parts = components(&decode(&base.proof_value).unwrap(), BASE).unwrap();
+        parts[1] = Cbor::Bytes([P256, &compact].concat());
+        base.proof_value = multibase(&encode(BASE, parts).unwrap());
+        assert!(matches!(base.derive(|_| true), Err(INVALID)));
+
+        let raw = key.verifying_key().to_encoded_point(false);
+        for other in [&compact[..], raw.as_bytes()] {
+            assert_eq!(check(other, point.as_bytes()), Err(INVALID));
+            assert_eq!(check(point.as_bytes(), other), Err(INVALID));
+        }
+    }
 }

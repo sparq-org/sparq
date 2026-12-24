@@ -197,7 +197,7 @@ jobs:
         with:
           node-version: '24'
       - name: Restore package build cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
         with:
           key: zk-query-package
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -256,7 +256,7 @@ jobs:
     needs: forge-suite
     if: needs.forge-suite.outputs.zk == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -267,7 +267,7 @@ jobs:
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: zk-query-hosted
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -285,7 +285,7 @@ jobs:
         env:
           HARDWARE_CONCURRENCY: "2"
           CARGO_BUILD_JOBS: "2"
-        run: cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers native_circuit_comparison -- --ignored --exact
+        run: cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers -- --ignored --exact native_circuit_comparison native_ecdsa_lender --test-threads=1
       - name: Run hosted query profile
         run: python3 scripts/zk_query_ci.py hosted
       - name: Check direct ACIR against the pinned query tools
@@ -310,7 +310,7 @@ jobs:
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: zk-query-full
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -456,7 +456,7 @@ jobs:
 
       - name: Cache cargo + target
         if: steps.changes.outputs.zk == 'true'
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # Distinct cache key: this lane builds sparq-zk* with the toolchain present.
           key: zk-toolchain

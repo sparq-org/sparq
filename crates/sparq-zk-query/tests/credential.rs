@@ -375,7 +375,7 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
         }
     };
     let document = |issuer: &str| {
-        format!("<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n<urn:subject> <urn:fact> <urn:value> .\n")
+        format!("<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n<urn:subject> <urn:fact> <urn:value> .\n")
     };
     let trust: Vec<_> = (1..=2)
         .map(|i| TrustMember {
@@ -418,11 +418,13 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
         assert_eq!(path.len(), set.depth as usize);
     }
     let dataset = assemble_issuer_dataset(&credentials, &trust, [7; 32]).unwrap();
-    assert_eq!(dataset.credential_counts(), [3, 3]);
+    assert_eq!(dataset.credential_counts(), [4, 4]);
     let predicate = SuiteEncoder
         .encode(&Term::NamedNode(NamedNode::new_unchecked(VERIFIED_ISSUER)))
         .unwrap();
-    let issuer_graph = SuiteEncoder.encode(&NamedNode::new_unchecked(VERIFIED_ISSUERS).into()).unwrap();
+    let issuer_graph = SuiteEncoder
+        .encode(&NamedNode::new_unchecked(VERIFIED_ISSUERS).into())
+        .unwrap();
     for (i, member) in trust.iter().enumerate() {
         let graph = sparq_zk_query::credential::credential_graph([7; 32], i as u32).unwrap();
         let issuer = SuiteEncoder
@@ -431,7 +433,7 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
         assert!(dataset
             .quads()
             .contains(&[graph, predicate, issuer, issuer_graph]));
-        assert_eq!(dataset.quads().iter().filter(|q| q[3] == graph).count(), 3);
+        assert_eq!(dataset.quads().iter().filter(|q| q[3] == graph).count(), 4);
     }
     let mut reordered = trust.clone();
     reordered.reverse();
@@ -498,6 +500,42 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
         Error::Invalid("empty policy set".into())
     );
 }
+#[test]
+fn identity_survives_reissuance_reordering_and_key_rotation() {
+    use sparq_zk_query::credential::assemble_issuer_dataset;
+    let a = "_:a <urn:p> <urn:x> .";
+    let b = "_:a <urn:q> <urn:y> .";
+    let first = authenticated::canonical_sign(&format!("{a}\n{b}"), 0);
+    let reversed = format!("{b}\n{a}").replace("_:a", "_:renamed");
+    let reissued = authenticated::canonical_sign(&reversed, 1);
+    let rotated = authenticated::canonical_sign_with_key(
+        &reversed,
+        2,
+        "urn:issuer",
+        "urn:new-method",
+        &sparq_zk::sig::SecretKey::from_seed(27),
+    );
+    let other = authenticated::canonical_sign(a, 3);
+    let trust = [
+        first.trust_member().unwrap(),
+        rotated.trust_member().unwrap(),
+    ];
+    for duplicate in [reissued, rotated] {
+        assert_eq!(first.credential.document, duplicate.credential.document);
+        assert_ne!(
+            first.signed_message().unwrap(),
+            duplicate.signed_message().unwrap()
+        );
+        assert_eq!(
+            assemble_issuer_dataset(&[first.clone(), other.clone(), duplicate], &trust, [7; 32])
+                .unwrap_err(),
+            Error::DuplicateCredential
+        );
+    }
+    let dataset = assemble_issuer_dataset(&[first, other], &trust, [7; 32]).unwrap();
+    assert_eq!(dataset.credential_counts(), [5, 4]);
+}
+
 #[test]
 fn presentation_graph_names_use_the_shared_suite_constructor() {
     let first = sparq_zk_query::credential::credential_graph([7; 32], 0).unwrap();
@@ -848,4 +886,94 @@ fn canonical_witness_paths_bind_the_signed_member_and_public_depth() {
         render(&wrong).unwrap_err(),
         Error::Invalid("issuer membership root".into())
     );
+}
+
+#[test]
+fn issuer_suites_require_a_time_zone_on_the_creation_time() {
+    use sparq_merkle_suite::{hbs, mldsa, Fr};
+    use sparq_zk_query::{capacity::OpeningProfile, credential_pq::PqCredential};
+    let source = "<urn:a> <urn:p> <urn:o> .";
+    let config = |suite: &str, created: &str| {
+        format!("_:proof <https://w3id.org/security#cryptosuite> \"{suite}\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n_:proof <http://purl.org/dc/terms/created> \"{created}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n")
+    };
+    let mut hbs_key = sparq_zk::hbs::SecretKey::generate(
+        sparq_zk::hbs::Params::SUITE,
+        Fr::from(19u64),
+        17,
+        3,
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    let mldsa_key = mldsa::signing_key([23; 32]);
+    for (created, zoned) in [
+        ("2026-12-01T12:00:00Z", true),
+        ("2026-12-01T12:00:00+01:00", true),
+        ("2024-02-29T24:00:00Z", true),
+        ("2026-12-01T12:00:00", false),
+        ("2024-02-29T24:00:00", false),
+    ] {
+        let mut merkle = authenticated::sign(source, 0);
+        merkle.credential = sparq_merkle_suite::poseidon::issue(
+            source,
+            &config("schnorr-poseidon2-merkle-2026", created),
+            &sparq_zk::sig::SecretKey::from_seed(19),
+            Fr::from(101u64),
+        )
+        .unwrap();
+        let public = hbs_key.public_key();
+        let hash_based = PqCredential::hash_based(
+            hbs::issue(
+                source,
+                &config(hbs::LMS_POSEIDON2_MERKLE_2026, created),
+                &mut hbs_key,
+                Fr::from(101u64),
+            )
+            .unwrap(),
+            public,
+        );
+        let ml_dsa = PqCredential::ml_dsa(
+            mldsa::issue(
+                source,
+                &config(mldsa::MLDSA44_POSEIDON2_MERKLE_2026, created),
+                &mldsa_key,
+                Fr::from(101u64),
+            )
+            .unwrap(),
+            mldsa::public_key(&mldsa_key),
+        );
+        let refused =
+            |r: Result<_, Error>| matches!(r, Err(Error::Invalid(s)) if s == "credential created");
+        let results = [
+            refused(merkle.metadata().map(|_| ())),
+            refused(
+                merkle
+                    .cells_with_profile(0, OpeningProfile::Extended)
+                    .map(|_| ()),
+            ),
+            refused(hash_based.metadata().map(|_| ())),
+            refused(
+                hash_based
+                    .cells_with_profile(0, OpeningProfile::Extended)
+                    .map(|_| ()),
+            ),
+            refused(ml_dsa.metadata().map(|_| ())),
+            refused(
+                ml_dsa
+                    .cells_with_profile(0, OpeningProfile::Extended)
+                    .map(|_| ()),
+            ),
+        ];
+        assert_eq!(results, [!zoned; 6], "{created}");
+        if zoned {
+            merkle
+                .cells_with_profile(0, OpeningProfile::Extended)
+                .unwrap();
+            hash_based
+                .cells_with_profile(0, OpeningProfile::Extended)
+                .unwrap();
+            ml_dsa
+                .cells_with_profile(0, OpeningProfile::Extended)
+                .unwrap();
+        }
+    }
 }

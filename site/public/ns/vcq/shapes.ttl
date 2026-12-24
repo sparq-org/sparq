@@ -1,0 +1,356 @@
+# SHACL shapes for the query request and the answer presentation of
+# "SPARQL Query Answers over Verifiable Credentials" (zksparql-answers), over the RDF that the
+# context https://w3id.org/sparq/vcq/v1 yields. Normative for the structure of a query request
+# (vcq:QueryRequest), an answer presentation (vcq:QueryAnswerPresentation), its proof
+# (vcq:QueryAnswerProof) and the objects inside them: which members each has, how many values,
+# of which datatype or node kind, and the closed member sets (ruling X35). The tables of the
+# specification's sections sec-request and sec-presentation are generated from this file
+# (site/scripts/gen-vcq-shape-tables.py): sh:order gives the row order, sh:description the
+# description column, rdfs:seeAlso the section that a row cites. The specification's algorithms
+# and its JSON-level rules govern what shapes cannot express: JSON kinds, the spelling of terms,
+# an absolute IRI as `id`,
+# per-object members of a Multikey that several objects describe, empty arrays, duplicate
+# members, member names the contexts do not define, `@context` placement.
+# A request conforms to vcqsh:QueryRequestShape (checked by step 3 of Validate Query Request) and
+# to vcqsh:IssuerPolicyShape (checked by step 5): the whole of each trust requirement, through
+# vcqsh:TrustRequirementShape, and VCQ-REQ-7 to VCQ-REQ-9 and VCQ-ISS-3.
+# For a request, validate the RDF of a copy without its top-level `id` (specification section
+# sec-shapes): its root is then a blank node, also where the request's `id` names a Multikey,
+# and every Multikey keeps its `id`. The request digest is computed from the request as received.
+# For a presentation, validate the union of its graphs except the result graph: the proof node
+# lives in the named graph that sec:proof links. The value of resultGraph is exempt and is not
+# shaped.
+# Test: site/scripts/check-vcq-shapes.py.
+PREFIX vcq:  <https://w3id.org/sparq/vcq#>
+PREFIX vcqsh: <https://w3id.org/sparq/vcq/shapes#>
+PREFIX cred: <https://www.w3.org/2018/credentials#>
+PREFIX sec:  <https://w3id.org/security#>
+PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
+PREFIX sh:   <http://www.w3.org/ns/shacl#>
+PREFIX spec: <https://sparq.jeswr.org/specs/zksparql-answers/#>
+
+# ---- Query request (Table 1) ------------------------------------------------------------------
+
+vcqsh:QueryRequestShape a sh:NodeShape ;
+  sh:targetClass vcq:QueryRequest ;
+  rdfs:isDefinedBy spec:sec-request ;
+  sh:nodeKind sh:BlankNodeOrIRI ;          # the shapes see a copy without the top-level `id`
+                                           # (sec-shapes); an `id` is an absolute IRI
+                                           # (VCQ-DOC-13, checked on the JSON)
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue vcq:QueryRequest ;
+      sh:order 1 ; sh:description "The type."@en ] ,
+    [ sh:path vcq:query ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ;
+      sh:order 2 ; sh:description "The query."@en ; rdfs:seeAlso spec:sec-query ] ,
+    [ sh:path vcq:trustedIssuers ; sh:minCount 1 ; sh:nodeKind sh:BlankNodeOrIRI ;
+      sh:order 3 ; sh:description "The issuer policy."@en ;
+      rdfs:seeAlso spec:sec-trust ] ,
+    [ sh:path sec:cryptosuite ; sh:datatype sec:cryptosuiteString ;
+      sh:order 4 ;
+      sh:description "The accepted cryptosuites."@en ;
+      rdfs:seeAlso spec:sec-accepted-securing ] ,
+    [ sh:path vcq:signatureMode ; sh:minCount 1 ; sh:in ( vcq:hidden vcq:revealed vcq:disclosed ) ;
+      sh:order 5 ; sh:description "The accepted signature modes."@en ; rdfs:seeAlso spec:sec-modes ] ,
+    [ sh:path vcq:reuseMode ; sh:in ( vcq:freshProof vcq:linkedReuse vcq:unlinkedReuse ) ;
+      sh:order 6 ; sh:description "The accepted credential reuse modes."@en ; rdfs:seeAlso spec:sec-reuse ] ,
+    [ sh:path vcq:proofMethod ; sh:minCount 1 ; sh:nodeKind sh:BlankNodeOrIRI ; sh:node vcqsh:ProofMethodEntryShape ;
+      sh:order 7 ; sh:description "The accepted proof methods."@en ; rdfs:seeAlso spec:sec-entries ] ,
+    [ sh:path vcq:maxPresentationBytes ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:nonNegativeInteger ;
+      sh:order 8 ; sh:description "The bound on the presentation's length in bytes."@en ;
+      rdfs:seeAlso spec:sec-bounds ] ,
+    [ sh:path vcq:maxResultSize ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:nonNegativeInteger ;
+      sh:order 9 ; sh:description "The bound on the result size."@en ; rdfs:seeAlso spec:sec-bounds ] ,
+    [ sh:path sec:challenge ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^u" ;
+      sh:order 10 ; sh:description "The challenge."@en ; rdfs:seeAlso spec:sec-replay-props ] ,
+    [ sh:path sec:domain ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ;
+      sh:order 11 ; sh:description "The domain."@en ;
+      rdfs:seeAlso spec:sec-replay-props ] ,
+    [ sh:path cred:validFrom ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:dateTime ; sh:lessThan cred:validUntil ;
+      sh:order 12 ; sh:description "The start of the validity window."@en ; rdfs:seeAlso spec:sec-replay-props ] ,
+    [ sh:path cred:validUntil ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:dateTime ;
+      sh:order 13 ; sh:description "The end of the validity window."@en ; rdfs:seeAlso spec:sec-replay-props ] ,
+    [ sh:path vcq:inputCommitment ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 14 ; sh:description "An agreed dataset commitment."@en ; rdfs:seeAlso spec:sec-agreed ] ,
+    [ sh:path vcq:holderBinding ; sh:maxCount 1 ; sh:node vcqsh:HolderBindingShape ;
+      sh:order 15 ; sh:description "The holder binding check."@en ; rdfs:seeAlso spec:sec-check-props ] ,
+    [ sh:path vcq:statusPolicy ; sh:maxCount 1 ; sh:node vcqsh:StatusPolicyShape ;
+      sh:order 16 ; sh:description "The status check."@en ; rdfs:seeAlso spec:sec-check-props ] ,
+    [ sh:path vcq:validityTime ; sh:maxCount 1 ; sh:datatype xsd:dateTime ;
+      sh:order 17 ; sh:description "The validity check."@en ;
+      rdfs:seeAlso spec:sec-check-props ] ,
+    [ sh:path vcq:earliestCreated ; sh:maxCount 1 ; sh:datatype xsd:dateTime ;
+      sh:order 18 ; sh:description "The creation check."@en ;
+      rdfs:seeAlso spec:sec-check-props ] ;
+  # VCQ-REQ-12: cryptosuite is required when a trust requirement names a profile whose identifiers
+  # are cryptosuite names (Table 4).
+  sh:or (
+    [ sh:path sec:cryptosuite ; sh:minCount 1 ; rdfs:isDefinedBy spec:req-vcq-req-12 ]
+    [ sh:path ( vcq:trustedIssuers vcq:securingMechanism ) ;
+      sh:not [ sh:in ( vcq:DataIntegrityRdfc vcq:DataIntegrityJcs vcq:DataIntegritySd vcq:MerkleRoot vcq:Columns ) ] ]
+  ) ;
+  # VCQ-REQ-24: a listed reuseMode contains freshProof.
+  sh:or (
+    [ sh:path vcq:reuseMode ; sh:maxCount 0 ]
+    [ sh:path vcq:reuseMode ; sh:hasValue vcq:freshProof ]
+  ) ;
+  # VCQ-REQ-14: each method IRI occurs in at most one entry.
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "Two proof method entries name the same method (VCQ-REQ-14)." ;
+    sh:prefixes vcqsh: ;
+    sh:select """
+      SELECT $this ?value WHERE {
+        $this vcq:proofMethod ?e1 , ?e2 .
+        ?e1 vcq:method ?value . ?e2 vcq:method ?value .
+        FILTER (?e1 != ?e2)
+      }"""
+  ] .
+
+vcqsh: sh:declare
+  [ sh:prefix "vcq" ; sh:namespace "https://w3id.org/sparq/vcq#"^^xsd:anyURI ] .
+
+# Structure of every trust requirement, applied by vcqsh:IssuerPolicyShape and checked by step 5
+# of Validate Query Request (MALFORMED_REQUEST_ERROR), after the requirement's `type` (VCQ-REQ-7):
+# one or more profile IRIs (VCQ-REQ-11) and, for each form that its `type` names, the closed
+# member set of that form (VCQ-DOC-13, VCQ-REQ-10). That the type is single and the same for
+# every requirement (VCQ-REQ-7) is checked by vcqsh:TrustRequirementPolicyShape.
+vcqsh:TrustRequirementShape a sh:NodeShape ;
+  rdfs:label "Trust requirement"@en ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ] ,
+    [ sh:path vcq:securingMechanism ; sh:minCount 1 ; sh:nodeKind sh:IRI ] ,
+    [ sh:path vcq:issuer ] , [ sh:path sec:verificationMethod ] ,
+    [ sh:path vcq:trustListUrl ] , [ sh:path vcq:trustListDigest ] ;
+  sh:or ( [ sh:not [ sh:property [ sh:path rdf:type ; sh:hasValue vcq:IssuerKeys ] ] ]
+          [ sh:node vcqsh:IssuerKeysShape ] ) ;
+  sh:or ( [ sh:not [ sh:property [ sh:path rdf:type ; sh:hasValue vcq:TrustListReference ] ] ]
+          [ sh:node vcqsh:TrustListReferenceShape ] ) ;
+  sh:or ( [ sh:not [ sh:property [ sh:path rdf:type ; sh:hasValue vcq:OpenIssuers ] ] ]
+          [ sh:node vcqsh:OpenIssuersShape ] ) .
+
+vcqsh:IssuerKeysShape a sh:NodeShape ;
+  rdfs:label "Listed keys"@en ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:hasValue vcq:IssuerKeys ;
+      sh:order 1 ; sh:description "The form."@en ] ,
+    [ sh:path vcq:securingMechanism ; sh:minCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 2 ; sh:description "The accepted issuance profiles (VCQ-REQ-11)."@en ;
+      rdfs:seeAlso spec:sec-accepted-securing ] ,
+    [ sh:path vcq:issuer ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 3 ; sh:description "The issuer."@en ] ,
+    [ sh:path sec:verificationMethod ; sh:minCount 1 ; sh:node vcqsh:MultikeyShape ;
+      sh:order 4 ; sh:description "The issuer's keys."@en ] .
+
+vcqsh:TrustListReferenceShape a sh:NodeShape ;
+  rdfs:label "Trust-list reference"@en ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:hasValue vcq:TrustListReference ;
+      sh:order 1 ; sh:description "The form."@en ] ,
+    [ sh:path vcq:securingMechanism ; sh:minCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 2 ; sh:description "The accepted issuance profiles (VCQ-REQ-11)."@en ;
+      rdfs:seeAlso spec:sec-accepted-securing ] ,
+    [ sh:path vcq:trustListUrl ;
+      sh:order 3 ; sh:description "The URL of the trust list, an absolute `http` or `https` URL."@en ] ,
+    [ sh:path vcq:trustListDigest ;
+      sh:order 4 ; sh:description "The SHA-256 digest of the list's exact bytes."@en ] .
+
+vcqsh:OpenIssuersShape a sh:NodeShape ;
+  rdfs:label "Open issuers"@en ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:hasValue vcq:OpenIssuers ;
+      sh:order 1 ; sh:description "The form."@en ] ,
+    [ sh:path vcq:securingMechanism ; sh:minCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 2 ; sh:description "The accepted issuance profiles (VCQ-REQ-11)."@en ;
+      rdfs:seeAlso spec:sec-accepted-securing ] .
+
+# The issuer policy, checked by step 5 of Validate Query Request: every trust requirement has
+# the structure of vcqsh:TrustRequirementShape, one type of Table 2, the same for all
+# (VCQ-REQ-7), and names no reserved profile (VCQ-ISS-3); a trust-list reference is one
+# requirement with its URL and digest (VCQ-REQ-8); open issuers are one requirement with the
+# signature mode `revealed` alone (VCQ-REQ-9).
+vcqsh:IssuerPolicyShape a sh:NodeShape ;
+  sh:targetClass vcq:QueryRequest ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:property [ sh:path vcq:trustedIssuers ;
+                sh:node vcqsh:TrustRequirementShape , vcqsh:TrustRequirementPolicyShape ] ;
+  sh:xone (
+    [ sh:property [ sh:path vcq:trustedIssuers ;
+                    sh:node [ sh:property [ sh:path rdf:type ; sh:hasValue vcq:IssuerKeys ] ] ] ]
+    [ sh:property [ sh:path vcq:trustedIssuers ; sh:maxCount 1 ;
+                    sh:node vcqsh:TrustListReferencePolicyShape ] ]
+    [ sh:property [ sh:path vcq:trustedIssuers ; sh:maxCount 1 ;
+                    sh:node [ sh:property [ sh:path rdf:type ; sh:hasValue vcq:OpenIssuers ] ] ] ,
+                  [ sh:path vcq:signatureMode ; sh:in ( vcq:revealed ) ] ]
+  ) .
+
+vcqsh:TrustRequirementPolicyShape a sh:NodeShape ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ;
+      sh:in ( vcq:TrustListReference vcq:OpenIssuers vcq:IssuerKeys ) ] ,
+    [ sh:path vcq:securingMechanism ; sh:not [ sh:in ( vcq:VcSdJwt vcq:SdJwtVc ) ] ] .
+
+# VCQ-REQ-8: presence, count and value of `trustListUrl` and `trustListDigest`, checked by
+# step 5 after the structure of vcqsh:TrustListReferenceShape (UNSUPPORTED_ISSUER_POLICY_ERROR).
+# The generated table of vcqsh:TrustListReferenceShape takes these constraints too.
+vcqsh:TrustListReferencePolicyShape a sh:NodeShape ;
+  rdfs:isDefinedBy spec:sec-trust ;
+  sh:node vcqsh:TrustListReferenceShape ;
+  sh:property
+    [ sh:path rdf:type ; sh:hasValue vcq:TrustListReference ] ,
+    [ sh:path vcq:trustListUrl ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:pattern "^https?:" ; sh:flags "i" ] ,
+    [ sh:path vcq:trustListDigest ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ] .
+
+# A Multikey: `type`, `id`, `controller` and `publicKeyMultibase` (VCQ-REQ-10, VCQ-PRE-6). Objects
+# with one `id` describe one node; each object has its own members (VCQ-DOC-13), and the node may
+# collect several controllers, so the bound of one controller applies per object
+# (vcqsh:maxCountPerObject), outside SHACL validation.
+vcqsh:MultikeyShape a sh:NodeShape ;
+  rdfs:label "Multikey"@en ;
+  sh:nodeKind sh:IRI ;
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue sec:Multikey ;
+      sh:order 1 ; sh:description "The type."@en ] ,
+    [ sh:path sec:controller ; sh:minCount 1 ; vcqsh:maxCountPerObject 1 ; sh:nodeKind sh:IRI ;
+      sh:order 2 ; sh:description "The controller of the key."@en ] ,
+    [ sh:path sec:publicKeyMultibase ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 3 ; sh:description "The public key, in the encoding of its Multikey."@en ] .
+
+# Annotation read by site/scripts/gen-vcq-shape-tables.py; validators ignore it.
+vcqsh:maxCountPerObject a rdf:Property ;
+  rdfs:label "maximum count per JSON object"@en ;
+  rdfs:comment "The most values that one JSON object may give the path, where several objects describe one node (VCQ-DOC-13)."@en .
+
+# VCQ-REQ-14: `method`, `verificationKey` and `parameters`, nothing else.
+vcqsh:ProofMethodEntryShape a sh:NodeShape ;
+  rdfs:label "Proof method entry"@en ;
+  rdfs:isDefinedBy spec:sec-entries ;
+  sh:closed true ;
+  sh:property
+    [ sh:path vcq:method ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 1 ; sh:description "The IRI of a proof method."@en ] ,
+    [ sh:path vcq:verificationKey ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 2 ; sh:description "The verification key, as the proof method's specification defines it."@en ] ,
+    [ sh:path vcq:parameters ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype rdf:JSON ;
+      sh:order 3 ; sh:description "A JSON object, as the proof method's specification defines it."@en ] .
+
+# VCQ-REQ-21: an object with optional issuer IRIs.
+vcqsh:HolderBindingShape a sh:NodeShape ;
+  rdfs:label "Holder binding"@en ;
+  rdfs:isDefinedBy spec:sec-check-props ;
+  sh:nodeKind sh:BlankNode ;
+  sh:closed true ;
+  sh:property [ sh:path vcq:issuer ; sh:nodeKind sh:IRI ;
+    sh:order 1 ; sh:description "The issuers whose credentials the check covers (VCQ-REQ-21)."@en ] .
+
+# VCQ-REQ-22: acceptedSnapshot (one or more byte strings) and optional allowMissingStatus.
+vcqsh:StatusPolicyShape a sh:NodeShape ;
+  rdfs:label "Status policy"@en ;
+  rdfs:isDefinedBy spec:sec-check-props ;
+  sh:nodeKind sh:BlankNode ;
+  sh:closed true ;
+  sh:property
+    [ sh:path vcq:acceptedSnapshot ; sh:minCount 1 ; sh:datatype sec:multibase ;
+      sh:order 1 ; sh:description "Digests of accepted status snapshots (VCQ-REQ-22)."@en ] ,
+    [ sh:path vcq:allowMissingStatus ; sh:maxCount 1 ; sh:datatype xsd:boolean ;
+      sh:order 2 ; sh:description "Whether a credential without a status entry passes; false when absent."@en ] .
+
+# ---- Answer presentation (Table 3) ------------------------------------------------------------
+
+vcqsh:QueryAnswerPresentationShape a sh:NodeShape ;
+  sh:targetClass vcq:QueryAnswerPresentation ;
+  rdfs:isDefinedBy spec:sec-presentation ;
+  sh:nodeKind sh:BlankNode ;               # VCQ-PRE-10: the root is a blank node
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 2 ; sh:maxCount 2 ;
+      sh:in ( cred:VerifiablePresentation vcq:QueryAnswerPresentation ) ;
+      sh:order 1 ; sh:description "The types."@en ] ,
+    [ sh:path vcq:requestDigest ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 2 ; sh:description "The request digest."@en ] ,
+    [ sh:path vcq:inputCommitment ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 3 ; sh:description "The dataset commitment."@en ] ,
+    [ sh:path vcq:signatureMode ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( vcq:hidden vcq:revealed vcq:disclosed ) ;
+      sh:order 4 ; sh:description "The signature mode."@en ] ,
+    [ sh:path vcq:reuseMode ; sh:maxCount 1 ; sh:in ( vcq:freshProof ) ;
+      sh:order 5 ; sh:description "Present when the request has `reuseMode` (VCQ-PRE-11)."@en ] ,
+    [ sh:path vcq:revealedSignature ; sh:nodeKind sh:BlankNode ; sh:node vcqsh:RevealedSignatureRecordShape ;
+      sh:order 6 ; sh:description "Present in revealed mode over one or more credentials. Checked by Check Revealed Signature Records."@en ;
+      rdfs:seeAlso spec:sec-revealed-records ] ,
+    [ sh:path vcq:trustListContent ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 7 ; sh:description "The exact list bytes, present under a trust-list reference. Checked by Resolve Issuer Policy."@en ] ,
+    [ sh:path vcq:result ; sh:maxCount 1 ; sh:datatype rdf:JSON ;
+      sh:order 8 ; sh:description "Present for SELECT and ASK. Checked by Check Result."@en ; rdfs:seeAlso spec:sec-result ] ,
+    [ sh:path vcq:resultGraph ; sh:maxCount 1 ; sh:nodeKind sh:BlankNode ;
+      sh:order 9 ; sh:description "Present for CONSTRUCT. Checked by Check Result."@en ; rdfs:seeAlso spec:sec-result ] ,
+    [ sh:path sec:proof ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:BlankNode ;
+      sh:order 10 ; sh:description "The presentation proof, in a named graph of its own (VCQ-PRE-10)."@en ;
+      rdfs:seeAlso spec:sec-presentation-proof ] ;
+  # `result` for SELECT and ASK, `resultGraph` for CONSTRUCT: exactly one of them.
+  sh:xone (
+    [ sh:path vcq:result ; sh:minCount 1 ]
+    [ sh:path vcq:resultGraph ; sh:minCount 1 ]
+  ) ;
+  # Revealed signature records occur in revealed mode only.
+  sh:or (
+    [ sh:path vcq:revealedSignature ; sh:maxCount 0 ]
+    [ sh:path vcq:signatureMode ; sh:hasValue vcq:revealed ]
+  ) .
+
+# VCQ-PRE-5 and VCQ-PRE-6. Under open issuers a record has `issuer` and a Multikey object.
+vcqsh:RevealedSignatureRecordShape a sh:NodeShape ;
+  rdfs:label "Revealed signature record"@en ;
+  rdfs:isDefinedBy spec:sec-revealed-records ;
+  sh:closed true ;
+  sh:property
+    [ sh:path vcq:credentialIndex ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:nonNegativeInteger ;
+      sh:order 1 ; sh:description "The index of the credential that the record describes (VCQ-PRE-5)."@en ] ,
+    [ sh:path vcq:securingMechanism ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 2 ; sh:description "The issuer record's `profile`."@en ] ,
+    [ sh:path sec:cryptosuite ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:cryptosuiteString ;
+      sh:order 3 ; sh:description "The issuer record's `identifier`."@en ] ,
+    [ sh:path sec:verificationMethod ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 4 ; sh:description "The IRI of the issuer record's `verificationMethod`; under open issuers a Multikey object (VCQ-PRE-6)."@en ] ,
+    [ sh:path vcq:issuer ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 5 ; sh:description "The issuer record's `issuer`, present under open issuers (VCQ-PRE-6)."@en ] ,
+    [ sh:path vcq:signedMessage ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 6 ; sh:description "The issuer record's `signedMessage`."@en ] ,
+    [ sh:path vcq:signatureValue ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 7 ; sh:description "The issuer record's `signatureValue` (VCQ-PRE-7)."@en ] ;
+  sh:or (
+    [ sh:path vcq:issuer ; sh:maxCount 0 ]
+    [ sh:path sec:verificationMethod ; sh:node vcqsh:MultikeyShape ]
+  ) .
+
+# VCQ-PRE-8: the presentation proof, in the named graph that sec:proof links.
+vcqsh:QueryAnswerProofShape a sh:NodeShape ;
+  sh:targetClass vcq:QueryAnswerProof ;
+  rdfs:isDefinedBy spec:sec-presentation-proof ;
+  sh:nodeKind sh:BlankNode ;
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue vcq:QueryAnswerProof ;
+      sh:order 1 ; sh:description "The type."@en ] ,
+    [ sh:path sec:proofPurpose ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue vcq:queryAnswer ;
+      sh:order 2 ; sh:description "The proof purpose."@en ] ,
+    [ sh:path vcq:proofMethod ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 3 ; sh:description "The IRI of the proof method used."@en ] ,
+    [ sh:path sec:challenge ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ;
+      sh:order 4 ; sh:description "The challenge."@en ] ,
+    [ sh:path sec:domain ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ;
+      sh:order 5 ; sh:description "The domain."@en ] ,
+    [ sh:path sec:proofValue ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:order 6 ; sh:description "The whole method proof, in the encoding that the proof method defines."@en ] .

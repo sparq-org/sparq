@@ -1,4 +1,6 @@
-use sparq_zkrdf::{bbs::SecretKey, issue, prove, verify, Error, Presentation, QueryRequest};
+use sparq_zkrdf::{
+    bbs::SecretKey, issue, prove, verify, Error, IssuerKey, Presentation, QueryRequest,
+};
 
 fn main() -> Result<(), Error> {
     let registry = SecretKey::generate();
@@ -6,21 +8,37 @@ fn main() -> Result<(), Error> {
     let credentials = [
         issue(
             &registry,
-            r#"<urn:person:alice> <urn:age> "29"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+            r#"<urn:record:age> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+            <urn:record:age> <https://www.w3.org/2018/credentials#issuer> <urn:registry> .
+            <urn:person:alice> <urn:age> "29"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
         )?,
         issue(
             &employer,
-            r#"<urn:person:alice> <urn:worksFor> <urn:company> ."#,
+            r#"<urn:record:job> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+            <urn:record:job> <https://www.w3.org/2018/credentials#issuer> <urn:employer> .
+            <urn:person:alice> <urn:worksFor> <urn:company> ."#,
         )?,
     ];
     let request = QueryRequest {
-        query: "SELECT ?company WHERE {
-            ?person <urn:worksFor> ?company .
+        profile: sparq_zkrdf::Profile::Ask,
+        query: "ASK WHERE {
+            ?person <urn:worksFor> <urn:company> .
             ?person <urn:age> ?age .
             FILTER (?age >= 18 && ?age < 65)
         }"
         .into(),
-        trusted_issuers: vec![registry.public_key(), employer.public_key()],
+        trusted_issuers: vec![
+            IssuerKey {
+                issuer: "urn:employer".into(),
+                verification_method: "urn:employer#bbs".into(),
+                key: employer.public_key(),
+            },
+            IssuerKey {
+                issuer: "urn:registry".into(),
+                verification_method: "urn:registry#bbs".into(),
+                key: registry.public_key(),
+            },
+        ],
         domain: "https://verifier.example".into(),
         challenge: [42; 32], // Example only. Supply fresh randomness per request.
         max_result_size: 10,

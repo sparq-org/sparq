@@ -92,7 +92,7 @@ jobs:
         run: |
           cargo --version
           cargo clippy --version
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: clippy (deny warnings, core crates)
@@ -124,11 +124,11 @@ jobs:
         run: ./scripts/ci-free-disk.sh
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
       # `--profile ci` = the retry policy in .config/nextest.toml (a retried-then-passed
@@ -146,6 +146,18 @@ jobs:
         run: cargo test $CORE_CRATES --doc
       - name: Frozen SHA Merkle suite compatibility
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
+      - name: Exchange zkRDF ASK proofs with the published verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          published=2c349fdfc9790f71531be1211a82bc328ef6aff6
+          if ! git cat-file -e "$published^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$published"
+          fi
+          test_name=published_ask_exchange_checks_acceptance_and_refusal_codes
+          cargo test --locked -p sparq-zkrdf --test method -- \
+            --ignored --exact "$test_name" --format pretty --color never | tee "$RUNNER_TEMP/zkrdf-ask.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/zkrdf-ask.log"
 
   test-backing:
     name: storage backing (${{ matrix.backing }})
@@ -163,7 +175,7 @@ jobs:
         run: ./scripts/ci-free-disk.sh
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Complete storage suite
@@ -182,11 +194,11 @@ jobs:
         run: ./scripts/ci-free-disk.sh
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
       - name: Tests (nextest)
@@ -202,7 +214,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - name: Rust (pinned by rust-toolchain.toml)
         run: cargo --version
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch W3C test suites (pinned)

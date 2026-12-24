@@ -79,3 +79,14 @@ fn refuses_substituted_image_and_development_receipt() {
     let error = check_receipt(image, &request, &fake).unwrap_err();
     assert!(error.to_string().contains("receipt"), "{error}");
 }
+
+#[test]
+fn answer_fixture_matches_the_embedded_guest() {
+    let approved: sparq_proved_evaluator::ArtifactPin =
+        serde_json::from_str(include_str!("../../fixtures/answers-authrdf-pin.json")).unwrap();
+    assert_eq!(embedded_authrdf_pin(), approved);
+    assert_eq!(
+        guest(approved.image_id).unwrap().image_id(),
+        approved.image_id
+    );
+}

@@ -63,7 +63,10 @@ impl crate::algebra_walk::Visitor for ProbeCondition {
             }
             F::Regex | F::Replace => cfg!(feature = "regex"),
             F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512 => cfg!(feature = "digest"),
-            F::Now => cfg!(not(any(target_arch = "wasm32", target_os = "zkvm"))),
+            F::Now => cfg!(all(
+                not(target_os = "zkvm"),
+                any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")
+            )),
             // Only builtins handled unconditionally by eval_function_inner.
             // Volatile and unrecognized calls retain OPTIONAL evaluation.
             F::Str | F::Lang | F::LangMatches | F::Datatype | F::Iri | F::Abs | F::Ceil
@@ -676,8 +679,17 @@ pub(super) fn pattern_has_var(p: &GraphPattern, var: &Variable) -> bool {
                     OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr_has_var(e, var),
                 })
         }
-        G::Project { inner, variables } | G::Group { inner, variables, .. } => {
-            variables.iter().any(|v| v == var) || pattern_has_var(inner, var)
+        G::Project { inner, variables } => {
+            variables.contains(var) || pattern_has_var(inner, var)
+        }
+        G::Group { inner, variables, aggregates } => {
+            variables.contains(var)
+                || aggregates.iter().any(|(output, aggregate)| {
+                    output == var
+                        || matches!(aggregate, AggregateExpression::FunctionCall { expr, .. }
+                            if expr_has_var(expr, var))
+                })
+                || pattern_has_var(inner, var)
         }
         G::Distinct { inner } | G::Reduced { inner } | G::Slice { inner, .. } => {
             pattern_has_var(inner, var)

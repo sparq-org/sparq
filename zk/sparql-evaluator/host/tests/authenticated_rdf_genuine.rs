@@ -18,6 +18,8 @@
 //! The separate ignored revealed-stage test uses the same job's approved guest,
 //! executable and nonce seed. It proves the payment fixture under both suites,
 //! reuses each receipt for controls and writes no evidence archive.
+//! The ignored ML-DSA-44 Solid test also uses the job's guest, executable
+//! and nonce seed to prove the insurance query and check its receipt.
 #![cfg(feature = "authenticated-rdf")]
 
 #[path = "support/authenticated_rdf_evidence.rs"]
@@ -347,7 +349,11 @@ fn altered_result(presentation: &Presentation, journal: &auth::Journal) -> Prese
         v3::CanonicalResult::Graph { ntriples } => ntriples.clear(),
     }
     assert_ne!(changed, *journal);
-    let words = risc0_zkvm::serde::to_vec(&changed).expect("journal re-encoding");
+    with_journal(presentation, &changed)
+}
+
+fn with_journal(presentation: &Presentation, journal: &auth::Journal) -> Presentation {
+    let words = risc0_zkvm::serde::to_vec(journal).expect("journal re-encoding");
     let mut tampered = presentation.clone();
     tampered.receipt.journal.bytes = words.into_iter().flat_map(u32::to_le_bytes).collect();
     tampered
@@ -414,7 +420,7 @@ fn binding_controls(
         r.policy.authorization[0].verification_method = fixture::OTHER_VM.into();
     });
     edit("key_table_other_key", &|r| {
-        r.policy.authorization[0].public_key = fixture::hex(fixture::RFC8032_TEST1_PUBLIC_KEY);
+        r.policy.authorization[0].public_key = fixture::hex::<32>(fixture::RFC8032_TEST1_PUBLIC_KEY).to_vec();
     });
     match case.authority {
         Authority::Agreed => {
@@ -799,5 +805,44 @@ fn genuine_revealed_receipt_stage_timings_and_legacy_entry_point_agree() {
             assert_eq!(new_nonces.calls, old_nonces.calls);
             assert_eq!(old.is_ok(), case == "valid");
         }
+    }
+}
+
+#[test]
+#[ignore = "genuine proof: needs SPARQ_AUTHRDF_PROOF_JOB, a real RISC0_SERVER_PATH and approved guests and pins"]
+fn mldsa44_solid_succinct_receipt() {
+    let s = Setup::load();
+    let nonce = nonce_for(&s.seed, "mldsa44-solid-insurance");
+    let witness = fixture::insurance(3, nonce);
+    let request = &witness.request;
+    let proof = prove_with_artifact(&witness, &s.r0vm, &s.guest).expect("ML-DSA-44 Solid proof");
+    let mut nonces = CountingNonces::default();
+    let journal = verify_with_artifact(&proof, request, &mut nonces, &s.guest).unwrap();
+    genuine_status(&proof);
+    fixture::check_insurance(&witness, &journal, true);
+    assert_eq!(nonces.calls, 1);
+    let replay = verify_with_artifact(&proof, request, &mut nonces, &s.guest);
+    assert_eq!(replay.err(), Some(Error(REPLAYED)));
+    assert_eq!(nonces.calls, 2);
+
+    let mut changed = request.clone();
+    changed.policy.authorization[0].public_key[0] ^= 1;
+    assert_eq!(
+        attempt(&proof, &changed, &s.guest),
+        (Err(Error(BINDING)), 0)
+    );
+
+    let mut altered = journal.clone();
+    altered.request_digest[0] ^= 1;
+    let mut wrong_result = journal;
+    wrong_result.result = auth::evaluate(&fixture::insurance(4, nonce))
+        .unwrap()
+        .result;
+    for tampered in [altered, wrong_result] {
+        let changed = with_journal(&proof, &tampered);
+        assert_eq!(
+            attempt(&changed, request, &s.guest),
+            (Err(Error(IDENTITY)), 0)
+        );
     }
 }
