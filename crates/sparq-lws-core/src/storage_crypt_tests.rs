@@ -175,10 +175,12 @@ mod durable {
             replay,
         )?;
         let auth = sparq_lws_core::auth::AuthContext::new(verifier, BASE);
-        let (app, task) = crate::build_app_for_backend(
+        let drain = sparq_lws_core::drain::Drain::new(None).unwrap();
+        let (native, start) = crate::build_app_for_backend(
             index.clone(),
             blobs,
             reconcile.then_some(Duration::from_secs(3600)),
+            &drain,
             cfg,
             BASE,
             auth_fixture::ISSUER,
@@ -188,7 +190,8 @@ mod durable {
             None,
         )
         .await?;
-        Ok((index, app, task))
+        drain.ready(|| None);
+        Ok((index, native.behind(&drain), start()))
     }
 
     fn request(
@@ -472,10 +475,12 @@ mod durable {
             replay,
         )
         .unwrap();
-        let (app, task) = crate::build_app_for_backend(
+        let drain = sparq_lws_core::drain::Drain::new(None).unwrap();
+        let (native, start) = crate::build_app_for_backend(
             index.clone(),
             blobs.clone(),
             None,
+            &drain,
             &cfg,
             BASE,
             auth_fixture::ISSUER,
@@ -486,7 +491,9 @@ mod durable {
         )
         .await
         .unwrap();
-        assert!(task.is_none());
+        assert!(start().is_none());
+        drain.ready(|| None);
+        let app = native.behind(&drain);
         put_get(&app, "/item", &issuer, &key).await;
         let meta = index.get_meta(&format!("{BASE}/item")).await.unwrap();
         let bytes = blobs.get(&meta.blob_key).await.unwrap();

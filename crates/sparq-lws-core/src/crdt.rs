@@ -18,6 +18,7 @@ use sparq_lws_ysync::{Access, Agent, Authorizer, Fault, Limits, LogFile, Relay, 
 use crate::auth::VerifiedToken;
 use crate::authz::wac::{Decision, WacAuthorizer};
 use crate::authz::{mode_for_operation, AccessMode};
+use crate::drain::Drain;
 use crate::error::ServerError;
 use crate::ldp::handler::{delete_handler, post_handler, LdpState};
 use crate::lws::{self, access::Action, LwsRequest, LwsState};
@@ -416,6 +417,8 @@ pub(crate) struct CrdtState<S: Store> {
     socket_url: String,
     cors: crate::ldp::cors::CorsPolicy,
     connections: Arc<tokio::sync::Semaphore>,
+    /// Registered with the process drain by the first admitted socket.
+    settle: std::sync::OnceLock<()>,
 }
 
 impl<S: Store + 'static> CrdtState<S> {
@@ -431,6 +434,7 @@ impl<S: Store + 'static> CrdtState<S> {
             socket_url,
             cors,
             connections,
+            settle: Default::default(),
         })
     }
 
@@ -450,6 +454,7 @@ impl<S: Store + 'static> CrdtState<S> {
             )),
             socket_url: socket_url(&state.cfg.base_url, LWS_SOCKET),
             cors: state.cfg.cors.clone(),
+            settle: Default::default(),
         })
     }
 }
@@ -594,9 +599,11 @@ pub(crate) async fn solid_socket<S: Store + 'static>(
     State(state): State<Arc<CrdtState<S>>>,
     Query(query): Query<Join>,
     headers: HeaderMap,
+    drain: Option<Extension<Drain>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade(state, query, headers, ws).await
+    let drain = drain.map(|Extension(d)| (d, None));
+    upgrade(state, query, headers, ws, drain).await
 }
 
 async fn upgrade<S: Store + 'static>(
@@ -604,6 +611,7 @@ async fn upgrade<S: Store + 'static>(
     query: Join,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
+    drain: Option<(Drain, Option<LwsState<S>>)>,
 ) -> Response {
     if let Some(origin) = headers.get(header::ORIGIN) {
         let Ok(origin) = origin.to_str() else {
@@ -630,7 +638,7 @@ async fn upgrade<S: Store + 'static>(
     let max = state.relay.limits().message_bytes.saturating_mul(2);
     ws.max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| serve(state, query, socket))
+        .on_upgrade(move |socket| serve(state, query, socket, drain))
 }
 
 pub(crate) async fn lws_socket<S: Store + 'static>(state: &LwsState<S>, req: Request) -> Response {
@@ -648,6 +656,11 @@ pub(crate) async fn lws_socket<S: Store + 'static>(state: &LwsState<S>, req: Req
         query,
         parts.headers,
         ws,
+        // The relay holds the LWS state weakly; the settle step must keep it alive.
+        parts
+            .extensions
+            .remove()
+            .map(|drain| (drain, Some(state.detached()))),
     )
     .await
 }
@@ -692,7 +705,43 @@ fn receive_fault(error: axum::Error) -> Option<Fault> {
     }
 }
 
-async fn serve<S: Store + 'static>(state: Arc<CrdtState<S>>, query: Join, mut socket: WebSocket) {
+/// How long the drain waits for rooms to store accepted edits: the relay's longest retry delay.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn serve<S: Store + 'static>(
+    state: Arc<CrdtState<S>>,
+    query: Join,
+    mut socket: WebSocket,
+    drain: Option<(Drain, Option<LwsState<S>>)>,
+) {
+    // An upgraded connection can still submit mutations after its HTTP handler returns.
+    // Finish the current frame, then leave the room before the checkpoint.
+    let _hold = match &drain {
+        Some((drain, _)) => match drain.admit() {
+            Some(guard) => Some(guard),
+            None => return,
+        },
+        None => None,
+    };
+    let stopping = crate::drain::begun(drain.map(|(drain, owner)| {
+        // Edits the relay accepted are stored before the checkpoint, unless the store keeps
+        // failing. Listeners may drop the router before then, so the step owns the state.
+        state.settle.get_or_init(|| {
+            let relay = state.relay.clone();
+            drain.before_checkpoint(Box::pin(async move {
+                let _owner = owner;
+                let unstored = relay.settle(SETTLE_TIMEOUT).await;
+                if !unstored.is_empty() {
+                    eprintln!(
+                        "  DRAIN: collaboration edits not stored before the checkpoint, in rooms: {}",
+                        unstored.join(", ")
+                    );
+                }
+            }));
+        });
+        drain
+    }));
+    tokio::pin!(stopping);
     let Ok(_permit) = state.connections.clone().try_acquire_owned() else {
         close(&mut socket, Fault::Capacity).await;
         return;
@@ -726,6 +775,14 @@ async fn serve<S: Store + 'static>(state: Arc<CrdtState<S>>, query: Join, mut so
     let fault = loop {
         tokio::select! {
             biased;
+            () = &mut stopping => {
+                state.relay.leave(&session).await;
+                let _ = send(&mut socket, Message::Close(Some(CloseFrame {
+                    code: 1012,
+                    reason: "Service restart".into(),
+                }))).await;
+                return;
+            }
             _ = session.ended.changed() => break Some(session.ended.borrow().unwrap_or(Fault::Store)),
             _ = recheck.tick() => {
                 match tokio::time::timeout(Duration::from_secs(2), state.relay.recheck(&session)).await {

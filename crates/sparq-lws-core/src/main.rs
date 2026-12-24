@@ -60,6 +60,9 @@ fn main() {
 #[cfg(not(target_arch = "wasm32"))]
 mod reconcile_runtime;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "embedded-sparq"))]
+mod lock_wait;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod storage_runtime;
 
@@ -99,6 +102,7 @@ use sparq_lws_core::auth_cache::{
     ProofPolicy, SharedReplay, VerifiedTokenCache, DEFAULT_CACHE_CAPACITY,
 };
 use sparq_lws_core::body_limit;
+use sparq_lws_core::drain::{Drain, DRAIN_TIMEOUT};
 use sparq_lws_core::identity::IdentityConfig;
 use sparq_lws_core::ldp::handler::LdpState;
 use sparq_lws_core::overload::{self, AdmissionControl};
@@ -125,6 +129,9 @@ const ENV_BASE_URL: &str = "SOLID_SERVER_BASE_URL";
 /// Native LWS mount: `1`/`true` strips the base URL's path once; unset keeps proxy-relative paths.
 const ENV_LWS_MOUNT_BASE_PATH: &str = "SOLID_SERVER_LWS_MOUNT_BASE_PATH";
 const ENV_BIND: &str = "SOLID_SERVER_BIND";
+const ENV_DRAIN_TOKEN: &str = "SOLID_SERVER_DRAIN_TOKEN";
+#[cfg(unix)]
+const ENV_DRAIN_ON_SIGTERM: &str = "SOLID_SERVER_DRAIN_ON_SIGTERM";
 const ENV_TRUSTED_ISSUER: &str = "SOLID_SERVER_TRUSTED_ISSUER";
 /// The RS's identity required in a token's `aud` (RFC 9068). Defaults to the base URL.
 const ENV_AUDIENCE: &str = "SOLID_SERVER_AUDIENCE";
@@ -674,19 +681,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    // Each backend arm returns its router plus at most ONE boot-owned reconciler task.
+    let drain = drain_from_env()?;
+    // Each backend returns a router and at most one deferred reconciler.
     // Crucially, the OFF path keeps the original direct backend construction (no Arc allocation or
     // indirection); only an explicitly-present interval selects shared handles for request path + sweep.
     let reconcile_interval = reconcile_interval_from_env()?;
     #[allow(unused_mut)]
     let mut storage_shutdown = StorageShutdown::default();
-    let (app, reconcile_task) = match backend.as_str() {
+    let (native, reconcile) = match backend.as_str() {
         "memory" => {
             eprintln!("  STORAGE: SPARQ backend = MEMORY (in-memory double — boot-without-SPARQ; the conformance/test default).");
             build_app_for_backend(
                 InMemorySparqClient::new(),
                 InMemoryBlobStore::new(),
                 reconcile_interval,
+                &drain,
                 &storage,
                 &base_url,
                 &issuer,
@@ -718,6 +727,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 HttpSparqClient::new(endpoint),
                 InMemoryBlobStore::new(),
                 reconcile_interval,
+                &drain,
                 &storage,
                 &base_url,
                 &issuer,
@@ -732,10 +742,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "embedded" => {
             let (sparq, blob) = storage.open_embedded().await?;
             storage_shutdown.retain(&storage, &sparq);
-            let (app, task) = build_app_for_backend(
+            let (mut native, start) = build_app_for_backend(
                 sparq.clone(),
                 blob,
                 reconcile_interval,
+                &drain,
                 &storage,
                 &base_url,
                 &issuer,
@@ -745,7 +756,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 identity,
             )
             .await?;
-            (storage.with_snapshot_route(app, sparq), task)
+            native.app = storage.with_snapshot_route(native.app, sparq);
+            (native, start)
         }
         #[cfg(not(feature = "http-sparq"))]
         "http" => {
@@ -775,6 +787,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
     };
+
+    let app = native.behind(&drain);
 
     // Build the rustls config (reads + validates the PEM files) for TLS mode; `None` for plain mode.
     // Done after the router is assembled but before binding, so a bad cert/key fails at boot.
@@ -839,6 +853,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     eprintln!("WARNING: experimental parallel track — NOT the production prod-solid-server.");
 
+    let listeners = drain.clone();
     let serving = async move {
         match rustls_config {
             // HTTPS: axum-server terminates TLS over the process-wide aws-lc-rs rustls provider, with the
@@ -860,7 +875,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Endpoint construction happens before the TCP listener is handed off: a UDP bind/config
                 // failure aborts startup rather than silently serving only the unadvertised TCP subset.
                 #[cfg(feature = "http3")]
-                let (app, http3_server) = {
+                let (app, http3) = {
                     let endpoint = bind_http3_endpoint(&config, http3_addr)?;
                     let bound_addr = endpoint.local_addr()?;
                     // sq-oprna.4: an Alt-Svc promise is created only after UDP bind succeeds,
@@ -871,11 +886,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "  HTTP/3: QUIC listener ACTIVE on udp://{bound_addr} (ALPN h3; shared LDP router; \
                          WebSocket extended CONNECT is out of scope)."
                     );
-                    let server = tokio::spawn(sparq_http3::serve_h3(
-                        endpoint,
-                        h3_app,
-                        shutdown_signal(),
-                    ));
+                    let server = sparq_http3::serve_h3(endpoint, h3_app, listeners.clone().stopped());
                     (tcp_app, server)
                 };
 
@@ -885,22 +896,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std_listener.set_nonblocking(true)?;
                 report_bound_listener(std_listener.local_addr()?, "https")?;
 
-                // Graceful-shutdown PARITY: wire `shutdown_signal()` to `Handle::graceful_shutdown` so
-                // Ctrl-C drains in-flight TLS connections instead of dropping them, matching the plain
-                // path's `with_graceful_shutdown`.
+                listeners.ready(reconcile);
+                #[cfg(feature = "http3")]
+                let http3_server = tokio::spawn(http3);
                 let handle = axum_server::Handle::new();
                 let shutdown_handle = handle.clone();
                 tokio::spawn(async move {
-                    shutdown_signal().await;
-                    // DRAIN TIMEOUT (best-call, per the standing rule): give in-flight requests up to 10s
-                    // to finish, then force-close. 10s is the conventional reverse-proxy / k8s
-                    // `terminationGracePeriod` default — long enough for a normal LDP request (incl. a
-                    // backend SPARQ round-trip) to complete, short enough that a stuck connection cannot
-                    // wedge shutdown. `Some(..)` (not `None`) is deliberate: `None` would wait FOREVER for
-                    // a hung connection, which is the opposite of graceful. Shutdown compaction stays
-                    // safe after a force-close: it queues behind every job already sent to the
-                    // embedded actor, and a dropped request leaves at most what a crash would.
-                    shutdown_handle.graceful_shutdown(Some(Duration::from_secs(10)));
+                    listeners.stopped().await;
+                    // `Some(..)` (not `None`) is deliberate: `None` would wait FOREVER.
+                    shutdown_handle.graceful_shutdown(Some(DRAIN_TIMEOUT));
                 });
 
                 // Build the axum-server, then:
@@ -969,7 +973,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .await?;
                 }
 
-                // Both listener shutdown futures observe the same process signal. Await the UDP task so
+                // Both listeners observe the same stop notification. Await the UDP task so
                 // its endpoint closes and drains QUIC connections before the process exits normally.
                 #[cfg(feature = "http3")]
                 http3_server.await??;
@@ -987,6 +991,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => {
                 let listener = tokio::net::TcpListener::bind(&bind).await?;
                 report_bound_listener(listener.local_addr()?, "http")?;
+                listeners.ready(reconcile);
                 // `connection_limiter` is unused on this path (see above); a fronting proxy / the TLS path
                 // owns the connection cap in production. Drop it explicitly so the intent is clear.
                 drop(connection_limiter);
@@ -997,17 +1002,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // IP to the rate limiter.
                 let listener = sparq_lws_core::nodelay::tap_nodelay(listener);
                 // Same as the TLS path: serve WITH connect-info so the rate limiter sees the peer IP.
-                axum::serve(
+                let serve = axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
                 )
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+                .with_graceful_shutdown(listeners.clone().stopped());
+                // axum waits without limit for connections that are still busy, so apply the TLS
+                // path's limit here. The connections left behind end with the process.
+                tokio::select! {
+                    served = async { serve.await } => served?,
+                    () = async {
+                        listeners.stopped().await;
+                        tokio::time::sleep(DRAIN_TIMEOUT).await;
+                    } => eprintln!(
+                        "  SHUTDOWN: connections still open after {}s — stopping without them.",
+                        DRAIN_TIMEOUT.as_secs()
+                    ),
+                }
             }
         }
         Ok(())
     };
-    storage_shutdown.run(serving, reconcile_task).await
+    let lock = storage_shutdown.clone();
+    let result = drain.run(serving, shutdown_signal(), storage_shutdown.compact()).await;
+    finish(&drain, lock, result)
+}
+
+/// End the shutdown with `_lock` still holding the index. Returning releases it. While admitted
+/// work is still running, that would let it write bytes to the blob store after another process
+/// has taken over, so the process ends here instead: the operating system releases the lock only
+/// after every thread has stopped. What is lost is what a crash would lose, and the next start
+/// recovers from the journal.
+fn finish(
+    drain: &Drain,
+    _lock: StorageShutdown,
+    result: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if drain.unfinished() {
+        eprintln!("  SHUTDOWN: stopping with admitted work still running.");
+        if let Err(error) = &result {
+            eprintln!("Error: {error:?}");
+        }
+        std::process::exit(i32::from(result.is_err()));
+    }
+    result
 }
 
 // Optional parent-process handoff, emitted only after this process owns the listener.
@@ -1023,6 +1061,31 @@ fn report_bound_listener(address: std::net::SocketAddr, scheme: &str) -> std::io
     Ok(())
 }
 
+fn drain_from_env() -> Result<Drain, &'static str> {
+    let token = std::env::var_os(ENV_DRAIN_TOKEN)
+        .map(|v| v.into_string().map_err(|_| "SOLID_SERVER_DRAIN_TOKEN must be ASCII"))
+        .transpose()?;
+    if env_flag(ENV_DRAIN_ON_SIGTERM) {
+        eprintln!("  HANDOVER: SIGTERM starts a drain ({ENV_DRAIN_ON_SIGTERM})");
+    }
+    Drain::new(token.as_deref())
+}
+
+/// The assembled routes of one backend, before the drain gate that must surround all of them.
+struct NativeApp {
+    app: axum::Router,
+    cors: sparq_lws_core::ldp::cors::CorsPolicy,
+    query_path: Option<String>,
+}
+
+impl NativeApp {
+    fn behind(self, drain: &Drain) -> axum::Router {
+        drain.wrap(self.app, self.cors, self.query_path)
+    }
+}
+
+type StartReconciler = Box<dyn FnOnce() -> Option<tokio::task::JoinHandle<()>> + Send>;
+
 /// Build one selected backend in one of two shapes: the original direct store when reconciliation is
 /// OFF, or shared handles owned by both the request path and one periodic task when it is ON. Keeping
 /// the branch here makes the default path allocation- and indirection-identical to the pre-wiring boot.
@@ -1031,6 +1094,7 @@ async fn build_app_for_backend<S, B, J, R>(
     sparq: S,
     blob: B,
     reconcile_interval: Option<Duration>,
+    drain: &Drain,
     storage: &StorageConfig,
     base_url: &str,
     issuer: &str,
@@ -1038,7 +1102,7 @@ async fn build_app_for_backend<S, B, J, R>(
     auth: AuthContext<J, R>,
     overload_config: OverloadConfig,
     identity: Option<IdentityConfig>,
-) -> Result<(axum::Router, Option<tokio::task::JoinHandle<()>>), Box<dyn std::error::Error>>
+) -> Result<(NativeApp, StartReconciler), Box<dyn std::error::Error>>
 where
     S: sparq_lws_core::store::SparqClient + 'static,
     B: sparq_lws_core::store::BlobStore + 'static,
@@ -1060,6 +1124,7 @@ where
             sparq,
             blob,
             reconcile_interval,
+            drain,
             storage,
             base_url,
             issuer,
@@ -1074,6 +1139,7 @@ where
         sparq,
         blob,
         reconcile_interval,
+        drain,
         storage,
         base_url,
         issuer,
@@ -1090,6 +1156,7 @@ async fn build_app_for_configured_backend<S, B, J, R>(
     sparq: S,
     blob: B,
     reconcile_interval: Option<Duration>,
+    drain: &Drain,
     storage: &StorageConfig,
     base_url: &str,
     issuer: &str,
@@ -1097,7 +1164,7 @@ async fn build_app_for_configured_backend<S, B, J, R>(
     auth: AuthContext<J, R>,
     overload_config: OverloadConfig,
     identity: Option<IdentityConfig>,
-) -> Result<(axum::Router, Option<tokio::task::JoinHandle<()>>), Box<dyn std::error::Error>>
+) -> Result<(NativeApp, StartReconciler), Box<dyn std::error::Error>>
 where
     S: sparq_lws_core::store::SparqClient + 'static,
     B: sparq_lws_core::store::BlobStore + 'static,
@@ -1116,6 +1183,7 @@ where
         .with_history(sparq_lws_core::store::history::HistoryConfig::from_env()?)?;
         let app = build_app_for_store(
             store,
+            drain,
             base_url,
             issuer,
             jwks_cache_ttl,
@@ -1124,14 +1192,15 @@ where
             identity,
         )
         .await?;
-        let task = spawn_periodic_if_configured(sparq, blob, reconcile_interval);
-        Ok((app, task))
+        let start = move || spawn_periodic_if_configured(sparq, blob, reconcile_interval);
+        Ok((app, Box::new(start)))
     } else {
         let store = CompositeStore::with_body_cache(sparq, blob, body_cache_from_env())
             .with_blob_scope(storage.blob_scope(base_url))
             .with_history(sparq_lws_core::store::history::HistoryConfig::from_env()?)?;
         let app = build_app_for_store(
             store,
+            drain,
             base_url,
             issuer,
             jwks_cache_ttl,
@@ -1140,7 +1209,7 @@ where
             identity,
         )
         .await?;
-        Ok((app, None))
+        Ok((app, Box::new(|| None)))
     }
 }
 
@@ -1159,13 +1228,14 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn build_app_for_store<S, J, R>(
     store: S,
+    drain: &Drain,
     base_url: &str,
     issuer: &str,
     jwks_cache_ttl: Duration,
     auth: AuthContext<J, R>,
     overload_config: OverloadConfig,
     identity: Option<IdentityConfig>,
-) -> Result<axum::Router, Box<dyn std::error::Error>>
+) -> Result<NativeApp, Box<dyn std::error::Error>>
 where
     S: Store + 'static,
     J: JwksProvider + Send + Sync + 'static,
@@ -1186,6 +1256,7 @@ where
         // handed the configured limit rather than relying on the `DefaultBodyLimit` layer.
         cfg.max_body = overload_config.body_limit_bytes;
         cfg.cors = cors.clone();
+        cfg.drain = Some(drain.clone());
         eprintln!(
             "  PROTOCOL: Linked Web Storage — storage {} owner {} {}",
             cfg.storage(),
@@ -1196,7 +1267,18 @@ where
         // The same overload stack the Solid router carries: the per-IP rate limiter, admission
         // control, the request timeout and the body ceiling, with /livez and /readyz outside it.
         let lws = sparq_lws_core::lws::router(store, cfg).await?;
-        return Ok(with_overload_layers_and_cors(mount(lws), overload_config, cors));
+        let query_path = if cfg!(feature = "sparql-endpoint") {
+            let prefix = if mount_base_path {
+                base_url.parse::<axum::http::Uri>()?.path().trim_end_matches('/').to_owned()
+            } else {
+                String::new()
+            };
+            Some(format!("{prefix}/.lws/sparql"))
+        } else {
+            None
+        };
+        let app = with_overload_layers_and_cors(mount(lws), overload_config, cors.clone());
+        return Ok(NativeApp { app, cors, query_path });
     }
     // Dev/conformance seeding (gated): write the test users' WebID profiles + the container tree the
     // Solid CTH dereferences to bootstrap. Done BEFORE the store is moved into the LDP state; a seeding
@@ -1259,6 +1341,7 @@ where
     }
 
     let mut ldp = LdpState::new(store, base_url.to_string());
+    ldp.drain = Some(drain.clone());
     // ETag-keyed parsed-ACL cache (read-path optimisation #3). Default-on; `=0` disables it (byte-
     // identical pre-cache behaviour). A cache HIT reuses the parsed `.acl` triples of an UNCHANGED ACL
     // across reads (keyed by `(acl-iri, etag)`) — it can never serve a rotated/removed ACL stale, so
@@ -1283,11 +1366,13 @@ where
     // Identity-host serving (when configured) rides the same AppState — the gate is mounted by the
     // router assembly; the namespace refusal is mounted regardless.
     let mut app_state = AppState::new(auth, ldp);
-    app_state.cors = cors;
+    app_state.cors = cors.clone();
     if let Some(config) = identity {
         app_state = app_state.with_identity(config);
     }
-    Ok(build_router_with_overload(app_state, overload_config))
+    let query_path = cfg!(feature = "sparql-endpoint").then(|| "/sparql".to_owned());
+    let app = build_router_with_overload(app_state, overload_config);
+    Ok(NativeApp { app, cors, query_path })
 }
 
 /// Format an optional seconds-duration for a startup log line: `Some(d)` ⇒ `"<n>s"`, `None` ⇒
@@ -1497,7 +1582,8 @@ fn parse_bidirectional(raw: Option<&str>) -> BidirectionalMode {
 /// deregisters CLEANLY (finishes in-flight requests within the drain window, then exits) instead of
 /// having connections dropped — the graceful-drain half of the stateless-instances-behind-LB design.
 /// On non-Unix there is no SIGTERM, so only Ctrl-C is awaited (unchanged behaviour there).
-async fn shutdown_signal() {
+/// Returns true only for a SIGTERM configured to initiate a handover.
+async fn shutdown_signal() -> bool {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -1521,8 +1607,11 @@ async fn shutdown_signal() {
             }
         };
         tokio::select! {
-            _ = ctrl_c => { eprintln!("  SHUTDOWN: SIGINT (Ctrl-C) received — draining."); }
-            _ = terminate => { eprintln!("  SHUTDOWN: SIGTERM received — draining (clean LB deregistration)."); }
+            _ = ctrl_c => { eprintln!("  SHUTDOWN: SIGINT (Ctrl-C) received — draining."); false }
+            _ = terminate => {
+                eprintln!("  SHUTDOWN: SIGTERM received — draining.");
+                env_flag(ENV_DRAIN_ON_SIGTERM)
+            }
         }
     }
 
@@ -1530,12 +1619,118 @@ async fn shutdown_signal() {
     {
         ctrl_c.await;
         eprintln!("  SHUTDOWN: Ctrl-C received — draining.");
+        false
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handover_signal_is_opt_in_and_term_only() {
+        // Signal only an isolated copy of this test process, never the parallel test runner.
+        if let Ok(signal) = std::env::var("LWS_TEST_SIGNAL") {
+            let wait = shutdown_signal();
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            assert!(std::process::Command::new("kill")
+                .args([&signal, &std::process::id().to_string()])
+                .status().unwrap().success());
+            let handover = tokio::time::timeout(Duration::from_secs(5), wait).await.unwrap();
+            assert_eq!(handover, std::env::var("LWS_EXPECT_HANDOVER").unwrap() == "yes");
+            return;
+        }
+        for (signal, flag, expect) in [
+            ("-TERM", None, "no"),
+            ("-TERM", Some("0"), "no"),
+            ("-TERM", Some("1"), "yes"),
+            ("-TERM", Some(" true "), "yes"),
+            ("-TERM", Some("yes"), "no"),
+            ("-INT", Some("1"), "no"),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "tests::handover_signal_is_opt_in_and_term_only"])
+                .env("LWS_TEST_SIGNAL", signal)
+                .env("LWS_EXPECT_HANDOVER", expect)
+                .env_remove("SOLID_SERVER_DRAIN_ON_SIGTERM");
+            if let Some(flag) = flag {
+                child.env("SOLID_SERVER_DRAIN_ON_SIGTERM", flag);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+        }
+    }
+
+    /// Admitted work that outlives the drain never writes after the index lock is free. An
+    /// isolated copy of this test plays the server, with a thread that would write on being freed.
+    #[cfg(all(unix, feature = "embedded-sparq", feature = "blob-fs"))]
+    #[test]
+    fn unfinished_work_ends_with_the_process_that_holds_the_lock() {
+        use axum::{body::Body, http::Request, Extension};
+        use sparq_lws_core::overload::AdmissionSlot;
+        use sparq_lws_core::store::EmbeddedSparqClient;
+        use tower::ServiceExt;
+
+        if let Some(dir) = std::env::var_os("LWS_TEST_UNFINISHED") {
+            let dir = std::path::PathBuf::from(dir);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                std::env::set_var("SOLID_SERVER_DATA_DIR", &dir);
+                let storage = StorageConfig::from_env().unwrap();
+                let (index, _blobs) = storage.open_embedded().await.unwrap();
+                let mut lock = StorageShutdown::default();
+                lock.retain(&storage, &index);
+                drop(index);
+                let drain = Drain::new(None).unwrap();
+                let target = dir.clone();
+                let app = axum::Router::new().fallback(
+                    move |Extension(slot): Extension<AdmissionSlot>| async move {
+                        std::thread::spawn(move || {
+                            let _slot = slot;
+                            // Runs the moment the lock is released, if that ever happens first.
+                            loop {
+                                if EmbeddedSparqClient::open_or_create(&target.join("index")).is_ok() {
+                                    std::fs::write(target.join("late"), b"late").unwrap();
+                                    return;
+                                }
+                            }
+                        });
+                    },
+                );
+                let app = sparq_lws_core::app::with_overload_layers(app, OverloadConfig::new(8, None));
+                let app = drain.wrap(app, Default::default(), None);
+                drain.ready(|| None);
+                app.oneshot(Request::put("/").body(Body::empty()).unwrap()).await.unwrap();
+                let compact = lock.clone().compact();
+                let serving = async {
+                    drain.clone().stopped().await;
+                    Ok(())
+                };
+                let result = drain.run(serving, async { true }, compact).await;
+                let _ = finish(&drain, lock, result);
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            panic!("the process must have ended with the lock held");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::unfinished_work_ends_with_the_process_that_holds_the_lock"])
+            .env("LWS_TEST_UNFINISHED", dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(!dir.path().join("late").exists());
+        // The lock went with the process, over a compacted index.
+        EmbeddedSparqClient::open_or_create(&dir.path().join("index")).unwrap();
+    }
 
     /// sq-oprna.2: the QUIC endpoint must gain `h3` without mutating the TCP ALPN list.
     /// A missing `h3` mutation is rejected by `sparq_http3::quic_server_config`; mutating the shared
@@ -1798,6 +1993,53 @@ mod tests {
                 Some(p) => std::env::set_var(self.key, p),
                 None => std::env::remove_var(self.key),
             }
+        }
+    }
+
+    const OPERATOR: &str = "operator-token-0123456789abcdef0123";
+
+    #[test]
+    fn native_drain_gates_both_protocols_outside_the_storage_mount() {
+        use axum::{body::Body, http::Request};
+        use solid_oidc_verifier::config::StaticJwksProvider;
+        use tower::ServiceExt;
+
+        let _lock = REAL_ENV_LOCK.lock().unwrap();
+        let _token = RealEnvVar::set("SOLID_SERVER_DRAIN_TOKEN", Some(OPERATOR));
+        let _mount = RealEnvVar::set("SOLID_SERVER_LWS_MOUNT_BASE_PATH", Some("1"));
+        let _open = RealEnvVar::set("SOLID_SERVER_LWS_OPEN", Some("1"));
+        let rt = seed_probe_runtime();
+        for (mode, base, query) in [
+            ("solid", "https://pod.example", "/sparql"),
+            ("lws", "https://pod.example/alice", "/alice/.lws/sparql"),
+        ] {
+            let _protocol = RealEnvVar::set("SOLID_SERVER_PROTOCOL", Some(mode));
+            rt.block_on(async {
+                let issuer = "https://issuer.example";
+                let cfg = VerifierConfig::new(vec![issuer.into()], base);
+                let replay = InMemoryReplayStore::with_window(cfg.replay_ttl());
+                let verifier = Verifier::new(cfg, StaticJwksProvider::new(), replay).unwrap();
+                let drain = drain_from_env().unwrap();
+                let app = build_app_for_store(
+                    seed_probe_store(), &drain, base, issuer, Duration::from_secs(60),
+                    AuthContext::new(verifier, base), OverloadConfig::new(8, None), None,
+                ).await.unwrap().behind(&drain);
+                drain.ready(|| None);
+                let call = |req: axum::http::request::Builder| {
+                    app.clone().oneshot(req.body(Body::empty()).unwrap())
+                };
+                let admin = Request::post("/admin/drain");
+                assert_eq!(call(admin).await.unwrap().status(), 401);
+                assert_eq!(call(Request::get("/readyz")).await.unwrap().status(), 200);
+                let admin = Request::post("/admin/drain")
+                    .header("authorization", format!("Bearer {OPERATOR}"));
+                assert_eq!(call(admin).await.unwrap().status(), 202);
+                assert_eq!(call(Request::get("/readyz")).await.unwrap().status(), 503);
+                let write = if mode == "solid" { "/item" } else { "/alice/item" };
+                assert_eq!(call(Request::put(write)).await.unwrap().status(), 503);
+                assert_eq!(call(Request::post(query)).await.unwrap().status() != 503,
+                    cfg!(feature = "sparql-endpoint"));
+            });
         }
     }
 
