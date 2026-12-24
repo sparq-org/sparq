@@ -1,7 +1,7 @@
 //! Authenticated credential statement gadgets. Research grade; not externally audited.
 //! Public policy words and request digest are reconstructed by the verifier.
 use compose::hashes::{commit_fold, h2, h3, h5};
-use compose::issuer::schnorr_verify;
+use crate::suite_signature::{verify, verify_if};
 use std::collections::bounded_vec::BoundedVec;
 pub use crate::suite_metadata::OpenedCredential;
 pub use compose::issuer::Point;
@@ -142,7 +142,7 @@ pub fn contains<let N: u32>(c: OpenedCredential<N>, s: TermCell, p: TermCell, o:
 }
 fn verify_signature(pk: Point, sig: Signature, message: Field) {
     assert(sig.present, "signature evidence absent");
-    schnorr_verify(pk, sig.r, sig.s, sig.e, sig.e_k, message);
+    verify(pk, sig.r, sig.s, sig.e, sig.e_k, message);
 }
 // Directions and range come from one index; hashing dominates the path.
 pub fn merkle_root<let D: u32>(leaf: Field, member: Membership<D>) -> Field {
@@ -676,8 +676,9 @@ pub fn check_holder_signatures<let C: u32>(
                     "duplicate holder key",
                 );
             }
-            verify_signature(evidence[i].pk, evidence[i].sig, holder_message(digest));
         }
+        let sig = evidence[i].sig;
+        verify_if(used[i], evidence[i].pk, sig.r, sig.s, sig.e, sig.e_k, holder_message(digest));
     }
 }
 pub fn check_public_envelope<let C: u32, let N: u32, let K: u32, let D: u32, let A: u32>(
