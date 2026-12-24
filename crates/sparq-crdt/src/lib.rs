@@ -12,7 +12,8 @@
 //!   delta-sized [`DatasetState::apply`], and [`DatasetState::prepare`] for
 //!   compiling local edits against one observed state;
 //! * [`Replica`] — a [`DatasetState`] with its [`Journal`] and [`Snapshot`] in
-//!   one directory: open/recover, receive, commit, checkpoint;
+//!   one locked directory: open/recover, receive, commit, checkpoint, and
+//!   moving to a later membership epoch;
 //! * [`SkolemBase`] / [`SkolemId`] — the IRIs that stand in for blank nodes
 //!   (`CRDT-BNODE-1/2`);
 //! * [`ReplicaId`] / [`DatasetId`] / [`Dot`] — the identifier contract

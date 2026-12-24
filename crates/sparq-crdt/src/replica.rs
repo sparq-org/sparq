@@ -7,29 +7,74 @@
 //! sequences are not stored separately. Each allocation takes the next value
 //! above everything this replica has observed of itself, and the envelope that
 //! records it is durable before the caller can publish it (`CRDT-DOT-1`).
+//!
+//! The journal also holds the current membership epoch, so
+//! [`Replica::advance_epoch`] is one atomic file replacement. A snapshot of an
+//! earlier epoch stays valid for local recovery.
 
-use crate::envelope::{Admission, DeltaEnvelope, DottedAdd, Limits};
-use crate::id::{Dot, ReplicaId};
-use crate::journal::{read_snapshot_file, write_snapshot_file, AppendOutcome, Journal, Snapshot};
+use crate::envelope::{Admission, DeltaEnvelope, DottedAdd, Limits, ObservedRemove};
+use crate::id::{Dot, EnvelopeId, ReplicaId};
+use crate::journal::{write_snapshot_file, AppendOutcome, Journal, Snapshot};
 use crate::quad::CanonicalQuad;
 use crate::state::{DatasetState, LocalDelta};
 use crate::summary::CausalSummary;
 use crate::CrdtError;
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 
 const JOURNAL_FILE: &str = "journal.log";
 const SNAPSHOT_FILE: &str = "state.snapshot";
+const LOCK_FILE: &str = "replica.lock";
+
+/// The exclusive advisory lock on a replica directory. The operating system
+/// releases it when the process ends, however it ends, so the file may stay.
+/// It must not be deleted while a replica is open: the holder keeps its lock on
+/// the deleted file, and a second opener would lock a new one.
+#[derive(Debug)]
+struct DirLock(File);
+
+impl DirLock {
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(LOCK_FILE);
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        #[cfg(not(target_family = "wasm"))]
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => Ok(DirLock(file)),
+            Err(fs4::TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{} is locked: the replica is already open", path.display()),
+            )),
+            Err(fs4::TryLockError::Error(e)) => Err(e),
+        }
+        #[cfg(target_family = "wasm")]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        // Closing alone would leave the lock with a child process that has
+        // been forked but has not yet dropped its copy of the descriptor.
+        #[cfg(not(target_family = "wasm"))]
+        let _ = fs4::FileExt::unlock(&self.0);
+    }
+}
 
 /// A crash-recovering replica of one dataset in one membership epoch.
 ///
-/// The replica owns its directory: opening it twice at the same time, or
-/// copying it and opening both copies under one [`ReplicaId`], forks the
-/// counter lineage. Nothing locks the directory.
+/// The replica holds an exclusive lock on its directory. Do not copy a
+/// directory and open both copies under one [`ReplicaId`]: that forks the
+/// counter lineage (`CRDT-DOT-1`), and no lock can see it. Network file systems
+/// with unreliable advisory locks are not supported.
 #[derive(Debug)]
 pub struct Replica {
     id: ReplicaId,
-    admission: Admission,
     limits: Limits,
     snapshot_path: PathBuf,
     journal: Journal,
@@ -37,12 +82,20 @@ pub struct Replica {
     /// Envelopes incorporated through the journal or through a snapshot.
     frontier: CausalSummary,
     stability: CausalSummary,
+    _lock: DirLock,
 }
 
 impl Replica {
     /// Opens the replica stored in the existing directory `dir`, creating its
     /// files on first use, and recovers the state from the last snapshot plus
     /// the journal records after it.
+    ///
+    /// `admission` names the epoch the replica is in. If that is not the one it
+    /// was last advanced to, the error is a [`CrdtError::WrongEpoch`] whose
+    /// `found` is.
+    ///
+    /// A replica that is already open, here or in another process, gives an
+    /// [`io::ErrorKind::WouldBlock`] error.
     ///
     /// Fails closed when the two files do not fit together, that is when the
     /// journal is missing, or was compacted into a snapshot that is not there.
@@ -56,6 +109,7 @@ impl Replica {
     ) -> Result<Self, CrdtError> {
         let journal_path = dir.join(JOURNAL_FILE);
         let snapshot_path = dir.join(SNAPSHOT_FILE);
+        let lock = DirLock::acquire(dir)?;
         let mismatch = |reason: &str| CrdtError::Invalid {
             what: "replica directory",
             reason: reason.into(),
@@ -67,17 +121,28 @@ impl Replica {
             if !journal_path.try_exists()? {
                 return Err(mismatch("there is a snapshot but no journal"));
             }
-            let snapshot = read_snapshot_file(&snapshot_path, &admission, &limits)?;
+            let bytes = std::fs::read(&snapshot_path)?;
+            let snapshot =
+                match Snapshot::decode_with(&bytes, &admission, &limits, Admission::check_recorded)
+                {
+                    // The journal is at least as far on, so let it name the epoch.
+                    Err(e @ CrdtError::WrongEpoch { .. }) => {
+                        return Err(Journal::open(&journal_path, admission, limits)
+                            .err()
+                            .unwrap_or(e));
+                    }
+                    decoded => decoded?,
+                };
             state = DatasetState::from(&snapshot);
             covered = snapshot.frontier().clone();
-            stability = snapshot.stability().clone();
+            // Stability is relative to one epoch's members.
+            if snapshot.epoch() == admission.epoch {
+                stability = snapshot.stability().clone();
+            }
         }
-        let journal = Journal::replay(
-            &journal_path,
-            admission.clone(),
-            limits.clone(),
-            |envelope| state.apply(&envelope),
-        )?;
+        let journal = Journal::replay(&journal_path, admission, limits.clone(), |envelope| {
+            state.apply(&envelope)
+        })?;
         if !covered.includes(journal.pruned()) {
             return Err(mismatch(
                 "the journal was compacted into a snapshot that is missing or older",
@@ -87,13 +152,13 @@ impl Replica {
         frontier.union(journal.frontier());
         Ok(Replica {
             id,
-            admission,
             limits,
             snapshot_path,
             journal,
             state,
             frontier,
             stability,
+            _lock: lock,
         })
     }
 
@@ -104,7 +169,7 @@ impl Replica {
 
     /// The dataset and membership epoch this replica admits.
     pub fn admission(&self) -> &Admission {
-        &self.admission
+        self.journal.admission()
     }
 
     /// The current state: visible quads, observed dots, causal context, and
@@ -139,6 +204,16 @@ impl Replica {
     /// [`CrdtError::Io`] leaves the outcome open. The replica then refuses
     /// further writes, and reopening it shows whether the edit was committed.
     pub fn commit(&mut self, delta: LocalDelta) -> Result<DeltaEnvelope, CrdtError> {
+        let envelope = self.seal(delta)?;
+        self.commit_sealed(&envelope)?;
+        Ok(envelope)
+    }
+
+    /// Builds and fully validates the envelope [`Replica::commit`] would
+    /// commit, without any effect. The sequence and dots are not reserved: the
+    /// next step on this replica must be [`Replica::commit_sealed`], or the
+    /// envelope must be dropped.
+    pub(crate) fn seal(&self, delta: LocalDelta) -> Result<DeltaEnvelope, CrdtError> {
         if !self.state.context().includes(&delta.basis) {
             return Err(CrdtError::Invalid {
                 what: "local delta",
@@ -152,21 +227,89 @@ impl Replica {
             let dot = Dot::new(self.id.clone(), counter)?;
             adds.push(DottedAdd { quad, dot });
         }
-        let envelope = DeltaEnvelope::new(
-            self.admission.dataset.clone(),
-            self.admission.epoch,
-            self.id.clone(),
-            self.next_sequence()?,
-            delta.basis,
-            adds,
-            delta.removes,
+        self.seal_parts(delta.basis, adds, delta.removes)
+    }
+
+    /// Journals and applies an envelope from [`Replica::seal`]. Everything but
+    /// I/O has been checked there.
+    pub(crate) fn commit_sealed(&mut self, envelope: &DeltaEnvelope) -> Result<(), CrdtError> {
+        self.journal
+            .append_decoded(envelope.id(), &envelope.encode())?;
+        self.incorporate(envelope);
+        Ok(())
+    }
+
+    /// The canonical bytes of one journalled envelope, `None` if it is unknown
+    /// or pruned.
+    pub(crate) fn envelope_bytes(&mut self, id: &EnvelopeId) -> Result<Option<Vec<u8>>, CrdtError> {
+        self.journal.get(id)
+    }
+
+    /// Commits an envelope of this replica from an **earlier** epoch again,
+    /// under the next sequence and the current epoch, with the same dots. Use
+    /// it for a change the group had not accepted when the epoch moved on:
+    /// peers now refuse the original.
+    ///
+    /// The dots still name the same additions, so a peer that has seen the
+    /// original, or anything that superseded it, is not confused by the copy,
+    /// and nothing changes here except the journal and the frontier.
+    ///
+    /// Fails if `id` is not this replica's, is of the current epoch, or is no
+    /// longer in the journal: keep such envelopes out of
+    /// [`Replica::checkpoint`]'s `prunable` until the group has them.
+    pub fn reissue(&mut self, id: &EnvelopeId) -> Result<DeltaEnvelope, CrdtError> {
+        let refuse = |reason: &str| CrdtError::Invalid {
+            what: "envelope to reissue",
+            reason: reason.into(),
+        };
+        if id.replica() != &self.id {
+            return Err(refuse("was not committed by this replica"));
+        }
+        let bytes = self
+            .envelope_bytes(id)?
+            .ok_or_else(|| refuse("is not in the journal"))?;
+        let original = DeltaEnvelope::decode_with(
+            &bytes,
+            self.admission(),
+            &self.limits,
+            Admission::check_recorded,
         )?;
-        self.state.check(&envelope)?;
-        self.check_limits(&envelope)?;
-        // `append` decodes, so peers under the same limits can decode it too.
-        self.journal.append(&envelope.encode())?;
-        self.incorporate(&envelope);
-        Ok(envelope)
+        if original.epoch() == self.admission().epoch {
+            return Err(refuse("is of the current epoch, so peers still accept it"));
+        }
+        let copy = self.seal_parts(
+            original.basis().clone(),
+            original.adds().to_vec(),
+            original.removes().to_vec(),
+        )?;
+        self.commit_sealed(&copy)?;
+        Ok(copy)
+    }
+
+    /// Moves this replica to membership epoch `new`, which must be later than
+    /// the current one. Durable on return; a crash before that leaves the
+    /// replica in one epoch or the other, and on an [`CrdtError::Io`] error
+    /// reopening it shows which.
+    ///
+    /// The state, the frontier and the journal are kept, and a [`LocalDelta`]
+    /// prepared before the call can still be committed after it. From now on
+    /// envelopes and snapshots of any other epoch are refused, and commits
+    /// carry the new epoch.
+    ///
+    /// Envelopes journalled before the call are no longer served, because peers
+    /// in the new epoch refuse them. A peer that missed one catches up by
+    /// advancing too and joining a [`Replica::snapshot`]. An envelope of this
+    /// replica that the group had not accepted can be
+    /// [reissued](Replica::reissue). [`Replica::checkpoint`] prunes old
+    /// envelopes like any others.
+    ///
+    /// Causal stability starts again from nothing, since it is relative to the
+    /// members of one epoch. Agreeing on the epoch and its members is outside
+    /// this crate.
+    pub fn advance_epoch(&mut self, new: u64) -> Result<(), CrdtError> {
+        self.journal.advance_epoch(new)?;
+        self.stability = CausalSummary::new();
+        Ok(())
     }
 
     /// Validates, journals, and applies one envelope from a peer. Arrival
@@ -183,7 +326,7 @@ impl Replica {
     /// An identity known only through a snapshot also reports `Duplicate`: its
     /// bytes are gone, so they cannot be compared.
     pub fn receive(&mut self, canonical_bytes: &[u8]) -> Result<AppendOutcome, CrdtError> {
-        let envelope = DeltaEnvelope::decode(canonical_bytes, &self.admission, &self.limits)?;
+        let envelope = DeltaEnvelope::decode(canonical_bytes, self.admission(), &self.limits)?;
         let id = envelope.id();
         if self.frontier.contains(&id) {
             return match self.journal.get(&id)? {
@@ -210,8 +353,9 @@ impl Replica {
         Ok(AppendOutcome::Appended)
     }
 
-    /// Up to `max` journalled envelopes that `remote` is missing. A peer still
-    /// missing envelopes after all of these needs a [`Replica::snapshot`].
+    /// Up to `max` journalled envelopes of the current epoch that `remote` is
+    /// missing. A peer still missing envelopes after all of these needs a
+    /// [`Replica::snapshot`].
     pub fn serve_missing(
         &mut self,
         remote: &CausalSummary,
@@ -229,7 +373,8 @@ impl Replica {
     /// joined state is durable before it becomes visible. Rejections are those
     /// of [`Replica::receive`], and leave the replica unchanged.
     pub fn join_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), CrdtError> {
-        self.admission.check(snapshot.dataset(), snapshot.epoch())?;
+        self.admission()
+            .check(snapshot.dataset(), snapshot.epoch())?;
         self.check_own_dots(snapshot.context())?;
         let own_sequence = snapshot.frontier().max_counter(&self.id);
         if own_sequence > self.frontier.max_counter(&self.id) {
@@ -258,6 +403,24 @@ impl Replica {
         self.journal.compact(prunable)
     }
 
+    /// Validates one envelope of this replica under the next sequence and the
+    /// current epoch.
+    fn seal_parts(
+        &self,
+        basis: CausalSummary,
+        adds: Vec<DottedAdd>,
+        removes: Vec<ObservedRemove>,
+    ) -> Result<DeltaEnvelope, CrdtError> {
+        let Admission { dataset, epoch } = self.admission().clone();
+        let sequence = self.next_sequence()?;
+        let id = self.id.clone();
+        let envelope = DeltaEnvelope::new(dataset, epoch, id, sequence, basis, adds, removes)?;
+        self.state.check(&envelope)?;
+        self.check_limits(&envelope)?;
+        // What decodes here, peers under the same limits can decode too.
+        DeltaEnvelope::decode(&envelope.encode(), self.admission(), &self.limits)
+    }
+
     fn incorporate(&mut self, envelope: &DeltaEnvelope) {
         self.state.absorb(envelope);
         self.frontier.insert(envelope.id());
@@ -269,9 +432,10 @@ impl Replica {
         frontier: &CausalSummary,
         stability: &CausalSummary,
     ) -> Result<Snapshot, CrdtError> {
+        let Admission { dataset, epoch } = self.admission().clone();
         Snapshot::new(
-            self.admission.dataset.clone(),
-            self.admission.epoch,
+            dataset,
+            epoch,
             state.context().clone(),
             state.store().clone(),
             frontier.clone(),
@@ -282,7 +446,7 @@ impl Replica {
     /// Replaces the durable snapshot, but only by one that will load again:
     /// the journal records it covers may be dropped next.
     fn persist(&self, snapshot: &Snapshot) -> Result<(), CrdtError> {
-        Snapshot::decode(&snapshot.encode(), &self.admission, &self.limits)?;
+        Snapshot::decode(&snapshot.encode(), self.admission(), &self.limits)?;
         write_snapshot_file(&self.snapshot_path, snapshot)
     }
 
@@ -381,7 +545,6 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::ObservedRemove;
     use crate::id::DatasetId;
     use std::collections::BTreeSet;
     use std::fs;
@@ -536,6 +699,194 @@ mod tests {
         assert_eq!(a.state().dots(&quad(1)), Some(&BTreeSet::from([dot(3, 1)])));
         assert_eq!(view(&a), view(&b));
         assert_eq!(view(&a), view(&c));
+    }
+
+    fn open_at(dir: &TempDir, id: u8, epoch: u64) -> Result<Replica, CrdtError> {
+        let admission = Admission::new(admission().dataset, epoch);
+        Replica::open(dir.path(), rid(id), admission, Limits::default())
+    }
+
+    #[test]
+    fn a_directory_admits_one_open_replica_and_a_leftover_lock_file_is_no_obstacle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = open(&dir, 1);
+        let refused = open_with(&dir, 1, Limits::default()).unwrap_err();
+        assert!(matches!(&refused, CrdtError::Io(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert!(refused.to_string().contains("already open"), "{refused}");
+        edit(&mut a, &[1], &[]);
+        drop(a);
+        assert!(dir.path().join(LOCK_FILE).exists());
+        // A failed open gives the lock back too.
+        assert!(open_at(&dir, 1, 2).is_err());
+        assert_eq!(open(&dir, 1).state().len(), 1);
+    }
+
+    #[test]
+    fn sealing_has_no_effect_and_catches_what_peers_would_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            max_adds: 1,
+            ..Limits::default()
+        };
+        let mut a = open_with(&dir, 1, limits).unwrap();
+        let before = view(&a);
+        let excess = a.state().prepare([quad(1), quad(2)], []);
+        assert!(matches!(
+            a.seal(excess),
+            Err(CrdtError::Oversized {
+                what: "envelope adds",
+                ..
+            })
+        ));
+        let envelope = a.seal(a.state().prepare([quad(1)], [])).unwrap();
+        assert_eq!(view(&a), before);
+        assert_eq!(a.envelope_bytes(&envelope.id()).unwrap(), None);
+        a.commit_sealed(&envelope).unwrap();
+        assert_eq!(
+            a.envelope_bytes(&envelope.id()).unwrap(),
+            Some(envelope.encode())
+        );
+        assert_eq!(a.state(), &DatasetState::from(&envelope));
+    }
+
+    #[test]
+    fn advancing_the_epoch_keeps_the_state_and_refuses_the_old_epoch() {
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut a, mut b) = (open(&dir_a, 1), open(&dir_b, 2));
+        let shared = edit(&mut a, &[1, 2], &[]);
+        b.receive(&shared).unwrap();
+        a.checkpoint(&CausalSummary::new()).unwrap();
+        // B misses this one before the epoch moves on.
+        let missed = edit(&mut a, &[3], &[1]);
+        let pending = a.state().prepare([quad(4)], [quad(2)]);
+        let before = view(&a);
+        assert!(matches!(
+            a.advance_epoch(3),
+            Err(CrdtError::WrongEpoch {
+                expected: 4,
+                found: 3
+            })
+        ));
+        a.advance_epoch(5).unwrap();
+        assert_eq!(a.admission().epoch, 5);
+        assert_eq!(view(&a), before);
+        let envelope = a.commit(pending).unwrap();
+        assert_eq!((envelope.epoch(), envelope.sequence()), (5, 3));
+        assert_eq!(visible(&a), BTreeSet::from([quad(3), quad(4)]));
+
+        // The directory opens in the new epoch only, and says which that is:
+        // the snapshot is still of epoch 3, the journal of epoch 5.
+        let after = view(&a);
+        drop(a);
+        for stale in [2, 3, 4] {
+            assert!(matches!(
+                open_at(&dir_a, 1, stale),
+                Err(CrdtError::WrongEpoch { found: 5, .. })
+            ));
+        }
+        let mut a = open_at(&dir_a, 1, 5).unwrap();
+        assert_eq!(view(&a), after);
+
+        // Old envelopes are neither served nor accepted.
+        let served = a.serve_missing(b.frontier(), 9).unwrap();
+        assert_eq!(served, [envelope.encode()]);
+        b.advance_epoch(5).unwrap();
+        assert!(matches!(
+            b.receive(&missed),
+            Err(CrdtError::WrongEpoch {
+                expected: 5,
+                found: 3
+            })
+        ));
+        b.receive(&served[0]).unwrap();
+        assert!(!b.state().contains(&quad(3)));
+        // The gap closes with a snapshot.
+        b.join_snapshot(&a.snapshot().unwrap()).unwrap();
+        assert_eq!(view(&a), view(&b));
+        a.checkpoint(&all()).unwrap();
+        drop(a);
+        assert_eq!(view(&open_at(&dir_a, 1, 5).unwrap()), view(&b));
+    }
+
+    #[test]
+    fn a_crash_while_advancing_leaves_the_old_epoch_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = open(&dir, 1);
+        edit(&mut a, &[1], &[]);
+        let before = view(&a);
+        drop(a);
+        // The replacement log was written but not yet renamed into place.
+        fs::write(dir.path().join("journal.log.tmp"), b"half a log").unwrap();
+        let mut a = open(&dir, 1);
+        assert_eq!(view(&a), before);
+        a.advance_epoch(4).unwrap();
+        drop(a);
+        assert_eq!(view(&open_at(&dir, 1, 4).unwrap()), before);
+    }
+
+    #[test]
+    fn stability_starts_again_in_a_new_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = open(&dir, 1);
+        let mut stable = CausalSummary::new();
+        stable.insert(dot(2, 1));
+        let none = CausalSummary::new();
+        a.join_snapshot(&bare_snapshot(
+            "https://ex/d",
+            none.clone(),
+            none.clone(),
+            stable,
+        ))
+        .unwrap();
+        a.advance_epoch(4).unwrap();
+        assert_eq!(a.snapshot().unwrap().stability(), &none);
+        // The durable snapshot still carries the old epoch's frontier.
+        drop(a);
+        let a = open_at(&dir, 1, 4).unwrap();
+        assert_eq!(a.snapshot().unwrap().stability(), &none);
+    }
+
+    #[test]
+    fn an_unaccepted_envelope_is_reissued_with_its_dots() {
+        let (dir_a, dir_b, dir_c) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (mut a, mut b, mut c) = (open(&dir_a, 1), open(&dir_b, 2), open(&dir_c, 3));
+        let first = edit(&mut a, &[1, 2], &[]);
+        for peer in [&mut b, &mut c] {
+            peer.receive(&first).unwrap();
+        }
+        // Accepted by C, not by B, before the epoch moves on.
+        let original = edit(&mut a, &[3], &[1]);
+        c.receive(&original).unwrap();
+        assert!(a.reissue(&dot(1, 2)).is_err(), "still deliverable");
+        for replica in [&mut a, &mut b, &mut c] {
+            replica.advance_epoch(4).unwrap();
+        }
+        // Superseded locally before it is reissued.
+        let later = edit(&mut a, &[], &[3]);
+        drop(a);
+        let mut a = open_at(&dir_a, 1, 4).unwrap();
+        let state = a.state().clone();
+        let copy = a.reissue(&dot(1, 2)).unwrap();
+        assert_eq!((copy.epoch(), copy.sequence()), (4, 4));
+        assert_eq!(copy.adds()[0].dot, dot(1, 3));
+        assert_eq!(copy.removes()[0].dots, [dot(1, 1)]);
+        assert_eq!(a.state(), &state);
+        assert_eq!(a.next_sequence().unwrap(), 5);
+        let copy = copy.encode();
+        for (peer, order) in [(&mut b, [&copy, &later]), (&mut c, [&later, &copy])] {
+            for envelope in order {
+                peer.receive(envelope).unwrap();
+            }
+            assert_eq!(peer.state(), a.state());
+        }
+        assert!(b.reissue(&dot(1, 1)).is_err(), "not B's");
+        assert!(a.reissue(&dot(1, 9)).is_err(), "never committed");
+        a.checkpoint(&all()).unwrap();
+        assert!(a.reissue(&dot(1, 1)).is_err(), "pruned");
     }
 
     #[test]

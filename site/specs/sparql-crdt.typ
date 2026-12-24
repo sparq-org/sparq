@@ -622,8 +622,29 @@ This separate namespace records delete-only and no-op envelopes, which mint no d
   causal context needed to suppress removed dots.
 ]
 
-The envelope epoch is an admission discriminator; no protocol for establishing or advancing
-membership epochs, or for causal stability, is standardised here. A deployment that cannot
+== Membership epochs
+
+The envelope epoch is an admission discriminator; no protocol for agreeing on a membership epoch or
+its members, or for causal stability, is standardised here. What a replica does when its deployment
+moves it to a later epoch is.
+
+#proposal("CRDT-EPOCH-1")[
+  A replica #strong[MUST] move only to a strictly later epoch, durably and atomically: after a
+  crash it is wholly in the old epoch or wholly in the new one. The change #strong[MUST NOT] alter
+  the dot store, the causal context, or the journal frontier. A replica #strong[MUST NOT] serve
+  envelopes of an earlier epoch, since `CRDT-WIRE-4` obliges its peers to reject them. A peer that
+  missed one #strong[MUST] be able to catch up from a snapshot of the current epoch.
+]
+
+#proposal("CRDT-EPOCH-2")[
+  An origin #strong[MAY] re-issue one of its own envelopes of an earlier epoch under a fresh
+  sequence and the current epoch. The re-issued envelope #strong[MUST] carry the same `basis`,
+  `adds` and `removes`, including the same dots. This is not dot reuse under `CRDT-DOT-1`: each dot
+  still names the same quad-addition event, so joining both envelopes, in either order or after a
+  removal of those dots, has the effect of joining one.
+]
+
+A deployment that cannot
 prove a stronger safe-compaction condition retains the compressed context. Replica identifiers
 are never recycled, so a retired replica cannot resurrect an old counter lineage.
 
@@ -750,7 +771,7 @@ implementation beads must supply before any sparq build claims conformance.
   [`CRDT-DATA`, `CRDT-BNODE`, `CRDT-DOT`, `CRDT-CTX`, `CRDT-STATE`, `CRDT-JOIN`, `CRDT-MUT`],
     [@sec-data-model], [dataset state, identity, merge, and primitive deltas],
   [`CRDT-UPD`], [@sec-update], [SPARQL Update evaluate-at-origin compilation],
-  [`CRDT-WIRE`, `CRDT-JOURNAL`], [@sec-interchange], [canonical sidecar, relay, and recovery],
+  [`CRDT-WIRE`, `CRDT-JOURNAL`, `CRDT-EPOCH`], [@sec-interchange], [canonical sidecar, relay, and recovery],
   [`CRDT-SEC`, `CRDT-INTENT`], [@sec-convergence], [precise guarantees and exclusions],
   [`CRDT-CLASS`], [@sec-classes], [replica, delta-relay, and origin-evaluator classes],
   [`CRDT-TEST`], [@sec-tests], [minimum conformance fixture families],

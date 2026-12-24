@@ -120,7 +120,16 @@ impl Admission {
         }
         Ok(())
     }
+
+    /// The check for documents this replica recorded itself, which keep the
+    /// epoch they were admitted under when it moves on.
+    pub(crate) fn check_recorded(&self, dataset: &DatasetId, epoch: u64) -> Result<(), CrdtError> {
+        self.check(dataset, epoch.max(self.epoch))
+    }
 }
+
+/// [`Admission::check`] or [`Admission::check_recorded`].
+pub(crate) type AdmissionCheck = fn(&Admission, &DatasetId, u64) -> Result<(), CrdtError>;
 
 /// One dotted addition: a fresh [`Dot`] asserting one canonical quad.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -347,6 +356,15 @@ impl DeltaEnvelope {
         admission: &Admission,
         limits: &Limits,
     ) -> Result<Self, CrdtError> {
+        Self::decode_with(bytes, admission, limits, Admission::check)
+    }
+
+    pub(crate) fn decode_with(
+        bytes: &[u8],
+        admission: &Admission,
+        limits: &Limits,
+        check: AdmissionCheck,
+    ) -> Result<Self, CrdtError> {
         if bytes.len() > limits.max_envelope_bytes {
             return Err(CrdtError::Oversized {
                 what: "envelope bytes",
@@ -373,7 +391,7 @@ impl DeltaEnvelope {
         }
         let dataset = DatasetId::new(expect_str(map, "envelope", "dataset")?)?;
         let epoch = parse_dec_u64(expect_str(map, "envelope", "epoch")?)?;
-        admission.check(&dataset, epoch)?;
+        check(admission, &dataset, epoch)?;
         let origin = ReplicaId::from_base64url(expect_str(map, "envelope", "origin")?)?;
         let sequence = parse_dec_u64(expect_str(map, "envelope", "sequence")?)?;
         let basis = parse_summary(

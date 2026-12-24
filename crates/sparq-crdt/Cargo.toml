@@ -32,6 +32,11 @@ serde_json = "1"
 # domain-separated envelope content hash. Version matches the workspace majority.
 sha2 = "0.10"
 
+# The exclusive lock on a replica directory. There is no file system to lock on
+# wasm32-unknown-unknown, where fs4 does not build.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+fs4.workspace = true
+
 [dev-dependencies]
 # Crash-recovery / atomic-rename journal tests need real files; already in-tree.
 tempfile = "3"

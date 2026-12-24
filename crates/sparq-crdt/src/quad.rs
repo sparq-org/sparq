@@ -7,8 +7,8 @@
 //! `GraphName`'s own Display renders the default graph as the word `DEFAULT`,
 //! which is not N-Quads). Blank nodes are rejected in every position
 //! (`CRDT-BNODE-1`: replication identity is skolem IRIs; the wire never
-//! carries blank-node labels), and RDF 1.2 triple terms are rejected because
-//! they are outside version 1 of the design (research §4.1).
+//! carries blank-node labels), and RDF 1.2 triple terms and directional
+//! language strings are rejected because they are outside version 1 of the design (research §4.1).
 
 use crate::CrdtError;
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
@@ -25,7 +25,7 @@ impl CanonicalQuad {
     ///
     /// Rejections: oversized input; embedded line breaks (an envelope quad is
     /// exactly one line); N-Quads syntax errors; blank nodes in any position;
-    /// RDF 1.2 triple terms; and any non-canonical byte form (extra
+    /// RDF 1.2 triple terms and directional language strings; and any non-canonical byte form (extra
     /// whitespace, non-canonical escapes, an explicit `xsd:string` datatype,
     /// comments, …) via parse → re-serialise → byte-compare.
     pub fn parse(line: &str, max_bytes: usize) -> Result<Self, CrdtError> {
@@ -102,7 +102,16 @@ fn reject_forbidden_terms(quad: &Quad) -> Result<(), CrdtError> {
         NamedOrBlankNode::BlankNode(_) => return Err(blank("subject")),
     }
     match &quad.object {
-        Term::NamedNode(_) | Term::Literal(_) => {}
+        Term::NamedNode(_) => {}
+        Term::Literal(literal) => {
+            if literal.direction().is_some() {
+                return Err(CrdtError::Invalid {
+                    what: "quad",
+                    reason: "RDF 1.2 directional language strings are outside SPARQL-CRDT version 1"
+                        .into(),
+                });
+            }
+        }
         Term::BlankNode(_) => return Err(blank("object")),
         Term::Triple(_) => {
             return Err(CrdtError::Invalid {
@@ -175,6 +184,21 @@ mod tests {
                 CanonicalQuad::parse(line, MAX).is_err(),
                 "{line:?} must be rejected: blank node"
             );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_rdf_1_2_terms() {
+        for line in [
+            "<https://ex/s> <https://ex/p> \"x\"@en--ltr .",
+            "<https://ex/s> <https://ex/p> <<( <https://ex/s> <https://ex/p> \"x\" )>> .",
+        ] {
+            match CanonicalQuad::parse(line, MAX) {
+                Err(CrdtError::Invalid { reason, .. }) => {
+                    assert!(reason.contains("outside SPARQL-CRDT version 1"), "{reason}")
+                }
+                other => panic!("{line:?}: {other:?}"),
+            }
         }
     }
 
