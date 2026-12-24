@@ -11,13 +11,40 @@ The envelope uses the `e1` format from
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` preserves plaintext writes; `local` enables envelopes; `aws-kms` and `azure-kv` refuse startup as “not built”. |
+| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` preserves plaintext writes; `local`, `aws-kms` and `azure-kv` enable envelopes, each needing its own build feature (`crypt`, `crypt-aws-kms`, `crypt-azure-kv`). A provider the binary lacks refuses startup as “not built”. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required by `local`: exactly 32 raw bytes in a regular file with no group/other permissions, such as `0600`. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds (`0` expires immediately) for all unwrapped keys, including the current write key; expiry unwraps the existing key and skips its unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity; otherwise Solid uses the first path segment. LWS uses the storage root. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required by `aws-kms`: key ARN (recommended), key id or alias, recorded in every wrapped key. Pointing an alias at a new key makes existing data keys fail with `wrong KEK`. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_REGION` | from the key ARN | Signing region; required when the key id is not an ARN. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | `https://<host>[:port]` override for a VPC interface endpoint, a partition outside `amazonaws.com`, or a local test endpoint (`http` only for loopback). Anything else aborts startup. |
+| `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required by `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. Public Azure cloud only. |
+| `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW`; any other value aborts startup. Only `A256KW` authenticates wrapped keys, as described below. |
 
-Only provider `local` reads the KEK, TTL and scope settings. A missing or invalid
-KEK file aborts startup. Boot checks every record's provider and local KEK identity,
+Each provider reads only its own key settings; the TTL and scope settings apply to all
+three. A missing or invalid KEK file, an absent cloud key reference, or a key id whose
+region cannot be resolved aborts startup. The `aws-kms` provider binds `{pod, scheme}` as
+the KMS encryption context; the `azure-kv` provider, whose wrap operations take no
+additional authenticated data, seals a domain-separated commitment to the same canonical
+context inside the wrapped block and compares it in constant time after unwrapping. Both
+record the configured key reference and refuse a wrapped-key record naming another key
+before any service call; `azure-kv` accepts exactly one alphanumeric version segment
+after the configured key. Neither enters the wasm graph or the default build.
+
+The commitment is an unkeyed hash of public values. It stops a genuine wrapped key from
+being used for another pod or scheme, but does not show who made one. `local`, `aws-kms`
+and `A256KW` refuse a wrapped key made without the key-encryption key or KMS access.
+`RSA-OAEP-256` is public-key encryption and does not: someone who can write the index and
+holds the RSA public key can install a record holding a data key of their choice, retire
+the real one, and later read that pod's new bodies from the byte plane. Existing bodies
+stay readable, so nothing looks wrong. Use `A256KW` on Managed HSM, or restrict write
+access to the index and `keys/read` on the vault.
+
+A cloud provider with no key records yet must wrap and unwrap one throwaway key before
+the index or the format marker is written. If the key, endpoint, credentials or grants
+are wrong, startup is refused, names the settings to check, and leaves the directory
+readable by provider `none`. A refused call also logs the HTTP status and the service's
+error code. Boot checks every record's provider and local KEK identity,
 then unwraps one existing DEK plus every current DEK,
 without repeating the probe if it is current. Pod pointers are built from records
 without unwrapping other keys; those keys unwrap on first read through the shared

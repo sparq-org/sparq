@@ -98,7 +98,7 @@ mod durable {
             EmbeddedSparqClient,
             sparq_lws_core::store::blob_crypt::EncryptingBlobStore<
                 NativeBlobs,
-                sparq_lws_crypt::LocalKeyProvider,
+                super::SelectedKeyProvider,
             >,
         >,
     ) {
@@ -726,6 +726,114 @@ mod durable {
             assert!(failure.to_string().contains("format.json"));
             assert_eq!(fs::read(dir.0.join("format.json")).unwrap(), bytes);
         }
+    }
+
+    /// A remote provider whose key works, or fails at one step of the round trip.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Remote {
+        Works,
+        RefusesGenerate,
+        RefusesUnwrap,
+        UnwrapsAnotherKey,
+    }
+
+    #[async_trait::async_trait]
+    impl sparq_lws_crypt::KeyProvider for Remote {
+        fn id(&self) -> &str {
+            "remote"
+        }
+        async fn generate_data_key(
+            &self,
+            _: &sparq_lws_crypt::KeyContext,
+        ) -> sparq_lws_crypt::Result<(sparq_lws_crypt::SecretKey, sparq_lws_crypt::WrappedKey)>
+        {
+            if *self == Self::RefusesGenerate {
+                return Err(sparq_lws_crypt::Error::CredentialsUnavailable);
+            }
+            Ok((
+                sparq_lws_crypt::SecretKey::from_bytes([7; 32]),
+                sparq_lws_crypt::WrappedKey {
+                    provider_id: "remote".into(),
+                    kek_id: "key".into(),
+                    bytes: vec![1],
+                },
+            ))
+        }
+        async fn unwrap(
+            &self,
+            _: &sparq_lws_crypt::WrappedKey,
+            _: &sparq_lws_crypt::KeyContext,
+        ) -> sparq_lws_crypt::Result<sparq_lws_crypt::SecretKey> {
+            match self {
+                Self::RefusesUnwrap => Err(sparq_lws_crypt::Error::ProviderUnavailable),
+                Self::UnwrapsAnotherKey => Ok(sparq_lws_crypt::SecretKey::from_bytes([8; 32])),
+                _ => Ok(sparq_lws_crypt::SecretKey::from_bytes([7; 32])),
+            }
+        }
+    }
+
+    /// Every file below a directory, with its bytes.
+    fn tree(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(tree(&path));
+            } else {
+                files.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+        files
+    }
+
+    #[tokio::test]
+    async fn an_unusable_remote_key_refuses_first_enable_and_leaves_the_directory_plaintext() {
+        let dir = Directory::new();
+        let key = kek(&dir, "unused", 1);
+        let iri = format!("{BASE}/note");
+        let (index, blobs) = raw_boot(&dir.config()).await.unwrap();
+        let store = CompositeStore::new(index, blobs);
+        store
+            .write(&iri, Bytes::from_static(BODY), "application/octet-stream")
+            .await
+            .unwrap();
+        drop(store);
+        // One idle reopen, so that opening the index is not itself seen as a change.
+        drop(raw_boot(&dir.config()).await.unwrap());
+        let before = tree(&dir.0);
+        let cfg = local(&dir, &key, &[]);
+        let crypt = cfg.crypt.as_ref().unwrap();
+
+        for (remote, reason) in [
+            (Remote::RefusesGenerate, "workload credentials unavailable"),
+            (Remote::RefusesUnwrap, "key provider unavailable"),
+            (Remote::UnwrapsAnotherKey, "encryption authentication failed"),
+        ] {
+            let (index, blobs) = raw_boot(&cfg).await.unwrap();
+            let error = cfg
+                .encrypt_with(crypt, Arc::new(remote), Arc::new(index.clone()), blobs)
+                .await
+                .err()
+                .expect("an unusable key must refuse boot");
+            assert!(error.to_string().contains(reason), "{error}");
+            assert!(error.to_string().contains(ENV_CRYPT_PROVIDER), "{error}");
+            drop(index);
+            assert_eq!(tree(&dir.0), before, "{remote:?}");
+        }
+        // Provider `none` still opens the directory and serves the body.
+        let (index, blobs) = raw_boot(&dir.config()).await.unwrap();
+        let store = CompositeStore::new(index, blobs);
+        assert_eq!(store.read(&iri).await.unwrap().body, BODY);
+        drop(store);
+
+        let (index, blobs) = raw_boot(&cfg).await.unwrap();
+        let provider = Arc::new(Remote::Works);
+        cfg.encrypt_with(crypt, provider, Arc::new(index.clone()), blobs)
+            .await
+            .unwrap();
+        assert_eq!(marker(&dir)["blobs"]["major"], 2);
+        // The probe key is discarded, never recorded.
+        assert!(records(&index).await.is_empty());
     }
 
     #[tokio::test]

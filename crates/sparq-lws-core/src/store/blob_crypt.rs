@@ -308,6 +308,8 @@ pub struct EncryptingBlobStore<B, K: KeyProvider> {
 
 impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
     /// Open over an exclusive index, validating one existing key and every current key.
+    /// With no existing key, a provider other than `local` must first wrap and unwrap a
+    /// throwaway key; if it cannot, nothing has been written.
     /// Other keys are unwrapped on their first read, through the shared TTL cache.
     /// Errors include a wrong local KEK. Wrapped-key records never contain plaintext keys.
     pub async fn new(
@@ -381,6 +383,10 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
             this.key_slot(id).await.lock().await.value = Some(cached);
             this.sweep_expired_keys().await;
         }
+        // No record has shown that a remote key works, so prove it before writing anything.
+        if !validated && this.provider.id() != "local" {
+            this.probe_provider().await.map_err(crypt_error)?;
+        }
         // A directory has no byte-plane object. Reopening preserves its child edges.
         this.records
             .index
@@ -397,6 +403,20 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
             .await
             .map_err(index_error)?;
         Ok(this)
+    }
+
+    /// Wrap and unwrap one throwaway key under a context no pod can have.
+    async fn probe_provider(&self) -> sparq_lws_crypt::Result<()> {
+        let context = KeyContext {
+            pod: format!("{DATA_KEY_CONTAINER}probe"),
+            scheme: self.scheme.as_str().into(),
+        };
+        let (key, wrapped) = self.provider.generate_data_key(&context).await?;
+        let unwrapped = self.provider.unwrap(&wrapped, &context).await?;
+        if key.as_bytes() != unwrapped.as_bytes() {
+            return Err(sparq_lws_crypt::Error::AuthenticationFailed);
+        }
+        Ok(())
     }
 
     fn expires(&self) -> Duration {
