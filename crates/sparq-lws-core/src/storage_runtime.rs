@@ -57,8 +57,9 @@ pub(super) struct StorageConfig {
     blob_options: std::collections::BTreeMap<String, String>,
     #[cfg(feature = "embedded-sparq")]
     wait: Duration,
+    /// Compact while serving once the logs reach this size. `None` runs no such check.
     #[cfg(feature = "embedded-sparq")]
-    wal_bytes: u64,
+    wal_bytes: Option<u64>,
     allow_inconsistent: bool,
     #[cfg(feature = "crypt")]
     crypt: Option<CryptConfig>,
@@ -187,15 +188,15 @@ impl StorageConfig {
                 ))
             })?),
         };
-        let wal_bytes = match var(ENV_WAL_BYTES) {
-            None => 256 * 1024 * 1024,
-            Some(raw) => raw
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| invalid(format!("{ENV_WAL_BYTES} must be a positive byte count")))?,
-        };
+        let wal_bytes = var(ENV_WAL_BYTES)
+            .map(|raw| raw.trim().parse::<u64>())
+            .transpose()
+            .map_err(|_| {
+                invalid(format!(
+                    "{ENV_WAL_BYTES} must be a byte count, or 0 for off"
+                ))
+            })?
+            .filter(|bytes| *bytes > 0);
         #[cfg(not(feature = "embedded-sparq"))]
         let _ = (wait, wal_bytes);
         let allow_inconsistent = var(ENV_ALLOW_INCONSISTENT).as_deref() == Some("1");
@@ -850,28 +851,47 @@ fn index_bytes(index: &std::path::Path, logs_only: bool, limit: u64) -> io::Resu
     Ok(total)
 }
 
-/// Bytes this process may still write beside `index`, where a compaction stages its copy,
-/// or `None` when the platform cannot say.
+/// The directory above the index, where a compaction stages its copy.
 #[cfg(feature = "embedded-sparq")]
-fn free_beside(index: &std::path::Path) -> Option<u64> {
-    #[cfg(any(unix, windows))]
-    return fs4::available_space(index.canonicalize().ok()?.parent()?).ok();
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = index;
-        None
+struct Staging {
+    /// Whether it is on another device than the index: no rename can put the copy in place.
+    other_device: bool,
+    /// Bytes this process may still write there, or `None` when the platform cannot say.
+    free: Option<u64>,
+}
+
+#[cfg(feature = "embedded-sparq")]
+impl Staging {
+    fn of(index: &std::path::Path) -> Self {
+        let index = index.canonicalize().unwrap_or_else(|_| index.to_owned());
+        let parent = index.parent().unwrap_or(&index);
+        #[cfg(unix)]
+        let other_device = {
+            let device = |path: &std::path::Path| {
+                std::fs::metadata(path).map(|meta| std::os::unix::fs::MetadataExt::dev(&meta))
+            };
+            matches!((device(&index), device(parent)), (Ok(a), Ok(b)) if a != b)
+        };
+        #[cfg(not(unix))]
+        let other_device = false;
+        #[cfg(any(unix, windows))]
+        let free = fs4::available_space(parent).ok();
+        #[cfg(not(any(unix, windows)))]
+        let free = None;
+        Self { other_device, free }
     }
 }
 
 /// Compact once the logs reach `threshold`. A resource update can grow only a named graph's
 /// log, so all of them count. Walks the index off the actor. A compaction writes a second
-/// copy of the index: it is skipped when `free` reports too little space for one.
+/// copy of the index and renames it into place: it is skipped when `staging` says that
+/// either cannot work.
 #[cfg(feature = "embedded-sparq")]
 async fn compact_if_due(
     client: &sparq_lws_core::store::EmbeddedSparqClient,
     index: &std::path::Path,
     threshold: u64,
-    free: fn(&std::path::Path) -> Option<u64>,
+    staging: impl FnOnce(&std::path::Path) -> Staging + Send + 'static,
 ) -> Result<(), String> {
     let index = index.to_owned();
     let due = tokio::task::spawn_blocking(move || {
@@ -881,21 +901,34 @@ async fn compact_if_due(
         // The logs being folded in are part of this size.
         let size = index_bytes(&index, false, u64::MAX)?;
         let needed = size.saturating_add(size / 4).saturating_add(COMPACT_MARGIN);
-        Ok(Some((needed, free(&index))))
+        Ok(Some((needed, staging(&index))))
     })
     .await
     .unwrap_or_else(|error| Err(io::Error::other(error)));
-    match due {
-        Err(error) => Err(format!("size check failed: {error}")),
-        Ok(None) => Ok(()),
-        Ok(Some((needed, Some(free)))) if free < needed => Err(format!(
-            "skipped: it needs {needed} bytes free beside the index, which has {free}"
-        )),
-        Ok(Some(_)) => client
-            .compact()
-            .await
-            .map_err(|error| format!("failed: {error}")),
+    let (needed, staging) = match due {
+        Err(error) => return Err(format!("size check failed: {error}")),
+        Ok(None) => return Ok(()),
+        Ok(Some(due)) => due,
+    };
+    if staging.other_device {
+        return Err(
+            "skipped: the index directory is on another device than its parent; mount the \
+             volume above the index"
+                .into(),
+        );
     }
+    if let Some(free) = staging.free.filter(|free| *free < needed) {
+        return Err(format!(
+            "skipped: it needs {needed} bytes free beside the index, which has {free}"
+        ));
+    }
+    eprintln!("  STORAGE: WAL compaction started; index requests wait until it ends");
+    let started = std::time::Instant::now();
+    let result = client.compact().await;
+    let seconds = started.elapsed().as_secs_f64();
+    result.map_err(|error| format!("failed after {seconds:.1} seconds: {error}"))?;
+    eprintln!("  STORAGE: WAL compaction complete after {seconds:.1} seconds");
+    Ok(())
 }
 
 /// Run `check` at a steady interval, waiting twice as long after each failure in a row: a
@@ -926,7 +959,11 @@ where
 #[derive(Default)]
 pub(super) struct StorageShutdown {
     #[cfg(feature = "embedded-sparq")]
-    durable: Option<(sparq_lws_core::store::EmbeddedSparqClient, PathBuf, u64)>,
+    durable: Option<(
+        sparq_lws_core::store::EmbeddedSparqClient,
+        PathBuf,
+        Option<u64>,
+    )>,
 }
 
 impl StorageShutdown {
@@ -948,10 +985,10 @@ impl StorageShutdown {
 
     #[cfg(feature = "embedded-sparq")]
     async fn monitor_wal(&self) -> std::convert::Infallible {
-        let Some((client, index, threshold)) = &self.durable else {
+        let Some((client, index, Some(threshold))) = &self.durable else {
             return std::future::pending().await;
         };
-        watch_wal(|| compact_if_due(client, index, *threshold, free_beside)).await
+        watch_wal(|| compact_if_due(client, index, *threshold, Staging::of)).await
     }
 
     pub async fn run<F>(

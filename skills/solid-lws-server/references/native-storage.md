@@ -90,22 +90,39 @@ blobs refuses boot. Durable blobs with an ephemeral index also refuse unless
 that inconsistent combination; this override never permits a durable index with
 ephemeral bytes.
 
-For directory-backed embedded indexes, `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES`
-defaults to `268435456` (256 MiB) and requires a positive integer byte count.
-Once per minute the native server checks the combined size of root and named
-graph `wal.log` files off the actor. At or above the threshold it queues
-compaction on the actor. The threshold is a trigger and writes can exceed it between
-checks. Requests that read or write the index wait while the actor compacts it, so
-choose a threshold that suits the pause you can accept.
+By default a directory-backed embedded index is compacted at shutdown and for each
+[online snapshot](#online-snapshots). `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` (default
+unset, `0` is the same) also compacts it when its logs reach a size. With a positive
+byte count the native server checks the combined size of root and named graph
+`wal.log` files once per minute, off the actor. At or above the count it queues
+compaction on the actor. The count is a trigger and writes can exceed it between checks.
 
-Compaction writes a complete second copy of the index beside the live one before it
-replaces it. Keep more free space on the index volume than the index takes, plus a
-quarter of its size and 64 MiB. A triggered compaction that finds less logs a warning
-and is skipped. Retained snapshots hold full index copies on the same volume and count
-against that space. A copy that fails part-way is removed at once, and the live index
-and its journals stay in use. After each skipped or failed attempt in a row the server
-waits twice as long before the next check, up to one hour. A platform that cannot
-report free space relies on that cleanup and delay alone.
+Every request that reads or writes the index waits while the actor compacts it. A
+compaction rewrites every named graph, and each resource is one, so the pause grows
+with the number of resources. With many resources it can exceed the request timeout,
+and those requests then fail. A write that timed out can still commit afterwards.
+`/livez` and `/readyz` do not use the index and stay green. The threshold decides how
+often the server pauses and has no effect on how long: a lower value only makes the
+pauses more frequent. Try it on a copy of the data before you enable it.
+
+The server writes a line to standard error when a triggered compaction starts and
+another when it ends, with its duration: `WAL compaction started`, then `WAL compaction
+complete after ... seconds` or a warning with the reason. A shutdown during a compaction
+finishes it without that second line.
+
+Compaction writes a complete second copy of the index beside the live one, then
+renames it into place. Mount the data volume above the index directory. A directory
+that is itself a mount point cannot be replaced, so compaction fails there, at
+shutdown too. When the index and its parent are on different devices, a triggered
+compaction logs a warning and is skipped.
+
+Keep more free space on the index volume than the index takes, plus a quarter of its
+size and 64 MiB. A triggered compaction that finds less is skipped in the same way.
+Retained snapshots hold full index copies on the same volume and count against that
+space. A copy that fails part-way is removed at once, and the live index and its
+journals stay in use. After each skipped or failed attempt in a row the server waits
+twice as long before the next check, up to one hour. A platform that cannot report
+free space relies on that cleanup and delay alone.
 
 SIGTERM or Ctrl-C stops accepting and drains requests. The server stops WAL
 monitoring and the periodic reconciler and ends re-encryption before its next body or

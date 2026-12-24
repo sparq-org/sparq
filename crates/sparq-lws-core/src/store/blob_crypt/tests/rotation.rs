@@ -144,6 +144,58 @@ async fn reencrypt_removes_plaintext_no_record_names() {
     assert_eq!(store.read(ALICE).await.unwrap().body, BODY);
 }
 
+#[cfg(all(feature = "embedded-sparq", feature = "blob-fs"))]
+#[tokio::test]
+async fn reencrypt_counts_a_plaintext_insert_that_only_a_snapshot_keeps() {
+    use crate::store::{append_dir, blob_fs::FsBlobStore, EmbeddedSparqClient};
+
+    // A server stopped after deleting the row, before or after marking the base.
+    for claimed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("format.json"), b"{}").unwrap();
+        let open = || {
+            let index = EmbeddedSparqClient::open_data_dir(dir.path()).unwrap();
+            let blobs = FsBlobStore::open(dir.path().join("blobs")).unwrap();
+            (index, blobs)
+        };
+        let (index, blobs) = open();
+        let plain = CompositeStore::new(index.clone(), blobs.clone());
+        let base = plain
+            .write(ALICE, Bytes::from_static(b"base"), "text/turtle")
+            .await
+            .unwrap();
+        plain.append(ALICE, Bytes::from_static(BODY)).await.unwrap();
+        let inserts = index.list_children(&append_dir(&base.blob_key)).await;
+        let insert = index.get_meta(&inserts.unwrap()[0]).await.unwrap().blob_key;
+        index.delete_resource(ALICE, None).await.unwrap();
+        let id = index.snapshot().await.unwrap();
+        if claimed {
+            assert!(index.begin_reclaim(&base.blob_key).await.unwrap());
+        }
+        let store = plain
+            .encrypt_blobs(provider(1), CryptScheme::Solid, CryptOptions::default())
+            .await
+            .unwrap();
+        let pod = BlobScope(POD.into());
+        for _ in 0..2 {
+            let error = store.reencrypt(&pod).await.unwrap_err().to_string();
+            assert!(error.contains("0 bodies not re-encrypted; 1 plaintext bodies"));
+            assert!(index.reclaiming().await.unwrap().is_empty());
+            assert!(!blobs.exists(&base.blob_key).unwrap());
+            assert!(blobs.exists(&insert).unwrap());
+        }
+        drop((store, index, blobs));
+        std::fs::remove_dir_all(dir.path().join("snapshots").join(id)).unwrap();
+        let (index, blobs) = open();
+        let store = CompositeStore::new(index, blobs.clone())
+            .encrypt_blobs(provider(1), CryptScheme::Solid, CryptOptions::default())
+            .await
+            .unwrap();
+        store.reencrypt(&pod).await.unwrap();
+        assert!(blobs.list().unwrap().blobs.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn shutdown_ends_a_pass_between_snapshots() {
     let f = Fixture::new();

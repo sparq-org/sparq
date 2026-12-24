@@ -7,8 +7,8 @@ use futures_util::StreamExt;
 use super::*;
 use crate::error::{ServerError, ServerResult};
 use crate::store::{
-    is_data_key_record, is_hold_record, is_service_marker, map_sparq, Store, APPEND_ROOT,
-    HELD_CONTAINER, READ_RACE_RETRIES,
+    append_dir, is_data_key_record, is_hold_record, is_service_marker, map_sparq, Store,
+    APPEND_ROOT, HELD_CONTAINER, READ_RACE_RETRIES,
 };
 
 /// Operations requiring the decorator's key slots and authenticated envelope information.
@@ -189,6 +189,17 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         }
     }
 
+    // The records that name each plaintext body.
+    async fn legacy_records(&self) -> ServerResult<HashMap<String, Vec<String>>> {
+        let mut named = HashMap::<String, Vec<String>>::new();
+        for (iri, key) in self.sparq.blob_records().await.map_err(map_sparq)? {
+            if !envelope_key(&key) {
+                named.entry(key).or_default().push(iri);
+            }
+        }
+        Ok(named)
+    }
+
     // Look for stored plaintext the scan could not replace: bodies no record names,
     // left by a write or reclaim cut short, are removed. Bodies a hold or a put-back
     // still names under this pod are added to `unfinished`. Returns how many bodies only
@@ -211,24 +222,32 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         if legacy.is_empty() {
             return Ok(0);
         }
-        let mut named = HashMap::<String, Vec<String>>::new();
-        for (iri, key) in self.sparq.blob_records().await.map_err(map_sparq)? {
-            if !envelope_key(&key) {
-                named.entry(key).or_default().push(iri);
-            }
+        let named = self.legacy_records().await?;
+        for key in legacy.iter().filter(|key| !named.contains_key(*key)) {
+            self.lifecycle.check_stop()?;
+            // The decorator refuses plaintext writes, so none is in flight here
+            // and no grace period applies. The index still has the last word.
+            self.reclaim_blob(key).await;
         }
+        // Reclaiming a base withdraws its inserts' records too, but keeps the bytes a
+        // snapshot pins. So judge what is left by the records as they are now.
+        let named = self.legacy_records().await?;
+        let extended: HashSet<_> = named.keys().map(|key| append_dir(key)).collect();
         let mut pinned = 0;
         for key in legacy {
             self.lifecycle.check_stop()?;
+            let mut live = false;
             let mut ours = false;
-            if let Some(records) = named.get(&key) {
-                for iri in records {
+            for iri in named.get(&key).into_iter().flatten() {
+                if iri.starts_with(APPEND_ROOT) {
+                    // An insert goes with the base it extends, while a record names that.
+                    live |= extended.contains(&iri[..=iri.rfind('/').unwrap_or_default()]);
+                } else {
+                    live = true;
                     ours = ours || self.names_body_in(iri, scope).await;
                 }
-            } else {
-                // The decorator refuses plaintext writes, so none is in flight here
-                // and no grace period applies. The index still has the last word.
-                self.reclaim_blob(&key).await;
+            }
+            if !live {
                 if self.lifecycle.pinned(&key) {
                     pinned += 1;
                     continue;
@@ -244,8 +263,8 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
 
     // Unknown ownership counts as this pod's, so a pass never overstates its result.
     async fn names_body_in(&self, iri: &str, scope: &BlobScope) -> bool {
-        let owner = if iri == HELD_CONTAINER || iri.starts_with(APPEND_ROOT) {
-            // The holds' container is empty. Inserts go with the base they extend.
+        let owner = if iri == HELD_CONTAINER {
+            // The holds' container is empty.
             return false;
         } else if is_hold_record(iri) {
             // A hold's directory records the resource it was taken on.
@@ -338,12 +357,12 @@ impl<S: SparqClient, B: BlobStore> CryptAdmin for CompositeStore<S, B> {
                 tokio::task::yield_now().await;
             }
         }
-        let pinned = self.find_legacy(scope, &mut unfinished).await?;
         // The claim outlives a base whose inserts remain, from this pass or from one
-        // cut short. The scan cannot see those, so finish every claim before success.
-        self.finish_reclaims()
-            .await
-            .map_err(|_| ServerError::Storage("blob cleanup incomplete".into()))?;
+        // cut short. The scan cannot see those, so finish every claim before looking
+        // for what is left. A claim that fails does not keep the others from that.
+        let reclaimed = self.finish_reclaims().await;
+        let pinned = self.find_legacy(scope, &mut unfinished).await?;
+        reclaimed.map_err(|_| ServerError::Storage("blob cleanup incomplete".into()))?;
         let failed = unfinished.len();
         match (failed, pinned) {
             (0, 0) => Ok(()),

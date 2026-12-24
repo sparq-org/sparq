@@ -569,14 +569,76 @@ mod embedded {
         out
     }
 
+    /// The test process for `dir`, when this is one: see [`run_alone`].
+    const ALONE: &str = "LWS_TEST_ALONE_DIR";
+
+    /// Run the test `name` of this module in a second process, over `dir`. Returns what it
+    /// printed to standard error, as the server would.
+    fn run_alone(mut command: std::process::Command, name: &str, dir: &Path) -> String {
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = command
+            .args([&format!("{module}::{name}"), "--exact", "--nocapture"])
+            .env(ALONE, dir)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{log}"
+        );
+        log
+    }
+
     #[tokio::test]
-    async fn wal_threshold_compacts_named_graphs_while_the_server_is_running() {
-        assert_eq!(config(&[]).unwrap().wal_bytes, 268_435_456);
-        for invalid in ["0", "", "1.5", "-1", "18446744073709551616"] {
+    async fn without_a_wal_threshold_only_shutdown_compacts() {
+        for invalid in ["", "1.5", "-1", "18446744073709551616"] {
             assert!(config(&[(ENV_WAL_BYTES, invalid)])
                 .unwrap_err()
                 .to_string()
                 .contains(ENV_WAL_BYTES));
+        }
+        assert_eq!(config(&[]).unwrap().wal_bytes, None);
+        let dir = Directory::new();
+        let index = dir.0.join("index");
+        let cfg = config(&[
+            (ENV_DATA_DIR, dir.0.to_str().unwrap()),
+            (ENV_WAL_BYTES, "0"),
+        ])
+        .unwrap();
+        let (client, blobs) = boot(&cfg).await.unwrap();
+        let store = CompositeStore::new(client.clone(), blobs);
+        store
+            .write(CHILD, Bytes::from_static(b"body"), "text/plain")
+            .await
+            .unwrap();
+        let before = index_bytes(&index, true, u64::MAX).unwrap();
+        assert!(before > 0);
+        let mut shutdown = StorageShutdown::default();
+        shutdown.retain(&cfg, &client);
+        tokio::time::pause();
+        let serving = async {
+            tokio::time::sleep(WAL_CHECK_INTERVAL * 5).await;
+            tokio::time::resume();
+            // A compaction already begun would end before this read.
+            assert_eq!(store.read(CHILD).await.unwrap().body, "body");
+            assert_eq!(index_bytes(&index, true, u64::MAX).unwrap(), before);
+            Ok(())
+        };
+        shutdown.run(serving, None).await.unwrap();
+        assert_eq!(index_bytes(&index, true, u64::MAX).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn wal_threshold_compacts_named_graphs_while_the_server_is_running() {
+        if std::env::var_os(ALONE).is_none() {
+            let command = std::process::Command::new(std::env::current_exe().unwrap());
+            let name = "wal_threshold_compacts_named_graphs_while_the_server_is_running";
+            let log = run_alone(command, name, Path::new(""));
+            let started = log.find("STORAGE: WAL compaction started").expect(&log);
+            let complete = log.find("STORAGE: WAL compaction complete after ");
+            assert!(started < complete.expect(&log), "{log}");
+            return;
         }
         let dir = Directory::new();
         let index = dir.0.join("index");
@@ -657,20 +719,40 @@ mod embedded {
         let before = logged();
         let size = index_bytes(&index, false, u64::MAX).unwrap();
         assert!(size > before && before > 0);
-        assert!(free_beside(&index).is_some_and(|free| free > 0));
+        let room = |free| Staging {
+            other_device: false,
+            free,
+        };
+        let real = Staging::of(&index);
+        assert!(!real.other_device && real.free.is_some_and(|free| free > 0));
         // Under the threshold no space is needed.
-        compact_if_due(&client, &index, before + 1, |_| Some(0))
+        compact_if_due(&client, &index, before + 1, move |_| room(Some(0)))
             .await
             .unwrap();
-        for free in [|_: &Path| Some(0), |_: &Path| Some(COMPACT_MARGIN)] {
-            let refused = compact_if_due(&client, &index, before, free).await;
-            assert!(refused.unwrap_err().starts_with("skipped"));
+        for free in [0, COMPACT_MARGIN] {
+            let refused = compact_if_due(&client, &index, before, move |_| room(Some(free))).await;
+            assert!(refused.unwrap_err().contains("bytes free beside the index"));
             assert_eq!(logged(), before);
         }
-        compact_if_due(&client, &index, before, |_| None)
+        // The index directory is itself a mount point: the copy could never replace it.
+        let mounted = |_: &Path| Staging {
+            other_device: true,
+            free: None,
+        };
+        let refused = compact_if_due(&client, &index, before, mounted).await;
+        assert!(refused.unwrap_err().contains("mount the volume above"));
+        assert_eq!(logged(), before);
+        compact_if_due(&client, &index, before, move |_| room(None))
             .await
             .unwrap();
         assert_eq!(logged(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_point_is_on_another_device_than_its_parent() {
+        assert!(Staging::of(Path::new("/proc")).other_device);
+        assert!(!Staging::of(Path::new("/proc/self")).other_device);
     }
 
     #[test]
@@ -732,9 +814,8 @@ mod embedded {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_compaction_frees_its_copy_and_the_server_keeps_working() {
-        const CHILD_DIR: &str = "LWS_TEST_FULL_VOLUME_DIR";
         const NAME: &str = "a_failed_compaction_frees_its_copy_and_the_server_keeps_working";
-        if let Some(data) = std::env::var_os(CHILD_DIR).map(PathBuf::from) {
+        if let Some(data) = std::env::var_os(ALONE).map(PathBuf::from) {
             let index = data.join("index");
             let cfg = config(&[(ENV_DATA_DIR, data.to_str().unwrap())]).unwrap();
             let (client, blobs) = boot(&cfg).await.unwrap();
@@ -745,8 +826,8 @@ mod embedded {
                     .await
                     .unwrap();
                 assert_eq!(store.read(CHILD).await.unwrap().body, body);
-                let failed = compact_if_due(&client, &index, 1, |_| None).await;
-                assert!(failed.unwrap_err().starts_with("failed: "));
+                let failed = compact_if_due(&client, &index, 1, Staging::of).await;
+                assert!(failed.unwrap_err().starts_with("failed after "));
                 let copy = data.join("index.compact-new");
                 assert!(!copy.exists());
                 assert_eq!(store.read(CHILD).await.unwrap().body, body);
@@ -762,23 +843,14 @@ mod embedded {
             .unwrap()
             .save(&dir.0.join("index"))
             .unwrap();
-        let module = module_path!().split_once("::").unwrap().1;
-        let output = std::process::Command::new("sh")
+        let mut command = std::process::Command::new("sh");
+        command
             .args(["-c", "trap '' XFSZ; ulimit -f 256 && exec \"$0\" \"$@\""])
-            .arg(std::env::current_exe().unwrap())
-            .args([&format!("{module}::{NAME}"), "--exact", "--nocapture"])
-            .env(CHILD_DIR, &dir.0)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && text.contains("1 passed"),
-            "{text}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+            .arg(std::env::current_exe().unwrap());
+        run_alone(command, NAME, &dir.0);
         // Without the limit the same store compacts and holds everything.
         let (client, blobs) = boot(&dir.config()).await.unwrap();
-        compact_if_due(&client, &dir.0.join("index"), 1, |_| None)
+        compact_if_due(&client, &dir.0.join("index"), 1, Staging::of)
             .await
             .unwrap();
         let store = CompositeStore::new(client, blobs);
