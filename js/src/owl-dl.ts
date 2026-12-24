@@ -159,7 +159,7 @@ function loadDl(): Promise<DlModule> {
       if (typeof process !== 'undefined' && process?.versions?.node) {
         const { readFile } = await import('node:fs/promises');
         const bytes = await readFile(new URL('../wasm-dl/sparq_dl_wasm_bg.wasm', import.meta.url));
-        await mod.default({ module_or_path: bytes });
+        mod.initSync({ module: await WebAssembly.compile(bytes) }); // see ./wasm.ts
       } else {
         await mod.default();
       }

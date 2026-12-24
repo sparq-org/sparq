@@ -56,7 +56,9 @@ rows.push({ phase: "compile_wasm", kind: "total", ms: now() - t, iters: 1 });
 const glue = await import(path.join(REPO, "js", "wasm", "sparq_wasm.js"));
 const { SparqStore } = await import(path.join(REPO, "js", "dist", "index.js"));
 t = now();
-await glue.default({ module_or_path: module });
+// As in js/src/wasm.ts: the async init reads the `Request`/`Response` globals, and timing it
+// would charge Node's lazy load of `fetch` to instantiation (#3351).
+glue.initSync({ module });
 rows.push({ phase: "instantiate_wasm", kind: "total", ms: now() - t, iters: 1 });
 
 const wl = runWorkload({

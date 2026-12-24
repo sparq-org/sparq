@@ -495,7 +495,7 @@ import init, { initSync, Store } from './wasm/sparq_wasm.js'; // js/wasm/ glue (
 await init();                                   // or: await init({ module_or_path: bytes })
 // (b) initSync — when you ALREADY hold the compiled module/bytes (no top-level await,
 // e.g. a bundler that inlines the wasm, or a Cloudflare-Worker WebAssembly.Module import).
-initSync({ module_or_path: wasmModuleOrBytes });
+initSync({ module: wasmModuleOrBytes });
 
 const store = Store.load('<a> <b> <c> .', 'ntriples');
 ```

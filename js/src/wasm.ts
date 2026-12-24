@@ -3,6 +3,10 @@
  * in Node the wasm bytes are read from disk (Node's `fetch` cannot load
  * `file:` URLs); in the browser/Deno the default `fetch`-relative-to-module
  * path is used. Initialisation is idempotent and memoised.
+ *
+ * Node goes through `initSync` on a compiled module because the glue's async
+ * `init` reads the `Request` and `Response` globals, and in Node the first read
+ * of either loads the whole `fetch` implementation.
  */
 // [OPUS-4.8] sq-jpki.2 — `Store`/`WasmStore` come from the wasm-pack build artifact
 // `../wasm/sparq_wasm.js` (the d.ts the published `@sparq-org/sparq` SHIPS — `js/wasm/` is in the
@@ -16,7 +20,7 @@
 // at compile time that this shipped artifact type is structurally identical to the shared
 // `@sparq/client` surface, so the single-source-of-truth relationship is CI-guarded from the
 // `js/` side too and the two copies cannot silently diverge.
-import initWasm, { Store as WasmStore, canonicalizeNQuads } from '../wasm/sparq_wasm.js';
+import initWasm, { initSync, Store as WasmStore, canonicalizeNQuads } from '../wasm/sparq_wasm.js';
 
 let ready: Promise<void> | undefined;
 
@@ -28,7 +32,7 @@ export function init(): Promise<void> {
       if (typeof process !== 'undefined' && process?.versions?.node) {
         const { readFile } = await import('node:fs/promises');
         const bytes = await readFile(new URL('../wasm/sparq_wasm_bg.wasm', import.meta.url));
-        await initWasm({ module_or_path: bytes });
+        initSync({ module: await WebAssembly.compile(bytes) });
       } else {
         await initWasm();
       }
