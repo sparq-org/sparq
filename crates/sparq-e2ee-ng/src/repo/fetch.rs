@@ -1,25 +1,29 @@
 //! Reading objects from blocks that arrive one by one and in any order.
 
-use super::commit::{CommitHeader, CommitScope, OpenedCommit};
+use super::commit::{CommitHeader, CommitScope, OpenedCommit, SealedCommit};
 use super::Snapshot;
 use crate::cbor::Limits;
 use crate::envelope::{open_block, BlockContext, BlockEnvelope, PAD_CLASSES};
 use crate::error::{Error, Result};
 use crate::ids::{BlockId, BranchId, CommitId, Epoch, ObjectRoot, RepoId, Secret32};
-use crate::object::{node_links, open_object, NodeLinks, ObjectLimits};
+use crate::object::{node_links, open_object, NodeLinks, ObjectLimits, SealedObject};
 use std::collections::hash_map::Entry;
 use std::collections::{btree_map, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Digest of an encrypted block.
 pub(super) type Digest = [u8; 32];
 
-/// What the blocks at hand say about an object whose root block is known.
+/// Something read from blocks, or the blocks that are missing for it.
+pub(super) type Fetched<T> = core::result::Result<T, Vec<(Digest, Missing)>>;
+
+/// What the blocks at hand say about an object whose root block is known. The
+/// sealed objects hold the blocks that say so, and nothing else.
 pub(super) enum Read {
-    Plaintext(Vec<u8>),
+    Plaintext(Vec<u8>, SealedObject),
     /// The object is not well-formed or too large. The blocks that show it match
     /// the digest its author signed, so nobody can read it, and the rest of its
     /// blocks need not be fetched.
-    Unusable(Error),
+    Unusable(Error, SealedObject),
     /// Nothing is wrong so far, but these blocks are not here.
     Incomplete(Vec<(BlockId, Digest)>),
 }
@@ -37,15 +41,38 @@ pub(super) struct Opened {
 pub(super) fn read_object<'a>(
     k_read: &Secret32,
     ctx: &BlockContext,
-    root: &BlockEnvelope,
+    root: &'a BlockEnvelope,
     find: &dyn Fn(&Digest) -> Option<&'a BlockEnvelope>,
     limits: ObjectLimits,
     opened: &mut Opened,
 ) -> Read {
-    if root.chunk_count > limits.max_blocks {
-        return Read::Unusable(Error::LimitExceeded("object has too many blocks"));
+    let mut blocks = vec![root];
+    let missing = collect(k_read, ctx, &mut blocks, find, limits, opened);
+    if let Ok(missing @ [_, ..]) = missing.as_deref() {
+        return Read::Incomplete(missing.to_vec());
     }
-    let mut blocks = vec![root.clone()];
+    let blocks = blocks.into_iter().cloned().collect();
+    let object = SealedObject { object_id: root.object_id, blocks };
+    match missing.and_then(|_| open_object(k_read, ctx, root, &object.blocks, limits)) {
+        Ok(plaintext) => Read::Plaintext(plaintext, object),
+        Err(e) => Read::Unusable(e, object),
+    }
+}
+
+/// Add what can be reached from the root, the one element of `blocks`, and return
+/// what is missing. An error is a flaw in the object itself.
+fn collect<'a>(
+    k_read: &Secret32,
+    ctx: &BlockContext,
+    blocks: &mut Vec<&'a BlockEnvelope>,
+    find: &dyn Fn(&Digest) -> Option<&'a BlockEnvelope>,
+    limits: ObjectLimits,
+    opened: &mut Opened,
+) -> Result<Vec<(BlockId, Digest)>> {
+    let root = blocks[0];
+    if root.chunk_count > limits.max_blocks {
+        return Err(Error::LimitExceeded("object has too many blocks"));
+    }
     let root_digest = root.digest();
     let mut seen = BTreeSet::from([root_digest]);
     let mut leaves = Vec::new();
@@ -55,26 +82,23 @@ pub(super) fn read_object<'a>(
     while let Some((digest, env, expected)) = nodes.pop() {
         let node = match opened.nodes.entry(digest) {
             Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(new) => match node_links(k_read, ctx, env, limits.cbor) {
-                Ok(node) => new.insert(node),
-                Err(e) => return Read::Unusable(e),
-            },
+            Entry::Vacant(new) => new.insert(node_links(k_read, ctx, env, limits.cbor)?),
         };
         if node.level == 0 || expected.is_some_and(|level| level != node.level) {
-            return Read::Unusable(Error::Integrity("merkle node level is wrong"));
+            return Err(Error::Integrity("merkle node level is wrong"));
         }
         if node.plaintext_len > limits.max_plaintext_len as u64 {
-            return Read::Unusable(Error::LimitExceeded("object plaintext exceeds limit"));
+            return Err(Error::LimitExceeded("object plaintext exceeds limit"));
         }
         for (id, digest) in node.children.iter().copied() {
             if !seen.insert(digest) || seen.len() as u64 > root.chunk_count {
-                return Read::Unusable(Error::Schema("object links more blocks than it has"));
+                return Err(Error::Schema("object links more blocks than it has"));
             }
             let Some(block) = find(&digest) else {
                 missing.push((id, digest));
                 continue;
             };
-            blocks.push(block.clone());
+            blocks.push(block);
             if node.level > 1 {
                 nodes.push((digest, block, Some(node.level - 1)));
             } else {
@@ -85,18 +109,12 @@ pub(super) fn read_object<'a>(
     if !missing.is_empty() {
         for (digest, leaf) in leaves {
             if !opened.leaves.contains(&digest) {
-                if let Err(e) = open_block(k_read, ctx, leaf) {
-                    return Read::Unusable(e);
-                }
+                open_block(k_read, ctx, leaf)?;
                 opened.leaves.insert(digest);
             }
         }
-        return Read::Incomplete(missing);
     }
-    match open_object(k_read, ctx, root, &blocks, limits) {
-        Ok(plaintext) => Read::Plaintext(plaintext),
-        Err(e) => Read::Unusable(e),
-    }
+    Ok(missing)
 }
 
 /// Something an [`Inbox`] waits for, named as far as it is known.
@@ -114,7 +132,7 @@ pub enum Missing {
 
 #[derive(Default)]
 struct Pending {
-    header: Option<CommitHeader>,
+    header: Option<(CommitHeader, SealedObject)>,
     missing: BTreeMap<Digest, Missing>,
     opened: Opened,
 }
@@ -140,7 +158,7 @@ pub struct Inbox {
     pending: BTreeMap<CommitId, Pending>,
     waiting: HashMap<Digest, BTreeSet<CommitId>>,
     locked: BTreeSet<CommitId>,
-    ready: Vec<OpenedCommit>,
+    ready: Vec<(SealedCommit, OpenedCommit)>,
 }
 
 /// What each block is taken to occupy besides its ciphertext.
@@ -231,7 +249,11 @@ impl Inbox {
     }
 
     /// The commits completed since the last call. Admit them in any order.
-    pub fn take_ready(&mut self) -> Vec<OpenedCommit> {
+    ///
+    /// The sealed commit is what to store: opening it again gives the same result.
+    /// It has no snapshot, and of an [unreadable](OpenedCommit::unreadable)
+    /// operation object only the blocks that show this.
+    pub fn take_ready(&mut self) -> Vec<(SealedCommit, OpenedCommit)> {
         std::mem::take(&mut self.ready)
     }
 
@@ -249,8 +271,8 @@ impl Inbox {
         let k_read = self.secrets.get(&ctx.epoch).ok_or(Error::Schema("no read secret"))?;
         let find = |digest: &Digest| self.blocks.get(digest);
         match read_object(k_read, &ctx, block, &find, limits, &mut Opened::default()) {
-            Read::Plaintext(plaintext) => commit.check_snapshot(&plaintext).map(Ok),
-            Read::Unusable(e) => Err(e),
+            Read::Plaintext(plaintext, _) => commit.check_snapshot(&plaintext).map(Ok),
+            Read::Unusable(e, _) => Err(e),
             Read::Incomplete(blocks) => {
                 Ok(Err(blocks.into_iter().map(|(id, _)| Missing::Block(id)).collect()))
             }
@@ -291,7 +313,7 @@ impl Inbox {
         &self,
         id: CommitId,
         pending: &mut Pending,
-    ) -> core::result::Result<Option<OpenedCommit>, Vec<(Digest, Missing)>> {
+    ) -> Fetched<Option<(SealedCommit, OpenedCommit)>> {
         let find = |digest: &Digest| self.blocks.get(digest);
         let Pending { header, opened, .. } = pending;
         if header.is_none() {
@@ -302,12 +324,13 @@ impl Inbox {
                 CommitHeader::read(k_read, &scope, root, &find, opened).ok()
             });
             let Some(read) = read else { return Ok(None) };
-            *header = Some(read.map_err(name_blocks)?);
+            *header = Some(read?);
             *opened = Opened::default();
         }
-        let Some(header) = header else { return Ok(None) };
+        let Some((header, commit)) = header else { return Ok(None) };
         let Some(k_read) = self.secrets.get(&header.scope().epoch) else { return Ok(None) };
-        header.read_operations(k_read, &find, opened).map(Some)
+        let (opened, operations) = header.read_operations(k_read, &find, opened)?;
+        Ok(Some((SealedCommit { commit: commit.clone(), operations, snapshot: None }, opened)))
     }
 }
 

@@ -713,6 +713,19 @@ fn blocks(c: &Sealed) -> Vec<Vec<u8>> {
     objects.flat_map(|o| &o.blocks).map(|b| b.encode()).collect()
 }
 
+fn assert_same_blocks(a: &SealedCommit, b: &SealedCommit) {
+    assert_eq!(a.id(), b.id());
+    assert_eq!(a.operations.len(), b.operations.len());
+    let pairs = a.operations.iter().zip(&b.operations).chain([(&a.commit, &b.commit)]);
+    for (a, b) in pairs {
+        assert_eq!((a.object_id, a.root()), (b.object_id, b.root()));
+        let digests = |o: &SealedObject| -> BTreeSet<[u8; 32]> {
+            o.blocks.iter().map(|b| b.digest()).collect()
+        };
+        assert_eq!((a.blocks.len(), digests(a)), (b.blocks.len(), digests(b)));
+    }
+}
+
 #[test]
 fn blocks_arrive_in_any_order() {
     let mut writer = new_repo();
@@ -736,7 +749,9 @@ fn blocks_arrive_in_any_order() {
         }
         let mut blocks = all.iter();
         loop {
-            for commit in inbox.take_ready() {
+            for (sealed, commit) in inbox.take_ready() {
+                let original = commits.iter().find(|c| c.id() == commit.id()).unwrap();
+                assert_same_blocks(&sealed, &original.sealed);
                 repo.admit(commit);
             }
             repo.missing().for_each(|id| inbox.want(id));
@@ -786,7 +801,7 @@ fn an_inbox_names_what_is_missing() {
         inbox.add_block(&block.encode()).unwrap();
     }
     assert_eq!(inbox.missing(), []);
-    assert_eq!(inbox.take_ready()[0].id(), c.id());
+    assert_eq!(inbox.take_ready()[0].1.id(), c.id());
 }
 
 /// Otherwise a publisher could hold back everything built on such a commit at
@@ -815,7 +830,11 @@ fn an_unusable_object_is_settled_without_its_other_blocks() {
             inbox.add_block(&block.encode()).unwrap();
         }
         inbox.add_block(&c.sealed.operations[0].blocks[enough].encode()).unwrap();
-        assert!(inbox.take_ready()[0].unreadable().is_some());
+        let (sealed, opened) = inbox.take_ready().remove(0);
+        assert!(opened.unreadable().is_some());
+        // What was kept is enough to come to the same result later.
+        let again = sealed.open(&k, &c.scope).unwrap();
+        assert_eq!(again.unreadable(), opened.unreadable());
         assert_eq!(inbox.missing(), []);
     }
 }

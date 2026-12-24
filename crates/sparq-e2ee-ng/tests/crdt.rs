@@ -418,6 +418,45 @@ impl Apply for Bytes {
     }
 }
 
+/// A client keeps its own view in step by wrapping the state.
+#[test]
+fn the_state_can_be_wrapped() {
+    struct View {
+        inner: CrdtDataset,
+        quads: BTreeSet<CanonicalQuad>,
+    }
+    impl View {
+        fn refresh(&mut self) {
+            self.quads = self.inner.state().quads().cloned().collect();
+        }
+    }
+    impl Apply for View {
+        type Error = CrdtError;
+        fn restore(&mut self, base: Option<&Snapshot>) -> Result<(), CrdtError> {
+            self.inner.restore(base)?;
+            self.refresh();
+            Ok(())
+        }
+        fn apply(&mut self, commit: &ReplayCommit<'_>) -> Result<(), CrdtError> {
+            self.inner.apply(commit)?;
+            self.refresh();
+            Ok(())
+        }
+        fn save(&self, label: &FrontierLabel) -> Result<Vec<u8>, CrdtError> {
+            self.inner.save(label)
+        }
+    }
+    let mut repo = new_repo();
+    let inner = CrdtDataset::new(&REPO, &BRANCH);
+    let mut m = Materialized::new(View { inner, quads: BTreeSet::new() });
+    for n in 1..4 {
+        let bytes = add(&repo, 1, n, n as usize).encode();
+        write(&mut repo, vec![bytes]);
+        m.update(&repo).unwrap();
+        assert_eq!(m.state().quads.len() as u64, n);
+    }
+}
+
 // ----- generated histories ---------------------------------------------------------------
 
 #[derive(Debug, Clone)]
