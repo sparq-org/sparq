@@ -360,10 +360,10 @@ canonically. **CSV** writes each value's bare lexical string (datatype/lang drop
 spec); **JSON/XML** carry the full term (value + datatype) unchanged.
 
 <!-- sq-7d3dj.34.2 -->
-**SELECT-JSON streams (TTFB).** For `application/sparql-results+json` SELECT requests, the
-engine serialises on a blocking worker feeding a bounded channel, so the results
-header + early solutions are written to the socket **before the whole result is serialised**
-(first byte before full materialisation, rather than after it). The streamed body is
+**SELECT-JSON streams (TTFB).** For `application/sparql-results+json` SELECT requests, a
+blocking worker feeds a bounded channel so headers and early solutions can arrive during
+serialisation. After admission, bounded in-memory index lookups can also prove a required
+star join empty and return the same buffered JSON inline. The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
 `query_json_stream_with_budget` shares one emit core with the buffered serialiser. Two response
 shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
