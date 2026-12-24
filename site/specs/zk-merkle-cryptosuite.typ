@@ -63,7 +63,7 @@ In `eddsa-rdfc-2022` (#cite("VC-DI-EDDSA"), #msec("sec-profile-rdfc") step 4), i
   [Issuer],[Create Proof (#rref("MRK-43"))],
   [Holder],[Verify Proof within Obtain Credential Graph (#msec("sec-profile-merkle"))],
   [Proof method],[Every member supports whole-tree openings. PI (Table 2) can also open selected quads by path or open no quads. With no paths, both roots and the issuer digest are private inputs (#rref("MRK-56")). In hidden mode the computation checks the signature.],
-  [Verifier],[In revealed mode, run Signature Verification (#msec("sec-alg-records")). In disclosed mode, when the method proof carries the credential, method `Verify` runs Verify Proof through Obtain Credential Graph (#mreq("VCQ-MOD-3")). The method specifies checks for other representations.],
+  [Verifier],[In revealed mode, check each signature through Signature Verification on records (#msec("sec-alg-records")) or Verify Proof through Obtain Credential Graph on whole credentials (#mreq("VCQ-MOD-3")).],
 )
 
 Poseidon2 and Baby Jubjub, the Schnorr curve, use the same prime field. ML-DSA-44 is designed to resist quantum adversaries.
@@ -80,7 +80,7 @@ Poseidon2 and Baby Jubjub, the Schnorr curve, use the same prime field. ML-DSA-4
   [#msec("sec-terminology")],[Issuance profile, issuer proof (here the credential's data integrity proof), issuer signature, signed message (here 32 bytes), answer presentation, proof method, method proof, statement, witness, holder and verifier services, stored request, dataset commitment, credential graph, credential check, secured view],
   [#mreq("VCQ-PRE-5")],[Revealed signature record],
   [#msec("sec-trust")],[Open issuers],
-  [#msec("sec-modes")],[Hidden, revealed and disclosed signature modes (Table 1)],
+  [#msec("sec-modes")],[Hidden and revealed signature modes (Table 1)],
 )
 
 A #dfn[member] is a registered cryptosuite (@sec-mrk-members). The #dfn[proof configuration] is the RDF dataset that #rref("MRK-47") step 4 derives from the proof options and the document's `@context`. Its canonical N-Quads in UTF-8 form the #dfn[canonical proof configuration] (`config`). A #dfn[digest] is a fixed-length hash output.
@@ -437,7 +437,7 @@ When #mreq("VCQ-CHK-7") or #mreq("VCQ-CHK-8") needs the creation instant, the co
   [3],[Public key (including PL key identifier and signature-tree root), `c` and its halves, creation time and verification method],[In hidden mode the method decides which values to release under #mreq("VCQ-MOD-1"). Revealed mode releases the verification method in the record (#mreq("VCQ-PRE-5")) and the public key under open issuers (#mreq("VCQ-PRE-6")).],
 )
 
-In revealed mode the holder keeps all remaining issuer proof values, including the salt and `created` (#mreq("VCQ-PRE-7")).
+In revealed mode with records the holder keeps all remaining issuer proof values, including the salt and `created` (#mreq("VCQ-PRE-7")).
 
 #rid("MRK-51") For each offered mode the method specification MUST classify each value in groups 2 and 3 as private, a public input, bound to a public input by a digest the verifier computes, or public and separately checked by the verifier service. It MUST identify each public value's source for the verifier.
 
@@ -613,7 +613,7 @@ This section is non-normative.
 
 == What a verifier receives <sec-mrk-priv-receives>
 
-Every mode releases the query result (possibly terms or counts) and the dataset commitment. Disclosed mode adds the credential and issuer proof, including the salt, or a representation under #mreq("VCQ-MOD-3"). Hidden mode adds the public inputs declared under #rref("MRK-51"). Revealed mode adds the revealed signature records (#mreq("VCQ-PRE-5")). Under open issuers, the holder also discloses each issuer's IRI and controller with its key (#mreq("VCQ-PRE-6")).
+Both modes release the query result (possibly terms or counts) and the dataset commitment. Openings expose the public inputs declared under #rref("MRK-51") and, in revealed mode, signature records (#mreq("VCQ-PRE-5")). Under open issuers, the holder also discloses each issuer’s IRI and controller with its key (#mreq("VCQ-PRE-6")). A method sending whole credentials reveals the issuer proof including the tree salt (#mreq("VCQ-MOD-3")).
 
 == Values that confirm guesses <sec-mrk-priv-holder>
 

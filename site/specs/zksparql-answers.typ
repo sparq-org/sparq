@@ -196,7 +196,7 @@ A #dfn[zero-knowledge proof] reveals only declared information including the res
   [#dfn[Issuer policy]],[Acceptable keys specified through #dfn[trust requirements] pairing key sources with profiles],
   [#dfn[Resolved policy]],[`open` or an #dfn[authorization set] of tuples (issuer IRI, verification method IRI, public key, profiles)],
   [#dfn[Issuer decision]],[The verifier’s ruling under open issuers (Table 2)],
-  [#dfn[Signature mode]],[The choice of who checks issuer proofs (Table 5)],
+  [#dfn[Signature mode]],[How V establishes issuer signature validity (Table 5)],
   [#dfn[Credential checks]],[Holder binding, status, validity and freshness (@sec-credential-checks)],
 
   [#dfn[Input dataset] D],[The RDF dataset built from a sequence C = (c₀,…,cₙ₋₁) of secured credentials or secured views, n ≥ 0],
@@ -211,7 +211,7 @@ The #dfn[verifier service] V creates requests, retains their bytes (the #dfn[sto
 
 Numbers after algorithm names denote steps (@sec-algorithms).
 
-A #dfn[configuration] names method components. The #dfn[dataset commitment] k is the method’s digest of an ordered projection of C (the committed data), optionally with a random #dfn[salt] s withheld from V. H and V fix an #dfn[agreed dataset commitment] outside the protocol before QR carries it as `inputCommitment`.
+A #dfn[configuration] names method components. The #dfn[dataset commitment] k is the method’s digest of an ordered projection of C (the committed data), optionally with a random #dfn[salt] s. The method specifies whether V receives s. H and V fix an #dfn[agreed dataset commitment] outside the protocol before QR carries it as `inputCommitment`.
 
 #table(columns: (auto,1fr),
   table.header[Prefix][Namespace IRI],
@@ -334,7 +334,7 @@ In compacted JSON-LD 1.1 (#cite("JSON-LD11")), QR encodes an RDF graph (`applica
 
 #rid("VCQ-REQ-12") QR MUST include `cryptosuite` if a trust requirement names a profile using suite names. Values MUST be cryptosuite names in the DI `cryptosuiteString` lexical space.
 
-#rid("VCQ-REQ-13") `signatureMode` MUST satisfy Table 1. Table 5 defines the duties and disclosures for each mode.
+#rid("VCQ-REQ-13") `signatureMode` MUST list one or both Table 5 modes as specified in Table 1.
 
 === Credential reuse modes <sec-reuse>
 
@@ -394,11 +394,11 @@ A #dfn[proof method entry] fixes the method, parameters and public #dfn[verifica
 
 === Revealed signature records <sec-revealed-records>
 
-#rid("VCQ-PRE-5") A #dfn[revealed signature record] projects the signature, signed message and checking identifiers from an issuer record (@sec-issuance-model). In revealed mode AP MUST carry n such records conforming to `vcqsh:RevealedSignatureRecordShape` with the values in @sec-shapes. Their `signedMessage` values MUST differ pairwise. Each `credentialIndex` from 0 through n−1 MUST occur once, with i describing cᵢ.
+#rid("VCQ-PRE-5") A #dfn[revealed signature record] projects the signature, signed message and checking identifiers from an issuer record (@sec-issuance-model). In revealed mode AP MUST carry n records unless method Verify checks the signatures directly under #rref("VCQ-MOD-2"). Records MUST conform to `vcqsh:RevealedSignatureRecordShape` with the values in @sec-shapes. Their `signedMessage` values MUST differ pairwise. Each `credentialIndex` from 0 through n−1 MUST occur once, with i describing cᵢ.
 
 #rid("VCQ-PRE-6") Under open issuers, records MUST include `issuer` and a Multikey `verificationMethod`. Its `id` MUST match the issuer record’s `verificationMethod`, `publicKeyMultibase` MUST encode its `publicKey` and `controller` MUST match H’s declaration. Equal `verificationMethod.id` values MUST imply equal keys and issuers.
 
-#rid("VCQ-PRE-7") `signatureValue` MUST contain only the issuer signature. H MUST keep issuer proof values beyond #rref("VCQ-PRE-5") and #rref("VCQ-PRE-6") private, including tree salt.
+#rid("VCQ-PRE-7") `signatureValue` MUST contain only the issuer signature. When using records H MUST keep issuer proof values beyond #rref("VCQ-PRE-5") and #rref("VCQ-PRE-6") private, including tree salt.
 
 === Presentation proof <sec-presentation-proof>
 
@@ -452,15 +452,18 @@ Obtain and profiles MUST use the #dfn[context loader] throughout, including node
 #{
   set text(size: 8pt)
   table(columns: (auto,1.5fr,auto,1fr,auto,0.8fr),
-    table.header[Profile][Mechanism and identifiers][Signs][Message][Coverage][Modes],
+    table.header[Profile][Mechanism and identifiers][Signs][Record message][Coverage][Modes],
     [`vcq:DataIntegrityRdfc`],[`eddsa-rdfc-2022` or `ecdsa-rdfc-2019`],[RDF],[Canonical proof configuration hash followed by canonical document hash],[`whole`],[All],
     [`vcq:DataIntegrityJcs`],[`eddsa-jcs-2022`],[JSON],[Same with JCS],[`whole`],[All],
-    [`vcq:DataIntegritySd`],[Derived `ecdsa-sd-2023` or `bbs-2023`],[RDF],[Undefined],[`view`],[hidden, disclosed],
-    [`vcq:JoseCose`],[`application/vc+jwt` or `application/vc+cose`, JOSE algorithm name],[JSON],[Undefined],[`whole`],[hidden, disclosed],
+    [`vcq:DataIntegritySd`],[Derived `ecdsa-sd-2023`],[RDF],[Undefined],[`view`],[hidden, revealed],
+    [`vcq:DataIntegritySd`],[Derived `bbs-2023`],[RDF],[Undefined],[`view`],[hidden],
+    [`vcq:JoseCose`],[`application/vc+jwt` or `application/vc+cose`, JOSE algorithm name],[JSON],[Undefined],[`whole`],[hidden, revealed],
     [`vcq:MerkleRoot`],[Merkle-root suites],[RDF],[Suite message],[`whole`],[All],
     [`vcq:Columns`],[`schnorr-poseidon2-columns-v2`],[RDF],[Suite message],[`whole`],[All],
   )
 }
+
+For profiles with an undefined record message, revealed mode requires direct signature checks by method Verify (#rref("VCQ-MOD-2")).
 
 #rid("VCQ-ISS-2") `vcq:JoseCose` covers JSON Object Signing and Encryption (JOSE) and CBOR Object Signing and Encryption (COSE) envelopes (@sec-profile-jose). The other Table 4 profiles use DI proofs identified by cryptosuite names. IP MUST assign an IRI, supply all Table 4 columns and define steps per @sec-profile-algorithms returning a payload or quads satisfying Convert 4–6.
 
@@ -568,20 +571,19 @@ BGP is a basic graph pattern, t is an IRI or variable and v is the bound variabl
 
 == Signature modes <sec-modes>
 
-*Table 5. Mode duties and exposure*
+*Table 5. Issuer signature checks*
 
-#table(columns: (auto,1fr,1fr,1.4fr),
-  table.header[Mode][Issuer proof check][Q evaluator][Credential data at V],
-  [`vcq:hidden`],[Method proof],[H],[k],
-  [`vcq:revealed`],[V on records],[H],[k, messages, signatures, verification methods],
-  [`vcq:disclosed`],[Method Verify],[Method Verify or H for withheld view terms],[Credentials, views or method representation],
+#table(columns: (auto,1fr),
+  table.header[Mode][Evidence for V],
+  [`vcq:hidden`],[A proof of knowledge of a signature, an in-circuit check or equivalent evidence],
+  [`vcq:revealed`],[Issuer signatures in records or in the method proof],
 )
 
-#rid("VCQ-MOD-1") In hidden mode H and the method MUST conceal every issuer signature and signed message, holder key and signature, status index and tested snapshot, each credential’s authorization entry and the presence of any property a check reads, except what QR, public configuration data, R and acceptance together imply.
+#rid("VCQ-MOD-1") In hidden mode the method proof MUST establish the validity of each issuer signature. H and the method MUST keep those signatures secret from V. When the method exposes claims only through R, H and the method MUST also conceal signed messages, holder keys and signatures, status indices and snapshots, each credential’s authorisation entry and the presence of properties read by checks, except as implied by QR, public configuration data, R and acceptance.
 
-#rid("VCQ-MOD-2") In revealed mode the method proof MUST establish the S1 correspondence between C and records (@sec-statement).
+#rid("VCQ-MOD-2") In revealed mode V MUST verify each issuer signature against the key and message fixed by the method evidence. The signatures link presentations of the same credential. With an authorisation set, M MAY specify direct signature checks by method Verify on credentials or secured views in the method proof. In that case AP MUST omit `revealedSignature`. Otherwise the method proof MUST establish the S1 correspondence between C and the records (@sec-statement).
 
-#rid("VCQ-MOD-3") In disclosed mode with complete profile inputs, method Verify MUST run Obtain per credential or secured view, build D, evaluate Q and accept only answers over D. For other representations, M MUST specify a substitute check for method Verify establishing S1–S4 on views with their actual terms.
+#rid("VCQ-MOD-3") Each method specifies which claims V sees and who evaluates Q (#rref("VCQ-MTH-5")). When V evaluates Q over complete profile inputs, method Verify MUST run Obtain per credential or secured view, build D, evaluate Q and accept only answers over D. For other representations evaluated by V, M MUST specify a substitute check establishing S1–S4 on views with their actual terms.
 
 == Credential checks <sec-credential-checks>
 
@@ -613,7 +615,7 @@ BGP is a basic graph pattern, t is an IRI or variable and v is the bound variabl
   [`inputCommitment`],[AP],[k],
   [`result`],[AP],[Bytes of R’s canonical encoding (the #dfn[canonical result]) (@sec-canonical-result)],
   [`signatureMode`],[AP],[Selected mode],
-  [`revealedRecords`],[AP],[The records in index order, each without `signatureValue` and `controller`, or an empty sequence outside revealed mode],
+  [`revealedRecords`],[AP],[The records in index order, each without `signatureValue` and `controller`, or an empty sequence when AP omits `revealedSignature`],
   [`resultKind`],[Entry, mode],[ResultKind output],
 )
 
@@ -621,7 +623,7 @@ Compare statements field by field, using h for `request`. The witness w contains
 
 *Definition 6.* The #dfn[relation] ℛ(x,w) holds exactly when S1–S4 hold on the same C.
 
-- *S1 Authentic.* #rref("VCQ-DAT-5") and #rref("VCQ-AUT-1") hold. In revealed mode records correspond one to one with credentials. Record i projects the issuer record of cᵢ per #rref("VCQ-PRE-5"), #rref("VCQ-PRE-6") and Table 6.
+- *S1 Authentic.* #rref("VCQ-DAT-5") and #rref("VCQ-AUT-1") hold. When #rref("VCQ-PRE-5") requires records, they correspond one to one with credentials. Record i projects the issuer record of cᵢ per #rref("VCQ-PRE-5"), #rref("VCQ-PRE-6") and Table 6.
 - *S2 Committed.* Commit yields k for the committed data of C under the stated policy and mode, using the salt s if present.
 - *S3 Answered.* `result` canonically encodes some R of the stated kind. Exact answers satisfy Definition 3. Contained results require secured views throughout C and satisfy Definition 4 and #rref("VCQ-ANS-2").
 - *S4 Checked.* R fits `maxResultSize`, C and D fit request limits and every requested check passes.
@@ -706,7 +708,7 @@ Every operation takes the request and entry first. A #dfn[plan] selects credenti
   [3],[Supported SPARQL version, forms, patterns, functions, operators, datatypes, value spaces, modifiers and #rref("VCQ-ANS-6") exclusions],
   [4],[Result kind per entry and mode],
   [5],[Cryptographic assumptions, setup or hardware vendor and measured program trusted by V],
-  [6],[What V learns beyond x and all observations with their #rref("VCQ-MTH-11") classes],
+  [6],[Which claims V sees, who evaluates Q, what V learns beyond x and all observations with their #rref("VCQ-MTH-11") classes],
   [7],[Compatibility table, issuance links and conversion context digests],
   [8],[Credential order, graph names, #rref("VCQ-DAT-5") check and coverage (whole or view)],
   [9],[Supported checks, trust-list encoding and size limit, snapshot digest definition],
@@ -841,7 +843,7 @@ Digest, Validate, Admit, Policy, Build, Create, Result, Records and Verify denot
 
 #rid("VCQ-ALG-7") H SHOULD track answered queries across verifiers and SHOULD refuse requests whose combined results would exceed the holder’s disclosure policy.
 
-#rid("VCQ-ALG-8") Before release, H MUST show the holder the domain, query, result, mode disclosures and declared proof disclosures. H MUST release AP only with holder approval covering AP and all disclosures, individually or by prior rule.
+#rid("VCQ-ALG-8") Before release, H MUST show the holder the domain, query, result, signature mode, visible claims and other declared disclosures. H MUST release AP only with holder approval covering AP and all disclosures, individually or by prior rule.
 
 #rid("VCQ-ALG-9") When H chooses the credentials, it SHOULD draw a fresh salt per AP.
 
@@ -858,7 +860,7 @@ Digest, Validate, Admit, Policy, Build, Create, Result, Records and Verify denot
 + Run requested checks on each applicable cᵢ using `checkInputs`. Make each holder signature with the supplied function over the method’s encoding (#rref("VCQ-CHK-3")). Failure raises `CREDENTIAL_CHECK_FAILED_ERROR`.
 + Choose R over D per #rref("VCQ-ANS-4"). Raise `RESULT_NOT_PROVABLE_ERROR` for credential exclusions assigned here or evaluation exclusions preventing R and `PROOF_CREATION_ERROR` for other evaluation failures. Exceeding `maxResultSize` raises `BOUND_EXCEEDED_ERROR`. Raise `RESULT_NOT_PROVABLE_ERROR` for contained results failing #rref("VCQ-ANS-2") or CONSTRUCT graphs that are empty or contain triple terms or base directions. Choose a canonical `form` of R the method accepts. Excess work canonicalizing the graph raises `RESOURCE_LIMIT_ERROR`. The method MAY compute k here with step 9’s salt. Compare k with `inputCommitment` only at step 9.
 + Omit s for unsalted methods. Otherwise use the agreed salt if fixed, or draw a fresh random salt from the admissible values. Set k to `Commit(request,entry,policy,mode,C,s)`. With `inputCommitment`, failure or mismatch raises `INPUT_COMMITMENT_MISMATCH_ERROR`. Other failure raises `PROOF_CREATION_ERROR`.
-+ In revealed mode project each issuer record per #rref("VCQ-PRE-5")–#rref("VCQ-PRE-7").
++ Where required, project each issuer record per #rref("VCQ-PRE-5")–#rref("VCQ-PRE-7").
 + Apply any history policy. Call `decide` per #rref("VCQ-ALG-8") for AP or a rule covering possible Prove evidence. Either refusal raises `CONSENT_REFUSED_ERROR`. Retain the approval.
 + Construct w and build x with the canonical result of `form`. Obtain `methodProof` from `Prove(request,entry,x,w)` with any required approval. Raise `RESULT_NOT_PROVABLE_ERROR` for #rref("VCQ-ANS-6") refusal or no proof for R, `BACKEND_UNAVAILABLE_ERROR` for an unreachable prover and `PROOF_CREATION_ERROR` for other failures including approval failures.
 + Assemble AP per Table 3 with h, k, the selected mode, `form` and any applicable records, trust list and reuse mode. Include the method IRI, QR challenge and domain, and `methodProof` as `proofValue` in the proof.
@@ -877,9 +879,9 @@ Digest, Validate, Admit, Policy, Build, Create, Result, Records and Verify denot
 
 == Check Revealed Signature Records <sec-alg-records>
 
-+ In `Records(request,policy,presentation)`, the default error is `REVEALED_SIGNATURE_ERROR`. Outside revealed mode, require `revealedSignature` to be absent and return an empty sequence.
++ In `Records(request,policy,presentation)`, the default error is `REVEALED_SIGNATURE_ERROR`. Use the entry selected at Verify 7. In hidden mode or when the selected entry requires direct checks under #rref("VCQ-MOD-2"), require `revealedSignature` to be absent and return an empty sequence.
 + If `revealedSignature` is absent, return an empty sequence. Extra record or Multikey members or a record’s `issuer` with an authorization set raise `MALFORMED_PRESENTATION_ERROR`. Check records and nested Multikeys for shape, members, kinds, spellings and distinct messages per #rref("VCQ-DOC-13") and #rref("VCQ-PRE-5"). Under open issuers also check #rref("VCQ-PRE-6"), including `Multikey` spelling and consistency per `id`. For m records require each index from 0 through m−1 once, then sort by index.
-+ For each record require an implemented `securingMechanism` named by a trust requirement and supporting revealed mode. Require `cryptosuite` to identify a suite or algorithm of that profile and, for suite names, to appear in QR’s `cryptosuite`. With an authorization set, require an entry authorizing the `verificationMethod` IRI for that profile and use its key. Under open issuers, use the Multikey’s key. Require `signatureValue` to verify over `signedMessage` with that key, the identifier’s algorithm and the profile’s key checks. For Merkle and Columns use Signature Verification from #cite("ZK-MERKLE-CRYPTOSUITE") MRK-49 and #cite("ZK-COLUMNAR-CREDENTIALS") COL-24 respectively.
++ For each record require an implemented `securingMechanism` named by a trust requirement and supporting revealed records with defined `signedMessage` and `signatureValue`. Require `cryptosuite` to identify a suite or algorithm of that profile and, for suite names, to appear in QR’s `cryptosuite`. With an authorisation set, require an entry authorising the `verificationMethod` IRI for that profile and use its key. Under open issuers, use the Multikey’s key. Require `signatureValue` to verify over `signedMessage` with that key, the identifier’s algorithm and the profile’s key checks. For Merkle and Columns use Signature Verification from #cite("ZK-MERKLE-CRYPTOSUITE") MRK-49 and #cite("ZK-COLUMNAR-CREDENTIALS") COL-24 respectively.
 + Return the ordered records.
 
 == Verify Answer Presentation <sec-alg-verify>
@@ -1022,7 +1024,7 @@ This section is non-normative.
 
 == What a presentation exposes <sec-priv-exposed>
 
-V learns R, k, the method, any trust list, mode disclosures and, with a singleton authorization set, the issuer.
+V learns R, k, the method, any trust list, the signatures or other evidence in Table 5, the claims specified by M and, with a singleton authorisation set, the issuer.
 
 == Reusable evidence <sec-priv-reusable>
 
@@ -1030,7 +1032,7 @@ Reusable evidence lets others check issuer-signed data across request digests. A
 
 == Correlation <sec-priv-correlation>
 
-Beyond R only unlinkable configurations meet #cite("VC-DATA-MODEL-2.0") §5.7 (#rref("VCQ-MTH-11")). This excludes revealed and disclosed modes, agreed or unsalted commitments, reused salts and recurring proof or attestation values.
+Beyond R only unlinkable configurations meet #cite("VC-DATA-MODEL-2.0") §5.7 (#rref("VCQ-MTH-11")). This excludes revealed mode, agreed or unsalted commitments, reused salts and recurring proof or attestation values.
 
 == Consent <sec-priv-consent>
 
@@ -1042,7 +1044,7 @@ Cross-verifier history exposes cumulative inferences and holder activity.
 
 == Choice of proof method and mode <sec-priv-choice>
 
-If V offers only revealed mode or only disclosed mode, the holder can approve that disclosure or refuse.
+The holder can refuse any offer after reviewing the signatures and claims each method would expose.
 
 == Third parties <sec-priv-third>
 
@@ -1136,7 +1138,7 @@ Retry can succeed after `BACKEND_UNAVAILABLE_ERROR` or an early `VALIDITY_WINDOW
 #table(columns: (auto,1fr),
   table.header[Kind][Local names],
   [Classes],[QueryRequest, QueryAnswerPresentation, QueryAnswerProof, TrustRequirement, TrustListReference, OpenIssuers, IssuerKeys, SignatureMode, ReuseMode, IssuanceProfile, ProcessingError],
-  [Signature modes],[hidden, revealed, disclosed],
+  [Signature modes],[hidden, revealed],
   [Reuse modes],[freshProof, reserved linkedReuse and unlinkedReuse],
   [Proof purpose],[queryAnswer],
   [Issuance profiles],[DataIntegrityRdfc, DataIntegrityJcs, DataIntegritySd, JoseCose, MerkleRoot, Columns, reserved VcSdJwt and SdJwtVc],
@@ -1409,8 +1411,8 @@ Vector files are JSON keyed to requirement identifiers. Only *Evaluation* and *R
   table(columns: (auto,1fr),
     table.header[Class][Applicable requirements],
     [QR],[#ids("DOC",1,2,4,5,6,8,9,10,12,13), #ids("REQ",1,3,4,5,6,7,8,9,10,11,12,13,14,16,17,18,19,20,21,22,23,24,25), #ids("ISS",3), #ids("VOC",1)],
-    [AP],[#ids("DOC",1,2,4,5,6,8,9,12,13), #ids("PRE",1,2,3,5,6,7,8,10,11), #ids("ANS",1), #ids("ALG",10), #ids("VOC",1)],
-    [V],[#ids("CNF",1,2), #ids("DOC",1,3,4,5,7,9,11,13), #ids("REQ",2,3,15,17,18), #ids("PRE",4,9,10,11), #ids("ISS",1,3,6), #ids("ANS",2,7), #ids("AUT",2,5,6), #ids("CHK",6), #ids("STM",5), #ids("HASH",3), #ids("ALG",1,2,3,4,10,11,12,13,14)],
+    [AP],[#ids("DOC",1,2,4,5,6,8,9,12,13), #ids("PRE",1,2,3,5,6,7,8,10,11), #ids("MOD",2), #ids("ANS",1), #ids("ALG",10), #ids("VOC",1)],
+    [V],[#ids("CNF",1,2), #ids("DOC",1,3,4,5,7,9,11,13), #ids("REQ",2,3,15,17,18), #ids("PRE",4,9,10,11), #ids("ISS",1,3,6), #ids("ANS",2,7), #ids("AUT",2,5,6), #ids("MOD",2), #ids("CHK",6), #ids("STM",5), #ids("HASH",3), #ids("ALG",1,2,3,4,10,11,12,13,14)],
     [H],[#ids("CNF",1,2), #ids("DOC",1,3,4,5,7,9,11,13), #ids("REQ",3,20), #ids("PRE",4,7,11), #ids("ISS",1,3,6), #ids("DAT",5), #ids("ANS",1,4,5,7), #ids("AUT",2,6), #ids("MOD",1), #ids("HASH",3), #ids("ALG",1,2,3,4,5,6,7,8,9,14,15)],
     [M],[#ids("DOC",5,11), #ids("ISS",1,4,5,6), #ids("DAT",1,2,3,4,5), #ids("ANS",1,2,3,4,6,7), #ids("AUT",1,3,4), #ids("MOD",1,2,3), #ids("CHK",1,2,3,4,5,7,8), #ids("STM",1,2,3,4,6), #ids("MTH",1,2,3,4,5,6,7,8,9,10,11), #ids("HASH",1,2), #ids("ALG",5,14)],
     [IP],[#ids("ISS",2)],

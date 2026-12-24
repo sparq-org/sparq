@@ -9,6 +9,7 @@ one accepted exchange with intermediate values from the document or view hashes
 to the method proof, and a rejection for each failing step of the
 #link("../zksparql-disclosure-methods/#sec-disc-algorithms")[algorithms] and each binding row of Table 6.
 
+- *Signature modes.* Expect `revealed` for full disclosure and selective `ecdsa-sd-2023`, and `hidden` for selective `bbs-2023`. Reject a mismatched entry or presentation mode and any `revealedSignature` records.
 - *Queries.* The cases for #link("../zksparql-disclosure-methods/#req-disc-3")[DISC-3]
   include `ASK {}`, `ASK { ?s ?p ?o }` and a correlated `FILTER EXISTS`.
   For a `FILTER` over literals of an unrecognized datatype, only the specified

@@ -46,10 +46,8 @@ which credential supplied each fact. Route DER-13 requests to the authenticated 
 [Single-issuer scope](https://github.com/sparq-org/sparq/pull/7401) ·
 [Shared roster](https://github.com/sparq-org/sparq/pull/7403)
 
-These findings apply to the packages' typed APIs. The implementation companion describes an
-earlier compiler stage, and the proposed OpenID4VP mapping selects bearer presentations.
-JSON-LD exchange and binding the OpenID4VP presentation to its holder are separate transport
-work. [Implementation snapshot](../site/specs/zksparql-answers-implementation.typ) ·
+These findings apply to the packages' typed APIs. JSON-LD exchange over OpenID4VP is separate
+transport work. [Implementation report](../site/specs/zksparql-implementation-report.typ) ·
 [Transport mapping](../site/specs/zksparql-answers-oid4vp.typ)
 
 ## Dataset agreement and repeated questions

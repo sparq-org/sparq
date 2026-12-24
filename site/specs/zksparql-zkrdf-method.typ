@@ -237,12 +237,12 @@ Row anchors use `decl-<n>`.
   [#decl("2")],[1],[Proof],[Each credential contributes a masked view and a signature proof. Range proofs cover hidden integers and dates. `Verify` evaluates ASK on the masked graph.],[@sec-zkrdf-prove, @sec-zkrdf-verify],
   [#decl("3")],[2],[Verification],[Anyone with the stored request, statement and proof can verify. The holder proves alone.],[@sec-zkrdf-verify],
   [#decl("4")],[3],[Queries],[SPARQL 1.2 ASK, one basic graph pattern, integer/date comparisons, refusals R1/R2],[@sec-zkrdf-queries],
-  [#decl("5")],[4],[Result],[Contained, disclosed, `true`],[@sec-zkrdf-queries],
+  [#decl("5")],[4],[Result],[Contained, hidden, `true`],[@sec-zkrdf-queries],
   [#decl("6")],[5],[Trust],[Issuer and verifier conditions in Table 13],[@sec-zkrdf-trust],
   [#decl("7")],[6],[Disclosures],[Ordered `view` with labels, range keys in `ranges` order and one pair `(a,b)` per signature proof, where `b=a*SK` for issuer secret key SK],[@sec-zkrdf-learns, @sec-zkrdf-correlation],
   [#decl("8a")],[7],[Compatibility],[Table 6 lists compatible profiles. Both forms supply quads without context URLs or digests.],[@sec-zkrdf-suites],
   [#decl("8b")],[8],[Dataset],[Views have graph names `g0`, `g1`, … in holder order. ASK reads the default graph. #rref("ZKRDF-32") binds P and V.],[@sec-zkrdf-dataset],
-  [#decl("8c")],[9],[Policy and mode],[Listed keys, disclosed. `DecodeTrustList` always fails.],[@sec-zkrdf-suites, @sec-zkrdf-supports],
+  [#decl("8c")],[9],[Policy and mode],[Listed keys, hidden. `DecodeTrustList` always fails.],[@sec-zkrdf-suites, @sec-zkrdf-supports],
   [#decl("8d")],[9],[Checks],[`Supports` rejects credential checks. There is no snapshot digest.],[@sec-zkrdf-supports],
   [#decl("8e")],[10],[Limits],[Version constants in Table 8],[@sec-zkrdf-entry],
   [#decl("9")],[10],[Entry],[Empty `verificationKey`, Table 7 `parameters`, `EstablishKey`],[@sec-zkrdf-entry],
@@ -384,7 +384,7 @@ query. It uses unbounded integer arithmetic. Let `min64=−2^63` and `max64=2^63
 A #dfn[provable solution] matches the triple patterns and binds each compared variable
 to a comparable literal of its kind within bounds.
 
-#rid("ZKRDF-5") `ResultKind(disclosed)` MUST return the contained result kind.
+#rid("ZKRDF-5") `ResultKind(hidden)` MUST return the contained result kind.
 
 #rid("ZKRDF-6") `Verify` MUST preserve placeholder labels during evaluation.
 It MUST count a triple-pattern match on the masked graph exactly when each
@@ -419,7 +419,7 @@ of 13 December 2026. Empty cells are inapplicable.
 #compact(size: 7.5pt)[
 #table(columns: (auto,auto,0.95fr,0.8fr,1fr,0.9fr,1.45fr,1fr,auto), inset: 2pt,
   table.header([Profile],[Identifier],[Specified],[Issuer policy],[Signature mode],[Entry point],[In sparq],[Vector],[Note]),
-  [`urn:sparq:vcq:zkrdf:`#dbr`ground-statements:v2`],[`zkrdf-bbs-sha256-v1`],[Yes],[Listed keys],[Disclosed],[`Verify` with the stored request],[Predecessor `urn:sparq:`#dbr`vcq:method:`#dbr`zkrdf:v1` (#link(<sec-zkrdf-status>)[Appendix B])],[None, planned (#link(<sec-zkrdf-vectors>)[Appendix A])],[],
+  [`urn:sparq:vcq:zkrdf:`#dbr`ground-statements:v2`],[`zkrdf-bbs-sha256-v1`],[Yes],[Listed keys],[Hidden],[`Verify` with the stored request],[Predecessor `urn:sparq:`#dbr`vcq:method:`#dbr`zkrdf:v1` (#link(<sec-zkrdf-status>)[Appendix B])],[None, planned (#link(<sec-zkrdf-vectors>)[Appendix A])],[],
   [`vcq:DataIntegrityRdfc`],[`eddsa-rdfc-2022`],[No],[],[],[],[No],[None],[a],
   [`vcq:DataIntegrityRdfc`],[`ecdsa-rdfc-2019`#dbr P-256 or P-384],[No],[],[],[],[No],[None],[a],
   [`vcq:DataIntegrityJcs`],[`eddsa-jcs-2022`],[No],[],[],[],[No],[None],[a],
@@ -518,7 +518,7 @@ The `inProofHash` member MAY occur.
 #table(columns: (auto,auto,1fr),
   table.header([Member],[Value],[Meaning]),
   [`disclosure`],[`"maskedStatements"`],[Send masked views],
-  [`mode`],[`"disclosed"`],[Signature mode],
+  [`mode`],[`"hidden"`],[Signature mode],
   [`parameters`],[`{}`],[Reserved],
   [`profile`],[`"positiveDisclosed"`],[Table 4 fragment],
   [`suite`],[Table 3 suite string],[All credentials],
@@ -566,7 +566,7 @@ zeroes. Encode points and scalars as strings `hex(ser(x))` (@sec-zkrdf-notation)
 )
 ]
 
-In disclosed mode (#msec("sec-modes")), even full disclosure sends masked views.
+BBS proofs of knowledge hide the issuer signatures (#msec("sec-modes")). The verifier receives masked views even when the holder selects every row.
 The holder retains both credential forms. `Verify` 5–11 replace Obtain
 Credential Graph and query evaluation (#mreq("VCQ-MOD-3")).
 
@@ -629,7 +629,7 @@ and its BBS signature (issuer proof). The base form serializes both.
 #compact[
 #table(columns: (1fr,1.6fr,auto,1fr,1fr,auto),
   table.header([Profile],[Mechanism and identifier],[Signs],[Revealed-mode message],[Coverage],[Mode]),
-  [Table 3 profile IRI],[One BBS signature on graph messages, Table 3 `suite`],[RDF],[Undefined],[`whole` for the base form, `view` for the view form],[Disclosed],
+  [Table 3 profile IRI],[One BBS signature on graph messages, Table 3 `suite`],[RDF],[Undefined],[`whole` for the base form, `view` for the view form],[Hidden],
 )
 ]
 
@@ -793,7 +793,7 @@ issuer publishes `PK=BP2*SK` and a set of triples `graph`. Use the input suite's
 + Require the implementation to support the configuration named by `entry.parameters`.
 + Fail if `holderBinding`, `statusPolicy`, `validityTime` or `earliestCreated`
   occurs. This is the method's only failure “on a credential check”.
-+ Require listed keys, `disclosed` in `signatureMode` and nonzero `maxResultSize`
++ Require listed keys, `hidden` in `signatureMode` and nonzero `maxResultSize`
   (true has size one).
 + Reject `inputCommitment` (#mreq("VCQ-ANS-3")).
 + Apply #rref("ZKRDF-36").
@@ -809,13 +809,13 @@ Step 3 of #msec("sec-alg-admit") calls *`EstablishKey`*.
 
 Create and #msec("sec-alg-result") call `ResultKind(mode)`.
 
-+ For `disclosed`, return the result kind in #rref("ZKRDF-5"). Otherwise fail.
++ For `hidden`, return the result kind in #rref("ZKRDF-5"). Otherwise fail.
 
 `DecodeTrustList(bytes)` (#msec("sec-alg-policy")) always fails.
 
 == Selection, Derive, Order and GraphName <sec-zkrdf-dataset>
 
-A #dfn[selection] is the holder service's plan for an (entry, `disclosed`) pair
+A #dfn[selection] is the holder service's plan for an (entry, `hidden`) pair
 at Create 4. It lists credentials, their `filled` index sets and `rangeKeys`.
 The plan includes one shared #dfn[injective] map `labels` that assigns different
 labels to distinct hidden terms (#rref("ZKRDF-13")).
@@ -830,7 +830,7 @@ Even with a plan, policy resolution, `Derive` and Build each run and can fail
 *`Derive`* (Create 6) takes `mode`, `policy`, a base form `credential` and its
 `plan`. Failure raises `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
-+ Require `mode` to be `disclosed`.
++ Require `mode` to be `hidden`.
 + Set `position` to the index of `credential.verificationMethod` in the policy's
   key table. Fail if the record is absent.
 + Withhold indices outside this credential's `filled` set. At each filled index,
@@ -847,7 +847,7 @@ including one that fills extra rows or shows a term at every occurrence.
 #rid("ZKRDF-22") P SHOULD use the selection returned by Choose Selection.
 
 At Create 4, *Choose Selection* searches for a counted solution within the
-prefix bound for a candidate (entry, `disclosed`) pair. It takes the request,
+prefix bound for a candidate (entry, `hidden`) pair. It takes the request,
 the entry's `Supports` key table, the holder's profile base forms that pass
 Obtain Credential Graph with `keyFor` from that table, and the resulting graphs.
 
@@ -869,7 +869,7 @@ Choose Selection yields well-formed views with a counted solution #cite("ZKSPARQ
 *`Order`* (Build 2) takes `mode` and admitted view forms `credentials` with issuer
 records. Failed tests raise `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
-+ Require `mode` to be `disclosed`. Require each record to have the configuration's
++ Require `mode` to be `hidden`. Require each record to have the configuration's
   profile and `coverage=view`.
 + Require each key position to select the record for the verification method
   in the corresponding base form.
@@ -917,7 +917,7 @@ a credential view with the RDF conversion of @sec-zkrdf-profile-steps
 `Commit` takes resolved `policy`, `mode`, C and `salt`.
 Create 9 omits `salt` because the method is unsalted.
 
-+ Fail if `salt` is present.
++ Require `mode` to be `hidden` and `salt` to be absent.
 + Set `views` to C's ordered `view` array (Table 9).
 + Return `iph(json(views))` (32 bytes).
 
@@ -938,7 +938,7 @@ masked views #cite("ZKSPARQL-SECURITY").
 + Set `declaration` to this object with `suite=entry.parameters.suite`.
   The declaration claims only that a solution exists.
   ```
-  {"method":"urn:sparq:vcq:method:zkrdf:v2","signature_mode":"disclosed","cryptosuite":suite,"evidence":"selectively disclosed credentials","publicly_verifiable":true,"complete":false}
+  {"method":"urn:sparq:vcq:method:zkrdf:v2","signature_mode":"hidden","cryptosuite":suite,"evidence":"selectively disclosed credentials","publicly_verifiable":true,"complete":false}
   ```
 + Set `keys` to the array of `hex(ser(PK))` strings in key table order and
   `digestBytes` to the array of h's 32 integers in byte order.
@@ -967,7 +967,7 @@ Injectivity on accepted results is assumed under
   [`policy`],[Ordered `trusted_issuers`, h with #rref("ZKRDF-36") for issuer and verification method IRIs, profiles and #rref("ZKRDF-8") omissions],
   [`inputCommitment`],[Recomputed k compared and challenged],
   [`result`],[`EncodeResult` constant in challenge],
-  [`signatureMode`],[Required `disclosed` in statement and `declaration`],
+  [`signatureMode`],[Required `hidden` in statement and `declaration`],
   [`revealedRecords`],[Required empty],
   [`resultKind`],[Required contained result],
 )
@@ -1126,7 +1126,7 @@ Verification uses no verifier environment, time or local trust. Failure raises `
 
 + Set `intervals` to the output of Compute Intervals.
   Set `v=Parse(methodProof,number of compared variables)`.
-+ In `statement`, require `signatureMode=disclosed`, empty `revealedRecords`
++ In `statement`, require `signatureMode=hidden`, empty `revealedRecords`
   and a contained `resultKind`. Require `policy` to be an authorization set
   and `EncodeResult(statement.result)` to succeed.
 + Apply #rref("ZKRDF-36"). Construct `keyTable` from `statement.policy` per #rref("ZKRDF-8").
@@ -1319,7 +1319,7 @@ This section is non-normative.
 
 == What the verifier learns <sec-zkrdf-learns>
 
-With listed keys and disclosed mode, both configurations disclose Table 2 row 7
+With listed keys and hidden mode, both configurations disclose Table 2 row 7
 beyond the statement.
 
 - The verifier sees shown triples, each masked row's predicate and visible terms,
@@ -1449,7 +1449,7 @@ a task under its requirement identifier.
   [#rref("ZKRDF-2")],[Verifier outputs and failures],[V],[@sec-zkrdf-conformance],
   [#rref("ZKRDF-3")],[Issuer component output and failure],[I],[@sec-zkrdf-conformance],
   [#rref("ZKRDF-4")],[Query fragment and interval computation],[V],[@sec-zkrdf-queries],
-  [#rref("ZKRDF-5")],[Result kind for disclosed mode],[V],[@sec-zkrdf-intervals],
+  [#rref("ZKRDF-5")],[Result kind for hidden mode],[V],[@sec-zkrdf-intervals],
   [#rref("ZKRDF-6")],[Counted solutions and label preservation],[V],[@sec-zkrdf-intervals],
   [#rref("ZKRDF-7")],[Issuer public key and Multikey encoding],[I, P, V],[@sec-zkrdf-suites],
   [#rref("ZKRDF-8")],[Key table selection and order],[P, V],[@sec-zkrdf-suites],

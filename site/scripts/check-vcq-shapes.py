@@ -783,6 +783,17 @@ def repeats(v, where, exempt=False):
     return errs
 
 
+# The request terms of the issuance profiles that the vocabulary defines (Table 4).
+PROFILE_TERMS = {str(p)[len(VCQ):] for p in
+                 vocab.subjects(rdflib.RDF.type, rdflib.URIRef(VCQ + "IssuanceProfile"))}
+
+
+def external_iri(v):
+    """An absolute IRI outside the vcq namespace, whose names have request terms instead. A compact
+    IRI on the `vcq` prefix of the context also names a vcq term (VCQ-DOC-13, VCQ-REQ-11)."""
+    return bool(ABSOLUTE_IRI.match(v)) and not v.startswith((VCQ, "vcq:"))
+
+
 def json_errors(doc, shape, open_issuers, where="top", step3=False, step5=False):
     """Breaches of the JSON-level rules of VCQ-DOC-13 in one object and the objects inside it.
 
@@ -870,6 +881,9 @@ def json_errors(doc, shape, open_issuers, where="top", step3=False, step5=False)
                     errs.append(f"{where}.{m}: boolean expected")
             elif not isinstance(x, str):
                 errs.append(f"{where}.{m}: string expected")
+            elif m == "securingMechanism" and x not in PROFILE_TERMS and not external_iri(x):
+                errs.append(f"{where}.{m}: {x!r} is neither a Table 4 term nor an external "
+                            "profile's absolute IRI")
     return errs
 
 
@@ -904,6 +918,9 @@ def doc_json_errors(doc, request=None, step3=False):
 
 JSON_POSITIVE = {
     "Example 1 request": (req, None),
+    "securingMechanism as an external profile IRI (VCQ-REQ-11)": (
+        merged(req, trustedIssuers=[dict(req["trustedIssuers"][0], securingMechanism=[
+            "https://profiles.example/custom"])]), None),
     "Example 1 presentation": (pres, req),
     "Example 3 request (open issuers)": (open_req, None),
     "Example 3 record: Multikey object under open issuers": (open_pres, open_req),
@@ -1114,6 +1131,12 @@ SINGLE = {
         merged(open_req, trustedIssuers=[dict(open_tr, type=["OpenIssuers"])]), UNSUPPORTED),
     "second Multikey object for one id without controller (VCQ-DOC-13)": (
         JSON_NEGATIVE["second Multikey object for one id without controller"][0], MALFORMED),
+    "securingMechanism as the full IRI of a Table 4 profile (VCQ-REQ-11)": (
+        merged(open_req, trustedIssuers=[dict(open_tr, securingMechanism=[
+            VCQ + "DataIntegrityRdfc"])]), MALFORMED),
+    "securingMechanism as a compact IRI (VCQ-REQ-11)": (
+        merged(open_req, trustedIssuers=[dict(open_tr, securingMechanism=["vcq:Columns"])]),
+        MALFORMED),
     "listed-keys Multikey id as a blank node identifier (VCQ-DOC-13)": (
         merged(req, trustedIssuers=[dict(req["trustedIssuers"][0], verificationMethod=[
             dict(mk, id="_:k")])]), MALFORMED),
@@ -1206,6 +1229,9 @@ RECORDS = {
         merged(two_pres, revealedSignature=[rec0, dict(rec1, issuer="https://other.example/")]),
         REVEALED),
     "record without signatureValue": (NEGATIVE["record without signatureValue"], REVEALED),
+    "record whose securingMechanism is the full IRI of a Table 4 profile": (
+        merged(open_pres, revealedSignature=[dict(record, securingMechanism=VCQ + "Columns")]),
+        REVEALED),
     "record whose Multikey has another type": (
         NEGATIVE["record whose Multikey has another type (VCQ-PRE-6)"], REVEALED),
     "record whose Multikey type is spelled as a compact IRI": (

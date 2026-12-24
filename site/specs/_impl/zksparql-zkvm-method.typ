@@ -210,7 +210,7 @@ image. Guest approval remains pending.
 
 Table 14 covers sparq on 16 December 2026 (`4b18f3d58`). For ECDSA SD and baseline BBS,
 private evaluation verifies the issuer’s original proof, the base proof (#link("../zksparql-answers/#req-vcq-iss-1")[VCQ-ISS-1]).
-Disclosed development replay verifies derived views. For ECDSA SD, evidence covers
+Native development replay verifies derived views. Under the current definitions, BBS uses hidden mode and the other suites use revealed mode. For ECDSA SD, evidence covers
 contained positive ASK answered `true`. The other six suites give exact answers.
 
 #table(

@@ -80,7 +80,6 @@ A point generates the #dfn[subgroup] of all its multiples.
   table.header([*Mode* (#msec("sec-modes"))],[*Who checks issuer signatures?*]),
   [Hidden],[The method proof],
   [Revealed],[The verifier service],
-  [Disclosed],[The method's Verify operation],
 )
 
 Circuit configurations `K1`, `K2` and `K2P` support hidden or revealed

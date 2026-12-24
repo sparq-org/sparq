@@ -132,9 +132,9 @@ Request, list and presentation limits precede processing. Symmetric blank nodes 
 
 == Observable information and consent <sec-sec-privacy>
 
-The verifier observes the result, k, method, applicable list, mode disclosures and leakage in #cite("ZKSPARQL-ANSWERS") Table 5. CONSTRUCT can collapse matches. Singleton policies identify hidden issuers. #mreq("VCQ-MTH-11") defines request-determined, fresh and recurring observations and the unlinkability test. Variable lengths, agreed or unsalted commitments, identifiers and revealed evidence can identify holders even after approval.
+The verifier observes the result, k, method, applicable list, signature evidence (#cite("ZKSPARQL-ANSWERS") Table 5) and the claims specified by the method. CONSTRUCT can collapse matches. Singleton policies identify hidden issuers. #mreq("VCQ-MTH-11") defines request-determined, fresh and recurring observations and the unlinkability test. Variable lengths, agreed or unsalted commitments, identifiers and revealed evidence can identify holders even after approval.
 
-Private method or mode selection partitions holders at fixed result. Approval covers actual views, joins, options, identifiers, labels, equalities, positions, encodings, counts, commitments and receipt fields. Holders can refuse even when every mode reveals records (#mreq("VCQ-ALG-8")).
+Private method or mode selection partitions holders at fixed result. Approval covers actual views, joins, options, identifiers, labels, equalities, positions, encodings, counts, commitments and receipt fields. Holders can refuse any method or mode (#mreq("VCQ-ALG-8")).
 
 Cross-service cutoffs can narrow birth dates to one day. Query histories record activity. Restricted errors and substitution reduce refusal signals, though silence remains visible. Results can expose claims about other people. Live controller lookups reveal the issuer and time to the document host and possibly the issuer.
 
@@ -216,12 +216,12 @@ A nonzero date code binds date, predicate and position. Subject substitution pre
 
 #table(
   columns: (1fr,4fr),
-  table.header([Table 9 mode, Schnorr suite], [Observations]),
+  table.header([Table 9, Schnorr suite], [Observations]),
   [All], [The request fixes the suite, schema, capacities, pages, type digest and access plan. Reading all slots hides lengths and counts. Entry and mode choices and variable proof or record counts recur.],
   [Hidden], [The result and method data remain public.],
-  [Revealed], [Indexed records repeat m and the signature. The verification method IRI recurs unless the request has one authorization entry. Holders retain salts.],
-  [Open], [Records add the issuer IRI, key and controller. The issuer and verification method IRIs determine the identity digest.],
-  [Disclosed], [Graph, salt, signature and checks expose roots, rows, codes and counts.],
+  [Revealed, records], [Indexed records repeat m and the signature. The verification method IRI recurs unless the request has one authorisation entry. Holders retain salts.],
+  [Revealed, open issuers], [Records add the issuer IRI, key and controller. The issuer and verification method IRIs determine the identity digest.],
+  [Revealed, whole credentials], [Graph, salt, signature and checks expose roots, rows, codes and counts.],
 )
 
 The provisional revealed suites (COL-42–47) use `LINKHDR1` and `LINKMSG1`. The halves of the `LINKKEY1` SHA-256 digest of the framed suite and key replace Baby Jubjub coordinates. Each request needs explicit consent. Even fresh proofs expose stable digests and signatures.
@@ -543,7 +543,7 @@ The domain identifies the verifier and `aud` identifies the token recipient. The
 
 In #cite("ZKSPARQL-DISCLOSURE"), DA4 assumes correct fixed-context conversion, canonicalization, suite verification, Build, Commit, evaluation and comparison. DA5 covers cryptography. DA6 assumes conforming serialization and independent salts and BBS draws. Table 8 tests derived checks and published P-256 RDF. BBS headers have published examples. Verifier recomputation remains assumed.
 
-The disclosure frame (DISC-11) supplies a direct witness. After the service checks `maxResultSize`, Verify recovers the salt (step 2) and checks even nonmatching credentials (step 5). Build or selective checks establish S1 distinctness. Steps 7–8 recompute k (S2) and compare results (S3). Table 6 bounds give S4 without credential checks.
+The disclosure frame (DISC-11) supplies a direct witness. After the service checks `maxResultSize`, Verify recovers the salt (step 2) and checks even nonmatching credentials (step 5). Obtain verifies issuer signatures for full disclosure and selective ECDSA in revealed mode. For selective BBS it verifies proofs of knowledge in hidden mode. Build or selective checks establish S1 distinctness. Steps 7–8 recompute k (S2) and compare results (S3). Table 6 bounds give S4 without credential checks.
 
 In selective disclosure (SD), each ECDSA base retains its scoped public key. DA2 assumes one base proof per issuer and graph. Distinct keys then imply distinct credentials. Randomized BBS proofs obscure base identity, so each issuer contributes at most one credential. DA1’s injective label maps combine across blank scopes. DA3 preserves whole-graph admission and issuer. View order preserves names and issuer graphs.
 
@@ -640,7 +640,7 @@ Under SA3 the first three BBS responses reconstruct both commitments. Challenge 
 
 For each bit, #cite("CDS94") combines a real branch and a branch simulated backwards whose challenges sum to c. Verification restores both initial points. Opposite mask signs cancel lower and upper commitment contributions under c.
 
-Direct completeness requires disclosed contained mode, common datatypes, Table 2 proof size and an ordered, bounded witness outside R1/R2 with term equality. Prove 3 and Verify 5 agree on truth. Nonidentity A, B and `B−A·e` with nonzero randomizers keep derived points nonidentity. Step 9 redraws tested zeros. Create needs a feasible selection and assignment. A common map alone can allow shorter labels or keys in only one sharing view.
+Direct completeness requires hidden mode, a contained result, common datatypes, Table 2 proof size and an ordered, bounded witness outside R1/R2 with term equality. Prove 3 and Verify 5 agree on truth. Nonidentity A, B and `B−A·e` with nonzero randomisers keep derived points nonidentity. Step 9 redraws tested zeros. Create needs a feasible selection and assignment. A common map alone can allow shorter labels or keys in only one sharing view.
 
 == zkRDF binding and possession <sec-sec-zkrdf-binding>
 

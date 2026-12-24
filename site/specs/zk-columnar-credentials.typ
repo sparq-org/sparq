@@ -74,7 +74,7 @@ Issuer policy (#msec("sec-issuer-auth")) admits the signing key.
   [Issuer],[Create Proof],
   [Holder service],[Verify Proof during Obtain Credential Graph #msec("sec-profile-columns"), then #rref("COL-33")],
   [Proof method],[Column opening (§3.7) in hidden and revealed modes],
-  [Verifier],[Revealed — Signature Verification on `signedMessage` and `signatureValue` in Check Revealed Signature Records #msec("sec-alg-records"). Disclosed — Verify Proof via Obtain Credential Graph #mreq("VCQ-MOD-3").])
+  [Verifier],[In revealed mode, run Signature Verification on records (#msec("sec-alg-records")) or Verify Proof through Obtain Credential Graph on whole credentials (#mreq("VCQ-MOD-3")).])
 
 == Terminology <sec-col-terminology>
 
@@ -88,7 +88,7 @@ Issuer policy (#msec("sec-issuer-auth")) admits the signing key.
   [#cite("SHACL")],[Shapes graph, data graph, focus node, validation report],
   [#msec("sec-terminology")],[Issuance profile, issuer proof, issuer record, signed message, authorization set and entry, trust requirement, proof method, method proof, witness, holder service, credential graph, credential check],
   [#msec("sec-conversion"), #msec("sec-issuance-model")],[Credential root, context loader],
-  [#msec("sec-shapes"), #msec("sec-modes")],[Shape, hidden, revealed and disclosed modes],
+  [#msec("sec-shapes"), #msec("sec-modes")],[Shape, hidden and revealed modes],
   [#msec("sec-trust"), #mreq("VCQ-DAT-3"), #mreq("VCQ-REQ-22")],[Open issuers, issuer graph, `statusPolicy`],
   [SIG],[Baby Jubjub Schnorr, subgroup order `L`, signature bytes, Multikey encoding])
 
@@ -709,7 +709,7 @@ This section is non-normative.
 
 Openings hide page lengths and `n`. Hidden mode reveals only results
 and public method data. Revealed records keep salts private
-(#mreq("VCQ-PRE-7")). Disclosed credentials expose the projection
+(#mreq("VCQ-PRE-7")). Whole credentials expose the projection
 #cite("ZKSPARQL-SECURITY").
 
 #tab((2fr,1.4fr,2fr,1.8fr),[Schnorr observations classified under #mreq("VCQ-MTH-11").],
@@ -722,14 +722,14 @@ and public method data. Revealed records keep salts private
   [Verification method IRI],[Revealed],[`verificationMethod`],[Recurring unless one authorization entry],
   [Issuer IRI, key, controller],[Revealed, open issuers #mreq("VCQ-PRE-6")],[`issuer` and `verificationMethod` object],[Recurring],
   [Identity digest],[Revealed],[Issuer and verification method IRIs],[Function of both],
-  [Graph, salt, signature, checks],[Disclosed],[Credential and `proofValue`],[Recurring],
-  [`m`, digests, roots, rows, codes, `n`],[Disclosed],[Projection],[Recurring],
+  [Graph, salt, signature, checks],[Revealed],[Credential and `proofValue`],[Recurring],
+  [`m`, digests, roots, rows, codes, `n`],[Revealed],[Whole credential projection],[Recurring],
   [Holder's entry and mode selections],[All],[Presentation],[Recurring])
 
 In §3.8 the only extra disclosures are `m` and the issuer signature,
 both stable per credential. Any verifier, issuer or observer can link
 presentations of that credential. The salt stays private.
-Revealed and disclosed modes are linkable. Hidden unlinkability requires
+Revealed mode is linkable. Hidden unlinkability requires
 request-determined or fresh observations apart from the result
 (#mreq("VCQ-MOD-1"), #mreq("VCQ-MTH-11")) #cite("ZKSPARQL-SECURITY").
 

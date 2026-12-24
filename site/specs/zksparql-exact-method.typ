@@ -75,7 +75,7 @@ COL defines page, cell, family and column opening. Let S=`maxCredentials`. The f
 
 == Method declaration <sec-exact-declaration>
 
-#rid("EXACT-2") For #iri("urn:sparq:vcq:method:exact-g16:v1"), ResultKind MUST return `exact` for `vcq:hidden` over whole `vcq:Columns` credentials and fail otherwise. Accept only `freshProof`, explicit or default (#mreq("VCQ-REQ-24")). Reject entries with `parameters.inProofHash`. Derive is inapplicable. Anyone can verify the noninteractive BN254 proof #cite("GROTH16") with x and the approved verifying key (VK).
+#rid("EXACT-2") For #iri("urn:sparq:vcq:method:exact-g16:v1"), ResultKind MUST return `exact` for `vcq:hidden` over whole `vcq:Columns` credentials and fail otherwise. Accept only `freshProof`, explicit or default (#mreq("VCQ-REQ-24")). Reject entries with `parameters.inProofHash`. Only the query answer conveys credential claims. Derive is inapplicable. Anyone can verify the noninteractive BN254 proof #cite("GROTH16") with x and the approved verifying key (VK).
 
 #table(columns: (26%,1fr),
   table.header([#mreq("VCQ-MTH-5") items],[Provisions]),

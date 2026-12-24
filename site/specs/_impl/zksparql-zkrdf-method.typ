@@ -14,6 +14,7 @@ The plan covers every fallible step of `Derive`, `Order`, `Prove`, `Verify`, Par
 condition. For Create and `Prove` the vectors record the first error and whether
 the holder service calls `decide`.
 
+- *Signature mode.* Expect `hidden` in the entry, presentation and binding digest declaration. Reject `revealed` at `ResultKind` and a nonempty `revealedRecords` at `Verify`.
 - *Identifiers.* Expect `Supports` to accept valid mixed profiles and listed keys.
   For invalid identifiers under #link("../zksparql-zkrdf-method/#req-zkrdf-36")[ZKRDF-36],
   expect `Supports` and `Verify` to fail and direct `Prove` to fail at step 1

@@ -329,7 +329,7 @@ only when the vector supplies the EP reply.
   [#decl("4")], [Queries], [The method supports SPARQL 1.2 #cite("SPARQL12-QUERY") SELECT, ASK and CONSTRUCT over the default graph with simple entailment (@sec-tee-queries).],
   [#decl("5")], [Result kind], [Exact answer (#rref("TEE-4"))],
   [#decl("6")], [Trust], [@sec-tee-trust and @sec-tee-pq],
-  [#decl("7")], [Beyond x], [See @sec-tee-learns and @sec-tee-link for document contents, proof length and response timing.],
+  [#decl("7")], [Disclosures], [Only the query answer conveys credential claims. See @sec-tee-learns and @sec-tee-link for document contents, proof length and response timing.],
   [#decl("8a")], [Compatibility], [See Table 4. EP reads RDF quads. The holder service runs Obtain Credential Graph (#mreq("VCQ-ISS-1")) on each JSON document. Verify Proof and Convert Payload (#msec("sec-conversion")) both convert to RDF using the #msec("sec-issuance-model") loader with only the two protocol contexts of #mreq("VCQ-DOC-2"), held locally under #mreq("VCQ-DOC-3") (#msec("sec-vocab-defs")). On the first load of another context via a credential or node `@context`, scoped context or `@import`, Obtain Credential Graph raises `CREDENTIAL_NOT_ADMITTED_ERROR`.],
   [#decl("8b")], [Dataset], [Assign `g0`, `g1`, … to whole credentials by ascending document hash. Refuse repeated identity values.],
   [#decl("8c")], [Issuers and modes], [Both suites support only listed keys with hidden signatures.],
@@ -699,7 +699,7 @@ Use the dataset text and issuance link of #zsec("sec-zkvm-dataset").
 Identical credentials, salt, suite, authorization table, limits and effective hash
 give the same k here and in the zkVM method’s hidden mode. One agreed request
 restricted to hidden mode can list both. Full disclosure #cite("ZKSPARQL-DISCLOSURE") gives the same k under
-the zkVM commitment conditions but requires a separate agreed request.
+the zkVM commitment conditions. It requires a separate request allowing revealed mode.
 
 Under #mreq("VCQ-MTH-10"), `EncodeResult` errors cause `RESULT_NOT_PROVABLE_ERROR`
 at `Evaluate` 5 and failure at `Verify` 3. At `Prove` 2 they cause refusal during

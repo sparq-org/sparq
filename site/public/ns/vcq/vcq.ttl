@@ -72,10 +72,10 @@ vcq:hidden a vcq:SignatureMode ; rdfs:label "hidden"@en ;
   rdfs:comment "The proof shows the credentials are signed without revealing the signatures."@en ;
   rdfs:isDefinedBy spec:sec-modes .
 vcq:revealed a vcq:SignatureMode ; rdfs:label "revealed"@en ;
-  rdfs:comment "The signatures and signed messages are given to the verifier, which checks them itself."@en ;
+  rdfs:comment "The verifier receives the issuer signatures, in records or in the method proof, and checks them itself."@en ;
   rdfs:isDefinedBy spec:sec-modes .
-vcq:disclosed a vcq:SignatureMode ; rdfs:label "disclosed"@en ;
-  rdfs:comment "The credentials, or selectively disclosed presentations of them, are given to the verifier."@en ;
+vcq:disclosed a rdfs:Resource ; rdfs:label "disclosed (reserved)"@en ; owl:deprecated true ;
+  rdfs:comment "Reserved name of a former signature mode, kept because the published context maps it. Each proof method specifies which claims the verifier sees."@en ;
   rdfs:isDefinedBy spec:sec-modes .
 
 vcq:freshProof a vcq:ReuseMode ; rdfs:label "fresh proof"@en ;

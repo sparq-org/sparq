@@ -146,7 +146,7 @@ Brackets give the main specification’s item numbers. A dash marks a supplement
   [#decl("4")],[Queries \[3\]],[SPARQL 1.2 SELECT, ASK and CONSTRUCT, default graph, simple entailment (@sec-zkvm-queries)],
   [#decl("5")],[Result kind \[4\]],[Exact answer (#rref("ZKVM-5"))],
   [#decl("6")],[Trust \[5\]],[@sec-zkvm-trust and @sec-zkvm-pq],
-  [#decl("7")],[Beyond the statement \[6\]],[@sec-zkvm-learns and @sec-zkvm-link],
+  [#decl("7")],[Disclosures \[6\]],[Only the query answer conveys credential claims. See @sec-zkvm-learns and @sec-zkvm-link.],
   [#decl("8a")],[Compatibility \[7\]],[The guest reads RDF quads (Table~3). The holder service runs all of Obtain Credential Graph (#mreq("VCQ-ISS-1")). Verify Proof and Convert Payload both use the #msec("sec-issuance-model") loader for RDF conversion. It allows only the two protocol contexts with #mreq("VCQ-DOC-3") digests, including `https://www.w3.org/ns/credentials/v2` (#msec("sec-vocab-defs")). Obtain Credential Graph raises `CREDENTIAL_NOT_ADMITTED_ERROR` on the first attempt to load another context, including through a credential’s or node’s `@context`, a scoped context or `@import`.],
   [#decl("8b")],[Dataset \[8\]],[Whole credentials in ascending d order with distinct e and d (#rref("ZKVM-19"), #rref("ZKVM-20"))],
   [#decl("8c")],[Issuer policy and modes \[7\]],[Tables 4–5],
@@ -239,7 +239,7 @@ ECDSA means Elliptic Curve Digital Signature Algorithm #cite("VC-DI-ECDSA"). JCS
 
 #note[Native tests run outside the zkVM. Executor tests run compiled guests through journal publication #cite("ZKSPARQL-IMPL"). The #link("../zksparql-disclosure-methods/#sec-disc-vectors")[P-256 commitment comparison] uses full disclosure and native development replay (`ZkVm::development()`) #cite("ZKSPARQL-DISCLOSURE").
 
-For `ecdsa-sd-2023` and baseline `bbs-2023`, private evaluation checks the issuer’s original proof (the base proof, #mreq("VCQ-ISS-1")). Native development replay uses disclosed mode and verifies derived views. Table~3 lists the private paths separately from the `vcq:DataIntegritySd` profile for derived views.]
+For `ecdsa-sd-2023` and baseline `bbs-2023`, private evaluation checks the issuer’s original proof (the base proof, #mreq("VCQ-ISS-1")). Native development replay verifies derived views. Under #msec("sec-modes"), BBS proofs of knowledge give hidden mode and direct signature checks for the other suites give revealed mode. Table~3 lists the private paths separately from the `vcq:DataIntegritySd` profile for derived views.]
 
 *Table 3. Compatibility and missing constructions*
 
@@ -1016,7 +1016,7 @@ This section is non-normative.
 #table(columns:(auto,1fr),
   [Low-level host],[`zk/sparql-evaluator/host` supports seven suites in hidden mode. In revealed mode it checks detached signatures against journal messages for Ed25519 RDFC and Merkle, P-256 RDFC and ML-DSA-44 RDFC.],
   [Protocol host],[`host/src/vcq_authenticated.rs` admits only hidden `eddsa-rdfc-2022` and `mldsa44-rdfc-2024` with listed keys.],
-  [Answers adapter],[With a runner, `proof-methods/answers` offers all seven suites in hidden mode with listed keys. It accepts default-graph SELECT and ASK subject to the Table~3 result restriction. Disclosed development replay uses a separate IRI.],
+  [Answers adapter],[With a runner, `proof-methods/answers` offers all seven suites in hidden mode with listed keys. It accepts default-graph SELECT and ASK subject to the Table~3 result restriction. Native development replay uses a separate IRI.],
 )
 
 = Appendix C: Requirement index <sec-zkvm-req-index>
