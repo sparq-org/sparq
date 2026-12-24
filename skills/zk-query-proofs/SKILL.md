@@ -155,7 +155,8 @@ a selected missing variable from an expression error. COUNT and extrema
 skip failed operands. SUM and AVG skip missing variables, return zero on
 empty input and become unbound on errors or bound nonnumeric members.
 Private groups open each lexical operand and follow the engine's numeric
-promotion for integer subtypes, decimals, floats, doubles and overflow.
+promotion for integer subtypes, decimals, floats and doubles. Exact totals
+[never round](references/noir-expressions.md#differences-from-the-engine).
 ORDER BY rejects synthetic credential graph names, including aliases.
 GROUP_CONCAT treats them like other blank members.
 The public `OpeningProfile::Wide` allows 256-byte object spellings and IRIs

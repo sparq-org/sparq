@@ -92,14 +92,38 @@ expression error. For example, with `?x = "ok"`, the expression
 `?x IN (1 / 0, "ok")` is true. Each direct term retains its RDF
 comparison rules, including language tags and scoped blank identity.
 
-For a direct comparison, the engine first tries checked decimal arithmetic
-on both sides. If either side uses division, floating point or a value
-outside that representation, it compares the promoted values. `IN`
-compares promoted values directly. At the largest signed 64-bit integer
-`?x`, this makes `?x + 1 = ?x + 2` false and `(?x + 1) IN (?x + 2)` true.
-Both results also apply to private inputs. When both promoted values
-remain exact, comparing them preserves their order even if aligning
-their decimal scales would overflow a signed mantissa.
+Two exact operands compare exactly, also through `IN` and after a division.
+At the largest signed 64-bit integer `?x`, both `?x + 1 = ?x + 2` and
+`(?x + 1) IN (?x + 2)` are false. The comparison holds even if aligning the
+decimal scales would overflow a signed mantissa. An operand of type float or
+double promotes the other one.
+
+### Differences from the engine
+
+The engine rounds an integer result outside 64 bits to a double or returns
+it as a decimal. It reads a date whose instant does not fit 64-bit seconds as
+malformed. The query method answers exactly or refuses. The same rules apply
+to private operands, to `VALUES` and to constants, which the compiler
+evaluates itself.
+
+- Integer `+`, `-`, `*`, unary minus, `ABS`, `CEIL`, `FLOOR`, `ROUND`, SUM and
+  casts to `xsd:integer` are exact and keep the type `xsd:integer` in the
+  signed 128-bit range. A decimal has a signed 128-bit mantissa.
+- An exact operand or result outside that range refuses with `exact number
+  range`. This covers `/`, AVG and casts to decimal, float and double. The
+  refusal applies where a consumer needs the value. A type error of the same
+  operation takes precedence, as in `?x + "a"`.
+- A valid literal outside the range keeps its term. Unary plus,
+  `xsd:string`, `xsd:boolean`, a direct comparison with another exact
+  literal and `ORDER BY ?x` use its digits. `ORDER BY ABS(?x)` refuses.
+- A valid date, dateTime or dateTimeStamp without a 64-bit instant refuses
+  with `calendar range` when a comparison in its own family, ORDER BY, MIN,
+  MAX, a calendar accessor or a dateTime cast needs the instant. Term identity,
+  `STR`, `DATATYPE` and comparisons with other families need none.
+
+The interpreter returns `Error::Capacity` in these cases. `IF` and `COALESCE`
+evaluate every branch over private operands, so an unused branch can refuse.
+Over constants and `VALUES` only the selected branch counts.
 
 Ordinary numeric comparisons use the fixed comparison key and the
 request's full object width for scalar reads. `credential::SCALAR_CAPACITY`
@@ -174,8 +198,9 @@ the last in canonical input order. As in `ORDER BY`, a blank-node
 comparison uses the raw label, so
 the chosen term can reveal the relative order of private labels.
 
-Totals use numeric promotion and check the returned RDF spellings. An
-overflowing integer sum promotes to double. Even a constant operand
+Totals use numeric promotion and check the returned RDF spellings. A sum of
+integers stays exact in the signed 128-bit range and refuses outside it. Even a
+constant operand
 or an operand from `VALUES` may repeat privately after a join. The
 accumulator accounts for the selected rows. A missing variable contributes
 no member to `SUM` or `AVG`. A failed operand expression makes the total

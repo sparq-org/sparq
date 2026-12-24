@@ -804,13 +804,16 @@ For ORDER BY, the verifier uses `sparq_core::temporal::ExactTemporal` for
 disclosed keys. Private keys use the same calendar validation as suite
 openings with a separate checked seconds calculation, complete fractional
 digits and timezone presence. A timezone is required for dateTimeStamp.
-Invalid values sort with other unrecognized literals. A missing timezone
+Invalid values sort with other unrecognized literals. A valid value whose
+instant does not fit 64-bit seconds refuses. A missing timezone
 sorts first when instants coincide in ascending order. Float and double keys
 are checked against the spelling with round-to-nearest, ties-to-even.
 NaN sorts before negative infinity. Decimal and integer comparisons retain
 all digits, including when distinct values round to the same double.
 An ill-typed numeric term sorts with other literals and produces an error
-as an ABS argument. At the minimum signed decimal mantissa, ABS promotes to
+as an ABS argument. A valid number outside the
+[exact range](noir-expressions.md#differences-from-the-engine) refuses there. At
+the minimum signed decimal mantissa, ABS promotes to
 binary64. The circuit checks the selected value against both rounding midpoints.
 
 Full key ties use the projected row in column order. Compare each column
