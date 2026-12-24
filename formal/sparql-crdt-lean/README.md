@@ -1,0 +1,65 @@
+# SPARQL-CRDT convergence in Lean 4
+
+A hand-written model of the replicated dataset in the
+[SPARQL-CRDT draft](../../site/specs/sparql-crdt.typ), with proofs of its
+convergence claim `CRDT-SEC-2`. Lean checks the proofs about the model. The model
+has had no independent human review, and nothing here verifies Rust code.
+
+Run `lake build` in this directory with Elan on PATH. The project pins Lean
+4.24.0 and uses only its standard library. The build checks the proofs and the
+[examples](Crdt/Examples.lean), prints the axioms of the main theorems, and fails
+if any declaration depends on more than `propext`, `Classical.choice` and
+`Quot.sound`.
+
+## What is modelled
+
+[State](Crdt/State.lean) takes quads and dots as arbitrary types. A state is a pair
+of predicates: `live q d` for a dot in `store[q]` and `ctx d` for an observed dot.
+`CRDT-JOIN-1` compares contexts by their denoted sets, so equality of these
+predicates is the equality that it asks for. `join` transcribes its three terms.
+
+[Context](Crdt/Context.lean) and [Store](Crdt/Store.lean) then give finite data for
+the same states: a clock and a cloud, a map from quads to nonempty dot sets, and
+the join over the union of the keys as the draft writes it. Finite maps and sets
+are lists up to permutation.
+
+## What is proved
+
+| Draft | Theorems |
+| --- | --- |
+| `CRDT-STATE-1` | `join_wf` and `join_unique`: the join preserves both invariants. `Rep.join_canonical` does the same for the finite form, including normalised contexts and nonempty entries. |
+| `CRDT-JOIN-1` | `join_assoc`, `join_comm`, `join_idem`, `join_bot`; `le_antisymm`, `le_trans` and `join_le_iff`, which makes the join the least upper bound; `le_iff`, which states the order by observations. |
+| `CRDT-MUT-1` to `3` | `update_eq_sup`: the delta of an operation is the join of its `add` and `remove` fragments. `visible_update`: applied at its origin it deletes, then inserts. `replace`: a quad in both sets keeps the new dot only. `mint_unique`: one dot per inserted quad. |
+| `CRDT-UPD-BATCH-1` | `batch`: joining the fragments of successive operations preserves the ordered result. |
+| `CRDT-DOT-1` | `Reachable.agree`, `Reachable.unique`, `Reachable.next_unused`: see below. |
+| `CRDT-SEC-2` | `convergence`: two finite histories with the same set of deltas give equal states, for any order, grouping, duplication or interleaved state joins. `convergence_seq` is the case of two delivery sequences and `convergence_visible` compares the datasets. `Reachable.converged` and `Reachable.quiescent` state it for running replicas. |
+| `CRDT-INTENT-1` | `observed_remove` and `add_wins` in both orders. `Reachable.visible_iff`: a quad is visible exactly when an incorporated delta adds it with a dot that no incorporated delta removes. |
+| `CRDT-CTX-1` | `normalise_denote` and `normalise_normal`: one ordered pass preserves the denoted set and reaches normal form. `normal_unique`: that form is unique. `contains_iff`: `contains` is membership in the denoted set. |
+| Refinement | `denote_join`: the computed join denotes the abstract join. `Rep.convergence`: the finite results coincide as maps and sets. `envelope_update`: the `adds` and `removes` of an envelope denote the delta of its operation. |
+
+### Which invariants matter for what
+
+The semilattice laws and `convergence` hold for all states, valid or not. For one
+quad and one dot the join is a maximum in a linear order.
+
+Dot uniqueness is also preserved without a side condition linking the operands.
+If they disagree about the quad of a shared live dot, the join drops the dot from
+both (`collision`), so replicas converge on losing two additions. Agreement is
+therefore needed for the intention claims, not for convergence. It is derived:
+[System](Crdt/System.lean) models replicas that mint from a counter and exchange
+deltas, snapshots and grouped fragments over a network that may lose, repeat,
+delay and reorder them. In every reachable system, any two states agree on the
+quad of a shared dot, and the next dot of a replica is unknown everywhere.
+
+## What is not covered
+
+* Rust code. No theorem or extraction links the model to `sparq-crdt`. Only
+  testing can compare the two.
+* RDF terms, skolemisation, evaluation of `WHERE` clauses and the envelope and
+  snapshot byte formats. An operation starts from its concrete quad sets.
+* Faults outside `CRDT-SEC-1`: a replica that reuses dots, builds other deltas or
+  resumes with a lost counter. `System` has no crash step. Durable storage is
+  assumed, and a new replica identifier is an unused member of `R`.
+* Delivery itself. `quiescent` assumes that every delta has arrived. It does not
+  show that a protocol makes it arrive.
+* Membership epochs, causal stability, journal frontiers and pruning.

@@ -4,12 +4,12 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
-      - "formal/**"
+      - "formal/zk-sparql-lean/**"
       - ".github/workflows/zk-sparql-lean.yml"
   push:
     branches: [main]
     paths:
-      - "formal/**"
+      - "formal/zk-sparql-lean/**"
       - ".github/workflows/zk-sparql-lean.yml"
   workflow_dispatch:
 

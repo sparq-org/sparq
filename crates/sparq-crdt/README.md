@@ -15,6 +15,10 @@ Update compiler are sibling beads — so it stays `publish = false` and claims
 **no** conformance class from the proposal yet. Nothing in the workspace
 depends on it: core builds and bundles carry zero CRDT code.
 
+[`formal/sparql-crdt-lean`](../../formal/sparql-crdt-lean/README.md) proves
+convergence for a hand-written Lean model of the proposal draft. It does not
+verify this crate, and the model awaits independent review.
+
 API detail lives in rustdoc: `cargo doc -p sparq-crdt --open`.
 
 License: MIT — see the workspace [LICENSE](../../LICENSE).
